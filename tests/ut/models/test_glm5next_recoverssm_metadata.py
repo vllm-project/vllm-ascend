@@ -10,6 +10,7 @@ from vllm.models.kimi_k3.nvidia.kda_metadata import KDARecoverSSMCommitMetadata,
 from tests.ut.ops.test_gdn_attn_builder import BatchSpec, _make_builder, create_common_attn_metadata
 from tests.ut.ops.test_kimi_kda_recoverssm import make_layer
 from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
+from vllm_ascend.models.glm5next.gdn_metadata import Glm5NextKDAPrefillBuffers
 from vllm_ascend.models.glm5next.recoverssm_metadata import (
     AscendKDARecoverSSMMetadataBuilder,
     Glm5NextRecoverSSMMetadataBuilder,
@@ -337,3 +338,42 @@ def test_prefill_chunk_offsets_exclude_ordinary_decode(monkeypatch):
     args, kwargs = prepare_chunk.call_args
     assert args[0] is builder and args[1].tolist() == [0, 4, 10] and args[2] == starts.device
     assert kwargs == {"build_device_metadata": False}
+
+
+@pytest.mark.parametrize(
+    ("decodes", "offsets", "compact", "slots", "pairs", "boundary"),
+    [
+        (0, (0, 8192, 8192, 16384), (0, 8192, 16384), [4, 6], 256, (1, 0, 1, 1)),
+        (1, (0, 1, 8194, 16385), None, [5, 6], 257, (0, 128, 1, 0)),
+        (1, (0, 1, 8193, 8193), (0, 8192), [5], 128, ()),
+    ],
+)
+def test_glm_recoverssm_prefill_preserves_host_chunk_plan(decodes, offsets, compact, slots, pairs, boundary):
+    builder = Glm5NextRecoverSSMMetadataBuilder.__new__(Glm5NextRecoverSSMMetadataBuilder)
+    starts = torch.tensor(offsets, dtype=torch.int32)
+    states = torch.arange(4, 4 + len(offsets) - 1, dtype=torch.int32)
+    current = starts.clone()
+    metadata = SimpleNamespace(
+        num_spec_decodes=0,
+        num_decodes=decodes,
+        num_prefills=states.numel() - decodes,
+        num_decode_tokens=decodes,
+        non_spec_query_start_loc=current,
+        non_spec_state_indices_tensor=states,
+        has_initial_state=states % 2 == 0,
+    )
+    common = SimpleNamespace(query_start_loc_cpu=starts, query_start_loc=current)
+    builder._build_conv_metadata(common, metadata, None)
+    chunk = metadata.non_spec_prefill_metadata.chunk
+    if not decodes:
+        assert metadata.prefill_query_start_loc is current
+    assert chunk.cu_seqlens_host == tuple((starts[decodes:] - decodes).tolist())
+    assert chunk.cu_seqlens_kern == compact and chunk.chunk_indices_chunk32_host is None
+    indices = chunk.chunk_indices_chunk64_host
+    assert len(indices) == 2 * pairs and indices[256:260] == boundary
+    if not boundary:
+        assert indices[-2:] == (0, 127)
+    Glm5NextKDAPrefillBuffers(3, starts.device).prepare(metadata)
+    assert chunk.kda_prefill_offsets.starts == (compact or chunk.cu_seqlens_host)
+    assert metadata.kda_prefill_state_indices.tolist() == slots
+    assert metadata.kda_prefill_has_initial_state.tolist() == [slot % 2 == 0 for slot in slots]

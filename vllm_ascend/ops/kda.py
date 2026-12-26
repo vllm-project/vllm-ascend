@@ -71,8 +71,9 @@ def run_chunk_kda(
     *,
     lower_bound: float | None,
     use_qk_l2norm_in_kernel: bool = False,
+    use_beta_sigmoid_in_kernel: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Consume preprocessed beta and return output plus the final VK state."""
+    """Use preprocessed beta unless CANN applies sigmoid to the raw projection."""
     # FLA's import-time capability queries can create an unwanted NPU context
     # during operator discovery, before the worker selects its device.
     # TODO: Restore the top-level import once supported vLLM FLA or Triton
@@ -102,6 +103,7 @@ def run_chunk_kda(
         safe_gate=lower_bound is not None,
         lower_bound=lower_bound if lower_bound is not None else -5.0,
         use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
         use_gate_in_kernel=True,
         A_log=a_log.reshape(-1).contiguous(),
         dt_bias=dt_bias.contiguous(),

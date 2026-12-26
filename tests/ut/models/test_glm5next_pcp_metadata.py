@@ -7,7 +7,11 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBuilder
+from vllm_ascend.attention.gdn_attn_builder import (
+    AscendGDNHostMetadataBuilder,
+    _build_non_spec_chunked_prefill_metadata,
+)
+from vllm_ascend.models.glm5next.gdn_metadata import Glm5NextKDAPrefillBuffers
 from vllm_ascend.models.glm5next.kda import (
     Glm5NextGDNHostMetadataBuilder,
     Glm5NextPCPMetadataMixin,
@@ -116,18 +120,43 @@ def test_glm_metadata_rejects_invalid_permutations(invalid):
         pytest.param(Glm5NextRecoverSSMMetadataBuilder, AscendKDARecoverSSMMetadataBuilder, id="recoverssm"),
     ],
 )
-def test_glm_build_attaches_model_owned_permutation(builder_cls, base_cls):
+def test_glm_build_attaches_permutation_and_kda_offsets(builder_cls, base_cls):
     builder = _make_permutation_builder(builder_cls)
+    device = torch.device("cpu")
+    buffers = Glm5NextKDAPrefillBuffers(4, device)
+    builder._kda_prefill_buffers = buffers
     context = _make_permutation_context(2, 4)
-    common = SimpleNamespace()
-    base_metadata = SimpleNamespace(pcp_context=context)
-    with patch.object(base_cls, "build", return_value=base_metadata) as build:
-        metadata = builder.build(0, common)
-    build.assert_called_once_with(0, common)
-    assert metadata is base_metadata
-    assert metadata.pcp_context.padded_gather_idx.data_ptr() == builder._pcp_gather_indices.data_ptr()
-    assert metadata.pcp_context.padded_gather_idx.tolist() == [0, 1, 2, 3]
-    assert context.padded_gather_idx is None
+
+    for bounds, active_starts, rows in (
+        ((0, 8193, 16400), (0, 8193, 16400), None),
+        ((0, 0, 48, 48), (0, 48), [1]),
+    ):
+        starts = torch.tensor(bounds, dtype=torch.int32)
+        slots = torch.arange(10, 10 + len(bounds) - 1, dtype=torch.int32)
+        flags = slots % 2 == 1
+        chunk = _build_non_spec_chunked_prefill_metadata(builder, starts, device, build_device_metadata=False)
+        parent_metadata = SimpleNamespace(
+            pcp_context=context,
+            prefill_query_start_loc=starts,
+            prefill_state_indices=slots,
+            prefill_has_initial_state=flags,
+            non_spec_prefill_metadata=SimpleNamespace(chunk=chunk),
+        )
+        with patch.object(base_cls, "build", return_value=parent_metadata):
+            metadata = builder.build(0, SimpleNamespace())
+        permutation = metadata.pcp_context.padded_gather_idx
+        assert permutation.data_ptr() == builder._pcp_gather_indices.data_ptr()
+        assert permutation.tolist() == [0, 1, 2, 3]
+        assert context.padded_gather_idx is None and metadata.prefill_query_start_loc is starts
+        assert chunk.kda_prefill_offsets.starts == active_starts
+        assert metadata.kda_prefill_query_start_loc.data_ptr() == buffers.offsets.data_ptr()
+        assert metadata.kda_prefill_state_indices.data_ptr() == buffers.state_indices.data_ptr()
+        assert metadata.kda_prefill_has_initial_state.data_ptr() == buffers.has_initial_state.data_ptr()
+        assert metadata.kda_prefill_query_start_loc.tolist() == list(active_starts)
+        if rows is not None:
+            slots, flags = slots[rows], flags[rows]
+        torch.testing.assert_close(metadata.kda_prefill_state_indices, slots)
+        torch.testing.assert_close(metadata.kda_prefill_has_initial_state, flags)
 
 
 def test_replicated_decode_skips_permutation_until_prefill():

@@ -20,6 +20,7 @@ from vllm_ascend.attention.gdn_attn_builder import (
     _build_actual_seq_lengths,
     _build_non_spec_chunked_prefill_metadata,
 )
+from vllm_ascend.models.glm5next.gdn_metadata import Glm5NextKDAPrefillBuffers
 from vllm_ascend.models.glm5next.kda import Glm5NextPCPMetadataMixin, prepare_glm_pcp_config
 from vllm_ascend.ops.triton.kda.recoverssm import KDARecoverSSMCommitContext
 from vllm_ascend.utils import get_mamba_cache_mode
@@ -145,15 +146,15 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
         # Remove decode rows and rebase prefill offsets before building chunk metadata.
         cpu_starts = self._non_spec_cpu_starts(m, metadata, num_decode_draft_tokens_cpu)
         decode_tokens = metadata.num_decode_tokens
-        metadata.prefill_query_start_loc = metadata.non_spec_query_start_loc[metadata.num_decodes :] - decode_tokens
-        prefill_cpu_starts = cpu_starts[metadata.num_decodes :] - decode_tokens
+        prefill_starts = metadata.non_spec_query_start_loc
+        if metadata.num_decodes:
+            prefill_starts = prefill_starts[metadata.num_decodes :] - decode_tokens
+            cpu_starts = cpu_starts[metadata.num_decodes :] - decode_tokens
+        metadata.prefill_query_start_loc = prefill_starts
         metadata.prefill_state_indices = metadata.non_spec_state_indices_tensor[metadata.num_decodes :]
         metadata.prefill_has_initial_state = metadata.has_initial_state[metadata.num_decodes :]
         return _build_non_spec_chunked_prefill_metadata(
-            self,
-            prefill_cpu_starts,
-            m.query_start_loc.device,
-            build_device_metadata=False,
+            self, cpu_starts, m.query_start_loc.device, build_device_metadata=False
         )
 
     def _non_spec_cpu_starts(self, m, metadata, draft_counts):
@@ -196,12 +197,14 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
 
 
 class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecoverSSMMetadataBuilder):
+    build_chunk32_host_metadata = False
     recoverssm_context: KDARecoverSSMCommitContext | None
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         vllm_config = prepare_glm_pcp_config(vllm_config)
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self._init_pcp_permutation(vllm_config, device, self.decode_cudagraph_max_bs)
+        self._kda_prefill_buffers = Glm5NextKDAPrefillBuffers(vllm_config.scheduler_config.max_num_seqs, device)
 
     def _get_recoverssm_context(self) -> KDARecoverSSMCommitContext:
         if self.recoverssm_context is not None:
@@ -217,4 +220,5 @@ class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecov
         return self.recoverssm_context
 
     def build(self, *args, **kwargs):
-        return self._attach_pcp_permutation(super().build(*args, **kwargs))
+        metadata = self._attach_pcp_permutation(super().build(*args, **kwargs))
+        return self._kda_prefill_buffers.prepare(metadata)

@@ -214,6 +214,7 @@ def test_kda_projection_and_state_sharding_follow_tp_times_pcp(
     vllm_config = SimpleNamespace(
         parallel_config=ParallelConfig(tensor_parallel_size=tp_size, prefill_context_parallel_size=pcp_size),
         model_config=SimpleNamespace(dtype=torch.bfloat16, hf_config=config, hf_text_config=config),
+        kernel_config=SimpleNamespace(enable_jit_warmup=True),
         cache_config=CacheConfig(use_replayssm=recover, enable_prefix_caching=False),
         mamba_config=SimpleNamespace(enable_stochastic_rounding=False),
         kv_transfer_config=SimpleNamespace(kv_role="kv_producer") if pcp_size > 1 else None,
