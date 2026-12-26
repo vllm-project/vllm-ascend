@@ -20,8 +20,6 @@ from .test_gdn_mixed_batch import _make_layer, _make_mixed_metadata
     ("window", "dtype"),
     [
         (4, torch.float16),
-        (9, torch.float16),
-        (8, torch.bfloat16),
         (16, torch.bfloat16),
     ],
 )

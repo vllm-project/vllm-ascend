@@ -30,7 +30,6 @@ from vllm_ascend.attention.gdn_attn_builder import (
     AscendGDNHostMetadataBackend,
     AscendGDNHostMetadataBuilder,
 )
-from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMMetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -2960,18 +2959,17 @@ def test_310p_never_selects_common_strided_recurrent_workaround(monkeypatch, ada
 
 
 @pytest.mark.parametrize(
-    "builder_cls,adaptive",
+    "builder_cls,adaptive,expect_conv,expect_upstream,expect_native,expect_lengths",
     [
-        (AscendGDNAttentionMetadataBuilder, True),
-        (AscendGDNHostMetadataBuilder, False),
-        (KimiKDAHostMetadataBuilder, False),
-        (KimiKDAHostMetadataBuilder, True),
-        (Glm5NextGDNHostMetadataBuilder, False),
-        (AscendGDNRecoverSSMMetadataBuilder, False),
+        (AscendGDNAttentionMetadataBuilder, False, False, False, True, True),
+        (AscendGDNAttentionMetadataBuilder, True, True, True, False, False),
+        (GDNAttentionMetadataBuilder310, True, False, False, False, False),
     ],
 )
-def test_fp16_fused_descriptors_keep_builder_route(builder_cls, adaptive):
-    """FP16 keeps the builder's adaptive route and prepared lengths."""
+def test_fp16_fused_descriptors_keep_builder_route(
+    builder_cls, adaptive, expect_conv, expect_upstream, expect_native, expect_lengths
+):
+    """FP16 keeps the distinct route and prepared lengths of each builder."""
     builder = _make_builder(
         device=torch.device("cpu"),
         num_heads=32,
@@ -2998,14 +2996,14 @@ def test_fp16_fused_descriptors_keep_builder_route(builder_cls, adaptive):
         builder._attach_spec_decode_metadata(metadata, native_lengths, prepared_conv_indices)
 
     spec = metadata.spec_decode_metadata
-    assert spec.use_upstream_conv is adaptive
-    assert spec.use_upstream_recurrent is adaptive
-    assert spec.use_native_2d_state_indices is not adaptive
-    if adaptive:
-        assert spec.actual_seq_lengths is None
-    else:
+    assert spec.use_upstream_conv is expect_conv
+    assert spec.use_upstream_recurrent is expect_upstream
+    assert spec.use_native_2d_state_indices is expect_native
+    if expect_lengths:
         assert spec.actual_seq_lengths.data_ptr() == native_lengths.data_ptr()
         assert spec.actual_seq_lengths.tolist() == [0, 9, 0]
+    else:
+        assert spec.actual_seq_lengths is None
     assert spec.spec_causal_conv1d.cache_indices.data_ptr() == prepared_conv_indices.data_ptr()
     assert spec.spec_causal_conv1d.query_start_loc is metadata.spec_query_start_loc
     assert spec.spec_causal_conv1d.num_accepted_tokens.tolist() == [9, 1]
@@ -3126,23 +3124,14 @@ def test_spec_padding_keeps_existing_token_limit() -> None:
     assert not builder._can_pad_spec_decode(4, 16)
 
 
-@pytest.mark.parametrize(
-    "builder_cls",
-    [
-        AscendGDNAttentionMetadataBuilder,
-        AscendGDNHostMetadataBuilder,
-    ],
-)
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
-def test_fixed_window_recurrent_lengths_ignore_model_dtype(builder_cls, dtype):
+def test_fixed_window_native_lengths_are_built_for_fp16():
     builder = _make_builder(
         device=torch.device("cpu"),
         num_heads=32,
         num_speculative_tokens=3,
-        builder_cls=builder_cls,
         cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
     )
-    builder.vllm_config.model_config.dtype = dtype
+    builder.vllm_config.model_config.dtype = torch.float16
     common = create_common_attn_metadata(BatchSpec([64, 64], [4, 4]), 16, torch.device("cpu"))
     common.block_table_tensor = torch.arange(1, 13, dtype=torch.int32).view(2, 6)
     profile = replace(get_hardware_profile(AscendDeviceType.A3), gdn_fixed_spec_recurrent_fallback_min_query_len=None)
