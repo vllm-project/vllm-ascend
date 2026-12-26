@@ -337,6 +337,7 @@ def test_flash_attn_selection_is_independent_of_draft_sampling(select_flash_attn
 def test_qwen3_selects_cann_flash_attn_with_pcp(select_flash_attn, dflash2_config, tag):
     select, _ = select_flash_attn
     dflash2_config.model_config.hf_config.architectures = ["Qwen3ForCausalLM"]
+    dflash2_config.model_config.hf_text_config = SimpleNamespace(num_attention_heads=24, num_key_value_heads=4)
     selector = AttentionSelectorConfig(
         head_size=128, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto", use_pcp=True
     )
@@ -351,9 +352,9 @@ FIA = "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
 @pytest.mark.parametrize(
     "method,target,draft,tag,expected",
     [
-        ("dflash", "Qwen3_5MoeForConditionalGeneration", "DFlashDraftModel", "backbone", FA3),
+        ("dflash", "Qwen2ForCausalLM", "DFlashDraftModel", "backbone", FA3),
         ("dflash", "Qwen3NextForCausalLM", "DFlashDraftModel", "dflash_head", FA3),
-        ("dspark", "Qwen3_5MoeForCausalLM", "Qwen3OmniDSparkModel", "dspark_head", FA3),
+        ("dspark", "Qwen3OmniMoeThinkerForConditionalGeneration", "Qwen3OmniDSparkModel", "dspark_head", FA3),
         ("dflash", "Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "backbone", FA3),
         ("dflash", "Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "dflash_head", FA3),
         ("dflash", "Qwen4ExpForCausalLM", "DFlash2DraftModel", "dflash_head", FA3),
@@ -389,7 +390,7 @@ def test_qwen_spec_attention_routing(monkeypatch, dflash2_config, method, target
         backend_selector, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
     )
     cann = "vllm_ascend.attention.fa_v1.AscendFlashAttentionBackend"
-    assert _select_attn_backend_cls(selector) == (cann if expected == FA3 and not target.startswith("Qwen4") else FIA)
+    assert _select_attn_backend_cls(selector) == (cann if expected == FA3 and target != "Qwen4ExpForCausalLM" else FIA)
 
 
 @pytest.mark.parametrize(

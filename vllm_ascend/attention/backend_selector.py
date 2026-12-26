@@ -17,6 +17,7 @@ from vllm_ascend.device.hardware_profile import (
 )
 from vllm_ascend.models.config import _MINIMAX_M3_ARCHITECTURES
 from vllm_ascend.models.qwen4_exp.recoverssm_config import QWEN4_GDN_ARCHITECTURES
+from vllm_ascend.models.qwen_gdn_recoverssm import _GDN_ARCHITECTURES
 
 if TYPE_CHECKING:
     from vllm.config import SpeculativeConfig, VllmConfig
@@ -49,10 +50,6 @@ QWEN_FA3_TARGETS = frozenset(
         "Qwen3OmniMoeThinkerForConditionalGeneration",
     }
 )
-_QWEN_GQA_ROUTES = {
-    "dflash": ("dflash_head", {"DFlashDraftModel", "DFlash2DraftModel"}),
-    "dspark": ("dspark_head", {"Qwen3DSparkModel", "Qwen3OmniDSparkModel"}),
-}
 
 
 def is_qwen_gqa_spec(config: VllmConfig, model_tag: str | None) -> bool:
@@ -60,19 +57,25 @@ def is_qwen_gqa_spec(config: VllmConfig, model_tag: str | None) -> bool:
     spec = config.speculative_config
     if spec is None or spec.draft_model_config is None:
         return False
-    route = _QWEN_GQA_ROUTES.get(spec.method)
-    if route is None:
-        return False
-    draft_tag, drafts = route
-    if model_tag not in ("backbone", draft_tag) or drafts.isdisjoint(spec.draft_model_config.architectures or ()):
-        return False
-    targets = QWEN_FA3_TARGETS.intersection(config.model_config.hf_config.architectures or ())
-    if not targets - QWEN4_GDN_ARCHITECTURES:
+    architectures = config.model_config.hf_config.architectures or ()
+    if QWEN_FA3_TARGETS.isdisjoint(architectures) or not QWEN4_GDN_ARCHITECTURES.isdisjoint(architectures):
         return False
     text = getattr(config.model_config, "hf_text_config", None)
     heads = getattr(text, "num_attention_heads", None)
     kv_heads = getattr(text, "num_key_value_heads", None)
-    return isinstance(heads, int) and isinstance(kv_heads, int) and 0 < kv_heads < heads and heads % kv_heads == 0
+    if not (isinstance(heads, int) and isinstance(kv_heads, int) and 0 < kv_heads < heads and heads % kv_heads == 0):
+        return False
+
+    drafts = spec.draft_model_config.architectures or ()
+    if spec.method == "dflash":
+        return model_tag in ("backbone", "dflash_head") and not {"DFlashDraftModel", "DFlash2DraftModel"}.isdisjoint(
+            drafts
+        )
+    if spec.method == "dspark":
+        return model_tag in ("backbone", "dspark_head") and not {"Qwen3DSparkModel", "Qwen3OmniDSparkModel"}.isdisjoint(
+            drafts
+        )
+    return False
 
 
 def _is_supported_flash_attn_draft(spec: SpeculativeConfig, model_tag: str | None) -> bool:
@@ -124,12 +127,16 @@ def _validate_flash_attn_backend(backend_key, selector) -> bool:
         "DSparkMiniMaxDraftModel",
     }.intersection(spec.draft_model_config.architectures or ()):
         return _validate_minimax_dspark_flash_attn(config, selector)
-    architectures = config.model_config.hf_config.architectures or ()
-    if is_qwen_gqa_spec(config, model_tag):
+    if (
+        "Qwen3ForCausalLM" not in (config.model_config.hf_config.architectures or ())
+        and not _is_step3p5_architecture(config)
+        and not _is_supported_flash_attn_draft(spec, model_tag)
+    ):
         from vllm.v1.attention.backend import AttentionType
 
         if (
-            selector.attn_type != AttentionType.DECODER
+            not is_qwen_gqa_spec(config, model_tag)
+            or selector.attn_type != AttentionType.DECODER
             or selector.use_pcp
             or getattr(selector, "use_adaptive_verification", False)
             or config.parallel_config.prefill_context_parallel_size != 1
@@ -138,12 +145,6 @@ def _validate_flash_attn_backend(backend_key, selector) -> bool:
             or getattr(spec, "enable_adaptive_verification", False)
         ):
             return False
-    elif (
-        "Qwen3ForCausalLM" not in architectures
-        and not _is_step3p5_architecture(config)
-        and not _is_supported_flash_attn_draft(spec, model_tag)
-    ):
-        return False
 
     from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 
@@ -275,9 +276,7 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
         and _is_supported_flash_attn_draft(spec, model_tag)
         and not getattr(selector, "use_pcp", False)
     )
-    if not (
-        local_glm_dflash or _uses_minimax_fa3(config) or _uses_step5_fa3(config) or _uses_qwen_fa3(config, model_tag)
-    ):
+    if not (local_glm_dflash or _uses_minimax_fa3(config) or _uses_step5_fa3(config) or _uses_qwen_fa3(config)):
         return False
     return (
         config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
@@ -314,14 +313,18 @@ def _uses_minimax_fa3(config) -> bool:
     )
 
 
-def _uses_qwen_fa3(config: VllmConfig, model_tag: str | None) -> bool:
+def _uses_qwen_fa3(config: VllmConfig) -> bool:
+    from vllm.compilation import backends
+
     architectures = config.model_config.hf_config.architectures or ()
     models = get_current_hardware_profile().flash_attn_npu_3_models
     if FlashAttentionNpu3Model.QWEN3 in models and "Qwen3ForCausalLM" in architectures:
         return True
 
-    if FlashAttentionNpu3Model.QWEN not in models:
+    targets = QWEN_FA3_TARGETS.intersection(architectures)
+    if FlashAttentionNpu3Model.QWEN not in models or not targets:
         return False
+    model_tag = getattr(backends, "model_tag", None)
     if is_qwen_gqa_spec(config, model_tag):
         return True
 
@@ -331,10 +334,7 @@ def _uses_qwen_fa3(config: VllmConfig, model_tag: str | None) -> bool:
         model_tag in ("backbone", "dflash_head")
         and spec.method == "dflash"
         and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
-        and any(
-            arch.startswith(("Qwen3Next", "Qwen3_5", "Qwen4Exp"))
-            for arch in QWEN_FA3_TARGETS.intersection(architectures)
-        )
+        and not targets.isdisjoint(_GDN_ARCHITECTURES | QWEN4_GDN_ARCHITECTURES)
     )
 
 

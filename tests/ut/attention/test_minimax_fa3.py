@@ -143,7 +143,6 @@ def selection(monkeypatch, profiles):
             {"MiniMaxM3SparseForCausalLM", "MiniMaxM3SparseForConditionalGeneration"}
         ),
         "QWEN_FA3_TARGETS": frozenset(),
-        "_QWEN_GQA_ROUTES": {},
         "_validate_fa3_backend": lambda *args: False,
         "_validate_flash_attn_backend": lambda *args: False,
     }
@@ -157,7 +156,6 @@ def selection(monkeypatch, profiles):
             "_uses_minimax_fa3",
             "_uses_step5_fa3",
             "_uses_qwen_fa3",
-            "is_qwen_gqa_spec",
             "_is_supported_flash_attn_draft",
             "_select_attn_backend_cls",
         },
