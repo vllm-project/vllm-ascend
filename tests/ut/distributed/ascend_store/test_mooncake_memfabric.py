@@ -116,3 +116,17 @@ def test_unconfirmed_transfer_stops_without_releasing_buffers(sdk, monkeypatch, 
     with pytest.raises(SystemExit):
         getattr(backend, operation)(["a"], [[PAGE + 8]], [[32]], memory_location=MemoryLocation.HOST)
     sdk.unregister_buffer.assert_not_called()
+
+
+def test_close_unregisters_remaining_buffers_and_preserves_primary_error(sdk):
+    backend = MooncakeMemFabricBackend(MagicMock())
+    regions = buffers()
+    backend.register_buffer(regions)
+    sdk.unregister_buffer.side_effect = [-1, 0]
+    sdk.close.return_value = -2
+
+    with pytest.raises(RuntimeError, match="Unregistering device from MemFabric failed: -1"):
+        backend.close()
+
+    assert sdk.unregister_buffer.call_args_list == [call(region.address) for region in reversed(regions)]
+    sdk.close.assert_called_once()

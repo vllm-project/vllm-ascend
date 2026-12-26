@@ -66,18 +66,24 @@ class MooncakeMemFabricBackend(MooncakeBackend):
         # The pool worker joins its transfer threads before calling close.
         if self.store is None:
             return
+        unregister_errors: list[str] = []
+        close_result = 0
         try:
             for b in reversed(self._buffers):
                 result = self.store.unregister_buffer(b.address)
                 if result != 0:
-                    raise RuntimeError(f"Unregistering {b.memory_location.value} from MemFabric failed: {result}")
+                    unregister_errors.append(f"Unregistering {b.memory_location.value} from MemFabric failed: {result}")
         finally:
             store = self.store
             self.store = None
             self._buffers.clear()
-            result = store.close()
-            if result != 0:
-                raise RuntimeError(f"Closing the MemFabric Store failed: {result}")
+            close_result = store.close()
+        if unregister_errors:
+            if close_result != 0:
+                logger.error("Closing the MemFabric Store also failed: %s", close_result)
+            raise RuntimeError("; ".join(unregister_errors))
+        if close_result != 0:
+            raise RuntimeError(f"Closing the MemFabric Store failed: {close_result}")
 
     def release_for_recovery(self) -> None:
         """Unregister MemFabric buffers and close the store before a rebuild."""
