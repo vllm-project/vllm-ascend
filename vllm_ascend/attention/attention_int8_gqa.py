@@ -40,6 +40,7 @@ from vllm_ascend.attention.utils import (
     is_pcp_enabled,
     notify_kv_cache_written,
 )
+from vllm_ascend.compilation.updatable_graph import get_capture_resource
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
@@ -191,12 +192,18 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             "call per step for decode and prefill alike. KV written via "
             "the triton scatter kernels over the packet views."
         )
-        # Capture-safe constant: created lazily on first use (the eager
-        # warmup run always precedes graph capture) and then reused at a
-        # stable address -- replaying a graph must never repeat a
-        # host->device copy (aclrtMemcpy is rejected in GLOBAL capture).
-        self._p_scale = None
-        self._ones_v_scale = None
+        # Build the constants eagerly so their host-to-device copies happen
+        # during module setup instead of inside a graph capture window
+        # (aclrtMemcpy is rejected in GLOBAL capture). The helpers below keep
+        # the lazy device-change fallback. Construction also runs on
+        # CPU-only/mock configs, where no NPU device exists yet.
+        if torch.npu.is_available():
+            device = torch.device("npu", torch.npu.current_device())
+            self._p_scale = torch.tensor([QFA_INT8_SCALE_LEVEL], dtype=torch.float32, device=device)
+            self._ones_v_scale = torch.ones(self.num_kv_heads, dtype=torch.float32, device=device)
+        else:
+            self._p_scale = None
+            self._ones_v_scale = None
 
     def _validate_supported_config(self) -> None:
         """Reject unsupported combinations up front (review findings).
@@ -234,6 +241,14 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
     # the step cache, c8_mxfp pattern)
     # ------------------------------------------------------------------
     def _step_cache(self, attn_metadata: AscendMetadata) -> dict:
+        # Static Kernel collects operators in a temporary plain NPUGraph that
+        # is never replayed. There is no active UpdatableGraph capture then,
+        # so get_capture_resource() hands out a fresh dict and keeps tensors
+        # produced by the dump out of both the shared step cache and the
+        # replayable graph. During a real FULL graph capture it owns the dict
+        # on the UpdatableGraph instead, preserving cross-layer reuse.
+        if torch.npu.is_current_stream_capturing():
+            return get_capture_resource(("qfa_int8_step_cache", id(attn_metadata)), dict)
         cache = getattr(attn_metadata, "qfa_int8_step_cache", None)
         if cache is None:
             cache = {}
@@ -295,25 +310,18 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
     def _step_paged_metadata(
         self,
         attn_metadata: AscendMetadata,
-        cu_seqlens_q: torch.Tensor,
-        seqused_kv: torch.Tensor,
-        max_seqlen_q: int,
-        mask_mode: int,
+        options: dict,
     ) -> torch.Tensor:
-        """Per-step V6 paged metadata, shared across layers.
+        """Build V6 paged metadata using the same options as attention.
 
-        Builds the metadata tensor via ``quant_flash_attn_metadata`` with the
-        same geometry as the upcoming main call (lengths, heads, mask and
-        layouts must match). The op runs inside the captured graph through
-        the step cache, so replayed graphs re-derive the plan from the actual
-        per-step lengths.
+        Captured graphs derive the plan from the live lengths on replay.
+        When the step cache is available, layers share the plan.
         """
         cache = self._step_cache(attn_metadata)
         meta = cache.get("paged_metadata")
         if meta is None:
             import flashinfer
 
-            options = self._step_qfa_options(attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode)
             meta = flashinfer.quant_flash_attn_metadata(
                 self.num_heads,
                 self.num_kv_heads,
@@ -479,11 +487,8 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         cu_seqlens_q = cu_seqlens_q[: batch_size + 1]
         seqused_kv = seqused_kv[:batch_size]
         with attention_transfer_window():
-            # The metadata op and the main call must see the same geometry
-            # (lengths, heads, mask, layouts); both consume these slices.
-            paged_metadata = self._step_paged_metadata(attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode)
-
             options = self._step_qfa_options(attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode)
+            paged_metadata = self._step_paged_metadata(attn_metadata, options)
             attn_out, _ = flashinfer.quant_flash_attn(
                 q_int8,
                 k_nz,
