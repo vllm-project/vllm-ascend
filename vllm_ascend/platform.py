@@ -57,6 +57,7 @@ from vllm_ascend.models.config import (
 )
 
 # isort: off
+from vllm_ascend.model_loader.preload import check_preload_supported
 from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
     COMPILATION_PASS_KEY,
@@ -108,6 +109,7 @@ class NPUPlatform(Platform):
     _enum = PlatformEnum.OOT
     device_name: str = "npu"
     device_type: str = "npu"
+    dist_backend: str = "hccl"
     simple_compile_backend: str = "eager"  # Disable torch.compile()
     ray_device_key: str = "NPU"
     device_control_env_var: str = "ASCEND_RT_VISIBLE_DEVICES"
@@ -316,7 +318,7 @@ class NPUPlatform(Platform):
         device_props = torch.npu.get_device_properties(device_id)
         if not hasattr(device_props, "uuid") or device_props.uuid is None:
             raise RuntimeError(f"Device {device_id} does not have a valid UUID.")
-        return device_props.uuid
+        return str(device_props.uuid)
 
     @classmethod
     def get_device_total_memory(cls, device_id: int = 0) -> int:
@@ -636,6 +638,7 @@ class NPUPlatform(Platform):
         ascend_config = init_ascend_config(vllm_config)
 
         # 3. Validate static feature and model constraints
+        _validate_preload_config(vllm_config)
         validate_features(vllm_config, ascend_config)
         validate_model_constraints(vllm_config, ascend_config)
 
@@ -1873,3 +1876,9 @@ def _get_reduced_cg_cap(vllm_config: VllmConfig) -> int | None:
         decode_query_len += speculative_config.num_speculative_tokens
 
     return min(max_num_seqs * decode_query_len, 512)
+
+
+def _validate_preload_config(vllm_config: VllmConfig) -> None:
+    load_config = getattr(vllm_config, "load_config", None)
+    if getattr(load_config, "load_format", None) == "ipc_cache":
+        check_preload_supported()

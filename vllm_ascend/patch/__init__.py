@@ -1132,7 +1132,44 @@
 #       Remove this patch when upstream provides a backend capability hook for
 #       enabling MoE sequence parallelism with DP=1.
 #
-
+# ** 36. File: platform/patch_preload.py**
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   Applied only when the installed vLLM provides `vllm.preload` (the vLLM
+#   main commit pinned by vllm-ascend main or newer). On vLLM v0.34.0 and
+#   v0.35.0 this patch does nothing and `load_format="ipc_cache"` is
+#   rejected at startup.
+#   1. `vllm.preload.daemon._run_daemon`
+#      `vllm.preload.daemon.WeightCacheDaemon`
+#      `vllm.preload.ipc_backends.IPC_BACKENDS["npu_ipc"]`
+#    Why:
+#       Upstream preload backends export CUDA IPC or VMM handles only, its
+#       daemon does not load plugins in spawned processes, and its warmup
+#       targets FlashInfer.
+#    How:
+#       Register an `npu_ipc` backend that exports ND NPU storages through
+#       torch_npu IPC, and map the default `torch_ipc` choice to it on NPU.
+#       Replace the spawn target and daemon class with Ascend adapters that
+#       install device patches, skip FlashInfer warmup, and reject vmm_ipc,
+#       daemon-to-daemon seeding and shared warmup stores. Retain the upstream
+#       protocol, manifest, watch and service loop.
+#    Related PR (if no, explain why):
+#       No; upstream has no device backend registration hook yet.
+#    Future Plan:
+#       Register the backend through a Platform hook once upstream provides one.
+#
+#   2. `vllm.preload.protocol.check_ipc_platform_support`
+#      `vllm.entrypoints.cli.preload.check_ipc_platform_support`
+#    Why:
+#       Upstream restricts IPC weight caching to CUDA/ROCm, preventing Ascend
+#       from reaching its NPU backend and daemon adapters.
+#    How:
+#       Allow the NPU platform and delegate other platforms to the original
+#       check. Rebind any already-imported CLI alias as well.
+#    Related PR (if no, explain why):
+#       No; upstream has no platform capability hook for IPC weight caching.
+#    Future Plan:
+#       Remove these overrides once upstream checks device IPC support through
+#       a Platform capability hook.
 # worker/patch_qwen3_5.py: GDN internal prefill checkpoints.
 # Why: Ascend replaces the upstream GDN forward/backend.
 # How: initialize the capability-gated per-layer NPU adaptation after upstream init.

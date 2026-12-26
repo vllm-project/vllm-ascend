@@ -596,8 +596,8 @@ class TestNPUWorker(TestBase):
             worker.parallel_config.enable_fault_tolerance = False
             worker.vllm_config = MagicMock()
             worker.vllm_config.kv_transfer_config = None
-            worker.cache_config = MagicMock()
-            worker.cache_config.gpu_memory_utilization = 0.5
+            worker.load_config = SimpleNamespace(load_format="auto", model_loader_extra_config={})
+            worker.cache_config = CacheConfig(gpu_memory_utilization=0.5)
 
             # Test _init_device
             with (

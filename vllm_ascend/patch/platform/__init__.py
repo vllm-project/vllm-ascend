@@ -44,6 +44,8 @@ import vllm_ascend.patch.platform.patch_engram_config  # noqa
 
 import vllm_ascend.patch.platform.patch_example_connector  # noqa
 
+import vllm_ascend.patch.platform.patch_preload  # noqa: F401
+
 # ** File: platform/patch_kv_cache_owner_map.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.core.kv_cache_planning.get_kv_cache_configs` (v0.35.0)

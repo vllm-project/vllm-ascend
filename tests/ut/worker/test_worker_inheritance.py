@@ -60,7 +60,6 @@ def test_shutdown_weight_transfer_engine_is_inherited():
     (
         "reset_mm_cache",
         "compute_weight_checksums",
-        "reset_weights",
         "update_max_model_len",
         "update_config",
         "synchronize_device",
