@@ -382,6 +382,7 @@ also remove both forms of the option, since the default is `false`.
 | `recompute_scheduler_enable` | bool | `False` | Whether to enable the recompute scheduler. **Only valid on PD-disaggregated D nodes** (`kv_role` is `kv_consumer`). **Do not enable on P nodes or in PD-mixed mode** (no `kv_transfer_config`, `kv_role` is `kv_producer`, or `kv_role` is `kv_both`); startup will fail with a clear error. |
 | `decoder_append_prefill_enable` | bool | `False` | Whether to enable local prefix-cache admission for Decoder Append-Prefill on PD-disaggregated D nodes (`kv_role` is `kv_consumer`). Requires `--enable-prefix-caching` on the Decoder and `--enable-decoder-append-prefill` on the proxy. See [Decoder Append-Prefill](../feature_guide/decoder_append_prefill.md) for details. |
 | `short_request_first_config` | dict | `{}` | Configuration options for ShortRequestFirst prefill scheduling on FCFS synchronous or asynchronous, PD-prefill (P), or PD-mixed nodes. |
+| `history_req_lens_config` | dict | `{}` | Configuration options for the history-based waiting-queue policy: predicted decode lengths drive admission order and retraction victim choice on FCFS generate workloads. |
 | `batch_job_sched_config` | dict | `{}` | Configuration options for the batch-job-aware scheduler. See [Batch-Job-Aware Scheduler](../feature_guide/batch_job_aware_scheduler.md) for details. |
 | `dyntra_lb_config` | dict | `{}` | Configuration options for DyntraLB load balancing on PD-disaggregated decode nodes. |
 
@@ -431,6 +432,25 @@ ShortRequestFirst is a waiting-queue policy for FCFS synchronous or asynchronous
 | `long_max_wait_ms`       | float | `0.0`   | Maximum time a long prefill may wait behind short prefills before it can be promoted ahead of them. `0` disables long-request promotion and keeps strict short-request priority. |
 
 With `short_queue_policy="sjf"`, ShortRequestFirst disables an active `cache_aware_admission_window` and logs a warning. This prevents cache-aware reordering from resetting the `long_max_wait_ms` timer. The default `"fcfs"` leaves the window unchanged. Both policies preserve the prefix caching setting.
+
+**scheduler_config.history_req_lens_config**
+
+The history-based waiting-queue policy targets RL rollout batches with high
+output-length variance. Requests whose prompt matches a previously finished
+request are admitted longest-predicted-decode-first, and retraction victims
+are picked by expected remaining decode length so each preemption frees the
+most KV cache. It requires `scheduler_config.policy="fcfs"` and startup
+validation rejects it together with `short_request_first_config`,
+`batch_job_sched_config`, or PD-disaggregated D nodes
+(`kv_role="kv_consumer"`, which also rules out DyntraLB and the recompute
+scheduler). It runs on both synchronous and asynchronous scheduling.
+Requests without recorded history keep plain FCFS order.
+
+| Name | Type | Default | Description |
+| ---- | ---- | ------- | ----------- |
+| `enabled` | bool | `False` | Whether to enable the history-based waiting-queue policy. |
+| `max_db_size` | int | `1024` | LRU capacity of the historical decode-length store, keyed by prompt hash. Must be a positive int. |
+| `window_size` | int | `6` | Rolling-average window of recent decode lengths kept per prompt for prediction. Must be a positive int. |
 
 **scheduler_config.batch_job_sched_config**
 
