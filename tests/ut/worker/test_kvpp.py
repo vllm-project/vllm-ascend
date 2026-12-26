@@ -365,3 +365,45 @@ class TestKVPPRuntime(TestCase):
                 self.assertEqual(
                     order, [(op, name) for name in names for op in ("load", "broadcast")] if history else []
                 )
+
+    def test_wait_for_layer_clears_failed_future_and_complete_forward_drains_inflight(self):
+        started = threading.Event()
+        release = threading.Event()
+        calls: list[str] = []
+
+        def flaky_prefetch(name, *_):
+            calls.append(name)
+            if len(calls) == 1:
+                raise RuntimeError("transient layer0 prefetch error")
+            if name == "layer1":
+                started.set()
+                self.assertTrue(release.wait(timeout=5))
+
+        transport = Mock()
+        transport.prefetch.side_effect = flaky_prefetch
+        connector = SimpleNamespace(wait_for_layer_load_ready=lambda _: None)
+        with (
+            patch.object(kvpp, "get_kv_transfer_group", return_value=connector),
+            ThreadPoolExecutor(max_workers=1) as executor,
+            patch.object(kvpp, "ThreadPoolExecutor", return_value=executor),
+        ):
+            scheduler = kvpp.KVPPScheduler(transport, ("layer0", "layer1"), layerwise=True)
+            scheduler.schedule_forward(True)
+            with self.assertRaisesRegex(RuntimeError, "transient layer0 prefetch error"):
+                scheduler.wait_for_layer("layer0")
+            self.assertIsNone(scheduler._prefetch_future)
+
+            # Next step must not replay the stale failed future.
+            scheduler.complete_forward()
+            scheduler.schedule_forward(True)
+            scheduler.wait_for_layer("layer0")
+            # layer1 prefetch is now in flight; complete_forward must drain and clear it.
+            self.assertTrue(started.wait(timeout=5))
+            t = threading.Thread(target=scheduler.complete_forward)
+            t.start()
+            release.set()
+            t.join(timeout=5)
+            self.assertFalse(t.is_alive())
+            self.assertIsNone(scheduler._prefetch_future)
+            self.assertFalse(scheduler._has_history)
+            self.assertEqual(scheduler._next_attention_layer_index, 0)
