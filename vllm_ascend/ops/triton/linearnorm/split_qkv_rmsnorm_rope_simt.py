@@ -26,10 +26,10 @@ def precompute_rope_cos_sin_kernel(
         batch_off = off + tl.arange(0, BLOCK_SIZE)
         mask = batch_off < end
 
-        pos = tl.load(positions_gm_ptr + batch_off, mask=mask)
+        pos = tl.load(positions_gm_ptr + batch_off, mask=mask, other=0)
 
         offset = pos[:, None] * ROPE_DIM + sin_cos_range[None, :]
-        sin_cos_val = tl.load(cos_sin_cache_gm_ptr + offset).to(tl.float32)
+        sin_cos_val = tl.load(cos_sin_cache_gm_ptr + offset, mask=mask[:, None], other=0.0).to(tl.float32)
 
         out_offset = batch_off[:, None] * ROPE_DIM + sin_cos_range[None, :]
         out_mask = (batch_off[:, None] < end) & (sin_cos_range[None, :] < ROPE_DIM)
