@@ -61,6 +61,7 @@ def test_loop_packs_and_last_reader(fixed, packed, monkeypatch):
             kv_lora_rank=512,
             qk_rope_head_dim=64,
             source_layer_index=i - 28,
+            source_entry_name=entry(i - 28),
             sliding_window=128,
             uses_packed_sfa_main_cache=packed,
         )
