@@ -1,0 +1,15 @@
+pr: 28007
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a decode failure when MoE experts received LoRA tokens from another
+      data-parallel rank during `FULL_DECODE_ONLY` replay.
+      Use internal DP load balancing, `--max-loras 1` and `VLLM_ALLOW_RUNTIME_LORA_UPDATING=0`.
+      Preload the same fixed adapter on every rank with `--lora-modules`.
+  - category: breaking
+    text: >-
+      Cross-DP MoE expert LoRA now fails at startup if you omit `--enable-expert-parallel`
+      or use a quantized model or quantized experts.
+      Set `--data-parallel-size 1` to keep either configuration.
+      To retain multiple DP ranks, use `--enable-expert-parallel` with an
+      unquantized BF16 model and one fixed adapter.
