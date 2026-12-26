@@ -1,0 +1,7 @@
+pr: 28609
+entries:
+  - category: performance
+    text: >-
+      INT8 paged attention on Ascend A2 and A3 avoids a full output copy
+      during prefill and decode when FlashInfer can write directly to a
+      contiguous BF16 output buffer.
