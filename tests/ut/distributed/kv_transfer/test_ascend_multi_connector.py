@@ -835,6 +835,49 @@ def test_mooncake_shared_buffers_require_a_push_fence(has_layout, has_fence):
     assert store.set_external_slot_release_waiter.called is has_fence
 
 
+@pytest.mark.parametrize("layout", ["NHD", "HND"])
+def test_example_connector_tuple_round_trip(tmp_path, layout):
+    import torch
+    from vllm.distributed.kv_transfer.kv_connector.v1.example_connector import (
+        ExampleConnector,
+        ExampleConnectorMetadata,
+        ReqMeta,
+    )
+    from vllm.forward_context import ForwardContext
+
+    class Child(ExampleConnector):
+        pass
+
+    child = Child.__new__(Child)
+    child._storage_path = str(tmp_path)
+    child._block_size = 4
+    child._vllm_config = SimpleNamespace(cache_config=SimpleNamespace(kv_cache_layout=layout))
+    request = ReqMeta(torch.arange(3), torch.tensor([3, 4, 11]), True, [])
+    child.bind_connector_metadata(ExampleConnectorMetadata([request]))
+    sibling = MagicMock(spec=["save_kv_layer", "start_load_kv"])
+    multi = AscendMultiConnector.__new__(AscendMultiConnector)
+    multi._connectors = [child, sibling]
+    multi._configure_layerwise_reuse_completion()
+
+    # Distinct K/V values and slots on both sides of a block boundary.
+    original = torch.arange(2 * 3 * 4 * 2 * 8, dtype=torch.float32).view(2, 3, 4, 2, 8)
+    buffers = original.clone()
+    cache = tuple(buffers.unbind() if layout == "NHD" else buffers.transpose(2, 3).unbind())
+    layer = SimpleNamespace(kv_cache=cache)
+    context = ForwardContext(no_compile_layers={"attn": layer}, attn_metadata={"attn": object()}, slot_mapping={})
+    multi.save_kv_layer("attn", cache, context.attn_metadata["attn"])
+    assert sibling.save_kv_layer.call_args.args[1] is cache
+
+    buffers.zero_()
+    request.is_store = False
+    multi.start_load_kv(context)
+    assert sibling.start_load_kv.call_args.args[0] is context
+    assert context.no_compile_layers == {"attn": layer}
+    expected = torch.zeros_like(original)
+    expected.flatten(1, 2)[:, request.slot_mapping] = original.flatten(1, 2)[:, request.slot_mapping]
+    torch.testing.assert_close(buffers, expected)
+
+
 def test_layerwise_reuse_completion_is_wired_and_provider_hooks_run_first():
     call_order = []
     provider = SimpleNamespace(
