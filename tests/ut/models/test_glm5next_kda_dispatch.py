@@ -522,7 +522,7 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(monkeypatch
         torch.testing.assert_close(v, q + 16, rtol=0, atol=0)
         assert state is layer.kv_cache[1]
         state.index_fill_(0, indices, 3.0)
-        return q * 3
+        return q * 3, None
 
     monkeypatch.setattr(model_kda, "recurrent_kda", recurrent)
 

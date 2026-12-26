@@ -3,6 +3,7 @@
 """GLM-5.3-Flash KDA layer with a fused convolution and a bounded safe gate."""
 
 from dataclasses import replace
+from functools import cached_property
 from typing import TYPE_CHECKING
 
 import torch
@@ -39,11 +40,14 @@ from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjecti
 from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
 from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, chunk_kda, recurrent_kda
 from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
+from vllm_ascend.ops import kda as kda_ops
 from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
 from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 
 if TYPE_CHECKING:
+    from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointBuilder
+    from vllm.v1.attention.backend import AttentionMetadataBuilder as _MetadataBuilder
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata as GDNAttentionMetadata
 
     from vllm_ascend.attention.gdn_attn_builder import (
@@ -59,6 +63,8 @@ if TYPE_CHECKING:
         Glm5NextGDNHostMetadataBuilder as Glm5NextGDNHostMetadataBuilder,
     )
     from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
+else:
+    _MetadataBuilder = object
 
 
 def prepare_glm_pcp_config(vllm_config):
@@ -70,14 +76,55 @@ def prepare_glm_pcp_config(vllm_config):
     return vllm_config
 
 
-class Glm5NextPCPMetadataMixin:
+class Glm5NextPCPMetadataMixin(_MetadataBuilder):
+    vllm_config: VllmConfig
+    checkpoint_builder: "MambaPrefillCheckpointBuilder"
+    spec_sequence_masks_cpu: torch.Tensor
+    _kda_checkpoint_builder: "MambaPrefillCheckpointBuilder | None" = None
+
     def _init_pcp_permutation(self, vllm_config, device, decode_cudagraph_max_bs: int) -> None:
+        # Keep the validated checkpoint builder, but skip the device chunk tensors
+        # required only by GDN. RecoverSSM builds its own checkpoints upstream.
+        if getattr(self, "_ascend_gdn_checkpoints", False):
+            self._kda_checkpoint_builder = self.checkpoint_builder
+            self._ascend_gdn_checkpoints = False
         self._pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
         self._is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         self._pcp_gather_indices: torch.Tensor | None = None
         if self._pcp_size > 1:
             capacity = max(vllm_config.scheduler_config.max_num_batched_tokens, decode_cudagraph_max_bs)
             self._pcp_gather_indices = torch.empty(capacity * self._pcp_size, dtype=torch.int64, device=device)
+
+    @cached_property
+    def _local_kda_heads(self) -> int:
+        config = self.vllm_config
+        return divide(
+            config.model_config.hf_text_config.linear_num_heads,
+            get_kda_parallel_size(config.parallel_config),
+        )
+
+    def build(self, common_prefix_len, common_attn_metadata, *args, **kwargs):
+        metadata = super().build(common_prefix_len, common_attn_metadata, *args, **kwargs)
+        prefill = getattr(metadata, "non_spec_prefill_metadata", None)
+        if prefill is None:
+            return metadata
+
+        if self._kda_checkpoint_builder is not None:
+            # Preserve empty rows until the plan compacts all prefill inputs together.
+            if metadata.num_spec_decodes:
+                spec = self.spec_sequence_masks_cpu[: metadata.gdn_num_reqs]
+                rows = (~spec).nonzero(as_tuple=True)[0].tolist()
+            else:
+                rows = list(range(metadata.num_decodes, metadata.gdn_num_reqs))
+            metadata.checkpoint = self._kda_checkpoint_builder.build(common_attn_metadata, rows)
+        metadata.flash_kda_prefill_plan = kda_ops.build_flash_kda_prefill_plan(
+            self._local_kda_heads,
+            prefill.chunk,
+            metadata.prefill_query_start_loc,
+            metadata.checkpoint,
+            metadata.num_decodes if getattr(self, "_checkpoint_includes_decodes", False) else 0,
+        )
+        return metadata
 
     def _attach_pcp_permutation(self, metadata):
         context = getattr(metadata, "pcp_context", None)
@@ -347,6 +394,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     # The cache planner sizes the physical pages shared by KDA and MLA.
     use_contiguous_conv_indices = True
     use_shared_conv_output = True
+    _checkpoint_alignment: int | None = None
 
     tp_size: int
     head_dim: int
@@ -443,6 +491,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 f"GLM KDA head count ({self.num_heads}) must be divisible by the TP x PCP shard count ({self.tp_size})."
             )
         self.local_num_heads = divide(self.num_heads, self.tp_size)
+        self._init_kda_checkpoints(vllm_config)
 
         projection_size = self.head_dim * self.num_heads
         self.local_projection_size = divide(projection_size, self.tp_size)
@@ -594,6 +643,36 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             loaded_weight = loaded_weight.view(1, 1, -1, 1)
         shard_size = param.shape[2]
         default_weight_loader(param, loaded_weight.narrow(2, self.tp_rank * shard_size, shard_size))
+
+    def _init_kda_checkpoints(self, vllm_config: VllmConfig) -> None:
+        """Advertise tail-block fusion only if every scheduled prefill can export a checkpoint."""
+        if not vllm_config.cache_config.enable_prefix_caching:
+            return
+        scheduler = vllm_config.scheduler_config
+        max_tokens = scheduler.max_num_scheduled_tokens or scheduler.max_num_batched_tokens
+        if not kda_ops.can_use_flash_kda(self.local_num_heads, max_tokens):
+            return
+
+        if vllm_config.kv_transfer_config is not None:
+            from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
+                get_layerwise_ascend_store_config,
+            )
+
+            # Layerwise AscendStore cannot save detached checkpoint pages.
+            if get_layerwise_ascend_store_config(vllm_config.kv_transfer_config) is not None:
+                return
+
+        from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointExporter
+
+        self._checkpoint_exporter = MambaPrefillCheckpointExporter(state_len=self.conv_size - 1)
+        self._checkpoint_alignment = kda_ops.KDA_CHECKPOINT_ALIGNMENT
+
+    @property
+    def _ascend_internal_checkpoint_enabled(self) -> bool:
+        return self._checkpoint_alignment is not None
+
+    def get_cache_checkpoint_alignment(self) -> int | None:
+        return self._checkpoint_alignment
 
     def get_attn_backend(self):
         from vllm_ascend.models.glm5next.gdn_metadata import Glm5NextGDNHostMetadataBackend
@@ -895,7 +974,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         if attn_metadata_narrowed.num_prefills > 0:
             assert qkv_ns is not None
             conv_meta = attn_metadata_narrowed.non_spec_prefill_metadata.causal_conv1d
-            qkv_ns = causal_conv1d(
+            # Prefill convolution returns a separate tensor. Keep the raw projection for checkpoint export.
+            convolved = causal_conv1d(
                 qkv_ns,
                 conv_weights,
                 conv_state,
@@ -904,7 +984,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 run_mode=0,
                 initial_state_mode=conv_meta.initial_state_mode,
             )
-            q_ns, k_ns, v_ns = qkv_ns.split(self.local_projection_size, dim=-1)
+            q_ns, k_ns, v_ns = convolved.split(self.local_projection_size, dim=-1)
         elif attn_metadata_narrowed.num_decodes > 0:
             assert non_spec_state_indices_tensor is not None
             conv_meta = attn_metadata_narrowed.non_spec_decode_metadata.causal_conv1d
@@ -997,7 +1077,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 output_buffer=core_attn_out if direct_output else None,
             )
         if metadata.num_prefills > 0:
-            prefill_output = chunk_kda(
+            flash_plan = getattr(metadata, "flash_kda_prefill_plan", None)
+            prefill_output, saved = chunk_kda(
                 q_ns[:, decode_tokens:],
                 k_ns[:, decode_tokens:],
                 v_ns[:, decode_tokens:],
@@ -1006,11 +1087,20 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 recurrent_state,
                 metadata.prefill_state_indices,
                 metadata.prefill_has_initial_state,
-                metadata.non_spec_prefill_metadata.chunk,
+                flash_plan if flash_plan is not None else metadata.non_spec_prefill_metadata.chunk,
                 self.A_log,
                 self.dt_bias,
                 lower_bound,
             )
+            if flash_plan is not None and flash_plan.checkpoint is not None:
+                self._checkpoint_exporter.export(
+                    flash_plan.checkpoint,
+                    raw_qkv=qkv_ns[decode_tokens:],
+                    conv_state=conv_state.transpose(-1, -2),
+                    cu_seqlens=flash_plan.cu_seqlens,
+                    recurrent_checkpoint=saved,
+                    recurrent_state=recurrent_state,
+                )
             output = prefill_output if output is None else torch.cat((output, prefill_output), dim=1)
         assert output is not None
         if direct_output:

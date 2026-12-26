@@ -42,6 +42,7 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
     """Add Ascend descriptors to the upstream KDA RecoverSSM lifecycle."""
 
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
+    _checkpoint_includes_decodes = True
 
     def build(
         self,
