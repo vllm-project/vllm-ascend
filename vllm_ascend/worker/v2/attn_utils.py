@@ -964,12 +964,7 @@ def _allocate_kv_cache(
     # Hybrid groups share one backing; descriptors carry per-layer offsets.
     hybrid_backing: torch.Tensor | None = None
     step_backings: dict[tuple[int, int], torch.Tensor] = {}
-    # Match the paired planner's model scope. Generic DeepSeek/GLM SFA groups
-    # also contain MLA and indexer specs, but retain independent allocations.
-    # K3.1 PP ranks with only recurrent or draft layers still use paired backing.
-    hf_config = getattr(getattr(vllm_config, "model_config", None), "hf_config", None)
-    is_paired_sfa = getattr(hf_config, "model_type", None) == "kimi_k31"
-    if use_hybrid_layout or is_paired_sfa:
+    if use_hybrid_layout:
         hybrid_backing = _allocate_int8_cache_tensor(kv_cache_config.kv_cache_tensors[0].size, alignment, device)
 
     aliases = get_shared_backing_layers(kv_cache_config.kv_cache_groups)
@@ -1143,13 +1138,8 @@ def _allocate_kv_cache(
                     attn_layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
                 layer = attn_layers.get(layer_name)
                 backend = layer.get_attn_backend() if layer is not None else None
-                # TODO: Remove this DCP guard once DCP KV loading supports
-                # the generic packed K/V cache layout.
-                use_dcp = getattr(getattr(vllm_config, "parallel_config", None), "decode_context_parallel_size", 1) > 1
-                if (
-                    (backend is None or not backend.is_sparse())
-                    and not use_dcp
-                    and not requires_contiguous_pa_kv_cache(layer, vllm_config, layer_spec)
+                if (backend is None or not backend.is_sparse()) and not requires_contiguous_pa_kv_cache(
+                    layer, vllm_config, layer_spec
                 ):
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
@@ -1586,6 +1576,8 @@ _UNIFIED_KV_CACHE_MODEL_TYPES = (
     "inkling2_loop",
     "inkling2_model",
     "kimi_linear",
+    "mistral5",
+    "mistral5_mtp",
     "qwen3_5_text",
     "qwen3_5_moe_text",
     "qwen4_exp",

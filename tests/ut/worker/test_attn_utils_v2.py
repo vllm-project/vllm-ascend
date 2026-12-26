@@ -297,6 +297,25 @@ def test_main_allocator_attention_layout(
     assert torch.count_nonzero(second_key) == 0
     assert torch.count_nonzero(second_value) == 0
 
+    if cache_kind == "full" and not pa_enabled and not kv_transfer and block_size == kernel_block_size:
+        # Target DCP does not force contiguous K/V for FullAttention layers (e.g., GQA drafts).
+        vllm_config.parallel_config.decode_context_parallel_size = 2
+        dcp_kv_caches = attn_utils.allocate_kv_cache_main(
+            kv_cache_config,
+            device=torch.device("cpu"),
+            layout=KVCacheLayout.LBNHC,
+            kernel_block_sizes=[kernel_block_size],
+        )
+        dcp_key, dcp_value = dcp_kv_caches[layer_name]
+        assert not dcp_key.is_contiguous()
+        assert not dcp_value.is_contiguous()
+        assert dcp_key.stride(0) == dcp_value.stride(0) == 2 * block_elements
+        assert dcp_key.untyped_storage().data_ptr() == dcp_value.untyped_storage().data_ptr()
+        assert dcp_value.storage_offset() - dcp_key.storage_offset() == block_elements
+        dcp_key[1].fill_(7)
+        assert torch.all(dcp_key[1] == 7)
+        assert torch.count_nonzero(dcp_value) == 0
+
     if not vllm_version_is("0.35.0"):
         from vllm.v1.kv_cache_interface import KVCacheViews  # type: ignore[import-not-found]
 

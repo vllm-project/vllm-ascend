@@ -54,15 +54,13 @@ class NanoSparseBackend(AscendAttentionBackend):
 
 
 class NanoSparseAttention(Attention):
-    """Expose the v2 hybrid allocator's adjacent components as one page."""
+    """Bind the unified allocator's packed [KV | index] page."""
 
     binds_materialized_kv_cache = True
 
     def bind_kv_cache(self, kv_cache):
-        if len(kv_cache) == 2:
-            kv_cache = (self._join_cache_views(*kv_cache),)
         if len(kv_cache) != 1:
-            raise ValueError("Nano sparse MQA expects a packed cache or adjacent KV and index views")
+            raise ValueError("Nano sparse MQA expects a single packed cache view")
         (page,) = kv_cache
         if (
             page.ndim != 3
@@ -74,28 +72,6 @@ class NanoSparseAttention(Attention):
         ):
             raise ValueError("Nano sparse MQA requires contiguous BF16 [pages, block, 640] cache storage")
         super().bind_kv_cache(kv_cache)
-
-    @staticmethod
-    def _join_cache_views(kv: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
-        # Legacy allocation exposes adjacent [KV | index] views into one page.
-        if kv.ndim != 4 or kv.shape[:-1] != index.shape[:-1]:
-            raise ValueError("Nano requires adjacent four-dimensional KV and index views")
-        pages, groups, tokens, _ = kv.shape
-        block = groups * tokens
-        stride = block * _PAGE_WIDTH
-        if (
-            kv.device != index.device
-            or kv.dtype != torch.bfloat16
-            or index.dtype != kv.dtype
-            or kv.untyped_storage().data_ptr() != index.untyped_storage().data_ptr()
-            or index.storage_offset() - kv.storage_offset() != block * _KV_WIDTH
-            or any(
-                view.size(-1) != width or view.stride() != (stride, tokens * width, width, 1)
-                for view, width in ((kv, _KV_WIDTH), (index, _INDEX_WIDTH))
-            )
-        ):
-            raise ValueError("Nano requires adjacent packed KV and index pages")
-        return kv.as_strided((pages, block, _PAGE_WIDTH), (stride, _PAGE_WIDTH, 1))
 
 
 class NanoIndexer(nn.Module):
