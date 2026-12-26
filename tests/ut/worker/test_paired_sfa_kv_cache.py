@@ -105,7 +105,12 @@ def make_paired_cache(config, scale_dtype, with_draft=True, local_layers=None, d
     if local_layers is not None:
         groups = [
             replace(
-                group, layer_names=[name for name in group.layer_names if extract_layer_index(name) in local_layers]
+                group,
+                kv_cache_specs={
+                    name: spec
+                    for name, spec in group.kv_cache_specs.items()
+                    if extract_layer_index(name) in local_layers
+                },
             )
             for group in groups
         ]
@@ -385,7 +390,7 @@ def test_paired_indexer_and_mamba_writes_stay_in_their_pages(vllm_config, scale_
     torch.testing.assert_close(backing[end:], before[end:])
 
     mamba_name = "model.layers.2.linear_attn"
-    conv, ssm = specs[mamba_name].split_states(caches[mamba_name].view(-1, specs[mamba_name].page_size_bytes))
+    conv, ssm = specs[mamba_name].split_states(caches[mamba_name])
     before = backing.clone()
     conv[2].fill_(0.5)
     ssm[2].fill_(0.25)
