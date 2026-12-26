@@ -13,18 +13,24 @@ def _rms_norm(x, w, eps, HIDDEN_SIZE: tl.constexpr):
     return (x * rrms) * w
 
 
-@triton.jit
+# Ascend Triton caps 1D launch grids at 65535 programs; cap the grid and stride
+# across tokens so long-context prefills (N > 65535) stay within coreDim.
+_MAX_GRID_0 = 65535
+
+
+@triton.jit(do_not_specialize=["embeds_stride", "prev_stride", "out_stride", "num_tokens"])
 def _fused_eh_norm_kernel(
     pos_ptr,
     embeds_ptr,
-    embeds_stride,
+    embeds_stride: tl.int64,
     prev_ptr,
-    prev_stride,
+    prev_stride: tl.int64,
     enorm_w_ptr,
     hnorm_w_ptr,
     eps,
     out_ptr,
-    out_stride,
+    out_stride: tl.int64,
+    num_tokens,
     H: tl.constexpr,
     BLOCK: tl.constexpr,
     EMBEDS_COL_STRIDE: tl.constexpr,
@@ -35,22 +41,25 @@ def _fused_eh_norm_kernel(
     """MTP input fusion: zero embeds at position 0, RMSNorm(embeds) with enorm
     and RMSNorm(prev_hidden) with hnorm, written side-by-side into ``out``
     ([N, 2H]) ready for the eh_proj GEMM. Replaces where + 2x RMSNorm + cat."""
-    tok = tl.program_id(0)
+    pid = tl.program_id(0)
+    stride = tl.num_programs(0)
     off = tl.arange(0, BLOCK)
     mask = off < H
 
-    e = tl.load(embeds_ptr + tok * embeds_stride + off * EMBEDS_COL_STRIDE, mask=mask, other=0.0)
-    if HAS_POSITIONS:
-        pos = tl.load(pos_ptr + tok)
-        e = tl.where(pos == 0, 0.0, e.to(tl.float32))
-    ew = tl.load(enorm_w_ptr + off, mask=mask)
-    e_normed = _rms_norm(e, ew, eps, H)
-    tl.store(out_ptr + tok * out_stride + off, e_normed, mask=mask)
+    for tok_idx in range(pid, num_tokens, stride):
+        tok = tok_idx.to(tl.int64)  # type: ignore[attr-defined]
+        e = tl.load(embeds_ptr + tok * embeds_stride + off * EMBEDS_COL_STRIDE, mask=mask, other=0.0)
+        if HAS_POSITIONS:
+            pos = tl.load(pos_ptr + tok)
+            e = tl.where(pos == 0, 0.0, e.to(tl.float32))
+        ew = tl.load(enorm_w_ptr + off, mask=mask)
+        e_normed = _rms_norm(e, ew, eps, H)
+        tl.store(out_ptr + tok * out_stride + off, e_normed, mask=mask)
 
-    p = tl.load(prev_ptr + tok * prev_stride + off * PREV_COL_STRIDE, mask=mask, other=0.0)
-    hw = tl.load(hnorm_w_ptr + off, mask=mask)
-    p_normed = _rms_norm(p, hw, hidden_eps, H)
-    tl.store(out_ptr + tok * out_stride + H + off, p_normed, mask=mask)
+        p = tl.load(prev_ptr + tok * prev_stride + off * PREV_COL_STRIDE, mask=mask, other=0.0)
+        hw = tl.load(hnorm_w_ptr + off, mask=mask)
+        p_normed = _rms_norm(p, hw, hidden_eps, H)
+        tl.store(out_ptr + tok * out_stride + H + off, p_normed, mask=mask)
 
 
 def fused_eh_norm(
@@ -74,7 +83,10 @@ def fused_eh_norm(
         raise ValueError("RMSNorm concatenation inputs must have matching shapes")
     n, h = inputs_embeds.shape
     out = torch.empty(n, 2 * h, dtype=inputs_embeds.dtype, device=inputs_embeds.device)
-    _fused_eh_norm_kernel[(n,)](
+    if n == 0:
+        return out
+    grid = (min(n, _MAX_GRID_0),)
+    _fused_eh_norm_kernel[grid](
         positions,
         inputs_embeds,
         inputs_embeds.stride(0),
@@ -85,6 +97,7 @@ def fused_eh_norm(
         eps,
         out,
         out.stride(0),
+        n,
         h,
         triton.next_power_of_2(h),
         inputs_embeds.stride(1),

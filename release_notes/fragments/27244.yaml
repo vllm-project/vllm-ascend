@@ -1,0 +1,4 @@
+pr: 27244
+entries:
+  - category: bugfix
+    text: Fixed out-of-bounds writes and 65535 grid-limit failures in `fused_eh_norm` for long-context batches (`N > 65535` or `(N - 1) * 2H >= 2^31`) and empty (`N == 0`) inputs.
