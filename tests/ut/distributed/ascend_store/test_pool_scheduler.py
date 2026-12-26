@@ -3769,3 +3769,62 @@ def test_hybrid_lookup_loads_only_reachable_prefixes(
         else:
             assert meta is not None and meta.can_save and meta.load_spec is None
             assert request.request_id not in scheduler._async_loading_req_ids
+
+
+def test_boundary_state_stride_uses_token_buckets():
+    scheduler = BaseKVPoolScheduler.__new__(BaseKVPoolScheduler)
+    scheduler.boundary_state_offload_stride = 4096
+
+    assert scheduler._boundary_state_crosses_stride(0, 1000) is False
+    assert scheduler._boundary_state_crosses_stride(0, 4096) is True
+    assert scheduler._boundary_state_crosses_stride(4096, 5000) is False
+    assert scheduler._boundary_state_crosses_stride(4096, 8192) is True
+
+
+def test_boundary_state_stride_accepts_same_boundary_atomically():
+    scheduler = BaseKVPoolScheduler.__new__(BaseKVPoolScheduler)
+    scheduler.boundary_state_offload_stride = 4096
+    scheduler.can_put = True
+    scheduler.cache_coordinator = SimpleNamespace(mamba_group_ids={0})
+    scheduler._request_trackers = {
+        "r1": SimpleNamespace(
+            prefill_end_tokens=9000,
+            num_prompt_tokens=9000,
+            last_boundary_state_tokens=0,
+            token_len=9000,
+        )
+    }
+    scheduler._unfinished_requests = {"r1": (SimpleNamespace(block_hashes=[]), [])}
+    meta = SimpleNamespace(requests=[], add_request=lambda req: meta.requests.append(req))
+
+    scheduler._handle_boundary_state_offloads(
+        {"r1": [(0, 11, 1000), (0, 12, 1000), (0, 13, 5000)]}, meta
+    )
+
+    assert scheduler._request_trackers["r1"].last_boundary_state_tokens == 5000
+    assert len(meta.requests) == 1
+    assert [put.num_tokens for put in meta.requests[0].boundary_puts] == [5000]
+
+
+def test_boundary_state_stride_skips_whole_boundary():
+    scheduler = BaseKVPoolScheduler.__new__(BaseKVPoolScheduler)
+    scheduler.boundary_state_offload_stride = 4096
+    scheduler.can_put = True
+    scheduler.cache_coordinator = SimpleNamespace(mamba_group_ids={0})
+    scheduler._request_trackers = {
+        "r1": SimpleNamespace(
+            prefill_end_tokens=9000,
+            num_prompt_tokens=9000,
+            last_boundary_state_tokens=0,
+            token_len=9000,
+        )
+    }
+    scheduler._unfinished_requests = {"r1": (SimpleNamespace(block_hashes=[]), [])}
+    meta = SimpleNamespace(requests=[], add_request=lambda req: meta.requests.append(req))
+
+    scheduler._handle_boundary_state_offloads(
+        {"r1": [(0, 11, 1000), (0, 12, 1000), (0, 13, 2000)]}, meta
+    )
+
+    assert meta.requests == []
+    assert scheduler._request_trackers["r1"].last_boundary_state_tokens == 0

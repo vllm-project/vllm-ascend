@@ -95,6 +95,20 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
         self.retention_interval = vllm_config.cache_config.prefix_cache_retention_interval
         # request_id -> (vllm cached tokes, kvpool cached tokens)
         self.load_specs: dict[str, LoadSpec] = {}
+        raw_stride = extra_config.get("boundary_state_offload_stride", 0)
+        if not isinstance(raw_stride, int) or isinstance(raw_stride, bool) or raw_stride < 0:
+            raise ValueError(
+                "boundary_state_offload_stride must be a non-negative integer, "
+                f"got {raw_stride!r}"
+            )
+        self.boundary_state_offload_stride = raw_stride
+        if self.boundary_state_offload_stride > 0:
+            logger.info(
+                "AscendStore boundary_state_offload_stride=%d",
+                self.boundary_state_offload_stride,
+            )
+        # request_id -> Store hit watermark used to seed boundary state tracking.
+        self._store_hit_tokens: dict[str, int] = {}
         self.pcp_size = getattr(vllm_config.parallel_config, "prefill_context_parallel_size", 1)
         self.dcp_size = getattr(vllm_config.parallel_config, "decode_context_parallel_size", 1)
 
@@ -188,6 +202,20 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
             self._request_trackers[req_id] = tracker
         return tracker
 
+    def _pop_store_hit_tokens(self, req_id: str) -> int | None:
+        return self._store_hit_tokens.pop(req_id, None)
+
+    def _boundary_state_crosses_stride(
+        self,
+        last_boundary_tokens: int,
+        boundary_tokens: int,
+    ) -> bool:
+        """Return whether a boundary-state offload crosses a new stride bucket."""
+        stride = self.boundary_state_offload_stride
+        if stride <= 0:
+            return True
+        return (boundary_tokens // stride) > (last_boundary_tokens // stride)
+
     def _build_cache_coordinator(self) -> AscendStoreCoordinator | None:
         """Build the hybrid cache-hit/mask coordinator (mirrors the worker)."""
         if not self.use_hybrid:
@@ -276,9 +304,17 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
 
         reuse_limit = self._lookup_reuse_limit(request)
         lookup_result = self._lookup_external_hit_tokens(request, num_computed_tokens, reuse_limit)
-        if lookup_result is None or not lookup_result.hit_length:
+        if lookup_result is None:
+            return 0, False
+        if not lookup_result.hit_length:
+            # A measured miss invalidates the watermark seeded by an earlier
+            # hit; a skipped lookup must not.
+            if self.boundary_state_offload_stride > 0:
+                self._pop_store_hit_tokens(request.request_id)
             return 0, False
         num_external_hit_tokens = lookup_result.hit_length
+        if self.boundary_state_offload_stride > 0:
+            self._store_hit_tokens[request.request_id] = num_external_hit_tokens
 
         # A recoverable sparse hit does not prove that earlier eligible pages exist.
         store_skip_tokens = num_external_hit_tokens if reuse_limit is None else 0
@@ -450,6 +486,15 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
         if self.num_hash_lookahead_tokens > 0 and meta is not None and meta.token_ids is not None:
             start, end = meta.save_start_token, meta.save_end_token
             meta.token_ids = request.all_token_ids[start : end + self.num_hash_lookahead_tokens]
+        if (
+            meta is not None
+            and self.boundary_state_offload_stride > 0
+            and self.cache_coordinator is not None
+            and self.cache_coordinator.mamba_group_ids
+        ):
+            # Accepted boundary puts drive the Mamba-adjacent partial tail;
+            # a skipped boundary must not publish an orphaned tail.
+            meta.publish_partial_tail = False
         return meta
 
     def _process_new_request(
@@ -465,6 +510,12 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
         # progress.
         self._preempted_req_ids.discard(request.req_id)
         load_spec = self.load_specs.pop(request.req_id, None)
+        store_hit_tokens = self._pop_store_hit_tokens(request.req_id)
+        resume_tokens = store_hit_tokens
+        if resume_tokens is None:
+            resume_tokens = request.num_computed_tokens
+            if load_spec is not None and load_spec.can_load:
+                resume_tokens = max(resume_tokens, load_spec.kvpool_cached_tokens)
         num_tokens_to_compute = request.num_computed_tokens + scheduler_output.num_scheduled_tokens[request.req_id]
         request_tuple = self._unfinished_requests.get(request.req_id)
         if request_tuple is None:
@@ -490,6 +541,7 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
             gva_block_offset=(previous_tracker.gva_block_offset if previous_tracker else 0),
             num_mamba_speculative_blocks_by_group=self.num_mamba_speculative_blocks_by_group,
             block_sizes=self.grouped_block_size,
+            last_boundary_state_tokens=resume_tokens,
         )
         self._request_trackers[request.req_id] = request_tracker
         return self._build_req_meta(
@@ -520,6 +572,12 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
         request_real = request_tuple[0]
         num_tokens_to_compute = request_real.num_computed_tokens + scheduler_output.num_scheduled_tokens[req_id]
         previous_tracker = self._request_trackers.get(req_id)
+        store_hit_tokens = self._pop_store_hit_tokens(req_id)
+        resume_tokens = store_hit_tokens
+        if resume_tokens is None:
+            resume_tokens = request_real.num_computed_tokens
+            if load_spec is not None and load_spec.can_load:
+                resume_tokens = max(resume_tokens, load_spec.kvpool_cached_tokens)
         request_tracker = RequestTracker(
             req_id=req_id,
             session_id=getattr(request_real, "session_id", None),
@@ -533,6 +591,7 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
             gva_block_offset=(previous_tracker.gva_block_offset if previous_tracker else 0),
             num_mamba_speculative_blocks_by_group=self.num_mamba_speculative_blocks_by_group,
             block_sizes=self.grouped_block_size,
+            last_boundary_state_tokens=resume_tokens,
         )
         self._request_trackers[req_id] = request_tracker
         return self._build_req_meta(
@@ -612,6 +671,10 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
         load_spec = self.load_specs.pop(request_id, None)
         if not load_spec:
             return None
+        store_hit_tokens = self._pop_store_hit_tokens(request_id)
+        resume_tokens = (
+            store_hit_tokens if store_hit_tokens is not None else load_spec.kvpool_cached_tokens
+        )
         num_tokens_to_compute = load_spec.kvpool_cached_tokens
         if (
             not self._uses_bounded_lookup
@@ -632,6 +695,7 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
             gva_block_offset=(previous_tracker.gva_block_offset if previous_tracker else 0),
             num_mamba_speculative_blocks_by_group=self.num_mamba_speculative_blocks_by_group,
             block_sizes=self.grouped_block_size,
+            last_boundary_state_tokens=resume_tokens,
         )
         self._request_trackers[request_id] = request_tracker
         return ReqMeta.from_request_tracker(
@@ -665,12 +729,14 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
                 # Core is waiting for receive completion once it hands us the
                 # destination pages. A spec still present here was never sent.
                 cancelled_load_req_ids.add(finished_req_id)
+            self._pop_store_hit_tokens(finished_req_id)
             self._request_trackers.pop(finished_req_id, None)
             self._unfinished_requests.pop(finished_req_id, None)
             self._preempted_req_ids.discard(finished_req_id)
 
         for req_id in scheduler_output.preempted_req_ids:
             self._preempted_req_ids.add(req_id)
+            self._pop_store_hit_tokens(req_id)
             self._request_trackers.pop(req_id, None)
             # Preserve new allocations, including loads not yet scheduled for compute.
             if req_id not in self._newly_allocated_req_ids:
@@ -783,13 +849,26 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
             request = self._unfinished_requests.get(req_id)
             if tracker is None or request is None or not self.can_put:
                 continue
-            accepted = [
-                BoundaryPut(group, block, boundary)
-                for group, block, boundary in entries
-                if group in coord.mamba_group_ids
-                and block != NULL_BLOCK_ID
-                and boundary <= (tracker.prefill_end_tokens or tracker.num_prompt_tokens or 0)
-            ]
+            by_boundary: dict[int, list[BoundaryPut]] = {}
+            for group, block, boundary in entries:
+                if (
+                    group in coord.mamba_group_ids
+                    and block != NULL_BLOCK_ID
+                    and boundary <= (tracker.prefill_end_tokens or tracker.num_prompt_tokens or 0)
+                ):
+                    by_boundary.setdefault(boundary, []).append(
+                        BoundaryPut(group, block, boundary)
+                    )
+            accepted: list[BoundaryPut] = []
+            for boundary in sorted(by_boundary):
+                if not self._boundary_state_crosses_stride(
+                    getattr(tracker, "last_boundary_state_tokens", 0), boundary
+                ):
+                    continue
+                accepted.extend(by_boundary[boundary])
+                tracker.last_boundary_state_tokens = max(
+                    getattr(tracker, "last_boundary_state_tokens", 0), boundary
+                )
             if not accepted:
                 continue
             req_meta = save_metas.get(req_id)
@@ -1036,6 +1115,10 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         assert tracker.prefill_end_tokens is not None
         if boundary_tokens > tracker.prefill_end_tokens:
             return False
+        if not self._boundary_state_crosses_stride(
+            getattr(tracker, "last_boundary_state_tokens", 0), boundary_tokens
+        ):
+            return False
 
         coord = self.cache_coordinator
         assert coord is not None
@@ -1047,6 +1130,9 @@ class KVPoolScheduler(BaseKVPoolScheduler):
             if block_id == NULL_BLOCK_ID:
                 return False
             mamba_puts.append(BoundaryPut(group_id, block_id, boundary))
+        tracker.last_boundary_state_tokens = max(
+            getattr(tracker, "last_boundary_state_tokens", 0), boundary_tokens
+        )
         req_meta = ReqMeta(
             req_id=request.request_id,
             session_id=getattr(request, "session_id", None),
