@@ -953,6 +953,11 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
         return params_dict
 
     def process_weights_after_loading(self, layer):
+        is_wo_a = layer.prefix.endswith("wo_a")
+        is_wo_b = layer.prefix.endswith("wo_b")
+        modelslim_wo = self.quant_method == ASCEND_QUANTIZATION_METHOD and (is_wo_a or is_wo_b)
+        if modelslim_wo and getattr(layer, "_already_called_process_weights_after_loading", False):
+            return
         if self.block_size % self.group_size != 0:
             raise ValueError(
                 "MXFP8 weight block size must be divisible by the "
@@ -970,26 +975,92 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
             layer.weight_scale.data = layer.weight_scale.data.repeat_interleave(input_repeat, dim=1)
             layer.weight_scale.data = layer.weight_scale.data.repeat_interleave(self.block_size, dim=0)
 
-        n_dim, k_dim = layer.weight_scale.data.shape
-        layer.weight_scale.data = layer.weight_scale.data.reshape(n_dim, k_dim // 2, 2)
-        layer.weight.data = layer.weight.data.transpose(0, 1)
-        layer.weight_scale.data = layer.weight_scale.data.transpose(0, 1)
+        original_shapes = None
+        if modelslim_wo:
+            if layer.weight.device != layer.weight_scale.device:
+                raise RuntimeError(f"ModelSlim MXFP8 {layer.prefix} weight and scale must be on the same device")
+            original_shapes = getattr(layer, "_mxfp8_original_shapes", None)
+            checkpoint_shapes = {
+                "weight": tuple(layer.weight.shape),
+                "weight_scale": tuple(layer.weight_scale.shape),
+            }
+            if original_shapes is not None and checkpoint_shapes != original_shapes:
+                # Different raw scale group counts can share a padded layout.
+                raise ValueError(
+                    f"Cannot reload ModelSlim MXFP8 {layer.prefix}: checkpoint shapes changed "
+                    f"from {original_shapes} to {checkpoint_shapes}"
+                )
+        # Finish packing both tensors before replacing either checkpoint view.
+        weight = layer.weight.data
+        scale = layer.weight_scale.data
+        n_dim, k_dim = scale.shape
+        # Pack ModelSlim WO scales in pairs without changing the weight's K dimension.
+        if modelslim_wo and k_dim % 2:
+            scale = F.pad(scale, (0, 1))
+            k_dim += 1
+        scale = scale.reshape(n_dim, k_dim // 2, 2)
+
+        if is_wo_a:
+            # OTP can differ from TP. Derive the group count from the loaded output shard.
+            n_local_groups = weight.shape[0] // self.o_lora_rank
+            weight = weight.reshape(n_local_groups, self.o_lora_rank, -1).transpose(1, 2).contiguous()
+            scale = scale.reshape(n_local_groups, self.o_lora_rank, -1, 2).transpose(1, 2).contiguous()
+        else:
+            weight = weight.transpose(0, 1)
+            scale = scale.transpose(0, 1)
+            if is_wo_b:
+                # DSA PCP gathers along the leading dimension and requires contiguous HCCL inputs.
+                weight = weight.contiguous()
+                scale = scale.contiguous()
+
+        if original_shapes is None:
+            # No captured storage to preserve on the first load. Use the packed tensors directly.
+            layer.weight.data = weight
+            layer.weight_scale.data = scale
+            if modelslim_wo:
+                layer._mxfp8_original_shapes = checkpoint_shapes
+                layer._already_called_process_weights_after_loading = True
+            return
+
+        # Direct reload already points at the captured storage. Manual restore
+        # temporarily replaces it with checkpoint tensors, including unpadded scales.
+        buffers = getattr(layer, "_mxfp8_restore_buffers", None)
+        if buffers is not None:
+            weight_buf, scale_buf = buffers
+            if (weight.device, scale.device) != (weight_buf.device, scale_buf.device):
+                raise RuntimeError(f"ModelSlim MXFP8 {layer.prefix} tensors and buffers must be on the same device")
+            layer.weight.data = weight_buf
+            layer.weight_scale.data = scale_buf
+
+        replace_parameter(layer, "weight", weight)
+        replace_parameter(layer, "weight_scale", scale)
+        if buffers is not None:
+            del layer._mxfp8_restore_buffers
+        layer._already_called_process_weights_after_loading = True
+
+    def restore_weights_for_rl_loading(self, layer):
+        if self.quant_method != ASCEND_QUANTIZATION_METHOD or not layer.prefix.endswith(("wo_a", "wo_b")):
+            return super().restore_weights_for_rl_loading(layer)
+        if not getattr(layer, "_already_called_process_weights_after_loading", False):
+            return
+
+        shapes = getattr(layer, "_mxfp8_original_shapes", None)
+        if shapes is None:
+            raise RuntimeError(f"Cannot restore ModelSlim MXFP8 {layer.prefix}: missing original checkpoint shapes")
 
         if layer.prefix.endswith("wo_a"):
-            # The layer may use OTP instead of the model's ordinary TP group.
-            # Derive the group count from the loaded output shard.
-            n_local_groups = layer.weight.shape[1] // self.o_lora_rank
-            layer.weight.data = (
-                layer.weight.data.T.reshape(n_local_groups, self.o_lora_rank, -1).transpose(1, 2).contiguous()
-            )
-            layer.weight_scale.data = (
-                layer.weight_scale.data.transpose(0, 1)
-                .reshape(n_local_groups, self.o_lora_rank, -1, 2)
-                .transpose(1, 2)
-                .contiguous()
-            )
-        elif layer.prefix.endswith("wo_b"):
-            # DSA PCP gathers these tensors directly along the leading
-            # dimension, which requires contiguous HCCL inputs.
-            layer.weight.data = layer.weight.data.contiguous()
-            layer.weight_scale.data = layer.weight_scale.data.contiguous()
+            weight = layer.weight.data.transpose(1, 2).reshape(shapes["weight"]).contiguous()
+            scale = layer.weight_scale.data.transpose(1, 2)
+        else:
+            weight = layer.weight.data.transpose(0, 1).contiguous()
+            scale = layer.weight_scale.data.transpose(0, 1)
+
+        # Unpack each row before removing its optional E8M0 padding byte.
+        rows, groups = shapes["weight_scale"]
+        scale = scale.reshape(rows, -1)[:, :groups].contiguous()
+
+        # Only manual reload needs to retain the old views across .data rebinding.
+        layer._mxfp8_restore_buffers = (layer.weight.data, layer.weight_scale.data)
+        layer.weight.data = weight
+        layer.weight_scale.data = scale
+        layer._already_called_process_weights_after_loading = False
