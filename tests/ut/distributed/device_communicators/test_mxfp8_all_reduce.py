@@ -186,8 +186,66 @@ class TestMxfp8AllReduce(unittest.TestCase):
 
 
 class TestNPUCommunicatorAllReduce(unittest.TestCase):
+    def _make_communicator(self, group_name, enabled=True, quantized_config=None):
+        def initialize(comm, cpu_group, device, device_group, unique_name, **kwargs):
+            comm.device_group = device_group
+            comm.unique_name = unique_name
+            comm.world_size = 4
+
+        config = SimpleNamespace(
+            enable_tp_gather_reduce=enabled,
+            quantized_all_reduce_config=quantized_config or SimpleNamespace(enable=False),
+        )
+        with (
+            patch.object(comm_module.DeviceCommunicatorBase, "__init__", initialize),
+            patch.object(comm_module, "get_ascend_config", return_value=config),
+            patch.object(comm_module.dist, "get_world_size", return_value=4),
+            patch.object(torch.npu, "current_device", return_value=0, create=True),
+        ):
+            return comm_module.NPUCommunicator(MagicMock(), device_group=MagicMock(), unique_name=group_name)
+
+    def test_tp_gather_reduce_accumulates_before_rounding(self):
+        comm = self._make_communicator("tp:1")
+        source = torch.arange(30, dtype=torch.bfloat16).view(5, 6)[:, ::2]
+        original = source.clone()
+        sizes = []
+
+        def gather(output, block, group):
+            self.assertIs(group, comm.device_group)
+            self.assertTrue(block.is_contiguous())
+            sizes.append(block.shape[0])
+            contributions = [block, torch.full_like(block, 8192), torch.ones_like(block), torch.full_like(block, -8192)]
+            output.copy_(torch.cat(contributions))
+
+        with (
+            patch.object(comm_module, "_TP_GATHER_MAX_ELEMENTS", 24),
+            patch.object(comm_module.dist, "all_gather_into_tensor", side_effect=gather),
+        ):
+            result = comm.all_reduce(source)
+        self.assertEqual(sizes, [2, 2, 1])
+        torch.testing.assert_close(result, original + 1, rtol=0, atol=0)
+        torch.testing.assert_close(source, original)
+        self.assertNotEqual(result.data_ptr(), source.data_ptr())
+
+    def test_tp_gather_reduce_keeps_native_fallback(self):
+        for group, enabled, shape, dtype in (
+            ("tp:0", False, (3, 7), torch.bfloat16),
+            ("etp:0", True, (3, 7), torch.bfloat16),
+            ("tp:0", True, (3, 7), torch.float32),
+            ("tp:0", True, (3, 0), torch.bfloat16),
+            ("tp:0", True, (7,), torch.bfloat16),
+        ):
+            with self.subTest(group=group, enabled=enabled, shape=shape, dtype=dtype):
+                comm = self._make_communicator(group, enabled)
+                source = torch.ones(shape, dtype=dtype)
+                with patch.object(comm_module.dist, "all_reduce", side_effect=lambda tensor, group: tensor.mul_(4)):
+                    result = comm.all_reduce(source)
+                torch.testing.assert_close(result, torch.full_like(source, 4))
+                torch.testing.assert_close(source, torch.ones_like(source))
+
     def test_plain_all_reduce_preserves_input(self):
         comm = comm_module.NPUCommunicator.__new__(comm_module.NPUCommunicator)
+        comm._tp_gather_reduce = False
         comm.world_size = 2
         comm.quantized_ar = None
         comm.device_group = MagicMock()
@@ -217,11 +275,6 @@ class TestNPUCommunicatorAllReduce(unittest.TestCase):
         mock_ar.assert_not_called()
 
     def test_int8_and_mxfp8_select_separate_backends(self):
-        def initialize(comm, cpu_group, device, device_group, unique_name, **kwargs):
-            comm.device_group = device_group
-            comm.unique_name = unique_name
-            comm.world_size = 2
-
         cases: tuple[tuple[bool, dict[str, Any], str], ...] = (
             (False, {}, "int8"),
             (True, {}, "mxfp8"),
@@ -241,23 +294,15 @@ class TestNPUCommunicatorAllReduce(unittest.TestCase):
                     max_q=63,
                     all_reduce=MagicMock(),
                 )
-                group = MagicMock()
                 with (
-                    patch.object(comm_module.DeviceCommunicatorBase, "__init__", initialize),
-                    patch.object(
-                        comm_module,
-                        "get_ascend_config",
-                        return_value=SimpleNamespace(quantized_all_reduce_config=config),
-                    ),
-                    patch.object(torch.npu, "current_device", return_value=0, create=True),
                     patch.object(comm_module, "QuantizedAllReduce", return_value=wrapper) as int8,
                     patch.object(comm_module, "Mxfp8AllReduce", return_value=wrapper) as mxfp8,
                 ):
-                    comm = comm_module.NPUCommunicator(MagicMock(), device_group=group, unique_name="tp:0")
+                    comm = self._make_communicator("tp:0", enabled=False, quantized_config=config)
                     source = torch.ones(4, 128, dtype=torch.bfloat16)
                     comm.all_reduce(source)
                 selected, other = (int8, mxfp8) if dtype == "int8" else (mxfp8, int8)
-                selected.assert_called_once_with(group, min_numel=512, group_name="tp:0")
+                selected.assert_called_once_with(comm.device_group, min_numel=512, group_name="tp:0")
                 other.assert_not_called()
                 wrapper.all_reduce.assert_called_once_with(source)
 

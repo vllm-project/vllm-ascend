@@ -26,6 +26,8 @@ from vllm_ascend.distributed.device_communicators.int8_all_reduce import (
 )
 from vllm_ascend.distributed.device_communicators.mxfp8_all_reduce import Mxfp8AllReduce
 
+_TP_GATHER_MAX_ELEMENTS = 16 * 1024 * 1024
+
 
 class _NpuAll2AllManager:
     """All2All-manager adapter for MC2 and MegaMoe fault tolerance.
@@ -177,7 +179,9 @@ class NPUCommunicator(DeviceCommunicatorBase):
         self.all2all_manager: _NpuAll2AllManager | None = _NpuAll2AllManager(dist.get_world_size(cpu_group), device)
         # Select the configured backend; defaults are MXFP8 on A5, INT8 on A2.
         # Both wrappers use payload/shape gates and the existing process group.
-        quantized_cfg = get_ascend_config().quantized_all_reduce_config
+        config = get_ascend_config()
+        self._tp_gather_reduce = config.enable_tp_gather_reduce and self.unique_name.partition(":")[0] == "tp"
+        quantized_cfg = config.quantized_all_reduce_config
         self.quantized_ar: QuantizedAllReduce | Mxfp8AllReduce | None = None
         if quantized_cfg.enable:
             if quantized_cfg.quant_dtype == "int8":
@@ -219,10 +223,24 @@ class NPUCommunicator(DeviceCommunicatorBase):
                 self.all2all_manager = None
         return super().retire_device_collectives()
 
+    def _gather_reduce(self, input_: torch.Tensor) -> torch.Tensor:
+        """Gather BF16 contributions in group-rank order and accumulate locally in FP32."""
+        output = torch.empty_like(input_, memory_format=torch.contiguous_format)
+        rows = max(1, _TP_GATHER_MAX_ELEMENTS // (self.world_size * input_.shape[1]))
+        for start in range(0, input_.shape[0], rows):
+            block = input_[start : start + rows].contiguous()
+            gathered = block.new_empty((self.world_size * block.shape[0], block.shape[1]))
+            dist.all_gather_into_tensor(gathered, block, group=self.device_group)
+            values = gathered.view(self.world_size, *block.shape)
+            output[start : start + rows].copy_(values.float().sum(dim=0))
+        return output
+
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
         if self.world_size == 1:
             return input_
         if self.quantized_ar is not None and self.world_size > 1:
             return self.quantized_ar.all_reduce(input_)
+        if self._tp_gather_reduce and input_.dtype == torch.bfloat16 and input_.ndim == 2 and input_.numel() > 0:
+            return self._gather_reduce(input_)
         # vLLM registers all_reduce as an out-of-place custom op.
         return super().all_reduce(input_.clone())
