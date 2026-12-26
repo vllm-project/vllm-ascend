@@ -1,0 +1,8 @@
+pr: 24604
+entries:
+  - category: performance
+    text: >-
+      With JIT warmup enabled (the default), Ascend workers now precompile
+      input preparation for DFlash and DSpark speculative decoding at startup.
+      This reduces compilation stalls when requests with different context
+      lengths first arrive.

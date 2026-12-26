@@ -198,6 +198,51 @@ def _prune_unlaunchable_registrations(registry) -> int:
     return len(pruned)
 
 
+def _register_dflash_prepare_inputs_warmup(worker: NPUWorker) -> int:
+    """Register each live DFlash or DSpark draft layout before graph capture."""
+    runner = worker.model_runner
+    registry = getattr(runner, "jit_warmup_registry", None)
+    speculator = getattr(runner, "speculator", None)
+    if registry is None or speculator is None:
+        return 0
+
+    # DSpark inherits DFlashSpeculator. Other draft models (EAGLE, MTP)
+    # also own attention groups but never call prepare_dflash_inputs.
+    from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+
+    if not isinstance(speculator, DFlashSpeculator):
+        return 0
+
+    from vllm_ascend.ops.triton.spec_decode.prepare_dflash_inputs import _PREPARE_DFLASH_INPUTS_KERNEL
+
+    # Match DFlashSpeculator.propose, including the draft's own DCP topology.
+    before = len(registry)
+    with registry.activate():
+        for gid in speculator.draft_kv_cache_group_ids:
+            block_size = speculator.block_tables.block_sizes[gid]
+            block_stride = block_size
+            group = speculator.attn_groups[gid][0]
+            if group.kernel_block_stride:
+                assert group.kernel_block_size is not None
+                block_stride = group.kernel_block_stride * group.kernel_block_size
+            _PREPARE_DFLASH_INPUTS_KERNEL.register_warmup(
+                block_size=block_size,
+                block_stride=block_stride,
+                cp_rank=speculator.block_tables.cp_rank,
+                cp_size=speculator.dcp_size,
+                cp_interleave=speculator.block_tables.cp_interleave,
+                parallel_drafting_token_id=speculator.parallel_drafting_token_id,
+                num_query_per_req=speculator.num_query_per_req,
+                num_speculative_steps=speculator.num_speculative_steps,
+                max_num_reqs=speculator.max_num_reqs,
+                max_num_tokens=speculator.max_num_tokens,
+                max_model_len=speculator.max_model_len,
+                sample_from_anchor=speculator.sample_from_anchor,
+            )
+    # register_warmup returns None. Identical group layouts are deduplicated.
+    return len(registry) - before
+
+
 def kernel_warmup(worker: NPUWorker) -> None:
     """Expand JIT warmup registrations and compile every kernel/key pair
     before ACL graph capture."""
@@ -211,6 +256,7 @@ def kernel_warmup(worker: NPUWorker) -> None:
     registry = worker.model_runner.jit_warmup_registry
 
     dspark_registered = 0
+    dflash_registered = 0
     if HAS_TRITON:
         # Cache-dependent keys are unavailable during model construction.
         from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
@@ -226,11 +272,15 @@ def kernel_warmup(worker: NPUWorker) -> None:
 
         _register_dcp_warmup(worker)
         dspark_registered = _register_dspark_swa_indices_warmup(worker)
+        dflash_registered = _register_dflash_prepare_inputs_warmup(worker)
     pruned = _prune_unlaunchable_registrations(registry)
-    if dspark_registered or pruned:
+    if dspark_registered or dflash_registered or pruned:
         logger.info(
-            "JIT warmup registrations adjusted: %d dspark group(s) added, %d non-Ascend registration(s) pruned.",
+            "JIT warmup registrations adjusted: "
+            "%d dspark group(s), %d dflash prepare-inputs registration(s), "
+            "%d non-Ascend registration(s) pruned.",
             dspark_registered,
+            dflash_registered,
             pruned,
         )
 
