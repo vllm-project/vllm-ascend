@@ -13,7 +13,7 @@ from vllm.distributed import get_tp_group
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.minimax_m3.ops.msa_m3_mxfp4 import mxfp4_index_score
-from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import index_decode_topk_fused
+from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import decode_block_counts, index_decode_topk_fused
 from vllm_ascend.ops.triton.msa.msa_m3_index_topk import merge_index_pages
 from vllm_ascend.ops.triton.sharded_indexer import (
     build_local_key_lengths,
@@ -205,13 +205,9 @@ def _decode_gbsa_block_counts(
 ) -> torch.Tensor:
     # Match the causal validity mask in index_decode_topk_fused, including
     # zero-length graph padding and each speculative token's query offset.
-    offsets = torch.arange(query_len, dtype=torch.int32, device=seq_lens.device)
-    visible_blocks = torch.div(
-        seq_lens[:, None] - query_len + offsets + _MSA_INDEX_BLOCK_SIZE,
-        _MSA_INDEX_BLOCK_SIZE,
-        rounding_mode="floor",
-    ).clamp_(0, min(topk, logical_block_count))
-    return visible_blocks.reshape(1, -1).expand(num_kv_heads, -1).contiguous()
+    return decode_block_counts(
+        seq_lens.contiguous(), query_len, num_kv_heads, min(topk, logical_block_count), _MSA_INDEX_BLOCK_SIZE
+    )
 
 
 @torch.no_grad()

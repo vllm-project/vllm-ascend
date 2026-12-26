@@ -88,6 +88,16 @@ def test_gbsa_softmax_precision_dtype_scope(device_type, kv_dtype, expected_prec
     assert msa_m3_npu_module._gbsa_softmax_precision(kv_dtype) == expected_precision
 
 
+@pytest.fixture(autouse=True)
+def mock_decode_block_counts(monkeypatch):
+    def counts(seq_lens, query_len, heads, limit, page):
+        offsets = torch.arange(query_len, dtype=torch.int32)
+        blocks = (seq_lens[:, None] - query_len + offsets + page) // page
+        return blocks.clamp_(0, limit).reshape(1, -1).expand(heads, -1).contiguous()
+
+    monkeypatch.setattr(msa_m3_npu_module, "decode_block_counts", counts)
+
+
 @pytest.fixture
 def mock_gbsa_ops(monkeypatch: pytest.MonkeyPatch) -> tuple[MagicMock, MagicMock]:
     gbsa_metadata_op = MagicMock()
