@@ -109,6 +109,8 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 # behavior. Main uses upstream's recycling-aware admission calculation.
 # Upstream plan: remove this patch once v0.35.0 support ends.
 
+import vllm_ascend.patch.platform.patch_single_type_kv_cache_manager  # noqa: F401,E402
+
 import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
 
 import vllm_ascend.patch.platform.patch_mamba_manager  # noqa: F401,E402

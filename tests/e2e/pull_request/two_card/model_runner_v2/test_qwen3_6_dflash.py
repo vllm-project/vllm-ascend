@@ -21,11 +21,15 @@ Run "pytest tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_6_dflash.
 """
 
 import os
+from typing import Any
 from unittest.mock import patch
 
 import pytest
+from vllm import SamplingParams
 from vllm.config import CompilationConfig
+from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
 
+from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.utils import SPEC_DECODE_PROMPTS, _run_speculative_decoding
 
 QWEN36_MOE_MODEL = "Qwen/Qwen3.6-35B-A3B"
@@ -93,3 +97,42 @@ def test_qwen36_35b_dflash_acceptance_tp2(
         is_moe=True,
         max_tokens=8192,
     )
+
+
+def _enable_dflash_swa(config):
+    # The override runs for both target and draft. Only the draft has dflash_config.
+    if getattr(config, "dflash_config", None) is not None:
+        config.dflash_config.update(use_swa=True, swa_window_size=256)
+    return config
+
+
+class DFlashCacheWorker:
+    model_runner: Any
+
+    def has_dflash_window(self):
+        groups = self.model_runner.kv_cache_config.kv_cache_groups
+        return any(issubclass(group.manager_cls, DFlashSlidingWindowManager) for group in groups)
+
+
+@wait_until_npu_memory_free(0.8)
+def test_qwen36_dflash_prompt_tail_tp2():
+    with VllmRunner(
+        QWEN36_MOE_MODEL,
+        tensor_parallel_size=2,
+        distributed_executor_backend="mp",
+        enforce_eager=True,
+        max_model_len=4096,
+        gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
+        enable_prefix_caching=True,
+        prefix_match_unit=64,
+        hf_overrides=_enable_dflash_swa,
+        worker_extension_cls=f"{__name__}.DFlashCacheWorker",
+        speculative_config={"method": "dflash", "model": QWEN36_DFLASH_DRAFT_MODEL, "num_speculative_tokens": 7},
+    ) as runner:
+        llm = runner.model
+        assert llm.collective_rpc("has_dflash_window") == [True, True]
+        prefix = llm.get_tokenizer().encode("The quick brown fox jumps over the lazy dog. " * 64)[:320]
+        sampling = SamplingParams(temperature=0.0, max_tokens=8)
+        llm.generate([{"prompt_token_ids": prefix + [13]}], sampling)
+        (warm,) = llm.generate([{"prompt_token_ids": prefix + [42]}], sampling)
+        assert warm.num_cached_tokens == 320

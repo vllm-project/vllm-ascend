@@ -1736,7 +1736,8 @@ def test_qsa_only_pp_rank_or_mtp_plans_without_gdn() -> None:
 
 
 @pytest.mark.parametrize("override", [None, 7])
-def test_platform_builder_preserves_private_draft_pool_accounting(override) -> None:
+@pytest.mark.parametrize("use_subclass", [False, True])
+def test_platform_builder_preserves_private_draft_pool_accounting(override, use_subclass) -> None:
     groups = _groups()
     layer = "model.layers.48.self_attn.attn"
     attention = dict(block_size=256, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
@@ -1748,8 +1749,12 @@ def test_platform_builder_preserves_private_draft_pool_accounting(override) -> N
         from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, SlidingWindowManager
         from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 
+        class CustomDFlashManager(DFlashSlidingWindowManager):
+            pass
+
         spec = AttentionSpec(**attention)
-        draft = KVCacheGroup.from_layers({layer: DFlashSlidingWindowManager.layer_config(spec, sliding_window=1024)})
+        draft_manager = CustomDFlashManager if use_subclass else DFlashSlidingWindowManager
+        draft = KVCacheGroup.from_layers({layer: draft_manager.layer_config(spec, sliding_window=1024)})
         target = KVCacheGroup.from_layers({layer: SlidingWindowManager.layer_config(spec, sliding_window=1024)})
 
     with pytest.raises(ValueError, match="unsupported"):

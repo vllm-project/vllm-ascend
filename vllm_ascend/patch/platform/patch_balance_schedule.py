@@ -64,7 +64,6 @@ from typing import Any
 import torch
 import torch.distributed as dist
 import vllm.v1.core.sched.scheduler as _sched_mod
-from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import IterationDetails, KVConnectorBlockState, NewRequestData, SchedulerOutput
@@ -561,44 +560,21 @@ class BalanceScheduler(Scheduler):
                     if not vllm_version_is("0.35.0") and self.prefill_chunk_alignment > 1:
                         # A one-token tail would run on the decode kernel.
                         max_cache_hit_length = max(0, request.get_max_cache_hit_length() - 1)
-                    # Get locally-cached tokens.
-                    if (
-                        self.connector is not None
-                        and self.has_mamba_layers
-                        and isinstance(
-                            self.kv_cache_manager.coordinator,
-                            HybridKVCacheCoordinator,
-                        )
-                    ):
-                        computed, per_group_hits = self.kv_cache_manager.coordinator.find_longest_cache_hit_per_group(
-                            request.block_hashes,
-                            request.num_tokens - 1 if max_cache_hit_length is None else max_cache_hit_length,
-                        )
-                        new_computed_blocks = self.kv_cache_manager.create_kv_cache_blocks(computed)
-                        # NOTE(ZhanqiuHu): For Mamba hybrid models,
-                        # num_new_local_computed_tokens should be the FA hit
-                        # length. This value is passed to the connector's
-                        # get_num_new_matched_tokens which computes:
-                        # external = total - local_computed.
-                        # Using the FA hit skips re-transferring FA blocks
-                        # already cached on D-side. The Mamba state (always
-                        # the last block) is transferred unconditionally by
-                        # _apply_prefix_caching in nixl/worker.py.
-                        num_new_local_computed_tokens = max(per_group_hits)
-                        # Prefix-cache stats for this per-group lookup are
-                        # recorded at admission together with the common path
-                        # below; recording here as well would double count.
-                    else:
-                        (
-                            new_computed_blocks,
-                            num_new_local_computed_tokens,
-                            request.shared_prefix_boundary,
-                        ) = self.kv_cache_manager.get_computed_blocks(request, max_cache_hit_length)
+                    # Draft null pages can extend beyond the cached target prefix.
+                    (
+                        new_computed_blocks,
+                        num_new_local_computed_tokens,
+                        request.shared_prefix_boundary,
+                        hit_diverged,
+                    ) = self._get_local_prefix_cache_hit(request, max_cache_hit_length)
 
                     # Get externally-cached tokens if using a KVConnector.
                     if self.connector is not None:
+                        # Avoid a remote load and local CoW writing the same tail block.
+                        partial_tail = num_new_local_computed_tokens % self.block_size
+                        block_aligned_local = num_new_local_computed_tokens - partial_tail
                         ext_tokens, load_kv_async = self.connector.get_num_new_matched_tokens(
-                            request, num_new_local_computed_tokens
+                            request, block_aligned_local
                         )
                         if not vllm_version_is("0.35.0") and request.skip_reading_external_kv:
                             ext_tokens, load_kv_async = 0, False
@@ -610,7 +586,18 @@ class BalanceScheduler(Scheduler):
                             _skip_request(request_queue)
                             continue
 
+                        if partial_tail and ext_tokens > partial_tail:
+                            new_computed_blocks = self.kv_cache_manager.truncate_computed_blocks(
+                                new_computed_blocks, block_aligned_local
+                            )
+                            num_new_local_computed_tokens = block_aligned_local
+                        elif partial_tail:
+                            ext_tokens, load_kv_async = 0, False
                         num_external_computed_tokens = ext_tokens
+                        if hit_diverged and num_external_computed_tokens == 0:
+                            # No external load will supply the missing Mamba state.
+                            joint = self.kv_cache_manager.get_computed_blocks(request, max_cache_hit_length)
+                            new_computed_blocks, num_new_local_computed_tokens, request.shared_prefix_boundary = joint
 
                         connector_prefix_cache_queries = request.num_tokens - num_new_local_computed_tokens
                         connector_prefix_cache_hits = num_external_computed_tokens

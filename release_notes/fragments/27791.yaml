@@ -1,0 +1,7 @@
+pr: 27791
+entries:
+  - category: feature
+    text: >-
+      Hybrid models with GDN prefix caching and a sliding-window DFlash draft
+      can now opt in to finer prefix reuse by setting `--prefix-match-unit`
+      to a compatible value such as 64 at decode context parallel size 1.
