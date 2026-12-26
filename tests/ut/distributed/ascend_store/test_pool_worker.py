@@ -5435,6 +5435,8 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
                 masks = [checkpoint]
                 worker._apply_sliding_window_masks(request, windows, masks, include_checkpoint=include_checkpoint)
                 np.testing.assert_array_equal(masks[0], expected)
+                if include_checkpoint:
+                    self.assertTrue(all(type(flag) is bool for flag in masks[0]))
 
     def test_store_mask_preparation_preserves_publication_barrier_on_error(self):
         worker = self._make_worker()
