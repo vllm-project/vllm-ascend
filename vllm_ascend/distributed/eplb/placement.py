@@ -208,11 +208,13 @@ class PlacementExporter:
 
     @property
     def min_peak_to_mean_ratio(self) -> float | None:
-        return self._state.min_target_ratio
+        with self._lock:
+            return self._state.min_target_ratio
 
     @min_peak_to_mean_ratio.setter
     def min_peak_to_mean_ratio(self, value: float | None) -> None:
-        self._state.min_target_ratio = value
+        with self._lock:
+            self._state.min_target_ratio = value
 
     @property
     def has_unexported_commit(self) -> bool:
@@ -305,7 +307,7 @@ class PlacementExporter:
         draft_committed: bool,
         draft_entry: dict[str, Any] | None,
     ) -> bool:
-        if self.path is None:
+        if self.path is None or not (0 <= pp_rank < self.pp_size):
             return False
         with self._lock:
             st = self._state.clone()
@@ -336,21 +338,21 @@ class PlacementExporter:
             ):
                 for s in st.active_target_stages:
                     st.stage_evaluated_seq[s] = st.stage_latest_target[s][0]
-                ratio = sum(st.stage_latest_target[s][1] for s in st.active_target_stages) / sum(
-                    st.stage_latest_target[s][2] for s in st.active_target_stages
-                )
-                if st.min_target_ratio is None:
-                    st.min_target_ratio = baseline_log = ratio
-                elif ratio < st.min_target_ratio:
-                    prev, st.min_target_ratio = st.min_target_ratio, ratio
-                    if any(st.stage_pending_commit.get(s, False) for s in st.active_target_stages):
-                        for s in st.active_target_stages:
-                            st.exported_targets[s] = st.stage_latest_target[s][3]
-                            st.stage_pending_commit[s] = False
-                        st.has_exported_target = True
-                        export_log = ("target", prev, ratio)
+                total_target_count = sum(st.stage_latest_target[s][2] for s in st.active_target_stages)
+                if total_target_count > 0:
+                    ratio = sum(st.stage_latest_target[s][1] for s in st.active_target_stages) / total_target_count
+                    if st.min_target_ratio is None:
+                        st.min_target_ratio = baseline_log = ratio
+                    elif ratio < st.min_target_ratio:
+                        prev, st.min_target_ratio = st.min_target_ratio, ratio
+                        if any(st.stage_pending_commit.get(s, False) for s in st.active_target_stages):
+                            for s in st.active_target_stages:
+                                st.exported_targets[s] = st.stage_latest_target[s][3]
+                                st.stage_pending_commit[s] = False
+                            st.has_exported_target = True
+                            export_log = ("target", prev, ratio)
 
-            if draft_stats is not None and draft_entry is not None:
+            if draft_stats is not None and draft_entry is not None and int(draft_stats[1]) > 0:
                 d_ratio = float(draft_stats[0]) / int(draft_stats[1])
                 if st.min_draft_ratio is None:
                     st.min_draft_ratio = d_ratio
