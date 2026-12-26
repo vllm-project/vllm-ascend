@@ -123,8 +123,9 @@ class HardwareCapability(Enum):
     FLA_GDN_PREFILL = auto()
     # FLA recurrentGDN V2 can fuse Q/K L2 norm, gate and beta sigmoid.
     FLA_GDN_RECURRENT_FUSION = auto()
-    # FlashInfer AscendC MegaGDN decode package for Ascend910C.
-    MEGA_GDN_DECODE = auto()
+    # FlashInfer MegaGDN prefill and decode share hardware eligibility.
+    # TODO: Enable A5 once its FlashInfer kernels are available and validated.
+    FLASHINFER_MEGA_GDN = auto()
     # Hardware eligibility for A5 chunk32.
     FLA_GDN_PREFILL_CHUNK32 = auto()
     # Enable the FP8/C8 attention KV-cache ABI and matching attention preprocess paths.
@@ -450,7 +451,7 @@ _STANDARD_CAPABILITIES = frozenset(
     }
 )
 _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
-    HardwareCapability.MEGA_GDN_DECODE,
+    HardwareCapability.FLASHINFER_MEGA_GDN,
     HardwareCapability.GMM1_SITU_QUANT_MSD,
     HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
     HardwareCapability.KDA_INT8_QUANT_OVERLAP,

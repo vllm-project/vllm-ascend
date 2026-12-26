@@ -12,9 +12,55 @@ from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8DynamicTokenSym, kInt8StaticTensorSym
 
 from vllm_ascend.attention import mega_gdn as gdn
+from vllm_ascend.models import qwen_gdn_recoverssm as recoverssm
+from vllm_ascend.ops import mega_gdn_decode_aot as aot
 
 
-def test_wheel_requires_decode_package(tmp_path, monkeypatch):
+@pytest.fixture
+def config(monkeypatch):
+    monkeypatch.setattr(aot, "_decode_kernel", None)
+    monkeypatch.setattr(recoverssm, "_uses_gdn_recoverssm", lambda c: c.recover)
+    hf = NS(
+        hidden_size=2048,
+        linear_num_key_heads=16,
+        linear_num_value_heads=32,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        linear_conv_kernel_dim=4,
+    )
+    return NS(
+        lora_config=None,
+        recover=True,
+        parallel_config=NS(tensor_parallel_size=1),
+        cache_config=NS(mamba_ssm_cache_dtype="float32"),
+        model_config=NS(hf_text_config=hf),
+    )
+
+
+def test_missing_flashinfer(config, monkeypatch):
+    monkeypatch.setitem(sys.modules, "flashinfer._resources", None)
+    assert not aot.preload_mega_gdn_decode_package(config)
+    assert aot.get_mega_gdn_decode(config) is None
+
+
+@pytest.mark.parametrize("reason", ["lora", "tp", "cache", "geometry", "recover"])
+def test_ineligible_model_does_not_reuse_loaded_kernel(config, monkeypatch, reason):
+    monkeypatch.setattr(aot, "_decode_kernel", Mock())
+    if reason == "lora":
+        config.lora_config = object()
+    elif reason == "tp":
+        config.parallel_config.tensor_parallel_size = 2
+    elif reason == "cache":
+        config.cache_config.mamba_ssm_cache_dtype = "bfloat16"
+    elif reason == "geometry":
+        config.model_config.hf_text_config.hidden_size = 4096
+    else:
+        config.recover = False
+    assert not aot.preload_mega_gdn_decode_package(config)
+    assert aot.get_mega_gdn_decode(config) is None
+
+
+def test_wheel_requires_decode_package(config, tmp_path, monkeypatch):
     packages = tmp_path / "op_packages"
     path = packages / "decode"
     path.mkdir(parents=True)
@@ -23,15 +69,19 @@ def test_wheel_requires_decode_package(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "flashinfer._resources", NS(data_root=lambda: tmp_path))
     monkeypatch.setitem(sys.modules, "flashinfer.jit.op_package", NS(load_op_packages=loader))
     monkeypatch.setitem(sys.modules, "flashinfer.qwen", NS(mega_gdn_decode=kernel))
-    # Exercise the uncached loader without populating the process-wide cache.
-    load = gdn.load_mega_gdn.__wrapped__
-    with pytest.raises(RuntimeError, match="mega_gdn_decode"):
-        load()
+    assert not aot.preload_mega_gdn_decode_package(config)
+    assert aot.get_mega_gdn_decode(config) is None
     loader.assert_not_called()
     recipe = {"kernel_id": "ascendc/qwen/mega_gdn_decode/catlass/op_package/Ascend910C"}
     (path / "op-package.json").write_text(json.dumps({"recipe": recipe}))
-    assert load() is kernel
-    loader.assert_called_once_with([path], target_soc="Ascend910C")
+    for soc in ("Ascend910C", "Ascend950"):
+        peer = packages / soc
+        peer.mkdir()
+        (peer / "op-package.json").write_text(json.dumps({"recipe": {"kernel_id": f"peer/{soc}"}}))
+    assert aot.preload_mega_gdn_decode_package(config)
+    assert aot.get_mega_gdn_decode(config) is kernel
+    assert aot.preload_mega_gdn_decode_package(config)
+    loader.assert_called_once_with([packages / "Ascend910C", path], target_soc="Ascend910C")
 
 
 @pytest.fixture
@@ -45,7 +95,7 @@ def batch(monkeypatch):
     ctx = NS(no_compile_layers={"gdn": layer}, attn_metadata={"gdn": meta})
     kernel = Mock(side_effect=lambda x, *args, **kwargs: x + 1)
     monkeypatch.setattr(gdn, "get_forward_context", lambda: ctx)
-    monkeypatch.setattr(gdn, "load_mega_gdn", lambda: kernel)
+    layer._mega_gdn_decode = kernel
     monkeypatch.setattr(gdn, "_nd", lambda x: x)
     monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(gdn, "wait_for_kv_layer_from_connector", Mock())

@@ -2,9 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Optional FlashInfer projection-to-projection decode for Qwen GDN."""
 
-import json
-from functools import lru_cache
-
 import torch
 import torch_npu
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
@@ -19,22 +16,6 @@ from vllm_ascend.attention.utils import maybe_save_kv_layer_to_connector, wait_f
 from vllm_ascend.models.common.ops.fused_norm_quant import get_ascend_input_quant_key
 
 _ND = 2
-
-
-@lru_cache(maxsize=1)
-def load_mega_gdn():
-    """Register the wheel's vendors together before CANN's first custom call."""
-    from flashinfer._resources import data_root
-    from flashinfer.jit.op_package import load_op_packages
-
-    manifests = sorted((data_root() / "op_packages").glob("*/op-package.json"))
-    kernel = "ascendc/qwen/mega_gdn_decode/catlass/op_package/Ascend910C"
-    if not any(json.loads(path.read_text())["recipe"]["kernel_id"] == kernel for path in manifests):
-        raise RuntimeError(f"Install an A3 FlashInfer wheel containing {kernel}")
-    load_op_packages([path.parent for path in manifests], target_soc="Ascend910C")
-    from flashinfer.qwen import mega_gdn_decode
-
-    return mega_gdn_decode
 
 
 def _supports_projection(proj, out_dim: int) -> bool:
@@ -150,7 +131,7 @@ def _run_decode(x: torch.Tensor, name: str) -> torch.Tensor:
 
     wait_for_kv_layer_from_connector(name)
     *weights, qs, bs, out_scale = layer._mega_gdn_weights
-    y = load_mega_gdn()(
+    y = layer._mega_gdn_decode(
         _nd(x.contiguous()),
         *weights,
         *layer.kv_cache,

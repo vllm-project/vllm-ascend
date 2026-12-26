@@ -238,7 +238,7 @@ def _warmup_token_budget(free_bytes: int, headroom: int, max_num_tokens: int) ->
 class NPUWorker(GPUWorker):
     # A weights-only wake can leave bound KV views pointing at unmapped memory.
     _kv_cache_suspended = False
-    _enable_mega_gdn_decode = False
+    _mega_gdn_decode_ready = False
 
     def __init__(
         self,
@@ -274,7 +274,6 @@ class NPUWorker(GPUWorker):
         register_ascend_customop(vllm_config)
         # init ascend config and soc version
         ascend_config = init_ascend_config(vllm_config)
-        self._enable_mega_gdn_decode = ascend_config.enable_mega_gdn_decode
         from vllm_ascend.logger import configure_ascend_file_logging
 
         configure_ascend_file_logging(ascend_config.ascend_log_path)
@@ -627,10 +626,12 @@ class NPUWorker(GPUWorker):
 
         torch.npu.set_device(device)
 
-        if self._enable_mega_gdn_decode:
-            from vllm_ascend.attention.mega_gdn import load_mega_gdn
+        # Register vendors after device selection and before CANN caches its search path.
+        # TODO: Move this into shared FlashInfer package initialization with MegaGDN prefill.
+        if get_current_hardware_profile().supports(HardwareCapability.FLASHINFER_MEGA_GDN):
+            from vllm_ascend.ops.mega_gdn_decode_aot import preload_mega_gdn_decode_package
 
-            load_mega_gdn()
+            self._mega_gdn_decode_ready = preload_mega_gdn_decode_package(self.vllm_config)
 
         # TODO: remove once the Step-3.7-Flash performance regression caused by
         # the torch/torch_npu upgrade is fixed upstream. It only reproduces on
@@ -1672,7 +1673,8 @@ class NPUWorker(GPUWorker):
 
     def _refresh_after_weight_update(self) -> None:
         self._refresh_recurrent_gate_biases()
-        if self._enable_mega_gdn_decode:
+        # TODO: Drop this refresh when the kernel accepts native INT8 weights.
+        if self._mega_gdn_decode_ready:
             from vllm_ascend.attention.mega_gdn import pack_mega_gdn_weights
 
             for layer in self.model_runner.get_model().modules():
