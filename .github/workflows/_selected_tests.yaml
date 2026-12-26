@@ -366,8 +366,10 @@ jobs:
 
       - name: Install AscendC batch-invariant operators for selected tests
         if: >-
-          ${{ matrix.group.npu_type == 'a3' &&
-              contains(matrix.group.tests, 'tests/e2e/pull_request/four_card/rlhf/consistency/batch_invariant/') }}
+          ${{ (matrix.group.npu_type == 'a3' || matrix.group.npu_type == 'a5') &&
+              contains(matrix.group.tests, 'tests/e2e/pull_request/four_card/rlhf/consistency/batch_invariant/test_qwen.py') }}
+        env:
+          BATCH_INVARIANT_SOC: ${{ matrix.group.npu_type == 'a5' && 'ascend950dt_9582' || 'ascend910_93' }}
         run: |
           set -eo pipefail
           . /usr/local/Ascend/ascend-toolkit/set_env.sh
@@ -378,10 +380,10 @@ jobs:
           # Check this run before probing libraries already present in the image.
           install_log=$(mktemp)
           trap 'rm -f "$install_log"' EXIT
-          bash csrc/build_batch_invariant_ops.sh ascend910_93 | tee "$install_log"
+          bash csrc/build_batch_invariant_ops.sh "$BATCH_INVARIANT_SOC" | tee "$install_log"
           for pkg in run whl; do
             if ! grep -Fxq "[install_batch_invariant] batch_invariant $pkg package installed successfully" "$install_log"; then
-              echo "::error::Failed to install batch_invariant $pkg package for A3"
+              echo "::error::Failed to install batch_invariant $pkg package for $BATCH_INVARIANT_SOC"
               exit 1
             fi
           done
