@@ -1591,8 +1591,14 @@ class TestShortRequestFirstConfig(TestBase):
             ShortRequestFirstConfig(**{"long_token_reservation": 1.5})
         with self.assertRaises(ValueError):
             ShortRequestFirstConfig(**{"threshold": -1})
-        with self.assertRaises(ValueError):
-            ShortRequestFirstConfig(**{"long_max_wait_ms": -1})
+        for value in (-1, "-1", "NaN", "Infinity", "-Infinity", float("nan"), float("inf"), float("-inf")):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "long_max_wait_ms"):
+                ShortRequestFirstConfig(long_max_wait_ms=value)
+
+    def test_finite_wait(self):
+        for value in (0, "0", 0.125, "0.125"):
+            with self.subTest(value=value):
+                self.assertEqual(ShortRequestFirstConfig(long_max_wait_ms=value).long_max_wait_ms, float(value))
 
 
 class TestSparseKVOffloadConfig(TestBase):

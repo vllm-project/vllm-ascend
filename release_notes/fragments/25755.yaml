@@ -1,0 +1,6 @@
+pr: 25755
+entries:
+  - category: config
+    text: >-
+      ShortRequestFirstConfig now rejects non-finite values for `long_max_wait_ms`.
+      Replace NaN or infinity with a finite, non-negative wait time in milliseconds.
