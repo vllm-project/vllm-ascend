@@ -16,9 +16,9 @@ if TYPE_CHECKING:
 PAGE_SIZE = 128
 WIRE_PAGES = "minimax_fp8_wire_pages"
 WIRE_MODULE = "vllm_ascend.models.minimax_m3.fp8_wire_connector"
-# D80 K and V planes for global layers [4, 56). Budget across the pipeline
-# so every stage agrees on slot IDs even when their layer counts differ.
-WIRE_SLOT_BYTES = 2 * PAGE_SIZE * 80 * 52
+# Budget compact K/V for all target layers so each PP stage agrees on slot IDs.
+GBSA_NUM_LAYERS = 60
+WIRE_SLOT_BYTES = 2 * PAGE_SIZE * 80 * GBSA_NUM_LAYERS
 WIRE_TARGET_BYTES_PER_STAGE = 4 * 1024**3
 
 
@@ -35,16 +35,16 @@ def _auto_wire_pages(config: "VllmConfig") -> int:
 def _eligible(config: "VllmConfig") -> bool:
     model = config.model_config
     text = model.hf_text_config
-    if getattr(text, "num_hidden_layers", None) != 60:
+    if getattr(text, "num_hidden_layers", None) != GBSA_NUM_LAYERS:
         return False
     sparse = getattr(text, "sparse_attention_config", None)
     if sparse:
         freq = sparse.get("sparse_attention_freq") or ()
-        if len(freq) != 60 or not all(freq):
+        if len(freq) != GBSA_NUM_LAYERS or not all(freq):
             return False
         block_size = sparse.get("sparse_block_size")
     else:
-        if tuple(getattr(text, "layer_types", None) or ()) != ("minimax_m3_sparse",) * 60:
+        if tuple(getattr(text, "layer_types", None) or ()) != ("minimax_m3_sparse",) * GBSA_NUM_LAYERS:
             return False
         block_size = getattr(text, "index_block_size", None)
 
@@ -320,7 +320,7 @@ class WireCache:
             lease.reused,
             len(self.entries) - len(self.evictable),
         )
-        # Group 0 stays native for the outer layers and indexer. Group 1 contains compact slots.
+        # Group 0 keeps the indexer on native block IDs. Group 1 contains compact slots.
         return (*blocks, [page.slot for page in lease.pages])
 
 

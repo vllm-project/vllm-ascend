@@ -130,7 +130,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_reduce_scatter,
     sp_shard,
 )
-from vllm_ascend.models.minimax_m3.fp8_wire_cache import WIRE_MODULE, wire_capacity
+from vllm_ascend.models.minimax_m3.fp8_wire_cache import GBSA_NUM_LAYERS, WIRE_MODULE, wire_capacity
 from vllm_ascend.models.minimax_m3.msa_m3 import (
     AscendMiniMaxM3Indexer,
     AscendMiniMaxM3IndexerLinear,
@@ -195,11 +195,6 @@ _AGMM_V3_MIN_LOCAL_TOKENS = 512
 # Bypassing the compiled backbone costs more than the saved copies on
 # short prefills. This threshold does not apply to already eager forwards.
 _FDO_EAGER_PREFILL_MIN_TOKENS = 4096
-
-# Validated FP8 fallback policy for the 60-layer MiniMax-M3.1 target model.
-# Global layer IDs keep the policy independent of PP partitions and draft layers.
-_GBSA_FP8_DECODE_NUM_LAYERS = 60
-_GBSA_FP8_DECODE_LAYER_IDS = (0, 1, 2, 3, 56, 57, 58, 59)
 
 
 def _is_eager_forward() -> bool:
@@ -267,11 +262,11 @@ def _resolve_main_kv_cache_format(
         and cache_dtype == torch.float8_e4m3fn
         and block_size == 128
         and vllm_config.model_config.dtype == torch.bfloat16
-        and vllm_config.model_config.hf_text_config.num_hidden_layers == _GBSA_FP8_DECODE_NUM_LAYERS
+        and vllm_config.model_config.hf_text_config.num_hidden_layers == GBSA_NUM_LAYERS
         and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
         and _supports_compact_a8c4_transfer(vllm_config)
     ):
-        return "fp8_fallback" if extract_layer_index(prefix) in _GBSA_FP8_DECODE_LAYER_IDS else "a8c4"
+        return "a8c4"
     return "native"
 
 
