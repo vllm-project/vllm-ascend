@@ -24,7 +24,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from statistics import NormalDist
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal
 from urllib.parse import urlparse
 
 from pydantic import ConfigDict, Field, TypeAdapter, field_validator, model_validator
@@ -112,6 +112,87 @@ def validate_additional_config_bool(value: Any, path: str) -> bool:
         return TypeAdapter(bool).validate_python(value)
     except ValueError as exc:
         raise ValueError(f"{path} must be a boolean, got {value!r}.") from exc
+
+
+@config
+class EngramSSDSettings:
+    """Validated settings shared by the path launcher and resolved workers."""
+
+    enabled: bool = False
+    manifest: str = ""
+    artifact_version: str = ""
+    table_paths: list[str] = dataclasses.field(default_factory=list)
+    # Explicit budgets retain their historical scope across DP/PCP peers at one TP position.
+    cache_payload_bytes: Annotated[int | None, Field(gt=0)] = None
+    total_host_budget_bytes: Annotated[int, Field(ge=0)] = 0
+    threads_per_disk: Annotated[int, Field(ge=1, le=64)] = 2
+    queue_depth: Annotated[int, Field(ge=1, lt=1 << 20)] = 128
+    io_setup_events: int = 256
+    io_cpu_list: list[int] = dataclasses.field(default_factory=list)
+    rebuild_threshold: int = 0
+    protocol_activation_timeout_s: Annotated[int, Field(gt=0)] = 1800
+    layerwise_overlap: bool | None = None
+    prefill_lookahead: bool | None = None
+    force_full_read: bool = False
+    # Accept the historical selector at input without storing it in the runtime configuration.
+    cache_mode: dataclasses.InitVar[Literal["shared_wait_all"]] = "shared_wait_all"
+
+    @model_validator(mode="after")
+    def _validate_engram_ssd(self):
+        if self.force_full_read and not self.enabled:
+            raise ValueError("Engram SSD force_full_read requires enabled SSD offload")
+        if self.prefill_lookahead and not self.enabled:
+            raise ValueError("Engram SSD prefill_lookahead requires enabled SSD offload")
+        if self.io_setup_events < self.queue_depth:
+            raise ValueError("io_setup_events must be at least queue_depth")
+        if any(cpu < 0 for cpu in self.io_cpu_list) or len(set(self.io_cpu_list)) != len(self.io_cpu_list):
+            raise ValueError("io_cpu_list must contain distinct nonnegative CPU IDs")
+        if not self.enabled:
+            return self
+        if self.layerwise_overlap is False:
+            raise ValueError("Engram SSD publishes each layer independently; remove layerwise_overlap=false")
+        if self.rebuild_threshold:
+            raise ValueError("Engram SSD uses a fixed directory; remove rebuild_threshold")
+        if self.total_host_budget_bytes == 0:
+            raise ValueError("engram_ssd requires an explicit total_host_budget_bytes per TP position")
+        return self
+
+    def io_cpus_for_rank(self, local_rank: int, local_world_size: int) -> list[int]:
+        """Select the CPU slice for one TP group's SSD reader pool."""
+        if not 0 <= local_rank < local_world_size:
+            raise ValueError(f"Invalid SSD local rank {local_rank} for {local_world_size} workers")
+        if not self.io_cpu_list:
+            return []
+        count = (len(self.table_paths) or 1) * self.threads_per_disk
+        required = count * local_world_size
+        if len(self.io_cpu_list) < required:
+            raise ValueError(f"io_cpu_list needs at least {required} CPU IDs for {local_world_size} workers")
+        return self.io_cpu_list[local_rank * count : (local_rank + 1) * count]
+
+    def shared_layout(self, row_bytes: int, *, participants: int, rank_query_rows: int, prefetch_query_rows: int):
+        from vllm_ascend.model_loader.engram_ssd_budget import shared_cache_layout
+
+        return shared_cache_layout(
+            self,
+            row_bytes,
+            participants=participants,
+            rank_query_rows=rank_query_rows,
+            prefetch_query_rows=prefetch_query_rows,
+        )
+
+
+@config
+class EngramSSDConfig(EngramSSDSettings):
+    """Worker configuration requires a completed packed artifact."""
+
+    @model_validator(mode="after")
+    def _require_artifact(self):
+        if self.enabled:
+            if not self.manifest or not self.artifact_version:
+                raise ValueError("engram_ssd.enabled requires manifest path and artifact_version")
+            if len(self.table_paths) not in (1, 2):
+                raise ValueError("table_paths must name one full packed file or two files (second = exact L14 slice)")
+        return self
 
 
 @config(config=ConfigDict(frozen=True))
@@ -898,6 +979,7 @@ class AscendConfig:
     ascend_fusion_config: AscendFusionConfig = dataclasses.field(default_factory=AscendFusionConfig)
     ascend_warmup_config: AscendWarmupConfig = dataclasses.field(default_factory=AscendWarmupConfig)
     eplb_config: EplbConfig = dataclasses.field(default_factory=EplbConfig)
+    engram_ssd: EngramSSDConfig = dataclasses.field(default_factory=EngramSSDConfig)
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
@@ -961,7 +1043,28 @@ class AscendConfig:
 
     # ---- derivations + cross-config downgrades/mutex ----
     # Business validation: invoked explicitly by init_ascend_config (NOT a
-    # pydantic after-validator). Preserves the original __init__ ordering —
+    # pydantic after-validator).
+    def _validate_engram_ssd_cross_config(self, vc, engram_config) -> list[str]:
+        """Collect unsupported SSD deployment settings before starting workers."""
+        from vllm_ascend.model_loader.engram_ssd_budget import shared_bank_rows
+        from vllm_ascend.model_loader.engram_ssd_prepare import validate_deployment
+
+        pc = vc.parallel_config
+        if self.shared_engram is not None:
+            return ["engram_ssd is incompatible with shared_engram"]
+        try:
+            _, _, columns = validate_deployment(vc, engram_config)
+        except ValueError as exc:
+            return [str(exc)]
+        if self.engram_ssd.layerwise_overlap and pc.tensor_parallel_size != 1:
+            return ["explicit Engram SSD layerwise_overlap requires TP=1; omit it for sharded TP lookup"]
+        peers = pc.data_parallel_size * pc.prefill_context_parallel_size
+        self.engram_ssd.io_cpus_for_rank(0, pc.tensor_parallel_size)
+        query, prefetch = shared_bank_rows(vc, columns, self.engram_ssd.prefill_lookahead)
+        # The worker checks its packed row type again after loading the manifest.
+        self.engram_ssd.shared_layout(264, participants=peers, rank_query_rows=query, prefetch_query_rows=prefetch)
+        return []
+
     def derive_and_validate(self, vllm_config: VllmConfig) -> AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
@@ -1002,6 +1105,7 @@ class AscendConfig:
         if (
             engram_config is not None
             and getattr(engram_config, "cpu_offload", False)
+            and not self.engram_ssd.enabled
             and not engram_config.dp_shared_memory
             and (vc.parallel_config.data_parallel_size > 1 or vc.parallel_config.prefill_context_parallel_size > 1)
         ):
@@ -1027,6 +1131,10 @@ class AscendConfig:
                 raise ValueError(
                     "force_eplb_peak_to_mean > 1 requires linear expert placement without EPLB or mix_placement"
                 )
+        if self.engram_ssd.enabled:
+            problems = self._validate_engram_ssd_cross_config(vc, engram_config)
+            if problems:
+                raise ValueError("engram_ssd configuration rejected: " + "; ".join(problems))
         if self.enable_force_eplb:
             logger.warning(
                 "enable_force_eplb replaces the real MoE router output with synthetic routing "

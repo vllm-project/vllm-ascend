@@ -477,3 +477,39 @@ keys match main. HY4's relocated kernels have new keys; first dispatch was
 recorded separately, but cache-empty compilation and full-model startup were
 not measured. No full-model accuracy or ITL result is attributed to this
 isolation step. Existing hardware and shape coverage limits still apply.
+
+## SSD FP8 tables on A5
+
+SSD tables and cache planes preserve the existing DDR lookup layouts:
+
+| Checkpoint codes | Cached codes | Cached scales | Packed row bytes |
+| --- | --- | --- | ---: |
+| INT8 | INT8[256] | FP32[8] | 288 |
+| FP8 E4M3 | FP8 E4M3[256] | E8M0[8] | 264 |
+
+A5 code and scale bytes are copied unchanged from the checkpoint. A3 retains
+its existing E8M0-to-FP32 scale expansion. Typed cache planes use the unmodified
+DDR UVA wrapper and kernel; no SSD-specific dequantization branch is needed.
+A single cache requires the same encoding across its Engram layers.
+
+FP8 artifacts use `engram-fp8-e8m0-aos264-v1` and a checkpoint-specific
+directory. Existing INT8 artifacts retain their format and reuse identity.
+Completed tables are reused after source identity and integrity checks.
+The earlier experimental FP8/FP32 layout is rejected and must be regenerated.
+FP8 model initialization requires `ENGRAM_MXFP8` hardware support.
+
+Packing and reuse tests: `tests/ut/model_loader/test_engram_ssd_fp8.py`.
+Real SSD fill/UVA and DDR regression tests:
+`tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_engram_ssd_lookup.py`.
+
+The SSD runtime owns the registered host code/scale planes and keeps a slot
+leased through the gather completion event. Before D2H it uses
+[Engram row packing](engram_pack.md) to prepare the lookup IDs.
+
+Run the SSD-to-UVA tests on a supported NPU:
+
+```bash
+python -m pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_engram_ssd_lookup.py
+```
+
+See the [eight-NPU service recipe](../../../../docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#engram-ssd-offload-on-a5).
