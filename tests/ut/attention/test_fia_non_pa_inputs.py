@@ -8,6 +8,7 @@ import pytest
 import torch
 
 import vllm_ascend.attention.attention_v1 as attn_module
+from vllm_ascend.ascend_config import CANNFlashAttnConfig
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackendImpl,
     AscendAttentionState,
@@ -155,6 +156,41 @@ def test_forward_non_pa_branches_receive_contiguous_kv(branch, contiguous, cross
         assert (kwargs[name].data_ptr() == original.data_ptr()) == contiguous
     assert result is output
     torch.testing.assert_close(output, torch.ones_like(query))
+
+
+@pytest.mark.parametrize("enable_decode,available", [(False, True), (True, True), (True, False)])
+def test_cann_fa_graph_dispatch_and_fallback(enable_decode, available):
+    config = CANNFlashAttnConfig(enabled=True, enable_prefill=False, enable_decode=enable_decode)
+    with (
+        patch.object(attn_module, "get_current_vllm_config", return_value=Mock(quant_config=None)),
+        patch.object(attn_module, "get_ascend_config", return_value=SimpleNamespace(cann_flash_attn_config=config)),
+        patch.object(attn_module, "needs_layer_aware_fia_graph_replay", return_value=False),
+        patch.object(attn_module, "kv_cache_dtype_str_to_dtype", return_value=torch.bfloat16),
+    ):
+        impl = AscendAttentionBackendImpl(2, 4, 0.5, 1, None, None, "auto", None, AttentionType.DECODER, None)
+
+    metadata = _make_metadata(AscendAttentionState.DecodeOnly)
+    query = torch.zeros(3, 2, 4, dtype=torch.bfloat16)
+    output = torch.empty_like(query)
+    with (
+        patch.object(attn_module, "_EXTRA_CTX", SimpleNamespace(capturing=True)),
+        patch.object(impl, "full_graph_fia", return_value=(torch.ones_like(query), 3)) as fia,
+        patch.dict("sys.modules", {"cann_ops_transformer": None}),
+    ):
+        if available:
+            # A disabled decode switch must leave the original graph path in control.
+            with patch.object(impl, "_forward_cann_fa_graph", return_value=query):
+                result = impl.forward_fused_infer_attention(query, query, query, metadata, output)
+        else:
+            result = impl.forward_fused_infer_attention(query, query, query, metadata, output)
+
+    if enable_decode and available:
+        assert result is query
+        fia.assert_not_called()
+    else:
+        assert result is output
+        torch.testing.assert_close(result, torch.ones_like(query))
+        fia.assert_called_once()
 
 
 @pytest.mark.parametrize("window,expected_mode,expected_tokens", [(None, 0, attn_module.SWA_INT_MAX), (3, 4, 2)])
