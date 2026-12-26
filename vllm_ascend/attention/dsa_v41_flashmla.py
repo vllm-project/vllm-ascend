@@ -160,6 +160,8 @@ def _prefill_workspace_config(vllm_config, config):
 
 
 def validate_flashmla_config(vllm_config, config):
+    if getattr(vllm_config, "lora_config", None) is not None:
+        raise NotImplementedError("DeepSeek-V4.1 LoRA does not yet support the FlashMLA attention backend on Atlas A5.")
     parallel = vllm_config.parallel_config
     if (
         not uses_a5_packed_cache()

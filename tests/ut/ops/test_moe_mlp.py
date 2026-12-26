@@ -6,12 +6,13 @@ import torch
 import torch_npu  # noqa: F401 -- registers torch.npu used by the module under test
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
+from tests.ut.lora.lora_test_utils import make_lora_ctx
 from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.dataclass.moe_quant import MoEQuantParams
 from vllm_ascend.ops.fused_moe.moe_mlp import _unified_apply_activation, apply_moe_mlp
-from vllm_ascend.ops.fused_moe.routed_experts import AscendUnquantizedFusedMoEMethod
+from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts, AscendUnquantizedFusedMoEMethod
 from vllm_ascend.quantization.methods.w4a8.w4a8 import AscendW4A8DynamicFusedMoEMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicFusedMoEMethod
 from vllm_ascend.quantization.methods.wna16.w4a16 import AscendW4A16FusedMoEMethod
@@ -532,7 +533,7 @@ class TestApplyMoeMlp(unittest.TestCase):
 
     def test_lora_branch_skips_quantized_mlp_without_active_lora(self):
         quant_method = self._quant_method(fused=True)
-        mlp_compute_input = _mlp_compute_input(
+        wrapped_input = _mlp_compute_input(
             quant=MoEQuantParams(quant_type=QuantType.W8A8),
             lora_context=SimpleNamespace(),
         )
@@ -540,12 +541,23 @@ class TestApplyMoeMlp(unittest.TestCase):
             patch("vllm_ascend.lora.fused_moe.has_lora", return_value=False),
             patch("vllm_ascend.lora.quant_moe.quant_apply_mlp_with_moe_lora") as mock_lora,
             patch(f"{MOE_MLP}.torch.npu.current_stream", MagicMock()),
+            patch(f"{MOE_MLP}.torch_npu.npu_swiglu", return_value="silu_out", create=True),
         ):
-            out, _ = apply_moe_mlp(mlp_compute_input, quant_method)
+            out, _ = apply_moe_mlp(wrapped_input, quant_method)
 
         self.assertEqual(out, "final_out")
         mock_lora.assert_not_called()
-        quant_method.apply_gmm1_act_quant.assert_called_once_with(mlp_compute_input)
+        quant_method.apply_gmm1_act_quant.assert_not_called()
+        quant_method.apply_gmm1.assert_called_once_with(wrapped_input)
+
+        unwrapped_input = _mlp_compute_input(
+            quant=MoEQuantParams(quant_type=QuantType.W8A8),
+            lora_context=None,
+        )
+        with patch(f"{MOE_MLP}.torch.npu.current_stream", MagicMock()):
+            out_unwrapped, _ = apply_moe_mlp(unwrapped_input, quant_method)
+        self.assertEqual(out_unwrapped, "final_out")
+        quant_method.apply_gmm1_act_quant.assert_called_once_with(unwrapped_input)
 
     def test_lora_branch_skips_unquant_mlp(self):
         quant_method = self._quant_method(fused=False)
@@ -560,6 +572,44 @@ class TestApplyMoeMlp(unittest.TestCase):
 
         self.assertEqual(out, "final_out")
         mock_lora.assert_not_called()
+
+    def test_lora_unfused_boundary_and_routed_exception_cleanup(self):
+        qm, exp = self._quant_method(fused=True), torch.ones(4, 8, dtype=torch.bfloat16)
+        qm.apply_gmm1.return_value, qm.apply_gmm2.return_value = torch.randn(4, 16, dtype=torch.bfloat16), exp
+        qm.apply_act_quant.return_value = (torch.ones(4, 8, dtype=torch.int8), torch.ones(4))
+        qp = MoEQuantParams(quant_type=QuantType.W4A8, is_per_channel_weight=True)
+        inp = _mlp_compute_input(
+            hidden_states=torch.randn(4, 8, dtype=torch.bfloat16),
+            quant=qp,
+            lora_context=make_lora_ctx(active={0}, ep_slots={0}),
+        )
+        with (
+            patch("vllm_ascend.lora.quant_moe.quant_apply_mlp_with_moe_lora") as m_lora,
+            patch(f"{MOE_MLP}.maybe_record_event", return_value="evt"),
+            patch(f"{MOE_MLP}.torch_npu.npu_swiglu", return_value=torch.randn(4, 8, dtype=torch.bfloat16), create=True),
+        ):
+            out, evt = apply_moe_mlp(inp, qm)
+        self.assertTrue(out is exp and evt == "evt")
+        m_lora.assert_not_called()
+        qm.apply_gmm1_act_quant.assert_not_called()
+        re_mod = AscendRoutedExperts.__new__(AscendRoutedExperts)
+        ctx_err = make_lora_ctx(active={0}, loaded={0}, split_lora_indices=torch.tensor([0]))
+        comm = SimpleNamespace(set_lora_context=MagicMock())
+        re_mod.layer_name, re_mod._ascend_moe_lora_context = "draft_l0", ctx_err
+        re_mod.quant_method = SimpleNamespace(set_lora_context=MagicMock())
+        extra = SimpleNamespace(draft_moe_comm_types={"draft_l0": MoECommType.ALLGATHER}, moe_comm_method=comm)
+        with (
+            patch.object(AscendRoutedExperts, "_forward_with_preselected_comm", side_effect=RuntimeError("boom")),
+            patch("vllm_ascend.ops.fused_moe.routed_experts._EXTRA_CTX", extra),
+            patch("vllm_ascend.lora.fused_moe._EXTRA_CTX", extra),
+            patch("vllm_ascend.ops.fused_moe.routed_experts.bind_draft_moe_layer") as m_bind,
+            self.assertRaisesRegex(RuntimeError, "boom"),
+        ):
+            re_mod.forward_impl(hidden_states=torch.zeros(1, 4), router_logits=torch.zeros(1, 2))
+        m_bind.assert_called_once_with("draft_l0")
+        self.assertFalse(hasattr(ctx_err, "split_lora_indices"))
+        re_mod.quant_method.set_lora_context.assert_called_once_with(None)
+        comm.set_lora_context.assert_called_once_with(None)
 
 
 class TestUnifiedApplyActivation(unittest.TestCase):

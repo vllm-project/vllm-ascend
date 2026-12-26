@@ -2,13 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
 import torch_npu
+from vllm.config import LoRAConfig
+from vllm.lora.layers.base import BaseLayerWithLoRA
 
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.ops.cv_linear import CVLinearWrapper
@@ -16,7 +18,9 @@ from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod, AscendW8A8MXFP8DynamicLinearMethod
 
 
-@pytest.mark.parametrize("case", ["mxfp8", "bf16", "main_bf16", "index_bf16", "other_shape", "unpacked", "gather"])
+@pytest.mark.parametrize(
+    "case", ["mxfp8", "lora", "bf16", "main_bf16", "index_bf16", "other_shape", "unpacked", "gather"]
+)
 def test_indexer_qw_selection(monkeypatch, case):
     from vllm_ascend.models.deepseek_v41 import indexer
 
@@ -33,6 +37,9 @@ def test_indexer_qw_selection(monkeypatch, case):
         SimpleNamespace(quant_method=None if case in ("bf16", "main_bf16") else mx, gather_output=case == "gather")
     )
     index_q = SimpleNamespace(quant_method=None if case in ("bf16", "index_bf16") else SimpleNamespace(quant_method=mx))
+    if case == "lora":
+        index_q.weight = torch.nn.Parameter(torch.zeros(1280, 4096), requires_grad=False)
+        index_q.weight_scale = torch.nn.Parameter(torch.zeros(40, 4096), requires_grad=False)
     weights_proj = SimpleNamespace(weight=torch.empty(0, dtype=torch.bfloat16))
     monkeypatch.setattr(indexer, "ReplicatedLinear", Mock(side_effect=[index_q, weights_proj]))
     monkeypatch.setattr(
@@ -41,12 +48,20 @@ def test_indexer_qw_selection(monkeypatch, case):
     monkeypatch.setattr(indexer, "register_indexer_warmup", Mock())
     monkeypatch.setattr(indexer._QUANTIZE_INDEXER_QUERY_KERNEL, "register_warmup", Mock())
     kernel = Mock()
-    module = SimpleNamespace(indexer_prologue_qw=kernel) if case == "mxfp8" else None
+    module = SimpleNamespace(indexer_prologue_qw=kernel) if case in ("mxfp8", "lora") else None
     monkeypatch.setitem(sys.modules, "ops.indexer_prologue_qw_vllm", module)
-
-    vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=16384))
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=16384),
+        lora_config=LoRAConfig(max_lora_rank=8, max_loras=1) if case == "lora" else None,
+    )
     layer = indexer.DeepseekV41Indexer(config, False, vllm_config, "indexer", 4, main_q_projection=main_q)
     assert layer.fused_prologue_qw is (kernel if case == "mxfp8" else None)
+    if case == "lora":
+        format_cast = Mock(side_effect=AssertionError("must not format-cast weights when LoRA is enabled"))
+        monkeypatch.setattr(torch_npu, "npu_format_cast", format_cast, raising=False)
+        layer.process_weights_after_loading()
+        assert index_q.weight.shape == (1280, 4096) and index_q.weight_scale.shape == (40, 4096)
+        format_cast.assert_not_called()
 
 
 def test_dsa_v41_custom_op_forwards_its_output_buffer(monkeypatch):
@@ -275,3 +290,80 @@ def test_preprocess_equivalence_and_stream_dependencies(
     store = trace.index(("main" if cache_on_main else "aux", "cache", "scatter"))
     assert (join < store) == cache_on_main
     assert join < trace.index(("main", "rope", "apply"))
+
+
+class _LoRAWrap(BaseLayerWithLoRA):
+    def __init__(self, base: torch.nn.Module, delta: float):
+        torch.nn.Module.__init__(self)
+        self.base_layer, self.delta = base, delta
+
+    def forward(self, value: torch.Tensor) -> torch.Tensor:
+        return self.base_layer(value) + self.delta
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+@pytest.mark.parametrize("target", ["wq_a", "wq_b", "wkv", "indexer.wq_b", "indexer.weights_proj", "none"])
+@torch.inference_mode()
+def test_fused_prologue_qw_respects_lora_in_preprocess_and_indexer(monkeypatch, overlap, target):
+    from vllm_ascend.models.deepseek_v41.indexer import DeepseekV41Indexer
+
+    noop = Mock()
+    rope = lambda v, c, s, partial_slice, **_: v[..., partial_slice[0] : partial_slice[1]].mul_(c).add_(s)
+    scatter = lambda cache, slots, vals: [cache[sl[0], sl[1]].copy_(v) for sl, v in zip(slots, vals)]
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: noop)
+    monkeypatch.setattr(torch.npu, "stream", lambda _s: nullcontext())
+    monkeypatch.setattr(dsa_v41, "dsv4_dsa_overlap_stream", lambda: noop)
+    monkeypatch.setattr(dsa_v41, "scatter_cache_sk", scatter)
+    monkeypatch.setattr(torch.ops._C_ascend, "inplace_partial_rotary_mul", rope, raising=False)
+    torch.manual_seed(11)
+    qa, qb, kv = torch.nn.Linear(8, 6, False), torch.nn.Linear(6, 8, False), torch.nn.Linear(8, 4, False)
+    iqb, iw = torch.nn.Linear(6, 8, False), torch.nn.Linear(8, 2, False)
+    iqb.weight_scale, cv_calls, fused_calls = torch.ones(8, 1), list[str](), list[torch.Tensor]()
+    wrap = lambda m, n, d: _LoRAWrap(m, d) if target == n else m
+
+    def _rec(lst, tag, val):
+        lst.append(tag)
+        return val
+
+    cv = lambda n, lin: SimpleNamespace(
+        _quant_method=None,
+        _has_communication=False,
+        quantize=lambda x: _rec(cv_calls, f"{n}.q", (x, torch.ones(x.shape[0], 1))),
+        matmul=lambda qx, _s, bias=None: _rec(cv_calls, f"{n}.m", lin(qx)),
+    )
+    idx = DeepseekV41Indexer.__new__(DeepseekV41Indexer)
+    torch.nn.Module.__init__(idx)
+    idx.__dict__.update({"n_heads": 2, "width": 4, "rope_width": 2, "weights_scale": 0.5, "packed_cache_ops": None})
+    idx.wq_b, idx.weights_proj = wrap(iqb, "indexer.wq_b", 5.0), wrap(iw, "indexer.weights_proj", 7.0)
+    fqw_out = lambda s: (torch.full((3, 2, 4), 11.0), torch.ones(3, 2, 4), torch.full((3, 2), float(s)))
+    idx.fused_prologue_qw = lambda hs, *a, softmax_scale, **k: _rec(fused_calls, hs, fqw_out(softmax_scale))  # type: ignore[method-assign]
+    kv_cache = torch.zeros(2, 3, 4)
+    cv_impl = SimpleNamespace(cv_wq_a=cv("qa", qa), cv_wq_b=cv("qb", qb), cv_wkv=cv("kv", kv))
+    dsa_a = SimpleNamespace(swa_cache_layer=SimpleNamespace(kv_cache=kv_cache), dsa_attn=SimpleNamespace(impl=cv_impl))
+    ad = {"wq_a": wrap(qa, "wq_a", 2.0), "wq_b": wrap(qb, "wq_b", 3.0), "wkv": wrap(kv, "wkv", 1.0)}
+    ad |= {"q_norm": lambda x: x, "kv_norm": lambda x: x, "head_dim": 4, "nope_head_dim": 2, "packed_cache_ops": None}
+    attn = SimpleNamespace(**ad, rotary_emb=SimpleNamespace(layername="layer"), indexer=idx, dsa_attn=dsa_a)
+    hs, cos, sin = torch.randn(3, 8), torch.full((3, 1, 1, 2), 2.0), torch.full((3, 1, 1, 2), 0.25)
+    sd = {"num_actual_tokens": 3, "global_metadata": None, "slot_mapping": torch.tensor([[0, 0], [0, 1], [0, 2]])}
+    sd |= {"flat_slot_mapping": torch.tensor([0, 1, 2]), "num_prefills": 1, "num_decodes": 0, "num_reqs": 1}
+    idx_m = SimpleNamespace(cache=SimpleNamespace(max_cache_seq_len=0))
+    meta = SimpleNamespace(swa=SimpleNamespace(**sd), indexer=idx_m, rope=lambda *a: (cos, sin))
+    impl = dsa_v41.AscendDSAV41Impl.__new__(dsa_v41.AscendDSAV41Impl)
+    impl.multistream_dsv4_dsa_overlap = overlap
+    impl.role = SimpleNamespace(is_kv_source=False, is_index_source=True, has_long_context=True)
+    assert impl._overlap_enabled(attn) is (overlap and target == "none")
+    q, prep = impl._preprocess(attn, hs, meta, meta)
+    assert prep is not None
+    if target == "none":
+        assert "qb.q" in cv_calls and "qb.m" in cv_calls and len(fused_calls) == 1 and prep.quantized_query is not None
+        return
+    assert not cv_calls and not fused_calls and prep.quantized_query is None and prep.query_scale is None
+    eqr = qa(hs) + (2.0 if target == "wq_a" else 0.0)
+    eq = (qb(eqr) + (3.0 if target == "wq_b" else 0.0)).unflatten(-1, (2, 4))
+    ekv = (kv(hs) + (1.0 if target == "wkv" else 0.0)).view(-1, 1, 4)
+    eiq = (iqb(eqr) + (5.0 if target == "indexer.wq_b" else 0.0)).unflatten(-1, (2, 4))
+    for t in (eq, ekv, eiq):
+        rope(t.unsqueeze(1), cos, sin, partial_slice=[2, 4])
+    ew = (iw(hs) + (7.0 if target == "indexer.weights_proj" else 0.0)).float() * 0.5
+    for got, ref in ((q, eq), (kv_cache[0], ekv.squeeze(1)), (prep.query, eiq), (prep.weights, ew)):
+        torch.testing.assert_close(got, ref)

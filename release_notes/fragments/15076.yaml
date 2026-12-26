@@ -1,0 +1,20 @@
+pr: 15076
+entries:
+  - category: feature
+    text: >-
+      Added LoRA support for DeepSeek-V4.1 language-model attention, shared-expert,
+      and routed-expert projections with `--enable-lora` under `data_parallel_size=1`
+      (TP and TP+EP, with `--additional-config '{"enable_fused_mc2":0}'` for EP),
+      covering per-channel W4A8 quantized MoE across `FULL_DECODE_ONLY` ACL graph
+      capture and `--enforce-eager`.
+    highlight: true
+    model: DeepSeek-V4.1-Flash
+    hardware: [A3]
+  - category: feature
+    text: >-
+      Extended Ascend MoE LoRA to support per-channel W4A8 dynamic quantization and
+      fused 3D MoE adapters (`--enable-mixed-moe-lora-format` with
+      `is_3d_lora_weight: true`). Under `data_parallel_size > 1`, attention and
+      shared-expert LoRA adapters can now run on MoE models while adapters
+      containing routed-expert weights are rejected at load time.
+    hardware: [A3]

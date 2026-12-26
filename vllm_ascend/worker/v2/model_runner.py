@@ -339,10 +339,12 @@ class NPUModelRunner(GPUModelRunner):
         return AscendPCPManager
 
     def load_lora_model(self, model: torch.nn.Module, vllm_config: VllmConfig, device: torch.device) -> torch.nn.Module:
-        from vllm_ascend.lora.utils import finalize_mla_lora
+        from vllm_ascend.lora.utils import finalize_mla_lora, install_dp_moe_lora_load_guard, prepare_model_for_lora
 
+        prepare_model_for_lora(model)
         model = super().load_lora_model(model, vllm_config, device)
         finalize_mla_lora(model, pp_group=get_pp_group() if self.use_pp else None)
+        install_dp_moe_lora_load_guard(self.lora_manager)
         return model
 
     def load_model(self, load_dummy_weights: bool = False, *args, **kwargs) -> None:

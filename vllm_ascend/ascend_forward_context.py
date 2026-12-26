@@ -505,16 +505,18 @@ def select_moe_comm_method(
     mc2_tokens_capacity = get_standard_mc2_capacity(vllm_config.parallel_config.tensor_parallel_size)
     moe_comm_policy = get_current_hardware_profile().moe_comm_policy
     lora_config = getattr(vllm_config, "lora_config", None)
-    if not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size == 1:
-        moe_comm_type = MoECommType.ALLGATHER
-    elif lora_config is not None:
-        # vLLM 0.34 and draft multi-step decode pass NONE while recording
-        # FULL graphs. Only the recording stream captures AlltoAllV's host wait.
-        full_graph = cudagraph_runtime_mode == CUDAGraphMode.FULL or (
-            cudagraph_runtime_mode == CUDAGraphMode.NONE and torch.npu.is_current_stream_capturing()
+    ep_size = get_ep_group().world_size if vllm_config.parallel_config.enable_expert_parallel else 1
+    lora_comm_type = None
+    if lora_config is not None and ep_size > 1:
+        from vllm_ascend.lora.fused_moe import select_lora_moe_comm_method
+
+        lora_comm_type = select_lora_moe_comm_method(
+            vllm_config, ep_size, cudagraph_runtime_mode=cudagraph_runtime_mode, is_draft_model=is_draft_model
         )
-        # MC2 and FusedMC2 lack the routed expert LoRA hooks.
-        moe_comm_type = MoECommType.ALLGATHER if full_graph else MoECommType.ALLTOALL
+    if ep_size == 1:
+        moe_comm_type = MoECommType.ALLGATHER
+    elif lora_comm_type is not None:
+        moe_comm_type = lora_comm_type
     elif moe_comm_policy is MoECommPolicy.ALLGATHER:
         moe_comm_type = MoECommType.ALLGATHER
     else:
