@@ -207,7 +207,7 @@ Before starting:
 
     This W4A8C8 colocated deployment uses one A3 physical card (two visible dies `0,1`) with TP2 × PP1 × DP1 and expert parallelism, a maximum context length of 1048576 tokens, up to 8 active sequences (smoke-tested up to 64), and 4096 batched tokens. Set `local_ip` to the serving host IP and `nic_name` to its network interface.
 
-    **Validated scope note:** This profile binds the HTTP endpoint to `127.0.0.1:18440` and sets `--limit-mm-per-prompt '{"image":{"count":1,"width":448,"height":448},"video":0}'` (validated for text and single `448×448` image inputs per prompt with video input disabled).
+    **Validated scope note:** This profile binds the HTTP endpoint to `0.0.0.0:18440`; check from the serving host via `127.0.0.1:18440`, or replace `127.0.0.1` with the serving host IP from another machine. The profile also sets `--limit-mm-per-prompt '{"image":{"count":1,"width":448,"height":448},"video":0}'` (validated for text and single `448×448` image inputs per prompt with video input disabled).
 
     ```bash
     local_ip="<LOCAL_SERVICE_IP>"
