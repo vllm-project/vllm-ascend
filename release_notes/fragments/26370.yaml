@@ -1,0 +1,9 @@
+pr: 26370
+entries:
+  - category: performance
+    text: >-
+      Qwen VL users running EPD on Ascend A3 can set
+      `VLLM_MEDIA_CONNECTOR=ascend_epd_png` on the encoder to reduce CPU
+      preprocessing for eligible RGB and opaque RGBA PNGs. With OpenCV
+      available, the encoder reuses decoded channel data and avoids an
+      extra copy for single images. This option is off by default.
