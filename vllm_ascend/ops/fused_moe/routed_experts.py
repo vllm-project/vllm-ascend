@@ -410,6 +410,10 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         self.router: FusedMoERouter | None = None
         ascend_config = get_ascend_config()
         vllm_config = get_current_vllm_config()
+        # The collective protocol must not depend on which ranks have active adapters.
+        self._allow_mxfp4_dp_quant = getattr(
+            vllm_config, "lora_config", None
+        ) is None and get_current_hardware_profile().supports(HardwareCapability.MOE_MXFP4_DP_PREQUANT)
         self.n_shared_experts = n_shared_experts
         self.mix_placement = getattr(ascend_config, "mix_placement", False)
         self.enable_npugraph_ex_static_kernel = ascend_config.ascend_compilation_config.enable_static_kernel
@@ -590,6 +594,15 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         ids.record_stream(main)
         return weights, ids, topk_done
 
+    def _can_quantize_before_dp(self) -> bool:
+        # Custom routers can read floating-point activations before dispatch.
+        return (
+            self._allow_mxfp4_dp_quant
+            and not self.apply_router_weight_on_input
+            and type(self.router) in (AscendFusedTopKRouter, AscendGroupedTopKRouter)
+            and getattr(self.router, "custom_routing_function", None) is None
+        )
+
     def _can_route_on_owner(self, moe_comm_method, enable_force_load_balance: bool) -> bool:
         return (
             self.quant_type == QuantType.W4A8
@@ -685,6 +698,11 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         num_source_tokens = hidden_states.shape[0]
         prepare_quant_type = self.quant_type
         if (
+            prepare_quant_type == QuantType.W4A4MXFP
+            and isinstance(moe_comm_method, AllGatherCommImpl)
+            and not self.moe_config.is_sequence_parallel
+            and not self._can_quantize_before_dp()
+        ) or (
             prepare_quant_type in (QuantType.W8A8, QuantType.W8A8MXFP)
             and isinstance(moe_comm_method, AllGatherCommImpl)
             and self.moe_config.pcp_size > 1

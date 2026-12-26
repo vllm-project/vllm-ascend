@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 import torch
 import torch.nn as nn
+from vllm.config import set_current_vllm_config
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.linear import RowParallelLinear
 
@@ -337,8 +338,14 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
         mlp_compute_input.group_list_type = 0
 
         # The shared activation quantizer resolves torch_npu in the base module.
-        with patch("vllm_ascend.quantization.methods.base.torch_npu", mock_npu):
+        with (
+            set_current_vllm_config(create_mock_vllm_config()),
+            patch("vllm_ascend.quantization.methods.base.torch_npu", mock_npu),
+        ):
             self.scheme.apply_gmm1(mlp_compute_input)
+        self.assertEqual(
+            mock_npu.npu_dynamic_mx_quant.call_args.kwargs["scale_alg"], DynamicMXQuantScaleAlg.MAX_EXPONENT
+        )
 
         kwargs = mock_npu.npu_grouped_matmul.call_args.kwargs
         self.assertEqual(kwargs["x_dtype"], mock_npu.float4_e2m1fn_x2)

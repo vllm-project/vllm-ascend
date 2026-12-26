@@ -1,0 +1,5 @@
+pr: 23517
+entries:
+  - category: performance
+    text: Ascend A5 deployments running W4A4 MXFP4 MoE with DP greater than one, PCP equal to one and sequence parallelism disabled can reduce AllGather traffic for large batches by sending packed FP4 activations and block scales in place of BF16 activations.
+    hardware: [A5]
