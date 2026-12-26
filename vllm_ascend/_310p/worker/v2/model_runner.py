@@ -171,6 +171,7 @@ class NPUModelRunner310V2(NPUModelRunner):
         self._spec_dummy_capture = False
         # Populated in initialize_kv_cache; also set here so UT can call
         # ``_allocate_kv_cache_tensors`` without going through that path.
+        self._qsa_index_copy: list[torch.Tensor] = []
         self._attn_kv_copy_params: list[tuple[torch.Tensor, torch.Tensor, int]] = []
         self._attn_kv_storage_ptrs: set[int] = set()
 
@@ -803,6 +804,12 @@ class NPUModelRunner310V2(NPUModelRunner):
                 k_cache[dst_start:dst_end].copy_(k_cache[src_start:src_end])
                 v_cache[dst_start:dst_end].copy_(v_cache[src_start:src_end])
 
+        # Compressed QSA pages are single ND tensors. Raw circular pages
+        # are private to the request and never participate in prefix reuse.
+        for page in getattr(self, "_qsa_index_copy", ()):
+            for src, dst in indices_np:
+                page[int(dst)].copy_(page[int(src)])
+
         # Mamba layers store a list[Tensor] per layer (conv/ssm views). Upstream
         # copy_kv_cache_blocks_inplace expects Iterable[Tensor], not nested lists.
         mamba_tensors: list[torch.Tensor] = []
@@ -907,6 +914,7 @@ class NPUModelRunner310V2(NPUModelRunner):
             )
         shared_layers = get_shared_kv_cache_layers(self.vllm_config)
         self._attn_kv_copy_params = []
+        self._qsa_index_copy = []
         self._attn_kv_storage_ptrs = set()
         allocation_context = kv_cache_allocation_context or nullcontext()
         with allocation_context:
@@ -992,6 +1000,8 @@ class NPUModelRunner310V2(NPUModelRunner):
         # UT fixtures may construct via ``object.__new__`` without ``__init__``.
         if not hasattr(self, "_attn_kv_copy_params"):
             self._attn_kv_copy_params = []
+        if not hasattr(self, "_qsa_index_copy"):
+            self._qsa_index_copy = []
         if not hasattr(self, "_attn_kv_storage_ptrs"):
             self._attn_kv_storage_ptrs = set()
         layer_specs: dict[str, KVCacheSpec] = {}
@@ -1062,11 +1072,14 @@ class NPUModelRunner310V2(NPUModelRunner):
                             kv_caches[name] = tuple(
                                 torch.empty(shape, dtype=kv_cache_spec.dtype, device=self.device) for _ in range(2)
                             )
+                            self._attn_kv_copy_params.append((*kv_caches[name], 1))
                         continue
                     if backend.get_name().startswith("QWEN4_EXP_QSA"):
                         shape = (num_blocks, 1, kv_cache_spec.num_states, kv_cache_spec.head_size)
                         for name in cache_layer_names:
                             kv_caches[name] = torch.empty(shape, dtype=kv_cache_spec.dtype, device=self.device)
+                            if name.endswith(".indexer.compressed_key_cache"):
+                                self._qsa_index_copy.append(kv_caches[name])
                         continue
                     if not issubclass(backend, AscendAttentionBackend310):
                         raise TypeError(f"310P selected unexpected attention backend {backend}.")

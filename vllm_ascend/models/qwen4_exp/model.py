@@ -199,6 +199,15 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         # The host metadata builder can prepare the first block-table column
         # once per step.  Opt every Qwen4Exp GDN layer into that shared vector
         # instead of slicing/copying it again in every CausalConv1d call.
+        if use_qwen4_compatibility_backend():
+            from vllm_ascend._310p.fused_moe.grouped_topk_router import AscendGroupedTopKRouter310
+
+            for layer in model_layers:
+                experts = getattr(getattr(layer, "mlp", None), "experts", None)
+                router = getattr(experts, "router", None)
+                if isinstance(router, AscendGroupedTopKRouter310):
+                    router.stable_softmax_routing = True
+
         for layer in model_layers:
             if hasattr(layer, "linear_attn"):
                 layer.linear_attn.use_contiguous_conv_indices = True

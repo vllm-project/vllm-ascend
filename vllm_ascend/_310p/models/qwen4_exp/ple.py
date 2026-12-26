@@ -460,11 +460,14 @@ def prepare_ple_graph_inputs(metadata, batch, buffers, query_len, capture, paddi
         scheduled = batch.num_scheduled_tokens[: batch.num_reqs]
         if len(scheduled) != batch.num_reqs or np.any(np.asarray(scheduled) != tokens // rows):
             raise ValueError("310P Qwen4 Decode ACLGraph requires uniform query widths")
-    ple_inputs = tuple(t[:rows] for t in buffers)
-    conv_slot, initial, accepted_offset = ple_inputs
-    for item in metadata.values():
+    for name, item in metadata.items():
         if not isinstance(item, PleShortConvAttentionMetadata):
             continue
+        # Multiple PLE groups can have different physical pages. Keep the
+        # backing stable per layer across capture and replay, independent of order.
+        local = buffers[name] if isinstance(buffers, dict) else buffers
+        ple_inputs = tuple(t[:rows] for t in local)
+        conv_slot, initial, accepted_offset = ple_inputs
         conv_slot.zero_()
         initial.zero_()
         accepted_offset.zero_()

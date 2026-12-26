@@ -36,7 +36,9 @@ GIB = 1 << 30
 class PLECheckpoint:
     """One immutable BF16 PLE table described by the checkpoint index."""
 
-    def __init__(self, model):
+    _checkpoint_dtype = "BF16"
+
+    def __init__(self, model, *, local_layer_idx: int | None = None):
         root = Path(model)
         index_path = ple_checkpoint_index(root)
         if index_path is None:
@@ -48,6 +50,11 @@ class PLECheckpoint:
             for key, filename in index.items()
             if (m := pattern.fullmatch(key))
         ]
+        if local_layer_idx is not None:
+            # Runtime prefixes can omit the checkpoint's model namespace.
+            # Keep the layer boundary so layer 1 cannot match layer 11.
+            suffix = f".layers.{local_layer_idx}.ple.ple_embedding.ngram_embedding"
+            matches = [item for item in matches if item[0].endswith(suffix)]
         prefixes = {item[0] for item in matches}
         if len(prefixes) != 1:
             raise ValueError("shared PLE requires exactly one checkpoint table")
@@ -55,7 +62,10 @@ class PLECheckpoint:
         config = json.loads((root / "config.json").read_text())
         config = config.get("text_config", config)
         parts = config["split_ngram_parts"]
-        if len(config.get("ple_layer_ids", ())) != 1 or not isinstance(parts, int) or parts <= 0:
+        layer_ids = config.get("ple_layer_ids", ())
+        if local_layer_idx is not None and local_layer_idx + 1 not in layer_ids:
+            raise ValueError(f"PLE layer {local_layer_idx} is absent from the one-based ple_layer_ids")
+        if (local_layer_idx is None and len(layer_ids) != 1) or not isinstance(parts, int) or parts <= 0:
             raise ValueError("shared PLE requires exactly one PLE layer and positive shard count")
         matches.sort(key=lambda item: item[1])
         if [item[1] for item in matches] != list(range(parts)):
@@ -69,8 +79,8 @@ class PLECheckpoint:
             with safe_open(path, framework="pt", device="cpu") as handle:
                 tensor = handle.get_slice(key)
                 shape = tensor.get_shape()
-                if len(shape) != 2 or shape[0] <= 0 or shape[1] <= 0 or tensor.get_dtype() != "BF16":
-                    raise ValueError(f"Unsupported BF16 PLE shard {key}")
+                if len(shape) != 2 or shape[0] <= 0 or shape[1] <= 0 or tensor.get_dtype() != self._checkpoint_dtype:
+                    raise ValueError(f"Unsupported {self._checkpoint_dtype} PLE shard {key}")
                 if not self.width:
                     self.width, first_rows = shape[1], shape[0]
                 if shape[1] != self.width or (

@@ -225,8 +225,8 @@ class Ascend310PMambaHybridModelState(_Ascend310PModelStateMixin, AscendMambaHyb
         self._num_accepted_tokens_cpu[req_index] = 1
         if not self.mamba_prefix_caching:
             return
-        # b2f685834a uses cache_config.block_size as the align page size.
-        block_size = self.cache_config.block_size
+        # Draft cache groups can lower block_size without changing the Mamba page width.
+        block_size = getattr(self.cache_config, "mamba_block_size", None) or self.cache_config.block_size
         self._mamba_state_idx_cpu[req_index] = (new_req_data.num_computed_tokens - 1) // block_size
 
     def _ensure_mamba_copy_funcs_cpu(self, kv_cache_config: KVCacheConfig) -> None:

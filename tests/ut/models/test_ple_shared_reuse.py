@@ -509,3 +509,101 @@ def test_shared_quantized_ple_rejected_before_registering_owner(monkeypatch):
             embedding_method=AscendPLEQuantizedEmbeddingMethod(mxfp8=False), params_dtype=torch.bfloat16
         )
     register.assert_not_called()
+
+
+def test_310p_ple_local_tables_are_isolated_by_layer(checkpoint):
+    from vllm_ascend._310p.models.qwen4_exp.ple_embedding import PLECheckpoint310
+
+    root, data = checkpoint
+    index = root / "model.safetensors.index.json"
+    mapping = json.loads(index.read_text())["weight_map"]
+    other = -data
+    for i, shard in enumerate((other[:3], other[3:])):
+        key = f"model.language_model.layers.11.ple.ple_embedding.ngram_embedding.shard_{i}.weight"
+        filename = f"other-{i}.safetensors"
+        save_file({key: shard.contiguous()}, str(root / filename))
+        mapping[key] = filename
+    index.write_text(json.dumps({"weight_map": mapping}))
+    (root / "config.json").write_text(json.dumps({"ple_layer_ids": [2, 12], "split_ngram_parts": 2}))
+    with pytest.raises(ValueError, match="exactly one"):
+        ple.PLECheckpoint(root)
+    first = PLECheckpoint310(root, prefix="layers.1.ple.ple_embedding.ngram_embedding")
+    second = PLECheckpoint310(root, prefix="model.layers.11.ple.ple_embedding.ngram_embedding")
+    assert first.weight_names.isdisjoint(second.weight_names)
+    assert first.weight_names | second.weight_names == set(mapping)
+    assert first.identity != second.identity
+    ids = torch.tensor([4, 0, 3, 1])
+    for table, expected in [(first, data), (second, other)]:
+        assert torch.equal(table.lookup_cpu(ids, 0, 5, data.dtype), expected[ids])
+    (root / "config.json").write_text(json.dumps({"ple_layer_ids": [2], "split_ngram_parts": 2}))
+    with pytest.raises(ValueError, match="one-based"):
+        PLECheckpoint310(root, prefix="layers.11.ple.ple_embedding.ngram_embedding")
+
+
+@pytest.mark.parametrize("mxfp8", [False, True])
+@pytest.mark.parametrize("defect", ["none", "missing", "dtype", "shape"])
+def test_310p_ple_quantized_shards(tmp_path, mxfp8, defect, monkeypatch):
+    from vllm_ascend._310p.models.qwen4_exp.ple_embedding import QuantizedPLECheckpoint310
+    from vllm_ascend.models.qwen4_exp.ple_quant import AscendPLEQuantizedEmbeddingMethod
+
+    method = AscendPLEQuantizedEmbeddingMethod(mxfp8=mxfp8)
+    prefix = "model.layers.1.ple.ple_embedding.ngram_embedding"
+    codes = (torch.arange(320).reshape(5, 64) % 17 - 8).to(method.weight_dtype)
+    scales = torch.arange(10).reshape(5, 2) % 5
+    scales = (scales + 125).byte() if mxfp8 else (scales + 1).float() / 8
+    mapping = {}
+    for i, span in enumerate([slice(0, 3), slice(3, 5)]):
+        for suffix, source in [(".weight", codes), (method.scale_suffix, scales)]:
+            tensor = source[span]
+            key = f"{prefix}.shard_{i}{suffix}"
+            if i == 1 and suffix == method.scale_suffix:
+                if defect == "missing":
+                    continue
+                if defect == "dtype":
+                    tensor = tensor.half()
+                if defect == "shape":
+                    tensor = tensor[:1]
+            mapping[key] = f"{key}.safetensors"
+            save_file({key: tensor}, str(tmp_path / mapping[key]))
+    (tmp_path / "config.json").write_text(json.dumps({"ple_layer_ids": [2], "split_ngram_parts": 2}))
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": mapping}))
+    if defect != "none":
+        with pytest.raises(ValueError, match="PLE scale shard"):
+            QuantizedPLECheckpoint310(tmp_path, prefix=prefix, method=method)
+        return
+    reader = QuantizedPLECheckpoint310(tmp_path, prefix=prefix, method=method)
+    assert reader.weight_names == set(mapping)
+    ids = torch.tensor([[4, 1, 0, 3], [2, 1, -1, 5]])
+    factor = 2.0 ** (scales.float() - 127) if mxfp8 else scales
+    reference = codes.float() * factor.repeat_interleave(32, dim=1)
+    for start, end in [(0, 5), (1, 4), (5, 5)]:
+        expected = torch.zeros(2, 4, 64)
+        live = (ids >= start) & (ids < end)
+        expected[live] = reference[ids[live]]
+        actual = reader.lookup_cpu(ids, start, end, torch.float16)
+        torch.testing.assert_close(actual, expected.half(), rtol=0, atol=0)
+
+    from vllm.models.qwen4_exp.common import ngram_embedding
+
+    from vllm_ascend._310p.models.qwen4_exp import ple_embedding as local
+    from vllm_ascend.models.qwen4_exp.ple_quant import load_ple_quantized_weights
+
+    group = SimpleNamespace(rank_in_group=0, world_size=1)
+    monkeypatch.setattr(ngram_embedding, "get_etp_group", lambda: group)
+    monkeypatch.setattr(ngram_embedding, "get_tp_group", lambda: group)
+    config = SimpleNamespace(model_config=SimpleNamespace(model=str(tmp_path)), additional_config={})
+    monkeypatch.setattr(local, "get_current_vllm_config", lambda: config)
+    layer = local.Ascend310PPLEHostEmbedding(
+        5, 64, params_dtype=torch.float16, padding_size=1, prefix=prefix, embedding_method=method
+    )
+    assert layer.weight.is_meta and layer.weight_scale.is_meta
+    assert layer.ple_external_checkpoint_names == set(mapping)
+    owner = SimpleNamespace(ngram_embedding=layer)
+    assert load_ple_quantized_weights(owner, iter(()), lambda _, rest: set(rest)) == set()
+    method.process_weights_after_loading(layer)
+    layer.init_310p_graph_rows(2, 4, torch.device("cpu"))
+    layer.stage_310p_graph_rows(ids)
+    assert torch.equal(layer.graph_rows_310p[0], reference[ids[0]].half())
+    layer.close_host_offload()
+    with pytest.raises(RuntimeError, match="closed"):
+        layer.lookup_host_rows(ids)

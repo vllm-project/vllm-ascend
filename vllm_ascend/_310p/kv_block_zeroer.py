@@ -119,7 +119,14 @@ class AscendKVBlockZeroer310(KVBlockZeroer):
                 if layer_name in runner_only_attn_layers:
                     continue
                 kv_tuple = static_forward_context[layer_name].kv_cache
-                assert len(kv_tuple) == 2, "K and V are not stored separately"
+                if isinstance(kv_tuple, torch.Tensor) and group.backend.get_name().startswith("QWEN4_EXP_QSA"):
+                    # The raw ring and compressed index each occupy a single
+                    # page-major tensor. Never iterate its block dimension.
+                    if kv_tuple.ndim != 4 or ratio != 1:
+                        raise ValueError("310P QSA index zeroing requires one 4D tensor with logical pages")
+                    kv_tuple = (kv_tuple,)
+                else:
+                    assert len(kv_tuple) == 2, "K and V are not stored separately"
                 for kv in kv_tuple:
                     dp = kv.data_ptr()
                     if dp in seen_ptrs:

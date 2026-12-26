@@ -67,11 +67,11 @@ def configure_paged_qsa(self, vllm_config):
     # for the requested context. The Torch path uses the local head counts.
     parallel = vllm_config.parallel_config
     single_replica_and_stage = parallel.data_parallel_size == parallel.pipeline_parallel_size == 1
-    supported_spec = speculative is None or (speculative.method == "mtp" and speculative.num_speculative_tokens == 1)
-    if exceeds_budget and (
-        vllm_config.model_config.dtype != torch.float16 or speculative is not None or not single_replica_and_stage
-    ):
-        raise ValueError("310P long QSA requires FP16, DP1, PP1, and MTP disabled.")
+    supported_spec = speculative is None or (
+        speculative.method == "mtp" and 1 <= speculative.num_speculative_tokens <= 3
+    )
+    if exceeds_budget and (vllm_config.model_config.dtype != torch.float16 or not single_replica_and_stage):
+        raise ValueError("310P long QSA requires FP16, DP1 and PP1.")
     from vllm.config.compilation import CUDAGraphMode
 
     graph_decode = (
@@ -83,13 +83,9 @@ def configure_paged_qsa(self, vllm_config):
         or parallel.decode_context_parallel_size != 1
         or not supported_spec
         or (not vllm_config.model_config.enforce_eager and not graph_decode)
-        or vllm_config.cache_config.enable_prefix_caching
         or vllm_config.kv_transfer_config is not None
     ):
-        raise ValueError(
-            "310P Qwen4 requires local KV without prefix cache. Long QSA requires MTP disabled. "
-            "Use FULL_DECODE_ONLY without MTP or with one MTP draft token."
-        )
+        raise ValueError("310P Qwen4 requires local KV. Use eager or FULL_DECODE_ONLY with at most three MTP drafts.")
 
 
 def run_paged_qsa(self, hidden_states, positions, query, key, value, output, metadata, main_metadata, side_metadata):

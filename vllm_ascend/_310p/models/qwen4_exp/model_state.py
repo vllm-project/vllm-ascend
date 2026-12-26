@@ -37,7 +37,8 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
         self._visible_kv = None
         self._uses_sparse_qsa_graph = self._use_native_qsa_decode or vllm_config.model_config.max_model_len > budget
         self._qsa_compress_ratio = vllm_config.model_config.hf_text_config.indexer_compress_ratio
-        self._graph_ple = (
+        self._graph_ple = {}
+        self._ple_template = (
             torch.zeros(max_requests, device=device, dtype=torch.int64),
             torch.zeros(max_requests, device=device, dtype=torch.bool),
             torch.zeros(max_requests, device=device, dtype=torch.int64),
@@ -65,6 +66,17 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
     def uses_captured_rotary_inputs(self):
         return self._native_decode_cache is not None
 
+    def add_request(self, req_index, new_req_data):
+        # Raw index keys are request-private. A cache hit must never need
+        # tokens from an incomplete group stored in another request's ring.
+        if self.mamba_prefix_caching:
+            hit = new_req_data.num_computed_tokens
+            text = self.vllm_config.model_config.hf_text_config
+            width = getattr(self.cache_config, "mamba_block_size", None) or self.cache_config.block_size
+            if hit % width or hit % text.indexer_compress_ratio:
+                raise ValueError("310P Qwen4 prefix hits must align to the cache block and compression group")
+        super().add_request(req_index, new_req_data)
+
     def preprocess_state(self, input_batch, block_tables, kv_cache_config, num_computed_tokens):
         super().preprocess_state(input_batch, block_tables, kv_cache_config, num_computed_tokens)
         if not self.vllm_config.num_speculative_tokens:
@@ -78,10 +90,10 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
 
         assert input_batch.block_tables_np is not None
         layers = self.vllm_config.compilation_config.static_forward_context
-        # All GDN layers in a cache group use the same physical slots. MTP1
-        # advances the convolution window by exactly one token on acceptance.
-        if np.any(offsets[rows] != 1):
-            raise ValueError("310P Qwen4 GDN state commit requires one accepted draft token")
+        # All GDN layers in a cache group use the same physical slots. Each row
+        # can accept a different prefix of the speculative window.
+        if np.any(offsets[rows] > self.vllm_config.num_speculative_tokens):
+            raise ValueError("310P Qwen4 GDN state commit exceeds the draft capacity")
         columns = self._mamba_state_idx_cpu[request_indices[rows]] if self.mamba_prefix_caching else 0
         for group, host_table in zip(kv_cache_config.kv_cache_groups, input_batch.block_tables_np, strict=True):
             slots = None
@@ -100,7 +112,10 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
                 base, accepted = slots.unbind()
                 # Gather before writing to avoid overlapping rolling windows.
                 windows = conv_state.index_select(0, base)
-                windows[:, :history].copy_(windows[:, 1 : history + 1].clone())
+                shifts = torch.as_tensor(offsets[rows], device=windows.device, dtype=torch.long)
+                positions = shifts[:, None] + torch.arange(history, device=windows.device)
+                indices = positions.unsqueeze(-1).expand(-1, -1, windows.shape[-1])
+                windows[:, :history].copy_(windows.gather(1, indices))
                 conv_state.index_copy_(0, base, windows)
                 ssm_state.index_copy_(0, base, ssm_state.index_select(0, accepted))
 
@@ -182,4 +197,10 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
             metadata[layer.layer_name].qsa_310_decode_inputs = inputs
         if active:
             padding_base = getattr(self, "_padding_base", None)
+            if isinstance(self._graph_ple, dict):
+                from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionMetadata
+
+                for name, item in metadata.items():
+                    if isinstance(item, PleShortConvAttentionMetadata) and name not in self._graph_ple:
+                        self._graph_ple[name] = tuple(torch.zeros_like(t) for t in self._ple_template)
             prepare_ple_graph_inputs(metadata, batch, self._graph_ple, self._graph_query_len, capture, padding_base)

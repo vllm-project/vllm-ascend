@@ -1094,3 +1094,18 @@ def test_qsa_padding_allocates_private_pages_for_all_writers():
     assert caches[names[1]].shape[0] == caches[names[2]].shape[0] == 13
     assert caches[names[3]][0].shape[0] == 13
     assert caches[names[4]][0].shape[0] == 10
+
+
+def test_qsa_cow_preserves_private_and_unrelated_pages():
+    runner = object.__new__(NPUModelRunner310V2)
+    pages = [torch.arange(48).reshape(6, 1, 4, 2) + offset for offset in range(4)]
+    key, value, index, raw = pages
+    runner._attn_kv_copy_params = [(key, value, 1)]
+    runner._qsa_index_copy = [index]
+    runner.kv_caches = [(key, value), index, raw]
+    before = [t.clone() for t in pages]
+    runner._copy_kv_cache_blocks_310p([SimpleNamespace(src_block_id=1, dst_block_id=i) for i in (3, 5)])
+    for old, current in zip(before, pages, strict=True):
+        if current is not raw:
+            old[[3, 5]] = old[1].clone()
+        assert torch.equal(current, old)

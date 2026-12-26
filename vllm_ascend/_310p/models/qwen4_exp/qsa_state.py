@@ -108,7 +108,7 @@ class QSAPageState:
             return
         # Native LI needs a full TopK extent even for short contexts.
         max_len = max(max_len, budget)
-        if getattr(self, "_graph_query_len", 1) != 1:
+        if self._use_native_qsa_decode and getattr(self, "_graph_query_len", 1) != 1:
             raise ValueError("310P long QSA graph requires one query per request")
         if self._use_native_qsa_decode and max_len > MAX_NATIVE_CONTEXT:
             raise ValueError("310P native QSA context exceeds 65537 tokens")
@@ -336,6 +336,7 @@ class QSAPageState:
                     self._qsa_compress_ratio,
                     self._compact_main_pages,
                     self._group_page_size is not None,
+                    multi_query=live > batch.num_reqs,
                 )
         return QSADecodeBatch(
             tuple(

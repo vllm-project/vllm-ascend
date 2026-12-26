@@ -88,7 +88,9 @@ class DecodeSnapshot:
         )
 
 
-def stage_device_rows(rows, layer, metadata, main_cols, group_cols, ratio, compact_main, compact_groups):
+def stage_device_rows(
+    rows, layer, metadata, main_cols, group_cols, ratio, compact_main, compact_groups, *, multi_query=False
+):
     """Build graph addresses from device metadata when host tables are unavailable."""
     main = metadata[layer.layer_name]
     side = metadata[layer.indexer.raw_key_cache.prefix]
@@ -103,10 +105,20 @@ def stage_device_rows(rows, layer, metadata, main_cols, group_cols, ratio, compa
             return table.index_select(0, cols)
         return table.index_select(0, cols // width) * width + cols % width
 
+    # Verification rows are token-major, while all three page tables are
+    # request-major. Keep the logical position and write slot per token.
+    main_table = main.block_table
+    raw_table = side.block_table
+    if multi_query:
+        req = side.token_to_req[: len(rows)].long()
+        main_table = main_table.index_select(0, req)
+        raw_table = raw_table.index_select(0, req)
+        compressed_table = compressed_table.index_select(0, req)
+
     for row, (pos, raw_page, main_slot, kv_rows, group_rows) in enumerate(rows):
         pos.copy_(side.logical_positions[row : row + 1])
-        raw_page.copy_(side.block_table[row, :1])
+        raw_page.copy_(raw_table[row, :1])
         main_slot.copy_(main.slot_mapping[row : row + 1])
-        kv_rows.copy_(addresses(main.block_table[row], main_cols, pos, page, compact_main))
+        kv_rows.copy_(addresses(main_table[row], main_cols, pos, page, compact_main))
         last_group = ((pos + 1) // ratio - 1).clamp_min(0)
         group_rows.copy_(addresses(compressed_table[row], group_cols, last_group, group_page, compact_groups))

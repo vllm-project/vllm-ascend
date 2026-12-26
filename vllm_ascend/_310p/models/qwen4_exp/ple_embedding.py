@@ -3,15 +3,21 @@
 
 """Local checkpoint-backed PLE embedding for Qwen4 on 310P."""
 
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
 import numpy as np
+import regex as re
 import torch
 from safetensors import safe_open
 from vllm.config import get_current_vllm_config
 from vllm.models.qwen4_exp.common.ngram_embedding import Qwen4ExpPLEEmbedding, Qwen4ExpPLEPinnedHostEmbedding
 
+from vllm_ascend.models.deepseek_v41.engram.shared_pool import ple_checkpoint_index
 from vllm_ascend.models.host_offload import register_host_offload_owner
 from vllm_ascend.models.qwen4_exp.ple_embedding import PLECheckpoint
-from vllm_ascend.models.qwen4_exp.ple_quant import AscendPLEQuantizedEmbeddingMethod
+from vllm_ascend.models.qwen4_exp.ple_quant import PLE_GROUP_SIZE, AscendPLEQuantizedEmbeddingMethod
 
 
 class PLECheckpoint310(PLECheckpoint):
@@ -19,8 +25,9 @@ class PLECheckpoint310(PLECheckpoint):
     # on the 310P host. Larger gathers amortize sorting by shard.
     _DIRECT_LOOKUP_MAX_IDS = 896
 
-    def __init__(self, model):
-        super().__init__(model)
+    def __init__(self, model, *, prefix=""):
+        match = re.search(r"(?:^|\.)layers\.(\d+)\.ple\.ple_embedding\.ngram_embedding$", prefix)
+        super().__init__(model, local_layer_idx=int(match[1]) if match else None)
         self._cpu_shard_files = {}
         # PLECheckpoint validates equal-sized shards except for a possibly shorter last shard.
         self._shard_size = self.shards[0][3]
@@ -59,6 +66,57 @@ class PLECheckpoint310(PLECheckpoint):
         return torch.from_numpy(bits).view(torch.bfloat16).to(dtype).view(*ids.shape, self.width)
 
 
+class QuantizedPLECheckpoint310(PLECheckpoint310):
+    """Map code and scale shards on the host, decoding only local rows."""
+
+    def __init__(self, model, *, prefix, method):
+        self.method = method
+        self._checkpoint_dtype = "F8_E4M3" if method.mxfp8 else "I8"
+        super().__init__(model, prefix=prefix)
+        if self.width % PLE_GROUP_SIZE:
+            raise ValueError("PLE embedding width must be divisible by the quantization group size")
+        root = Path(model)
+        index_path = ple_checkpoint_index(root)
+        assert index_path is not None
+        mapping = json.loads(index_path.read_text())["weight_map"]
+        self.scales = []
+        scale_dtype = "U8" if method.mxfp8 else "F32"
+        for _, key, start, end in self.shards:
+            name = key.removesuffix(".weight") + method.scale_suffix
+            if name not in mapping:
+                raise ValueError(f"Missing PLE scale shard {name}")
+            path = root / mapping[name]
+            with safe_open(path, framework="pt", device="cpu") as handle:
+                scale = handle.get_slice(name)
+                shape = [end - start, self.width // PLE_GROUP_SIZE]
+                if scale.get_shape() != shape or scale.get_dtype() != scale_dtype:
+                    raise ValueError(f"Invalid PLE scale shard {name}, expected {scale_dtype} {shape}")
+            self.scales.append((path, name))
+        self.weight_names |= frozenset(name for _, name in self.scales)
+
+    def _tensor(self, path, key):
+        if path not in self._cpu_shard_files:
+            self._cpu_shard_files[path] = safe_open(path, framework="pt", device="cpu")
+        return self._cpu_shard_files[path].get_tensor(key)
+
+    def lookup_cpu(self, ids, vocab_start, vocab_end, dtype):
+        flat = ids.to(device="cpu", dtype=torch.long).reshape(-1)
+        output = torch.zeros((flat.numel(), self.width), dtype=dtype, device="cpu")
+        owned = torch.where((flat >= max(0, vocab_start)) & (flat < min(self.rows, vocab_end)))[0]
+        if owned.numel():
+            shards = flat[owned] // self._shard_size
+            for shard in shards.unique().tolist():
+                rows = owned[shards == shard]
+                path, key, start, _ = self.shards[shard]
+                layer = SimpleNamespace(
+                    weight=self._tensor(path, key),
+                    weight_scale=self._tensor(*self.scales[shard]),
+                    params_dtype=dtype,
+                )
+                output[rows] = self.method.embedding(layer, flat[rows] - start)
+        return output.view(*ids.shape, self.width)
+
+
 class Ascend310PPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
     supports_prefetch = False
 
@@ -66,10 +124,15 @@ class Ascend310PPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
         config = get_current_vllm_config()
         if (getattr(config, "additional_config", None) or {}).get("shared_engram"):
             raise ValueError("310P Qwen4 PLE supports local checkpoint offload only. Disable shared_engram.")
-        if isinstance(kwargs.get("embedding_method"), AscendPLEQuantizedEmbeddingMethod):
-            raise ValueError("310P PLE requires a local BF16 safetensors table")
+        method = kwargs.get("embedding_method")
         self._cpu_lookup_dtype = kwargs.get("params_dtype", torch.float16)
-        self._cpu_checkpoint = PLECheckpoint310(config.model_config.model)
+        model = config.model_config.model
+        prefix = kwargs.get("prefix", "")
+        self.uses_external_ple_scales = isinstance(method, AscendPLEQuantizedEmbeddingMethod)
+        if self.uses_external_ple_scales:
+            self._cpu_checkpoint = QuantizedPLECheckpoint310(model, prefix=prefix, method=method)
+        else:
+            self._cpu_checkpoint = PLECheckpoint310(model, prefix=prefix)
         self.ple_external_checkpoint_names = self._cpu_checkpoint.weight_names
         self._closing = False
         register_host_offload_owner(self)
@@ -77,8 +140,10 @@ class Ascend310PPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
             Qwen4ExpPLEEmbedding.__init__(self, *args, **kwargs)
             if self._cpu_checkpoint.width != self.embedding_dim:
                 raise ValueError("310P PLE checkpoint does not match embedding width")
-            weight = self._parameters.pop("weight")
-            self.register_buffer("weight", weight.detach(), persistent=False)
+            names = ("weight", "weight_scale") if self.uses_external_ple_scales else ("weight",)
+            for name in names:
+                weight = self._parameters.pop(name)
+                self.register_buffer(name, weight.detach(), persistent=False)
         except Exception:
             self.close_host_offload()
             raise
