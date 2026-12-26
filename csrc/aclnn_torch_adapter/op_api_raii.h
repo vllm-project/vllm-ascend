@@ -17,6 +17,7 @@
 #ifndef OP_API_RAII_H
 #define OP_API_RAII_H
 
+#include <atomic>
 #include <cstddef>
 #include <memory>
 #include <tuple>
@@ -99,13 +100,20 @@ ScopeGuard<std::decay_t<CleanupFn>> MakeScopeGuard(CleanupFn &&fn) noexcept {
   return ScopeGuard<std::decay_t<CleanupFn>>(std::forward<CleanupFn>(fn));
 }
 
-// Shared ownership state transferred from the caller thread to OpCommand's
-// custom handler callback. Guarantees zero leaks and zero double-frees across:
+// Exclusive ownership state transferred from the caller thread to OpCommand's
+// custom handler callback via TaskOwnerSlot + MoveOnCopyTask. Guarantees zero
+// leaks, zero double-frees, and zero source-pool-slot retention across:
 //   1) Exceptions thrown in OpCommand::Name / SetCustomHandler / Run before
-//      the callback executes (destructor destroys unconsumed executor, releases
-//      converted descriptors, and releases HugeMem).
-//   2) Synchronous or asynchronous callback execution (marks executor consumed
-//      on CANN launch and releases descriptors + HugeMem before any throw).
+//      the callback is executed or enqueued (pre-enqueue abort guard calls
+//      TaskOwnerSlot::reset(), immediately destroying the unconsumed executor,
+//      releasing descriptors, freeing workspace, and releasing HugeMem).
+//   2) Synchronous execution (MoveOnCopyTask::operator() moves the slot out
+//      of the pooled OpCommandImpl immediately, executes CANN, and releases
+//      descriptors, HugeMem, and workspace before returning or throwing).
+//   3) Asynchronous queue execution (MoveOnCopyTask copy ctor transfers the
+//      slot from the source pool slot into the queued copy, leaving the source
+//      pool slot with nullptr; queued copy releases everything on success,
+//      error, or queue cancellation).
 template <typename ParamsTuple, typename ExecutorPtr, typename WorkspaceHolder,
           typename ReleaseParamsFn, typename DestroyExecutorFn,
           typename ReleaseHugeMemFn>
@@ -117,7 +125,7 @@ struct ExecTaskResourceOwner {
   DestroyExecutorFn destroy_executor_fn;
   ReleaseHugeMemFn release_huge_mem_fn;
   bool executor_consumed = false;
-  bool params_released = false;
+  bool resources_released = false;
 
   ExecTaskResourceOwner(ParamsTuple p, ExecutorPtr exec, WorkspaceHolder ws,
                         ReleaseParamsFn rel_p, DestroyExecutorFn dest_e,
@@ -134,21 +142,28 @@ struct ExecTaskResourceOwner {
 
   void mark_executor_consumed() noexcept { executor_consumed = true; }
 
+  // Releases converted ACL descriptors, HugeMem, and workspace tensor in
+  // stream-safe order (invoked only after the CANN kernel launch returns, or
+  // on abort/cancellation when no kernel was launched).
   void release_post_exec() noexcept {
-    if (!params_released) {
-      params_released = true;
+    if (!resources_released) {
+      resources_released = true;
       release_params_fn(params);
       release_huge_mem_fn();
+      workspace = WorkspaceHolder{};
     }
   }
 
-  ~ExecTaskResourceOwner() noexcept {
+  void release_all_resources() noexcept {
     if (!executor_consumed && executor != nullptr) {
-      destroy_executor_fn(executor);
+      ExecutorPtr unconsumed = executor;
       executor = nullptr;
+      destroy_executor_fn(unconsumed);
     }
     release_post_exec();
   }
+
+  ~ExecTaskResourceOwner() noexcept { release_all_resources(); }
 };
 
 template <typename ParamsTuple, typename ExecutorPtr, typename WorkspaceHolder,
@@ -162,9 +177,122 @@ auto MakeExecTaskResourceOwner(ParamsTuple p, ExecutorPtr exec,
       ExecTaskResourceOwner<ParamsTuple, ExecutorPtr, WorkspaceHolder,
                             ReleaseParamsFn, DestroyExecutorFn,
                             ReleaseHugeMemFn>;
-  return std::make_shared<Owner>(std::move(p), exec, std::move(ws),
+  return std::make_unique<Owner>(std::move(p), exec, std::move(ws),
                                  std::move(rel_p), std::move(dest_e),
                                  std::move(rel_m));
+}
+
+// Atomic single-consumer ownership slot for ExecTaskResourceOwner.
+// Allows safe immediate teardown via caller-side pre-enqueue abort guard even
+// when a pooled OpCommandImpl slot still holds a stale handler copy, with zero
+// race or double-free if execution and abort ever contend.
+template <typename Owner>
+class TaskOwnerSlot {
+ public:
+  explicit TaskOwnerSlot(std::unique_ptr<Owner> owner) noexcept
+      : owner_(owner.release()) {}
+
+  TaskOwnerSlot(const TaskOwnerSlot &) = delete;
+  TaskOwnerSlot &operator=(const TaskOwnerSlot &) = delete;
+
+  ~TaskOwnerSlot() noexcept { reset(); }
+
+  std::unique_ptr<Owner> take() noexcept {
+    return std::unique_ptr<Owner>(
+        owner_.exchange(nullptr, std::memory_order_acq_rel));
+  }
+
+  void reset() noexcept {
+    std::unique_ptr<Owner> owned = take();
+    (void)owned;
+  }
+
+  bool has_owner() const noexcept {
+    return owner_.load(std::memory_order_acquire) != nullptr;
+  }
+
+ private:
+  std::atomic<Owner *> owner_;
+};
+
+template <typename Owner>
+std::shared_ptr<TaskOwnerSlot<Owner>> MakeTaskOwnerSlot(
+    std::unique_ptr<Owner> owner) {
+  return std::make_shared<TaskOwnerSlot<Owner>>(std::move(owner));
+}
+
+template <typename Owner>
+auto MakePreEnqueueAbortGuard(
+    const std::shared_ptr<TaskOwnerSlot<Owner>> &slot) noexcept {
+  std::weak_ptr<TaskOwnerSlot<Owner>> weak_slot = slot;
+  return MakeScopeGuard([weak_slot]() noexcept {
+    if (auto locked = weak_slot.lock()) {
+      locked->reset();
+    }
+  });
+}
+
+// Copyable callable wrapper for std::function<int()> that transfers slot
+// ownership on copy (leaving the source OpCommandImpl pool slot with nullptr)
+// and on invocation (leaving the invoked slot with nullptr on both sync and
+// async paths).
+template <typename Owner, typename InvokeFn>
+class MoveOnCopyTask {
+ public:
+  MoveOnCopyTask(std::shared_ptr<TaskOwnerSlot<Owner>> slot,
+                 InvokeFn invoke_fn) noexcept(
+      std::is_nothrow_move_constructible_v<InvokeFn>)
+      : slot_(std::move(slot)), invoke_fn_(std::move(invoke_fn)) {}
+
+  MoveOnCopyTask(const MoveOnCopyTask &other) noexcept(
+      std::is_nothrow_copy_constructible_v<InvokeFn>)
+      : slot_(std::move(other.slot_)), invoke_fn_(other.invoke_fn_) {}
+
+  MoveOnCopyTask(MoveOnCopyTask &&other) noexcept(
+      std::is_nothrow_move_constructible_v<InvokeFn>)
+      : slot_(std::move(other.slot_)),
+        invoke_fn_(std::move(other.invoke_fn_)) {}
+
+  MoveOnCopyTask &operator=(const MoveOnCopyTask &other) noexcept(
+      std::is_nothrow_copy_assignable_v<InvokeFn>) {
+    if (this != &other) {
+      slot_ = std::move(other.slot_);
+      invoke_fn_ = other.invoke_fn_;
+    }
+    return *this;
+  }
+
+  MoveOnCopyTask &operator=(MoveOnCopyTask &&other) noexcept(
+      std::is_nothrow_move_assignable_v<InvokeFn>) {
+    if (this != &other) {
+      slot_ = std::move(other.slot_);
+      invoke_fn_ = std::move(other.invoke_fn_);
+    }
+    return *this;
+  }
+
+  int operator()() const {
+    std::shared_ptr<TaskOwnerSlot<Owner>> local_slot = std::move(slot_);
+    if (!local_slot) {
+      return 0;
+    }
+    std::unique_ptr<Owner> owner = local_slot->take();
+    if (!owner) {
+      return 0;
+    }
+    return invoke_fn_(*owner);
+  }
+
+ private:
+  mutable std::shared_ptr<TaskOwnerSlot<Owner>> slot_;
+  mutable InvokeFn invoke_fn_;
+};
+
+template <typename Owner, typename InvokeFn>
+auto MakeMoveOnCopyTask(std::shared_ptr<TaskOwnerSlot<Owner>> slot,
+                        InvokeFn &&invoke_fn) {
+  return MoveOnCopyTask<Owner, std::decay_t<InvokeFn>>(
+      std::move(slot), std::forward<InvokeFn>(invoke_fn));
 }
 
 }  // namespace op_api_detail

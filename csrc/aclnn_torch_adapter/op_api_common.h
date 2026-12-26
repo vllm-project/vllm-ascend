@@ -71,7 +71,11 @@ typedef int (*_aclDestroyIntArray)(const aclIntArray *array);
 typedef int (*_aclDestroyFloatArray)(const aclFloatArray *array);
 typedef int (*_aclDestroyBoolArray)(const aclBoolArray *array);
 typedef int (*_aclDestroyTensorList)(const aclTensorList *array);
-typedef int (*_aclDestroyAclOpExecutor)(const aclOpExecutor *executor);
+typedef int (*_aclDestroyAclOpExecutor)(aclOpExecutor *executor);
+static_assert(
+    std::is_same_v<_aclDestroyAclOpExecutor, int (*)(aclOpExecutor *)>,
+    "aclDestroyAclOpExecutor must match official CANN signature "
+    "int (*)(aclOpExecutor *)");
 
 constexpr int kHashBufSize = 8192;
 constexpr int kHashBufMaxSize = kHashBufSize + 1024;
@@ -682,15 +686,20 @@ inline void Release(aclTensorList *p) {
 }
 
 inline void DestroyAclOpExecutorIfValid(aclOpExecutor *executor) noexcept {
+  using DestroyExecutorFn = _aclDestroyAclOpExecutor;
+  static_assert(
+      std::is_same_v<DestroyExecutorFn, int (*)(aclOpExecutor *)>,
+      "DestroyExecutorFn must match official CANN signature "
+      "int (*)(aclOpExecutor *)");
   if (executor == nullptr) {
     return;
   }
-  static const auto destroy_fn = []() -> _aclDestroyAclOpExecutor {
+  static const auto destroy_fn = []() -> DestroyExecutorFn {
     void *addr = GetOpApiFuncAddr("aclDestroyAclOpExecutor");
     if (addr == nullptr) {
       addr = dlsym(RTLD_DEFAULT, "aclDestroyAclOpExecutor");
     }
-    return reinterpret_cast<_aclDestroyAclOpExecutor>(addr);
+    return reinterpret_cast<DestroyExecutorFn>(addr);
   }();
   if (destroy_fn != nullptr) {
     destroy_fn(executor);
@@ -918,24 +927,32 @@ typedef void (*ReleaseHugeMem)(void *, bool);
     _executor_guard.dismiss();                                                \
     _params_guard.dismiss();                                                  \
     _huge_mem_release_guard.dismiss();                                        \
-    auto acl_call = [_task_owner, workspace_addr, workspace_size, acl_stream, \
-                     _op_api_func, _api_name]() -> int {                      \
-      _task_owner->mark_executor_consumed();                                  \
-      auto api_ret = _op_api_func(workspace_addr, workspace_size,             \
-                                  _task_owner->executor, acl_stream);         \
-      if (api_ret != 0) {                                                     \
-        const char *recent_err = aclGetRecentErrMsg();                        \
-        std::string err_msg = recent_err ? recent_err : "";                   \
-        _task_owner->release_post_exec();                                     \
-        TORCH_CHECK(false, "call ", _api_name, " failed, detail:", err_msg);  \
-      }                                                                       \
-      _task_owner->release_post_exec();                                       \
-      return api_ret;                                                         \
-    };                                                                        \
+    auto _task_slot = vllm_ascend::op_api_detail::MakeTaskOwnerSlot(          \
+        std::move(_task_owner));                                              \
+    auto _pre_enqueue_abort_guard =                                           \
+        vllm_ascend::op_api_detail::MakePreEnqueueAbortGuard(_task_slot);     \
+    auto acl_call = vllm_ascend::op_api_detail::MakeMoveOnCopyTask(           \
+        std::move(_task_slot),                                                \
+        [workspace_addr, workspace_size, acl_stream, _op_api_func,            \
+         _api_name](auto &owner) -> int {                                     \
+          owner.mark_executor_consumed();                                     \
+          auto api_ret = _op_api_func(workspace_addr, workspace_size,         \
+                                      owner.executor, acl_stream);            \
+          if (api_ret != 0) {                                                 \
+            const char *recent_err = aclGetRecentErrMsg();                    \
+            std::string err_msg = recent_err ? recent_err : "";               \
+            owner.release_post_exec();                                        \
+            TORCH_CHECK(false, "call ", _api_name, " failed, detail:",        \
+                        err_msg);                                             \
+          }                                                                   \
+          owner.release_post_exec();                                          \
+          return api_ret;                                                     \
+        });                                                                   \
     at_npu::native::OpCommand cmd;                                            \
     cmd.Name(_api_name);                                                      \
-    cmd.SetCustomHandler(acl_call);                                           \
+    cmd.SetCustomHandler(std::move(acl_call));                                \
     cmd.Run();                                                                \
+    _pre_enqueue_abort_guard.dismiss();                                       \
   } while (false)
 
 #endif

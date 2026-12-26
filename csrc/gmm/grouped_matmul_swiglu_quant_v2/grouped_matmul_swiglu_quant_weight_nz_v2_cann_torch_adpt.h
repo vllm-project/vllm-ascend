@@ -88,20 +88,32 @@ static_assert(
         std::tuple<void *, uint64_t, aclOpExecutor *, aclrtStream>>,
     "CANN-17 Execute parameter types must match the official 4-parameter ABI");
 
-inline bool IsCustOpApiPath(const char *path) noexcept {
+inline const char *PathBasename(const char *path) noexcept {
   if (path == nullptr) {
+    return nullptr;
+  }
+  const char *slash = std::strrchr(path, '/');
+  return slash != nullptr ? (slash + 1) : path;
+}
+
+inline bool IsCustOpApiPath(const char *path) noexcept {
+  const char *base = PathBasename(path);
+  return base != nullptr && std::strcmp(base, "libcust_opapi.so") == 0;
+}
+
+inline bool IsOfficialOpApiTransformerPath(const char *path) noexcept {
+  const char *base = PathBasename(path);
+  if (base == nullptr) {
     return false;
   }
-  constexpr const char kSuffix[] = "libcust_opapi.so";
-  constexpr std::size_t kSuffixLen = sizeof(kSuffix) - 1;
-  const std::size_t len = std::strlen(path);
-  if (len < kSuffixLen) {
-    return false;
+  constexpr const char kExactName[] = "libopapi_transformer.so";
+  if (std::strcmp(base, kExactName) == 0) {
+    return true;
   }
-  if (std::strcmp(path + len - kSuffixLen, kSuffix) != 0) {
-    return false;
-  }
-  return len == kSuffixLen || path[len - kSuffixLen - 1] == '/';
+  constexpr const char kVersionPrefix[] = "libopapi_transformer.so.";
+  constexpr std::size_t kPrefixLen = sizeof(kVersionPrefix) - 1;
+  return std::strncmp(base, kVersionPrefix, kPrefixLen) == 0 &&
+         base[kPrefixLen] != '\0';
 }
 
 inline void CopyStringTrunc(char *dst, std::size_t dst_size,
@@ -327,6 +339,14 @@ class Cann17WeightNzV2Registry {
       return false;
     }
 
+    if (!IsOfficialOpApiTransformerPath(ws_origin)) {
+      std::snprintf(err_, sizeof(err_),
+                    "Rejected CANN-17 symbol resolution from non-official "
+                    "library (%s); expected libopapi_transformer.so",
+                    ws_origin);
+      return false;
+    }
+
     // Transfer ownership only after all checks succeed; accepted handle stays
     // resident for process lifetime (never dlclosed) for ACLGraph replay safety.
     handle_ = handle_guard.release();
@@ -395,6 +415,12 @@ inline void ValidateImmutableNzWeights(
                   (w_storage[4] == 32 || w_storage[4] == 8),
               "grouped_matmul_swiglu_quant_weight_nz_v2_cann requires "
               "weight[0] NZ storage shape [E, N/64, K/16, 16, 32 or 8]");
+  const std::size_t required_w0_bytes =
+      static_cast<std::size_t>(e) * static_cast<std::size_t>(k) *
+      static_cast<std::size_t>(n / 8) * sizeof(int32_t);
+  TORCH_CHECK(w0.storage().nbytes() >= required_w0_bytes,
+              "grouped_matmul_swiglu_quant_weight_nz_v2_cann requires "
+              "weight[0] physical storage >= [E, K, N/8] INT32 bytes");
 
   // Official CANN 17-param A8W4 MSD unconditionally requires a non-null
   // length-1 FP32 [E, N] weight_assist_matrix (CheckInputOutDimsA4W4orA8W4
@@ -413,6 +439,11 @@ inline void ValidateImmutableNzWeights(
 
 // Adjusts only the temporary ACL descriptors created for this call (zero
 // device copy) before they are passed as const pointers into the 17-param API.
+// All immutable ATen/NPU weight & scale invariants (DT_INT32,
+// ACL_FORMAT_FRACTAL_NZ, offset 0, view [E, K, N/8], 5D physical NZ
+// storage_sizes_ [E, N/64, K/16, 16, 32|8], and INT64/UINT64 scale [E, N])
+// are front-loaded in ValidateImmutableNzWeights prior to HugeMem init and
+// ACL descriptor allocation to keep this hot-path hook minimal.
 template <typename ConvertedTuple>
 inline void PrepareCann17WeightNzV2(ConvertedTuple &converted_params,
                                     int64_t e, int64_t k, int64_t n) {
@@ -435,28 +466,7 @@ inline void PrepareCann17WeightNzV2(ConvertedTuple &converted_params,
   TORCH_CHECK(acl_weight != nullptr && acl_weight_scale != nullptr,
               "acl weight[0] and weight_scale[0] must be non-null");
 
-  const auto storage_shape = acl_weight->GetStorageShape();
-  const auto view_shape = acl_weight->GetViewShape();
-  TORCH_CHECK(acl_weight->GetDataType() == op::DataType::DT_INT32 &&
-                  acl_weight->GetStorageFormat() ==
-                      op::Format::FORMAT_FRACTAL_NZ &&
-                  acl_weight->GetViewOffset() == 0,
-              "acl weight[0] must be DT_INT32 FORMAT_FRACTAL_NZ with offset 0");
-  TORCH_CHECK(view_shape.GetDimNum() == 3 && view_shape[0] == e &&
-                  view_shape[1] == k && view_shape[2] == n / 8,
-              "acl weight[0] viewShape must match [E, K, N/8]");
-  TORCH_CHECK(storage_shape.GetDimNum() == 5 && storage_shape[0] == e &&
-                  storage_shape[1] == n / 64 && storage_shape[2] == k / 16 &&
-                  storage_shape[3] == 16 &&
-                  (storage_shape[4] == 32 || storage_shape[4] == 8),
-              "acl weight[0] storageShape must match "
-              "[E, N/64, K/16, 16, 32 or 8]");
   acl_weight->SetStorageShape({e, n / 64, k / 16, 16, 8});
-
-  const auto ws_dtype = acl_weight_scale->GetDataType();
-  TORCH_CHECK(ws_dtype == op::DataType::DT_INT64 ||
-                  ws_dtype == op::DataType::DT_UINT64,
-              "acl weight_scale[0] must have DT_INT64 or DT_UINT64");
   acl_weight_scale->SetDataType(op::DataType::DT_UINT64);
 }
 

@@ -242,16 +242,23 @@ std::tuple<at::Tensor, at::Tensor> grouped_matmul_swiglu_quant_weight_nz_v2_cann
                 assist.dim());
 
     auto m = x.sym_size(0);
+    auto k = x.sym_size(1);
     auto e = group_list.sym_size(0);
     auto n = weight_scale[0].sym_size(1);
 
-    // Run all symbolic shape checks unconditionally (including when M == 0).
+    // Run all symbolic shape and packed K/N alignment checks unconditionally (including when M == 0).
+    TORCH_CHECK(e > c10::SymInt(0) && k > c10::SymInt(0) && n > c10::SymInt(0),
+                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta requires E > 0, K > 0, N > 0");
+    TORCH_CHECK(k % c10::SymInt(16) == c10::SymInt(0) && n % c10::SymInt(64) == c10::SymInt(0),
+                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta requires K % 16 == 0 and N % 64 == 0");
     TORCH_CHECK(x_scale.sym_size(0) == m,
                 "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects x_scale dim 0 [M] to match x dim 0 [M]");
     TORCH_CHECK(weight_scale[0].sym_size(0) == e,
                 "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects weight_scale[0] dim 0 [E] to match group_list dim 0 [E]");
-    TORCH_CHECK(weight[0].sym_size(0) == e,
-                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects weight[0] dim 0 [E] to match group_list dim 0 [E]");
+    TORCH_CHECK(weight[0].sym_size(0) == e &&
+                    weight[0].sym_size(1) == k &&
+                    weight[0].sym_size(2) * c10::SymInt(8) == n,
+                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects weight[0] packed shape [E, K, N/8]");
     TORCH_CHECK(assist.sym_size(0) == e && assist.sym_size(1) == n,
                 "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects weight_assist_matrix[0] shape [E, N]");
 
