@@ -22,8 +22,9 @@ from functools import wraps
 
 import torch
 from vllm.config import VllmConfig
-from vllm.distributed import tensor_model_parallel_all_gather
+from vllm.distributed import tensor_model_parallel_all_gather, tensor_model_parallel_all_reduce
 from vllm.distributed.parallel_state import get_pp_group
+from vllm.distributed.utils import get_pp_indices
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention as _GDNBaseCls
 from vllm.model_executor.models.qwen3_5 import Qwen3_5DecoderLayer, Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM
@@ -37,10 +38,11 @@ except ImportError:
     IntermediateTensors = None
 from vllm.model_executor.models.qwen3_next import Qwen3NextForCausalLM
 
+from vllm_ascend.ascend_config import SchedulerConfig
 from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, initialize_packed_conv_weight
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_add_norm_quant
-from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
+from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter, sp_shard
 from vllm_ascend.models.qwen_gdn_recoverssm import (
     _uses_gdn_recoverssm,
     gdn_mamba_state_dtype_from_config,
@@ -225,8 +227,16 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
         positions: torch.Tensor = None,
         **kwargs: object,
     ):
-        use_sp = getattr(self, "use_attn_reduce_scatter_for_moe", False)
         full_num_tokens = positions.shape[-1]
+        pp_tp_size = getattr(self, "_pp_sp_tp_size", 0)
+        # Keep very short steps on the full-row path, including every PP
+        # stage. The output projections still return partial sums in this mode.
+        stage_sp = pp_tp_size > 0 and full_num_tokens >= pp_tp_size
+        use_sp = stage_sp or getattr(self, "use_attn_reduce_scatter_for_moe", False)
+        if stage_sp and self._pp_sp_first:
+            hidden_states = sp_shard(hidden_states)
+            if residual is not None:
+                residual = sp_shard(residual)
 
         is_gdn = self.layer_type == "linear_attention"
         in_proj = self.linear_attn.in_proj_qkvz if is_gdn else self.self_attn.qkv_proj
@@ -267,6 +277,8 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
             else:
                 hidden_states = hidden_states * (self.attn_layer_scale.to(hidden_states.dtype) + 1)
 
+        if pp_tp_size and not stage_sp:
+            hidden_states = tensor_model_parallel_all_reduce(hidden_states)
         if use_sp:
             hidden_states = sp_reduce_scatter(hidden_states)
 
@@ -301,10 +313,37 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
                 )
                 hidden_states = hidden_states * (self.ffn_layer_scale.to(hidden_states.dtype) + 1)
 
+        if stage_sp and self._pp_sp_last:
+            # Keep both MRV2 inputs contiguous. The next PP stage (or final
+            # norm) expects the original row count, without TP padding.
+            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+            residual = sp_all_gather(residual)[:full_num_tokens]
         return hidden_states, residual
 
 
 _QWEN3_5_LAYER_ORIGINAL_INIT = Qwen3_5DecoderLayer.__init__
+
+
+def _configure_pp_stage_sp(self, vllm_config: VllmConfig, layer_type: str) -> None:
+    """Shard rows only within each stage. Keep the model's PP interface unsharded."""
+    if not getattr(self.mlp, "is_sequence_parallel", False):
+        raise ValueError("PP stage SP requires sequence-parallel MoE")
+    # The model uses this layer flag to decide whether to shard the
+    # PP interface. Keep that interface full-row in stage-local mode.
+    self.use_attn_reduce_scatter_for_moe = False
+    pp = get_pp_group()
+    model_config = vllm_config.model_config.hf_text_config
+    start, end = get_pp_indices(model_config.num_hidden_layers, pp.rank_in_group, pp.world_size)
+    if not start <= self.layer_idx < end:
+        raise ValueError(f"Qwen3.5 layer {self.layer_idx} outside PP stage [{start}, {end})")
+    self._pp_sp_tp_size = vllm_config.parallel_config.tensor_parallel_size
+    self._pp_sp_first = self.layer_idx == start
+    self._pp_sp_last = self.layer_idx == end - 1
+    projection = self.linear_attn.out_proj if layer_type == "linear_attention" else self.self_attn.o_proj
+    op = getattr(projection, "custom_op", None)
+    if op is not None and not getattr(op, "supports_pp_sequence_parallel", False):
+        raise ValueError("PP stage SP cannot combine with a custom output projection collective")
+    projection.reduce_results = False
 
 
 def _qwen3_5_decoder_layer_init_with_dense_sp(
@@ -315,6 +354,10 @@ def _qwen3_5_decoder_layer_init_with_dense_sp(
 ) -> None:
     _QWEN3_5_LAYER_ORIGINAL_INIT(self, vllm_config, layer_type, prefix=prefix)
     if not enable_dense_sp(vllm_config) or self.use_attn_reduce_scatter_for_moe:
+        if vllm_config.parallel_config.pipeline_parallel_size > 1:
+            scheduler = SchedulerConfig.from_additional_config(vllm_config.additional_config or {})
+            if scheduler.enable_pp_sequence_parallel:
+                _configure_pp_stage_sp(self, vllm_config, layer_type)
         return
     # Dense FlashComm SP reuses the upstream SP-MoE layer contract: the flag
     # drives Qwen3NextModel's entry chunk / exit all-gather, the MTP head's

@@ -75,3 +75,26 @@ def test_qwen3_5_35b_dp2_tp2_ep_sp_full_decode_only_mtp3():
         assert all(output_ids and output_str.strip() for output_ids, output_str in outputs)
         assert "4" in outputs[0][1], f"unexpected arithmetic output: {outputs[0][1]!r}"
         del vllm_model
+
+
+def test_qwen3_5_35b_stage_local_sp_with_chunked_prefill():
+    prompts = ["A long context about token scheduling. " * 150 + "Answer: ", "The capital of France is"]
+    with VllmRunner(
+        QWEN35_MOE_MODEL,
+        tensor_parallel_size=2,
+        pipeline_parallel_size=2,
+        distributed_executor_backend="mp",
+        enable_expert_parallel=True,
+        enforce_eager=True,
+        enable_prefix_caching=False,
+        enable_chunked_prefill=True,
+        max_model_len=4096,
+        max_num_batched_tokens=256,
+        additional_config={
+            "enable_flashcomm1": True,
+            "scheduler_config": {"enable_pp_sequence_parallel": True},
+        },
+    ) as vllm_model:
+        outputs = vllm_model.generate_greedy(prompts, 4)
+    assert len(outputs) == len(prompts)
+    assert all(output_ids and output_text.strip() for output_ids, output_text in outputs)
