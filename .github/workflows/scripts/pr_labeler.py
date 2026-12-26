@@ -1,6 +1,38 @@
 # Copyright (c) 2026 vLLM Ascend contributors.
 # Licensed under the Apache License, Version 2.0.
-"""Manage PR review labels and merge conflicts from trusted GitHub workflows."""
+"""Manage PR review labels and merge conflicts from trusted GitHub workflows.
+
+- first-time-contributor
+    Help reviewers spot authors who may need extra guidance.
+    Add once when a PR opens, including drafts, if GitHub marks the human
+    author as FIRST_TIMER or FIRST_TIME_CONTRIBUTOR. Never remove it.
+
+- fast-track
+    Prioritize tested PRs from experienced contributors or with review follow-ups.
+    Add when all selected tests pass for the current head and test scope, even
+    if owner approval is pending. The PR must be open, out of draft, and free
+    of known conflicts. Exclude bots, first-time contributors, and denylisted
+    authors. At least one of the following must hold.
+        - The author has at least five merged PRs in this repository.
+        - The head commit is newer than the latest review by another human.
+        - The author is on the allowlist.
+    Remove on a new head commit, a confirmed conflict, or a failed test for
+    the current head and scope. Resolving a conflict alone does not restore it.
+
+    A manual addition or removal of either label above stops the bot from
+    changing that label for the rest of the PR.
+
+- merge-conflicts
+    Alert the author when conflicts block merging. Add and post a reminder
+    when GitHub confirms a conflict. Remove when GitHub reports the PR is
+    mergeable. Leave the label unchanged while mergeability is unknown.
+
+- Path labels
+    Help reviewers find PRs that touch their area. On open, reopen, or a new
+    commit, use the base branch's .github/labeler.yml to check the full PR diff.
+    Add each label with a matching file and remove it when no files match.
+
+"""
 
 from __future__ import annotations
 
@@ -11,6 +43,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from fnmatch import fnmatchcase
 from http.client import IncompleteRead
 from itertools import count
 from pathlib import Path
@@ -102,7 +135,9 @@ class GitHub:
         data = self.query(query, label=CONFLICT_LABEL, **variables)
         label = data["repository"]["label"]
         if label is None:
-            raise QueryError(f"Missing label {CONFLICT_LABEL}")
+            # A missing conflict label does not invalidate the PR snapshots.
+            print(f"::error::Missing label {CONFLICT_LABEL}")
+            return data, None
         return data, label["id"]
 
     def pages(self, path):
@@ -279,7 +314,7 @@ def sync_labels(api):
                     lambda live: live["head"]["sha"] == pushed_sha,
                 )
             return
-        pending = process_page(api, data["nodes"], conflict_id, f"PR #{pr['number']}", pushed_sha)
+        pending = process_page(api, data["nodes"], conflict_id, f"PR #{pr['number']}", pushed_sha, path_event=pr)
     else:
         base = os.environ["GITHUB_REF_NAME"] if event_name == "push" else None
         pending = scan_open_prs(api, base)
@@ -332,18 +367,147 @@ def batches(items, size):
 
 
 # =========================================================================================
+# Path labels (PR events only)
+# =========================================================================================
+
+PR_PATHS = """
+query($owner: String!, $repo: String!, $number: Int!, $config: String!, $firstPage: Boolean!, $after: String) {
+  repository(owner: $owner, name: $repo) {
+    rules: object(expression: $config) @include(if: $firstPage) { ... on Blob { text } }
+    pullRequest(number: $number) {
+      headRefOid
+      baseRefName
+      changedFiles
+      files(first: 100, after: $after) {
+        nodes { path }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}
+"""
+
+
+def glob_match(path: str, pattern: str) -> bool:
+    """Match repository-relative paths. Only ** can cross a directory boundary."""
+    parts = path.split("/")
+    patterns = pattern.split("/")
+
+    def match(i, j):
+        if j == len(patterns):
+            return i == len(parts)
+        if patterns[j] == "**":
+            if j == len(patterns) - 1:
+                return i < len(parts)
+            return any(match(k, j + 1) for k in range(i, len(parts) + 1))
+        return i < len(parts) and fnmatchcase(parts[i], patterns[j]) and match(i + 1, j + 1)
+
+    return match(0, 0)
+
+
+def path_rules(content: str) -> dict[str, list[str]]:
+    """Read only the block format used by .github/labeler.yml."""
+    # The CPU runner guarantees only the Python standard library. Reading this small
+    # subset here avoids starting a container just to provide PyYAML for each sync.
+    lines = (line.rstrip() for line in content.splitlines() if line.strip() and not line.lstrip().startswith("#"))
+    line = next(lines, "")
+    if line == "---":
+        line = next(lines, "")
+
+    rules: dict[str, list[str]] = {}
+    glob_prefix = "          - '"
+    while line:
+        if not line.endswith(":") or line[0].isspace():
+            raise QueryError(f"Expected a label name in .github/labeler.yml, got {line!r}")
+        name = line[:-1]
+        if name.startswith("'") and name.endswith("'"):
+            name = name[1:-1]
+        if not name or name in rules or not all(c.isalnum() or c in ":/-_." for c in name):
+            raise QueryError(f"Invalid or duplicate path label: {name!r}")
+        if name in (FIRST_TIME_LABEL, FAST_TRACK_LABEL, CONFLICT_LABEL):
+            raise QueryError(f"{name} cannot be managed by path rules")
+        # Reject the entire config on extra conditions so a partial rule cannot remove labels.
+        if next(lines, "") != "  - changed-files:" or next(lines, "") != "      - any-glob-to-any-file:":
+            raise QueryError(f"Unsupported path rule for {name}")
+        patterns = []
+        line = next(lines, "")
+        while line.startswith(glob_prefix) and line.endswith("'"):
+            pattern = line[len(glob_prefix) : -1]
+            if not pattern or "'" in pattern:
+                raise QueryError(f"Invalid glob for {name}")
+            patterns.append(pattern)
+            line = next(lines, "")
+        if not patterns:
+            raise QueryError(f"Expected single-quoted globs for {name}")
+        rules[name] = patterns
+    if not rules:
+        raise QueryError("No path rules in .github/labeler.yml")
+    return rules
+
+
+def path_label_targets(api, pr):
+    """Match the base branch's rules against a complete diff for this head."""
+    base = pr["base"]["ref"]
+    config = f"refs/heads/{base}:.github/labeler.yml"
+    paths = []
+    cursor = None
+    while True:
+        data = api.query(PR_PATHS, number=pr["number"], config=config, firstPage=cursor is None, after=cursor)
+        repo = data["repository"]
+        live = repo["pullRequest"]
+        if live["headRefOid"] != pr["head"]["sha"] or live["baseRefName"] != base:
+            raise QueryError("PR head or base changed")
+        if cursor is None:
+            if not repo["rules"] or repo["rules"]["text"] is None:
+                raise QueryError("Cannot read .github/labeler.yml from the base branch")
+            rules = path_rules(repo["rules"]["text"])
+        files = live["files"]
+        paths.extend(node["path"] for node in files["nodes"])
+        if not files["pageInfo"]["hasNextPage"]:
+            break
+        cursor = files["pageInfo"]["endCursor"]
+    if len(paths) != live["changedFiles"]:
+        raise QueryError("Incomplete PR file list")
+
+    return {
+        name: any(glob_match(path, pattern) for path in paths for pattern in patterns)
+        for name, patterns in rules.items()
+    }
+
+
+def plan_path_changes(api, pr, current):
+    targets = path_label_targets(api, pr)
+    changed = {name for name, wanted in targets.items() if wanted != (name in current)}
+    add, remove = {}, {}
+    if not changed:
+        return add, remove
+    for label in api.pages("labels"):
+        name = label["name"]
+        if name not in changed:
+            continue
+        target = add if targets[name] else remove
+        target[name] = label["node_id"]
+        changed.remove(name)
+        if not changed:
+            break
+    if changed:
+        print(f"::warning::Missing repository labels: {sorted(changed)}")
+    return add, remove
+
+
+# =========================================================================================
 # Label changes and conflict reminders
 # =========================================================================================
 
 
-def process_page(api, prs, conflict_id, source, pushed_sha=None):
+def process_page(api, prs, conflict_id, source, pushed_sha=None, *, path_event=None):
     pending = {}
     updates = []
     changed = 0
     for pr in prs:
         if pr["state"] != "OPEN":
             continue
-        add, remove, unknown = plan_changes(api, pr, conflict_id, pushed_sha)
+        add, remove, unknown = plan_changes(api, pr, conflict_id, pushed_sha, path_event)
         if unknown:
             pending[pr["id"]] = pr["number"]
         if add or remove:
@@ -358,8 +522,8 @@ def process_page(api, prs, conflict_id, source, pushed_sha=None):
     return pending
 
 
-def plan_changes(api, pr, conflict_id, pushed_sha):
-    """Plan only the changes to the two labels managed by the sync command."""
+def plan_changes(api, pr, conflict_id, pushed_sha, path_event):
+    """Combine all label changes for this PR into one incremental write."""
     number = pr["number"]
     names = {label["name"] for label in pr["labels"]["nodes"]}
     conflicting = {"CONFLICTING": True, "MERGEABLE": False, "UNKNOWN": None}[pr["mergeable"]]
@@ -380,9 +544,17 @@ def plan_changes(api, pr, conflict_id, pushed_sha):
             if clear and FAST_TRACK_LABEL in names:
                 remove[FAST_TRACK_LABEL] = label_ids[FAST_TRACK_LABEL]
 
-    if conflicting is not None and conflicting != (CONFLICT_LABEL in names):
+    if conflict_id and conflicting is not None and conflicting != (CONFLICT_LABEL in names):
         target = add if conflicting else remove
         target[CONFLICT_LABEL] = conflict_id
+    if path_event:
+        try:
+            path_add, path_remove = plan_path_changes(api, path_event, names)
+        except READ_ERRORS as error:
+            print(f"::warning::Could not sync path labels on PR #{number}: {error}")
+        else:
+            add.update(path_add)
+            remove.update(path_remove)
     return add, remove, conflicting is None
 
 
@@ -552,10 +724,10 @@ def has_review_followup(api, pr):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__ and __doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("label-first-timer", help="Label a first-time contributor when a PR opens.")
-    commands.add_parser("sync", help="Sync merge-conflicts and clear fast-track on pushes or conflicts.")
+    commands.add_parser("sync", help="Sync path and conflict labels and clear fast-track on pushes or conflicts.")
     update = commands.add_parser("update-fast-track", help="Update fast-track based on test results.")
     update.add_argument("--pr", type=int, required=True)
     update.add_argument("--head-sha", required=True)

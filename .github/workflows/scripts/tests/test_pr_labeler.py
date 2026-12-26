@@ -8,11 +8,14 @@ import subprocess
 import sys
 import urllib.error
 from io import BytesIO
+from pathlib import Path
 from unittest.mock import Mock, call
 
 import pr_labeler as labeler
 import pytest
+import yaml
 
+LABEL_RULES = Path(labeler.__file__).parents[2] / "labeler.yml"
 AUTHOR = {"id": 10, "login": "contributor", "type": "User"}
 REVIEWER = {"id": 11, "login": "reviewer", "type": "User"}
 BOT = {"id": 12, "login": "github-actions[bot]", "type": "Bot"}
@@ -28,6 +31,7 @@ def pull(*labels, number=42, **fields):
     return {
         "number": number,
         "node_id": f"PR_{number}",
+        "base": {"ref": "releases/v1"},
         "head": {"sha": "abc"},
         "state": "open",
         "author_association": "CONTRIBUTOR",
@@ -141,6 +145,9 @@ def run_sync(monkeypatch, run_command):
         if pr is None:
             monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
             monkeypatch.setenv("GITHUB_REF_NAME", "releases/v1")
+        else:
+            # Conflict tests isolate their API calls. Path tests use run_command directly.
+            monkeypatch.setattr(labeler, "path_label_targets", lambda api, pr: {})
         run_command("sync", pr=pr, action=action)
 
     return sync
@@ -184,6 +191,164 @@ def mutation_success(prs):
             for pr in prs
         }
     }
+
+
+def path_page(*paths, cursor=None, total=None, head="abc"):
+    return {
+        "data": {
+            "repository": {
+                "rules": {"text": LABEL_RULES.read_text()},
+                "pullRequest": {
+                    "headRefOid": head,
+                    "baseRefName": "releases/v1",
+                    "changedFiles": len(paths) if total is None else total,
+                    "files": {
+                        "nodes": [{"path": path} for path in paths],
+                        "pageInfo": {"hasNextPage": cursor is not None, "endCursor": cursor},
+                    },
+                },
+            }
+        }
+    }
+
+
+def test_standalone_path_rules_match_repository_yaml(tmp_path):
+    # Only the test process has PyYAML. The runner downloads pr_labeler.py alone.
+    script = shutil.copy(labeler.__file__, tmp_path)
+    content = LABEL_RULES.read_text()
+    code = """
+import json, runpy, sys
+rules = runpy.run_path(sys.argv[1])["path_rules"](sys.stdin.read())
+print(json.dumps(rules))
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", code, script], input=content, capture_output=True, text=True, check=True
+    )
+    assert json.loads(result.stdout) == {
+        name: rule[0]["changed-files"][0]["any-glob-to-any-file"] for name, rule in yaml.safe_load(content).items()
+    }
+
+
+@pytest.mark.parametrize(
+    "path,expected",
+    [
+        ("README.md", {"documentation"}),
+        ("docs/source/guide.rst", {"documentation"}),
+        ("recipes", set()),
+        ("recipes/demo/README.md", {"recipe", "documentation"}),
+        (".github/workflows/test.yaml", {"ci/build"}),
+        (".github/workflows/configs/test.yaml", set()),
+        ("tests/unit/test_ops.py", {"module:tests"}),
+        ("tools/check.py", {"module:tools"}),
+        ("vllm_ascend/config.py", {"module:core"}),
+        ("vllm_ascend/ops/triton/test.py", {"module:ops"}),
+        ("vllm_ascend/quantization/test.py", {"module:quantization"}),
+    ],
+)
+def test_repository_path_rules(api, path, expected):
+    api.request.return_value = path_page(path)
+    targets = labeler.path_label_targets(api, pull())
+    assert {name for name, wanted in targets.items() if wanted} == expected
+
+
+def test_sync_combines_path_changes_conflict_and_push_in_one_write(api, run_command):
+    pr = snapshot(42, "CONFLICTING", fast=True)
+    live = pull("documentation", "module:tests", "fast-track", "ready-precise", mergeable=False)
+    second = path_page("README.md", total=2)
+    del second["data"]["repository"]["rules"]
+    api.request.side_effect = [
+        pr_nodes([pr]),
+        [],
+        live,
+        path_page("vllm_ascend/ops/foo.py", cursor="next", total=2),
+        second,
+        pull("module:ops", "module:tests")["labels"],
+        {"data": {"add42": {}, "remove42": {}}},
+        {},
+    ]
+    run_command("sync", pr=live, action="synchronize")
+    calls = [c.args for c in api.request.call_args_list]
+    assert calls[3][2]["variables"]["config"] == "refs/heads/releases/v1:.github/labeler.yml"
+    assert calls[4][2]["variables"]["after"] == "next"
+    assert calls[4][2]["variables"]["firstPage"] is False
+    assert calls[6][2]["variables"] == {
+        "add42": {"labelableId": "PR_42", "labelIds": ["merge-conflicts-id", "module:ops-id"]},
+        "remove42": {"labelableId": "PR_42", "labelIds": ["fast-track-id", "module:tests-id"]},
+    }
+    assert calls[7:] == [("POST", "issues/42/comments", {"body": labeler.CONFLICT_REMINDER})]
+
+
+def test_paths_sync_once_before_unknown_retry(api, run_command):
+    api.request.side_effect = [
+        pr_nodes([snapshot(42, "UNKNOWN")]),
+        path_page("recipes/model.yaml"),
+        pull("recipe")["labels"],
+        {"data": {"add42": {}}},
+        pr_nodes([snapshot(42, "MERGEABLE")]),
+    ]
+    run_command("sync", pr=pull(), action="reopened")
+    calls = [c.args for c in api.request.call_args_list]
+    assert calls[3][2]["variables"] == {"add42": {"labelableId": "PR_42", "labelIds": ["recipe-id"]}}
+    assert [c[2]["query"] for c in calls[4:]] == [labeler.PRS_BY_ID]
+
+
+def test_base_rules_only_manage_configured_labels(api, run_command):
+    pr = snapshot(42, "MERGEABLE")
+    pr["labels"]["nodes"] = [{"name": "recipe"}, {"name": "docs"}]
+    page = path_page("src/main.py")
+    page["data"]["repository"]["rules"]["text"] = """docs:
+  - changed-files:
+      - any-glob-to-any-file:
+          - '**/*.md'
+"""
+    api.request.side_effect = [pr_nodes([pr]), page, pull("recipe", "docs")["labels"], {"data": {"remove42": {}}}]
+    run_command("sync", pr=pull())
+    assert api.request.call_args.args[2]["variables"] == {"remove42": {"labelableId": "PR_42", "labelIds": ["docs-id"]}}
+
+
+def test_missing_label_ids_do_not_block_other_updates(api, run_command, capsys):
+    snapshot_data = pr_nodes([snapshot(42, "CONFLICTING")])
+    snapshot_data["data"]["repository"]["label"] = None
+    api.request.side_effect = [
+        snapshot_data,
+        path_page("recipes/model/README.md"),
+        pull("documentation")["labels"],
+        {"data": {"add42": {}}},
+    ]
+    run_command("sync", pr=pull())
+    assert api.request.call_args.args[2]["variables"] == {
+        "add42": {"labelableId": "PR_42", "labelIds": ["documentation-id"]}
+    }
+    log = capsys.readouterr().out
+    assert "Missing label merge-conflicts" in log and "Missing repository labels: ['recipe']" in log
+
+
+@pytest.mark.parametrize("failure", ["absent", "invalid", "unsupported", "incomplete", "new_head", "query_error"])
+def test_path_read_failure_still_syncs_conflict_and_fast_track(api, run_command, failure, capsys):
+    pr = snapshot(42, "MERGEABLE", labeled=True, fast=True)
+    pr["labels"]["nodes"].append({"name": "documentation"})
+    live = pull("documentation", "merge-conflicts", "fast-track")
+    page = path_page("src/foo.py")
+    repo = page["data"]["repository"]
+    if failure == "absent":
+        repo["rules"] = None
+    elif failure == "invalid":
+        repo["rules"]["text"] = "documentation: ["
+    elif failure == "unsupported":
+        # Even valid earlier rules must not be applied if a later condition is unsupported.
+        repo["rules"]["text"] += "    base-branch: main\n"
+    elif failure == "incomplete":
+        repo["pullRequest"]["changedFiles"] = 2
+    elif failure == "new_head":
+        repo["pullRequest"]["headRefOid"] = "new"
+    else:
+        page = {"errors": [{"message": "Could not load files"}]}
+    api.request.side_effect = [pr_nodes([pr]), [], live, page, mutation_success([pr])]
+    run_command("sync", pr=live, action="synchronize")
+    assert api.request.call_args.args[2]["variables"] == {
+        "remove42": {"labelableId": "PR_42", "labelIds": ["fast-track-id", "merge-conflicts-id"]}
+    }
+    assert "Could not sync path labels" in capsys.readouterr().out
 
 
 def test_single_pr_logs_only_the_label_decision(monkeypatch, run_sync, capsys):

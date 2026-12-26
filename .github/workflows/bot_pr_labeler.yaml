@@ -19,11 +19,11 @@ jobs:
       # Only coalesce work in the same scope. A PR update can run during a branch scan.
       group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || 'full' }}
       cancel-in-progress: false
+    # Run the stdlib-only sync command directly on the runner to avoid container startup on every push.
     runs-on: linux-cpu-1
     timeout-minutes: 15
     steps:
-      - name: Sync merge-conflicts and clear fast-track
-        # Labeling is best effort. The hourly scan can pick up missed changes.
+      - name: Sync PR labels
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -35,28 +35,3 @@ jobs:
             "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.github/workflows/scripts/pr_labeler.py" \
             -o "$RUNNER_TEMP/pr_labeler.py"
           python3 -u "$RUNNER_TEMP/pr_labeler.py" sync
-
-      - name: Fetch path label rules from the PR base branch
-        id: labeler_config
-        if: github.event_name == 'pull_request_target'
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
-        run: |
-          curl -fsSL --retry 3 --retry-connrefused --connect-timeout 10 --max-time 30 \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github.raw+json" \
-            --get --data-urlencode "ref=$BASE_REF" \
-            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.github/labeler.yml" \
-            -o "$RUNNER_TEMP/labeler.yml"
-
-      - name: Sync PR path labels
-        # Avoid the action's default-branch fallback if the base rules could not be fetched.
-        if: steps.labeler_config.outcome == 'success'
-        continue-on-error: true
-        uses: actions/labeler@v7
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-          configuration-path: ${{ runner.temp }}/labeler.yml
-          sync-labels: true
