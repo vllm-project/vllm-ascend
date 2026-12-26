@@ -934,7 +934,7 @@ def test_mamba_cache_reshape_uses_page_strided_state_tensors(mock_config, kv_tra
         attn_groups=[_group(spec)],
         shared_layers={},
     )
-    raw_cache = caches.memory.base_tensors[0]
+    raw_cache = cache_storage.cache_backing(caches, caches["linear_attn"][0])
     assert raw_cache.nbytes == 3 * spec.page_size_bytes
     state_tensors = caches["linear_attn"]
     assert isinstance(state_tensors, tuple)
@@ -1041,7 +1041,7 @@ def test_hybrid_cache_exposes_attention_views_and_mamba_states(_mock_config):
         KVCacheLayout.LBNHC,
         [4, 4],
         attn_groups=[attention_group, mamba_group],
-        allocate=lambda size: raw_caches.memory.base_tensors[0][:size],
+        allocate=lambda size: cache_storage.cache_backing(raw_caches, raw_cache)[:size],
         shared_layers={},
     )
 

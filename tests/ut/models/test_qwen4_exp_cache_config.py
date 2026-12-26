@@ -893,7 +893,7 @@ def test_qsa_unified_allocation_preserves_runtime_views(
     compressed = caches[f"{source}.indexer.compressed_key_cache"]
     conv, ssm = caches["model.layers.0.linear_attn"]
     ple_spec = next(g.kv_cache_specs["model.ple"] for g in config.kv_cache_groups if "model.ple" in g.kv_cache_specs)
-    (ple,) = ple_spec.split_states(caches["model.ple"])
+    (ple,) = cache_storage.split_mamba_states(ple_spec, caches["model.ple"])
     hidden = caches["model.cache_only_layers.0"]
     kernel_pages = num_blocks * (manager_block_size // 128)
     assert keys.shape == values.shape == (kernel_pages, 128, 1, 64)

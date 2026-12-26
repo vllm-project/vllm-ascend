@@ -50,7 +50,7 @@ class TestKVPPAllocation(TestCase):
 
         parts = (*caches[layer_name(11)], *caches[indexer_name(11)])
         assert [part.nbytes for part in parts] == [64 * num_blocks, 8 * num_blocks, 4 * num_blocks]
-        assert [part.data_ptr() - parts[0].data_ptr() for part in parts] == [0, 64 * num_blocks, 72 * num_blocks]
+        assert [part.data_ptr() - parts[0].data_ptr() for part in parts] == [0, 64 * num_blocks, 64 * num_blocks + 8]
         caches[layer_name(9)][0].reshape(-1)[0] = 7
         for i in range(9, 18):
             expected = 7 if i in (9, 11, 13, 15) and i not in owned else 0

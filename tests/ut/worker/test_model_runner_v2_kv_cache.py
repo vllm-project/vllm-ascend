@@ -495,9 +495,7 @@ def test_initialize_builds_aux_output_connector_when_enabled():
         patch.object(upstream, "check_attention_cp_compatibility"),
         patch.object(upstream, "init_kv_cache", return_value=caches),
         patch.object(upstream, "get_kv_connector"),
-        patch(
-            "vllm.distributed.aux_output_connector.worker.get_aux_output_connector", return_value=connector
-        ) as get_aux,
+        patch.object(upstream, "get_aux_output_connector", return_value=connector) as get_aux,
     ):
         upstream.GPUModelRunner.initialize_kv_cache(runner, config, is_profiling=False)
 

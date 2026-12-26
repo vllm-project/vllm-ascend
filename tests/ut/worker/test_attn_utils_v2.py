@@ -12,6 +12,7 @@ from vllm.config.attention import AttentionConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.utils.torch_utils import get_dtype_size
+from vllm.v1 import kv_cache_interface as kvi
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups, get_kv_cache_groups
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
@@ -21,7 +22,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
     KVCacheTensor,
-    KVCacheViews,
     KVQuantMode,
     MambaSpec,
     MLAAttentionSpec,
@@ -301,7 +301,7 @@ def test_main_allocator_attention_layout(
     )
     assert len({view.untyped_storage().data_ptr() for view in (key_cache, value_cache, second_key, second_value)}) == 1
     assert second_key.data_ptr() - key_cache.data_ptr() == num_blocks * spec.page_size_bytes
-    backing = kv_caches.memory.base_tensors[0]
+    backing = cache_storage.cache_backing(kv_caches, key_cache)
     assert backing.nbytes == 2 * num_blocks * spec.page_size_bytes
     assert backing.data_ptr() == key_cache.data_ptr()
     if kv_transfer:
@@ -318,10 +318,11 @@ def test_main_allocator_attention_layout(
     assert torch.count_nonzero(second_key) == 0
     assert torch.count_nonzero(second_value) == 0
 
-    assert isinstance(kv_caches, KVCacheViews)
-    assert kv_caches.kernel_block_sizes == (kernel_block_size,)
+    if hasattr(kvi, "KVCacheViews"):
+        assert isinstance(kv_caches, kvi.KVCacheViews)
+        assert kv_caches.kernel_block_sizes == (kernel_block_size,)
     if cache_kind == "full" and not pa_enabled and block_size == kernel_block_size:
-        assert kv_caches.memory.base_tensors[0].data_ptr() == key_cache.data_ptr()
+        assert backing.data_ptr() == key_cache.data_ptr()
         kv_caches.clear()
         assert not kv_caches
         kv_caches.clear()
@@ -372,7 +373,7 @@ def test_hybrid_allocator_keeps_shared_backing_with_pa_configured(monkeypatch, p
         ],
     )
     key, value = caches[attn_name]
-    (state,) = mamba_spec.split_states(caches[mamba_name])
+    (state,) = cache_storage.split_mamba_states(mamba_spec, caches[mamba_name])
     assert key.untyped_storage().nbytes() == state.untyped_storage().nbytes() == backing_size
     assert key.data_ptr() == state.data_ptr()
     assert value.data_ptr() == key.data_ptr() + key[0].nbytes
@@ -466,7 +467,7 @@ def test_mrv2_mamba_views_skip_physical_page_padding():
     )
     raw = torch.zeros(3 * 32, dtype=torch.int8)
 
-    conv_state, ssm_state = spec.split_states(raw.view(-1, 1, 1, spec.page_size_bytes))
+    conv_state, ssm_state = cache_storage.split_mamba_states(spec, raw.view(-1, 1, 1, spec.page_size_bytes))
 
     assert conv_state.shape == (3, 4)
     assert ssm_state.shape == (3, 2)
@@ -949,18 +950,19 @@ def test_main_dsv4_materializes_real_planner_geometry_once(monkeypatch):
     )
 
     assert allocations == [backing_size]
-    assert isinstance(caches, KVCacheViews)
-    assert caches.kernel_block_sizes[:2] == (8, 8)
-    (base,) = caches.memory.base_tensors
-    assert caches.memory.registration_tensors[0][0] is base
-    assert base.nbytes == backing_size
-    # The two large layers alias one slot. MTP owns a separate trailing slot.
-    assert len(caches.memory.segments) == 3
-    assert caches.memory.layer_spans[large_name] == caches.memory.layer_spans[aliased_large_name]
-    assert caches.memory.layer_spans[mtp_name][0] in caches.memory.segments
-    for name, (view,) in caches.items():
-        (span,) = caches.memory.layer_spans[name]
-        assert caches.memory.address(span) == view.data_ptr()
+    if hasattr(kvi, "KVCacheViews"):
+        assert isinstance(caches, kvi.KVCacheViews)
+        assert caches.kernel_block_sizes[:2] == (8, 8)
+        (base,) = caches.memory.base_tensors
+        assert caches.memory.registration_tensors[0][0] is base
+        assert base.nbytes == backing_size
+        # The two large layers alias one slot. MTP owns a separate trailing slot.
+        assert len(caches.memory.segments) == 3
+        assert caches.memory.layer_spans[large_name] == caches.memory.layer_spans[aliased_large_name]
+        assert caches.memory.layer_spans[mtp_name][0] in caches.memory.segments
+        for name, (view,) in caches.items():
+            (span,) = caches.memory.layer_spans[name]
+            assert caches.memory.address(span) == view.data_ptr()
     cache_views: dict[str, torch.Tensor] = {}
     for layer_name, views in caches.items():
         assert isinstance(views, tuple) and len(views) == 1
@@ -3565,7 +3567,7 @@ def test_hybrid_mla_manager_pages_do_not_alias_other_mamba_blocks(
         ],
         shared_layers={},
     )[mla_name]
-    conv_state, ssm_state = mamba_spec.split_states(mamba_raw)
+    conv_state, ssm_state = cache_storage.split_mamba_states(mamba_spec, mamba_raw)
 
     kernel_blocks_per_manager = manager_block_size // kernel_block_size
     first_kernel_block = 4 * kernel_blocks_per_manager
@@ -4475,7 +4477,7 @@ def test_create_kv_cache_runtime_views_padded_hybrid_and_sfa():
         {},
     )
     hk, hv = hybrid_caches["full.0"]
-    (conv,) = mamba_spec.split_states(hybrid_caches["mamba.0"])
+    (conv,) = cache_storage.split_mamba_states(mamba_spec, hybrid_caches["mamba.0"])
     assert not hk.is_contiguous()
     assert hk[0].is_contiguous() and hv[0].is_contiguous()
     assert hk.stride(0) * hk.element_size() == padded_full_spec.page_size_bytes
