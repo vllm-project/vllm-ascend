@@ -664,8 +664,12 @@ class SharedPoolTransfer:
         if not keys:
             return ()
         readable = self.io.batch_is_exist(keys)
-        missing = {key for key, hit in zip(keys, readable, strict=True) if not hit}
-        seen.update(key for key in keys if key not in missing)
+        missing: set[str] = set()
+        for key, hit in zip(keys, readable, strict=True):
+            if hit:
+                seen.add(key)
+            else:
+                missing.add(key)
         return tuple(
             plan
             for layout, start, block, digest, chunk_keys in chunks
