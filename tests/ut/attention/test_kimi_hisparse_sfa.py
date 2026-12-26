@@ -45,7 +45,7 @@ def test_hybrid_model_initializes_kda_state_views(monkeypatch, model_state, hisp
     bind_kv_cache_to_layers(allocated, layers)
     state = object.__new__(model_state)
     state.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=layers))
-    group = SimpleNamespace(layer_names=[*layers, "connector_only"])
+    group = SimpleNamespace(kv_cache_specs={"raw": object(), "connector_only": object()})
     parent_views = []
     monkeypatch.setattr(
         MambaHybridModelState, "initialize_kv_cache", lambda *_: parent_views.append(layers["raw"].kv_cache)

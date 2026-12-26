@@ -142,6 +142,27 @@ def test_mamba_model_state_inherits_upstream_state_management():
     assert AscendMambaHybridModelState.postprocess_state is MambaHybridModelState.postprocess_state
 
 
+def test_hybrid_init_binds_attention_views_when_prefix_caching_is_disabled():
+    state = AscendMambaHybridModelState.__new__(AscendMambaHybridModelState)
+    state.cache_config = SimpleNamespace(use_replayssm=False)
+    state.prefix_caching = state._use_replayssm_trackers = False
+    spec = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=64, head_size_v=64, dtype=torch.bfloat16)
+    page = torch.empty(3, 1, 128, 128, dtype=spec.dtype)
+    layer = SimpleNamespace(kv_cache=page, get_attn_backend=lambda: AscendAttentionBackend)
+    layer.bind_kv_cache = lambda views: setattr(layer, "kv_cache", views)
+    state.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={"attn": layer}))
+    state._on_kv_cache_bound = MagicMock()
+    group = SimpleNamespace(kv_cache_specs={"attn": spec})
+    state.initialize_kv_cache(SimpleNamespace(kv_cache_groups=[group], num_blocks=3), MagicMock())
+
+    key, value = layer.kv_cache
+    key[1].fill_(1)
+    value[1].fill_(2)
+    k_page, v_page = page[1].view(2, -1)
+    assert torch.all(k_page == 1) and torch.all(v_page == 2)
+    state._on_kv_cache_bound.assert_called_once_with()
+
+
 def _make_defer_state(kv_cache_config):
     """Build an AscendMambaHybridModelState without running __init__."""
     state = AscendMambaHybridModelState.__new__(AscendMambaHybridModelState)

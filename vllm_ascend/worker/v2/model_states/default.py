@@ -43,6 +43,7 @@ from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata,
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.attention.kv_cache_interface import bind_ascend_kv_caches
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h import get_prebound_copy_sfa_slots
@@ -54,7 +55,6 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     update_sparse_kv_offload_metadata,
 )
 from vllm_ascend.utils import embedding_tp_enable, should_skip_allreduce_across_dp_group
-from vllm_ascend.attention.kv_cache_interface import bind_ascend_kv_caches
 from vllm_ascend.worker.v2.attn_metadata import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
@@ -109,6 +109,9 @@ class AscendKVCacheBindingMixin:
         # and before creating the KV connector. Keep upstream init first, then
         # bind split component views and record explicit block-copy views.
         super().initialize_kv_cache(kv_cache_config, block_tables)  # type: ignore[misc]
+        self._bind_ascend_kv_caches(kv_cache_config)
+
+    def _bind_ascend_kv_caches(self, kv_cache_config: KVCacheConfig) -> None:
         layers = self.vllm_config.compilation_config.static_forward_context  # type: ignore[attr-defined]
         self._block_copy_views: dict[int, tuple[torch.Tensor, ...]] = {}
         bind_ascend_kv_caches(
