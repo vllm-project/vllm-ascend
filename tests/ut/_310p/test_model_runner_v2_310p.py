@@ -51,7 +51,7 @@ def _make_vllm_config(**overrides):
 
 
 def test_runner_binds_materialized_kv_cache(monkeypatch) -> None:
-    from vllm_ascend.patch.worker import patch_attn_utils, patch_bind_kv_cache
+    from vllm_ascend.patch.worker import patch_bind_kv_cache
 
     attn_name = "model.layers.0.self_attn"
     mamba_name = "model.layers.1.linear_attn"
@@ -64,7 +64,6 @@ def test_runner_binds_materialized_kv_cache(monkeypatch) -> None:
     }
 
     assert model_runner_module.bind_kv_cache_to_layers is patch_bind_kv_cache.bind_kv_cache_to_layers
-    assert model_runner_module.bind_kv_cache_to_layers is patch_attn_utils.bind_kv_cache_to_layers
     assert not hasattr(model_runner_module, "bind_kv_cache")
 
     runner = MagicMock()

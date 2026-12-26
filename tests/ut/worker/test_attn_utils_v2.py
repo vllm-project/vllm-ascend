@@ -11,7 +11,6 @@ from vllm.config import set_current_vllm_config
 from vllm.config.attention import AttentionConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention import MLAAttention
-from vllm.platforms import Platform
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups, get_kv_cache_groups
@@ -2731,6 +2730,7 @@ def test_build_attn_metadata_propagates_prefill_and_pcp_context(for_cudagraph_ca
     ids=["sfa-bf16", "sfa-c8", "dense-mla-component-major", "dense-mla-token-interleaved"],
 )
 def test_main_entry_allocates_and_reshapes_kvpp_views(monkeypatch, packed, mla_cache_layout):
+    import vllm.v1.worker.utils as v1_worker_utils
     from vllm.v1.worker.gpu import model_runner as upstream_model_runner
 
     from tests.ut.kvpp_utils import (
@@ -2742,6 +2742,7 @@ def test_main_entry_allocates_and_reshapes_kvpp_views(monkeypatch, packed, mla_c
     )
     from vllm_ascend.core import kv_cache_placement
     from vllm_ascend.patch.worker import patch_attn_utils
+    from vllm_ascend.platform import NPUPlatform
 
     dense_mla = mla_cache_layout is not None
     config, specs, layers = make_attention_cache_case(packed, mla_cache_layout=mla_cache_layout)
@@ -2763,11 +2764,7 @@ def test_main_entry_allocates_and_reshapes_kvpp_views(monkeypatch, packed, mla_c
     assert upstream_model_runner.init_kv_cache is upstream_attn_utils.init_kv_cache
     assert upstream_model_runner.init_kv_cache.__globals__ is vars(upstream_attn_utils)
     assert upstream_attn_utils.allocate_kv_cache is patch_attn_utils.allocate_kv_cache_main
-    if hasattr(Platform, "bind_kv_cache_to_layers"):
-        # Newer vLLM routes binding through the platform hook.
-        assert upstream_attn_utils.bind_kv_cache_to_layers is not patch_attn_utils.bind_kv_cache_to_layers
-    else:
-        assert upstream_attn_utils.bind_kv_cache_to_layers is patch_attn_utils.bind_kv_cache_to_layers
+    monkeypatch.setattr(v1_worker_utils, "current_platform", NPUPlatform())
     caches = upstream_model_runner.init_kv_cache(
         forward_context=layers,
         kv_cache_config=worker_config,

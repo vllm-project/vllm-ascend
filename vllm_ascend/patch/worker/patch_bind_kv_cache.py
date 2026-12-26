@@ -20,8 +20,7 @@ def bind_kv_cache_to_layers(
     without replacing its upstream hook.
 
     ``NPUPlatform.bind_kv_cache_to_layers`` routes the upstream platform hook
-    to this helper; older vLLM releases reach it through the
-    ``patch_attn_utils`` rebind instead.
+    to this helper.
     """
     unpacking_layers: tuple[type[Any], ...] = (
         DeepseekV41CacheLayer,

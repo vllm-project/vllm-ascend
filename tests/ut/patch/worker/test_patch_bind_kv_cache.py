@@ -142,11 +142,14 @@ def test_npu_platform_bind_kv_cache_to_layers_uses_ascend_dispatcher() -> None:
     assert layer.kv_cache is allocated
 
 
-def test_vllm_binding_uses_ascend_dispatcher_for_materialized_views() -> None:
-    """Upstream binding must reach Ascend's materialized-view dispatch on every version."""
+def test_vllm_binding_uses_ascend_dispatcher_for_materialized_views(monkeypatch) -> None:
+    """Upstream binding reaches Ascend's materialized-view dispatch through the platform hook."""
+    import vllm.v1.worker.utils as v1_worker_utils
     from vllm.v1.worker.gpu import attn_utils as upstream_attn_utils
 
-    from vllm_ascend.patch.worker import patch_attn_utils  # noqa: F401
+    from vllm_ascend.platform import NPUPlatform
+
+    monkeypatch.setattr(v1_worker_utils, "current_platform", NPUPlatform())
 
     layer_name = "model.layers.0.self_attn"
     layer = _TensorOnlyAttentionLayer()
