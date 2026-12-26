@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Cache metadata and execution backends for the GLM-Next pooled indexer."""
 
+import bisect
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
@@ -75,6 +76,14 @@ MIN_GLM53_INDEXER_TP_SHARD_ROWS_PER_RANK = 1024
 MIN_GLM53_INDEXER_TP_SHARD_COST = 16 * 1024 * 1024
 
 
+def _floor_sum_prefix(n: int, pool_size: int) -> int:
+    """Return exact sum_{k=0}^{n} (k // pool_size) for integer n >= 0 and pool_size >= 1."""
+    if n < 0:
+        return 0
+    quotient, remainder = divmod(n, pool_size)
+    return pool_size * (quotient * (quotient - 1) // 2) + quotient * (remainder + 1)
+
+
 def balanced_indexer_row_shard(
     seq_lens_cpu: torch.Tensor,
     query_lens_cpu: torch.Tensor,
@@ -89,24 +98,52 @@ def balanced_indexer_row_shard(
     Declines below the per-rank row floor or the cumulative-cost floor, in
     which case every rank scores the whole batch on the original path.
     """
-    query_lens = query_lens_cpu.to(dtype=torch.int64, device="cpu")
-    seq_lens = seq_lens_cpu[: query_lens.shape[0]].to(dtype=torch.int64, device="cpu")
-    num_rows = int(query_lens.sum().item())
+    q_list: list[int] = (query_lens_cpu.cpu() if query_lens_cpu.device.type != "cpu" else query_lens_cpu).tolist()
+    num_rows = sum(q_list)
     if tp_size < 2 or num_rows < min_rows_per_rank * tp_size:
         return None
 
-    first_key = torch.repeat_interleave(seq_lens - query_lens + 1, query_lens)
-    row_in_request = torch.arange(num_rows, dtype=torch.int64, device="cpu") - torch.repeat_interleave(
-        torch.cumsum(query_lens, dim=0) - query_lens,
-        query_lens,
-    )
-    cumulative_cost = torch.cumsum((first_key + row_in_request) // pool_size, dim=0)
-    total_cost = int(cumulative_cost[-1].item()) if cumulative_cost.numel() else 0
+    seq_prefix = seq_lens_cpu[: len(q_list)]
+    s_list: list[int] = (seq_prefix.cpu() if seq_prefix.device.type != "cpu" else seq_prefix).tolist()
+
+    req_spans: list[tuple[int, int, int, int]] = []
+    req_cum_cost: list[int] = []
+    cum_rows = 0
+    total_cost = 0
+    for seq_len, query_len in zip(s_list, q_list):
+        if query_len <= 0:
+            continue
+        first_key = seq_len - query_len + 1
+        base_cost = _floor_sum_prefix(first_key - 1, pool_size)
+        total_cost += _floor_sum_prefix(seq_len, pool_size) - base_cost
+        req_spans.append((cum_rows, query_len, first_key, base_cost))
+        req_cum_cost.append(total_cost)
+        cum_rows += query_len
+
     if total_cost < MIN_GLM53_INDEXER_TP_SHARD_COST:
         return None
 
-    targets = torch.arange(1, tp_size, dtype=torch.int64, device="cpu") * total_cost // tp_size
-    boundaries = [0, *torch.searchsorted(cumulative_cost, targets).tolist(), num_rows]
+    boundaries = [0]
+    num_active = len(req_spans)
+    for rank_idx in range(1, tp_size):
+        target = rank_idx * total_cost // tp_size
+        req_idx = bisect.bisect_left(req_cum_cost, target)
+        if req_idx >= num_active:
+            boundaries.append(num_rows)
+            continue
+        prev_cost = req_cum_cost[req_idx - 1] if req_idx > 0 else 0
+        rem_cost = target - prev_cost
+        start_row, query_len, first_key, base_cost = req_spans[req_idx]
+        lo, hi = 0, query_len - 1
+        while lo < hi:
+            mid = (lo + hi) >> 1
+            if _floor_sum_prefix(first_key + mid, pool_size) - base_cost >= rem_cost:
+                hi = mid
+            else:
+                lo = mid + 1
+        boundaries.append(start_row + lo)
+    boundaries.append(num_rows)
+
     # Keep >= 1 row per rank; this also handles repeated costs from pooling.
     for index in range(1, tp_size):
         boundaries[index] = max(boundaries[index], boundaries[index - 1] + 1)
