@@ -447,3 +447,12 @@ def triton_qfa_sigmoid_mul(x, gate, out):
     block = 8192
     _qfa_sigmoid_mul_kernel[(get_vectorcore_num(),)](x, gate, out, x.numel(), block)
     return out
+
+
+def apply_qfa_output_gate(attention: torch.Tensor, gate: torch.Tensor, *, padded_tokens: int) -> torch.Tensor:
+    """Gate the native TND view into a flat projection input with zeroed padding."""
+    out = attention.new_empty((padded_tokens, *attention.shape[1:]))
+    # The gate only writes live rows, but projection consumes the padded batch.
+    if padded_tokens > attention.shape[0]:
+        out[attention.shape[0] :].zero_()
+    return triton_qfa_sigmoid_mul(attention, gate, out).flatten(1)

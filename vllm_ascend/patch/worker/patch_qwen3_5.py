@@ -133,34 +133,17 @@ def _uses_multimodal_rope(attention: Qwen3NextAttention) -> bool:
     return "qwen3_5" in attention.config.model_type and hasattr(attention.rotary_emb, "mrope_section")
 
 
-def _run_mxfp8_prefill(layer, metadata, cache, launch, padded_tokens: int) -> torch.Tensor:
-    """Keep load, cache-ready notification and save in the usual attention order."""
-    from vllm_ascend.attention.utils import (
-        maybe_save_kv_layer_to_connector,
-        notify_kv_cache_written,
-        wait_for_kv_layer_from_connector,
-    )
-    from vllm_ascend.ops.triton.linearnorm.split_qkv_rmsnorm_mrope_mxfp8 import triton_qfa_sigmoid_mul
-
-    wait_for_kv_layer_from_connector(layer.layer_name)
-    q, scales, gate = launch()
-    notify_kv_cache_written()
-    attn = layer.impl.compute_mxfp8_attention(q, scales, cache, metadata)
-    maybe_save_kv_layer_to_connector(layer.layer_name, cache)
-    # The projection consumes padded rows too. Never feed it uninitialized values.
-    out = attn.new_empty((padded_tokens, *attn.shape[1:]))
-    if padded_tokens > attn.shape[0]:
-        out[attn.shape[0] :].zero_()
-    return triton_qfa_sigmoid_mul(attn, gate, out).flatten(1)
-
-
 def _try_mxfp8_prefill(attention, qkv: torch.Tensor, positions: torch.Tensor) -> torch.Tensor | None:
     """Decline unsupported steps before a connector wait or any cache write."""
     from vllm_ascend.attention.attention_c8_mxfp import (
         QFA_QSCALE_N2TGD_MAX_G_TIMES_QS,
         AscendC8MXFPAttentionBackendImpl,
     )
-    from vllm_ascend.ops.triton.linearnorm.split_qkv_rmsnorm_mrope_mxfp8 import MIN_PREFILL_TOKENS, plan_mxfp8_prefill
+    from vllm_ascend.ops.triton.linearnorm.split_qkv_rmsnorm_mrope_mxfp8 import (
+        MIN_PREFILL_TOKENS,
+        apply_qfa_output_gate,
+        plan_mxfp8_prefill,
+    )
 
     layer = attention.attn
     impl = layer.impl
@@ -220,8 +203,8 @@ def _try_mxfp8_prefill(attention, qkv: torch.Tensor, positions: torch.Tensor) ->
     )
     if launch is None:
         return None
-    # No fallback after this point. Replaying attention would update KV twice.
-    return _run_mxfp8_prefill(layer, metadata, cache, launch, qkv.shape[0])
+    attn, gate = impl.run_packed_mxfp8_prefill(layer.layer_name, cache, metadata, launch)
+    return apply_qfa_output_gate(attn, gate, padded_tokens=qkv.shape[0])
 
 
 def _project_attention_output(attention, attn_output: torch.Tensor, output: torch.Tensor | None) -> torch.Tensor:

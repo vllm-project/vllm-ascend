@@ -26,6 +26,7 @@ shared by the backend and the model runner.
 """
 
 import math
+from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -48,6 +49,7 @@ from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,
     is_dcp_enabled,
     is_pcp_enabled,
+    maybe_save_kv_layer_to_connector,
     notify_kv_cache_written,
     wait_for_kv_layer_from_connector,
 )
@@ -755,6 +757,25 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
 
         output[:num_tokens] = self.compute_mxfp8_attention(quant_query, query_scale, kv_cache, attn_metadata)
         return output
+
+    def run_packed_mxfp8_prefill(
+        self,
+        layer_name: str,
+        kv_cache: tuple[torch.Tensor, ...],
+        attn_metadata: AscendMetadata,
+        prepare: Callable[[], tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run a validated KV-writing plan and return native TND attention and its gate.
+
+        Preparation writes the owned cache slots. Propagate failures from this
+        point onward so the caller cannot retry the same writes via fallback.
+        """
+        wait_for_kv_layer_from_connector(layer_name)
+        query, scales, gate = prepare()
+        notify_kv_cache_written()
+        attention = self.compute_mxfp8_attention(query, scales, kv_cache, attn_metadata)
+        maybe_save_kv_layer_to_connector(layer_name, list(kv_cache))
+        return attention, gate
 
     def compute_mxfp8_attention(
         self,

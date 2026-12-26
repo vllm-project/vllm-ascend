@@ -15,8 +15,8 @@
   IDs, normalizes and rotates Q/K, quantizes Q/K/V and writes K, K scales and V
   to PA_NZ slots. Aligned runs of 16 slots use tiled stores. Other runs use
   masked scatter. A second launch after QFA gates only the live output rows.
-- **Supported mode** — Ascend 950 eager MXFP8 prefill. The caller runs QFA,
-  populates static V scales and owns KV transfer synchronization.
+- **Supported mode** — Ascend 950 eager MXFP8 prefill. The runner populates
+  static V scales. The C8 backend runs QFA and coordinates KV transfer.
 
 ## Qwen3.5 dispatch
 
@@ -31,10 +31,16 @@ that runs the same kernel as `triton_split_qkv_rmsnorm_mrope_mxfp8`.
 A rejected plan leaves the connector and cache untouched. The existing
 attention path handles short inputs, decode, MTP, graph execution, shared KV,
 unsupported transfer configurations and incompatible layouts. After successful
-validation the caller waits for KV, launches preparation, notifies the connector,
-runs QFA and saves the layer. The gate consumes QFA's native result. The model
-zeros the padded tail before output projection. Failures after a cache write
-propagate without retrying the step.
+validation, `AscendC8MXFPAttentionBackendImpl.run_packed_mxfp8_prefill` waits
+for KV, launches preparation, notifies the connector, runs QFA and saves the
+layer. Failures propagate without retrying the step. The backend returns the
+native TND view and the gate tensor to the model.
+
+`apply_qfa_output_gate(attention, gate, *, padded_tokens)` passes the TND view
+directly to `triton_qfa_sigmoid_mul`. It allocates the projection input, zeros
+only the padded tail and returns a flat BF16 view of shape
+`[padded_tokens, H * 256]`. The live input rows are never copied into an
+intermediate attention buffer. The model applies its usual output projection.
 
 ## Parameters
 

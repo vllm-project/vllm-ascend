@@ -8,8 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from vllm_ascend.attention import utils as attention_utils
-from vllm_ascend.attention.attention_c8_mxfp import AscendC8MXFPAttentionBackendImpl
+from vllm_ascend.attention import attention_c8_mxfp as c8
 from vllm_ascend.ops.triton.linearnorm import split_qkv_rmsnorm_mrope_mxfp8 as op
 from vllm_ascend.patch.worker import patch_qwen3_5 as model
 
@@ -19,7 +18,8 @@ def prefill(monkeypatch):
     n = 1024
     rows = n + 1
     name = "model.layers.3.self_attn.attn"
-    impl = MagicMock(spec=AscendC8MXFPAttentionBackendImpl)
+    impl = object.__new__(c8.AscendC8MXFPAttentionBackendImpl)
+    monkeypatch.setattr(impl, "compute_mxfp8_attention", MagicMock())
     impl.vllm_config = SimpleNamespace(model_config=SimpleNamespace(enforce_eager=True), kv_transfer_config=None)
     impl.kv_sharing_target_layer_name = impl.sliding_window = None
     impl.enable_hamming_sparse = False
@@ -60,7 +60,7 @@ def prefill(monkeypatch):
     layer.return_value = fallback
     events = []
     for fn in ("wait_for_kv_layer_from_connector", "notify_kv_cache_written", "maybe_save_kv_layer_to_connector"):
-        monkeypatch.setattr(attention_utils, fn, lambda *args, event=fn: events.append(event))
+        monkeypatch.setattr(c8, fn, lambda *args, event=fn: events.append(event))
     output = torch.empty_like(fallback)
 
     def run():
@@ -118,6 +118,7 @@ def test_decline_before_transfer(prefill, monkeypatch, case):
 def test_prefill_dispatch_and_padding(prefill, monkeypatch):
     p = prefill
     p.impl.vllm_config.kv_transfer_config = SimpleNamespace(kv_role="kv_producer", kv_connector="MooncakeConnectorV2")
+    p.layer.kv_cache = tuple(torch.empty(1) for _ in range(4))
     n = p.meta.num_actual_tokens
     gate = p.output[:n]
 
@@ -132,6 +133,11 @@ def test_prefill_dispatch_and_padding(prefill, monkeypatch):
         p.events.append("qfa")
         return native
 
+    def save(name, tensors):
+        assert name == p.layer.layer_name
+        assert all(actual is expected for actual, expected in zip(tensors, p.layer.kv_cache, strict=True))
+        p.events.append("maybe_save_kv_layer_to_connector")
+
     def finish(attn, g, out):
         assert attn is native and g is gate
         p.events.append("gate")
@@ -139,6 +145,7 @@ def test_prefill_dispatch_and_padding(prefill, monkeypatch):
         return out
 
     plan = MagicMock(return_value=launch)
+    monkeypatch.setattr(c8, "maybe_save_kv_layer_to_connector", save)
     monkeypatch.setattr(op, "plan_mxfp8_prefill", plan)
     monkeypatch.setattr(op, "triton_qfa_sigmoid_mul", finish)
     p.impl.compute_mxfp8_attention.side_effect = qfa
@@ -164,5 +171,18 @@ def test_no_retry_after_cache_write(prefill, monkeypatch):
     prefill.impl.compute_mxfp8_attention.side_effect = RuntimeError("attention failed")
     with pytest.raises(RuntimeError, match="attention failed"):
         prefill.run()
+    assert prefill.events == ["wait_for_kv_layer_from_connector", "notify_kv_cache_written"]
     prefill.layer.assert_not_called()
     prefill.split.assert_not_called()
+
+
+def test_failed_preparation_does_not_publish_kv(prefill, monkeypatch):
+    def fail():
+        raise RuntimeError("preparation failed")
+
+    monkeypatch.setattr(op, "plan_mxfp8_prefill", lambda *args, **kwargs: fail)
+    with pytest.raises(RuntimeError, match="preparation failed"):
+        prefill.run()
+    assert prefill.events == ["wait_for_kv_layer_from_connector"]
+    prefill.impl.compute_mxfp8_attention.assert_not_called()
+    prefill.layer.assert_not_called()
