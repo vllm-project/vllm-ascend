@@ -17,6 +17,7 @@ from vllm.model_executor.model_loader.reload import layerwise
 from vllm.model_executor.models.utils import WeightsMapper
 
 from tests.ut.base import TestBase
+from vllm_ascend.device.hardware_profile import HardwareCapability
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.quantization.configs.modelslim_config import (
     MODELSLIM_CONFIG_FILENAME,
@@ -1225,26 +1226,32 @@ class TestQuantPrefixMapper(TestBase):
 
 
 class TestGetKvQuantDtype(TestBase):
-    def test_enable_fa_quant(self):
+    @patch("vllm_ascend.quantization.configs.modelslim_config.get_current_hardware_profile")
+    def test_enable_fa_quant(self, mock_get_profile):
         config = AscendModelSlimConfig(
             {
                 "fa_quant_type": "C8",
                 "layers.1.fa_k.scale": "C8",
             }
         )
-        mock_model_config = MagicMock()
-        mock_model_config.dtype = torch.float16
-        # test mla
-        mock_model_config.use_mla = True
-        k_dtype, v_dtype = config.get_kv_quant_dtype("layers.1.attn", torch.float16, mock_model_config)
-        self.assertEqual(k_dtype, torch.int8)
-        self.assertEqual(v_dtype, torch.float16)
+        model_config = MagicMock(dtype=torch.float16)
+        supports = mock_get_profile.return_value.supports
 
-        # test gqa
-        mock_model_config.use_mla = False
-        k_dtype, v_dtype = config.get_kv_quant_dtype("layers.1.attn", torch.float16, mock_model_config)
-        self.assertEqual(k_dtype, torch.int8)
-        self.assertEqual(v_dtype, torch.int8)
+        for fp8_supported, expected_dtype in [(False, torch.int8), (True, torch.float8_e4m3fn)]:
+            with self.subTest(fp8_supported=fp8_supported):
+                supports.return_value = fp8_supported
+                model_config.use_mla = True
+                self.assertEqual(
+                    config.get_kv_quant_dtype("layers.1.attn", torch.float16, model_config),
+                    (expected_dtype, torch.float16),
+                )
+
+                model_config.use_mla = False
+                self.assertEqual(
+                    config.get_kv_quant_dtype("layers.1.attn", torch.float16, model_config),
+                    (expected_dtype, expected_dtype),
+                )
+                supports.assert_called_with(HardwareCapability.FP8_ATTENTION)
 
     def test_enable_fa_quant_false(self):
         config = AscendModelSlimConfig({})

@@ -7,6 +7,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import replace
+from functools import cached_property
 
 import torch
 from vllm.config import VllmConfig
@@ -23,6 +24,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -332,6 +334,27 @@ class AscendOffloadingConnector(OffloadingConnector):
     """vLLM OffloadingConnector with an Ascend layout adapter."""
 
     connector_worker: OffloadingConnectorWorker | None
+
+    @cached_property
+    def _has_unrestored_glm54_window(self) -> bool:
+        config = self._kv_cache_config
+        if config.hisparse_host_num_blocks is None:
+            return False
+        from vllm_ascend.models.glm54.config import GLM54_TARGET_TYPES
+
+        if self._vllm_config.model_config.hf_text_config.model_type not in GLM54_TARGET_TYPES:
+            return False
+        return any(
+            issubclass(config.kv_cache_groups[i].manager_cls, SlidingWindowManager) for i in self._bounding_group_ids
+        )
+
+    def _max_loadable_tokens(self, request, num_computed_tokens: int) -> int | None:
+        # A per-group SWA hit beyond the joint local hit is not pinned. Core
+        # allocates fresh window blocks for an external suffix, but HiSparse
+        # offload restores only Indexer. Recompute from the joint boundary.
+        if self._has_unrestored_glm54_window:
+            return 0
+        return super()._max_loadable_tokens(request, num_computed_tokens)
 
     @classmethod
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str | None:

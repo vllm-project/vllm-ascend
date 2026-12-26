@@ -89,6 +89,7 @@ def _cache_configs(
         cache_config=SimpleNamespace(
             num_gpu_blocks_override=device_blocks,
             prefix_cache_retention_interval=None,
+            kv_cache_layout=None,
             get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC,
         ),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),

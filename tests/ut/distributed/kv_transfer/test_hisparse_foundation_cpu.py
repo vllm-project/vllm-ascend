@@ -85,6 +85,29 @@ def prepare_workspaces(request):
         reset_workspace_manager()
 
 
+@pytest.mark.parametrize("reuse", [False, True], ids=["ordinary", "loop"])
+def test_hisparse_prolog_preserves_native_projections_only_for_loop(reuse, monkeypatch):
+    from vllm_ascend.attention import sfa_v1
+    from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod
+
+    monkeypatch.setattr(sfa_v1.torch_npu, "npu_format_cast", lambda tensor, fmt: tensor)
+    monkeypatch.setattr(torch.npu, "empty_cache", lambda: None)
+    impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+    impl.has_kv_reuse_cache = reuse
+    impl.is_kv_consumer = impl.enable_sparse_sfa_c8 = impl.use_rope = True
+    impl.rl_weight_update_enabled = False
+    impl.c8_cache_dtype = torch.int8
+    impl._quant_type = AscendW8A8DynamicLinearMethod
+    impl.q_lora_rank = 4
+    impl.fused_qkv_a_proj = NS(weight=torch.ones(8, 8, dtype=torch.int8), weight_scale=torch.ones(8))
+    impl.q_proj = NS(weight=torch.ones(4, 8, dtype=torch.int8), weight_scale=torch.ones(8))
+
+    impl._process_weights_for_fused_prolog_v3()
+
+    assert impl.fused_qkv_a_proj.weight.shape == ((8, 8) if reuse else (0,))
+    assert impl.q_proj.weight.shape == ((4, 8) if reuse else (0,))
+
+
 @pytest.mark.parametrize("cache_dtype", [torch.int8, torch.float8_e4m3fn])
 @pytest.mark.parametrize("mxfp8", [False, True])
 def test_c8_prolog_requires_matching_fp8_weight_scheme(mxfp8, cache_dtype):

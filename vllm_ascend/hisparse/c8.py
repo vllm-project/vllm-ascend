@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import replace
+from functools import cache
 from typing import TYPE_CHECKING
 
 import torch
@@ -17,6 +19,70 @@ _ROPE_BYTES = 128
 _SCALE_BYTES = 16
 C8_ROW_BYTES = _LATENT + _ROPE_BYTES + _SCALE_BYTES
 _INT32_MAX = 2**31 - 1
+
+
+@cache
+def _fixed_slot_index_cache(device, stream, dtype, step):
+    # Keep warmed buffers alive for captured graphs. Power-of-two buckets bound the number of sizes.
+    return {}
+
+
+def scaled_window_table(table, stride, step_cache):
+    # A fresh scaled tensor per layer would defeat the physical_slot_tables cache.
+    stream = torch.npu.current_stream(table.device) if table.device.type == "npu" else None
+    key = ("scaled", stream, table.device, table.data_ptr(), table.shape, table.stride(), table.dtype, stride)
+    if key not in step_cache:
+        step_cache[key] = table, table * stride
+    return step_cache[key][1]
+
+
+def physical_slot_tables(slots, window_table, starts, lengths, positions, block, window, *, step_cache=None):
+    slots = slots.squeeze(1) if slots.ndim == 3 else slots
+    tokens, topk = slots.shape
+    device = slots.device
+    stream = torch.npu.current_stream(device) if device.type == "npu" else None
+    last = max(topk - 1, math.ceil((window - 1) / block))
+    shape_key = (device, stream, tokens, topk, last, block, slots.dtype, starts.dtype)
+
+    def fixed_range(size, dtype, step=1):
+        capacity = 1 << (max(size, 1) - 1).bit_length()
+        fixed = _fixed_slot_index_cache(device, stream, dtype, step)
+        if capacity not in fixed and stream is not None and torch.npu.is_current_stream_capturing():
+            # Cold capture buffers belong to this graph only.
+            fixed = step_cache.setdefault(("ranges", device, stream, dtype, step), {}) if step_cache is not None else {}
+        if capacity not in fixed:
+            fixed[capacity] = torch.arange(0, capacity * step, step, dtype=dtype, device=device)
+        return fixed[capacity][:size]
+
+    virtual_starts = fixed_range(tokens + 1, starts.dtype)
+    ids = fixed_range(topk, slots.dtype, block)
+    columns = fixed_range(last + 1, torch.int64)
+    # Invalid entries are masked by the physical page table.
+    indices = ids.expand(tokens, -1)
+    inputs = (window_table, starts, lengths, positions)
+    if step_cache is not None:
+        # Slices made by different layers can reference the exact same live layout.
+        key = (
+            shape_key,
+            tuple((x.data_ptr(), x.shape, x.stride(), x.dtype) if x is not None else None for x in inputs),
+        )
+        if key in step_cache:
+            _, pages, virtual_lengths = step_cache[key]
+            return indices, slots if topk else pages[:, :1], pages, virtual_starts, virtual_lengths
+    # A mixed batch can pass a slice of the original (absolute) query offsets.
+    row = virtual_starts[:-1] + starts[0]
+    req = torch.searchsorted(starts[1:].contiguous(), row, right=True).clamp_max(lengths.numel() - 1)
+    pos = lengths[req] - starts[req + 1] + row.long() if positions is None else positions
+    live = (row < starts[-1]) & (lengths[req] > 0) & (pos >= 0)
+
+    # Shift by whole pages so the window retains its original offsets and causal left edge.
+    page = columns + (pos.long() // block - last)[:, None]
+    pages = window_table[req[:, None], page.clamp(0, window_table.shape[1] - 1)]
+    pages = pages.masked_fill((page < 0) | (page >= window_table.shape[1]), -1)
+    virtual_lengths = torch.where(live, last * block + pos % block + 1, 0).to(lengths.dtype)
+    if step_cache is not None:
+        step_cache[key] = inputs, pages, virtual_lengths  # Keep source views alive for the duration of the forward.
+    return indices, slots if topk else pages[:, :1], pages, virtual_starts, virtual_lengths
 
 
 def restore_c8_indexer_pages(
