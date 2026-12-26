@@ -485,7 +485,8 @@ def test_dyntra_lb_v026_waits_for_paused_in_flight_output():
     )
 
 
-def test_dyntra_lb_reconciles_connector_hit_with_local_partial_tail(monkeypatch):
+@pytest.mark.parametrize("supports_divergent", [False, True])
+def test_dyntra_lb_reconciles_connector_hit_with_local_partial_tail(monkeypatch, supports_divergent):
     block_size = 16
     vllm_config = make_dyntra_test_config(block_size=block_size)
     scheduler = create_dyntra_lb_scheduler(
@@ -501,12 +502,28 @@ def test_dyntra_lb_reconciles_connector_hit_with_local_partial_tail(monkeypatch)
     empty_blocks = scheduler.kv_cache_manager.empty_kv_cache_blocks
     connector_local_token_counts = []
     truncate_calls = []
+    connector_lookup_calls = []
+
+    monkeypatch.setattr(
+        type(scheduler.connector),
+        "supports_divergent_local_hybrid_hits",
+        property(lambda self: supports_divergent),
+    )
+
+    def _connector_lookup(req, max_cache_hit_length=None):
+        connector_lookup_calls.append(req.request_id)
+        return empty_blocks, 5, 0, False
 
     monkeypatch.setattr(
         scheduler.kv_cache_manager,
         "get_computed_blocks_for_connector",
-        lambda request, max_cache_hit_length=None: (empty_blocks, 5, 0, False),
+        _connector_lookup,
         raising=False,
+    )
+    monkeypatch.setattr(
+        scheduler.kv_cache_manager,
+        "get_computed_blocks",
+        lambda req, max_cache_hit_length=None: (empty_blocks, 5, 0),
     )
 
     def truncate_computed_blocks(blocks, num_tokens):
@@ -534,6 +551,7 @@ def test_dyntra_lb_reconciles_connector_hit_with_local_partial_tail(monkeypatch)
 
     assert connector_local_token_counts == [0]
     assert truncate_calls == [(empty_blocks, 0)]
+    assert bool(connector_lookup_calls) is supports_divergent
     assert request.num_computed_tokens == 8
     assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
 
@@ -2037,3 +2055,83 @@ def test_dyntra_lb_pause_hides_lb_paused_req_from_connectors(monkeypatch):
     assert long_req.request_id not in kv_meta_refs[-1]
     assert long_req.request_id not in ec_meta_refs[-1]
     assert long_req.request_id not in step2.ec_connector_metadata.preempted_req_ids
+
+
+@pytest.mark.parametrize(
+    ("ext_tokens", "expect_reconcile", "expected_computed"),
+    [
+        # External tokens back the deeper local hit: keep it without fallback.
+        (16, False, 48),
+        # Zero external tokens on a diverged hybrid hit: reconcile via get_computed_blocks().
+        (0, True, 16),
+    ],
+)
+def test_dyntra_lb_divergent_hybrid_hit_without_coordinator(
+    monkeypatch,
+    ext_tokens,
+    expect_reconcile,
+    expected_computed,
+):
+    """DyntraLBScheduler must handle hybrid connector hits without accessing
+    ``kv_cache_manager.coordinator``."""
+    block_size = 16
+    vllm_config = make_dyntra_test_config(block_size=block_size)
+    scheduler = create_dyntra_lb_scheduler(
+        vllm_config,
+        scheduler_cls=DyntraLBScheduler,
+    )
+    scheduler.has_mamba_layers = True
+    request = create_request(
+        request_id=1,
+        num_tokens=4 * block_size,
+        block_size=block_size,
+    )
+    scheduler.add_request(request)
+
+    monkeypatch.setattr(
+        type(scheduler.connector),
+        "supports_divergent_local_hybrid_hits",
+        property(lambda self: True),
+    )
+    monkeypatch.setattr(
+        scheduler.connector,
+        "get_num_new_matched_tokens",
+        lambda req, num_local: (ext_tokens, False),
+    )
+
+    inner_manager = scheduler.kv_cache_manager
+    empty_blocks = inner_manager.empty_kv_cache_blocks
+    reconcile_calls: list[str] = []
+
+    class _PublicOnlyKVCacheManager:
+        def __init__(self, inner) -> None:
+            self._inner = inner
+            self.empty_kv_cache_blocks = inner.empty_kv_cache_blocks
+
+        def get_computed_blocks_for_connector(self, req, max_cache_hit_length=None):
+            del req, max_cache_hit_length
+            return empty_blocks, 2 * block_size, 0, True
+
+        def get_computed_blocks(self, req, max_cache_hit_length=None):
+            del max_cache_hit_length
+            reconcile_calls.append(req.request_id)
+            return empty_blocks, block_size, 0
+
+        def truncate_computed_blocks(self, blocks, num_computed_tokens):
+            del num_computed_tokens
+            return blocks
+
+        def __getattr__(self, name: str):
+            if name in ("coordinator", "block_pool"):
+                raise AttributeError(f"Rust KVCacheManager does not expose .{name}")
+            return getattr(self._inner, name)
+
+    scheduler.kv_cache_manager = _PublicOnlyKVCacheManager(inner_manager)  # type: ignore[assignment]
+
+    output = scheduler.schedule()
+
+    assert request in scheduler.running
+    assert output.scheduled_new_reqs[0].num_computed_tokens == expected_computed
+    assert output.num_scheduled_tokens[request.request_id] == request.num_tokens - expected_computed
+    assert bool(reconcile_calls) is expect_reconcile
+    assert output.has_sync_kv_loads is (ext_tokens > 0)

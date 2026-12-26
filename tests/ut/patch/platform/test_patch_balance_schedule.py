@@ -470,6 +470,7 @@ def test_module_level_swaps_and_engine_core_entrypoint_take_effect():
 # the ones we super()-call. A rename/removal upstream breaks balance at runtime.
 _SCHEDULER_METHOD_SEAMS = [
     "schedule",  # super().schedule() on the disabled path
+    "_get_local_prefix_cache_hit",
     "_preempt_request",
     "_try_schedule_encoder_inputs",
     "_mamba_block_aligned_split",
@@ -1173,3 +1174,251 @@ def test_balance_schedule_forwards_uses_mrope_to_new_request_data():
 
     spy.assert_called_once()
     assert spy.call_args.kwargs["uses_mrope"] is True
+
+
+# ---------------------------------------------------------------------------
+# Rust KVCacheManager decoupling (RFC #28316 PR B2)
+# ---------------------------------------------------------------------------
+
+
+def test_custom_schedulers_do_not_access_kv_cache_manager_internals():
+    """Custom schedulers must use public KVCacheManager APIs, not internal
+    ``.coordinator`` or ``.block_pool`` attributes or Rust prototype facades."""
+    repo_root = Path(__file__).resolve().parents[4]
+    sources = [
+        repo_root / "vllm_ascend/patch/platform/patch_balance_schedule.py",
+        repo_root / "vllm_ascend/core/dyntra_lb_scheduler.py",
+        repo_root / "vllm_ascend/core/recompute_scheduler.py",
+        repo_root / "vllm_ascend/core/scheduler_output.py",
+    ]
+    if not all(path.is_file() for path in sources):
+        pytest.skip("source checkout layout not available")
+
+    forbidden_attrs = {"coordinator", "block_pool"}
+    forbidden_names = {
+        "HybridKVCacheCoordinator",
+        "bind_gpu_block_pool",
+        "_CoordinatorFacade",
+        "_BlockPoolFacade",
+    }
+    for path in sources:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr in forbidden_attrs:
+                pytest.fail(f"{path.name}:{node.lineno}: forbidden internal attribute access '.{node.attr}'")
+            if isinstance(node, ast.Name) and node.id in forbidden_names:
+                pytest.fail(f"{path.name}:{node.lineno}: forbidden internal reference '{node.id}'")
+            if isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name in forbidden_names:
+                        pytest.fail(f"{path.name}:{node.lineno}: forbidden internal import '{alias.name}'")
+
+
+@pytest.mark.parametrize(
+    ("supports_divergent", "hit_diverged", "ext_tokens", "load_kv_async", "expect_reconcile"),
+    [
+        # Full-Attention hit ran deeper than Mamba, backed by external load:
+        # keep the deeper FA local hit without falling back.
+        (True, True, 16, True, False),
+        # Diverged hit with zero external tokens: fall back to the reconciled
+        # boundary via get_computed_blocks().
+        (True, True, 0, False, True),
+        # Non-diverged connector hit: keep without fallback.
+        (True, False, 0, False, False),
+        # Connector does not support divergent local hybrid hits: bypass
+        # get_computed_blocks_for_connector() and use get_computed_blocks().
+        (False, True, 16, False, False),
+    ],
+)
+def test_balance_schedule_hybrid_connector_lookup_and_fallback(
+    monkeypatch,
+    supports_divergent,
+    hit_diverged,
+    ext_tokens,
+    load_kv_async,
+    expect_reconcile,
+):
+    scheduler = _make_balance_scheduler()
+    request = _create_requests(1, num_tokens=4 * _BLOCK_SIZE, max_tokens=8)[0]
+    scheduler.add_request(request)
+    empty_blocks = scheduler.kv_cache_manager.empty_kv_cache_blocks
+
+    connector = MagicMock()
+    connector.supports_divergent_local_hybrid_hits = supports_divergent
+    connector.get_num_new_matched_tokens.return_value = (ext_tokens, load_kv_async)
+    connector.get_loaded_kv_cache_group_ids.return_value = ()
+    connector.get_loaded_kv_cache_group_ids_for_prefix.return_value = ()
+    scheduler.connector = connector
+
+    connector_lookup = MagicMock(return_value=(empty_blocks, 2 * _BLOCK_SIZE, 0, hit_diverged))
+    reconciled_lookup = MagicMock(return_value=(empty_blocks, _BLOCK_SIZE, 0))
+    monkeypatch.setattr(scheduler.kv_cache_manager, "get_computed_blocks_for_connector", connector_lookup)
+    monkeypatch.setattr(scheduler.kv_cache_manager, "get_computed_blocks", reconciled_lookup)
+    recorded_hits: list[int] = []
+    monkeypatch.setattr(
+        scheduler.kv_cache_manager,
+        "record_prefix_cache_stats",
+        lambda req, num_hits: recorded_hits.append(num_hits),
+    )
+
+    output = scheduler.schedule()
+
+    if load_kv_async:
+        assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert output.total_num_scheduled_tokens == 0
+        expected_cached = 2 * _BLOCK_SIZE + ext_tokens
+        assert request.num_computed_tokens == expected_cached
+    else:
+        assert request in scheduler.running
+        expected_local = _BLOCK_SIZE if (not supports_divergent or expect_reconcile) else 2 * _BLOCK_SIZE
+        expected_cached = expected_local + ext_tokens
+        assert output.scheduled_new_reqs[0].num_computed_tokens == expected_cached
+        assert output.num_scheduled_tokens[request.request_id] == request.num_tokens - expected_cached
+
+    if supports_divergent:
+        connector_lookup.assert_called_once()
+        if expect_reconcile:
+            reconciled_lookup.assert_called_once()
+            assert recorded_hits == [_BLOCK_SIZE]
+        else:
+            reconciled_lookup.assert_not_called()
+            assert recorded_hits == [2 * _BLOCK_SIZE]
+    else:
+        connector_lookup.assert_not_called()
+        reconciled_lookup.assert_called_once()
+        assert recorded_hits == [_BLOCK_SIZE]
+
+
+@pytest.mark.parametrize(
+    ("ext_tokens", "load_kv_async", "expect_truncate", "expected_local", "expected_ext"),
+    [
+        # Remote hit strictly exceeds the local partial tail: truncate the
+        # partial local block and adopt the remote load.
+        (8, True, True, _BLOCK_SIZE, 8),
+        # Remote hit does not exceed the local partial tail: keep the local
+        # partial tail and suppress the remote load.
+        (5, True, False, _BLOCK_SIZE + 5, 0),
+        (0, False, False, _BLOCK_SIZE + 5, 0),
+    ],
+)
+def test_balance_schedule_partial_local_tail_truncation(
+    monkeypatch,
+    ext_tokens,
+    load_kv_async,
+    expect_truncate,
+    expected_local,
+    expected_ext,
+):
+    scheduler = _make_balance_scheduler()
+    request = _create_requests(1, num_tokens=3 * _BLOCK_SIZE, max_tokens=8)[0]
+    scheduler.add_request(request)
+    empty_blocks = scheduler.kv_cache_manager.empty_kv_cache_blocks
+
+    connector = MagicMock()
+    connector.supports_divergent_local_hybrid_hits = True
+    connector.get_num_new_matched_tokens.return_value = (ext_tokens, load_kv_async)
+    connector.get_loaded_kv_cache_group_ids.return_value = ()
+    connector.get_loaded_kv_cache_group_ids_for_prefix.return_value = ()
+    scheduler.connector = connector
+
+    monkeypatch.setattr(
+        scheduler.kv_cache_manager,
+        "get_computed_blocks_for_connector",
+        MagicMock(return_value=(empty_blocks, _BLOCK_SIZE + 5, 0, False)),
+    )
+    truncate_calls: list[tuple[object, int]] = []
+
+    def _truncate(blocks, num_tokens):
+        truncate_calls.append((blocks, num_tokens))
+        return empty_blocks
+
+    monkeypatch.setattr(scheduler.kv_cache_manager, "truncate_computed_blocks", _truncate)
+
+    output = scheduler.schedule()
+
+    connector.get_num_new_matched_tokens.assert_called_once_with(request, _BLOCK_SIZE)
+    if expect_truncate:
+        assert truncate_calls == [(empty_blocks, _BLOCK_SIZE)]
+        assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert request.num_computed_tokens == expected_local + expected_ext
+    else:
+        assert truncate_calls == []
+        assert request in scheduler.running
+        assert output.scheduled_new_reqs[0].num_computed_tokens == expected_local + expected_ext
+        assert output.num_scheduled_tokens[request.request_id] == request.num_tokens - (expected_local + expected_ext)
+
+
+@pytest.mark.parametrize(
+    ("fa_hit", "mamba_hit", "ext_tokens", "expected_local", "expected_ext"),
+    [
+        # Full-Attention hit longer than Mamba + external hit available: keep FA hit.
+        (2 * _BLOCK_SIZE, _BLOCK_SIZE, _BLOCK_SIZE, 2 * _BLOCK_SIZE, _BLOCK_SIZE),
+        # Full-Attention hit longer than Mamba + no external hit: reconcile to Mamba boundary.
+        (2 * _BLOCK_SIZE, _BLOCK_SIZE, 0, _BLOCK_SIZE, 0),
+        # Mamba hit longer than Full-Attention: KVCacheManager reconciles to FA boundary
+        # (hit_diverged=False), so BalanceScheduler never uses max(per_group_hits).
+        (_BLOCK_SIZE, 2 * _BLOCK_SIZE, _BLOCK_SIZE, _BLOCK_SIZE, _BLOCK_SIZE),
+    ],
+)
+def test_balance_schedule_hybrid_fa_and_mamba_hit_ordering(
+    monkeypatch,
+    fa_hit,
+    mamba_hit,
+    ext_tokens,
+    expected_local,
+    expected_ext,
+):
+    """Exercise BalanceScheduler against a real hybrid KVCacheManager (FA + Mamba)
+    with asymmetric per-group prefix hits."""
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+
+    scheduler = _make_balance_scheduler()
+    scheduler.has_mamba_layers = True
+    request = _create_requests(1, num_tokens=4 * _BLOCK_SIZE, max_tokens=8)[0]
+    scheduler.add_request(request)
+
+    connector = MagicMock()
+    connector.supports_divergent_local_hybrid_hits = True
+    connector.get_num_new_matched_tokens.return_value = (ext_tokens, False)
+    scheduler.connector = connector
+
+    manager = scheduler.kv_cache_manager
+    empty_blocks = manager.empty_kv_cache_blocks
+    reconciled_hit = min(fa_hit, mamba_hit)
+
+    class _HybridKVCacheManagerStub:
+        """Minimal public KVCacheManager surface without exposing .coordinator."""
+
+        def __init__(self, inner: KVCacheManager) -> None:
+            self._inner = inner
+            self.empty_kv_cache_blocks = inner.empty_kv_cache_blocks
+
+        def get_computed_blocks(self, req, max_cache_hit_length=None):
+            del req, max_cache_hit_length
+            return empty_blocks, reconciled_hit, 0
+
+        def get_computed_blocks_for_connector(self, req, max_cache_hit_length=None):
+            del req, max_cache_hit_length
+            if mamba_hit > fa_hit:
+                # Upstream contract: lagging FA group forces reconciled lookup.
+                return empty_blocks, reconciled_hit, 0, False
+            return empty_blocks, fa_hit, 0, mamba_hit < fa_hit
+
+        def truncate_computed_blocks(self, blocks, num_computed_tokens):
+            del num_computed_tokens
+            return blocks
+
+        def __getattr__(self, name: str):
+            if name in ("coordinator", "block_pool"):
+                raise AttributeError(f"Rust KVCacheManager does not expose .{name}")
+            return getattr(self._inner, name)
+
+    scheduler.kv_cache_manager = _HybridKVCacheManagerStub(manager)  # type: ignore[assignment]
+
+    output = scheduler.schedule()
+
+    assert request in scheduler.running
+    assert output.scheduled_new_reqs[0].num_computed_tokens == expected_local + expected_ext
+    assert output.num_scheduled_tokens[request.request_id] == request.num_tokens - (expected_local + expected_ext)
+    assert output.has_sync_kv_loads is (expected_ext > 0)
+    connector.get_num_new_matched_tokens.assert_called_once_with(request, expected_local if ext_tokens else fa_hit)

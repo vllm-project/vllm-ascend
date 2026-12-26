@@ -13,6 +13,18 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.scheduler import Scheduler
 
 
+def get_new_request_block_ids(blocks: Any) -> tuple[Any, ...]:
+    """Export block IDs for NewRequestData across vLLM release and main lanes.
+
+    vLLM v0.35.0 returns standard ``list[int]`` views per group, while vLLM
+    main (and Rust KVCacheManager) supports packed ``int32`` worker block views
+    via ``get_block_ids(packed=True)``.
+    """
+    if vllm_version_is("0.35.0"):
+        return blocks.get_block_ids()
+    return blocks.get_block_ids(packed=True)
+
+
 def make_cached_request_data(
     scheduler: Any,
     running_reqs: list,

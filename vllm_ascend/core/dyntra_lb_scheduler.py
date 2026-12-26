@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Any
 
 from vllm.config import VllmConfig
 from vllm.logger import logger
-from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.interface import PauseState
@@ -30,7 +29,11 @@ from vllm.v1.request import Request, RequestStatus
 from vllm.v1.utils import record_function_or_nullcontext
 
 from vllm_ascend.ascend_config import DyntraLBConfig
-from vllm_ascend.core.scheduler_output import make_cached_request_data, take_step_cache_operations
+from vllm_ascend.core.scheduler_output import (
+    get_new_request_block_ids,
+    make_cached_request_data,
+    take_step_cache_operations,
+)
 from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
@@ -324,34 +327,18 @@ class DyntraLBPolicyMixin(_SchedulerBase):
             "truncate_computed_blocks",
             None,
         )
-        if callable(get_for_connector) and callable(truncate_blocks):
+        supports_partial_tail = callable(truncate_blocks)
+        if (
+            callable(get_for_connector)
+            and supports_partial_tail
+            and self.connector is not None
+            and getattr(self.connector, "supports_divergent_local_hybrid_hits", False)
+        ):
             blocks, num_local, shared_boundary, hit_diverged = get_for_connector(request, max_cache_hit_length)
             return blocks, num_local, shared_boundary, hit_diverged, True
 
-        # vLLM v0.26 keeps this hybrid/Mamba connector lookup in Scheduler
-        # instead of KVCacheManager. Preserve that release's behavior.
-        coordinator = self.kv_cache_manager.coordinator
-        if self.has_mamba_layers and isinstance(
-            coordinator,
-            HybridKVCacheCoordinator,
-        ):
-            computed, per_group_hits = coordinator.find_longest_cache_hit_per_group(
-                request.block_hashes,
-                request.num_tokens - 1 if max_cache_hit_length is None else max_cache_hit_length,
-            )
-            blocks = self.kv_cache_manager.create_kv_cache_blocks(computed)
-            num_local = max(per_group_hits)
-            if self.kv_cache_manager.collect_stats:
-                assert self.kv_cache_manager.prefix_cache_stats is not None
-                self.kv_cache_manager.prefix_cache_stats.record(
-                    num_tokens=request.num_tokens,
-                    num_hits=num_local,
-                    preempted=request.num_preemptions > 0,
-                )
-            return blocks, num_local, 0, False, False
-
         blocks, num_local, shared_boundary = self.kv_cache_manager.get_computed_blocks(request, max_cache_hit_length)
-        return blocks, num_local, shared_boundary, False, False
+        return blocks, num_local, shared_boundary, False, supports_partial_tail
 
     def _record_prefix_cache_stats(
         self,
@@ -1322,9 +1309,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
         new_reqs_data = [
             NewRequestData.from_request(
                 req,
-                req_to_new_blocks[req.request_id].get_block_ids()
-                if vllm_version_is("0.35.0")
-                else req_to_new_blocks[req.request_id].get_block_ids(packed=True),
+                get_new_request_block_ids(req_to_new_blocks[req.request_id]),
                 req._all_token_ids,
                 uses_mrope=self.model_uses_mrope,
             )

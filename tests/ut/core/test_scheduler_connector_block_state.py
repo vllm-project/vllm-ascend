@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from array import array
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, Mock
@@ -218,3 +219,77 @@ def test_kv_zeroing_preserves_only_async_loaded_groups(scheduler_cls, loaded_gro
     local_zeroed = set(local_output.new_block_ids_to_zero or [])
     assert local_block_ids <= local_zeroed
     assert local_zeroed.isdisjoint(block_id for group_blocks in blocks for block_id in group_blocks)
+
+
+@pytest.mark.parametrize("is_v035", [True, False])
+def test_get_new_request_block_ids_selects_standard_or_packed(monkeypatch, is_v035):
+    """get_new_request_block_ids must call get_block_ids() on v0.35.0 and
+    get_block_ids(packed=True) on vLLM main / Rust KVCacheManager."""
+    from vllm_ascend.core.scheduler_output import get_new_request_block_ids
+
+    calls: list[bool] = []
+
+    class _FakeBlocks:
+        def get_block_ids(self, *, packed: bool = False):
+            calls.append(packed)
+            return (array("i", [3, 5]),) if packed else ([3, 5],)
+
+    monkeypatch.setattr(
+        "vllm_ascend.core.scheduler_output.vllm_version_is",
+        lambda version: is_v035 and version == "0.35.0",
+    )
+
+    exported = get_new_request_block_ids(_FakeBlocks())
+
+    assert calls == [not is_v035]
+    if is_v035:
+        assert exported == ([3, 5],)
+        assert isinstance(exported[0], list)
+    else:
+        assert isinstance(exported[0], array)
+        assert exported[0].typecode == "i"
+        assert list(exported[0]) == [3, 5]
+
+
+@pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, BalanceScheduler, RecomputeScheduler])
+@pytest.mark.parametrize("use_packed", [False, True])
+def test_custom_schedulers_export_standard_and_packed_new_request_block_ids(monkeypatch, scheduler_cls, use_packed):
+    """Verify SchedulerOutput.scheduled_new_reqs exports both standard lists
+    and packed int32 arrays across custom schedulers."""
+    import vllm_ascend.core.dyntra_lb_scheduler as dyntra_mod
+    import vllm_ascend.core.recompute_scheduler as recompute_mod
+    import vllm_ascend.patch.platform.patch_balance_schedule as balance_mod
+
+    block_size = 16
+    config = make_dyntra_test_config(block_size=block_size)
+    config.kv_transfer_config = None
+    scheduler = create_dyntra_lb_scheduler(config, scheduler_cls=scheduler_cls)
+    if isinstance(scheduler, BalanceScheduler):
+        scheduler._balance_enabled = True
+        scheduler.balance_queue = [torch.tensor([0], dtype=torch.int)]
+
+    request = create_request(1, num_tokens=2 * block_size, block_size=block_size)
+    scheduler.add_request(request)
+
+    exported_calls: list[bool] = []
+
+    def _export_block_ids(blocks):
+        exported_calls.append(use_packed)
+        ids = blocks.get_block_ids()
+        return tuple(array("i", group) for group in ids) if use_packed else ids
+
+    for mod in (dyntra_mod, recompute_mod, balance_mod):
+        monkeypatch.setattr(mod, "get_new_request_block_ids", _export_block_ids)
+
+    output = scheduler.schedule()
+
+    assert len(output.scheduled_new_reqs) == 1
+    assert exported_calls == [use_packed]
+    exported_groups = output.scheduled_new_reqs[0].block_ids
+    assert len(exported_groups) == 1
+    if use_packed:
+        assert isinstance(exported_groups[0], array)
+        assert exported_groups[0].typecode == "i"
+    else:
+        assert isinstance(exported_groups[0], list)
+    assert list(exported_groups[0]) == list(scheduler.kv_cache_manager.get_block_ids(request.request_id)[0])
