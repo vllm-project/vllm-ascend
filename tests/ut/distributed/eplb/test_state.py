@@ -480,6 +480,8 @@ def _shutdown_state():
 @pytest.mark.parametrize("entry", ["stop_async_loop", "close"])
 def test_close_wakes_idle_worker_without_fake_device_event(entry):
     state = _shutdown_state()
+    workers_at_policy_close = []
+    state.policy = SimpleNamespace(close=lambda: workers_at_policy_close.append(state.async_worker))
     recorded = threading.Event()
     event_wait = MagicMock()
     state.rearrange_event = SimpleNamespace(_recorded=recorded, wait=event_wait)
@@ -488,6 +490,7 @@ def test_close_wakes_idle_worker_without_fake_device_event(entry):
     getattr(state, entry)()
     assert state.async_worker is None
     assert state._suspended == (entry == "close")
+    assert workers_at_policy_close == ([None] if entry == "close" else [])
     assert not recorded.is_set()
     recorded.set()
     assert not state.wait_for_rearrangement(None)
