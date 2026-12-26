@@ -2477,6 +2477,19 @@ class MooncakeConnectorWorker:
             return list(kv_cache_tuple)
         return [kv_cache_tuple]
 
+    def _transfer_views(self, layer_name: str, cache: Any) -> list[torch.Tensor]:
+        # Core may register one raw page per Mamba layer. Transfer conv and
+        # SSM separately, retaining the physical page stride of both views.
+        if isinstance(cache, torch.Tensor) and cache.ndim == 4:
+            spec = self._get_layer_spec(layer_name)
+            if isinstance(spec, MambaSpec):
+                if hasattr(spec, "split_states"):
+                    return list(spec.split_states(cache))
+                # v0.35 splits states during layer binding.
+                layer = self.vllm_config.compilation_config.static_forward_context[layer_name]
+                return list(layer.kv_cache)
+        return self._as_kv_cache_tuple(cache)
+
     def _get_layer_spec(self, layer_name: str) -> Any:
         return self._layer_specs[layer_name]
 
@@ -2673,7 +2686,7 @@ class MooncakeConnectorWorker:
         # aggregating layer views that share the same raw KVCacheTensor.
         for layer_name, kv_cache_tuple in kv_caches.items():
             layer_idx = layer_name_to_idx[layer_name]
-            for single_kv_cache in self._as_kv_cache_tuple(kv_cache_tuple):
+            for single_kv_cache in self._transfer_views(layer_name, kv_cache_tuple):
                 tensor_num_blocks = single_kv_cache.shape[0]
                 block_size_scale = tensor_num_blocks // self.num_blocks
                 block_shape = single_kv_cache.shape[1:]

@@ -235,7 +235,6 @@ def create_standard_kv_cache_spec(vllm_config: VllmConfig) -> AttentionSpec:
         num_kv_heads=vllm_config.model_config.get_num_kv_heads(vllm_config.parallel_config),
         head_size=vllm_config.model_config.get_head_size(),
         dtype=vllm_config.model_config.dtype,
-        sliding_window=vllm_config.model_config.get_sliding_window(),
     )
 
 
