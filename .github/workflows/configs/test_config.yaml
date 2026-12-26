@@ -69,6 +69,7 @@ curated_tests:
     - tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/target/mxfp/test_qwen_hccl_mxfp8.py
     - tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/mxfp/test_qwen_ipc_mxfp8.py
     - tests/e2e/pull_request/one_card/test_expert_offload_a5.py
+    - tests/e2e/pull_request/one_card/test_w8a16_fp8_moe_a5.py
     - tests/e2e/pull_request/one_card/test_qwen4_resident_fp8_ple.py
     - tests/e2e/pull_request/four_card/test_data_parallel_tp2.py
     - tests/e2e/pull_request/four_card/test_engram_registration_performance.py
@@ -177,6 +178,9 @@ runner_mapping:
   tests/e2e/pull_request/one_card/test_mla_fp8_decode_layout_a5\.py$:
     default: a5-1
   tests/e2e/pull_request/one_card/test_expert_offload_a5\.py$:
+    default: a5-1
+  # FP8 weight-only MoE execution requires Ascend 950.
+  tests/e2e/pull_request/one_card/test_w8a16_fp8_moe_a5\.py$:
     default: a5-1
   tests/e2e/pull_request/one_card/test_qwen4_resident_fp8_ple\.py$:
     default: a5-1
