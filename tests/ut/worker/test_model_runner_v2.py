@@ -45,6 +45,7 @@ from vllm_ascend.attention.mxfp_v_scale import (
     restore_mxfp_v_scales,
 )
 from vllm_ascend.model_executor.offloader import AscendPrefetchOffloader
+from vllm_ascend.observability.msprobe_dumper import MsProbeDumper
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
@@ -88,8 +89,7 @@ def _make_runner(*args, **kwargs):
     runner.is_last_pp_rank = False
     runner.is_pooling_model = False
     # Dump contract from the production initializer; helpers no-op on None.
-    runner.debugger = None
-    runner._debugger_started = False
+    runner._msprobe = None
     runner.attn_groups = []
     runner._target_uses_flashmla = False
     runner.adaptive_verification = None
@@ -753,32 +753,21 @@ def test_prepare_inputs_preserves_pcp_tokens_and_forwards_graph_padding():
 
 def _make_dump_runner(debugger=None):
     runner = _make_runner(need_timing=False)
-    runner.debugger = debugger
+    runner._msprobe = None if debugger is None else MsProbeDumper(debugger)
     runner.model = Mock()
     runner.prompt_logprobs_worker = None
-    runner._debugger_started = False
     return runner
 
 
-def test_start_dump_data_starts_debugger_and_forwards_kwargs():
+def test_dump_helpers_forward_model_and_kwargs_to_dumper():
     debugger = Mock(spec=["start", "step"])
     runner = _make_dump_runner(debugger)
 
     runner._start_dump_data(scheduled_tokens={0: 4})
+    runner._finalize_dump_data(dump=False)
 
     debugger.start.assert_called_once_with(runner.model, scheduled_tokens={0: 4})
-    assert runner._debugger_started is True
-
-
-def test_start_dump_data_noop_when_already_started():
-    debugger = Mock(spec=["start", "step"])
-    runner = _make_dump_runner(debugger)
-    runner._debugger_started = True
-
-    runner._start_dump_data()
-
-    debugger.start.assert_not_called()
-    debugger.step.assert_not_called()
+    debugger.step.assert_called_once_with(dump=False)
 
 
 def test_dump_helpers_noop_without_debugger():
@@ -787,31 +776,6 @@ def test_dump_helpers_noop_without_debugger():
 
     runner._start_dump_data()
     runner._finalize_dump_data(dump=False)
-
-
-def test_finalize_dump_data_stops_stop_capable_debugger():
-    debugger = Mock()
-    runner = _make_dump_runner(debugger)
-    runner._debugger_started = True
-
-    runner._finalize_dump_data()
-
-    debugger.stop.assert_called_once_with()
-    debugger.step.assert_called_once_with()
-    assert runner._debugger_started is False
-
-
-def test_finalize_dump_data_keeps_window_open_for_graph_debugger():
-    # AclGraphDumper has no stop(); the window stays open across steps and
-    # each step only calls step() (v1 parity).
-    debugger = Mock(spec=["start", "step"])
-    runner = _make_dump_runner(debugger)
-    runner._debugger_started = True
-
-    runner._finalize_dump_data()
-
-    debugger.step.assert_called_once_with()
-    assert runner._debugger_started is True
 
 
 @pytest.fixture
