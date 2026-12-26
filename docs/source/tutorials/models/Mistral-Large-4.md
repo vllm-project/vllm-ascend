@@ -2,15 +2,13 @@
 
 ## 1 Introduction
 
-!!! note
+Mistral Large 4 combines Multi-Head Latent Attention (MLA) with DeepSeek Sparse Attention (DSA). It uses SSMax to scale queries by token position and LeRoPE to adjust rotary embedding frequencies using learned parameters. This multimodal mixture-of-experts model has about one trillion parameters and activates 52 billion parameters per token. It shares the KV cache across layers and includes a DSpark draft head for speculative decoding.
 
-    The "PD Separation Deployment" mentioned in this document is provided only as an example/reference design to demonstrate the basic process of deploying Prefill and Decode in separated mode. It is not recommended for use in the production environment.
+Support is **experimental** and limited to 950DT products. A2 and A3 series are not supported.
 
-    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM Ascend is recommended.**
+Mistral Large 4 is supported in **vLLM Ascend `main` branch, commit `d49e917a1`**, on December 22, 2026 and later.
 
-[Mistral Large 4](https://huggingface.co/mistralai/Mistral-Large-4-1T-A52B) combines Multi-Head Latent Attention (MLA) with DeepSeek Sparse Attention (DSA). It uses SSMax to scale queries by token position and LeRoPE to adjust rotary embedding frequencies using learned parameters. This multimodal mixture-of-experts model has about one trillion parameters and activates 52 billion parameters per token. It shares the KV cache across layers and includes a DSpark draft head for speculative decoding.
-
-Support is **experimental** and limited to Ascend 950 (A5). This guide covers environment and model preparation, two-node Prefill-Decode (PD) colocation, four-node PD disaggregation, functional verification, accuracy and performance evaluation, and performance tuning on 950DT products.
+This guide covers environment and model preparation, two-node Prefill-Decode (PD) colocation, four-node PD disaggregation, functional verification, accuracy and performance evaluation, and performance tuning.
 
 ## 2 Supported Features
 
@@ -24,9 +22,7 @@ Refer to [Feature Guide](https://docs.vllm.ai/projects/ascend/en/latest/user_gui
 
 | Checkpoint | Hardware | Deployment | Download | Notes |
 | --- | --- | --- | --- | --- |
-| `Mistral-Large-4-1T-A52B-W8A8C8` (MXFP8) | 950DT products (96 GB × 8 per node) | 2 nodes for PD colocation or 4 nodes for PD disaggregation | Manually quantized | Use msModelSlim with the [W8A8C8 configuration](https://gitcode.com/Ascend/msmodelslim/blob/master/lab_practice/mistral_large_4/mistral_large_4_w8a8c8.yaml) to convert the native FP8 weights to MXFP8. |
-
-The native FP8 weights are available from [Hugging Face](https://huggingface.co/mistralai/Mistral-Large-4-1T-A52B) and [ModelScope](https://modelscope.cn/models/mistralai/Mistral-Large-4-1T-A52B).
+| `Mistral-Large-4-1T-A52B-W8A8C8` (MXFP8) | 950DT products (96 GB × 8 per node) | 2 nodes for PD colocation or 4 nodes for PD disaggregation | Manually quantized | Download the native FP8 weights from [Hugging Face](https://huggingface.co/mistralai/Mistral-Large-4-1T-A52B) or [ModelScope](https://modelscope.cn/models/mistralai/Mistral-Large-4-1T-A52B). Convert them to MXFP8 using msModelSlim with the [W8A8C8 configuration](https://gitcode.com/Ascend/msmodelslim/blob/master/lab_practice/mistral_large_4/mistral_large_4_w8a8c8.yaml). |
 
 ### 3.2 Verify Multi-node Communication
 
@@ -39,47 +35,59 @@ interfaces, and the service ports must not be blocked.
 
 ### 4.1 Docker Image Installation
 
-Start a container on each node by running the following scripts. Set `MODEL_DIR` to the directory of the checkpoint.
+=== "950DT products"
 
-```bash
-export IMAGE=quay.io/ascend/vllm-ascend:nightly-main-a5
-export MODEL_DIR="<MISTRAL_LARGE_4_PATH>"
+    Start a container on each node by running the following scripts. Set `MODEL_DIR` to the directory of the checkpoint.
 
-docker pull "$IMAGE"
-docker run -dit \
-    --name mistral-large-4 \
-    --net host \
-    --shm-size=100g \
-    --device /dev/davinci_manager \
-    --device /dev/hisi_hdc \
-    --device /dev/ummu \
-    --device /dev/uburma \
-    --device /dev/davinci0 \
-    --device /dev/davinci1 \
-    --device /dev/davinci2 \
-    --device /dev/davinci3 \
-    --device /dev/davinci4 \
-    --device /dev/davinci5 \
-    --device /dev/davinci6 \
-    --device /dev/davinci7 \
-    -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
-    -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro \
-    -v /usr/local/sbin:/usr/local/sbin:ro \
-    -v /usr/local/dcmi:/usr/local/dcmi:ro \
-    -v /var/log/npu/:/usr/slog:ro \
-    -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro \
-    -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi:ro \
-    -v /etc/hixlep:/etc/hixlep:ro \
-    -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
-    -v /usr/bin/urma_admin:/usr/bin/urma_admin:ro \
-    -v /lib/route.conf:/lib/route.conf:ro \
-    -v /etc/hccn.conf:/etc/hccn.conf:ro \
-    -v "$MODEL_DIR:$MODEL_DIR" \
-    "$IMAGE" \
-    bash
-```
+    ```bash
+    export IMAGE=quay.io/ascend/vllm-ascend:nightly-main-a5
+    export MODEL_DIR="<MISTRAL_LARGE_4_PATH>"
 
-Run the serving commands in Section 5 inside the container. For the remaining environment requirements, refer to [Installation](https://docs.vllm.ai/projects/ascend/en/latest/getting_started/installation.html).
+    docker pull "$IMAGE"
+    docker run -dit \
+        --name mistral-large-4 \
+        --net host \
+        --shm-size=100g \
+        --device /dev/davinci_manager \
+        --device /dev/hisi_hdc \
+        --device /dev/ummu \
+        --device /dev/uburma \
+        --device /dev/davinci0 \
+        --device /dev/davinci1 \
+        --device /dev/davinci2 \
+        --device /dev/davinci3 \
+        --device /dev/davinci4 \
+        --device /dev/davinci5 \
+        --device /dev/davinci6 \
+        --device /dev/davinci7 \
+        -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
+        -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro \
+        -v /usr/local/sbin:/usr/local/sbin:ro \
+        -v /usr/local/dcmi:/usr/local/dcmi:ro \
+        -v /var/log/npu/:/usr/slog:ro \
+        -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro \
+        -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi:ro \
+        -v /etc/hixlep:/etc/hixlep:ro \
+        -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
+        -v /usr/bin/urma_admin:/usr/bin/urma_admin:ro \
+        -v /lib/route.conf:/lib/route.conf:ro \
+        -v /etc/hccn.conf:/etc/hccn.conf:ro \
+        -v "$MODEL_DIR:$MODEL_DIR" \
+        "$IMAGE" \
+        bash
+    ```
+
+    On each host, run the following command to verify that the container can access the NPUs.
+
+    ```bash
+    docker exec mistral-large-4 npu-smi info
+    ```
+
+    **Expected result**
+
+    The output lists all eight NPUs (IDs `0` through `7`), each with a health status of `OK`.
+
+    Run the serving commands in Section 5 inside the container. For the remaining environment requirements, refer to [Installation](https://docs.vllm.ai/projects/ascend/en/latest/getting_started/installation.html).
 
 ### 4.2 Source Code Installation
 
@@ -93,289 +101,302 @@ vLLM Ascend revision.
 
 ### 5.1 PD Colocated Deployment {: #51-pd-colocated-deployment }
 
-Use two 950DT nodes with eight NPUs each for DP2/TP8. Each node runs one DP rank and handles both Prefill and Decode. Node 0 serves the API on port `8000`, and Node 1 runs in headless mode.
+=== "950DT products"
 
-#### Node 0 (head node)
+    Use two nodes with eight NPUs each for DP2/TP8. Each node runs one DP rank and handles both Prefill and Decode. Node 0 serves the API on port `8000`, and Node 1 runs in headless mode.
 
-On Node 0, save the following script as `run_colocated_0.sh`. Set `NODE0_IP` and `NIC_NAME` to the IP address and name of the high-speed network interface on Node 0. Set `MODEL_PATH` to the checkpoint directory from Section 3.1.
+    #### Node 0 (head node)
 
-```bash
-#!/usr/bin/env bash
+    On Node 0, save the following script as `run_colocated_0.sh`. Set `NODE0_IP` and `NIC_NAME` to the IP address and name of the high-speed network interface on Node 0. Set `MODEL_PATH` to the checkpoint directory from Section 3.1.
 
-NODE0_IP="<NODE0_IP>"
-LOCAL_IP="$NODE0_IP"
-NIC_NAME="<NETWORK_INTERFACE>"
-# Replace <YOUR_MODEL_PATH> with the directory from Section 3.1.
-MODEL_PATH="<YOUR_MODEL_PATH>"
+    ```bash
+    #!/usr/bin/env bash
 
-export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-export HCCL_IF_IP="$LOCAL_IP"
-export GLOO_SOCKET_IFNAME="$NIC_NAME"
-export TP_SOCKET_IFNAME="$NIC_NAME"
-export HCCL_SOCKET_IFNAME="$NIC_NAME"
-export VLLM_HOST_IP="$LOCAL_IP"
-export VLLM_ENGINE_READY_TIMEOUT_S=18000
-export HCCL_EXEC_TIMEOUT=3600
+    NODE0_IP="<NODE0_IP>"
+    LOCAL_IP="$NODE0_IP"
+    NIC_NAME="<NETWORK_INTERFACE>"
+    # Replace <YOUR_MODEL_PATH> with the directory from Section 3.1.
+    MODEL_PATH="<YOUR_MODEL_PATH>"
 
-vllm serve "$MODEL_PATH" \
-  --host "$LOCAL_IP" \
-  --port 8000 \
-  --api-server-count 1 \
-  --data-parallel-address "$NODE0_IP" \
-  --data-parallel-rpc-port 13389 \
-  --data-parallel-size 2 \
-  --data-parallel-size-local 1 \
-  --quantization ascend \
-  --served-model-name mistral-large-4 \
-  --tensor-parallel-size 8 \
-  --enable-expert-parallel \
-  --enable-prefix-caching \
-  --max-model-len 150000 \
-  --max-num-seqs 8 \
-  --max-num-batched-tokens 4096 \
-  --gpu-memory-utilization 0.92 \
-  --safetensors-load-strategy lazy \
-  --config-format mistral \
-  --load-format safetensors \
-  --tokenizer-mode mistral \
-  --seed 1024 \
-  --trust-remote-code \
-  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-  --speculative-config '{"method":"dspark","num_speculative_tokens":3,"enforce_eager":true}' \
-  --kv-cache-dtype fp8 \
-  --attention-config.indexer_kv_dtype fp8 \
-  --additional-config '{"multistream_overlap_shared_expert":true}' \
-  --hf-overrides '{"quantization_config":null,"text_config":{"quantization_config":null}}'
-```
+    export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+    export HCCL_IF_IP="$LOCAL_IP"
+    export GLOO_SOCKET_IFNAME="$NIC_NAME"
+    export TP_SOCKET_IFNAME="$NIC_NAME"
+    export HCCL_SOCKET_IFNAME="$NIC_NAME"
+    export VLLM_HOST_IP="$LOCAL_IP"
+    export VLLM_ENGINE_READY_TIMEOUT_S=18000
+    export HCCL_EXEC_TIMEOUT=3600
 
-#### Node 1 (worker node)
+    vllm serve "$MODEL_PATH" \
+      --host "$LOCAL_IP" \
+      --port 8000 \
+      --api-server-count 1 \
+      --data-parallel-address "$NODE0_IP" \
+      --data-parallel-rpc-port 13389 \
+      --data-parallel-size 2 \
+      --data-parallel-size-local 1 \
+      --quantization ascend \
+      --served-model-name mistral-large-4 \
+      --tensor-parallel-size 8 \
+      --enable-expert-parallel \
+      --enable-prefix-caching \
+      --max-model-len 150000 \
+      --max-num-seqs 8 \
+      --max-num-batched-tokens 4096 \
+      --gpu-memory-utilization 0.92 \
+      --safetensors-load-strategy lazy \
+      --config-format mistral \
+      --load-format safetensors \
+      --tokenizer-mode mistral \
+      --reasoning-parser mistral \
+      --tool-call-parser mistral \
+      --enable-auto-tool-choice \
+      --seed 1024 \
+      --trust-remote-code \
+      --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+      --speculative-config '{"method":"dspark","num_speculative_tokens":3,"enforce_eager":true}' \
+      --kv-cache-dtype fp8 \
+      --attention-config.indexer_kv_dtype fp8 \
+      --additional-config '{"multistream_overlap_shared_expert":true}' \
+      --hf-overrides '{"quantization_config":null,"text_config":{"quantization_config":null}}'
+    ```
 
-On Node 1, save a copy of the Node 0 script as `run_colocated_1.sh` and make the following changes:
+    #### Node 1 (worker node)
 
-1. Set `LOCAL_IP` and `NIC_NAME` to the IP address and name of the high-speed network interface on Node 1.
-2. Remove `--host "$LOCAL_IP"`, `--port 8000` and `--api-server-count 1`.
-3. Add `--headless`.
-4. Add `--data-parallel-start-rank 1`.
+    On Node 1, save a copy of the Node 0 script as `run_colocated_1.sh` and make the following changes:
 
-Keep `NODE0_IP` set to Node 0's IP address on both nodes.
+    1. Set `LOCAL_IP` and `NIC_NAME` to the IP address and name of the high-speed network interface on Node 1.
+    2. Remove `--host "$LOCAL_IP"`, `--port 8000` and `--api-server-count 1`.
+    3. Add `--headless`.
+    4. Add `--data-parallel-start-rank 1`.
 
-Start both nodes in parallel. Run each command on the corresponding node.
+    Keep `NODE0_IP` set to Node 0's IP address on both nodes.
 
-```shell
-# Node 0
-bash run_colocated_0.sh
-```
+    Start both nodes in parallel. Run each command on the corresponding node.
 
-```shell
-# Node 1
-bash run_colocated_1.sh
-```
+    ```shell
+    # Node 0
+    bash run_colocated_0.sh
+    ```
+
+    ```shell
+    # Node 1
+    bash run_colocated_1.sh
+    ```
 
 ### 5.2 PD Disaggregated Deployment {: #52-pd-disaggregated-deployment }
 
-#### Topology and Prerequisites
+=== "950DT products"
 
-Use four 950DT nodes with eight NPUs each. Prefill uses DP2/PCP2/TP4 across two nodes, and Decode uses DP4/PCP1/TP4 across the other two nodes.
+    #### Topology and Prerequisites
 
-P0 (DP rank 0) serves as the Prefill API endpoint on port `8000`, while P1 (DP rank 1) runs in headless mode. Each Decode DP rank runs its own API server. D0 runs ranks 0 and 1, and D1 runs ranks 2 and 3. Both nodes use ports `8000` and `8001` in rank order.
+    Use four nodes with eight NPUs each. Prefill uses DP2/PCP2/TP4 across two nodes, and Decode uses DP4/PCP1/TP4 across the other two nodes.
 
-The MindIE Motor Coordinator listens on port `1999` and schedules requests across one Prefill endpoint and four Decode endpoints. `MooncakeConnectorV2` transfers the KV cache directly from Prefill to Decode.
+    P0 (DP rank 0) serves as the Prefill API endpoint on port `8000`, while P1 (DP rank 1) runs in headless mode. Each Decode DP rank runs its own API server. D0 runs ranks 0 and 1, and D1 runs ranks 2 and 3. Both nodes use ports `8000` and `8001` in rank order.
 
-All nodes use the same Mistral Large 4 W8A8C8 (MXFP8) checkpoint and software build. Set the local IP, network interface and checkpoint path in each script.
+    The MindIE Motor Coordinator listens on port `1999` and schedules requests across one Prefill endpoint and four Decode endpoints. `MooncakeConnectorV2` transfers the KV cache directly from Prefill to Decode.
 
-#### Prepare the DP Launcher {: #prepare-the-dp-launcher }
+    All nodes use the same Mistral Large 4 W8A8C8 (MXFP8) checkpoint and software build. Set the local IP, network interface and checkpoint path in each script.
 
-Download [`launch_online_dp.py`](https://github.com/vllm-project/vllm-ascend/blob/main/examples/external_online_dp/launch_online_dp.py) on both Decode nodes (D0 and D1). The launcher starts one vLLM process per local DP rank. In this PD disaggregation example, each Decode node runs two DP ranks with four NPUs per rank.
+    #### Prepare the DP Launcher {: #prepare-the-dp-launcher }
 
-#### Start the Prefill Node
+    Download [`launch_online_dp.py`](https://github.com/vllm-project/vllm-ascend/blob/main/examples/external_online_dp/launch_online_dp.py) on both Decode nodes (D0 and D1). The launcher starts one vLLM process per local DP rank. In this PD disaggregation example, each Decode node runs two DP ranks with four NPUs per rank.
 
-##### P0 (head node)
+    #### Start the Prefill Node
 
-On P0, save the following script as `run_prefill_0.sh`. Set `P0_IP`, `NIC_NAME` and `MODEL_PATH` according to your environment.
+    ##### P0 (head node)
 
-```bash
-#!/usr/bin/env bash
+    On P0, save the following script as `run_prefill_0.sh`. Set `P0_IP`, `NIC_NAME` and `MODEL_PATH` according to your environment.
 
-P0_IP="<PREFILL_NODE0_IP>"
-LOCAL_IP="$P0_IP"
-NIC_NAME="<NETWORK_INTERFACE>"
-# Replace <YOUR_MODEL_PATH> with the directory from Section 3.1.
-MODEL_PATH="<YOUR_MODEL_PATH>"
+    ```bash
+    #!/usr/bin/env bash
 
-export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-export HCCL_IF_IP="$LOCAL_IP"
-export GLOO_SOCKET_IFNAME="$NIC_NAME"
-export TP_SOCKET_IFNAME="$NIC_NAME"
-export HCCL_SOCKET_IFNAME="$NIC_NAME"
-export VLLM_HOST_IP="$LOCAL_IP"
-export VLLM_ENGINE_READY_TIMEOUT_S=18000
-export HCCL_EXEC_TIMEOUT=3600
-export HCCL_BUFFSIZE=600
+    P0_IP="<PREFILL_NODE0_IP>"
+    LOCAL_IP="$P0_IP"
+    NIC_NAME="<NETWORK_INTERFACE>"
+    # Replace <YOUR_MODEL_PATH> with the directory from Section 3.1.
+    MODEL_PATH="<YOUR_MODEL_PATH>"
 
-vllm serve "$MODEL_PATH" \
-  --host "$LOCAL_IP" \
-  --port 8000 \
-  --data-parallel-address "$P0_IP" \
-  --data-parallel-rpc-port 13389 \
-  --data-parallel-size 2 \
-  --data-parallel-size-local 1 \
-  --prefill-context-parallel-size 2 \
-  --tensor-parallel-size 4 \
-  --served-model-name mistral-large-4 \
-  --enable-expert-parallel \
-  --enable-prefix-caching \
-  --max-model-len 150000 \
-  --max-num-seqs 16 \
-  --max-num-batched-tokens 8192 \
-  --gpu-memory-utilization 0.92 \
-  --safetensors-load-strategy lazy \
-  --config-format mistral \
-  --load-format safetensors \
-  --tokenizer-mode mistral \
-  --seed 1024 \
-  --trust-remote-code \
-  --enforce-eager \
-  --speculative-config '{"method":"dspark","num_speculative_tokens":3,"enforce_eager":true}' \
-  --kv-cache-dtype fp8 \
-  --attention-config.indexer_kv_dtype fp8 \
-  --hf-overrides '{"quantization_config":null,"text_config":{"quantization_config":null}}' \
-  --quantization ascend \
-  --additional-config '{"enable_flashcomm1":true, "multistream_overlap_shared_expert":true}' \
-  --kv-transfer-config '{
-    "kv_connector": "MooncakeConnectorV2",
-    "kv_role": "kv_producer",
-    "kv_port": 30000
-  }'
-```
+    export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+    export HCCL_IF_IP="$LOCAL_IP"
+    export GLOO_SOCKET_IFNAME="$NIC_NAME"
+    export TP_SOCKET_IFNAME="$NIC_NAME"
+    export HCCL_SOCKET_IFNAME="$NIC_NAME"
+    export VLLM_HOST_IP="$LOCAL_IP"
+    export VLLM_ENGINE_READY_TIMEOUT_S=18000
+    export HCCL_EXEC_TIMEOUT=3600
+    export HCCL_BUFFSIZE=600
 
-##### P1 (worker node)
+    vllm serve "$MODEL_PATH" \
+      --host "$LOCAL_IP" \
+      --port 8000 \
+      --data-parallel-address "$P0_IP" \
+      --data-parallel-rpc-port 13389 \
+      --data-parallel-size 2 \
+      --data-parallel-size-local 1 \
+      --prefill-context-parallel-size 2 \
+      --tensor-parallel-size 4 \
+      --served-model-name mistral-large-4 \
+      --enable-expert-parallel \
+      --enable-prefix-caching \
+      --max-model-len 150000 \
+      --max-num-seqs 16 \
+      --max-num-batched-tokens 8192 \
+      --gpu-memory-utilization 0.92 \
+      --safetensors-load-strategy lazy \
+      --config-format mistral \
+      --load-format safetensors \
+      --tokenizer-mode mistral \
+      --reasoning-parser mistral \
+      --tool-call-parser mistral \
+      --enable-auto-tool-choice \
+      --seed 1024 \
+      --trust-remote-code \
+      --enforce-eager \
+      --speculative-config '{"method":"dspark","num_speculative_tokens":3,"enforce_eager":true}' \
+      --kv-cache-dtype fp8 \
+      --attention-config.indexer_kv_dtype fp8 \
+      --hf-overrides '{"quantization_config":null,"text_config":{"quantization_config":null}}' \
+      --quantization ascend \
+      --additional-config '{"enable_flashcomm1":true, "multistream_overlap_shared_expert":true}' \
+      --kv-transfer-config '{
+        "kv_connector": "MooncakeConnectorV2",
+        "kv_role": "kv_producer",
+        "kv_port": 30000
+      }'
+    ```
 
-On P1, save a copy of the P0 script as `run_prefill_1.sh` and make the following changes:
+    ##### P1 (worker node)
 
-1. Set `LOCAL_IP` and `NIC_NAME` to P1's IP address and network interface.
-2. Remove `--host "$LOCAL_IP"` and `--port 8000`.
-3. Add `--headless`.
-4. Add `--data-parallel-start-rank 1`.
+    On P1, save a copy of the P0 script as `run_prefill_1.sh` and make the following changes:
 
-Keep `P0_IP` set to P0's IP address on both nodes.
+    1. Set `LOCAL_IP` and `NIC_NAME` to P1's IP address and network interface.
+    2. Remove `--host "$LOCAL_IP"` and `--port 8000`.
+    3. Add `--headless`.
+    4. Add `--data-parallel-start-rank 1`.
 
-Start P0 and P1 in parallel. Run each command on the corresponding node.
+    Keep `P0_IP` set to P0's IP address on both nodes.
 
-```shell
-# P0
-bash run_prefill_0.sh
-```
+    Start P0 and P1 in parallel. Run each command on the corresponding node.
 
-```shell
-# P1
-bash run_prefill_1.sh
-```
+    ```shell
+    # P0
+    bash run_prefill_0.sh
+    ```
 
-#### Start the Decode Node
+    ```shell
+    # P1
+    bash run_prefill_1.sh
+    ```
 
-On D0 and D1, save the following script as `run_dp_template.sh` in the same directory as `launch_online_dp.py`. Set `LOCAL_IP`, `NIC_NAME` and `MODEL_PATH` for each Decode server.
+    #### Start the Decode Node
 
-```bash
-#!/usr/bin/env bash
+    On D0 and D1, save the following script as `run_dp_template.sh` in the same directory as `launch_online_dp.py`. Set `LOCAL_IP`, `NIC_NAME` and `MODEL_PATH` for each Decode server.
 
-LOCAL_IP="<LOCAL_IP>"
-NIC_NAME="<NETWORK_INTERFACE>"
-# Replace <YOUR_MODEL_PATH> with the directory from Section 3.1.
-MODEL_PATH="<YOUR_MODEL_PATH>"
+    ```bash
+    #!/usr/bin/env bash
 
-export ASCEND_RT_VISIBLE_DEVICES="$1"
-export HCCL_IF_IP="$LOCAL_IP"
-export GLOO_SOCKET_IFNAME="$NIC_NAME"
-export TP_SOCKET_IFNAME="$NIC_NAME"
-export HCCL_SOCKET_IFNAME="$NIC_NAME"
-export VLLM_HOST_IP="$LOCAL_IP"
-export VLLM_ENGINE_READY_TIMEOUT_S=18000
-export HCCL_EXEC_TIMEOUT=3600
+    LOCAL_IP="<LOCAL_IP>"
+    NIC_NAME="<NETWORK_INTERFACE>"
+    # Replace <YOUR_MODEL_PATH> with the directory from Section 3.1.
+    MODEL_PATH="<YOUR_MODEL_PATH>"
 
-vllm serve "$MODEL_PATH" \
-  --host "$LOCAL_IP" \
-  --port "$2" \
-  --data-parallel-size "$3" \
-  --data-parallel-size-local 1 \
-  --data-parallel-rank "$4" \
-  --data-parallel-address "$5" \
-  --data-parallel-rpc-port "$6" \
-  --tensor-parallel-size "$7" \
-  --prefill-context-parallel-size "$8" \
-  --pipeline-parallel-size "$9" \
-  --served-model-name mistral-large-4 \
-  --enable-expert-parallel \
-  --enable-prefix-caching \
-  --max-model-len 150000 \
-  --max-num-seqs 64 \
-  --max-num-batched-tokens 256 \
-  --gpu-memory-utilization 0.92 \
-  --safetensors-load-strategy lazy \
-  --config-format mistral \
-  --load-format safetensors \
-  --tokenizer-mode mistral \
-  --seed 1024 \
-  --trust-remote-code \
-  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-  --speculative-config '{"method":"dspark","num_speculative_tokens":3,"enforce_eager":true}' \
-  --kv-cache-dtype fp8 \
-  --attention-config.indexer_kv_dtype fp8 \
-  --additional-config '{"scheduler_config": {"recompute_scheduler_enable":true}, "multistream_overlap_shared_expert":true}' \
-  --hf-overrides '{"quantization_config":null,"text_config":{"quantization_config":null}}' \
-  --quantization ascend \
-  --kv-transfer-config '{
-    "kv_connector": "MooncakeConnectorV2",
-    "kv_role": "kv_consumer",
-    "kv_port": 30100
-  }'
-```
+    export ASCEND_RT_VISIBLE_DEVICES="$1"
+    export HCCL_IF_IP="$LOCAL_IP"
+    export GLOO_SOCKET_IFNAME="$NIC_NAME"
+    export TP_SOCKET_IFNAME="$NIC_NAME"
+    export HCCL_SOCKET_IFNAME="$NIC_NAME"
+    export VLLM_HOST_IP="$LOCAL_IP"
+    export VLLM_ENGINE_READY_TIMEOUT_S=18000
+    export HCCL_EXEC_TIMEOUT=3600
 
-Run each command on its respective node. Start D0 first, then D1.
-Use D0's IP address for `--dp-address` on both nodes.
+    vllm serve "$MODEL_PATH" \
+      --host "$LOCAL_IP" \
+      --port "$2" \
+      --data-parallel-size "$3" \
+      --data-parallel-size-local 1 \
+      --data-parallel-rank "$4" \
+      --data-parallel-address "$5" \
+      --data-parallel-rpc-port "$6" \
+      --tensor-parallel-size "$7" \
+      --prefill-context-parallel-size "$8" \
+      --pipeline-parallel-size "$9" \
+      --served-model-name mistral-large-4 \
+      --enable-expert-parallel \
+      --enable-prefix-caching \
+      --max-model-len 150000 \
+      --max-num-seqs 64 \
+      --max-num-batched-tokens 256 \
+      --gpu-memory-utilization 0.92 \
+      --safetensors-load-strategy lazy \
+      --config-format mistral \
+      --load-format safetensors \
+      --tokenizer-mode mistral \
+      --reasoning-parser mistral \
+      --tool-call-parser mistral \
+      --enable-auto-tool-choice \
+      --seed 1024 \
+      --trust-remote-code \
+      --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+      --speculative-config '{"method":"dspark","num_speculative_tokens":3,"enforce_eager":true}' \
+      --kv-cache-dtype fp8 \
+      --attention-config.indexer_kv_dtype fp8 \
+      --additional-config '{"scheduler_config": {"recompute_scheduler_enable":true}, "multistream_overlap_shared_expert":true}' \
+      --hf-overrides '{"quantization_config":null,"text_config":{"quantization_config":null}}' \
+      --quantization ascend \
+      --kv-transfer-config '{
+        "kv_connector": "MooncakeConnectorV2",
+        "kv_role": "kv_consumer",
+        "kv_port": 30100
+      }'
+    ```
 
-```shell
-# D0
-python3 launch_online_dp.py \
-    --dp-size 4 \
-    --tp-size 4 \
-    --pcp-size 1 \
-    --dp-size-local 2 \
-    --dp-rank-start 0 \
-    --dp-address "<DECODE_NODE0_IP>" \
-    --dp-rpc-port 13389 \
-    --vllm-start-port 8000
-```
+    Run each command on its respective node. Start D0 first, then D1.
+    Use D0's IP address for `--dp-address` on both nodes.
 
-```shell
-# D1
-python3 launch_online_dp.py \
-    --dp-size 4 \
-    --tp-size 4 \
-    --pcp-size 1 \
-    --dp-size-local 2 \
-    --dp-rank-start 2 \
-    --dp-address "<DECODE_NODE0_IP>" \
-    --dp-rpc-port 13389 \
-    --vllm-start-port 8000
-```
+    ```shell
+    # D0
+    python3 launch_online_dp.py \
+        --dp-size 4 \
+        --tp-size 4 \
+        --pcp-size 1 \
+        --dp-size-local 2 \
+        --dp-rank-start 0 \
+        --dp-address "<DECODE_NODE0_IP>" \
+        --dp-rpc-port 13389 \
+        --vllm-start-port 8000
+    ```
 
-#### Start the MindIE Motor Coordinator
+    ```shell
+    # D1
+    python3 launch_online_dp.py \
+        --dp-size 4 \
+        --tp-size 4 \
+        --pcp-size 1 \
+        --dp-size-local 2 \
+        --dp-rank-start 2 \
+        --dp-address "<DECODE_NODE0_IP>" \
+        --dp-rpc-port 13389 \
+        --vllm-start-port 8000
+    ```
 
-Start the Coordinator after the Prefill and Decode endpoints are healthy.
+    #### Start the MindIE Motor Coordinator
 
-For deployment details, see [Deploy vLLM Ascend with MindIE Motor](../../user_guide/deployment_guide/using_mindie_motor.md).
+    Start the Coordinator after the Prefill and Decode endpoints are healthy.
 
-```shell
-P0_IP="<PREFILL_NODE0_IP>"
-D0_IP="<DECODE_NODE0_IP>"
-D1_IP="<DECODE_NODE1_IP>"
+    For deployment details, see [Deploy vLLM Ascend with MindIE Motor](../../user_guide/deployment_guide/using_mindie_motor.md).
 
-python3 -m coord \
-    --host 0.0.0.0 \
-    --port 1999 \
-    --prefill "${P0_IP}:8000" \
-    --decode "${D0_IP}:8000,8001;${D1_IP}:8000,8001"
-```
+    ```shell
+    P0_IP="<PREFILL_NODE0_IP>"
+    D0_IP="<DECODE_NODE0_IP>"
+    D1_IP="<DECODE_NODE1_IP>"
+
+    python3 -m coord \
+        --host 0.0.0.0 \
+        --port 1999 \
+        --prefill "${P0_IP}:8000" \
+        --decode "${D0_IP}:8000,8001;${D1_IP}:8000,8001"
+    ```
 
 If either deployment fails to start, check the logs on each node and refer to the [Public FAQs](../../faqs.md).
 
