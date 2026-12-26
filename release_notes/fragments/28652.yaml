@@ -1,0 +1,4 @@
+pr: 28652
+entries:
+  - category: bugfix
+    text: HiSparse deployments with interleaved KV caches now clear the requested blocks without clearing neighboring layers' cache pages.
