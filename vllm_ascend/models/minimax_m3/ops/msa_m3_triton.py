@@ -48,6 +48,8 @@ else:
 # Data-layout constants.
 SPARSE_BLOCK_SIZE = 128
 SCORE_BLOCK_STRIDE_ALIGNMENT = 16
+# Two BF16 planes of 128 tokens x 4 KV heads x D128 take 256 KiB per page.
+_MAX_EXPANDED_PREFILL_PAGES = 512  # 128 MiB for K and V together
 
 
 @triton.jit
@@ -907,6 +909,7 @@ def _gqa_sparse_fwd_kernel(
     q_block_start = tl.load(cu_seqblocks_q + pid_b)
     q_block_len = tl.load(cu_seqblocks_q + pid_b + 1) - q_block_start
     seq_len = tl.load(seq_lens + pid_b)
+    num_valid_blocks = (seq_len + CACHE_BLOCK_SIZE - 1) // CACHE_BLOCK_SIZE
     prefix_len = tl.load(prefix_lens + pid_b)
     if pid_q * num_q_loop >= q_block_len:
         return
@@ -945,7 +948,8 @@ def _gqa_sparse_fwd_kernel(
         for _ in range(real_topk):
             blk = tl.load(t_ptr_j).to(tl.int32)
             t_ptr_j = t_ptr_j + stride_tk
-            valid_blk = blk >= 0
+            # The remapped table only spans the active blocks in this batch.
+            valid_blk = (blk >= 0) & (blk < num_valid_blocks)
             safe_blk = tl.maximum(blk, 0)
             c = safe_blk * CACHE_BLOCK_SIZE
             page = tl.load(bt_row + safe_blk, mask=valid_blk, other=-1).to(tl.int64)
@@ -1615,6 +1619,84 @@ def minimax_m3_index_decode(
     return topk_indices
 
 
+@triton.jit
+def _expand_prefill_pages_kernel(
+    codes,
+    scales,
+    table,
+    lengths,
+    scratch,
+    width,
+    table_stride,
+    page_stride,
+    scale_stride,
+    HEADS: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    # Each program expands ROWS contiguous BNBD rows of one head. K and V
+    # have separate page strides and may be slices of one physical tensor.
+    group = tl.program_id(0)
+    row = (group % (128 // ROWS)) * ROWS
+    head_page = group // (128 // ROWS)
+    head = head_page % HEADS
+    dest = head_page // HEADS
+    request = dest // width
+    block = dest % width
+    left = tl.load(lengths + request) - block * 128
+    if left <= 0:
+        return
+    page = tl.load(table + request * table_stride + block).to(tl.int64)
+    if page < 0:
+        return
+    first = head * 128 + row
+    packed = tl.load(codes + page * page_stride + first * 64 + tl.arange(0, ROWS * 64))
+    scale = tl.load(scales + page * scale_stride + first * 8 + tl.arange(0, ROWS * 8))
+    pair = tl.reshape(tl.join(packed, packed), (ROWS * 128,))
+    twice = tl.reshape(tl.join(scale, scale), (ROWS * 16,))
+    four = tl.reshape(tl.join(twice, twice), (ROWS * 32,))
+    eight = tl.reshape(tl.join(four, four), (ROWS * 64,))
+    expanded = tl.reshape(tl.join(eight, eight), (ROWS * 128,))
+    d = tl.arange(0, ROWS * 128)
+    values = _unpack_e2m1(pair, d, expanded)
+    keep = row + d // 128 < left
+    offset = ((dest * 128 + row + d // 128) * HEADS + head) * 128 + d % 128
+    tl.store(scratch + offset, tl.where(keep, values, 0.0).to(tl.bfloat16))
+
+
+def _expand_prefill_pages(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    scales: tuple[torch.Tensor, torch.Tensor],
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Use one layer's bounded BF16 workspace. The persistent cache stays BNBD."""
+    heads = key.shape[2]
+    width = block_table.shape[1]
+    pages = block_table.numel()
+    rows = 16
+    expanded = torch.empty((2, pages, 128, heads, 128), device=key.device, dtype=torch.bfloat16)
+    table = torch.arange(pages, device=key.device, dtype=torch.int32).view(-1, width)
+    # A negative physical ID must stay invalid after remapping. The reader
+    # skips these pages, whose expansion programs deliberately do no work.
+    table.masked_fill_(block_table < 0, -1)
+    for codes, scale, out in ((key, scales[0], expanded[0]), (value, scales[1], expanded[1])):
+        _expand_prefill_pages_kernel[(pages * heads * (128 // rows),)](
+            codes,
+            scale,
+            block_table,
+            seq_lens,
+            out,
+            width,
+            block_table.stride(0),
+            codes.stride(0),
+            scale.stride(0),
+            heads,
+            rows,
+        )
+    return expanded[0], expanded[1], table
+
+
 @torch.no_grad()
 def minimax_m3_sparse_attn(
     q: torch.Tensor,  # [total_q, num_heads, head_dim]
@@ -1665,6 +1747,26 @@ def minimax_m3_sparse_attn(
             stride_vs_h=v_scale.stride(2),
             USE_A8C4=True,
         )
+        # TP1 has four local KV heads. Expand the rows of each active page
+        # once instead of decoding E2M1 again for every query that reads it.
+        # Limit K+V to 128 MiB. For long prefixes use the streaming path.
+        if (
+            num_kv_heads == 4
+            and q.dtype == torch.float8_e4m3fn
+            and block_table.shape[0] == seq_lens.shape[0] == batch
+            and 0 < block_table.numel() <= min(total_q, _MAX_EXPANDED_PREFILL_PAGES)
+            and block_table.stride(1) == seq_lens.stride(0) == 1
+            and k_cache.shape[1:] == v_cache.shape[1:] == (128, 4, 64)
+            and k_cache.stride()[1:] == v_cache.stride()[1:] == (64, 8192, 1)
+            and k_scale.stride()[1:] == v_scale.stride()[1:] == (8, 1024, 1)
+        ):
+            k_cache, v_cache, block_table = _expand_prefill_pages(
+                k_cache, v_cache, dequant_scale, block_table, seq_lens
+            )
+            # The compact path casts FP8 Q to BF16 before its first dot.
+            # Keep the same 32-row tiles and the same reduction order.
+            q = q.to(torch.bfloat16)
+            packed_kwargs = {}
     grid = (max_query_len, num_kv_heads, batch)
     _gqa_sparse_fwd_kernel[grid](
         q,
