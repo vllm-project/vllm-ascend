@@ -115,7 +115,7 @@ class AscendFlashAttentionBackend(AttentionBackend):
         return AscendFlashAttentionMetadataBuilder
 
 
-_SchedulerSpec = tuple[int, int, int, torch.dtype, float, float, int | None]
+_SchedulerSpec = tuple[int, int, int, torch.dtype, float, float, int | None, bool | None]
 
 
 @dataclass
@@ -156,7 +156,7 @@ def _initialize_fa3_scheduler(device: torch.device, scheduler_specs: set[_Schedu
     offsets = torch.arange(2, dtype=torch.int32, device=device)
     lengths = torch.ones(1, dtype=torch.int32, device=device)
     warmup_metadata = []
-    for num_heads, num_kv_heads, head_size, dtype, _scale, softcap, sliding_window in scheduler_specs:
+    for num_heads, num_kv_heads, head_size, dtype, _scale, softcap, sliding_window, _ in scheduler_specs:
         warmup_metadata.append(
             get_scheduler_metadata(
                 batch_size=1,
@@ -208,11 +208,15 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
         # Deduplicate layer parameters so identical layers share one tiling call.
         self.scheduler_specs: set[_SchedulerSpec] = set()
         for name in layer_names:
-            impl = vllm_config.compilation_config.static_forward_context[name].impl
+            layer = vllm_config.compilation_config.static_forward_context[name]
+            impl = layer.impl
             # Builders receive the worker allocation config after layout RPC.
             # Draft loaders may have copied CacheConfig (including dtype="auto");
             # bind the actual consumer to the same layout owner as allocation.
             impl.vllm_config = vllm_config
+            # A KV group can mix causal and non-causal layers. Unspecified layers
+            # inherit the group's mask when the metadata is built.
+            impl.layer_causal = getattr(layer, "layer_causal", None)
             self.scheduler_specs.add(
                 (
                     impl.num_heads,
@@ -222,13 +226,14 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
                     impl.scale,
                     impl.logits_soft_cap,
                     impl.sliding_window,
+                    impl.layer_causal,
                 )
             )
         # Two-level cache: scheduler_buffers[graph_key][spec] = tiling_tensor.
         # Outer key: (input-buffer addresses, captured token bound), identifying
         # the graph context. Its value is a dictionary, not a tiling tensor.
         # Inner key: the layer's operator spec (heads, head size, dtype, scale,
-        # softcap). Its value is the device tiling tensor shared by matching layers.
+        # softcap, window and layer mask). Matching layers share the tiling tensor.
         # scheduler_metadata aliases the selected inner dictionary, so writing
         # scheduler_metadata[spec] updates scheduler_buffers[graph_key][spec].
         # Retain these tensors across builds and copy new tiling into them to
@@ -339,7 +344,9 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
         max_query_len: int,
         causal: bool,
     ) -> torch.Tensor:
-        num_heads, num_kv_heads, head_size, dtype, _scale, softcap, sliding_window = spec
+        num_heads, num_kv_heads, head_size, dtype, _scale, softcap, sliding_window, layer_causal = spec
+        if layer_causal is not None:
+            causal = layer_causal
         return get_scheduler_metadata(
             batch_size=seq_lens.shape[0],
             max_seqlen_q=max_query_len,
@@ -416,6 +423,7 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
         self.head_size = head_size
         self.scale = float(scale)
         self.sliding_window = sliding_window
+        self.layer_causal: bool | None = None
         self.kv_cache_dtype = kv_cache_dtype
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
         # FA3 uses softcap=0.0 to disable logit capping. Explicit None from
@@ -438,6 +446,7 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
                 self.scale,
                 self.logits_soft_cap,
                 self.sliding_window,
+                self.layer_causal,
             )
             _initialize_fa3_scheduler(
                 torch.device("npu", torch.npu.current_device()),
@@ -504,6 +513,7 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
             else:
                 key, value = key[: attn_metadata.num_actual_tokens], value[: attn_metadata.num_actual_tokens]
             self.do_kv_cache_update(layer, key, value, kv_cache, slot_mapping)
+        causal = attn_metadata.causal if self.layer_causal is None else self.layer_causal
         scheduler_key = (
             self.num_heads,
             self.num_kv_heads,
@@ -512,6 +522,7 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
             self.scale,
             self.logits_soft_cap,
             self.sliding_window,
+            self.layer_causal,
         )
         # The A3 ABI expects a logical BBND view:
         # [num_blocks, block_size, num_kv_heads, head_dim]. For HND caches,
@@ -531,8 +542,8 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
                 cu_seqlens_q=attn_metadata.query_start_loc,
                 max_seqlen_q=attn_metadata.max_query_len,
                 softmax_scale=self.scale,
-                causal=attn_metadata.causal,
-                window_size=_get_window_size(self.sliding_window, attn_metadata.causal),
+                causal=causal,
+                window_size=_get_window_size(self.sliding_window, causal),
                 softcap=self.logits_soft_cap,
                 scheduler_metadata=attn_metadata.scheduler_metadata[scheduler_key],
                 num_splits=0,
