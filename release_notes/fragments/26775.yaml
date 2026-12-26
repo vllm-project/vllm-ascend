@@ -1,0 +1,9 @@
+pr: 26775
+entries:
+  - category: performance
+    text: >-
+      MiniMax M3.1 Flash on Ascend 950DT now combines query and key preparation
+      with index packing and cache updates. In a two-host test with TP4
+      prefill and decode, DSpark 7 and synthetic acceptance length 4.67,
+      end-to-end output throughput increased by 2.9% at concurrency 64
+      and 3.3% at concurrency 88.

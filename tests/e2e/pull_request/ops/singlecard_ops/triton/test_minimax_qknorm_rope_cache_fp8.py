@@ -70,6 +70,8 @@ def assert_same_bytes(actual, expected):
         (64, False, 1, 1, False, True, 3, 16),
         (64, False, 1, 4, False, False, 3, 16),
         (129, True, 4, 4, True, True, 0, 64),
+        (200, False, 4, 4, True, True, 3, 64),
+        (135, False, 2, 2, True, True, 2, 32),
         (129, False, 2, 2, True, False, 3, 32),
         (128, False, 1, 1, True, False, 0, 16),
         (4096, False, 1, 4, True, False, 0, 16),
@@ -267,8 +269,9 @@ def test_query_precision_variants_reuse_runtime_request_sizes(request):
     assert jit_variant_count(kernel) == compile_spy.call_count == 2
 
 
+@pytest.mark.parametrize("head_major", [False, True])
 @torch.inference_mode()
-def test_mxfp4_decode_replay_preserves_masked_rows():
+def test_mxfp4_decode_replay_preserves_masked_rows(head_major):
     """Cross a C4 page boundary, then change both slot maps in the captured graph."""
     from vllm_ascend.ops.triton.msa import minimax_qknorm_rope_cache as fused_module
 
@@ -290,6 +293,9 @@ def test_mxfp4_decode_replay_preserves_masked_rows():
     k, v = (sentinel(2, 128, 4, 80).view(torch.float8_e4m3fn) for _ in range(2))
     ik, ks, qs = sentinel(2, 128, 64), sentinel(2, 128, 2, 2), sentinel(tokens, 4, 4)
     (pk, sk), (pv, sv) = compact_a8c4_cache_views((k, v))
+    # Exercise both orders independently of the default page allocator.
+    shape = (4, 128) if head_major else (128, 4)
+    planes = tuple(t.view(2, *shape, t.shape[-1]) for t in (pk, pv, sk, sv))
 
     def launch(active):
         return minimax_qknorm_rope_cache(
@@ -312,7 +318,7 @@ def test_mxfp4_decode_replay_preserves_masked_rows():
             1e-6,
             query_fp8=True,
             compact_a8c4=True,
-            a8c4_cache=(pk, pv, sk, sv),
+            a8c4_cache=planes,
             mxfp4_scales=(qs, ks),
         )
 
@@ -348,8 +354,12 @@ def test_mxfp4_decode_replay_preserves_masked_rows():
         index = index[index >= 0]
         for cache in expected[:2]:
             data, scales = cache.flatten(1).split([128 * 4 * 64, 128 * 4 * 16], dim=1)
-            data.view(2, 128, -1)[main // 128, main % 128] = c4
-            scales.view(torch.bfloat16).view(2, 128, -1)[main // 128, main % 128] = 1 / 6
+            codes = data.view(2, *shape, 64)
+            factors = scales.view(torch.bfloat16).view(2, *shape, 8)
+            if head_major:
+                codes, factors = codes.transpose(1, 2), factors.transpose(1, 2)
+            codes[main // 128, main % 128] = c4
+            factors[main // 128, main % 128] = 1 / 6
         expected[2].view(-1, 64)[index] = mx
         expected[3].view(-1, 4)[index] = 125
         for got, reference in zip(buffers, expected):
