@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """CPU-only unit tests for the managed KV-pool MemCache config helpers."""
 
+from typing import Any
+
 import pytest
 
 from tests.e2e.common.kv_pool.config import (
@@ -174,7 +176,7 @@ def test_parse_kv_pool_config_memcache_rejects_invalid_inputs(raw, error_type, m
 
 def test_validate_kv_pool_config_rejects_missing_config_sections():
     for missing in ("meta", "local"):
-        config = {"meta": {}, "local": {}}
+        config: dict[str, Any] = {"meta": {}, "local": {}}
         config.pop(missing)
         pool = MemcacheKVPoolConfig(config=config, meta_service_port=5000, config_store_port=6000)
         with pytest.raises(TypeError, match=f"kv_pool.config.{missing} must be a mapping"):
@@ -182,7 +184,7 @@ def test_validate_kv_pool_config_rejects_missing_config_sections():
 
 
 def test_parse_kv_pool_config_does_not_share_raw_config_dict():
-    raw_config = {"meta": {}, "local": {}}
+    raw_config: dict[str, Any] = {"meta": {}, "local": {}}
     raw = {
         "type": "memcache",
         "meta_service_port": 5000,
