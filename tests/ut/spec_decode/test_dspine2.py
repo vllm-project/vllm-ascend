@@ -20,6 +20,31 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (
 from vllm_ascend.worker.v2.spec_decode import _UPSTREAM_TO_ASCEND_SPECULATOR
 
 
+@pytest.mark.skipif(not hasattr(upstream, "DSpine2Speculator"), reason="Requires vLLM DSpine2 support")
+def test_dspine2_eager_draft_preserves_target_graph(monkeypatch):
+    from vllm.config.compilation import CompilationMode, CUDAGraphMode
+
+    from vllm_ascend.worker.v2 import spec_decode
+
+    name = f"{upstream.__name__}.DSpine2Speculator"
+    cls = resolve_obj_by_qualname(_UPSTREAM_TO_ASCEND_SPECULATOR[name])
+    target = SimpleNamespace(mode=CompilationMode.VLLM_COMPILE, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
+    config = SimpleNamespace(
+        compilation_config=target,
+        speculative_config=SimpleNamespace(
+            enforce_eager=True, speculator_config=SimpleNamespace(speculator_class=name)
+        ),
+    )
+    factory = Mock(return_value=object.__new__(cls))
+    monkeypatch.setattr(spec_decode, "resolve_obj_by_qualname", lambda _: factory)
+    worker = spec_decode.init_speculator(config, torch.device("cpu"))
+    worker.init_cudagraph_manager(target.cudagraph_mode)
+    worker.capture()
+    assert factory.call_args.args[0].compilation_config.mode == CompilationMode.NONE
+    assert config.compilation_config.mode == CompilationMode.VLLM_COMPILE
+    assert config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+
+
 def test_dspine2_is_registered_to_ascend_speculator():
     first = "vllm.v1.worker.gpu.spec_decode.dspine.speculator.DSpineSpeculator"
     assert _UPSTREAM_TO_ASCEND_SPECULATOR[first] == (

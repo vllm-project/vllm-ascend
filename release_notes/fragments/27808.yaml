@@ -5,4 +5,5 @@ entries:
       Users with a vLLM build that recognizes the Qwen4 DSpine2 draft can try
       Qwen4-35B-A3B with Tencent DSpine2 b8 and BF16 or INT8 C8 KV caches
       on Ascend Model Runner V2. Set method to dflash and
-      num_speculative_tokens to 7 in --speculative-config and use --enforce-eager.
+      num_speculative_tokens to 7 in --speculative-config. With a vLLM build
+      supporting target decode graphs, FULL_DECODE_ONLY keeps drafting eager.
