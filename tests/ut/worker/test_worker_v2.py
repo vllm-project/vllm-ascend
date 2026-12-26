@@ -424,6 +424,10 @@ class TestNPUWorkerV2(TestBase):
             worker.model_runner.supports_v2_triton_warmup.return_value = True
             worker.model_runner._finegrained_tp_requires_graph = False
             worker.model_runner.max_num_tokens = 8192
+            worker.model_runner.scheduler_config.max_num_seqs = 256
+            worker.model_runner.decode_query_len = 1
+            worker.model_runner.speculative_config = None
+            worker.model_runner.vllm_config.num_scheduled_spec_tokens = 0
             worker.model_runner.model = SimpleNamespace(_expert_offload_manager=manager)
             worker.vllm_config = MagicMock(attention_config=AttentionConfig())
             worker.vllm_config.kernel_config = MagicMock()
@@ -506,13 +510,20 @@ class TestNPUWorkerV2(TestBase):
         profiled weights and KV cache. With little free memory the batch is
         scaled to fit, and the original limit is restored afterwards.
         """
+        from vllm.v1.worker.gpu.warmup import _cap_num_warmup_reqs
+
         from vllm_ascend.worker.worker import NPUWorker
 
         ascend_config = SimpleNamespace(
             ascend_compilation_config=SimpleNamespace(enable_npugraph_ex=False),
             enable_cpu_binding=False,
         )
-        seen_max_num_tokens: list[int] = []
+        seen_batches: list[tuple[int, int]] = []
+
+        def record_batch(runner, *_):
+            num_reqs = _cap_num_warmup_reqs(runner, runner.scheduler_config.max_num_seqs, runner.decode_query_len + 1)
+            seen_batches.append((runner.max_num_tokens, num_reqs))
+
         with (
             patch.object(NPUWorker, "__init__", lambda x, **kwargs: None),
             patch.object(NPUWorker, "_warm_up_atb"),
@@ -523,8 +534,7 @@ class TestNPUWorkerV2(TestBase):
             patch("vllm_ascend.worker.worker.get_ascend_config", return_value=ascend_config),
             patch("vllm_ascend.worker.worker.get_current_hardware_profile") as profile,
             patch("vllm_ascend.worker.worker.set_random_seed"),
-            # 2 GiB free against the 16 GiB headroom: an eighth fits.
-            patch.object(torch.npu, "mem_get_info", return_value=(2 << 30, 64 << 30)),
+            patch.object(torch.npu, "mem_get_info") as mem_get_info,
             patch.object(torch.npu, "empty_cache"),
         ):
             profile.return_value = get_hardware_profile(AscendDeviceType.A2)
@@ -532,7 +542,6 @@ class TestNPUWorkerV2(TestBase):
             worker.model_runner = MagicMock()
             worker.model_runner.supports_v2_triton_warmup.return_value = True
             worker.model_runner._finegrained_tp_requires_graph = False
-            worker.model_runner.max_num_tokens = 8192
             worker.vllm_config = MagicMock(attention_config=AttentionConfig())
             worker.vllm_config.kernel_config = MagicMock()
             worker.vllm_config.kernel_config.enable_jit_warmup = True
@@ -546,16 +555,41 @@ class TestNPUWorkerV2(TestBase):
             worker.vllm_config.compilation_config.cudagraph_capture_sizes = []
             worker.vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
             worker.vllm_config.compilation_config.get_compile_ranges.return_value = []
-            mock_warmup_kernels.side_effect = lambda *args, **kwargs: seen_max_num_tokens.append(
-                worker.model_runner.max_num_tokens
-            )
-
-            worker.compile_or_warm_up_model()
-
-            mock_warmup_kernels.assert_called_once()
-            # Scaled to 2/8 of 8192 while warming, restored afterwards.
-            assert seen_max_num_tokens == [1024]
-            assert worker.model_runner.max_num_tokens == 8192
+            mock_warmup_kernels.side_effect = record_batch
+            for free_mib, max_tokens, max_seqs, query_len, scheduled_drafts, expected in (
+                (5704, 8192, 256, 4, 3, [(445, 89)]),  # short MTP3 prompts used to admit all 256
+                (5704, 8192, 3, 4, 3, [(10, 2)]),  # keep mixed speculative/non-speculative decode
+                (2048, 8192, 8, 4, 0, [(5, 1)]),  # prefill_context_kv_only keeps the config but schedules no drafts
+                (2048, 8192, 8, 4, 3, [(10, 2)]),  # same budget with drafts needs a mixed pair
+                (5704, 9, 3, 4, 3, [(5, 1)]),  # only one complete prompt fits
+                (5704, 4, 1, 4, 3, []),  # no prompt fits
+                (5704, 8192, 3, 1, 0, [(2, 1)]),  # ordinary decode needs no speculative pair
+                (0, 8192, 256, 4, 3, []),  # no free memory across ranks
+            ):
+                with self.subTest(
+                    free_mib=free_mib,
+                    max_tokens=max_tokens,
+                    max_seqs=max_seqs,
+                    query_len=query_len,
+                    drafts=scheduled_drafts,
+                ):
+                    mem_get_info.return_value = (free_mib << 20, 64 << 30)
+                    runner = worker.model_runner
+                    runner.max_num_tokens = max_tokens
+                    runner.scheduler_config.max_num_seqs = max_seqs
+                    runner.decode_query_len = query_len
+                    runner.vllm_config.num_scheduled_spec_tokens = scheduled_drafts
+                    runner.speculative_config = (
+                        SimpleNamespace(max_num_new_slots_for_drafting=0) if query_len > 1 else None
+                    )
+                    seen_batches.clear()
+                    runner.kv_connector.reset_mock()
+                    worker.compile_or_warm_up_model()
+                    assert seen_batches == expected
+                    assert runner.max_num_tokens == max_tokens
+                    assert runner.scheduler_config.max_num_seqs == max_seqs
+                    if not expected:
+                        runner.kv_connector.set_disabled.assert_not_called()
 
     def test_compile_or_warm_up_model_survives_warmup_oom(self):
         """A warmup OOM must not fail engine startup.
@@ -576,6 +610,7 @@ class TestNPUWorkerV2(TestBase):
 
         def oom_warmup(*args, **kwargs):
             seen_suppressed.append(manager.observation_suppressed)
+            assert worker.model_runner.max_num_tokens == 48 * (4 + 1 + 1)
             raise torch.OutOfMemoryError("NPU out of memory")
 
         with (
@@ -597,6 +632,10 @@ class TestNPUWorkerV2(TestBase):
             worker.model_runner.supports_v2_triton_warmup.return_value = True
             worker.model_runner._finegrained_tp_requires_graph = False
             worker.model_runner.max_num_tokens = 8192
+            worker.model_runner.scheduler_config.max_num_seqs = 192
+            worker.model_runner.decode_query_len = 4
+            worker.model_runner.speculative_config = SimpleNamespace(max_num_new_slots_for_drafting=1)
+            worker.model_runner.vllm_config.num_scheduled_spec_tokens = 3
             worker.model_runner.model = SimpleNamespace(_expert_offload_manager=manager)
             worker.vllm_config = MagicMock(attention_config=AttentionConfig())
             worker.vllm_config.kernel_config = MagicMock()
@@ -653,6 +692,10 @@ class TestNPUWorkerV2(TestBase):
             worker.model_runner.supports_v2_triton_warmup.return_value = True
             worker.model_runner._finegrained_tp_requires_graph = False
             worker.model_runner.max_num_tokens = 8192
+            worker.model_runner.scheduler_config.max_num_seqs = 256
+            worker.model_runner.decode_query_len = 1
+            worker.model_runner.speculative_config = None
+            worker.model_runner.vllm_config.num_scheduled_spec_tokens = 0
             worker.model_runner.req_states = SimpleNamespace(
                 req_id_to_index={
                     "_warmup_0_": 0,
