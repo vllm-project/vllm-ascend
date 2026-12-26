@@ -1429,7 +1429,7 @@ async def handle_completions_impl(api: str, request: Request):
                             completion_tokens = (
                                 (completion_tokens + 1)
                                 if stream_flag
-                                else (completion_tokens + usage_completion_tokens or 0)
+                                else (completion_tokens + (usage_completion_tokens or 0))
                             )
                             if stop_reason == "recomputed":
                                 retry = True
