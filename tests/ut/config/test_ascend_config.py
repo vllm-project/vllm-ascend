@@ -27,6 +27,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
+import pytest
 from pydantic import ValidationError
 from vllm import envs
 from vllm.config import DeviceConfig, KernelConfig, KVTransferConfig
@@ -36,6 +37,7 @@ from vllm.config.compilation import CUDAGraphMode
 from tests.ut.base import TestBase
 from tests.ut.kvpp_utils import make_kvpp_config
 from vllm_ascend.ascend_config import (
+    AgentHintConfig,
     AscendCompilationConfig,
     AscendConfig,
     AscendFusionConfig,
@@ -88,6 +90,37 @@ def test_shared_engram_config_schema():
     ):
         with pytest.raises(ValueError):
             TypeAdapter(SharedEngramConfig).validate_python(values)
+
+
+def test_agent_hint_config_schema():
+    from pydantic import TypeAdapter
+
+    defaults = AgentHintConfig()
+    explicit = AgentHintConfig(
+        enabled=True,
+        offload_ttl_protect=True,
+        ssm_max_sessions=128,
+        ssm_evict_low_ratio=0.5,
+        num_cache_levels=3,
+    )
+
+    assert defaults == AgentHintConfig(False, False, 100, 0.8, 2)
+    assert explicit.enabled
+    assert explicit.offload_ttl_protect
+    assert explicit.ssm_max_sessions == 128
+    assert explicit.ssm_evict_low_ratio == 0.5
+    assert explicit.num_cache_levels == 3
+
+    for invalid in (
+        {"ssm_max_sessions": 0},
+        {"ssm_evict_low_ratio": 0.0},
+        {"ssm_evict_low_ratio": 1.1},
+        {"num_cache_levels": 1},
+        {"num_cache_levels": 4},
+        {"unknown_option": True},
+    ):
+        with pytest.raises(ValueError):
+            TypeAdapter(AgentHintConfig).validate_python(invalid)
 
 
 def VllmConfig(*args: Any, **kwargs: Any) -> _VllmConfig:
@@ -3079,6 +3112,31 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         config = init_ascend_config(vc)
 
         self.assertFalse(config.sparse_kv_offload_config.enabled)
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_agent_hint_config_subconfig(self, mock_fix):
+        vc = VllmConfig()
+        vc.additional_config = {
+            "agent_hint_config": {
+                "enabled": True,
+                "offload_ttl_protect": True,
+                "ssm_max_sessions": 128,
+                "ssm_evict_low_ratio": 0.5,
+                "num_cache_levels": 3,
+            }
+        }
+
+        config = init_ascend_config(vc)
+
+        expected = AgentHintConfig(
+            enabled=True,
+            offload_ttl_protect=True,
+            ssm_max_sessions=128,
+            ssm_evict_low_ratio=0.5,
+            num_cache_levels=3,
+        )
+        self.assertEqual(config.agent_hint_config, expected)
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")

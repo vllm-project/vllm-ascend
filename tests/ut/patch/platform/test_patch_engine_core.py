@@ -131,6 +131,8 @@ def test_run_engine_core_patch_delegates_and_passes_rank_args(monkeypatch):
     monkeypatch.setattr(_engine_core_patch, "init_ascend_config", init_ascend)
     dp_proc_patch = MagicMock()
     monkeypatch.setattr(_engine_core_patch, "_patch_dp_engine_core_proc", dp_proc_patch)
+    apply_agent_hint = MagicMock()
+    monkeypatch.setattr(_engine_core_patch, "apply_agent_hint_patch", apply_agent_hint)
 
     vllm_config = object()
     result = _engine_core_patch._run_engine_core_patch_func(
@@ -150,4 +152,5 @@ def test_run_engine_core_patch_delegates_and_passes_rank_args(monkeypatch):
         )
     ]
     init_ascend.assert_called_once_with(vllm_config)
+    apply_agent_hint.assert_called_once_with(vllm_config)
     dp_proc_patch.assert_called_once_with(vllm_config, 1)

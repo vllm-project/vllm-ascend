@@ -127,6 +127,11 @@ def require_hisparse_host_tcp() -> None:
 
 
 MEMCACHE_THREAD_START_WAIT_S = 0.1
+
+
+# Lazy remove flag from memcache_hybrid (mmc_def.h: MMC_REMOVE_FLAG_LAZY = 1U << 0).
+# flags=0: immediate removal; flags=1: move key to LRU tail for natural eviction.
+_MMC_REMOVE_FLAG_LAZY = 1
 _HISPARSE_GET_MAX_BYTES = 256 * 1024 * 1024
 
 # memfabric (hybm) validates the host Ascend driver against its internal
@@ -866,3 +871,9 @@ class MemcacheBackend(Backend):
                 e,
             )
             return None
+
+    def remove(self, keys: list[str], lazy: bool = False) -> list[int]:
+        self.ensure_initialized()
+        assert self.store is not None
+        flags = _MMC_REMOVE_FLAG_LAZY if lazy else 0
+        return self.store.remove_batch(keys, flags)

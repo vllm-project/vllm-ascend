@@ -201,8 +201,15 @@ class BalanceScheduler(Scheduler):
 
         # First, schedule the RUNNING requests.
         req_index = 0
+        # This copied scheduler loop must carry the companion-vLLM Agent Hint
+        # lifecycle callbacks; balance is optional, so the manager is optional.
+        agent_hint_manager = getattr(self, "agent_hint_manager", None)
+        if agent_hint_manager is not None:
+            agent_hint_manager.on_step(self.get_num_unfinished_requests())
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
+            if agent_hint_manager is not None:
+                agent_hint_manager.on_request_scheduled(request)
 
             if (
                 request.num_output_placeholders > 0
@@ -519,6 +526,8 @@ class BalanceScheduler(Scheduler):
 
                 request = request_queue.peek_request()
                 request_id = request.request_id
+                if agent_hint_manager is not None:
+                    agent_hint_manager.on_request_scheduled(request)
 
                 # try to promote blocked statuses while traversing skipped queue.
                 if not self._handle_blocked_waiting_request(request):

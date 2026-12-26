@@ -29,6 +29,7 @@ from uuid import UUID, uuid4
 
 import pytest
 import torch
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import RESP_OK
 from vllm import SamplingParams
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.utils.hashing import sha256
@@ -46,6 +47,7 @@ from zmq.sugar.context import Context
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
+from vllm_ascend.core.agent_hint.session_aware_pooling_manager import PrefetchRequest
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
@@ -102,6 +104,7 @@ def _mock_scheduler_clients():
 
 def test_layerwise_metadata_preserves_request_tables_and_skips_bulk_checkpoints():
     scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
+    scheduler._prefetch_req_metas = []
     scheduler.use_scheduler_lookup = False
     scheduler._newly_allocated_req_ids = set()
     scheduler.use_block_key_layerwise = False
@@ -456,6 +459,16 @@ class TestGetZmqRpcPathLookup(unittest.TestCase):
                 result = get_zmq_rpc_path_lookup(config)
                 self.assertIn(f"lookup_rpc_port_{port}", result)
                 self.assertIn(f"dp_rank{rank}", result)
+
+    def test_rpc_path_supports_agent_hint_bias(self):
+        for rpc_port, rpc_port_bias, expected in (("5555", 2, "5557"), (5555, -1, "5554")):
+            with self.subTest(rpc_port=rpc_port, rpc_port_bias=rpc_port_bias):
+                config = MagicMock()
+                config.parallel_config.data_parallel_rank = 0
+                config.parallel_config.data_parallel_index = 0
+                config.kv_transfer_config.kv_connector_extra_config = {"lookup_rpc_port": rpc_port}
+                result = get_zmq_rpc_path_lookup(config, rpc_port_bias=rpc_port_bias)
+                self.assertIn(f"lookup_rpc_port_{expected}", result)
 
     def test_independent_dp_lookup_servers_bind_distinct_paths(self):
         """Two dense engines with compute DP rank zero need separate RPC servers."""
@@ -1826,6 +1839,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
 )
 def test_connector_metadata_preserves_unscheduled_request_order(unfinished_ids, new_ids, cached_ids, expected_ids):
     scheduler = KVPoolScheduler.__new__(KVPoolScheduler)
+    scheduler._prefetch_req_metas = []
     scheduler.enable_partial_hash_hits = False
     scheduler.use_layerwise = False
     scheduler.num_mamba_speculative_blocks_by_group = {}
@@ -1863,6 +1877,7 @@ def test_connector_metadata_without_pending_requests_does_not_scan_cached_ids(cl
             raise AssertionError("No cached-ID scan is needed without unfinished requests")
 
     scheduler = KVPoolScheduler.__new__(KVPoolScheduler)
+    scheduler._prefetch_req_metas = []
     scheduler.enable_partial_hash_hits = False
     scheduler.use_layerwise = False
     scheduler.num_mamba_speculative_blocks_by_group = {}
@@ -1910,6 +1925,7 @@ def test_connector_metadata_filter_has_linear_key_lookup_work():
     cached_ids = [CountedRequestId(f"request-{index}") for index in range(count)]
     pending_ids = ["pending-b", "pending-a"]
     scheduler = KVPoolScheduler.__new__(KVPoolScheduler)
+    scheduler._prefetch_req_metas = []
     scheduler.enable_partial_hash_hits = False
     scheduler.use_layerwise = False
     scheduler.num_mamba_speculative_blocks_by_group = {}
@@ -1993,6 +2009,48 @@ class TestLookupKeyClient(unittest.TestCase):
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key.make_zmq_socket")
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key.zmq.Context")
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key.MsgpackEncoder")
+    def test_remove_sends_dedicated_frame_and_acks(self, mock_encoder_cls, mock_context_cls, mock_make_socket):
+        config = MagicMock()
+        config.parallel_config.data_parallel_rank = 0
+        config.parallel_config.data_parallel_index = 0
+        config.kv_transfer_config.kv_connector_extra_config = {}
+
+        mock_socket = MagicMock()
+        mock_make_socket.return_value = mock_socket
+        mock_socket.recv_multipart.return_value = [RESP_OK]
+        mock_encoder_cls.return_value.encode.side_effect = [[b"lazy-and-hashes"], [b"groups"]]
+
+        client = LookupKeyClient(config, rpc_port_bias=2)
+        self.assertTrue(client.remove(64, [b"\xaa\xbb"], kv_cache_group_ids=[1], lazy=True))
+        frames = mock_socket.send_multipart.call_args.args[0]
+        self.assertEqual(frames[0], b"ascend_remove_v1")
+        self.assertEqual(int.from_bytes(frames[1], "big"), 64)
+        self.assertEqual(frames[-1], b"lazy-and-hashes")
+        client.close()
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key.make_zmq_socket")
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key.zmq.Context")
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key.MsgpackEncoder")
+    def test_remove_zmq_error_closes_client(self, mock_encoder_cls, mock_context_cls, mock_make_socket):
+        config = MagicMock()
+        config.parallel_config.data_parallel_rank = 0
+        config.parallel_config.data_parallel_index = 0
+        config.kv_transfer_config.kv_connector_extra_config = {}
+
+        mock_socket = MagicMock()
+        mock_make_socket.return_value = mock_socket
+        mock_socket.recv_multipart.side_effect = ZMQError("timeout")
+        mock_encoder_cls.return_value.encode.side_effect = [[b"groups"], [b"lazy-and-hashes"]]
+
+        client = LookupKeyClient(config, rpc_port_bias=2)
+        self.assertFalse(client.remove(64, [b"\xaa\xbb"], lazy=False))
+        self.assertTrue(client.closed)
+        self.assertFalse(client.remove(64, []))
+        mock_socket.send_multipart.assert_called_once()
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key.make_zmq_socket")
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key.zmq.Context")
     def test_socket_sets_receive_timeout(self, mock_context_cls, mock_make_socket):
         config = MagicMock()
         config.parallel_config.data_parallel_rank = 0
@@ -2032,6 +2090,62 @@ class TestLookupKeyClient(unittest.TestCase):
         self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (32, False))
         self.assertIs(scheduler.client, second_client)
         self.assertEqual(mock_client_cls.call_count, 2)
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_agent_hint_remove_rebuilds_closed_client(self, mock_client_cls):
+        config = make_config()
+        config.additional_config["agent_hint_config"] = {"enabled": True}
+        scheduler = KVPoolScheduler(
+            config,
+            kv_cache_config=make_resolved_cache_config(config),
+            use_layerwise=False,
+        )
+        first_client = MagicMock()
+        first_client.closed = False
+        first_client.remove.return_value = True
+        second_client = MagicMock()
+        second_client.closed = False
+        second_client.remove.return_value = True
+        mock_client_cls.side_effect = [first_client, second_client]
+
+        scheduler.remove(64, [b"h"], lazy=True)
+        self.assertIs(scheduler.client_spm_remove, first_client)
+        first_client.closed = True
+        scheduler.remove(64, [b"h"], lazy=False)
+        self.assertIs(scheduler.client_spm_remove, second_client)
+        self.assertEqual(mock_client_cls.call_count, 2)
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.ReqMeta.from_request_tracker")
+    def test_prefetch_request_uses_current_req_meta_fields(self, mock_from_meta):
+        config = make_config()
+        scheduler = KVPoolScheduler(
+            config,
+            kv_cache_config=make_resolved_cache_config(config),
+            use_layerwise=False,
+        )
+        scheduler.cache_transfer_granularity = 16
+        scheduler._discard_partial_chunks = True
+        scheduler.original_block_size = 16
+        scheduler.hash_block_size = 16
+        scheduler.enable_partial_hash_hits = True
+        mock_from_meta.return_value = MagicMock()
+        prefetch_req = PrefetchRequest(
+            session_id="s1",
+            request_id="prefetch",
+            block_hashes=[b"h"] * 2,
+            token_len=32,
+            created_at=0.0,
+            dest_block_ids=([1],),
+        )
+
+        scheduler.add_prefetch_request(prefetch_req, 32)
+
+        kwargs = mock_from_meta.call_args.kwargs
+        self.assertTrue(kwargs["skip_save"])
+        self.assertEqual(kwargs["original_block_size"], 16)
+        self.assertEqual(kwargs["hash_block_size"], 16)
+        self.assertTrue(kwargs["enable_partial_hash_hits"])
+        self.assertNotIn("kv_cache_group_families", kwargs)
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key.make_zmq_socket")
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key.zmq.Context")
@@ -2233,6 +2347,7 @@ def test_abort_after_deferred_load_is_released_before_worker_dispatch(_):
     store.load_specs["req"] = LoadSpec(vllm_cached_tokens=0, kvpool_cached_tokens=16, can_load=False)
 
     core = Scheduler.__new__(Scheduler)
+    core.agent_hint_manager = MagicMock()
     core.connector = store
     core.requests = {"req": request}
     core.deferred_loads = {"req": (2, 16, 0, 0)}

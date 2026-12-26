@@ -39,6 +39,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |
 | `ascend_warmup_config`              | dict | `{}`    | Configuration options for startup warmup that overlaps weight loading                                     |
+| `agent_hint_config` | dict | `{}` (disabled) | Session-aware Agent Hint KV-cache management. vllm-ascend installs the required vLLM compatibility patch. See [Agent Hint configuration](#agent-hint-configuration). |
 | `sparse_kv_offload_config` | dict | `{}` (offload disabled) | Sparse Decode KV offload. Enable only on D; 950DT&950PR products are not supported. See [Mooncake V2 with SFA KV Offload](../feature_guide/mooncake_sfa_v2.md#sparse-kv-offload-settings) for the Mooncake configuration and parameter defaults. |
 | `eplb_config`                       | dict | `{}`    | Ascend extensions for upstream EPLB. See [Expert Parallelism Load Balancer](../feature_guide/expert_parallelism_load_balancer.md). |
 | `scheduler_config`                  | dict | `{}`    | Configuration options for Ascend scheduler extensions, including balance scheduling, recompute scheduling, Decoder Append-Prefill, DyntraLB, and ShortRequestFirst. |
@@ -358,6 +359,36 @@ for the advanced STAIR fields and their defaults.
 | `expert_placement_path` | str | `None` | JSON file path on global rank 0's host for expert placement snapshots. When `mode="dynamic"`, committed placements are atomically exported whenever a rearranged layout achieves a new lowest observed whole-model peak-to-mean rank-load ratio before the next rearrangement (requires one EP group per PP stage covering all worker ranks). When `mode="static"`, required input snapshot path. Requires `--enable-eplb` and elastic EP disabled. |
 | `stair_config` | dict | `{}` | Advanced STAIR policy tuning. See the [EPLB tuning suggestions table](../feature_guide/expert_parallelism_load_balancer.md#tuning-suggestions) for all fields, defaults, and ranges. |
 
+<span id="agent-hint-configuration"></span>**agent_hint_config**
+
+Agent Hint provides session-aware management of offloaded KV cache and prefetch.
+It is disabled by default and requires prefix caching and an AscendStore
+connector using a supported Memcache/Mooncake backend. vllm-ascend installs a
+compatibility patch that provides the vLLM scheduler lifecycle hooks,
+management-request transport, and Agent Hint block-queue extension points on the
+supported vLLM main.
+
+| Name | Type | Default | Description |
+| ---- | ---- | ------- | ----------- |
+| `enabled` | bool | `false` | Enable the Ascend Agent Hint backend. |
+| `offload_ttl_protect` | bool | `false` | Register a one-hour TTL protection for blocks moved off device. |
+| `ssm_max_sessions` | int | `100` | Session high-water mark. Must be greater than zero. Reaching it triggers eviction. |
+| `ssm_evict_low_ratio` | float | `0.8` | Fraction of the session high-water mark to retain after eviction. Must be in `(0, 1]`. |
+| `num_cache_levels` | int | `2` | Number of cache tiers. Supported values are `2` (device plus offloaded tier) and `3` (explicitly remove offloaded keys on session eviction). |
+
+Example:
+
+```bash
+vllm serve model \
+    --enable-prefix-caching \
+    --additional-config='{"agent_hint_config":{"enabled":true,"offload_ttl_protect":false,"ssm_max_sessions":100,"ssm_evict_low_ratio":0.8,"num_cache_levels":2}}'
+```
+
+The legacy `VLLM_ASCEND_ENABLE_AGENT_HINT`,
+`VLLM_ASCEND_OFFLOAD_TTL_PROTECT`, `VLLM_ASCEND_SSM_MAX_SESSIONS`,
+`VLLM_ASCEND_SSM_EVICT_LOW_RATIO`, and `NUM_CACHE_LEVELS` environment variables
+are no longer supported. Configure these values through this typed sub-config.
+
 <span id="scheduler_config"></span>**scheduler_config**
 
 The legacy top-level keys `enable_balance_scheduling`, `recompute_scheduler_enable`, and `short_request_first_config` remain supported during the migration period, but are deprecated. If both formats provide the same field, the value in `scheduler_config` takes precedence.
@@ -526,6 +557,13 @@ An example of additional configuration is as follows:
         "enable_entropy_verify": True,
         "posterior_threshold": 0.95,
         "posterior_alpha": 0.4,
+    },
+    "agent_hint_config": {
+        "enabled": False,
+        "offload_ttl_protect": False,
+        "ssm_max_sessions": 100,
+        "ssm_evict_low_ratio": 0.8,
+        "num_cache_levels": 2,
     },
     "refresh": False
 }

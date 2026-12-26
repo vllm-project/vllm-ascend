@@ -173,6 +173,30 @@ def validate_additional_config_bool(value: Any, path: str) -> bool:
         raise ValueError(f"{path} must be a boolean, got {value!r}.") from exc
 
 
+@config(config=ConfigDict(frozen=True, extra="forbid"))
+class AgentHintConfig:
+    """Configuration object for ``additional_config["agent_hint_config"]``."""
+
+    enabled: bool = False
+    offload_ttl_protect: bool = False
+    ssm_max_sessions: int = Field(default=100, gt=0)
+    ssm_evict_low_ratio: float = Field(default=0.8, gt=0.0, le=1.0, allow_inf_nan=False)
+    num_cache_levels: int = Field(default=2, ge=2, le=3)
+
+    @classmethod
+    def from_vllm_config(cls, vllm_config: VllmConfig) -> AgentHintConfig:
+        """Parse only this sub-config without requiring the global singleton.
+
+        Some connectors and test fixtures construct lightweight configurations
+        before ``init_ascend_config`` has run, so avoid the full factory here.
+        """
+        additional_config = getattr(vllm_config, "additional_config", None) or {}
+        raw_config = additional_config.get("agent_hint_config", {})
+        if raw_config is None:
+            raw_config = {}
+        return TypeAdapter(cls).validate_python(raw_config)
+
+
 @config(config=ConfigDict(frozen=True))
 class KVPPConfig:
     """Configuration for KV layer parallelism on Ascend."""
@@ -868,6 +892,13 @@ class AscendConfig:
                 },
                 "decoder_append_prefill_enable": false
             },
+            "agent_hint_config": {
+                "enabled": false,
+                "offload_ttl_protect": false,
+                "ssm_max_sessions": 100,
+                "ssm_evict_low_ratio": 0.8,
+                "num_cache_levels": 2
+            },
             "sparse_kv_offload_config": {
                 "enabled": false,
                 "topk_buffer_size": -1,
@@ -987,6 +1018,7 @@ class AscendConfig:
     sparse_kv_offload_config: Any = dataclasses.field(kw_only=True)
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
     expert_offload_config: ExpertOffloadConfig = dataclasses.field(default_factory=ExpertOffloadConfig)
+    agent_hint_config: AgentHintConfig = dataclasses.field(default_factory=AgentHintConfig)
 
     # ---- derived fields: sentinel default, after-validator overwrites ----
     # This switches the prefill recurrence; keep opt-in until cold/cache-hit

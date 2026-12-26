@@ -634,6 +634,13 @@ class NPUPlatform(Platform):
         _fix_incompatible_config(vllm_config)
         # ascend_config is only used for verification, this object must NOT be modified here
         ascend_config = init_ascend_config(vllm_config)
+        from vllm_ascend.patch.platform.patch_agent_hint import apply_agent_hint_patch
+
+        apply_agent_hint_patch(vllm_config)
+        _fix_upstream_eplb_config(vllm_config, ascend_config)
+        _validate_deepseek_v4_tp_config(vllm_config)
+        _validate_direct_reload_config(vllm_config, ascend_config)
+        _check_ascend_config(vllm_config, ascend_config)
 
         # 3. Validate static feature and model constraints
         validate_features(vllm_config, ascend_config)
