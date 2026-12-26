@@ -336,6 +336,10 @@ a5:
         os: linux-a5-8
         config_file_path: DeepSeek_V4_Flash_A5.yaml
         config_base_path: tests/SIT/cases/models/configs/DeepSeek
+      - name: DeepSeek_V4_Flash_A5_PD
+        os: linux-a5-8
+        config_file_path: DeepSeek_V4_Flash_A5_PD.yaml
+        config_base_path: tests/SIT/cases/models/configs/DeepSeek
       - name: DeepSeek_V41_Flash_FP8_A5_Mixed
         os: linux-a5-8
         config_file_path: DeepSeek_V41_Flash_FP8_A5_Mixed.yaml

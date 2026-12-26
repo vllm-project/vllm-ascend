@@ -1,4 +1,5 @@
 import asyncio
+import dataclasses
 import json
 import logging
 import os
@@ -33,6 +34,7 @@ from tests.e2e.common.single_node.kv_pool_runtime import (
     create_single_node_kv_pool_manager,
 )
 from tests.e2e.common.single_node.nightly_rounds import expand_test_rounds, preserve_round, round_id
+from tests.e2e.common.single_node.pd_hixl_tool import prepare_pd_commands
 from tests.e2e.common.single_node.single_node_config import (
     SingleNodeConfig,
     SingleNodeConfigLoader,
@@ -880,8 +882,14 @@ def _run_benchmarks(config: SingleNodeConfig, port: int) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("config,round_number,round_count", TEST_ROUNDS, ids=[round_id(item) for item in TEST_ROUNDS])
-async def test_single_node(config: SingleNodeConfig, round_number: int, round_count: int) -> None:
+async def test_single_node(config: SingleNodeConfig, round_number: int, round_count: int, tmp_path: Path) -> None:
     with preserve_round(config, round_number, round_count, Path.cwd()):
+        if config.extra_config.get("prepare_hixl_comm_resources"):
+            if config.service_mode != "pd" or any(config.pd_server_envs):
+                raise ValueError("hixl_tool requires PD servers with a shared communication environment")
+            device_count = sum(_get_pd_server_required_devices(cmd) for cmd in config.pd_server_cmds)
+            commands = prepare_pd_commands(tmp_path / "hixl", config.pd_server_cmds, config.envs, device_count)
+            config = dataclasses.replace(config, pd_server_cmds=commands)
         await _run_single_node(config)
 
 
