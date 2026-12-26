@@ -117,6 +117,11 @@ from vllm_ascend.observability.runtime_guard.hooks import (
     runtime_guard_step,
 )
 from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
+from vllm_ascend.ops.fused_moe.routed_experts_capture import (
+    deferred_routing_capture,
+    finalize_deferred_routing_gather,
+    get_routed_experts_capturer,
+)
 from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.utils import (
@@ -851,11 +856,17 @@ class NPUModelRunner(GPUModelRunner):
         if dummy_run and self.model_state.force_draft:
             scheduler_output.skip_drafts = False
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
+        capturer = get_routed_experts_capturer(self)
+        routing_capture_ctx = (
+            deferred_routing_capture(max_buffer_rows=capturer.device_buffer.shape[0])
+            if capturer is not None
+            else nullcontext()
+        )
         profile_kwargs: dict[str, Any] = {"randomize_inputs": randomize_inputs}
         if not vllm_version_is("0.35.0"):
             profile_kwargs["num_dummy_reqs"] = num_dummy_reqs
         forward_failed = True
-        with dp_coordination_context:
+        with dp_coordination_context, routing_capture_ctx as routing_state:
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
             buffers = getattr(self, "input_buffers", None)
             dummy_buffers = buffers if dummy_run and hasattr(buffers, "dummy_batch_shape") else None
@@ -880,6 +891,13 @@ class NPUModelRunner(GPUModelRunner):
                     valid_dummy_state_slots=valid_dummy_state_slots,
                     **profile_kwargs,
                 )
+                if (
+                    capturer is not None
+                    and routing_state is not None
+                    and routing_state.gather is not None
+                    and not dummy_run
+                ):
+                    finalize_deferred_routing_gather(capturer, routing_state.gather)
                 forward_failed = False
             finally:
                 if dummy_buffers is not None:
