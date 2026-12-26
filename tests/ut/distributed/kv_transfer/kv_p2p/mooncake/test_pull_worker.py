@@ -374,29 +374,32 @@ def test_mamba_head_groups_follow_worker_rank(local_tp, local_pcp, remote_tp, re
         assert thread._get_mamba_remote_tp_rank_groups(remote_pcp, remote_tp) == expected
 
 
-def test_build_remote_layout_matches_layers_across_pp_ranks() -> None:
+@pytest.mark.parametrize("pp_size,draft_stage", [(1, 0), (2, 0), (2, 1), (3, 1)])
+def test_build_remote_layout_matches_layers_across_pp_ranks(pp_size: int, draft_stage: int) -> None:
+    layers = [f"layer.{i}" for i in range(pp_size)]
     thread = make_thread(
-        layer_names=["layer.0", "layer.1"],
-        spec_indices=[0, 0],
-        kv_cache_specs=[make_full_spec()],
+        layer_names=[*layers, "draft"],
+        spec_indices=[0] * pp_size + [1],
+        kv_cache_specs=[make_full_spec(), make_sliding_spec()],
     )
     thread._get_layer_remote_tp_rank_groups = MagicMock(return_value=[[0]])  # type: ignore[method-assign]
-    pp0 = make_pp_metadata(layer_names=["layer.0"])
-    pp1 = make_pp_metadata(layer_names=["layer.1"], tp_base_addrs={0: [[6000]]})
-    groups = make_metadata_groups()
+    stages = {i: make_pp_metadata(layer_names=[name]) for i, name in enumerate(layers)}
+    stages[draft_stage] = make_pp_metadata(layer_names=[layers[draft_stage], "draft"])
     groups = SimpleNamespace(
         pcp_size=1,
         tp_size=1,
         dcp_size=1,
         use_kv_pp=False,
-        metadata_by_pp_rank={0: pp0, 1: pp1},
+        metadata_by_pp_rank=stages,
     )
 
     rank_groups, pairs = thread._build_remote_transfer_layout(groups)  # type: ignore[arg-type]
 
-    assert pairs == {0: [(0, 0)], 1: [(1, 0)]}
-    assert rank_groups == {0: {(0, 0): [[0]]}, 1: {(1, 0): [[0]]}}
-    assert thread._get_layer_remote_tp_rank_groups.call_count == 1
+    expected = {i: [(i, 0)] for i in range(pp_size)}
+    expected[draft_stage].append((pp_size, 1))
+    assert pairs == expected
+    assert rank_groups == {i: {pair: [[0]] for pair in stage_pairs} for i, stage_pairs in expected.items()}
+    assert thread._get_layer_remote_tp_rank_groups.call_count == 2
 
 
 def test_build_remote_layout_filters_kv_parallel_owners_and_keeps_mtp_replicas() -> None:
@@ -1996,6 +1999,99 @@ def test_merged_mla_spans_copy_internal_padding_and_coalesce_only_full_pages(
         assert remote_start >= 0 and remote_start + length <= remote_raw.numel()
         local_raw[local_start : local_start + length].copy_(remote_raw[remote_start : remote_start + length])
     torch.testing.assert_close(local_raw, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("local_stride", [1024, 4096])
+@pytest.mark.parametrize("remote_stride", [1024, 4096])
+def test_pull_shared_draft_blocks_preserve_owner_bytes(local_stride: int, remote_stride: int) -> None:
+    """Replay READs against two owners with disjoint block IDs in one backing."""
+    size = 1024
+    local = bytearray([255]) * (6 * local_stride)
+    producer = bytearray([127]) * (6 * remote_stride)
+    expected = local.copy()
+    spec = MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=32, dtype=torch.float16)
+    thread = make_thread(
+        kv_cache_specs=[spec], kv_caches_base_addr=[[0]], block_strides=[[local_stride]], block_lens=[[size]]
+    )
+    remote = make_pp_metadata(block_strides=[[remote_stride]], block_lens=[[size]], tp_base_addrs={0: [[0]]})
+    for owner, (local_ids, remote_ids) in enumerate([([1, 2], [3, 4]), ([3, 4], [1, 2])]):
+        for page, (local_id, remote_id) in enumerate(zip(local_ids, remote_ids)):
+            data = bytes([2 * owner + page]) * size
+            producer[remote_id * remote_stride : remote_id * remote_stride + size] = data
+            expected[local_id * local_stride : local_id * local_stride + size] = data
+        src: list[npt.NDArray[np.uint64]] = []
+        dst: list[npt.NDArray[np.uint64]] = []
+        lengths: list[npt.NDArray[np.uint64]] = []
+        thread._append_spec_transfer_addresses(
+            0, 0, 0, 1, 1, 1, {(0, 0): [("request", local_ids, remote_ids)]}, remote, src, dst, lengths
+        )
+        # Mooncake READ takes local destinations first and remote sources second.
+        writes, reads, sizes = _flatten_chunks(src, dst, lengths)
+        assert sizes == ([2 * size] if local_stride == remote_stride == size else [size, size])
+        for write, read, length in zip(writes, reads, sizes, strict=True):
+            local[write : write + length] = producer[read : read + length]
+    assert local == expected
+
+
+@pytest.mark.parametrize("shared", [True, False], ids=["r0", "private"])
+def test_pull_draft_bucket_replays_head_slice_and_fanout(shared: bool) -> None:
+    """TP1 producer to TP2 rank 1. Each remote K/V head is 16 x 8 x fp16."""
+    head_bytes = 256
+    stride = 1024
+    region = 8 * stride
+    # Two owners share a view with disjoint block IDs or use separate regions.
+    bases = (
+        [[32, 32 + region], [32, 32 + region]] if shared else [[32, 32 + region], [32 + 2 * region, 32 + 3 * region]]
+    )
+    names = ["target", "draft"]
+    engine = MagicMock()
+    thread = make_thread(
+        engine=engine,
+        tp_size=2,
+        tp_rank=1,
+        layer_names=names,
+        kv_cache_specs=[make_full_spec(), make_sliding_spec()],
+        kv_caches_base_addr=bases,
+        block_shapes=[[(1, 16, 8)] * 2 for _ in names],
+        block_strides=[[stride] * 2 for _ in names],
+        block_lens=[[head_bytes] * 2 for _ in names],
+    )
+    remote = make_pp_metadata(
+        layer_names=names,
+        tp_base_addrs={0: bases},
+        block_shapes=[[(2, 16, 8)] * 2 for _ in names],
+        block_strides=[[stride] * 2 for _ in names],
+        block_lens=[[2 * head_bytes] * 2 for _ in names],
+    )
+    producer = bytearray([127]) * (4 * region)
+    expected = bytearray([255]) * len(producer)
+    entries = {}
+    required = 0
+    for owner, (local_ids, remote_ids) in enumerate([([1, 3], [2, 4]), ([2, 4, 6], [1, 3, 1])]):
+        entries[owner] = {(owner, owner): [("request", local_ids, remote_ids)]}
+        for component, base in enumerate(bases[owner]):
+            for local_id, remote_id in zip(local_ids, remote_ids, strict=True):
+                data = bytes([16 * owner + 8 * component + remote_id]) * head_bytes
+                read = base + remote_id * stride + head_bytes
+                write = base + local_id * stride
+                producer[read : read + head_bytes] = data
+                expected[write : write + head_bytes] = data
+                required += head_bytes
+
+    engine.batch_transfer_sync_read.side_effect = [-1, 0]
+    thread._execute_tp_transfer_bucket(0, 0, 0, 1, 1, 1, remote, {})
+    engine.batch_transfer_sync_read.assert_not_called()
+    with pytest.raises(RuntimeError, match="transfer failed"):
+        thread._execute_tp_transfer_bucket(0, 0, 0, 1, 1, 1, remote, entries)
+    thread._execute_tp_transfer_bucket(0, 0, 0, 1, 1, 1, remote, entries)
+    failed, retry = engine.batch_transfer_sync_read.call_args_list
+    assert failed == retry
+    _, writes, reads, sizes = retry.args
+    assert sum(sizes) == required
+    actual = bytearray([255]) * len(expected)
+    for write, read, size in zip(writes, reads, sizes, strict=True):
+        actual[write : write + size] = producer[read : read + size]
+    assert actual == expected
 
 
 def test_whole_block_mla_address_generation_uses_independent_stride() -> None:
