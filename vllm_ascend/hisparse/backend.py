@@ -53,6 +53,7 @@ def _allocate_resolver_workspace(runtime: HiSparseRuntime):
         device=runtime.device,
         max_topk=runtime.index_group.shared_topk.device_topk_rows.shape[1],
         overlap=getattr(runtime, "_ascend_c8_cache", None) is not None,
+        resolve_plan_requests=runtime.max_num_reqs if getattr(runtime.index_group, "_uses_resolve_plan", False) else 0,
     )
 
 
@@ -230,6 +231,9 @@ class AscendHiSparseBackend(HiSparseBackend):
         prepared = getattr(runtime, "_ascend_profiled_cache_ops", None)
         if runtime is group.leader:
             workspace = prepared[0] if prepared is not None else _allocate_resolver_workspace(runtime)
+            dgi = getattr(group, "device_global_indices", None)
+            if workspace.resolve_plan is not None and isinstance(dgi, torch.Tensor):
+                workspace.resolve_plan.bind_shared_dgi(dgi)
         else:
             leader_ops = group.leader.cache_ops
             if not isinstance(leader_ops, HiSparseNPUOps):
