@@ -79,6 +79,11 @@ def register_model():
         "Gemma4ForConditionalGeneration",
         "vllm_ascend.models.gemma4_mm:AscendGemma4ForConditionalGeneration",
     )
+    # Ascend Qwen3-ASR: exposes the audio tower to the encoder ACL graph manager.
+    ModelRegistry.register_model(
+        "Qwen3ASRForConditionalGeneration",
+        "vllm_ascend.models.qwen3_asr:AscendQwen3ASRForConditionalGeneration",
+    )
     ModelRegistry.register_model(
         "KimiLinearForCausalLM",
         "vllm_ascend.models.kimi_k3.kimi_k3:AscendKimiLinearForCausalLM",
