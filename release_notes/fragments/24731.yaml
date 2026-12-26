@@ -1,0 +1,8 @@
+pr: 24731
+entries:
+  - category: feature
+    text: >-
+      On Ascend 950, the wheel now bundles DeepSelect TopK operators
+      (`vllm_ascend.ops.deep_select`), pinned to v1.1.0. Nothing is enabled
+      automatically; callers use the bundled API explicitly.
+    hardware: [A5]
