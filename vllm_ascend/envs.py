@@ -57,6 +57,8 @@ env_variables: dict[str, Callable[[], Any]] = {
     # A5 activation A/B switch before graph capture (1=enable, default, 0=eager after CBD; non-sensitive).
     "VLLM_ASCEND_A5_TRITON_CLIPPED_SWIGLU": lambda: _bool_env("VLLM_ASCEND_A5_TRITON_CLIPPED_SWIGLU", True),
     "VLLM_ASCEND_CBD_RMSNORM_MXQUANT": lambda: _bool_env("VLLM_ASCEND_CBD_RMSNORM_MXQUANT", True),
+    # A5 bit-exact native shared RMSNorm+MXFP8 fallback when CBD DSO is absent (1=enable, default, 0=disable).
+    "VLLM_ASCEND_A5_NATIVE_NORM_MX": lambda: _bool_env("VLLM_ASCEND_A5_NATIVE_NORM_MX", True),
     "VLLM_ASCEND_TREE_FUSED_TOPK_LSE": lambda: _bool_env("VLLM_ASCEND_TREE_FUSED_TOPK_LSE", True),
     "VLLM_ASCEND_TREE_HEAD_TILED_PRIVATE": lambda: _bool_env("VLLM_ASCEND_TREE_HEAD_TILED_PRIVATE", True),
     "VLLM_ASCEND_CBD_KV_NORM_ROPE": lambda: _bool_env("VLLM_ASCEND_CBD_KV_NORM_ROPE", True),

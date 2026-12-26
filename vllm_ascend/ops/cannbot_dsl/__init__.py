@@ -190,6 +190,39 @@ def rmsnorm_mxquant(x, weight, eps):
 maybe_rmsnorm_mxquant = rmsnorm_mxquant
 
 
+def _native_rmsnorm_mxquant(x, weight, eps):
+    """Bit-exact A5 native fallback for shared multi-consumer RMSNorm + MXFP8 quant."""
+    if (
+        not getattr(envs, "VLLM_ASCEND_A5_NATIVE_NORM_MX", True)
+        or not _supported(x)
+        or x.shape[1] not in OPS["rmsnorm_mxquant"]
+        or weight is None
+        or not isinstance(weight, torch.Tensor)
+        or weight.shape != (x.shape[1],)
+        or weight.dtype != x.dtype
+        or weight.device != x.device
+        or not weight.is_contiguous()
+        or not isinstance(eps, (float, int))
+    ):
+        return None
+    try:
+        import torch_npu
+    except ImportError:
+        return None
+    fn = getattr(torch_npu, "npu_rms_norm_dynamic_mx_quant", None)
+    if fn is None:
+        return None
+    q, scale, _ = fn(
+        x,
+        weight,
+        epsilon=float(eps),
+        dst_type=torch.float8_e4m3fn,
+        round_mode="rint",
+        scale_alg=0,
+    )
+    return q, scale
+
+
 def norm_input(norm, x, *consumers):
     """Return the BF16 stream plus an optional group-32 pair for compatible projections."""
     if (
@@ -198,9 +231,14 @@ def norm_input(norm, x, *consumers):
         and hasattr(norm, "variance_epsilon")
         and all(accepts_mx(layer) for layer in consumers)
     ):
-        out = maybe_rmsnorm_mxquant(x, getattr(norm, "weight", None), norm.variance_epsilon)
+        weight = getattr(norm, "weight", None)
+        out = maybe_rmsnorm_mxquant(x, weight, norm.variance_epsilon)
         if out is not None:
             return out[0], out[1:]
+        if len(consumers) >= 2:
+            pair = _native_rmsnorm_mxquant(x, weight, norm.variance_epsilon)
+            if pair is not None:
+                return norm(x), pair
     return norm(x), None
 
 
