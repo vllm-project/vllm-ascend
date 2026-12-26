@@ -67,6 +67,9 @@ def layerwise_cp_layout_digest(vllm_config: Any, kv_cache_config: KVCacheConfig,
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
+_BLOCK_HASH_PLACEHOLDER = "__vllm_ascend_block_hash__"
+
+
 @dataclass(frozen=True)
 class LayerwiseKeyBuilder:
     # The backend binds model/layout identity; callers supply only coordinates.
@@ -79,6 +82,9 @@ class LayerwiseKeyBuilder:
     namespace: str = ""
     # PP stage owners per group. Groups absent here fall back to every stage.
     owner_stages: dict[int, tuple[int, ...]] = field(default_factory=dict)
+    _hit_check_key_templates: dict[tuple[int, int], tuple[str, ...] | None] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
 
     def make_full_key(
         self,
@@ -112,13 +118,28 @@ class LayerwiseKeyBuilder:
         pcp_size = self.pcp_size if group_id in self.pcp_sharded_group_ids else 1
         dcp_size = self.dcp_size if self._uses_dcp_keys(group_id) else 1
         stages = self.owner_stages.get(group_id, range(self.pp_size))
-        return [
-            self.make_full_key(group_id, block_hash, rank, stage, pcp_rank, dcp_rank)
-            for stage in stages
-            for pcp_rank in range(pcp_size)
-            for dcp_rank in range(dcp_size)
-            for rank in range(num_ranks)
-        ]
+        cache_key = (group_id, num_ranks)
+        if cache_key not in self._hit_check_key_templates:
+            templates = tuple(
+                self.make_full_key(group_id, _BLOCK_HASH_PLACEHOLDER, rank, stage, pcp_rank, dcp_rank)
+                for stage in stages
+                for pcp_rank in range(pcp_size)
+                for dcp_rank in range(dcp_size)
+                for rank in range(num_ranks)
+            )
+            self._hit_check_key_templates[cache_key] = (
+                templates if all(template.count(_BLOCK_HASH_PLACEHOLDER) == 1 for template in templates) else None
+            )
+        cached_templates = self._hit_check_key_templates[cache_key]
+        if cached_templates is None:
+            return [
+                self.make_full_key(group_id, block_hash, rank, stage, pcp_rank, dcp_rank)
+                for stage in stages
+                for pcp_rank in range(pcp_size)
+                for dcp_rank in range(dcp_size)
+                for rank in range(num_ranks)
+            ]
+        return [template.replace(_BLOCK_HASH_PLACEHOLDER, block_hash) for template in cached_templates]
 
     def make_partial_key(
         self,
