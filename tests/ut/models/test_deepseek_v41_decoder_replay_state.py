@@ -813,6 +813,29 @@ def test_break_without_trim_runs_the_whole_batch_through_the_replay_graph(state)
     state._gather.assert_called_once()
 
 
+def test_dummy_piecewise_break_does_not_enter_the_inner_graph(state):
+    state.layers.trim_threshold = 8
+    state.graphs = SimpleNamespace(sizes=[16], run=Mock())
+    batch = SimpleNamespace(
+        num_reqs=1,
+        num_tokens_after_padding=16,
+        query_start_loc_np=np.array([0, 1], dtype=np.int32),
+        is_prefilling_np=np.array([True]),
+        idx_mapping_np=np.array([0]),
+        seq_lens_np=np.array([1], dtype=np.int32),
+        is_dummy=True,
+    )
+    replay_inputs = replay_mod.DecoderReplayInputs(batch, (), torch.empty(1, 1), [], torch.zeros(1, dtype=torch.int32))
+
+    state.prepare(replay_inputs, CUDAGraphMode.PIECEWISE)
+
+    assert state.layers.rows is None
+    assert state.layers.run_graph is None
+    assert state.layers.num_padded_rows is None
+    state._gather.assert_not_called()
+    state._build_metadata.assert_not_called()
+
+
 def test_untrimmed_break_wider_than_the_replay_bucket_falls_back_to_eager(state):
     state.layers.trim_threshold = 8
     state.graphs = SimpleNamespace(sizes=[16], run=Mock())

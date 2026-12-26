@@ -435,7 +435,7 @@ class DecoderReplayState:
             self._prepare_floor_replay(inputs, plan)
             return
         if not any_replica_compacts:
-            if not breaks_out or self.graphs is None:
+            if inputs.batch.is_dummy or not breaks_out or self.graphs is None:
                 return
             # The graph breaks out at its captured width even when nothing is
             # trimmed. Run the whole batch through the captured replay graph
