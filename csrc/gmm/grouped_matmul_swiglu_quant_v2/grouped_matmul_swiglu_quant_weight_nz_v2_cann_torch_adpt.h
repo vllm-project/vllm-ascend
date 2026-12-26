@@ -116,6 +116,32 @@ inline void CopyStringTrunc(char *dst, std::size_t dst_size,
   std::snprintf(dst, dst_size, "%s", src);
 }
 
+class ScopedDlHandle {
+ public:
+  explicit ScopedDlHandle(void *handle) noexcept : handle_(handle) {}
+  ScopedDlHandle(const ScopedDlHandle &) = delete;
+  ScopedDlHandle &operator=(const ScopedDlHandle &) = delete;
+  ScopedDlHandle(ScopedDlHandle &&) = delete;
+  ScopedDlHandle &operator=(ScopedDlHandle &&) = delete;
+
+  ~ScopedDlHandle() noexcept {
+    if (handle_ != nullptr) {
+      dlclose(handle_);
+    }
+  }
+
+  void *get() const noexcept { return handle_; }
+
+  void *release() noexcept {
+    void *released = handle_;
+    handle_ = nullptr;
+    return released;
+  }
+
+ private:
+  void *handle_ = nullptr;
+};
+
 class Cann17WeightNzV2Registry {
  public:
   static const Cann17WeightNzV2Registry &Instance() noexcept {
@@ -197,8 +223,8 @@ class Cann17WeightNzV2Registry {
       return;
     }
 
-    void *handle = dlopen(expected_real, RTLD_NOW | RTLD_LOCAL);
-    if (handle == nullptr) {
+    ScopedDlHandle handle_guard(dlopen(expected_real, RTLD_NOW | RTLD_LOCAL));
+    if (handle_guard.get() == nullptr) {
       const char *dl_err = dlerror();
       std::snprintf(err_, sizeof(err_),
                     "dlopen() failed for VLLM_ASCEND_WEIGHT_NZ_V2_LIB (%s): %s",
@@ -206,8 +232,8 @@ class Cann17WeightNzV2Registry {
       return;
     }
 
-    void *ws_sym = dlsym(handle, kWsSymbol);
-    void *exec_sym = dlsym(handle, kExecSymbol);
+    void *ws_sym = dlsym(handle_guard.get(), kWsSymbol);
+    void *exec_sym = dlsym(handle_guard.get(), kExecSymbol);
     if (ws_sym == nullptr || exec_sym == nullptr) {
       std::snprintf(err_, sizeof(err_),
                     "Missing CANN-17 symbol(s) in VLLM_ASCEND_WEIGHT_NZ_V2_LIB "
@@ -236,7 +262,9 @@ class Cann17WeightNzV2Registry {
       return;
     }
 
-    handle_ = handle;
+    // Transfer ownership only after all checks succeed; accepted handle stays
+    // resident for process lifetime (never dlclosed) for ACLGraph replay safety.
+    handle_ = handle_guard.release();
     get_ws_fn_ = reinterpret_cast<Cann17GetWorkspaceSizeFn>(ws_sym);
     exec_fn_ = reinterpret_cast<Cann17ExecuteFn>(exec_sym);
     CopyStringTrunc(loaded_path_, sizeof(loaded_path_), expected_real);
@@ -244,16 +272,16 @@ class Cann17WeightNzV2Registry {
   }
 
   bool TryLoadOfficialLibrary(const char *path) noexcept {
-    void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    if (handle == nullptr) {
+    ScopedDlHandle handle_guard(dlopen(path, RTLD_NOW | RTLD_LOCAL));
+    if (handle_guard.get() == nullptr) {
       const char *dl_err = dlerror();
       std::snprintf(err_, sizeof(err_), "dlopen(%s) failed: %s", path,
                     dl_err ? dl_err : "unknown error");
       return false;
     }
 
-    void *ws_sym = dlsym(handle, kWsSymbol);
-    void *exec_sym = dlsym(handle, kExecSymbol);
+    void *ws_sym = dlsym(handle_guard.get(), kWsSymbol);
+    void *exec_sym = dlsym(handle_guard.get(), kExecSymbol);
     if (ws_sym == nullptr || exec_sym == nullptr) {
       std::snprintf(err_, sizeof(err_),
                     "Missing CANN-17 symbol(s) in %s: ws=%s exec=%s", path,
@@ -299,7 +327,9 @@ class Cann17WeightNzV2Registry {
       return false;
     }
 
-    handle_ = handle;
+    // Transfer ownership only after all checks succeed; accepted handle stays
+    // resident for process lifetime (never dlclosed) for ACLGraph replay safety.
+    handle_ = handle_guard.release();
     get_ws_fn_ = reinterpret_cast<Cann17GetWorkspaceSizeFn>(ws_sym);
     exec_fn_ = reinterpret_cast<Cann17ExecuteFn>(exec_sym);
     CopyStringTrunc(loaded_path_, sizeof(loaded_path_), ws_origin);
