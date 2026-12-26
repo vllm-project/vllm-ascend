@@ -87,14 +87,13 @@ def test_dspark_sample_logits_dispatch(monkeypatch, probabilistic):
         )
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("with_bias", [False, True])
-def test_categorical_sampler_applies_markov_bias_before_cache_and_temperature(monkeypatch, dtype, with_bias):
+def test_categorical_sampler_passes_markov_bias_without_materializing_sum(monkeypatch, with_bias):
     module = importlib.import_module("vllm_ascend.ops.triton.sample.categorical_sample")
-    logits = torch.tensor([[1.25, -2.5, 4.0], [-3.0, 2.25, 0.5]], dtype=dtype)
+    logits = torch.tensor([[1.25, -2.5, 4.0], [-3.0, 2.25, 0.5]])
     original = logits.clone()
-    bias = torch.tensor([[0.01, 2.0, -6.0], [4.0, -0.1, 1.5]], dtype=dtype) if with_bias else None
-    cache = torch.empty(2, 2, 3, dtype=dtype)
+    bias = torch.ones_like(logits) if with_bias else None
+    cache = torch.empty(2, 2, 3)
     sampled = torch.tensor([1, 0])
     kernel = MagicMock(return_value=sampled)
     monkeypatch.setattr(module, "_categorical_sample", kernel)
@@ -111,13 +110,8 @@ def test_categorical_sampler_applies_markov_bias_before_cache_and_temperature(mo
     )
     assert result is sampled
     kernel.assert_called_once()
-    passed_logits = kernel.call_args.args[0]
-    if bias is None:
-        assert passed_logits is logits
-    else:
-        expected = (original.float() + bias.float()).to(dtype)
-        torch.testing.assert_close(passed_logits, expected, rtol=0, atol=0)
-        assert passed_logits is not logits
+    assert kernel.call_args.args[0] is logits
+    assert kernel.call_args.kwargs["bias"] is bias
     torch.testing.assert_close(logits, original, rtol=0, atol=0)
     assert kernel.call_args.args[5] is True
     assert kernel.call_args.args[6] is cache
