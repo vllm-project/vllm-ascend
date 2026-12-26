@@ -745,6 +745,192 @@ void sgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at
 }
 #endif
 
+#ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
+namespace {
+
+uint32_t auto_select_ds_sample_splits(uint32_t batch_size, uint32_t vocab_size, uint32_t top_k) {
+    // Match the standalone kernel's split policy: avoid split/merge overhead
+    // for larger batches and short vocabularies, and bound Stage-2 workspace.
+    if (batch_size >= 24 || vocab_size < 98304) {
+        return 1;
+    }
+    const uint32_t max_splits_by_cores = 40u / batch_size;
+    const uint32_t min_chunk = std::max(2u * top_k, 8192u);
+    const uint32_t max_splits_by_len = vocab_size / min_chunk;
+    const uint32_t max_splits_by_ws = std::max(1u, 16384u / top_k);
+    uint32_t splits = std::min(max_splits_by_cores, max_splits_by_len);
+    splits = std::min(splits, max_splits_by_ws);
+    return std::clamp(splits, 1u, 16u);
+}
+
+}  // namespace
+
+std::tuple<at::Tensor, at::Tensor> ds_sample(
+    const at::Tensor& logits,
+    int64_t top_k,
+    const at::Tensor& temperatures,
+    const at::Tensor& top_p,
+    const c10::optional<at::Tensor>& uniform,
+    int64_t filtered_cap,
+    int64_t splits_override,
+    const c10::optional<at::Tensor>& seeds,
+    const c10::optional<at::Tensor>& positions,
+    const c10::optional<at::Tensor>& expanded_idx_mapping,
+    int64_t rng_draw_index,
+    int64_t rng_stream_id,
+    bool is_drafting,
+    bool index_params_by_mapping,
+    const c10::optional<at::Tensor>& top_k_per_row,
+    bool out_int64) {
+    TORCH_CHECK(logits.device().type() == c10::DeviceType::PrivateUse1, "logits must be an NPU tensor");
+    TORCH_CHECK(logits.dim() == 2 && logits.is_contiguous(), "logits must be contiguous 2D [B, V]");
+    TORCH_CHECK(logits.scalar_type() == at::kFloat || logits.scalar_type() == at::kBFloat16,
+                "logits must be float32 or bfloat16");
+    TORCH_CHECK(logits.size(0) > 0 && logits.size(1) > 0, "logits must have non-empty batch and vocabulary dimensions");
+    TORCH_CHECK(logits.size(0) <= std::numeric_limits<int32_t>::max() &&
+                    logits.size(1) <= std::numeric_limits<int32_t>::max(),
+                "logits dimensions exceed the DS-Sample kernel's supported range");
+    TORCH_CHECK(top_k >= 1 && top_k <= 512 && top_k <= logits.size(1),
+                "top_k must be in [1, min(512, vocab_size)]");
+    TORCH_CHECK(filtered_cap >= 1 && filtered_cap <= 4096, "filtered_cap must be in [1, 4096]");
+    TORCH_CHECK(splits_override >= 0 && splits_override <= 16, "splits must be 0 (auto) or in [1, 16]");
+    TORCH_CHECK(rng_draw_index >= 0 && rng_draw_index <= std::numeric_limits<uint32_t>::max(),
+                "rng_draw_index must fit uint32");
+    TORCH_CHECK(rng_stream_id >= 0 && rng_stream_id <= std::numeric_limits<uint32_t>::max(),
+                "rng_stream_id must fit uint32");
+
+    c10_npu::NPUGuard device_guard(logits.device());
+    const int64_t batch_size_i64 = logits.size(0);
+    const int64_t vocab_size_i64 = logits.size(1);
+    const auto same_device = [&logits](const at::Tensor& tensor, const char* name) {
+        TORCH_CHECK(tensor.device() == logits.device(), name, " must be on the same NPU as logits");
+        TORCH_CHECK(tensor.is_contiguous(), name, " must be contiguous");
+    };
+
+    TORCH_CHECK(temperatures.dim() == 1, "temperatures must be 1D");
+    TORCH_CHECK(temperatures.scalar_type() == at::kFloat, "temperatures must be float32");
+    same_device(temperatures, "temperatures");
+    TORCH_CHECK(top_p.dim() == 1, "top_p must be 1D");
+    TORCH_CHECK(top_p.scalar_type() == at::kFloat, "top_p must be float32");
+    same_device(top_p, "top_p");
+
+    const bool has_seeds = seeds.has_value() && seeds->defined();
+    const bool has_positions = positions.has_value() && positions->defined();
+    const bool has_uniform = uniform.has_value() && uniform->defined();
+    const bool has_mapping = expanded_idx_mapping.has_value() && expanded_idx_mapping->defined();
+    const bool has_per_row_topk = top_k_per_row.has_value() && top_k_per_row->defined();
+    TORCH_CHECK(has_seeds == has_positions, "seeds and positions must either both be provided or both be None");
+    const bool use_internal_rng = has_seeds && has_positions;
+    TORCH_CHECK(use_internal_rng || has_uniform, "provide either (seeds, positions) or uniform for stochastic rows");
+    TORCH_CHECK(!index_params_by_mapping || has_mapping,
+                "index_params_by_mapping=True requires expanded_idx_mapping");
+    const auto batch_or_request_count_ok = [batch_size_i64, index_params_by_mapping](const at::Tensor& tensor) {
+        // Request-indexed arrays can be shorter than the expanded token batch;
+        // device kernels validate each mapped request index against explicit lengths.
+        return index_params_by_mapping ? tensor.numel() >= 1 : tensor.numel() == batch_size_i64;
+    };
+    TORCH_CHECK(batch_or_request_count_ok(temperatures),
+                "temperatures must have B entries (or a non-empty request-indexed array when "
+                "index_params_by_mapping=True; every non-negative mapping entry must be in range)");
+    TORCH_CHECK(batch_or_request_count_ok(top_p),
+                "top_p must have B entries (or a non-empty request-indexed array when "
+                "index_params_by_mapping=True; every non-negative mapping entry must be in range)");
+
+    const int32_t* mapping_ptr = nullptr;
+    if (has_mapping) {
+        same_device(*expanded_idx_mapping, "expanded_idx_mapping");
+        TORCH_CHECK(expanded_idx_mapping->scalar_type() == at::kInt &&
+                        expanded_idx_mapping->dim() == 1 && expanded_idx_mapping->numel() == batch_size_i64,
+                    "expanded_idx_mapping must be [B] int32");
+        mapping_ptr = expanded_idx_mapping->data_ptr<int32_t>();
+    }
+
+    const int32_t* topk_ptr = nullptr;
+    if (has_per_row_topk) {
+        same_device(*top_k_per_row, "top_k_per_row");
+        TORCH_CHECK(top_k_per_row->scalar_type() == at::kInt && top_k_per_row->dim() == 1 &&
+                        batch_or_request_count_ok(*top_k_per_row),
+                    "top_k_per_row must be int32 with B entries (or a non-empty request-indexed array when "
+                    "index_params_by_mapping=True; every non-negative mapping entry must be in range)");
+        topk_ptr = top_k_per_row->data_ptr<int32_t>();
+    }
+
+    const float* uniform_ptr = nullptr;
+    const int64_t* seeds_ptr = nullptr;
+    const int64_t* positions_ptr = nullptr;
+    if (use_internal_rng) {
+        same_device(*seeds, "seeds");
+        TORCH_CHECK(seeds->scalar_type() == at::kLong && seeds->dim() == 1 &&
+                        (has_mapping ? seeds->numel() >= 1 : seeds->numel() == batch_size_i64),
+                    "seeds must be int64 with B entries (or a non-empty request-indexed array when "
+                    "expanded_idx_mapping is provided; every non-negative mapping entry must be in range)");
+        same_device(*positions, "positions");
+        TORCH_CHECK(positions->scalar_type() == at::kLong && positions->dim() == 1 &&
+                        positions->numel() == batch_size_i64,
+                    "positions must be [B] int64");
+        seeds_ptr = seeds->data_ptr<int64_t>();
+        positions_ptr = positions->data_ptr<int64_t>();
+    } else {
+        same_device(*uniform, "uniform");
+        TORCH_CHECK(uniform->scalar_type() == at::kFloat && uniform->dim() == 1 &&
+                        uniform->numel() == batch_size_i64,
+                    "uniform must be [B] float32");
+        uniform_ptr = uniform->data_ptr<float>();
+    }
+
+    uint32_t batch_size = static_cast<uint32_t>(batch_size_i64);
+    uint32_t vocab_size = static_cast<uint32_t>(vocab_size_i64);
+    uint32_t kernel_top_k = static_cast<uint32_t>(top_k);
+    uint32_t splits = splits_override == 0
+                          ? auto_select_ds_sample_splits(batch_size, vocab_size, kernel_top_k)
+                          : static_cast<uint32_t>(splits_override);
+    if (splits > 1 && vocab_size / splits < kernel_top_k) {
+        splits = 1;
+    }
+
+    auto out_token_ids = at::empty(
+        {batch_size_i64}, logits.options().dtype(out_int64 ? at::kLong : at::kInt));
+    auto out_probs = at::empty({batch_size_i64}, logits.options().dtype(at::kFloat));
+    at::Tensor ws_values;
+    at::Tensor ws_indices;
+    if (splits > 1) {
+        const int64_t workspace_elements = batch_size_i64 * static_cast<int64_t>(splits) * top_k;
+        ws_values = at::empty({workspace_elements}, logits.options().dtype(at::kFloat));
+        ws_indices = at::empty({workspace_elements}, logits.options().dtype(at::kInt));
+    }
+
+    const void* logits_ptr = logits.data_ptr();
+    const float* temperatures_ptr = temperatures.data_ptr<float>();
+    const float* top_p_ptr = top_p.data_ptr<float>();
+    void* out_token_ids_ptr = out_token_ids.data_ptr();
+    float* out_probs_ptr = out_probs.data_ptr<float>();
+    float* ws_values_ptr = splits > 1 ? ws_values.data_ptr<float>() : nullptr;
+    int32_t* ws_indices_ptr = splits > 1 ? ws_indices.data_ptr<int32_t>() : nullptr;
+    const AscendType dtype = logits.scalar_type() == at::kBFloat16 ? AscendType::BF16 : AscendType::FP32;
+    aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
+
+    const uint64_t seed_count = use_internal_rng ? static_cast<uint64_t>(seeds->numel()) : 0ULL;
+    const uint64_t temperature_count = static_cast<uint64_t>(temperatures.numel());
+    const uint64_t top_p_count = static_cast<uint64_t>(top_p.numel());
+    const uint64_t top_k_count = has_per_row_topk ? static_cast<uint64_t>(top_k_per_row->numel()) : 0ULL;
+
+    at_npu::native::OpCommand cmd;
+    cmd.Name("ds_sample");
+    cmd.SetCustomHandler([=]() -> int {
+        ds_sample_impl(
+            dtype, stream, logits_ptr, temperatures_ptr, top_p_ptr, uniform_ptr, seeds_ptr, positions_ptr,
+            mapping_ptr, topk_ptr, out_token_ids_ptr, out_probs_ptr, ws_values_ptr, ws_indices_ptr,
+            batch_size, vocab_size, kernel_top_k, splits, static_cast<uint32_t>(filtered_cap),
+            seed_count, temperature_count, top_p_count, top_k_count,
+            static_cast<uint32_t>(rng_draw_index), static_cast<uint32_t>(rng_stream_id), is_drafting,
+            use_internal_rng, index_params_by_mapping, out_int64);
+        return 0;
+    });
+    cmd.Run();
+    return {out_token_ids, out_probs};
+}
+#endif
+
 std::tuple<at::Tensor, at::Tensor> npu_gemma_rms_norm(
     const at::Tensor& x,
     const at::Tensor& gamma,
@@ -3077,6 +3263,14 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
              &ascend_kernel::gmm1_situ::gmm_situ_quant_v2_nz_list);
 
 #ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
+    ops.def(
+        "ds_sample(Tensor logits, int top_k, Tensor temperatures, Tensor top_p, "
+        "Tensor? uniform=None, int filtered_cap=1024, int splits=0, Tensor? seeds=None, "
+        "Tensor? positions=None, Tensor? expanded_idx_mapping=None, int rng_draw_index=0, "
+        "int rng_stream_id=0, bool is_drafting=False, bool index_params_by_mapping=False, "
+        "Tensor? top_k_per_row=None, bool out_int64=True) -> (Tensor sampled, Tensor probs)");
+    ops.impl("ds_sample", torch::kPrivateUse1, &vllm_ascend::ds_sample);
+
     // LoRA kernels update y in place. A void return lets AOTAutograd functionalize the write.
     ops.def("bgmv_shrink(Tensor x, Tensor weight, Tensor indices, Tensor(a!) y, float scale) -> ()");
     ops.impl("bgmv_shrink", torch::kPrivateUse1, &vllm_ascend::bgmv_shrink);

@@ -11,6 +11,7 @@
 #include "attention/mega_post_sfa_gate/mega_post_sfa_gate_torch_adpt.h"
 #include "attention/causal_conv1d_update_packed_qkv_beta/causal_conv1d_update_packed_qkv_beta_meta.h"
 #include "attention/attn_res_fwd_with_expert_add/attn_res_fwd_with_expert_add_meta.h"
+#include "kernels/ds_sample_meta.h"
 
 /*
  * How to write a meta implementation for a custom operator (meta kernel):
@@ -63,6 +64,26 @@ void sgmv_shrink_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Te
 
 void sgmv_expand_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, int64_t,
                       int64_t) {}
+
+std::tuple<at::Tensor, at::Tensor> ds_sample_meta(
+    const at::Tensor& logits,
+    int64_t,
+    const at::Tensor&,
+    const at::Tensor&,
+    const c10::optional<at::Tensor>&,
+    int64_t,
+    int64_t,
+    const c10::optional<at::Tensor>&,
+    const c10::optional<at::Tensor>&,
+    const c10::optional<at::Tensor>&,
+    int64_t,
+    int64_t,
+    bool,
+    bool,
+    const c10::optional<at::Tensor>&,
+    bool out_int64) {
+    return ds_sample_output_meta(logits, out_int64);
+}
 #endif
 
 void device_print_meta(c10::string_view msg)
@@ -1726,6 +1747,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("device_print_tensor", &vllm_ascend::meta::device_print_tensor_meta);
 #ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
     // Direct kernel meta implementations
+    ops.impl("ds_sample", &vllm_ascend::meta::ds_sample_meta);
     ops.impl("bgmv_shrink", &vllm_ascend::meta::bgmv_shrink_meta);
     ops.impl("bgmv_expand", &vllm_ascend::meta::bgmv_expand_meta);
     ops.impl("sgmv_shrink", &vllm_ascend::meta::sgmv_shrink_meta);
