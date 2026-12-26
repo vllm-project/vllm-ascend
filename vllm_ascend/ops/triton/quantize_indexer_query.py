@@ -39,8 +39,19 @@ def _quantize_indexer_query_kernel(
         # Quantize with the rounded FP16 scale, not the original FP32 value.
         scale = tl.div_rn(abs_max, QUANT_MAX).to(tl.float16).to(tl.float32)
         scale = tl.maximum(scale, MIN_SCALE)
-        normalized = tl.div_rn(query, scale[:, None])
-        quantized = tl.extra.cann.libdevice.nearbyint(normalized)
+        if query_ptr.dtype.element_ty == tl.float32:
+            # An FP32 value just off a half-step can divide back onto the tie.
+            # The FP16 scale (11 significant bits) times a half-step up to
+            # 127.5 (8 bits) is exact in FP32, so we can recover the residual.
+            inv = tl.div_rn(1.0, scale)
+            half = tl.floor(query * inv[:, None]) + 0.5
+            residual = query - half * scale[:, None]
+            quantized = tl.extra.cann.libdevice.nearbyint(half + residual * inv[:, None])
+            # A finite query divided by an overflowing FP16 scale gives zero.
+            quantized = tl.where(scale[:, None] == float("inf"), 0.0, quantized)
+        else:
+            normalized = tl.div_rn(query, scale[:, None])
+            quantized = tl.extra.cann.libdevice.nearbyint(normalized)
         quantized = tl.minimum(tl.maximum(quantized, -QUANT_MAX), QUANT_MAX).to(tl.int8)
         tl.store(quantized_ptr + offsets, quantized, rows[:, None] < num_rows)
         tl.store(scale_ptr + rows, scale, rows < num_rows)

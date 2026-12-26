@@ -9,14 +9,8 @@ Reference chain, mirroring the separate C8 prepare/insert path:
    for the main-cache V entries.
 
 Scales, untouched slots, and all other outputs are compared exactly.
-int8 entries are compared exactly except for a near-tie tolerance: |dq| <= 1
-is accepted only when the fp64 quotient sits within 2^-16 of a .5 boundary.
-The kernel rounds quotients with tl.div_rn (IEEE-correctly-rounded division)
-and nearbyint (half-to-even); the tolerance is retained because A5 vector
-division can still miss an FP32 rounding boundary even with div_rn, and the
-pre-div_rn kernels observed one flipped exact tie in 64,896 elements. The
-(int8 value, scale) pair stays self-consistent, which is the contract the
-scoring operators require.
+Compare INT8 entries exactly to CPU FP32 division, including half steps.
+An NPU division in the reference can reproduce the device rounding error.
 """
 
 import gc
@@ -107,16 +101,9 @@ def _run(
     return q, iq, kc, vc, ic, islots, slots, n_valid
 
 
-def _assert_int8_near_tie(got_q, ref_q, rows, ref_s):
-    """Exact int8 comparison with the documented near-tie tolerance."""
-    dq = (got_q.to(torch.int16) - ref_q.to(torch.int16)).abs()
-    bad = dq > 0
-    assert not bool(bad.any()) or int(dq.max()) <= 1
-    if bool(bad.any()):
-        r64 = rows.double() / ref_s.double()
-        frac64 = r64 - torch.floor(r64)
-        near_tie = (frac64 - 0.5).abs() <= (2.0**-16)
-        assert not bool((bad & ~near_tie).any()), "non-tie int8 mismatch"
+def _assert_int8_rounding(got, rows, scales):
+    expected = (rows.cpu().float() / scales.cpu()).round().clamp(-127, 127).to(torch.int8)
+    torch.testing.assert_close(got.cpu(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(
@@ -149,7 +136,6 @@ def test_minimax_qknorm_rope_cache_int8_index(num_tokens, nq, nkv, nih):
     x32 = rows.to(torch.float32)  # same FP32->BF16->FP32 round trip as the kernel
     amax = x32.abs().amax(dim=-1, keepdim=True)
     ref_s = torch.where(amax > 0, amax * (1.0 / 127.0), torch.ones_like(amax))
-    ref_q = torch.round(x32 / ref_s).clamp_(min=-127, max=127).to(torch.int8)
     got_q = ic8.view(-1, head_dim)[slots]
     got_s = ledger.view(-1)[slots]
 
@@ -160,7 +146,7 @@ def test_minimax_qknorm_rope_cache_int8_index(num_tokens, nq, nkv, nih):
     if bool(zrow.any()):
         assert bool((got_s[zrow] == 1.0).all())
 
-    _assert_int8_near_tie(got_q, ref_q, rows, ref_s)
+    _assert_int8_rounding(got_q, rows, ref_s)
 
     # 3) Untouched slots: cache stays zero, ledger stays at its 1.0 init.
     mask = torch.ones(num_blocks * block_size, dtype=torch.bool)
@@ -213,9 +199,8 @@ def test_minimax_qknorm_rope_cache_int8_main_kv(num_tokens, nq, nkv, nih):
     x32 = krows.to(torch.float32)  # same FP32->BF16->FP32 round trip as the kernel
     amax = x32.abs().amax(dim=-1, keepdim=True)
     ref_s = torch.where(amax > 0, amax * (1.0 / 127.0), torch.ones_like(amax))
-    ref_k = torch.round(x32 / ref_s).clamp_(min=-127, max=127).to(torch.int8)
     got_k = kc8.view(-1, nkv, head_dim)[sl]
-    _assert_int8_near_tie(got_k, ref_k, krows, ref_s)
+    _assert_int8_rounding(got_k, krows, ref_s)
 
     # V: divide out the static per-channel table before the same rounding.
     # Both writers divide in FP32 (bf16/fp32 promotion) against the unrounded
@@ -223,9 +208,8 @@ def test_minimax_qknorm_rope_cache_int8_main_kv(num_tokens, nq, nkv, nih):
     # a BF16 detour would round 3.125 / 0.046875 as 66.5 -> 66 instead of the
     # FP32 66.666 -> 67 and bias dequantized V once calibrated scales dock.
     vrows = vc0.view(-1, nkv, head_dim)[sl].to(torch.float32)
-    ref_v = torch.round(vrows / v_scale.unsqueeze(0)).clamp_(min=-127, max=127).to(torch.int8)
     got_v = vc8.view(-1, nkv, head_dim)[sl]
-    _assert_int8_near_tie(got_v, ref_v, vrows, v_scale.unsqueeze(0).expand_as(vrows))
+    _assert_int8_rounding(got_v, vrows, v_scale.unsqueeze(0))
 
     # 3) K-scale ledger lands at the [page, head, token] address of each slot.
     page, off = sl // block_size, sl % block_size
@@ -274,6 +258,8 @@ def test_minimax_qknorm_rope_cache_int8_v_divides_in_fp32():
     # V is copied verbatim from the packed row (no norm, no RoPE), so an
     # exact BF16 3.125 in the V lanes reaches the quantizer untouched.
     packed[:, (nq + nkv) * head_dim :] = 3.125
+    # The first two V channels also exercise opposite signs near 63.5.
+    packed[:, (nq + nkv) * head_dim : (nq + nkv) * head_dim + 2] = torch.tensor([0.578125, -0.578125])
     idx_packed = torch.randn(num_tokens, (nih + 1) * head_dim, generator=g).bfloat16()
     w = torch.randn(head_dim, generator=g).bfloat16()
     cos_sin = torch.randn(MAXPOS, rotary_dim, generator=g).float()
@@ -287,6 +273,7 @@ def test_minimax_qknorm_rope_cache_int8_v_divides_in_fp32():
     k_scale = torch.ones(num_blocks, nkv, block_size, dtype=torch.float32, device="npu")
     v_scale = torch.full((nkv, head_dim), 0.046875, dtype=torch.float32, device="npu")
 
+    v_scale[:, :2] = 1.15625 / 127.0
     minimax_qknorm_rope_cache(
         dev(packed),
         dev(cos_sin),
@@ -312,18 +299,7 @@ def test_minimax_qknorm_rope_cache_int8_v_divides_in_fp32():
     torch.npu.synchronize()
 
     got = vc.view(-1, nkv, head_dim)[:num_tokens]
-    # Eager reference: BF16 value / BF16-cast table, round in BF16.
-    # FP32 reference: exact quotient 66.666... rounds to 67; a BF16 detour
-    # would produce 66.
-    expected = (
-        torch.round(torch.full_like(got, 3.125, dtype=torch.float32) / v_scale.to(torch.float32))
-        .clamp_(min=-127, max=127)
-        .to(torch.int8)
-    )
-    assert torch.equal(got, expected), (
-        "fused V quantization must divide in FP32 against the unrounded table "
-        f"(expected all {expected.flatten()[0].item()}, got {got.flatten()[0].item()} for the review pair)"
-    )
+    _assert_int8_rounding(got, packed[:, -head_dim:].unsqueeze(1), v_scale.unsqueeze(0))
 
 
 @pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="A3 tiled prepare")

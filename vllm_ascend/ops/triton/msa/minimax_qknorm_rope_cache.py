@@ -19,6 +19,7 @@ from vllm_ascend.ops.triton.msa.msa_m3_compact_a8c4_cache import (
     _store_fp4,
     _store_prefill_fp4_kernel,
 )
+from vllm_ascend.ops.triton.qwen4_exp.c8_utils import round_c8_symmetric
 from vllm_ascend.ops.triton.triton_utils import (
     extract_slice,
     get_vectorcore_num,
@@ -162,7 +163,7 @@ def _store_mxfp4_index_tile(
 # Head dimensions and layout strides below are fixed for a warmed deployment.
 @triton.jit
 def _quantize_int8(x, scale):
-    q = tl.extra.cann.libdevice.nearbyint(tl.div_rn(x, scale))
+    q = round_c8_symmetric(x, scale)
     return tl.minimum(tl.maximum(q, -127.0), 127.0).to(tl.int8)
 
 
@@ -536,9 +537,8 @@ def _minimax_qknorm_rope_cache_kernel(
                     # Main-cache GBSA quantType=7 writes. K: symmetric
                     # per-(token, head) dynamic quantization (max|x|/127, zero row
                     # -> 1, round-to-nearest-even, clip [-127, 127]); V: division
-                    # by the static per-channel table. Quotients go through
-                    # tl.div_rn (IEEE-correctly-rounded division) and nearbyint
-                    # (half-to-even), matching the indexer cache kernels. The
+                    # by the static per-channel table. Correct FP32 rounding
+                    # near half steps as in the indexer cache kernels. The
                     # eager fallback's npu_dynamic_quant truncates ties where
                     # this rounds them; each side stays self-consistent with the
                     # scale it writes, which is all the GBSA kernel requires.
@@ -597,8 +597,7 @@ def _minimax_qknorm_rope_cache_kernel(
                         ik = ik.to(packed.dtype.element_ty).to(tl.float32)
                         # Symmetric per-token INT8 quantization, ST-golden contract:
                         # scale = max|x| * (1/127) (zero row -> 1), round-to-nearest-even,
-                        # clip [-127, 127], via tl.div_rn + nearbyint like the indexer
-                        # cache kernels.
+                        # clip [-127, 127], with the same half-step correction as K.
                         amax = tl.max(tl.abs(ik))
                         scale = tl.where(amax > 0.0, amax * (1.0 / 127.0), 1.0)
                         ik_q = _quantize_int8(ik, scale)
