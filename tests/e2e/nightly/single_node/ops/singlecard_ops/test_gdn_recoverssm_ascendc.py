@@ -32,6 +32,9 @@ npu = pytest.fixture(npu_device, name="npu")
     "batch,hk,hv,window,graph_mode,state_dtype,align",
     [
         (8, 8, 32, 6, False, torch.float32, True),
+        (51, 8, 32, 6, False, torch.float32, True),  # Multiple pipeline turns and a partial last wave.
+        (8, 8, 32, 6, False, torch.bfloat16, True),
+        (8, 8, 32, 7, False, torch.float32, True),
         (1, 1, 1, 8, False, torch.bfloat16, False),
         (8, 16, 64, 8, False, torch.float32, True),
         (8, 4, 16, 7, False, torch.bfloat16, True),

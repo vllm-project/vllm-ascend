@@ -13,14 +13,21 @@ using G = GlobalTensor<float>;
 using I = GlobalTensor<int32_t>;
 using P = GlobalTensor<int64_t>;
 #define AI __aicore__ inline
-constexpr int V = 64, W = 128, N = V * W, R = 8, RR = 264;
+constexpr int V = 64, W = 128, N = V * W, RR = 264;
 constexpr int TILES = 128 / V;
-constexpr int REC = R * RR;
+constexpr int PIPELINED_WINDOW = 6, MAX_WINDOW = 8;
 constexpr int BC = V * 8;
 AI void vf() { PipeBarrier<PIPE_V>(); }
 AI void fence() { PipeBarrier<PIPE_ALL>(); }
 
+template <int R>
 struct Update {
+  static constexpr bool PIPELINED = R == PIPELINED_WINDOW;
+  static constexpr int REC = R * RR;
+  // Separate the two broadcast operands in UB while keeping both 32-byte aligned.
+  static constexpr int BC_OFFSET = 4 * N + 2 * REC + (PIPELINED ? 32 : 0);
+  static constexpr int SCALE_OFFSET = BC_OFFSET + R * BC + (PIPELINED ? 64 : 0);
+  static constexpr int TEMP_OFFSET = SCALE_OFFSET + R * W;
   int heads, window, bf16;
   using B = GlobalTensor<bfloat16_t>;
   struct Page {
@@ -28,13 +35,13 @@ struct Update {
     B bf;
   };
   TBuf<TPosition::VECCALC> bytes;
-  AI void init(TPipe& pipe) { pipe.InitBuffer(bytes, (4 * N + 2 * REC + R * BC + R * 128 + N / 2) * 4); }
+  AI void init(TPipe& pipe) { pipe.InitBuffer(bytes, (TEMP_OFFSET + N / 2) * sizeof(float)); }
   AI void apply(F state, F rec, F scale, F bc, F acc, F temp, Page out, int len, bool last) {
     // Reverse suffix products match the original FP32 replay order.
     // The source tile must survive until both checkpoints are formed.
     float d = 1.f;
-    Duplicate(acc, 0.f, N);
-#pragma unroll 8
+    if (!PIPELINED || len <= 0) Duplicate(acc, 0.f, N);
+#pragma unroll
     for (int step = R - 1; step >= 0; --step) {
       if (step < len) {
         Muls(scale[step * 128], rec[step * RR + 128], d, 128);
@@ -44,11 +51,23 @@ struct Update {
     vf();
     // Each row broadcasts one correction over the two 64-key halves.
     BinaryRepeatParams md{1, 0, 1, 16, 1, 0};
-#pragma unroll 8
+#pragma unroll
     for (int step = R - 1; step >= 0; --step) {
       if (step < len) {
-        MulAddDst(acc, bc[step * BC], scale[step * 128], 64, V, md);
-        MulAddDst(acc[64], bc[step * BC], scale[step * 128 + 64], 64, V, md);
+        if constexpr (PIPELINED) {
+          // Seed from the first accepted product, then accumulate in reverse order.
+          BinaryRepeatParams swapped{1, 1, 0, 16, 0, 1};
+          if (step + 1 == len) {
+            Mul(acc, scale[step * W], bc[step * BC], 64, V, swapped);
+            Mul(acc[64], scale[step * W + 64], bc[step * BC], 64, V, swapped);
+          } else {
+            MulAddDst(acc, scale[step * W], bc[step * BC], 64, V, swapped);
+            MulAddDst(acc[64], scale[step * W + 64], bc[step * BC], 64, V, swapped);
+          }
+        } else {
+          MulAddDst(acc, bc[step * BC], scale[step * W], 64, V, md);
+          MulAddDst(acc[64], bc[step * BC], scale[step * W + 64], 64, V, md);
+        }
         vf();
       }
     }
@@ -64,7 +83,13 @@ struct Update {
         vf();
       }
     }
-    fence();
+    // A boundary write shares the accumulator with the final write.
+    if (PIPELINED && last) {
+      SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+      WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+    } else {
+      fence();
+    }
     if (bf16) {
       auto rounded = temp.ReinterpretCast<bfloat16_t>();
       Cast(rounded, acc, RoundMode::CAST_RINT, N);
@@ -119,23 +144,36 @@ struct Update {
   }
   AI void run(P states, P sstrides, P records, P rstrides, I src, I counts, I dst, I boundary, I prefixes, int batch,
               int layers, int si, int pages) {
-    F w = bytes.Get<float>(), temp = w[4 * N + 2 * REC + R * BC + R * 128];
-    F bc = w[4 * N + 2 * REC], scale = w[4 * N + 2 * REC + R * BC];
+    F w = bytes.Get<float>(), temp = w[TEMP_OFFSET];
+    F bc = w[BC_OFFSET], scale = w[SCALE_OFFSET];
     int end = batch * layers * heads * TILES, step = GetBlockNum(), i = GetBlockIdx(), idx = 0;
     if (i >= end) return;
     Task task = fetch(i, states, sstrides, records, rstrides, src, counts, dst, boundary, prefixes, layers, si, pages,
                       w, w[4 * N]);
-    // Ping-pong: prefetch the next tile before compute. The full fence
-    // before a store also drains the previous store and the prefetch.
+    // Prefetch the next tile into the other slot while computing this one.
     for (; i < end; i += step) {
-      if (i == int(GetBlockIdx())) fence();
+      if constexpr (PIPELINED) {
+        // Both the vector operations and scalar decay reads consume the current load.
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+        if (i != int(GetBlockIdx())) {
+          SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
+          WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+        }
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+      } else if (i == int(GetBlockIdx())) {
+        fence();
+      }
       Task next;
       if (i + step < end)
         next = fetch(i + step, states, sstrides, records, rstrides, src, counts, dst, boundary, prefixes, layers, si,
                      pages, w[(1 - idx) * N], w[4 * N + (1 - idx) * REC]);
       if (task.len > 0) {
         F state = w[idx * N], acc = w[(2 + idx) * N], rec = w[4 * N + idx * REC];
-#pragma unroll 8
+#pragma unroll
         for (int t = 0; t < R; t++)
           if (t < task.len) Brcb(bc[t * BC], rec[t * RR + (i % TILES) * V], V / 8, {1, 8});
         vf();
@@ -179,12 +217,15 @@ extern "C" __global__ __aicore__ void ac_commit(GM_ADDR states, GM_ADDR ss, GM_A
   to.SetGlobalBuffer((__gm__ int32_t*)dst);
   edge.SetGlobalBuffer((__gm__ int32_t*)boundary);
   pre.SetGlobalBuffer((__gm__ int32_t*)prefixes);
-  Update op;
-  op.heads = heads;
-  op.window = window;
-  op.bf16 = bf16;
-  op.init(pipe);
-  op.run(s, x, r, y, from, len, to, edge, pre, batch, layers, si, pages);
+  if (!bf16 && window <= PIPELINED_WINDOW) {
+    Update<PIPELINED_WINDOW> op{heads, window, bf16};
+    op.init(pipe);
+    op.run(s, x, r, y, from, len, to, edge, pre, batch, layers, si, pages);
+  } else {
+    Update<MAX_WINDOW> op{heads, window, bf16};
+    op.init(pipe);
+    op.run(s, x, r, y, from, len, to, edge, pre, batch, layers, si, pages);
+  }
 }
 namespace vllm_ascend {
 namespace gdn_commit {
