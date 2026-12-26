@@ -6,18 +6,13 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Protocol
 
 import torch
 import torch.distributed as dist
+from torch.overrides import TorchFunctionMode
 from vllm.config import VllmConfig
-from vllm.distributed.parallel_state import (
-    GroupCoordinator,
-    Handle,
-    TensorMetadata,
-    _RetainedHandle,
-    _split_tensor_dict,
-)
+from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.forward_context import get_forward_context
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -30,81 +25,64 @@ if TYPE_CHECKING:
 _PP_TRANSPORT_PREFIX = "pp_transport"
 
 
+class _BatchedP2P(TorchFunctionMode):
+    """Defer just the PP device P2P calls made by one tensor dictionary."""
+
+    def __init__(self, pp: GroupCoordinator) -> None:
+        self.pp = pp
+        self.ops: list[dist.P2POp] = []
+        self.works: list[dist.Work] = []
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        if kwargs.get("group") is not self.pp.device_group or func not in (dist.isend, dist.irecv):
+            return func(*args, **kwargs)
+
+        send = func is dist.isend
+        tensor = args[0].contiguous() if send else args[0]
+        peer = kwargs["dst" if send else "src"]
+        self.ops.append(dist.P2POp(func, tensor, peer, group=self.pp.device_group, tag=kwargs["tag"]))
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        super().__exit__(exc_type, exc_val, exc_tb)
+        if exc_type is not None or not self.ops:
+            return
+        if len(self.ops) == 1:
+            op = self.ops[0]
+            self.works = [op.op(op.tensor, op.peer, group=op.group, tag=op.tag)]
+        else:
+            self.works = dist.batch_isend_irecv(self.ops)
+
+    def is_completed(self) -> bool:
+        return all(work.is_completed() for work in self.works)
+
+    def wait(self) -> None:
+        # Each deferred call returned this same handle. Drain the batch once
+        # and retain contiguous send buffers until then.
+        for work in self.works:
+            work.wait()
+        self.works.clear()
+        if self.ops and self.ops[0].op is dist.isend:
+            self.pp._reap_completed_isends()
+        self.ops.clear()
+
+
 class BatchedPPTransport:
     def __init__(self, pp: GroupCoordinator) -> None:
         self.pp = pp
-        # Only two neighbors participate in a batch. Initialize the communicator
-        # on every PP rank before the first point-to-point operation.
-        dist.barrier(group=self.pp.device_group)
+        # Warm up every PP rank before the first neighbor-only batch.
+        dist.barrier(group=pp.device_group)
 
-    def _submit(self, tensors: list[torch.Tensor], peer: int, *, send: bool) -> list[Handle]:
-        op = dist.isend if send else dist.irecv
-        rank = self.pp.ranks[peer]
-        handles: list[Handle] = []
-        device_tensors = []
-        for tensor in tensors:
-            if tensor.is_cpu:
-                handles.append(op(tensor, rank, group=self.pp.cpu_group))
-            else:
-                device_tensors.append(tensor)
+    def isend_tensor_dict(self, *args, **kwargs):
+        with _BatchedP2P(self.pp) as batch:
+            handles = self.pp.isend_tensor_dict(*args, **kwargs)
+        # Wait for CPU sends too before the batch reaps the upstream send buffers.
+        return [handle for handle in handles if handle is not batch] + [batch]
 
-        group = self.pp.device_group
-        if len(device_tensors) > 1:
-            ops = [dist.P2POp(op, tensor, rank, group=group) for tensor in device_tensors]
-            handles.extend(dist.batch_isend_irecv(ops))
-        elif device_tensors:
-            handles.append(op(device_tensors[0], rank, group=group))
-        return handles
-
-    def _tp_slice(self, key: str, tensor: torch.Tensor, tp: GroupCoordinator | None) -> torch.Tensor:
-        if tp is not None and self.pp._should_use_all_gather(key, tensor.numel(), tp, None):
-            return tensor.reshape(tp.world_size, -1)[tp.rank_in_group]
-        return tensor
-
-    def isend_tensor_dict(
-        self, tensor_dict: dict[str, Any], *, all_gather_group: GroupCoordinator | None
-    ) -> list[Handle]:
-        dst = self.pp.rank_in_group + 1
-        metadata, _ = _split_tensor_dict(tensor_dict)
-        handles = [self.pp.isend_object(metadata, dst=dst)]
-        # HCCL transfers a flat buffer, and the metadata carries no strides.
-        tensors = [
-            self._tp_slice(key, value, all_gather_group).contiguous()
-            for key, value in tensor_dict.items()
-            if isinstance(value, torch.Tensor) and value.numel()
-        ]
-        handles.extend(self._submit(tensors, dst, send=True))
-        # Retain the actual wire buffers, including copies of strided slices.
-        return [_RetainedHandle(handles, tuple(tensors))]
-
-    def irecv_tensor_dict(
-        self, *, all_gather_group: GroupCoordinator | None
-    ) -> tuple[dict[str, Any], list[Handle], list[Callable[[], None]]]:
-        src = self.pp.rank_in_group - 1
-        data: dict[str, Any] = {}
-        tensors = []
-        postprocess: list[Callable[[], None]] = []
-        for key, value in self.pp.recv_object(src=src):
-            if not isinstance(value, TensorMetadata):
-                data[key] = value
-                continue
-            full = torch.empty(value.size, dtype=value.dtype, device=value.device)
-            if not full.numel():
-                data[key] = full
-                continue
-            tensor = self._tp_slice(key, full, all_gather_group)
-            tensors.append(tensor)
-            data[key] = tensor
-            if tensor is full:
-                continue
-
-            def gather(key: str = key, shape: torch.Size = full.shape) -> None:
-                assert all_gather_group is not None
-                data[key] = all_gather_group.all_gather(data[key], dim=0).reshape(shape)
-
-            postprocess.append(gather)
-
-        return data, self._submit(tensors, src, send=False), postprocess
+    def irecv_tensor_dict(self, *args, **kwargs):
+        with _BatchedP2P(self.pp):
+            return self.pp.irecv_tensor_dict(*args, **kwargs)
 
 
 class _PPTransportModel(Protocol):

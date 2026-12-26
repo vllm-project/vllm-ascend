@@ -127,17 +127,29 @@ def test_kimi_k3_dspark_pp_support_stays_scoped(config):
     assert resolve_spec_pp_support(config) is None
 
 
+@pytest.fixture
+def batched_pp(monkeypatch):
+    pp = object.__new__(GroupCoordinator)
+    pp.ranks = [1, 3, 5]
+    pp.world_size = 3
+    pp.rank_in_group = 1
+    pp.use_cpu_custom_send_recv = False
+    pp.cpu_group, pp.device_group = Mock(), Mock()
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed.distributed_c10d, "get_group_rank", lambda group, rank: pp.ranks.index(rank))
+    monkeypatch.setattr(torch.distributed, "barrier", Mock())
+    batch = Mock()
+    monkeypatch.setattr(torch.distributed, "batch_isend_irecv", batch)
+    return pp_transport.BatchedPPTransport(pp), batch
+
+
 @pytest.mark.parametrize("rows", [1, 16384])
-def test_batched_pp_round_trip(monkeypatch, rows):
-    dist = Mock()
-    monkeypatch.setattr(pp_transport, "dist", dist)
-    work = Mock()
-    dist.batch_isend_irecv.return_value = [work]
-    pp = Mock(ranks=[1, 3, 5], rank_in_group=1)
-    pp._should_use_all_gather = GroupCoordinator._should_use_all_gather.__get__(pp)
+def test_batched_pp_round_trip(batched_pp, rows):
+    transport, batch = batched_pp
+    pp = transport.pp
+    send_work, recv_work = Mock(), Mock()
+    batch.side_effect = [[send_work], [recv_work]]
     tp = Mock(world_size=2, rank_in_group=1)
-    transport = pp_transport.BatchedPPTransport(pp)
-    dist.barrier.assert_called_once_with(group=pp.device_group)
     data = {
         "hidden": torch.empty(rows, 4096, dtype=torch.bfloat16, device="meta"),
         "aux": torch.arange(3),
@@ -148,36 +160,39 @@ def test_batched_pp_round_trip(monkeypatch, rows):
     }
 
     def check_batch(op, peer):
-        dist.batch_isend_irecv.assert_called_once()
-        ops = dist.P2POp.call_args_list
-        assert [c.args[1].numel() for c in ops] == [rows * 2048, 4, 3]
-        assert all(c.args[0] is op and c.args[2] == peer and c.kwargs["group"] is pp.device_group for c in ops)
-        assert ops[0].args[1].storage_offset() == rows * 2048
-        assert ops[1].args[1].is_contiguous()
+        batch.assert_called_once()
+        ops = batch.call_args.args[0]
+        assert [p.tensor.numel() for p in ops] == [rows * 2048, 4, 3]
+        assert all(p.op is op and p.peer == peer and p.group is pp.device_group for p in ops)
+        assert ops[0].tensor.storage_offset() == rows * 2048
+        assert ops[1].tensor.is_contiguous()
 
+    cpu_send = Mock()
+    cpu_send.is_completed.side_effect = lambda: cpu_send.wait.called
+    pp.cpu_group.send.side_effect = [Mock(), Mock(), cpu_send]
     sends = transport.isend_tensor_dict(data, all_gather_group=tp)
-    pp.isend_object.assert_called_once_with(_split_tensor_dict(data)[0], dst=2)
-    dist.isend.assert_called_once_with(data["aux"], 5, group=pp.cpu_group)
-    check_batch(dist.isend, 5)
-    shard = weakref.ref(dist.P2POp.call_args_list[1].args[1])
-    dist.reset_mock()
+    assert pp.cpu_group.send.call_count == 3  # Metadata length, metadata, CPU tensor.
+    check_batch(torch.distributed.isend, 5)
+    shard = weakref.ref(batch.call_args.args[0][1].tensor)
+    batch.reset_mock()
     assert shard() is not None
     for handle in sends:
         handle.wait()
     assert shard() is None
-    pp.isend_object.return_value.wait.assert_called_once()
-    dist.isend.return_value.wait.assert_called_once()
-    work.wait.assert_called_once()
+    assert not pp._pending_isends
+    cpu_send.wait.assert_called_once()
+    send_work.wait.assert_called_once()
 
-    pp.recv_object.return_value = pp.isend_object.call_args.args[0]
+    pp.recv_object = Mock(return_value=_split_tensor_dict(data)[0])
     received, handles, gather = transport.irecv_tensor_dict(all_gather_group=tp)
     pp.recv_object.assert_called_once_with(src=0)
-    dist.irecv.assert_called_once_with(received["aux"], 1, group=pp.cpu_group)
-    check_batch(dist.irecv, 1)
+    pp.cpu_group.recv.assert_called_once()
+    check_batch(torch.distributed.irecv, 1)
     tp.all_gather.assert_not_called()
     tp.all_gather.side_effect = [data["hidden"], data["residual"]]
     for handle in handles:
         handle.wait()
+    recv_work.wait.assert_called_once()
     for fn in gather:
         fn()
     assert tp.all_gather.call_count == 2
@@ -186,16 +201,29 @@ def test_batched_pp_round_trip(monkeypatch, rows):
 
 
 @pytest.mark.parametrize("size", [0, 1])
-def test_pp_skips_batch_for_at_most_one_tensor(monkeypatch, size):
-    dist = Mock()
-    monkeypatch.setattr(pp_transport, "dist", dist)
-    pp = Mock(ranks=[0, 1, 2], rank_in_group=1)
-    transport = pp_transport.BatchedPPTransport(pp)
+def test_pp_skips_batch_for_at_most_one_tensor(batched_pp, size):
+    transport, batch = batched_pp
+    pp = transport.pp
     data = {"x": torch.empty(size, device="meta"), "empty": torch.empty(0, device="meta")}
-    transport.isend_tensor_dict(data, all_gather_group=None)
-    pp.recv_object.return_value = pp.isend_object.call_args.args[0]
-    received, _, gather = transport.irecv_tensor_dict(all_gather_group=None)
+    sends = transport.isend_tensor_dict(data, all_gather_group=None)
+    pp.recv_object = Mock(return_value=_split_tensor_dict(data)[0])
+    received, handles, gather = transport.irecv_tensor_dict(all_gather_group=None)
+    for handle in sends + handles:
+        handle.wait()
     assert received["x"].shape == (size,)
     assert not gather
-    assert dist.isend.call_count == dist.irecv.call_count == size
-    dist.batch_isend_irecv.assert_not_called()
+    assert pp.device_group.send.call_count == pp.device_group.recv.call_count == size
+    batch.assert_not_called()
+
+
+def test_pp_batch_does_not_submit_on_error(batched_pp):
+    transport, batch = batched_pp
+    pp = transport.pp
+    metadata, _ = _split_tensor_dict({"x": torch.empty(2, device="meta")})
+    pp.recv_object = Mock(return_value=[*metadata, ()])
+    with pytest.raises(ValueError):
+        transport.irecv_tensor_dict(all_gather_group=None)
+    pp.device_group.recv.assert_not_called()
+    batch.assert_not_called()
+    torch.distributed.irecv(torch.empty(2, device="meta"), src=1, group=pp.device_group)
+    pp.device_group.recv.assert_called_once()
