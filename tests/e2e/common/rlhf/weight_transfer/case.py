@@ -471,6 +471,14 @@ KIMI_K3_CASE = WeightUpdateModelCase(
 
 _KIMI_K31_MODEL = "moonshotai/Kimi-K3.1-Pro"
 _KIMI_K31_INDEX_TOPK = 512
+_KIMI_K31_SERVER_ARGS = (
+    *KIMI_K3_CASE.extra_server_args,
+    "--language-model-only",
+    "--max-num-seqs",
+    "1",
+    "--kv-cache-memory-bytes",
+    str(256 * 2**20),
+)
 KIMI_K31_CASE = replace(
     KIMI_K3_CASE,
     id="kimi-k3.1-pro-kda-dsa",
@@ -498,15 +506,40 @@ KIMI_K31_CASE = replace(
     # Exercise DSA selection with 64 more tokens than the indexer can keep.
     prompts=(*KIMI_K3_CASE.prompts, tuple(range(1000, 1000 + _KIMI_K31_INDEX_TOPK + 64))),
     extra_server_args=(
-        *KIMI_K3_CASE.extra_server_args,
-        "--language-model-only",
+        *_KIMI_K31_SERVER_ARGS,
         # Load the custom config from the model repo for both servers.
         "--hf-config-path",
         _KIMI_K31_MODEL,
-        "--max-num-seqs",
-        "1",
-        "--kv-cache-memory-bytes",
-        str(256 * 2**20),
+    ),
+)
+
+
+KIMI_K31_MXFP8_CASE = replace(
+    KIMI_K31_CASE,
+    id="kimi-k3.1-pro-mxfp8",
+    weight_source_factory=_mxfp8_weight_source,
+    # Read the generated ModelSlim config instead of the original MXFP4 recipe.
+    hf_overrides={k: v for k, v in KIMI_K31_CASE.hf_overrides.items() if k != "quantization_config"},
+    extra_server_args=(*_KIMI_K31_SERVER_ARGS, "--quantization", "ascend"),
+    quantized_modules=(
+        "language_model.model.layers.*.self_attn.q_proj",
+        "language_model.model.layers.*.self_attn.k_proj",
+        "language_model.model.layers.*.self_attn.v_proj",
+        "language_model.model.layers.*.self_attn.q_a_proj",
+        "language_model.model.layers.*.self_attn.kv_a_proj_with_mqa",
+        "language_model.model.layers.*.self_attn.q_b_proj",
+        "language_model.model.layers.*.self_attn.indexer.wq_b",
+        "language_model.model.layers.*.mlp.gate_proj",
+        "language_model.model.layers.*.mlp.up_proj",
+        "language_model.model.layers.*.mlp.down_proj",
+        "language_model.model.layers.*.block_sparse_moe.shared_experts.gate_proj",
+        "language_model.model.layers.*.block_sparse_moe.shared_experts.up_proj",
+        "language_model.model.layers.*.block_sparse_moe.shared_experts.down_proj",
+        "language_model.model.layers.*.block_sparse_moe.routed_expert_down_proj",
+        "language_model.model.layers.*.block_sparse_moe.routed_expert_up_proj",
+        "language_model.model.layers.*.block_sparse_moe.experts.*.w1",
+        "language_model.model.layers.*.block_sparse_moe.experts.*.w2",
+        "language_model.model.layers.*.block_sparse_moe.experts.*.w3",
     ),
 )
 
