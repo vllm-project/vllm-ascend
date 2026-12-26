@@ -790,12 +790,17 @@ def test_checkpoint_producer_exposes_only_terminal_state(prompt_len, speculative
     scheduler._sending_thread = MagicMock()
     state = replace(
         make_mamba_spec(block_size=1664),
-        mamba_cache_mode="align",
+    )
+    mamba_policy = MambaManager.config(
+        enable_prefix_caching=True,
         num_prefill_checkpoint_blocks=1,
         num_speculative_blocks=speculative_blocks,
     )
-    scheduler.group_block_size = [1664, 1664, 1664]
-    scheduler.group_unique_specs = [[make_full_spec(block_size=1664)], [state], [state]]
+    scheduler.kv_cache_groups = [
+        make_group(make_full_spec(block_size=1664)),
+        make_group(state, mamba_policy),
+        make_group(state, mamba_policy),
+    ]
     request = make_request(
         prompt_token_ids=[1] * prompt_len,
         num_prompt_tokens=prompt_len,
@@ -822,12 +827,11 @@ def test_checkpoint_producer_uses_prompt_embed_length() -> None:
     scheduler._sending_thread = MagicMock()
     state = replace(
         make_mamba_spec(block_size=16),
-        mamba_cache_mode="align",
-        num_prefill_checkpoint_blocks=1,
-        num_speculative_blocks=0,
     )
-    scheduler.group_block_size = [16, 16]
-    scheduler.group_unique_specs = [[make_full_spec(block_size=16)], [state]]
+    scheduler.kv_cache_groups = [
+        make_group(make_full_spec(block_size=16)),
+        make_group(state, MambaManager.config(enable_prefix_caching=True, num_prefill_checkpoint_blocks=1)),
+    ]
     prompt_len = 32
     request = make_request(
         prompt_token_ids=None,
@@ -849,15 +853,15 @@ def test_checkpoint_producer_uses_prompt_embed_length() -> None:
 )
 def test_checkpoint_producer_uses_terminal_state_page(blocks, speculative_blocks, expected):
     scheduler = make_checkpoint_producer()
-    scheduler.group_unique_specs = [
-        [
-            replace(
-                make_mamba_spec(),
-                mamba_cache_mode="align",
+    scheduler.kv_cache_groups = [
+        make_group(
+            make_mamba_spec(),
+            MambaManager.config(
+                enable_prefix_caching=True,
                 num_prefill_checkpoint_blocks=1,
                 num_speculative_blocks=speculative_blocks,
-            )
-        ]
+            ),
+        )
     ]
     assert scheduler._get_transfer_block_ids((blocks,), prompt_len=32) == (expected,)
 
