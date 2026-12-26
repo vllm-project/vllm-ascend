@@ -1,0 +1,9 @@
+pr: 26858
+entries:
+  - category: bugfix
+    model: Qwen4Exp
+    text: >-
+      Fixed Qwen3.8-Flash-Next and Qwen4-35B-A3B greedy and speculative
+      decoding parity on Ascend when fused QSA Q/K normalization and RoPE are
+      used; Q/K outputs now preserve the eager activation-dtype rounding
+      instead of shifting tokens and lowering MTP acceptance.

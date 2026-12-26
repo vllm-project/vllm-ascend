@@ -151,6 +151,10 @@ def split_qkv_rmsnorm_mrope_kernel(
             num_tokens_each_front_core * front_core_num + (block_idx - front_core_num) * num_tokens_each_tail_core
         )
 
+    # Match the eager RMSNorm -> activation-dtype RoPE path: the normalized
+    # head and each RoPE product round to the activation dtype before reuse.
+    INPUT_DTYPE: tl.constexpr = in_qkv_ptr.dtype.element_ty
+
     q_rmsnorm_weight = tl.load(q_weight_ptr + tl.arange(0, HEAD_SIZE))
     k_rmsnorm_weight = tl.load(k_weight_ptr + tl.arange(0, HEAD_SIZE))
     if HAS_INDEXER:
@@ -267,6 +271,7 @@ def split_qkv_rmsnorm_mrope_kernel(
         q_normalized = q_normalized * q_rmsnorm_weight
         if HAS_BIAS:
             q_normalized = q_normalized + q_bias
+        q_normalized = q_normalized.to(INPUT_DTYPE).to(tl.float32)
 
         # k-rmsnorm
         squares = in_k_tensor * in_k_tensor
@@ -276,6 +281,7 @@ def split_qkv_rmsnorm_mrope_kernel(
         k_normalized = k_normalized * k_rmsnorm_weight
         if HAS_BIAS:
             k_normalized = k_normalized + k_bias
+        k_normalized = k_normalized.to(INPUT_DTYPE).to(tl.float32)
 
         # q-mrope
         x1 = extract_slice(
@@ -314,7 +320,11 @@ def split_qkv_rmsnorm_mrope_kernel(
             )
         else:
             orig_qk = q_normalized
-        roped_q = cat_x * sin_tensor + orig_qk * cos_tensor
+        # Match the eager decomposition: RMSNorm stores the activation dtype,
+        # and vLLM's RoPE rounds each product before adding.
+        cos_term = (orig_qk * cos_tensor).to(INPUT_DTYPE).to(tl.float32)
+        sin_term = (cat_x * sin_tensor).to(INPUT_DTYPE).to(tl.float32)
+        roped_q = (cos_term + sin_term).to(INPUT_DTYPE).to(tl.float32)
 
         # k-mrope
         y1 = extract_slice(
@@ -353,7 +363,9 @@ def split_qkv_rmsnorm_mrope_kernel(
             )
         else:
             orig_qk = k_normalized
-        roped_k = cat_y * sin_tensor + orig_qk * cos_tensor
+        cos_term = (orig_qk * cos_tensor).to(INPUT_DTYPE).to(tl.float32)
+        sin_term = (cat_y * sin_tensor).to(INPUT_DTYPE).to(tl.float32)
+        roped_k = (cos_term + sin_term).to(INPUT_DTYPE).to(tl.float32)
 
         if IS_PARTIAL_ROPE:
             q_normalized = insert_slice(

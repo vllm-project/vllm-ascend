@@ -65,6 +65,15 @@ def rms_norm(
     return out
 
 
+def _rotate_pair(first, second, cos, sin, dtype):
+    """Mirror the kernel: round each product, then round the sum."""
+    first_cos = (first * cos).to(dtype)
+    second_sin = (second * sin).to(dtype)
+    second_cos = (second * cos).to(dtype)
+    first_sin = (first * sin).to(dtype)
+    return (first_cos - second_sin).to(dtype), (second_cos + first_sin).to(dtype)
+
+
 def naive_split_qkv_rmsnorm_mrope(
     qkv: torch.Tensor,
     q_weight: torch.Tensor,
@@ -87,9 +96,10 @@ def naive_split_qkv_rmsnorm_mrope(
     qkv = qkv.cpu()
     q, k, v = qkv.split([q_size, kv_size, kv_size], dim=-1)
 
-    # norm
-    q = rms_norm(q.reshape(-1, head_size), q_weight, eps, norm_bias=q_bias)
-    k = rms_norm(k.reshape(-1, head_size), k_weight, eps, norm_bias=k_bias)
+    # norm: GemmaRMSNorm stores the normalized head in the activation dtype
+    # before RoPE consumes it.
+    q = rms_norm(q.reshape(-1, head_size), q_weight, eps, norm_bias=q_bias).to(qkv.dtype).float()
+    k = rms_norm(k.reshape(-1, head_size), k_weight, eps, norm_bias=k_bias).to(qkv.dtype).float()
 
     # mrope
     rotary_dim = rope_dim
@@ -136,11 +146,8 @@ def naive_split_qkv_rmsnorm_mrope(
         cos_half = cos_row.unsqueeze(0)
         sin_half = sin_row.unsqueeze(0)
 
-        new_q1 = q1 * cos_half - q2 * sin_half
-        new_q2 = q2 * cos_half + q1 * sin_half
-
-        new_k1 = k1 * cos_half - k2 * sin_half
-        new_k2 = k2 * cos_half + k1 * sin_half
+        new_q1, new_q2 = _rotate_pair(q1, q2, cos_half, sin_half, qkv.dtype)
+        new_k1, new_k2 = _rotate_pair(k1, k2, cos_half, sin_half, qkv.dtype)
 
         q_reshaped[token_idx, :, :rotary_dim] = torch.cat([new_q1, new_q2], dim=1)
         k_reshaped[token_idx, :, :rotary_dim] = torch.cat([new_k1, new_k2], dim=1)
@@ -177,9 +184,10 @@ def naive_split_qkv_rmsnorm_mrope_interleaved(
     qkv = qkv.cpu()
     q, k, v = qkv.split([q_size, kv_size, kv_size], dim=-1)
 
-    # norm
-    q = rms_norm(q.reshape(-1, head_size), q_weight, eps, norm_bias=q_bias)
-    k = rms_norm(k.reshape(-1, head_size), k_weight, eps, norm_bias=k_bias)
+    # norm: GemmaRMSNorm stores the normalized head in the activation dtype
+    # before RoPE consumes it.
+    q = rms_norm(q.reshape(-1, head_size), q_weight, eps, norm_bias=q_bias).to(qkv.dtype).float()
+    k = rms_norm(k.reshape(-1, head_size), k_weight, eps, norm_bias=k_bias).to(qkv.dtype).float()
 
     # mrope
     rotary_dim = rope_dim
@@ -207,11 +215,8 @@ def naive_split_qkv_rmsnorm_mrope_interleaved(
         cos_half = cos_row.unsqueeze(0)
         sin_half = sin_row.unsqueeze(0)
 
-        new_q1 = q1 * cos_half - q2 * sin_half
-        new_q2 = q2 * cos_half + q1 * sin_half
-
-        new_k1 = k1 * cos_half - k2 * sin_half
-        new_k2 = k2 * cos_half + k1 * sin_half
+        new_q1, new_q2 = _rotate_pair(q1, q2, cos_half, sin_half, qkv.dtype)
+        new_k1, new_k2 = _rotate_pair(k1, k2, cos_half, sin_half, qkv.dtype)
 
         q_reshaped[token_idx, :, :rotary_dim] = torch.cat([new_q1, new_q2], dim=1)
         k_reshaped[token_idx, :, :rotary_dim] = torch.cat([new_k1, new_k2], dim=1)
@@ -340,6 +345,67 @@ def test_split_qkv_rmsnorm_mrope(
     gc.collect()
     torch.npu.empty_cache()
     torch.npu.reset_peak_memory_stats()
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@torch.inference_mode()
+def test_split_qkv_rmsnorm_mrope_activation_rounding(dtype: torch.dtype) -> None:
+    """Pin the eager activation-dtype boundaries in RMSNorm and RoPE."""
+    rows, num_q_heads, num_kv_heads, head_size = 2, 2, 1, 256
+    rope_dim = 64
+    mrope_section = [11, 11, 10]
+    eps = 1.75
+    generator = torch.Generator().manual_seed(17)
+    q_size = num_q_heads * head_size
+    kv_size = num_kv_heads * head_size
+    # Constant magnitude 1.5 with eps 1.75 gives an exact variance of 4 and
+    # reciprocal_std of 0.5, so the reference isolates product rounding.
+    q_sign = torch.randint(0, 2, (rows, q_size), generator=generator) * 2 - 1
+    k_sign = torch.randint(0, 2, (rows, kv_size), generator=generator) * 2 - 1
+    v = (torch.randn(rows, kv_size, generator=generator) * 0.5).to(dtype)
+    qkv = torch.cat(((q_sign.to(dtype) * 1.5), (k_sign.to(dtype) * 1.5), v), dim=-1)
+    q_weight = (torch.randn(head_size, generator=generator) * 0.5).to(dtype)
+    k_weight = (torch.randn(head_size, generator=generator) * 0.5).to(dtype)
+    cos_sin = (torch.randn(3, rows, rope_dim, generator=generator) * 0.5).to(dtype)
+
+    device = DEVICES[0]
+    real_q, real_k, real_v, _ = torch.ops.vllm.triton_split_qkv_rmsnorm_mrope(
+        qkv=qkv.to(device),
+        q_weight=q_weight.to(device),
+        k_weight=k_weight.to(device),
+        cos_sin=cos_sin.to(device),
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        head_size=head_size,
+        eps=eps,
+        mrope_section=mrope_section,
+        is_interleaved=True,
+        rope_dim=rope_dim,
+        has_gate=False,
+    )
+    cos, sin = cos_sin.chunk(2, dim=-1)
+    golden_q, golden_k, golden_v = naive_split_qkv_rmsnorm_mrope_interleaved(
+        qkv,
+        q_weight,
+        None,
+        k_weight,
+        None,
+        cos,
+        sin,
+        num_q_heads,
+        num_kv_heads,
+        head_size,
+        eps,
+        mrope_section,
+        rope_dim,
+    )
+    for actual, expected in zip((real_q, real_k, real_v), (golden_q, golden_k, golden_v)):
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("rows", [0, 1, 32, 129])
