@@ -1210,6 +1210,12 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
 
     REGISTERED_ASCEND_OPS["KimiK3MultiHeadLatentAttentionWrapper"] = AscendKimiK3MultiHeadLatentAttention
 
+    # vLLM 0.35.0 predates the Bailing KDA interface introduced in vllm#75175.
+    if not vllm_version_is("0.35.0"):
+        from vllm_ascend.ops.bailing_moe_v3_kda import AscendBailingMoeV3KimiDeltaAttention
+
+        REGISTERED_ASCEND_OPS["BailingMoeV3KimiDeltaAttention"] = AscendBailingMoeV3KimiDeltaAttention
+
     if vllm_config is None:
         try:
             from vllm.config import get_current_vllm_config

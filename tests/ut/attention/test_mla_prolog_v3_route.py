@@ -256,7 +256,7 @@ def _make_post_load_impl(monkeypatch, impl_type=AscendMLAImpl, *, layer_index=0)
     )
     impl.vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(
-            dtype=torch.bfloat16, hf_config=SimpleNamespace(), hf_text_config=SimpleNamespace()
+            dtype=torch.bfloat16, hf_config=SimpleNamespace(), hf_text_config=SimpleNamespace(), is_hybrid=False
         ),
         cache_config=SimpleNamespace(block_size=BLOCK_SIZE, cache_dtype="auto"),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=16, max_num_seqs=4),
@@ -1505,15 +1505,14 @@ def test_mla_preprocess_prolog_v3_keeps_prefill_query_unquantized_for_fa_quant()
     assert torch.equal(decode_kwargs["quant_scale_ckv"], impl.fak_descale_reciprocal)
 
 
-def _make_wide_draft_impl():
+def _make_writer_impl():
     impl = _make_impl()
-    impl.fused_qkv_a_proj = SimpleNamespace(input_size=14336, weight=torch.empty(1))
-    impl.support_fp8_attention = True
-    impl.is_draft_model = True
+    impl.is_draft_model = False
     impl.use_pcp = False
     impl.use_dcp = False
     impl.is_pcp_decode_sharded = False
     impl.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(is_hybrid=True),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=257),
         compilation_config=SimpleNamespace(cudagraph_capture_sizes=[128, 384]),
         cache_config=SimpleNamespace(block_size=BLOCK_SIZE),
@@ -1521,6 +1520,53 @@ def _make_wide_draft_impl():
     impl.kv_a_layernorm = SimpleNamespace(weight=torch.ones(NOPE_DIM), variance_epsilon=1e-6)
     impl._strided_kv_workspace = None
     return impl
+
+
+def _make_wide_draft_impl():
+    impl = _make_writer_impl()
+    impl.vllm_config.model_config.is_hybrid = False
+    impl.fused_qkv_a_proj = SimpleNamespace(input_size=14336, weight=torch.empty(1))
+    impl.support_fp8_attention = impl.is_draft_model = True
+    return impl
+
+
+def _make_direct_q_impl():
+    # Ling 3.0 projects Q and KV separately.
+    impl = _make_writer_impl()
+    impl.q_lora_rank = impl.fused_qkv_a_proj = impl.q_a_layernorm = None
+    impl.kv_a_proj_with_mqa = SimpleNamespace(weight=torch.empty(FUSED_DIM, 2560, dtype=impl.dtype))
+    return impl
+
+
+@pytest.mark.parametrize(
+    "attribute,value",
+    [("use_pcp", True), ("use_dcp", True), ("enable_kv_nz", True), ("dtype", torch.float16), ("use_mla_rope", False)],
+)
+def test_hybrid_workspace_exclusions(attribute, value):
+    impl = _make_direct_q_impl()
+    setattr(impl, attribute, value)
+    impl._prepare_strided_kv_workspace()
+    assert impl._strided_kv_workspace is None
+
+
+def test_direct_q_dense_model_skips_workspace():
+    impl = _make_direct_q_impl()
+    impl.vllm_config.model_config.is_hybrid = False
+    impl._prepare_strided_kv_workspace()
+    assert impl._strided_kv_workspace is None
+
+
+def test_mistral_dspark_workspace_preserves_flashmla_writer_checks():
+    impl = _make_direct_q_impl()
+    impl.vllm_config.model_config.is_hybrid = False
+    impl._flashmla_strided_kv_writer = True
+    impl.W_UV = torch.empty(1, dtype=impl.dtype)
+    impl._prepare_strided_kv_workspace()
+    assert not impl.supports_strided_mla_writer()
+    cache = torch.empty(2, BLOCK_SIZE, 1, FUSED_DIM, dtype=impl.dtype).split([NOPE_DIM, ROPE_DIM], dim=-1)
+    slots = torch.arange(2)
+    assert impl._should_use_strided_kv_writer(cache, slots, 2)
+    assert not impl._should_use_strided_kv_writer(cache, slots, 2, allow_flashmla=False)
 
 
 @pytest.mark.parametrize("input_size", [7168, 8192, 14336, None])
@@ -1565,8 +1611,9 @@ def test_wide_draft_workspace_is_bounded_prepared_and_stable_across_reload():
     assert impl._strided_kv_workspace is workspace
 
 
-def test_wide_draft_weight_loading_prepares_workspace_without_prolog_weights():
-    impl = _make_wide_draft_impl()
+@pytest.mark.parametrize("make_impl", [_make_wide_draft_impl, _make_direct_q_impl])
+def test_weight_loading_prepares_workspace_without_prolog_weights(make_impl):
+    impl = make_impl()
     impl.enable_mlapo = False
     impl._prolog_v3_weights = None
     impl.kv_b_proj = SimpleNamespace(
@@ -1589,8 +1636,9 @@ def test_wide_draft_weight_loading_prepares_workspace_without_prolog_weights():
 
 @pytest.mark.parametrize("cache_factory", [_component_major_cache, _token_fused_cache])
 @pytest.mark.parametrize("prefill", [False, True])
-def test_wide_draft_adapter_writes_original_storage_and_skips_padding(cache_factory, prefill):
-    impl = _make_wide_draft_impl()
+@pytest.mark.parametrize("make_impl", [_make_wide_draft_impl, _make_direct_q_impl])
+def test_strided_adapter_writes_original_storage_and_skips_padding(cache_factory, prefill, make_impl):
+    impl = make_impl()
     impl._prepare_strided_kv_workspace()
     cache = cache_factory()
     base = torch.empty(0, dtype=cache[0].dtype).set_(
@@ -1668,27 +1716,38 @@ def test_wide_draft_workspace_never_grows_during_forward():
     assert impl._strided_kv_workspace is workspace
 
 
-def test_wide_draft_forward_uses_regular_projection_for_fused_cache():
-    impl = _make_wide_draft_impl()
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_strided_workspace_preserves_decode_fusion_priority(monkeypatch, hybrid):
+    impl = _make_writer_impl() if hybrid else _make_wide_draft_impl()
+    if hybrid:
+        impl._prepare_strided_kv_workspace()
+        assert impl.supports_prolog_v3_writer() and impl._strided_kv_workspace is None
+        monkeypatch.delattr(torch_npu, "npu_mla_prolog_v3")
     impl._prepare_strided_kv_workspace()
+    assert impl._strided_kv_workspace is not None
     impl.use_output_gate = False
-    impl.enable_mlapo = True  # The adapter must take priority even over the older decode fusion.
+    impl.enable_mlapo = True
     impl.mla_preprocess_prolog_v3 = MagicMock(return_value=(None, None))
     impl.mla_preprocess_only_decode = MagicMock(return_value=(None, None))
     impl._mla_preprocess = MagicMock(return_value=(None, None, None))
     impl.o_proj = MagicMock(side_effect=lambda tensor, **_kwargs: (tensor,))
-    hidden = torch.zeros(1, 14336)
+    hidden = torch.zeros(1, impl.fused_qkv_a_proj.input_size)
     output = torch.empty(1, impl.num_heads * impl.v_head_dim)
-    cache = torch.zeros(2, BLOCK_SIZE, 1, FUSED_DIM)
+    cache = _component_major_cache() if hybrid else torch.zeros(2, BLOCK_SIZE, 1, FUSED_DIM)
     metadata = SimpleNamespace(num_actual_tokens=1, num_decodes=1, num_prefills=0, num_decode_tokens=1)
     with (
         patch.object(mla_v1, "_EXTRA_CTX", SimpleNamespace(num_tokens=1)),
+        patch.object(mla_v1, "wait_for_kv_layer_from_connector"),
         patch.object(mla_v1, "maybe_save_kv_layer_to_connector"),
     ):
         assert impl.forward("layer", hidden, cache, metadata, output) is output
-    impl._mla_preprocess.assert_called_once()
     impl.mla_preprocess_prolog_v3.assert_not_called()
-    impl.mla_preprocess_only_decode.assert_not_called()
+    if hybrid:
+        impl.mla_preprocess_only_decode.assert_called_once()
+        impl._mla_preprocess.assert_not_called()
+    else:
+        impl._mla_preprocess.assert_called_once()
+        impl.mla_preprocess_only_decode.assert_not_called()
 
 
 def test_dense_writer_prepares_weights_with_sparse_target(monkeypatch):

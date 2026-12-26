@@ -100,7 +100,9 @@ def _decode_builder(size, rank, interleave):
     layer.kv_cache_dtype = config.cache_config.cache_dtype
     layer.q_lora_rank = None
     layer.qk_nope_head_dim = layer.v_head_dim = 8
-    layer.impl = SimpleNamespace(num_heads=1, use_mla_rope=False, use_flashmla=False, use_quant_flashmla=False)
+    layer.impl = SimpleNamespace(
+        num_heads=1, use_mla_rope=False, model_writes_cos_sin=False, use_flashmla=False, use_quant_flashmla=False
+    )
     layer.prefill_backend = CPUSDPAMLAPrefillBackend(1, 1.0, 8, 8, 4, 8, config)
     group = SimpleNamespace(world_size=size, rank_in_group=rank)
     with (
