@@ -130,6 +130,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import AsyncGenerator
 from contextlib import ExitStack, aclosing, asynccontextmanager
 from dataclasses import dataclass, field
@@ -325,6 +326,7 @@ class BackendServer:
     ordinal: int
     active_tokens: float = 0.0
     active_kv_cache: float = 0.0
+    active_requests: int = 0
     heap_seq: int = 0
 
 
@@ -335,6 +337,8 @@ class RolePools:
     servers: dict[str, BackendServer] = field(default_factory=dict)
     heap: list[tuple[float, int, int, str]] = field(default_factory=list)
     tainted: set[str] = field(default_factory=set)
+    affinity_lru: OrderedDict[str, str] = field(default_factory=OrderedDict)
+    affinity_counts: dict[str, int] = field(default_factory=dict)
 
 
 def setup_logging(log_level: str) -> None:
@@ -406,7 +410,21 @@ class SharedProxyScheduler:
     not match) are skipped on pop.
     """
 
-    def __init__(self, prefiller_instances, decoder_instances):
+    def __init__(
+        self,
+        prefiller_instances,
+        decoder_instances,
+        *,
+        affinity_strategy: str = "rendezvous",
+        affinity_max_entries: int = 4096,
+        decode_affinity_max_slack: int | None = None,
+    ):
+        if affinity_strategy not in ("rendezvous", "balanced"):
+            raise ValueError(f"Invalid affinity_strategy={affinity_strategy!r}; expected 'rendezvous' or 'balanced'")
+        if affinity_max_entries < 1:
+            raise ValueError("affinity_max_entries must be >= 1")
+        if decode_affinity_max_slack is not None and decode_affinity_max_slack < 0:
+            raise ValueError("decode_affinity_max_slack must be >= 0 or None")
         self._lock = threading.RLock()
         self.request_num = 0
         self.waiting_nodes: dict[str, tuple[str, tuple[str, int], int]] = {}
@@ -415,6 +433,9 @@ class SharedProxyScheduler:
             ServerRole.DECODE: RolePools(),
         }
         self._ordinal = 0
+        self._affinity_strategy = affinity_strategy
+        self._affinity_max_entries = affinity_max_entries
+        self._decode_affinity_max_slack = decode_affinity_max_slack
 
         for host, port in prefiller_instances:
             self._add_server_no_lock(ServerRole.PREFILL, host, port)
@@ -513,6 +534,52 @@ class SharedProxyScheduler:
                 "request_num": self.request_num,
             }
 
+    def _drop_affinity_endpoint(self, pool: RolePools, endpoint_key: str) -> None:
+        stale_keys = [akey for akey, target in pool.affinity_lru.items() if target == endpoint_key]
+        for akey in stale_keys:
+            pool.affinity_lru.pop(akey, None)
+        pool.affinity_counts.pop(endpoint_key, None)
+
+    def _pick_affinity_endpoint(self, role: ServerRole, affinity_key: str) -> str:
+        pool = self._pool(role)
+        candidates = pool.servers.keys() - pool.tainted
+        if not candidates:
+            raise RuntimeError(f"No available {role.value} servers for session affinity")
+
+        if self._affinity_strategy == "balanced":
+            existing = pool.affinity_lru.get(affinity_key)
+            if existing is not None:
+                if existing in candidates:
+                    pool.affinity_lru.move_to_end(affinity_key)
+                    return existing
+                pool.affinity_lru.pop(affinity_key, None)
+                if existing in pool.affinity_counts:
+                    pool.affinity_counts[existing] = max(0, pool.affinity_counts[existing] - 1)
+
+            key = min(
+                candidates,
+                key=lambda k: (
+                    pool.affinity_counts.get(k, 0),
+                    self._priority(role, pool.servers[k], k),
+                    hashlib.sha256((affinity_key + "\0" + k).encode("utf-8")).digest(),
+                    k,
+                ),
+            )
+            if len(pool.affinity_lru) >= self._affinity_max_entries:
+                _, evicted_target = pool.affinity_lru.popitem(last=False)
+                if evicted_target in pool.affinity_counts:
+                    pool.affinity_counts[evicted_target] = max(0, pool.affinity_counts[evicted_target] - 1)
+            pool.affinity_lru[affinity_key] = key
+            pool.affinity_counts[key] = pool.affinity_counts.get(key, 0) + 1
+            return key
+
+        # Rendezvous hashing is stable across workers/restarts and only
+        # remaps conversations whose chosen endpoint is removed.
+        return max(
+            candidates,
+            key=lambda k: (hashlib.sha256((affinity_key + "\0" + k).encode("utf-8")).digest(), k),
+        )
+
     def _pick_server(
         self,
         role: ServerRole,
@@ -522,23 +589,22 @@ class SharedProxyScheduler:
         kv_cache: bool = False,
         affinity_key: str | None = None,
     ) -> dict[str, Any]:
-        if affinity_key and role is ServerRole.PREFILL:
-            pool = self._pool(role)
-            candidates = pool.servers.keys() - pool.tainted
-            if not candidates:
-                raise RuntimeError("No available prefill servers for session affinity")
-            # Rendezvous hashing is stable across workers/restarts and only
-            # remaps conversations whose chosen endpoint is removed.
-            key = max(
-                candidates,
-                key=lambda k: (hashlib.sha256((affinity_key + "\0" + k).encode("utf-8")).digest(), k),
-            )
-            logger.debug("Prefill affinity key=%s backend=%s", affinity_key[:16], key)
+        if affinity_key:
+            key = self._pick_affinity_endpoint(role, affinity_key)
+            if role is ServerRole.DECODE and self._decode_affinity_max_slack is not None:
+                pool = self._pool(role)
+                candidates = pool.servers.keys() - pool.tainted
+                if len(candidates) > 1:
+                    min_reqs = min(pool.servers[k].active_requests for k in candidates)
+                    if pool.servers[key].active_requests > min_reqs + self._decode_affinity_max_slack:
+                        key = self._pop_valid(role)
+            logger.debug("%s affinity key=%s backend=%s", role.value.capitalize(), affinity_key[:16], key)
         else:
             key = self._pop_valid(role)
         entry = self._pool(role).servers[key]
         if active_tokens:
             entry.active_tokens += load
+            entry.active_requests += 1
         if kv_cache:
             entry.active_kv_cache += load
         self._push_heap(role, key)
@@ -558,6 +624,7 @@ class SharedProxyScheduler:
         entry = self._pool(role).servers[key]
         if active_tokens:
             entry.active_tokens -= load
+            entry.active_requests = max(0, entry.active_requests - 1)
         if kv_cache:
             entry.active_kv_cache = max(0.0, entry.active_kv_cache - load)
         self._push_heap(role, key)
@@ -574,9 +641,9 @@ class SharedProxyScheduler:
         with self._lock:
             return self._pick_server(ServerRole.PREFILL, load, kv_cache=True, affinity_key=affinity_key)
 
-    def pick_decoder(self, load: float) -> dict[str, Any]:
+    def pick_decoder(self, load: float, affinity_key: str | None = None) -> dict[str, Any]:
         with self._lock:
-            return self._pick_server(ServerRole.DECODE, load, active_tokens=True)
+            return self._pick_server(ServerRole.DECODE, load, active_tokens=True, affinity_key=affinity_key)
 
     def release_prefill_kv(self, key: str, load: float) -> None:
         with self._lock:
@@ -654,6 +721,7 @@ class SharedProxyScheduler:
             removed = False
             for key in keys:
                 removed = pool.servers.pop(key, None) is not None or removed
+                self._drop_affinity_endpoint(pool, key)
                 self.waiting_nodes.pop(key, None)
             pool.tainted.difference_update(keys)
             if removed:
@@ -672,6 +740,7 @@ class SharedProxyScheduler:
                 keys = list(pool.tainted)
                 for key in keys:
                     pool.servers.pop(key, None)
+                    self._drop_affinity_endpoint(pool, key)
                 pool.tainted.clear()
                 self._reset_heap(role, bump_seq=True)
                 self.log_status(f"Remove {role.value} instances after drain: {keys}.")
@@ -831,7 +900,41 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--enable-prefill-affinity",
         action="store_true",
-        help="Route conversations to stable prefill endpoints to reuse prefix cache; decode remains load balanced.",
+        help="Route conversations to stable prefill endpoints to reuse prefix cache.",
+    )
+    parser.add_argument(
+        "--enable-decode-affinity",
+        action="store_true",
+        help=(
+            "Route conversations to stable decode endpoints to reuse decode-side prefix cache "
+            "and reduce KV transfer traffic in dual-APC deployments."
+        ),
+    )
+    parser.add_argument(
+        "--affinity-strategy",
+        type=str,
+        default="rendezvous",
+        choices=["rendezvous", "balanced"],
+        help=(
+            "Endpoint placement strategy for session affinity: stateless 'rendezvous' hashing "
+            "(default) or 'balanced' least-populated LRU placement to avoid hash-bucket skew."
+        ),
+    )
+    parser.add_argument(
+        "--affinity-max-entries",
+        type=int,
+        default=4096,
+        help="Maximum cached conversation affinity keys per role pool when --affinity-strategy=balanced.",
+    )
+    parser.add_argument(
+        "--decode-affinity-max-slack",
+        type=int,
+        default=None,
+        help=(
+            "Optional bounded-load overflow slack (in active decode requests above the least-loaded "
+            "decode endpoint) for --enable-decode-affinity. Prevents hot-tenant decode tail collapse "
+            "under skewed traffic while keeping prefill affinity strict. Disabled (strict) by default."
+        ),
     )
     parser.add_argument("--max-retries", type=int, default=3, help="Maximum number of retries for HTTP requests")
     parser.add_argument(
@@ -892,7 +995,13 @@ def bootstrap_parent_process(args: argparse.Namespace) -> None:
     if args.workers <= 1:
         return
 
-    shared_scheduler = SharedProxyScheduler(args.prefiller_instances, args.decoder_instances)
+    shared_scheduler = SharedProxyScheduler(
+        args.prefiller_instances,
+        args.decoder_instances,
+        affinity_strategy=getattr(args, "affinity_strategy", "rendezvous"),
+        affinity_max_entries=getattr(args, "affinity_max_entries", 4096),
+        decode_affinity_max_slack=getattr(args, "decode_affinity_max_slack", None),
+    )
     NodeListener(shared_scheduler)
 
     authkey = os.urandom(16)
@@ -908,7 +1017,13 @@ def _ensure_scheduler(args) -> SharedProxyScheduler:
     global shared_scheduler
     if shared_scheduler is not None:
         return shared_scheduler
-    shared_scheduler = SharedProxyScheduler(args.prefiller_instances, args.decoder_instances)
+    shared_scheduler = SharedProxyScheduler(
+        args.prefiller_instances,
+        args.decoder_instances,
+        affinity_strategy=getattr(args, "affinity_strategy", "rendezvous"),
+        affinity_max_entries=getattr(args, "affinity_max_entries", 4096),
+        decode_affinity_max_slack=getattr(args, "decode_affinity_max_slack", None),
+    )
     NodeListener(shared_scheduler)
     return shared_scheduler
 
@@ -1113,8 +1228,11 @@ async def assign_instances(
     decoder_score = calculate_decode_score(request_length)
     request_id = req_data.get("request_id") or next_req_id()
     pick_prefill = "begin_request" if is_initial_request else "reserve_prefill_kv"
-    if args.enable_prefill_affinity:
-        prefiller = await runtime.schedule(pick_prefill, prefiller_score, conversation_affinity_key(req_data))
+    enable_prefill_affinity = bool(getattr(args, "enable_prefill_affinity", False))
+    enable_decode_affinity = bool(getattr(args, "enable_decode_affinity", False))
+    affinity_key = conversation_affinity_key(req_data) if (enable_prefill_affinity or enable_decode_affinity) else None
+    if enable_prefill_affinity and affinity_key is not None:
+        prefiller = await runtime.schedule(pick_prefill, prefiller_score, affinity_key)
     else:
         prefiller = await runtime.schedule(pick_prefill, prefiller_score)
     prefiller_key = prefiller["key"]
@@ -1140,7 +1258,10 @@ async def assign_instances(
 
     decoder_key = None
     try:
-        decoder = await runtime.schedule("pick_decoder", decoder_score)
+        if enable_decode_affinity and affinity_key is not None:
+            decoder = await runtime.schedule("pick_decoder", decoder_score, affinity_key)
+        else:
+            decoder = await runtime.schedule("pick_decoder", decoder_score)
         decoder_key = decoder["key"]
         prefiller_client = await runtime.get_client(ServerRole.PREFILL, prefiller_key)
         decoder_client = await runtime.get_client(ServerRole.DECODE, decoder_key)

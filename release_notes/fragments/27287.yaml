@@ -1,0 +1,10 @@
+pr: 27287
+entries:
+  - category: feature
+    text: >-
+      Add opt-in `--enable-decode-affinity`, `--affinity-strategy
+      {rendezvous,balanced}`, `--affinity-max-entries`, and
+      `--decode-affinity-max-slack` options to
+      `examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py`,
+      enabling decode-side prefix cache reuse, zero-skew LRU placement, and
+      asymmetric bounded-load decode overflow under skewed multi-tenant traffic.
