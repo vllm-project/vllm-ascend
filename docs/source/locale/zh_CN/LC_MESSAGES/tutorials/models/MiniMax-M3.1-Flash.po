@@ -1308,11 +1308,6 @@ msgstr ""
 "Docker](../../getting_started/installation.md#installation-prebuilt-image)。"
 
 msgid ""
-"Set the model path to the W4A8 checkpoint on each A3 host. The nightly tag "
-"tracks the 0.35 release candidate branch."
-msgstr "在每台 A3 主机上将模型路径设置为 W4A8 检查点。nightly 标签跟踪 0.35 候选发布分支。"
-
-msgid ""
 "Run the following on each 950DT products host. Set the model path to the "
 "W4A4 checkpoint."
 msgstr "在每台 Ascend 950DT系列产品主机上运行以下命令。将模型路径设置为 W4A4 检查点。"
@@ -2599,3 +2594,6 @@ msgstr ""
 "对于本次 1M 部署，在创建 Prefill 和 Decode 容器时，请在 4.1 节的 `docker run` 命令中添加 `--ulimit "
 "memlock=-1`。Decode 侧的 CPU 权重卸载需要锁定（pinned）的主机内存；如果 memlock 限制过低，可能会因 "
 "`aclrtMallocHostWithCfg 207001` 而失败。"
+
+msgid "Set the model path to the W4A8 checkpoint on each A3 host."
+msgstr "在每台 A3 主机上将模型路径设置为 W4A8 检查点。"
