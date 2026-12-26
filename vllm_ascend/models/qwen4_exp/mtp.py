@@ -20,20 +20,63 @@ from typing import Any
 
 import regex as re
 import torch
+import torch.distributed as dist
+import torch.nn.functional as F
 from vllm.config import VllmConfig
-from vllm.distributed import get_pp_group
+from vllm.distributed import get_pp_group, get_tp_group, tensor_model_parallel_all_gather
 from vllm.models.qwen4_exp.amd import mtp as upstream_mtp
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.config import iter_rope_parameters
+from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
+from vllm_ascend.ops.triton.qwen4_exp import mtp_sampling as _mtp_sampling  # noqa: F401
+from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 
 # Import the target wrapper first so the upstream decoder resolves Ascend QSA
 # and HyperConnection components before the MTP module is initialized.
-from .model import filter_skipped_qsa_scales
+from .model import _prepare_lm_head_nz, _try_fused_vocab_embedding, filter_skipped_qsa_scales
 from .recoverssm_config import QWEN4_MTP_ARCHITECTURES
 
 _MTP_LAYER_PREFIX = re.compile(r"^(?:model\.(?:language_model\.)?)?mtp\.layers\.(\d+)(?=\.)")
+
+
+def _mtp_entry_all_to_all_comm(recv_buf: torch.Tensor, send_buf: torch.Tensor) -> None:
+    dist.all_to_all_single(recv_buf, send_buf, group=get_tp_group().device_group)
+
+
+def _mtp_entry_all_to_all_impl(local_combined: torch.Tensor, tp_size: int) -> torch.Tensor:
+    num_tokens, hc_count, local_hidden = local_combined.shape
+    if num_tokens == 0:
+        return local_combined.new_empty((0, hc_count * tp_size * local_hidden))
+    # Graph replay can run the traced collective with an unaligned token count.
+    # Pad inside the custom op, matching the token layout of sp_shard.
+    sp_pad = (-num_tokens) % tp_size
+    if sp_pad:
+        local_combined = F.pad(local_combined, (0, 0, 0, 0, 0, sp_pad))
+    chunk = (num_tokens + sp_pad) // tp_size
+    send_buf = local_combined.contiguous().view(tp_size, chunk, hc_count, local_hidden)
+    recv_buf = torch.empty_like(send_buf)
+    _mtp_entry_all_to_all_comm(recv_buf, send_buf)
+    return recv_buf.permute(1, 2, 0, 3).reshape(chunk, hc_count * tp_size * local_hidden)
+
+
+def _mtp_entry_all_to_all_fake(local_combined: torch.Tensor, tp_size: int) -> torch.Tensor:
+    num_tokens, hc_count, local_hidden = local_combined.shape
+    return torch.empty(
+        ((num_tokens + tp_size - 1) // tp_size, hc_count * tp_size * local_hidden),
+        dtype=local_combined.dtype,
+        device=local_combined.device,
+    )
+
+
+direct_register_custom_op(
+    op_name="ascend_qwen4_exp_mtp_entry_all_to_all",
+    op_func=_mtp_entry_all_to_all_impl,
+    fake_impl=_mtp_entry_all_to_all_fake,
+    mutates_args=[],
+)
 
 
 def _align_qwen4_exp_mtp_position_cache(vllm_config: VllmConfig) -> None:
@@ -168,6 +211,53 @@ upstream_mtp._make_draft_vllm_config = _make_draft_vllm_config
 class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor):
     """Qwen4Exp predictor adapted to Ascend's local PP drafter layout."""
 
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
+        # Direct quant_method.apply bypasses LoRA linear wrappers.
+        self._fuse_mtp_entry = vllm_config.lora_config is None
+
+    def _can_fuse_entry_projections(self) -> bool:
+        if not self._fuse_mtp_entry:
+            return False
+        tp_size = getattr(self.fc_embedding, "tp_size", 1)
+        return tp_size > 1 and all(
+            getattr(layer, "tp_size", 1) == tp_size
+            and getattr(layer, "gather_output", False)
+            and getattr(layer, "bias", None) is None
+            and getattr(layer, "custom_op", None) is None
+            and getattr(layer, "quant_method", None) is not None
+            for layer in (self.fc_embedding, self.fc_hidden)
+        )
+
+    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        if self._fuse_mtp_entry:
+            output = _try_fused_vocab_embedding(self.embed_tokens, input_ids)
+            if output is not None:
+                return output
+        return super().embed_input_ids(input_ids)
+
+    def _forward_entry_projections(self, inputs_embeds: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Project full-token inputs and return the layout required by the HC layer."""
+        fused = self._can_fuse_entry_projections()
+        num_tokens = hidden_states.shape[0]
+        inputs_embeds = self.pre_fc_norm_embedding(inputs_embeds)
+        hidden_states = self.pre_fc_norm_hidden(hidden_states.reshape(num_tokens, self.hc_count * self.hidden_size))
+        hidden_states = hidden_states.reshape(-1, self.hidden_size)
+        if fused:
+            # Add matching columns on each rank before communicating the result.
+            emb = self.fc_embedding.quant_method.apply(self.fc_embedding, inputs_embeds, bias=None)
+            hidden = self.fc_hidden.quant_method.apply(self.fc_hidden, hidden_states, bias=None)
+        else:
+            emb = self.fc_embedding(inputs_embeds)
+            hidden = self.fc_hidden(hidden_states)
+        combined = emb.unsqueeze(1) + hidden.view(num_tokens, self.hc_count, emb.shape[-1])
+        if fused:
+            if self.use_hc_sequence_parallel and getattr(get_tp_group(), "device_group", None) is not None:
+                return torch.ops.vllm.ascend_qwen4_exp_mtp_entry_all_to_all(combined, self.fc_embedding.tp_size)
+            combined = tensor_model_parallel_all_gather(combined, dim=-1)
+        hidden_states = combined.flatten(-2)
+        return sp_shard(hidden_states) if self.use_hc_sequence_parallel else hidden_states
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return super().load_weights(filter_skipped_qsa_scales(self.layers, weights))
 
@@ -180,7 +270,6 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
         inputs_embeds: torch.Tensor | None = None,
         spec_step_idx: int = 0,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | IntermediateTensors:
-        hc_count = self.hc_count
         hidden_size = self.hidden_size
         # The draft is text-only; M-RoPE rows are identical for text tokens.
         if positions.ndim > 1:
@@ -195,26 +284,14 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
             if inputs_embeds is None:
                 assert input_ids is not None
                 inputs_embeds = self.embed_input_ids(input_ids)
-            inputs_embeds = self.pre_fc_norm_embedding(inputs_embeds)
-            inputs_embeds = self.fc_embedding(inputs_embeds)
-
-            num_tokens = hidden_states.shape[0]
-            hidden_states = hidden_states.view(num_tokens, hc_count, hidden_size)
-            hidden_states = self.pre_fc_norm_hidden(hidden_states.flatten(-2)).view(num_tokens, hc_count, hidden_size)
-            hidden_states = self.fc_hidden(hidden_states.reshape(-1, hidden_size)).view(
-                num_tokens, hc_count, hidden_size
-            )
-            hidden_states = inputs_embeds.unsqueeze(-2) + hidden_states
-            hidden_states = hidden_states.flatten(-2)
+            hidden_states = self._forward_entry_projections(inputs_embeds, hidden_states)
         else:
             hidden_states = intermediate_tensors["hidden_states"]
+            if self.use_hc_sequence_parallel:
+                hidden_states = sp_shard(hidden_states)
 
         current_step_idx = spec_step_idx % self.num_mtp_layers
         layer = self.layers[current_step_idx]
-        # Match the upstream transport contract: the drafter boundary is
-        # full-token, and HC SP owns the local shard independently of MoE SP.
-        if self.use_hc_sequence_parallel:
-            hidden_states = sp_shard(hidden_states)
         hidden_states, block_output, injection = layer(
             hidden_states=hidden_states,
             prev_block_output=None,
@@ -268,12 +345,49 @@ class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
                 )
         return super().load_weights(weights)
 
+    @property
+    def prefers_local_argmax_reduction(self) -> bool:
+        return getattr(self.lm_head, "parallel_mode", None) is VocabParallelMode.STANDARD
+
+    def get_top_tokens(self, hidden_states: torch.Tensor, spec_step_idx: int = 0) -> torch.Tensor:
+        """Greedy Qwen draft token IDs using the standard TP vocabulary shards."""
+        del spec_step_idx
+        if not self.prefers_local_argmax_reduction:
+            logits = self.compute_logits(hidden_states)
+            assert logits is not None
+            return greedy_argmax(logits)
+        lm_head = self.lm_head
+        processor = self.logits_processor
+        if processor.scale <= 0:
+            raise ValueError("Local argmax requires positive logit scaling")
+        rows = hidden_states.shape[0]
+        if rows == 0:
+            return torch.empty((0,), dtype=torch.int64, device=hidden_states.device)
+
+        logits = processor(lm_head, hidden_states, skip_gather=True)
+        assert logits is not None
+        processor._mask_outside_vocab(logits, lm_head)
+
+        # Match the full-vocabulary draft sampler before discarding any local candidates.
+        local_max_indices = greedy_argmax(logits)
+        vocab_start = int(lm_head.shard_indices.org_vocab_start_index)
+        tp_size = int(lm_head.tp_size)
+        if tp_size <= 1:
+            return local_max_indices + vocab_start
+
+        local_pair = torch.ops.vllm.ascend_pack_local_argmax_pair(logits, local_max_indices, vocab_start)
+        gathered = get_tp_group().all_gather(local_pair, dim=0)
+        return torch.ops.vllm.ascend_reduce_tp_argmax_pairs(gathered, tp_size)
+
     def process_weights_after_loading(self) -> None:
+        # Keep entry projection weights in ND so both FP16 and BF16 use the
+        # baseline matmul path at decode shapes such as M=80.
         from .hc_fused import prepare_model_textgr_weights
 
         parent_hook = getattr(super(), "process_weights_after_loading", None)
         if parent_hook is not None:
             parent_hook()
+        _prepare_lm_head_nz(self)
         prepare_model_textgr_weights(self)
 
     def embed_input_ids(

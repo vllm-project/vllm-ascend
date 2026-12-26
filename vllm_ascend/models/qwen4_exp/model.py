@@ -19,17 +19,25 @@ from itertools import islice
 from typing import TYPE_CHECKING
 
 import torch
+from torch._higher_order_ops.effects import _EffectType, _register_effectful_op
 from typing_extensions import Self
 from vllm.config import VllmConfig
 from vllm.distributed import get_pcp_group, get_pp_group, get_tp_group
 from vllm.forward_context import get_forward_context
-from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from vllm.logger import logger
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    UnquantizedEmbeddingMethod,
+    VocabParallelEmbedding,
+)
 from vllm.model_executor.models.interfaces import EagleModelMixin, SupportsEagle3
 from vllm.model_executor.models.qwen3_vl import Qwen3VLDummyInputsBuilder
-from vllm.model_executor.models.utils import PPMissingLayer
+from vllm.model_executor.models.utils import PPMissingLayer, maybe_prefix
 from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
+from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -43,6 +51,7 @@ from vllm_ascend.models.qwen3_5_vl import (
     _AscendProcessorMixin,
     _AscendVLPreprocessMixin,
 )
+from vllm_ascend.ops.triton.qwen4_exp import mtp_embedding as _mtp_embedding  # noqa: F401
 from vllm_ascend.ops.triton.qwen4_exp.hc import (
     grouped_gemma_rmsnorm,
     hc_combine,
@@ -50,7 +59,8 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import (
     hc_gate_mix,
     hc_silu,
 )
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, maybe_trans_nz, vllm_version_is
 
 from . import ple_embedding  # noqa: F401 - register the OOT host embedding before model construction
 from .hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
@@ -118,6 +128,107 @@ upstream_model.Qwen4ExpQSAAttention = AscendQwen4ExpQSAAttention
 upstream_model.GatedResidual = AscendTextGatedResidual
 
 
+def _record_mtp_hidden(sample: torch.Tensor, multi_hidden: torch.Tensor, layer_name: str) -> torch.Tensor:
+    """Write live rows outside the compiled graph to avoid a full-buffer slice_scatter."""
+    model = get_forward_context().no_compile_layers[layer_name]
+    buf = model._mtp_hidden_buffer
+    if buf is None:
+        raise RuntimeError(f"Qwen4Exp MTP hidden buffer {layer_name} is unavailable")
+    rows = multi_hidden.shape[0]
+    if rows > buf.shape[0]:
+        raise RuntimeError(f"Qwen4Exp MTP needs {rows} rows but the hidden buffer holds {buf.shape[0]}")
+    buf[:rows].copy_(multi_hidden)
+    # The op schema requires fresh storage even when a one-row slice is contiguous.
+    return sample.clone(memory_format=torch.contiguous_format)
+
+
+def _record_mtp_hidden_fake(sample: torch.Tensor, multi_hidden: torch.Tensor, layer_name: str) -> torch.Tensor:
+    return torch.empty_like(sample, memory_format=torch.contiguous_format)
+
+
+direct_register_custom_op(
+    op_name="qwen4_exp_record_mtp_hidden",
+    op_func=_record_mtp_hidden,
+    fake_impl=_record_mtp_hidden_fake,
+    mutates_args=[],
+)
+# The drafter reads the model-owned buffer after the target graph completes.
+_register_effectful_op(torch.ops.vllm.qwen4_exp_record_mtp_hidden.default, _EffectType.ORDERED)
+
+
+def _try_fused_vocab_embedding(embed: torch.nn.Module | None, input_ids: torch.Tensor) -> torch.Tensor | None:
+    """Fuse the target and draft lookups only for plain, standard TP vocabulary shards."""
+    shard = getattr(embed, "shard_indices", None)
+    group = getattr(embed, "output_reduce_group", None)
+    weight = getattr(embed, "weight", None)
+    if (
+        getattr(embed, "parallel_mode", None) is not VocabParallelMode.STANDARD
+        or getattr(embed, "token_exchange_group", None) is not None
+        or getattr(embed, "tp_size", 1) <= 1
+        or shard is None
+        or shard.added_vocab_start_index != shard.added_vocab_end_index
+        or not isinstance(getattr(embed, "quant_method", None), UnquantizedEmbeddingMethod)
+        or group is None
+        or getattr(group, "world_size", 1) <= 1
+        or not isinstance(weight, torch.Tensor)
+        or weight.ndim != 2
+    ):
+        return None
+    local = torch.ops.vllm.ascend_qwen4_exp_vocab_parallel_embedding(
+        input_ids, weight, int(shard.org_vocab_start_index), int(shard.org_vocab_end_index)
+    )
+    return torch.ops.vllm.all_reduce(local, group.unique_name)
+
+
+def _prepare_lm_head_nz(model: torch.nn.Module) -> bool:
+    """Convert untied unquantized BF16/FP16 ParallelLMHead weight in-place to FRACTAL_NZ."""
+    config = getattr(model, "config", None)
+    text_cfg = getattr(config, "text_config", config)
+    if bool(getattr(config, "tie_word_embeddings", False)) or bool(getattr(text_cfg, "tie_word_embeddings", False)):
+        return False
+    lm_head = getattr(model, "lm_head", None)
+    inner_model = getattr(model, "model", None)
+    embed_tokens = getattr(inner_model, "embed_tokens", None)
+    if not isinstance(lm_head, ParallelLMHead):
+        return False
+    if lm_head is embed_tokens:
+        return False
+    quant_method = getattr(lm_head, "quant_method", None)
+    if not isinstance(quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)):
+        return False
+    weight = getattr(lm_head, "weight", None)
+    if (
+        not isinstance(weight, torch.Tensor)
+        or weight.device.type != "npu"
+        or weight.dtype not in (torch.bfloat16, torch.float16)
+        or weight.ndim != 2
+        or any(dim <= 0 or dim % 16 != 0 for dim in weight.shape)
+    ):
+        return False
+    embed_weight = getattr(embed_tokens, "weight", None)
+    if (
+        isinstance(embed_weight, torch.Tensor)
+        and embed_weight.numel() > 0
+        and embed_weight.untyped_storage().data_ptr() == weight.untyped_storage().data_ptr()
+    ):
+        return False
+
+    import torch_npu
+
+    if torch_npu.get_npu_format(weight.data) == ACL_FORMAT_FRACTAL_NZ:
+        return False
+    try:
+        nz_weight = maybe_trans_nz(weight.detach().contiguous())
+    except RuntimeError as exc:
+        logger.warning_once("Qwen4Exp lm_head FRACTAL_NZ conversion skipped: %s", exc)
+        return False
+    if torch_npu.get_npu_format(nz_weight) != ACL_FORMAT_FRACTAL_NZ:
+        return False
+    # Keep the parameter identity and any weight-loader attributes.
+    weight.data = nz_weight
+    return True
+
+
 # TODO(qwen4_exp): Remove this wrapper and the upstream_model.VocabParallelEmbedding
 # binding once all supported vLLM versions pass the embed_tokens prefix in Qwen4Exp.
 def _build_token_embedding(*args, **kwargs) -> VocabParallelEmbedding:
@@ -163,6 +274,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
     """Qwen4Exp backbone with Ascend graph and DFlash2 auxiliary outputs."""
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        self._fuse_vocab_embedding = vllm_config.lora_config is None
         parallel = vllm_config.parallel_config
         use_pcp = parallel.prefill_context_parallel_size > 1
         head_parallel_group = None
@@ -194,6 +306,14 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             if hasattr(layer, "linear_attn"):
                 layer.linear_attn.use_contiguous_conv_indices = True
                 layer.linear_attn.use_packed_gdn = True
+        self._mtp_buffer_name: str | None = None
+        if getattr(self, "_mtp_hidden_buffer", None) is not None:
+            name = maybe_prefix(prefix, "mtp_hidden_buffer")
+            context = vllm_config.compilation_config.static_forward_context
+            if name in context:
+                raise ValueError(f"Duplicate MTP hidden buffer: {name}")
+            context[name] = self
+            self._mtp_buffer_name = name
         if use_pcp:
             from vllm_ascend.attention.gdn import shard_gdn_heads_over_pcp
 
@@ -217,6 +337,13 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         if parent_hook is not None:
             parent_hook()
         prepare_model_textgr_weights(self)
+
+    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        if self._fuse_vocab_embedding:
+            output = _try_fused_vocab_embedding(self.embed_tokens, input_ids)
+            if output is not None:
+                return output
+        return super().embed_input_ids(input_ids)
 
     def _apply(self, fn: "Callable[[Tensor], Tensor]", recurse: bool = True) -> Self:
         if not recurse or not self._share_qsa_topk_buffers:
@@ -253,7 +380,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
-        """Use the local DFlash2 capture loop only on vLLM 0.35.0."""
+        """Use the local HC loop for fast MTP writes or DFlash2 on vLLM 0.35.0."""
         pp_group = get_pp_group()
         if not pp_group.is_first_rank and self.use_hc_sequence_parallel and intermediate_tensors is not None:
             hidden_states = intermediate_tensors["hidden_states"]
@@ -262,9 +389,14 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                     {**intermediate_tensors.tensors, "hidden_states": sp_shard(hidden_states)}
                 )
 
-        if self.aux_hidden_state_layers and vllm_version_is("0.35.0"):
-            # Main selects hc_mean or hc_mix and handles DeepStack in its own loop.
-            output = self._forward_with_dflash2_aux(
+        if self.aux_hidden_state_layers:
+            # Newer vLLM selects hc_mean or hc_mix and handles DeepStack in its own loop.
+            use_local_hc = vllm_version_is("0.35.0")
+        else:
+            use_local_hc = self._mtp_buffer_name is not None
+
+        if use_local_hc:
+            output = self._forward_with_hc_outputs(
                 input_ids,
                 positions,
                 intermediate_tensors=intermediate_tensors,
@@ -286,7 +418,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             output = IntermediateTensors({**output.tensors, "hidden_states": hidden_states[: positions.shape[-1]]})
         return output
 
-    def _forward_with_dflash2_aux(
+    def _forward_with_hc_outputs(
         self,
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,
@@ -295,6 +427,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         query_start_loc: torch.Tensor | None = None,
         ngram_context: torch.Tensor | None = None,
         deepstack_input_embeds: IntermediateTensors | None = None,
+        **_kwargs: object,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
@@ -390,8 +523,13 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                 aux_hidden_states = list(gathered[offset:])
             else:
                 sample_hidden_states = upstream_model.sp_all_gather(sample_hidden_states)[:full_num_tokens]
-            sample_hidden_states = sample_hidden_states.contiguous()
-        if self._mtp_hidden_buffer is not None:
+            if self._mtp_buffer_name is None:
+                sample_hidden_states = sample_hidden_states.contiguous()
+        if self._mtp_buffer_name is not None:
+            sample_hidden_states = torch.ops.vllm.qwen4_exp_record_mtp_hidden(
+                sample_hidden_states, multi_hidden, self._mtp_buffer_name
+            )
+        elif self._mtp_hidden_buffer is not None:
             num_tokens = multi_hidden.shape[0]
             self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
         if aux_hidden_states:
@@ -422,6 +560,7 @@ class AscendQwen4ExpForCausalLM(ExternalPLEWeightsMixin, upstream_model.Qwen4Exp
         if parent_hook is not None:
             parent_hook()
         prepare_model_textgr_weights(self)
+        _prepare_lm_head_nz(self)
 
     @classmethod
     def get_gdn_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
@@ -492,6 +631,9 @@ class AscendQwen4ExpForConditionalGeneration(
         if parent_hook is not None:
             parent_hook()
         prepare_model_textgr_weights(self)
+        language_model = getattr(self, "language_model", None)
+        if language_model is not None:
+            _prepare_lm_head_nz(language_model)
 
     @classmethod
     def get_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):

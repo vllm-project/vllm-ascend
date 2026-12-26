@@ -1,0 +1,6 @@
+pr: 27039
+entries:
+  - category: performance
+    text: >-
+      Qwen4Exp copies only active hidden states and reduces tensor-parallel
+      communication during greedy MTP decoding on Ascend.
