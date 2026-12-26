@@ -853,7 +853,7 @@ class GvaDataPlane(LayerwiseDataPlane):
         worker = self._worker
         assert request.load_spec is not None
         cached_tokens = request.load_spec.kvpool_cached_tokens
-        if not worker.layerwise_offload and not getattr(worker, "use_eagle", False):
+        if not getattr(worker, "use_eagle", False):
             cached_tokens = request.load_spec.pool_hit_tokens
         if (
             getattr(worker, "use_eagle", False)
@@ -883,17 +883,6 @@ class GvaDataPlane(LayerwiseDataPlane):
                 0 if worker.layerwise_offload else request.load_spec.vllm_cached_tokens // effective_block_size
             )
             cached_full_blocks = cached_tokens // effective_block_size
-            if (
-                worker.layerwise_offload
-                and not request.load_spec.layerwise_previous_step
-                and not getattr(worker, "use_eagle", False)
-            ):
-                # Restore the verified full page containing the adopted endpoint,
-                # without extending the recovery window to the raw pool hit.
-                cached_full_blocks = min(
-                    (cached_tokens + effective_block_size - 1) // effective_block_size,
-                    request.load_spec.pool_hit_tokens // effective_block_size,
-                )
             full_blocks = min(cached_full_blocks, len(group_block_hashes))
             get_saved_key = None
             partial_block_index = None
@@ -952,11 +941,6 @@ class GvaDataPlane(LayerwiseDataPlane):
                     full_len,
                 )
                 return None
-
-            if group_id in getattr(worker, "glm54_window_groups", ()):
-                if any(block_ids_by_group[i] <= 0 for i in candidates):
-                    logger.error("Missing GLM-5.4 window destination: req=%s group=%d", request.req_id, group_id)
-                    return None
 
             block_indices = [
                 block_idx

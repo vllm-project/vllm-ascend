@@ -1199,7 +1199,6 @@ def _setup_worker_and_scheduler(
             )
 
     _downgrade_swa_bounded_replay(vllm_config, ascend_config)
-    _setup_layerwise_offload_scheduler(vllm_config, ascend_config)
 
 
 def _set_pytorch_npu_alloc_env(vllm_config: VllmConfig) -> None:
@@ -1764,36 +1763,6 @@ def _setup_compile_backend(
             "are deprecated and planned for removal in the next vLLM Ascend release. "
             "See RFC #21081 for the removal plan at https://github.com/vllm-project/vllm-ascend/issues/21081"
         )
-
-
-def _setup_layerwise_offload_scheduler(vllm_config: VllmConfig, ascend_config) -> None:
-    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
-        get_layerwise_offload_config,
-    )
-
-    if get_layerwise_offload_config(getattr(vllm_config, "kv_transfer_config", None)) is None:
-        return
-    scheduler_config = vllm_config.scheduler_config
-    scheduler_cls = scheduler_config.scheduler_cls
-    # Never replace an explicitly selected strategy or the balance patch.
-    # Unsupported strategies are rejected only if the cache plan reuses layers.
-    if scheduler_cls is None and ascend_config.scheduler_config.enable_balance_scheduling:
-        return
-    defaults = {
-        "vllm.v1.core.sched.scheduler.Scheduler": "LayerwiseOffloadScheduler",
-        "vllm.v1.core.sched.async_scheduler.AsyncScheduler": "LayerwiseOffloadAsyncScheduler",
-    }
-    if scheduler_cls is None:
-        scheduler_cls = (
-            "vllm.v1.core.sched.async_scheduler.AsyncScheduler"
-            if scheduler_config.async_scheduling
-            else "vllm.v1.core.sched.scheduler.Scheduler"
-        )
-    if isinstance(scheduler_cls, str) and scheduler_cls in defaults:
-        scheduler_config.scheduler_cls = f"vllm_ascend.core.layerwise_offload_scheduler.{defaults[scheduler_cls]}"
-        return
-    # Keep user-selected strategies. Validate their recovery hook only when
-    # the resolved cache plan actually reuses layers, not merely from a flag.
 
 
 def _swa_bounded_replay_unsupported_mode(ascend_config) -> str | None:

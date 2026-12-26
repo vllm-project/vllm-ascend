@@ -30,6 +30,9 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeTransferMetadataGroups,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import MooncakeMetaserverClient
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+    get_layerwise_reuse_backing_bytes,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -96,9 +99,9 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
             return
         if type(start) is not int or not 0 <= start <= request.num_prompt_tokens:
             raise ValueError("Invalid Push retained Window start")
-        scheduler_cls = self.vllm_config.scheduler_config.get_scheduler_cls()
-        if getattr(scheduler_cls, "supports_layerwise_offload_prefix", False):
-            # The scheduler bounds both local reuse and pool recovery together.
+        if get_layerwise_reuse_backing_bytes(self.kv_cache_config) is not None:
+            # AscendStore caps the pool probe and local APC together. A request
+            # cap would disable the reads needed to restore displaced layers.
             return
         # Core's request cap bounds local reuse and suppresses external prefix
         # reads. Recompute from the safe endpoint without selecting a different

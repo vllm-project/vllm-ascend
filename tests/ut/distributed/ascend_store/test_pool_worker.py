@@ -49,6 +49,7 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
     get_group_layout,
 )
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import (
     AscendStoreConnector,
     create_kv_pool_scheduler,
@@ -95,6 +96,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     StoreLookupResult,
     block_hash_to_str,
 )
+from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 
 
 class TestSharedPoolConnector(unittest.TestCase):
@@ -325,9 +327,6 @@ def make_worker(
         config.model_config.get_total_num_hidden_layers.return_value = sum(pp_partition)
     if pp_partition is not None or (use_layerwise and dcp_size > 1):
         config.parallel_config.cp_kv_cache_interleave_size = 1
-        config.load_config = None
-        config.model_config.revision = None
-        config.model_config.code_revision = None
         config.model_config.compute_hash.return_value = "test-model-config"
         config.cache_config.compute_hash.return_value = "test-cache-config"
         # Exercise main's native hash protocol while retaining the release
@@ -691,6 +690,31 @@ class TestPCPPoolWorker(unittest.TestCase):
                     self.assertEqual((worker.pp_layer_offset, worker.pp_layer_end), (start, end))
                     self.assertEqual(worker.num_layers, end - start)
                     self.assertEqual(worker.total_layers, 78)
+
+    def test_glm54_dcp_shards_main_but_replicates_window(self):
+        common = dict(block_size=128, num_kv_heads=1, head_size=2, dtype=torch.bfloat16)
+        main = AscendMLAAttentionSpec(**common, dcp_sharded=True)
+        window = Glm54WindowCacheSpec(
+            **common, kv_lora_rank=1, qk_rope_head_dim=1, sliding_window=128, dcp_sharded=False
+        )
+        groups = [KVCacheGroupSpec(["model.layers.0.attn"], main), KVCacheGroupSpec(["model.layers.1.window"], window)]
+        worker = make_worker(
+            self,
+            use_layerwise=True,
+            use_mla=True,
+            tp_size=8,
+            tp_rank=1,
+            dcp_size=8,
+            dcp_rank=1,
+            cache_block_size=128,
+            kv_cache_config=SimpleNamespace(num_blocks=32, kv_cache_groups=groups),
+            extra_config={"backend": "memcache"},
+        )
+
+        # Rank 1 writes its Main shard, but not another copy of the Window.
+        self.assertEqual(worker.grouped_block_size, [1024, 128])
+        self.assertTrue(worker._is_layerwise_save_owner(0))
+        self.assertFalse(worker._is_layerwise_save_owner(1))
 
     def test_pcp_allows_tp_replicas_but_keeps_dcp_save_leaders(self):
         for dcp_size, tp_rank, expected in ((1, 3, True), (2, 0, False), (2, 1, True), (2, 3, False)):
@@ -4359,31 +4383,6 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         self.assertEqual((load_range.start_block, load_range.end_block), (0, 1))
         self.assertIsNone(load_range.partial_block_index)
         self.assertEqual(worker.layer_save_tasks[1], [])
-
-    def test_initial_offload_reads_only_pages_covering_the_adopted_endpoint(self):
-        for endpoint, pool_hit, expected_blocks in ((0, 64, 0), (15, 16, 1), (16, 64, 1), (31, 64, 2)):
-            with self.subTest(endpoint=endpoint, pool_hit=pool_hit):
-                worker = self._make_gva_worker()
-                worker._reused_layers_by_group = {0: {1}}
-                worker._compute_reachable_load_masks = MagicMock(return_value=None)
-                info = SimpleNamespace(size=lambda: 64, gva_list=lambda: [201])
-                worker.m_store.batch_get_key_info.side_effect = lambda keys, info=info, **kwargs: [info] * len(keys)
-                worker.m_store.batch_add_lease.side_effect = lambda keys, ttl: [0] * len(keys)
-                request = self._make_multi_block_gva_request(["h0", "h1", "h2", "h3"])
-                request.load_spec = LoadSpec(0, endpoint, True, kvpool_store_skip_tokens=pool_hit)
-
-                worker._data_plane._prepare_load_gvas([request])
-                worker._process_load_for_layer_batch([request], 1)
-
-                worker._compute_reachable_load_masks.assert_called_once_with(request, endpoint)
-                if expected_blocks:
-                    self.assertEqual(len(request.transfer.load_keys), expected_blocks)
-                    load_range = worker.layer_load_tasks[1][0].block_ranges[0]
-                    self.assertEqual((load_range.start_block, load_range.end_block), (0, expected_blocks))
-                    self.assertIsNone(load_range.partial_block_index)
-                else:
-                    worker.m_store.batch_get_key_info.assert_not_called()
-                    self.assertEqual(worker.layer_load_tasks[1], [])
 
     def test_partial_prefill_is_saved_and_loaded_for_reused_layer(self):
         worker = make_worker(self, extra_config={"backend": "memcache"}, use_layerwise=True)

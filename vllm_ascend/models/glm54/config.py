@@ -10,7 +10,6 @@ from vllm.model_executor.models.config import VerifyAndUpdateConfig
 from vllm.transformers_utils.model_arch_config_convertor import ModelArchConfigConvertorBase
 
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
-from vllm_ascend.distributed.kv_transfer.utils.utils import ASCEND_STORE_CONNECTORS
 from vllm_ascend.models.glm54.layout import Glm54Layout, expand_glm54_config, map_quantization_layers
 
 GLM54_INDEX_TOPK = 2048
@@ -216,23 +215,13 @@ class Glm54ModelConfig(VerifyAndUpdateConfig):
         validate_glm54_config(vllm_config)
 
 
-def _validate_glm54_transfer(vllm_config, transfer):
-    connector = getattr(transfer, "kv_connector", None)
-    extra = getattr(transfer, "kv_connector_extra_config", None) or {}
-    if connector == "MultiConnector":
-        # Match upstream MultiConnector: each child has its own role and defaults.
-        for child in extra.get("connectors", []):
-            if child.get("kv_connector") in (*ASCEND_STORE_CONNECTORS, "MooncakePullConnector", "MooncakeConnectorV2"):
-                _validate_glm54_transfer(vllm_config, KVTransferConfig(**child))
+def _validate_glm54_transfer(transfer: KVTransferConfig) -> None:
+    connector = transfer.kv_connector
+    if connector in ("MultiConnector", "AscendStoreConnector", "MooncakeConnectorStoreV1"):
         return
-    if connector in ASCEND_STORE_CONNECTORS:
-        return
-    if connector not in ("MooncakePullConnector", "MooncakeConnectorV2"):
+    if connector not in ("MooncakeConnectorV2", "MooncakePullConnector"):
         raise ValueError("GLM-5.4 PD requires MooncakePullConnector or MooncakeConnectorV2")
-    cache_dtype = vllm_config.cache_config.cache_dtype
-    if cache_dtype not in ("auto", "bfloat16", "fp8", "int8"):
-        raise ValueError("GLM-5.4 PD supports BF16, FP8 and INT8 KV cache")
-    if bool(getattr(transfer, "is_kv_producer", False)) == bool(getattr(transfer, "is_kv_consumer", False)):
+    if transfer.is_kv_producer == transfer.is_kv_consumer:
         raise ValueError("GLM-5.4 PD requires exactly one KV transfer role")
 
 
@@ -264,7 +253,7 @@ def validate_glm54_config(vllm_config):
     if vllm_config.speculative_config is not None:
         raise ValueError("GLM-5.4 text generation does not support speculative decoding")
     if vllm_config.kv_transfer_config is not None:
-        _validate_glm54_transfer(vllm_config, vllm_config.kv_transfer_config)
+        _validate_glm54_transfer(vllm_config.kv_transfer_config)
     if getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None:
         raise ValueError("GLM-5.4 text generation does not support HiSparse")
     if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:

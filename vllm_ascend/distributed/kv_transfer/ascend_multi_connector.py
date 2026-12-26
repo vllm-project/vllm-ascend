@@ -18,8 +18,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout im
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     get_layerwise_reuse_layout,
 )
-from vllm_ascend.distributed.kv_transfer.utils.utils import ASCEND_STORE_CONNECTORS
-from vllm_ascend.models.glm54.cache_config import glm54_pd_child_index, is_glm54_model
 from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
@@ -134,11 +132,6 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         assert transfer is not None
         children = transfer.kv_connector_extra_config.get("connectors", ())
         names = {child.get("kv_connector") for child in children}
-        self._glm54_pd_reader_index: int | None = None
-        if is_glm54_model(vllm_config) and names.intersection(ASCEND_STORE_CONNECTORS):
-            pd_index = glm54_pd_child_index(children)
-            if pd_index is not None and children[pd_index].get("kv_role") == "kv_consumer":
-                self._glm54_pd_reader_index = pd_index
         colocated_pair = {"HiSparseConnector", "AscendStoreConnector"}
         if "HiSparseConnector" in names and "MooncakeConnectorStoreV1" in names:
             raise ValueError("Use AscendStoreConnector when combining the pool with HiSparseConnector.")
@@ -432,9 +425,6 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
                 if plan.is_async:
                     self._async_load_connectors_to_send[req_id] = plan.connector_indices
                 assignments = {a.connector_index: a for a in plan.assignments}
-                # Prefix truncation may switch to the fallback reader. Only
-                # discard offload pages after the final assignments are known.
-                self._discard_unselected_prefix_loads(request, plan.connector_indices)
         else:
             chosen_connector = self._requests_to_connector.get(req_id, -1)
 
@@ -488,14 +478,6 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         if getattr(self, "_requires_full_dspark_prompt", False):
             return 0, False
         provider_index = getattr(self, "_dspark_prefix_provider_index", None)
-        pd_reader = getattr(self, "_glm54_pd_reader_index", None)
-        if pd_reader is not None and (request.kv_transfer_params or {}).get("do_remote_prefill"):
-            # A D handoff must acknowledge the producer even on a local full hit.
-            # Looking up Memcache here can also leave a second, loadable window plan.
-            self._requests_to_connector.pop(request.request_id, None)
-            if not vllm_version_is("0.35.0") and self._range_load:
-                self._load_plans.pop(request.request_id, None)
-            provider_index = pd_reader
         if provider_index is not None:
             tokens, load_async = self._connectors[provider_index].get_num_new_matched_tokens(
                 request, num_computed_tokens
@@ -519,41 +501,7 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
                 return tokens, load_async
             break
 
-        result = super().get_num_new_matched_tokens(request, num_computed_tokens)
-        if result[0] is not None and result[0] > 0 and (vllm_version_is("0.35.0") or not self._range_load):
-            chosen = self._requests_to_connector.get(request.request_id, -1)
-            self._discard_unselected_prefix_loads(request, (chosen,))
-        return result
-
-    def _discard_unselected_prefix_loads(self, request: "Request", readers: tuple[int, ...]) -> None:
-        for index, connector in enumerate(self._connectors):
-            discard = getattr(type(connector), "discard_initial_prefix_load", None)
-            if index not in readers and discard is not None:
-                discard(connector, request)
-
-    def get_local_cache_hit_limit(self, request: "Request", max_cache_hit_length: int | None = None) -> int | None:
-        """Honor existing PD/recompute routing before probing an offload pool."""
-        if getattr(self, "_requires_full_dspark_prompt", False):
-            return None
-        provider = getattr(self, "_dspark_prefix_provider_index", None)
-        pd_reader = getattr(self, "_glm54_pd_reader_index", None)
-        if pd_reader is not None and (request.kv_transfer_params or {}).get("do_remote_prefill"):
-            provider = pd_reader
-        if provider is not None:
-            children = [self._connectors[provider]]
-        else:
-            for connector in self._connectors:
-                has_preempted = getattr(connector, "has_preempted_request", None)
-                if has_preempted is not None and has_preempted(request.request_id):
-                    return None
-            children = self._connectors
-        limits = []
-        for connector in children:
-            prepare = getattr(type(connector), "get_local_cache_hit_limit", None)
-            limit = prepare(connector, request, max_cache_hit_length) if prepare is not None else None
-            if limit is not None:
-                limits.append(limit)
-        return min(limits) if limits else None
+        return super().get_num_new_matched_tokens(request, num_computed_tokens)
 
     def update_state_before_preempt(
         self,

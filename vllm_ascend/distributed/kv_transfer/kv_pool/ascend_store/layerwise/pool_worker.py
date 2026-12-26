@@ -94,7 +94,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     get_block_hashes,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import BaseKVPoolWorker
-from vllm_ascend.models.glm54.cache_config import is_glm54_cache_groups
 
 if TYPE_CHECKING:
     from .planes.block_key_offload import BlockKeySnapshot
@@ -108,7 +107,6 @@ _FIRST_MERGED_GET_LAYER = 2
 
 
 class LayerwiseKVPoolWorker(BaseKVPoolWorker):
-    glm54_window_groups: frozenset[int] = frozenset()
     pcp_size: int = 1
 
     def __init__(
@@ -552,12 +550,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             self.layer_save_tasks = [[] for _ in range(self.num_layers)]
         if self._transfer_threads_started:
             return
-        if self.kv_cache_config is not None:
-            self.glm54_window_groups = frozenset(
-                group_id
-                for group_id, group in enumerate(self.kv_cache_config.kv_cache_groups)
-                if is_glm54_cache_groups([group])
-            )
         self.layer_load_finished_events = [threading.Event() for i in range(self.num_layers)]
         self.layer_save_finished_events = [threading.Event() for i in range(self.num_layers)]
         self.sync_save_events = [torch.npu.Event() for i in range(self.num_layers)]
@@ -1510,7 +1502,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             if request.load_spec is None or not request.load_spec.can_load:
                 continue
             cached_tokens = request.load_spec.kvpool_cached_tokens
-            if not self.layerwise_offload and not getattr(self, "use_eagle", False):
+            if not getattr(self, "use_eagle", False):
                 cached_tokens = request.load_spec.pool_hit_tokens
             if (
                 getattr(self, "use_eagle", False)
@@ -1529,16 +1521,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             )
             load_start_block = request.load_spec.vllm_cached_tokens // block_size if not reuses_buffer else 0
             cached_full_blocks = cached_tokens // block_size
-            if (
-                self.layerwise_offload
-                and not request.load_spec.layerwise_previous_step
-                and not getattr(self, "use_eagle", False)
-            ):
-                # Restore the verified full page containing the adopted endpoint,
-                # without extending the recovery window to the raw pool hit.
-                cached_full_blocks = min(
-                    (cached_tokens + block_size - 1) // block_size, request.load_spec.pool_hit_tokens // block_size
-                )
             full_blocks = min(cached_full_blocks, len(group_block_hashes))
             partial_block_index = None
             if self.layerwise_offload and request.load_spec.layerwise_previous_step:
@@ -1805,19 +1787,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 for consumer in readers:
                     self.layer_load_tasks[consumer].extend(transfers)
 
-    def _mask_freed_glm54_window_blocks(self, request: ReqMeta) -> None:
-        block_ids = request.block_ids_by_group
-        masks = (
-            list(request.transfer.store_masks) if request.transfer.store_masks is not None else [None] * len(block_ids)
-        )
-        for group_id in self.glm54_window_groups:
-            selected = masks[group_id]
-            masks[group_id] = [
-                block_id > 0 and (selected is None or i >= len(selected) or selected[i])
-                for i, block_id in enumerate(block_ids[group_id])
-            ]
-        request.transfer.store_masks = tuple(masks)
-
     def process_layer_data(
         self,
         requests: list[ReqMeta],
@@ -1842,8 +1811,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             store_masks = [self._compute_reachable_store_masks(request) for request in requests]
         for request, masks in zip(requests, store_masks, strict=True):
             request.transfer.store_masks = masks
-            if self.glm54_window_groups and request.can_save:
-                self._mask_freed_glm54_window_blocks(request)
         if prefetch_first_layer:
             assert isinstance(self._data_plane, BlockKeyDataPlane)
             group_requests = self._data_plane.prepare_sessions(
@@ -2151,11 +2118,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 self.kv_recv_thread.raise_if_failed()
             elif self.external_slot_release_waiter is not None:
                 self.external_slot_release_waiter(self.current_layer)
-            if self.glm54_window_groups:
-                with self._invalid_block_ids_lock:
-                    restore_failed = bool(self._failed_requests or self._invalid_block_ids)
-                if restore_failed or self.kv_recv_thread.load_disabled.is_set():
-                    raise RuntimeError("GLM-5.4 cannot use a partially restored KV prefix")
             if getattr(self, "layerwise_offload", False) or getattr(self, "block_key_hybrid", False):
                 self._check_hybrid_load_errors()
         except Exception:

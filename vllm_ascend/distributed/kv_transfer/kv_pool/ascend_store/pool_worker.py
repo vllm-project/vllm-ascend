@@ -640,7 +640,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         keys = getattr(self, "layerwise_keys", None)
         if keys is not None and keys.uses_dcp_keys(group_id):
             return False
-        return self.put_step > 1 or (getattr(self, "use_mla", False) and self.tp_size == 1)
+        return self.put_step > 1
 
     def _global_group_alloc_size(self, group_id: int) -> int:
         return self._data_plane.group_object_layout(group_id)[0]
@@ -1166,15 +1166,6 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         if self.use_kvpp or group_id in self.sharded_mamba_group_ids:
             return 1
         align_state = group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]
-        if getattr(self, "use_layerwise_transfer", False) and group_id in getattr(self, "dcp_replicated_group_ids", ()):
-            return max(1, self.put_step) * pcp_size
-        keys = getattr(self, "layerwise_keys", None)
-        if getattr(self, "use_layerwise_transfer", False) and (
-            self._uses_shared_dcp_region(group_id) or (keys is not None and keys.uses_dcp_keys(group_id))
-        ):
-            # DCP reuses PCP/TP ranks. Only duplicates of the same shard
-            # may be folded out of the number of required writer reports.
-            return max(1, self.put_step * pcp_size // self.dcp_size)
         if self.dcp_size > 1:
             # Share the write-ownership mapping with the sending thread so
             # the quorum always matches who writes: rotation across DCP

@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import ANY, MagicMock, Mock, call
 
 import pytest
 import torch
 import torch_npu
 from torch import nn
 from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
-from vllm.config import CUDAGraphMode, KVTransferConfig
+from vllm.config import CUDAGraphMode
 from vllm.config.compilation import CompilationMode
 from vllm.distributed import parallel_state
 from vllm.forward_context import override_forward_context
@@ -18,6 +18,7 @@ from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
 from vllm_ascend.attention import indexer as indexer_module
 from vllm_ascend.attention import sfa_v1
+from vllm_ascend.attention import utils as attention_utils
 from vllm_ascend.attention.indexer import AscendSFAIndexerMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata
 from vllm_ascend.attention.utils import PreprocessType
@@ -145,71 +146,6 @@ def test_model_rejects_moe_sequence_parallelism_after_platform_setup():
         Glm54Model(vllm_config=value)
 
 
-@pytest.mark.parametrize("producer", [True, False])
-def test_glm54_int8_layerwise_pd_with_store(producer):
-    value = config()
-    role = "kv_producer" if producer else "kv_consumer"
-    value.kv_transfer_config = KVTransferConfig(
-        kv_connector="MultiConnector",
-        kv_role=role,
-        kv_connector_extra_config={
-            "connectors": [
-                {
-                    "kv_connector": "MooncakeConnectorV2",
-                    "kv_role": role,
-                    "kv_connector_extra_config": {"use_layerwise": True},
-                },
-                {
-                    "kv_connector": "AscendStoreConnector",
-                    "kv_role": role,
-                    "kv_connector_extra_config": {"backend": "memcache", "use_layerwise": producer},
-                },
-            ]
-        },
-    )
-    value.parallel_config.tensor_parallel_size = 1 if producer else 8
-    value.cache_config.cache_dtype = "int8"
-    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
-
-
-def test_glm54_accepts_layerwise_store():
-    value = config()
-    value.kv_transfer_config = SimpleNamespace(
-        kv_connector="AscendStoreConnector",
-        kv_role="kv_both",
-        kv_connector_extra_config={"backend": "memcache", "use_layerwise": True},
-    )
-    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
-
-
-@pytest.mark.parametrize(
-    ("pd_name", "pd_role"),
-    [
-        ("MooncakePullConnector", "kv_producer"),
-        ("MooncakeConnectorV2", "kv_consumer"),
-        ("MooncakeConnectorV2", "kv_both"),
-    ],
-)
-def test_glm54_multi_preserves_child_roles_and_pd_validation(pd_name, pd_role):
-    value = config()
-    children = [
-        {
-            "kv_connector": "AscendStoreConnector",
-            "kv_role": "kv_both",
-            "kv_connector_extra_config": {"backend": "memcache", "use_layerwise": True},
-        },
-        {"kv_connector": pd_name, "kv_role": pd_role},
-    ]
-    value.kv_transfer_config = SimpleNamespace(
-        kv_connector="MultiConnector", kv_role="kv_both", kv_connector_extra_config={"connectors": children}
-    )
-    if pd_role == "kv_both":
-        with pytest.raises(ValueError, match="exactly one KV transfer role"):
-            validate_glm54_config(value)
-    else:
-        assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
-
-
 @pytest.mark.parametrize("connector", ["MooncakePullConnector", "MooncakeConnectorV2"])
 @pytest.mark.parametrize("cache_dtype", ["auto", "bfloat16", "fp8", "int8"])
 @pytest.mark.parametrize(("producer", "consumer"), [(True, False), (False, True)])
@@ -223,7 +159,7 @@ def test_pd_accepts_mooncake_and_c8_cache_dtypes(connector, cache_dtype, produce
         is_kv_consumer=consumer,
     )
 
-    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+    assert validate_glm54_config(value) == Glm54Layout(2, 2, 2, 6)
 
 
 def test_pd_accepts_a5_fp8_layerwise_v2():
@@ -236,7 +172,7 @@ def test_pd_accepts_a5_fp8_layerwise_v2():
         is_kv_consumer=False,
     )
 
-    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+    assert validate_glm54_config(value) == Glm54Layout(2, 2, 2, 6)
 
 
 @pytest.mark.parametrize(("producer", "consumer"), [(True, True), (False, False)])
@@ -519,7 +455,9 @@ def test_loop_dispatch_uses_distinct_page_tables_and_combines_softmax_mass(monke
     saved = torch.tensor([[2, -1, 2, 5], [1, -1, -1, -1], [-1, -1, -1, -1]], dtype=torch.int32)
     impl.topk_indices_buffer = saved.clone()
     q = torch.ones(3, 1, 2)
-    impl._preprocess_window = Mock(return_value=(q, q))
+    events = Mock()
+    events.preprocess.return_value = q, q
+    impl._preprocess_window = events.preprocess
     impl._v_up_proj = lambda latent: latent.flatten(1)
     impl.o_proj = lambda hidden: (hidden, None)
 
@@ -551,8 +489,16 @@ def test_loop_dispatch_uses_distinct_page_tables_and_combines_softmax_mass(monke
     metadata = {source.layer_name: main, layer.mla_attn.layer_name: local}
     ctx = SimpleNamespace(no_compile_layers=context, attn_metadata=metadata, cudagraph_runtime_mode=CUDAGraphMode.NONE)
 
+    connector = SimpleNamespace(
+        has_connector_metadata=lambda: True, wait_for_layer_load=events.wait, save_kv_layer=events.save
+    )
+    monkeypatch.setattr(attention_utils, "has_kv_transfer_group", lambda: True)
+    monkeypatch.setattr(attention_utils, "is_v1_kv_transfer_group", lambda: True)
+    monkeypatch.setattr(attention_utils, "get_kv_transfer_group", lambda: connector)
+
     def attend(**kwargs):
         history = kwargs["key"] is source.kv_cache[0]
+        events.attend("main" if history else "window")
         assert kwargs["key"] is (source.kv_cache[0] if history else window[0])
         assert kwargs["block_table"] is (main if history else local).block_table
         assert kwargs["return_softmax_lse"] and kwargs["sparse_mode"] == 0
@@ -574,9 +520,18 @@ def test_loop_dispatch_uses_distinct_page_tables_and_combines_softmax_mass(monke
     hidden = torch.ones(4, 2)
     with override_forward_context(ctx):
         result = layer(local.positions, hidden)
+        local.num_actual_tokens = 0
+        torch.testing.assert_close(layer(local.positions, hidden), torch.zeros_like(hidden))
         ctx.attn_metadata = None
         torch.testing.assert_close(layer(local.positions, hidden), torch.zeros_like(hidden))
-    impl._preprocess_window.assert_called_once()
+    name = layer.mla_attn.layer_name
+    assert events.method_calls == [
+        call.wait(name),
+        call.preprocess(ANY, ANY, ANY),
+        call.attend("main"),
+        call.attend("window"),
+        call.save(name, list(window), metadata),
+    ]
     live, written_cache, written_metadata = impl._preprocess_window.call_args.args
     torch.testing.assert_close(live, hidden[:3])
     assert written_cache is window and written_metadata is local

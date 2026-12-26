@@ -37,6 +37,9 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_scheduler import MooncakePushConnectorScheduler
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import MooncakeMetaserverClient
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+    LAYERWISE_REUSE_BACKING_BYTES,
+)
 from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 
 
@@ -154,16 +157,13 @@ def query(thread, message):
 
 
 @pytest.mark.parametrize(
-    "start,uses_offload_scheduler,original,expected",
-    [(None, False, None, None), (0, False, None, 0), (16, False, 8, 8), (16, True, None, None)],
+    "start,shared_buffers,original,expected",
+    [(None, False, None, None), (0, False, None, 0), (16, False, 8, 8), (16, True, None, None), (16, True, 8, 8)],
 )
-def test_push_window_preserves_scheduler_choice_and_caps_native_requests(
-    scheduler, start, uses_offload_scheduler, original, expected
-):
+def test_push_window_caps_requests_unless_pool_bounds_local_reuse(scheduler, start, shared_buffers, original, expected):
     scheduler.need_truncate = False
-    scheduler.vllm_config.scheduler_config = SimpleNamespace(
-        get_scheduler_cls=lambda: SimpleNamespace(supports_layerwise_offload_prefix=uses_offload_scheduler),
-    )
+    extra = {LAYERWISE_REUSE_BACKING_BYTES: 4096} if shared_buffers else {}
+    scheduler.kv_cache_config = SimpleNamespace(kv_transfer_config=SimpleNamespace(kv_connector_extra_config=extra))
     request = SimpleNamespace(
         kv_transfer_params={"do_remote_decode": True, "retained_window_start": start},
         num_prompt_tokens=32,
