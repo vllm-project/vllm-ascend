@@ -1309,6 +1309,8 @@ class NPUWorker(GPUWorker):
                 and speculator_uses_target_hidden_states(speculative)
                 and any(config.manager_cls is SlidingWindowManager for config in configs.values())
             ):
+                # KVPP promotion must not mutate the runner's layer declarations.
+                configs = configs.copy()
                 unify_hybrid_kv_cache_specs(configs)
             if any(config.manager_cls is not FullAttentionManager for config in configs.values()):
                 raise ValueError("KVPP requires full-attention cache allocation.")
