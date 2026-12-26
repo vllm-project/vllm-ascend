@@ -3256,7 +3256,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         worker._layer_specs = {"mamba": spec}
         page = torch.zeros((6, 1, 1, spec.page_size_bytes), dtype=torch.int8)[::2]
         states = split_mamba_states(spec, page)
-        worker.vllm_config.compilation_config.static_forward_context = {"mamba": MagicMock(kv_cache=states)}
+        worker.vllm_config.compilation_config = MagicMock(static_forward_context={"mamba": MagicMock(kv_cache=states)})
         views = worker._transfer_views("mamba", page)
         self.assertEqual([v.data_ptr() for v in views], [v.data_ptr() for v in states])
         self.assertEqual([v.stride(0) * v.element_size() for v in views], [2 * spec.page_size_bytes] * 2)
