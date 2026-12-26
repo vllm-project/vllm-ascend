@@ -171,6 +171,22 @@ Weight updates require `weight_nz_mode=0`. RL mode applies this setting
 automatically. For direct reload of MoE models, set `enable_fused_mc2=0`.
 Use layerwise reload with fused MC2 or MegaMoE.
 
+#### Multi-source HCCL broadcast
+
+The dense `hccl` backend supports multi-source broadcast when parameters are
+owned by disjoint groups of trainer ranks (for example, pipeline stages).
+Declare each parameter's `owners` in `WeightSource.metadata` and pass each
+trainer rank's `rank` along with `world_size = num_broadcasters + num_workers`
+to `HCCLTrainerInitInfo`:
+
+- Only the first owner of each parameter group joins the HCCL transfer group
+  as a broadcaster rank (`[0, num_broadcasters)`); other trainer ranks stay
+  outside the transfer group and only participate in trainer-side gathering.
+- Inference workers join at `rank_offset = num_broadcasters`, receive each
+  broadcaster's slice by `src`, and cache metadata per `(model, src)`.
+- Multi-source broadcast applies to dense `hccl` only; `sparse_hccl` remains
+  single-source (`rank_offset=1`).
+
 #### Direct weight reload
 
 Use the vLLM main revision in `.github/vllm-main-verified.commit` and set
