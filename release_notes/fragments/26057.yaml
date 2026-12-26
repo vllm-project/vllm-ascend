@@ -53,3 +53,16 @@ entries:
       revision or a re-export), the next start loads from the checkpoint and
       saves a new snapshot instead of restoring the snapshot of the previous
       revision, which silently served the old weights.
+  - category: bugfix
+    text: >-
+      With `--load-format bigtensorloader`, snapshots are now also separated
+      by the prefill and decode context-parallel sizes. Changing either size
+      now loads from the checkpoint and saves a new snapshot instead of
+      restoring a snapshot that was processed for another layout. Snapshots
+      saved by earlier versions are no longer restored and are regenerated on
+      the next start.
+  - category: bugfix
+    text: >-
+      BigTensorLoader now publishes a snapshot in one step, so engines that
+      save the same rank into one snapshot directory can no longer pair a
+      manifest with a snapshot written by another engine.
