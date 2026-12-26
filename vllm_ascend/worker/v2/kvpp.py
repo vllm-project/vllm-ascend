@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from typing import Any
 
 import torch
@@ -108,10 +108,17 @@ class KVPPScheduler:
         self._kv_transfer_stream = torch.npu.Stream()
         self._prefetch_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kvpp-prefetch")
 
+    def _drain_prefetch_future(self) -> None:
+        future = self._prefetch_future
+        self._prefetch_future = None
+        if future is not None and not future.cancel():
+            wait([future])
+
     def schedule_forward(self, has_history: bool) -> None:
+        self._drain_prefetch_future()
         self._has_history = has_history
         self._next_attention_layer_index = 0
-        if has_history and not self.layerwise:
+        if has_history and not self.layerwise and self.attention_layer_names:
             self.start_layer_prefetch(self.attention_layer_names[0])
 
     def start_layer_prefetch(self, layer_name: str) -> None:
@@ -131,12 +138,16 @@ class KVPPScheduler:
         if self.layerwise and self._prefetch_future is None:
             self.start_layer_prefetch(layer_name)
         assert self._prefetch_future is not None
-        self._prefetch_future.result()
+        future = self._prefetch_future
         self._prefetch_future = None
+        future.result()
         self._next_attention_layer_index += 1
         if self._next_attention_layer_index < len(self.attention_layer_names):
             self.start_layer_prefetch(self.attention_layer_names[self._next_attention_layer_index])
 
     def complete_forward(self) -> None:
-        self._has_history = False
-        self._next_attention_layer_index = 0
+        try:
+            self._drain_prefetch_future()
+        finally:
+            self._has_history = False
+            self._next_attention_layer_index = 0
