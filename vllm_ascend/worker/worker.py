@@ -17,9 +17,11 @@
 # Adapted from vllm-project/vllm/vllm/worker/gpu_worker.py
 #
 
+import atexit
 import copy
 import gc
 import logging
+import os
 import subprocess
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -521,6 +523,7 @@ class NPUWorker(GPUWorker):
         # All runners must release their graphs before the static kernel barrier.
         if self._static_kernel_runtime_initialized:
             self._release_static_kernel_runtime()
+        self._clean_shutdown = True
         if engram_error is not None:
             raise engram_error
 
@@ -683,6 +686,16 @@ class NPUWorker(GPUWorker):
         # in ray scenario. see https://github.com/vllm-project/vllm/pull/26845
         # for more details
         self.device = self._init_device()
+        # Log the worker -> rank -> NPU binding and arm a best-effort
+        # abnormal-exit reporter. When a worker process dies the executor only
+        # logs the global rank (``Worker proc VllmWorker-<rank> died ...``);
+        # pairing that with this binding lets an operator map the dead rank to
+        # the physical NPU card that faulted.
+        self._clean_shutdown = False
+        logger.info("[vllm-ascend][worker-device] %s", self._describe_worker_device())
+        if not getattr(self, "_unclean_exit_reporter_armed", False):
+            self._unclean_exit_reporter_armed = True
+            atexit.register(self._report_unclean_exit)
         compilation = get_ascend_config().ascend_compilation_config
         static_kernel_compilation = "disabled"
         if compilation.enable_static_kernel:
@@ -702,6 +715,47 @@ class NPUWorker(GPUWorker):
         register_ascend_fla_customop()
 
         self._init_workspace_and_model_runner()
+
+    def _describe_worker_device(self) -> str:
+        """Return the worker -> rank -> NPU binding as a single line.
+
+        The executor reports a dead worker as ``Worker proc
+        VllmWorker-<global_rank> died``. Emitting the full binding here lets an
+        operator map that rank back to the physical NPU card, which is otherwise
+        impossible to recover from the process-death message alone.
+        """
+        parts = [
+            f"global_rank={getattr(self, 'rank', None)}",
+            f"local_rank={getattr(self, 'local_rank', None)}",
+            f"device={getattr(self, 'device', None)}",
+        ]
+        local_rank = getattr(self, "local_rank", None)
+        if local_rank is not None:
+            try:
+                physical_npu = current_platform.device_id_to_physical_device_id(local_rank)
+            except Exception:
+                physical_npu = None
+            if physical_npu is not None:
+                parts.append(f"physical_npu={physical_npu}")
+        visible = os.environ.get("ASCEND_RT_VISIBLE_DEVICES")
+        if visible is not None:
+            parts.append(f"ASCEND_RT_VISIBLE_DEVICES={visible}")
+        return " ".join(parts)
+
+    def _report_unclean_exit(self) -> None:
+        """Emit the worker -> NPU binding when the process exits without shutdown().
+
+        Best effort: fires for Python-level abnormal exits such as an unhandled
+        exception during load or execution. Hard kills (SIGKILL) and native
+        aborts that skip ``atexit`` are attributed via the startup
+        ``[worker-device]`` line instead.
+        """
+        if getattr(self, "_clean_shutdown", True):
+            return
+        logger.warning(
+            "[vllm-ascend][worker-device] abnormal exit without shutdown(): %s",
+            self._describe_worker_device(),
+        )
 
     def _make_model_runner(self):
         if self.vllm_config.is_mm_encoder_only:

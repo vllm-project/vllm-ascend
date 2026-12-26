@@ -140,6 +140,9 @@ class TestFLALazyImports(unittest.TestCase):
                 )
             ),
             "logger": Mock(),
+            # init_device arms an atexit reporter after device selection; stub it so
+            # the function can be introspected in isolation here.
+            "atexit": Mock(),
         }
         init_device = _load_function("vllm_ascend/worker/worker.py", "init_device", namespace)
         make_model_runner = _load_function("vllm_ascend/worker/worker.py", "_make_model_runner", namespace)
@@ -147,6 +150,8 @@ class TestFLALazyImports(unittest.TestCase):
             _init_device=select_device,
             _init_workspace_and_model_runner=lambda: setattr(worker, "model_runner", worker._make_model_runner()),
             _make_model_runner=lambda: make_model_runner(worker),
+            _describe_worker_device=lambda: "npu:0",
+            _report_unclean_exit=lambda: None,
             vllm_config=SimpleNamespace(is_mm_encoder_only=False),
             rank=1,
         )
