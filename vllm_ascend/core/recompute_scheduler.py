@@ -81,6 +81,7 @@ class RecomputeReqInfo:
 @dataclass
 class RecomputeSchedulerOutput(SchedulerOutput):
     recomputed_reqs: list[RecomputeReqInfo] | None = None
+    aborted_reqs: list[RecomputeReqInfo] | None = None
 
 
 class RecomputeScheduler(Scheduler):
@@ -178,7 +179,10 @@ class RecomputeScheduler(Scheduler):
             request.request_id,
             request.num_computed_tokens,
         )
-        self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+        # finish_requests frees KV, but this scheduler-initiated abort also
+        # needs a terminal output for the client waiting on this step.
+        for aborted in self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED):
+            self._aborted_reqs.append(RecomputeReqInfo(aborted.request_id, aborted.client_index))
 
     def _finish_recomputed_request(self, request: Request) -> None:
         self._recomputed_reqs.append(
@@ -224,6 +228,7 @@ class RecomputeScheduler(Scheduler):
         ) or self.vllm_config.profiler_config.profiler is not None:
             iteration_details = IterationDetails()
         self._recomputed_reqs: list[RecomputeReqInfo] = []
+        self._aborted_reqs: list[RecomputeReqInfo] = []
 
         self._apply_load_balance_modifications()
 
@@ -1208,6 +1213,7 @@ class RecomputeScheduler(Scheduler):
             new_block_ids_to_zero=self._get_new_block_ids_to_zero(),
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             recomputed_reqs=self._recomputed_reqs or None,
+            aborted_reqs=self._aborted_reqs or None,
             has_sync_kv_loads=has_sync_kv_loads,
             kv_connector_block_state=kv_connector_block_state,
         )
@@ -1259,13 +1265,13 @@ class RecomputeScheduler(Scheduler):
             scheduler_output,
             model_runner_output,
         )
-        recomputed_by_client: dict[int, list[EngineCoreOutput]] = {}
-        for req_info in getattr(scheduler_output, "recomputed_reqs", None) or []:
+        preemption_outputs: dict[int, list[EngineCoreOutput]] = {}
+        for req_info in getattr(scheduler_output, "recomputed_reqs", None) or ():
             logger.warning(
                 "Recompute triggered for request %s.",
                 req_info.request_id,
             )
-            recomputed_by_client.setdefault(req_info.client_index, []).append(
+            preemption_outputs.setdefault(req_info.client_index, []).append(
                 EngineCoreOutput(
                     request_id=req_info.request_id,
                     new_token_ids=[],
@@ -1273,12 +1279,22 @@ class RecomputeScheduler(Scheduler):
                     stop_reason="recomputed",
                 )
             )
-        for client_index, recomputed_outputs in recomputed_by_client.items():
+        for req_info in getattr(scheduler_output, "aborted_reqs", None) or ():
+            preemption_outputs.setdefault(req_info.client_index, []).append(
+                EngineCoreOutput(request_id=req_info.request_id, new_token_ids=[], finish_reason=FinishReason.ABORT)
+            )
+        for client_index, terminal_outputs in preemption_outputs.items():
             client_outputs = outputs.setdefault(
                 client_index,
                 EngineCoreOutputs(),
             )
-            client_outputs.outputs[0:0] = recomputed_outputs
+            client_outputs.outputs[0:0] = terminal_outputs
+            # Upstream has already packed logprobs by output index. Each
+            # prepended terminal output owns zero rows.
+            packed = getattr(client_outputs, "packed_logprobs", None)
+            if packed is not None:
+                assert packed.cu_num_generated_tokens is not None
+                packed.cu_num_generated_tokens[:0] = [0] * len(terminal_outputs)
         return outputs
 
 

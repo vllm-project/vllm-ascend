@@ -671,13 +671,13 @@ class PreemptOffloadScheduler:
         )
 
     def reset_cache(self) -> bool:
-        if self.has_pending_transfers():
+        # A completed store still owns its CPU blocks until the request
+        # restores them or finishes, even when no transfer is in flight.
+        if self._preempted_req_states or self.has_pending_transfers():
             logger.warning(
                 "Failed to reset preempt offload cache because transfers or request states are still pending."
             )
             return False
-        for req_id in list(self._preempted_req_states):
-            self._cleanup_preempt_cache_request(req_id)
         self._preempt_store_event_to_reqs.clear()
         self._preempt_store_event_to_blocks.clear()
         self._preempt_load_event_to_reqs.clear()

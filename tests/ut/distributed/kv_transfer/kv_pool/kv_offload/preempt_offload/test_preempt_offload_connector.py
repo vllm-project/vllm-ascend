@@ -830,8 +830,8 @@ def test_preempt_offload_connector_scheduler_pending_and_reset_cache_paths():
 
     assert scheduler.has_pending_transfers() is False
 
-    scheduler._preempted_req_states["not-ready"] = PreemptedRequestState(
-        req_id="not-ready",
+    scheduler._preempted_req_states["req-1"] = PreemptedRequestState(
+        req_id="req-1",
         cpu_block_ids=([1],),
         num_computed_tokens=8,
         store_transfer_meta=TransferMeta([11], [1]),
@@ -839,14 +839,19 @@ def test_preempt_offload_connector_scheduler_pending_and_reset_cache_paths():
     )
     assert scheduler.has_pending_transfers() is True
 
-    scheduler._preempted_req_states.clear()
     scheduler._preempt_store_event_to_reqs = {"unused": []}
     scheduler._preempt_load_event_to_reqs = {1: ["req-1"]}
     scheduler._pending_hash_blocks = {"hash": MagicMock()}
     scheduler.cpu_block_pool = MagicMock()
     scheduler.cpu_block_pool.reset_prefix_cache.return_value = True
-    scheduler._cleanup_preempt_cache_request = MagicMock()
 
+    request = SimpleNamespace(request_id="req-1", num_tokens=9)
+    scheduler._preempted_req_states[request.request_id].ready = True
+    assert scheduler.has_pending_transfers() is False
+    assert scheduler.reset_cache() is False
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (8, True)
+
+    scheduler.request_finished(request, [])
     assert scheduler.reset_cache() is True
     scheduler.cpu_block_pool.reset_prefix_cache.assert_called_once_with()
     assert scheduler._preempt_store_event_to_reqs == {}

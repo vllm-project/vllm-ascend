@@ -1,0 +1,8 @@
+pr: 26532
+entries:
+  - category: bugfix
+    text: >-
+      With graph-only fine-grained tensor parallelism, clients now receive an abort
+      when KV offload fails during decode instead of waiting indefinitely.
+      Resetting the preemption offload cache now returns false while a request
+      still needs its saved KV blocks. Retry the reset after the request resumes or finishes.
