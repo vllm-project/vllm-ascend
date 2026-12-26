@@ -148,8 +148,11 @@ class MooncakeSchedulerSendingThread(MooncakeMetadataThread):
         with self.state_lock:
             self.delayed_free_requests.clear()
             self.renewed_requests.clear()
-        while not self.finished_requests.empty():
-            self.finished_requests.get_nowait()
+        while True:
+            try:
+                self.finished_requests.get_nowait()
+            except queue.Empty:
+                break
 
     def run(self) -> None:
         path = make_zmq_path("tcp", self.host, self.port)
@@ -486,17 +489,22 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             )
 
     def shutdown(self) -> None:
-        if self._heartbeat_thread is not None:
-            self._heartbeat_thread.shutdown()
-        if self._sending_thread is not None:
-            self._sending_thread.shutdown()
-        if self._recving_thread is not None:
-            self._recving_thread.shutdown()
-        self._reqs_need_recv.clear()
-        self._reqs_need_send.clear()
-        self._reqs_in_batch.clear()
-        self._reqs_recv_info.clear()
-        self._validated_producer_leases.clear()
+        errors: list[Exception] = []
+        try:
+            for thread in (self._heartbeat_thread, self._sending_thread, self._recving_thread):
+                if thread is not None:
+                    try:
+                        thread.shutdown()
+                    except Exception as exc:
+                        errors.append(exc)
+        finally:
+            self._reqs_need_recv.clear()
+            self._reqs_need_send.clear()
+            self._reqs_in_batch.clear()
+            self._reqs_recv_info.clear()
+            self._validated_producer_leases.clear()
+        if errors:
+            raise errors[0]
 
     def set_xfer_handshake_metadata_from_workers(
         self,
