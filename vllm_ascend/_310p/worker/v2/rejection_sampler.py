@@ -160,6 +160,7 @@ class RejectionSampler310V2(RejectionSampler):
             temperature_np = np.zeros(int(idx_mapping_np.max(initial=0)) + 1, dtype=np.float32)
 
         any_random = bool(np.any(temperature_np[idx_mapping_np] >= _SAMPLING_EPS))
+        chunked_prefill_np = input_batch.seq_lens_np[:num_reqs] < input_batch.prefill_len_np[:num_reqs]
         if any_random:
             assert input_ids is not None and logits_indices is not None
             # Read the exact token IDs fed into the model so probabilistic
@@ -177,6 +178,7 @@ class RejectionSampler310V2(RejectionSampler):
                 temperature_np,
                 idx_np,
                 source_generators,
+                chunked_prefill_np=chunked_prefill_np,
             )
             num_sampled, num_rejected, num_sampled_cpu, num_rejected_cpu = get_num_sampled_and_rejected_cpu(
                 num_sampled_cpu,
@@ -259,7 +261,6 @@ class RejectionSampler310V2(RejectionSampler):
 
         num_sampled = (sampled != -1).sum(dim=1).to(torch.int32)
         num_logits = cu_num_logits[1:] - cu_num_logits[:-1]
-        chunked_prefill_np = input_batch.seq_lens_np[:num_reqs] < input_batch.prefill_len_np[:num_reqs]
         self._chunked_prefill_cpu[:num_reqs].copy_(torch.from_numpy(chunked_prefill_np))
         is_chunked_prefill = self._chunked_prefill_cpu[:num_reqs].to(device=self.device, non_blocking=True)
         num_sampled = torch.where(is_chunked_prefill, 0, num_sampled)
