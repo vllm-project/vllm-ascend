@@ -1,0 +1,5 @@
+pr: 28574
+entries:
+  - category: performance
+    hardware: [A2]
+    text: On Atlas A2, small FP32 greedy batches using fused categorical sampling now take 35–40% less sampling time in single-card ACLGraph benchmarks. No configuration changes are required.
