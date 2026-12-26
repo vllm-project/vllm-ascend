@@ -1775,16 +1775,23 @@ guide_sections:
 
     #### Atlas 950DT (A5)
 
-    Use the [950DT image](https://github.com/vllm-project/vllm-ascend/blob/9c03c106a77848d01c42ac461d162c5c139d126e/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L105-L126) and the [W4A4 checkpoint](https://www.modelscope.cn/models/Eco-Tech/MiniMax-M3.1-Flash-w4a4-mxfp4).
+    Use the [950DT image](https://github.com/vllm-project/vllm-ascend/blob/9c03c106a77848d01c42ac461d162c5c139d126e/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L110) and the [W4A4 checkpoint](https://www.modelscope.cn/models/Eco-Tech/MiniMax-M3.1-Flash-w4a4-mxfp4).
     Each TP4 replica uses four NPUs. One host fits two replicas and serves
     single-node requests on 11223. Check `cann_ops_transformer` for MegaMoE
     and `msa_index_score` for the MXFP4 Indexer on both regular PD roles.
     Indexer DCP on Decode also requires `return_choice=2`.
-    The generated 950DT containers use host IPC. Check the host's `/dev/shm`
-    capacity before launch. The builder emits `--ipc=host` and omits the
-    separate `--shm-size=100g` option shown in section 4.1. The MemCache
-    container commands include the `/etc/hixlep` mount. For single-node
-    serving and direct PD, use the mount from section 4.1.
+
+    The 950DT model containers use `--ipc=host` to share the host's
+    `/dev/shm`. The `--shm-size` option has no effect in this mode.
+    Before starting the containers, run this command on each 950DT host.
+    Check that the `Avail` column shows enough shared memory for your workload.
+
+    ```bash
+    df -h /dev/shm
+    ```
+
+    The MemCache container commands include the `/etc/hixlep` mount.
+    For single-node serving and direct PD, use the mount from section 4.1.
 
     | Hardware and weights | Deployment | Input profile |
     | --- | --- | --- |
