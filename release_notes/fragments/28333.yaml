@@ -1,0 +1,7 @@
+pr: 28333
+entries:
+  - category: bugfix
+    text: >-
+      Users using HiSparse KV offload no longer risk stale Hot-cache tags or
+      severe invalidation stalls when multiple tokens from the same request
+      are written in a single step.

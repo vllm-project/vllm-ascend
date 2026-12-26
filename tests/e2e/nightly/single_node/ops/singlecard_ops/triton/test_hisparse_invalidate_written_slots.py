@@ -9,6 +9,7 @@ import torch
 import torch_npu  # noqa: F401
 
 from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps
+from vllm_ascend.ops.triton.hisparse import invalidate_kernel
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
 pytestmark = pytest.mark.skipif(
@@ -132,7 +133,7 @@ def test_hisparse_invalidate_written_slots_empty_inputs(empty, empty_view):
         invalidate(groups.view(-1, 1), states, requests, written, state_count, region)
 
 
-@pytest.mark.parametrize("count", [64, 65])
+@pytest.mark.parametrize("count", [64, 65, 128, 1025])
 def test_hisparse_invalidate_written_slots_write_count(count):
     """The shared Triton kernel has no native write-count ceiling."""
     table = torch.arange(count, dtype=torch.int32, device="npu")[None]
@@ -142,6 +143,65 @@ def test_hisparse_invalidate_written_slots_write_count(count):
     written = torch.arange(count, dtype=torch.int32, device="npu")
     HiSparseNPUOps.hisparse_invalidate_written_slots(groups, states, requests, written, 1, count)
     assert torch.all(table.cpu() == -1)
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("region_stride", [256, 257])
+def test_invalidate_kernel_same_request_multi_token(dtype, region_stride):
+    """Concurrent writes for the same request state must not lose invalidations or corrupt neighbors."""
+    num_tokens = 128
+    backing = torch.full((region_stride + 16,), -73, dtype=torch.int32, device="npu")
+    dgi = backing[8:-8].view(1, region_stride)
+    initial = torch.arange(region_stride, dtype=torch.int32).view(1, region_stride)
+    initial[0, 0] = 2**31 - 1
+    initial[0, 1] = -(2**31)
+    initial[0, 2] = 3
+    dgi.copy_(initial)
+    group_table = torch.tensor([dgi.data_ptr()], dtype=torch.int64, device="npu")
+    states = torch.tensor([0, -1, 2], dtype=torch.int32, device="npu")
+
+    req_list = [0] * num_tokens + [0, 0, 1, 2, -1, 9]
+    wr_list = list(range(num_tokens)) + [2**31 - 1, -1, 2, 2, 2, 2]
+    if dtype == torch.int64:
+        # Out-of-range int64 slots must not wrap to valid int32 tags (e.g. 3).
+        req_list += [0, 0, 0]
+        wr_list += [2**32 + 3, 2**31, -(2**34)]
+    requests = torch.tensor(req_list, dtype=torch.int32, device="npu")
+    written = torch.tensor(wr_list, dtype=dtype, device="npu")
+    expected = initial.clone()
+    for request, value in zip(req_list, wr_list):
+        if request == 0 and 0 <= value <= 2**31 - 1:
+            expected[0, expected[0] == value] = -1
+
+    grid = (len(req_list), (region_stride + 255) // 256, 1)
+
+    def forward():
+        invalidate_kernel[grid](
+            group_table,
+            states,
+            requests,
+            written,
+            REQUESTS=states.numel(),
+            STATE_ROWS=1,
+            REGION=region_stride,
+            BLOCK=256,
+            multibuffer=False,
+        )
+
+    forward()
+    torch.npu.synchronize()
+    torch.testing.assert_close(dgi.cpu(), expected, rtol=0, atol=0)
+    assert torch.all(backing[:8].cpu() == -73) and torch.all(backing[-8:].cpu() == -73)
+
+    with _graph_replay(forward) as (graph, stream):
+        with torch.npu.graph(graph, stream=stream):
+            forward()
+        for _ in range(5):
+            dgi.copy_(initial)
+            graph.replay()
+            torch.npu.synchronize()
+            torch.testing.assert_close(dgi.cpu(), expected, rtol=0, atol=0)
+            assert torch.all(backing[:8].cpu() == -73) and torch.all(backing[-8:].cpu() == -73)
 
 
 @pytest.mark.parametrize("num_tokens", [4096, 8192])

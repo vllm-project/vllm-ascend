@@ -199,10 +199,16 @@ def invalidate_kernel(
     request = tl.load(requests + token)
     state = tl.load(states + request, mask=(request >= 0) & (request < REQUESTS), other=_INVALID_INDEX)
     value = tl.load(written + token)
-    valid = (state >= 0) & (state < STATE_ROWS) & (value >= 0) & (offset < REGION)
+    valid = (state >= 0) & (state < STATE_ROWS) & (value >= 0) & (value <= _MAX_HOST_SLOT) & (offset < REGION)
     ptr = dgi + state.to(tl.int64) * REGION + offset
     cached = tl.load(ptr, mask=valid, other=_INVALID_INDEX)
-    tl.store(ptr, _INVALID_INDEX, mask=valid & (cached == value))
+    # Contiguous masked tl.store lowers to a full-tile RMW on Ascend, which can
+    # lose concurrent invalidations (or serialize all cores with sync_block_lock)
+    # when multiple tokens target the same state. Valid Hot tags are nonnegative
+    # INT32, so a hit-guarded atomic_min with -1 is lock-free and race-free.
+    hit = valid & (cached == value.to(tl.int32))
+    if tl.sum(hit.to(tl.int32), 0) > 0:
+        tl.atomic_min(ptr, _INVALID_INDEX, mask=hit)
 
 
 @triton.jit(do_not_specialize=["ROWS"])
