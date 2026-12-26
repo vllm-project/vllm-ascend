@@ -115,7 +115,12 @@ def test_boundary_policy(transfer, drop, lookahead, expected):
     assert gdn_checkpoint._supports_checkpoint_boundary_policy(config) is not transfer
 
 
-def test_initialize_gdn_checkpoints(monkeypatch):
+@pytest.mark.parametrize("native", [False, True])
+def test_initialize_gdn_checkpoints(monkeypatch, native):
+    from vllm_ascend.attention import gdn
+
+    monkeypatch.setattr(gdn, "use_fla_checkpoint_prefill", lambda dtype: dtype == torch.bfloat16)
+    monkeypatch.setattr(gdn, "get_forward_context", lambda: SimpleNamespace(attn_metadata=None))
     config = SimpleNamespace(gdn_internal_prefill_checkpoints=True)
     monkeypatch.setattr(gdn_checkpoint, "get_ascend_config", lambda: config)
     layer = torch.nn.Module()
@@ -128,12 +133,19 @@ def test_initialize_gdn_checkpoints(monkeypatch):
     )
     layer.head_k_dim = layer.head_v_dim = 128
     layer.conv_kernel_size = 4
+    layer.get_state_dtype = lambda: (torch.bfloat16, torch.bfloat16 if native else torch.float32, torch.float32)
+    layer._exports_checkpoints = True
+    layer.num_v_heads = layer.tp_size = 1
+    layer.vllm_config.scheduler_config.max_num_seqs = 2
+    layer.vllm_config.compilation_config = SimpleNamespace()
 
     gdn_checkpoint.initialize_gdn_checkpoints(layer)
 
     assert layer._ascend_internal_checkpoint_enabled
     assert layer._checkpoint_alignment == 64
     assert layer._checkpoint_exporter.state_len == 3
+    gdn.AscendGatedDeltaNetAttention._forward_core(layer, *(torch.empty(1) for _ in range(4)))
+    assert (layer._ascend_checkpoint_workspace is None) is native
 
 
 def test_workspace_sharing_and_fallback():
@@ -200,3 +212,118 @@ def test_chunk_forward_only_returns_converted_intermediates_when_requested(monke
         assert result[4] is q
         torch.testing.assert_close(result[5], h)
         torch.testing.assert_close(result[6], v_new)
+
+
+def test_split_fla_shares_contiguous_qkv_between_stages(monkeypatch):
+    from vllm_ascend.device.device_op import DeviceOperator
+
+    plan = SimpleNamespace(pack=None, restore=None, first_tokens=128, first=0, second=1, tail_rows=None)
+    meta = SimpleNamespace(
+        non_spec_prefill_metadata=SimpleNamespace(fla_checkpoint_plan=plan),
+        checkpoint=None,
+        prefill_query_start_loc=None,
+    )
+    qkv = [torch.randn(1, heads, 145, 8).transpose(1, 2) for heads in (2, 2, 4)]
+    spans = []
+
+    def prefill(q, k, v, g, beta, state, *args):
+        spans.append((q, k, v))
+        return v, state
+
+    monkeypatch.setattr(DeviceOperator, "fla_gdn_prefill", prefill)
+    monkeypatch.setattr(gdn_checkpoint, "_write_gdn_checkpoint", lambda *args: None)
+    gates = torch.zeros(1, 145, 4)
+    initial = torch.zeros(1, 4, 8, 8)
+    output, _ = gdn_checkpoint.run_fla_checkpoint_prefill(None, meta, None, *qkv, gates, gates, initial, None)
+    torch.testing.assert_close(output, qkv[2])
+    for first, tail, source in zip(*spans, qkv, strict=True):
+        assert first.is_contiguous() and tail.is_contiguous()
+        assert first.untyped_storage().data_ptr() == tail.untyped_storage().data_ptr()
+        torch.testing.assert_close(first, source[:, :128])
+        torch.testing.assert_close(tail, source[:, 128:])
+
+
+@pytest.mark.parametrize("offsets", [[64, 0, 128], [0, 64, 145], [129, 64, 0], [0, 0, 0], [64, 0, 0]])
+def test_packed_final_states_without_full_h(monkeypatch, offsets):
+    from vllm_ascend.attention import gdn_attn_builder as builder
+    from vllm_ascend.device.device_op import BaseDeviceAdaptor, DeviceOperator
+
+    lengths = [129, 64, 145]
+    starts = torch.tensor([0, 129, 193, 338])
+    calls = []
+
+    def chunks(_, cu, device, build_device_metadata):
+        indices = tuple(i for r, n in enumerate(cu.diff().tolist()) for c in range((n + 63) // 64) for i in (r, c))
+        return SimpleNamespace(cu_seqlens_host=tuple(cu.tolist()), chunk_indices_chunk64_host=indices, keep_meta=None)
+
+    monkeypatch.setattr(builder, "_build_non_spec_chunked_prefill_metadata", chunks)
+    monkeypatch.setattr(DeviceOperator, "fla_gdn_prefill", staticmethod(BaseDeviceAdaptor.fla_gdn_prefill))
+    plan = gdn_checkpoint.plan_fla_checkpoints(None, lengths, offsets, torch.device("cpu"))
+    meta = SimpleNamespace(
+        non_spec_prefill_metadata=SimpleNamespace(
+            chunk=chunks(None, starts, torch.device("cpu"), False),
+            fla_checkpoint_plan=plan,
+        ),
+        checkpoint=SimpleNamespace(checkpoint_offsets=torch.tensor(offsets)),
+        prefill_query_start_loc=starts,
+    )
+    saved = []
+    state_ptrs: list[int] = []
+
+    def save(layer, checkpoint, raw_qkv, states, cu_seqlens):
+        assert states.dtype == torch.bfloat16 and states.is_contiguous()
+        assert states.data_ptr() == state_ptrs[0]
+        saved.append(states.clone())
+
+    monkeypatch.setattr(gdn_checkpoint, "_write_gdn_checkpoint", save)
+
+    def kernel(q, k, v, g, beta, **kwargs):
+        assert kwargs["chunk_size"] == 64 and kwargs["output_final_state"]
+        assert not {"checkpoint_offsets", "checkpoint_state", "return_intermediate_states"}.intersection(kwargs)
+        cu = kwargs["cu_seqlens"]
+        calls.append(len(cu) - 1)
+        y = v if kwargs["layout"] == "BSND" else v.transpose(1, 2)
+        parts = [
+            y[:, lo:hi].cumsum(1) + kwargs["initial_state"][i]
+            for i, (lo, hi) in enumerate(zip(cu[:-1], cu[1:], strict=True))
+        ]
+        last = torch.cat([x[:, -1:] for x in parts], 0)
+        state_ptrs.append(last.data_ptr())
+        return torch.cat(parts, 1), last
+
+    x = torch.ones(1, 338, 1, 1, dtype=torch.bfloat16)
+    init = torch.tensor([1, 2, 3], dtype=x.dtype).view(3, 1, 1, 1)
+    output, final = gdn_checkpoint.run_fla_checkpoint_prefill(
+        None, meta, None, x, x, x, x[..., 0], x[..., 0], init, kernel
+    )
+    tails = sum(0 < off < n for n, off in zip(lengths, offsets, strict=True))
+    assert calls == ([3, tails] if tails else [3])
+    assert saved[0].flatten().tolist() == [
+        i + (off or n) for i, (n, off) in enumerate(zip(lengths, offsets, strict=True), 1)
+    ]
+    assert final.flatten().tolist() == [130, 66, 148]
+    assert output.flatten().tolist() == [i + t for i, n in enumerate(lengths, 1) for t in range(1, n + 1)]
+
+
+@pytest.mark.parametrize("bad", ["short", "output", "state", "dtype", "valid"])
+def test_fla_prefill_result_contract(bad):
+    from vllm_ascend.device.device_op import _unpack_fla_prefill
+
+    output = torch.zeros(1, 64, 2, 4, dtype=torch.bfloat16)
+    state = torch.ones(1, 2, 4, 4, dtype=output.dtype)
+    result = [output, state]
+    if bad == "short":
+        result = result[:1]
+    elif bad == "output":
+        result[0] = output.transpose(1, 2)
+    elif bad == "state":
+        result[1] = state[:0]
+    elif bad == "dtype":
+        result[1] = state.float()
+    args = result, state, state, None, output.shape, output.dtype
+    if bad == "valid":
+        out, final = _unpack_fla_prefill(*args)
+        assert out is output and final is state
+    else:
+        with pytest.raises(ValueError, match="FLA prefill"):
+            _unpack_fla_prefill(*args)

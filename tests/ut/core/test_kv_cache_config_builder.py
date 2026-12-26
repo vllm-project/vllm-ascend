@@ -37,6 +37,7 @@ from vllm_ascend.core import kv_cache_config_builder as builder_module
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
+    LegacyMambaSpec,
     LegacyMLAAttentionSpec,
     UniformTypeKVCacheSpecs,
     get_group_layer_layouts,
@@ -124,6 +125,57 @@ def generic_specs():
 
 def builder_inputs(specs):
     return make_layer_cache_configs(specs)
+
+
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("a5", 2),
+        ("a3", 1),
+        ("opt_out", 1),
+        ("transfer", 1),
+        ("apc_off", 1),
+        ("no_state", 1),
+        ("mixed", 1),
+        ("unavailable", 1),
+        ("custom", 2),
+        ("longer", 4),
+        ("zero", 2),
+    ],
+)
+def test_gdn_replay_boundary_uses_resolved_layer_configs(monkeypatch, case, expected):
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
+
+    device = AscendDeviceType.A3 if case == "a3" else AscendDeviceType.A5
+    monkeypatch.setattr(builder_module, "get_current_hardware_profile", lambda: get_hardware_profile(device))
+    runtime = make_runtime()
+    runtime.additional_config = {"gdn_internal_prefill_checkpoints": case != "opt_out"}
+    runtime.cache_config = SimpleNamespace(enable_prefix_caching=case != "apc_off")
+    runtime.kv_transfer_config = object() if case == "transfer" else None
+    runtime.scheduler_config.scheduler_cls = "user.scheduler" if case == "custom" else None
+    runtime.num_hash_lookahead_tokens = {"longer": 4, "zero": 0}.get(case, 1)
+    state = LegacyMambaSpec(
+        block_size=640,
+        shapes=((3, 128), (1, 128, 128)),
+        dtypes=(torch.bfloat16, torch.bfloat16),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+        mamba_cache_mode="align",
+        num_prefill_checkpoint_blocks=1,
+        prefill_checkpoint_alignment=64,
+    )
+    specs = {} if case == "no_state" else {"gdn": state}
+    if case == "mixed":
+        specs["other"] = replace(state, mamba_type=MambaAttentionBackendEnum.MAMBA2)
+    if case == "unavailable":
+        specs["other"] = replace(state, num_prefill_checkpoint_blocks=0, prefill_checkpoint_alignment=None)
+    builder = AscendKVCacheConfigBuilder()
+    monkeypatch.setattr(builder_module, "_get_shared_backing_groups", lambda *_: None)
+    monkeypatch.setattr(builder, "_get_native_groups", lambda *_: [])
+    for _ in range(2):
+        builder.get_kv_cache_groups(runtime, builder_inputs(specs), resolve_dcp_interleave=False)
+        assert runtime.num_hash_lookahead_tokens == expected
+        assert runtime.scheduler_config.scheduler_cls == ("user.scheduler" if case == "custom" else None)
 
 
 def test_kimi_k31_grouping_precedes_generic_hybrid_promotion(monkeypatch):

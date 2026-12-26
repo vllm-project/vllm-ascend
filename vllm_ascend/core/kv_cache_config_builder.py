@@ -16,6 +16,7 @@ from typing import cast
 
 from vllm.config import VllmConfig
 from vllm.logger import logger
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder, can_share_block_table
 from vllm.v1.core.kv_cache_planning import (
     _pool_bytes_per_block as _upstream_pool_bytes_per_block,
@@ -227,6 +228,42 @@ def _plan_shared_backing(
     return groups
 
 
+def _configure_gdn_checkpoint_replay(config: VllmConfig, layers: dict[str, KVCacheLayerConfig]) -> None:
+    """Resolve prefix hashing before EngineCore constructs the scheduler and frontend hash config."""
+    if (
+        not (getattr(config, "additional_config", None) or {}).get("gdn_internal_prefill_checkpoints")
+        or not config.cache_config.enable_prefix_caching
+        or config.kv_transfer_config is not None
+        or not get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
+    ):
+        return
+
+    # An enabled option alone does not mean the model can export checkpoints.
+    # Check the actual worker declarations, including the all-layer fallback.
+    found_gdn = False
+    for layer in layers.values():
+        if not isinstance(layer.spec, MambaSpec):
+            continue
+        params = layer.manager_config.params
+        if (
+            layer.spec.mamba_type != MambaAttentionBackendEnum.GDN_ATTN
+            or not isinstance(params, MambaManager.Params)
+            or not params.enable_prefix_caching
+            or not params.num_prefill_checkpoint_blocks
+            or params.prefill_checkpoint_alignment is None
+        ):
+            return
+        found_gdn = True
+    if not found_gdn:
+        return
+
+    if config.num_hash_lookahead_tokens < 2:
+        # A one-token prefix hit may run as speculative decode instead of
+        # CHUNK32 prefill. Plan and look up the same earlier aligned boundary.
+        config.num_hash_lookahead_tokens = 2
+        logger.info_once("A5 GDN internal checkpoints reserve two prompt tokens for prefix-cache replay.")
+
+
 class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     """Build Ascend cache layouts with vLLM's cross-worker planning flow."""
 
@@ -252,6 +289,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             if speculative is not None and speculative.method == "dspark":
                 groups = _annotate_dspark_groups(groups, kv_cache_spec)
 
+        _configure_gdn_checkpoint_replay(vllm_config, kv_cache_spec)
         if resolve_dcp_interleave:
             adjust_dcp_kv_cache_interleave_size(vllm_config, groups)
         return groups
