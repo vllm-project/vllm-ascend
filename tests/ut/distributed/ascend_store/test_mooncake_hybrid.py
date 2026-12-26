@@ -524,9 +524,9 @@ class TestMooncakeHybrid(unittest.TestCase):
         def lookup(hashes, length, query, **kwargs):
             self.assertEqual(query(0, hashes, [False, True]), [b"h1"])
             self.assertEqual(query(1, [b"h1"], None), [], "One missing head must make its group miss")
-            return 0
+            return 0, 0
 
-        scheduler.cache_coordinator.find_reachable_hit_tokens.side_effect = lookup
+        scheduler.cache_coordinator.find_reachable_hit_with_boundary.side_effect = lookup
         scheduler.store_scheduler.exists.side_effect = [[1, 1], [1, 0]]
         req = SimpleNamespace(request_id="r", block_hashes=[b"h0", b"h1"])
         self.assertEqual(scheduler._lookup_layerwise_with_coordinator(req, 32), 0)

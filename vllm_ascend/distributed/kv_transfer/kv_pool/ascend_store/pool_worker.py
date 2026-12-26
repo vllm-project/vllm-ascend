@@ -1297,7 +1297,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
             # Match _skips_eagle_block_drop for dedicated Prefill so the GDN
             # checkpoint stays recoverable. Under MultiConnector, HBM/GDN use
             # the process-wide roles and this worker sees the AscendStore child role.
-            hit = coordinator.find_partial_hit_tokens(
+            hit, shared_prefix_boundary = coordinator.find_partial_hit_with_boundary(
                 hashes,
                 token_len,
                 pool,
@@ -1305,8 +1305,12 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
                 apply_eagle=self.kv_role != "kv_producer",
             )
             if hit <= hbm_hit_tokens:
-                return StoreLookupResult(hit)
-            return StoreLookupResult(hit, self._tail_key_boundaries(coordinator, hashes, hit, pool))
+                return StoreLookupResult(hit, shared_prefix_boundary=shared_prefix_boundary)
+            return StoreLookupResult(
+                hit,
+                self._tail_key_boundaries(coordinator, hashes, hit, pool),
+                shared_prefix_boundary=shared_prefix_boundary,
+            )
 
         def query_group_hits(
             group_id: int,
@@ -1343,14 +1347,14 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
             )
             return present
 
-        hit = coordinator.find_reachable_hit_tokens(
+        hit, shared_prefix_boundary = coordinator.find_reachable_hit_with_boundary(
             block_hashes,
             token_len,
             query_group_hits,
             log_context="KV pool coordinator lookup",
             hbm_hit_tokens=hbm_hit_tokens,
         )
-        return StoreLookupResult(hit)
+        return StoreLookupResult(hit, shared_prefix_boundary=shared_prefix_boundary)
 
     def lookup_scheduler(
         self,

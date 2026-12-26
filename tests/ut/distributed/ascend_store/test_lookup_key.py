@@ -94,14 +94,14 @@ class TestBoundedLookup(unittest.TestCase):
                     try:
                         self.assertEqual(
                             client.lookup(48, hashes, [0, 1]),
-                            StoreLookupResult(32),
+                            StoreLookupResult(32, shared_prefix_boundary=48),
                         )
                         self.assertEqual(worker.m_store.exists.call_count, 2)
                         self.assertTrue(all(c.args[2] for c in key_variants.call_args_list))
                         present.remove(f"g1:{hashes[1].hex()}@{ranks - 1}")
                         self.assertEqual(
                             client.lookup(48, hashes, [0, 1]),
-                            StoreLookupResult(0),
+                            StoreLookupResult(0, shared_prefix_boundary=48),
                         )
                         self.assertEqual(worker.m_store.exists.call_count, 4)
                     finally:
