@@ -969,24 +969,24 @@ class TestAscendConfig(TestBase):
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_init_ascend_config_mooncake_c8_kv_cache_role_matrix(self, mock_fix_incompatible_config):
-        """Reject raw Mooncake transfers for GQA with C8, including MultiConnector children."""
-
-        def multi_connector_consumer(name):
-            return dict(
-                kv_connector="MultiConnector",
-                kv_role="kv_consumer",
-                kv_connector_extra_config={"connectors": [{"kv_connector": name, "kv_role": "kv_consumer"}]},
-            )
-
+        """Reject GQA C8 transfers with Mooncake V1 and V2, including V2 layerwise mode."""
+        multi_connector_consumer = dict(
+            kv_connector="MultiConnector",
+            kv_role="kv_consumer",
+            kv_connector_extra_config={
+                "connectors": [
+                    {
+                        "kv_connector": "MooncakeConnectorV1",
+                        "kv_role": "kv_consumer",
+                    }
+                ]
+            },
+        )
         cases = [
             ("mooncake_v1_consumer", dict(kv_connector="MooncakeConnectorV1", kv_role="kv_consumer"), None, True),
-            ("multi_connector_consumer", multi_connector_consumer("MooncakeConnectorV1"), None, True),
+            ("multi_connector_consumer", multi_connector_consumer, None, True),
             ("producer", dict(kv_connector="MooncakeConnectorV1", kv_role="kv_producer"), None, True),
             ("both_role", dict(kv_connector="MooncakeConnectorV1", kv_role="kv_both"), None, True),
-            ("push_consumer", dict(kv_connector="MooncakePushConnector", kv_role="kv_consumer"), None, True),
-            ("pull_producer", dict(kv_connector="MooncakePullConnector", kv_role="kv_producer"), None, True),
-            ("nested_push", multi_connector_consumer("MooncakePushConnector"), None, True),
-            ("nested_pull", multi_connector_consumer("MooncakePullConnector"), None, True),
             (
                 "v2_layerwise",
                 dict(

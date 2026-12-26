@@ -2007,10 +2007,8 @@ def is_gqa_backend(vllm_config: VllmConfig) -> bool:
     return total_num_attention_heads != total_num_kv_heads
 
 
-def uses_mooncake_connector(kv_transfer_config: Any, *, include_explicit_modes: bool = False) -> bool:
+def uses_mooncake_connector(kv_transfer_config: Any) -> bool:
     mooncake_connector_names = {"MooncakeConnector", "MooncakeConnectorV1", "MooncakeConnectorV2"}
-    if include_explicit_modes:
-        mooncake_connector_names.update(("MooncakePushConnector", "MooncakePullConnector"))
     return bool(_collect_kv_connector_names(kv_transfer_config) & mooncake_connector_names)
 
 
