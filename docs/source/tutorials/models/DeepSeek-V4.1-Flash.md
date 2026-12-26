@@ -246,16 +246,6 @@ as follows.
   `"synthetic_acceptance_length": 3.51` to `--speculative-config` to set the
   target mean acceptance length to **3.51 tokens per decoding step**.
 
-To benchmark up to 64 concurrent requests per Decode rank on 950DT, use the
-[DP8 Prefill and DP8 Decode templates](#950dt-dp8-prefill-and-dp8-decode)
-without a KV cache pool. Apply the benchmark settings above and pass
-`--enable-prefix-caching` on both nodes. Keep Prefill at 8192 batched tokens
-and 16 sequences. On Decode, set `--max-num-seqs 64` and
-`--max-num-batched-tokens 384`. With five DSpark draft tokens, a full step
-can schedule up to 64 × (1 + 5) = 384 tokens per rank. If you specify
-`max_decode_cudagraph_capture_requests` in `--compilation-config`, change it
-from `86` to `64` to match the sequence limit.
-
 For normal serving and accuracy evaluation, use the original deployment commands.
 
 #### 5.1.2 Hardware Compatibility for Ascend 950 NPUs {: #950-36-core-patch }
@@ -265,7 +255,12 @@ products in [Section 5.3](#53-1p1d-pd-disaggregated-deployment) and
 [Section 5.4.1](#541-memcache-kv-cache-pool). The core count refers to the
 number of Cube cores per NPU (`cube_core_num`).
 
-**NPUs with 28 Cube cores do not support these configurations.**
+**NPUs with 28 Cube cores do not support the v0.35.0rc1 DP8 configurations
+listed above.** Keep the `v0.35.0rc1-a5` container and use the corresponding
+950DT launch configuration from the v0.34.0rc1 tutorial instead:
+
+- [DP8 Prefill and DP8 Decode without a KV cache pool](https://github.com/vllm-project/vllm-ascend/blob/v0.34.0rc1/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#950dt-dp8-prefill-and-dp8-decode)
+- [DP8 Prefill and DP8 Decode with a Memcache KV cache pool](https://github.com/vllm-project/vllm-ascend/blob/v0.34.0rc1/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#531-memcache-kv-cache-pool)
 
 On systems with **36 Cube cores per NPU**, open a shell in the running `v0.35.0rc1-a5`
 container on each of the Prefill and Decode nodes. Run the following command
