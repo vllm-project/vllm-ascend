@@ -273,5 +273,5 @@ def _install_qwen4_exp_speculative_patch() -> None:
     )
 
 
-if vllm_version_is("0.35.0"):
+if vllm_version_is("0.36.0"):
     _install_qwen4_exp_speculative_patch()
