@@ -312,10 +312,13 @@ __aicore__ inline void SparseAttnSharedkvScfa<SAST>::InitOutputSingleCore()
     if (coreNum != 0) {
         uint64_t totalOutputSize = constInfo.batchSize * constInfo.qHeadNum * constInfo.qSeqSize * constInfo.headDim;
         uint64_t singleCoreSize = (totalOutputSize + (2 * coreNum) - 1) / (2 * coreNum); // 2 means c:v = 1:2
-        uint64_t tailSize = totalOutputSize - tmpBlockIdx * singleCoreSize;
-        uint64_t singleInitOutputSize = tailSize < singleCoreSize ? tailSize : singleCoreSize;
-        if (singleInitOutputSize > 0) {
-            matmul::InitOutput<OUT_T>(attentionOutGm[tmpBlockIdx * singleCoreSize], singleInitOutputSize, 0);
+        uint64_t offset = tmpBlockIdx * singleCoreSize;
+        if (offset < totalOutputSize) {
+            uint64_t tailSize = totalOutputSize - offset;
+            uint64_t singleInitOutputSize = tailSize < singleCoreSize ? tailSize : singleCoreSize;
+            if (singleInitOutputSize > 0) {
+                matmul::InitOutput<OUT_T>(attentionOutGm[offset], singleInitOutputSize, 0);
+            }
         }
         SyncAll();
     }
@@ -746,7 +749,9 @@ __aicore__ inline void SparseAttnSharedkvScfa<SAST>::ProcessBalance()
 
             uint32_t s2SplitNum = oriSplitNum + cmpSplitNum;
             constexpr uint32_t V0_SPLIT = 32; // align to 32
-            uint32_t v0OriSize = CeilDiv(oriS2Size * cmpS2Size, oriS2Size + cmpS2Size);
+            uint32_t v0OriSize = static_cast<uint32_t>(
+                CeilDiv(static_cast<uint64_t>(oriS2Size) * static_cast<uint64_t>(cmpS2Size),
+                        static_cast<uint64_t>(oriS2Size) + static_cast<uint64_t>(cmpS2Size)));
             if (cmpS2Size > V0_SPLIT * oriSplitNum) {
                 v0OriSize = SASAlign(v0OriSize, V0_SPLIT * oriSplitNum);
             }
