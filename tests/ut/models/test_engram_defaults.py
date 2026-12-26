@@ -62,17 +62,6 @@ def test_a3_config_round_trips_after_serialization():
     assert SharedEngramConfig(**asdict(config)) == config
 
 
-def test_local_uva_uses_unified_config(monkeypatch):
-    monkeypatch.setattr("vllm_ascend.ascend_config.get_ascend_device_type", lambda: AscendDeviceType.A5)
-    pool = {"endpoints": ["/run/engram/owner.sock"], "timeout_seconds": 45}
-    options = {"cpu_offload": True, "dp_shared_memory": True, "standalone_pool": pool}
-    vc = SimpleNamespace(additional_config={"engram_config": options}, engram_config=None)
-    normalize_engram_config(vc)
-    config = SharedEngramConfig(**vc.additional_config["shared_engram"])
-    assert config.backend == "a5" and config.is_local_uva and config.timeout_seconds == 45
-    assert SharedEngramConfig(**asdict(config)) == config
-
-
 @pytest.mark.parametrize("capacity", [65536, 72000, 262144])
 def test_remote_engram_accepts_supported_capacity(capacity):
     assert SharedEngramConfig(backend="a2", endpoints=["host:29500"], capacity=capacity).capacity == capacity
@@ -295,19 +284,30 @@ def test_shared_reader_rejects_immediate_shutdown(monkeypatch):
         config.derive_and_validate(SimpleNamespace(shutdown_timeout=0))
 
 
-@pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
-@pytest.mark.parametrize("mode", [None, "embedded_pool", "standalone_pool"])
-@pytest.mark.parametrize("endpoints", [["owner:29500"], ["owner:29500", "owner:29501"]])
+@pytest.mark.parametrize(
+    "device,mode,endpoints",
+    [
+        (device, mode, endpoints)
+        for device in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5)
+        for mode, endpoints in (
+            (None, None),
+            ("embedded_pool", None),
+            ("standalone_pool", ["owner:29500"]),
+            ("standalone_pool", ["owner:29500", "owner:29501"]),
+        )
+    ]
+    + [(AscendDeviceType.A5, "standalone_pool", ["/run/engram/owner.sock"])],
+)
 def test_unified_engram_input_reuses_existing_configs(monkeypatch, device, mode, endpoints):
     monkeypatch.setattr("vllm_ascend.ascend_config.get_ascend_device_type", lambda: device)
-    pool = (
-        {"store_url": "tcp://store:8500", "world_size": 16, "contribute": False}
-        if mode == "embedded_pool"
-        else {"endpoints": endpoints, "timeout_seconds": 300}
-    )
+    local = endpoints is not None and endpoints[0].startswith("/")
     engram_options: dict[str, object] = {"cpu_offload": True}
-    if mode is not None:
-        engram_options[mode] = pool
+    if mode == "embedded_pool":
+        engram_options[mode] = {"store_url": "tcp://store:8500", "world_size": 16, "contribute": False}
+    elif mode == "standalone_pool":
+        engram_options[mode] = {"endpoints": endpoints, "timeout_seconds": 300}
+        if local:
+            engram_options["dp_shared_memory"] = True
     additional = {"engram_config": engram_options, "multistream_engram_overlap": False}
     original = deepcopy(additional)
     vc = SimpleNamespace(additional_config=additional, engram_config=None)
@@ -324,6 +324,10 @@ def test_unified_engram_input_reuses_existing_configs(monkeypatch, device, mode,
         if mode == "standalone_pool":
             assert parsed.backend == device.name.lower()
             assert parsed.endpoints == endpoints and parsed.timeout_seconds == 300
+            assert parsed.is_local_uva == local
+            if local:
+                assert vc.engram_config.dp_shared_memory
+                assert SharedEngramConfig(**asdict(parsed)) == parsed
     resolved = deepcopy(vc.additional_config)
     normalize_engram_config(vc)
     assert vc.additional_config == resolved

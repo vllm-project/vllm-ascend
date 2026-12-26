@@ -48,8 +48,8 @@ def run_cli(*args):
         shared_engram.dispatch()
 
 
-def test_consumers_and_drain_pin_the_published_owner(tmp_path, monkeypatch):
-    endpoint = (tmp_path / "owner.sock").as_posix()
+def test_consumers_and_drain_pin_the_published_owner(checkpoint, monkeypatch):
+    endpoint = (checkpoint / "owner.sock").as_posix()
     monkeypatch.setattr(shared, "validate_endpoint", lambda _: None)  # Windows tmp_path is not a Unix socket.
     shared._publish_ready(endpoint, GENERATION, "fp")
     with pytest.raises(FileExistsError):
@@ -59,45 +59,75 @@ def test_consumers_and_drain_pin_the_published_owner(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="checkpoint mismatch"):
         shared.resolve_node_table(endpoint, "other")
 
-    # The socket may have been replaced after the ready record was read.
-    send = Mock(return_value={"ok": False, "error": "Engram generation mismatch"})
-    monkeypatch.setattr(shared, "request", send)
+    drain = ["--backend", "a5", "drain", "--endpoint", endpoint]
+    monkeypatch.setattr(shared, "request", lambda *_: pytest.fail("sent a mismatched drain"))
     with pytest.raises(RuntimeError, match="generation mismatch"):
-        shared.run_cli(["--backend", "a5", "drain", "--endpoint", endpoint])
-    send.assert_called_once_with(endpoint, {"op": "drain_if_matches", "generation": GENERATION, "fingerprint": "fp"})
+        shared.run_cli([*drain, "--generation", "previous"])
+    with pytest.raises(RuntimeError, match="checkpoint mismatch"):
+        shared.run_cli([*drain, "--model", str(checkpoint)])
 
 
-def test_only_wait_retries_owner_startup(tmp_path, monkeypatch, capsys):
+@pytest.fixture
+def clock(monkeypatch):
+    timer = Mock(spec=time)
+    timer.monotonic.return_value = 0.0
+    monkeypatch.setattr(shared, "time", timer)
+    return timer
+
+
+def test_only_wait_retries_owner_startup(tmp_path, monkeypatch, capsys, clock):
+    endpoint = "/run/owner.sock"
     ready = dict(generation=GENERATION, fingerprint="fp", ok=True, state="ready")
     monkeypatch.setattr(shared, "_read_ready", lambda _: ready)
     loading = dict(ready, state="loading")
-    monkeypatch.setattr(shared, "request", Mock(side_effect=[FileNotFoundError(), loading, ready]))
-    # A cold 189 GiB table can still be loading after 39 minutes on A5.
-    clock = Mock(spec=time)
-    clock.monotonic.side_effect = lambda: 39 * 60 if clock.sleep.called else 0
-    monkeypatch.setattr(shared, "time", clock)
-    run_cli("wait", "--endpoint", "/run/owner.sock")
-    assert json.loads(capsys.readouterr().out)["state"] == "ready"
 
-    clock.reset_mock()
-    with patch.object(shared, "_read_ready", side_effect=[FileNotFoundError(), FileNotFoundError(), ready]):
-        config = shared.resolve_node_table("/run/owner.sock", "fp")
-    assert config["generation"] == GENERATION and config["timeout"] == 1800
+    def delay(seconds):
+        clock.sleep.reset_mock()
+        clock.monotonic.side_effect = lambda: seconds if clock.sleep.called else 0
 
-    clock.reset_mock()
-    monkeypatch.setattr(shared, "request", Mock(side_effect=[loading, ready]))
+    def wait(seconds, *options):
+        delay(seconds)
+        with patch.object(shared, "request", side_effect=[FileNotFoundError(), loading, ready]):
+            run_cli("wait", "--endpoint", endpoint, *options)
+        assert json.loads(capsys.readouterr().out)["state"] == "ready"
+
+    def resolve(seconds, timeout=None):
+        delay(seconds)
+        with patch.object(shared, "_read_ready", side_effect=[FileNotFoundError(), ready]):
+            return shared.resolve_node_table(endpoint, "fp", timeout=timeout)
+
+    # Cover the observed cold start and the last second of the default budget.
+    for seconds in (39 * 60, 3599):
+        wait(seconds)
+        config = resolve(seconds)
+        assert config["generation"] == GENERATION and config["timeout"] == 1800
     with pytest.raises(TimeoutError, match="waiting for Engram owner"):
-        run_cli("wait", "--endpoint", "/run/owner.sock", "--wait-timeout", "60")
+        wait(65 * 60)
+    with pytest.raises(TimeoutError, match="waiting for Engram owner"):
+        resolve(65 * 60)
+    wait(65 * 60, "--wait-timeout", "5400")
+    assert resolve(65 * 60, timeout=5400)["timeout"] == 5400
+    with pytest.raises(TimeoutError, match="waiting for Engram owner"):
+        wait(61, "--wait-timeout", "60")
+
+    # Reading the ready record itself can consume the rest of the budget.
+    def slow_read(_):
+        clock.sleep(1.1)
+        return ready
+
+    delay(1.1)
+    with patch.object(shared, "_read_ready", slow_read), pytest.raises(TimeoutError, match="waiting for Engram owner"):
+        shared.resolve_node_table(endpoint, "fp", timeout=1)
 
     clock.sleep.side_effect = AssertionError("unexpected retry")
     monkeypatch.setattr(shared, "request", lambda *_: ready)
     with pytest.raises(FileNotFoundError, match="config.json"):
-        run_cli("wait", "--endpoint", "/run/owner.sock", "--model", str(tmp_path))
+        run_cli("wait", "--endpoint", endpoint, "--model", str(tmp_path))
 
     monkeypatch.setattr(shared, "request", Mock(side_effect=ConnectionRefusedError))
     for operation in ("status", "drain"):
         with pytest.raises(ConnectionRefusedError):
-            run_cli(operation, "--endpoint", "/run/owner.sock")
+            run_cli(operation, "--endpoint", endpoint)
 
 
 def test_owner_checks_parent_cgroup_before_copy(checkpoint, monkeypatch):
@@ -157,26 +187,47 @@ def ready_owner(checkpoint, capsys):
                 owner.kill()
 
 
-@linux_only
-def test_guarded_drain(checkpoint, ready_owner, capsys):
-    endpoint = str(checkpoint / "owner.sock")
-    owner, status = ready_owner
-    generation = status["generation"]
-    with pytest.raises(RuntimeError, match="generation mismatch"):
-        run_cli("drain", "--endpoint", endpoint, "--generation", "previous")
-    config = checkpoint / "config.json"
-    config.write_bytes(config.read_bytes() + b"\n")
-    with pytest.raises(RuntimeError, match="checkpoint mismatch"):
-        run_cli("drain", "--endpoint", endpoint, "--model", str(checkpoint))
-    assert shared.request(endpoint, {"op": "status"})["state"] == "ready"
-    run_cli("drain", "--endpoint", endpoint, "--generation", generation)
-    assert json.loads(capsys.readouterr().out)["state"] == "draining"
-    assert owner.wait(timeout=PROCESS_TIMEOUT) == 0
+def test_attach_deadline_covers_fragments_and_retries(tmp_path, clock):
+    def advance(seconds):
+        clock.monotonic.return_value += seconds
+
+    clock.sleep.side_effect = advance
+    attempts = []
+
+    def connect(*_):
+        # A valid reply arrives one byte at a time, each within the RPC timeout.
+        stream = Mock(spec=socket.socket)
+        attempts.append(stream)
+        body = b'{"state":"loading"}'
+        reply = iter(struct.pack("!I", len(body)) + body)
+
+        def recv(_):
+            budget = stream.settimeout.call_args.args[0]
+            advance(min(0.4, budget))
+            if budget < 0.4:
+                raise TimeoutError
+            return bytes([next(reply)])
+
+        stream.recv.side_effect = recv
+        return stream
+
+    with patch.object(shared, "socket") as network, pytest.raises(TimeoutError, match="owner unavailable"):
+        network.socket.side_effect = connect
+        shared.NodeTableLease(str(tmp_path / "owner.sock"), GENERATION, "fp", TABLE, timeout=2, rpc_timeout=1)
+    assert clock.monotonic() == pytest.approx(2)
+    assert len(attempts) == 2 and all(sock.close.called for sock in attempts)
 
 
 @linux_only
-@pytest.mark.parametrize("error,reason", [(TimeoutError, "owner unavailable"), (RuntimeError, "FD delivery failed")])
-def test_failed_fd_delivery_drops_lease(checkpoint, error, reason):
+@pytest.mark.parametrize(
+    "phase,error,reason",
+    [
+        ("before_ack", TimeoutError, "owner unavailable"),
+        ("sendmsg", RuntimeError, "FD delivery failed"),
+        ("late_fds", TimeoutError, "owner unavailable"),
+    ],
+)
+def test_failed_fd_delivery_drops_lease(checkpoint, clock, phase, error, reason):
     endpoint = str(checkpoint / "owner.sock")
     owner = shared.NodeTableOwner(endpoint, GENERATION, checkpoint)
     owner.load()
@@ -184,6 +235,7 @@ def test_failed_fd_delivery_drops_lease(checkpoint, error, reason):
     worker = Mock(spec=socket.socket, wraps=client)
     worker.connect.return_value = None  # The socket pair is already connected.
     connection = Mock(spec=socket.socket, wraps=server)
+    received: list[int] = []
     try:
         with ThreadPoolExecutor(max_workers=1) as executor, client, server:
             handler = executor.submit(owner.handle, connection)
@@ -192,25 +244,39 @@ def test_failed_fd_delivery_drops_lease(checkpoint, error, reason):
                 # Stop sending but keep the read end open until the owner has replied.
                 client.shutdown(socket.SHUT_WR)
                 handler.result(timeout=2)
+                clock.monotonic.return_value = 5
                 raise TimeoutError
 
-            if error is TimeoutError:
+            def receive_late(*args):
+                reply = client.recvmsg(*args)
+                received.extend(struct.unpack("ii", reply[1][0][2]))
+                clock.monotonic.return_value = 5
+                return reply
+
+            if phase == "before_ack":
                 worker.recv.side_effect = timeout
-            else:
+            elif phase == "sendmsg":
                 connection.sendmsg.side_effect = OSError("FD delivery failed")
+            else:
+                worker.recvmsg.side_effect = receive_late
             with patch.object(socket, "socket", return_value=worker), pytest.raises(error, match=reason):
-                timeout_seconds = 0 if error is TimeoutError else 5
-                shared.NodeTableLease(endpoint, GENERATION, owner.layout["fingerprint"], TABLE, timeout=timeout_seconds)
+                shared.NodeTableLease(endpoint, GENERATION, owner.layout["fingerprint"], TABLE, timeout=5)
             handler.result(timeout=2)
+            assert worker.recv.called
             assert not owner.leases
+            if phase == "late_fds":
+                assert len(received) == 2
+                for fd in received:
+                    with pytest.raises(OSError):
+                        os.fstat(fd)
     finally:
         for fd in owner.handles[TABLE]:
             os.close(fd)
 
 
 @linux_only
-def test_truncated_fd_reply_does_not_pin_owner(checkpoint, ready_owner, monkeypatch):
-    _, status = ready_owner
+def test_guarded_drain_after_truncated_fd_reply(checkpoint, ready_owner, monkeypatch, capsys):
+    owner, status = ready_owner
     endpoint = str(checkpoint / "owner.sock")
     recvmsg = socket.socket.recvmsg
     received: list[int] = []
@@ -228,6 +294,20 @@ def test_truncated_fd_reply_does_not_pin_owner(checkpoint, ready_owner, monkeypa
         os.fstat(received[0])
     status = shared.request(endpoint, {"op": "status"})
     assert status["active_leases"] == status["stale_leases"] == 0
+
+    # A replacement owner can answer after the CLI reads the ready record.
+    identity = shared._read_ready(endpoint)
+    for field, reason in (("generation", "generation mismatch"), ("fingerprint", "checkpoint mismatch")):
+        stale = identity | {field: "previous"}
+        with patch.object(shared, "_read_ready", return_value=stale), pytest.raises(RuntimeError, match=reason):
+            run_cli("drain", "--endpoint", endpoint)
+        with pytest.raises(RuntimeError, match="attach rejected.*mismatch"):
+            shared.NodeTableLease(endpoint, stale["generation"], stale["fingerprint"], TABLE, timeout=2)
+        status = shared.request(endpoint, {"op": "status"})
+        assert status["state"] == "ready" and status["active_leases"] == status["stale_leases"] == 0
+    run_cli("drain", "--endpoint", endpoint, "--model", str(checkpoint))
+    assert json.loads(capsys.readouterr().out)["state"] == "draining"
+    assert owner.wait(timeout=PROCESS_TIMEOUT) == 0
 
 
 def test_peer_without_pidfd_support_has_no_exit_monitor(monkeypatch):
@@ -253,7 +333,10 @@ def test_drain_waits_for_disconnected_worker_to_exit(checkpoint, ready_owner):
         assert not any(os.get_inheritable(fd) for fd in lease.fds)
         assert [os.pread(fd, 1, 0) for fd in lease.fds] == [b"\x00", b"\x20"]
     finally:
-        lease.release()
+        # A live engine can hold the table far longer than its attach timeout.
+        with patch.object(shared, "time") as clock:
+            clock.monotonic.return_value = time.monotonic() + 3600
+            lease.release()
     assert shared.request(endpoint, {"op": "status"})["active_leases"] == 0
 
     worker_code = """

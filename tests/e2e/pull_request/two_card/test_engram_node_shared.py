@@ -34,9 +34,10 @@ def _write_checkpoint(root):
     config = {"engram_layer_ids": [0], "engram_num_embeddings": [ROWS], "engram_head_dim": WIDTH}
     (root / "config.json").write_text(json.dumps(config))
     (root / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {KEY: shard, scale_key: shard}}))
-    # Change both code signs and scale exponents at the chunk boundary.
-    codes = (bytes([0x38]) * WIDTH + bytes([0xC0]) * WIDTH) * (CHUNK // 2)
-    codes += (bytes([0xB8]) * WIDTH + bytes([0x40]) * WIDTH) * (CHUNK // 2)
+    # Distinct codes and decoded values catch wrong rows in either pointer array.
+    codes = bytearray(ROWS * WIDTH)
+    for row, code in ((0, 0x38), (CHUNK - 1, 0xC0), (CHUNK, 0xC8), (ROWS - 1, 0x40)):
+        codes[row * WIDTH : (row + 1) * WIDTH] = bytes([code]) * WIDTH
     scales = bytes([126, 128]) * (CHUNK * WIDTH // 64) + bytes([127, 129]) * (CHUNK * WIDTH // 64)
     header = {
         KEY: {"dtype": "F8_E4M3", "shape": [ROWS, WIDTH], "data_offsets": [0, len(codes)]},
@@ -57,7 +58,7 @@ def _worker(rank, endpoint, fingerprint, pipe):
     device = torch.device("npu", rank)
     indices = torch.tensor([0, CHUNK - 1, CHUNK, ROWS - 1], device=device, dtype=torch.int32).reshape(-1, 1)
     scale = torch.tensor([0.5, 2.0] * (WIDTH // 64), dtype=torch.bfloat16).repeat_interleave(32)
-    expected = torch.tensor([1.0, -2.0, -2.0, 4.0], dtype=torch.bfloat16).unsqueeze(1) * scale
+    expected = torch.tensor([1.0, -2.0, -8.0, 4.0], dtype=torch.bfloat16).unsqueeze(1) * scale
     config = shared.resolve_node_table(endpoint, fingerprint, timeout=TIMEOUT)
     lease = shared.NodeTableLease(key=KEY, **config)
     buffers = []

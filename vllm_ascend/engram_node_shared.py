@@ -90,14 +90,14 @@ def resolve_node_table(endpoint: str, fingerprint: str, *, rpc_timeout=None, tim
     validate_endpoint(endpoint)
     deadline = time.monotonic() + (OWNER_READY_TIMEOUT if timeout is None else timeout)
     while True:
+        _remaining(deadline)
         try:
             record = _read_ready(endpoint)
+            _remaining(deadline)
             break
         except FileNotFoundError:
             _check_owner_alive(endpoint)
-            if time.monotonic() >= deadline:
-                raise TimeoutError("Timed out waiting for Engram owner ready record") from None
-            time.sleep(0.2)
+            time.sleep(min(0.2, _remaining(deadline)))
     if record["fingerprint"] != fingerprint:
         raise ValueError("Engram checkpoint mismatch")
     return dict(
@@ -200,10 +200,12 @@ def _recv_exact(connection, size, *, deadline=None):
     return bytes(data)
 
 
-def _send_json(connection, message):
+def _send_json(connection, message, *, deadline=None):
     data = json.dumps(message).encode()
     if len(data) > MAX_MESSAGE_BYTES:
         raise ValueError("Engram control message too large")
+    if deadline is not None:
+        connection.settimeout(_remaining(deadline))
     connection.sendall(struct.pack("!I", len(data)) + data)
 
 
@@ -211,17 +213,19 @@ def _recv_json(connection, *, prefix=b"", deadline=None):
     size = struct.unpack("!I", prefix + _recv_exact(connection, 4 - len(prefix), deadline=deadline))[0]
     if size > MAX_MESSAGE_BYTES:
         raise ValueError("Engram control message too large")
-    return json.loads(_recv_exact(connection, size, deadline=deadline))
+    result = json.loads(_recv_exact(connection, size, deadline=deadline))
+    if deadline is not None:
+        _remaining(deadline)
+    return result
 
 
 def request(endpoint, message, timeout=RPC_TIMEOUT):
     # A fragmented reply must not restart the timeout on each recv.
     deadline = time.monotonic() + timeout
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-        connection.settimeout(timeout)
-        connection.connect(endpoint)
         connection.settimeout(_remaining(deadline))
-        _send_json(connection, message)
+        connection.connect(endpoint)
+        _send_json(connection, message, deadline=deadline)
         return _recv_json(connection, deadline=deadline)
 
 
@@ -252,12 +256,15 @@ class NodeTableLease:
 
     def __init__(self, endpoint, generation, fingerprint, key, timeout=ATTACH_TIMEOUT, *, rpc_timeout=RPC_TIMEOUT):
         deadline = time.monotonic() + timeout
+        self._rpc_timeout = rpc_timeout
         self.connection: socket.socket | None = None
         self.fds: list[int] = []
-        while True:
+        while (now := time.monotonic()) < deadline:
+            # One RPC covers the entire handshake, including the descriptor transfer.
+            attempt_deadline = min(deadline, now + rpc_timeout)
             connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            connection.settimeout(min(rpc_timeout, max(1, deadline - time.monotonic())))
             try:
+                connection.settimeout(_remaining(attempt_deadline))
                 connection.connect(endpoint)
                 _send_json(
                     connection,
@@ -268,14 +275,11 @@ class NodeTableLease:
                         "fingerprint": fingerprint,
                         "key": key,
                     },
+                    deadline=attempt_deadline,
                 )
-                response = _recv_json(connection)
+                response = _recv_json(connection, deadline=attempt_deadline)
                 if response.get("state") == "loading":
-                    connection.close()
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError("Engram owner is still loading")
-                    time.sleep(0.2)
-                    continue
+                    raise TimeoutError("Engram owner is still loading")
                 if not response.get("ok"):
                     raise RuntimeError(f"Engram attach rejected: {response}")
                 if response.get("generation") != generation:
@@ -284,15 +288,16 @@ class NodeTableLease:
                     raise RuntimeError("Invalid Engram lease ID")
                 self.metadata = response
                 self.connection = connection
-                _send_json(connection, {"op": "receive", "lease": response["lease"]})
+                _send_json(connection, {"op": "receive", "lease": response["lease"]}, deadline=attempt_deadline)
                 itemsize = array.array("i").itemsize
+                connection.settimeout(_remaining(attempt_deadline))
                 received, ancillary, flags, _ = connection.recvmsg(
                     1, socket.CMSG_SPACE(2 * itemsize), socket.MSG_CMSG_CLOEXEC
                 )
                 if received and received != b"F" and not ancillary:
                     # On sendmsg failure the owner sends a control error. recvmsg
                     # already consumed the first byte of its length prefix.
-                    error = _recv_json(connection, prefix=received)
+                    error = _recv_json(connection, prefix=received, deadline=attempt_deadline)
                     raise RuntimeError(f"Engram descriptor transfer failed: {error['error']}")
                 for level, kind, data in ancillary:
                     if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
@@ -300,9 +305,11 @@ class NodeTableLease:
                         # Keep complete descriptors for cleanup even on a truncated reply.
                         handles.frombytes(data[: len(data) // itemsize * itemsize])
                         self.fds.extend(handles)
+                # Record all received FDs before a late reply can trigger rollback.
+                _remaining(attempt_deadline)
                 if received != b"F" or flags & socket.MSG_CTRUNC or len(self.fds) != 2:
                     raise RuntimeError("Invalid Engram FD response")
-                break
+                return
             except BaseException as exc:
                 if self.connection is None:
                     connection.close()
@@ -310,22 +317,28 @@ class NodeTableLease:
                     # No FD has reached the device. EOF alone would leave a
                     # stale lease on owners that cannot observe process exit.
                     with contextlib.suppress(OSError, EOFError, ValueError, RuntimeError):
-                        self.release()
+                        self._release(attempt_deadline)
                 if not isinstance(exc, (TimeoutError, FileNotFoundError, ConnectionRefusedError)):
                     raise
                 _check_owner_alive(endpoint)
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("Engram owner unavailable") from None
-                time.sleep(0.2)
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(min(0.2, remaining))
+        raise TimeoutError("Engram owner unavailable")
 
     def release(self) -> None:
+        self._release(time.monotonic() + self._rpc_timeout)
+
+    def _release(self, deadline: float) -> None:
         connection = self.connection
         if connection is None:
             return
         self.connection = None
         try:
+            # Even when attach timed out, attempt a nonblocking release before closing.
+            connection.settimeout(max(0, deadline - time.monotonic()))
             _send_json(connection, {"op": "release", "lease": self.metadata["lease"]})
-            reply = _recv_json(connection)
+            reply = _recv_json(connection, deadline=deadline)
             if not reply.get("ok"):
                 raise RuntimeError(f"Engram release rejected: {reply}")
         finally:
