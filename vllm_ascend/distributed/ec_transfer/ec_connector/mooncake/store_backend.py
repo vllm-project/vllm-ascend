@@ -409,6 +409,20 @@ class AscendDeferredStoreBackend(MooncakeEmbeddingStoreBackend):
                     save.state = _SaveState.SUBMITTED
                 elif save.state is _SaveState.PREPARED:
                     self._finalize_locked(save.identifier, save)
-        self._executor.shutdown(wait=True, cancel_futures=False)
-        self.reap()
-        self.store_client.close()
+        first_error: BaseException | None = None
+        try:
+            self._executor.shutdown(wait=True, cancel_futures=False)
+        except BaseException as exc:
+            first_error = exc
+        try:
+            self.reap()
+        except BaseException as exc:
+            if first_error is None:
+                first_error = exc
+        try:
+            self.store_client.close()
+        except BaseException as exc:
+            if first_error is None:
+                first_error = exc
+        if first_error is not None:
+            raise first_error
