@@ -2,10 +2,10 @@
 # Extracted with vllm-project/recipes@4cfcfcd36d439dbc1e61bea4e3e86f43efd9a00f.
 meta:
   date_updated: 2026-12-23
-  default_variant:
-    ascend_910b: ascend_w4a8_a2
-    ascend_910c: ascend_w4a8
-    ascend_950dt_8x: ascend_w4a4
+  supported_variants:
+    ascend_910b: [ascend_w4a8_a2]
+    ascend_910c: [ascend_w4a8]
+    ascend_950dt_8x: [ascend_w4a4]
   hardware:
     ascend_910c: verified
     ascend_950dt_8x: verified
@@ -127,7 +127,7 @@ variants:
   ascend_w4a8_a2:
     hub: modelscope
     model_id: Eco-Tech/MiniMax-M3.1-Flash-w4a8c8
-    label: W4A8 (ASCEND A2)
+    label: A2 W4A8
     precision: int4
     # spec_decoding is not listed: DSpark ships inside the checkpoint and this
     # variant's extra_args carry the tutorial's --speculative-config, so the
