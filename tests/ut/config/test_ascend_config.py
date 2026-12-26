@@ -2655,17 +2655,39 @@ class TestTopLevelSwitchTypeValidation(TestBase):
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    def test_enable_kv_nz_is_an_unknown_additional_config_key(self, mock_fix):
-        vc = VllmConfig()
-        vc.additional_config = {"enable_kv_nz": True}
-        with (
-            patch("vllm_ascend.ascend_config.importlib.util.find_spec", return_value=None),
-            self.assertRaises(ValidationError) as caught,
-        ):
-            init_ascend_config(vc)
-        (error,) = caught.exception.errors()
-        self.assertEqual(error["loc"], ("enable_kv_nz",))
-        self.assertEqual(error["type"], "unexpected_keyword_argument")
+    def test_enable_kv_nz_is_deprecated_noop_with_27q1_warning(self, mock_fix):
+        with patch("vllm_ascend.ascend_config.logger.warning_once") as mock_warning:
+            # Omitting enable_kv_nz must not emit a deprecation warning.
+            vc = VllmConfig()
+            vc.additional_config = {}
+            config = init_ascend_config(vc)
+            self.assertFalse(config.enable_kv_nz)
+            self.assertFalse(
+                any("enable_kv_nz" in str(call.args[0]) for call in mock_warning.call_args_list),
+                f"Unexpected enable_kv_nz warning: {mock_warning.call_args_list}",
+            )
+
+            # Passing enable_kv_nz is accepted as a no-op and warns of 27Q1 removal.
+            for value in (True, False, "true"):
+                with self.subTest(value=value):
+                    clear_ascend_config()
+                    mock_warning.reset_mock()
+                    vc = VllmConfig()
+                    vc.additional_config = {"enable_kv_nz": value}
+                    config = init_ascend_config(vc)
+                    self.assertFalse(config.enable_kv_nz)
+                    kv_nz_warnings = [
+                        str(call.args[0]) for call in mock_warning.call_args_list if "enable_kv_nz" in str(call.args[0])
+                    ]
+                    self.assertEqual(len(kv_nz_warnings), 1)
+                    self.assertIn("27Q1", kv_nz_warnings[0])
+
+            # Non-boolean values still fail fast.
+            clear_ascend_config()
+            vc = VllmConfig()
+            vc.additional_config = {"enable_kv_nz": "invalid"}
+            with self.assertRaisesRegex(ValueError, "additional_config.enable_kv_nz must be a boolean"):
+                init_ascend_config(vc)
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
