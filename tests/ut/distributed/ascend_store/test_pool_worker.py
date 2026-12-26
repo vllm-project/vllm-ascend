@@ -5278,49 +5278,46 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
         worker.m_store = MagicMock()
         worker.m_store.put.return_value = [True, True]
         worker.enable_kv_events = True
-        send_thread = MagicMock(spec=KVCacheStoreSendingThread)
-        send_thread.is_live_store_job.return_value = True
-        send_thread.get_saved_offset.return_value = 0
-        # Production resolves sharding via the sending thread; this worker is
-        # single-PCP so every block belongs to this rank.
-        send_thread.block_write_sharding.return_value = (0, 1)
         # Two sub-keys per block: block 0 exists, block 1 is missing.
-        send_thread.check_keys_exist.return_value = [1, 1, 0, 0]
-        send_thread.get_event_token_ids.side_effect = lambda req, start, end: req.get_event_token_ids(start, end)
-        worker.kv_send_thread = send_thread
-        req = ReqMeta(
-            req_id="r1",
-            token_len_chunk=8,
-            block_ids_by_group=[[5, 6]],
-            block_hashes=[b"h0", b"h1"],
-            token_ids=list(range(8)),
-            original_block_size=4,
-            store_job_id=1,
-        )
+        worker.m_store.exists.return_value = [1, 1, 0, 0]
+        for lookahead in (0, 1, 2):
+            with self.subTest(lookahead=lookahead):
+                sender = KVCacheStoreSendingThread(
+                    worker.m_store,
+                    worker.token_database,
+                    4,
+                    tp_rank=0,
+                    enable_kv_event=True,
+                    num_hash_lookahead_tokens=lookahead,
+                )
+                worker.kv_send_thread = sender
+                req = ReqMeta(
+                    req_id="r1",
+                    token_len_chunk=8,
+                    block_ids_by_group=[[5, 6]],
+                    block_hashes=[b"h0", b"h1"],
+                    token_ids=list(range(8 + lookahead)),
+                    original_block_size=4,
+                )
+                sender.add_stored_request(req)
 
-        worker._store_kv_tp_mismatch(req)
+                self.assertTrue(worker._store_kv_tp_mismatch(req))
 
-        events = send_thread.update_kv_event.call_args.args[0]
-        self.assertEqual(len(events), 1)
-        self.assertEqual(events[0].block_hashes, [maybe_convert_block_hash(b"h1")])
-        self.assertEqual(events[0].parent_block_hash, maybe_convert_block_hash(b"h0"))
-        self.assertEqual(events[0].token_ids, list(range(4, 8)))
+                (event,) = sender.get_kv_events()
+                self.assertEqual(event.block_hashes, [maybe_convert_block_hash(b"h1")])
+                self.assertEqual(event.parent_block_hash, maybe_convert_block_hash(b"h0"))
+                self.assertEqual(event.token_ids, list(range(4, 8)))
+                self.assertEqual(event.lookahead_token_ids, [list(range(8, 8 + lookahead))] if lookahead else None)
 
     def test_store_kv_tp_mismatch_partial_put_emits_only_complete_blocks(self):
         worker = self._make_strided_worker()
         worker.m_store = MagicMock()
         worker.m_store.put.return_value = [True, False]
         worker.enable_kv_events = True
-        send_thread = MagicMock(spec=KVCacheStoreSendingThread)
-        send_thread.is_live_store_job.return_value = True
-        send_thread.get_saved_offset.return_value = 0
-        # Production resolves sharding via the sending thread; this worker is
-        # single-PCP so every block belongs to this rank.
-        send_thread.block_write_sharding.return_value = (0, 1)
         # One missing sub-key in each block; only block 0 is repaired.
-        send_thread.check_keys_exist.return_value = [0, 1, 0, 1]
-        send_thread.get_event_token_ids.side_effect = lambda req, start, end: req.get_event_token_ids(start, end)
-        worker.kv_send_thread = send_thread
+        worker.m_store.exists.return_value = [0, 1, 0, 1]
+        sender = KVCacheStoreSendingThread(worker.m_store, worker.token_database, 4, tp_rank=0, enable_kv_event=True)
+        worker.kv_send_thread = sender
         req = ReqMeta(
             req_id="r1",
             token_len_chunk=8,
@@ -5331,10 +5328,11 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
             store_job_id=1,
         )
 
+        sender.add_stored_request(req)
         with self.assertLogs("vllm", level="ERROR"):
             self.assertFalse(worker._store_kv_tp_mismatch(req))
 
-        events = send_thread.update_kv_event.call_args.args[0]
+        events = sender.get_kv_events()
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0].block_hashes, [maybe_convert_block_hash(b"h0")])
 
