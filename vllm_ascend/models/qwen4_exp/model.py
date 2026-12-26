@@ -177,8 +177,8 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             # constructing its own layers, including stages with no GDN.
             if (
                 get_ascend_device_type() in _GDN_COMBINED_SCATTER_DEVICES
-                and upstream_model.is_hc_sequence_parallel_enabled(vllm_config)
-                and "linear_attention" in text_config.layer_types
+                and (parallel.tensor_parallel_size == 1 or upstream_model.is_hc_sequence_parallel_enabled(vllm_config))
+                and "linear_attention" in getattr(text_config, "layer_types", ())
             ):
                 head_parallel_group = create_head_parallel_group()
         # PCP has separate cache and graph paths. Keep its scratch buffers private.

@@ -89,9 +89,31 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
         scatter_mask = self._pcp_scatter_mask[:scatter_tokens]
         scatter_idx.zero_()
         scatter_mask.zero_()
-        logical_idx = self._pcp_logical_idx[: restore.numel()]
-        scatter_idx.scatter_(0, restore, logical_idx)
-        scatter_mask.scatter_(0, restore, torch.ones_like(restore, dtype=torch.bool))
+        segments_by_rank = getattr(context, "segments_by_rank", None)
+        padded_gather_idx = getattr(context, "padded_gather_idx", None)
+        total_rank_tokens = (
+            sum(segment.num_tokens for segments in segments_by_rank for segment in segments)
+            if segments_by_rank is not None
+            else restore.numel()
+        )
+        if padded_gather_idx is not None and segments_by_rank is not None and total_rank_tokens > restore.numel():
+            # Replicated PCP requests (e.g. DCP decode or short prefill) omit
+            # non-zero ranks from hidden_restore_idx; populate every rank's
+            # live slots from padded_gather_idx so reduce-scatter delivers the
+            # replicated rows to every PCP rank.
+            scatter_idx[:global_tokens].copy_(padded_gather_idx[:global_tokens])
+            host_mask = torch.zeros(scatter_tokens, dtype=torch.bool)
+            for rank, segments in enumerate(segments_by_rank):
+                rank_offset = rank * local_tokens
+                for segment in segments:
+                    start = rank_offset + segment.rank_local_batch_slice.start
+                    stop = rank_offset + segment.rank_local_batch_slice.stop
+                    host_mask[start:stop] = True
+            scatter_mask.copy_(host_mask, non_blocking=True)
+        else:
+            logical_idx = self._pcp_logical_idx[: restore.numel()]
+            scatter_idx.scatter_(0, restore, logical_idx)
+            scatter_mask.scatter_(0, restore, torch.ones_like(restore, dtype=torch.bool))
         local_idx = self._pcp_local_idx[:local_tokens]
         local_mask = self._pcp_local_mask[:local_tokens]
         local_idx.zero_()

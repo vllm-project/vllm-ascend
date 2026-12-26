@@ -584,14 +584,23 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         3. Output projection
         """
         pcp_group = getattr(self.out_proj, "pcp_group", None)
-        metadata = (get_forward_context().attn_metadata or {}).get(self.prefix)
-        # Qwen4Exp sets reduce_results=False when the decoder expects HC sequence shards.
+        tp_group = getattr(self.out_proj, "tp_group", None)
+        attn_metadata = get_forward_context().attn_metadata
+        metadata = attn_metadata.get(self.prefix) if isinstance(attn_metadata, dict) else None
+        pcp_local_idx = getattr(metadata, "pcp_local_idx", None)
+        pcp_scatter_idx = getattr(metadata, "pcp_scatter_idx", None)
+        can_reduce_scatter = getattr(self.out_proj, "can_reduce_scatter_rows", None)
+        # Qwen4Exp sets reduce_results=False when the decoder expects TP sequence
+        # shards; with TP=1 the decoder already consumes PCP-sharded local tokens.
         use_combined_scatter = (
             pcp_group is not None
-            and metadata is not None
-            and not self.out_proj.reduce_results
-            and metadata.pcp_local_idx.numel() % self.out_proj.tp_group.world_size == 0
-            and self.out_proj.can_reduce_scatter_rows(metadata.pcp_scatter_idx.numel())
+            and tp_group is not None
+            and pcp_local_idx is not None
+            and pcp_scatter_idx is not None
+            and callable(can_reduce_scatter)
+            and (not getattr(self.out_proj, "reduce_results", True) or tp_group.world_size == 1)
+            and pcp_local_idx.numel() % tp_group.world_size == 0
+            and bool(can_reduce_scatter(pcp_scatter_idx.numel()))
         )
         if pcp_group is not None:
             hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, pcp_group.world_size, self.prefix)

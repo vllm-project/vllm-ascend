@@ -79,30 +79,61 @@ def test_c4_skip_layer_bypasses_checkpoint_requirements():
     assert resolve_qsa_indexer_format(None, prefix, main_format=fmt, cache_config=cache) is QSAIndexerFormat.BF16
 
 
-def _make_qsa(monkeypatch, *, cache_dtype="mxfp8", draft=False, heads=1, dcp_size=1, compress_ratio=4):
+def _make_qsa(monkeypatch, *, cache_dtype="mxfp8", draft=False, heads=1, dcp_size=1, pcp_size=None, compress_ratio=4):
     prefix = "model.mtp.layers.48.self_attn" if draft else "model.layers.0.self_attn"
-    mxfp = "MXFP4" if cache_dtype == "mxfp4" else "MXFP8"
-    quant = SimpleNamespace(
-        quant_description={
+    is_int8_c8 = cache_dtype == "int8_c8"
+    effective_cache_dtype = "auto" if is_int8_c8 else cache_dtype
+    if is_int8_c8:
+        quant_description = {
+            f"{prefix}.quant_type": "QK_INT8_DYNAMIC_V_INT8_PER_CHANNEL",
+            f"{prefix}.indexer.quant_type": "QK_INT8_DYNAMIC",
+        }
+        monkeypatch.setattr(qsa, "get_tensor_model_parallel_world_size", lambda: 1)
+        monkeypatch.setattr(qsa, "get_tensor_model_parallel_rank", lambda: 0)
+    else:
+        mxfp = "MXFP4" if cache_dtype == "mxfp4" else "MXFP8"
+        quant_description = {
             f"{prefix}.quant_type": f"QK_{mxfp}_DYNAMIC_V_{mxfp}_PER_CHANNEL",
             f"{prefix}.indexer.quant_type": "QK_MXFP4_DYNAMIC" if cache_dtype == "mxfp4" else "QK_FP8_DYNAMIC",
         }
+    quant = SimpleNamespace(quant_description=quant_description)
+    pcp = dcp_size if pcp_size is None else pcp_size
+    cache_cfg = SimpleNamespace(
+        cache_dtype=effective_cache_dtype, block_size=256, kv_cache_dtype_skip_layers=["48"] if draft else []
     )
+    static_context: dict[str, Any] = {}
     config = SimpleNamespace(
-        cache_config=SimpleNamespace(
-            cache_dtype=cache_dtype, block_size=256, kv_cache_dtype_skip_layers=["48"] if draft else []
-        ),
+        cache_config=cache_cfg,
         attention_config=SimpleNamespace(hisparse_config=None),
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=dcp_size, decode_context_parallel_size=dcp_size),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp, decode_context_parallel_size=dcp_size),
         model_config=SimpleNamespace(dtype=torch.bfloat16),
+        compilation_config=SimpleNamespace(static_forward_context=static_context),
     )
 
     def init_indexer(self, **kwargs):
         torch.nn.Module.__init__(self)
         self.index_head_dim = 128
+        self.index_n_heads = 4
         self.compress_ratio = compress_ratio
-        self.raw_key_cache = SimpleNamespace()
-        self.compressed_key_cache = SimpleNamespace(dtype=torch.bfloat16, head_size=128)
+        raw_prefix = f"{prefix}.indexer.raw_key_cache"
+        comp_prefix = f"{prefix}.indexer.compressed_key_cache"
+        self.raw_key_cache = SimpleNamespace(
+            key_head_size=128,
+            dtype=torch.bfloat16,
+            cache_rope_positions=False,
+            cache_config=cache_cfg,
+            prefix=raw_prefix,
+            compress_ratio=compress_ratio,
+        )
+        self.compressed_key_cache = SimpleNamespace(
+            dtype=torch.bfloat16,
+            head_size=128,
+            cache_config=cache_cfg,
+            prefix=comp_prefix,
+            compress_ratio=compress_ratio,
+        )
+        static_context[raw_prefix] = self.raw_key_cache
+        static_context[comp_prefix] = self.compressed_key_cache
 
     def init_attention(self, *, prefix, quant_config, **kwargs):
         torch.nn.Module.__init__(self)
@@ -142,9 +173,16 @@ def test_oscar_checkpoint_rotations():
     torch.testing.assert_close(vr, v)
 
 
-@pytest.mark.parametrize("cache_dtype", ["mxfp4", "mxfp8"])
-def test_dcp_rejects_separate_mx_scale_caches(monkeypatch, cache_dtype):
-    with pytest.raises(NotImplementedError, match=f"separate {cache_dtype.upper()} K/V scale caches"):
+@pytest.mark.parametrize(
+    "cache_dtype,expected",
+    [
+        ("mxfp4", "separate MXFP4 K/V scale caches"),
+        ("mxfp8", "separate MXFP8 K/V scale caches"),
+        ("int8_c8", "INT8 C8 scale caches"),
+    ],
+)
+def test_dcp_rejects_separate_mx_scale_caches(monkeypatch, cache_dtype, expected):
+    with pytest.raises(NotImplementedError, match=expected):
         _make_qsa(monkeypatch, cache_dtype=cache_dtype, dcp_size=4)
 
 
@@ -486,7 +524,7 @@ def test_mx_v_scale_bind_reload_and_wake(monkeypatch, hnd, cache_dtype):
     assert torch.equal(cache, expected)
 
 
-@pytest.mark.parametrize("cache_dtype", ["mxfp4", "mxfp8"])
+@pytest.mark.parametrize("cache_dtype", ["mxfp4", "mxfp8", "int8_c8"])
 @pytest.mark.parametrize("role", ["kv_producer", "kv_consumer", "kv_both", None])
 def test_prefill_reuses_union_layout_only_for_request_supersets(monkeypatch, cache_dtype, role):
     # The padded table exceeds the page budget, but its active columns fit.
@@ -557,22 +595,30 @@ def test_prefill_reuses_union_layout_only_for_request_supersets(monkeypatch, cac
     assert meta.qsa_dense_page_layouts
 
 
-def test_idle_c8_attention_initializes_output_without_quantizing(monkeypatch):
+@pytest.mark.parametrize("kv_format", [QSAKVCacheFormat.MXFP8_C8, QSAKVCacheFormat.INT8_C8])
+def test_idle_c8_attention_initializes_output_without_quantizing(monkeypatch, kv_format):
+    from vllm_ascend.models.qwen4_exp import gbsa as qsa_gbsa
+
+    is_int8 = kv_format is QSAKVCacheFormat.INT8_C8
     layer = SimpleNamespace(
-        qsa_kv_format=QSAKVCacheFormat.MXFP8_C8,
+        qsa_kv_format=kv_format,
         indexer=SimpleNamespace(token_topk=32, compress_ratio=4),
         topk_indices_buffer=torch.zeros(2, 11, dtype=torch.int32),
+        fa_v=SimpleNamespace(scale=torch.ones(1, 256)),
+        c8_p_scale=torch.ones(1),
     )
     metadata = SimpleNamespace(num_actual_tokens=2, qsa_request_plan=None, qsa_idle_eager=True)
-    impl = qsa.AscendQSAImpl(2, 256, 0.0625, 1, "mxfp8")
+    impl = qsa.AscendQSAImpl(2, 256, 0.0625, 1, "auto" if is_int8 else "mxfp8")
     quantize = Mock(side_effect=AssertionError("idle attention must not quantize dummy inputs"))
     monkeypatch.setattr(qsa.torch_npu, "npu_dynamic_mx_quant", quantize)
-    cache = torch.empty(1, 128, 1, 256, dtype=torch.float8_e4m3fn)
+    monkeypatch.setattr(qsa_gbsa, "qsa_gbsa_attention", quantize)
+    cache = torch.empty(1, 128, 1, 256, dtype=torch.int8 if is_int8 else torch.float8_e4m3fn)
+    caches = (cache, cache, torch.empty(1, 1, 128, 1)) if is_int8 else (cache, cache)
     output = torch.full((4, 2, 256), float("nan"))
     result = impl._dispatch_qsa(
         layer,
         torch.empty(2, 2, 256),
-        (cache, cache),
+        caches,
         metadata,
         output,
         torch.zeros(2, dtype=torch.int32),
@@ -581,7 +627,242 @@ def test_idle_c8_attention_initializes_output_without_quantizing(monkeypatch):
     )
     assert result is output
     assert torch.equal(output, torch.zeros_like(output))
+    c8_out = torch.full((2, 2, 256), float("nan"))
+    if is_int8:
+        qsa_gbsa.qsa_int8_c8_attention(
+            torch.empty(2, 2, 256),
+            cache,
+            cache,
+            layer.topk_indices_buffer,
+            torch.zeros(1, 1, dtype=torch.int32),
+            torch.zeros(2, dtype=torch.int32),
+            torch.zeros(2, dtype=torch.int32),
+            torch.zeros(1, dtype=torch.int32),
+            c8_out,
+            layer.fa_v.scale,
+            layer.c8_p_scale,
+            key_scales=caches[2],
+            attn_metadata=metadata,
+        )
+        assert torch.equal(c8_out, torch.zeros_like(c8_out))
     quantize.assert_not_called()
+
+
+def test_int8_c8_pcp_construction_metadata_and_dispatch(monkeypatch):
+    layer, config = _make_qsa(monkeypatch, cache_dtype="int8_c8", pcp_size=4, dcp_size=1)
+    assert layer.qsa_kv_format is QSAKVCacheFormat.INT8_C8
+    assert isinstance(layer.indexer.raw_key_cache, qsa.AscendPCPQSARawKeyCache)
+    assert isinstance(layer.indexer.compressed_key_cache, qsa.AscendPCPQSACompressedKeyCache)
+    assert (layer.indexer.compressed_key_cache.dtype, layer.indexer.compressed_key_cache.head_size) == (
+        torch.int8,
+        132,
+    )
+
+    builder = qsa.AscendQSAMetadataBuilder.__new__(qsa.AscendQSAMetadataBuilder)
+    builder.kv_cache_spec = layer.get_kv_cache_spec(config)
+    config.kv_transfer_config = None
+    builder.vllm_config = config
+    global_slots = torch.arange(10, 18).unsqueeze(0)
+    pcp_context = SimpleNamespace(
+        local_token_indices=torch.tensor([0, 1]),
+        global_batch=SimpleNamespace(num_tokens=8, num_tokens_after_padding=8),
+        global_slot_mappings=global_slots,
+    )
+    common = SimpleNamespace(
+        pcp_context=pcp_context,
+        pcp_cache_group_idx=0,
+        graph_pad_size=-1,
+        is_prefilling=torch.tensor([True]),
+        query_start_loc_cpu=torch.tensor([0, 512], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 512], dtype=torch.int32),
+        num_actual_tokens=512,
+        num_reqs=1,
+        seq_lens_cpu_upper_bound=torch.tensor([4096], dtype=torch.int32),
+    )
+    monkeypatch.setattr(
+        qsa.upstream_qsa.Qwen4ExpQSAMetadataBuilder,
+        "build",
+        lambda *a, **kw: SimpleNamespace(
+            block_table=torch.zeros(1, 32, dtype=torch.int32),
+            num_actual_tokens=common.num_actual_tokens,
+            slot_mapping=torch.arange(512),
+        ),
+    )
+    meta = builder.build(0, cast(Any, common))
+    assert torch.equal(meta.slot_mapping, global_slots[0])
+    assert getattr(meta, "c8_prefill_kv_length", None) is None
+    assert getattr(meta, "qsa_request_cu_q", None) is None
+
+    impl = qsa.AscendQSAImpl(2, 256, 0.0625, 1, "auto")
+    stored: dict[str, torch.Tensor] = {}
+    monkeypatch.setattr(
+        qsa,
+        "store_qsa_c8_kv_rows",
+        lambda _kc, _vc, _ks, slots, k, v, _vs: stored.update(slots=slots, k=k, v=v),
+    )
+    cache = torch.zeros(1, 128, 1, 256, dtype=torch.int8)
+    caches = (cache, cache, torch.zeros(1, 1, 128, 1))
+    src_k = torch.arange(3, dtype=torch.bfloat16).view(3, 1, 1).expand(3, 1, 256)
+    src_v = src_k + 10
+    impl.do_kv_cache_update(
+        layer,
+        src_k,
+        src_v,
+        caches,
+        torch.tensor([4, 9]),
+        source_row_map=torch.tensor([2, 0]),
+    )
+    assert torch.equal(stored["k"][:, 0, 0], torch.tensor([2, 0], dtype=torch.bfloat16))
+    assert torch.equal(stored["v"][:, 0, 0], torch.tensor([12, 10], dtype=torch.bfloat16))
+
+    monkeypatch.setattr(
+        qsa,
+        "qsa_int8_c8_attention",
+        lambda _q, _k, _v, _idx, _tbl, _req, _pos, _len, out, *_a, **_kw: out.fill_(3.0),
+    )
+    layer.topk_indices_buffer = torch.zeros(2, 515, dtype=torch.int32)
+    layer.indexer.token_topk = 2048
+    out = torch.ones(2, 2, 256)
+    full_graph_meta = SimpleNamespace(
+        num_actual_tokens=2,
+        qsa_request_plan=None,
+        pcp_full_graph=True,
+        block_table=torch.zeros(2, 1, dtype=torch.int32),
+    )
+    impl._dispatch_qsa(
+        layer,
+        torch.ones(2, 2, 256),
+        caches,
+        full_graph_meta,
+        out,
+        torch.tensor([0, 1], dtype=torch.int32),
+        torch.tensor([7, -1], dtype=torch.int32),
+        torch.tensor([8, 0], dtype=torch.int32),
+    )
+    assert torch.all(out[0] == 3.0)
+    assert torch.all(out[1] == 0.0)
+
+
+def test_int8_c8_pcp_indexer_uses_batched_mask_mode3_and_prepared_schedule(monkeypatch):
+    """Verify PCP INT8 QLI uses batched mask_mode=3 and shares step metadata across QSA layers."""
+    import sys
+    from types import ModuleType
+
+    from vllm_ascend.device.hardware_profile import HardwareCapability
+    from vllm_ascend.models.qwen4_exp import input_adapter, lightning_indexer
+
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", ModuleType("cann_ops_transformer"))
+    monkeypatch.setattr(
+        lightning_indexer,
+        "get_current_hardware_profile",
+        lambda: SimpleNamespace(supports=lambda cap: cap is HardwareCapability.NATIVE_INT8_SPARSE),
+    )
+    quant_meta_calls: list[dict[str, Any]] = []
+    quant_indexer_calls: list[dict[str, Any]] = []
+
+    def fake_quant_meta(*args, **kwargs):
+        quant_meta_calls.append({"args": args, **kwargs})
+        return torch.tensor([11, 22, 33], dtype=torch.int32)
+
+    def fake_quant_indexer(q_codes, k_codes, weights, q_scale, k_scale, block_topk, **kwargs):
+        quant_indexer_calls.append(kwargs)
+        return torch.zeros(q_codes.shape[0], 1, block_topk, dtype=torch.int32), torch.empty(0)
+
+    monkeypatch.setattr(
+        torch.ops.cann_ops_transformer, "quant_lightning_indexer_metadata", fake_quant_meta, raising=False
+    )
+    monkeypatch.setattr(torch.ops.cann_ops_transformer, "quant_lightning_indexer", fake_quant_indexer, raising=False)
+    monkeypatch.setattr(
+        lightning_indexer,
+        "prepare_qli_query",
+        lambda q: (
+            torch.zeros(q.shape[0], 16, 128, dtype=torch.int8),
+            torch.ones(q.shape[0], 16, dtype=torch.float32),
+            torch.ones(q.shape[0], 16, dtype=torch.float32),
+        ),
+    )
+    monkeypatch.setattr(
+        lightning_indexer,
+        "pack_qsa_group_indices_npu",
+        lambda _groups, positions, _lengths, _req, _ratio, _topk, out: out.copy_(
+            torch.where(positions[:, None] >= 0, 5, -1)
+        ),
+    )
+    per_row_fallback = Mock(side_effect=AssertionError("PCP INT8 QLI must not fall back to mask_mode=0 per-row path"))
+    monkeypatch.setattr(lightning_indexer, "_select_paged_tokens_int8_per_row", per_row_fallback)
+
+    # Rank 0 of PCP=2 holding two non-adjacent ZigZag segments: [0..2] (seq_len=3) and [10..12] (seq_len=13).
+    pcp_meta = SimpleNamespace(
+        pcp_context=SimpleNamespace(),
+        pcp_full_graph=False,
+        block_table=torch.zeros((2, 4), dtype=torch.int32),
+        seq_lens=torch.tensor([3, 13], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 3, 6], dtype=torch.int32),
+        token_to_req=torch.tensor([0, 0, 0, 1, 1, 1], dtype=torch.int32),
+        logical_positions=torch.tensor([0, 1, 2, 10, 11, 12], dtype=torch.int64),
+        num_actual_tokens=6,
+        num_prefills=2,
+        max_query_len=3,
+        decode_query_len=0,
+    )
+    assert lightning_indexer.request_batched_decode_width(cast(Any, pcp_meta), 6) == 3
+
+    # Idle PCP rank in FULL_DECODE_ONLY graph: max_query_len=0, uniform padded width = rows // requests = 2.
+    idle_full_graph_meta = SimpleNamespace(
+        pcp_context=SimpleNamespace(),
+        pcp_full_graph=True,
+        seq_lens=torch.zeros(2, dtype=torch.int32),
+        num_actual_tokens=4,
+        num_prefills=0,
+        max_query_len=0,
+        decode_query_len=0,
+    )
+    assert lightning_indexer.request_batched_decode_width(cast(Any, idle_full_graph_meta), 4) == 2
+
+    compressed_cache = torch.zeros((4, 32, 1, 132), dtype=torch.int8)
+    layers = [
+        SimpleNamespace(
+            layer_name=f"layers.{idx}.self_attn",
+            rotary_emb=None,
+            qsa_kv_format=QSAKVCacheFormat.INT8_C8,
+            indexer=SimpleNamespace(
+                qsa_indexer_format=qsa.QSAIndexerFormat.INT8_DYNAMIC,
+                index_head_dim=128,
+                index_n_heads=4,
+                token_topk=2048,
+                compress_ratio=4,
+                raw_key_cache=SimpleNamespace(prefix=f"layers.{idx}.raw"),
+                compressed_key_cache=SimpleNamespace(prefix=f"layers.{idx}.cmp", kv_cache=compressed_cache),
+            ),
+        )
+        for idx in range(2)
+    ]
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter(layers, max_num_tokens=16)
+    prepared_this_step: dict[tuple[object, ...], Any] = {}
+    for layer in layers:
+        adapter._prepare_lightning(layer, pcp_meta, full_graph=False, prepared_this_step=prepared_this_step)
+    assert len(quant_meta_calls) == 1
+    assert quant_meta_calls[0]["batch_size"] == 2
+    assert quant_meta_calls[0]["mask_mode"] == 3
+    assert quant_meta_calls[0]["max_seqlen_q"] == 3
+    torch.testing.assert_close(quant_meta_calls[0]["seqused_k"], torch.tensor([0, 3], dtype=torch.int32))
+    torch.testing.assert_close(quant_meta_calls[0]["cmp_residual_k"], torch.tensor([3, 1], dtype=torch.int32))
+
+    out = torch.empty((6, 515), dtype=torch.int32)
+    lightning_indexer.qsa_select_paged_tokens_lightning_v2(
+        torch.zeros((6, 4, 128), dtype=torch.bfloat16),
+        compressed_cache,
+        cast(Any, pcp_meta),
+        2048,
+        4,
+        out,
+    )
+    assert len(quant_meta_calls) == 1
+    assert len(quant_indexer_calls) == 1
+    assert quant_indexer_calls[0]["mask_mode"] == 3
+    assert quant_indexer_calls[0]["max_seqlen_q"] == 3
+    assert quant_indexer_calls[0]["metadata"] is pcp_meta.qsa_c8_lightning_v2_metadata
+    assert torch.all(out == 5)
 
 
 @pytest.mark.parametrize("hnd", [False, True])

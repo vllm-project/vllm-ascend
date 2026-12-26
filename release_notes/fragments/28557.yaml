@@ -1,0 +1,23 @@
+pr: 28557
+entries:
+  - category: feature
+    text: >-
+      Added prefill context parallelism (--prefill-context-parallel-size > 1)
+      support for Qwen3.8-Flash-Next native INT8 C8 sparse-attention KV caches
+      on Ascend A2 and A3. Set VLLM_KV_CACHE_LAYOUT=BLHNC on the prefill
+      instance when pairing a TP=1 prefill producer with a TP>1 decode consumer.
+    model: Qwen3.8-Flash-Next
+    hardware: [A2, A3]
+  - category: performance
+    text: >-
+      Qwen3.8-Flash-Next prefill context parallelism
+      (--prefill-context-parallel-size > 1) now uses batched INT8
+      sparse-attention indexing with per-step metadata reuse, and fuses
+      linear-attention output normalization with reduce-scatter automatically
+      when --tensor-parallel-size 1. On 16 Ascend A3 devices in 1P1D
+      disaggregated serving (8-die prefill with TP1, PP4, PCP2 vs TP2, PP4,
+      PCP1; 8-die decode with DP4, TP2; 65,536 input / 128 output tokens),
+      input token throughput increased by 5.3-11.9% and mean TTFT decreased by
+      5.0-10.0% across concurrencies 1-8.
+    model: Qwen3.8-Flash-Next
+    hardware: [A2, A3]
