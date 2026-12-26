@@ -309,6 +309,40 @@ class TestPrepareAndFinalize(unittest.TestCase):
         result = layer.finalize(h_out, reduce_results=False, padded_hidden_states_shape=padded_hidden_states_shape)
         self.assertEqual(result.shape[0], 3)
 
+    @patch.object(pf, "get_tensor_model_parallel_world_size")
+    @patch.object(pf, "get_tensor_model_parallel_rank")
+    def test_all2all_sp_lora_indices(self, mock_tp_rank, mock_tp_size):
+        # The same worker handles a mixed batch, an idle DP step and an active batch again.
+        for tp_size, mixed_shards in (
+            (2, [[0, 1, -1], [1, 0, -1]]),
+            (4, [[0, 1], [-1, 1], [0, -1], [-1, -1]]),
+        ):
+            mock_tp_size.return_value = tp_size
+            for rank, mixed in enumerate(mixed_shards):
+                mock_tp_rank.return_value = rank
+                layer = PrepareAndFinalizeWithAll2All(self.moe_config)
+                wrapper = SimpleNamespace()
+                context = SimpleNamespace(punica_wrapper=wrapper, split_lora_indices=None)
+                for slots, expected in (
+                    (None, None),
+                    ([0, 1, -1, 1, 0], mixed),
+                    ([-1], [-1]),
+                    ([1] * tp_size, [1]),
+                ):
+                    with self.subTest(tp_size=tp_size, rank=rank, slots=slots):
+                        if slots is not None:
+                            wrapper.token_lora_indices = torch.tensor(slots)
+                            wrapper.no_lora = slots == [-1]
+                            layer.set_lora_context(context)
+                        rows = len(expected) if expected is not None else 2
+                        hidden = torch.randn(rows, 8)
+                        logits = torch.randn(rows, 2)
+                        prepared = layer.prepare(hidden, logits, replace_allreduce=True)
+                        self.assertIs(prepared.hidden_states, hidden)
+                        self.assertIs(prepared.router_logits, logits)
+                        if expected is not None:
+                            torch.testing.assert_close(context.split_lora_indices, torch.tensor(expected))
+
     @patch("vllm_ascend.ops.fused_moe.prepare_finalize.get_tensor_model_parallel_world_size", return_value=2)
     @patch("vllm_ascend.ops.fused_moe.prepare_finalize.get_tensor_model_parallel_rank", return_value=0)
     @patch("torch.distributed.all_gather")

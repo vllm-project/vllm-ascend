@@ -1,0 +1,6 @@
+pr: 27588
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a warmup failure when serving MoE models with routed expert LoRA,
+      expert parallelism, and FlashComm1 (`enable_flashcomm1`) enabled.
