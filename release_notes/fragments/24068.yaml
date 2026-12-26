@@ -1,0 +1,9 @@
+pr: 24068
+entries:
+  - category: feature
+    text: >-
+      HiSparse can now reuse complete KV blocks across requests through
+      Mooncake Store when Prefill and Decode run in one instance. This
+      experimental path was tested on Ascend 950DT with HIXL ub_ctp and
+      uses existing Host and Device buffers. Use an isolated DDR pool because
+      a timed-out PUT can corrupt another object if its destination is reused.

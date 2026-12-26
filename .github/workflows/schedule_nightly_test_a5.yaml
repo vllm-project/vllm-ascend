@@ -54,6 +54,11 @@ on:
         required: false
         default: ''
         type: string
+      image_tag_suffix:
+        description: 'Suffix appended to the nightly image tag the tests pull (nightly-ci-<branch>-<target><suffix>). Used by /nightly --presmoke --module to consume the images published by /presmoke --module. Empty uses the standard tag.'
+        required: false
+        default: ''
+        type: string
       vllm_ascend_ref:
         description: 'PR commit SHA for PR-triggered tests'
         required: false
@@ -116,7 +121,7 @@ jobs:
     name: Parse trigger and determine test scope
     if: >-
       github.event_name == 'workflow_dispatch'
-    runs-on: linux-aarch64-a5-0
+    runs-on: linux-a5-0
     outputs:
       run: ${{ steps.parse.outputs.run }}
       filter: ${{ steps.parse.outputs.filter }}
@@ -148,7 +153,9 @@ jobs:
   setup-vars:
     name: Export global env vars as job outputs
     needs: parse-trigger
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
+    container:
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
       ascend_log_prefix: ${{ steps.export.outputs.ascend_log_prefix }}
       vllm_ascend_branches: ${{ steps.export.outputs.vllm_ascend_branches }}
@@ -219,24 +226,23 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ inputs.vllm_ascend_branch }}
+          sparse-checkout: .github
 
       - name: Checkout PR code
         if: github.event_name == 'workflow_dispatch' && inputs.vllm_ascend_ref != ''
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ inputs.vllm_ascend_ref }}
           sparse-checkout: .github/workflows/configs/
           path: ./pr
 
-      - name: Setup Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-
       - name: Checkout profiling tools
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ github.sha }}
           path: profile-source
           sparse-checkout: tools/profiling
@@ -256,7 +262,6 @@ jobs:
           MATRIX_FILE: ${{ github.event_name == 'workflow_dispatch' && inputs.vllm_ascend_ref != '' && './pr/.github/workflows/configs/nightly_config.yaml' || '.github/workflows/configs/nightly_config.yaml' }}
           MATRIX_OUTPUTS: '{"multi_node":"a5.multi_node.test_config","single_node":"a5.single_node.test_config"}'
         run: |
-          python3 -m pip install pyyaml -q
           python3 .github/workflows/scripts/resolve_nightly_tests.py --mode=matrix
 
   build-image:
@@ -294,18 +299,19 @@ jobs:
     uses: ./.github/workflows/_e2e_nightly_multi_node.yaml
     with:
       soc_version: a5
-      runner: linux-aarch64-a5-0
-      image: "swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend${{ inputs.image_repo_suffix }}:nightly-ci-${{ matrix.vllm_ascend_branch }}-a5"
+      runner: linux-a5-0
+      image: "swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend${{ inputs.image_repo_suffix }}:nightly-ci-${{ matrix.vllm_ascend_branch }}-a5${{ inputs.image_tag_suffix }}"
       ascend_log_prefix: ${{ needs.setup-vars.outputs.ascend_log_prefix }}/${{ matrix.vllm_ascend_branch }}
       vllm_ascend_branch: ${{ matrix.vllm_ascend_branch }}
       replicas: 1
       size: ${{ matrix.test_config.size }}
       config_file_path: ${{ matrix.test_config.config_file_path }}
       config_base_path: ${{ matrix.test_config.config_base_path }}
-      name: ${{ matrix.test_config.name }}
+      run_on_recipe: ${{ matrix.test_config['run-on-recipe'] == true }}
+      name: ${{ format('{0}{1}', matrix.test_config.name, matrix.test_config['run-on-recipe'] == true && '-Recipe' || '') }}
       vllm_ascend_ref: ${{ inputs.vllm_ascend_ref || needs.parse-trigger.outputs.ref }}
       vllm_ref: ${{ inputs.vllm_ref || '' }}
-      aop_multi_enabled: ${{ inputs.aop_enabled }}
+      aop_multi_enabled: ${{ inputs.aop_enabled && matrix.test_config['run-on-recipe'] != true }}
       testcase_timeout: 120
       job_timeout: 360
       profile_options_json: ${{ needs.setup-vars.outputs.profile_options }}
@@ -321,10 +327,11 @@ jobs:
       bisect_config_base_path: ${{ matrix.test_config.config_base_path }}
       request_id: ${{ inputs.request_id || '' }}
       download_path: ${{ inputs.download_path }}
+      # Recipe pilots must be selected by name so scheduled runs do not reserve A5 nodes.
       should_run: >-
         ${{
           needs.parse-trigger.outputs.run == 'true' && (
-            needs.parse-trigger.outputs.filter == 'all' ||
+            (needs.parse-trigger.outputs.filter == 'all' && matrix.test_config['run-on-recipe'] != true) ||
             contains(needs.parse-trigger.outputs.filter, format(',{0},', matrix.test_config.name))
           )
         }}
@@ -356,10 +363,11 @@ jobs:
     with:
       runner: ${{ matrix.test_config.os }}
       soc_version: a5
-      image: "swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend${{ inputs.image_repo_suffix }}:nightly-ci-${{ matrix.vllm_ascend_branch }}-a5"
+      image: "swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend${{ inputs.image_repo_suffix }}:nightly-ci-${{ matrix.vllm_ascend_branch }}-a5${{ inputs.image_tag_suffix }}"
       tests: ${{ matrix.test_config.tests }}
       config_file_path: ${{ matrix.test_config.config_file_path }}
       config_base_path: ${{ matrix.test_config.config_base_path }}
+      run_on_recipe: ${{ matrix.test_config['run-on-recipe'] == true }}
       name: ${{ matrix.test_config.name }}
       vllm_ascend_branch: ${{ matrix.vllm_ascend_branch }}
       should_run: >-
@@ -374,6 +382,7 @@ jobs:
       vllm_ascend_ref: ${{ inputs.vllm_ascend_ref || '' }}
       vllm_ref: ${{ inputs.vllm_ref || '' }}
       aop_single_enabled: ${{ inputs.aop_enabled }}
+      testcase_timeout: ${{ matrix.test_config.testcase_timeout || 120 }}
       profile_options_json: ${{ needs.setup-vars.outputs.profile_options }}
       bisect_good_commit: ${{ fromJSON(inputs.bisect_args_json || '{}').good_commit || '' }}
       bisect_bad_commit: ${{ fromJSON(inputs.bisect_args_json || '{}').bad_commit || 'HEAD' }}
@@ -398,7 +407,7 @@ jobs:
     if: >-
       always() &&
       needs.setup-vars.result == 'success' &&
-      needs.multi-node-tests.result != 'skipped' &&
+      needs.multi-node-tests.outputs.cluster_launched == 'true' &&
       needs.setup-vars.outputs.profile_parse == 'true'
     strategy:
       fail-fast: false
@@ -407,10 +416,10 @@ jobs:
         test_config: ${{ fromJSON(needs.setup-vars.outputs.multi_node) }}
     uses: ./.github/workflows/_e2e_profile_parse.yaml
     with:
-      image: "swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend${{ inputs.image_repo_suffix }}:nightly-ci-${{ matrix.vllm_ascend_branch }}-a5"
+      image: "swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend${{ inputs.image_repo_suffix }}:nightly-ci-${{ matrix.vllm_ascend_branch }}-a5${{ inputs.image_tag_suffix }}"
       prefix: nightly-profiling/${{ github.repository }}/${{ github.run_id }}/${{ github.run_attempt }}/multi-node/${{ matrix.vllm_ascend_branch }}-${{ matrix.test_config.name }}
       should_run: >-
-        ${{ needs.parse-trigger.outputs.filter == 'all' ||
+        ${{ (needs.parse-trigger.outputs.filter == 'all' && matrix.test_config['run-on-recipe'] != true) ||
             contains(needs.parse-trigger.outputs.filter, format(',{0},', matrix.test_config.name)) }}
     secrets:
       HW_OBS_PROFILE_AK: ${{ secrets.HW_OBS_PROFILE_AK }}
@@ -431,7 +440,7 @@ jobs:
         test_config: ${{ fromJSON(needs.setup-vars.outputs.single_node) }}
     uses: ./.github/workflows/_e2e_profile_parse.yaml
     with:
-      image: "swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend${{ inputs.image_repo_suffix }}:nightly-ci-${{ matrix.vllm_ascend_branch }}-a5"
+      image: "swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend${{ inputs.image_repo_suffix }}:nightly-ci-${{ matrix.vllm_ascend_branch }}-a5${{ inputs.image_tag_suffix }}"
       prefix: nightly-profiling/${{ github.repository }}/${{ github.run_id }}/${{ github.run_attempt }}/single-node/${{ matrix.vllm_ascend_branch }}-${{ matrix.test_config.name }}
       should_run: >-
         ${{ matrix.test_config.config_file_path != '' &&
@@ -442,9 +451,9 @@ jobs:
       HW_OBS_PROFILE_SK: ${{ secrets.HW_OBS_PROFILE_SK }}
 
   clear-pre-logs:
-    runs-on: linux-aarch64-a5-0
+    runs-on: linux-a5-0
     needs: [multi-node-tests]
-    if: needs.multi-node-tests.result != 'skipped'
+    if: needs.multi-node-tests.outputs.cluster_launched == 'true'
     steps:
       - name: Clear pre-logs on pvc
         env:
@@ -467,7 +476,7 @@ jobs:
       always() &&
       github.event_name == 'workflow_dispatch' &&
       needs.parse-trigger.result == 'success'
-    runs-on: linux-aarch64-a5-0
+    runs-on: linux-a5-0
     steps:
       - name: Merge all benchmark result artifacts
         continue-on-error: true

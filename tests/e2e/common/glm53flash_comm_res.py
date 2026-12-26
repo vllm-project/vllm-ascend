@@ -22,12 +22,17 @@ PROBE_TIMEOUT_SECONDS = 180
 PROBE_STOP_TIMEOUT_SECONDS = 10
 
 
-def comm_resource_signature(serving_environment):
+def comm_resource_signature(serving_environment, device_count: int = 4):
+    assert device_count >= 2, f"HIXL mesh discovery requires at least 2 devices, got {device_count}"
     environment = {**os.environ, **serving_environment}
-    # Match RemotePDServer's ordinal slicing without expanding beyond its four devices.
+    # Match RemotePDServer's ordinal slicing without expanding beyond its required devices.
     inherited = environment.get("ASCEND_RT_VISIBLE_DEVICES")
-    assigned = tuple(inherited.split(",")[:4]) if inherited else ("0", "1", "2", "3")
-    assert len(assigned) == len(set(assigned)) == 4 and all(item.isdecimal() for item in assigned)
+    assigned = (
+        tuple(item.strip() for item in inherited.split(",")[:device_count])
+        if inherited
+        else tuple(str(index) for index in range(device_count))
+    )
+    assert len(assigned) == len(set(assigned)) == device_count and all(item.isdecimal() for item in assigned)
     # Include inherited transport/runtime inputs as well as the explicit serving environment.
     relevant = {
         key: value
@@ -98,7 +103,11 @@ def run_probe(root, index, assigned, environment):
         output = root / (f"full-{index}" if attempt == 1 else f"full-{index}-retry")
         logs = output / "plogs"
         logs.mkdir(parents=True)
-        child_env = {**environment, "ASCEND_PROCESS_LOG_PATH": str(logs)}
+        child_env = {
+            **environment,
+            "ASCEND_PROCESS_LOG_PATH": str(logs),
+            "ASCEND_SLOG_PRINT_TO_STDOUT": "0",
+        }
         command = [
             sys.executable,
             "-m",
@@ -167,13 +176,16 @@ def read_endpoints(log_dir):
                 entry = dict(
                     zip(("protocol", "comm_id", "placement", "plane", "dst_eid", "net_instance_id"), match.groups()[1:])
                 )
-                # This test uses the single-node device mesh.
-                # Fail on a different schema/protocol rather than invent fields.
                 assert entry["protocol"] == "ub_ctp" and entry["placement"] == "device", entry
-                assert entry["comm_id"] and entry["dst_eid"] and entry["net_instance_id"], entry
+                assert entry["comm_id"] and entry["net_instance_id"], entry
+                assert entry["dst_eid"] or entry["plane"] in ("plane_pg_0", "plane_pg_1"), entry
                 entries[index] = entry
     assert entries and sorted(entries) == list(range(len(entries))), f"Incomplete endpoint logs: {log_dir}"
-    return [entries[index] for index in range(len(entries))]
+    # HIXL can also log switch planes without a specific peer. Check the original
+    # indices before excluding those planes from the single-node mesh.
+    mesh = [entries[index] for index in range(len(entries)) if entries[index]["dst_eid"]]
+    assert mesh, f"No direct mesh endpoints in {log_dir}"
+    return mesh
 
 
 def mesh_pair_count(left, right):
@@ -219,12 +231,12 @@ def probe_device(output, device, host_ip, expected_count):
     print(json.dumps(record), flush=True)
 
 
-def prepare_comm_resources(root, serving_environment):
+def prepare_comm_resources(root, serving_environment, device_count: int = 4):
     environment = {**os.environ, **serving_environment}
     for key in ("ASCEND_GLOBAL_RESOURCE_CONFIG", "MC_ASCEND_GLOBAL_RESOURCE_CONFIG"):
         assert not environment.get(key), f"Unexpected runner override prevents local mesh discovery: {key}"
     assert json.loads(environment.get("ASCEND_LOCAL_COMM_RES", "{}")) == {"version": "1.3"}
-    assigned, _ = comm_resource_signature(serving_environment)
+    assigned, _ = comm_resource_signature(serving_environment, device_count=device_count)
     root.mkdir(parents=True, exist_ok=False)
     # Only discovery needs DEBUG endpoint records; serving uses INFO.
     log_levels = [
@@ -237,13 +249,13 @@ def prepare_comm_resources(root, serving_environment):
     results = [run_probe(root, index, assigned, environment) for index in range(len(assigned))]
 
     full_ids = [item["physical"] for item in results]
-    assert len(set(full_ids)) == 4
+    assert len(set(full_ids)) == device_count
     matrix = [[mesh_pair_count(a["endpoints"], b["endpoints"]) for b in results] for a in results]
     (root / "discovery.json").write_text(
         json.dumps({"assigned": assigned, "probes": results, "matrix": matrix}, indent=2)
     )
     print("Flash PD communication resources:", {"physical_devices": full_ids, "endpoint_pairs": matrix}, flush=True)
-    assert all(matrix[i][j] > 0 for i in range(4) for j in range(4) if i != j), (
+    assert all(matrix[i][j] > 0 for i in range(device_count) for j in range(device_count) if i != j), (
         "Full-allocation discovery still lacks reciprocal mesh endpoints",
         matrix,
     )

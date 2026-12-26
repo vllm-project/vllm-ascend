@@ -39,10 +39,14 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import (
     validate_standalone_memcache_worker_config,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import is_capacity_only
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import DSparkPrefixKeys
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import has_hisparse_cache_layout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     has_shared_kv_sources,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.gva import (
+    MemCacheLayerwiseKVPoolScheduler,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import (
     LayerwiseKVPoolScheduler,
@@ -71,12 +75,16 @@ if TYPE_CHECKING:
 
 
 def create_kv_pool_scheduler(
-    vllm_config: VllmConfig, use_layerwise: bool, kv_cache_config: KVCacheConfig | None = None
+    vllm_config: VllmConfig, use_layerwise: bool, kv_cache_config: KVCacheConfig
 ) -> BaseKVPoolScheduler:
     if "store_tp_size" in vllm_config.kv_transfer_config.kv_connector_extra_config:
         # Shared objects have ordinary block ownership even when their copies
         # are submitted per layer. Do not enable shared-HBM offload scheduling.
         return KVPoolScheduler(vllm_config, False, kv_cache_config)
+    if use_layerwise:
+        extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
+        if str(extra_config.get("backend", "mooncake")).lower() == "memcache":
+            return MemCacheLayerwiseKVPoolScheduler(vllm_config, True, kv_cache_config)
     scheduler_class = LayerwiseKVPoolScheduler if use_layerwise else KVPoolScheduler
     return scheduler_class(vllm_config, use_layerwise, kv_cache_config)
 
@@ -84,7 +92,7 @@ def create_kv_pool_scheduler(
 def create_kv_pool_worker(
     vllm_config: VllmConfig,
     use_layerwise: bool,
-    kv_cache_config: KVCacheConfig | None = None,
+    kv_cache_config: KVCacheConfig,
 ) -> BaseKVPoolWorker:
     if "store_tp_size" in vllm_config.kv_transfer_config.kv_connector_extra_config:
         return KVPoolWorker(vllm_config, False, kv_cache_config)
@@ -186,7 +194,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         """
         return extra_config.get("use_layerwise", False)
 
-    def __init__(self, vllm_config: VllmConfig, role: KVConnectorRole, kv_cache_config: KVCacheConfig | None = None):
+    def __init__(self, vllm_config: VllmConfig, role: KVConnectorRole, kv_cache_config: KVCacheConfig):
         super().__init__(vllm_config=vllm_config, role=role, kv_cache_config=kv_cache_config)
         self.kv_role = vllm_config.kv_transfer_config.kv_role
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
@@ -257,16 +265,18 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         # align pre-copy is deferred behind this connector's layerwise loads.
         self._mamba_state: Any = None
         self._loaded_layer: int | None = None
-        self.requires_mamba_state_copy_after_layer_load = self.use_layerwise
+        capacity_only = is_capacity_only(vllm_config)
+        self.requires_mamba_state_copy_after_layer_load = not capacity_only and self.use_layerwise
         # Opt in only for synchronous bulk loads, not background retrieval.
-        self.requires_mamba_state_copy_after_load = not self.use_layerwise and not extra_config.get("load_async", False)
+        self.requires_mamba_state_copy_after_load = (
+            not capacity_only and not self.use_layerwise and not extra_config.get("load_async", False)
+        )
 
         self.connector_scheduler: BaseKVPoolScheduler | None = None
         self.connector_worker: BaseKVPoolWorker | None = None
         self.dspark_prefix_cache_enabled = False
 
         if role == KVConnectorRole.SCHEDULER:
-            assert kv_cache_config is not None
             self.connector_scheduler = create_kv_pool_scheduler(vllm_config, self.use_layerwise, kv_cache_config)
         else:
             if self.backend_name.strip() == "memcache" and get_current_hardware_profile().memcache_requires_standalone:
@@ -352,7 +362,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         """Ignore P/D handshake metadata because AscendStore handles PP via pool keys."""
         pass
 
-    def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
+    def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int | None, bool]:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.get_num_new_matched_tokens(request, num_computed_tokens)
 
@@ -632,9 +642,18 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
     def get_block_ids_with_load_errors(self) -> set[int]:
-        """Return KV block IDs that failed to load on the worker."""
+        """Drain load failures and report block IDs the scheduler can handle."""
         assert self.connector_worker is not None
-        return self.connector_worker.get_block_ids_with_load_errors()
+        invalid_blocks = self.connector_worker.get_block_ids_with_load_errors()
+        if invalid_blocks and self.use_layerwise and self.connector_worker.num_kv_cache_groups > 1:
+            # The scheduler rejects flat block IDs because IDs can repeat across KV cache groups.
+            logger.error(
+                "Layerwise KV load failed for %d block IDs in a multi-group cache. "
+                "Continuing without scheduler recovery may produce incorrect output.",
+                len(invalid_blocks),
+            )
+            return set()
+        return invalid_blocks
 
     def get_kv_connector_kv_cache_events(self) -> AscendStoreKVEvents | None:
         """Return this poll's events, including an empty batch.
@@ -713,3 +732,6 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
 
     def has_pending_push_work(self) -> bool:
         return bool(self.connector_scheduler and self.connector_scheduler.has_pending_push_work())
+
+    def has_pending_block_frees(self) -> bool:
+        return bool(self.connector_scheduler and self.connector_scheduler.has_pending_block_frees())

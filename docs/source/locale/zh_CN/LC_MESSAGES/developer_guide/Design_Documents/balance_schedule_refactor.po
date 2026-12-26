@@ -18,9 +18,6 @@ msgstr ""
 "Plural-Forms: nplurals=1; plural=0;\n"
 "Generated-By: detect_po_changes.py\n"
 
-msgid "# Balance Schedule Refactor"
-msgstr "# 平衡调度重构"
-
 msgid ""
 "**TL;DR** The existing `patch_balance_schedule.py` copied three large upstream\n"
 "units verbatim to inject roughly 5 lines of real logic: `Scheduler.schedule()`\n"
@@ -812,3 +809,6 @@ msgstr ""
 "  替换模块级的 `DPEngineCoreProc` 名称来替换（上游的 `run_engine_core`\n"
 "  在调用时按模块全局名称解析该类），且这种替换\n"
 "  **仅在启用均衡调度时**才会发生（条件激活）。"
+
+msgid "# Balance Scheduling Refactor"
+msgstr "# 负载均衡调度重构"

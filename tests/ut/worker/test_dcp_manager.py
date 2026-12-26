@@ -60,8 +60,13 @@ class TestDCPManager(TestCase):
                     parallel = ParallelConfig(
                         tensor_parallel_size=size, decode_context_parallel_size=size, cp_kv_cache_interleave_size=4
                     )
-                    config = SimpleNamespace(parallel_config=parallel, attention_config=AttentionConfig())
+                    config = SimpleNamespace(
+                        parallel_config=parallel,
+                        attention_config=AttentionConfig(),
+                        model_config=SimpleNamespace(dtype=torch.bfloat16),
+                    )
                     speculator = cls.__new__(cls)
+                    speculator.dtype = config.model_config.dtype
                     speculator.vllm_config = speculator.draft_vllm_config = config
                     speculator.speculative_config = SimpleNamespace(
                         moe_backend=None, attention_backend=None, kv_cache_dtype=None

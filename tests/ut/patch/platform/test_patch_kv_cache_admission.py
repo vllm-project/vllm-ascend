@@ -45,9 +45,7 @@ def _manager(kind="sliding", cap=8197, enable_caching=True, block_pool=None):
         null = KVCacheBlock(block_id=0)
         null.is_null = True
         block_pool = SimpleNamespace(null_block=null)
-    ownership = (
-        {"kv_cache_spec": spec} if vllm_version_is("0.34.0") else {"kv_cache_group": KVCacheGroupSpec(["layer"], spec)}
-    )
+    ownership = {"kv_cache_group": KVCacheGroupSpec(["layer"], spec)}
     return cls(
         block_pool=block_pool,
         **ownership,
@@ -103,6 +101,13 @@ def test_local_hit_counts_only_evictable_blocks_inside_window(kind, ref_cnt):
     assert _required(manager, new_blocks=blocks, local=102400) == expected
 
 
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Upstream recycling-aware first admission is main-only")
+def test_first_admission_does_not_discount_shared_local_hits():
+    manager = _manager("sliding", cap=10)
+    hits = [KVCacheBlock(block_id=i + 1, ref_cnt=2) for i in range(2)]
+    assert _required(manager, tokens=40, computed=6, new_blocks=hits, local=4) == 10
+
+
 @pytest.mark.parametrize("kind", ["sliding", "chunked"])
 @pytest.mark.parametrize("sharing", ["exclusive", "shared", "mixed"])
 def test_shared_held_blocks_do_not_offset_admission_capacity(kind, sharing):
@@ -143,11 +148,11 @@ def test_shared_held_blocks_do_not_offset_admission_capacity(kind, sharing):
     assert _required(manager, tokens=target_tokens, computed=computed) == 0
 
     free_before = pool.get_num_free_blocks()
-    manager.free("request")
+    pool.free_blocks(reversed(manager.pop_blocks_for_free("request")))
     assert pool.get_num_free_blocks() == free_before + exclusive_blocks
     if sharing != "exclusive":
         assert all(block.ref_cnt == 1 for block in loaded_blocks)
-        manager.free("other")
+        pool.free_blocks(reversed(manager.pop_blocks_for_free("other")))
     assert pool.get_num_free_blocks() == num_pool_blocks - 1
 
 
@@ -210,6 +215,7 @@ def test_uncached_inflight_prefill_reserves_only_remaining_capacity(kind):
     scheduler.kv_cache_manager = cache
     scheduler.max_model_len = max_model_len
     scheduler.num_spec_tokens = 0
+    scheduler._decode_step_tokens = 0
     scheduler._parked_reserved_blocks = 0
     scheduler._inflight_prefills = {request}
     scheduler._parked_reserved_blocks = 0
@@ -262,6 +268,7 @@ def test_async_remote_admission_leaves_capacity_to_resume_prefill():
     scheduler.kv_cache_manager = cache
     scheduler.max_model_len = 200000
     scheduler.num_spec_tokens = 0
+    scheduler._decode_step_tokens = 0
     scheduler._parked_reserved_blocks = 0
     scheduler._inflight_prefills = set()
     scheduler._parked_reserved_blocks = 0

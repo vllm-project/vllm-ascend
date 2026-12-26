@@ -147,18 +147,36 @@ def test_shared_transaction_projects_once_and_preserves_mtp_capture_fallback(
             assert kwargs["prepared_input"] is prepared
 
 
+@pytest.mark.parametrize("cache_dtype,planar", [("auto", False), ("mxfp8", True)])
+def test_joint_projection_selects_kv_layout(monkeypatch, cache_dtype, planar):
+    layer = Mock(kv_cache_dtype=cache_dtype, _write_index_payload=not planar)
+    layer.rotary_emb.mrope_section = [11, 11, 10]
+    dispatch = Mock()
+    monkeypatch.setattr(
+        torch.ops.vllm, "triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out", dispatch, raising=False
+    )
+    qsa.AscendQwen4ExpQSAAttention._project_qkv_indexer_gate(
+        layer, torch.empty(2, 8), torch.arange(2), torch.empty(2, 4)
+    )
+    assert dispatch.call_args.kwargs["planar_kv"] is planar
+    assert dispatch.call_args.kwargs["write_index_payload"] is not planar
+
+
 @pytest.mark.parametrize(
-    "dtype,strided,rotary_layout",
+    "dtype,strided,rotary_layout,c8",
     [
-        (torch.bfloat16, False, "text"),
-        (torch.bfloat16, False, "noninterleaved"),
-        (torch.bfloat16, False, "interleaved"),
-        (torch.bfloat16, True, "interleaved"),
-        (torch.float16, False, "interleaved"),
-        (torch.float16, True, "interleaved"),
+        (torch.bfloat16, False, "text", False),
+        (torch.bfloat16, False, "noninterleaved", False),
+        (torch.bfloat16, False, "interleaved", False),
+        (torch.bfloat16, True, "interleaved", False),
+        (torch.float16, False, "interleaved", False),
+        (torch.float16, True, "interleaved", False),
+        (torch.bfloat16, False, "text", True),
     ],
 )
-def test_constructed_merged_projection_fallback_matches_separate_weights(monkeypatch, dtype, strided, rotary_layout):
+def test_constructed_merged_projection_fallback_matches_separate_weights(
+    monkeypatch, dtype, strided, rotary_layout, c8
+):
     # Construct through the production owner: the independent indexer projection
     # is deleted here, so an upstream-forward fallback cannot pass this test.
     class Projection(torch.nn.Linear):
@@ -187,6 +205,9 @@ def test_constructed_merged_projection_fallback_matches_separate_weights(monkeyp
         self.indexer.rotary_emb = object()
         self.indexer._fused_norm_rope_eligible = lambda *_: False
         self.indexer.configure_cache_format = Mock()
+        self.indexer.raw_key_cache = SimpleNamespace()
+        self.indexer.compressed_key_cache = SimpleNamespace()
+        self.impl = SimpleNamespace()
         self.q_size, self.kv_size, self.num_heads, self.num_kv_heads, self.head_dim = 4, 2, 2, 1, 2
         self.attn_output_gate = True
         self.rotary_emb = SimpleNamespace(rotary_dim=64, is_neox_style=True)
@@ -216,9 +237,15 @@ def test_constructed_merged_projection_fallback_matches_separate_weights(monkeyp
     config = SimpleNamespace(
         cache_config=SimpleNamespace(cache_dtype="auto", kv_cache_dtype_skip_layers=[]),
         attention_config=SimpleNamespace(hisparse_config=None),
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1),
         lora_config=None,
     )
+    if c8:
+        config.model_config = SimpleNamespace(dtype=dtype)
+        monkeypatch.setattr(qsa, "MXFP8_HEAD_DIM", 2)
+        monkeypatch.setattr(qsa, "resolve_qsa_kv_cache_format", lambda *a, **kw: qsa.QSAKVCacheFormat.MXFP8_C8)
+        monkeypatch.setattr(qsa, "resolve_qsa_indexer_format", lambda *a, **kw: qsa.QSAIndexerFormat.FP8_E4M3)
+        monkeypatch.setattr(qsa, "validate_qsa_format_hardware_support", lambda *a: None)
     layer = qsa.AscendQwen4ExpQSAAttention(vllm_config=config, prefix="model.layers.0.self_attn")
     assert layer.fuse_indexer_projection
     assert not hasattr(layer.indexer, "index_qk_proj")
@@ -284,6 +311,14 @@ def test_constructed_merged_projection_fallback_matches_separate_weights(monkeyp
     layer.indexer.forward = index_forward
     layer.impl = qsa.AscendQSAImpl(2, 2, 1, 1, "auto")
     layer.impl.forward = attend
+    if c8:
+        # Compare projection outputs before the NPU-only cache quantizer.
+        def store_c8(owner, key, value, cache, slots):
+            assert owner.qsa_kv_format is qsa.QSAKVCacheFormat.MXFP8_C8
+            store(cache[0], slots, key)
+            store(cache[1], slots, value)
+
+        layer.impl.do_kv_cache_update = store_c8
     monkeypatch.setattr(qsa, "qsa_store_cache_rows_fused", store)
     expected = (ref_q + ref_k.repeat(1, 2) + ref_v.repeat(1, 2)) * torch.sigmoid(ref_gate)
     torch.testing.assert_close(layer(positions, hidden), expected, rtol=0, atol=0)

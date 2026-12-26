@@ -12,6 +12,8 @@ Enable ShortRequestFirst when:
 
 Keep it disabled if the workload is mostly uniform, or if FCFS ordering is more important than short-request latency.
 
+Start with the default first-come, first-served (FCFS) order and tune `threshold` if your traffic has two distinct prompt-length groups. Consider shortest-job-first (SJF) when many short requests wait together, their lengths vary widely, and you can tolerate longer waits for larger prompts in the short queue.
+
 ## Configuration
 
 Add `short_request_first_config` to `scheduler_config`. It is supported by FCFS synchronous and asynchronous scheduling in ordinary deployments, on PD-disaggregated prefill (P) nodes, and in PD-mixed deployments. It does not require `recompute_scheduler_enable`:
@@ -34,6 +36,8 @@ Add `short_request_first_config` to `scheduler_config`. It is supported by FCFS 
   Turns ShortRequestFirst on or off.
 - `threshold` (int, default `256`)
   Requests with `num_prompt_tokens <= threshold` are treated as short requests.
+- `short_queue_policy` (string, default `"fcfs"`)
+  Set this to `"sjf"` to admit the shortest job first within the short queue. Keep the engine's `--scheduling-policy` set to `fcfs`.
 - `long_max_wait_ms` (float, default `0`)
   Maximum time a long request may wait behind short requests before it can be promoted ahead of them.
   `0` disables long-request promotion and keeps strict short-request priority.
@@ -89,6 +93,23 @@ That means:
 - short requests run before ordinary long requests
 - if the oldest long request waits past `long_max_wait_ms`, it can jump ahead of waiting short requests
 
+### How the short queue policy interacts with the threshold
+
+`threshold` decides which queue a prompt enters. `short_queue_policy` orders requests within the short queue. Suppose three prompts arrive in the order 128, 64, 16 tokens. All three are waiting and eligible for admission, and `long_max_wait_ms` is 0.
+
+| `threshold` | `short_queue_policy` | Admission order (tokens) |
+| --- | --- | --- |
+| 256 | `fcfs` | 128, 64, 16 |
+| 64 | `fcfs` | 64, 16, 128 |
+| 16 | `fcfs` | 16, 128, 64 |
+| 256 | `sjf` | 16, 64, 128 |
+
+With FCFS, any single threshold leaves at least two of these prompts in the same queue in arrival order. SJF uses the token count at enqueue time and breaks ties by arrival time. It preserves the order of exact ties when skipped requests return to the queue. Running requests keep their place.
+
+A steady stream of smaller prompts can delay larger prompts in the short queue indefinitely. The `long_max_wait_ms` setting only promotes requests in the long queue.
+
+If `cache_aware_admission_window` is active, enabling SJF disables cache-aware admission and logs a warning. Repeatedly reordering requests by cached prefix length can reset the `long_max_wait_ms` timer and prevent long requests from being promoted. Prefix caching stays enabled. FCFS leaves the window unchanged.
+
 ## Degradation warning
 
 If long requests are promoted ahead of waiting short requests for three consecutive dispatches, vLLM Ascend emits a warning. This indicates the feature is drifting toward long-request priority, usually because the threshold is too small for the current traffic mix.
@@ -102,15 +123,25 @@ ShortRequestFirst also emits an aggregate stats log every 5s so queue behavior i
 
 ## Scheduler compatibility
 
-ShortRequestFirst changes only the waiting-queue policy. It requires FCFS scheduling and supports both synchronous and asynchronous scheduling, including in combination with profiling-chunk scheduling. It is not supported with batch-job-aware scheduling or on PD-disaggregated D nodes (`kv_role='kv_consumer'`).
+ShortRequestFirst changes only the waiting-queue policy. It requires FCFS scheduling and supports both synchronous and asynchronous scheduling. It is not supported with batch-job-aware scheduling or on PD-disaggregated D nodes (`kv_role='kv_consumer'`).
 
 The `additional_config.scheduler_config.enable_balance_scheduling` setting keeps its existing behavior: it controls balance scheduling's cross-DP admission logic. ShortRequestFirst is installed independently of whether balance scheduling is enabled, so the balance-disabled path continues to delegate scheduling to vLLM while using the ShortRequestFirst waiting queue.
 
 ## Minimal examples
 
-Disable it explicitly:
+Set `MODEL` to your model name or path. To enable SJF within ShortRequestFirst, keep the engine policy at `fcfs` and pass the short queue policy through `--additional-config`.
 
 ```bash
-vllm serve <model> \
+vllm serve "$MODEL" \
+  --scheduling-policy fcfs \
+  --additional-config '{"scheduler_config":{"short_request_first_config":{"enabled":true,"threshold":256,"short_queue_policy":"sjf"}}}'
+```
+
+To keep ShortRequestFirst enabled and restore FCFS within the short queue, omit `short_queue_policy` or set it to `"fcfs"`.
+
+To disable ShortRequestFirst entirely, run the following command.
+
+```bash
+vllm serve "$MODEL" \
   --additional-config '{"scheduler_config": {"short_request_first_config": {"enabled": false}}}'
 ```
