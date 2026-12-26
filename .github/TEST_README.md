@@ -128,13 +128,16 @@ precision-test plugin ──► recommended pytest targets
 | `.github/workflows/configs/runner_label.json` | Defines runner labels, chip types, NPU count, and image tags |
 
 `runner_mapping` maps test paths to default logical partitions such as
-`a3-2` or `a3-4`. After selection, skip filtering, and containment-aware
-deduplication, `pinned_routes` can move selected files into dedicated logical
-partitions without changing their technical directory structure. A file-level
-pin also applies when only one of its `::nodeid` targets is selected. If both a
-bare file and one of its nodeids are selected, the bare file wins to prevent
-duplicate execution. Each entry in `partition` selects an exact key from
-`runner_label.json` and sets the load-balanced group count.
+`a3-2` or `a3-4`. An optional `also` field copies the selected files onto one
+or more extra partitions after skip filtering and the global dedup pass, so
+the same files can run on a second runner. After selection, skip filtering,
+and containment-aware deduplication, `pinned_routes` can move selected files
+into dedicated logical partitions without changing their technical directory
+structure. A file-level pin also applies when only one of its `::nodeid`
+targets is selected. If both a bare file and one of its nodeids are selected,
+the bare file wins to prevent duplicate execution. Each entry in `partition`
+selects an exact key from `runner_label.json` and sets the load-balanced
+group count.
 Logical partition names are display aliases such as `a3-2` and `a3-4`; each
 maps to an exact `runner_label.json` key (now `linux-aarch64-a3-800i-N`).
 GitHub jobs render them as `a3-2 card-(part 1-3)` while the numeric
@@ -167,7 +170,7 @@ branch's pinned `.github/vllm-main-verified.commit` for the static checks
 |-------|-------------|
 | `curated_tests` | Named test lists selected via `--curated <name>` |
 | `skip_tests` | Test files removed from any selection after scanning |
-| `runner_mapping` | Regex patterns mapping test paths to logical partitions |
+| `runner_mapping` | Regex patterns mapping test paths to logical partitions; optional `also` copies matches onto extra partitions |
 | `pinned_routes` | Files moved to dedicated partitions after selection |
 | `partition` | Logical partition → runner label + load-balanced group count |
 
@@ -191,7 +194,7 @@ All E2E tests run on NPU. E2E routing is determined by the `runner_mapping` patt
 | Pattern | Runner |
 |---------|--------|
 | `tests/e2e/pull_request/one_card/` | A2 NPU x1 |
-| `tests/e2e/pull_request/two_card/ops/` | Generic A3 NPU x2 (`a3-2-ops`, one group) |
+| `tests/e2e/pull_request/two_card/ops/` | Generic A3 NPU x2 (`a3-2-ops`, one group), plus A5 NPU x1 (`also: a5-1`) |
 | `tests/e2e/pull_request/two_card/` | A3 NPU x2 |
 | `tests/e2e/pull_request/four_card/` | A3 NPU x4 |
 | `tests/e2e/pull_request/one_card/_310p/` | 310P NPU x1 |

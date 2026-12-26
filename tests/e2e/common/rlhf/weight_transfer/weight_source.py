@@ -15,7 +15,7 @@ Synthetic model sources share the seeding scheme and tensor sampler:
     docstring and ``_dsv41_fetch_header``.
 
 ``MXFPWeightSource``
-    Exports selected random projections as ModelSlim W4A8-MXFP4 weights and
+    Exports selected random projections as ModelSlim MXFP4 or MXFP8 weights and
     E8M0 scales for the HCCL and IPC senders and the startup checkpoint.
 
 ``Step5WeightSource``
@@ -497,6 +497,13 @@ def _mxfp4_dynamic_quant(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tens
     return torch_npu.npu_dynamic_mx_quant(tensor, axis=-1, dst_type=torch_npu.float4_e2m1fn_x2)
 
 
+def _mxfp8_dynamic_quant(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize along the input dimension to FP8, one E8M0 scale per group."""
+    import torch_npu
+
+    return torch_npu.npu_dynamic_mx_quant(tensor, axis=-1, dst_type=torch.float8_e4m3fn)
+
+
 @dataclass(frozen=True)
 class MXQuantScheme:
     """Keep the ModelSlim recipe, transfer metadata and sender quantizer in sync."""
@@ -521,6 +528,13 @@ MXFP4_SCHEME = MXQuantScheme(
     quantize=_mxfp4_dynamic_quant,
 )
 
+MXFP8_SCHEME = MXQuantScheme(
+    quant_type="W8A8_MXFP8",
+    weight_dtype=torch.float8_e4m3fn,
+    weight_pack_factor=1,
+    quantize=_mxfp8_dynamic_quant,
+)
+
 
 class MXFPWeightSource(WeightSource):
     """Simulate a trainer exporting BF16 master weights as MX weights/scales.
@@ -535,7 +549,7 @@ class MXFPWeightSource(WeightSource):
         device: torch.device,
         *,
         seed: int = FIXED_WEIGHT_SEED,
-        scheme: MXQuantScheme = MXFP4_SCHEME,
+        scheme: MXQuantScheme = MXFP8_SCHEME,
     ) -> None:
         self._case = case
         self.case_id = case.id

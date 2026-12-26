@@ -449,6 +449,13 @@ class WeightUpdateTestWorkerExtension:
                 }
         raise AssertionError("No batched MXFP4 experts found")
 
+    def snapshot_mxfp8_projection(self):
+        """Watch one live MXFP8 linear without copying or hashing the model."""
+        for name, layer in self.get_model().named_modules():
+            if hasattr(layer, "_mxfp8_weight_buf"):
+                return {"name": name, "weight": layer.weight.data_ptr(), "scale": layer.weight_scale.data_ptr()}
+        raise AssertionError("No MXFP8 target projection found")
+
     def start_draft_output_capture(self):
         speculator = self.model_runner.speculator
         self._draft_propose = speculator.propose

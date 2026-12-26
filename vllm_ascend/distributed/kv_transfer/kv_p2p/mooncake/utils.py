@@ -10,7 +10,7 @@ import struct
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
@@ -24,15 +24,15 @@ from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import make_zmq_socket
 
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     RegisterRegions,
     tensor_storage_key,
 )
-from vllm_ascend.utils import get_kv_cache_tensor_layers
+from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheSpec
 
 
 KV_CACHE_BUFFER_ALIGNMENT = 2 * 1024 * 1024
@@ -107,13 +107,29 @@ def truncate_request_for_prefill(request, *, hash_block_size: int | None = None,
     params["_p_side_truncated"] = True
 
 
-def get_spec_dcp_size(spec: "KVCacheSpec", ordinary_dcp_size: int) -> int:
+def get_global_kv_cache_groups(kv_cache_config: "KVCacheConfig") -> Sequence["KVCacheGroup"]:
+    """Return unprojected KV cache groups across vLLM v0.35.0 and main."""
+    if not vllm_version_is("0.35.0"):
+        global_groups = getattr(kv_cache_config, "global_kv_cache_groups", ())
+        if isinstance(global_groups, (tuple, list)) and global_groups:
+            return global_groups
+    return kv_cache_config.kv_cache_groups
+
+
+def get_group_distinct_specs(group: "KVCacheGroup") -> tuple["KVCacheSpec", ...]:
+    """Return the deduplicated physical specs of a KV cache group."""
+    if vllm_version_is("0.35.0"):
+        return group.distinct_specs
+    return tuple(dict.fromkeys(group.kv_cache_specs.values()))
+
+
+def get_spec_dcp_size(spec: "KVCacheSpec", ordinary_dcp_size: int, *, is_circular: bool) -> int:
     """Resolve per-layer sequence sharding without changing the scheduler spec.
 
     Ordinary DCP and Indexer CP are mutually exclusive today; the latter's
     TP width applies only to the sharded Index K layers, not the connector.
     """
-    if is_circular_kv_cache_spec(spec):
+    if is_circular:
         return 1
     if isinstance(spec, AscendSFAIndexerCacheSpec):
         # Replicated indexer pages already contain all sequence pieces.
@@ -440,6 +456,40 @@ def group_concurrent_contiguous(
     return src_groups, dst_groups
 
 
+def coalesce_adjacent_page_components(
+    components: Sequence[tuple[int, int, int, int, int]],
+) -> list[tuple[int, int, int, int, int]]:
+    """Merge byte-adjacent same-page components into one transfer span.
+
+    Each tuple is ``(local_addr, remote_addr, local_stride, remote_stride,
+    transfer_len)`` for a whole-block component transfer. Adjacent components
+    whose per-peer block strides match across components and have zero gap
+    between them on both peers are combined into one contiguous span without
+    crossing either peer's page stride.
+    """
+    merged: list[tuple[int, int, int, int, int]] = []
+    for local_addr, remote_addr, local_stride, remote_stride, transfer_len in components:
+        if transfer_len <= 0:
+            merged.append((local_addr, remote_addr, local_stride, remote_stride, transfer_len))
+            continue
+        if merged:
+            prev_local, prev_remote, prev_lstride, prev_rstride, prev_len = merged[-1]
+            combined_len = prev_len + transfer_len
+            if (
+                prev_len > 0
+                and prev_lstride == local_stride
+                and prev_rstride == remote_stride
+                and local_addr == prev_local + prev_len
+                and remote_addr == prev_remote + prev_len
+                and combined_len <= local_stride
+                and combined_len <= remote_stride
+            ):
+                merged[-1] = (prev_local, prev_remote, prev_lstride, prev_rstride, combined_len)
+                continue
+        merged.append((local_addr, remote_addr, local_stride, remote_stride, transfer_len))
+    return merged
+
+
 def split_if_not_byte_contiguous(
     src_groups: list[list[int]],
     dst_groups: list[list[int]],
@@ -515,9 +565,12 @@ __all__ = [
     "REMOTE_ENGINE_CACHE_MAX_SIZE",
     "SizedDict",
     "as_kv_cache_tensors",
+    "coalesce_adjacent_page_components",
     "collect_configured_register_regions",
     "ensure_zmq_recv",
     "ensure_zmq_send",
+    "get_global_kv_cache_groups",
+    "get_group_distinct_specs",
     "group_concurrent_contiguous",
     "split_if_not_byte_contiguous",
     "string_to_int64_hash",

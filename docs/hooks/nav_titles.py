@@ -299,6 +299,11 @@ TITLES = {
         "en": "ShortRequestFirst Prefill Scheduling",
         "zh": "ShortRequestFirst 预填充调度",
     },
+    "user_guide/feature_guide/shared_engram.md": {"en": "Shared host-backed Engram", "zh": "共享主机后端 Engram"},
+    "user_guide/feature_guide/shared_engram_rdma.md": {
+        "en": "Shared host Engram over HIXL",
+        "zh": "基于 HIXL 的共享主机 Engram",
+    },
     "user_guide/feature_guide/sleep_mode.md": {"en": "Sleep Mode", "zh": "休眠模式"},
     "user_guide/feature_guide/speculative_decoding.md": {"en": "Speculative Decoding", "zh": "推测解码"},
     "user_guide/feature_guide/structured_output.md": {"en": "Structured Output", "zh": "结构化输出"},
