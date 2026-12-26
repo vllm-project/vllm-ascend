@@ -16,7 +16,7 @@ WINDOW = 128
 
 def _load_query_inputs():
     # Load the real metadata method without importing the NPU-only model stack.
-    nodes = ast.parse(SOURCE.read_text()).body
+    nodes = ast.parse(SOURCE.read_text(encoding="utf-8")).body
     views_cls = next(n for n in nodes if isinstance(n, ast.ClassDef) and n.name == "DecodeReplayPrefixViews")
     builder = next(n for n in nodes if isinstance(n, ast.ClassDef) and n.name == "AscendDSAV41MetadataBuilder")
     prepare = next(n for n in builder.body if isinstance(n, ast.FunctionDef) and n.name == "_prepare_query_inputs")
@@ -116,3 +116,97 @@ def test_noncausal_explicit_indices_keep_their_existing_lengths():
     assert req.ori_sparse_indices is indices
     assert req.ori_topk_length.tolist() == [[2], [3]]
     assert (req.ori_mask_mode, req.ori_win_left, req.ori_win_right) == (0, WINDOW - 1, 0)
+
+
+@pytest.mark.parametrize(
+    ("variant", "reuse"),
+    [
+        ("same", True),
+        ("same_floor_view", True),
+        ("no_batch_owner", False),
+        ("full_graph", False),
+        ("non_pcp", False),
+        ("other_batch", False),
+        ("other_floor", False),
+        ("other_positions", False),
+        ("other_padding", False),
+        ("other_q_offsets", False),
+        ("other_seq_lens", False),
+        ("other_window", False),
+    ],
+)
+def test_pcp_window_reuse_is_scoped_to_logical_coordinates(variant, reuse):
+    prepare, scope = _load_query_inputs()
+    owner, common, req, first = _inputs(scope)
+    follower, _, second_req, second = _inputs(scope)
+    common.pcp_context = None if variant == "non_pcp" else object()
+    common.replay_start = torch.tensor([33792, 0, 639], dtype=torch.int32)
+    if variant != "no_batch_owner":
+        owner.common_v41_batch_metadata["batch"] = {"positions": req.positions}
+    follower.common_v41_batch_metadata = owner.common_v41_batch_metadata
+    second_req.positions = req.positions
+    second_req.seq_lens = req.seq_lens
+    kwargs = {"full_graph_mode": variant == "full_graph"}
+    prepare(owner, common, req, **kwargs)
+    if variant == "same_floor_view":
+        common.replay_start = common.replay_start[:]
+    if variant == "other_floor":
+        common.replay_start = common.replay_start + 1
+    if variant == "other_positions":
+        second_req.positions = req.positions.clone()
+    if variant == "other_batch":
+        follower.common_v41_batch_metadata = {"batch": {"positions": req.positions}}
+    if variant == "other_padding":
+        second_req.num_input_tokens -= 1
+    if variant == "other_q_offsets":
+        common.query_start_loc = common.query_start_loc.clone()
+    if variant == "other_seq_lens":
+        second_req.seq_lens = req.seq_lens.clone()
+    if variant == "other_window":
+        follower._window_size -= 1
+    prepare(follower, common, second_req, **kwargs)
+    first.assert_called_once()
+    assert second.call_count == int(not reuse)
+    assert (req.ori_sparse_indices is second_req.ori_sparse_indices) == reuse
+    assert (req.ori_topk_length is second_req.ori_topk_length) == reuse
+    assert (req.ori_mask_mode, req.ori_win_left, req.ori_win_right) == (4, WINDOW - 1, 0)
+
+
+def test_pcp_a5_replay_window_values_match_rebuild_with_padding():
+    prepare, scope = _load_query_inputs()
+    nodes = ast.parse(SOURCE.read_text(encoding="utf-8")).body
+    visible = next(n for n in nodes if isinstance(n, ast.FunctionDef) and n.name == "build_replay_swa_visible_lens")
+    exec(compile(ast.Module(body=[visible], type_ignores=[]), str(SOURCE), "exec"), scope)
+    _, common, req, _ = _inputs(scope)
+    common.pcp_context = object()
+    common.replay_start = torch.tensor([33792, 0, 639], dtype=torch.int32)
+
+    def build(positions, window, *, visible_lengths, indices_output, lengths_output):
+        cols = torch.arange(window)
+        lengths_output.zero_()
+        lengths_output[: len(visible_lengths)] = visible_lengths
+        start = positions.view(-1, 1) + 1 - lengths_output
+        indices_output[:, 0] = torch.where(cols < lengths_output, start + cols, -1)
+        return indices_output, lengths_output
+
+    def run(share_batch):
+        batch = {"batch": {"positions": req.positions}}
+        calls = Mock(side_effect=build)
+        outputs = []
+        for _ in range(20):
+            owner, _, row, _ = _inputs(scope)
+            row.positions, row.seq_lens = req.positions, req.seq_lens
+            owner._device_backend.build_window_indices = calls
+            owner.common_v41_batch_metadata = batch if share_batch else {"batch": {"positions": req.positions}}
+            prepare(owner, common, row)
+            outputs.append((row.ori_sparse_indices, row.ori_topk_length))
+        return outputs, calls.call_count
+
+    baseline, before = run(False)
+    reused, after = run(True)
+    assert (before, after) == (20, 1)
+    for (ref_idx, ref_len), (idx, lengths) in zip(baseline, reused):
+        assert torch.equal(idx, ref_idx) and torch.equal(lengths, ref_len)
+        assert lengths[-5:, 0].tolist() == [1, 2, 1, 0, 0]
+        assert idx[-3, 0, 0].item() == 639
+        assert (idx[-2:] == -1).all()
