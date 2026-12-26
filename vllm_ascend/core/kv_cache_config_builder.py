@@ -89,12 +89,6 @@ from vllm_ascend.models.glm5next.cache_config import (
     get_glm5_next_pool_bytes_per_block,
 )
 from vllm_ascend.models.glm5next.kv_cache import is_glm5_next_cache_spec
-from vllm_ascend.models.glm54.cache_config import (
-    Glm54WindowCacheGroup,
-    Glm54WindowCacheSpec,
-    get_glm54_kv_cache_config,
-    get_glm54_kv_cache_groups,
-)
 from vllm_ascend.models.hy_v4_flash.config import get_hy4_kv_cache_bytes_per_block
 from vllm_ascend.models.kimi_k3.cache_config import (
     _get_kimi_k3_dspark_mixed_kv_cache_groups,
@@ -133,6 +127,23 @@ class _DSparkKVCacheGroup(KVCacheGroup):
 def _is_hisparse_enabled(vllm_config: VllmConfig) -> bool:
     attention = getattr(vllm_config, "attention_config", None)
     return getattr(attention, "hisparse_config", None) is not None
+
+
+def _select_layout_policy(specs: dict[str, KVCacheSpec]):
+    """Select one policy for the whole plan, even if only some specs opt in."""
+    policies = {
+        policy
+        for spec_type in set(map(type, specs.values()))
+        if (policy := getattr(spec_type, "ascend_layout_policy", None)) is not None
+    }
+    if len(policies) > 1:
+        raise ValueError("Conflicting Ascend KV cache layout policies")
+    return next(iter(policies), None)
+
+
+def _group_layout_policy(groups: list[KVCacheGroup]):
+    # Policy-owned groups all carry the same policy, including after rank projection.
+    return getattr(type(groups[0]), "ascend_layout_policy", None) if groups else None
 
 
 def _get_shared_backing_groups(
@@ -253,9 +264,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     """Build Ascend cache layouts with vLLM's cross-worker planning flow."""
 
     def filter_kv_cache_layouts(self, vllm_config, candidates, layer_configs):
-        # GLM-5.4 windows follow their MLA owner's layout. Counting them as
-        # replicated drafts would rule out both layer-major SFA layouts.
-        layers = [layer for layer in layer_configs if not isinstance(layer.spec, Glm54WindowCacheSpec)]
+        # A layer inheriting its owner's layout imposes no independent restriction.
+        layers = [layer for layer in layer_configs if not getattr(type(layer.spec), "inherits_owner_layout", False)]
         return super().filter_kv_cache_layouts(vllm_config, candidates, layers)
 
     def get_kv_cache_groups(
@@ -296,8 +306,9 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                     )
             return _apply_hisparse_ascendstore_admission(vllm_config, hisparse_groups)
         specs = {name: config.spec for name, config in configs.items()}
-        if any(isinstance(spec, Glm54WindowCacheSpec) for spec in specs.values()):
-            return get_glm54_kv_cache_groups(vllm_config, configs)
+        policy = _select_layout_policy(specs)
+        if policy is not None:
+            return policy.group_layers(vllm_config, configs)
         if is_deepseek_v41_cache(specs):
             return group_layer_configs(configs)
 
@@ -346,8 +357,9 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
 
             host_pool_plan = plan_shared_host_pool(vllm_config.kv_transfer_config)
         with host_pool_plan:
-            if any(isinstance(group, Glm54WindowCacheGroup) for group in kv_cache_groups):
-                config = get_glm54_kv_cache_config(vllm_config, kv_cache_groups, num_blocks)
+            policy = _group_layout_policy(kv_cache_groups)
+            if policy is not None:
+                config = policy.materialize(vllm_config, kv_cache_groups, num_blocks)
                 return _attach_transfer_and_speculation_metadata(vllm_config, config)
             if get_shared_backing_layers(kv_cache_groups):
                 # Only materialize the target. The draft aliases its first BF16 descriptor.
@@ -422,9 +434,9 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         """Return the pool cost used to build the native descriptors."""
         if _is_hisparse_enabled(vllm_config):
             return super()._get_pool_bytes_per_block(vllm_config, kv_cache_groups)
-        if any(isinstance(group, Glm54WindowCacheGroup) for group in kv_cache_groups):
-            # One-block placement includes unaliased windows from later cycles.
-            return None
+        policy = _group_layout_policy(kv_cache_groups)
+        if policy is not None:
+            return policy.pool_bytes_per_block(vllm_config, kv_cache_groups)
         if get_shared_backing_layers(kv_cache_groups):
             return _upstream_pool_bytes_per_block(vllm_config, kv_cache_groups[:1])
         native_groups = kv_cache_groups

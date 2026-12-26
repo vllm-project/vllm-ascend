@@ -19,8 +19,29 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 
 
+class Glm54CacheLayoutPolicy:
+    """Use the same window ownership decisions for planning and allocation."""
+
+    @staticmethod
+    def group_layers(vllm_config: VllmConfig, configs: dict[str, KVCacheLayerConfig]) -> list[KVCacheGroup]:
+        return get_glm54_kv_cache_groups(vllm_config, configs)
+
+    @staticmethod
+    def pool_bytes_per_block(vllm_config: VllmConfig, groups: list[KVCacheGroup]) -> int | None:
+        # Ask Core to materialize one block. Later windows without an alias
+        # then contribute exactly the same pages as in the final allocation.
+        return None
+
+    @staticmethod
+    def materialize(vllm_config: VllmConfig, groups: list[KVCacheGroup], num_blocks: int) -> KVCacheConfig:
+        return get_glm54_kv_cache_config(vllm_config, groups, num_blocks)
+
+
 @dataclass(frozen=True, kw_only=True)
 class Glm54WindowCacheSpec(AscendSlidingWindowMLASpec):
+    ascend_layout_policy = Glm54CacheLayoutPolicy
+    inherits_owner_layout = True
+
     kv_lora_rank: int
     qk_rope_head_dim: int
     contiguous_cache_components: bool = True
@@ -41,8 +62,12 @@ class Glm54WindowCacheSpec(AscendSlidingWindowMLASpec):
         )
 
 
+class Glm54CacheGroup(KVCacheGroup):
+    ascend_layout_policy = Glm54CacheLayoutPolicy
+
+
 @dataclass
-class Glm54WindowCacheGroup(KVCacheGroup):
+class Glm54WindowCacheGroup(Glm54CacheGroup):
     backing_layers: dict[str, str] = field(default_factory=dict, compare=False)
 
 
@@ -77,7 +102,7 @@ def get_glm54_kv_cache_groups(
     def members(names):
         return {name: replace(layer_configs[name], spec=specs[name]) for name in names}
 
-    groups = [KVCacheGroup.from_layers(members(main + indexers))]
+    groups: list[KVCacheGroup] = [Glm54CacheGroup.from_layers(members(main + indexers))]
     for size in sorted(windows):
         group = Glm54WindowCacheGroup.from_layers(members(windows[size]))
         # Layers in one group use the same block IDs. Only the first window
@@ -101,11 +126,13 @@ def get_glm54_kv_cache_groups(
 def get_glm54_kv_cache_config(
     vllm_config: VllmConfig, kv_cache_groups: list[KVCacheGroup], num_blocks: int
 ) -> KVCacheConfig:
+    # Core projects specs onto each worker but preserves the global backing map.
     aliases = {
         name: owner
         for group in kv_cache_groups
         if isinstance(group, Glm54WindowCacheGroup)
         for name, owner in group.backing_layers.items()
+        if name in group.kv_cache_specs
     }
     pages = {
         name: spec.page_size_bytes
