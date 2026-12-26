@@ -218,6 +218,7 @@ __aicore__ inline void SparseAttnSharedkvScfa<SAST>::InitTilingData()
     constInfo.actualLenDimsQ = tilingData->baseParams.actualLenDimsQ;
     constInfo.actualLenDimsKV = tilingData->baseParams.actualLenDimsKV;
     constInfo.returnSoftmaxLse = tilingData->baseParams.returnSoftmaxLse;
+    constInfo.batchInvariant = tilingData->baseParams.batchInvariant;
     // innerSplitParams
     constInfo.mBaseSize = constInfo.gSize;
     constInfo.s2BaseSize = tilingData->baseParams.s2BaseSize;

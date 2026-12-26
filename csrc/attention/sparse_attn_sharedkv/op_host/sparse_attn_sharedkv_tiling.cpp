@@ -1687,6 +1687,8 @@ ge::graphStatus SparseAttnSharedkvTiling::DoOpTiling(SASTilingInfo *tilingInfo)
     tilingData_.baseParams.set_hasOriSparseIndices(tilingInfo->hasOriSparseIndices);
     tilingData_.baseParams.set_oriSparseIndexWidth(tilingInfo->oriSparseIndexWidth);
     tilingData_.baseParams.set_returnSoftmaxLse(tilingInfo->returnSoftmaxLse);
+    constexpr int64_t BATCH_CONSISTENCY_LEVEL = 3;
+    tilingData_.baseParams.set_batchInvariant(context_->GetDeterministicLevel() == BATCH_CONSISTENCY_LEVEL);
 
     tilingData_.cmpParams.set_cmpMaxBlockNumPerBatch(tilingInfo->cmpMaxBlockNumPerBatch);
     tilingData_.cmpParams.set_sparseBlockCount(tilingInfo->sparseBlockCount);
