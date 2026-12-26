@@ -1902,17 +1902,19 @@ class TestNPUPlatform(TestBase):
 
         ascend_config = self.mock_vllm_ascend_config()
         ascend_config.sparse_kv_offload_config.enabled = False
-        for transfer_backend, expected_names in (
-            ("memfabric", ["HiSparseConnector", "MooncakeConnectorV2", "OffloadingConnector"]),
-            ("ascend", ["MooncakeConnectorV2", "HiSparseConnector", "OffloadingConnector"]),
+        for transfer_backend, enable_prefix_caching, expected_names in (
+            ("memfabric", True, ["HiSparseConnector", "OffloadingConnector", "MooncakeConnectorV2"]),
+            ("memfabric", False, ["HiSparseConnector", "MooncakeConnectorV2"]),
+            ("ascend", True, ["MooncakeConnectorV2", "HiSparseConnector", "OffloadingConnector"]),
         ):
-            with self.subTest(transfer_backend=transfer_backend):
+            with self.subTest(transfer_backend=transfer_backend, enable_prefix_caching=enable_prefix_caching):
                 pd_cfg = self._build_hisparse_auto_config(
                     KVTransferConfig(
                         kv_connector="MooncakeConnectorV2",
                         kv_role="kv_consumer",
                         kv_connector_extra_config={"transfer_backend": transfer_backend},
-                    )
+                    ),
+                    enable_prefix_caching=enable_prefix_caching,
                 )
                 with (
                     patch.object(platform, "init_ascend_config", return_value=ascend_config),

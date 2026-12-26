@@ -214,6 +214,11 @@ VLLM_USE_V2_MODEL_RUNNER=1 vllm serve "$MODEL_PATH" \
   --attention-config '{"indexer_kv_dtype":"bf16","hisparse_config":{"eager_host_mirror":true,"auto_total_host_mem_gib":64}}'
 ```
 
+In MemFabric PD disaggregation with prefix caching enabled, Ascend orders the
+auto-assembled `MultiConnector` as
+`[HiSparseConnector, OffloadingConnector, MooncakeConnectorV2]` so Decode
+checks its local CPU offload cache before requesting a remote prefill transfer.
+
 #### Experimental direct Mooncake Store transfers over HIXL
 
 On Ascend 950, enable prefix caching and use the colocated configuration
