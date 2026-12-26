@@ -45,7 +45,6 @@ from vllm_ascend.distributed.eplb.tensor_ops import (
     count_allgather_tokens,
     make_allgather_mask,
 )
-from vllm_ascend.utils import vllm_version_is
 
 ASYNC_EPLB_CYCLE_COMMITTED_LOG = "Ascend async EPLB cycle committed"
 _EPLB_CLOSE_TIMEOUT_SECONDS = 300
@@ -322,10 +321,9 @@ class AscendEplbState(_eplb_state.EplbState):
         model_name: str | None = None,
     ) -> None:
         self.static_mode, self.is_async = True, False
-        if not vllm_version_is("0.35.0"):
-            # Main initializes the dynamic window in __init__. Static logging
-            # samples only on log steps and always reuses its single buffer slot.
-            self.expert_load_window_size = 0
+        # Main initializes the dynamic window in __init__. Static logging
+        # samples only on log steps and always reuses its single buffer slot.
+        self.expert_load_window_size = 0
         self.expert_rearrangement_step_interval = sys.maxsize
         ubatches = max(1, int(getattr(self.parallel_config, "num_ubatches", 1) or 1))
         unpadded = [torch.zeros((), dtype=torch.int32, device=self.device) for _ in range(ubatches)]

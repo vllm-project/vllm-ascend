@@ -65,7 +65,7 @@ from vllm_ascend.worker.v2.attn_utils import build_attn_state
 from vllm_ascend.worker.v2.input_batch import mamba_prefill_checkpoint_fields
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
-if vllm_version_is("0.35.0"):
+if vllm_version_is("0.36.0"):
     from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
 else:
     from vllm.v1.worker.gpu.cp_utils import check_attention_cp_compatibility
@@ -223,11 +223,7 @@ class NPUModelRunner310V2(NPUModelRunner):
                 raise NotImplementedError(
                     f"Speculative decoding is only supported via MTP on 310P model runner v2, got {method!r}."
                 )
-            if (
-                not vllm_version_is("0.35.0")
-                and spec.draft_temperature_scale is not None
-                and spec.draft_temperature_scale > 0
-            ):
+            if spec.draft_temperature_scale is not None and spec.draft_temperature_scale > 0:
                 raise NotImplementedError(
                     "A positive draft_temperature_scale requires probabilistic drafting, "
                     "which is unsupported for MTP on 310P model runner v2. Use 0 for greedy drafting."
@@ -867,12 +863,9 @@ class NPUModelRunner310V2(NPUModelRunner):
         if kv_cache_config.needs_kv_cache_zeroing:
             self._init_kv_zero_meta()
             self.kv_block_zeroer.enabled = self._needs_kv_cache_zeroing_310p(kv_cache_config)
-        if vllm_version_is("0.35.0"):
-            self.kv_connector = get_kv_connector(self.vllm_config, kv_caches_dict)
-        else:
-            self.kv_connector = get_kv_connector(
-                self.vllm_config, self.kv_cache_config, kv_caches_dict, self.output_copy_stream
-            )
+        self.kv_connector = get_kv_connector(
+            self.vllm_config, self.kv_cache_config, kv_caches_dict, self.output_copy_stream
+        )
         self._install_pc_eager_cudagraph_dispatch()
 
     def _needs_kv_cache_zeroing_310p(self, kv_cache_config: KVCacheConfig) -> bool:

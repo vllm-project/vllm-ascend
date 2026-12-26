@@ -213,11 +213,14 @@ class NPUModelRunner(GPUModelRunner):
             # which torch_npu rejects during capture.
             if self.model_config.enforce_eager and offload_config.offload_backend == "prefetch":
                 set_offloader(create_offloader(offload_config))
-        # Main creates pp_broadcast through GroupCoordinator, which already
-        # applies Ascend HCCL options and owns the group's lifetime.
-        if self.use_pp and vllm_version_is("0.35.0"):
+        # v0.36.0 builds pp_broadcast through a raw sibling process group in
+        # vllm/v1/worker/gpu/pp_utils.py, which bypasses the Ascend
+        # GroupCoordinator patch that applies the HCCL options on main. Recreate
+        # that group with the Ascend options and rebind the handler's broadcasts.
+        if self.use_pp and vllm_version_is("0.36.0"):
             assert self.pp_handler is not None
-            old_broadcast_group = self.pp_handler.broadcast_group  # type: ignore[attr-defined]
+            broadcasts = self.pp_handler.broadcasts  # type: ignore[attr-defined]
+            old_broadcast_group = next(iter(broadcasts.values())).group  # type: ignore[attr-defined]
             if torch.distributed.get_backend(old_broadcast_group) == "hccl":
                 broadcast_group, _ = torch.distributed.new_subgroups_by_enumeration(
                     get_pp_group().group_ranks,
@@ -227,7 +230,8 @@ class NPUModelRunner(GPUModelRunner):
                     group_desc="pp_broadcast",
                 )
                 assert broadcast_group is not None
-                self.pp_handler.broadcast_group = broadcast_group  # type: ignore[attr-defined]
+                for broadcast in broadcasts.values():
+                    broadcast.group = broadcast_group  # type: ignore[attr-defined]
                 torch.distributed.destroy_process_group(old_broadcast_group)
         # These FIA models need post-rejection host counts on every PP stage.
         # TODO: Remove this extra PP sync when FIA and its metadata builders
@@ -303,9 +307,7 @@ class NPUModelRunner(GPUModelRunner):
         )
 
         # Ascend initializes MC2 before the upstream load_model sets decode_query_len.
-        verification_width = (
-            self.num_speculative_steps if vllm_version_is("0.35.0") else vllm_config.num_spec_tokens_for_verification
-        )
+        verification_width = vllm_config.num_spec_tokens_for_verification
         self.decode_query_len = verification_width + state_cls.num_new_sampled_tokens_per_step
         # Set _mc2_tokens_capacity and _reserved_mc2_mask for MoE communication optimization.
         # TODO: remove set_cos_and_sin (together with update_cos_sin) when mla can properly handle cos/sin internally
@@ -852,7 +854,8 @@ class NPUModelRunner(GPUModelRunner):
             scheduler_output.skip_drafts = False
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs: dict[str, Any] = {"randomize_inputs": randomize_inputs}
-        if not vllm_version_is("0.35.0"):
+        # v0.36.0's execute_model has no `num_dummy_reqs` parameter.
+        if not vllm_version_is("0.36.0") and num_dummy_reqs is not None:
             profile_kwargs["num_dummy_reqs"] = num_dummy_reqs
         forward_failed = True
         with dp_coordination_context:
@@ -1034,8 +1037,7 @@ class NPUModelRunner(GPUModelRunner):
             req_ids = batch_state.req_ids
             batch_state, uniform_token_count = prepare_flashmla_batch_req_state(batch_state, uniform_token_count)
             if (
-                not vllm_version_is("0.35.0")
-                and self.adaptive_verification is not None
+                self.adaptive_verification is not None
                 and batch_state.num_draft_tokens_np is not None
                 and batch_state.req_ids != req_ids
             ):
@@ -1191,10 +1193,7 @@ class NPUModelRunner(GPUModelRunner):
         if adaptive_verification_active:
             num_scheduled_draft_tokens = total_num_draft_tokens
             self._log_adaptive_verification_costs(adaptive_verification_manager, idx_mapping_np)
-            if vllm_version_is("0.35.0"):
-                reallocated = adaptive_verification_manager.reallocate_drafts(req_ids, idx_mapping)
-            else:
-                reallocated = adaptive_verification_manager.reallocate_drafts(idx_mapping)
+            reallocated = adaptive_verification_manager.reallocate_drafts(idx_mapping)
             cu_num_logits, query_start_loc, total_num_draft_tokens, num_admitted_draft_tokens = reallocated
             total_num_logits = num_reqs * num_bonus_tokens + total_num_draft_tokens
             logger.debug(
@@ -1428,8 +1427,6 @@ class NPUModelRunner(GPUModelRunner):
                 input_batch,
                 # Draft logits are needed for probabilistic rejection sampling.
                 self.speculator.draft_logits,
-                # Ascend rejects draft early exit during config validation.
-                **({} if vllm_version_is("0.35.0") else {"num_drafts": None}),
             )
 
         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
@@ -1812,13 +1809,8 @@ class NPUModelRunner(GPUModelRunner):
         if not logger.isEnabledFor(logging.DEBUG):
             return
         scheduled, non_draft, budget = manager._batch_budget
-        if vllm_version_is("0.35.0"):
-            slots = np.array([manager.req_states.req_id_to_index[req_id] for req_id in scheduled])
-            capacities = np.array(list(scheduled.values()))
-            base_tokens = sum(non_draft.values())
-        else:
-            capacities = scheduled
-            base_tokens = int(non_draft.sum())
+        capacities = scheduled
+        base_tokens = int(non_draft.sum())
         confidence = manager._stale_confidences[manager._stale_idx].np[slots].astype(np.float64)
         num_reqs = len(capacities)
         valid = np.arange(manager.num_speculative_steps)[None, :] < capacities[:, None]
