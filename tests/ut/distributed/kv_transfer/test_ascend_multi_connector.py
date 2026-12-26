@@ -22,7 +22,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_scheduler import (
     MooncakePushConnectorScheduler,  # noqa: E402
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import MooncakePushConnectorWorker  # noqa: E402
-from vllm_ascend.utils import vllm_version_is  # noqa: E402
 
 
 @pytest.mark.parametrize(
@@ -747,16 +746,13 @@ def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen()
     connector._range_load = False
     connector._requests_to_connector = {"req-0": 0}
     request = SimpleNamespace(request_id="req-0")
-    if vllm_version_is("0.36.0"):
-        status = SimpleNamespace(num_locally_computed_tokens=0, req_context=object())
-    else:
-        from vllm.v1.kv_offload.base import ReqContext
+    from vllm.v1.kv_offload.base import ReqContext
 
-        status = SimpleNamespace(
-            num_locally_computed_tokens=0,
-            load_sources={},
-            make_req_context=lambda: ReqContext(req_id=request.request_id),
-        )
+    status = SimpleNamespace(
+        num_locally_computed_tokens=0,
+        load_sources={},
+        make_req_context=lambda: ReqContext(req_id=request.request_id),
+    )
     offloading_scheduler._req_status = {request.request_id: status}
     offloading_scheduler._groups_sharing_offload_pool = frozenset({0, 1})
     offloading_scheduler._group_configs_by_id = {
