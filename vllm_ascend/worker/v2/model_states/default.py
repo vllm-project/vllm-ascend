@@ -198,7 +198,6 @@ class AscendModelState(DefaultModelState):
         self.decoder_replay: AscendDecoderReplayLayers | None = getattr(self.model, "decoder_replay_layers", None)
         if self.decoder_replay is None:
             return
-        self._initialize_replay_trim_threshold(self.decoder_replay)
         tp_size = self.vllm_config.parallel_config.tensor_parallel_size
         max_capture = self.vllm_config.compilation_config.max_cudagraph_capture_size or 0
         capacity = max(self.max_num_tokens, max_capture)
@@ -491,27 +490,18 @@ class AscendModelState(DefaultModelState):
         if layers is None:
             return
         layers.rows = layers.context_factory = None
-        layers.num_padded_rows = None
         if self.vllm_config.parallel_config.data_parallel_size > 1 and should_skip_allreduce_across_dp_group(
             self.vllm_config
         ):
             return
         if not self._decoder_replay_builders:
             self._initialize_decoder_replay_metadata(attn_groups, kv_cache_config)
-        # A PIECEWISE model graph this wide breaks out of its capture to run the
-        # layers here, at the trimmed token count. Captures keep the batch whole:
-        # the graph is sized on it, and the break runs its eager body at replay.
-        force_replay_batch = (
-            cudagraph_mode == CUDAGraphMode.PIECEWISE
-            and layers.trim_threshold is not None
-            and input_batch.num_tokens_after_padding >= layers.trim_threshold
-        )
-        if getattr(input_batch, "is_dummy", False) or (not force_replay_batch and cudagraph_mode != CUDAGraphMode.NONE):
+        if cudagraph_mode != CUDAGraphMode.NONE or getattr(input_batch, "is_dummy", False):
             return
 
         common_by_group = self._decoder_replay_common_metadata
         real_batch = input_batch.num_reqs > 0 and bool(common_by_group)
-        trims = force_replay_batch
+        trims = False
         kept_lens: npt.NDArray[np.int32] = np.empty(0, dtype=np.int32)
         self._decoder_replay_num_actual_tokens = input_batch.num_tokens
         if real_batch:
@@ -524,7 +514,7 @@ class AscendModelState(DefaultModelState):
                 keep_rows = worker.uses_prompt_logprobs[input_batch.idx_mapping_np[:num_reqs]]
             prefills = input_batch.is_prefilling_np[:num_reqs]
             kept_lens = np.where(prefills & ~keep_rows, np.minimum(query_lens, layers.window), query_lens)
-            trims = force_replay_batch or bool((kept_lens < query_lens).any())
+            trims = bool((kept_lens < query_lens).any())
             self._decoder_replay_num_actual_tokens = int(kept_lens.sum())
             kept_offsets = self._decoder_replay_offsets.np[: num_reqs + 1]
             kept_offsets[0] = 0
@@ -551,9 +541,6 @@ class AscendModelState(DefaultModelState):
             self._decoder_replay_metadata = self._build_decoder_replay_metadata(input_batch, kept_lens)
         else:
             num_tokens = input_batch.num_tokens_after_padding
-            # The padded batch is what this forward runs, so the replay width
-            # has to match it, not the unpadded scheduled token count.
-            self._decoder_replay_num_tokens = num_tokens
             torch.arange(num_tokens, out=self._decoder_replay_rows[:num_tokens])
             self._decoder_replay_rows[num_tokens : self._decoder_replay_num_tokens].zero_()
             self._decoder_replay_metadata = self.attn_metadata
