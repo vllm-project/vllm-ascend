@@ -988,8 +988,12 @@ presets:
           - ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
         devices: [/dev/ummu, /dev/uburma]
         passthrough_env: [MODEL_PATH, MEMCACHE_CONFIG_DIR]
-        host_prep: mkdir -p "${MEMCACHE_CONFIG_DIR}"
-        reuse_host_prep: test -d "${MEMCACHE_CONFIG_DIR}" || { echo "Missing existing Memcache config directory" >&2; exit 1; }
+        host_prep: |
+          test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
+          mkdir -p "${MEMCACHE_CONFIG_DIR}"
+        reuse_host_prep: |
+          test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
+          test -d "${MEMCACHE_CONFIG_DIR}" || { echo "Missing existing Memcache config directory" >&2; exit 1; }
         note: >-
           Prepare the 950DT host routes, HDK and kernel. Install memfabric-hybrid and memcache-hybrid in each container.
           Verify that npu-smi info lists eight NPUs and the checkpoint is readable at the mounted path. This example uses Device UB.

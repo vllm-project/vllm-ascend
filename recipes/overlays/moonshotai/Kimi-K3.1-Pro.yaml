@@ -1063,10 +1063,12 @@ presets:
           before launch because /lib/route.conf is mounted read-only. Source the MF
           runtime_env.sh in the MetaService, Prefill and Decode shells as in §5.3.1.
         host_prep: |
+          test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
           test -d "${MODEL_PATH}" || { echo "Missing checkpoint directory" >&2; exit 1; }
           test -d /data/local_ssd || { echo "Check the local SSD mount" >&2; exit 1; }
           mkdir -p "${MEMCACHE_CONFIG_DIR}" /data/local_ssd/kimi
         reuse_host_prep: |
+          test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
           test -d "${MODEL_PATH}" || { echo "Missing checkpoint directory" >&2; exit 1; }
           test -d "${MEMCACHE_CONFIG_DIR}" || { echo "Missing configuration directory" >&2; exit 1; }
           test -d /data/local_ssd/kimi || { echo "Check the existing SSD directory" >&2; exit 1; }

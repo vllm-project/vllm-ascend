@@ -188,9 +188,8 @@ variants:
       ascend_950dt:
         docker_image: quay.io/ascend/vllm-ascend:nightly-main-a5
         docker_serve_command: vllm serve
-        docker_ub: true
         docker_shm_size: 500g
-        docker_volumes: [/usr/local/Ascend/firmware, /var/log/npu]
+        docker_volumes: [/usr/local/Ascend/firmware, /var/log/npu, /etc/hccl_rootinfo.json, /etc/hixlep]
         install:
           pip: false
 
@@ -827,9 +826,9 @@ presets:
 
       1. Check that `/etc/hccl_rootinfo.json` is a file and `/etc/hixlep` is a directory on the host.
          The generated 950DT W4A8C8-MXFP command mounts both, maps `/dev/ummu` and `/dev/uburma`, and sets `--shm-size=500g`.
-         It also includes `-v /lib/route.conf:/lib/route.conf:ro` by default. For automatic UB, remove this mount on CANN 9.2.0 or later.
-         On CANN 9.1.0 or 9.1.1, keep it only if you explicitly enable Host UB (`ub_ctp:host`) and the driver cannot provide routing information through procfs.
-         If you keep the mount, verify that `/lib/route.conf` is a regular file on the host. Start the container and prepare Mooncake.
+         The command omits `/lib/route.conf`. Automatic UB on CANN 9.2.0 or later does not require it.
+         On CANN 9.1.0 or 9.1.1, add `-v /lib/route.conf:/lib/route.conf:ro` before the image name only if you explicitly enable Host UB (`ub_ctp:host`) and the driver cannot provide routing information through procfs.
+         In that case, run `test -f /lib/route.conf` on the host first. Start the container and prepare Mooncake.
       2. Initialize CANN, AscendNPU IR, and ATB in each serving shell, unset proxy variables, and prepend the Mooncake library path:
 
          ```bash

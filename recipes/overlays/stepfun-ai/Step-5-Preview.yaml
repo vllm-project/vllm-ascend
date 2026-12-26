@@ -267,8 +267,12 @@ presets:
           - /etc/hccn.conf:/etc/hccn.conf:ro
           - /var/log/npu:/usr/slog
           - /lib64:/lib64:ro
-        host_prep: mkdir -p "${MEMCACHE_CONFIG_DIR}"
-        reuse_host_prep: test -d "${MEMCACHE_CONFIG_DIR}"
+        host_prep: |
+          test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
+          mkdir -p "${MEMCACHE_CONFIG_DIR}"
+        reuse_host_prep: |
+          test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
+          test -d "${MEMCACHE_CONFIG_DIR}"
         passthrough_env: [MEMCACHE_CONFIG_DIR]
       pool_config:
         - id: meta
@@ -417,6 +421,7 @@ hardware_notes:
   ascend_950dt_8x:
     title: Atlas 950DT runs W8A8-MXFP8 on two or six nodes
     body: >-
+      Run `test -f /etc/hccn.conf` on each 950DT host before starting Docker.
       Use Atlas 950DT nodes (8 NPUs, 96 GB HBM each) with
       quay.io/ascend/vllm-ascend:v0.34.0rc1-a5, fastokens >= 0.2.0 and the
       ModelScope checkpoint Eco-Tech/Step-5-Preview-w8a8-mxfp8. Pick the

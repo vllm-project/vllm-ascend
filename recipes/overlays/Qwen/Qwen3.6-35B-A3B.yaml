@@ -72,6 +72,7 @@ variants:
           docker:
             vllm_version: '0.34.0'
             note: >-
+              Run `test -f /etc/hccn.conf` on each 950DT host before starting Docker.
               Prepare the host HIXL endpoints and UB route before Docker mounts them read-only.
               The MemCache preset mounts `/root/host`. For non-pooled runs, add
               `-v /root/host:/root/host:ro` before the image name only if you need those files.

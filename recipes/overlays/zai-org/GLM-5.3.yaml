@@ -1269,6 +1269,12 @@ presets:
       setup_url: *950dt_pool_url
       container:
         <<: *glm_pool_1g
+        host_prep: |
+          test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
+          mkdir -p "${MEMCACHE_CONFIG_DIR}"
+        reuse_host_prep: |
+          test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
+          test -d "${MEMCACHE_CONFIG_DIR}"
         note: >-
           Prepare /etc/hccl_rootinfo.json, /etc/hixlep and /lib/route.conf. On the proxy
           host skip the NPU container and run the proxy in a matching environment.
@@ -1309,9 +1315,11 @@ presets:
             devices: ['${SSD_DEVICE_PATH}:${SSD_DEVICE_PATH}']
             passthrough_env: [MEMCACHE_CONFIG_DIR, SSD_DEVICE_PATH]
             host_prep: |
+              test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
               test -b "${SSD_DEVICE_PATH}" || { echo "SSD_DEVICE_PATH must be a block device" >&2; exit 1; }
               mkdir -p "${MEMCACHE_CONFIG_DIR}"
             reuse_host_prep: |
+              test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
               test -b "${SSD_DEVICE_PATH}" && test -d "${MEMCACHE_CONFIG_DIR}" || exit 1
           pool_config:
             - &a5_ssd_meta
