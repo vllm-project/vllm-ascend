@@ -38,7 +38,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `xlite_graph_config`                | dict | `{}`    | Configuration options for Xlite graph mode                                                                |
 | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |
-| `ascend_fusion_config.gmm1_backend` | str | `auto` | Select the routed W4A8 gate/up projection backend. Use `auto`, `cann17` or `custom18`. See [W4A8 routed experts](#w4a8-routed-experts). |
+| `ascend_fusion_config.gmm1_backend` | str | `auto` | Select the gate/up projection backend for [W4A8 routed experts](#w4a8-routed-experts) with `--additional-config '{"ascend_fusion_config":{"gmm1_backend":"auto"}}'`. |
 | `ascend_warmup_config`              | dict | `{}`    | Configuration options for startup warmup that overlaps weight loading                                     |
 | `sparse_kv_offload_config` | dict | `{}` (offload disabled) | Sparse Decode KV offload. Enable only on D; 950DT&950PR products are not supported. See [Mooncake V2 with SFA KV Offload](../feature_guide/mooncake_sfa_v2.md#sparse-kv-offload-settings) for the Mooncake configuration and parameter defaults. |
 | `eplb_config`                       | dict | `{}`    | Ascend extensions for upstream EPLB. See [Expert Parallelism Load Balancer](../feature_guide/expert_parallelism_load_balancer.md). |
@@ -474,13 +474,11 @@ llm = LLM(
 
 ### W4A8 routed experts
 
-Set `--additional-config '{"ascend_fusion_config":{"gmm1_backend":"auto"}}'` per model. Other values fail at startup.
-
-- `auto` selects CANN WeightNzV2 at weight load for compatible Qwen4 35B A3B and Qwen3.8 Flash-Next experts. Otherwise it keeps the previous dispatch.
+- `auto` selects CANN WeightNzV2 when loading compatible Qwen4 35B A3B and Qwen3.8 Flash-Next experts. Other models retain their previous dispatch.
 - `cann17` requires CANN on any model with routed W4A8 experts. Incompatible layers fail at startup.
 - `custom18` retains the previous dispatch, including unfused execution when fusion is disabled.
 
-CANN requires fused, unclipped SiLU, effective MoE TP=1 and per-channel A8W4 weights with FP32 assist. Missing or invalid assist is unsupported even when `auto` warns and falls back. The legacy operator may also fail.
+Only these three values are valid. CANN requires fused, unclipped SiLU, effective MoE TP=1 and per-channel A8W4 weights with FP32 assist. Missing or invalid assist is unsupported even when `auto` warns and falls back. The legacy operator may also fail.
 Rebuild the extension and bundled operators together. The native loader can run before model configuration and caches the library per process. Leave `VLLM_ASCEND_WEIGHT_NZ_V2_LIB` unset for installed CANN or set an absolute path to a trusted 17-argument library before starting workers.
 
 ### Example

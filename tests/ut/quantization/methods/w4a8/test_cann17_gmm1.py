@@ -27,8 +27,8 @@ class TestW4A8Gmm1Backend(unittest.TestCase):
         self.addCleanup(stack.close)
         install = stack.enter_context
         self.addCleanup(enable_fusion_gmmswigluquant.cache_clear)
-        self.cfg = Mock(model_config=model(), quant_config=Mock(quant_description={}))
-        self.cfg.parallel_config = NS(enable_expert_parallel=True, enable_eplb=False)
+        parallel = NS(enable_expert_parallel=True, enable_eplb=False)
+        self.cfg = NS(model_config=model(), quant_config=Mock(quant_description={}), parallel_config=parallel)
         self.ops = install(patch.object(torch.ops, "_C_ascend", Mock()))
         self.probe = self.ops.is_cann17_weight_nz_v2_available
         self.probe.return_value = True
@@ -45,9 +45,9 @@ class TestW4A8Gmm1Backend(unittest.TestCase):
 
     def load(self, backend="auto", fusion=True, source=w4a8.ASCEND_QUANTIZATION_METHOD):
         self.cfg.quant_config.get_name.return_value = source
-        fusion_config = w4a8.AscendFusionConfig(fusion_ops_gmmswigluquant=fusion, gmm1_backend=backend)
-        self.active.ascend_fusion_config = fusion_config
-        self.cfg.additional_config = {"ascend_fusion_config": fusion_config}
+        config = w4a8.AscendFusionConfig(fusion_ops_gmmswigluquant=fusion, gmm1_backend=backend)
+        self.active.ascend_fusion_config = config
+        self.cfg.additional_config = {"ascend_fusion_config": config}
         method = w4a8.AscendW4A8DynamicFusedMoEMethod()
         compressed = source == w4a8.COMPRESSED_TENSORS_METHOD
         layer = NS(activation=MoEActivation.SILU, moe_config=NS(swiglu_limit=0))
@@ -86,9 +86,8 @@ class TestW4A8Gmm1Backend(unittest.TestCase):
 
     def test_incompatible_layer_fallback_and_strict_error(self):
         method, layer = self.load()
-        bad_assist = (None, torch.ones(2, 64).half(), torch.ones(2, 63))
         for obj, name, value in (
-            *((layer, "w13_scale_bias", a) for a in bad_assist),
+            *((layer, "w13_scale_bias", a) for a in (None, torch.ones(2, 64).half(), torch.ones(2, 63))),
             (layer, "w13_weight_scale", torch.ones(2, 64)),
             (layer, "w13_weight", layer.w13_weight.byte()),
             (self.nz, "return_value", 2),
@@ -113,6 +112,7 @@ class TestW4A8Gmm1Backend(unittest.TestCase):
         for enabled in (False, True):
             enable_fusion_gmmswigluquant.cache_clear()
             self.run_mlp(*self.load("custom18", not enabled))
+            self.assertEqual(enable_fusion_gmmswigluquant(), not enabled)
             self.ops.reset_mock()
             self.run_mlp(*self.load("auto", enabled))
             calls = (self.probe, self.cann, self.ops.gmm, self.ops.swiglu, self.ops.quant)
