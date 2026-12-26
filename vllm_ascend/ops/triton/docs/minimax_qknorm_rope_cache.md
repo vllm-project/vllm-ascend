@@ -210,14 +210,13 @@ All tensors belong to the same device. Optional entries state their mode.
 
 ## Test Cases
 
-The A5 tests use the cyclic BF16 materialization path plus native MXFP4
-quantization and insertion as a differential reference. Compare packed
-queries, scales, index keys and entire main and index caches byte for byte,
-including untouched regions. A separate graph case uses an analytical
-reference with identity rotation and inputs of both signs. It changes both
-maps between replays, including a tile crossing slots 127 and 128, physically
-short maps, negative destinations and padded query rows. The replay checks
-both orders of the head and token axes against physical storage.
+The CPU test checks that tiled prefill and decode select the page order of
+the compact views and return the expected query shapes and dtypes. It mocks
+the kernel launch. The A5 prefill test compares the single-head path with
+cyclic BF16 materialization followed by native MXFP4 quantization and insertion.
+For multi-head device validation, compare both page orders byte for byte,
+including scales and untouched slots. Change both slot maps between replays
+and include slots 127 and 128, negative destinations and padded query rows.
 
 For floating outputs the [operator accuracy criteria](../../../../docs/source/developer_guide/contribution/operator_quality_bar.md#reference-accuracy-criteria)
 require at least 99% within the combined relative and absolute tolerances

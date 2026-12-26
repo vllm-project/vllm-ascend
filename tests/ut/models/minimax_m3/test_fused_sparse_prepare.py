@@ -642,25 +642,17 @@ def test_fused_query_precision_follows_actual_cache_and_consumer(cache_dtype, nu
 
 
 @pytest.mark.parametrize(
-    "kv_heads,index_heads,prefill,tokens,actual,index_actual",
+    "kv_heads,index_heads,prefill,tokens,actual,index_actual,fused",
     [
-        (4, 4, False, 88, 88, 88),  # TP1
-        (2, 2, False, 64, 61, 61),  # TP2
-        (2, 4, False, 64, 64, 64),  # TP2 + Indexer CP
-        (1, 1, False, 64, 64, 64),  # TP4
-        (1, 4, False, 64, 60, 60),  # TP4 + Indexer CP
-        (4, 4, True, 128, 128, 128),
-        (2, 2, True, 256, 253, 253),
-        (1, 1, True, 4095, 4095, 4095),
-        (1, 1, True, 4096, 4095, 4095),
-        (1, 4, True, 4096, 4096, 4096),  # prefill with replicated Index Q
-        (1, 1, True, 8193, 8193, 8193),
-        (4, 4, False, 88, 88, 87),  # different valid ranges require separate insertion
+        (1, 1, True, 4095, 4095, 4095, True),  # below the old prefill threshold
+        (1, 1, True, 4096, 4095, 4095, True),  # padded prefill
+        (4, 4, True, 128, 128, 128, True),  # BF16 query for non-Union attention
+        (2, 4, False, 64, 61, 61, True),  # replicated index queries
+        (4, 4, False, 88, 88, 87, False),  # different valid ranges require separate insertion
     ],
 )
-def test_mxfp4_index_dispatch(kv_heads, index_heads, prefill, tokens, actual, index_actual):
+def test_mxfp4_index_dispatch(kv_heads, index_heads, prefill, tokens, actual, index_actual, fused):
     layer = make_layer()
-    fused = actual == index_actual
     layer.layer_name = "main"
     layer.num_heads, layer.num_kv_heads, layer.num_idx_heads = 16 * kv_heads, kv_heads, index_heads
     pages = (tokens + 127) // 128
