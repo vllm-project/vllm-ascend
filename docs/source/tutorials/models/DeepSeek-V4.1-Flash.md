@@ -424,6 +424,26 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
 
 ### 5.3 1P1D PD Disaggregated Deployment {: #53-1p1d-pd-disaggregated-deployment }
 
+<style>
+.md-typeset details.dsv41-setup {
+  background: none;
+  border: none;
+  box-shadow: none;
+  color: inherit;
+  font-size: inherit;
+}
+.md-typeset details.dsv41-setup > summary {
+  background: none;
+  padding-inline: .6rem 2rem;
+}
+.md-typeset details.dsv41-setup > summary::before {
+  display: none;
+}
+.md-typeset details.dsv41-setup > summary:focus-visible {
+  outline: 1px solid currentColor;
+}
+</style>
+
 === "950PR&950DT Products"
 
     #### DP8 Prefill and DP8 Decode {: #950dt-dp8-prefill-and-dp8-decode }
@@ -436,29 +456,30 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
 
     **Shared prerequisites**
 
-    Use two eight-NPU servers with DP8/TP1/EP8 per role. On both nodes, use
-    the same [A5 image](#41-docker-image-installation), `fastokens>=0.3.6` and
-    the same absolute path to the original `DeepSeek-V4.1-Flash-1214` MXFP checkpoint.
-    Prefill requires SWA bounded replay with the PD connector.
+    Use two eight-NPU servers for 1P1D. Both roles use DP8/TP1/EP8, with
+    one vLLM API server (one API port) per DP rank.
+
+    | Role | DP / TP / EP | API ports | DP RPC port | KV handshake ports |
+    | ---- | ------------ | --------- | ----------- | ------------------ |
+    | Prefill | 8 / 1 / 8 | 7100-7107 | 12321 | 26010-26017 |
+    | Decode | 8 / 1 / 8 | 7100-7107 | 12321 | 27010-27017 |
+
+    Each API port is the HTTP port of one DP rank's vLLM API server; the
+    endpoint URL is `http://<node-ip>:<api-port>`.
+
+    Use the same [A5 image](#41-docker-image-installation), `fastokens>=0.3.6` and
+    the same absolute path to the original `DeepSeek-V4.1-Flash-1214` MXFP
+    checkpoint on both nodes. Prefill requires SWA bounded replay with the PD connector.
+
+    Prefill and Decode form separate DP groups on different servers, so both
+    can use RPC port `12321`. Within each group, all ranks must use the same
+    DP master IP and RPC port.
 
     ##### Prepare the DP Launcher {: #prepare-the-950dt-dp-launcher }
 
-    Save `~/dsv41-pd/launch_online_dp.py` on both nodes using the steps below.
-    Each DP rank runs one vLLM API server.
+    Save `~/dsv41-pd/launch_online_dp.py` on both nodes.
 
-    ??? code "Set up the shared DP launcher and ports on both nodes"
-
-        | Role | DP / TP / EP | API ports | DP RPC port | KV handshake ports |
-        | ---- | ------------ | --------- | ----------- | ------------------ |
-        | Prefill | 8 / 1 / 8 | 7100-7107 | 12321 | 26010-26017 |
-        | Decode | 8 / 1 / 8 | 7100-7107 | 12321 | 27010-27017 |
-
-        Each API port is the HTTP port of one DP rank's vLLM API server; the
-        endpoint URL is `http://<node-ip>:<api-port>`.
-
-        Prefill and Decode form separate DP groups on different servers, so both
-        can use RPC port `12321`. Within each group, all ranks must use the same
-        DP master IP and RPC port.
+    ??? dsv41-setup "Set up the DP launcher on both nodes"
 
         On both nodes, create a working directory inside the container:
 
@@ -1146,7 +1167,7 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
 
     Use the [Default (CANN) templates](#950-cann-dp8) for PCP8, two-server Decode and
     [Mooncake Store](#deepseek-v41-950dt-mooncake-pool). For PCP8 with
-    Memcache, use the Default (CANN) templates in [Section 5.4.1.2](#950-cann-pool).
+    Memcache, use the [Default (CANN) pooling templates](#950-cann-pool).
 
     ###### 950DT PCP Prefill (Experimental)
 
@@ -1191,8 +1212,8 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
 
     Register only Prefill port `7100` in the proxy. Decode keeps DP8 and its
     existing startup command. MooncakeConnectorV2 discovers the changed topology.
-    For Memcache pooling, start from the pooled Prefill template in
-    [Section 5.4.1.2](#950-cann-pool) and increase `--max-num-batched-tokens`
+    For Memcache pooling, start from the [CANN Prefill template](#950-cann-pool-prefill)
+    and increase `--max-num-batched-tokens`
     from `8192` to `16384`. For this experimental PCP variant, set
     `use_layerwise: false` in the `AscendStoreConnector` child on both roles.
     Run the same PCP launch command from `~/dsv41-memcache` to select the pooled
@@ -2122,6 +2143,8 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
 
 ### 5.4 1P1D Deployment with a KV Cache Pool {: #54-1p1d-deployment-with-memcache-kv-cache-pool }
 
+Select the tab for the target hardware.
+
 === "950PR&950DT Products"
 
     #### 5.4.1 Memcache KV Cache Pool {: #541-memcache-kv-cache-pool }
@@ -2134,17 +2157,16 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
 
     **Shared prerequisites**
 
-    Use the same checkpoint, image, DP8 layout and ports as in
-    [Section 5.3](#950dt-dp8-prefill-and-dp8-decode). Select the same operator
-    configuration for Prefill and Decode. The storage settings above are
-    template defaults.
+    This example adds a Memcache KV cache pool to the two-server deployment
+    in [Section 5.3](#950dt-dp8-prefill-and-dp8-decode). Use the same checkpoint,
+    image, DP8 layout and ports. Select the same operator configuration on
+    both nodes.
 
     ##### 5.4.1.1 Prepare Memcache
 
-    Prepare `~/dsv41-memcache` and the DP launcher on both nodes. For a new
-    pool, also create `meta.conf` on the MetaService node.
+    Prepare `~/dsv41-memcache` and the DP launcher on both nodes.
 
-    ??? code "Prepare the working directories, transport and MetaService configuration"
+    ??? dsv41-setup "Set up the working directories and transport on both nodes"
 
         On both nodes, create a separate working directory for the pooled deployment:
 
@@ -2167,23 +2189,23 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
         `device_urma` and run `export MF_DEVICE_URMA_ENABLE_UBOE=1` before
         starting vLLM on both Prefill and Decode nodes.
 
-        For a new pool, create `meta.conf` on the MetaService node:
-
-        ```ini
-        ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
-        ock.mmc.meta_service.config_store_url = tcp://<META_SERVICE_IP>:6000
-        ock.mmc.meta_service.metrics_url = http://<META_SERVICE_IP>:18000
-        ock.mmc.log_level = error
-        ```
-
     **Reusing a running pool:** Keep the existing MetaService and approved
     configuration files on both hosts. Verify that the embedded LocalServices
     will not reinitialize any SSDs. Skip the pool setup in your chosen tab
     and start with the Decode and Prefill templates.
 
+    For a new pool, create `meta.conf` on the MetaService node:
+
+    ```ini
+    ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
+    ock.mmc.meta_service.config_store_url = tcp://<META_SERVICE_IP>:6000
+    ock.mmc.meta_service.metrics_url = http://<META_SERVICE_IP>:18000
+    ock.mmc.log_level = error
+    ```
+
     === "Default (CANN)"
 
-        ##### 5.4.1.2 Default (CANN) with Memcache {: #950-cann-pool }
+        ##### Default (CANN) with Memcache {: #950-cann-pool }
 
         For a new pool, create `mmc-local.conf` on both Prefill and Decode nodes, using the same
         MetaService IP:
@@ -2245,7 +2267,7 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
         Keep MetaService running in its terminal. After MetaService is ready,
         Prefill and Decode can start concurrently in separate terminals.
 
-        ###### Start the CANN Decode Node with Pooling {: #950-cann-pool-decode }
+        ###### 5.4.1.2 Start the CANN Decode Node with Pooling {: #950-cann-pool-decode }
 
         On Decode, save the following as `~/dsv41-memcache/run_dp_template.sh`,
         beside `launch_online_dp.py`. Set `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH`
@@ -2348,7 +2370,7 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
         Run from `~/dsv41-memcache` instead of `~/dsv41-pd` so that the default
         template is this node's pooled role script.
 
-        ###### Start the CANN Prefill Node with Pooling {: #950-cann-pool-prefill }
+        ###### 5.4.1.3 Start the CANN Prefill Node with Pooling {: #950-cann-pool-prefill }
 
         On Prefill, save the following as `~/dsv41-memcache/run_dp_template.sh`,
         beside its own `launch_online_dp.py`. Set this node's network, model, and
@@ -2461,7 +2483,7 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
 
     === "FlashMLA"
 
-        ##### 5.4.1.3 FlashMLA with Memcache {: #950-flashmla-pool }
+        ##### FlashMLA with Memcache {: #950-flashmla-pool }
 
         Check [hardware compatibility](#950-36-core-patch) on both nodes before starting the engines.
 
@@ -2518,7 +2540,7 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
         Keep MetaService running in its terminal. After MetaService is ready,
         Prefill and Decode can start concurrently in separate terminals.
 
-        ###### Start the FlashMLA Decode Node with Pooling {: #5412-start-the-decode-node-with-pooling }
+        ###### 5.4.1.2 Start the FlashMLA Decode Node with Pooling {: #5412-start-the-decode-node-with-pooling }
 
         !!! note "NOTE — Decode node MoE backend"
 
@@ -2630,7 +2652,7 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
         Run from `~/dsv41-memcache` instead of `~/dsv41-pd` so that the default
         template is this node's pooled role script.
 
-        ###### Start the FlashMLA Prefill Node with Pooling {: #5413-start-the-prefill-node-with-pooling }
+        ###### 5.4.1.3 Start the FlashMLA Prefill Node with Pooling {: #5413-start-the-prefill-node-with-pooling }
 
         On Prefill, save the following as `~/dsv41-memcache/run_dp_template.sh`,
         beside its own `launch_online_dp.py`. Set this node's network, model, and
@@ -4127,7 +4149,7 @@ Keep the following options in the serving command:
 --enable-auto-tool-choice
 ```
 
-### 10.2 Which shared Engram table is still registering on 950PR&950DT Products?
+### 10.2 Which shared Engram table is still registering on 950PR&950DT Products? {: #102-which-shared-engram-table-is-still-registering-on-950dt950pr-products }
 
 With `--engram-config '{"cpu_offload":true,"dp_shared_memory":true}'`, these
 events come only from the local `SharedUvaBuffer` path, where DP or PCP peers
