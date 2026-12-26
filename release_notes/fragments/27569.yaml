@@ -1,0 +1,7 @@
+pr: 27569
+entries:
+  - category: performance
+    text: >-
+      Loading W4A16_MXFP4 MoE checkpoints on Ascend 950 uses less temporary
+      memory for lookup indices when unpacking expert weights, down from 16
+      to 4 bytes per packed byte.
