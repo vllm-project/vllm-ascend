@@ -57,6 +57,8 @@ def test_mla_constructor_preserves_decode_mask_flag(monkeypatch, non_causal):
     monkeypatch.setattr(patch_deepseek_v2, "get_rope", lambda *args, **kwargs: torch.nn.Identity())
     wrapper = Mock(return_value=torch.nn.Identity())
     monkeypatch.setattr(patch_deepseek_v2, "MultiHeadLatentAttentionWrapper", wrapper)
+    # Pin the version check so the 0.35.0 capability flag is exercised on every CI job.
+    monkeypatch.setattr(patch_deepseek_v2, "vllm_version_is", lambda _: True)
     options = {} if non_causal is None else {"non_causal_multi_token_decode": non_causal}
     attention = torch.nn.Module()
     patch_deepseek_v2._deepseek_v2_mla_attention_init(
@@ -74,6 +76,7 @@ def test_mla_constructor_preserves_decode_mask_flag(monkeypatch, non_causal):
         **options,
     )
     assert wrapper.call_args.kwargs["non_causal_multi_token_decode"] is (non_causal is True)
+    assert attention.use_shardq is False
 
 
 def test_glm51_skip_topk_keeps_per_layer_indexer():
@@ -342,6 +345,29 @@ def test_model_init_adds_pp_topk_receive_buffer(monkeypatch):
     assert receive_buffers[0].shape == (3, 2)
     assert receive_buffers[0].dtype == torch.int32
     assert receive_buffers[0].data_ptr() == topk_indices_buffer.data_ptr()
+
+
+@pytest.mark.parametrize("pinned", [True, False])
+def test_model_init_pins_0_35_0_capability_flags(monkeypatch, pinned):
+    monkeypatch.setattr(patch_deepseek_v2, "vllm_version_is", lambda _: pinned)
+    monkeypatch.setattr(patch_deepseek_v2, "_original_deepseek_v2_model_init", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        patch_deepseek_v2.pp_transport,
+        "make_empty_intermediate_tensors",
+        lambda model, factory, transport_data_types: factory,
+    )
+    model = SimpleNamespace(
+        layers=[],
+        embed_tokens=torch.nn.Identity(),
+        make_empty_intermediate_tensors=lambda *args: None,
+    )
+    patch_deepseek_v2._patched_deepseek_v2_model_init(model, vllm_config=SimpleNamespace())
+    if pinned:
+        assert model.use_sequence_parallel_moe is False
+        assert model.use_residual_sequence_parallel is False
+    else:
+        assert not hasattr(model, "use_sequence_parallel_moe")
+        assert not hasattr(model, "use_residual_sequence_parallel")
 
 
 def test_pp_forward_propagates_aliased_topk_indices(monkeypatch):
