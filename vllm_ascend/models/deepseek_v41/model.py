@@ -71,6 +71,7 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
 from vllm_ascend.ascend_config import (
     EngramOffloadConfig,
@@ -81,7 +82,11 @@ from vllm_ascend.ascend_config import (
 from vllm_ascend.ascend_forward_context import MoECommType, select_moe_comm_method
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
 from vllm_ascend.attention.dsa_v41 import (
+    DeepseekV41AttentionBackend,
     DeepseekV41CacheLayer,
+    DeepseekV41FoldedIndexBackend,
+    DeepseekV41IndexerBackend,
+    DeepseekV41SWABackend,
     dsa_v41_forward,
     dsa_v41_write_kv,
     scatter_cache_sk,
@@ -812,11 +817,24 @@ class V41PPCacheHandler(PPDependencyTransport):
                 ),
             )
             if source in incoming.cache_sources:
-                self.remote_caches[f"{source}_long"] = DeepseekV41CacheLayer(vllm_config, long_prefix, long_spec)
-                self.remote_caches[f"{source}_index"] = DeepseekV41CacheLayer(vllm_config, index_prefix, index_spec)
+                self.remote_caches[f"{source}_long"] = DeepseekV41CacheLayer(
+                    vllm_config,
+                    long_prefix,
+                    FullAttentionManager.layer_config(long_spec),
+                    DeepseekV41AttentionBackend,
+                )
+                self.remote_caches[f"{source}_index"] = DeepseekV41CacheLayer(
+                    vllm_config,
+                    index_prefix,
+                    FullAttentionManager.layer_config(index_spec),
+                    DeepseekV41IndexerBackend,
+                )
                 if uses_a5_packed_cache() and source == config.candidate_source_layer_id:
                     self.remote_caches[f"{source}_folded"] = DeepseekV41CacheLayer(
-                        vllm_config, index_prefix + "_folded", make_folded_index_cache_spec(block_size=block_size)
+                        vllm_config,
+                        index_prefix + "_folded",
+                        FullAttentionManager.layer_config(make_folded_index_cache_spec(block_size=block_size)),
+                        DeepseekV41FoldedIndexBackend,
                     )
         self.incoming_caches = tuple(spec for source in incoming.cache_sources for spec in cache_specs[source])
         self.outgoing_caches = tuple(spec for source in outgoing.cache_sources for spec in cache_specs[source])
@@ -877,7 +895,7 @@ class AscendDeepseekV41SWACache(DeepseekV41CacheLayer):
 
     def __init__(self, head_dim, window_size, dtype, prefix, cache_config, bounded_replay=False, *, use_flashmla=False):
         block_size = cache_config.block_size
-        spec = make_swa_cache_spec(
+        layer_config = make_swa_cache_spec(
             block_size=block_size,
             window_size=window_size,
             head_size=head_dim,
@@ -886,7 +904,7 @@ class AscendDeepseekV41SWACache(DeepseekV41CacheLayer):
             bounded_replay=bounded_replay,
             use_flashmla=use_flashmla,
         )
-        super().__init__(get_current_vllm_config(), prefix, spec)
+        super().__init__(get_current_vllm_config(), prefix, layer_config, DeepseekV41SWABackend)
         self.head_dim = head_dim
         self.window_size = window_size
         self.dtype = dtype
@@ -1056,12 +1074,15 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
             self.long_kv_cache = long_cache_cls(
                 vllm_config,
                 f"{prefix}.long_kv_cache",
-                make_mla_cache_spec(
-                    block_size=block_size,
-                    head_size=width,
-                    compress_ratio=role.compress_ratio,
-                    use_flashmla=use_flashmla,
+                FullAttentionManager.layer_config(
+                    make_mla_cache_spec(
+                        block_size=block_size,
+                        head_size=width,
+                        compress_ratio=role.compress_ratio,
+                        use_flashmla=use_flashmla,
+                    )
                 ),
+                DeepseekV41AttentionBackend,
             )
         self.compressor = (
             DeepseekV41Compressor(config, role.compress_ratio, vllm_config, f"{prefix}.compressor")

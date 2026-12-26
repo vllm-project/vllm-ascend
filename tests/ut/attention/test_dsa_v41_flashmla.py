@@ -461,7 +461,7 @@ def test_flashmla_cache_specs_keep_storage_rows(monkeypatch, ratio, rows):
         288,
         rows * 288,
     )
-    assert (swa.dtype, swa.head_size, swa.sliding_window) == (torch.uint8, 528, 128)
+    assert (swa.spec.dtype, swa.spec.head_size, swa.manager_config.params.sliding_window) == (torch.uint8, 528, 128)
 
 
 @pytest.fixture
