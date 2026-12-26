@@ -1,0 +1,271 @@
+# Ascend source: vllm-project/vllm-ascend#27584, sections 3–6.
+meta:
+  date_updated: 2026-12-26
+  hardware:
+    ascend_950dt: supported
+  default_variant:
+    ascend_950dt: ascend_w8a8c8_mxfp8
+
+strategy_hardware:
+  multi_node_dep:
+    ascend_950dt: supported
+  pd_cluster:
+    ascend_950dt: supported
+
+strategy_min_gpus:
+  ascend_950dt: {multi_node_dep: 16, pd_cluster: 32}
+
+features:
+  spec_decoding:
+    modes:
+      dspark:
+        hardware_overrides:
+          ascend_950dt:
+            args:
+              - --speculative-config
+              - '{"method":"dspark","num_speculative_tokens":3,"enforce_eager":true}'
+      dspark_probabilistic:
+        hardware:
+          ascend_950dt: unsupported
+
+variants:
+  ascend_w8a8c8_mxfp8:
+    # Inherit mistralai/Mistral-Large-4-1T-A52B as the native FP8 source.
+    label: W8A8C8 MXFP8 (Ascend)
+    precision: mxfp8
+    # Estimated from a converted checkpoint of 1,092.3 GB with 20% headroom.
+    vram_minimum_gb: 1311
+    description: >-
+      Use msModelSlim to convert the native FP8 weights to W8A8C8 (MXFP8).
+      Both deployments load the converted checkpoint from a local directory
+      and use FP8 KV caches for attention and the indexer.
+    supported_hardware: [ascend_950dt]
+    supported_frontends: [python]
+    supported_features: [tool_calling, reasoning, spec_decoding]
+    default_modes: {spec_decoding: dspark}
+    nightly_required: true
+    base_args: []
+    extra_args:
+      - --quantization
+      - ascend
+      - --served-model-name
+      - mistral-large-4
+      - --enable-expert-parallel
+      - --enable-prefix-caching
+      - --max-model-len
+      - '150000'
+      - --gpu-memory-utilization
+      - '0.92'
+      - --safetensors-load-strategy
+      - lazy
+      - --config-format
+      - mistral
+      - --load-format
+      - safetensors
+      - --tokenizer-mode
+      - mistral
+      - --seed
+      - '1024'
+      - --trust-remote-code
+      - --kv-cache-dtype
+      - fp8
+      - --attention-config.indexer_kv_dtype
+      - fp8
+      - --hf-overrides
+      - '{"quantization_config":null,"text_config":{"quantization_config":null}}'
+    extra_env:
+      VLLM_ENGINE_READY_TIMEOUT_S: '18000'
+      HCCL_EXEC_TIMEOUT: '3600'
+    hardware_overrides:
+      ascend_950dt:
+        docker_image: quay.io/ascend/vllm-ascend:nightly-main-a5
+        docker_serve_command: vllm serve
+        docker_shm_size: 100g
+        docker_ub: true
+        install:
+          pip: false
+          docker:
+            note: >-
+              Use the A5 nightly image with vLLM Ascend commit d49e917a1 or later.
+              Set MODEL_DIR to the converted checkpoint directory on each host.
+              Use the container command in Section 4.1 of the Ascend tutorial
+              for explicit device permissions and mounts, then run the generated
+              vllm serve command inside the container.
+
+presets:
+  ascend_950dt_w8a8c8_colocated:
+    label: 950DT W8A8C8 · 2 nodes · TP8 × DP2
+    hardware: ascend_950dt
+    strategy: multi_node_dep
+    variants: [ascend_w8a8c8_mxfp8]
+    default: true
+    data_parallel_lb: internal
+    description: >-
+      Each node runs one TP8 replica for both Prefill and Decode.
+      Node 0 serves both DP ranks on port 8000.
+    source:
+      label: Mistral Large 4 §5.1 · PD colocated deployment
+      href: https://github.com/vllm-project/vllm-ascend/blob/1ca39e291a76a31f5963fbba22234adb54d588e7/docs/source/tutorials/models/Mistral-Large-4.md#L102-L186
+      revision: &tutorial_revision 1ca39e291a76a31f5963fbba22234adb54d588e7
+    select:
+      frontend: python
+      nodes: 2
+      kv_offload: 'off'
+      features: &ml4_features {tool_calling: true, reasoning: true, spec_decoding: dspark}
+    args:
+      - --host
+      - $HEAD_IP
+      - --port
+      - '8000'
+      - --api-server-count
+      - '1'
+      - --data-parallel-rpc-port
+      - '13389'
+      - --tensor-parallel-size
+      - '8'
+      - --data-parallel-size-local
+      - '1'
+      - --max-num-seqs
+      - '8'
+      - --max-num-batched-tokens
+      - '4096'
+      - --compilation-config
+      - &decode_graph '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      - --additional-config
+      - '{"multistream_overlap_shared_expert":true}'
+    remove_env: [NCCL_SOCKET_IFNAME]
+    env:
+      ASCEND_RT_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7
+      HCCL_IF_IP: $NODE_IP
+      VLLM_HOST_IP: $NODE_IP
+      GLOO_SOCKET_IFNAME: $IFACE_NAME
+      TP_SOCKET_IFNAME: $IFACE_NAME
+      HCCL_SOCKET_IFNAME: $IFACE_NAME
+    runbook: |
+      Replace the model ID in both commands with the mounted W8A8C8 checkpoint path.
+      Set `HEAD_IP` to node 0's IP on both hosts. On each host, set `NODE_IP` to
+      its own IP and `IFACE_NAME` to the corresponding high-speed network interface.
+
+      Start both nodes in parallel. Node 1 runs headless. Send requests for
+      `mistral-large-4` to `http://$HEAD_IP:8000`.
+
+  ascend_950dt_w8a8c8_pd:
+    label: 950DT W8A8C8 · 2 Prefill nodes + 2 Decode nodes
+    hardware: ascend_950dt
+    strategy: pd_cluster
+    variants: [ascend_w8a8c8_mxfp8]
+    default: true
+    router_port: 1999
+    description: >-
+      Two Prefill nodes share one endpoint with DP2/PCP2/TP4.
+      Two Decode nodes expose four endpoints with DP4/TP4.
+      MooncakeConnectorV2 transfers the KV cache between the two groups.
+    source:
+      label: Mistral Large 4 §5.2 · PD disaggregated deployment
+      href: https://github.com/vllm-project/vllm-ascend/blob/1ca39e291a76a31f5963fbba22234adb54d588e7/docs/source/tutorials/models/Mistral-Large-4.md#L187-L401
+      revision: *tutorial_revision
+    select:
+      frontend: python
+      pd_router: ascend
+      pd_connector: mooncake_ascend
+      kv_offload: 'off'
+      features: *ml4_features
+    args:
+      - --port
+      - '8000'
+      - --data-parallel-rpc-port
+      - '13389'
+    env:
+      ASCEND_RT_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7
+      GLOO_SOCKET_IFNAME: $IFACE_NAME
+      TP_SOCKET_IFNAME: $IFACE_NAME
+      HCCL_SOCKET_IFNAME: $IFACE_NAME
+    roles:
+      prefill:
+        nodes: 2
+        parallelism: dep
+        dp: 2
+        pcp: 2
+        tp: 4
+        data_parallel_lb: internal
+        env:
+          HCCL_IF_IP: $PREFILL_NODE_1
+          VLLM_HOST_IP: $PREFILL_NODE_1
+          HCCL_BUFFSIZE: '600'
+        args:
+          - --host
+          - $PREFILL_NODE_1
+          - --max-num-seqs
+          - '16'
+          - --max-num-batched-tokens
+          - '8192'
+          - --enforce-eager
+          - --additional-config
+          - '{"enable_flashcomm1":true,"multistream_overlap_shared_expert":true}'
+        json_args:
+          --kv-transfer-config: {kv_connector: MooncakeConnectorV2, kv_role: kv_producer, kv_port: 30000}
+      decode:
+        nodes: 2
+        parallelism: dep
+        dp: 4
+        tp: 4
+        data_parallel_lb: external
+        env:
+          HCCL_IF_IP: $DECODE_NODE_1
+          VLLM_HOST_IP: $DECODE_NODE_1
+        args:
+          - --host
+          - $NODE_IP
+          - --max-num-seqs
+          - '64'
+          - --max-num-batched-tokens
+          - '256'
+          - --compilation-config
+          - *decode_graph
+          - --additional-config
+          - '{"scheduler_config":{"recompute_scheduler_enable":true},"multistream_overlap_shared_expert":true}'
+        json_args:
+          --kv-transfer-config: {kv_connector: MooncakeConnectorV2, kv_role: kv_consumer, kv_port: 30100}
+    runbook: |
+      Replace the model ID with the mounted W8A8C8 checkpoint path on each host.
+      Set `PREFILL_NODE_1` and `PREFILL_NODE_2` to the IPs of P0 and P1, and
+      `DECODE_NODE_1` and `DECODE_NODE_2` to the IPs of D0 and D1. Set `IFACE_NAME`
+      to the local high-speed network interface and `NODE_IP` to the local IP.
+
+      Start P0 and P1 in parallel. Only P0 serves HTTP on port 8000.
+      Start D0 first, then D1. The generated multi-port commands serve ranks 0 and 1
+      on D0 and ranks 2 and 3 on D1, using ports 8000 and 8001 on each node.
+      The renderer includes both groups' parallel layouts in `kv_connector_extra_config`.
+
+      To reproduce the tutorial's Decode launch, use the
+      [per-rank scripts and launcher](https://github.com/vllm-project/vllm-ascend/blob/1ca39e291a76a31f5963fbba22234adb54d588e7/docs/source/tutorials/models/Mistral-Large-4.md#L292-L382)
+      in place of the generated Decode commands. After all five endpoints are ready,
+      start either the generated Ascend proxy or the tutorial's MindIE Motor Coordinator
+      on port 1999. For the Coordinator, run the following command.
+
+      ```bash
+      python3 -m coord \
+        --host 0.0.0.0 \
+        --port 1999 \
+        --prefill "${PREFILL_NODE_1}:8000" \
+        --decode "${DECODE_NODE_1}:8000,8001;${DECODE_NODE_2}:8000,8001"
+      ```
+
+notes:
+  - title: Prepare the W8A8C8 checkpoint from native FP8 weights
+    when:
+      hardware: [ascend_950dt]
+      variants: [ascend_w8a8c8_mxfp8]
+    body: |
+      Download the native FP8 weights from
+      [Hugging Face](https://huggingface.co/mistralai/Mistral-Large-4-1T-A52B) or
+      [ModelScope](https://modelscope.cn/models/mistralai/Mistral-Large-4-1T-A52B).
+      Use msModelSlim with the
+      [Mistral Large 4 W8A8C8 quantization configuration](https://raw.gitcode.com/Ascend/msmodelslim/raw/master/lab_practice/mistral_large_4/mistral_large_4_w8a8c8.yaml)
+      to convert the weights to MXFP8 before serving.
+
+      Follow the [container setup](https://github.com/vllm-project/vllm-ascend/blob/1ca39e291a76a31f5963fbba22234adb54d588e7/docs/source/tutorials/models/Mistral-Large-4.md#L36-L90)
+      on every host. The generated Docker example uses `--privileged` and omits
+      the mounts for the checkpoint, firmware, `/etc/hccn.conf` and NPU logs.
+      Replace `mistralai/Mistral-Large-4-1T-A52B` in each generated `vllm serve`
+      command with the path to the converted weights inside the container.
