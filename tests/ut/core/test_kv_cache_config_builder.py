@@ -139,8 +139,7 @@ def test_kimi_k31_grouping_precedes_generic_hybrid_promotion(monkeypatch):
     inputs = builder_inputs(specs)
     with pytest.raises(ValueError, match="requires the hybrid KV cache manager"):
         AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs)
-    expected_kwargs = {"layer_configs": inputs}
-    paired.assert_called_once_with(runtime, specs, **expected_kwargs)
+    paired.assert_called_once_with(runtime, inputs)
     group_generic.assert_not_called()
 
 
@@ -312,6 +311,8 @@ def test_pooled_hisparse_layout_and_fine_grained_hits(
     assert [len(g.layer_names) for g in states] == expected_kda_sizes
     spec = indexer.kv_cache_specs["model.layers.3.idx"]
     expected_rows = expected_bs // 4
+    assert spec.state_content_size_bytes == spec.state_content_bytes == row_bytes
+    assert replace(spec, state_content_bytes=None).state_content_size_bytes == row_bytes
     assert (indexer.block_size, spec.num_states, spec.page_size_bytes) == (
         expected_bs,
         expected_rows,
