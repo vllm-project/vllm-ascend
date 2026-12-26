@@ -115,6 +115,14 @@ public:
     __aicore__ inline uint64_t CalcAccumOffset(uint32_t bN2Idx, uint32_t gS1Idx);
     __aicore__ inline void GetConfusionTransposeTiling(int64_t numR, int64_t numC, const uint32_t stackBufferSize,
                                                        const uint32_t typeSize, ConfusionTransposeTiling &tiling);
+    template <HardEvent EV> __aicore__ inline void SyncU3Event();
+    __aicore__ inline void CopyI32FromGm(LocalTensor<int32_t> &dst, GlobalTensor<int32_t> src, uint32_t count);
+    __aicore__ inline void ReduceMinMax256(LocalTensor<int32_t> &src, LocalTensor<int32_t> &minUb,
+                                           LocalTensor<int32_t> &maxUb);
+    __aicore__ inline void FinalizeMinMax8(LocalTensor<int32_t> &minUb, LocalTensor<int32_t> &maxUb,
+                                           int32_t &minVal, int32_t &maxVal);
+    __aicore__ inline bool PrepareU3PhysAddr(const RunInfo &runInfo, int64_t topkGmBaseOffset,
+                                             int64_t s2GmStartOffset, LocalTensor<int32_t> &physAddrUb);
 
     // BLOCK和REPEAT的字节数
     static constexpr uint64_t BYTE_BLOCK = 32UL;
@@ -149,9 +157,17 @@ private:
     static constexpr T RECIP_OF_LN2 = 1 / LN2;
     static constexpr T SOFTMAX_MIN_NUM = -2e38;
 
+    static constexpr int64_t U3_BT_CACHE_PAGES = 2048;       // 8 KB dedicated page-table cache
+    static constexpr int64_t U3_TMP_TABLE_MAX_PAGES = 6144;  // 24 KB transient staging in tmpBuff1[2048..8191]
+
     const SparseFlashAttentionVllmTilingDataMla *__restrict tilingData;
 
     uint32_t pingpongFlag = 0U;
+    int64_t cachedBtBIdx_ = -1;
+    int64_t cachedBtBegin_ = 0;
+    int64_t cachedBtLen_ = 0;
+    int32_t kvCacheBlockShift_ = -1;
+    int64_t kvCacheBlockMask_ = 0;
     ConstInfo constInfo = {};
 
     GlobalTensor<int32_t> mm2ResInt32Gm;
@@ -184,6 +200,8 @@ private:
 
     TBuf<> tmpBuff1;              // 32K
     TBuf<> v0ValidSizeBuff;       // 8K
+    TBuf<> addressTableBuff_;     // 8K
+    TBuf<> topkIdxBuff_;          // 1K
 
     TBuf<> nValueBuff;
     TBuf<> cofValueBuff;
@@ -206,6 +224,8 @@ private:
     LocalTensor<KV_T> kvMergUb_;
     LocalTensor<KV_T> ropeMergUb_;
     LocalTensor<int32_t> v0ValidSizeUb_;
+    LocalTensor<int32_t> addressTableUb_;
+    LocalTensor<int32_t> topkIdxUb_;
 };
 
 template <typename SFAT> __aicore__ inline void SFAVectorService<SFAT>::InitBuffers(TPipe *pipe)
@@ -217,6 +237,8 @@ template <typename SFAT> __aicore__ inline void SFAVectorService<SFAT>::InitBuff
 
     pipe->InitBuffer(tmpBuff1, ConstInfo::BUFFER_SIZE_BYTE_32K);
     pipe->InitBuffer(v0ValidSizeBuff, ConstInfo::BUFFER_SIZE_BYTE_8K);
+    pipe->InitBuffer(addressTableBuff_, U3_BT_CACHE_PAGES * sizeof(int32_t));
+    pipe->InitBuffer(topkIdxBuff_, 256 * sizeof(int32_t));
 
     // M_MAX = 512/2vector = 256, 256 * sizeof(T) * N_Buffer
     pipe->InitBuffer(nValueBuff, ConstInfo::BUFFER_SIZE_BYTE_1K * constInfo.preLoadNum);
@@ -245,6 +267,8 @@ template <typename SFAT> __aicore__ inline void SFAVectorService<SFAT>::InitBuff
     ropeMergUb_ = inputBuff2.Get<KV_T>();
 
     v0ValidSizeUb_ = v0ValidSizeBuff.Get<int32_t>();
+    addressTableUb_ = addressTableBuff_.Get<int32_t>();
+    topkIdxUb_ = topkIdxBuff_.Get<int32_t>();
 }
 
 template <typename SFAT>
@@ -254,6 +278,17 @@ SFAVectorService<SFAT>::InitParams(const struct ConstInfo &constInfo,
 {
     this->constInfo = constInfo;
     this->tilingData = tilingData;
+    kvCacheBlockShift_ = -1;
+    kvCacheBlockMask_ = 0;
+    int64_t block = constInfo.kvCacheBlockSize;
+    if (block >= 2 && block <= (1LL << 20) && (block & (block - 1)) == 0) {
+        kvCacheBlockShift_ = 0;
+        kvCacheBlockMask_ = block - 1;
+        while (block > 1) {
+            block >>= 1;
+            ++kvCacheBlockShift_;
+        }
+    }
 }
 
 template <typename SFAT>
@@ -991,6 +1026,189 @@ __aicore__ inline void SFAVectorService<SFAT>::CopyOutMrgeResult(int64_t mte2Siz
 
 // b s1 k
 template <typename SFAT>
+template <HardEvent EV>
+__aicore__ inline void SFAVectorService<SFAT>::SyncU3Event()
+{
+    const event_t ev = static_cast<event_t>(GetTPipePtr()->FetchEventID(EV));
+    SetFlag<EV>(ev);
+    WaitFlag<EV>(ev);
+    GetTPipePtr()->ReleaseEventID<EV>(ev);
+}
+
+template <typename SFAT>
+__aicore__ inline void SFAVectorService<SFAT>::CopyI32FromGm(LocalTensor<int32_t> &dst, GlobalTensor<int32_t> src,
+                                                              uint32_t count)
+{
+    DataCopyExtParams copyParams;
+    copyParams.blockCount = 1;
+    copyParams.blockLen = count * sizeof(int32_t);
+    copyParams.srcStride = 0;
+    copyParams.dstStride = 0;
+    DataCopyPadExtParams<int32_t> pad{false, 0, 0, 0};
+    DataCopyPad(dst, src, copyParams, pad);
+}
+
+template <typename SFAT>
+__aicore__ inline void SFAVectorService<SFAT>::ReduceMinMax256(LocalTensor<int32_t> &src,
+                                                                LocalTensor<int32_t> &minUb,
+                                                                LocalTensor<int32_t> &maxUb)
+{
+    Min(minUb, src, src[128], 128);
+    Max(maxUb, src, src[128], 128);
+    for (uint32_t half = 64; half >= 8; half >>= 1) {
+        PipeBarrier<PIPE_V>();
+        Min(minUb, minUb, minUb[half], half);
+        Max(maxUb, maxUb, maxUb[half], half);
+    }
+}
+
+template <typename SFAT>
+__aicore__ inline void SFAVectorService<SFAT>::FinalizeMinMax8(LocalTensor<int32_t> &minUb,
+                                                                LocalTensor<int32_t> &maxUb,
+                                                                int32_t &minVal, int32_t &maxVal)
+{
+    minVal = minUb.GetValue(0);
+    maxVal = maxUb.GetValue(0);
+    for (int32_t ri = 1; ri < 8; ri++) {
+        const int32_t mn = minUb.GetValue(ri);
+        const int32_t mx = maxUb.GetValue(ri);
+        if (mn < minVal) { minVal = mn; }
+        if (mx > maxVal) { maxVal = mx; }
+    }
+}
+
+template <typename SFAT>
+__aicore__ inline bool SFAVectorService<SFAT>::PrepareU3PhysAddr(const RunInfo &runInfo, int64_t topkGmBaseOffset,
+                                                                  int64_t s2GmStartOffset,
+                                                                  LocalTensor<int32_t> &physAddrUb)
+{
+    int64_t u3Limit = runInfo.curActualSeqLenOri;
+    if (constInfo.sparseMode == 3) {
+        u3Limit = runInfo.curActualSeqLenOri - runInfo.actS1Size + runInfo.gS1Idx / constInfo.gSize + 1;
+    }
+    int64_t effectivePages = (static_cast<int64_t>(runInfo.curActualSeqLenOri) + kvCacheBlockMask_) >> kvCacheBlockShift_;
+    if (effectivePages > static_cast<int64_t>(constInfo.maxBlockNumPerBatch)) {
+        effectivePages = static_cast<int64_t>(constInfo.maxBlockNumPerBatch);
+    }
+    if (unlikely(effectivePages <= 0)) {
+        return false;
+    }
+
+    LocalTensor<int32_t> tmpIntUb = tmpBuff1.Get<int32_t>();
+    LocalTensor<int32_t> safeIdUb  = tmpIntUb[256];
+    LocalTensor<int32_t> blkIdxUb  = tmpIntUb[512];
+    LocalTensor<int32_t> blkOffUb  = tmpIntUb[768];
+    LocalTensor<int32_t> physBlkUb = tmpIntUb[1024];
+    LocalTensor<int32_t> minRedUb  = tmpIntUb[1280];
+    LocalTensor<int32_t> maxRedUb  = tmpIntUb[1536];
+
+    const bool isTier1 = (effectivePages <= U3_BT_CACHE_PAGES);
+    const int64_t tkStart = topkGmBaseOffset + static_cast<int64_t>(runInfo.s2Idx) * constInfo.s2BaseSize + s2GmStartOffset;
+    if (isTier1 && unlikely(cachedBtBIdx_ != static_cast<int64_t>(runInfo.bIdx) ||
+                            cachedBtBegin_ != 0 || cachedBtLen_ < effectivePages)) {
+        CopyI32FromGm(addressTableUb_, blkTableGm_[runInfo.bIdx * constInfo.maxBlockNumPerBatch],
+                      static_cast<uint32_t>(effectivePages));
+        cachedBtBIdx_ = static_cast<int64_t>(runInfo.bIdx);
+        cachedBtBegin_ = 0;
+        cachedBtLen_ = effectivePages;
+    }
+    CopyI32FromGm(topkIdxUb_, topkGm_[tkStart], 256);
+    SyncU3Event<HardEvent::MTE2_V>();
+    PipeBarrier<PIPE_V>();
+    ReduceMinMax256(topkIdxUb_, minRedUb, maxRedUb);
+
+    int64_t tableBegin = 0;
+    LocalTensor<int32_t> tableTensor = addressTableUb_;
+    LocalTensor<int32_t> srcIdUb = topkIdxUb_;
+    LocalTensor<int32_t> minPhysUb = isTier1 ? tmpIntUb[2048] : minRedUb;
+    LocalTensor<int32_t> maxPhysUb = isTier1 ? tmpIntUb[2304] : maxRedUb;
+
+    if (isTier1) {
+        const int64_t btTokenSpan = cachedBtLen_ << kvCacheBlockShift_;
+        const int32_t clampMax = (btTokenSpan > INT32_MAX) ? INT32_MAX : static_cast<int32_t>(btTokenSpan - 1);
+        Maxs(safeIdUb, topkIdxUb_, static_cast<int32_t>(0), 256);
+        PipeBarrier<PIPE_V>();
+        Mins(safeIdUb, safeIdUb, clampMax, 256);
+        PipeBarrier<PIPE_V>();
+        srcIdUb = safeIdUb;
+    } else {
+        SyncU3Event<HardEvent::V_S>();
+        int32_t minId = 0;
+        int32_t maxId = 0;
+        FinalizeMinMax8(minRedUb, maxRedUb, minId, maxId);
+        if (unlikely(minId < 0 || static_cast<int64_t>(maxId) >= u3Limit)) {
+            return false;
+        }
+        const int64_t minPage = static_cast<int64_t>(minId) >> kvCacheBlockShift_;
+        const int64_t maxPage = static_cast<int64_t>(maxId) >> kvCacheBlockShift_;
+        const int64_t spanPages = maxPage - minPage + 1;
+        if (unlikely(maxPage >= effectivePages || spanPages > U3_TMP_TABLE_MAX_PAGES)) {
+            return false;
+        }
+        const bool cachedHit = (cachedBtBIdx_ == static_cast<int64_t>(runInfo.bIdx)) &&
+            (minPage >= cachedBtBegin_) && (maxPage < cachedBtBegin_ + cachedBtLen_);
+        const bool useCacheWin = cachedHit || (spanPages <= U3_BT_CACHE_PAGES);
+        tableBegin = cachedHit ? cachedBtBegin_ : minPage;
+        if (!useCacheWin) {
+            tableTensor = tmpIntUb[2048];
+        }
+        if (!cachedHit) {
+            if (!useCacheWin) {
+                SyncU3Event<HardEvent::V_MTE2>();
+            }
+            const int64_t loadLen = useCacheWin
+                ? ((effectivePages - minPage < U3_BT_CACHE_PAGES) ? (effectivePages - minPage) : U3_BT_CACHE_PAGES)
+                : spanPages;
+            CopyI32FromGm(tableTensor, blkTableGm_[runInfo.bIdx * constInfo.maxBlockNumPerBatch + tableBegin],
+                          static_cast<uint32_t>(loadLen));
+            if (useCacheWin) {
+                cachedBtBIdx_ = static_cast<int64_t>(runInfo.bIdx);
+                cachedBtBegin_ = minPage;
+                cachedBtLen_ = loadLen;
+            }
+            SyncU3Event<HardEvent::MTE2_V>();
+        }
+    }
+
+    ShiftRight(blkIdxUb, srcIdUb, kvCacheBlockShift_, 256);
+    PipeBarrier<PIPE_V>();
+    if (tableBegin != 0) {
+        Adds(blkOffUb, blkIdxUb, static_cast<int32_t>(-tableBegin), 256);
+        PipeBarrier<PIPE_V>();
+        ShiftLeft(blkOffUb, blkOffUb, static_cast<int32_t>(2), 256);
+    } else {
+        ShiftLeft(blkOffUb, blkIdxUb, static_cast<int32_t>(2), 256);
+    }
+    PipeBarrier<PIPE_V>();
+    Gather(physBlkUb, tableTensor, blkOffUb.ReinterpretCast<uint32_t>(), 0, 256);
+    PipeBarrier<PIPE_V>();
+    ReduceMinMax256(physBlkUb, minPhysUb, maxPhysUb);
+
+    ShiftLeft(physBlkUb, physBlkUb, kvCacheBlockShift_, 256);
+    ShiftLeft(blkIdxUb, blkIdxUb, kvCacheBlockShift_, 256);
+    PipeBarrier<PIPE_V>();
+    Sub(safeIdUb, srcIdUb, blkIdxUb, 256);
+    PipeBarrier<PIPE_V>();
+    Add(physAddrUb, physBlkUb, safeIdUb, 256);
+
+    SyncU3Event<HardEvent::V_S>();
+    int32_t minPhys = 0;
+    int32_t maxPhys = 0;
+    FinalizeMinMax8(minPhysUb, maxPhysUb, minPhys, maxPhys);
+    if (isTier1) {
+        int32_t minId = 0;
+        int32_t maxId = 0;
+        FinalizeMinMax8(minRedUb, maxRedUb, minId, maxId);
+        if (unlikely(minId < 0 || static_cast<int64_t>(maxId) >= u3Limit ||
+                     (static_cast<int64_t>(maxId) >> kvCacheBlockShift_) >= cachedBtLen_)) {
+            return false;
+        }
+    }
+    const int32_t maxValidPhysBlk = static_cast<int32_t>((INT32_MAX - kvCacheBlockMask_) >> kvCacheBlockShift_);
+    return likely(minPhys >= 0 && maxPhys <= maxValidPhysBlk);
+}
+
+template <typename SFAT>
 __aicore__ inline void SFAVectorService<SFAT>::MergeKv(const RunInfo &runInfo)
 {
     int64_t s2ProcessSize = runInfo.actualSingleProcessSInnerSize;
@@ -1018,11 +1236,48 @@ __aicore__ inline void SFAVectorService<SFAT>::MergeKv(const RunInfo &runInfo)
     if (s2GmLimit > s2ProcessSize) {
         s2GmLimit = s2ProcessSize;
     }
+    const bool useU3Cache = PAGE_ATTENTION && (TEMPLATE_MODE == V_TEMPLATE) &&
+        (constInfo.sparseBlockSize == 1) && (s2ProcessSize == 512) &&
+        (constInfo.kvHeadNum == 1) && (kvCacheBlockShift_ > 0) &&
+        ((s2GmLimit - s2GmStartOffset) == 256) &&
+        (static_cast<int64_t>(runInfo.s2Idx) * constInfo.s2BaseSize + s2GmLimit <=
+         static_cast<int64_t>(constInfo.sparseBlockCount));
+    LocalTensor<int32_t> physAddrUb = tmpBuff1.Get<int32_t>()[0];
+    const bool u3AllFast = useU3Cache && PrepareU3PhysAddr(runInfo, topkGmBaseOffset, s2GmStartOffset, physAddrUb);
     for (int64_t s2GmOffsetArray = s2GmStartOffset; s2GmOffsetArray < s2GmLimit; s2GmOffsetArray += 2 * constInfo.sparseBlockSize) {
         if (needWaitMte3ToMte2) {
             WaitFlag<AscendC::HardEvent::MTE3_MTE2>(mergeMte3Idx % 2);
             needWaitMte3ToMte2 = false;
         }
+        if (likely(u3AllFast)) {
+            const int64_t rel = s2GmOffsetArray - s2GmStartOffset;
+            const int64_t a = static_cast<int64_t>(physAddrUb.GetValue(rel));
+            const int64_t b = static_cast<int64_t>(physAddrUb.GetValue(rel + 1));
+            const int64_t first = (a < b) ? a : b;
+            const int64_t gap = ((a < b) ? (b - a) : (a - b)) - 1;
+            const int64_t headBytes = static_cast<int64_t>(constInfo.headDim) * sizeof(KV_T);
+            if (unlikely(gap < 0 || (gap * headBytes) >= INT32_MAX)) {
+                CopyInSingleKv(mte2Size, mte3Size, mergeMte3Idx, 0, a, 1, runInfo);
+                CopyInSingleKv(mte2Size, mte3Size, mergeMte3Idx, 0, b, 1, runInfo);
+            } else {
+                const int64_t slot = (mte2Size - mte3Size);
+                DataCopyExtParams d;
+                d.blockCount = 2;
+                d.blockLen = constInfo.headDim * sizeof(KV_T);
+                d.srcStride = gap * d.blockLen;
+                d.dstStride = 0;
+                DataCopyPadExtParams<KV_T> pad{false, 0, 0, 0};
+                DataCopyPad(kvMergUb_[mergeMte3Idx % 2 * 32 * 512 + slot * constInfo.headDim],
+                            keyGm_[first * constInfo.headDim], d, pad);
+                if (constInfo.headDimRope > 0) {
+                    d.blockLen = constInfo.headDimRope * sizeof(KV_T);
+                    d.srcStride = gap * d.blockLen;
+                    DataCopyPad(ropeMergUb_[mergeMte3Idx % 2 * 32 * 64 + slot * constInfo.headDimRope],
+                                keyRopeGm_[first * constInfo.headDimRope], d, pad);
+                }
+                mte2Size += 2;
+            }
+        } else {
         GetRealS2Idx(s2GmOffsetArray, s2IdxArray0, topkGmBaseOffset, runInfo);
         if (unlikely(s2IdxArray0 < 0)) {
             CopyOutMrgeResult(mte2Size, mte3Size, s2GmStartOffset, mergeMte3Idx, runInfo);
@@ -1032,6 +1287,7 @@ __aicore__ inline void SFAVectorService<SFAT>::MergeKv(const RunInfo &runInfo)
         }
         GetRealS2Idx(s2GmOffsetArray + constInfo.sparseBlockSize, s2IdxArray1, topkGmBaseOffset, runInfo);
         CopyInKv(mte2Size, mte3Size, mergeMte3Idx, s2IdxArray0, s2IdxArray1, runInfo);
+        }
         if ((mte2Size - mte3Size + 2 * constInfo.sparseBlockSize > 32) ||
             s2GmOffsetArray + 2 * constInfo.sparseBlockSize >= s2GmLimit) {
             CopyOutMrgeResult(mte2Size, mte3Size, s2GmStartOffset, mergeMte3Idx, runInfo);
