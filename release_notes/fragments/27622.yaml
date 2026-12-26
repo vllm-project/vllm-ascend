@@ -1,0 +1,4 @@
+pr: 27622
+entries:
+  - category: bugfix
+    text: Fixed incorrect outputs from Ascend vision/audio encoder attention when using grouped-query attention (when the key/value head count is smaller than the query head count), in both eager and ACLGraph execution.

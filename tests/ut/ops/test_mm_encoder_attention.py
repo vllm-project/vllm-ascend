@@ -48,6 +48,9 @@ class FIAMockMixin(TestBase):
         self.captured = {
             "mode": "functional",
             "q_shape": kwargs["query"].shape,
+            "k_shape": kwargs["key"].shape,
+            "v_shape": kwargs["value"].shape,
+            "num_key_value_heads": kwargs["num_key_value_heads"],
             "input_layout": kwargs["input_layout"],
             "actual_seq_lengths": kwargs["actual_seq_lengths"],
         }
@@ -58,6 +61,7 @@ class FIAMockMixin(TestBase):
             "mode": "out",
             "key": kwargs["key"],
             "value": kwargs["value"],
+            "num_key_value_heads": kwargs["num_key_value_heads"],
             "softmax_lse": out[1],
         }
         out[0].zero_()
@@ -180,19 +184,22 @@ class TestAscendMMEncoderAttentionEager(FIAMockMixin):
         self.assertEqual(self.captured["input_layout"], "TND")
 
     def test_forward_oot_seqlens(self):
-        layer = self._make_layer(num_heads=4, num_kv_heads=4, head_size=72)
+        layer = self._make_layer(num_heads=4, num_kv_heads=2, head_size=72)
         seq_lens = [3, 7, 2]
         cu_seqlens = torch.tensor([0, 3, 10, 12], dtype=torch.int32, device="cpu")
         max_q_len = max(seq_lens)
         query = torch.randn(len(seq_lens), max_q_len, layer.num_heads, 72, dtype=torch.bfloat16)
-        key = torch.randn_like(query)
-        value = torch.randn_like(query)
+        key = torch.randn(len(seq_lens), max_q_len, layer.num_kv_heads, 72, dtype=torch.bfloat16)
+        value = torch.randn_like(key)
 
         out = layer.forward_oot(query, key, value, cu_seqlens=cu_seqlens)
 
         self.assertEqual(out.shape, query.shape)
         self.assertEqual(self.captured["actual_seq_lengths"], [3, 10, 12])
         self.assertEqual(self.captured["q_shape"], (len(seq_lens) * max_q_len, 4, MAX_PAD_SIZE))
+        self.assertEqual(self.captured["k_shape"][1], layer.num_kv_heads)
+        self.assertEqual(self.captured["v_shape"][1], layer.num_kv_heads)
+        self.assertEqual(self.captured["num_key_value_heads"], layer.num_kv_heads)
 
 
 class TestAscendMMEncoderAttentionCapture(FIAMockMixin):
@@ -269,18 +276,20 @@ class TestAscendMMEncoderAttentionCapture(FIAMockMixin):
         self.assertEqual(packed[2].data_ptr(), captured_value.data_ptr())
 
     def test_forward_oot_seqlens(self):
-        layer = self._make_layer(num_heads=4, num_kv_heads=4, head_size=72)
+        layer = self._make_layer(num_heads=4, num_kv_heads=2, head_size=72)
         seq_lens = [3, 7, 2]
         cu_seqlens = torch.tensor([0, 3, 10, 12], dtype=torch.int32, device="cpu")
         max_q_len = max(seq_lens)
         query = torch.randn(len(seq_lens), max_q_len, layer.num_heads, 72, dtype=torch.bfloat16)
-        key = torch.randn_like(query)
-        value = torch.randn_like(query)
+        key = torch.randn(len(seq_lens), max_q_len, layer.num_kv_heads, 72, dtype=torch.bfloat16)
+        value = torch.randn_like(key)
 
         captured_lengths: list[Any] = []
+        captured_workspace_kwargs: list[dict[str, Any]] = []
 
         def capture_workspace(**kwargs):
             captured_lengths.append(kwargs.get("actual_seq_lengths"))
+            captured_workspace_kwargs.append(kwargs)
             return torch.zeros(1)
 
         with (
@@ -293,3 +302,14 @@ class TestAscendMMEncoderAttentionCapture(FIAMockMixin):
             layer.forward_oot(query, key, value, cu_seqlens=cu_seqlens)
 
         self.assertEqual(captured_lengths[-1], [7, 14, 21])
+        workspace_kwargs = captured_workspace_kwargs[-1]
+        self.assertEqual(workspace_kwargs["key"].shape[1], layer.num_kv_heads)
+        self.assertEqual(workspace_kwargs["value"].shape[1], layer.num_kv_heads)
+        self.assertEqual(workspace_kwargs["num_key_value_heads"], layer.num_kv_heads)
+        self.assertEqual(self.captured["key"].shape[1], layer.num_kv_heads)
+        self.assertEqual(self.captured["value"].shape[1], layer.num_kv_heads)
+        self.assertEqual(self.captured["num_key_value_heads"], layer.num_kv_heads)
+        params = get_encoder_graph_params()
+        packed = params.attn_params[("default", 2048)][0]
+        self.assertEqual(packed[6], layer.num_kv_heads)
+        self.assertEqual(packed[7], layer.num_heads)
