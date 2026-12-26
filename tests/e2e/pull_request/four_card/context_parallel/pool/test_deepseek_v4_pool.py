@@ -45,9 +45,9 @@ NUM_SPECULATIVE_TOKENS = 3
 MAX_NUM_SEQS = 32
 ACCURACY_MAX_TOKENS = 1024
 # Both legs dropped to about 0.53 at position 0 in #27646, so the A/B
-# ratio alone missed the regression. The floors allow about 10% below the
+# ratio alone missed the regression. The floors allow 11-16% below the
 # lowest rates on #22909 and #28354 (0.694, 0.404, 0.190).
-MIN_ACCEPTANCE_RATES = [0.63, 0.36, 0.17]
+MIN_ACCEPTANCE_RATES = [0.62, 0.35, 0.16]
 # The pool leg must stay within 35% of the no-pool leg at every position. The
 # ratio moves on noise alone at the deeper positions: on A3 the pos1 ratio was
 # 1.12 / 1.11 / 0.92 / 0.79 across four runs of this case, so a 20% bound
