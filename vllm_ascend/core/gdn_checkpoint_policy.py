@@ -21,34 +21,30 @@ def _default_scheduler_path(vllm_config: VllmConfig) -> str:
 def is_gdn_checkpoint_eligible(vllm_config: VllmConfig) -> bool:
     """Return whether the configuration preserves checkpoint boundaries."""
     transfer = vllm_config.kv_transfer_config
-    if transfer is not None:
-        # Limit PD to the non-pooled pull producer. Its prefix lookup and
-        # final state transfer share the same truncated prompt endpoint.
-        if (
-            transfer.kv_connector != "MooncakeConnectorV2"
-            or transfer.kv_role != "kv_producer"
-            or set(transfer.kv_connector_extra_config or {}) != {"prefill", "decode"}
-            or not getattr(vllm_config.model_config, "enforce_eager", False)
-        ):
-            return False
+    if transfer is None:
+        # Local prefill keeps the original checkpoint eligibility. Layer
+        # initialization performs the model and cache capability checks.
+        return True
 
-    parallel = vllm_config.parallel_config
-    cache = vllm_config.cache_config
+    # Limit PD to the non-pooled pull producer. Its prefix lookup and final
+    # state transfer share the same truncated prompt endpoint.
+    extra_config = transfer.kv_connector_extra_config or {}
     if (
-        not getattr(cache, "enable_prefix_caching", False)
-        or getattr(cache, "prefix_cache_retention_interval", None) != 0
-        or getattr(parallel, "prefill_context_parallel_size", 1) != 1
-        or getattr(parallel, "decode_context_parallel_size", 1) != 1
-        or getattr(parallel, "use_ubatching", False)
+        transfer.kv_connector != "MooncakeConnectorV2"
+        or transfer.kv_role != "kv_producer"
+        or not {"prefill", "decode"} <= set(extra_config)
+        or "pool" in extra_config
+        or extra_config.get("use_layerwise", False)
+        or not getattr(vllm_config.model_config, "enforce_eager", False)
+        or not getattr(vllm_config.cache_config, "enable_prefix_caching", False)
+        or getattr(vllm_config.cache_config, "prefix_cache_retention_interval", None) != 0
+        or getattr(vllm_config.parallel_config, "prefill_context_parallel_size", 1) != 1
+        or getattr(vllm_config.parallel_config, "decode_context_parallel_size", 1) != 1
+        or getattr(vllm_config.parallel_config, "use_ubatching", False)
     ):
         return False
 
-    scheduler = vllm_config.scheduler_config
-    return (
-        scheduler.scheduler_cls in (None, _default_scheduler_path(vllm_config))
-        and getattr(vllm_config, "diffusion_config", None) is None
-        and not getattr(scheduler, "enable_balance_scheduling", False)
-    )
+    return True
 
 
 def get_gdn_scheduler_cls(vllm_config: VllmConfig) -> str | None:

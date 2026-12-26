@@ -130,7 +130,6 @@ def producer_config():
         ("parallel_config", "decode_context_parallel_size", 2),
         ("parallel_config", "prefill_context_parallel_size", 2),
         ("parallel_config", "use_ubatching", True),
-        ("scheduler_config", "scheduler_cls", "custom.Scheduler"),
     ],
 )
 def test_unsupported_pd_keeps_split_prefill(section, field, value):
@@ -138,6 +137,19 @@ def test_unsupported_pd_keeps_split_prefill(section, field, value):
     setattr(getattr(config, section), field, value)
     assert not is_gdn_checkpoint_eligible(config)
     assert not gdn_checkpoint._supports_checkpoint_boundary_policy(config)
+
+
+def test_local_prefill_allows_default_retention_interval():
+    config = producer_config()
+    config.kv_transfer_config = None
+    config.cache_config.prefix_cache_retention_interval = None
+    assert is_gdn_checkpoint_eligible(config)
+
+
+def test_producer_allows_additional_connector_options():
+    config = producer_config()
+    config.kv_transfer_config.kv_connector_extra_config["kv_lease_duration"] = 60
+    assert is_gdn_checkpoint_eligible(config)
 
 
 @pytest.mark.parametrize("producer", [False, True])
