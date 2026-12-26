@@ -11,6 +11,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
     KVCacheLayerConfig,
+    MLAAttentionSpec,
 )
 
 from vllm_ascend.core.kv_cache_interface import (
@@ -102,10 +103,19 @@ def get_glm54_kv_cache_groups(
 def get_glm54_kv_cache_config(
     vllm_config: VllmConfig, kv_cache_groups: list[KVCacheGroup], num_blocks: int
 ) -> KVCacheConfig:
-    # Check the actual slots after worker projection, independently of read dependencies.
-    full = list(kv_cache_groups[0].kv_cache_specs.values())
+    # The Top-K producer is independent of the MLA page layout. Ignore its
+    # role only for this comparison, preserving the specs for Core and the worker.
+    def slot_specs(group: KVCacheGroup):
+        return [
+            replace(spec, is_index_group_leader=False)
+            if isinstance(spec, MLAAttentionSpec) and spec.is_index_group_leader
+            else spec
+            for spec in group.kv_cache_specs.values()
+        ]
+
+    full = slot_specs(kv_cache_groups[0])
     for group in kv_cache_groups[1:]:
-        if list(group.kv_cache_specs.values()) != full[: len(group.kv_cache_specs)]:
+        if slot_specs(group) != full[: len(group.kv_cache_specs)]:
             raise ValueError("GLM-5.4 overlaid cache slots require matching component layouts")
 
     place = kv_cache_planning.get_kv_cache_config_from_groups
