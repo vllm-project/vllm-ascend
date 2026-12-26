@@ -1,0 +1,13 @@
+pr: 28612
+entries:
+  - category: config
+    text: >-
+      VLLM_ASCEND_GMM1_BACKEND now defaults to auto, preferring CANN for eligible
+      Qwen4 and Qwen3.8 Flash-Next W4A8 routed experts.
+      Set it to custom18 to keep previous dispatch or cann17 to require CANN for any
+      compatible routed W4A8 model.
+      Rebuild the custom operators with the extension and restart workers.
+  - category: config
+    text: >-
+      VLLM_ASCEND_WEIGHT_NZ_V2_LIB optionally selects a trusted 17-argument CANN
+      library by absolute path. Leave it unset to use the installed CANN library.
