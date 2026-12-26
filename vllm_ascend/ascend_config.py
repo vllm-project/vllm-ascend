@@ -541,6 +541,7 @@ class AscendConfig:
             "multistream_dsv4_dsa_overlap": true,
             "multistream_engram_overlap": true,
             "enable_prefill_mc2": false,
+            "moe_comm_method": "auto",
             "multistream_overlap_shared_expert": false,
             "enable_kv_nz": false,
             "kv_trace": {"enabled": false, "action": "log"},
@@ -677,6 +678,10 @@ class AscendConfig:
         )
     )
     enable_prefill_mc2: bool = False
+    # Explicit non-MC2 EP communication for topologies without UB Memory links.
+    # "auto" preserves hardware/token-based selection. Overrides also cover
+    # profile/warmup and decode, where small batches otherwise select MC2.
+    moe_comm_method: Literal["auto", "allgather", "alltoall"] = "auto"
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
     kv_trace: KVTraceConfig = dataclasses.field(default_factory=KVTraceConfig)
@@ -1040,6 +1045,17 @@ class AscendConfig:
 
         self._validate_mc2_comm_alg(vc)
         self._validate_megamoe_shared_expert_fusion(vc)
+        if self.moe_comm_method != "auto" and self.enable_fused_mc2:
+            raise ValueError("Explicit moe_comm_method requires enable_fused_mc2=0.")
+        if self.moe_comm_method == "allgather" and vc.lora_config is not None:
+            raise ValueError("MoE LoRA requires moe_comm_method='auto' or 'alltoall'.")
+        if self.moe_comm_method == "alltoall":
+            ep_world_size = vc.parallel_config.world_size_across_dp // vc.parallel_config.pipeline_parallel_size
+            if not vc.parallel_config.enable_expert_parallel or ep_world_size <= 1:
+                raise ValueError(
+                    "Explicit moe_comm_method='alltoall' requires enable_expert_parallel=True "
+                    "and an EP world size > 1."
+                )
 
         # mega_moe_max_tokens range (0 = let the MegaMoe operator auto-compute)
         if self.mega_moe_max_tokens < 0:
