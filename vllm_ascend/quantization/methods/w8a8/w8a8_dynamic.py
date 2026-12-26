@@ -135,10 +135,12 @@ class AscendW8A8DynamicLinearMethod(AscendLinearScheme):
             quantized_x, pertoken_scale = torch_npu.npu_dynamic_quant(x, dst_type=self.act_quant_type)
             output_dtype = x.dtype
 
-        need_unsqz = False
+        squeeze_input = False
         if pertoken_scale.dim() == 2:
-            need_unsqz = True
-            quantized_x = quantized_x.squeeze(dim=1)
+            # A [tokens, 1] scale can also accompany a 2D fused activation.
+            squeeze_input = quantized_x.dim() == 3 and quantized_x.size(1) == 1
+            if squeeze_input:
+                quantized_x = quantized_x.squeeze(dim=1)
             pertoken_scale = pertoken_scale.squeeze(dim=1)
         output = torch_npu.npu_quant_matmul(
             quantized_x,
@@ -148,7 +150,7 @@ class AscendW8A8DynamicLinearMethod(AscendLinearScheme):
             bias=bias if self.act_quant_type == torch.int8 else None,
             output_dtype=output_dtype,
         )
-        if need_unsqz:
+        if squeeze_input:
             output = output.unsqueeze(dim=1)
         return output
 

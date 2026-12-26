@@ -45,7 +45,7 @@ class TestAscendW8A8DynamicLinearMethod(TestBase):
             torch.randint(-128, 127, (32, 1, 128), dtype=torch.int8),
             torch.randn(32, 1, dtype=torch.float32),
         )
-        mock_matmul.return_value = torch.randn(32, 1, 256)
+        mock_matmul.return_value = torch.randn(32, 256)
         layer = MagicMock()
         layer.weight = torch.randint(-128, 127, (128, 256), dtype=torch.int8)
         layer.weight_scale = torch.randn(256, dtype=torch.float32)
@@ -53,7 +53,9 @@ class TestAscendW8A8DynamicLinearMethod(TestBase):
         output = self.method.apply(layer, x)
         mock_dyn_quant.assert_called_once()
         mock_matmul.assert_called_once()
-        self.assertEqual(output.shape, (32, 1, 1, 256))
+        self.assertEqual(mock_matmul.call_args.args[0].shape, (32, 128))
+        self.assertEqual(mock_matmul.call_args.kwargs["pertoken_scale"].shape, (32,))
+        self.assertEqual(output.shape, (32, 1, 256))
 
     def test_process_weights_after_loading(self):
         layer = MagicMock()
@@ -82,10 +84,12 @@ class TestAscendW8A8DynamicLinearMethod(TestBase):
             quant_key=kInt8DynamicTokenSym,
         )
         mock_matmul.return_value = torch.zeros(32, 256, dtype=torch.bfloat16)
-        self.method.apply(layer, qa)
+        output = self.method.apply(layer, qa)
 
         mock_dyn_quant.assert_not_called()
-        self.assertEqual(mock_matmul.call_args.kwargs["pertoken_scale"].numel(), 32)
+        self.assertEqual(mock_matmul.call_args.args[0].shape, (32, 128))
+        self.assertEqual(mock_matmul.call_args.kwargs["pertoken_scale"].shape, (32,))
+        self.assertEqual(output.shape, (32, 256))
 
 
 class TestAscendW8A8FusedMoEEplbWeights(TestBase):
