@@ -1,0 +1,4 @@
+pr: 25249
+entries:
+  - category: performance
+    text: GLM-5.3-Flash prefill with tensor-parallel KPool sharding now reuses contiguous block tables and skips a device-to-host synchronization when CPU upper bounds prove that the batch has no cached prefix.
