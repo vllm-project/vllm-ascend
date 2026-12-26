@@ -60,34 +60,6 @@ class QSADecodeBatch:
         return schedule["maps"], schedule
 
 
-@dataclass(frozen=True)
-class DecodeSnapshot:
-    # Tables belong to the runner and are overwritten in place between steps.
-    layout: tuple
-    lengths: tuple[int, ...]
-
-    @classmethod
-    def from_batch(cls, batch, config, groups):
-        n = batch.num_reqs
-        generation = getattr(batch, "block_table_generation", None)
-        if generation is None:
-            generation = tuple(table[:n].tobytes() for table in batch.block_tables_np)
-        layout = (
-            batch.num_tokens_after_padding,
-            tuple(batch.req_ids[:n]),
-            tuple(map(int, batch.idx_mapping_np[:n])),
-            id(config),
-            id(groups),
-            generation,
-        )
-        return cls(layout, tuple(map(int, batch.seq_lens_np[:n])))
-
-    def follows(self, previous):
-        return self.layout == previous.layout and all(
-            now == last + 1 for now, last in zip(self.lengths, previous.lengths, strict=True)
-        )
-
-
 def stage_device_rows(
     rows, layer, metadata, main_cols, group_cols, ratio, compact_main, compact_groups, *, multi_query=False
 ):

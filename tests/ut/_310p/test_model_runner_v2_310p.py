@@ -1008,13 +1008,23 @@ def test_adjust_kernel_block_sizes_rejects_incompatible_physical_blocks():
 @pytest.mark.parametrize(("n", "capacity"), [(1, 1), (3, 4), (4, 4), (32, 32), (33, 64), (64, 64)])
 def test_single_decode_gathers_current_slots_and_clears_padding(n, capacity):
     runner = object.__new__(NPUModelRunner310V2)
-    runner.req_states = SimpleNamespace(last_sampled_tokens=torch.arange(n + 1).view(-1, 1))
+    runner.req_states = SimpleNamespace(
+        last_sampled_tokens=torch.arange(n + 1).view(-1, 1),
+        num_computed_tokens_np=np.ones(n + 1),
+        draft_tokens=torch.empty((n + 1, 0)),
+    )
+    runner._decode_req_indices = model_runner_module.CpuGpuBuffer(
+        n, dtype=torch.int64, device=torch.device("cpu"), pin_memory=False
+    )
+    runner._decode_input_indices = model_runner_module.CpuGpuBuffer(
+        n, dtype=torch.int64, device=torch.device("cpu"), pin_memory=False
+    )
     runner.input_buffers = SimpleNamespace(input_ids=torch.full((capacity,), -1, dtype=torch.int32))
     runner.input_ids_cpu = torch.empty(capacity)
     runner.next_prefill_tokens_cpu = torch.empty(capacity)
     for slots in (torch.arange(n), torch.arange(n, 0, -1)):
         runner._prepare_token_inputs_cpu(
-            slots.int(), slots.numpy(), np.arange(n + 1), np.zeros(n), {}, [], capacity, single_decode=True
+            slots.numpy(), np.arange(n + 1), np.zeros(n), {}, [str(i) for i in range(n)], capacity
         )
         assert runner.input_buffers.input_ids.tolist() == slots.tolist() + [0] * (capacity - n)
 

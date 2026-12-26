@@ -9,6 +9,7 @@ from .native_decode_schedule import (
     GBSA_PAGE,
     GROUP_SIZE,
     INDEXER_HEAD_DIM,
+    INDEXER_PAGE,
     INDEXER_Q_HEADS,
     INDEXER_WEIGHT,
     MAIN_HEAD_DIM,
@@ -37,7 +38,7 @@ def prepare_index_pages(cache, table, final_length):
     # The existing 310P cache can use smaller kernel pages. Repage only
     # this request's live indices and keep the final padded rows invisible.
     if not _supports_direct_group_pages(cache):
-        native_page = 128
+        native_page = INDEXER_PAGE
         rows = cache.index_select(0, table.long()).flatten(0, 1)[:compressed_length]
         padding = -compressed_length % native_page
         cache = torch.nn.functional.pad(rows, (0, 0, 0, 0, 0, padding)).view(
@@ -203,14 +204,14 @@ def repacked_page_map(pages, width, capacity):
     """Pad each request independently to a whole number of LI pages."""
     from math import gcd
 
-    pad = -pages.shape[1] % (128 // gcd(width, 128))
+    pad = -pages.shape[1] % (INDEXER_PAGE // gcd(width, INDEXER_PAGE))
     if pad:
         pages = torch.cat((pages, pages[:, -1:].expand(-1, pad)), dim=1)
-    count = pages.numel() * width // 128
+    count = pages.numel() * width // INDEXER_PAGE
     table = torch.arange(count, dtype=torch.int32, device=pages.device)
     # The request stride includes alignment pages, but the LI table must
     # expose only logical pages (at most 128 even at 65537 tokens).
-    live_pages = (capacity // GROUP_SIZE + 127) // 128
+    live_pages = (capacity // GROUP_SIZE + INDEXER_PAGE - 1) // INDEXER_PAGE
     return pages.flatten(), table.view(pages.shape[0], -1)[:, :live_pages].contiguous()
 
 
@@ -295,7 +296,7 @@ def native_decode(
         else:
             if inputs.group_page_size is not None:
                 group_rows = expand_group_pages(group_rows.view(batch, -1), pos, capacity, group_page)
-            gather_rows, index_table = batch_pages(group_rows, batch, 128)
+            gather_rows, index_table = batch_pages(group_rows, batch, INDEXER_PAGE)
         if direct_kv:
             pages = kv_rows.view(batch, -1)
             if not inputs.main_page_table:
@@ -339,7 +340,7 @@ def native_decode(
     index_keys = physical_groups
     if gather_rows is not None:
         source = physical_groups if gather_pages else physical_groups.flatten(0, 1)
-        index_keys = source.index_select(0, gather_rows).view(-1, 128, 1, index_query.shape[-1])
+        index_keys = source.index_select(0, gather_rows).view(-1, INDEXER_PAGE, 1, index_query.shape[-1])
     if gather_kv is not None:
         cache_k = cache_k.index_select(0, gather_kv)
         cache_v = cache_v.index_select(0, gather_kv)

@@ -1,14 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
+from typing import NamedTuple
+
 import numpy as np
 import torch
 
 
+class _PendingSample(NamedTuple):
+    ready: "torch.npu.Event"
+    host: torch.Tensor
+    rows: np.ndarray
+    slots: np.ndarray
+    ends: np.ndarray
+    counts: np.ndarray
+
+
 class PLEHistory:
     """Stage and commit sampled history before reading host embeddings."""
-
-    def flush_sampled_history(self, states):
-        self._flush_host_sample(states)
 
     def defer_sampled_history(self, batch, sampled_ids, num_sampled, states):
         """Stage sampler output with one host-known valid length per request."""
@@ -41,11 +49,14 @@ class PLEHistory:
             self._host_sample_staging = staging
         host = staging[: ids.shape[0], :width]
         host.copy_(ids, non_blocking=True)
-        ready = torch.npu.Event()
+        # The previous transfer was synchronized before reusing its staging buffer and event.
+        ready = getattr(self, "_host_sample_ready", None)
+        if ready is None:
+            self._host_sample_ready = ready = torch.npu.Event()
         ready.record()
         ends = states.total_len.np[slots].copy()
         valid_counts = counts[valid_rows]
-        self._pending_host_sample = (ready, host, valid_rows, slots, ends, valid_counts)
+        self._pending_host_sample = _PendingSample(ready, host, valid_rows, slots, ends, valid_counts)
         # The next device step reads the last sampled IDs from device state.
         for slot, end, count in zip(slots, ends, valid_counts, strict=True):
             states.total_len.stage_write_elem(int(slot), int(end + count))
@@ -62,7 +73,7 @@ class PLEHistory:
         ):
             self.flush_sampled_history(states)
 
-    def _flush_host_sample(self, states):
+    def flush_sampled_history(self, states):
         pending = getattr(self, "_pending_host_sample", None)
         if pending is None:
             return

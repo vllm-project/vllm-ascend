@@ -5,7 +5,7 @@ import torch
 
 from .native_decode_schedule import GBSA_PAGE, MAX_NATIVE_CONTEXT
 from .qsa_cache import _page_major_index_cache, _supports_direct_main_pages
-from .qsa_inputs import DecodeSnapshot, QSADecodeBatch, QSADecodeRow, TorchKVSelection, stage_device_rows
+from .qsa_inputs import QSADecodeBatch, QSADecodeRow, TorchKVSelection, stage_device_rows
 
 
 class QSAPageState:
@@ -281,17 +281,6 @@ class QSAPageState:
         if layout is None or any(tables[i] is None for i in layout[1:]):
             return groups, None
         return (layout[0] if replay else groups), layout[1:]
-
-    def _decode_snapshot(self, batch, config, groups):
-        if (
-            getattr(batch, "is_dummy", False)
-            or self.mamba_prefix_caching
-            or getattr(self, "recoverssm", None) is not None
-            or any(table is None for table in batch.block_tables_np)
-            or np.any(batch.seq_lens_np[: batch.num_reqs] <= 1)
-        ):
-            return None
-        return DecodeSnapshot.from_batch(batch, config, groups)
 
     def _prepare_qsa_inputs(self, batch, metadata, capture, tables):
         tokens = batch.num_tokens_after_padding

@@ -46,7 +46,6 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
         self._graph_qsa_layers = tuple(
             layer for layer in self.qsa_prepared_input_adapter._layers if not layer.layer_name.startswith("mtp.")
         )
-        self._ple_capacity = capacity
         self._graph_ple_layers = []
         from .ple_embedding import Ascend310PPLEHostEmbedding
 
@@ -60,11 +59,7 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
     _graph_ple_layers = ()
     _use_native_qsa_decode = False
     _qsa_rows = None
-    _native_decode_cache = None
-
-    @property
-    def uses_captured_rotary_inputs(self):
-        return self._native_decode_cache is not None
+    uses_captured_rotary_inputs = False
 
     def add_request(self, req_index, new_req_data):
         # Raw index keys are request-private. A cache hit must never need
@@ -130,8 +125,6 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
         for_capture=False,
         ubatch_idx=0,
     ):
-        # Cache hits bypass the parent, so enforce its DBO contract here too.
-        assert ubatch_idx == 0, "DBO is not supported on Ascend"
         batch = input_batch
         if not for_capture and not getattr(batch, "is_dummy", False) and kv_cache_config is not None:
             self._validate_qsa_pages(batch, kv_cache_config)
@@ -140,39 +133,26 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
         if active:
             self._validate_shared_qsa_cache_groups(kv_cache_config)
         groups, tables = self._decode_tables(batch, attn_groups, replay, for_capture)
-        snapshot = self._decode_snapshot(batch, kv_cache_config, groups) if replay and tables is not None else None
-        previous, self._native_decode_cache = self._native_decode_cache, None
-        if snapshot is not None and previous is not None and snapshot.follows(previous[0]):
-            self._refresh_capture_seq_lens(batch.seq_lens)
-            layer = self._graph_qsa_layers[0]
-            self._stage_native_rows(batch, tables, layer)
-            metadata = previous[1]
-            metadata[layer.layer_name].qsa_310_decode_inputs.schedules.clear()
-        else:
-            metadata = super().prepare_attn(
-                batch,
-                cudagraph_mode,
-                block_tables,
-                slot_mappings,
-                groups,
-                kv_cache_config,
-                for_capture=for_capture,
-                ubatch_idx=ubatch_idx,
-            )
-            self._prepare_step_metadata(batch, metadata, active, for_capture, tables)
-        if snapshot is not None:
-            self._native_decode_cache = (snapshot, metadata)
+        self.uses_captured_rotary_inputs = replay and tables is not None
+        metadata = super().prepare_attn(
+            batch,
+            cudagraph_mode,
+            block_tables,
+            slot_mappings,
+            groups,
+            kv_cache_config,
+            for_capture=for_capture,
+            ubatch_idx=ubatch_idx,
+        )
+        self._prepare_step_metadata(batch, metadata, active, for_capture, tables)
         return metadata
 
     def _prepare_step_metadata(self, batch, metadata, active, capture, tables):
         from .ple import prepare_ple_decode_offsets, prepare_ple_graph_inputs
 
         if self._graph_ple_layers:
-            stage = active or (
-                self._can_stage_decode_ple(batch) and batch.num_tokens_after_padding <= self._ple_capacity
-            )
             for layer in self._graph_ple_layers:
-                layer.ngram_embedding.use_310p_graph_rows = stage
+                layer.ngram_embedding.use_310p_graph_rows = active
 
         if not active and tables is None:
             # A one-token chunked prefill can be counted as a decode by the indexer.

@@ -13,6 +13,7 @@ from .native_decode_schedule import (
     INDEXER_Q_HEADS,
     MAIN_HEAD_DIM,
     MAIN_SOFTMAX_SCALE,
+    MAX_NATIVE_BATCH,
     MAX_NATIVE_CONTEXT,
     TOPK,
 )
@@ -378,12 +379,7 @@ def graph_paged_qsa(
     if inputs.selection is not None:
         _torch_paged_attention(query, key, value, cache, output, inputs.selection, scale)
         return
-    if len(inputs.rows) == 1:
-        row, schedule = inputs.native_inputs(0, 1) if inputs.use_native else (inputs.rows[0], None)
-        _graph_sparse_chunk(indexer, hidden, positions, query, key, value, cache, output, row, scale, budget, schedule)
-        return
-    # Both native Metadata operators accept at most 32 independent requests.
-    chunk_size = 32 if inputs.use_native else 1
+    chunk_size = MAX_NATIVE_BATCH if inputs.use_native else 1
     for start in range(0, len(inputs.rows), chunk_size):
         end = min(start + chunk_size, len(inputs.rows))
         span = slice(start, end)

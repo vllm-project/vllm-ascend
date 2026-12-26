@@ -103,7 +103,7 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         # same positions passed to forward to avoid a replay-unsafe QSA gather.
         positions = model_inputs.get("positions", input_batch.positions)
         # Native 310P single-query replay gathers each layer's RoPE rows in the graph.
-        if getattr(self, "_native_decode_cache", None) is None:
+        if not getattr(self, "uses_captured_rotary_inputs", False):
             self.qsa_prepared_input_adapter.prepare_positions(positions, input_batch.num_tokens_after_padding)
         if getattr(self, "_remote_ple_layers", ()):
             from vllm.models.qwen4_exp.common.ops.ple import ple_ngram_ids

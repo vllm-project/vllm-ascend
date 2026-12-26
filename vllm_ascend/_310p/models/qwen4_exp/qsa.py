@@ -5,7 +5,7 @@
 
 import torch
 
-from .native_decode_schedule import MAX_NATIVE_CONTEXT
+from .native_decode_schedule import INDEXER_HEAD_DIM, INDEXER_Q_HEADS, MAIN_HEAD_DIM, MAX_NATIVE_CONTEXT
 from .native_ops import transformer_ops
 from .qsa_sparse import eager_paged_qsa, graph_paged_qsa, supports_native_selection
 
@@ -16,14 +16,11 @@ def use_native_qsa(vllm_config):
         cfg is not None
         and vllm_config.model_config.dtype == torch.float16
         and vllm_config.speculative_config is None
-        and getattr(cfg, "head_dim", 256) == 256
-        and getattr(cfg, "indexer_head_dim", 128) == 128
-        and getattr(cfg, "indexer_n_heads", 4) == 4
+        and getattr(cfg, "head_dim", MAIN_HEAD_DIM) == MAIN_HEAD_DIM
+        and getattr(cfg, "indexer_head_dim", INDEXER_HEAD_DIM) == INDEXER_HEAD_DIM
+        and getattr(cfg, "indexer_n_heads", INDEXER_Q_HEADS) == INDEXER_Q_HEADS
         and getattr(cfg, "indexer_kv_heads", 1) == 1
-        and supports_native_selection(
-            vllm_config.model_config.hf_text_config.indexer_budget,
-            vllm_config.model_config.hf_text_config.indexer_compress_ratio,
-        )
+        and supports_native_selection(cfg.indexer_budget, cfg.indexer_compress_ratio)
         and vllm_config.model_config.max_model_len <= MAX_NATIVE_CONTEXT
         and transformer_ops()
     )

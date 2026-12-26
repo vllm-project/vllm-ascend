@@ -464,10 +464,10 @@ def test_model_state_prepares_padded_positions_within_rope_capacity(monkeypatch,
     if capture is not None:
         # Native replay gathers RoPE rows in the graph. After invalidation
         # the ordinary path must refresh the same buffer with real positions.
-        monkeypatch.setattr(state, "_native_decode_cache", (("request", 0), 5, {}), raising=False)
+        monkeypatch.setattr(state, "uses_captured_rotary_inputs", True, raising=False)
         assert state.prepare_inputs(batch, None) is model_inputs
         torch.testing.assert_close(layer._qsa_prepared_cos_sin, cache[dummy])
-        monkeypatch.setattr(state, "_native_decode_cache", None)
+        monkeypatch.setattr(state, "uses_captured_rotary_inputs", False)
 
     assert state.prepare_inputs(batch, None) is model_inputs
     positions = model_inputs.get("positions", batch.positions)

@@ -18,4 +18,3 @@ class Ascend310PInputBatch(AscendInputBatch):
     logits_indices_np: np.ndarray | None = None
     # Layout is independent of execution mode. Padded rows are never live requests.
     is_single_token_decode: bool = False
-    block_table_generation: object | None = None

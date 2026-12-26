@@ -273,69 +273,21 @@ def test_native_replay_refreshes_qsa_tables(monkeypatch):
             assert (pos.item(), raw.item(), slot.item()) == (8, page, 24)
             assert kv.tolist() == [16, 17, 18, 19, 8, 9, 10, 11, 24, 24, 24, 24]
             assert compressed.tolist() == [page, 7, 7]
-        batch.req_ids = ["r1"]
-        batch.idx_mapping_np = np.array([0])
-        state._refresh_capture_seq_lens = Mock()
-        tables = (*tables[:3], torch.tensor([[1]]))
-        batch.block_tables_np = tuple(t.numpy() for t in tables)
-
-        def step(seq):
+        # Rebuild metadata even on consecutive steps with unchanged request slots.
+        prepare.reset_mock()
+        for seq in (5, 6):
             batch.seq_lens_np[0] = seq
             batch.seq_lens[0] = seq
             state.prepare_attn(batch, CUDAGraphMode.FULL, tables, None, groups, None)
+            assert state.uses_captured_rotary_inputs
             assert pos.item() == seq - 1
-            return prepare.call_count
-
-        prepare.reset_mock()
-        assert step(5) == 1
-        prepared = main.qsa_310_decode_inputs
-        _, schedule = prepared.native_inputs(0, 1)
-        schedule["length_snapshot"] = pos.clone()
-        with pytest.raises(AssertionError, match="DBO"):
-            state.prepare_attn(batch, CUDAGraphMode.FULL, tables, None, groups, None, ubatch_idx=1)
-        assert step(6) == 1
-        assert main.qsa_310_decode_inputs is prepared
-        assert not prepared.schedules
-        refreshed, next_schedule = prepared.native_inputs(0, 1)
-        assert refreshed.positions.item() == 5
-        assert next_schedule is not schedule
-        state._refresh_capture_seq_lens.assert_called_once_with(batch.seq_lens)
+        assert prepare.call_count == 2
         assert slot.item() == 9
-        batch.block_tables_np[3][0, 0] += 1
-        assert step(7) == 2
-        batch.req_ids[0] = "r2"
-        assert step(8) == 3
-        batch.idx_mapping_np[0] += 1
-        assert step(9) == 4
-        assert step(11) == 5
-        state._align_mode = state.prefix_caching = True
-        assert step(12) == 6
-        assert state._native_decode_cache is None
-        state._align_mode = state.prefix_caching = False
-        assert step(5) == 7
-        batch.is_dummy = True
-        batch.is_single_token_decode = False
-        assert step(6) == 8
-        assert state._native_decode_cache is None
-        # An uncaptured single-token batch uses native QSA without replaying
-        # or dropping the indexer metadata needed by the eager forward.
-        state._use_native_qsa_decode = True
-        state._graph_qsa_capacity = 1
-        batch.is_dummy = False
-        batch.is_single_token_decode = True
-        batch.block_table_generation = object()
-        batch.seq_lens_np[0] = 7
+
         state.prepare_attn(batch, CUDAGraphMode.NONE, tables, None, groups, None)
         assert prepare.call_args.args[5] is groups
-        assert state._native_decode_cache is None
-        assert main.qsa_310_decode_inputs.rows[0].positions.item() == 6
+        assert not state.uses_captured_rotary_inputs
         assert main.qsa_310_decode_inputs.use_native
-        batch.is_single_token_decode = True
-        count = prepare.call_count
-        assert step(8) == count + 1
-        assert step(9) == count + 1
-        batch.block_table_generation = object()
-        assert step(10) == count + 2
     assert state._native_replay_layout(groups[:-2]) is None
     assert state._native_replay_layout(groups + [groups[0]]) is None
     assert state._native_replay_layout([[SimpleNamespace(layer_names=["raw", "main"])], groups[0]]) is None
@@ -438,7 +390,7 @@ def test_long_qsa_replay_isolates_four_requests_and_remaps_pages(monkeypatch, na
                 main.slot_mapping[i] = main.block_table[i, p // 4] * 4 + p % 4
             state.prepare_attn(batch, CUDAGraphMode.FULL, (), None, [], None)
             inputs = main.qsa_310_decode_inputs
-            assert state._native_decode_cache is None
+            assert not state.uses_captured_rotary_inputs
             assert state._visible_kv is None
             assert inputs.use_native == native and not inputs.schedules
             assert len(inputs.rows) == n
@@ -588,6 +540,15 @@ def test_deferred_ple_without_qsa_cache(n):
     assert torch.equal(states.last_sampled_tokens_cpu[slots[valid]], ids[valid])
     assert (states.all_token_ids.cpu[slots[~valid]] == -1).all()
     assert state._pending_host_sample is None
+
+    batch.idx_mapping_np = slots.copy()
+    event.return_value.synchronize.side_effect = None
+    with patch.object(torch.npu, "Event") as allocate_event:
+        assert state.defer_sampled_history(batch, ids + 1, valid, states)
+        state.flush_sampled_history(states)
+        allocate_event.assert_not_called()
+    assert event.return_value.record.call_count == event.return_value.synchronize.call_count == 2
+    assert torch.equal(states.last_sampled_tokens_cpu[slots[valid]], ids[valid] + 1)
 
 
 def test_deferred_ple_commits_only_valid_token_prefixes():
@@ -787,7 +748,6 @@ def test_decode_context_skip_requires_staged_local_rows(n):
     state.ngram_context = torch.full((n, 2), -1, dtype=torch.int32)
     state.ngram_context_len = 2
     state.ngram_eos_token_id = 99
-    state._native_decode_cache = None
     layer = Mock()
     layer.ngram_embedding.use_310p_graph_rows = True
     state._graph_ple_layers = [layer]

@@ -98,9 +98,6 @@ class Ascend310PBlockTables(BlockTables):
         # Decode steps only allocate a KV block every ``block_size`` tokens.
         # Reuse the last gather while the tables and request order are unchanged.
         self._table_version = 0
-        # A fresh identity only when gathered rows are rebuilt. Consumers can
-        # compare snapshots without serializing all physical pages each step.
-        self.gather_generation: object | None = None
         self._gather_cache_key: tuple[int, int, bytes] | None = None
         self._gather_cache_result: tuple[torch.Tensor, ...] | None = None
 
@@ -173,7 +170,6 @@ class Ascend310PBlockTables(BlockTables):
             device_output[:num_reqs_padded].copy_(host_tensor[:num_reqs_padded], non_blocking=True)
 
         result = tuple(table[:num_reqs_padded] for table in self.input_block_tables)
-        self.gather_generation = object()
         self._gather_cache_key = cache_key
         self._gather_cache_result = result
         return result

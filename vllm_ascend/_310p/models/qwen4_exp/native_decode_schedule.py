@@ -6,13 +6,17 @@ from dataclasses import dataclass
 import torch
 
 MAX_NATIVE_CONTEXT = 65537
+# Supported CANN kernel profile. Other configurations use the Torch path.
+MAX_NATIVE_BATCH = 32
+INDEXER_PAGE = 128
 INDEXER_HEAD_DIM = 128
 GROUP_SIZE = 4
 TOPK = 512
+# Keep the rounded indexer scale to preserve TopK ordering.
 INDEXER_WEIGHT = 181 / 2048
 GBSA_PAGE = 128
 MAIN_HEAD_DIM = 256
-MAIN_SOFTMAX_SCALE = 1 / 16
+MAIN_SOFTMAX_SCALE = MAIN_HEAD_DIM**-0.5
 INDEXER_Q_HEADS = 4
 
 

@@ -30,15 +30,11 @@ def test_block_tables_use_cpu_metadata_for_gather_and_slot_mapping(_pin_memory) 
     torch.testing.assert_close(gathered[0][1, :2], torch.tensor([10, 11], dtype=torch.int32))
     torch.testing.assert_close(gathered[0][2], torch.zeros_like(gathered[0][2]))
 
-    generation = block_tables.gather_generation
-    block_tables.gather_block_tables(np.array([1, 0]), num_reqs_padded=3)
-    assert block_tables.gather_generation is generation
     block_tables.append_block_ids(1, ([21],), overwrite=False)
-    block_tables.gather_block_tables(np.array([1, 0]), num_reqs_padded=3)
-    assert block_tables.gather_generation is not generation
-    generation = block_tables.gather_generation
-    block_tables.gather_block_tables(np.array([0, 1]), num_reqs_padded=3)
-    assert block_tables.gather_generation is not generation
+    refreshed = block_tables.gather_block_tables(np.array([1, 0]), num_reqs_padded=3)
+    assert refreshed[0][0, :2].tolist() == [20, 21]
+    reordered = block_tables.gather_block_tables(np.array([0, 1]), num_reqs_padded=3)
+    assert reordered[0][1, :2].tolist() == [20, 21]
 
     slots = block_tables.compute_slot_mappings(
         np.array([1, 0], dtype=np.int32),

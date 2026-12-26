@@ -391,14 +391,12 @@ class NPUModelRunner310V2(NPUModelRunner):
             if flush is not None:
                 flush(self.req_states)
         self._prepare_token_inputs_cpu(
-            idx_mapping,
             idx_mapping_np,
             query_start_loc_np,
             prefill_len_np,
             draft_tokens_map,
             req_ids,
             num_tokens_after_padding,
-            single_decode=single_decode,
         )
 
         self._prepare_pos_seq_lens(
@@ -1209,27 +1207,17 @@ class NPUModelRunner310V2(NPUModelRunner):
 
     def _prepare_token_inputs_cpu(
         self,
-        idx_mapping: torch.Tensor,
         idx_mapping_np: np.ndarray,
         query_start_loc_np: np.ndarray,
         prefill_len_np: np.ndarray,
         draft_tokens_map: dict[str, list[int]] | None,
         req_ids: list[str],
         num_tokens_after_padding: int,
-        *,
-        single_decode: bool = False,
     ) -> None:
         """Build host-owned inputs, then patch decode tokens from NPU state."""
         draft_tokens_map = draft_tokens_map or {}
         self.input_ids_cpu[:num_tokens_after_padding].zero_()
         self.next_prefill_tokens_cpu.zero_()
-        if single_decode:
-            # Gather in this step's request order. The graph also embeds padded rows.
-            ids = self.input_buffers.input_ids[:num_tokens_after_padding]
-            n = idx_mapping_np.size
-            ids[:n].copy_(self.req_states.last_sampled_tokens.index_select(0, idx_mapping.long()).squeeze(1))
-            ids[n:].zero_()
-            return
         decode_req_indices: list[int] = []
         decode_input_indices: list[int] = []
         draft_positions: list[int] = []
@@ -1267,6 +1255,9 @@ class NPUModelRunner310V2(NPUModelRunner):
                     draft_positions.append(start + 1 + spec_idx)
                     draft_src.append(req_idx * num_spec + spec_idx)
 
+        live = int(query_start_loc_np[idx_mapping_np.size])
+        if not needs_host_copy and live < num_tokens_after_padding:
+            self.input_buffers.input_ids[live:num_tokens_after_padding].zero_()
         if needs_host_copy:
             self.input_buffers.input_ids[:num_tokens_after_padding].copy_(
                 self.input_ids_cpu[:num_tokens_after_padding], non_blocking=True
@@ -1389,7 +1380,6 @@ class NPUModelRunner310V2(NPUModelRunner):
             input_batch.idx_mapping_np,
             num_reqs_padded=input_batch.num_reqs_after_padding,
         )
-        input_batch.block_table_generation = getattr(self.block_tables, "gather_generation", None)
         input_batch.block_tables_np = tuple(
             table[: input_batch.num_reqs_after_padding] for table in self.block_tables.input_block_tables_cpu
         )
