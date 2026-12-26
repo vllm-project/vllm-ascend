@@ -907,8 +907,20 @@ def test_bulk_store_protocol_is_scoped_to_hisparse(monkeypatch, tmp_path, has_hi
             assert connector.connector_scheduler is scheduler.return_value
 
 
-@pytest.mark.parametrize(("first", "second"), [("device_sdma", "host_tcp"), ("host_tcp", "device_sdma")])
-def test_memcache_lazy_initialization_uses_first_protocol_for_regular_store(monkeypatch, tmp_path, first, second):
+@pytest.mark.parametrize(
+    ("first", "second", "expect_lazy"),
+    [
+        ("device_sdma", "host_tcp", True),
+        ("device_sdma:device_rdma", "host_tcp", True),
+        ("device_rdma:device_sdma", "host_tcp", True),
+        ("host_tcp", "device_sdma", False),
+        ("device_rdma:host_tcp", "device_sdma", False),
+        ("device_sdma_extra", "host_tcp", False),
+    ],
+)
+def test_memcache_lazy_initialization_uses_first_protocol_for_regular_store(
+    monkeypatch, tmp_path, first, second, expect_lazy
+):
     path = tmp_path / "mmc-local.conf"
     path.write_text(
         f"ock.mmc.local_service.protocol={first}\nock.mmc.local_service.protocol={second}\n",
@@ -917,7 +929,7 @@ def test_memcache_lazy_initialization_uses_first_protocol_for_regular_store(monk
     monkeypatch.setenv("MMC_LOCAL_CONFIG_PATH", str(path))
     with patch.object(MemcacheBackend, "_setup_store") as setup_store:
         backend = MemcacheBackend(SimpleNamespace(), device_id=0, lazy_init=True)
-    if first == "device_sdma":
+    if expect_lazy:
         setup_store.assert_not_called()
         assert backend.store is None
     else:
