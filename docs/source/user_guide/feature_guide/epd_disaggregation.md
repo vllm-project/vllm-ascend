@@ -442,6 +442,11 @@ The EC address must match PD's `ec_ip` and `ec_port`. Static
 `--prefill-servers-urls disable`; it cannot be combined with independent
 prefill URLs.
 
+The FastAPI interactive docs (`/docs`, `/redoc`, `/openapi.json`) are disabled
+by default because the OpenAPI schema also lists internal management endpoints
+such as instance management and profiling. Pass `--enable-docs` to serve them
+when debugging on a trusted network.
+
 Send an image chat request to the proxy with any OpenAI-compatible client.
 For example, the following optional `curl` request uses an HTTP image URL.
 Replace the URL with an image reachable from the Encoder, and keep `MODEL`

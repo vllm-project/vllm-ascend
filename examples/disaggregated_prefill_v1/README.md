@@ -37,6 +37,13 @@ python load_balance_proxy_server_example.py \
 Without the flag, the existing load-based scheduling policy remains unchanged.
 Decode scheduling remains load based with either policy.
 
+## Interactive API docs
+
+The FastAPI interactive docs (`/docs`, `/redoc`, `/openapi.json`) are disabled
+by default because the OpenAPI schema also lists internal management endpoints
+such as instance management and profiling. Pass `--enable-docs` to serve them
+when debugging on a trusted network.
+
 ## Conversation identity
 
 When affinity is enabled, the proxy identifies the conversation in this order:

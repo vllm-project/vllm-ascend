@@ -859,6 +859,13 @@ def parse_args() -> argparse.Namespace:
         choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
         help="Log level for the proxy server.",
     )
+    parser.add_argument(
+        "--enable-docs",
+        action="store_true",
+        help="Expose the FastAPI docs endpoints (/docs, /redoc, /openapi.json). "
+        "Disabled by default because they also list internal management endpoints; "
+        "enable only on trusted networks.",
+    )
     args = parser.parse_args()
     if len(args.prefiller_hosts) != len(args.prefiller_ports):
         raise ValueError("Number of prefiller hosts must match number of prefiller ports")
@@ -935,11 +942,19 @@ async def lifespan(_app: FastAPI):
     runtime = None
 
 
-app = FastAPI(lifespan=lifespan)
+# Keep the interactive docs opt-in: the OpenAPI schema also exposes the
+# internal management endpoints (/instances/add, /instances/remove, ...).
+app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 
 def create_app():
-    setup_logging(get_global_args().log_level)
+    args = get_global_args()
+    setup_logging(args.log_level)
+    if args.enable_docs:
+        app.docs_url = "/docs"
+        app.redoc_url = "/redoc"
+        app.openapi_url = "/openapi.json"
+        app.setup()
     return app
 
 

@@ -114,6 +114,11 @@ The parameters are explained as follows:<br>
 `--port`: Proxy node port number.<br>
 `--local-image-root`: Root directory that request-supplied local `file://` image URLs must resolve inside. Defaults to the directory the proxy was started from; requests naming files outside it are rejected.<br>
 
+The FastAPI interactive docs (`/docs`, `/redoc`, `/openapi.json`) are disabled
+by default because the OpenAPI schema also lists internal management endpoints
+such as instance management and profiling. Pass `--enable-docs` to serve them
+when debugging on a trusted network.
+
 ##### 1.4 run inference
 
 ```bash
