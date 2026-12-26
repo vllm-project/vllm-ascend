@@ -305,6 +305,7 @@ def test_hisparse_groups_register_with_independent_host_blocks(
     indexer_c8: bool, misalignment: int, storage_tail: int, view_tail: int
 ) -> None:
     pytest.importorskip("vllm.v1.hisparse.backend", reason="requires the HiSparse backend extension")
+    from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend
     from vllm_ascend.hisparse.backend import AscendHiSparseBackend
 
     block_size = 128
@@ -393,6 +394,7 @@ def test_hisparse_groups_register_with_independent_host_blocks(
     # The storage is an alias of the Core allocation, with no copy.
     raw[0] = 37
     assert owner[-owner.data_ptr() % SLAB_ALIGNMENT].item() == 37
+    AscendHiSparseIndexerBackend.bind_kv_cache(context[indexer_name], caches[indexer_name], indexer_spec)
     del caches[hot_name]
 
     worker = KVPoolWorker.__new__(KVPoolWorker)

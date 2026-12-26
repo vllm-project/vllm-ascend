@@ -1546,7 +1546,7 @@ def test_c8_indexer_views_and_writes_preserve_neighboring_slab_bytes(
     monkeypatch.setattr(sfa_indexer_store, "store_indexer_key_scale", store)
     writer = AscendHiSparseIndexerBackend.__new__(AscendHiSparseIndexerBackend)
     torch.nn.Module.__init__(writer)
-    writer.k_cache = NS(kv_cache=caches["indexer"])
+    writer.k_cache = layer
     writer.enable_sparse_li_c8 = True
     writer.enable_sparse_li_c4 = False
     expected = raw.clone()
