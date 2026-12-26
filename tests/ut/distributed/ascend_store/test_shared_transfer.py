@@ -933,6 +933,37 @@ def test_shared_probe_shape_error_skips_save_and_releases_pin(monkeypatch, warm,
     writer.close()
 
 
+@pytest.mark.parametrize(("warm", "failed_probe"), [(False, 1), (True, 1), (True, 2)])
+def test_save_probe_failure_allows_sibling_to_publish(monkeypatch, warm, failed_probe):
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=MagicMock), raising=False)
+    backend = MemoryBackend()
+    writer, _ = transfer(backend, 2, 0, False, True)
+    first, sibling = saved_request(), saved_request()
+    first.shared_pool_prefix_end = 4 if warm else 0
+    first.event_id = 7
+    sibling.req_id = "sibling"
+    sibling.event_id = 8
+    expected = {plan.key for plan in writer._plans(sibling, writing=True)}
+    readable = backend.batch_is_readable
+    calls = 0
+
+    def probe(keys):
+        nonlocal calls
+        calls += 1
+        return [] if calls == failed_probe else readable(keys)
+
+    monkeypatch.setattr(backend, "batch_is_readable", probe)
+    try:
+        writer.prepare_step(step(first, sibling))
+        assert writer.completed_events == {7: 1}
+        writer.finish_step()
+        assert backend.readable == expected
+        assert writer.completed_events == {7: 1, 8: 1}
+        assert not backend.leases
+    finally:
+        writer.close()
+
+
 @pytest.mark.parametrize("concurrent_publish", [False, True])
 def test_warm_write_skips_address_planning_for_readable_chunks(monkeypatch, concurrent_publish):
     monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=MagicMock), raising=False)
