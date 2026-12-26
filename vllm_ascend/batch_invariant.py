@@ -153,6 +153,18 @@ def override_envs_for_invariance():
 _batch_invariant_LIB = None
 
 
+def _register_dsa_backend():
+    from vllm_ascend.device.device_config import get_ascend_device_type
+    from vllm_ascend.device.hardware import AscendDeviceType
+
+    if get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3):
+        return
+    from vllm_ascend.ops.triton.batch_invariant import dsa
+
+    dsa.register(torch_npu, "npu_lightning_indexer", dsa.npu_lightning_indexer)
+    dsa.register(torch.ops._C_ascend, "npu_sparse_flash_attention", dsa.npu_sparse_flash_attention)
+
+
 def enable_batch_invariant_mode():
     global _batch_invariant_LIB
     _batch_invariant_LIB = torch.library.Library("aten", "IMPL")
@@ -167,6 +179,7 @@ def enable_batch_invariant_mode():
 
     # Register operators only implemented in triton.
     if HAS_TRITON:
+        _register_dsa_backend()
         _batch_invariant_LIB.impl("aten::addmm", addmm_batch_invariant, "NPU")
         _batch_invariant_LIB.impl("aten::bmm", bmm_batch_invariant, "NPU")
         _batch_invariant_LIB.impl("aten::mean.dim", mean_batch_invariant, "NPU")
