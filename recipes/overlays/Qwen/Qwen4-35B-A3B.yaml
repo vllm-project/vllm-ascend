@@ -630,7 +630,8 @@ variants:
     # (same parameter set). No supported_hardware restriction: universal weights are
     # selectable on every hardware; the measured overrides are scoped to ascend_910b
     # via the exact hardware key. W4A8-specific args (--quantization ascend and
-    # --engram-config) do not apply to BF16.
+    # --engram-config) do not apply to BF16. BF16 weights and KV cache are
+    # unquantized, so unlike the W4A8 lane, --max-model-len is capped at 262144.
     tp:
       ascend_910b: 2
     hardware_overrides:

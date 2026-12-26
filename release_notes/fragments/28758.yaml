@@ -1,0 +1,9 @@
+pr: 28758
+entries:
+  - category: bugfix
+    model: Qwen4-35B-A3B
+    hardware: [A2]
+    text: >-
+      The Qwen4-35B-A3B BF16 variant on Ascend 910B no longer fails startup
+      during memory profiling: it now serves with `--max-model-len` capped at
+      262144 instead of 1048576.
