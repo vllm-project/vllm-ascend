@@ -2106,7 +2106,27 @@ class TestMemcacheBackendMethods(unittest.TestCase):
             backend._store_initialized = True
             backend._pending_buffers = None
             backend._checked_buffer_sizes = {}
+            backend._device_regions = {}
+            backend._released_regions = set()
             return backend
+
+    def test_memcache_kv_sleep_retries_only_pending_regions(self):
+        b = self._make_backend()
+        b.store.register_buffer.return_value = 0
+        b.register_buffer([BufferDescriptor(address=p, size_bytes=20) for p in (100, 200)])
+        b.store.unregister_buffer.side_effect = [0, -7, 0]
+        with self.assertRaisesRegex(RuntimeError, "unregister_buffer"):
+            b.unregister_kv_caches()
+        b.unregister_kv_caches()
+        b.unregister_kv_caches()
+        self.assertEqual(b.store.unregister_buffer.call_args_list, [call(100, 20), call(200, 20), call(200, 20)])
+        b.store.register_buffer.reset_mock()
+        b.store.register_buffer.side_effect = [0, -8, 0]
+        with self.assertRaisesRegex(RuntimeError, "register_buffer"):
+            b.restore_kv_caches()
+        b.restore_kv_caches()
+        b.restore_kv_caches()
+        self.assertEqual(b.store.register_buffer.call_args_list, [call(100, 20), call(200, 20), call(200, 20)])
 
     def test_load_uses_only_sdk_key_info(self):
         b = self._make_backend()

@@ -293,6 +293,8 @@ def memcache_backend() -> MemcacheBackend:
     backend._lazy_init = False
     backend._pending_buffers = None
     backend._checked_buffer_sizes = {}
+    backend._device_regions = {}
+    backend._released_regions = set()
     return backend
 
 
@@ -925,6 +927,22 @@ def test_memcache_lazy_initialization_uses_first_protocol_for_regular_store(monk
         assert backend.store is setup_store.return_value
 
 
+@pytest.mark.parametrize("host_first", [True, False])
+def test_memcache_sleep_cycles_only_device_buffers_in_mixed_batch(memcache_backend, host_first):
+    backend = memcache_backend
+    backend.store.register_buffer.return_value = 0
+    backend.store.unregister_buffer.return_value = 0
+    host = BufferDescriptor(address=100, size_bytes=10, memory_location=MemoryLocation.HOST)
+    device = BufferDescriptor(address=200, size_bytes=20)
+    backend.register_buffer([host, device] if host_first else [device, host])
+    backend.store.register_buffer.reset_mock()
+
+    backend.unregister_kv_caches()
+    backend.store.unregister_buffer.assert_called_once_with(200, 20)
+    backend.restore_kv_caches()
+    backend.store.register_buffer.assert_called_once_with(200, 20)
+
+
 def test_memcache_hisparse_registration_rolls_back_on_sdk_error(memcache_backend):
     backend = memcache_backend
     backend.store.register_buffer.side_effect = [0, -7, 0]
@@ -991,6 +1009,9 @@ def test_memcache_hisparse_rollback_keeps_earlier_registration_and_allows_retry(
             ]
         )
     backend.store.unregister_buffer.assert_called_once_with(200, 20)
+    backend.store.unregister_buffer.reset_mock()
+    backend.unregister_kv_caches()
+    backend.store.unregister_buffer.assert_not_called()
     backend.register_buffer(
         [
             BufferDescriptor(address=100, size_bytes=10, memory_location=MemoryLocation.HOST),
