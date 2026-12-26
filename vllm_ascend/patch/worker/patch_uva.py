@@ -27,7 +27,7 @@ import vllm.v1.worker.gpu.buffer_utils
 from vllm.logger import logger
 from vllm.utils.torch_utils import async_tensor_h2d
 
-from vllm_ascend import envs
+from vllm_ascend.ascend_config import is_pageable_uva_staging_enabled
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -167,8 +167,7 @@ class UvaBufferWrapper:
     """
 
     def __init__(self, size: int | Sequence[int], dtype: torch.dtype):
-        # Eager prefill can use explicit copies from pageable host memory.
-        self._pin_memory = not envs.GLM54_PD_PAGEABLE_STAGING
+        self._pin_memory = not is_pageable_uva_staging_enabled()
         self._cpu: torch.Tensor = torch.zeros(size, dtype=dtype, device="cpu", pin_memory=self._pin_memory)
         self._np: np.ndarray = self._cpu.numpy()
         self._modified_indices: set[int] = set()

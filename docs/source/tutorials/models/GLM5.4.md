@@ -418,7 +418,6 @@ if __name__ == "__main__":
         export PYTHONUNBUFFERED=1
         export VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=1800
         export QLI_V2_S1_FP32_QK=1
-        export GLM54_PD_PAGEABLE_STAGING=1
 
         export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics
         mkdir -p "$PROMETHEUS_MULTIPROC_DIR"
@@ -502,6 +501,7 @@ if __name__ == "__main__":
             }
           }' \
           --additional-config '{
+            "use_pageable_uva_staging": true,
             "ascend_fusion_config": {
               "fusion_ops_two_bank_mla": false,
               "fusion_ops_catlass_qsfa": true,
@@ -569,7 +569,6 @@ if __name__ == "__main__":
         export PYTHONUNBUFFERED=1
         export VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=1800
         export QLI_V2_S1_FP32_QK=1
-        export GLM54_PD_PAGEABLE_STAGING=1
 
         export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics
         mkdir -p "$PROMETHEUS_MULTIPROC_DIR"
@@ -654,6 +653,7 @@ if __name__ == "__main__":
             }
           }' \
           --additional-config '{
+            "use_pageable_uva_staging": true,
             "ascend_fusion_config": {
               "fusion_ops_two_bank_mla": false,
               "fusion_ops_catlass_qsfa": true,
@@ -750,7 +750,6 @@ if __name__ == "__main__":
         export PYTHONUNBUFFERED=1
         export VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=1800
         export QLI_V2_S1_FP32_QK=1
-        export GLM54_PD_PAGEABLE_STAGING=1
 
         ulimit -l unlimited
         read -r nr_hugepages < /proc/sys/vm/nr_hugepages
@@ -827,6 +826,7 @@ if __name__ == "__main__":
             "hisparse_config": {"eager_host_mirror": true}
           }' \
           --additional-config '{
+            "use_pageable_uva_staging": true,
             "ascend_fusion_config": {
               "fusion_ops_two_bank_mla": false,
               "fusion_ops_catlass_qsfa": true,
@@ -928,7 +928,6 @@ if __name__ == "__main__":
         export PYTHONUNBUFFERED=1
         export VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=1800
         export QLI_V2_S1_FP32_QK=1
-        export GLM54_PD_PAGEABLE_STAGING=1
 
         ulimit -l unlimited
         read -r nr_hugepages < /proc/sys/vm/nr_hugepages
@@ -1005,6 +1004,7 @@ if __name__ == "__main__":
             "hisparse_config": {"eager_host_mirror": true}
           }' \
           --additional-config '{
+            "use_pageable_uva_staging": true,
             "ascend_fusion_config": {
               "fusion_ops_two_bank_mla": false,
               "fusion_ops_catlass_qsfa": true,
@@ -1237,7 +1237,6 @@ if __name__ == "__main__":
         export VLLM_ENGINE_READY_TIMEOUT_S=1800
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=4200
         export ASCEND_ENABLE_USE_FABRIC_MEM=1
-        export GLM54_PD_PAGEABLE_STAGING=1
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True,pin_memory_expandable_segments:True
         export USE_LIBUV=0
         export OMP_NUM_THREADS=1
@@ -1291,7 +1290,7 @@ if __name__ == "__main__":
           --mm-encoder-tp-mode data \
           --allowed-local-media-path "<LOCAL_MEDIA_DIR>" \
           --speculative-config '{"num_speculative_tokens":1,"method":"mtp","enforce_eager":true,"quantization":"ascend"}' \
-          --additional-config '{"enable_fused_mc2":2}' \
+          --additional-config '{"use_pageable_uva_staging":true,"enable_fused_mc2":2}' \
           --kv-transfer-config '{
             "kv_connector": "MultiConnector",
             "kv_role": "kv_producer",
@@ -1365,7 +1364,6 @@ if __name__ == "__main__":
         export VLLM_ENGINE_READY_TIMEOUT_S=1800
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=4200
         export ASCEND_ENABLE_USE_FABRIC_MEM=1
-        export GLM54_PD_PAGEABLE_STAGING=1
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True,pin_memory_expandable_segments:True
         export USE_LIBUV=0
         export OMP_NUM_THREADS=1
@@ -1419,7 +1417,7 @@ if __name__ == "__main__":
           --mm-encoder-tp-mode data \
           --allowed-local-media-path "<LOCAL_MEDIA_DIR>" \
           --speculative-config '{"num_speculative_tokens":1,"method":"mtp","enforce_eager":true,"quantization":"ascend"}' \
-          --additional-config '{"enable_fused_mc2":2}' \
+          --additional-config '{"use_pageable_uva_staging":true,"enable_fused_mc2":2}' \
           --kv-transfer-config '{
             "kv_connector": "MultiConnector",
             "kv_role": "kv_producer",
@@ -1493,7 +1491,6 @@ if __name__ == "__main__":
         export VLLM_ENGINE_READY_TIMEOUT_S=1800
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=4200
         export ASCEND_ENABLE_USE_FABRIC_MEM=1
-        export GLM54_PD_PAGEABLE_STAGING=1
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True,pin_memory_expandable_segments:True
         export MF_CONFIG_STORE_HEARTBEAT_TIMEOUT_S=180
         export VLLM_ASCEND_HISPARSE_QSMLA_LOGICAL_INDICES=1
@@ -1550,7 +1547,7 @@ if __name__ == "__main__":
           --per-request-spec-decode-metrics detailed \
           --speculative-config '{"num_speculative_tokens":5,"method":"mtp","enforce_eager":false,"quantization":"ascend"}' \
           --attention-config '{"indexer_kv_dtype":"int8","hisparse_config":{"device_buffer_size":14336,"eager_host_mirror":true}}' \
-          --additional-config '{"scheduler_config":{"recompute_scheduler_enable":true},"finegrained_tp_config":{"lmhead_tensor_parallel_size":8},"enable_fused_mc2":0,"multistream_overlap_shared_expert":true}' \
+          --additional-config '{"use_pageable_uva_staging":true,"scheduler_config":{"recompute_scheduler_enable":true},"finegrained_tp_config":{"lmhead_tensor_parallel_size":8},"enable_fused_mc2":0,"multistream_overlap_shared_expert":true}' \
           --kv-transfer-config '{
             "kv_connector": "MultiConnector",
             "kv_role": "kv_consumer",
@@ -1620,7 +1617,6 @@ if __name__ == "__main__":
         export VLLM_ENGINE_READY_TIMEOUT_S=1800
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=4200
         export ASCEND_ENABLE_USE_FABRIC_MEM=1
-        export GLM54_PD_PAGEABLE_STAGING=1
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True,pin_memory_expandable_segments:True
         export MF_CONFIG_STORE_HEARTBEAT_TIMEOUT_S=180
         export VLLM_ASCEND_HISPARSE_QSMLA_LOGICAL_INDICES=1
@@ -1677,7 +1673,7 @@ if __name__ == "__main__":
           --per-request-spec-decode-metrics detailed \
           --speculative-config '{"num_speculative_tokens":5,"method":"mtp","enforce_eager":false,"quantization":"ascend"}' \
           --attention-config '{"indexer_kv_dtype":"int8","hisparse_config":{"device_buffer_size":14336,"eager_host_mirror":true}}' \
-          --additional-config '{"scheduler_config":{"recompute_scheduler_enable":true},"finegrained_tp_config":{"lmhead_tensor_parallel_size":8},"enable_fused_mc2":0,"multistream_overlap_shared_expert":true}' \
+          --additional-config '{"use_pageable_uva_staging":true,"scheduler_config":{"recompute_scheduler_enable":true},"finegrained_tp_config":{"lmhead_tensor_parallel_size":8},"enable_fused_mc2":0,"multistream_overlap_shared_expert":true}' \
           --kv-transfer-config '{
             "kv_connector": "MultiConnector",
             "kv_role": "kv_consumer",
@@ -1885,7 +1881,6 @@ if __name__ == "__main__":
         export PYTHONHASHSEED=0
         export ACL_OP_INIT_MODE=1
         export ASCEND_ENABLE_USE_FABRIC_MEM=1
-        export GLM54_PD_PAGEABLE_STAGING=1
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True,pin_memory_expandable_segments:True
         export VLLM_ENGINE_READY_TIMEOUT_S=1800
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=4200
@@ -1929,7 +1924,7 @@ if __name__ == "__main__":
           --mm-encoder-tp-mode data \
           --enforce-eager \
           --reasoning-parser glm47 \
-          --additional-config '{"enable_fused_mc2":0}' \
+          --additional-config '{"use_pageable_uva_staging":true,"enable_fused_mc2":0}' \
           --speculative-config '{"num_speculative_tokens":1,"method":"mtp","enforce_eager":true,"quantization":"ascend"}' \
           --kv-transfer-config '{
             "kv_connector": "MultiConnector",
@@ -1996,7 +1991,6 @@ if __name__ == "__main__":
         export PYTHONHASHSEED=0
         export ACL_OP_INIT_MODE=1
         export ASCEND_ENABLE_USE_FABRIC_MEM=1
-        export GLM54_PD_PAGEABLE_STAGING=1
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True,pin_memory_expandable_segments:True
         export VLLM_ENGINE_READY_TIMEOUT_S=1800
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=4200
@@ -2040,7 +2034,7 @@ if __name__ == "__main__":
           --mm-encoder-tp-mode data \
           --enforce-eager \
           --reasoning-parser glm47 \
-          --additional-config '{"enable_fused_mc2":0}' \
+          --additional-config '{"use_pageable_uva_staging":true,"enable_fused_mc2":0}' \
           --speculative-config '{"num_speculative_tokens":1,"method":"mtp","enforce_eager":true,"quantization":"ascend"}' \
           --kv-transfer-config '{
             "kv_connector": "MultiConnector",
@@ -2107,7 +2101,6 @@ if __name__ == "__main__":
         export PYTHONHASHSEED=0
         export ACL_OP_INIT_MODE=1
         export ASCEND_ENABLE_USE_FABRIC_MEM=1
-        export GLM54_PD_PAGEABLE_STAGING=1
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True,pin_memory_expandable_segments:True
         export VLLM_ENGINE_READY_TIMEOUT_S=1800
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=4200
@@ -2151,7 +2144,7 @@ if __name__ == "__main__":
           --mm-encoder-tp-mode data \
           --enforce-eager \
           --reasoning-parser glm47 \
-          --additional-config '{"enable_fused_mc2":0}' \
+          --additional-config '{"use_pageable_uva_staging":true,"enable_fused_mc2":0}' \
           --speculative-config '{"num_speculative_tokens":1,"method":"mtp","enforce_eager":true,"quantization":"ascend"}' \
           --kv-transfer-config '{
             "kv_connector": "MultiConnector",
@@ -2218,7 +2211,6 @@ if __name__ == "__main__":
         export PYTHONHASHSEED=0
         export ACL_OP_INIT_MODE=1
         export ASCEND_ENABLE_USE_FABRIC_MEM=1
-        export GLM54_PD_PAGEABLE_STAGING=1
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True,pin_memory_expandable_segments:True
         export VLLM_ENGINE_READY_TIMEOUT_S=1800
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=4200
@@ -2262,7 +2254,7 @@ if __name__ == "__main__":
           --mm-encoder-tp-mode data \
           --enforce-eager \
           --reasoning-parser glm47 \
-          --additional-config '{"enable_fused_mc2":0}' \
+          --additional-config '{"use_pageable_uva_staging":true,"enable_fused_mc2":0}' \
           --speculative-config '{"num_speculative_tokens":1,"method":"mtp","enforce_eager":true,"quantization":"ascend"}' \
           --kv-transfer-config '{
             "kv_connector": "MultiConnector",

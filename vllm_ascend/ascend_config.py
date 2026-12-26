@@ -768,6 +768,7 @@ class AscendConfig:
         {
             "refresh": false,
             "enable_cpu_binding": true,
+            "use_pageable_uva_staging": false,
             "multistream_dsv4_dsa_overlap": true,
             "multistream_engram_overlap": true,
             "enable_prefill_mc2": false,
@@ -898,6 +899,7 @@ class AscendConfig:
 
     # ---- user-input switches: bool/int/list/str, auto type validation ----
     enable_cpu_binding: bool = True
+    use_pageable_uva_staging: bool = False
     shared_engram: SharedEngramConfig | EngramOffloadConfig | None = None
     multistream_dsv4_dsa_overlap: bool = True
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;
@@ -2516,6 +2518,11 @@ def clear_ascend_config():
     from vllm_ascend.utils import clear_enable_sp
 
     clear_enable_sp()
+
+
+def is_pageable_uva_staging_enabled() -> bool:
+    """Standalone buffers created before worker initialization keep pinned staging."""
+    return _ASCEND_CONFIG is not None and _ASCEND_CONFIG.use_pageable_uva_staging
 
 
 def get_ascend_config():

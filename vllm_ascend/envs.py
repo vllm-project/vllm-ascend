@@ -49,9 +49,6 @@ def _bool_env(name: str, default: bool) -> bool:
 
 
 env_variables: dict[str, Callable[[], Any]] = {
-    # GLM-5.4 eager prefill recipes set this to 1 for pageable host staging.
-    # 0 (default) keeps pinned buffers. This process-wide switch is not sensitive.
-    "GLM54_PD_PAGEABLE_STAGING": lambda: os.getenv("GLM54_PD_PAGEABLE_STAGING") == "1",
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
     # means all number of CPU cores will be used.
