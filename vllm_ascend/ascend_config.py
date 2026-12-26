@@ -908,6 +908,7 @@ class AscendConfig:
             get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.FP8_OPTIMIZED
         )
     )
+    enable_compact_topk_topp: bool = False
     enable_prefill_mc2: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
@@ -1013,6 +1014,10 @@ class AscendConfig:
 
     @model_validator(mode="after")
     def _validate_user_inputs(self):
+        if self.enable_compact_topk_topp and not get_current_hardware_profile().supports(
+            HardwareCapability.COMPACT_TOP_K_TOP_P
+        ):
+            raise ValueError("enable_compact_topk_topp requires A3")
         if self.force_eplb_peak_to_mean > 1.0 and not self.enable_force_eplb:
             raise ValueError("force_eplb_peak_to_mean > 1 requires enable_force_eplb=true")
         if self.weight_nz_mode not in (0, 1, 2):
@@ -2290,6 +2295,11 @@ _INIT_VLLM_CONFIG: Any = None
 # Marks synchronous draft construction/loading for validation and config publication.
 # Nested scopes restore their caller's marker, including on failure.
 _DRAFT_CONFIG_CONTEXT: ContextVar[bool] = ContextVar("ascend_draft_config", default=False)
+
+
+def is_compact_topk_topp_enabled() -> bool:
+    # The sampler override can also be called outside an initialized worker.
+    return _ASCEND_CONFIG is not None and _ASCEND_CONFIG.enable_compact_topk_topp
 
 
 def is_draft_config_context() -> bool:

@@ -208,6 +208,8 @@ class HardwareCapability(Enum):
     # communication, returning the SP token shard.
     MM_REDUCE_SCATTER_BF16 = auto()
     NPUGRAPH_EX = auto()
+    # Filter compact FP32 candidates with ordered full-vocabulary recovery.
+    COMPACT_TOP_K_TOP_P = auto()
     # Use ``torch_npu.npu_top_k_top_p`` for sampling instead of pytorch fallback.
     NPU_TOP_K_TOP_P = auto()
     # Allow shared paged-attention decode when graph mode, shape, and model checks pass.
@@ -519,6 +521,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             native_weight_formats=_INT4_WEIGHT_FORMATS,
             capabilities=_A3_CAPABILITIES
             | {
+                HardwareCapability.COMPACT_TOP_K_TOP_P,
                 HardwareCapability.KIMI_DECODE_FUSED_OPS,
                 HardwareCapability.CANN_MEGAMOE,
                 HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,

@@ -153,3 +153,35 @@ def test_top_k_top_p_capability_dispatch(device_type, monkeypatch):
     else:
         fake_npu.assert_called_once()
         fake_pytorch.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["mixed", "tied_tiles", "masked", "large_k", "zero_k", "all_masked"])
+def test_compact_topk_topp_cutoff(monkeypatch, case):
+    # More than 32 tiles, with the largest values scattered across the vocabulary.
+    logits = torch.randperm(2048, generator=torch.Generator().manual_seed(7)).float().repeat(2, 1) / 128
+    k = torch.tensor([1, 32], dtype=torch.int32)
+    p = torch.tensor([0.6, 0.95])
+    if case == "tied_tiles":
+        logits[1, ::32] = 20
+    elif case == "masked":
+        logits[:, 1::2] = -torch.inf
+    elif case == "large_k":
+        k[1] = logits.size(1)
+    elif case == "zero_k":
+        k[1] = 0
+    elif case == "all_masked":
+        logits[0] = -torch.inf
+
+    def reference(x, k, p):
+        assert (k > 0).all() and (k <= x.shape[1]).all()
+        return topk_topp_impl_module.apply_top_k_top_p_pytorch(x.clone(), k=k, p=p)
+
+    monkeypatch.setattr(topk_topp_impl_module.torch_npu, "npu_top_k_top_p", reference)
+    original = logits.clone()
+    out, retry = topk_topp_impl_module._compact_top_k_top_p(logits, k, p)
+    assert torch.equal(original, logits)
+    if case in ("mixed", "masked"):
+        assert not retry
+        assert torch.equal(out, reference(logits, k, p))
+    else:
+        assert retry
