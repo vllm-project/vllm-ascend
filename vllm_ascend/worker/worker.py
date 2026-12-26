@@ -603,7 +603,7 @@ class NPUWorker(GPUWorker):
 
         torch.npu.set_device(device)
 
-        if get_current_hardware_profile().supports(HardwareCapability.FLASHINFER_MEGA_GDN_PREFILL):
+        if get_current_hardware_profile().supports(HardwareCapability.FLASHINFER_MEGA_GDN):
             from vllm_ascend.ops.mega_gdn_prefill_aot import preload_mega_gdn_prefill_package
 
             if preload_mega_gdn_prefill_package(self.vllm_config):
