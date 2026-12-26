@@ -180,6 +180,9 @@ runner_mapping:
     default: a5-1
   tests/e2e/pull_request/one_card/test_qwen4_resident_fp8_ple\.py$:
     default: a5-1
+  # Packed MXFP4 expert GMM requires Ascend 950.
+  tests/e2e/pull_request/one_card/test_mistral5_mxfp4_expert_gmm\.py$:
+    default: a5-1
   # Mistral Large 4 targets Ascend 950 for both single-device and TP2 inference.
   tests/e2e/pull_request/one_card/test_mistral_large4\.py$:
     default: a5-1

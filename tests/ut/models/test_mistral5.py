@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from vllm import ModelRegistry
 from vllm.config import CacheConfig, CompilationConfig, CompilationMode, CUDAGraphMode, ParallelConfig
 
+from vllm_ascend.ascend_config import AscendConfig
 from vllm_ascend.models.mistral5.config import Mistral5NanoConfig
 from vllm_ascend.models.mistral5.gdp_metadata import NanoGDPMetadataBuilder
 from vllm_ascend.models.mistral5.ops import (
@@ -479,21 +480,111 @@ class TestMistral5Nano(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "scale group"):
             copy_expert_shard(scales, "w2", 0, 8)
 
-    def test_expert_loader_stages_weights_first_within_host_budget(self):
+    def test_expert_weight_format_follows_ascend_config(self):
+        from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
+
+        moe = self._import_nano("moe")
+        offload = SimpleNamespace(enabled=False)
+        for config, dtype in (
+            (AscendConfig(sparse_kv_offload_config=offload), torch.bfloat16),
+            (AscendConfig(sparse_kv_offload_config=offload, enable_mxfp4_expert_gmm=True), torch.uint8),
+        ):
+            with (
+                self.subTest(dtype=dtype),
+                patch.object(moe, "get_ascend_config", return_value=config),
+                patch.object(moe, "get_tensor_model_parallel_world_size", return_value=1),
+            ):
+                experts = moe.NanoExperts(
+                    num_experts=2,
+                    hidden_size=64,
+                    intermediate_size=32,
+                    top_k=1,
+                    renormalize=True,
+                    custom_routing_function=torch.sigmoid,
+                    activation_clamped_relu2_limit=1.0,
+                )
+                self.assertEqual(experts.w1.dtype, dtype)
+                self.assertEqual(experts.w2.dtype, dtype)
+
+                with patch.object(moe, "prepare_mxfp4_gmm_weight", side_effect=lambda w: w.int()) as pack:
+                    finalize_model_weights(experts)
+                    finalize_model_weights(experts)
+                self.assertEqual(pack.call_count, 2 if config.enable_mxfp4_expert_gmm else 0)
+
+    def test_packed_experts_reject_unsupported_hardware_before_model_construction(self):
         model = self._import_nano("model")
+        config = SimpleNamespace(enable_mxfp4_expert_gmm=True)
+        vllm_config = SimpleNamespace(model_config=SimpleNamespace(hf_text_config=object()), quant_config=None)
+        with (
+            patch.object(model, "get_ascend_config", return_value=config),
+            patch.object(model, "get_current_hardware_profile") as profile,
+            patch.object(model, "NanoModel") as nano_model,
+        ):
+            profile.return_value.supports_weight_format.return_value = False
+            with self.assertRaisesRegex(NotImplementedError, "Disable enable_mxfp4_expert_gmm"):
+                model.AscendMistral5NanoForCausalLM(vllm_config=vllm_config)
+            nano_model.assert_not_called()
+
+    @staticmethod
+    def _expert_loader(experts, *, packed_mxfp4=False):
         loader = torch.nn.Module()
         loader.config = SimpleNamespace(hybrid_layer_pattern="ME")
         loader.num_moe_layers = loader.num_routed_experts = 1
         loader._packed_weights_mapper = lambda: None
+        loader.packed_mxfp4 = packed_mxfp4
+        loader._packed_experts_ready = False
         loader.model = torch.nn.Module()
         loader.model.sparse = True
         layer = torch.nn.Module()
         loader.model.layers = torch.nn.ModuleList([layer])
         layer.mlp = torch.nn.Module()
+        layer.mlp.experts = experts
+        return loader
+
+    def test_packed_loader_preserves_weights_and_scale_layout(self):
+        model = self._import_nano("model")
+        experts = torch.nn.ParameterDict()
+        entries = []
+        raw = torch.arange(512, dtype=torch.int64).byte().view(32, 16)
+        scale = torch.arange(32, dtype=torch.uint8).view(32, 1) + 100
+        # Finite boundary groups: 3 * 2**126 and 1.5 * 2**127.
+        scale[0], scale[1] = 0xFD, 0xFE
+        raw[0].fill_(0x55)
+        raw[1].fill_(0x33)
+        for p in ("w1", "w2"):
+            experts[p] = torch.nn.Parameter(torch.empty(1, 32, 16, dtype=torch.uint8), requires_grad=False)
+            experts[p + "_scale"] = torch.nn.Parameter(torch.empty(1, 1, 32, dtype=torch.uint8), requires_grad=False)
+            prefix = f"layers.1.experts.0.{p}."
+            pair = [(prefix + "weight", raw), (prefix + "weight_scale", scale)]
+            entries.extend(pair if p == "w1" else pair[::-1])
+        loader = self._expert_loader(experts, packed_mxfp4=True)
+        load = model.AscendMistral5NanoForCausalLM.load_weights
+        with (
+            patch.object(model, "get_tensor_model_parallel_rank", return_value=0),
+            patch.object(model, "get_tensor_model_parallel_world_size", return_value=1),
+        ):
+            with self.assertRaisesRegex(ValueError, "Incomplete"):
+                load(loader, entries[:-1])
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                load(loader, [entries[0], *entries])
+            with self.assertRaisesRegex(ValueError, "E8M0"):
+                name, _ = entries[1]
+                load(loader, [entries[0], (name, torch.full_like(scale, 255)), *entries[2:]])
+            with self.assertRaisesRegex(ValueError, "overflow"):
+                load(loader, [(entries[0][0], torch.full_like(raw, 0x77)), *entries[1:]])
+            load(loader, entries)
+            for p in ("w1", "w2"):
+                torch.testing.assert_close(experts[p][0], raw)
+                torch.testing.assert_close(experts[p + "_scale"][0], scale.T)
+            with self.assertRaisesRegex(NotImplementedError, "Reloading packed MXFP4"):
+                load(loader, entries)
+
+    def test_expert_loader_stages_weights_first_within_host_budget(self):
+        model = self._import_nano("model")
         experts = torch.nn.ParameterDict(
             {p: torch.nn.Parameter(torch.zeros(1, 32, 1, dtype=torch.bfloat16)) for p in ("w1", "w2")}
         )
-        layer.mlp.experts = experts
+        loader = self._expert_loader(experts)
 
         def checkpoint():
             for projection in ("w1", "w2"):

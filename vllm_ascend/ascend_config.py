@@ -898,6 +898,8 @@ class AscendConfig:
 
     # ---- user-input switches: bool/int/list/str, auto type validation ----
     enable_cpu_binding: bool = True
+    # TODO: Revisit the default once packed GMM matches BF16 throughput with automatic KV cache allocation.
+    enable_mxfp4_expert_gmm: bool = False
     shared_engram: SharedEngramConfig | EngramOffloadConfig | None = None
     multistream_dsv4_dsa_overlap: bool = True
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;

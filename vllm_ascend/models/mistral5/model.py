@@ -13,6 +13,8 @@ from vllm.models.mistral.common.layer_pattern import blocks_of_sublayers  # type
 from vllm.models.mistral.mistral5.nvidia import model as mistral5  # type: ignore[import-not-found]
 from vllm.models.mistral.mistral5.nvidia import moe  # type: ignore[import-not-found]
 
+from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardware_profile
 from vllm_ascend.utils import vllm_version_is
 
 from .attention import NanoGDP, NanoMQA
@@ -23,6 +25,8 @@ from .sparse import validate_sparse_operators
 from .wide_residual import AscendWideResidualConnection, AscendWideResidualReadout
 
 _MAX_PENDING_EXPERT_BYTES = 64 * 1024 * 1024
+# The largest E8M0 code for which the maximum FP4 magnitude (6) fits in BF16 after scaling.
+_MAX_E8M0_SCALE_CODE_FOR_BF16 = 252
 
 
 class NanoMoE(moe.MistralLatentMoE):
@@ -141,6 +145,12 @@ class NanoModel(mistral5.Mistral5Model):
 class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
     def __init__(self, *, vllm_config, prefix=""):
         nn.Module.__init__(self)
+        self.packed_mxfp4 = get_ascend_config().enable_mxfp4_expert_gmm
+        if self.packed_mxfp4 and not get_current_hardware_profile().supports_weight_format(WeightFormat.MXFP4):
+            raise NotImplementedError(
+                "Packed MXFP4 experts for Mistral 5 Nano require native MXFP4 hardware support. "
+                "Disable enable_mxfp4_expert_gmm to load the same checkpoint in BF16 on this device."
+            )
         self.config = config = vllm_config.model_config.hf_text_config
         self.quant_config = vllm_config.quant_config
         self.model = NanoModel(vllm_config, maybe_prefix(prefix, "model"))
@@ -153,6 +163,7 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
             config.vocab_size, soft_cap=getattr(config, "softmax_tanh_gating", None)
         )
         self.make_empty_intermediate_tensors = self.model.make_empty_intermediate_tensors
+        self._packed_experts_ready = False
         self._init_moe_metadata()
 
     def _init_moe_metadata(self):
@@ -179,6 +190,10 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
 @torch.no_grad()
 def load_nano_weights(module, weights, map_name, sparse, shared=()):
     """Stream the target or draft through the same TP expert loader and completeness checks."""
+    if module._packed_experts_ready:
+        raise NotImplementedError("Reloading packed MXFP4 experts requires a fresh model instance")
+    packed_mxfp4 = module.packed_mxfp4
+    check_finite = set()
     rank = get_tensor_model_parallel_rank()
     tp_size = get_tensor_model_parallel_world_size()
     loaded_experts = set()
@@ -213,6 +228,32 @@ def load_nano_weights(module, weights, map_name, sparse, shared=()):
             if key in loaded_experts or leaf not in ("weight", "weight_scale") or (previous and previous[0] == leaf):
                 raise ValueError(f"Unexpected or duplicate expert tensor {raw_name}")
             shard = copy_expert_shard(tensor, projection, rank, tp_size)
+            is_scale = leaf == "weight_scale"
+            if packed_mxfp4:
+                dest = destination + "_scale" if is_scale else destination
+                target = params[dest][index]
+                if is_scale:
+                    max_code = shard.max().item()
+                    if max_code == 0xFF:
+                        raise ValueError(f"Invalid E8M0 scale for {raw_name}")
+                    if max_code > _MAX_E8M0_SCALE_CODE_FOR_BF16:
+                        check_finite.add(key)
+                    shard = shard.T.contiguous()
+                if shard.shape != target.shape:
+                    raise ValueError(f"Unexpected packed shape for {raw_name}: {shard.shape}")
+                target.copy_(shard)
+                # Mark the projection loaded only after both checkpoint tensors arrive.
+                if previous is None:
+                    pending[key] = (leaf, shard.shape)
+                else:
+                    pending.pop(key)
+                    # Only 0xFD and 0xFE need the paired FP4 values to determine overflow.
+                    if key in check_finite:
+                        weight = params[destination][index].cpu() if is_scale else shard
+                        scale = shard.T if is_scale else params[destination + "_scale"][index].cpu().T
+                        dequantize_expert_shard(weight, scale.contiguous())  # Raises on BF16 overflow.
+                    loaded_experts.add(key)
+                continue
             target = params[destination][index]
             rows, packed_cols = shard.shape
             expanded_cols = packed_cols * (2 if leaf == "weight" else 32)
@@ -244,6 +285,8 @@ def load_nano_weights(module, weights, map_name, sparse, shared=()):
     if pending or len(loaded_experts) != expected:
         raise ValueError(f"Incomplete Nano expert checkpoint: loaded {len(loaded_experts)} of {expected} projections")
     loaded.update(name for name, _ in loaded_experts)
+    if packed_mxfp4:
+        loaded.update(name + "_scale" for name, _ in loaded_experts)
     # Pixtral consumes the inner loader's result, so the outer default loader
     # cannot detect missing parameters or a partially filled QKV/conv stack.
     loaded.update(shared)
@@ -253,4 +296,6 @@ def load_nano_weights(module, weights, map_name, sparse, shared=()):
             missing.update(f"{name}.{shard}" for shard in layer.pop_missing_shards())
     if missing:
         raise ValueError(f"Incomplete Nano text checkpoint, missing {sorted(missing)[:8]}")
+    if packed_mxfp4:
+        module._packed_experts_ready = True
     return loaded
