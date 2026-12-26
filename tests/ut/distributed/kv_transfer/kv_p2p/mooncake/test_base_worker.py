@@ -17,7 +17,10 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm_ascend.attention.attention_int8_gqa import qfa_int8_cache_spec, qfa_int8_paged_cache_views
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.core.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec, AscendSFAIndexerCacheSpec
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_scheduler, base_worker
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import (
+    MooncakeBaseConnectorScheduler,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
     MooncakeBaseConnectorWorker,
 )
@@ -1016,6 +1019,95 @@ def test_dp_workers_publish_distinct_handshake_ports(monkeypatch, independent_dp
     assert len(set(ports)) == 2
 
 
+@pytest.mark.parametrize("independent_dp", [True, False], ids=["dense", "moe"])
+@pytest.mark.parametrize(
+    ("dp_replicas", "tp_size", "pp_size", "pcp_size"),
+    [(2, 1, 1, 1), (2, 2, 1, 1), (4, 2, 2, 2)],
+)
+def test_dp_scheduler_and_worker_ports_are_disjoint(
+    monkeypatch: pytest.MonkeyPatch,
+    independent_dp: bool,
+    dp_replicas: int,
+    tp_size: int,
+    pp_size: int,
+    pcp_size: int,
+) -> None:
+    """Every DP replica's scheduler control port and worker handshake ports must be pairwise disjoint."""
+    kv_port = 6000
+    ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
+    monkeypatch.setattr(base_scheduler, "init_ascend_config", MagicMock())
+    monkeypatch.setattr(base_scheduler, "get_ascend_config", lambda: ascend_config)
+    monkeypatch.setattr(base_scheduler, "get_ip", lambda: "127.0.0.1")
+
+    ports: list[int] = []
+    for dp_index in range(dp_replicas):
+        dp_size = 1 if independent_dp else dp_replicas
+        dp_rank = 0 if independent_dp else dp_index
+        sched_config = SimpleNamespace(
+            kv_transfer_config=SimpleNamespace(
+                is_kv_consumer=False,
+                is_kv_producer=True,
+                kv_role="kv_producer",
+                kv_port=kv_port,
+            ),
+            cache_config=SimpleNamespace(block_size=16),
+            speculative_config=None,
+            parallel_config=SimpleNamespace(
+                pipeline_parallel_size=pp_size,
+                tensor_parallel_size=tp_size,
+                prefill_context_parallel_size=pcp_size,
+                decode_context_parallel_size=1,
+                data_parallel_size=dp_size,
+                data_parallel_rank=dp_rank,
+                data_parallel_index=dp_index,
+            ),
+            model_config=SimpleNamespace(hf_config=SimpleNamespace(compress_ratios=None)),
+        )
+        scheduler = MooncakeBaseConnectorScheduler(
+            sched_config,  # type: ignore[arg-type]
+            f"engine-{dp_index}",
+            SimpleNamespace(kv_cache_groups=[]),  # type: ignore[arg-type]
+        )
+        ports.append(scheduler.side_channel_port)
+
+        for pp_rank in range(pp_size):
+            for pcp_rank in range(pcp_size):
+                for tp_rank in range(tp_size):
+                    patch_worker_runtime(monkeypatch, pcp_size=pcp_size, tp_rank=tp_rank)
+                    monkeypatch.setattr(
+                        base_worker,
+                        "get_pp_group",
+                        MagicMock(return_value=SimpleNamespace(rank_in_group=pp_rank)),
+                    )
+                    monkeypatch.setattr(
+                        base_worker,
+                        "get_pcp_group",
+                        MagicMock(return_value=SimpleNamespace(rank_in_group=pcp_rank, world_size=pcp_size)),
+                    )
+                    worker_config = make_worker_config(
+                        is_consumer=False,
+                        is_producer=True,
+                        local_dp_rank=dp_rank,
+                    )
+                    worker_config.parallel_config.tensor_parallel_size = tp_size
+                    worker_config.parallel_config.pipeline_parallel_size = pp_size
+                    worker_config.parallel_config.data_parallel_size_local = dp_size
+                    worker_config.parallel_config.data_parallel_rank = dp_rank
+                    worker_config.parallel_config.data_parallel_index = dp_index
+                    worker = MooncakeBaseConnectorWorker(
+                        worker_config,  # type: ignore[arg-type]
+                        f"engine-{dp_index}",
+                        SimpleNamespace(num_blocks=1),  # type: ignore[arg-type]
+                    )
+                    ports.append(worker.handshake_port)
+
+    expected_total = dp_replicas * (tp_size * pp_size * pcp_size + 1)
+    assert len(ports) == expected_total
+    assert len(set(ports)) == expected_total
+    assert min(ports) == kv_port
+    assert max(ports) == kv_port + expected_total - 1
+
+
 @pytest.mark.parametrize("tp", [2, 4])
 def test_indexer_cp_keeps_connector_dcp_rank_and_size_ordinary(monkeypatch, tp):
     patch_worker_runtime(monkeypatch, tp_rank=tp - 1)
@@ -1056,8 +1148,8 @@ def test_base_worker_initializes_parallel_ranks_and_handshake_port(
     assert worker.dcp_size == 2
     assert worker.max_device_id == 24
     assert worker.side_channel_host == "10.0.0.2"
-    assert worker.side_channel_port == 6016
-    assert worker.handshake_port == 6023
+    assert worker.side_channel_port == 6018
+    assert worker.handshake_port == 6025
     assert worker.te_rpc_port == 9000
     assert worker.xfer_handshake_metadata is None
     assert worker.xfer_stats.is_empty()
@@ -1100,8 +1192,8 @@ def test_base_worker_accepts_producer_pcp(monkeypatch: pytest.MonkeyPatch) -> No
 
     assert worker.pcp_size == 2
     assert worker.max_device_id == 48
-    assert worker.side_channel_port == 6032
-    assert worker.handshake_port == 6042
+    assert worker.side_channel_port == 6034
+    assert worker.handshake_port == 6044
 
 
 def test_base_worker_stats_are_returned_and_reset() -> None:
