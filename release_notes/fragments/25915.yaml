@@ -1,0 +1,9 @@
+pr: 25915
+entries:
+  - category: performance
+    text: >-
+      On a single Ascend 910B3 or 910_9382, the V2 sampler now resolves Top-K ties
+      on the NPU without waiting for the host. With custom operators and
+      `FULL_DECODE_ONLY`, Moon runs automatically for models with a 248,320-token
+      vocabulary such as Qwen3.5-2B. Batches of up to 128 rows qualify when every
+      request sets `top_k` to 1–128, with or without `top_p`.

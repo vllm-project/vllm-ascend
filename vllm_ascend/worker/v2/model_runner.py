@@ -1388,6 +1388,10 @@ class NPUModelRunner(GPUModelRunner):
         compute_logits the same row count — pad up to ``_lmhead_tp_max_num_logits()``
         and trim back; prompt_logprobs stays unsupported (same as V1)."""
         if not lmhead_tp_enable():
+            route = getattr(self, "_moon_route", None)
+            if route is not None and grammar_output is None:
+                with route.scope(self.sampler, input_batch):
+                    return super().sample(hidden_states, input_batch, grammar_output)
             return super().sample(hidden_states, input_batch, grammar_output)
 
         num_logits = input_batch.logits_indices.shape[0]

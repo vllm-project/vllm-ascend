@@ -17,6 +17,8 @@
 
 from __future__ import annotations
 
+import torch
+
 
 def calculate_acceptance_per_pos(
     metrics: list,
@@ -35,3 +37,13 @@ def calculate_acceptance_per_pos(
             for pos in range(len(metric.values)):  # type: ignore[attr-defined]
                 accepted_per_pos[pos] += metric.values[pos]  # type: ignore[attr-defined]
     return [a / num_drafts for a in accepted_per_pos]
+
+
+def fp32_boundary_inputs(background: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build the rounding-sensitive shortlist from #25107 with per-row K and P."""
+    scores = [0.0, -0.9523125290870667, -2.618126630783081, *range(-30, -47, -1)]
+    logits = torch.full((4, 248320), background, dtype=torch.float32)
+    logits[:, :20] = torch.tensor(scores, dtype=torch.float32)
+    k = torch.tensor([20, 20, 20, 2], dtype=torch.int32, device="npu")
+    p = torch.tensor([0.9499, 0.95, 0.9501, 0.9501], dtype=torch.float32, device="npu")
+    return logits, k, p

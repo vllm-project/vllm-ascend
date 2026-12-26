@@ -391,6 +391,14 @@ class HardwareProfile:
 
         return capability in self.capabilities
 
+    def supports_moon_sampling(self, device_name: str) -> bool:
+        """Limit automatic Moon dispatch to validated wheel and runtime pairs."""
+        chip = device_name.removeprefix("Ascend")
+        return (self._device_type, chip) in (
+            (AscendDeviceType.A2, "910B3"),
+            (AscendDeviceType.A3, "910_9382"),
+        )
+
     def supports_weight_format(self, weight_format: WeightFormat) -> bool:
         """Return whether this hardware family can execute ``weight_format``."""
 

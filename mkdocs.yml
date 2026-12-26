@@ -350,6 +350,7 @@ nav:
         - user_guide/feature_guide/context_parallel.md
         - user_guide/feature_guide/sequence_parallelism.md
         - user_guide/feature_guide/batch_invariance.md
+        - user_guide/feature_guide/moon_sampling.md
         - user_guide/feature_guide/lmcache_deployment.md
         - user_guide/feature_guide/pipeline_parallel.md
         - user_guide/feature_guide/flash_attention.md
