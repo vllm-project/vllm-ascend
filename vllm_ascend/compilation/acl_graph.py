@@ -18,7 +18,7 @@ from vllm.logger import logger
 from vllm.platforms import current_platform
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.ascend_forward_context import get_draft_phase
 
 from ..utils import super_kernel_scope, weak_ref_tensors
 from .updatable_graph import (
@@ -271,7 +271,7 @@ class ACLGraphWrapper:
         # we do not need to synchronize.
         # When enable_enpu is on, model_runner orders update vs replay; skip here.
         # When FULL + EAGLE draft (merge path), replay does not need this barrier.
-        is_draft_eagle = _EXTRA_CTX.is_draft_model and self.use_eagle
+        is_draft_eagle = get_draft_phase() is not None and self.use_eagle
         need_sync = self.runtime_mode == CUDAGraphMode.FULL and not is_draft_eagle
         if not self.enable_enpu and need_sync:
             torch.npu.current_stream().synchronize()
@@ -288,7 +288,7 @@ class ACLGraphWrapper:
         graph: UpdatableGraph,
     ):
         assert self.update_stream is not None
-        if _EXTRA_CTX.is_draft_model:
+        if get_draft_phase() is not None:
             resolved_tasks = graph.resolve_tasks(SharedSource(self.draft_model_metadata))
         else:
             resolved_tasks = graph.resolve_tasks(ContextSource(forward_context.attn_metadata))

@@ -26,6 +26,24 @@ from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph import (
 )
 
 
+@pytest.mark.parametrize("prefill,expected", [(True, afc.DraftPhase.PREFILL), (False, afc.DraftPhase.DECODE)])
+def test_capture_scopes_draft_phase_on_failure(monkeypatch, prefill, expected):
+    class FailingModel(torch.nn.Module):
+        def forward(self):
+            assert afc.get_draft_phase() is expected
+            raise RuntimeError("capture failed")
+
+    model = FailingModel()
+    speculator = SimpleNamespace(model=model)
+    monkeypatch.setattr(aclgraph_utils, "get_forward_context", lambda: SimpleNamespace())
+    monkeypatch.setattr(aclgraph_utils, "_EXTRA_CTX", SimpleNamespace())
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
+    with pytest.raises(RuntimeError, match="capture failed"), aclgraph_utils.model_capture_wrapper(speculator, prefill):
+        speculator.model()
+    assert afc.get_draft_phase() is None
+    assert speculator.model is model
+
+
 def _parent_init(
     self,
     vllm_config,

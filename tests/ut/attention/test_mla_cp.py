@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
+from vllm_ascend.ascend_forward_context import DraftPhase, draft_forward_phase
 from vllm_ascend.attention import mla_v1
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel import mla_cp
@@ -238,7 +239,7 @@ def test_mla_dcp_uses_padded_local_chunk_lengths() -> None:
 
 @patch(
     "vllm_ascend.attention.context_parallel.mla_cp._EXTRA_CTX",
-    SimpleNamespace(is_draft_model=False, is_draft_model_prefill=False, capturing=False),
+    SimpleNamespace(capturing=False),
 )
 @patch("vllm_ascend.attention.context_parallel.mla_cp.torch_npu.npu_fused_infer_attention_score_v2")
 def test_mla_dcp_mixed_cache_hit_batch_uses_decode_bsnd_metadata(mock_fia) -> None:
@@ -309,7 +310,7 @@ def test_mla_dcp_mixed_cache_hit_batch_uses_decode_bsnd_metadata(mock_fia) -> No
 
 @patch(
     "vllm_ascend.attention.context_parallel.mla_cp._EXTRA_CTX",
-    SimpleNamespace(is_draft_model=False, is_draft_model_prefill=False, capturing=False),
+    SimpleNamespace(capturing=False),
 )
 @patch("vllm_ascend.attention.context_parallel.mla_cp.torch_npu.npu_fused_infer_attention_score_v2")
 def test_mla_dcp_uses_native_global_query_heads_for_fia(mock_fia) -> None:
@@ -546,7 +547,7 @@ def test_mla_dcp_fia_v2_preserves_strided_cache_and_lse(monkeypatch, fia_v2_boun
     monkeypatch.setattr(
         mla_cp,
         "_EXTRA_CTX",
-        SimpleNamespace(capturing=capturing, is_draft_model=False, is_draft_model_prefill=False),
+        SimpleNamespace(capturing=capturing),
     )
     nope, rope = _make_page_strided_mla_cache()
     fused_query = torch.randn(2, 2, 6)
@@ -590,7 +591,7 @@ def test_mla_dcp_split_fia_v2_returns_lse(monkeypatch, fia_v2_boundary, mla_fia_
     monkeypatch.setattr(
         mla_cp,
         "_EXTRA_CTX",
-        SimpleNamespace(capturing=capturing, is_draft_model=False, is_draft_model_prefill=False),
+        SimpleNamespace(capturing=capturing),
     )
     q_nope, q_pe = torch.randn(2, 2, 4), torch.randn(2, 2, 2)
     if scope is CPKVScope.HISTORY:
@@ -661,10 +662,8 @@ def test_mla_split_selection_matches_shared_policy(use_spec_decode, is_draft, is
     metadata = SimpleNamespace(
         external_flashmla=None, causal=True, decode=SimpleNamespace(actual_seq_lengths_q=query_ends)
     )
-    with patch(
-        "vllm_ascend.attention.context_parallel.mla_cp._EXTRA_CTX",
-        SimpleNamespace(is_draft_model=is_draft, is_draft_model_prefill=is_prefill, capturing=True),
-    ):
+    phase = DraftPhase.PREFILL if is_prefill else DraftPhase.DECODE if is_draft else None
+    with draft_forward_phase(phase):
         assert impl._decode_requires_current_kv(metadata) is expected
 
 
@@ -813,7 +812,7 @@ def test_split_decode_packs_on_main_overlapping_current_attention(dcp_size, dcp_
         patch.object(
             mla_cp,
             "_EXTRA_CTX",
-            SimpleNamespace(capturing=False, is_draft_model=False, is_draft_model_prefill=False),
+            SimpleNamespace(capturing=False),
         ),
         patch.object(mla_cp, "cp_decode_comm_stream", return_value=attn),
         patch.object(torch.npu, "current_stream", return_value=main),
@@ -927,7 +926,7 @@ class TestMLADCPQReplication(unittest.TestCase):
             prefill=SimpleNamespace(cos=None, sin=None),
         )
         with (
-            patch.object(mla_cp, "_EXTRA_CTX", SimpleNamespace(is_draft_model=False, is_draft_model_prefill=False)),
+            patch.object(mla_cp, "_EXTRA_CTX", SimpleNamespace(capturing=False)),
             patch.object(mla_v1, "wait_for_kv_layer_from_connector"),
             patch.object(mla_v1, "notify_kv_cache_written"),
         ):

@@ -23,7 +23,7 @@ from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.utils.math_utils import round_up
 
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, get_draft_phase
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.fused_moe.eplb import use_allgather_eplb
 from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
@@ -216,7 +216,7 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         binding = self._expert_pool_binding
         pool = binding.dspark_expert_pool if binding is not None else None
-        if pool is not None and pool.active and (not _EXTRA_CTX.in_profile_run) and (not _EXTRA_CTX.is_draft_model):
+        if pool is not None and pool.active and (not _EXTRA_CTX.in_profile_run) and (get_draft_phase() is None):
             routed = pool.route(self, router_logits)
             if not pool.has_native_rows:
                 return routed

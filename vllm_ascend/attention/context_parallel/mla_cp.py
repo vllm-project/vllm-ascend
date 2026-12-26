@@ -23,7 +23,7 @@ from vllm_ascend.attention.mla_v1 import (
 )
 # isort: on
 
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, DraftPhase, get_draft_phase
 from vllm_ascend.attention.context_parallel.common_cp import (
     CPKVScope,
     DCPImplMixin,
@@ -469,10 +469,11 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
     def _decode_requires_current_kv(self, attn_metadata: AscendMLAMetadata) -> bool:
         if attn_metadata.external_flashmla is not None:
             return attn_metadata.external_flashmla.current is not None
+        phase = get_draft_phase()
         return use_history_current_split_decode(
             attn_metadata,
-            is_draft_model=_EXTRA_CTX.is_draft_model,
-            is_draft_model_prefill=_EXTRA_CTX.is_draft_model_prefill,
+            is_draft_model=phase is not None,
+            is_draft_model_prefill=phase is DraftPhase.PREFILL,
             use_spec_decode=self.speculative_config is not None,
         )
 

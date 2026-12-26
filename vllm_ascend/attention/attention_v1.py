@@ -42,7 +42,7 @@ from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: igno
 from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, get_draft_phase
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
@@ -812,7 +812,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
             FIAParamProvider(
                 self._layer_name,
                 self.sliding_window,
-                _EXTRA_CTX.is_draft_model,
+                get_draft_phase() is not None,
                 is_non_pa=block_table is None,
                 diffusion_causal=attn_metadata.causal if is_diffusion else None,
             ),

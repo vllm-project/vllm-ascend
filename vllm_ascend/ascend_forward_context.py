@@ -26,6 +26,28 @@ from vllm_ascend.utils import (
 )
 
 
+class DraftPhase(Enum):
+    PREFILL = "prefill"
+    DECODE = "decode"
+
+
+_DRAFT_PHASE: ContextVar[DraftPhase | None] = ContextVar("_DRAFT_PHASE", default=None)
+
+
+@contextmanager
+def draft_forward_phase(phase: DraftPhase | None):
+    """Scope the draft phase to the model call, including nested forwards."""
+    token = _DRAFT_PHASE.set(phase)
+    try:
+        yield
+    finally:
+        _DRAFT_PHASE.reset(token)
+
+
+def get_draft_phase() -> DraftPhase | None:
+    return _DRAFT_PHASE.get()
+
+
 class MoECommType(Enum):
     ALLGATHER = 0
     MC2 = 1
@@ -242,8 +264,6 @@ def set_ascend_forward_context(
         forward_context.prefetch_mlp_gate_up_proj = False
         forward_context.prefetch_mlp_down_proj = False
         forward_context.model_instance = model_instance
-        forward_context.is_draft_model = is_draft_model
-        forward_context.is_draft_model_prefill = False
 
         if num_tokens is None and attn_metadata is not None:
             num_tokens = attn_metadata.num_actual_tokens
@@ -274,10 +294,8 @@ def set_ascend_forward_context(
                 mc2_mask[:num_actual_tokens] = True
                 mc2_mask[num_actual_tokens:] = False
                 forward_context.mc2_mask = mc2_mask
-        try:
+        with draft_forward_phase(DraftPhase.DECODE if is_draft_model else None):
             yield
-        finally:
-            pass
 
 
 _mc2_tokens_capacity: int | None = None
@@ -611,8 +629,6 @@ class _ExtraForwardContextProxy:
         "padded_length",
         "num_tokens_across_dp",
         "mc2_mask",
-        "is_draft_model",
-        "is_draft_model_prefill",
         "draft_moe_quant_type",
         "prefetch_mlp_gate_up_proj",
         "prefetch_mlp_down_proj",

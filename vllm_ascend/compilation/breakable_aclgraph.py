@@ -29,7 +29,7 @@ from vllm.distributed.parallel_state import is_global_first_rank
 from vllm.forward_context import get_forward_context
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.ascend_forward_context import get_draft_phase
 
 
 class BreakableACLGraphWrapper(BreakableCUDAGraphWrapper):
@@ -90,7 +90,7 @@ class BreakableACLGraphWrapper(BreakableCUDAGraphWrapper):
         if forward_context.cudagraph_runtime_mode == CUDAGraphMode.FULL:
             # Match ACLGraphWrapper's ordering between async attention
             # parameter updates and the previous/current FULL graph replay.
-            is_draft_eagle = _EXTRA_CTX.is_draft_model and self.use_eagle
+            is_draft_eagle = get_draft_phase() is not None and self.use_eagle
             if not self.enable_enpu and not is_draft_eagle:
                 torch.npu.current_stream().synchronize()
         super()._replay(entry, args, kwargs)

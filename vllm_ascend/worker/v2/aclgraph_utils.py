@@ -40,7 +40,7 @@ from vllm.v1.worker.gpu.ubatch_utils import UBatchRunner
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, DraftPhase, draft_forward_phase
 from vllm_ascend.compilation.breakable_aclgraph import BreakableACLGraphWrapper
 from vllm_ascend.compilation.static_kernel import prepare_static_kernels
 from vllm_ascend.compilation.updatable_graph import (
@@ -235,11 +235,10 @@ class ModelWithContext(nn.Module):
     so we can inherit vllm's CudaGraphManager._capture_full_graph.
     """
 
-    def __init__(self, original_model, is_draft_model=False, is_draft_model_prefill=False, device_metadata=None):
+    def __init__(self, original_model, draft_phase: DraftPhase | None = None, device_metadata=None):
         super().__init__()
         self.original_model = original_model
-        self.is_draft_model = is_draft_model
-        self.is_draft_model_prefill = is_draft_model_prefill
+        self.draft_phase = draft_phase
         self.device_metadata = device_metadata
 
     def forward(self, *args, **kwargs):
@@ -250,15 +249,13 @@ class ModelWithContext(nn.Module):
             torch.npu.is_current_stream_capturing()
             and forward_context.cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE
         )
-        if self.is_draft_model:
-            _EXTRA_CTX.is_draft_model = True
-        if self.is_draft_model_prefill:
-            _EXTRA_CTX.is_draft_model_prefill = True
-
         try:
             if self.device_metadata is not None:
                 self.device_metadata.begin_forward()
-            return self.original_model(*args, **kwargs)
+            if self.draft_phase is None:
+                return self.original_model(*args, **kwargs)
+            with draft_forward_phase(self.draft_phase):
+                return self.original_model(*args, **kwargs)
         finally:
             # Breakable PIECEWISE records metadata events before capture.
             # run_pw_graph retires unused producers after the last segment closes.
@@ -287,7 +284,8 @@ class ModelWithContext(nn.Module):
 def model_capture_wrapper(speculator, is_draft_model_prefill):
     """Context manager to override speculator's model for speculator capturing."""
     try:
-        speculator.model = ModelWithContext(speculator.model, True, is_draft_model_prefill)
+        phase = DraftPhase.PREFILL if is_draft_model_prefill else DraftPhase.DECODE
+        speculator.model = ModelWithContext(speculator.model, phase)
         yield
     finally:
         speculator.model = speculator.model.get_original_model()

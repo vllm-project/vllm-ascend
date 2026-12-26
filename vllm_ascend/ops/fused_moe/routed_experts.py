@@ -34,6 +34,7 @@ from vllm_ascend.ascend_forward_context import (
     _EXTRA_CTX,
     MoECommType,
     bind_draft_moe_layer,
+    get_draft_phase,
     get_moe_comm_type_for_layer,
     get_mrv2_draft_routing_config,
     use_cann_megamoe,
@@ -594,7 +595,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         return (
             self.quant_type == QuantType.W4A8
             and not enable_force_load_balance
-            and not _EXTRA_CTX.is_draft_model
+            and get_draft_phase() is None
             and _EXTRA_CTX.max_tokens_across_dp > 0
             and isinstance(moe_comm_method, AllGatherCommImpl)
             and isinstance(moe_comm_method.prepare_finalize, PrepareAndFinalizeWithAllGather)
