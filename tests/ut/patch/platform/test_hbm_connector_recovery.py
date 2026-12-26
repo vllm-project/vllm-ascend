@@ -295,7 +295,7 @@ def test_failed_pull_invalidates_only_its_snapshot_without_retry(ft, refreshed):
         execute(recv, 0, 0, 0, 1, 1, 1, metadata, {0: {(0, 0): [("R", [1], [2])]}}, snapshot)
     transfer.assert_called_once()
     post_read.assert_not_called()
-    if ft and not refreshed:
+    if not refreshed:
         assert "peer" not in recv.remote_metadata
     else:
         assert recv.remote_metadata["peer"] is cached

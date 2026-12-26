@@ -131,7 +131,7 @@ def test_worker_defers_results_and_invalid_blocks_until_drain(monkeypatch, pipel
     worker._get_remote_metadata = MagicMock()
     transfers = ThreadPoolExecutor(max_workers=1)
 
-    def submit(*_args):
+    def submit(*_args, **_kwargs):
         future = transfers.submit(worker._read_transfer_bucket, "peer", [], [], [], ["request"], None)
         return {future: (0, 0, 0, {"request"})}, None
 
