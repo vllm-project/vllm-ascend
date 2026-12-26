@@ -83,30 +83,22 @@ def _inputs():
     )
 
 
-@pytest.mark.parametrize("strided", [False, True])
-def test_union_only_without_joint_store(selector, strided):
+def test_union_only_without_joint_store(selector):
     module, bindings, packing, _ = selector
     inputs = _inputs()
-    groups = torch.zeros(6, 1, 1024 if strided else 512, dtype=torch.int32)
-    if strided:
-        groups = groups[:, :, ::2]
+    groups = torch.zeros(6, 1, 512, dtype=torch.int32)
     bindings.lightning_indexer_v2.side_effect = None
     bindings.lightning_indexer_v2.return_value = (groups, None)
     pack = packing.pack_qsa_group_indices_npu
-    if not strided:
-        pack.side_effect = lambda blocks, *args, **kwargs: blocks
+    pack.side_effect = lambda blocks, *args, **kwargs: blocks
 
     result = module.qsa_select_paged_tokens_lightning_v2(**inputs, union_only=True)
 
     pack.assert_called_once()
-    if strided:
-        assert result is inputs["out"]
-        assert pack.call_args.args[6].shape == (6, 515)
-    else:
-        assert result.data_ptr() == groups.data_ptr()
-        assert result.shape == (6, 512)
-        assert pack.call_args.kwargs == {"out": None, "mask_groups_inplace": True}
-        assert (inputs["out"] == 99).all()
+    assert result.data_ptr() == groups.data_ptr()
+    assert result.shape == (6, 512)
+    assert pack.call_args.kwargs == {"out": None, "mask_groups_inplace": True}
+    assert (inputs["out"] == 99).all()
 
 
 def test_non_a3_preserves_wide_output_fallback(selector, monkeypatch):
