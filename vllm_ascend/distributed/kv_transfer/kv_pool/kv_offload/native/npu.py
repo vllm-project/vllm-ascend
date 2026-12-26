@@ -9,6 +9,7 @@ from typing import Any
 
 from typing_extensions import override
 from vllm.logger import logger
+from vllm.v1.kv_offload import base as offload_base
 from vllm.v1.kv_offload.base import CanonicalKVCaches, OffloadingManager, OffloadingWorker
 from vllm.v1.kv_offload.cpu import spec as cpu_spec
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
@@ -66,6 +67,9 @@ class NPUOffloadingSpec(_NPUWorkerMixin, _CPUOffloadingSpec):
 class NPUTieringOffloadingSpec(_NPUWorkerMixin, _TieringOffloadingSpec):
     """CPU primary tier plus vLLM secondary tiers on Ascend NPU."""
 
+    if not vllm_version_is("0.35.0"):
+        extra_config_keys = _TieringOffloadingSpec.extra_config_keys | {"pin_shared_mmap"}
+
     _manager: OffloadingManager | None
 
     def _uses_shared_region(self) -> bool:
@@ -96,9 +100,13 @@ class NPUTieringOffloadingSpec(_NPUWorkerMixin, _TieringOffloadingSpec):
                     else None
                 ),
             )
+        if not vllm_version_is("0.35.0"):
+            # Either the scheduler or a worker can map first. An unlink owner
+            # would remove the paths during construction, before peers join.
+            region_kwargs["unlink_owner"] = False
         return SharedOffloadRegion(**region_kwargs)
 
-    def get_manager(self) -> OffloadingManager:
+    def get_manager(self, offloading_parent: offload_base.OffloadingParent | None = None) -> OffloadingManager:
         # Upstream hardcodes its single-file mapping inside get_manager.
         # Reuse its managers with the same segmented region as NPU workers,
         # without changing upstream module globals or secondary-tier logic.
@@ -122,14 +130,17 @@ class NPUTieringOffloadingSpec(_NPUWorkerMixin, _TieringOffloadingSpec):
             )
             if hasattr(self, "cpu_info"):
                 primary_kwargs["info"] = self.cpu_info
+            if not vllm_version_is("0.35.0"):
+                primary_kwargs["default_retention_ttl_s"] = self.default_retention_ttl_s
             primary_tier = tiering_spec.CPUPrimaryTierOffloadingManager(**primary_kwargs)
 
             tier_context: Any = primary_tier.get_kv_memoryview()
             manager_kwargs: dict[str, Any] = dict(primary_tier=primary_tier, secondary_tiers=secondary_tiers)
-            if not vllm_version_is("0.34.0"):
+            if not vllm_version_is("0.35.0"):
                 tier_context = tiering_spec.ParentContext(lock=Lock(), kv_view=tier_context)
                 # The factory and manager share the lock for deferred CPU allocations.
                 manager_kwargs["lock"] = tier_context.lock
+                manager_kwargs["offloading_parent"] = offloading_parent
             for i, tier_config in enumerate(self.secondary_tier_configs):
                 tier = tiering_spec.SecondaryTierFactory.create_secondary_tier(tier_config, tier_context, self)
                 secondary_tiers.append(tier)

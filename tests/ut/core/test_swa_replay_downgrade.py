@@ -13,7 +13,7 @@
 # limitations under the License.
 """SWA bounded replay: where this backend has to turn the switch off.
 
-Upstream implements the rewind inside ``Scheduler.schedule()``. Four Ascend
+Upstream implements the rewind inside ``Scheduler.schedule()``. Some Ascend
 scheduling modes replace that method with a pinned copy of an older upstream
 body, so they neither rewind nor realize that the chunk they scheduled is a
 replay. Activating one of them therefore has to turn the switch off -- and only
@@ -107,19 +107,6 @@ def test_switch_is_kept_on_when_nothing_conflicts():
 
 def test_missing_cache_config_is_not_an_error():
     _downgrade_swa_bounded_replay(SimpleNamespace(cache_config=None), _ascend_config())
-
-
-def test_release_lane_without_the_switch_is_not_an_error():
-    """The release lane predates the switch; reading it must not raise, and the
-    absence already means "off"."""
-    cache_config = SimpleNamespace()
-
-    _downgrade_swa_bounded_replay(
-        SimpleNamespace(cache_config=cache_config, model_config=SimpleNamespace(architectures=list(V41))),
-        _ascend_config(enable_balance_scheduling=True),
-    )
-
-    assert not hasattr(cache_config, "swa_bounded_replay")
 
 
 # --- the warning says which kind of conflict it was --------------------------

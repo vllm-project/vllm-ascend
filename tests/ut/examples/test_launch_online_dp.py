@@ -58,6 +58,35 @@ class LauncherTests(unittest.TestCase):
         for call in calls:
             self.assertTrue(call.kwargs["start_new_session"])
 
+    def test_explicit_devices_use_local_rank_and_preserve_order(self):
+        for ids, expected in [
+            ("6,7,2,4", ["6,7", "2,4"]),
+            ("4,5,6,7,8", ["4,5", "6,7"]),
+        ]:
+            with self.subTest(ids=ids):
+                _, calls, _ = self.capture("--device-ids", ids)
+                self.assertEqual([call.args[0][4] for call in calls], expected)
+                self.assertEqual([call.args[0][7] for call in calls], ["2", "3"])
+
+    def test_explicit_devices_include_all_parallel_dimensions(self):
+        ids = ",".join(str(i) for i in range(0, 32, 2))
+        _, calls, _ = self.capture("--device-ids", ids, "--pcp-size", "2", "--pp-size", "2")
+        self.assertEqual(calls[0].args[0][4], "0,2,4,6,8,10,12,14")
+        self.assertEqual(calls[1].args[0][4], "16,18,20,22,24,26,28,30")
+
+    def test_invalid_devices_rejected_before_launch(self):
+        for ids in ("", "0,1,2", "0,1,2,1", "0,1,2,01", "0,-1,2,3", "0,1,x,3", "0,,2,3", "0,1,2,3,"):
+            with (
+                self.subTest(ids=ids),
+                mock.patch.object(launcher.sys, "argv", ["launch_online_dp.py", *self.base, "--device-ids", ids]),
+                mock.patch.object(launcher.subprocess, "Popen", side_effect=AssertionError("unexpected worker")),
+                contextlib.redirect_stderr(io.StringIO()) as stderr,
+            ):
+                with self.assertRaises(SystemExit) as caught:
+                    launcher.main()
+                self.assertEqual(caught.exception.code, 2)
+                self.assertIn("--device-ids", stderr.getvalue())
+
     def test_pcp_and_pp_individually_and_together(self):
         for sizes, tail, devices in [
             ([], ["2", "1", "1"], "2,3"),

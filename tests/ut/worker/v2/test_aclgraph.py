@@ -10,11 +10,15 @@ import pytest
 import torch
 from vllm.compilation import breakable_cudagraph
 from vllm.config.compilation import CUDAGraphMode
+from vllm.v1.worker.gpu import cudagraph_utils
+from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import TargetDependentARSpeculator
 
 from vllm_ascend import ascend_forward_context as afc
 from vllm_ascend.compilation import breakable_aclgraph
 from vllm_ascend.device.hardware_profile import MoECommPolicy
 from vllm_ascend.quantization.quant_type import QuantType
+from vllm_ascend.worker.v2 import aclgraph_utils
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph import (
     AutoRegressiveAclGraphManager,
     CudaGraphManager,
@@ -46,6 +50,84 @@ def _graph_config(pcp_size: int = 1) -> SimpleNamespace:
 
 def _query_shape(query_len):
     return {"decode_query_lens": {query_len: 8}}
+
+
+@pytest.mark.parametrize("case", ["shared", "no_pcp", "dflash", "no_graphs"])
+def test_target_capture_orders_pcp_input_reuse(case):
+    manager = aclgraph_utils.ModelAclGraphManager.__new__(aclgraph_utils.ModelAclGraphManager)
+    manager.capture_stream = None
+    capture_stream = object()
+    pcp_manager = None if case == "no_pcp" else object()
+    if case == "dflash":
+        speculator = MagicMock(spec=DFlashSpeculator)
+    else:
+        speculator = MagicMock(spec=TargetDependentARSpeculator)
+        speculator.prefill_cudagraph_manager = MagicMock(spec=SpeculatorCudaGraphManager)
+        speculator.prefill_cudagraph_manager.needs_capture.return_value = case != "no_graphs"
+    manager.model_runner = SimpleNamespace(speculator=speculator)
+
+    def capture(*args, **kwargs):
+        manager.capture_stream = capture_stream
+
+    with (
+        patch.object(aclgraph_utils.ModelCudaGraphManager, "capture", side_effect=capture),
+        patch.object(aclgraph_utils, "communicator_switch", return_value=nullcontext()),
+        patch.object(torch, "npu", create=True) as npu,
+    ):
+        manager.capture(torch.nn.Identity(), SimpleNamespace(), None, None, None, [], None, pcp_manager=pcp_manager)
+
+    wait_stream = npu.current_stream.return_value.wait_stream
+    if case == "shared":
+        wait_stream.assert_called_once_with(capture_stream)
+    else:
+        wait_stream.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("static_kernel", "npugraph_ex", "expect_prepare"),
+    [(True, False, True), (False, False, False), (True, True, False)],
+)
+def test_full_capture_static_kernel_warmup(static_kernel, npugraph_ex, expect_prepare):
+    desc = cudagraph_utils.BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=1, num_reqs=1)
+    manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
+    manager.device = torch.device("cpu")
+    manager._capture_descs = {CUDAGraphMode.FULL: [desc]}
+    manager._max_full_descs_to_capture = None
+    manager._capture_mem_samples = None
+    manager.ubatch_runner = None
+    manager.graphs = {}
+    manager.pool = None
+    manager.vllm_config = MagicMock()
+    manager.compilation_config = manager.vllm_config.compilation_config
+    manager.max_num_reqs = 1
+    config = SimpleNamespace(enable_static_kernel=static_kernel, enable_npugraph_ex=npugraph_ex)
+    warmup_forward, capture_forward = MagicMock(), MagicMock()
+    factory = MagicMock(side_effect=[warmup_forward, capture_forward])
+
+    with (
+        patch.object(
+            aclgraph_utils, "get_ascend_config", return_value=SimpleNamespace(ascend_compilation_config=config)
+        ),
+        patch.object(
+            aclgraph_utils, "prepare_static_kernels", side_effect=lambda forward, _: forward(CUDAGraphMode.NONE)
+        ) as prepare,
+        patch.object(cudagraph_utils, "graph_capture"),
+        patch.object(cudagraph_utils, "capture_pool"),
+        patch.object(cudagraph_utils, "current_stream"),
+        patch.object(cudagraph_utils, "get_offloader"),
+        patch.object(cudagraph_utils, "is_global_first_rank", return_value=False),
+        patch.object(cudagraph_utils, "compilation_counter"),
+        patch.object(torch.cuda, "graph"),
+        patch.object(torch.cuda, "CUDAGraph"),
+    ):
+        CudaGraphManager.capture(manager, factory)
+
+    if expect_prepare:
+        prepare.assert_called_once_with(warmup_forward, config)
+    else:
+        prepare.assert_not_called()
+    warmup_forward.assert_called_once_with(CUDAGraphMode.NONE)
+    capture_forward.assert_called_once_with(CUDAGraphMode.FULL)
 
 
 def _native_parent_init(self, config, device, mode, decode_query_lens, *, decode_request_sizes, **kwargs):
@@ -116,14 +198,6 @@ def test_init_draft_prefill_graph(query_len):
     with (
         patch.object(SpeculatorCudaGraphManager, "__init__", _parent_init),
         patch.object(SpeculatorCudaGraphManager, "needs_capture", return_value=True),
-        patch(
-            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.collect_sorted_captured_token_sizes",
-            return_value=[4, 8],
-        ),
-        patch(
-            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.set_draft_graph_prefill_params"
-        ) as set_prefill,
-        patch("vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.set_draft_graph_params") as set_decode,
     ):
         manager = AutoRegressiveAclGraphManager(
             _graph_config(),
@@ -132,11 +206,8 @@ def test_init_draft_prefill_graph(query_len):
             is_draft_model_prefill=True,
             **_query_shape(query_len),
         )
-    assert manager.capture_sizes == [4, 8]
     assert manager.is_draft_model_prefill is True
     assert manager.speculator is None
-    set_prefill.assert_called_once_with([4, 8])
-    set_decode.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -153,10 +224,6 @@ def test_sharded_pcp_draft_prefill_avoids_full_graphs(decode_query_len, is_prefi
     with (
         patch.object(SpeculatorCudaGraphManager, "__init__", _parent_init),
         patch.object(SpeculatorCudaGraphManager, "needs_capture", return_value=False),
-        patch(
-            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.collect_sorted_captured_token_sizes",
-            return_value=[4],
-        ),
     ):
         manager = AutoRegressiveAclGraphManager(
             _graph_config(pcp_size=2),
@@ -173,23 +240,14 @@ def test_init_draft_decode_graph():
     with (
         patch.object(SpeculatorCudaGraphManager, "__init__", _parent_init),
         patch.object(SpeculatorCudaGraphManager, "needs_capture", return_value=True),
-        patch(
-            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.collect_sorted_captured_token_sizes",
-            return_value=[4, 8],
-        ),
-        patch(
-            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.set_draft_graph_prefill_params"
-        ) as set_prefill,
-        patch("vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.set_draft_graph_params") as set_decode,
     ):
         manager = AutoRegressiveAclGraphManager(
             object(), torch.device("cpu"), CUDAGraphMode.FULL, is_draft_model_prefill=False, **_query_shape(1)
         )
     assert manager.is_draft_model_prefill is False
-    set_decode.assert_called_once_with([4, 8])
-    set_prefill.assert_not_called()
 
 
+@pytest.mark.parametrize("enable_lora", [False, True])
 @pytest.mark.parametrize(
     ("is_prefill", "query_len", "request_sizes", "draft_quant_type", "full_tokens"),
     [
@@ -201,9 +259,13 @@ def test_init_draft_decode_graph():
     ],
 )
 def test_a5_draft_full_graph_uses_descriptor_tokens(
-    monkeypatch, is_prefill, query_len, request_sizes, draft_quant_type, full_tokens
+    monkeypatch, is_prefill, query_len, request_sizes, draft_quant_type, full_tokens, enable_lora
 ):
     config = _graph_config()
+    if enable_lora:
+        config.lora_config = SimpleNamespace()
+        # All FULL descriptors can use AllGather, including mixed-quantization drafts.
+        full_tokens = {size * query_len for size in request_sizes}
     config.parallel_config.enable_expert_parallel = True
     config.parallel_config.tensor_parallel_size = 1
     config.parallel_config.world_size_across_dp = 8
@@ -229,8 +291,6 @@ def test_a5_draft_full_graph_uses_descriptor_tokens(
     with (
         patch.object(SpeculatorCudaGraphManager, "__init__", _native_parent_init),
         patch("vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.is_drafter_moe_model", return_value=True),
-        patch("vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.set_draft_graph_prefill_params"),
-        patch("vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.set_draft_graph_params"),
     ):
         draft_config_for_routing = SimpleNamespace(**vars(config))
         draft_config_for_routing.model_config = draft_config
@@ -244,7 +304,8 @@ def test_a5_draft_full_graph_uses_descriptor_tokens(
                 decode_request_sizes=request_sizes,
             )
 
-    assert set(manager.capture_sizes) == full_tokens
+    assert {desc.num_tokens for desc in manager._capture_descs.get(CUDAGraphMode.FULL, [])} == full_tokens
+
     for reqs in request_sizes:
         tokens = reqs * query_len
         desc = manager.dispatch(reqs, tokens, uniform_token_count=query_len, num_active_loras=0)
@@ -252,67 +313,39 @@ def test_a5_draft_full_graph_uses_descriptor_tokens(
         assert (desc.num_reqs, desc.num_tokens) == (reqs, tokens)
 
 
-def test_run_fullgraph_uses_updatable_graph():
-    """Verify full-graph replay uses the updatable graph path."""
+def test_fused_decode_capture_and_replay_delegate_to_upstream():
     manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
-    manager.update_stream = MagicMock()
-    manager.is_draft_model_prefill = False
-    backend = object()
-    draft_vllm_config = object()
-    draft_attn_metadatas = [{"draft": object()}]
     manager.speculator = SimpleNamespace(
-        attn_backend=backend,
-        draft_vllm_config=draft_vllm_config,
-        build_draft_attn_metadatas=MagicMock(return_value=draft_attn_metadatas),
+        supports_decode_metadata_update=True,
+        speculative_config=SimpleNamespace(uses_dynamic_speculative_decoding=lambda: True),
+        build_draft_attn_metadatas=MagicMock(),
     )
-    manager._updatable_graph_replay = MagicMock(return_value="result")  # type: ignore[method-assign]
-    manager._graph_replay = MagicMock()  # type: ignore[method-assign]
-    desc = SimpleNamespace(num_tokens=8, num_reqs=2)
-    with patch(
-        "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.use_updatable_graph",
-        return_value=True,
-    ):
-        result = manager.run_fullgraph(desc)
-    assert result == "result"
-    manager.speculator.build_draft_attn_metadatas.assert_called_once_with(2, 8, False)
-    manager._updatable_graph_replay.assert_called_once_with(
-        desc,
-        draft_attn_metadatas,
-    )
-    manager._graph_replay.assert_not_called()
-
-
-def test_run_fullgraph_uses_legacy_graph():
-    """Verify full-graph replay falls back to the legacy graph path."""
-    manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
-    manager.update_stream = MagicMock()
     manager.is_draft_model_prefill = False
-    backend = object()
-    draft_vllm_config = object()
-    draft_attn_metadatas = [{"draft": object()}]
-    manager.speculator = SimpleNamespace(
-        attn_backend=backend,
-        draft_vllm_config=draft_vllm_config,
-        build_draft_attn_metadatas=MagicMock(return_value=draft_attn_metadatas),
-    )
-    manager._updatable_graph_replay = MagicMock()  # type: ignore[method-assign]
-    manager._graph_replay = MagicMock(return_value="result")  # type: ignore[method-assign]
-    desc = SimpleNamespace(num_tokens=8, num_reqs=2)
-    with patch(
-        "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.use_updatable_graph",
-        return_value=False,
+    args = tuple(object() for _ in range(6))
+    with (
+        patch(
+            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.communicator_switch",
+            return_value=nullcontext(),
+        ),
+        patch(
+            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.model_capture_wrapper",
+            return_value=nullcontext(),
+        ),
+        patch.object(SpeculatorCudaGraphManager, "capture", autospec=True) as capture,
     ):
-        result = manager.run_fullgraph(desc)
-    assert result == "result"
-    manager.speculator.build_draft_attn_metadatas.assert_called_once_with(2, 8, False)
-    manager._graph_replay.assert_called_once_with(
-        desc,
-        backend,
-        8,
-        draft_vllm_config,
-        draft_attn_metadatas,
+        manager.capture(*args)
+    capture.assert_called_once_with(
+        manager,
+        *args,
+        progress_bar_desc="Capturing CUDA graphs",
+        specialize_spec_tokens=True,
     )
-    manager._updatable_graph_replay.assert_not_called()
+    manager.update_stream = None
+    desc = MagicMock()
+    with patch.object(SpeculatorCudaGraphManager, "run_fullgraph", autospec=True, return_value="result") as replay:
+        assert manager.run_fullgraph(desc) == "result"
+    replay.assert_called_once_with(manager, desc)
+    manager.speculator.build_draft_attn_metadatas.assert_not_called()
 
 
 @pytest.mark.parametrize("warmup", [False, True])
@@ -386,7 +419,7 @@ def test_capture_draft_prefill_prepares_pcp_inputs_and_runs_forward(warmup, veri
 def test_capture_draft_decode_prepares_inputs_and_runs_forward():
     """Verify draft decode capture prepares inputs and invokes the forward path."""
     manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
-    manager.speculator = SimpleNamespace(num_speculative_steps=3)
+    manager.speculator = SimpleNamespace(num_speculative_steps=3, supports_decode_metadata_update=False)
     manager.is_draft_model_prefill = False
     manager.max_num_reqs = 3
     # vLLM #53934 turned `dp_size` into a read-only property backed by
@@ -453,83 +486,6 @@ def test_capture_draft_decode_prepares_inputs_and_runs_forward():
     assert torch.equal(args[4], torch.tensor([10, 20, 30], dtype=torch.int32))
     # vLLM #60335 passes `num_speculative_steps` on main.
     assert args[5] == 3
-
-
-def test_graph_replay_updates_full_graph_params():
-    """Verify legacy graph replay updates full-graph parameters correctly."""
-    manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
-    manager.update_stream = MagicMock()
-    manager.is_draft_model_prefill = False
-    draft_attn_metadatas = [{"draft": object()}]
-    speculative_config = object()
-    manager.speculator = SimpleNamespace(
-        dp_size=2,
-        model_state=SimpleNamespace(attn_metadata={"draft": object()}),
-        speculative_config=speculative_config,
-    )
-    desc = SimpleNamespace(
-        num_reqs=2,
-        num_tokens=4,
-        cg_mode=CUDAGraphMode.FULL,
-    )
-    attn_backend = object()
-    draft_vllm_config = object()
-    current_stream = object()
-    forward_context = object()
-    extra_ctx = SimpleNamespace()
-
-    with (
-        patch(
-            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.torch.npu.current_stream",
-            return_value=current_stream,
-        ),
-        patch.object(
-            SpeculatorCudaGraphManager,
-            "run_fullgraph",
-            return_value="result",
-        ) as parent_replay,
-        patch(
-            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.set_current_vllm_config",
-            return_value=nullcontext(),
-        ),
-        patch(
-            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.set_forward_context",
-            return_value=nullcontext(),
-        ),
-        patch(
-            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.get_forward_context",
-            return_value=forward_context,
-        ),
-        patch(
-            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph._EXTRA_CTX",
-            extra_ctx,
-        ),
-        patch(
-            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.update_full_graph_params"
-        ) as update_params,
-    ):
-        result = manager._graph_replay(
-            desc,
-            attn_backend,
-            4,
-            draft_vllm_config,
-            draft_attn_metadatas,
-        )
-
-    assert result == "result"
-    assert extra_ctx.is_draft_model is True
-    assert extra_ctx.is_draft_model_prefill is False
-    manager.update_stream.wait_stream.assert_called_once_with(current_stream)
-    parent_replay.assert_called_once_with(desc)
-    update_params.assert_called_once_with(
-        attn_backend,
-        manager.update_stream,
-        forward_context,
-        4,
-        draft_vllm_config,
-        speculative_config,
-        draft_attn_metadatas=draft_attn_metadatas,
-    )
 
 
 @pytest.mark.parametrize("use_dcp,architecture", [(False, "GQA"), (True, "MLA")])

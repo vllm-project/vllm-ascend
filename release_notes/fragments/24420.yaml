@@ -1,0 +1,8 @@
+pr: 24420
+entries:
+  - category: bugfix
+    text: >-
+      When a shared host-memory startup collective fails for Engram or Qwen
+      PLE (for example, a rank disconnects), the CANN host registration and
+      the shared-memory file are now released instead of leaking. No
+      configuration change is required.

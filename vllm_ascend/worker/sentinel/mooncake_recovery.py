@@ -105,7 +105,7 @@ def _release_pool_transfers(self, timeout: float) -> None:
         thread.join(timeout=max(0, deadline - time.monotonic()))
         if thread.is_alive():
             raise RuntimeError("KV pool transfers did not exit after device stop")
-    self.m_store.close()
+    self.m_store.release_for_recovery()
     self.kv_send_thread = self.kv_recv_thread = None
     self._transfer_threads_started = False
     self._previous_save_batch = None

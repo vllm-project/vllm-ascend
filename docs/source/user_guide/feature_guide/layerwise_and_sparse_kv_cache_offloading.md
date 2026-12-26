@@ -18,8 +18,9 @@ configurations.
 
 | Model | Text config type | AscendStore backend |
 | :--- | :--- | :--- |
-| [GLM-5.1](../../tutorials/models/GLM5.md), [GLM-5.2 and GLM-5.3](../../tutorials/models/GLM5.2.md) | `glm_moe_dsa` | MemCache or Mooncake Store |
+| [GLM-5.2 and GLM-5.3](../../tutorials/models/GLM5.2.md) | `glm_moe_dsa` | MemCache or Mooncake Store |
 | [GLM-5.3-Flash](../../tutorials/models/GLM5.3-Flash.md) | `glm5_next_text` | MemCache or Mooncake Store |
+| [GLM-5.4 (Experimental)](../../tutorials/models/GLM5.4.md) | `glm_loop_text` | MemCache with the [GLM-5.4 images](../../tutorials/models/GLM5.4.md#4-installation) |
 | [DeepSeek-V4-Flash](../../tutorials/models/DeepSeek-V4-Flash.md) | `deepseek_v4` | MemCache or Mooncake Store. For Mooncake Store, use PP=PCP=1. |
 | [DeepSeek-V4-Pro](../../tutorials/models/DeepSeek-V4-Pro.md) | `deepseek_v4` | MemCache |
 | [Qwen3.8-Flash-Next](../../tutorials/models/Qwen3.8-Flash-Next.md) (Qwen4Exp) | `qwen4_exp` or `qwen4_exp_text` | MemCache or Mooncake Store |
@@ -27,7 +28,6 @@ configurations.
 ### Sparse Decode Offload
 
 Examples of models for the SFA Remote D2H path on A3 include
-[GLM-5.1](../../tutorials/models/GLM5.md),
 [GLM-5.2](../../tutorials/models/GLM5.2.md), and
 [DeepSeek-V3.2](../../tutorials/models/DeepSeek-V3.2.md).
 Use an SFA model with `index_topk`, no `compress_ratios`, and a BF16 main KV
@@ -207,7 +207,7 @@ Decode keeps its active KV cache in NPU memory.
 For Qwen3.8-Flash-Next, eligible caches include QSA main K/V, GDN convolution
 and recurrent state, and compressed indexer K/V. The uncompressed indexer,
 PLE, hidden-state, independent-layer, and draft model caches remain in NPU
-memory. Recurrent-state reuse requires `--mamba-cache-mode align` and zero
+memory. Recurrent-state reuse requires `--enable-prefix-caching` and zero
 Prefill checkpoint blocks.
 
 The following log confirms that buffer reuse is enabled:

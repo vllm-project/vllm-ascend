@@ -568,21 +568,18 @@ class TestUnifiedApplyActivation(unittest.TestCase):
         quant_method.get_mlp_weights.return_value = (torch.randn(2, 8, 16), torch.randn(2, 16, 8))
         return quant_method
 
-    def test_gelu_matches_torch_reference(self):
-        hidden_states = torch.randn(4, 8)
-        out = _unified_apply_activation(
-            _mlp_compute_input(activation=MoEActivation.GELU), hidden_states.clone(), self._quant_method()
-        )
-        gate, up = hidden_states.chunk(2, dim=-1)
-        self.assertTrue(torch.allclose(out, torch.nn.functional.gelu(gate) * up))
-
-    def test_gelu_tanh_matches_torch_reference(self):
-        hidden_states = torch.randn(4, 8)
-        out = _unified_apply_activation(
-            _mlp_compute_input(activation=MoEActivation.GELU_TANH), hidden_states.clone(), self._quant_method()
-        )
-        gate, up = hidden_states.chunk(2, dim=-1)
-        self.assertTrue(torch.allclose(out, torch.nn.functional.gelu(gate, approximate="tanh") * up))
+    def test_gelu_variants_match_torch_reference(self):
+        for activation, expected_fn in (
+            (MoEActivation.GELU, torch.nn.functional.gelu),
+            (MoEActivation.GELU_TANH, lambda gate: torch.nn.functional.gelu(gate, approximate="tanh")),
+        ):
+            with self.subTest(activation=activation):
+                hidden_states = torch.randn(4, 8)
+                out = _unified_apply_activation(
+                    _mlp_compute_input(activation=activation), hidden_states.clone(), self._quant_method()
+                )
+                gate, up = hidden_states.chunk(2, dim=-1)
+                self.assertTrue(torch.allclose(out, expected_fn(gate) * up))
 
     def test_situ_matches_reference(self):
         hidden_states = torch.randn(4, 8)

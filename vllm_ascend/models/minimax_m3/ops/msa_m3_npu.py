@@ -5,19 +5,27 @@ from __future__ import annotations
 
 from functools import lru_cache
 from inspect import signature
-from typing import Any
+from typing import Any, cast
 
 import torch
 import torch_npu
+from vllm.distributed import get_tp_group
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.models.minimax_m3.ops.msa_m3_mxfp4 import mxfp4_index_score
 from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import index_decode_topk_fused
+from vllm_ascend.ops.triton.msa.msa_m3_index_topk import merge_index_pages
+from vllm_ascend.ops.triton.sharded_indexer import (
+    build_local_key_lengths,
+    pack_local_candidates,
+)
 
 _MSA_INDEX_BLOCK_SIZE = 128
 _GBSA_MASK_MODE_CAUSAL = 1
 _GBSA_NO_QUANT = 0
 _GBSA_FP8_STATIC_CAST_P = 5
 _GBSA_INT8_FULL_QUANT = 7
+_GBSA_Q_FP8_KV_FP4 = 8
 _GBSA_SOFTMAX_PRECISION = 0
 _GBSA_FP8_SOFTMAX_PRECISION = 1
 _MSA_SCORE_BLOCK_ALIGNMENT = 16
@@ -48,9 +56,20 @@ def _as_ascendc_index_kv_cache(
     that tensor without the tuple. MsaIndexScore expects the BBND shape
     ``[num_blocks, 128, 1, head_dim]`` instead.
     """
-    if isinstance(index_kv_cache, tuple):
+    if isinstance(index_kv_cache, (tuple, list)):
         index_kv_cache = index_kv_cache[0]
     return index_kv_cache.unsqueeze(2)
+
+
+def _index_key_scale(index_kv_cache: torch.Tensor | tuple[torch.Tensor, ...] | list[torch.Tensor]) -> torch.Tensor:
+    """Return the INT8 index cache's scale companion.
+
+    A bare int8 cache tensor carries no scale: indexing [1] would silently
+    slice block 1 of the cache and feed it to the operator as key_scale.
+    """
+    if isinstance(index_kv_cache, torch.Tensor):
+        raise ValueError("INT8 index cache requires the (cache, scale) pair, got a bare tensor")
+    return index_kv_cache[1]
 
 
 def _quantize_index_int8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -114,6 +133,8 @@ def _gbsa_softmax_precision(kv_cache_dtype: torch.dtype) -> int:
 
 
 def _gbsa_quant_mode(kv_cache_dtype: torch.dtype) -> int:
+    if kv_cache_dtype == torch.uint8:
+        return _GBSA_Q_FP8_KV_FP4
     if kv_cache_dtype == torch.float8_e4m3fn:
         return _GBSA_FP8_STATIC_CAST_P
     if kv_cache_dtype == torch.int8:
@@ -241,6 +262,16 @@ def _sort_valid_gbsa_prefix(
     return torch.where(ordered == sentinel, -1, ordered).to(dtype=torch.int32).contiguous()
 
 
+def _supports_gbsa_metadata_reuse(q_dtype: torch.dtype, kv_dtype: torch.dtype) -> bool:
+    if q_dtype != kv_dtype:
+        return kv_dtype == torch.uint8 and q_dtype == torch.float8_e4m3fn
+    if kv_dtype == torch.int8:
+        return get_current_hardware_profile().supports(HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION)
+    if kv_dtype == torch.float8_e4m3fn:
+        return get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION)
+    return kv_dtype in (torch.uint8, torch.bfloat16)
+
+
 @torch.no_grad()
 def _run_generic_block_sparse_attention(
     q: torch.Tensor,
@@ -256,7 +287,7 @@ def _run_generic_block_sparse_attention(
     sm_scale: float,
     block_size: int,
     max_query_len: int = -1,
-    dequant_scale: torch.Tensor | None = None,
+    dequant_scale: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None = None,
     int8_k_scale: torch.Tensor | None = None,
     int8_v_scale: torch.Tensor | None = None,
     int8_p_scale: torch.Tensor | None = None,
@@ -264,7 +295,6 @@ def _run_generic_block_sparse_attention(
     indices_are_sorted: bool = False,
 ) -> torch.Tensor:
     """Run MiniMax-M3 sparse attention through CANN Ops GBSA."""
-    del dequant_scale
     select_num_idx = select_num_idx.to(dtype=torch.int32).contiguous()
     if indices_are_sorted:
         if topk_idx.dtype != torch.int32 or not topk_idx.is_contiguous():
@@ -278,7 +308,25 @@ def _run_generic_block_sparse_attention(
     quant_mode = _gbsa_quant_mode(key.dtype)
     softmax_precision = _gbsa_softmax_precision(key.dtype)
     quant_kwargs: dict[str, Any] = {}
-    if key.dtype == torch.float8_e4m3fn:
+    if key.dtype == torch.uint8:
+        if (
+            value.dtype != key.dtype
+            or not isinstance(dequant_scale, tuple)
+            or len(dequant_scale) != 2
+            or any(scale.dtype != torch.bfloat16 for scale in dequant_scale)
+            or any(scale.shape != (*key.shape[:-1], q.shape[-1] // 16) for scale in dequant_scale)
+        ):
+            raise TypeError("A8C4 requires FP4 K/V and separate BF16 scales")
+        if q.dtype != torch.float8_e4m3fn:
+            q = _to_fp8_e4m3(q)
+        quant_mode = _GBSA_Q_FP8_KV_FP4
+        softmax_precision = 0
+        quant_kwargs = {
+            "attention_out_dtype": torch.bfloat16,
+            "k_dequant_scale": dequant_scale[0],
+            "v_dequant_scale": dequant_scale[1],
+        }
+    elif key.dtype == torch.float8_e4m3fn:
         if value.dtype != torch.float8_e4m3fn:
             raise TypeError("MiniMax-M3 FP8 sparse attention requires both K and V caches in E4M3")
         q = _to_fp8_e4m3(q)
@@ -301,27 +349,13 @@ def _run_generic_block_sparse_attention(
     block_shape = [1, block_size]
     from cann_ops_transformer.ops import generic_block_sparse_attention
 
-    # Opt-in only from the model's supported uniform-decode metadata builder. Direct
-    # callers and prefill must not assume that layer-dependent counts match.
-    # The cache belongs to one decode metadata object, so its sequence/prefix
-    # tensors are shared by all entries. Include all other scheduling inputs.
+    # Fused C8 IndexScore provides layer-independent counts even for ragged prefill.
     reuse_metadata = (
         gbsa_metadata_cache is not None
-        and (
-            torch.bfloat16 == key.dtype
-            or (
-                torch.float8_e4m3fn == key.dtype
-                and get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION)
-            )
-            or (
-                torch.int8 == key.dtype
-                and get_current_hardware_profile().supports(HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION)
-            )
-        )
-        and q.dtype == key.dtype
         and block_size == _MSA_INDEX_BLOCK_SIZE
         and max_query_len > 0
-        and q.shape[0] == seq_lens.numel() * max_query_len
+        and (q.shape[0] == seq_lens.numel() * max_query_len or (indices_are_sorted and key.dtype == torch.int8))
+        and _supports_gbsa_metadata_reuse(q.dtype, key.dtype)
     )
     cache = gbsa_metadata_cache if reuse_metadata else None
     cache_key = (
@@ -375,7 +409,7 @@ def _run_generic_block_sparse_attention(
 
 @torch.no_grad()
 def _minimax_m3_index_score(
-    idx_q: torch.Tensor,
+    idx_q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
     index_kv_cache: torch.Tensor | tuple[torch.Tensor, ...],
     block_table: torch.Tensor,
     cu_seqlens_q: torch.Tensor,
@@ -397,6 +431,23 @@ def _minimax_m3_index_score(
     A8C8 path: the BF16 query is quantized per token/head on the fly and the
     operator call is switched to ``msa_index_score_v2``.
     """
+    if isinstance(index_kv_cache, tuple) and len(index_kv_cache) == 2 and index_kv_cache[0].dtype == torch.uint8:
+        return mxfp4_index_score(
+            idx_q,
+            index_kv_cache,
+            start_loc,
+            block_table=block_table,
+            atten_mask=causal_mask,
+            actual_seq_qlen=cu_seqlens_q,
+            actual_seq_klen=seq_lens,
+            layout_key="BBND",
+            sparse_mode=3 if causal_mask is not None else 0,
+            init_blocks=0,
+            local_blocks=0,
+        )
+
+    if isinstance(idx_q, tuple):
+        raise ValueError("Packed index queries require an MXFP4 cache")
     key = _as_ascendc_index_kv_cache(index_kv_cache)
     if key.dtype == torch.int8:
         from cann_ops_transformer.ops import msa_index_score_v2
@@ -408,7 +459,7 @@ def _minimax_m3_index_score(
             start_loc,
             block_table=block_table,
             query_scale=query_scale,
-            key_scale=index_kv_cache[1].transpose(1, 2),
+            key_scale=_index_key_scale(index_kv_cache).transpose(1, 2),
             atten_mask=causal_mask,
             actual_seq_qlen=cu_seqlens_q,
             actual_seq_klen=seq_lens,
@@ -417,7 +468,6 @@ def _minimax_m3_index_score(
             init_blocks=0,
             local_blocks=0,
         )
-
     from cann_ops_transformer.ops import msa_index_score
 
     if torch.float8_e4m3fn == key.dtype and idx_q.dtype != key.dtype:
@@ -439,7 +489,7 @@ def _minimax_m3_index_score(
 
 @torch.no_grad()
 def _minimax_m3_index_score_topk(
-    idx_q: torch.Tensor,
+    idx_q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
     index_kv_cache: torch.Tensor | tuple[torch.Tensor, ...],
     block_table: torch.Tensor,
     cu_seqlens_q: torch.Tensor,
@@ -451,22 +501,76 @@ def _minimax_m3_index_score_topk(
     init_blocks: int = 0,
     local_blocks: int = 0,
     need_counts: bool = True,
+    return_values: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Run the CANN MsaIndexScore TopK fusion and return its block indices.
 
+    With ``return_values=True``, each block ID is paired with its FP32 score
+    so Indexer CP can merge candidates across ranks. Otherwise the second
+    output is the per-row valid count if supplied or requested, or ``None``.
+
     Returns ``[num_index_heads, total_q, topk]`` int32 logical block IDs, already
-    ordered by the operator, plus the valid count per row when available.
+    ordered by the operator, plus the valid count or the selected FP32 scores.
     """
+    if isinstance(index_kv_cache, tuple) and len(index_kv_cache) == 2 and index_kv_cache[0].dtype == torch.uint8:
+        output = mxfp4_index_score(
+            idx_q,
+            index_kv_cache,
+            start_loc,
+            block_table=block_table,
+            actual_seq_qlen=cu_seqlens_q,
+            actual_seq_klen=seq_lens,
+            atten_mask=causal_mask,
+            layout_key="BBND",
+            sparse_mode=3 if causal_mask is not None else 0,
+            return_choice=2 if return_values else 1,
+            topk=topk,
+            init_blocks=init_blocks,
+            local_blocks=local_blocks,
+        )
+        if return_values:
+            return output[0], output[1]
+        return _split_fused_index_score_output(output, need_counts=need_counts)
+
+    if isinstance(idx_q, tuple):
+        raise ValueError("Packed index queries require an MXFP4 cache")
     from cann_ops_transformer.ops import msa_index_score
 
-    index_kv_cache = _as_ascendc_index_kv_cache(index_kv_cache)
-    if index_kv_cache.dtype == torch.float8_e4m3fn and idx_q.dtype != index_kv_cache.dtype:
+    index_kv_cache_bbnd = _as_ascendc_index_kv_cache(index_kv_cache)
+    if index_kv_cache_bbnd.dtype == torch.int8:
+        # INT8 C8 index cache: score through the A8C8 operator and ride its
+        # fused TopK output, mirroring the BF16 route below.
+        from cann_ops_transformer.ops import msa_index_score_v2
+
+        idx_q_int8, query_scale = _quantize_index_int8(idx_q)
+        output = msa_index_score_v2(
+            idx_q_int8,
+            index_kv_cache_bbnd,
+            start_loc,
+            return_choice=2 if return_values else 1,  # 2: page IDs + FP32 scores; 1: indices only
+            topk=topk,
+            block_table=block_table,
+            query_scale=query_scale,
+            key_scale=_index_key_scale(index_kv_cache).transpose(1, 2),
+            atten_mask=causal_mask,
+            actual_seq_qlen=cu_seqlens_q,
+            actual_seq_klen=seq_lens,
+            layout_key="BBND",  # paged key: [num_blocks, block_size, heads, dim]
+            # 3 requires ``atten_mask`` and 0 forbids it, so both follow the same call.
+            sparse_mode=3 if causal_mask is not None else 0,
+            init_blocks=init_blocks,
+            local_blocks=local_blocks,
+        )
+        if return_values:
+            return output[0], output[1]
+        return _split_fused_index_score_output(output, need_counts=need_counts)
+    if index_kv_cache_bbnd.dtype == torch.float8_e4m3fn and idx_q.dtype != index_kv_cache_bbnd.dtype:
         idx_q = _to_fp8_e4m3(idx_q)
     output = msa_index_score(
         idx_q,
-        index_kv_cache,
+        index_kv_cache_bbnd,
         start_loc,
-        return_choice=1,  # 1: only ``sparse_indices``; 0: the plain score
+        return_choice=2 if return_values else 1,
         topk=topk,
         block_table=block_table,
         atten_mask=causal_mask,
@@ -478,6 +582,8 @@ def _minimax_m3_index_score_topk(
         init_blocks=init_blocks,
         local_blocks=local_blocks,
     )
+    if return_values:
+        return output[0], output[1]
     return _split_fused_index_score_output(output, need_counts=need_counts)
 
 
@@ -498,7 +604,7 @@ def _split_fused_index_score_output(
 
 
 @lru_cache
-def _index_score_has_return_choice() -> bool:
+def _index_score_has_return_choice(*, use_v2: bool = False) -> bool:
     """Whether the installed CANN package exposes the fused TopK output.
 
     ``return_choice`` was added with the TopK fusion, so its presence is what
@@ -507,14 +613,17 @@ def _index_score_has_return_choice() -> bool:
     with ``TypeError`` instead of reaching the kernel.
     """
     try:
-        from cann_ops_transformer.ops import msa_index_score
+        if use_v2:
+            from cann_ops_transformer.ops import msa_index_score_v2 as index_score
+        else:
+            from cann_ops_transformer.ops import msa_index_score as index_score
 
-        return "return_choice" in signature(msa_index_score).parameters
+        return "return_choice" in signature(index_score).parameters
     except Exception:  # noqa: BLE001 -- optional toolchain, any failure -> no fusion
         return False
 
 
-def _can_use_index_score_topk_fusion(topk: int) -> bool:
+def _can_use_index_score_topk_fusion(topk: int, *, use_v2: bool = False) -> bool:
     """Whether the fused TopK can serve this ``topk`` on this device.
 
     ``topk`` must be aligned to the kernel's bulk write-back. The kernel collapses
@@ -526,12 +635,12 @@ def _can_use_index_score_topk_fusion(topk: int) -> bool:
     """
     if not 0 < topk <= _INDEX_SCORE_TOPK_MAX or topk % _INDEX_SCORE_TOPK_WRITE_ALIGNMENT != 0:
         return False
-    return _index_score_has_return_choice()
+    return _index_score_has_return_choice(use_v2=True) if use_v2 else _index_score_has_return_choice()
 
 
 @torch.no_grad()
 def minimax_m3_index_prefill(
-    idx_q: torch.Tensor,
+    idx_q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
     index_kv_cache: torch.Tensor | tuple[torch.Tensor, ...],
     block_table: torch.Tensor,
     cu_seqlens_q: torch.Tensor,
@@ -553,8 +662,8 @@ def minimax_m3_index_prefill(
     TopK and sort helpers. Preserve device counts when the fused operator
     returns them; indices-only toolchains keep the single-tensor contract.
     """
-    key = index_kv_cache[0] if isinstance(index_kv_cache, tuple) else index_kv_cache
-    if key.dtype != torch.int8 and _can_use_index_score_topk_fusion(topk):
+    key = index_kv_cache[0] if isinstance(index_kv_cache, (tuple, list)) else index_kv_cache
+    if _can_use_index_score_topk_fusion(topk, use_v2=key.dtype == torch.int8):
         indices, counts = _minimax_m3_index_score_topk(
             idx_q,
             index_kv_cache,
@@ -599,8 +708,64 @@ def minimax_m3_index_prefill(
 
 
 @torch.no_grad()
-def minimax_m3_index_decode(
+def minimax_m3_index_decode_sharded(
     idx_q: torch.Tensor,
+    kv: torch.Tensor | tuple[torch.Tensor, ...],
+    local_table: torch.Tensor,
+    local_seq_lens: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    seq_lens: torch.Tensor,
+    decode_query_len: int,
+    *,
+    topk: int,
+    init_blocks: int,
+    local_blocks: int,
+    local_page_limits: torch.Tensor,
+    local_start_loc: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exchange local TopK using the builder's zero start buffer, then restore MSA pages."""
+    group = get_tp_group()
+    if local_blocks == 0 and decode_query_len > 1:
+        # Sharding changes causal offsets. Score each query against its own
+        # visible prefix so a partial tail cannot expose later queries' keys.
+        offsets = torch.arange(1, decode_query_len + 1, dtype=seq_lens.dtype, device=seq_lens.device)
+        local_seq_lens = (seq_lens[:, None] - decode_query_len + offsets).clamp_min_(0).flatten()
+        build_local_key_lengths(
+            local_seq_lens, local_seq_lens, group.world_size, group.rank_in_group, _MSA_INDEX_BLOCK_SIZE
+        )
+        local_table = local_table.repeat_interleave(decode_query_len, dim=0)
+        local_start_loc = local_start_loc.repeat_interleave(decode_query_len)
+        cu_seqlens_q = torch.arange(idx_q.shape[0] + 1, dtype=cu_seqlens_q.dtype, device=cu_seqlens_q.device)
+    columns, values = _minimax_m3_index_score_topk(
+        idx_q, kv, local_table, cu_seqlens_q, local_seq_lens, local_start_loc, None, topk=topk, return_values=True
+    )
+
+    heads, tokens, _ = columns.shape
+    packed = pack_local_candidates(
+        columns.reshape(heads * tokens, 1, topk),
+        cast(torch.Tensor, values).reshape(heads * tokens, 1, topk),
+        group.world_size,
+        group.rank_in_group,
+        1,
+        page_limits=local_page_limits,
+        init_blocks=init_blocks,
+    )
+    gathered = group.all_gather(packed, dim=0)
+    return merge_index_pages(
+        gathered,
+        seq_lens,
+        tokens,
+        decode_query_len,
+        group.rank_in_group,
+        group.world_size,
+        init_blocks,
+        local_blocks,
+    )
+
+
+@torch.no_grad()
+def minimax_m3_index_decode(
+    idx_q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
     index_kv_cache: torch.Tensor | tuple[torch.Tensor, ...],
     block_table: torch.Tensor,
     cu_seqlens_q: torch.Tensor,
@@ -622,8 +787,8 @@ def minimax_m3_index_decode(
     straight through and the separate sort helper is only used on the score path.
 
     """
-    key = index_kv_cache[0] if isinstance(index_kv_cache, tuple) else index_kv_cache
-    if sort_indices and key.dtype != torch.int8 and _can_use_index_score_topk_fusion(topk):
+    key = index_kv_cache[0] if isinstance(index_kv_cache, (tuple, list)) else index_kv_cache
+    if sort_indices and _can_use_index_score_topk_fusion(topk, use_v2=key.dtype == torch.int8):
         return _minimax_m3_index_score_topk(
             idx_q,
             index_kv_cache,
@@ -667,14 +832,16 @@ def _minimax_m3_sparse_attn_gbsa(
     seq_lens: torch.Tensor,
     num_kv_heads: int,
     sm_scale: float,
-    output: torch.Tensor,
+    output: torch.Tensor | None,
     block_size: int,
     *,
     max_query_len: int = -1,
     int8_k_scale: torch.Tensor | None = None,
     int8_v_scale: torch.Tensor | None = None,
     int8_p_scale: torch.Tensor | None = None,
-) -> None:
+    ordered_counts: torch.Tensor | None = None,
+    gbsa_metadata_cache: dict[tuple[Any, ...], torch.Tensor] | None = None,
+) -> torch.Tensor:
     key, value = _split_main_kv_cache(kv_cache)
     out = _run_generic_block_sparse_attention(
         q,
@@ -682,7 +849,7 @@ def _minimax_m3_sparse_attn_gbsa(
         value,
         topk_idx,
         block_table,
-        _select_num_idx_from_topk(topk_idx),
+        ordered_counts if ordered_counts is not None else _select_num_idx_from_topk(topk_idx),
         cu_seqlens_q,
         seq_lens,
         num_kv_heads=num_kv_heads,
@@ -692,8 +859,10 @@ def _minimax_m3_sparse_attn_gbsa(
         int8_k_scale=int8_k_scale,
         int8_v_scale=int8_v_scale,
         int8_p_scale=int8_p_scale,
+        indices_are_sorted=ordered_counts is not None,
+        gbsa_metadata_cache=gbsa_metadata_cache,
     )
-    output.copy_(out)
+    return out if output is None else output.copy_(out)
 
 
 @torch.no_grad()
@@ -708,16 +877,47 @@ def minimax_m3_sparse_attn(
     max_query_len: int,
     num_kv_heads: int,
     sm_scale: float,
-    output: torch.Tensor,
+    output: torch.Tensor | None,
     block_size: int = 128,
     *,
+    dequant_scale: tuple[torch.Tensor, torch.Tensor] | None = None,
     int8_k_scale: torch.Tensor | None = None,
     int8_v_scale: torch.Tensor | None = None,
     int8_p_scale: torch.Tensor | None = None,
-) -> None:
-    """Run sparse Prefill through CANN Ops generic block sparse attention."""
-    del prefix_lens
-    common_args = (
+) -> torch.Tensor:
+    """Run compact FP4 prefill or dispatch native caches to CANN GBSA."""
+    if dequant_scale is not None:
+        key, value = _split_main_kv_cache(kv_cache)
+        if key.dtype != torch.uint8:
+            raise TypeError("Compact A8C4 prefill requires packed FP4 pages")
+        # CANN mode 8 only accepts maxQSeqLen <= 16. Stream selected FP4
+        # pages through BF16 tiles instead of keeping a dense cache mirror.
+        from vllm_ascend.models.minimax_m3.ops.msa_m3_triton import (
+            minimax_m3_sparse_attn as _compact_a8c4_sparse_prefill,
+        )
+
+        assert output is not None
+        _compact_a8c4_sparse_prefill(
+            _to_fp8_e4m3(q),
+            (key, value),
+            topk_idx,
+            block_table,
+            cu_seqlens_q,
+            seq_lens,
+            prefix_lens,
+            max_query_len,
+            num_kv_heads,
+            sm_scale,
+            output,
+            dequant_scale=dequant_scale,
+        )
+        return output
+
+    # Only INT8 (quant mode 7) takes scale arguments.
+    scales = {}
+    if int8_k_scale is not None:
+        scales = {"int8_k_scale": int8_k_scale, "int8_v_scale": int8_v_scale, "int8_p_scale": int8_p_scale}
+    return _minimax_m3_sparse_attn_gbsa(
         q,
         kv_cache,
         topk_idx,
@@ -728,18 +928,9 @@ def minimax_m3_sparse_attn(
         sm_scale,
         output,
         block_size,
+        max_query_len=max_query_len,
+        **scales,
     )
-    # INT8 KV cache uses GBSA quantType=7.
-    if int8_k_scale is not None:
-        _minimax_m3_sparse_attn_gbsa(
-            *common_args,
-            max_query_len=max_query_len,
-            int8_k_scale=int8_k_scale,
-            int8_v_scale=int8_v_scale,
-            int8_p_scale=int8_p_scale,
-        )
-        return
-    _minimax_m3_sparse_attn_gbsa(*common_args, max_query_len=max_query_len)
 
 
 @torch.no_grad()
@@ -756,7 +947,7 @@ def minimax_m3_sparse_attn_decode(
     block_size: int = 128,
     *,
     select_num_idx: torch.Tensor | None = None,
-    dequant_scale: torch.Tensor | None = None,
+    dequant_scale: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None = None,
     cu_seqlens_q: torch.Tensor | None = None,
     int8_k_scale: torch.Tensor | None = None,
     int8_v_scale: torch.Tensor | None = None,

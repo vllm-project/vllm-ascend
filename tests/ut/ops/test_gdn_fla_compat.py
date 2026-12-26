@@ -19,9 +19,13 @@ def clear_prefill_probe():
 
 
 @pytest.mark.parametrize("device", list(AscendDeviceType))
-def test_fla_prefill_does_not_require_version(device):
+@pytest.mark.parametrize("supports_beta_output", [False, True])
+def test_fla_prefill_does_not_require_version(device, supports_beta_output):
+    def extended(*, output_beta_eff=True):
+        return output_beta_eff
+
     module = ModuleType("fla_npu.ops.ascendc")
-    fla_op = Mock()
+    fla_op = extended if supports_beta_output else Mock()
     module.__dict__["chunk_gated_delta_rule_fwd"] = fla_op
     with (
         patch.dict(sys.modules, {module.__name__: module}),
@@ -30,7 +34,10 @@ def test_fla_prefill_does_not_require_version(device):
     ):
         op = _get_fla_gdn_prefill_op()
         assert _get_fla_gdn_prefill_op() is op
-    assert op is fla_op
+    if supports_beta_output and device == AscendDeviceType.A5:
+        assert op() is False
+    else:
+        assert op is fla_op
 
 
 def test_missing_fla_entry_point_uses_fallback():

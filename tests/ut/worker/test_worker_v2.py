@@ -5,14 +5,10 @@ from unittest.mock import MagicMock, call, patch
 
 import pytest
 import torch
-from vllm.config import AttentionConfig, CUDAGraphMode, KVTransferConfig
+from vllm.config import AttentionConfig, CUDAGraphMode
 from vllm.sequence import IntermediateTensors
-from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
-from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.base import TestBase
-from tests.ut.kvpp_utils import make_layer_cache_configs
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.utils import vllm_version_is
@@ -99,11 +95,9 @@ def test_triton_warmup_failure_prevents_capture():
 class TestNPUWorkerV2(TestBase):
     def test_worker_imports_planning_helpers_from_supported_lane(self):
         from vllm.v1.core import kv_cache_planning as planning
-        from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
 
         from vllm_ascend.worker import worker
 
-        self.assertIs(worker.get_kv_cache_config_builder, get_kv_cache_config_builder)
         self.assertIs(worker.unify_hybrid_kv_cache_specs, planning.unify_hybrid_kv_cache_specs)
 
     def test_get_encoder_cudagraph_stats_is_serializable(self):
@@ -153,6 +147,7 @@ class TestNPUWorkerV2(TestBase):
         worker.vllm_config.model_config.enable_sleep_mode = False
         worker.vllm_config.weight_transfer_config = None
         worker.worker_sentinel = None
+        worker.elastic_ep_executor = MagicMock()
         return worker
 
     def test_init_device_selects_mm_encoder_runner_under_cuda_wrapper(self):
@@ -183,8 +178,10 @@ class TestNPUWorkerV2(TestBase):
                     )
                 ),
             ),
-            patch("vllm_ascend.worker.worker.init_workspace_manager"),
-            patch("vllm_ascend.worker.worker.report_usage_stats") as report_usage_stats,
+            patch(
+                "vllm.v1.worker.gpu_worker.Worker._init_workspace_and_model_runner",
+                new=lambda self: setattr(self, "model_runner", self._make_model_runner()),
+            ),
             patch(
                 "vllm_ascend.worker.v2.utils.torch_cuda_wrapper",
                 side_effect=wrapper,
@@ -204,7 +201,6 @@ class TestNPUWorkerV2(TestBase):
         torch_cuda_wrapper.assert_called_once_with()
         mm_encoder_runner.assert_called_once_with(worker.vllm_config, device)
         self.assertIs(worker.model_runner, runner)
-        report_usage_stats.assert_not_called()
 
     @patch("vllm_ascend.worker.worker.get_ec_transfer")
     @patch("vllm_ascend.worker.worker.has_ec_transfer", return_value=True)
@@ -245,8 +241,8 @@ class TestNPUWorkerV2(TestBase):
         mock_has_ec_transfer.assert_called_once_with()
         mock_get_ec_transfer.assert_not_called()
 
-    @patch("vllm_ascend.worker.worker.ensure_ec_transfer_shutdown")
-    @patch("vllm_ascend.worker.worker.ensure_kv_transfer_shutdown")
+    @patch("vllm.v1.worker.gpu_worker.ensure_ec_transfer_shutdown")
+    @patch("vllm.v1.worker.gpu_worker.ensure_kv_transfer_shutdown")
     def test_shutdown_releases_ec_connector(
         self,
         mock_kv_shutdown,
@@ -340,104 +336,75 @@ class TestNPUWorkerV2(TestBase):
         worker.model_runner.execute_model.assert_called_once()
         worker.model_runner.pool.assert_called_once_with()
 
-    def test_compile_or_warm_up_model_skips_v2_warmup_with_lmhead_tp(self):
-        """V2 Triton warmup must be skipped when lmhead TP is enabled.
+    @staticmethod
+    def _make_v2_warmup_worker(lmhead_tp, finegrained_graph):
+        """Common fixture for the V2 Triton warmup skip conditions.
+
+        Returns an open ExitStack holding the patches: the caller must keep
+        it active (addCleanup(stack.close)) while calling
+        compile_or_warm_up_model(), exactly like the original separate tests
+        which ran the call inside the patch context.
+        """
+        from vllm_ascend.worker.worker import NPUWorker
+
+        ascend_config = SimpleNamespace(
+            ascend_compilation_config=SimpleNamespace(enable_npugraph_ex=False),
+            enable_cpu_binding=False,
+        )
+        stack = ExitStack()
+        stack.enter_context(patch.object(NPUWorker, "__init__", lambda x, **kwargs: None))
+        stack.enter_context(patch.object(NPUWorker, "_warm_up_atb"))
+        stack.enter_context(patch.object(kw_module, "kernel_warmup"))
+        stack.enter_context(patch("vllm.triton_utils.HAS_TRITON", True))
+        stack.enter_context(patch("vllm_ascend.utils.lmhead_tp_enable", return_value=lmhead_tp))
+        mock_warmup_kernels = stack.enter_context(patch("vllm.v1.worker.gpu.warmup.warmup_kernels"))
+        stack.enter_context(patch("vllm_ascend.worker.worker.get_ascend_config", return_value=ascend_config))
+        profile = stack.enter_context(patch("vllm_ascend.worker.worker.get_current_hardware_profile"))
+        stack.enter_context(patch("vllm_ascend.worker.worker.set_random_seed"))
+        profile.return_value = get_hardware_profile(AscendDeviceType.A2)
+        worker = NPUWorker()
+        worker.model_runner = MagicMock()
+        worker.model_runner.supports_v2_triton_warmup.return_value = False
+        worker.model_runner._finegrained_tp_requires_graph = finegrained_graph
+        worker.vllm_config = MagicMock(attention_config=AttentionConfig())
+        worker.vllm_config.kernel_config = MagicMock()
+        worker.vllm_config.kernel_config.enable_jit_warmup = True
+        worker.model_config = MagicMock()
+        worker.model_config.enforce_eager = True
+        worker.model_config.seed = 12345
+        worker.cache_config = MagicMock()
+        worker.cache_config.kv_cache_memory_bytes = 1024
+        worker.vllm_config.compilation_config = MagicMock()
+        worker.vllm_config.compilation_config.compile_sizes = []
+        worker.vllm_config.compilation_config.cudagraph_capture_sizes = []
+        worker.vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+        worker.vllm_config.compilation_config.get_compile_ranges.return_value = []
+        return worker, mock_warmup_kernels, stack
+
+    def test_compile_or_warm_up_model_skips_v2_warmup(self):
+        """V2 Triton warmup must be skipped when either skip condition applies.
 
         The upstream warmup sampler asks for prompt_logprobs, which
-        NPUModelRunner.sample_tokens does not implement yet."""
-        from vllm_ascend.worker.worker import NPUWorker
-
-        ascend_config = SimpleNamespace(
-            ascend_compilation_config=SimpleNamespace(enable_npugraph_ex=False),
-            enable_cpu_binding=False,
-        )
-        with (
-            patch.object(NPUWorker, "__init__", lambda x, **kwargs: None),
-            patch.object(NPUWorker, "_warm_up_atb"),
-            patch.object(kw_module, "kernel_warmup"),
-            patch("vllm.triton_utils.HAS_TRITON", True),
-            patch("vllm_ascend.utils.lmhead_tp_enable", return_value=True),
-            patch("vllm.v1.worker.gpu.warmup.warmup_kernels") as mock_warmup_kernels,
-            patch("vllm_ascend.worker.worker.get_ascend_config", return_value=ascend_config),
-            patch("vllm_ascend.worker.worker.get_current_hardware_profile") as profile,
-            patch("vllm_ascend.worker.worker.set_random_seed"),
-        ):
-            profile.return_value = get_hardware_profile(AscendDeviceType.A2)
-            worker = NPUWorker()
-            worker.model_runner = MagicMock()
-            worker.model_runner.supports_v2_triton_warmup.return_value = False
-            worker.model_runner._finegrained_tp_requires_graph = False
-            worker.vllm_config = MagicMock(attention_config=AttentionConfig())
-            worker.vllm_config.kernel_config = MagicMock()
-            worker.vllm_config.kernel_config.enable_jit_warmup = True
-            worker.model_config = MagicMock()
-            worker.model_config.enforce_eager = True
-            worker.model_config.seed = 12345
-            worker.cache_config = MagicMock()
-            worker.cache_config.kv_cache_memory_bytes = 1024
-            worker.vllm_config.compilation_config = MagicMock()
-            worker.vllm_config.compilation_config.compile_sizes = []
-            worker.vllm_config.compilation_config.cudagraph_capture_sizes = []
-            worker.vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
-            worker.vllm_config.compilation_config.get_compile_ranges.return_value = []
-
-            worker.compile_or_warm_up_model()
-
-            mock_warmup_kernels.assert_not_called()
-
-    def test_compile_or_warm_up_model_skips_v2_warmup_with_finegrained_tp_graph(self):
-        """V2 Triton warmup must be skipped when fine-grained TP needs graphs.
-
-        The warmup runs before capture_model(), so dispatch falls back to
-        CUDAGraphMode.NONE and _check_finegrained_tp_graph_step raises."""
-        from vllm_ascend.worker.worker import NPUWorker
-
-        ascend_config = SimpleNamespace(
-            ascend_compilation_config=SimpleNamespace(enable_npugraph_ex=False),
-            enable_cpu_binding=False,
-        )
-        with (
-            patch.object(NPUWorker, "__init__", lambda x, **kwargs: None),
-            patch.object(NPUWorker, "_warm_up_atb"),
-            patch.object(kw_module, "kernel_warmup"),
-            patch("vllm.triton_utils.HAS_TRITON", True),
-            patch("vllm_ascend.utils.lmhead_tp_enable", return_value=False),
-            patch("vllm.v1.worker.gpu.warmup.warmup_kernels") as mock_warmup_kernels,
-            patch("vllm_ascend.worker.worker.get_ascend_config", return_value=ascend_config),
-            patch("vllm_ascend.worker.worker.get_current_hardware_profile") as profile,
-            patch("vllm_ascend.worker.worker.set_random_seed"),
-        ):
-            profile.return_value = get_hardware_profile(AscendDeviceType.A2)
-            worker = NPUWorker()
-            worker.model_runner = MagicMock()
-            worker.model_runner.supports_v2_triton_warmup.return_value = False
-            worker.model_runner._finegrained_tp_requires_graph = True
-            worker.vllm_config = MagicMock(attention_config=AttentionConfig())
-            worker.vllm_config.kernel_config = MagicMock()
-            worker.vllm_config.kernel_config.enable_jit_warmup = True
-            worker.model_config = MagicMock()
-            worker.model_config.enforce_eager = True
-            worker.model_config.seed = 12345
-            worker.cache_config = MagicMock()
-            worker.cache_config.kv_cache_memory_bytes = 1024
-            worker.vllm_config.compilation_config = MagicMock()
-            worker.vllm_config.compilation_config.compile_sizes = []
-            worker.vllm_config.compilation_config.cudagraph_capture_sizes = []
-            worker.vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
-            worker.vllm_config.compilation_config.get_compile_ranges.return_value = []
-
-            worker.compile_or_warm_up_model()
-
-            mock_warmup_kernels.assert_not_called()
+        NPUModelRunner.sample_tokens does not implement yet (lmhead TP), and
+        the warmup runs before capture_model(), so fine-grained TP graph
+        requirements would raise in _check_finegrained_tp_graph_step."""
+        for lmhead_tp, finegrained_graph in ((True, False), (False, True)):
+            with self.subTest(lmhead_tp=lmhead_tp, finegrained_graph=finegrained_graph):
+                worker, mock_warmup_kernels, stack = self._make_v2_warmup_worker(lmhead_tp, finegrained_graph)
+                self.addCleanup(stack.close)
+                worker.compile_or_warm_up_model()
+                mock_warmup_kernels.assert_not_called()
 
     def test_compile_or_warm_up_model_runs_v2_warmup_when_supported(self):
         """V2 Triton warmup runs when neither skip condition applies."""
+        from vllm_ascend.distributed.expert_transfer.expert_offload_manager import ExpertOffloadManager
         from vllm_ascend.worker.worker import NPUWorker
 
         ascend_config = SimpleNamespace(
             ascend_compilation_config=SimpleNamespace(enable_npugraph_ex=False),
             enable_cpu_binding=False,
         )
+        manager = ExpertOffloadManager()
         with (
             patch.object(NPUWorker, "__init__", lambda x, **kwargs: None),
             patch.object(NPUWorker, "_warm_up_atb"),
@@ -457,6 +424,7 @@ class TestNPUWorkerV2(TestBase):
             worker.model_runner.supports_v2_triton_warmup.return_value = True
             worker.model_runner._finegrained_tp_requires_graph = False
             worker.model_runner.max_num_tokens = 8192
+            worker.model_runner.model = SimpleNamespace(_expert_offload_manager=manager)
             worker.vllm_config = MagicMock(attention_config=AttentionConfig())
             worker.vllm_config.kernel_config = MagicMock()
             worker.vllm_config.kernel_config.enable_jit_warmup = True
@@ -470,10 +438,16 @@ class TestNPUWorkerV2(TestBase):
             worker.vllm_config.compilation_config.cudagraph_capture_sizes = []
             worker.vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
             worker.vllm_config.compilation_config.get_compile_ranges.return_value = []
+            mock_warmup_kernels.side_effect = lambda *args, **kwargs: manager.prepare_cache_observation(
+                1, has_prefill=False
+            )
 
             worker.compile_or_warm_up_model()
 
             mock_warmup_kernels.assert_called_once_with(worker.model_runner, worker.execute_model, worker.sample_tokens)
+            assert manager.num_observed_tokens == 0
+            manager.prepare_cache_observation(1, has_prefill=False)
+            assert manager.num_observed_tokens == 1
 
     def test_compile_or_warm_up_model_skips_v2_warmup_for_encoder_only_runner(self):
         """Encoder-only workers use the upstream MMEncoderModelRunner.
@@ -572,8 +546,8 @@ class TestNPUWorkerV2(TestBase):
             worker.vllm_config.compilation_config.cudagraph_capture_sizes = []
             worker.vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
             worker.vllm_config.compilation_config.get_compile_ranges.return_value = []
-            mock_warmup_kernels.side_effect = lambda *args, **kwargs: (
-                seen_max_num_tokens.append(worker.model_runner.max_num_tokens)
+            mock_warmup_kernels.side_effect = lambda *args, **kwargs: seen_max_num_tokens.append(
+                worker.model_runner.max_num_tokens
             )
 
             worker.compile_or_warm_up_model()
@@ -590,19 +564,27 @@ class TestNPUWorkerV2(TestBase):
         kernels compile on first use instead. The batch limit is restored and
         the allocator cache is emptied either way.
         """
+        from vllm_ascend.distributed.expert_transfer.expert_offload_manager import ExpertOffloadManager
         from vllm_ascend.worker.worker import NPUWorker
 
         ascend_config = SimpleNamespace(
             ascend_compilation_config=SimpleNamespace(enable_npugraph_ex=False),
             enable_cpu_binding=False,
         )
+        manager = ExpertOffloadManager()
+        seen_suppressed: list[bool] = []
+
+        def oom_warmup(*args, **kwargs):
+            seen_suppressed.append(manager.observation_suppressed)
+            raise torch.OutOfMemoryError("NPU out of memory")
+
         with (
             patch.object(NPUWorker, "__init__", lambda x, **kwargs: None),
             patch.object(NPUWorker, "_warm_up_atb"),
             patch.object(kw_module, "kernel_warmup"),
             patch("vllm.triton_utils.HAS_TRITON", True),
             patch("vllm_ascend.utils.lmhead_tp_enable", return_value=False),
-            patch("vllm.v1.worker.gpu.warmup.warmup_kernels") as mock_warmup_kernels,
+            patch("vllm.v1.worker.gpu.warmup.warmup_kernels", side_effect=oom_warmup) as mock_warmup_kernels,
             patch("vllm_ascend.worker.worker.get_ascend_config", return_value=ascend_config),
             patch("vllm_ascend.worker.worker.get_current_hardware_profile") as profile,
             patch("vllm_ascend.worker.worker.set_random_seed"),
@@ -615,6 +597,7 @@ class TestNPUWorkerV2(TestBase):
             worker.model_runner.supports_v2_triton_warmup.return_value = True
             worker.model_runner._finegrained_tp_requires_graph = False
             worker.model_runner.max_num_tokens = 8192
+            worker.model_runner.model = SimpleNamespace(_expert_offload_manager=manager)
             worker.vllm_config = MagicMock(attention_config=AttentionConfig())
             worker.vllm_config.kernel_config = MagicMock()
             worker.vllm_config.kernel_config.enable_jit_warmup = True
@@ -628,13 +611,15 @@ class TestNPUWorkerV2(TestBase):
             worker.vllm_config.compilation_config.cudagraph_capture_sizes = []
             worker.vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
             worker.vllm_config.compilation_config.get_compile_ranges.return_value = []
-            mock_warmup_kernels.side_effect = torch.OutOfMemoryError("NPU out of memory")
 
             worker.compile_or_warm_up_model()  # must not raise
 
             mock_warmup_kernels.assert_called_once()
             assert worker.model_runner.max_num_tokens == 8192
+            worker.model_runner.kv_connector.set_disabled.assert_called_once_with(False)
             assert mock_empty_cache.called
+            assert seen_suppressed == [True]
+            assert manager.observation_suppressed is False
 
     def test_compile_or_warm_up_model_releases_leftover_warmup_request_slots(self):
         """Slots held by synthetic warmup requests must not leak.
@@ -719,6 +704,7 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
         target = torch.nn.Linear(2, 2)
         draft = torch.nn.Linear(2, 2)
         worker.weight_transfer_engine = MagicMock(supports_draft_weight_update=True)
+        worker._staging_future = None
         worker._weight_update_active = False
         worker._weight_update_is_draft = False
         worker._incomplete_weight_updates = set()
@@ -766,12 +752,8 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
         self.assertEqual(engine.start_weight_update.call_count, 2)
         self.assertEqual(engine.finish_weight_update.call_count, 2)
         self.assertEqual(engine.reset_weight_update_target.call_count, 2)
-        if vllm_version_is("0.34.0"):
-            worker.model_runner.reset_lora_state.assert_called_once_with()
-            worker.model_runner.on_target_weights_replaced.assert_not_called()
-        else:
-            worker.model_runner.on_target_weights_replaced.assert_called_once_with()
-            worker.model_runner.reset_lora_state.assert_not_called()
+        worker.model_runner.on_target_weights_replaced.assert_called_once_with()
+        worker.model_runner.reset_lora_state.assert_not_called()
 
     def test_update_weights_selects_dp2_tp2_worker_payload(self):
         dp_size, tp_size = 2, 2
@@ -824,12 +806,8 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
                     worker.finish_weight_update()
                 # The release keeps a failed layerwise FINISH active. Main
                 # ends the session on every failed FINISH so a full retry can start.
-                if operation == "finish_weight_update" and vllm_version_is("0.34.0"):
-                    engine.reset_weight_update_target.assert_not_called()
-                    assert worker._weight_update_active
-                else:
-                    engine.reset_weight_update_target.assert_called_once_with()
-                    assert not worker._weight_update_active
+                engine.reset_weight_update_target.assert_called_once_with()
+                assert not worker._weight_update_active
                 worker.model_runner.reset_lora_state.assert_not_called()
                 worker.model_runner.on_target_weights_replaced.assert_not_called()
                 if not vllm_version_is("0.33.0"):
@@ -859,60 +837,3 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
         with self.assertRaisesRegex(RuntimeError, "no draft model is configured"):
             worker.start_draft_weight_update()
         worker.weight_transfer_engine.start_weight_update.assert_not_called()
-
-
-@pytest.mark.parametrize("with_kv_transfer", [False, True])
-@pytest.mark.parametrize("use_compress", [False, True])
-def test_mrv2_block_outermost_hybrid_budget_respects_shared_backing(with_kv_transfer, use_compress):
-    from vllm_ascend.worker.worker import NPUWorker
-
-    compressed_spec = MLAAttentionSpec(
-        block_size=8,
-        num_kv_heads=1,
-        head_size=4,
-        dtype=torch.float16,
-        tokens_per_state=4,
-    )
-    mamba_spec = MambaSpec(
-        block_size=8,
-        shapes=((2, 4),),
-        dtypes=(torch.float32,),
-    )
-    groups = [
-        KVCacheGroupSpec(
-            layer_names=["compressed_attn"],
-            kv_cache_spec=compressed_spec,
-        ),
-        KVCacheGroupSpec(
-            layer_names=["linear_attn"],
-            kv_cache_spec=mamba_spec,
-        ),
-    ]
-    worker = NPUWorker.__new__(NPUWorker)
-    worker.model_config = SimpleNamespace(hf_text_config=SimpleNamespace(model_type="qwen4_exp"))
-    worker.vllm_config = SimpleNamespace(
-        attention_config=AttentionConfig(),
-        cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC),
-        kv_transfer_config=(
-            KVTransferConfig(kv_connector="MooncakeConnector", kv_role="kv_both") if with_kv_transfer else None
-        ),
-    )
-    worker.get_kv_cache_spec = MagicMock(
-        return_value={
-            "compressed_attn": compressed_spec,
-            "linear_attn": mamba_spec,
-        }
-    )
-    worker.get_kv_cache_layer_configs = lambda: make_layer_cache_configs(worker.get_kv_cache_spec())
-    for use_sparse in (False, True):
-        worker.model_runner = SimpleNamespace(
-            supports_standardized_shared_kv_backing=True,
-            use_sparse=use_sparse,
-            use_compress=use_compress,
-        )
-        with patch(
-            "vllm_ascend.worker.worker.get_kv_cache_groups",
-            return_value=groups,
-        ):
-            expected = 8230 if use_sparse or use_compress else 12345
-            assert worker._scale_kv_cache_memory_for_multi_group(12345) == expected

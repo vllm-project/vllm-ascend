@@ -150,6 +150,7 @@ def _make_uninitialized_tables():
     tables._triton_block_size = _TRITON_BLOCK_SIZE
     tables._block_table_window_size = 16
     tables._block_table_pad_size = 16
+    tables._slot_mapping_views = None
     return tables
 
 
@@ -165,10 +166,14 @@ def test_compute_slot_mappings_launches_kernel_and_honors_out():
         patch("vllm_ascend.worker.v2.block_table._compute_slot_mappings_kernel", kernel),
     ):
         sliced = tables.compute_slot_mappings(idx_mapping, query_start_loc, positions, 3)
+        assert tables._slot_mapping_views is not None
+        cached_keys_after_first = set(tables._slot_mapping_views[1].keys())
         reused = tables.compute_slot_mappings(idx_mapping, query_start_loc, positions, 4, out=custom_out)
+        cached_keys_after_out = set(tables._slot_mapping_views[1].keys())
+        sliced_again = tables.compute_slot_mappings(idx_mapping, query_start_loc, positions, 3)
 
     kernel.__getitem__.assert_called_with((2, 3))
-    assert kernel.__getitem__.call_count == 2
+    assert kernel.__getitem__.call_count == 3
     kwargs = kernel.__getitem__.return_value.call_args.kwargs
     assert kwargs["PAD_ID"] == PAD_SLOT_ID
     assert kwargs["CP_SIZE"] == 2
@@ -180,8 +185,33 @@ def test_compute_slot_mappings_launches_kernel_and_honors_out():
         assert kwargs["TRITON_BLOCK_SIZE"] == _TRITON_BLOCK_SIZE
         assert kwargs["HAS_SLOT_MAPPING_ENABLED"] is True
     assert sliced.shape == (2, 3)
+    assert sliced_again is sliced
+    assert cached_keys_after_first == {3}
+    assert cached_keys_after_out == {3}
     assert reused.shape == (2, 4)
     assert reused.data_ptr() == custom_out.data_ptr()
+
+
+def test_compute_slot_mappings_caches_multiple_buckets_and_rebinds():
+    tables = _make_uninitialized_tables()
+    idx_mapping = torch.tensor([0, 1], dtype=torch.int32)
+    query_start_loc = torch.tensor([0, 1, 2], dtype=torch.int32)
+    positions = torch.zeros(6, dtype=torch.int64)
+    kernel = MagicMock()
+
+    with patch("vllm_ascend.worker.v2.block_table._compute_slot_mappings_kernel", kernel):
+        view_3 = tables.compute_slot_mappings(idx_mapping, query_start_loc, positions, 3)
+        view_4 = tables.compute_slot_mappings(idx_mapping, query_start_loc, positions, 4)
+        view_full = tables.compute_slot_mappings(idx_mapping, query_start_loc, positions, 6)
+        assert tables.compute_slot_mappings(idx_mapping, query_start_loc, positions, 3) is view_3
+        assert tables.compute_slot_mappings(idx_mapping, query_start_loc, positions, 4) is view_4
+        assert view_full is tables.slot_mappings
+
+        replacement = torch.zeros(2, 6, dtype=torch.int32)
+        tables.slot_mappings = replacement
+        rebound = tables.compute_slot_mappings(idx_mapping, query_start_loc, positions, 3)
+        assert rebound is not view_3
+        assert rebound.data_ptr() == replacement.data_ptr()
 
 
 def test_compute_slot_mappings_passes_enabled_mask_on_newer_vllm():

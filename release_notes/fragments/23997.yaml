@@ -1,0 +1,13 @@
+pr: 23997
+entries:
+  - category: performance
+    text: >-
+      Qwen3.8-Flash-Next BF16 HiSparse decode on Ascend A3 avoids copying the
+      whole strided indexer cache.
+    hardware: [A3]
+  - category: performance
+    text: >-
+      Qwen3.8-Flash-Next BF16 HiSparse can build QSA indexer metadata
+      in one Triton launch per cache group for uniform decode batches,
+      including MTP verification.
+    hardware: [A3, A5]

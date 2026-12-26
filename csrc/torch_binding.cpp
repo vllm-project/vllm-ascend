@@ -32,6 +32,9 @@
 #include "aclnn_torch_adapter/op_api_common.h"
 #include "moe/add_rms_norm_bias/add_rms_norm_bias_torch_adpt.h"
 #include "moe/rms_norm_cast/rms_norm_cast_torch_adpt.h"
+#include "attention/fast_concat_qkv_beta/fast_concat_qkv_beta_torch_adpt.h"
+#include "attention/fused_transpose_gated_rmsnorm/fused_transpose_gated_rmsnorm_torch_adpt.h"
+#include "attention/mega_post_sfa_gate/mega_post_sfa_gate_torch_adpt.h"
 #include "mc2/dispatch_ffn_combine/dispatch_ffn_combine_torch_adpt.h"
 #include "gmm/grouped_matmul_swiglu_quant_weight_nz_tensor_list/grouped_matmul_swiglu_quant_torch_adpt.h"
 #include "gmm/grouped_matmul_swiglu_quant_v2/grouped_matmul_swiglu_quant_v2_torch_adpt.h"
@@ -40,6 +43,7 @@
 #include "attention/sparse_flash_mla_vllm/sparse_flash_mla_vllm_torch_adpt.h"
 #include "attention/kv_compress_epilog_v2/kv_compress_epilog_v2_torch_adpt.h"
 #include "attention/quant_lightning_indexer_v2/quant_lightning_indexer_v2_torch_adpt.h"
+#include "attention/hy4_kv_quant_sparse_flash_attention/hy4_kv_quant_sparse_flash_attention_torch_adpt.h"
 #include "attention/kv_quant_sparse_flash_attention_vllm/kv_quant_sparse_flash_attention_vllm_torch_adpt.h"
 #include "attention/fused_sparse_attention_overlap/fused_sparse_attention_overlap_torch_adpt.h"
 #include "attention/fused_lightning_indexer_manage/fused_lightning_indexer_manage_torch_adpt.h"
@@ -142,6 +146,22 @@ c10::optional<at::Tensor> get_npu_view_from_cpu_tensor(const at::Tensor& cpu_ten
     auto keep_cpu_alive = [base = cpu_tensor](void*) mutable {};
     return at_npu::native::from_blob(mapped_data, cpu_tensor.sizes(), cpu_tensor.strides(),
                                      0, keep_cpu_alive, options, npu_device);
+}
+
+at::Tensor hisparse_mapped_host_view(const at::Tensor& cpu_tensor, int64_t mapped_address)
+{
+    TORCH_CHECK(cpu_tensor.device().is_cpu() && cpu_tensor.is_contiguous() && cpu_tensor.numel() > 0 &&
+                (cpu_tensor.scalar_type() == at::kChar || cpu_tensor.scalar_type() == at::kFloat8_e4m3fn) &&
+                mapped_address > 0,
+                "HiSparse requires a registered contiguous host cache and its mapped device address");
+    const c10::Device device(c10::DeviceType::PrivateUse1, c10_npu::current_device());
+    // This view retains the CPU allocation only. The caller owns the Host registration.
+    // Before unregistering, synchronize outstanding NPU work and retire all views
+    // and captured graphs. No access or graph replay is valid after unregistering.
+    auto keep_cpu_alive = [owner = cpu_tensor](void*) {};
+    auto* mapped = reinterpret_cast<void*>(static_cast<uintptr_t>(mapped_address));
+    return at_npu::native::from_blob(mapped, cpu_tensor.sizes(), cpu_tensor.strides(),
+                                     0, keep_cpu_alive, cpu_tensor.options().device(device), device);
 }
 
 // user_device_id is the ordinal passed to torch.npu.set_device/aclrtSetDevice,
@@ -2925,13 +2945,19 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 // Pybind on other platform
 TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 {
-    ops.def("hisparse_resolve_residency(Tensor logical, Tensor hot_table, Tensor? requests, Tensor? states, Tensor? source, "
+    const std::string resolver_schema =
+            "(Tensor logical, Tensor hot_table, Tensor? requests, Tensor? states, Tensor? source, "
             "Tensor? resident, Tensor? valid_rows, Tensor(a!) dgi, Tensor(a!) lru, Tensor(a!) output, "
             "Tensor(a!) resolved, Tensor(a!) errors, Tensor(a!)? attention, Tensor(a!)? counts, "
             "Tensor(a!)? swap_host, Tensor(a!)? swap_device, Tensor(a!)? swap_counts, Tensor(a!)? miss_mask, "
             "Tensor(a!)? stats, int host_rows, int hot_block_size, int source_block_size, int resident_block_size, "
-            "int resident_null_block, int attention_block_stride, int union_rows, int attention_capacity=0) -> ()");
-    ops.impl("hisparse_resolve_residency", torch::kPrivateUse1, &vllm_ascend::hisparse::resolve_residency);
+            "int resident_null_block, int attention_block_stride, int union_rows, int attention_capacity=0) -> ()";
+    ops.def(("hisparse_resolve_residency" + resolver_schema).c_str());
+    ops.impl("hisparse_resolve_residency", torch::kPrivateUse1, &vllm_ascend::hisparse::resolve_residency<false>);
+    ops.def(("hisparse_resolve_residency.c8" + resolver_schema).c_str());
+    ops.impl("hisparse_resolve_residency.c8", torch::kPrivateUse1, &vllm_ascend::hisparse::resolve_residency<true>);
+    ops.def("hisparse_mapped_host_view(Tensor cpu_tensor, int mapped_address) -> Tensor");
+    ops.impl("hisparse_mapped_host_view", torch::kCPU, &vllm_ascend::hisparse_mapped_host_view);
     ops.def("hisparse_resolver_validate_scratch(int hot, int union_rows) -> ()",
             [](int64_t hot, int64_t union_rows) {
                 vllm_ascend::hisparse::validate_resolver_scratch(hot, union_rows);
@@ -3287,6 +3313,10 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.impl("npu_sparse_flash_mla", torch::kPrivateUse1,
              &vllm_ascend::npu_sparse_flash_mla);
 
+    ops.def("npu_hy4_kv_quant_sparse_flash_attention(Tensor query, Tensor kv, Tensor indices, Tensor sinks, "
+            "float scale, Tensor? actual_seq_lengths_kv=None, Tensor? dfly_kv=None, *, Tensor? block_table=None) -> Tensor");
+    ops.impl("npu_hy4_kv_quant_sparse_flash_attention", torch::kPrivateUse1, &vllm_ascend::npu_hy4_kv_quant_sparse_flash_attention);
+
     ops.def(
         "npu_kv_quant_sparse_flash_attention_vllm(Tensor query, Tensor key, Tensor value,"
         "                                    Tensor sparse_indices, float scale_value, *,"
@@ -3310,6 +3340,12 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("npu_kv_quant_sparse_flash_attention_vllm", torch::kPrivateUse1,
              &vllm_ascend::npu_kv_quant_sparse_flash_attention_vllm);
+
+    ops.def("npu_fused_sparse_attention_overlap.c8(Tensor query, Tensor(a!) key, Tensor sparse_indices, "
+            "Tensor hisparse_host_cache, Tensor hisparse_plan, Tensor actual_seq_lengths_query, "
+            "Tensor actual_seq_lengths_kv, float scale_value) -> (Tensor, Tensor, Tensor)");
+    ops.impl("npu_fused_sparse_attention_overlap.c8", torch::kPrivateUse1,
+             &vllm_ascend::npu_fused_sparse_attention_overlap_c8);
 
     // Callers consume out and expert_token_nums directly. Register only the writes for AOTAutograd.
     ops.def(
@@ -3335,6 +3371,17 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         " -> (Tensor y, Tensor y_fp32)"
     );
     ops.impl("npu_rms_norm_cast", torch::kPrivateUse1, &vllm_ascend::npu_rms_norm_cast);
+
+    ops.def("fast_concat_qkv_beta(Tensor qkv, Tensor beta) -> Tensor");
+    ops.impl("fast_concat_qkv_beta", torch::kPrivateUse1, &vllm_ascend::fastConcatQkvBeta);
+    ops.def("fused_transpose_gated_rmsnorm(Tensor x, Tensor received_gate, Tensor weight, "
+            "int num_actual_tokens, float eps, bool is_silu=False) -> Tensor");
+    ops.def("fused_transpose_gated_rmsnorm.out(Tensor(a) x, Tensor received_gate, Tensor weight, "
+            "int num_actual_tokens, float eps, bool is_silu, Tensor(a!) out) -> Tensor(a!)");
+    ops.impl("fused_transpose_gated_rmsnorm.out", torch::kPrivateUse1, &vllm_ascend::fusedTransposeGatedRmsnormImpl);
+    ops.impl("fused_transpose_gated_rmsnorm", torch::kPrivateUse1, &vllm_ascend::fusedTransposeGatedRmsnorm);
+    ops.def("mega_post_sfa_gate(Tensor attn_out, Tensor gate_raw, int t_local, int tp_size, int chunk_size, int gate_cap, int o_cap) -> Tensor");
+    ops.impl("mega_post_sfa_gate", torch::kPrivateUse1, &vllm_ascend::megaPostSfaGate);
 
     ops.def(
         "transpose_kv_cache_by_block(Tensor[] kCache, Tensor[] vCache, Tensor blockIDs, int blockSize, int headNum, int headDim, int splitNum, int layerNum) -> ()"

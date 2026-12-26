@@ -3,6 +3,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 import torch.nn as nn
+from vllm.model_executor.utils import kernel_parameters
 
 from vllm_ascend.quantization.methods.w4a4.w4a4_flatquant import (
     KRONECKER_QUANT_MAX_BATCH_SIZE,
@@ -192,10 +193,19 @@ class TestW4A4FlatQuantDynamic(unittest.TestCase):
             self.method.apply(layer, x)
 
     @patch("vllm_ascend.quantization.methods.w4a4.w4a4_flatquant.pack_int4_weights")
-    def test_process_weights_after_loading(self, mock_pack_weights):
+    def test_process_weights_after_loading(self, mock_pack_weights, *, direct: bool = False):
         """Tests weight processing after loading, without transpose."""
         layer = nn.Module()
-        layer.weight = torch.randint(-8, 7, (self.output_size, self.input_size), dtype=torch.int8)
+        layer.weight = nn.Parameter(
+            torch.randint(-8, 7, (self.output_size, self.input_size), dtype=torch.int8),
+            requires_grad=False,
+        )
+        orig_weight, weight_loader = layer.weight, object()
+        orig_weight.weight_loader = weight_loader
+        orig_storage = (orig_weight.untyped_storage().data_ptr(), orig_weight.untyped_storage().nbytes())
+        if direct:
+            meta = (tuple(orig_weight.shape), orig_weight.stride(), orig_weight.dtype, 0)
+            orig_weight._ckpt = ("owner", meta, {}, 0)
         layer.weight_scale = torch.randn(self.output_size, 1, dtype=torch.bfloat16)
         layer.weight_offset = torch.randn(self.output_size, 1, dtype=torch.bfloat16)
         layer.left_trans = torch.randn(24, 24)
@@ -205,8 +215,17 @@ class TestW4A4FlatQuantDynamic(unittest.TestCase):
         mock_pack_weights.return_value = mock_packed
         self.method.process_weights_after_loading(layer)
         mock_pack_weights.assert_called_once()
-        self.assertFalse(hasattr(layer, "weight"))
-        self.assertTrue(hasattr(layer, "weight_packed"))
+        self.assertIs(layer.weight, orig_weight)
+        self.assertIs(layer.weight_packed, orig_weight)
+        self.assertIs(layer.weight_packed.weight_loader, weight_loader)
+        self.assertEqual(layer.weight_packed.runtime_name, "weight_packed")
+        storage = layer.weight_packed.untyped_storage()
+        if direct:
+            self.assertEqual(storage.data_ptr(), orig_storage[0])
+            self.assertGreaterEqual(storage.nbytes(), orig_storage[1])
+        else:
+            self.assertEqual(storage.nbytes(), mock_packed.untyped_storage().nbytes())
+        self.assertEqual(set(kernel_parameters(layer)) & {"weight", "weight_packed"}, {"weight_packed"})
         self.assertTrue(torch.equal(layer.weight_packed.data, mock_packed))
         self.assertEqual(layer.weight_scale.dtype, torch.float32)
         self.assertEqual(layer.weight_offset.dtype, torch.float32)
@@ -214,6 +233,9 @@ class TestW4A4FlatQuantDynamic(unittest.TestCase):
         self.assertTrue(layer.aclnn_clip_ratio - 0.9 < 0.01)
         self.assertEqual(layer.left_trans.shape, (24, 24))
         self.assertTrue(layer.left_trans.is_contiguous())
+
+    def test_process_weights_keeps_checkpoint_storage_under_direct_reload(self):
+        self.test_process_weights_after_loading(direct=True)
 
     @patch("vllm_ascend.quantization.methods.w4a4.w4a4_flatquant.pack_int4_weights")
     def test_process_weights_preserves_transform_parameter_objects(self, mock_pack_weights):
@@ -229,8 +251,9 @@ class TestW4A4FlatQuantDynamic(unittest.TestCase):
         layer.clip_ratio = nn.Parameter(torch.tensor([0.9], dtype=torch.bfloat16), requires_grad=False)
 
         loader = object()
-        for param in (layer.left_trans, layer.right_trans, layer.clip_ratio):
+        for param in (layer.weight, layer.left_trans, layer.right_trans, layer.clip_ratio):
             param.weight_loader = loader
+        orig_weight = layer.weight
         orig_left, orig_right, orig_clip = layer.left_trans, layer.right_trans, layer.clip_ratio
         orig_left_ptr = orig_left.data_ptr()
         expected_left = orig_left.data.t().contiguous().clone()
@@ -240,12 +263,14 @@ class TestW4A4FlatQuantDynamic(unittest.TestCase):
 
         self.method.process_weights_after_loading(layer)
 
+        self.assertIs(layer.weight, orig_weight)
+        self.assertIs(layer.weight_packed, orig_weight)
         self.assertIs(layer.left_trans, orig_left)
         self.assertIs(layer.right_trans, orig_right)
         self.assertIs(layer.clip_ratio, orig_clip)
         self.assertEqual(layer.left_trans.data_ptr(), orig_left_ptr)
         self.assertTrue(torch.equal(layer.left_trans.data, expected_left))
-        for param in (layer.left_trans, layer.right_trans, layer.clip_ratio):
+        for param in (layer.weight_packed, layer.left_trans, layer.right_trans, layer.clip_ratio):
             self.assertIs(param.weight_loader, loader)
             self.assertFalse(param.requires_grad)
 

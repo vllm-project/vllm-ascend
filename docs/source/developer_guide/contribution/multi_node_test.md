@@ -6,20 +6,20 @@ Multi-node CI tests distributed scenarios of very large models on a cluster of m
 
 The following picture shows the basic deployment view of the multi-node CI mechanism. It shows how the GitHub action interacts with [LWS](https://lws.sigs.k8s.io/docs/overview/) (a kind of Kubernetes CRD resource).
 
-![alt text](../../assets/deployment.png)
+![Deployment view: GitHub Actions creates an LWS multi-node cluster](../../assets/deployment.png)
 
-From the workflow perspective, we can see how the final test script is executed. The key point is that the shared files `tests/e2e/common/multi_node/lws.yaml.jinja2` and `tests/e2e/common/multi_node/run.sh` define the cluster template and pod entry script. Each node executes different logic according to the [LWS_WORKER_INDEX](https://lws.sigs.k8s.io/docs/reference/labels-annotations-and-environment-variables/) environment variable, so that multiple nodes can form a distributed cluster to perform tasks. `run.sh` launches the common pytest entrypoint, which reads `dp_load_balancing` from the config and delegates to `internal_dp/test_multi_node.py` or `external_dp/test_external_dp.py`.
+The cluster template `tests/e2e/common/multi_node/lws.yaml.jinja2` starts `run.sh` on each node. The [LWS_WORKER_INDEX](https://lws.sigs.k8s.io/docs/reference/labels-annotations-and-environment-variables/) environment variable determines each node's role. The script runs the shared pytest entry point `tests/e2e/common/multi_node/test_multi_node.py`, which reads `dp_load_balancing` from the configuration and calls the selected runner.
 
-![alt text](../../assets/workflow.png)
+![Workflow view: each LWS worker node runs run.sh to launch the pytest case](../../assets/workflow.png)
 
 ## Triggering multi-node cases
 
-Multi-node cases run through the same `/nightly` (and `/weekly`) comment
+Multi-node cases run through the same `/ci nightly` (and `/ci weekly`) comment
 commands as every other nightly case; see
 [Nightly and weekly CI tests](./nightly_ci_test.md#trigger-tests-from-your-pr)
 for the command syntax and permissions. A3 multi-node and double-node cases are
 declared under `a3.multi_node.test_config` and `a3.double_node.test_config` in
-`.github/workflows/configs/nightly_config.yaml`, and `/nightly <name>` resolves
+`.github/workflows/configs/nightly_config.yaml`, and `/ci nightly <name>` resolves
 them the same way as single-node names.
 
 The `Nightly-A3` workflow builds the multi-node and double-node matrix at run
@@ -45,7 +45,7 @@ Each multi-node case is described by a YAML config under
 | `test_name` | Free-form description of the case. |
 | `model` | Model id, typically under ModelScope's [vllm-ascend](https://www.modelscope.cn/organization/vllm-ascend) organization. |
 | `num_nodes` / `npu_per_node` | Cluster size: number of nodes and NPUs per node. |
-| `dp_load_balancing` | `internal` or `external`; selects `internal_dp/test_multi_node.py` or `external_dp/test_external_dp.py`. Missing values fall back to the legacy path with a warning; other values fail the test. |
+| `dp_load_balancing` | `internal` selects `internal_dp/runner.py` and `external` selects `external_dp/runner.py`. If omitted, the entry point infers the mode from the legacy path and logs a warning. Other values fail the test. |
 | `env_common` (YAML anchor) | Environment variables shared by all nodes. |
 | `disaggregated_prefill` | `enabled`, `prefiller_host_index`, `decoder_host_index` for P/D deployments. |
 | `deployment` | Per-node list of `envs` and the `vllm serve` command (`server_cmd`). The `name` field is optional description only. |
@@ -120,7 +120,7 @@ benchmarks:
     Append an entry under `a3.multi_node.test_config` (or
     `a3.double_node.test_config` for two-node cases) in
     `.github/workflows/configs/nightly_config.yaml`. Every multi-node entry
-    must set `config_base_path`; `size` is the number of nodes. For example
+    must set `config_base_path` when it uses `config_file_path`; `size` is the number of nodes. For example
     (real entries from the current matrix):
 
     ```yaml
@@ -142,12 +142,12 @@ benchmarks:
     A pytest-driven entry uses `tests:` instead of `config_file_path` and does
     not need a model YAML.
 
-4. Trigger the case from your PR with `/nightly <name>` — the matrix is read
+4. Trigger the case from your PR with `/ci nightly <name>` — the matrix is read
    from your PR branch, so the new case runs without merging. To run the case
    in the weekly suite as well, add the same entry to
    `.github/workflows/configs/weekly_config.yaml`.
 
-## Run Multi-Node tests locally
+## Run multi-node tests locally
 
 ### 1. Use Kubernetes
 
@@ -155,7 +155,7 @@ This section assumes that you already have a [Kubernetes](https://kubernetes.io/
 
 - Step 1. Install LWS CRD resources
 
-    See <https://lws.sigs.k8s.io/docs/installation/>, which can be used as a reference.
+    See the [LWS installation guide](https://lws.sigs.k8s.io/docs/installation/), which can be used as a reference.
 
 - Step 2. Deploy the following yaml file `lws.yaml` as needed
 
@@ -313,7 +313,7 @@ This section assumes that you already have a [Kubernetes](https://kubernetes.io/
 
     Should get an output similar to this:
 
-    ```bash
+    ```output
     NAME       READY   STATUS    RESTARTS   AGE
     vllm-0     1/1     Running   0          2s
     vllm-0-1   1/1     Running   0          2s
@@ -479,7 +479,7 @@ and AISBench, you only need the run-time exports in the next step.
 
 External DP uses the same shared `run.sh`. Set `CONFIG_BASE_PATH` to the model
 family directory containing the config. The config's `dp_load_balancing` field
-selects `external_dp/test_external_dp.py`.
+selects `external_dp/runner.py`.
 
 Then start non-master nodes first, and start node 0 last. The following example
 uses `GLM5_1-W8A8-EP-external.yaml`, which is a 4-node disaggregated prefill
@@ -562,8 +562,8 @@ tail -F /tmp/external_dp_logs/node-1/rank-0.log \
 Single-node, multi-card, and multi-node jobs are not serialized with `needs`
 or throttled with `max-parallel`. All workloads are submitted at the same time,
 and the LWS pods set `schedulerName: npu-scheduler`, which queues pending pods
-in FIFO order. This applies to scheduled runs as well as `/nightly` and
-`/weekly` comment-triggered runs. The A3 leg of `/nightly all` submits the
+in FIFO order. This applies to scheduled runs as well as `/ci nightly` and
+`/ci weekly` comment-triggered runs. The A3 leg of `/ci nightly all` submits the
 whole A3 matrix at once and may hold more pending jobs than can run
 concurrently — prefer targeting specific test names when possible.
 

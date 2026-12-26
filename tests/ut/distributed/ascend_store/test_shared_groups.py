@@ -12,6 +12,7 @@ from zmq.error import ZMQError
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import lookup_key
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import SharedPoolTransfer
+from vllm_ascend.utils import vllm_version_is
 
 
 def description():
@@ -93,35 +94,38 @@ def test_unavailable_worker_is_not_a_cache_miss(tmp_path, monkeypatch):
 @pytest.mark.parametrize("draft_first", [False, True])
 def test_worker_ownership_survives_scheduler_projection(draft_first):
     import torch
-    from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import KVCacheGroup
 
-    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, UniformTypeKVCacheSpecs
+    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import target_group_specs
 
     target = FullAttentionSpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.float16)
     draft = replace(target, is_draft=True)
     specs = {"draft": draft, "target": target} if draft_first else {"target": target, "draft": draft}
-    group = SimpleNamespace(
-        layer_names=list(specs), kv_cache_spec=UniformTypeKVCacheSpecs(block_size=4, kv_cache_specs=specs)
-    )
+    group = KVCacheGroup(specs, FullAttentionManager.config(), 4)
     worker_config = SimpleNamespace(num_blocks=3, hisparse_host_num_blocks=0, kv_cache_groups=[group])
-    scheduler_config = generate_scheduler_kv_cache_config([worker_config])
-    assert list(target_group_specs(group)) == ["target"]
-    from vllm_ascend.utils import vllm_version_is
+    if vllm_version_is("0.35.0"):
+        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
 
-    # Only the release lane compresses each group to one representative.
+        scheduler_config = generate_scheduler_kv_cache_config([worker_config])
+    else:
+        scheduler_config = SimpleNamespace(kv_cache_groups=worker_config.kv_cache_groups, kv_cache_tensors=[])
+    assert list(target_group_specs(group)) == ["target"]
+
     projected = list(target_group_specs(scheduler_config.kv_cache_groups[0]))
-    assert (projected != ["target"]) == vllm_version_is("0.34.0")
+    assert projected == ["target"]
     assert list(target_group_specs(group)) == ["target"]  # original remains intact
 
 
 def test_draft_ownership_survives_loss_of_spec_tags():
     import torch
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 
-    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import shared_draft_names
 
-    spec = FullAttentionSpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.float16)
-    group = SimpleNamespace(layer_names=["target", "draft"], kv_cache_spec=spec)
+    spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.float16)
+    group = KVCacheGroup.from_layers(dict.fromkeys(("target", "draft"), FullAttentionManager.layer_config(spec)))
     modules = {"target": SimpleNamespace(is_draft_layer=False), "draft": SimpleNamespace(is_draft_layer=True)}
     assert shared_draft_names(SimpleNamespace(kv_cache_groups=[group]), modules) == {"draft"}

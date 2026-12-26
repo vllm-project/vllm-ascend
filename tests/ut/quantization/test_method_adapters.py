@@ -35,7 +35,7 @@ def _make_layer(tp_rank=0, tp_size=1):
         (536, 8, 1, 16, 34),  # Both boundary groups are shared with neighboring ranks.
     ],
 )
-def test_mx_scale_weight_loader_preserves_group_phase(scheme_cls, width, tp_size, rank, first, end):
+def test_mx_scale_allocation_and_loading(scheme_cls, width, tp_size, rank, first, end):
     layer = RowParallelLinear.__new__(RowParallelLinear)
     torch.nn.Module.__init__(layer)
     layer.tp_rank, layer.tp_size = rank, tp_size
@@ -61,22 +61,28 @@ def test_mx_scale_weight_loader_preserves_group_phase(scheme_cls, width, tp_size
     torch.testing.assert_close(restored[:, : end - first], scales[:, first:end])
 
 
-def test_mx_scale_weight_loader_accepts_pre_sharded_scale():
-    weight_loader = MagicMock()
-    param = torch.nn.Parameter(torch.empty(2, 17), requires_grad=False)
+@pytest.mark.parametrize("pre_sharded", [False, True])
+@pytest.mark.parametrize("checkpoint_dtype", [torch.float32, torch.uint8, torch.float8_e8m0fnu])
+def test_mx_scale_weight_loader_preserves_group_phase(pre_sharded, checkpoint_dtype):
+    fallback = MagicMock()
+    loader = _make_mx_scale_weight_loader(fallback, tp_rank=3, input_size_per_partition=528, group_size=32)
+    # Rank 3 starts halfway through group 49 and needs groups 49..65. Cover all 256 byte values.
+    storage_dtype = torch.uint8 if checkpoint_dtype == torch.float8_e8m0fnu else checkpoint_dtype
+    expected = torch.arange(16 * 17).reshape(16, 17).to(storage_dtype)
+    if pre_sharded:
+        source = expected.clone()
+    else:
+        source = torch.full((16, 66), 0xA5, dtype=storage_dtype)
+        source[:, 49:66] = expected
+
+    param = torch.nn.Parameter(torch.empty_like(expected), requires_grad=False)
     param.input_dim = 1
-    loader = _make_mx_scale_weight_loader(
-        weight_loader,
-        tp_rank=3,
-        input_size_per_partition=528,
-        group_size=32,
-    )
-    loaded_weight = torch.arange(2 * 17, dtype=torch.float32).reshape(2, 17)
+    ptr = param.data_ptr()
+    loader(param, source.view(checkpoint_dtype))
 
-    loader(param, loaded_weight)
-
-    weight_loader.assert_not_called()
-    torch.testing.assert_close(param, loaded_weight)
+    torch.testing.assert_close(param, expected)
+    assert param.data_ptr() == ptr
+    fallback.assert_not_called()
 
 
 class TestAscendLinearMethod(TestBase):

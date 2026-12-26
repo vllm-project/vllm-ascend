@@ -8,7 +8,10 @@ from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_
 from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu
 
 pytestmark = [
-    pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="Requires Ascend A3"),
+    pytest.mark.skipif(
+        get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
+        reason="Requires Ascend A2/A3",
+    ),
     pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available"),
 ]
 

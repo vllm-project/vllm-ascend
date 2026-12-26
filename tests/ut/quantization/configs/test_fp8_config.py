@@ -44,59 +44,36 @@ class TestAscendDeepseekV4FP8Config(TestBase):
         mock_scheme_class.assert_called_once_with((128, 128))
         self.assertIs(method, mock_ascend_linear)
 
-    def test_get_quant_method_for_moe_runner_fp4(self):
-        """MoERunner layer with fp4 expert_dtype returns AscendFusedMoEMethod."""
-        moe_config = MagicMock()
-        moe_layer = MagicMock(spec=MoERunner)
-        moe_layer.moe_config = moe_config
-
-        mock_scheme_instance = MagicMock()
-        mock_scheme_class = MagicMock(return_value=mock_scheme_instance)
-        mock_ascend_moe = MagicMock()
-
-        self.config._resolved_expert_dtype = "fp4"
-
-        with (
-            patch(
-                "vllm_ascend.quantization.configs.fp8_config.get_scheme_class",
-                return_value=mock_scheme_class,
-            ),
-            patch(
-                "vllm_ascend.quantization.method_adapters.AscendFusedMoEMethod",
-                return_value=mock_ascend_moe,
-            ),
+    def test_get_quant_method_for_fp4_moe_layers(self):
+        """MoE layers with fp4 expert_dtype return AscendFusedMoEMethod."""
+        for layer_spec, prefix in (
+            (MoERunner, "model.layers.0.mlp"),
+            (RoutedExperts, "model.layers.0.mlp.experts"),
         ):
-            method = self.config.get_quant_method(moe_layer, "model.layers.0.mlp")
+            with self.subTest(layer_spec=layer_spec):
+                moe_config = MagicMock()
+                moe_layer = MagicMock(spec=layer_spec)
+                moe_layer.moe_config = moe_config
 
-        mock_scheme_class.assert_called_once_with()
-        self.assertIs(method, mock_ascend_moe)
+                mock_scheme_class = MagicMock()
+                mock_ascend_moe = MagicMock()
 
-    def test_get_quant_method_for_routed_experts_fp4(self):
-        """RoutedExperts layer with fp4 expert_dtype returns AscendFusedMoEMethod."""
-        moe_config = MagicMock()
-        moe_layer = MagicMock(spec=RoutedExperts)
-        moe_layer.moe_config = moe_config
+                self.config._resolved_expert_dtype = "fp4"
 
-        mock_scheme_instance = MagicMock()
-        mock_scheme_class = MagicMock(return_value=mock_scheme_instance)
-        mock_ascend_moe = MagicMock()
+                with (
+                    patch(
+                        "vllm_ascend.quantization.configs.fp8_config.get_scheme_class",
+                        return_value=mock_scheme_class,
+                    ),
+                    patch(
+                        "vllm_ascend.quantization.method_adapters.AscendFusedMoEMethod",
+                        return_value=mock_ascend_moe,
+                    ),
+                ):
+                    method = self.config.get_quant_method(moe_layer, prefix)
 
-        self.config._resolved_expert_dtype = "fp4"
-
-        with (
-            patch(
-                "vllm_ascend.quantization.configs.fp8_config.get_scheme_class",
-                return_value=mock_scheme_class,
-            ),
-            patch(
-                "vllm_ascend.quantization.method_adapters.AscendFusedMoEMethod",
-                return_value=mock_ascend_moe,
-            ),
-        ):
-            method = self.config.get_quant_method(moe_layer, "model.layers.0.mlp.experts")
-
-        mock_scheme_class.assert_called_once_with()
-        self.assertIs(method, mock_ascend_moe)
+                mock_scheme_class.assert_called_once_with()
+                self.assertIs(method, mock_ascend_moe)
 
     def test_get_quant_method_for_moe_non_fp4_raises(self):
         """MoE layer with non-fp4 expert_dtype raises NotImplementedError."""

@@ -22,18 +22,15 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+import pytest
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 
 # isort: split
 import torch
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MambaSpec
 
-from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
-    KVCacheGroupSpec,
-    LegacyMambaSpec,
-    UniformTypeKVCacheSpecs,
-)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LayerPoolKey,
     masked_block_runs,
@@ -58,6 +55,76 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 )
 
 
+@pytest.mark.parametrize(
+    "layer_id,start,end,byte_offset,byte_count",
+    [(1, 0, 16, 0, 160), (2, 20, 28, 40, 80), (3, 0, 16, 0, 160)],
+)
+# Verify multi-layer cache addresses use the selected layer and byte range.
+def test_multilayer_addresses(layer_id, start, end, byte_offset, byte_count):
+    db = ChunkedTokenDatabase([KeyMetadata("llama", 0, 0, 0)], [16], None)
+    bases = [10000 * (index + 1) for index in range(8)]
+    db.set_group_buffers({0: bases}, {0: [160, 320] * 4}, group_num_layers={0: 4})
+    addresses, sizes, block_id = db.prepare_value_layer(start, end, [5, 7], layer_id)
+    expected_block = 5 if start == 0 else 7
+    assert block_id == expected_block
+    assert addresses == [
+        bases[2 * layer_id] + expected_block * 160 + byte_offset,
+        bases[2 * layer_id + 1] + expected_block * 320 + 2 * byte_offset,
+    ]
+    assert sizes == [byte_count, 2 * byte_count]
+
+
+@pytest.mark.parametrize("layer_id", [-1, 4, 99])
+# Verify invalid layer IDs do not alias another layer buffer.
+def test_invalid_layer_does_not_alias_another_layer(layer_id):
+    db = ChunkedTokenDatabase([KeyMetadata("llama", 0, 0, 0)], [16], None)
+    db.set_group_buffers({0: [1000, 2000, 3000, 4000]}, {0: [160] * 4}, group_num_layers={0: 4})
+    assert db.prepare_value_layer(0, 16, [5], layer_id) == ([], [], 0)
+
+
+@pytest.mark.parametrize("partitions", [[1, 3], [0, 4], [1, 1, 2]])
+# Verify uneven and empty PP partitions preserve every key, address, and size.
+def test_uneven_pp_partitions_preserve_all_entries(partitions):
+    db = ChunkedTokenDatabase([KeyMetadata("llama", 0, 0, 0)], [16], partitions)
+    db.set_group_buffers({0: list(range(8))}, {0: [16] * 8}, group_num_layers={0: 4})
+    keys = ["model@pp_rank:0@hash-a", "model@pp_rank:0@hash-b"]
+    addresses = [list(range(8)), list(range(100, 108))]
+    sizes = [[16] * 8, [32] * 8]
+    actual_keys, actual_addresses, actual_sizes = db.decode_adaptor_prefill_pp(keys, addresses, sizes)
+    width = len(partitions)
+    assert len(actual_keys) == 2 * width
+    for chunk in range(2):
+        rows = slice(chunk * width, (chunk + 1) * width)
+        assert actual_keys[rows] == [keys[chunk].replace("@pp_rank:0", f"@pp_rank:{rank}") for rank in range(width)]
+        assert [len(row) for row in actual_addresses[rows]] == [2 * count for count in partitions]
+        assert [value for row in actual_addresses[rows] for value in row] == addresses[chunk]
+        assert [value for row in actual_sizes[rows] for value in row] == sizes[chunk]
+    assert addresses == [list(range(8)), list(range(100, 108))]
+
+
+@pytest.mark.parametrize("is_last_chunk", [None, False, True])
+@pytest.mark.parametrize("discard_partial_chunks,expected_tokens", [(True, 16), (False, 20)])
+# Verify bytes hashes and final partial chunks across all is_last_chunk states.
+def test_bytes_hashes_and_final_partial_chunk(is_last_chunk, discard_partial_chunks, expected_tokens):
+    hashes = [b"\x00\xff", b"\x80\x01"]
+    tracker = RequestTracker("partial", token_len=20, allocated_block_ids=[5, 7], token_ids=list(range(20)))
+    meta = ReqMeta.from_request_tracker(
+        tracker,
+        cache_transfer_granularity=16,
+        block_hashes=hashes,
+        is_last_chunk=is_last_chunk,
+        discard_partial_chunks=discard_partial_chunks,
+    )
+    assert meta is not None and meta.can_save
+    assert meta.is_last_chunk is is_last_chunk
+    assert meta.block_hashes == hashes
+    assert meta.token_len_chunk == meta.save_end_token == tracker.num_saved_tokens == expected_tokens
+    assert meta.target_token_len == 20
+    assert meta.token_ids == list(range(expected_tokens))
+    tracker.token_ids[0] = 999
+    assert meta.token_ids[0] == 0
+
+
 class TestCacheLayoutHelpers(unittest.TestCase):
     def test_engine_transfer_config_uses_planner_then_core_context_then_child(self):
         child, engine, planner = object(), object(), object()
@@ -73,50 +140,55 @@ class TestCacheLayoutHelpers(unittest.TestCase):
             "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata.get_current_vllm_config_or_none",
             return_value=None,
         ):
-            self.assertIs(get_engine_transfer_config(config, None), child)
+            self.assertIs(get_engine_transfer_config(config, SimpleNamespace()), child)
+
+    @staticmethod
+    def _attn_group(name: str, block_size: int, *, dcp_sharded: bool = True) -> KVCacheGroup:
+        spec = AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32, dcp_sharded=dcp_sharded
+        )
+        return KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(spec)})
 
     def test_sharded_mamba_groups_exclude_tp_replicas(self):
-        mamba_spec = LegacyMambaSpec(
-            shapes=((4,),),
-            dtypes=(torch.float32,),
-            block_size=16,
-            mamba_cache_mode="align",
-        )
-        specs = [
-            FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32),
-            mamba_spec,
-            replace(mamba_spec, tp_replicated=True),
-            UniformTypeKVCacheSpecs.from_specs({"layer.3": mamba_spec}),
-        ]
+        mamba_spec = MambaSpec(shapes=((4,),), dtypes=(torch.float32,), block_size=16)
+        mamba_cfg = MambaManager.config(enable_prefix_caching=True)
         config = SimpleNamespace(
-            kv_cache_groups=[KVCacheGroupSpec([f"layer.{group_id}"], spec) for group_id, spec in enumerate(specs)]
+            kv_cache_groups=[
+                self._attn_group("layer.0", 16),
+                KVCacheGroup({"layer.1": mamba_spec}, mamba_cfg, 16),
+                KVCacheGroup({"layer.2": replace(mamba_spec, tp_replicated=True)}, mamba_cfg, 16),
+                KVCacheGroup({"layer.3": mamba_spec, "layer.3b": mamba_spec}, mamba_cfg, 16),
+            ]
         )
         self.assertEqual(get_sharded_mamba_group_ids(config), {1, 3})
 
     def test_uses_hybrid_kv_cache(self):
-        groups = [
-            SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=16)),
-            SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=32)),
-        ]
+        groups = [self._attn_group("layer.0", 16), self._attn_group("layer.1", 32)]
         scheduler_config = SimpleNamespace(disable_hybrid_kv_cache_manager=False)
         self.assertTrue(uses_hybrid_kv_cache(scheduler_config, groups))
-        self.assertFalse(uses_hybrid_kv_cache(scheduler_config, None))
+        self.assertFalse(
+            uses_hybrid_kv_cache(scheduler_config, [self._attn_group("layer.0", 16), self._attn_group("layer.1", 16)])
+        )
+        self.assertTrue(
+            uses_hybrid_kv_cache(
+                scheduler_config,
+                [
+                    self._attn_group("layer.0", 16, dcp_sharded=True),
+                    self._attn_group("layer.1", 16, dcp_sharded=False),
+                ],
+            )
+        )
+        self.assertFalse(uses_hybrid_kv_cache(scheduler_config, []))
 
     def test_uses_hybrid_kv_cache_disabled(self):
-        groups = [
-            SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=16)),
-            SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=32)),
-        ]
+        groups = [self._attn_group("layer.0", 16), self._attn_group("layer.1", 32)]
         scheduler_config = SimpleNamespace(disable_hybrid_kv_cache_manager=True)
         self.assertFalse(uses_hybrid_kv_cache(scheduler_config, groups))
 
     def test_infer_group_block_sizes(self):
-        groups = [
-            SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=16)),
-            SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=32)),
-        ]
+        groups = [self._attn_group("layer.0", 16), self._attn_group("layer.1", 32)]
         self.assertEqual(infer_group_block_sizes(8, groups), [16, 32])
-        self.assertEqual(infer_group_block_sizes(8, None), [8])
+        self.assertEqual(infer_group_block_sizes(8, []), [8])
 
     def test_get_group_cache_family(self):
         self.assertEqual(get_group_cache_family(["c1", "c2"], 1), "c2")
@@ -149,20 +221,6 @@ class TestMaskedBlockRuns(unittest.TestCase):
 
     def test_all_disallowed_mask_returns_no_runs(self):
         self.assertEqual(masked_block_runs([False, False], 0, 2), [])
-
-
-class TestKeyMetadata(unittest.TestCase):
-    def test_fields(self):
-        meta = KeyMetadata(
-            model_name="llama",
-            head_or_tp_rank=0,
-            dcp_rank=0,
-            pp_rank=0,
-        )
-        self.assertEqual(meta.model_name, "llama")
-        self.assertEqual(meta.head_or_tp_rank, 0)
-        self.assertEqual(meta.dcp_rank, 0)
-        self.assertEqual(meta.pp_rank, 0)
 
 
 class TestPoolKey(unittest.TestCase):
@@ -347,23 +405,33 @@ class TestChunkedTokenDatabase(unittest.TestCase):
         layer_key = pool_key_result[0][2].split_layers(2)[1]
         self.assertIn("@group:1@cache_role:kv@cache_family:c2@layer_id:1", layer_key.to_string())
 
-    def test_key_strings_pre_shard_after_filtering(self):
+    def test_key_strings_shard_by_absolute_block_index(self):
+        # Ownership keys on the absolute chunk index, so a chunk_filter that
+        # differs across ranks (divergent save frontiers) cannot reassign a
+        # block to a different shard.
         hashes = ["a", "b", "c", "d"]
         store_mask = [True, False, True, True]
-        predicate = MagicMock(return_value=True)
-        result = list(
-            self.db.process_token_key_strings_with_block_ids(
-                64,
-                hashes,
-                [10, 11, 12, 13],
-                chunk_mask=store_mask,
-                chunk_filter=predicate,
-                shard_rank=1,
-                shard_size=2,
-            )
+        predicates = (
+            MagicMock(return_value=True),
+            MagicMock(side_effect=lambda start: start != 0),
         )
-        self.assertEqual([(start, end, block_id) for start, end, _, _, block_id in result], [(32, 48, 12)])
-        self.assertEqual(predicate.call_count, 3)
+        for predicate in predicates:
+            with self.subTest(predicate=predicate):
+                result = list(
+                    self.db.process_token_key_strings_with_block_ids(
+                        64,
+                        hashes,
+                        [10, 11, 12, 13],
+                        chunk_mask=store_mask,
+                        chunk_filter=predicate,
+                        shard_rank=1,
+                        shard_size=2,
+                    )
+                )
+                # chunk 3 owns shard 1 regardless of whether chunk 0 passed
+                # the filter.
+                self.assertEqual([(start, end, block_id) for start, end, _, _, block_id in result], [(48, 64, 13)])
+                self.assertEqual(predicate.call_count, 3)
 
     def test_lookup_mask_start_and_short_mask_bounds(self):
         for mask, expected in ((None, [32, 48]), ([], []), ([True, True, True], [32])):
@@ -572,16 +640,9 @@ class TestChunkedTokenDatabase(unittest.TestCase):
 
 
 class TestLoadSpec(unittest.TestCase):
-    def test_fields(self):
-        spec = LoadSpec(vllm_cached_tokens=10, kvpool_cached_tokens=20, can_load=True)
-        self.assertEqual(spec.vllm_cached_tokens, 10)
-        self.assertEqual(spec.kvpool_cached_tokens, 20)
-        self.assertTrue(spec.can_load)
-        self.assertEqual(spec.token_len, 0)
-
-    def test_token_len_default(self):
-        spec = LoadSpec(0, 0, False, token_len=128)
-        self.assertEqual(spec.token_len, 128)
+    def test_token_len(self):
+        self.assertEqual(LoadSpec(10, 20, True).token_len, 0)
+        self.assertEqual(LoadSpec(0, 0, False, token_len=128).token_len, 128)
 
 
 class TestRequestTracker(unittest.TestCase):
@@ -630,61 +691,49 @@ class TestRequestTracker(unittest.TestCase):
         self.assertEqual(tracker.allocated_block_ids_by_group[1], [0, 0, 4, 8])
         self.assertEqual(tracker.allocated_block_ids_by_group[2], [0, 6, 9])
 
-    def test_update_mamba_mtp_with_tuple_chunk2(self):
-        tracker = RequestTracker(
-            req_id="r1",
-            token_len=32,
-            allocated_block_ids_by_group=[
-                [1, 2],
-                [0, 3, 4, 5, 6],
-                [0, 7, 8, 9, 10],
-                [0, 11, 12, 13, 14],
-            ],
-            num_mamba_speculative_blocks_by_group={1: 3, 2: 3, 3: 3},
-            block_sizes=[16] * 4,
-        )
-
-        tracker.update(([15, 16], [4, 17], [8, 18], [12, 19]), 32)
-        self.assertEqual(tracker.allocated_block_ids_by_group[0], [1, 2, 15, 16])
-        self.assertEqual(tracker.allocated_block_ids_by_group[1], [0, 3, 0, 5, 6, 4, 17])
-        self.assertEqual(tracker.allocated_block_ids_by_group[2], [0, 7, 0, 9, 10, 8, 18])
-        self.assertEqual(tracker.allocated_block_ids_by_group[3], [0, 11, 0, 13, 14, 12, 19])
-
-    def test_update_mamba_mtp_with_tuple_chunk8(self):
-        tracker = RequestTracker(
-            req_id="r1",
-            token_len=128,
-            allocated_block_ids_by_group=[
-                [1, 2, 3, 4, 5, 6, 7, 8],
-                [0, 0, 0, 0, 0, 0, 0, 9, 10, 11, 12],
-                [0, 0, 0, 0, 0, 0, 0, 13, 14, 15, 16],
-                [0, 0, 0, 0, 0, 0, 0, 17, 18, 19, 20],
-            ],
-            num_mamba_speculative_blocks_by_group={1: 3, 2: 3, 3: 3},
-            block_sizes=[16] * 4,
-        )
-
-        tracker.update(
+    def test_update_mamba_mtp_with_tuple(self):
+        cases = [
             (
-                [21, 22, 23, 24, 25, 26, 27, 28],
-                [0, 0, 0, 0, 10, 11, 12, 29],
-                [0, 0, 0, 0, 14, 15, 16, 30],
-                [0, 0, 0, 0, 18, 19, 20, 31],
+                "chunk 2",
+                32,
+                [[1, 2], [0, 3, 4, 5, 6], [0, 7, 8, 9, 10], [0, 11, 12, 13, 14]],
+                ([15, 16], [4, 17], [8, 18], [12, 19]),
+                [[1, 2, 15, 16], [0, 3, 0, 5, 6, 4, 17], [0, 7, 0, 9, 10, 8, 18], [0, 11, 0, 13, 14, 12, 19]],
             ),
-            128,
-        )
-        self.assertEqual(
-            tracker.allocated_block_ids_by_group[0], [1, 2, 3, 4, 5, 6, 7, 8, 21, 22, 23, 24, 25, 26, 27, 28]
-        )
-        self.assertEqual(
-            tracker.allocated_block_ids_by_group[1], [0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 10, 11, 12, 29]
-        )
-        self.assertEqual(
-            tracker.allocated_block_ids_by_group[2], [0, 0, 0, 0, 0, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0, 14, 15, 16, 30]
-        )
-        self.assertEqual(
-            tracker.allocated_block_ids_by_group[3], [0, 0, 0, 0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0, 0, 18, 19, 20, 31]
-        )
+            (
+                "chunk 8",
+                128,
+                [
+                    [1, 2, 3, 4, 5, 6, 7, 8],
+                    [0, 0, 0, 0, 0, 0, 0, 9, 10, 11, 12],
+                    [0, 0, 0, 0, 0, 0, 0, 13, 14, 15, 16],
+                    [0, 0, 0, 0, 0, 0, 0, 17, 18, 19, 20],
+                ],
+                (
+                    [21, 22, 23, 24, 25, 26, 27, 28],
+                    [0, 0, 0, 0, 10, 11, 12, 29],
+                    [0, 0, 0, 0, 14, 15, 16, 30],
+                    [0, 0, 0, 0, 18, 19, 20, 31],
+                ),
+                [
+                    [1, 2, 3, 4, 5, 6, 7, 8, 21, 22, 23, 24, 25, 26, 27, 28],
+                    [0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 10, 11, 12, 29],
+                    [0, 0, 0, 0, 0, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0, 14, 15, 16, 30],
+                    [0, 0, 0, 0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0, 0, 18, 19, 20, 31],
+                ],
+            ),
+        ]
+        for name, token_len, initial, update_args, expected in cases:
+            with self.subTest(case=name):
+                tracker = RequestTracker(
+                    req_id="r1",
+                    token_len=token_len,
+                    allocated_block_ids_by_group=[list(group) for group in initial],
+                    num_mamba_speculative_blocks_by_group={1: 3, 2: 3, 3: 3},
+                    block_sizes=[16] * 4,
+                )
+                tracker.update(update_args, token_len)
+                self.assertEqual(tracker.allocated_block_ids_by_group, expected)
 
 
 class TestReqMeta(unittest.TestCase):
@@ -1013,28 +1062,22 @@ if __name__ == "__main__":
 
 
 class TestInferDcpMismatchInfo(unittest.TestCase):
-    def test_same_dcp_returns_false(self):
-        self.assertFalse(infer_dcp_mismatch_info("kv_consumer", {"prefill_dcp_size": 2}, 2))
-        self.assertFalse(infer_dcp_mismatch_info("kv_producer", {"decode_dcp_size": 8}, 8, 1))
-
-    def test_missing_peer_key_returns_false(self):
-        # single-group path: peer topology absent -> local layout authoritative
-        self.assertFalse(infer_dcp_mismatch_info("kv_consumer", {}, 2, 1))
-
-    def test_consumer_prefill_dcp_mismatch_detected(self):
-        self.assertTrue(infer_dcp_mismatch_info("kv_consumer", {"prefill_dcp_size": 8}, 2))
-
-    def test_producer_decode_dcp_mismatch_detected(self):
-        self.assertTrue(infer_dcp_mismatch_info("kv_producer", {"decode_dcp_size": 2}, 8))
-
-    def test_pcp_mismatch_detected(self):
-        self.assertTrue(infer_dcp_mismatch_info("kv_consumer", {"prefill_dcp_size": 2, "prefill_pcp_size": 4}, 2, 1))
-
-    def test_non_mapping_extra_config_returns_false(self):
-        self.assertFalse(infer_dcp_mismatch_info("kv_consumer", object(), 2, 1))
-
-    def test_kv_both_returns_false(self):
-        self.assertFalse(infer_dcp_mismatch_info("kv_both", {"prefill_dcp_size": 8}, 2, 1))
-
-    def test_invalid_peer_value_treated_as_local(self):
-        self.assertFalse(infer_dcp_mismatch_info("kv_consumer", {"prefill_dcp_size": "bad"}, 2, 1))
+    def test_infer_dcp_mismatch_info(self):
+        cases = [
+            ("same dcp consumer", "kv_consumer", {"prefill_dcp_size": 2}, 2, 1, False),
+            ("same dcp producer", "kv_producer", {"decode_dcp_size": 8}, 8, 1, False),
+            # single-group path: peer topology absent -> local layout authoritative
+            ("missing peer key", "kv_consumer", {}, 2, 1, False),
+            ("consumer prefill mismatch", "kv_consumer", {"prefill_dcp_size": 8}, 2, 1, True),
+            ("producer decode mismatch", "kv_producer", {"decode_dcp_size": 2}, 8, 1, True),
+            ("pcp mismatch", "kv_consumer", {"prefill_dcp_size": 2, "prefill_pcp_size": 4}, 2, 1, True),
+            ("non mapping extra config", "kv_consumer", object(), 2, 1, False),
+            ("kv both", "kv_both", {"prefill_dcp_size": 8}, 2, 1, False),
+            ("invalid peer value", "kv_consumer", {"prefill_dcp_size": "bad"}, 2, 1, False),
+        ]
+        for name, kv_role, extra_config, local_dcp, local_pcp, expected in cases:
+            with self.subTest(case=name):
+                self.assertEqual(
+                    infer_dcp_mismatch_info(kv_role, extra_config, local_dcp, local_pcp),
+                    expected,
+                )

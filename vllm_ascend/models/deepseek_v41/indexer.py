@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""V4.1 index projections, paged MQA and cross-layer candidate selection."""
+"""V4.1 index projections, MQA and cross-layer candidate selection."""
 
 import logging
 from collections.abc import Callable
@@ -454,7 +454,7 @@ def supports_paged_inputs(query, scale, weights, positions, slots, metadata, *, 
         and query.dtype in (torch.int8, torch.uint8)
         and tokens > 0
         and positions.numel() == tokens
-        and slots.numel() >= tokens
+        and (slots is None or (slots.numel() >= tokens and slots.is_contiguous()))
         and (
             (
                 scale.shape in ((tokens, heads, INDEX_SCALE_BYTES), (tokens, heads, 2, 2))
@@ -474,7 +474,6 @@ def supports_paged_inputs(query, scale, weights, positions, slots, metadata, *, 
         and metadata.block_table.stride(1) == 1
         and metadata.num_reqs > 0
         and positions.is_contiguous()
-        and slots.is_contiguous()
         and all(t is not None and t.is_contiguous() for t in (metadata.query_start_loc, metadata.cache_seq_lens))
     )
 
@@ -569,13 +568,16 @@ def _paged_logits(
     ratio=2,
     return_rows=False,
     plan=None,
+    row_offset=0,
 ):
     from vllm_ascend.third_party.deepgemm import load_deepgemm
 
     deep_gemm = load_deepgemm()
     tokens, heads, _ = query.shape
     if plan is None:
-        visible, owners, table = build_mqa_rows(positions, slots, metadata, topk, lengths, ratio, views.shape[1])
+        visible, owners, table = build_mqa_rows(
+            positions, slots, metadata, topk, lengths, ratio, views.shape[1], row_offset=row_offset
+        )
         schedule = deep_gemm.get_paged_mqa_logits_metadata(visible.unsqueeze(1), heads, owners)
     else:
         visible, owners, table, schedule = plan.inputs
@@ -599,6 +601,78 @@ def _paged_logits(
     return (scores, visible, owners, table) if return_rows else (scores, visible)
 
 
+_MQA_PREFILL_LOGITS_BYTES = 1024 * 1024 * 1024
+_MQA_PREFILL_MAX_ROWS = 4096
+_MQA_LOGITS_ALIGNMENT_BYTES = 1024
+
+
+def _mqa_chunk_size(tokens, max_context):
+    """Limit temporary logits for eager Prefill only."""
+    row_bytes = max_context * torch.bfloat16.itemsize
+    alignment = _MQA_LOGITS_ALIGNMENT_BYTES
+    row_bytes = (row_bytes + alignment - 1) // alignment * alignment
+    # The paged scheduler also needs per-query UB scratch, even for narrow logits.
+    # Align split starts to 32 bytes for int32 metadata. Keep the final tail intact.
+    limit = min(_MQA_PREFILL_MAX_ROWS, _MQA_PREFILL_LOGITS_BYTES // row_bytes)
+    if tokens <= limit:
+        return tokens
+    return max(1, limit // 8 * 8)
+
+
+def _slice_query_scale(scale, chunk, heads):
+    if scale.dtype == torch.int16:
+        return scale[chunk.start * heads : chunk.stop * heads]
+    return scale[chunk]
+
+
+_C2_GATHER_BYTES = 128 * 1024 * 1024
+
+
+def _c2_prefill_pitch(tokens, metadata, max_context):
+    # Amortize the copy over long queries. Bound the padded buffer without reading device lengths.
+    if tokens < 4096 or tokens < metadata.num_reqs * 512:
+        return 0
+    width = metadata.max_cache_seq_len
+    pitch = (width + 511) // 512 * 512
+    if (
+        width <= 0
+        or width > max_context
+        or pitch * metadata.num_reqs * (INDEX_KEY_BYTES + INDEX_SCALE_BYTES) > _C2_GATHER_BYTES
+    ):
+        return 0
+    return pitch
+
+
+def _select_contiguous_c2(views, query, scale, weights, positions, metadata, pitch, output, lengths):
+    from vllm_ascend.ops.triton.paged_mqa_rows import gather_c2_prefill
+    from vllm_ascend.third_party.deepgemm import load_deepgemm
+
+    gathered = gather_c2_prefill(views, positions, metadata, pitch, output.shape[1], lengths)
+    if gathered is None:
+        return None
+    kv, starts, stops, visible = gathered
+    deep_gemm = load_deepgemm()
+    tokens, heads, _ = query.shape
+    chunk_size = _mqa_chunk_size(tokens, pitch)
+    for first in range(0, tokens, chunk_size):
+        chunk = slice(first, min(first + chunk_size, tokens))
+        sf = _slice_query_scale(scale, chunk, heads)
+        if sf.dtype != torch.int16:
+            sf = sf.view(torch.int16).view(-1, 2)
+        scores = deep_gemm.fp8_fp4_mqa_logits(
+            (query[chunk].view(torch.int8), sf),
+            kv,
+            weights[chunk].to(torch.bfloat16).contiguous(),
+            starts[chunk],
+            stops[chunk],
+            max_seqlen_k=pitch,
+        )
+        # DeepGEMM stores each row relative to its start. DeepSelect returns request-local indices.
+        _topk(scores, visible[chunk], output[chunk])
+        del scores
+    return output
+
+
 def select_c2_mqa(views, query, scale, weights, positions, slots, metadata, max_context, output, lengths, *, plan=None):
     import deep_select  # type: ignore[import-not-found]
 
@@ -611,18 +685,42 @@ def select_c2_mqa(views, query, scale, weights, positions, slots, metadata, max_
         or not supports_paged_inputs(query, scale, weights, positions, slots, metadata)
     ):
         return None
-    scores, visible = _paged_logits(
-        views, query, scale, weights, positions, slots, metadata, max_context, topk, lengths, plan=plan
-    )
-    deep_select.topk(
-        scores,
-        topk,
-        end=visible,
-        indices_type=torch.int32,
-        idx_oob_fill_value=-1,
-        return_value=False,
-        output_idx=output,
-    )
+    if slots is not None or plan is not None:
+        scores, visible = _paged_logits(
+            views, query, scale, weights, positions, slots, metadata, max_context, topk, lengths, plan=plan
+        )
+        _topk(scores, visible, output)
+        return output
+
+    tokens, heads, _ = query.shape
+    pitch = _c2_prefill_pitch(tokens, metadata, max_context)
+    if (
+        pitch >= topk
+        and views.storage_offset() % 32 == 0
+        and views.stride(0) % 32 == 0
+        and metadata.max_cache_seq_len <= metadata.block_table.shape[1] * views.shape[1]
+    ):
+        selected = _select_contiguous_c2(views, query, scale, weights, positions, metadata, pitch, output, lengths)
+        if selected is not None:
+            return selected
+    chunk_size = _mqa_chunk_size(tokens, max_context)
+    for first in range(0, tokens, chunk_size):
+        chunk = slice(first, min(first + chunk_size, tokens))
+        scores, visible = _paged_logits(
+            views,
+            query[chunk],
+            _slice_query_scale(scale, chunk, heads),
+            weights[chunk],
+            positions[chunk],
+            None,
+            metadata,
+            max_context,
+            topk,
+            None if lengths is None else lengths[chunk],
+            row_offset=first,
+        )
+        _topk(scores, visible, output[chunk])
+        del scores
     return output
 
 
@@ -641,13 +739,11 @@ def _topk(scores, valid, output, *, sorted_index=False):
     )
 
 
-def _make_candidates(scores, visible, candidates, block_size):
+def _select_candidates(scores, visible, candidates, block_size):
     from vllm_ascend.ops.tilelang.candidate_block_max import candidate_block_max
-    from vllm_ascend.ops.tilelang.candidate_compact_lengths import candidate_compact_lengths
 
     block_scores, block_counts = candidate_block_max(scores, visible, block_size)
     _topk(block_scores, block_counts, candidates, sorted_index=True)
-    return candidate_compact_lengths(candidates, visible, block_size)
 
 
 def _sparse_select(view, query, scale, weights, candidates, plan, block_size, output, lengths):
@@ -702,6 +798,8 @@ def select_c1_mqa(
 ):
     import deep_select  # type: ignore[import-not-found]
 
+    from vllm_ascend.ops.tilelang.candidate_compact_lengths import candidate_compact_lengths
+
     tokens = positions.numel()
     if produce:
         shared.flashmla_c1_plan = None
@@ -715,47 +813,71 @@ def select_c1_mqa(
     if any(t.stride(0) * t.element_size() % alignment for t in (candidates, output)):
         return None
     key = (view.data_ptr(), metadata.block_table.data_ptr(), metadata.cache_seq_lens.data_ptr(), tokens)
-    if produce:
-        scores, visible, owners, pages = _paged_logits(
-            view,
-            query,
-            scale,
-            weights,
-            positions,
-            slots,
-            metadata,
-            max_context,
-            output.shape[1],
-            lengths,
-            ratio=1,
-            return_rows=True,
-            plan=plan,
-        )
-        compact = _make_candidates(scores, visible, candidates, block_size)
-        _topk(scores, visible, output)
-        # Save the live table and the per-forward candidate order, then snapshot K on first use.
-        shared.flashmla_c1_plan = key, (visible, owners, pages, compact, None)
-    else:
+    sparse_plan = None
+    if not produce:
         state = shared.flashmla_c1_plan
         if state is None:
             return None
         producer_key, sparse_plan = state
         if producer_key != key:
             raise RuntimeError("C1 candidate producer and consumers must share the same index K and page table")
-        shared.flashmla_c1_plan = (
-            key,
-            _sparse_select(
+
+    # Decode shares the producer's full row table and the first consumer's
+    # schedule across layers, including eager steps without a graph plan.
+    chunk_size = tokens
+    if slots is None and plan is None and sparse_plan is None:
+        # Sparse consumers only score candidate blocks and may fit in one launch.
+        width = max_context if produce else candidates.shape[1] * block_size
+        chunk_size = _mqa_chunk_size(tokens, width)
+    keep_plan = chunk_size == tokens
+    topk = output.shape[1]
+    for first in range(0, tokens, chunk_size):
+        if keep_plan:
+            q, sf, w, pos = query, scale, weights, positions
+            blocks, out, chunk_lengths = candidates, output, lengths
+        else:
+            chunk = slice(first, min(first + chunk_size, tokens))
+            q, w, pos = query[chunk], weights[chunk], positions[chunk]
+            sf = _slice_query_scale(scale, chunk, query.shape[1])
+            blocks, out = candidates[chunk], output[chunk]
+            chunk_lengths = None if lengths is None else lengths[chunk]
+        if produce:
+            scores, visible, owners, pages = _paged_logits(
                 view,
-                query,
-                scale,
-                weights,
-                candidates,
-                sparse_plan,
-                block_size,
-                output,
-                lengths,
-            ),
-        )
+                q,
+                sf,
+                w,
+                pos,
+                slots,
+                metadata,
+                max_context,
+                topk,
+                chunk_lengths,
+                ratio=1,
+                return_rows=True,
+                plan=plan,
+                row_offset=first,
+            )
+            _select_candidates(scores, visible, blocks, block_size)
+            _topk(scores, visible, out)
+            del scores
+            if keep_plan:
+                compact = candidate_compact_lengths(blocks, visible, block_size)
+                sparse_plan = visible, owners, pages, compact, None
+        else:
+            # For split batches, retain candidate IDs and regenerate only the
+            # current chunk's row table and sparse schedule in each consumer.
+            chunk_plan = sparse_plan
+            if chunk_plan is None:
+                visible, owners, pages = build_mqa_rows(
+                    pos, slots, metadata, topk, None, 1, view.shape[1], row_offset=first
+                )
+                compact = candidate_compact_lengths(blocks, visible, block_size)
+                chunk_plan = visible, owners, pages, compact, None
+            selected_plan = _sparse_select(view, q, sf, w, blocks, chunk_plan, block_size, out, chunk_lengths)
+            if keep_plan:
+                sparse_plan = selected_plan
+    shared.flashmla_c1_plan = key, sparse_plan
     if layer not in _observed:
         _observed.add(layer)
         _logger.info(

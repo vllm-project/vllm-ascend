@@ -5,6 +5,7 @@ import torch
 import torch.nn as nn
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.linear import RowParallelLinear
+from vllm.model_executor.utils import get_live_param, kernel_parameters
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import (
@@ -22,7 +23,7 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
 )
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
-from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ, ASCEND_QUANTIZATION_METHOD
 from vllm_ascend.weight_switch import ParallelOProjection, WeightSwitchConfig
 
 # The MXFP schemes gate on the MX weight format at construction; tests build
@@ -91,7 +92,7 @@ class TestAscendW8A8MXFP8LinearMethod(TestBase):
         self.scheme.process_weights_after_loading(layer)
         self.assertTrue(hasattr(layer, "_mxfp8_original_shapes"))
         self.assertEqual(layer._mxfp8_original_shapes["weight"], (128, 256))
-        self.assertTrue(layer._mxfp8_transformed)
+        self.assertTrue(layer._already_called_process_weights_after_loading)
         self.assertEqual(layer.weight_scale.shape, (4, 128, 2))
         self.assertTrue(layer.weight.data.is_contiguous())
         self.assertTrue(layer.weight_scale.data.is_contiguous())
@@ -196,6 +197,33 @@ class TestAscendW8A8MXFP8LinearMethod(TestBase):
         self.assertEqual(layer.weight_scale.shape, (2, 64, 2))
         mock_cast.assert_not_called()
 
+    @patch("vllm_ascend.utils._should_trans_nz", return_value=True)
+    @patch("torch_npu.npu_format_cast")
+    def test_agmm_v3_keeps_nd_views_after_nz_conversion(self, cast, _):
+        layer = nn.Module()
+        weight = torch.randn(128, 256).to(torch.float8_e4m3fn)
+        scales = torch.arange(128 * 8).reshape(128, 8).to(torch.uint8)
+        layer.weight = nn.Parameter(weight, requires_grad=False)
+        layer.weight_scale = nn.Parameter(scales, requires_grad=False)
+        layer.register_buffer("agmm_v3_weight", None, persistent=False)
+        layer.register_buffer("agmm_v3_scale", None, persistent=False)
+        cast.return_value = weight.t().contiguous()
+
+        self.scheme.process_weights_after_loading(layer)
+
+        self.assertEqual(layer.agmm_v3_weight.stride(), (1, 256))
+        self.assertEqual(layer.agmm_v3_weight.data_ptr(), weight.data_ptr())
+        self.assertEqual(layer.agmm_v3_scale.data_ptr(), scales.data_ptr())
+        torch.testing.assert_close(layer.agmm_v3_weight.float(), weight.t().float())
+        expected = scales.reshape(128, 4, 2)
+        torch.testing.assert_close(layer.agmm_v3_scale, expected)
+        self.assertEqual(layer.weight.data_ptr(), cast.return_value.data_ptr())
+        self.assertTrue(cast.call_args.args[0].is_contiguous())
+        torch.testing.assert_close(cast.call_args.args[0].float(), weight.t().float())
+        self.assertNotEqual(layer.weight_scale.data_ptr(), scales.data_ptr())
+        self.assertTrue(layer.weight_scale.is_contiguous())
+        torch.testing.assert_close(layer.weight_scale, expected.transpose(0, 1))
+
     def test_restore_after_process_returns_original_shape(self):
         layer = nn.Module()
         layer.weight = nn.Parameter(torch.randn(128, 256).to(torch.float8_e4m3fn), requires_grad=False)
@@ -206,7 +234,7 @@ class TestAscendW8A8MXFP8LinearMethod(TestBase):
         self.scheme.restore_weights_for_rl_loading(layer)
         self.assertEqual(layer.weight.shape, original_weight_shape)
         self.assertEqual(layer.weight_scale.shape, original_scale_shape)
-        self.assertFalse(layer._mxfp8_transformed)
+        self.assertFalse(layer._already_called_process_weights_after_loading)
 
     @patch("vllm_ascend.utils._should_trans_nz", return_value=True)
     @patch("torch_npu.npu_format_cast", side_effect=lambda weight, fmt, **kwargs: weight.clone())
@@ -250,6 +278,64 @@ class TestAscendW8A8MXFP8LinearMethod(TestBase):
             torch.testing.assert_close(layer.weight_scale, new_s.reshape(128, 4, 2).transpose(0, 1))
         mock_cast.assert_called_once()
         self.assertEqual(mock_cast.call_args.kwargs["customize_dtype"], torch.float8_e4m3fn)
+
+    def test_reload_matches_cached_nz_format_before_copy(self):
+        # Model the A5 copy restriction on CPU, including an NZ variant returned by the initial cast.
+        nz_format = 50  # FRACTAL_NZ_C0_16
+
+        class NZWeight(torch.Tensor):
+            @property
+            def device(self):
+                return SimpleNamespace(type="npu")
+
+            def copy_(self, src, non_blocking=False):
+                if not isinstance(src, NZWeight):
+                    raise AssertionError("Cannot copy an ND weight into the cached NZ buffer")
+                return super().copy_(src, non_blocking=non_blocking)
+
+        def get_format(weight):
+            return nz_format if isinstance(weight, NZWeight) else ACL_FORMAT_FRACTAL_ND
+
+        def cast(weight, fmt, **kwargs):
+            return weight.clone().as_subclass(NZWeight)
+
+        for single_group in (False, True):
+            with (
+                self.subTest(single_group=single_group),
+                patch("torch_npu.get_npu_format", side_effect=get_format),
+                patch("torch_npu.npu_format_cast", side_effect=cast) as mock_cast,
+            ):
+                weight = torch.randn(16, 128).to(torch.float8_e4m3fn)
+                scale = torch.randint(0, 255, (16, 4), dtype=torch.uint8)
+                layer = SimpleNamespace(
+                    weight=SimpleNamespace(data=torch.zeros_like(weight)),
+                    weight_scale=SimpleNamespace(data=torch.zeros_like(scale)),
+                    _single_group_gmm_nz=single_group,
+                )
+                self.scheme.process_weights_after_loading(layer)
+                weight_ptr = layer.weight.data.data_ptr()
+                scale_ptr = layer.weight_scale.data.data_ptr()
+
+                # vLLM restores checkpoint parameters and clears the guard before post-processing.
+                layer.weight.data = weight
+                layer.weight_scale.data = scale
+                del layer._already_called_process_weights_after_loading
+                self.scheme.process_weights_after_loading(layer)
+                self.assertEqual(layer.weight.data.data_ptr(), weight_ptr)
+                self.assertEqual(layer.weight_scale.data.data_ptr(), scale_ptr)
+                self.assertEqual(layer._mxfp8_gmm_nz_layout, single_group)
+
+                expected_weight = weight.T
+                expected_scale = scale.reshape(16, 2, 2).transpose(0, 1)
+                if single_group:
+                    expected_weight = expected_weight.unsqueeze(0)
+                    expected_scale = expected_scale.unsqueeze(0)
+                actual_weight = layer.weight.data.as_subclass(torch.Tensor)
+                torch.testing.assert_close(actual_weight.float(), expected_weight.float(), rtol=0, atol=0)
+                torch.testing.assert_close(layer.weight_scale.data, expected_scale)
+                self.assertEqual(
+                    [call.args[1] for call in mock_cast.call_args_list], [ACL_FORMAT_FRACTAL_NZ, nz_format]
+                )
 
     @patch("torch_npu.npu_format_cast")
     def test_fused_preprocess_owns_nz_conversion(self, mock_cast):
@@ -711,6 +797,10 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
             intermediate_size=self.intermediate_size,
         )
         names = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
+        loader = object()
+        orig_params = {name: getattr(layer, name) for name in names}
+        for param in orig_params.values():
+            param.weight_loader = loader
         originals = [getattr(layer, name).detach().clone() for name in names]
         with (
             patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.use_cann_megamoe", return_value=True),
@@ -724,11 +814,18 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
             context.use_mega_moe = True
             weights = self.scheme.get_fused_mc2_weights(layer)
             weight_views = self.scheme.get_eplb_weight_views(layer)
+        self.assertFalse(hasattr(layer, "_mxfp8_moe_parameters"))
+        self.assertEqual(kernel_parameters(layer), {})
         for name, original, experts in zip(
             names, originals, (weights.w1, weights.w2, weights.w1_scale, weights.w2_scale)
         ):
             with self.subTest(name=name):
-                self.assertFalse(hasattr(layer, name))
+                kept = getattr(layer, name)
+                self.assertIs(kept, orig_params[name])
+                self.assertIs(kept.weight_loader, loader)
+                self.assertEqual(kept.numel(), 0)
+                self.assertEqual(kept.untyped_storage().nbytes(), 0)
+                self.assertIsNone(get_live_param(layer, name))
                 self.assertEqual(len(experts), self.num_experts)
                 if name.endswith("scale"):
                     groups, channels, scale_size = original.shape
@@ -827,11 +924,14 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         layer = create_mxfp_moe_layer(
             num_experts=self.num_experts, hidden_size=self.hidden_size, intermediate_size=self.intermediate_size
         )
-        original_shape = layer.w13_weight.shape
+        orig_w13 = layer.w13_weight
+        original_shape = orig_w13.shape
         self.scheme.process_weights_after_loading(layer)
         self.assertTrue(hasattr(layer, "_mxfp8_original_shapes"))
         self.assertIn("w13_weight", layer._mxfp8_original_shapes)
-        self.assertFalse(hasattr(layer, "w13_weight"))
+        self.assertIs(layer.w13_weight, orig_w13)
+        self.assertEqual(layer.w13_weight.numel(), 0)
+        self.assertIsNone(get_live_param(layer, "w13_weight"))
         self.assertEqual(len(layer.w13_weight_list), self.num_experts)
         self.assertEqual(layer.w13_weight_list[0].shape, (original_shape[2], original_shape[1]))
         self.assertTrue(all(weight.is_contiguous() for weight in layer.w13_weight_list))
@@ -902,10 +1002,17 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         layer = create_mxfp_moe_layer(
             num_experts=self.num_experts, hidden_size=self.hidden_size, intermediate_size=self.intermediate_size
         )
-        original_w13_shape = layer.w13_weight.shape
+        orig_w13 = layer.w13_weight
+        loader = object()
+        orig_w13.weight_loader = loader
+        original_w13_shape = orig_w13.shape
         self.scheme.process_weights_after_loading(layer)
-        self.assertFalse(hasattr(layer, "w13_weight"))
+        self.assertIs(layer.w13_weight, orig_w13)
+        self.assertEqual(layer.w13_weight.numel(), 0)
+        self.assertIsNone(get_live_param(layer, "w13_weight"))
         self.scheme.restore_weights_for_rl_loading(layer)
+        self.assertIs(layer.w13_weight, orig_w13)
+        self.assertIs(layer.w13_weight.weight_loader, loader)
         self.assertEqual(layer.w13_weight.shape, original_w13_shape)
 
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config")
