@@ -637,14 +637,19 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         done_sending, done_recving = self.get_finished(finished_req_ids)
         assert self.connector_worker is not None
         failed = self.connector_worker.get_failed_requests()
-        return KVConnectorTransferResults(
+        results = KVConnectorTransferResults(
             finished_sending=done_sending, finished_recving=done_recving, failed_recving=failed
         )
+        if self.shared_pool_enabled:
+            self._get_shared_transfer().report_load_failures(results)
+        return results
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         """Drain load failures and report block IDs the scheduler can handle."""
         assert self.connector_worker is not None
         invalid_blocks = self.connector_worker.get_block_ids_with_load_errors()
+        if self.shared_pool_enabled:
+            invalid_blocks.update(self._get_shared_transfer().take_invalid_block_ids())
         if invalid_blocks and self.use_layerwise and self.connector_worker.num_kv_cache_groups > 1:
             # The scheduler rejects flat block IDs because IDs can repeat across KV cache groups.
             logger.error(

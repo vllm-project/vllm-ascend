@@ -18,6 +18,10 @@ class MemCacheAllocationError(RuntimeError):
     """The native batch allocator returned a null GVA for an object."""
 
 
+class UnpublishedWriteError(RuntimeError):
+    """A local save owns at least one object in the requested batch."""
+
+
 class MemCacheReadLeaseError(RuntimeError):
     """The SDK returned failures for individual read leases."""
 
@@ -57,6 +61,7 @@ class MemcacheStoreLayoutIO:
         # A batch can restore the same immutable object into several requests.
         # MemCache leases belong to the client/key, not to each local session.
         self._references: dict[str, int] = {}
+        self._writers: set[str] = set()
         self._pending_release: set[str] = set()
         self._read_bases: tuple[int, ...] = ()
         self._read_ends: tuple[int, ...] = ()
@@ -146,13 +151,18 @@ class MemcacheStoreLayoutIO:
             keys = [plan.key for plan in plans]
         if any(key in self._pending_release for key in keys):
             raise RuntimeError("Previous MemCache lease cleanup must succeed before reuse")
-        if writing and any(key in self._references for key in keys):
-            raise RuntimeError("An unpublished object already has an active local writer")
-        fresh = [key for key in keys if key not in self._references]
-        if not writing:
-            self.hold_keys(fresh, self.lease_ttl_ms)
-        for key in keys:
-            self._references[key] = self._references.get(key, 0) + 1
+        # Only readers can share a lease. A local allocation can expose an
+        # address before its KV has been copied and published.
+        if not self._writers.isdisjoint(keys):
+            raise UnpublishedWriteError("An unpublished object already has an active local writer")
+        if writing:
+            if any(key in self._references for key in keys):
+                raise RuntimeError("Cannot write a shared object with active readers")
+            self._writers.update(keys)
+        else:
+            self.hold_keys([key for key in keys if key not in self._references], self.lease_ttl_ms)
+            for key in keys:
+                self._references[key] = self._references.get(key, 0) + 1
         session = StoreIOSession(plans, (), writing)
         try:
             if writing:
@@ -296,14 +306,15 @@ class MemcacheStoreLayoutIO:
             return
         if not session.released:
             for plan in session.plans:
+                if session.writing:
+                    # WRITE_OK consumes the write lease. Failed allocations
+                    # retain it until TTL. remove_lease is only for readers.
+                    self._writers.discard(plan.key)
+                    continue
                 self._references[plan.key] -= 1
                 if self._references[plan.key] == 0:
                     del self._references[plan.key]
-                    # WRITE_OK already consumes the native write lease. Failed
-                    # writes retain their allocation lease until backend TTL;
-                    # remove_lease is a read-lease API, not a write rollback.
-                    if not session.writing:
-                        self._pending_release.add(plan.key)
+                    self._pending_release.add(plan.key)
             session.released = True
         self.retry_cleanup()
         session.closed = True
