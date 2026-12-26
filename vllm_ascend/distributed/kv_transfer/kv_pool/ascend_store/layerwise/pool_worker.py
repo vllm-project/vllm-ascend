@@ -778,13 +778,22 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         )
         self.next_layer_to_submit = 1
 
+    @property
+    def _is_stacked_pcp_dcp(self) -> bool:
+        return self.pcp_size > 1 and self.dcp_size > 1
+
     def _is_layerwise_save_leader(self) -> bool:
         """Elect the writer for the backend's KV layout."""
+        # stacked PCP+DCP: one DCP shard, one KV pool key
+        if self._is_stacked_pcp_dcp:
+            if self.dcp_size == self.pcp_size:
+                # num_kvcache_replica = PCP * put_step / DCP = put_step, so "% put_step"
+                # tp_rank % put_step: Which TP replica am I among these identical KV copies?
+                # dcp_rank % put_step: Which TP replica is elected to save this dcp_rank shard?
+                return self.tp_rank % self.put_step == self.dcp_rank % self.put_step
+            # DCP = PCP x TP: no duplicated KV cache; each rank writes its own key.
+            return True
         if self.use_block_key_layerwise:
-            if self.dcp_size > 1 and self.pcp_size > 1:
-                if self.dcp_size == self.pcp_size:
-                    return self.tp_rank % self.put_step == self.dcp_rank % self.put_step
-                return True
             return self.tp_rank % self.put_step < self.dcp_size
 
         if self.dcp_size <= 1:
@@ -813,6 +822,17 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         # Each rank must save its own Mamba state shard.
         if group_id in self.sharded_mamba_group_ids:
             return True
+
+        if (
+            self._is_stacked_pcp_dcp
+            and self.layerwise_keys is not None
+            and not self.layerwise_keys.uses_dcp_keys(group_id)
+        ):
+            # Even under stacked PCP+DCP, some groups do not use DCP keys.
+            # Examples:
+            # - Mamba/PLE (Position-Learning Enhancement) state with tp_replicated=True
+            # - Draft layers in speculative decoding with DCP=1
+            return self.pcp_rank == 0 and (self.group_uses_align_state[group_id] or self.tp_rank % self.put_step == 0)
 
         return self._is_layerwise_save_leader() or self.group_uses_align_state[group_id]
 

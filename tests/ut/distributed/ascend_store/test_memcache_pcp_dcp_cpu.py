@@ -100,7 +100,7 @@ def _load_production():
     ]
     exec(compile(ast.Module(body=constants, type_ignores=[]), "memcache_constants", "exec"), namespace)
     load("backend/layerwise_keys.py", {"LayerwiseKeyBuilder", "layerwise_cp_layout_digest"})
-    load("backend/memcache_backend.py", {"_cp_layout_namespace"})
+    load("backend/memcache_backend.py", {"_cp_layout_namespace", "_validate_stacked_pcp_dcp_topology"})
     load("backend/memcache_backend.py", {"bind_layerwise_keys"}, "MemcacheBackend")
     load("layerwise/kv_transfer.py", {"LayerBatchBuilder"})
     load("layerwise/planes/gva.py", {"__init__", "group_object_layout"}, "GvaDataPlane")
@@ -204,6 +204,7 @@ class TestMemcachePCPDCP(unittest.TestCase):
                     pp_size=4,
                     tp_size=1,
                     put_step=1,
+                    pcp_size=8,
                     dcp_size=8,
                     dcp_rank=rank,
                     total_layers=1,
@@ -362,20 +363,7 @@ class TestMemcachePCPDCP(unittest.TestCase):
         ):
             different_partition = self.bind()
         self.assertNotEqual(original.namespace, different_partition.namespace)
-        self.assertTrue(original.namespace.startswith("memcache-cp-v2:"))
-
-    def test_single_group_without_projected_specs_requires_both_shards(self):
-        config = self.config(pcp=2, dcp=2, pp=1)
-        keys = self.production["MemcacheBackend"].bind_layerwise_keys(
-            vllm_config=config,
-            kv_cache_config=SimpleNamespace(kv_cache_groups=[]),
-            model_name="model",
-            use_hybrid=False,
-            grouped_block_size=[32],
-        )
-        expected = [keys.make_full_key(0, "hash", 0, 0, rank, rank) for rank in range(2)]
-        self.assertNotEqual(*expected)
-        self.assertEqual(keys.make_hit_check_keys(0, "hash", 1), expected)
+        self.assertTrue(original.namespace.startswith("memcache-cp-v3:"))
 
     def test_projected_groups_and_normalized_cache_config_share_identity(self):
         config = self.config()
@@ -455,7 +443,7 @@ class TestMemcachePCPDCP(unittest.TestCase):
         stage = SimpleNamespace(kv_cache_groups=[groups[0], empty], global_kv_cache_groups=global_groups)
         self.assertEqual(self.production["infer_group_block_sizes"](16, stage.kv_cache_groups, dcp_size=8), sizes)
         # Captured on 42858fd61 with this fixture's writer span of 32 and group sizes [128, 32].
-        expected = "memcache-cp-v2:1f1da5ea77463b5c1a7a2210b7ad77b5fc3e770f6585d7780fd8296470bf4b1f"
+        expected = "memcache-cp-v3:1f1da5ea77463b5c1a7a2210b7ad77b5fc3e770f6585d7780fd8296470bf4b1f"
         self.assertEqual(namespace(worker, kv, sizes), expected)
         self.assertEqual(namespace(scheduler, kv, sizes), expected)
         self.assertEqual(namespace(worker, stage, sizes), expected)
@@ -468,7 +456,7 @@ class TestMemcachePCPDCP(unittest.TestCase):
 
     def test_state_span_upgrade_also_invalidates_standalone_dcp_objects(self):
         builder = self.bind(tp=8, pcp=1, dcp=8)
-        self.assertTrue(builder.namespace.startswith("memcache-cp-v2:"))
+        self.assertTrue(builder.namespace.startswith("memcache-cp-v3:"))
         self.assertNotIn("@dcp_rank:", builder.make_full_key(1, "hash", 0, 0))
 
     def test_bulk_state_objects_also_get_a_fresh_namespace(self):

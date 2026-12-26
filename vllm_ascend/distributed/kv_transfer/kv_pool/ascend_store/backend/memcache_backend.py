@@ -8,7 +8,7 @@ from typing import Any
 
 import regex as re
 import torch
-from vllm.config import ParallelConfig
+from vllm.config import ParallelConfig, VllmConfig
 from vllm.logger import logger
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
@@ -32,7 +32,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     MemoryLocation,
     buffer_arrays,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
     get_sharded_mamba_group_ids,
     infer_group_block_sizes,
 )
@@ -42,12 +42,25 @@ _MEMCACHE_DRAM_SIZE = "ock.mmc.local_service.dram.size"
 _MEMCACHE_HBM_SIZE = "ock.mmc.local_service.hbm.size"
 _MEMCACHE_STORAGE_ENABLED = "ock.mmc.local_service.storage.enabled"
 _ZERO_SIZE = re.compile(r"(?:0+(?:\.0*)?|\.0+)\s*(?:b|[kmgt]b?)?", re.IGNORECASE | re.ASCII)
-_PCP_DCP_KEY_NAMESPACE = "memcache-cp-v2"
+_PCP_DCP_KEY_NAMESPACE = "memcache-cp-v3"
 
 
 def _cp_layout_namespace(vllm_config: Any, kv_cache_config: KVCacheConfig, block_sizes: list[int]) -> str:
     digest = layerwise_cp_layout_digest(vllm_config, kv_cache_config, block_sizes)
     return f"{_PCP_DCP_KEY_NAMESPACE}:{digest}"
+
+
+def _validate_stacked_pcp_dcp_topology(vllm_config: VllmConfig, tp_size: int, pcp_size: int, dcp_size: int) -> None:
+    if dcp_size not in (pcp_size, pcp_size * tp_size):
+        raise ValueError(f"Stacked DCP must span PCP or PCP x TP; got PCP={pcp_size}, TP={tp_size}, DCP={dcp_size}.")
+    if dcp_size == pcp_size * tp_size and tp_size > 1:
+        model_config = vllm_config.model_config
+        num_kv_heads = 1 if model_config.use_mla else model_config.get_total_num_kv_heads()
+        if num_kv_heads != 1:
+            raise ValueError(
+                "MemCache layerwise DCP spanning PCP x TP requires a single TP-replicated KV head "
+                f"(MLA/MQA); got TP={tp_size}, PCP={pcp_size}, DCP={dcp_size}, num_kv_heads={num_kv_heads}."
+            )
 
 
 def read_memcache_local_settings(*keys: str, reject_duplicates: bool = True) -> dict[str, str]:
@@ -333,23 +346,32 @@ class MemcacheBackend(Backend):
         num_groups = len(grouped_block_size)
         parallel = vllm_config.parallel_config
         pp_size = parallel.pipeline_parallel_size
+        tp_size = parallel.tensor_parallel_size
         pcp_size = getattr(parallel, "prefill_context_parallel_size", 1)
         dcp_size = getattr(parallel, "decode_context_parallel_size", 1)
         pcp_sharded_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
 
-        # With TP1 and PCP=DCP, distinct KV owners all have head rank zero.
-        # Their GVA payloads start at offset zero: use separate objects instead
-        # of the shared-region layout used by standalone TP+DCP. Recurrent
-        # states already have separate PCP head-shard keys, not DCP token shards.
-        separate_dcp_shards = parallel.tensor_parallel_size == 1 and pcp_size == dcp_size and dcp_size > 1
-        groups = kv_cache_config.kv_cache_groups
-        raw_block_sizes = infer_group_block_sizes(1, groups)
-        corrected_state_spans = infer_group_block_sizes(1, groups, dcp_size=dcp_size) != [
+        # With PCP + DCP, each context shard commits independently. Give each
+        # shard its own object so an early commit cannot hide a missing shard.
+        # Sharded recurrent states already have separate PCP head-shard keys.
+        is_stacked_pcp_dcp = pcp_size > 1 and dcp_size > 1
+        kv_cache_groups = kv_cache_config.kv_cache_groups
+        dcp_sharded_group_ids: set[int] | None = None
+        if is_stacked_pcp_dcp:
+            _validate_stacked_pcp_dcp_topology(vllm_config, tp_size, pcp_size, dcp_size)
+            dcp_sharded_group_ids = {
+                group_id
+                for group_id, group in enumerate(kv_cache_groups)
+                # PCP-sharded groups must not also be DCP-sharded.
+                if group.dcp_sharded and group_id not in pcp_sharded_group_ids
+            }
+        raw_block_sizes = infer_group_block_sizes(1, kv_cache_groups)
+        corrected_state_spans = infer_group_block_sizes(1, kv_cache_groups, dcp_size=dcp_size) != [
             size * dcp_size for size in raw_block_sizes
         ]
         namespace = (
             _cp_layout_namespace(vllm_config, kv_cache_config, grouped_block_size)
-            if separate_dcp_shards or corrected_state_spans
+            if is_stacked_pcp_dcp or corrected_state_spans
             else ""
         )
 
@@ -361,8 +383,8 @@ class MemcacheBackend(Backend):
             pp_size,
             pcp_size,
             pcp_sharded_group_ids,
-            dcp_size=dcp_size if separate_dcp_shards else 1,
-            dcp_sharded_group_ids=set(range(num_groups)) - pcp_sharded_group_ids if separate_dcp_shards else None,
+            dcp_size=dcp_size if is_stacked_pcp_dcp else 1,
+            dcp_sharded_group_ids=dcp_sharded_group_ids,
             # Old objects may contain overwritten shards; never reuse them.
             namespace=namespace,
         )

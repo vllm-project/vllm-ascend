@@ -56,7 +56,7 @@ set `PP=1`, `PCP=1` and `DCP=1` there. Choose the **Prefill** settings below.
 
 | Attention backend | Prefill for Pull | Prefill for layerwise Push |
 | --- | --- | --- |
-| SFA | [Optional DCP](#prefill-dcp-with-hisparse-on-decode) | Eager mode, `DCP=1` |
+| SFA | [Optional DCP](#prefill-dcp-with-hisparse-on-decode) | Eager mode, [optional PCP and DCP](#layerwise-push-with-pcp-dcp-and-prefill-kv-offload) |
 | QSA | `PCP=1`, `DCP=1` | Eager mode, `PCP=1`, `DCP=1` |
 
 - For **layerwise Push**, use the same TP size on Prefill and Decode.
@@ -396,11 +396,42 @@ Recheck `/proc/meminfo` before startup. Verify that
 For example, eight 56 GiB pools on one Decode host require 448 GiB
 (229,376 free 2 MiB pages).
 
+#### Layerwise Push with PCP, DCP and Prefill KV offload
+
+For SFA models, Prefill can restore and compute KV in rotating AscendStore buffers
+and push each layer to HiSparse on Decode. Use the same KV and Indexer dtypes and
+`--block-size` on both instances. Keep the Prefill interleave equal to the block size.
+
+1. On Prefill, use the [layerwise offload configuration](layerwise_and_sparse_kv_cache_offloading.md#2-layerwise-kv-cache-offload-on-prefill)
+   with `MooncakeConnectorV2` first and `AscendStoreConnector` second. Set the Mooncake
+   child's `kv_connector_extra_config` to `{"transfer_backend": "memfabric", "use_layerwise": true}`.
+   On the Store child, enable `use_layerwise` and set `layerwise_num_shared_buffers`
+   to reuse device buffers. For example, run four Prefill workers with these options.
+
+   ```bash
+   --enforce-eager --tensor-parallel-size 2 --prefill-context-parallel-size 2 \
+   --decode-context-parallel-size 4 --block-size 128 --cp-kv-cache-interleave-size 128
+   ```
+
+   Both [DCP=PCP and DCP=PCP × TP](context_parallel.md#combining-pcp-and-dcp)
+   are supported. MemCache stores each DCP shard under its own key. Warm the
+   cache again after upgrading a combined PCP and DCP deployment with TP greater than one.
+
+2. On Decode, use the [HiSparse Decode example above](#prefill-and-decode-disaggregation)
+   with `PP=PCP=DCP=1`. Keep `HiSparseConnector` first and set the `MooncakeConnectorV2`
+   child's `kv_connector_extra_config` to `{"transfer_backend": "memfabric", "use_layerwise": true}`.
+   Leave `sparse_kv_offload_config` disabled on Decode.
+
+3. Start the [D-first proxy](layerwise_and_sparse_kv_cache_offloading.md#4-start-the-pd-proxy).
+   Decode allocates the Host Source and NPU Indexer pages before Prefill begins.
+   Prefill waits for outstanding writes before reusing each layer's buffer.
+
 #### Prefill DCP with HiSparse on Decode
 
-For SFA with [Prefill DCP](context_parallel.md#dcp-usage) greater than 1,
+For SFA with [Prefill DCP](context_parallel.md#dcp-usage) greater than 1 in Pull mode,
 adapt the [P/D commands](#prefill-and-decode-disaggregation) as follows.
-Layerwise Push to HiSparse requires DCP=1 on both hosts.
+For layerwise Push with Prefill PCP and DCP, see
+[Layerwise Push with PCP, DCP and Prefill KV offload](#layerwise-push-with-pcp-dcp-and-prefill-kv-offload).
 
 - **Both hosts** — Use MemFabric Pull (`"use_layerwise": false` on both `MooncakeConnectorV2` endpoints) and the [Pull proxy](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#7-example-proxy-for-deployment). For this example, set `--tensor-parallel-size 2 --block-size 128` on both hosts.
 - **Prefill** — Add `--decode-context-parallel-size 2 --cp-kv-cache-interleave-size 128` and leave HiSparse disabled.

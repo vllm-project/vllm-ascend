@@ -37,10 +37,13 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import (
     LayerTransferBatch,
     LayerTransferRequest,
     MooncakePushConnectorWorker,
+    WorkerRank,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transport import _MemFabricTransport
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
+    get_spec_dcp_rank,
+    get_spec_dcp_size,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import as_uint64_transfer_array
 from vllm_ascend.models.qwen4_exp.cache_config import is_qsa_hisparse_enabled
@@ -86,6 +89,66 @@ def _mla_component_layout(components: Sequence[_MLAComponent]) -> _MLAComponentL
             raise ValueError("HiSparse MLA requires one or two components")
 
 
+class _PushDcpStripe(NamedTuple):
+    """Static Prefill DCP stripe geometry used to detect global boundary-block ownership."""
+
+    dcp_size: int
+    dcp_rank: int
+    interleave_tokens: int
+
+    def page_row_bounds(self, req: LayerTransferRequest, kernel_block_size: int) -> tuple[int, int]:
+        """Clip each boundary page only when this rank owns the corresponding global stripe."""
+        owns_first = (req.start_token // self.interleave_tokens) % self.dcp_size == self.dcp_rank
+        owns_last = ((req.end_token - 1) // self.interleave_tokens) % self.dcp_size == self.dcp_rank
+        first_page_start_row = req.start_token % kernel_block_size if owns_first else 0
+        last_page_stop_row = (req.end_token - 1) % kernel_block_size + 1 if owns_last else kernel_block_size
+        return first_page_start_row, last_page_stop_row
+
+
+class _PageWriteTransfer(NamedTuple):
+    source: _BlockRegion
+    destination: _BlockRegion
+    component_bytes_per_token: tuple[int, ...]
+
+
+class _PageWritePlan(NamedTuple):
+    """Prevalidated Push write plan for token-fused Host Source or Indexer layers."""
+
+    kernel_block_size: int
+    dcp_stripe: _PushDcpStripe | None
+    transfers: tuple[_PageWriteTransfer, ...]
+
+    def build_addresses(self, requests: Sequence[LayerTransferRequest]) -> "_WriteAddresses":
+        addresses = _WriteAddresses()
+        for req in requests:
+            for source, destination, component_bytes_per_token in self.transfers:
+                addresses.append_page_writes(
+                    req, self.kernel_block_size, source, destination, component_bytes_per_token, self.dcp_stripe
+                )
+        return addresses
+
+
+class _ComponentMajorMLAWritePlan(NamedTuple):
+    """Prevalidated Push write plan for component-major MLA/GQA layers into Host Source."""
+
+    kernel_block_size: int
+    dcp_stripe: _PushDcpStripe | None
+    components: tuple[_MLAComponent, ...]
+    row_bytes: int
+    host_region: _BlockRegion
+
+    def build_addresses(self, requests: Sequence[LayerTransferRequest]) -> "_WriteAddresses":
+        addresses = _WriteAddresses()
+        for req in requests:
+            addresses.append_component_major_mla_page_writes(
+                req, self.kernel_block_size, self.components, self.row_bytes, self.host_region, self.dcp_stripe
+            )
+        return addresses
+
+
+_HisparseWritePlan = _PageWritePlan | _ComponentMajorMLAWritePlan
+
+
 @dataclass(slots=True)
 class _WriteAddresses:
     """Accumulate the source address, destination address and byte count of each Push write."""
@@ -120,6 +183,7 @@ class _WriteAddresses:
         source: _BlockRegion,
         destination: _BlockRegion,
         component_bytes_per_token: Sequence[int],
+        dcp_stripe: _PushDcpStripe | None = None,
     ) -> None:
         """Append page writes for token-fused MLA or the Indexer.
 
@@ -178,7 +242,7 @@ class _WriteAddresses:
                 self.dst_addrs.extend(dst_block_addrs[1:].tolist())
                 self.lengths.extend(sizes[1:].tolist())
 
-        _append_push_pages(req, kernel_block_size, append_page, append_vectorized_pages)
+        _append_push_pages(req, kernel_block_size, append_page, append_vectorized_pages, dcp_stripe)
 
     def append_component_major_mla_page_writes(
         self,
@@ -187,6 +251,7 @@ class _WriteAddresses:
         components: Sequence[_MLAComponent],
         row_bytes: int,
         host_region: _BlockRegion,
+        dcp_stripe: _PushDcpStripe | None = None,
     ) -> None:
         """Write head-major components into token-major destination rows."""
         src_addrs, dst_addrs, lengths = self.src_addrs, self.dst_addrs, self.lengths
@@ -214,7 +279,7 @@ class _WriteAddresses:
             for index in range(first_page_index, page_stop_index):
                 append_page(index, 0, kernel_block_size)
 
-        _append_push_pages(req, kernel_block_size, append_page, append_full_pages)
+        _append_push_pages(req, kernel_block_size, append_page, append_full_pages, dcp_stripe)
 
 
 def _append_push_pages(
@@ -222,6 +287,7 @@ def _append_push_pages(
     kernel_block_size: int,
     append_page: Callable[[int, int, int], None],
     append_full_pages: Callable[[int, int], None],
+    dcp_stripe: _PushDcpStripe | None = None,
 ) -> None:
     """Write the first, full-middle, and last pages.
 
@@ -236,8 +302,11 @@ def _append_push_pages(
     if not page_count:
         return
 
-    first_page_start_row = req.start_token % kernel_block_size
-    last_page_stop_row = (req.end_token - 1) % kernel_block_size + 1
+    if dcp_stripe is None:
+        first_page_start_row = req.start_token % kernel_block_size
+        last_page_stop_row = (req.end_token - 1) % kernel_block_size + 1
+    else:
+        first_page_start_row, last_page_stop_row = dcp_stripe.page_row_bounds(req, kernel_block_size)
     if page_count == 1:
         append_page(0, first_page_start_row, last_page_stop_row)
         return
@@ -893,19 +962,144 @@ class _HiSparsePDWorker(_HiSparseDestinationCaches, _MemFabricPullWorker):
 class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
     """Send restored and newly computed P pages while AscendStore holds the layer slot."""
 
+    def __init__(self, vllm_config: VllmConfig, engine_id: str, kv_cache_config: KVCacheConfig) -> None:
+        super().__init__(vllm_config, engine_id, kv_cache_config)
+        self._hisparse_write_plans: dict[
+            str,
+            tuple[MooncakeTransferMetadataGroups, dict[tuple[WorkerRank, str], _HisparseWritePlan]],
+        ] = {}
+
     def _get_remote_metadata(self, params: dict[str, Any]) -> MooncakeTransferMetadataGroups:
         remote = super()._get_remote_metadata(params)
         if any(pp.hisparse_host_layers for pp in remote.metadata_by_pp_rank.values()):
-            if self.dcp_size != 1 or remote.dcp_size != 1 or remote.pp_size != 1 or remote.pcp_size != 1:
-                raise ValueError("Layerwise HiSparse Push requires DCP=1 and a single D PP/PCP stage")
+            if remote.dcp_size != 1 or remote.pp_size != 1 or remote.pcp_size != 1:
+                raise ValueError("Layerwise HiSparse Push requires DCP=1, PP=1 and PCP=1 on Decode")
             # The base Push worker selects an owning P replica for each D cache
             # and resolves its destination by global layer name. A P pipeline
             # stage contributes only the transfer layers registered on that stage.
-            layers = set(remote.metadata_by_pp_rank[0].layer_names)
+            pp = remote.metadata_by_pp_rank[0]
+            layers = set(pp.layer_names)
             local_layers = set(self._layer_indices)
             if not local_layers.issubset(layers) or (self.pp_size == 1 and layers != local_layers):
                 raise ValueError("P and D layerwise HiSparse transfer layers differ")
+            self._prepare_hisparse_write_plans(remote)
         return remote
+
+    def _prepare_hisparse_write_plans(self, remote: MooncakeTransferMetadataGroups) -> None:
+        """Validate every HiSparse layer layout and cache immutable plans once per Decode engine."""
+        if getattr(self, "transfer_metadata", None) is None:
+            return
+        pp = remote.metadata_by_pp_rank[0]
+        host_layers = frozenset(pp.hisparse_host_layers)
+        plans: dict[tuple[WorkerRank, str], _HisparseWritePlan] = {}
+        for pcp_rank, pcp_meta in pp.metadata_by_pcp_rank.items():
+            for tp_rank, dest_worker in pcp_meta.metadata_by_tp_rank.items():
+                remote_rank: WorkerRank = (0, pcp_rank, tp_rank)
+                dest_layer_indices = set(dest_worker.layer_indices)
+                for layer_name, local_index in self._layer_indices.items():
+                    remote_index = pp.layer_name_to_index[layer_name]
+                    if remote_index not in dest_layer_indices:
+                        continue
+                    spec = self.kv_cache_specs[self.layer_name_to_spec_index[layer_name]]
+                    if not isinstance(spec, AttentionSpec):
+                        continue
+                    plan = self._build_hisparse_write_plan(
+                        layer_name in host_layers, local_index, remote_index, pp, dest_worker, spec
+                    )
+                    if plan is not None:
+                        plans[(remote_rank, layer_name)] = plan
+        plans_by_engine = getattr(self, "_hisparse_write_plans", None)
+        if plans_by_engine is None:
+            plans_by_engine = self._hisparse_write_plans = {}
+        # Replace the entire entry atomically so in-flight batches retain old snapshots.
+        plans_by_engine[remote.engine_id] = (remote, plans)
+
+    def _get_hisparse_write_plan(
+        self,
+        remote: MooncakeTransferMetadataGroups,
+        remote_rank: WorkerRank,
+        layer_name: str,
+        local_index: int,
+        remote_index: int,
+        pp: MooncakePPTransferMetadata,
+        worker: MooncakeTPTransferMetadata,
+        spec: AttentionSpec,
+    ) -> _HisparseWritePlan | None:
+        plans_by_engine = getattr(self, "_hisparse_write_plans", None)
+        if plans_by_engine is not None:
+            cached = plans_by_engine.get(remote.engine_id)
+            if cached is not None and cached[0] is remote:
+                return cached[1].get((remote_rank, layer_name))
+        return self._build_hisparse_write_plan(
+            layer_name in pp.hisparse_host_layers, local_index, remote_index, pp, worker, spec
+        )
+
+    def _build_dcp_stripe(
+        self,
+        local: MooncakeTransferMetadata,
+        local_index: int,
+        spec: AttentionSpec,
+        kernel_block_size: int,
+    ) -> _PushDcpStripe | None:
+        kv_cache_config = getattr(self, "kv_cache_config", None)
+        is_circular = bool(
+            kv_cache_config is not None
+            and local.group_indices
+            and issubclass(
+                kv_cache_config.kv_cache_groups[local.group_indices[local_index]].manager_cls,
+                CircularBufferManager,
+            )
+        )
+        local_dcp_size = get_spec_dcp_size(spec, getattr(self, "dcp_size", 1), is_circular=is_circular)
+        if local_dcp_size <= 1:
+            return None
+        local_interleave = local.cp_kv_cache_interleave_size
+        local_page_size = local.layer_block_sizes[local_index]
+        if local_interleave <= 0 or local_interleave % kernel_block_size or local_page_size % local_interleave:
+            raise ValueError(
+                f"HiSparse Push DCP interleave {local_interleave} must align to kernel block size "
+                f"{kernel_block_size} and divide P page size {local_page_size}"
+            )
+        local_dcp_rank = get_spec_dcp_rank(spec, self.dcp_rank, self.tp_rank)
+        return _PushDcpStripe(local_dcp_size, local_dcp_rank, local_interleave)
+
+    def _build_hisparse_write_plan(
+        self,
+        host_layer: bool,
+        local_index: int,
+        remote_index: int,
+        pp: MooncakePPTransferMetadata,
+        worker: MooncakeTPTransferMetadata,
+        spec: AttentionSpec,
+    ) -> _HisparseWritePlan | None:
+        if not host_layer and not isinstance(spec, AscendSFAIndexerCacheSpec):
+            return None
+        local = self.transfer_metadata
+        remote_bases = worker.kv_caches_base_addr[remote_index]
+        kernel_block_size = local.layer_block_sizes[local_index] // local.block_size_scales[local_index][0]
+        dcp_stripe = self._build_dcp_stripe(local, local_index, spec, kernel_block_size)
+        if isinstance(spec, AscendSFAIndexerCacheSpec) and not host_layer:
+            return self._build_indexer_write_plan(
+                kernel_block_size, dcp_stripe, spec, local_index, pp, remote_index, remote_bases
+            )
+        local_bases = local.kv_caches_base_addr[local_index]
+        if len(local_bases) not in (1, 2) or len(remote_bases) != 1:
+            raise ValueError("HiSparse Push requires one Host Source and one or two P components")
+        # Separate GQA K/V planes use the same component contract as MLA;
+        # the component descriptor retains the head stride for Host rows.
+        if not isinstance(spec, MLAAttentionSpec) and len(local_bases) != 2:
+            raise ValueError("HiSparse Push requires separate K and V planes for full attention")
+        row_bytes, components = _mla_components(
+            kernel_block_size,
+            local_bases,
+            local,
+            local_index,
+            pp.block_lens[remote_index][0],
+            spec,
+            self.vllm_config.model_config,
+        )
+        host_region = _BlockRegion(remote_bases[0], pp.block_strides[remote_index][0])
+        return self._build_host_write_plan(kernel_block_size, components, row_bytes, host_region, dcp_stripe)
 
     def _build_attention_transfer_arrays(
         self,
@@ -923,9 +1117,9 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
         ):
             return super()._build_attention_transfer_arrays(batch, local_index, remote_index, pp, worker, spec)
 
-        local = self.transfer_metadata
-        remote_bases = worker.kv_caches_base_addr[remote_index]
         if packed_indexer:
+            local = self.transfer_metadata
+            remote_bases = worker.kv_caches_base_addr[remote_index]
             if any(len(req.local_block_ids) != len(req.remote_block_ids) for req in batch.requests):
                 raise ValueError("QSA Indexer page counts differ")
             size = local.block_lens[local_index][0]
@@ -936,40 +1130,34 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
             dst = _packed_indexer_addresses(remote_ids, remote_bases[0], pp, remote_index, size)
             return src, dst, np.full(src.shape, size, dtype=np.uint64)
 
-        kernel_block_size = local.layer_block_sizes[local_index] // local.block_size_scales[local_index][0]
-        if isinstance(spec, AscendSFAIndexerCacheSpec) and not host_layer:
-            addresses = self._indexer_write_addresses(
-                batch.requests, kernel_block_size, spec, local_index, pp, remote_index, remote_bases
-            )
-        else:
-            local_bases = local.kv_caches_base_addr[local_index]
-            if len(local_bases) not in (1, 2) or len(remote_bases) != 1:
-                raise ValueError("HiSparse Push requires one Host Source and one or two P components")
-            # Separate GQA K/V planes use the same component contract as MLA;
-            # the component descriptor retains the head stride for Host rows.
-            if not isinstance(spec, MLAAttentionSpec) and len(local_bases) != 2:
-                raise ValueError("HiSparse Push requires separate K and V planes for full attention")
-            row_bytes, components = _mla_components(
-                kernel_block_size,
-                local_bases,
-                local,
-                local_index,
-                pp.block_lens[remote_index][0],
-                spec,
-                self.vllm_config.model_config,
-            )
-            addresses = self._host_write_addresses(
-                batch.requests,
-                kernel_block_size,
-                components,
-                row_bytes,
-                _BlockRegion(remote_bases[0], pp.block_strides[remote_index][0]),
-            )
+        plan = self._get_hisparse_write_plan(
+            batch.remote_metadata, batch.remote_rank, batch.layer_name, local_index, remote_index, pp, worker, spec
+        )
+        if plan is None:
+            return super()._build_attention_transfer_arrays(batch, local_index, remote_index, pp, worker, spec)
+        addresses = plan.build_addresses(batch.requests)
         return (
             np.asarray(addresses.src_addrs, dtype=np.uint64),
             np.asarray(addresses.dst_addrs, dtype=np.uint64),
             np.asarray(addresses.lengths, dtype=np.uint64),
         )
+
+    @staticmethod
+    def _build_host_write_plan(
+        kernel_block_size: int,
+        components: Sequence[_MLAComponent],
+        row_bytes: int,
+        host_region: _BlockRegion,
+        dcp_stripe: _PushDcpStripe | None = None,
+    ) -> _HisparseWritePlan:
+        match _mla_component_layout(components):
+            case _MLAComponentLayout.TOKEN_FUSED:
+                transfer = _PageWriteTransfer(components[0].region, host_region, (row_bytes,))
+                return _PageWritePlan(kernel_block_size, dcp_stripe, (transfer,))
+            case _MLAComponentLayout.COMPONENT_MAJOR:
+                return _ComponentMajorMLAWritePlan(
+                    kernel_block_size, dcp_stripe, tuple(components), row_bytes, host_region
+                )
 
     @staticmethod
     def _host_write_addresses(
@@ -978,23 +1166,12 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
         components: Sequence[_MLAComponent],
         row_bytes: int,
         host_region: _BlockRegion,
+        dcp_stripe: _PushDcpStripe | None = None,
     ) -> _WriteAddresses:
         """Write only the valid rows of each page into the token-fused Host Source."""
-        addresses = _WriteAddresses()
-        match _mla_component_layout(components):
-            case _MLAComponentLayout.TOKEN_FUSED:
-                source = components[0].region
-                mla_component_bytes_per_token = (row_bytes,)
-                for req in requests:
-                    addresses.append_page_writes(
-                        req, kernel_block_size, source, host_region, mla_component_bytes_per_token
-                    )
-            case _MLAComponentLayout.COMPONENT_MAJOR:
-                for req in requests:
-                    addresses.append_component_major_mla_page_writes(
-                        req, kernel_block_size, components, row_bytes, host_region
-                    )
-        return addresses
+        return _MemFabricPushWorker._build_host_write_plan(
+            kernel_block_size, components, row_bytes, host_region, dcp_stripe
+        ).build_addresses(requests)
 
     @staticmethod
     def _indexer_component_bytes_per_token(spec: AscendSFAIndexerCacheSpec) -> tuple[int] | tuple[int, int]:
@@ -1004,16 +1181,16 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
         scale_bytes_per_token = spec.num_kv_heads * spec.scale_dim * spec.scale_dtype.itemsize
         return key_bytes_per_token, scale_bytes_per_token
 
-    def _indexer_write_addresses(
+    def _build_indexer_write_plan(
         self,
-        requests: Sequence[LayerTransferRequest],
         kernel_block_size: int,
+        dcp_stripe: _PushDcpStripe | None,
         spec: AscendSFAIndexerCacheSpec,
         local_index: int,
         pp: MooncakePPTransferMetadata,
         remote_index: int,
         remote_bases: Sequence[int],
-    ) -> _WriteAddresses:
+    ) -> _PageWritePlan:
         """
         Consider 3 kinds of Indexer layouts:
         - Key-Only: [Key0, Key1, Key2, Key3]
@@ -1064,13 +1241,13 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
 
         source_regions = component_regions(self.transfer_metadata, local_index, local_bases)
         destination_regions = component_regions(pp, remote_index, remote_bases)
-        transfers = list(zip(source_regions, destination_regions, bytes_per_token_by_region, strict=True))
-
-        addresses = _WriteAddresses()
-        for req in requests:
-            for source, destination, component_bytes_per_token in transfers:
-                addresses.append_page_writes(req, kernel_block_size, source, destination, component_bytes_per_token)
-        return addresses
+        transfers = tuple(
+            _PageWriteTransfer(source, destination, component_bytes_per_token)
+            for source, destination, component_bytes_per_token in zip(
+                source_regions, destination_regions, bytes_per_token_by_region, strict=True
+            )
+        )
+        return _PageWritePlan(kernel_block_size, dcp_stripe, transfers)
 
 
 class _HiSparsePushWorker(_HiSparseDestinationCaches, _MemFabricPushWorker):

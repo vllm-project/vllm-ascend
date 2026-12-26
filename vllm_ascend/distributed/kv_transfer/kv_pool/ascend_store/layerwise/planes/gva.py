@@ -224,7 +224,10 @@ class GvaDataPlane(LayerwiseDataPlane):
             return worker.page_size_bytes, 0
 
         shard_bytes = sum(gbl)
-        if worker.put_step > 1 and worker.dcp_size > 1:
+        # Standalone PCP=1 DCP with put_step > 1 packs all dcp_size shards into
+        # one shared key/object; stacked PCP+DCP gives each shard its own key at
+        # offset 0.
+        if worker.pcp_size == 1 and worker.put_step > 1 and worker.dcp_size > 1:
             return shard_bytes * worker.dcp_size, shard_bytes * worker.dcp_rank
         return shard_bytes, 0
 
