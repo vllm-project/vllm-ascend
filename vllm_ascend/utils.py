@@ -63,6 +63,7 @@ FP8_METHOD = "fp8"
 # ``fp8`` checkpoint. Not a quantization config: the mode switch and its
 # validation stay in the "fp8" config so it cannot be selected directly.
 NATIVE_FP8_METHOD = "fp8_native"
+FP8_TO_W8A8_METHOD = "fp8_to_w8a8"
 SOC_VERSION_INFERENCE_SERIES = ["Ascend310P3"]
 REGISTERED_ASCEND_OPS = {}
 

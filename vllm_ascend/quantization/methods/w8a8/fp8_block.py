@@ -26,14 +26,12 @@ that layout reaches the hardware:
   block-quantized activations.
 * ``"mxfp8"`` (default): the tiles are resolved after loading and re-quantized
   to MXFP8 (one E8M0 scale per 32 elements along the reduction dim).
+* ``"w8a8"``: the tiles are decoded and re-quantized to per-channel INT8
+  weights for Atlas A3, with dynamic per-token INT8 activations.
 
-A few matrices stay dense in the model dtype either way: the ones the attention
-backend absorbs (``kv_b_proj``) and, under ``"mxfp8"``, the ones whose reduction
-dim is not a multiple of the MXFP8 group size.
-
-Ascend generations without an FP8 matmul are rejected instead of served: rewriting
-such a checkpoint into the model dtype doubles the weight footprint to run an
-unquantized GEMM, which is silent dequantization rather than a fallback.
+Matrices absorbed by the attention backend (``kv_b_proj``) stay dense in the
+model dtype. The ``"mxfp8"`` scheme also keeps matrices whose reduction dim is
+not a multiple of the MXFP8 group size in the model dtype.
 """
 
 from collections.abc import Iterator
@@ -44,6 +42,7 @@ import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import logger
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.utils import (
     move_parameter,
     replace_parameter,
@@ -56,7 +55,7 @@ from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
-from vllm_ascend.utils import FP8_METHOD, NATIVE_FP8_METHOD, dispose_tensor, maybe_trans_nz
+from vllm_ascend.utils import FP8_METHOD, FP8_TO_W8A8_METHOD, NATIVE_FP8_METHOD, dispose_tensor, maybe_trans_nz
 
 from ..base import (
     AscendLinearScheme,
@@ -68,6 +67,7 @@ from ..base import (
     WeightSwitchRepeatSpec,
 )
 from ..registry import register_scheme
+from .w8a8_dynamic import AscendW8A8DynamicFusedMoEMethod, AscendW8A8DynamicLinearMethod
 from .w8a8_mxfp8 import AscendW8A8MXFP8DynamicFusedMoEMethod, AscendW8A8MXFP8DynamicLinearMethod
 
 BLOCK_FP8_WEIGHT_DTYPE = torch.float8_e4m3fn
@@ -118,6 +118,8 @@ def _iter_resolved_bands(
     scale_inv: torch.Tensor,
     block_n: int,
     block_k: int,
+    *,
+    decode_table: torch.Tensor | None = None,
 ) -> Iterator[tuple[int, int, torch.Tensor]]:
     """Yield ``(row_start, row_end, band)`` float32 row bands of a block matrix.
 
@@ -136,7 +138,36 @@ def _iter_resolved_bands(
         )
         row_scales = row_scales.repeat_interleave(block_n, dim=0)[: row_end - row_start]
         row_scales = row_scales.repeat_interleave(block_k, dim=1)[:, :in_features]
-        yield row_start, row_end, weight[row_start:row_end].to(torch.float32) * row_scales
+        rows = weight[row_start:row_end]
+        if decode_table is not None:
+            indices = rows.view(torch.uint8).flatten().to(torch.int32)
+            rows = torch.index_select(decode_table, 0, indices).view_as(rows)
+        yield row_start, row_end, rows.float() * row_scales
+
+
+def _requantize_block_fp8_to_int8_inplace(
+    weight: torch.Tensor,
+    scale_inv: torch.Tensor,
+    block_n: int,
+    block_k: int,
+    model_dtype: torch.dtype,
+    decode_table: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Reuse the FP8 allocation for symmetric per-channel INT8 weights."""
+    _validate_block_scale_shape(weight, scale_inv, block_n, block_k)
+    int8_weight = weight.view(torch.int8)
+    scales = torch.empty((weight.shape[0],), device=weight.device, dtype=model_dtype)
+    for start, end, band in _iter_resolved_bands(weight, scale_inv, block_n, block_k, decode_table=decode_table):
+        codes, band_scales = torch_npu.npu_dynamic_quant(band.to(model_dtype), dst_type=torch.int8)
+        int8_weight[start:end].copy_(codes)
+        scales[start:end].copy_(band_scales)
+    return int8_weight, scales
+
+
+def _e4m3_decode_table(device: torch.device) -> torch.Tensor:
+    # Atlas A3 can move E4M3 bytes but does not implement the E4M3 cast.
+    codes = torch.arange(256, dtype=torch.uint8, device="cpu")
+    return codes.view(BLOCK_FP8_WEIGHT_DTYPE).float().to(device)
 
 
 def resolve_block_scales(
@@ -585,6 +616,73 @@ class AscendFp8BlockFusedMoEMethod(_BlockWiseFp8MoEScheme):
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
         )
+
+
+@register_scheme(FP8_TO_W8A8_METHOD, "linear")
+class AscendFp8ToW8A8LinearMethod(_BlockWiseFp8LinearScheme, AscendW8A8DynamicLinearMethod):
+    """Load block FP8 and serve per-channel W8A8 on Atlas A3."""
+
+    supports_weight_switch = False
+    validate_weight_shapes = AscendFp8BlockLinearMethod.validate_weight_shapes
+
+    def get_perchannel_param(self, output_size: int, params_dtype: torch.dtype) -> dict[str, Any]:
+        return {}
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        weight = layer.weight.data
+        scale_inv = layer.weight_scale_inv.data
+        decode_table = _e4m3_decode_table(weight.device)
+        if _is_absorbed_by_attention(layer):
+            dense = torch.empty_like(weight, dtype=self.model_dtype)
+            for start, end, band in _iter_resolved_bands(
+                weight, scale_inv, self.block_n, self.block_k, decode_table=decode_table
+            ):
+                dense[start:end].copy_(band)
+            retire_parameter(layer, "weight_scale_inv")
+            replace_parameter(layer, "weight", maybe_trans_nz(dense))
+            return
+        weight, scales = _requantize_block_fp8_to_int8_inplace(
+            weight, scale_inv, self.block_n, self.block_k, self.model_dtype, decode_table
+        )
+        retire_parameter(layer, "weight_scale_inv")
+        replace_parameter(layer, "weight", weight)
+        replace_parameter(layer, "weight_scale", scales)
+        replace_parameter(layer, "weight_offset", torch.zeros_like(scales))
+        super().process_weights_after_loading(layer)
+
+
+@register_scheme(FP8_TO_W8A8_METHOD, "moe")
+class AscendFp8ToW8A8FusedMoEMethod(_BlockWiseFp8MoEScheme, AscendW8A8DynamicFusedMoEMethod):
+    """Requantize loaded expert matrices in place before W8A8 execution."""
+
+    def __init__(self, weight_block_size: tuple[int, int], moe_config):
+        _BlockWiseFp8MoEScheme.__init__(self, weight_block_size, moe_config)
+        AscendW8A8DynamicFusedMoEMethod.__init__(self)
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        decode_table = _e4m3_decode_table(layer.w13_weight.device)
+        for weight_name in ("w13_weight", "w2_weight"):
+            scale_name = f"{weight_name}_scale_inv"
+            weight = getattr(layer, weight_name).data
+            scale_inv = getattr(layer, scale_name).data
+            scales = torch.empty(weight.shape[:-1], device=weight.device, dtype=self.model_dtype)
+            for expert in range(weight.shape[0]):
+                _, scales[expert] = _requantize_block_fp8_to_int8_inplace(
+                    weight[expert], scale_inv[expert], self.block_n, self.block_k, self.model_dtype, decode_table
+                )
+            replace_parameter(layer, weight_name, weight.view(torch.int8))
+            replace_parameter(layer, f"{weight_name}_scale", scales)
+            replace_parameter(layer, f"{weight_name}_offset", torch.zeros_like(scales))
+            retire_parameter(layer, scale_name)
+        super().process_weights_after_loading(layer)
+
+    def apply_gmm1_act_quant(self, mlp_compute_input: MoEMlpComputeInput):
+        if mlp_compute_input.activation == MoEActivation.SILU and mlp_compute_input.swiglu_limit > 0:
+            from vllm_ascend.ops.fused_moe.moe_mlp import _unified_apply_activation
+
+            hidden = self.apply_gmm1(mlp_compute_input)
+            return self.apply_act_quant(mlp_compute_input, _unified_apply_activation(mlp_compute_input, hidden, self))
+        return super().apply_gmm1_act_quant(mlp_compute_input)
 
 
 @register_scheme(NATIVE_FP8_METHOD, "linear")

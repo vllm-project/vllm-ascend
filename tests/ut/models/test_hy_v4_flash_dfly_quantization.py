@@ -84,6 +84,11 @@ def test_draft_preserves_native_fp8_exclusions(tmp_path):
     assert "dfly.layers.0.mlp" in quant.ignored_layers
 
 
+def test_fuse012_fp8_target_loads_unquantized_draft(tmp_path):
+    config = _draft_config(tmp_path, PretrainedConfig(mtp_fusion="fuse012"), "fp8")
+    assert _get_draft_quant_config(config) is None
+
+
 def test_fuse012_rejects_mixed_checkpoint_before_draft_loading():
     spec = SimpleNamespace(
         target_model_config=SimpleNamespace(

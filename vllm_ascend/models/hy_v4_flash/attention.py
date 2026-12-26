@@ -31,7 +31,7 @@ from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, MLAAttentionSpec
 from vllm_ascend.attention.utils import maybe_save_kv_layer_to_connector, wait_for_kv_layer_from_connector
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import HardwareCapability, WeightFormat, get_current_hardware_profile
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.models.common.ops.sequence_parallel import sp_reduce_scatter
@@ -332,6 +332,8 @@ class FlashIndexPool(nn.Module):
         return phase.cos(), phase.sin()
 
     def _encode_fp8(self, vectors, *, full_graph, output_dtype=torch.float32):
+        if vectors.device.type == "npu" and not get_current_hardware_profile().supports_weight_format(WeightFormat.FP8):
+            return encode_indexpool_fp8_ops.indexpool_fp8_in_fp32(vectors).to(output_dtype)
         if is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name)):
             return encode_indexpool_fp8_ops.encode_indexpool_fp8_fused(vectors)
         if (

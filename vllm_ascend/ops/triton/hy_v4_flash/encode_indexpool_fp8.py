@@ -28,6 +28,22 @@ def indexpool_fp8(vectors: torch.Tensor) -> torch.Tensor:
 encode_prefill_pool_fp8 = indexpool_fp8
 
 
+def indexpool_fp8_in_fp32(vectors: torch.Tensor) -> torch.Tensor:
+    """Compute the dequantized E4M3 IndexPool rows without a float8 cast."""
+    if not vectors.numel():
+        return vectors.float()
+    values = vectors.reshape(-1, INDEX_DIM).float()
+    for level in range(INDEX_DIM.bit_length() - 1):
+        left, right = values.reshape(-1, 2, 1 << level).unbind(1)
+        values = torch.stack((left + right, left - right), dim=1).reshape(-1, INDEX_DIM)
+    values = values * INDEX_DIM**-0.5
+    scale = torch.exp2(torch.ceil(torch.log2(values.abs().amax(-1, keepdim=True).clamp_min(_MIN_AMAX) / FP8_MAX)))
+    normalized = (values / scale).clamp(-FP8_MAX, FP8_MAX)
+    exponent = torch.floor(torch.log2(normalized.abs().clamp_min(2**-6)))
+    step = torch.exp2(exponent - 3)
+    return (torch.round(normalized / step) * step * scale).reshape_as(vectors)
+
+
 @triton.jit
 def _indexpool_hadamard(
     vectors,
