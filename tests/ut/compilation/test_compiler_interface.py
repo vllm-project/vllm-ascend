@@ -29,7 +29,7 @@ except ImportError:
         "npugraph_ex._acl_concrete_graph.static_kernel"
     )
 
-from vllm_ascend.compilation.compiler_interface import _configure_backend, npugraph_ex_compile  # noqa: E402
+from vllm_ascend.compilation.compiler_interface import AscendCompiler, _configure_backend, npugraph_ex_compile  # noqa: E402
 
 for _name in _installed_stub_names:
     # Drop the temporary stubs again so importlib.util.find_spec() keeps
@@ -98,6 +98,75 @@ def test_sym_range_uses_decode_batch_sizes_otherwise(mode):
 
     assert options["_vllm_aclnn_static_kernel_sym_range"] == [1, 2, 4]
     mock_compute.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "prefix, query_lens, budget, expected",
+    [
+        ("backbone", {4: 8}, 32, [4, 8, 16, 32]),
+        ("eagle_head", {4: 8}, 32, [4, 5, 6, 8, 16, 32]),
+        ("backbone", {4: 8}, 13, [4, 8, 12]),
+        ("backbone", {4: 2, 2: 3}, 32, [2, 4, 6, 8]),
+    ],
+)
+def test_split_decode_static_kernel_grid(monkeypatch, prefix, query_lens, budget, expected):
+    """MTP3 draft sizes 5 and 6 must only enter the target grid if captured."""
+    from vllm_ascend.compilation import compiler_interface as ci
+
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+            cudagraph_capture_sizes=[1, 2, 3, 4, 5, 6, 8, 16, 32],
+            decode_cudagraph_capture_request_sizes=[1, 2, 4, 8],
+            max_cudagraph_capture_size=32,
+            max_decode_cudagraph_capture_tokens=budget,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=8),
+        speculative_config=SimpleNamespace(num_speculative_tokens=3, enable_adaptive_verification=False),
+        uniform_decode_query_len=4,
+        get_decode_cudagraph_query_lens=lambda q: query_lens,
+    )
+    ascend = SimpleNamespace(enable_npugraph_ex=True, enable_static_kernel=True, enable_super_kernel=False)
+    monkeypatch.setattr(ci, "get_ascend_config", lambda: SimpleNamespace(ascend_compilation_config=ascend))
+    monkeypatch.setattr(ci, "initialize_static_kernel_runtime", MagicMock())
+    compiler = AscendCompiler()
+    factors = compiler.compile_factors(config)
+    compiler.initialize_cache("", disable_cache=True, prefix=prefix)
+
+    if prefix == "backbone":
+        assert factors["target_decode_token_sizes"] == expected
+
+    options = {}
+
+    def compile_graph(*args, **kwargs):
+        _configure_backend(
+            SimpleNamespace(), ascend, config, lambda _, payload: options.update(payload["options"]), **kwargs
+        )
+        return None, None
+
+    monkeypatch.setattr(ci, "npugraph_ex_compile", compile_graph)
+    compiler.compile(MagicMock(), [], {}, MagicMock())
+    assert options["_vllm_aclnn_static_kernel_sym_range"] == expected
+
+    options.clear()
+    compiler.load(("key", None), MagicMock(), [], 0, MagicMock())
+    assert options["_vllm_aclnn_static_kernel_sym_range"] == expected
+
+
+def test_target_decode_grid_uses_varlen_capture_sizes():
+    from vllm_ascend.compilation.compiler_interface import _target_decode_token_sizes
+
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
+        speculative_config=SimpleNamespace(enable_adaptive_verification=True),
+        uniform_decode_query_len=4,
+        get_varlen_decode_cudagraph_token_sizes=MagicMock(return_value=[1, 3, 6, 8]),
+    )
+    # A legacy unified grid has no separate target override.
+    assert _target_decode_token_sizes(config) is None
+    config.compilation_config.decode_cudagraph_capture_request_sizes = [1, 2]
+    assert _target_decode_token_sizes(config) == [1, 3, 6, 8]
+    config.get_varlen_decode_cudagraph_token_sizes.assert_called_once_with(4)
 
 
 def test_sym_range_covers_split_prefill_and_decode_grids():

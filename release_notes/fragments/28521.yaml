@@ -1,0 +1,7 @@
+pr: 28521
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a potential stall during speculative decoding with FULL_DECODE_ONLY
+      and enable_static_kernel enabled when a partial batch near the context
+      limit matches a graph size captured only by the draft model.
