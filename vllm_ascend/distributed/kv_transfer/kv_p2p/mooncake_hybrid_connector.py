@@ -1028,19 +1028,14 @@ class KVCacheRecvingThread(threading.Thread):
         # the KV transmission.
         is_kv_transfer_end = global_offset == tp_num_need_pulls * self._prefill_pp_size - 1
         need_cat_cache = tp_num_need_pulls > 1 and is_kv_transfer_end
-        need_nz_cache = get_ascend_config().enable_kv_nz and is_kv_transfer_end
-        use_fused_op = get_ascend_config().enable_transpose_kv_cache_by_block
-        if need_nz_cache or need_cat_cache:
+        if need_cat_cache:
+            use_fused_op = get_ascend_config().enable_transpose_kv_cache_by_block
             # use fused op to reformat kv cache, we keep original implementation to provide ability to disable it.
             if use_fused_op and enable_custom_op():
-                if need_cat_cache:
-                    # the fused op only support cat GQA/MHA kv cache by head
-                    self.reformat_kv_cache_with_fused_op(grouped_local_block_ids, tp_num_need_pulls)
-                if need_nz_cache:
-                    # maybe use fused op to reformat kv nz too in the future.
-                    self.reformat_kv_cache(grouped_local_block_ids, tp_num_need_pulls, False, need_nz_cache)
+                # the fused op only support cat GQA/MHA kv cache by head
+                self.reformat_kv_cache_with_fused_op(grouped_local_block_ids, tp_num_need_pulls)
             else:
-                self.reformat_kv_cache(grouped_local_block_ids, tp_num_need_pulls, need_cat_cache, need_nz_cache)
+                self.reformat_kv_cache(grouped_local_block_ids, tp_num_need_pulls)
 
     def reformat_kv_cache_with_fused_op(self, block_ids: list[list[int]], tp_num_need_pulls: int):
         # Get necessary parameters
@@ -1067,8 +1062,6 @@ class KVCacheRecvingThread(threading.Thread):
         self,
         block_ids: list[list[int]],
         tp_num_need_pulls: int,
-        need_cat_cache: bool = False,
-        need_nz_cache: bool = False,
     ):
         # Get necessary parameters
         k_cache = list(self.kv_caches.values())[0][0]
@@ -1112,19 +1105,16 @@ class KVCacheRecvingThread(threading.Thread):
                 key=k_buffer,
                 value=v_buffer,
             )
-            if need_cat_cache:
-                self._cat_kv_cache(
-                    k_cache_layer,
-                    v_cache_layer,
-                    k_buffer,
-                    v_buffer,
-                    tp_num_need_pulls,
-                    num_blocks,
-                    num_tokens,
-                    slot_mapping,
-                )
-            if need_nz_cache:
-                self._nz_kv_cache(k_cache_layer, v_cache_layer, k_buffer, v_buffer, slot_mapping)
+            self._cat_kv_cache(
+                k_cache_layer,
+                v_cache_layer,
+                k_buffer,
+                v_buffer,
+                tp_num_need_pulls,
+                num_blocks,
+                num_tokens,
+                slot_mapping,
+            )
         # Clean up buffers
         del k_buffer, v_buffer
 
@@ -1149,16 +1139,6 @@ class KVCacheRecvingThread(threading.Thread):
             slot_mapping=slot_mapping,
             cache_mode="Norm",
         )
-
-    def _nz_kv_cache(self, k_cache_layer, v_cache_layer, k_buffer, v_buffer, slot_mapping):
-        nz_fmt_last_dim = 16
-        k_cache_layer = k_cache_layer.view(
-            -1, self.k_head_dim * self.num_kv_heads // nz_fmt_last_dim, self.block_size, nz_fmt_last_dim
-        )
-        v_cache_layer = v_cache_layer.view(
-            -1, self.v_head_dim * self.num_kv_heads // nz_fmt_last_dim, self.block_size, nz_fmt_last_dim
-        )
-        torch_npu.npu_scatter_pa_kv_cache(k_buffer, v_buffer, k_cache_layer, v_cache_layer, slot_mapping)
 
     def _get_remote_metadata(self, remote_host: str, remote_handshake_port: int) -> None:
         """Get the metadata from the remote host."""

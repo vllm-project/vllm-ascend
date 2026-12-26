@@ -627,7 +627,6 @@ class TestAscendConfig(TestBase):
         # No additional config given, check the default value here.
         ascend_config = init_ascend_config(test_vllm_config)
         self.assertFalse(ascend_config.multistream_overlap_shared_expert)
-        self.assertFalse(ascend_config.enable_kv_nz)
         self.assertEqual(ascend_config.weight_nz_mode, 1)
         # 0 = let the MegaMoe operator auto-compute the receive capacity.
         self.assertEqual(ascend_config.mega_moe_max_tokens, 0)
@@ -746,7 +745,6 @@ class TestAscendConfig(TestBase):
             "enable_force_eplb": True,
             "eplb_config": {"load_collection_phase": "decode"},
             "refresh": True,
-            "enable_kv_nz": False,
             "xlite_graph_config": {"enabled": False, "full_mode": True},
             "finegrained_tp_config": {"lmhead_tensor_parallel_size": "0"},
             "mega_moe_max_tokens": 32768,
@@ -759,7 +757,6 @@ class TestAscendConfig(TestBase):
 
         ascend_compilation_config = ascend_config.ascend_compilation_config
         self.assertFalse(ascend_compilation_config.fuse_norm_quant)
-        self.assertFalse(ascend_config.enable_kv_nz)
         self.assertTrue(ascend_compilation_config.enable_npugraph_ex)
         self.assertFalse(ascend_compilation_config.enable_static_kernel)
 
@@ -2657,22 +2654,18 @@ class TestTopLevelSwitchTypeValidation(TestBase):
             init_ascend_config(vc)
 
     @_clean_up
-    @patch("vllm_ascend.utils.model_uses_sfa_sparse", return_value=False)
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    def test_enable_kv_nz_uses_vllm_config_preconditions(self, mock_fix, mock_sparse):
+    def test_enable_kv_nz_is_an_unknown_additional_config_key(self, mock_fix):
         vc = VllmConfig()
-        vc.model_config = SimpleNamespace(
-            is_moe=False,
-            is_deepseek_mla=True,
-            architectures=[],
-            enforce_eager=True,
-        )
-        vc.kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_consumer")
-        vc.additional_config = {"enable_kv_nz": "true"}
-
-        config = init_ascend_config(vc)
-
-        self.assertTrue(config.enable_kv_nz)
+        vc.additional_config = {"enable_kv_nz": True}
+        with (
+            patch("vllm_ascend.ascend_config.importlib.util.find_spec", return_value=None),
+            self.assertRaises(ValidationError) as caught,
+        ):
+            init_ascend_config(vc)
+        (error,) = caught.exception.errors()
+        self.assertEqual(error["loc"], ("enable_kv_nz",))
+        self.assertEqual(error["type"], "unexpected_keyword_argument")
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")

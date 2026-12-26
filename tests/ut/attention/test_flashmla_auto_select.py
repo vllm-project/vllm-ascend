@@ -85,7 +85,6 @@ def test_flashmla_selection_requires_operator_and_supported_mla_config(monkeypat
         qk_rope_head_dim=64,
         fa_quant_layer=False,
         dtype=torch.bfloat16,
-        enable_kv_nz=False,
         use_pcp=False,
         sliding_window=None,
     )
@@ -155,7 +154,6 @@ def test_quant_flashmla_selection_is_k3_dspark_c8(monkeypatch):
         qk_rope_head_dim=64,
         fa_quant_layer=True,
         dtype=torch.float8_e4m3fn,
-        enable_kv_nz=False,
         use_pcp=False,
     )
     monkeypatch.setattr(mla_v1, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
@@ -172,9 +170,6 @@ def test_quant_flashmla_selection_is_k3_dspark_c8(monkeypatch):
     impl.use_pcp = True
     assert not AscendMLAImpl._can_use_quant_flashmla(impl)
     impl.use_pcp = False
-    impl.enable_kv_nz = True
-    assert not AscendMLAImpl._can_use_quant_flashmla(impl)
-    impl.enable_kv_nz = False
     impl.fa_quant_layer = False
     assert not AscendMLAImpl._can_use_quant_flashmla(impl)
     impl.fa_quant_layer = True
@@ -204,7 +199,6 @@ def test_quant_flashmla_selection_supports_k31_dspark_draft_c8(monkeypatch):
         qk_rope_head_dim=64,
         fa_quant_layer=True,
         dtype=torch.float8_e4m3fn,
-        enable_kv_nz=False,
         use_pcp=False,
     )
     monkeypatch.setattr(mla_v1, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
@@ -248,7 +242,6 @@ def test_flashmla_dspark_target_model_gate(monkeypatch, dcp_size, pcp_size, mode
         qk_rope_head_dim=64,
         fa_quant_layer=False,
         dtype=torch.bfloat16,
-        enable_kv_nz=False,
         use_pcp=False,
         sliding_window=None,
     )
@@ -290,7 +283,6 @@ def test_flashmla_window_requires_a5_and_flashmla_ops(monkeypatch):
         qk_rope_head_dim=64,
         fa_quant_layer=False,
         dtype=torch.bfloat16,
-        enable_kv_nz=False,
         use_pcp=False,
         sliding_window=None,
     )

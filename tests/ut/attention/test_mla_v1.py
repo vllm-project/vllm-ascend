@@ -321,7 +321,10 @@ def test_mxfp8_mla_fused_preprocess_owns_nz_conversion(
     )
     with (
         patch("vllm_ascend.attention.mla_v1.get_current_vllm_config", return_value=config),
-        patch("vllm_ascend.attention.mla_v1.get_ascend_config", return_value=SimpleNamespace(enable_kv_nz=False)),
+        patch(
+            "vllm_ascend.attention.mla_v1.get_ascend_config",
+            return_value=SimpleNamespace(mlapo_keep_prefill_weights=False),
+        ),
         patch(
             "vllm_ascend.attention.mla_v1.get_current_hardware_profile",
             return_value=get_hardware_profile(AscendDeviceType.A5),
@@ -402,7 +405,6 @@ def test_lora_strided_writer_restriction_precedes_dcp_workspace_allocation():
     impl.use_dcp = True
     impl.use_flashmla = False
     impl.use_mla_rope = True
-    impl.enable_kv_nz = False
     impl.dtype = torch.bfloat16
     impl.qk_rope_head_dim = 64
     impl.q_lora_rank = 8
@@ -2910,7 +2912,6 @@ class TestAscendMLAImpl(TestBase):
         N = self.impl.num_kv_heads
         D = self.impl.kv_lora_rank + self.impl.qk_rope_head_dim
         kv_no_split = torch.randn(B, N, D)
-        self.impl.enable_kv_nz = None
         self.impl.kv_a_layernorm.weight = MagicMock()
         self.impl.kv_a_layernorm.variance_epsilon = MagicMock()
         cos = MagicMock()
@@ -2937,7 +2938,6 @@ class TestAscendMLAImpl(TestBase):
         N = self.impl.num_kv_heads
         D = self.impl.kv_lora_rank + self.impl.qk_rope_head_dim
         kv_no_split = torch.randn(B, N, D)
-        self.impl.enable_kv_nz = None
         self.impl.fa_quant_layer = True
         self.impl.support_fp8_attention = True
         self.impl.fak_descale_reciprocal = MagicMock()
@@ -2968,7 +2968,6 @@ class TestAscendMLAImpl(TestBase):
         N = self.impl.num_kv_heads
         D = self.impl.kv_lora_rank + self.impl.qk_rope_head_dim
         kv_no_split = torch.randn(B, N, D)
-        self.impl.enable_kv_nz = None
         self.impl.kv_a_layernorm.weight = MagicMock()
         self.impl.kv_a_layernorm.variance_epsilon = MagicMock()
         cos = MagicMock()
@@ -3008,7 +3007,6 @@ class TestAscendMLAImpl(TestBase):
         attn_metadata.decode = MagicMock()
         attn_metadata.decode.actual_seq_qlen = MagicMock()
         attn_metadata.decode.actual_seq_kvlen = MagicMock()
-        self.impl.enable_kv_nz = True
 
         mock_npu_fused_infer_attention_score_v2.return_value = [torch.randn(B, N, self.impl.kv_lora_rank), None]
         mock_get_forward_context.return_value = MagicMock(capturing=False, additional_kwargs={"capturing": False})
@@ -3086,7 +3084,6 @@ class TestAscendMLAImpl(TestBase):
         attn_metadata.decode = MagicMock()
         attn_metadata.decode.actual_seq_qlen = MagicMock()
         attn_metadata.decode.actual_seq_kvlen = MagicMock()
-        impl.enable_kv_nz = True
         impl.fa_quant_layer = False
 
         # Return padded output so slice logic works
@@ -3175,7 +3172,6 @@ class TestAscendMLAImpl(TestBase):
         attn_metadata.decode.actual_seq_qlen = MagicMock()
         attn_metadata.decode.actual_seq_kvlen = MagicMock()
         attn_metadata.decode.block_table = MagicMock()
-        impl.enable_kv_nz = False
         impl.fa_quant_layer = False
         impl.speculative_config = None
 
@@ -3399,7 +3395,6 @@ def test_mla_impl_init_disables_pcp_for_replicated_draft_tags(
         )
     vllm_config.additional_config = {}
     ascend_config = SimpleNamespace(
-        enable_kv_nz=False,
         multistream_overlap_shared_expert=False,
         mla_config=SimpleNamespace(enable_shared_expert_dp=False),
         finegrained_tp_config=SimpleNamespace(oproj_tensor_parallel_size=0),

@@ -161,7 +161,7 @@ def supports_strided_mla_cache(
             return False
         if not buffers_are_sufficient():
             return False
-    if getattr(impl, "fa_quant_layer", False) or getattr(impl, "enable_kv_nz", False):
+    if getattr(impl, "fa_quant_layer", False):
         return False
     # Wide A5 draft inputs use the prepared scatter adapter instead of PROLOG_V3.
     supports_strided_writer = getattr(impl, "supports_strided_mla_writer", None)

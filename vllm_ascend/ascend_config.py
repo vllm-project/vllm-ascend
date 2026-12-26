@@ -713,7 +713,6 @@ class AscendConfig:
             "multistream_engram_overlap": true,
             "enable_prefill_mc2": false,
             "multistream_overlap_shared_expert": false,
-            "enable_kv_nz": false,
             "kv_pool_range_debug": false,
             "kv_pool_get_merge_layers": 1,
             "sfa_dcp_force_tmajor_restore": false,
@@ -851,7 +850,6 @@ class AscendConfig:
     )
     enable_prefill_mc2: bool = False
     multistream_overlap_shared_expert: bool = False
-    enable_kv_nz: bool = False
     kv_pool_range_debug: bool = False
     kv_pool_get_merge_layers: int = Field(default=1, ge=1, strict=True)
     sfa_dcp_force_tmajor_restore: bool = False
@@ -1197,20 +1195,6 @@ class AscendConfig:
                 prefill_tp_size = min(prefill_tp_size, num_kv_head)
                 decode_tp_size = min(decode_tp_size, num_kv_head)
                 self.pd_head_ratio = prefill_tp_size // decode_tp_size
-
-        # enable_kv_nz preconditions
-        if self.enable_kv_nz:
-            if vc.model_config is None:
-                raise RuntimeError("enable_kv_nz requires a valid model_config.")
-            from vllm_ascend.utils import model_uses_sfa_sparse
-
-            use_sparse = model_uses_sfa_sparse(vc.model_config)
-            if not vc.model_config.is_deepseek_mla or use_sparse:
-                raise RuntimeError("enable_kv_nz is only supported for mla currently.")
-            if vc.kv_transfer_config is None or not vc.kv_transfer_config.is_kv_consumer:
-                raise NotImplementedError(
-                    "enable_kv_nz is only supported in pd scenario and can only be used in D node."
-                )
 
         # Sparse C8 derivation. StoreKVBlock can be disabled by users, and is
         # otherwise enabled only for SFA + Lightning Indexer C8 on PD prefill
