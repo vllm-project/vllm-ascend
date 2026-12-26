@@ -565,9 +565,58 @@ class TestTokenDispatcherWithMC2(TestBase):
                 self.assertIs(kwargs["expand_x"], hidden_states)
 
 
+def _allgather_dispatcher(*, enabled=False, **kwargs):
+    config = SimpleNamespace(explicit_mxfp8_ag_quant=enabled)
+    with patch("vllm_ascend.ops.fused_moe.token_dispatcher.get_ascend_config", return_value=config):
+        return TokenDispatcherWithAllGather(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "enabled,prequantized,shape,dtype,defer",
+    [
+        (True, False, (2, 128), torch.bfloat16, True),
+        (True, True, (2, 128), torch.bfloat16, False),
+        (False, False, (2, 128), torch.bfloat16, False),
+        (True, False, (2, 128), torch.float16, False),
+        (True, False, (2, 96), torch.bfloat16, False),
+        (True, False, (0, 128), torch.bfloat16, False),
+    ],
+)
+def test_allgather_explicit_mxfp8_quantization(enabled, prequantized, shape, dtype, defer):
+    dispatcher = _allgather_dispatcher(enabled=enabled, top_k=1, num_local_experts=2)
+    hidden = torch.zeros(shape, dtype=dtype)
+    quantized = torch.zeros_like(hidden, dtype=torch.float8_e4m3fn)
+    scales = torch.ones(shape[0], shape[1] // 32, dtype=torch.uint8)
+    inputs = build_token_dispatch_input_fixture(
+        hidden_states=quantized if prequantized else hidden,
+        topk_weights=torch.ones(shape[0], 1),
+        topk_ids=torch.tensor([[1], [0]], dtype=torch.int32)[: shape[0]],
+        pertoken_scale=scales if prequantized else None,
+        quant_type=QuantType.W8A8MXFP,
+        act_quant_type=torch.float8_e4m3fn,
+    )
+    sorted_rows = hidden.flip(0) if defer else quantized
+    sorted_scale = None if defer else scales.flip(0)
+    with (
+        patch("vllm_ascend.ops.fused_moe.token_dispatcher.get_dynamic_mx_quant_scale_alg", return_value=0),
+        patch("torch_npu.npu_dynamic_mx_quant") as quantize,
+        patch(
+            "vllm_ascend.ops.fused_moe.token_dispatcher.DeviceOperator.npu_moe_init_routing",
+            return_value=(sorted_rows, torch.arange(shape[0]), torch.ones(2), sorted_scale),
+        ) as route,
+    ):
+        output = dispatcher.token_dispatch(token_dispatch_input=inputs)
+    quantize.assert_not_called()
+    assert route.call_args.kwargs["quant_mode"] == (-1 if defer or prequantized else 3)
+    assert route.call_args.kwargs["act_quant_type"] == torch.float8_e4m3fn
+    assert route.call_args.kwargs["scale"] is (scales if prequantized else None)
+    assert output.hidden_states is sorted_rows
+    assert output.dynamic_scale is sorted_scale
+
+
 @pytest.mark.parametrize("prequantized", [False, True])
 def test_allgather_mxfp8_ceil_quantization(prequantized):
-    dispatcher = TokenDispatcherWithAllGather(top_k=1, num_local_experts=2)
+    dispatcher = _allgather_dispatcher(enabled=True, top_k=1, num_local_experts=2)
     original = torch.full((2, 128), 1.8984375, dtype=torch.bfloat16)
     quantized = torch.full((2, 128), 240.0).to(torch.float8_e4m3fn)
     scales = torch.full((2, 2, 2), 120, dtype=torch.uint8)
@@ -600,7 +649,7 @@ def test_allgather_mxfp8_ceil_quantization(prequantized):
 
 @patch("vllm_ascend.ops.fused_moe.token_dispatcher.get_dynamic_mx_quant_scale_alg", return_value=0)
 def test_allgather_token_dispatch_quant_mode_without_dynamic_scale(_scale_alg):
-    dispatcher = TokenDispatcherWithAllGather(top_k=2, num_experts=128)
+    dispatcher = _allgather_dispatcher(top_k=2, num_experts=128)
     hidden_states = torch.randn(3, 128)
     topk_weights = torch.tensor([[0.7, 0.3], [0.6, 0.4], [0.5, 0.5]])
     topk_ids = torch.tensor([[0, 1], [1, 2], [2, 3]], dtype=torch.int32)
@@ -649,7 +698,7 @@ def test_allgather_token_dispatch_quant_mode_without_dynamic_scale(_scale_alg):
 
 
 def test_allgather_token_dispatch_mxfp4_keeps_prequantized_scale():
-    dispatcher = TokenDispatcherWithAllGather(top_k=2, num_experts=128)
+    dispatcher = _allgather_dispatcher(top_k=2, num_experts=128)
     hidden_states = torch.randn(3, 128)
     topk_weights = torch.tensor([[0.7, 0.3], [0.6, 0.4], [0.5, 0.5]])
     topk_ids = torch.tensor([[0, 1], [1, 2], [2, 3]], dtype=torch.int32)
@@ -694,7 +743,7 @@ def test_allgather_token_dispatch_mxfp4_keeps_prequantized_scale():
     ],
 )
 def test_allgather_mxfp4_routing_without_scale(tokens, local_experts, scale_alg, expected_mode):
-    dispatcher = TokenDispatcherWithAllGather(top_k=8, num_local_experts=local_experts)
+    dispatcher = _allgather_dispatcher(top_k=8, num_local_experts=local_experts)
     states = torch.empty(4128, tokens, dtype=torch.bfloat16, device="meta").T
     dispatch_input = build_token_dispatch_input_fixture(
         hidden_states=states,
@@ -729,7 +778,7 @@ def test_allgather_w8a8_lora_controls_dispatch_quantization(
     expected_quant_mode,
     expect_dynamic_scale,
 ):
-    dispatcher = TokenDispatcherWithAllGather(top_k=1, num_experts=2)
+    dispatcher = _allgather_dispatcher(top_k=1, num_experts=2)
     dispatcher.set_lora_context(MagicMock(punica_wrapper=MagicMock(no_lora=no_lora)))
     hidden_states = torch.randn(2, 4, dtype=torch.bfloat16)
     returned_scale = torch.randn(2)
@@ -757,7 +806,7 @@ def test_allgather_w8a8_lora_controls_dispatch_quantization(
 
 
 def test_allgather_bf16_lora_skips_quant_backend_validation():
-    dispatcher = TokenDispatcherWithAllGather(top_k=1, num_experts=2)
+    dispatcher = _allgather_dispatcher(top_k=1, num_experts=2)
     dispatcher.set_lora_context(MagicMock(punica_wrapper=MagicMock(no_lora=False)))
     hidden_states = torch.randn(2, 4, dtype=torch.bfloat16)
     token_dispatch_input = build_token_dispatch_input_fixture(

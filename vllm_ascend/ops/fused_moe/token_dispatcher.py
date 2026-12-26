@@ -29,6 +29,7 @@ from vllm.config import get_current_vllm_config
 from vllm.distributed.parallel_state import get_ep_group
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 
+from vllm_ascend import envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import get_mc2_tokens_capacity, get_standard_mc2_capacity
 from vllm_ascend.device.device_op import DeviceOperator
@@ -370,6 +371,8 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
 class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadata]):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
+        configured = get_ascend_config().explicit_mxfp8_ag_quant
+        self.explicit_mxfp8_quant = envs.VLLM_ASCEND_EXPLICIT_MXFP8_AG_QUANT if configured is None else configured
         self.max_num_tokens = kwargs.get("max_num_tokens")
         num_experts_local = kwargs.get("num_local_experts", 0)
         self.num_experts_local = (
@@ -410,16 +413,25 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
             _, topk = topk_weights.shape
             assert topk == 1, "Only support topk=1 when `apply_router_weight_on_input` is True"
             hidden_states = hidden_states * topk_weights.to(hidden_states.dtype)
-        if (
-            with_quant
-            and dynamic_scale is None
-            and quant_type == QuantType.W8A8MXFP
-            and get_dynamic_mx_quant_scale_alg() == DynamicMXQuantScaleAlg.CEIL
-        ):
-            # init_routing's fused quantizer does not expose scale_alg.
-            hidden_states, dynamic_scale = torch_npu.npu_dynamic_mx_quant(
-                hidden_states, dst_type=torch.float8_e4m3fn, scale_alg=DynamicMXQuantScaleAlg.CEIL
-            )
+        if with_quant and dynamic_scale is None and quant_type == QuantType.W8A8MXFP:
+            scale_alg = get_dynamic_mx_quant_scale_alg()
+            if scale_alg == DynamicMXQuantScaleAlg.CEIL:
+                # init_routing's fused quantizer does not expose scale_alg.
+                hidden_states, dynamic_scale = torch_npu.npu_dynamic_mx_quant(
+                    hidden_states, dst_type=torch.float8_e4m3fn, scale_alg=DynamicMXQuantScaleAlg.CEIL
+                )
+            elif (
+                self.explicit_mxfp8_quant
+                and scale_alg == DynamicMXQuantScaleAlg.MAX_EXPONENT
+                and is_mxfp
+                and hidden_states.dtype == torch.bfloat16
+                and act_quant_type in (None, torch.float8_e4m3fn)
+                and hidden_states.ndim == 2
+                and hidden_states.numel() > 0
+                and hidden_states.shape[-1] % 64 == 0
+            ):
+                # Route BF16 rows and let GMM1 quantize them once in expert order.
+                with_quant = False
         # Fuse the first dynamic quant of moe_mlp into initrouting when
         # dispatch_with_quant is on but got a None dynamic_scale.
         if with_quant and dynamic_scale is None:
