@@ -96,11 +96,12 @@ class TestGdnAgmm(unittest.TestCase):
         adapter.install_gdn_agmm(decoder, self.config)
         bound = decoder.forward
         self.assertNotIn("forward", vars(other))
-        other.forward = Mock(return_value="custom")
-        for instance in (decoder, other):
-            adapter.install_gdn_agmm(instance, self.config)
-        self.assertIs(decoder.forward, bound)
-        self.assertEqual(other(None, None), "custom")
+        with patch.object(other, "forward", return_value="custom") as custom:
+            for instance in (decoder, other):
+                adapter.install_gdn_agmm(instance, self.config)
+            self.assertIs(decoder.forward, bound)
+            self.assertIs(other.forward, custom)
+            self.assertEqual(other(None, None), "custom")
 
     def test_collective_failure_does_not_retry_the_original_forward(self):
         decoder = _Decoder(2)
