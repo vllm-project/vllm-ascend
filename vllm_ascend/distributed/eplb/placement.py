@@ -223,14 +223,18 @@ class PlacementExporter:
 
     def start_pp_listener(self, host: str) -> tuple[str, int, bytes]:
         infos = socket.getaddrinfo(host or None, 0, type=socket.SOCK_STREAM)
-        family = socket.AF_INET6 if any(info[0] == socket.AF_INET6 for info in infos) else socket.AF_INET
+        # Bind the concrete address peers dial (they connect to exactly `host`)
+        # instead of a wildcard interface; IPv6 stays preferred when the name
+        # resolves to both families. With no host, getaddrinfo yields loopback.
+        info = next((item for item in infos if item[0] == socket.AF_INET6), infos[0])
+        family = info[0]
         sock = socket.socket(family, socket.SOCK_STREAM)
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             if family == socket.AF_INET6 and hasattr(socket, "IPV6_V6ONLY"):
                 with suppress(OSError):
                     sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-            sock.bind(("::", 0, 0, 0) if family == socket.AF_INET6 else ("0.0.0.0", 0))
+            sock.bind(info[4])
             sock.listen(max(8, self.pp_size * 2))
             sock.settimeout(_ACCEPT_POLL_SECONDS)
             port = int(sock.getsockname()[1])
@@ -242,7 +246,7 @@ class PlacementExporter:
         self._thread.start()
         return host, port, self._authkey
 
-    def configure_pp_stages(self, gathered: list[dict[str, Any]], same_node_as_writer: bool) -> None:
+    def configure_pp_stages(self, gathered: list[dict[str, Any]]) -> None:
         if self.pp_rank == 0:
             with self._lock:
                 st = self._state
@@ -255,9 +259,10 @@ class PlacementExporter:
                     if item["draft"] is not None:
                         st.best_draft = item["draft"]
         else:
+            # The listener binds to the resolved address of `host`, so connect
+            # to it directly; a same-node peer reaches its own address too.
             host, port, authkey = gathered[0]["endpoint"]
-            loopback = "::1" if ":" in host else "127.0.0.1"
-            self._endpoint = (loopback if same_node_as_writer else host, int(port))
+            self._endpoint = (host, int(port))
             self._authkey = authkey
 
     def _accept_loop(self) -> None:

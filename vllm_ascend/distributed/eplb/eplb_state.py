@@ -453,11 +453,7 @@ class AscendEplbState(_eplb_state.EplbState):
         }
         gathered: list[Any] = [None] * pp_size
         all_gather_object(gathered, local_stage, group=pp_cpu_group)
-        same_node = False
-        with suppress(Exception):
-            same_node_flags = in_the_same_node_as(pp_cpu_group, 0)
-            same_node = pp_rank != 0 and bool(same_node_flags[pp_rank])
-        exporter.configure_pp_stages(gathered, same_node)
+        exporter.configure_pp_stages(gathered)
 
     def _compute_model_window_ratio_stats(
         self,
