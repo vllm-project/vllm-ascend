@@ -612,6 +612,28 @@ def test_pcp_indexer_global_write_invalidates_the_local_layout(monkeypatch, non_
     assert common._token_to_req_indices_cache is local_mapping
 
 
+def test_pcp_indexer_builder_forces_torch_fallback_outside_scope(monkeypatch) -> None:
+    observed = {}
+
+    def build_super(_self, common_prefix_len, common_attn_metadata, fast_build):
+        observed["use_triton_indexer"] = qsa._qsa_use_triton_indexer.get()
+        return SimpleNamespace()
+
+    monkeypatch.setattr(qsa.QSAIndexerMetadataBuilder, "build", build_super)
+    builder = qsa.AscendPCPQSAIndexerMetadataBuilder.__new__(qsa.AscendPCPQSAIndexerMetadataBuilder)
+    builder.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=2, decode_context_parallel_size=1)
+    )
+    builder.write_builder = Mock()
+    common = SimpleNamespace(pcp_context=None)
+
+    assert qsa._qsa_use_triton_indexer.get() is True
+    builder.build(0, common)
+
+    assert observed["use_triton_indexer"] is False
+    assert qsa._qsa_use_triton_indexer.get() is True
+
+
 @pytest.fixture
 def cpu_token_to_req(monkeypatch):
     def token_to_req(query_starts, out, num_mapped, num_tokens):
@@ -724,49 +746,53 @@ def test_dcp_builders_use_owner_slots_and_global_history(cpu_token_to_req, monke
         assert not main_view.qsa_dcp_prefill_views
 
 
-@pytest.mark.parametrize("speculative_config", [None, SimpleNamespace(method="mtp")])
-def test_qwen_model_state_scopes_indexer_metadata_to_runtime_mode(monkeypatch, speculative_config):
+@pytest.mark.parametrize(
+    ("mode", "for_capture"),
+    [(CUDAGraphMode.NONE, False), (CUDAGraphMode.FULL, False), (CUDAGraphMode.NONE, True)],
+)
+@pytest.mark.parametrize("pcp_size", [1, 2])
+def test_qwen_model_state_scopes_indexer_metadata_to_runtime_mode(monkeypatch, mode, for_capture, pcp_size):
     def init_parent(state, *args):
         state.uses_ngram_embedding = False
         state.max_num_tokens = 4
 
     monkeypatch.setattr(model_state.Qwen4ExpModelState, "__init__", init_parent)
-    layer = SimpleNamespace(layer_name="qsa", rotary_emb=None, hisparse_cache=object())
+    layer = SimpleNamespace(layer_name="qsa", rotary_emb=None, hisparse_cache=None)
     monkeypatch.setattr("vllm.config.get_layers_from_vllm_config", lambda *_: {"qsa": layer})
     config = SimpleNamespace(
-        speculative_config=speculative_config,
+        speculative_config=None,
         compilation_config=SimpleNamespace(max_cudagraph_capture_size=4),
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, data_parallel_size=1, tensor_parallel_size=1),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=pcp_size, data_parallel_size=1, tensor_parallel_size=1
+        ),
     )
     state = AscendQwen4ExpModelState(config, torch.nn.Identity(), None, torch.device("cpu"))
     state.vllm_config = config
     state.qsa_prepared_input_adapter = Mock()
 
     def build(*args, **kwargs):
-        return {"scope": qsa._qsa_metadata_options.get()}
+        return {
+            "scope": qsa._qsa_full_graph_replay.get(),
+            "use_triton_indexer": qsa._qsa_use_triton_indexer.get(),
+        }
 
     monkeypatch.setattr(AscendMambaHybridModelState, "prepare_attn", build)
 
-    def prepare(batch, mode, *args, **kwargs):
-        metadata = state.prepare_attn(batch, mode, (), torch.empty(0), [], KVCacheConfig(0, [], []), *args, **kwargs)
-        full_graph, use_triton = metadata["scope"]
-        assert full_graph == (mode == CUDAGraphMode.FULL)
-        state.qsa_prepared_input_adapter.prepare_attention_metadata.assert_called_with(metadata, full_graph=full_graph)
-        assert qsa._qsa_metadata_options.get() == (False, False)
-        return use_triton
-
-    batch = SimpleNamespace(is_dummy=False, num_tokens=2, num_tokens_after_padding=2)
-    padded = SimpleNamespace(is_dummy=False, num_tokens=3, num_tokens_after_padding=4)
-    idle = SimpleNamespace(is_dummy=True)
-    assert prepare(batch, CUDAGraphMode.NONE)
-    assert prepare(batch, CUDAGraphMode.FULL)
-    assert not prepare(padded, CUDAGraphMode.FULL)
-    assert not prepare(batch, CUDAGraphMode.FULL, for_capture=True)
-    assert not prepare(batch, CUDAGraphMode.FULL, True)
-    assert not prepare(idle, CUDAGraphMode.FULL)
-    config.parallel_config.data_parallel_size = 4
-    assert prepare(padded, CUDAGraphMode.FULL)
-    assert prepare(idle, CUDAGraphMode.FULL, for_capture=True)
+    metadata = state.prepare_attn(
+        SimpleNamespace(is_dummy=False, num_tokens=2, num_tokens_after_padding=2),
+        mode,
+        (),
+        torch.empty(0),
+        [],
+        KVCacheConfig(0, [], []),
+        for_capture=for_capture,
+    )
+    full_graph = (mode == CUDAGraphMode.FULL) or for_capture
+    assert metadata["scope"] == full_graph
+    assert metadata["use_triton_indexer"] is (pcp_size == 1)
+    state.qsa_prepared_input_adapter.prepare_attention_metadata.assert_called_with(metadata, full_graph=full_graph)
+    assert qsa._qsa_full_graph_replay.get() is False
+    assert qsa._qsa_use_triton_indexer.get() is True
 
 
 @pytest.mark.parametrize("full_graph", [True, False])
