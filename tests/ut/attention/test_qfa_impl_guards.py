@@ -143,3 +143,51 @@ def test_v_cache_scale_keeps_fp32_calibration_bits():
     layer.v_cache_scale.weight_loader(layer.v_cache_scale, calibrated)
     assert layer.v_cache_scale.dtype == torch.float32
     assert torch.equal(layer.v_cache_scale.data, calibrated)
+
+
+def test_qfa_fused_metadata_producer():
+    impl = _impl_with(_config())
+    impl.vllm_config.model_config = SimpleNamespace(max_model_len=131072)
+    impl.num_heads, impl.num_kv_heads, impl.head_size = 7, 1, 256
+    impl._plan_cores = 20
+    packet = torch.zeros(8712, dtype=torch.int32)
+    impl._plan_op = MagicMock(return_value=(1, 2, packet))
+    args = (torch.empty(1),)
+    for n in (1, 2, 31, 32, 8192):
+        meta = SimpleNamespace(
+            query_start_loc_gpu=torch.tensor([0, n], dtype=torch.int32),
+            seq_lens_gpu=torch.tensor([n], dtype=torch.int32),
+            max_query_len=n,
+            num_actual_tokens=n,
+            uses_pcp_sharded_layout=False,
+        )
+        result = impl._write_with_plan(meta, args)
+        if 1 < n < 32:
+            assert result is None
+            continue
+        assert result == (1, 2)
+        assert impl._write_with_plan(meta, args) is None
+        lengths = impl._step_lengths(meta, n)
+        batch = lengths[0].numel() - 1
+        opts = impl._step_qfa_options(meta, *lengths, n, 0 if n == 1 else 3)
+        plan = impl._step_paged_metadata(meta, *lengths, n, opts["mask_mode"])
+        assert batch == 1 and plan.shape == (2, 4096) and plan.data_ptr() == packet.data_ptr()
+        assert opts["cu_seqlens_q"].data_ptr() == packet[8192:].data_ptr()
+        assert opts["seqused_kv"].data_ptr() == packet[8456:].data_ptr()
+        assert opts["mask_mode"] == (0 if n == 1 else 3)
+    assert impl._plan_op.call_count == 3
+
+
+def test_qfa_metadata_v6_unsupported_lengths():
+    impl = _impl_with(_config())
+    impl.vllm_config.model_config = SimpleNamespace(max_model_len=131072)
+    impl._plan_op = MagicMock()
+    for batch, dtype in [(0, torch.int32), (257, torch.int32), (1, torch.int64)]:
+        meta = SimpleNamespace(
+            query_start_loc_gpu=torch.arange(batch + 1, dtype=dtype),
+            seq_lens_gpu=torch.ones(batch, dtype=dtype),
+            max_query_len=1,
+            num_actual_tokens=batch,
+        )
+        assert impl._write_with_plan(meta, (torch.empty(1),)) is None
+    impl._plan_op.assert_not_called()
