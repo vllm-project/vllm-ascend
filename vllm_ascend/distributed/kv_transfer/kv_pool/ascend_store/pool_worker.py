@@ -502,6 +502,12 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
             use_eagle=self.use_eagle,
             retention_interval=retention_interval,
             enable_partial_hash_hits=self.enable_partial_hash_hits,
+            probe_replay_checkpoint=(
+                has_hisparse_cache_layout(self.kv_cache_config)
+                and self.backend_name == "memcache"
+                and not self.use_layerwise
+                and not self.use_kvpp
+            ),
             num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
         )
 

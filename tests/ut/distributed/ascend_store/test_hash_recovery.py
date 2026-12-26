@@ -12,7 +12,7 @@ from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import KVConnectorBlockState
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec, SlidingWindowSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import coordinator, metadata
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import InFlightSaveBlockTracker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVCacheStoreSendingThread
@@ -148,6 +148,97 @@ def bare_worker(coord, db, store, kv_role="kv_both"):
     worker.kv_role = kv_role
     worker._expand_lookup_key_variants = lambda key, group, all_ranks: [key]
     return worker
+
+
+def test_checkpoint_probe_reuses_kv_hits_on_shorter_prefix():
+    # State comes first. The SWA mask extends to 48 tokens, but only 32 have hashes.
+    swa = SlidingWindowSpec(block_size=8, sliding_window=8, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    coord = coordinator.AscendStoreCoordinator(
+        groups()[::-1] + [KVCacheGroupSpec(["swa"], swa), groups()[1]],
+        16,
+        4,
+        [16, 16, 8, 16],
+        ["default"] * 4,
+        probe_replay_checkpoint=True,
+    )
+    hashes = [BlockHash(bytes([i]) * 8) for i in range(1, 9)]
+    queries = []
+    missing = set()
+
+    def query(group_id, blocks, mask):
+        keys = [h for i, h in enumerate(blocks) if mask is None or mask[i]]
+        queries.append((group_id, keys))
+        return [h for h in keys if (group_id, h) not in missing]
+
+    assert coord.find_reachable_hit_tokens(hashes, 35, query) == 32
+    full = [(1, hashes[3::4]), (2, hashes[3::4]), (0, [hashes[7]]), (3, [hashes[7]])]
+    assert queries == full
+    queries.clear()
+    missing.add((3, hashes[-1]))
+    assert coord.find_reachable_hit_tokens(hashes, 35, query) == 16
+    assert queries == full + [(0, [hashes[3]]), (3, [hashes[3]])]
+
+
+@pytest.mark.parametrize("probe", [False, True])
+def test_short_prefix_ignores_future_checkpoint(probe):
+    coord = coordinator.AscendStoreCoordinator(
+        groups(), 16, 4, [16, 16], ["default"] * 2, probe_replay_checkpoint=probe
+    )
+    hashes = [BlockHash(bytes([i]) * 8) for i in range(8)]
+
+    def query(group_id, blocks, mask):
+        assert not blocks
+        return []
+
+    assert coord.find_reachable_hit_tokens(hashes, 15, query) == 0
+
+
+@pytest.mark.parametrize(
+    "host_blocks, backend, layerwise, kvpp, state_keys",
+    [
+        (64, "memcache", False, False, 1),
+        (None, "memcache", False, False, 2),
+        (64, "mooncake", False, False, 2),
+        (64, "memcache", True, False, 2),
+        (64, "memcache", False, True, 2),
+    ],
+)
+def test_worker_probes_checkpoint_for_whole_block_hisparse_memcache(host_blocks, backend, layerwise, kvpp, state_keys):
+    db = metadata.ChunkedTokenDatabase([metadata.KeyMetadata("model", 0, 0, 0, i) for i in range(2)], [16, 16], None, 4)
+    store = Mock()
+    store.exists.side_effect = lambda keys: [1] * len(keys)
+    worker = bare_worker(None, db, store)
+    worker.kv_cache_config = SimpleNamespace(
+        kv_cache_groups=groups()[::-1], hisparse_host_num_blocks=host_blocks, prefix_cache_retention_interval=0
+    )
+    worker.backend_name, worker.use_layerwise, worker.use_kvpp = backend, layerwise, kvpp
+    worker.use_hybrid = True
+    worker.use_eagle = worker.enable_partial_hash_hits = False
+    worker.cache_transfer_granularity = 16
+    worker.grouped_block_size = [16, 16]
+    worker.kv_cache_group_families = ["default"] * 2
+    worker.num_hash_lookahead_tokens = 0
+    worker.cache_coordinator = worker._build_cache_coordinator()
+
+    hashes = [BlockHash(bytes([i]) * 8) for i in range(1, 9)]
+    assert worker.lookup_scheduler(32, hashes, [0, 1]).hit_length == 32
+    assert [len(call.args[0]) for call in store.exists.call_args_list] == [2, state_keys]
+    if state_keys == 2:
+        return
+
+    hashes = [BlockHash(bytes([i]) * 8) for i in range(1, 13)]
+    store.exists.reset_mock()
+    # The third KV block is present but must not compensate for the missing second block.
+    store.exists.side_effect = lambda keys: [int(i != 1) for i in range(len(keys))]
+    assert worker.lookup_scheduler(35, hashes, [0, 1]).hit_length == 16
+    assert [len(call.args[0]) for call in store.exists.call_args_list] == [2, 2]
+
+    # A local prefix skips the first block and preserves the original state-first order.
+    store.exists.reset_mock()
+    assert worker.lookup_scheduler(32, hashes, [0, 1], hbm_hit_tokens=16).hit_length == 32
+    assert [call.args[0] for call in store.exists.call_args_list] == [
+        [db._get_key_prefix(i) + hashes[7].hex()] for i in (0, 1)
+    ]
 
 
 @pytest.mark.parametrize(("prompt_len", "local", "expected_hit"), [(29, 0, 28), (29, 16, 28), (17, 16, 16)])
