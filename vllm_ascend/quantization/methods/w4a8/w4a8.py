@@ -38,7 +38,6 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
-from vllm_ascend.ops.fused_moe.moe_utils import enable_fusion_gmmswigluquant
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts  # noqa: F401
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_NZ,
@@ -112,7 +111,10 @@ def _check_cann17_w13(layer) -> None:
         or assist.shape != (experts, n)
         or not assist.is_contiguous()
     ):
-        raise ValueError("A8W4 requires contiguous float32 w13_scale_bias [E, N] as weight_assist_matrix")
+        raise ValueError(
+            "Unsupported A8W4 input: weight_assist_matrix requires contiguous float32 w13_scale_bias [E, N]. "
+            "The legacy operator may also reject missing or invalid assist at execution."
+        )
 
 
 @register_scheme("W4A8_DYNAMIC", "moe")
@@ -199,6 +201,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         owner = get_mrv2_draft_routing_config() or vllm_config
         fusion = AscendFusionConfig.from_vllm_config(owner)
         self._gmm1_backend = fusion.resolved_gmm1_backend
+        # Selection and SiLU dispatch must agree even when another model populated the global fusion cache.
         self._gmm1_fusion_enabled = fusion.fusion_ops_gmmswigluquant
         if self._gmm1_backend == "auto" and not _is_cann17_gmm1_model(getattr(owner, "model_config", None)):
             self._gmm1_backend = "custom18"
@@ -457,7 +460,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
 
         try:
             # Keep the sharded SiLU correctness guard in supports_fused_activation (#25901).
-            if self.tp_size != 1 or not self._gmm1_fusion_enabled or not enable_fusion_gmmswigluquant():
+            if self.tp_size != 1 or not self._gmm1_fusion_enabled:
                 raise ValueError("requires MoE TP=1 and fusion_ops_gmmswigluquant enabled")
             if self.use_expert_weight_list:
                 raise ValueError("EPLB weight lists are unsupported")
@@ -641,9 +644,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             return False
         activation = MoEActivation(activation)
         if activation == MoEActivation.SILU:
-            if self._cann17_gmm1 is not None:
-                return True
-            return getattr(self, "tp_size", 1) <= 1 and enable_fusion_gmmswigluquant()
+            return self.tp_size <= 1 and self._gmm1_fusion_enabled
         if activation == MoEActivation.SITU:
             return get_current_hardware_profile().supports(HardwareCapability.GMM1_SITU_QUANT_MSD)
         return True

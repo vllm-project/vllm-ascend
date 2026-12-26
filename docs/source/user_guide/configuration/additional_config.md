@@ -484,6 +484,13 @@ Conflicting values produce one warning. An invalid value in either setting fails
 - `custom18` keeps the previous dispatch, including unfused execution where required.
 
 The CANN path needs per-channel A8W4 weights with an FP32 assist matrix, unclipped SiLU and effective MoE TP=1.
+Each model's `ascend_fusion_config.fusion_ops_gmmswigluquant` controls both CANN and legacy W4A8 SiLU fusion.
+Disabling fusion selects unfused execution for `auto` and `custom18` and prevents `cann17` from loading.
+
+Missing or invalid A8W4 `w13_scale_bias` (the FP32 assist matrix) is unsupported.
+If this check fails at weight load, `cann17` raises an error and `auto` warns and keeps the previous dispatch.
+The legacy operator can also reject these weights at execution. Use a complete, compatible checkpoint.
+
 Rebuild the bundled custom operators with the extension and restart workers when changing backends.
 Leave `VLLM_ASCEND_WEIGHT_NZ_V2_LIB` unset for the installed CANN library. An override must be an absolute path to a trusted 17-argument library and applies to the entire process.
 
