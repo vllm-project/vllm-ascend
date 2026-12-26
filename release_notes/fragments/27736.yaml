@@ -1,0 +1,9 @@
+pr: 27736
+entries:
+  - category: performance
+    text: >-
+      Qwen4Exp can gather PCP head and tail chunks directly into logical token
+      order for single-request GDN prefills (including natural trailing PCP
+      padding) whenever prefill runs outside captured graphs (such as eager or
+      FULL_DECODE_ONLY mode) with tensor and decode context parallel sizes of one.
+    model: Qwen4Exp

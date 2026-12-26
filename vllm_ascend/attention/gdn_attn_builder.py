@@ -1675,7 +1675,39 @@ class AscendGDNAttentionBackend(GDNAttentionBackend):
 
 
 class AscendGDNPCPMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendGDNAttentionMetadataBuilder):
-    pass
+    def _matches_dual_chunk_order(self, context) -> bool:
+        # Every rank must own a full head chunk at local [0:width) and any live
+        # tail rows at [width:width + tail_len), leaving trailing PCP padding at
+        # [num_tokens:2*P*width) past the live rows sliced by GDN attention.
+        segments = getattr(context, "segments_by_rank", None)
+        if not segments or self.pcp_size <= 1 or len(segments) != self.pcp_size:
+            return False
+        width, remainder = divmod(context.local_num_tokens, 2)
+        num_tokens = context.global_batch.num_tokens
+        if not width or remainder or not (self.pcp_size * width < num_tokens <= 2 * self.pcp_size * width):
+            return False
+        for rank, pair in enumerate(segments):
+            expected = [(0, slice(rank * width, (rank + 1) * width), slice(0, width))]
+            tail_start = (2 * self.pcp_size - 1 - rank) * width
+            tail_len = min(width, max(0, num_tokens - tail_start))
+            if tail_len:
+                expected.append((0, slice(tail_start, tail_start + tail_len), slice(width, width + tail_len)))
+            actual = [(s.global_batch_req_idx, s.global_batch_slice, s.rank_local_batch_slice) for s in pair]
+            if actual != expected:
+                return False
+        return True
+
+    def _attach_pcp(self, metadata, context):
+        metadata = super()._attach_pcp(metadata, context)
+        metadata.pcp_dual_gather = (
+            self.pcp_size > 1
+            and self.head_parallel_size == self.pcp_size
+            and metadata.num_prefills == 1
+            and context is not None
+            and metadata.num_actual_tokens == context.global_batch.num_tokens
+            and self._matches_dual_chunk_order(context)
+        )
+        return metadata
 
 
 class AscendGDNPCPBackend(AscendGDNAttentionBackend):

@@ -191,27 +191,42 @@ def test_a2_qwen4_decoder_scatters_without_layer_metadata(monkeypatch, metadata)
     assert result is scatter.return_value
 
 
-def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows():
+@pytest.mark.parametrize(
+    ("reverse", "balanced"), [("absent", True), ("disabled", True), ("ready", False), ("ready", True)]
+)
+def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows(reverse, balanced):
     model = _GDNForwardWrapper()
-    model.out_proj.pcp_group = SimpleNamespace(world_size=2)
+    pcp_group = SimpleNamespace(world_size=2, all_gather=Mock(return_value=torch.zeros(4, 2)))
+    model.out_proj.pcp_group = pcp_group
     model.out_proj.reduce_results = True  # The decoder has HC sequence parallelism disabled.
     model.out_proj.can_reduce_scatter_rows = Mock(return_value=True)
-    metadata = SimpleNamespace(pcp_scatter_idx=torch.arange(4), pcp_scatter_mask=torch.ones(4, dtype=torch.bool))
+    metadata = SimpleNamespace(
+        pcp_dual_gather=balanced,
+        pcp_restore_idx=torch.arange(4),
+        pcp_restore_mask=torch.ones(4, dtype=torch.bool),
+    )
+    model.reverse_pcp_group = None
+    if reverse != "absent":
+        model.reverse_pcp_group = SimpleNamespace(world_size=2, device_group=object() if reverse == "ready" else None)
     global_hidden = torch.arange(8, dtype=torch.float32).view(4, 2)
     local_hidden = global_hidden[[0, 3]]
-    gather = Mock(return_value=global_hidden)
     output = torch.empty_like(local_hidden)
+    forward_ctx = SimpleNamespace(
+        attn_metadata={model.prefix: metadata},
+        no_compile_layers={model.prefix: model},
+    )
 
     def core(qkv, b, a, out, prefix, use_aiter):
         torch.testing.assert_close(qkv, global_hidden)
         out.copy_(qkv.view_as(out) + 1)
 
     with (
-        patch(
-            "vllm_ascend.attention.gdn.get_forward_context",
-            return_value=SimpleNamespace(attn_metadata={model.prefix: metadata}),
-        ),
-        patch.object(torch.ops.vllm, "pcp_gather_tokens", gather),
+        patch("vllm_ascend.attention.gdn.get_forward_context", return_value=forward_ctx),
+        patch("vllm_ascend.ops.recurrent_pcp.get_forward_context", return_value=forward_ctx),
+        patch("vllm_ascend.ops.recurrent_pcp.get_pcp_group", return_value=pcp_group),
+        patch("vllm_ascend.ops.recurrent_pcp.pcp_index_mask", return_value=global_hidden) as masked_restore,
+        patch("vllm_ascend.ops.recurrent_pcp.gather_pcp_head_tail", return_value=global_hidden) as dual,
+        patch.object(torch.ops.vllm, "pcp_gather_tokens", recurrent_pcp.pcp_gather_tokens),
         patch.object(
             torch.ops.vllm,
             "qwen_gdn_attention_core_norm_with_output",
@@ -221,7 +236,14 @@ def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows():
     ):
         result = model(local_hidden, output)
 
-    gather.assert_called_once_with(local_hidden, 2, model.prefix)
+    if reverse == "ready" and balanced:
+        dual.assert_called_once_with(local_hidden, pcp_group, model.reverse_pcp_group)
+        pcp_group.all_gather.assert_not_called()
+        masked_restore.assert_not_called()
+    else:
+        pcp_group.all_gather.assert_called_once()
+        masked_restore.assert_called_once()
+        dual.assert_not_called()
     model.out_proj.can_reduce_scatter_rows.assert_not_called()
     torch.testing.assert_close(result, local_hidden + 1)
     torch.testing.assert_close(output, result)

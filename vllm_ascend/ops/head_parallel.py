@@ -3,12 +3,53 @@
 """Head sharding across TP and PCP for projections and recurrent state."""
 
 from copy import copy
+from inspect import signature
 
 import torch
 from vllm.distributed import divide, get_pcp_group, get_tp_group
 from vllm.distributed.parallel_state import GroupCoordinator, get_world_group, init_model_parallel_group
+from vllm.logger import logger
 from vllm.model_executor.layers.linear import ColumnParallelLinear, MergedColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.utils import set_weight_attrs
+
+from vllm_ascend.distributed.utils import GroupRankOrderError, all_gather_async, all_ranks_agree
+
+
+def create_reverse_pcp_group() -> GroupCoordinator | None:
+    """Reverse each existing PCP group without assuming contiguous world ranks."""
+    groups = getattr(get_pcp_group(), "group_ranks", None)
+    world = get_world_group()
+    supports_order = "sort_ranks" in signature(torch.distributed.new_group).parameters
+    if not all_ranks_agree(bool(groups) and supports_order, world.cpu_group):
+        logger.warning("Ordered PCP groups are unavailable. Using the standard GDN gather.")
+        return None
+    try:
+        return init_model_parallel_group(
+            [ranks[::-1] for ranks in groups],
+            world.local_rank,
+            world.backend,
+            group_name="gdn_input",
+            use_device_communicator=False,
+        )
+    except GroupRankOrderError:
+        logger.warning("Reverse PCP rank order was not preserved. Using the standard GDN gather.")
+        return None
+
+
+def gather_pcp_head_tail(hidden_states: torch.Tensor, pcp: GroupCoordinator, reverse: GroupCoordinator) -> torch.Tensor:
+    """Gather balanced DualChunkSwap rows directly into logical token order."""
+    if pcp.world_size == 1:
+        return hidden_states
+    if reverse.world_size != pcp.world_size or not hidden_states.shape[0] or hidden_states.shape[0] % 2:
+        raise ValueError("Dual PCP gather requires matching groups and two equal nonempty chunks")
+    # Rank r owns chunk r followed by chunk 2P-1-r. Run both gathers sequentially
+    # on the current stream (async_op=False) to avoid AIV cross-communicator deadlocks.
+    head, tail = hidden_states.contiguous().chunk(2, dim=0)
+    output = hidden_states.new_empty((pcp.world_size * hidden_states.shape[0], *hidden_states.shape[1:]))
+    first, second = output.chunk(2, dim=0)
+    all_gather_async(head, pcp, output=first, async_op=False)
+    all_gather_async(tail, reverse, output=second, async_op=False)
+    return output
 
 
 def create_head_parallel_group() -> GroupCoordinator:

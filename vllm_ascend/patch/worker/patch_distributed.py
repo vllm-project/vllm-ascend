@@ -26,6 +26,7 @@ from vllm.distributed.parallel_state import GroupCoordinator, _get_unique_name, 
 from vllm.distributed.utils import get_cpu_distributed_timeout_or_none
 
 from vllm_ascend.distributed.device_communicators.npu_communicator import NPUCommunicator
+from vllm_ascend.distributed.utils import GroupRankOrderError, all_ranks_agree
 from vllm_ascend.patch.worker._hccl_pg_registry import HcclPgKey, HcclPgRegistry, make_hccl_pg_key
 from vllm_ascend.utils import create_hccl_pg_options
 
@@ -39,20 +40,28 @@ def _normalize_backend(backend: str | Backend) -> str:
 
 def _resolve_reuse_domain(group_name: str) -> str:
     group_base_name = group_name.split(":")[0]
-    if "eplb" in group_base_name or group_base_name == "mc2":
+    if "eplb" in group_base_name or group_base_name in ("mc2", "gdn_input"):
         return group_base_name
     return "shared"
+
+
+def _rank_order_options(reuse_domain: str) -> dict[str, bool]:
+    # GroupCoordinator indexes the supplied list. Preserve that same order in
+    # both process groups for GDN, including after a sleep/wake cycle.
+    return {"sort_ranks": False} if reuse_domain == "gdn_input" else {}
 
 
 def _create_device_group(
     ranks: list[int],
     backend: str,
     hccl_pg_options: object,
+    reuse_domain: str,
 ):
     return torch.distributed.new_group(
         ranks,
         backend=backend,
         pg_options=hccl_pg_options,
+        **_rank_order_options(reuse_domain),
     )
 
 
@@ -72,7 +81,7 @@ def _acquire_hccl_group(
         backend=backend,
         pg_options=hccl_pg_options,
         reuse_domain=reuse_domain,
-        create_fn=lambda: _create_device_group(ranks, backend, hccl_pg_options),
+        create_fn=lambda: _create_device_group(ranks, backend, hccl_pg_options, reuse_domain),
     )
     return device_group, hccl_key
 
@@ -178,7 +187,9 @@ class GroupCoordinatorPatch(GroupCoordinator):
             # (--cpu-distributed-timeout-seconds). Without it a long weight load
             # that synchronizes on this Gloo group hits the 30 minute default.
             cpu_group = (
-                torch.distributed.new_group(ranks, backend="gloo", timeout=self.cpu_timeout)
+                torch.distributed.new_group(
+                    ranks, backend="gloo", timeout=self.cpu_timeout, **_rank_order_options(reuse_domain)
+                )
                 if create_cpu_group
                 else None
             )
@@ -192,6 +203,18 @@ class GroupCoordinatorPatch(GroupCoordinator):
 
         if self_device_group is not None:
             self.device_group = self_device_group
+        if reuse_domain == "gdn_input":
+            self._verify_rank_order()
+
+    def _verify_rank_order(self) -> None:
+        # Probe after *all* subgroups have been created, including on wake.
+        device = "npu" if self.backend == "hccl" else "cpu"
+        marker = torch.tensor([self.rank], dtype=torch.int32, device=device)
+        received = marker.new_empty((self.world_size,))
+        torch.distributed.all_gather_into_tensor(received, marker, group=self.device_group)
+        ordered = received.cpu().tolist() == list(self.ranks)
+        if not all_ranks_agree(ordered, vllm.distributed.get_world_group().cpu_group):
+            raise GroupRankOrderError(f"Ordered process group {self.unique_name} did not preserve rank order")
 
     def _init_device_communicator(self) -> None:
         self.device = torch.npu.current_device()
@@ -257,12 +280,20 @@ class GroupCoordinatorPatch(GroupCoordinator):
 
     def restore_hccl(self) -> bool:
         """Recreate the HCCL process group in place after sleep mode."""
-        if self.device_group is not None:
+        if not hasattr(self, "device_group") or self.device_group is not None:
             return False
 
-        self._init_device_groups(create_cpu_group=False)
-        assert self.device_group is not None
-        self._init_device_communicator()
+        try:
+            self._init_device_groups(create_cpu_group=False)
+            assert self.device_group is not None
+            self._init_device_communicator()
+        except GroupRankOrderError:
+            self.destroy_hccl()
+            logger.warning("Ordered group %s lost rank order on wake; disabling its device group.", self.unique_name)
+            return False
+        except Exception:
+            self.destroy_hccl()
+            raise
         return True
 
 

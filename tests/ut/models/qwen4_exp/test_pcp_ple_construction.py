@@ -6,11 +6,32 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.config import CUDAGraphMode
 
 from vllm_ascend.attention import gdn
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.qwen4_exp import model
 from vllm_ascend.ops import head_parallel
+
+
+@pytest.mark.parametrize(
+    ("enforce_eager", "cudagraph_mode", "expected"),
+    [
+        (True, None, True),
+        (False, None, False),
+        (False, CUDAGraphMode.NONE, True),
+        (False, CUDAGraphMode.FULL_DECODE_ONLY, True),
+        (False, CUDAGraphMode.PIECEWISE, False),
+        (False, CUDAGraphMode.FULL_AND_PIECEWISE, False),
+        (False, CUDAGraphMode.FULL, False),
+    ],
+)
+def test_supports_eager_prefill_pcp_gather(enforce_eager, cudagraph_mode, expected):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(enforce_eager=enforce_eager),
+        compilation_config=SimpleNamespace(cudagraph_mode=cudagraph_mode),
+    )
+    assert model._supports_eager_prefill_pcp_gather(config) is expected
 
 
 @pytest.mark.parametrize("device_type", list(AscendDeviceType))
@@ -24,6 +45,8 @@ from vllm_ascend.ops import head_parallel
         (2, 2, True, False, False, False, False),
         (2, 1, True, False, True, True, False),
         (1, 2, True, False, True, True, False),
+        (1, 4, False, False, True, False, False),
+        (1, 4, False, False, False, False, False),
     ],
 )
 def test_head_parallel_group_uses_global_model_config(
@@ -40,6 +63,7 @@ def test_head_parallel_group_uses_global_model_config(
             use_ubatching=False,
         ),
         model_config=SimpleNamespace(
+            enforce_eager=True,
             hf_text_config=SimpleNamespace(
                 layer_types=["linear_attention" if has_gdn else "full_attention", "full_attention"],
                 linear_num_key_heads=16,
@@ -50,6 +74,7 @@ def test_head_parallel_group_uses_global_model_config(
     stage_layer = SimpleNamespace(linear_attn=SimpleNamespace()) if local_gdn else SimpleNamespace()
     group = SimpleNamespace(world_size=tp * pcp)
     create_group = Mock(return_value=group)
+    create_reverse = Mock()
     shard_layer = Mock()
 
     def init_layers(self, **kwargs):
@@ -64,23 +89,73 @@ def test_head_parallel_group_uses_global_model_config(
     monkeypatch.setattr(head_parallel, "get_world_group", lambda: SimpleNamespace(local_rank=0, backend="hccl"))
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: tp * pcp * 2)
     monkeypatch.setattr(head_parallel, "init_model_parallel_group", create_group)
+    monkeypatch.setattr(head_parallel, "create_reverse_pcp_group", create_reverse)
     monkeypatch.setattr(gdn, "shard_gdn_heads_over_pcp", shard_layer)
     monkeypatch.setattr(model.AscendQwen4ExpModel.__bases__[0], "__init__", init_layers)
 
     backbone = model.AscendQwen4ExpModel(vllm_config=config)
     expected_group = group if build_group else None
     assert backbone._head_parallel_group is expected_group
+    use_reverse = tp == 1 and pcp > 1 and has_gdn
+    assert create_reverse.call_count == int(use_reverse)
+    expected_reverse = create_reverse.return_value if use_reverse else None
+    assert backbone._reverse_pcp_group is expected_reverse
     if local_gdn:
         assert stage_layer.linear_attn.use_contiguous_conv_indices is True
         assert stage_layer.linear_attn.use_packed_gdn is True
     if build_group:
         create_group.assert_called_once_with([[0, 1, 2, 3], [4, 5, 6, 7]], 0, "hccl", group_name="head_parallel")
     if pcp > 1 and local_gdn:
+        assert stage_layer.linear_attn.reverse_pcp_group is expected_reverse
         shard_layer.assert_called_once_with(
             stage_layer.linear_attn, config.parallel_config, head_parallel_group=expected_group
         )
     else:
         shard_layer.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", [None, "missing_topology", "no_sort_flag", "peer", "wrong_order", "transport"])
+def test_reverse_group_uses_actual_pcp_membership(monkeypatch, failure):
+    pcp = SimpleNamespace(group_ranks=[[0, 2], [1, 3]], ranks=[1, 3])
+    reverse = Mock(ranks=[3, 1])
+    init = Mock(return_value=reverse)
+    if failure == "missing_topology":
+        del pcp.group_ranks
+    if failure == "no_sort_flag":
+        monkeypatch.setattr(torch.distributed, "new_group", lambda ranks: None)
+    if failure == "wrong_order":
+        init.side_effect = head_parallel.GroupRankOrderError("order mismatch")
+    if failure == "transport":
+        init.side_effect = RuntimeError("HCCL initialization failed")
+    world = SimpleNamespace(local_rank=1, backend="hccl", cpu_group=object())
+    vote = Mock(side_effect=lambda ready, group: ready and failure != "peer")
+    monkeypatch.setattr(head_parallel, "get_pcp_group", lambda: pcp)
+    monkeypatch.setattr(head_parallel, "get_world_group", lambda: world)
+    monkeypatch.setattr(head_parallel, "all_ranks_agree", vote)
+    monkeypatch.setattr(head_parallel, "init_model_parallel_group", init)
+    if failure == "transport":
+        with pytest.raises(RuntimeError, match="HCCL initialization failed"):
+            head_parallel.create_reverse_pcp_group()
+    else:
+        assert head_parallel.create_reverse_pcp_group() is (reverse if failure is None else None)
+    vote.assert_called_once_with(failure not in ("missing_topology", "no_sort_flag"), world.cpu_group)
+    if failure in ("missing_topology", "no_sort_flag", "peer"):
+        init.assert_not_called()
+    else:
+        init.assert_called_once_with([[2, 0], [3, 1]], 1, "hccl", group_name="gdn_input", use_device_communicator=False)
+
+
+def test_pcp_gather_validates_local_extent_before_collectives(monkeypatch):
+    single = SimpleNamespace(world_size=1)
+    two = SimpleNamespace(world_size=2)
+    gather = Mock()
+    monkeypatch.setattr(head_parallel, "all_gather_async", gather)
+    data = torch.ones(3, 8)
+    assert head_parallel.gather_pcp_head_tail(data, single, single) is data
+    for local, reverse in ((data, two), (data[:0], two), (data[:2], single)):
+        with pytest.raises(ValueError, match="equal nonempty chunks"):
+            head_parallel.gather_pcp_head_tail(local, two, reverse)
+    gather.assert_not_called()
 
 
 @pytest.mark.parametrize(

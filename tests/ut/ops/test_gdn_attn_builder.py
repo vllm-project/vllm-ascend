@@ -3104,3 +3104,78 @@ def test_spec_padding_keeps_existing_token_limit() -> None:
     builder.decode_cudagraph_max_bs = 4
     assert builder._can_pad_spec_decode(4, 4)
     assert not builder._can_pad_spec_decode(4, 16)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "balanced",
+        "trailing_padding",
+        "missing_tail",
+        "tp2",
+        "multi",
+        "stale_segment",
+        "extra_graph_padding",
+        "head_hole",
+        "odd_local",
+        "decode",
+        "mismatch",
+        "unverified",
+        "offset",
+        "no_context",
+    ],
+)
+def test_pcp_dual_gather_requires_two_complete_chunks_per_rank(case):
+    config = _make_vllm_config()
+    config.parallel_config.prefill_context_parallel_size = 4
+    config.parallel_config.tensor_parallel_size = 2 if case == "tp2" else 1
+    spec = MambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,))
+    with patch("vllm_ascend.ops.recurrent_pcp.get_pcp_group", return_value=SimpleNamespace(rank_in_group=3)):
+        builder = ascend_gdn_attn_builder.AscendGDNPCPMetadataBuilder(spec, ["layer0"], config, torch.device("cpu"))
+
+    def make_seg(start, stop, lstart, lstop, req_idx=0):
+        return SimpleNamespace(
+            global_batch_req_idx=req_idx,
+            global_batch_slice=slice(start, stop),
+            rank_local_batch_slice=slice(lstart, lstop),
+            num_tokens=stop - start,
+        )
+
+    c = 4
+    if case == "odd_local":
+        tokens, local_num_tokens = 4, 1
+        segments = [[make_seg(r, r + 1, 0, 1)] for r in range(4)]
+        local_indices = torch.tensor([3])
+    else:
+        tokens = {"missing_tail": 25, "trailing_padding": 30, "extra_graph_padding": 30}.get(case, 32)
+        local_num_tokens = 12 if case == "extra_graph_padding" else 2 * c
+        segments = []
+        for r in range(4):
+            pair = [make_seg(r * c, (r + 1) * c, 0, c)]
+            tail_start = (7 - r) * c
+            tail_len = min(c, max(0, tokens - tail_start))
+            if tail_len:
+                pair.append(make_seg(tail_start, tail_start + tail_len, c, c + tail_len))
+            segments.append(pair)
+        if case == "head_hole":
+            segments[1][0] = make_seg(4, 7, 0, 3)
+        elif case == "offset":
+            segments[0][1].rank_local_batch_slice = slice(0, c)
+        elif case == "stale_segment":
+            tokens -= 1
+        local_indices = torch.arange(12, 20)
+
+    requests = 2 if case == "multi" else 1
+    context = SimpleNamespace(
+        global_batch=SimpleNamespace(num_tokens=tokens, num_reqs=requests),
+        segments_by_rank=None if case == "unverified" else segments,
+        local_num_tokens=local_num_tokens,
+        local_token_indices=local_indices,
+        hidden_restore_idx=torch.arange(tokens),
+    )
+    metadata = SimpleNamespace(
+        num_actual_tokens=tokens - int(case == "mismatch"),
+        num_prefills=0 if case == "decode" else requests,
+    )
+    result = builder._attach_pcp(metadata, None if case == "no_context" else context)
+    assert result.pcp_dual_gather is (case in ("balanced", "trailing_padding", "missing_tail"))

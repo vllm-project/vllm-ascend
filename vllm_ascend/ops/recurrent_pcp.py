@@ -10,6 +10,7 @@ from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.utils.torch_utils import direct_register_custom_op
 
+from vllm_ascend.ops.head_parallel import gather_pcp_head_tail
 from vllm_ascend.ops.triton.recurrent_pcp import pcp_index_mask
 
 if TYPE_CHECKING:
@@ -120,8 +121,13 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
 def pcp_gather_tokens(hidden_states: torch.Tensor, pcp_size: int, layer_name: str) -> torch.Tensor:
     """All-gather token rows and restore request order at the padded extent."""
     context = get_forward_context()
-    gathered = get_pcp_group().all_gather(hidden_states.contiguous(), dim=0)
     metadata = (context.attn_metadata or {}).get(layer_name)
+    if metadata is not None and getattr(metadata, "pcp_dual_gather", False):
+        layer = (getattr(context, "no_compile_layers", None) or {}).get(layer_name)
+        reverse = getattr(layer, "reverse_pcp_group", None)
+        if reverse is not None and getattr(reverse, "device_group", None) is not None:
+            return gather_pcp_head_tail(hidden_states, get_pcp_group(), reverse)
+    gathered = get_pcp_group().all_gather(hidden_states.contiguous(), dim=0)
     if metadata is None:
         # Profiling may omit the recurrent metadata. Keep the gathered extent.
         return gathered

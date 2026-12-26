@@ -42,9 +42,11 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     get_cp_max_num_reqs,
     get_pcp_num_replicated_tokens,
 )
+from vllm_ascend.attention.gdn_attn_builder import AscendGDNPCPMetadataBuilder
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.models.deepseek_v41.engram import model_state as engram_state
 from vllm_ascend.models.glm5next.kda import Glm5NextGDNHostMetadataBuilder
+from vllm_ascend.ops import head_parallel
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import states as states_module
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
@@ -180,6 +182,51 @@ def _cpu_block_tables(slot_dtype=torch.int64, capacity=64):
     )
     block_tables.gather_block_tables = lambda idx, n: tuple(table[:n] for table in block_tables.input_block_tables)
     return block_tables
+
+
+@pytest.mark.parametrize(("pcp", "tokens"), [(2, 3), (2, 4), (4, 25), (4, 30), (4, 32), (8, 53)])
+def test_gdn_gathers_dual_chunks_into_request_order(pcp, tokens, monkeypatch):
+    config = _make_pcp_config(CUDAGraphMode.NONE)
+    config.parallel_config = ParallelConfig(tensor_parallel_size=1, prefill_context_parallel_size=pcp)
+    managers = [_make_factory_pcp_manager(config, r, block_tables=_cpu_block_tables()) for r in range(pcp)]
+    batch = _make_policy_batch([tokens], [True])
+    with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
+        local = [_partition_batch(m, batch).input_ids[:, None] for m in managers]
+    builder = object.__new__(AscendGDNPCPMetadataBuilder)
+    builder.pcp_size = pcp
+    assert all(builder._matches_dual_chunk_order(m.build_attention_context()) for m in managers)
+
+    forward = SimpleNamespace(world_size=pcp, ranks=list(range(pcp)))
+    reverse = SimpleNamespace(world_size=pcp, ranks=forward.ranks[::-1])
+    calls = []
+
+    def gather(part, group, output, async_op=True):
+        assert async_op is False
+        half = 0 if group is forward else 1
+        chunks = [rows.chunk(2)[half] for rows in local]
+        torch.testing.assert_close(part, chunks[0])
+        calls.append((group, async_op))
+        output.copy_(torch.cat([chunks[r] for r in group.ranks]))
+        return output, None
+
+    monkeypatch.setattr(head_parallel, "all_gather_async", gather)
+    result = head_parallel.gather_pcp_head_tail(local[0], forward, reverse)
+    assert calls == [(forward, False), (reverse, False)]
+    torch.testing.assert_close(result[:tokens, 0], batch.input_ids)
+
+
+@pytest.mark.parametrize(("pcp", "tokens"), [(2, 1), (2, 2), (2, 5), (4, 4), (4, 9)])
+def test_gdn_rejects_short_odd_local_prefills_for_dual_gather(pcp, tokens):
+    config = _make_pcp_config(CUDAGraphMode.NONE)
+    config.parallel_config = ParallelConfig(tensor_parallel_size=1, prefill_context_parallel_size=pcp)
+    managers = [_make_factory_pcp_manager(config, r, block_tables=_cpu_block_tables()) for r in range(pcp)]
+    batch = _make_policy_batch([tokens], [True])
+    with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
+        for m in managers:
+            _partition_batch(m, batch)
+    builder = object.__new__(AscendGDNPCPMetadataBuilder)
+    builder.pcp_size = pcp
+    assert all(not builder._matches_dual_chunk_order(m.build_attention_context()) for m in managers)
 
 
 @pytest.mark.parametrize("dcp_size", [1, 2])
