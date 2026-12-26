@@ -1,0 +1,12 @@
+pr: 27879
+entries:
+  - category: performance
+    text: >-
+      Async EPLB rearrangement on Ascend now moves each rearranged MoE
+      layer's expert weights with one batch device-to-device copy instead
+      of one copy per expert row, for FRACTAL_NZ-quantized (e.g. W4A8)
+      and unquantized weights. On an Ascend A3 server (910_9362, 4 cards,
+      DP2xTP2) running Qwen3-30B-A3B W4A8 with `step_interval=2`, the
+      per-layer commit time
+      drops by about 34%; the gain scales with how often rearrangement
+      runs. No configuration change is needed.

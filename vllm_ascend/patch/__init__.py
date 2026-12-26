@@ -210,23 +210,43 @@
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.parallel.current_platform`
 #   2. `vllm.distributed.eplb.eplb_state._move_to_workspace`
+#   3. `vllm.distributed.eplb.rebalance_execute.copy_rows` (and the
+#      `vllm.distributed.eplb.eplb_state.copy_rows` from-import alias)
 #    Why:
 #       Upstream EPLB owns the Model Runner V2 control plane, but its platform
 #       capability check excludes NPU. Its async workspace move also has no
 #       downstream callback after a per-layer map commit.
+#       `copy_rows` reaches the live weights through one `copy_` per
+#       (weight view, expert row). That pays a full dispatcher and aclnn
+#       submission per row. On Ascend the gap is wider than a plain bandwidth
+#       difference (local A3 measurement on `(2048, 768)` uint8 rows, not a
+#       hardware spec): a FRACTAL_NZ weight copies at 21-26 GB/s through
+#       `copy_`, against 37-50 GB/s for a raw DMA block.
 #    How:
 #       Expose EPLB capability only inside vllm.config.parallel and refresh the
 #       Ascend lookup after an async layer commit. Router behavior and load
 #       scope are owned by downstream instances rather than patched upstream
 #       classes; upstream torch.distributed communication runs over HCCL.
+#       On NPU, `copy_rows` hands every row pair to a single
+#       `torch.ops._C_ascend.swap_blocks_batch` call. A row qualifies when it
+#       is a self-contained memory block, which holds for ND and for
+#       FRACTAL_NZ storage: the NZ fractal reorders elements inside a row, not
+#       across the outermost dimension. Strided views (transposed weights),
+#       rows separated by a gap, and parameterized NZ casts fall back to the
+#       upstream loop unchanged.
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/pull/49700
+#       The batch D2D copy is Ascend-only: upstream's Triton kernel needs one
+#       contiguous weight allocation, which Ascend expert views do not always
+#       provide.
 #    Related RFC:
 #       https://github.com/vllm-project/vllm/issues/49702
 #    Future Plan:
 #       Remove this patch once the upstream `EplbPlatformBackend` interface is
 #       available in the supported vLLM version. Retain only the NPU backend,
 #       operator, communicator, load normalization, and weight views.
+#       Offer the batch copy path upstream once `copy_rows` accepts a
+#       device-agnostic batch primitive.
 #
 # Main2main November 12: vLLM #66859 replaces routed-scale booleans with
 # RoutedScaleMode. Translate Ascend model callers before router construction

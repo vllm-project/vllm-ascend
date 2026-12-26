@@ -20,6 +20,7 @@ from vllm.distributed import get_eplb_group
 from vllm.distributed.eplb import async_worker as _async_worker
 from vllm.distributed.eplb import eplb_communicator as _eplb_communicator
 from vllm.distributed.eplb import eplb_state as _eplb_state
+from vllm.distributed.eplb import rebalance_execute as _rebalance_execute
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import routed_experts as _routed_experts
 from vllm.model_executor.model_loader import base_loader as _base_loader
@@ -42,6 +43,7 @@ from vllm_ascend.distributed.eplb.eplb_state import (
 from vllm_ascend.distributed.eplb.explicit_transfer import stage_explicit_layer_transfer
 from vllm_ascend.distributed.eplb.placement import ACTIVE_STATIC_CONTROLLER
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
+from vllm_ascend.distributed.eplb.workspace_copy import copy_rows_swap_blocks
 
 _PATCH_MARKER = "_vllm_ascend_eplb_patch"
 # Old async APIs pass one target layer at a time. Preserve the augmented full
@@ -1010,9 +1012,30 @@ def _patch_async_move_to_workspace() -> None:
     _eplb_state.EplbState.model_state_cls = AscendEplbModelState
 
 
+def _patch_copy_rows() -> None:
+    """Replace the per-row copy loop with one D2D batch memcpy on NPU."""
+    original = _rebalance_execute.copy_rows
+    if getattr(original, _PATCH_MARKER, False):
+        return
+
+    @wraps(original)
+    def _copy_rows(dst, dst_rows, src, src_rows):
+        if dst and dst[0][0].device.type == "npu":
+            if copy_rows_swap_blocks(dst, dst_rows, src, src_rows):
+                return
+        return original(dst, dst_rows, src, src_rows)
+
+    setattr(_copy_rows, _PATCH_MARKER, True)
+    _rebalance_execute.copy_rows = _copy_rows
+    # add_model() warms the copy-back path through this from-import alias.
+    if _eplb_state.copy_rows is original:
+        _eplb_state.copy_rows = _copy_rows
+
+
 _patch_initial_expert_layout()
 _patch_communicator_factory()
 _patch_explicit_transfer_execution()
 _patch_changed_layer_transfer()
 _patch_async_move_to_workspace()
+_patch_copy_rows()
 _patch_static_weight_loading()

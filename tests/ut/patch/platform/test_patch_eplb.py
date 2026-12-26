@@ -1249,3 +1249,79 @@ def test_static_weight_loading_patches_filter_mapping_and_loader():
         loader_utils.initialize_model = saved_utils_init
         base_loader.initialize_model = saved_base_init
         ACTIVE_STATIC_CONTROLLER.reset(ctrl_token)
+
+
+def test_copy_rows_patch_replaces_call_and_warmup_alias(monkeypatch):
+    """Warmup reaches copy_rows through a from-import alias in eplb_state."""
+    from vllm.distributed.eplb import eplb_state, rebalance_execute
+
+    def unpatched(dst, dst_rows, src, src_rows):
+        pass
+
+    # The module patches these at import time; reset both to an unpatched
+    # callable so the patch under test actually runs.
+    monkeypatch.setattr(rebalance_execute, "copy_rows", unpatched)
+    monkeypatch.setattr(eplb_state, "copy_rows", unpatched)
+
+    patch_eplb._patch_copy_rows()
+    patched = rebalance_execute.copy_rows
+    assert patched is not unpatched
+    assert getattr(patched, patch_eplb._PATCH_MARKER, False)
+    assert eplb_state.copy_rows is patched
+
+    # Patching twice must not wrap the wrapper again.
+    patch_eplb._patch_copy_rows()
+    assert rebalance_execute.copy_rows is patched
+
+
+def _fake_view(device_type):
+    """Row-indexable view whose rows report the device the patch dispatch reads."""
+    row = SimpleNamespace(device=SimpleNamespace(type=device_type))
+    view = MagicMock()
+    view.__getitem__.side_effect = lambda _idx: row
+    return view
+
+
+def test_copy_rows_patch_dispatches_batch_copy_only_for_npu(monkeypatch):
+    from vllm.distributed.eplb import rebalance_execute
+
+    fallback_calls = []
+    batch_calls = []
+    monkeypatch.setattr(
+        rebalance_execute,
+        "copy_rows",
+        lambda dst, dst_rows, src, src_rows: fallback_calls.append((dst_rows, src_rows)),
+    )
+
+    def _fake_batch_copy(dst, dst_rows, src, src_rows):
+        batch_calls.append(dst_rows)
+        return True
+
+    monkeypatch.setattr(patch_eplb, "copy_rows_swap_blocks", _fake_batch_copy)
+    patch_eplb._patch_copy_rows()
+    patched = rebalance_execute.copy_rows
+
+    patched([_fake_view("cpu")], [0], [_fake_view("cpu")], [0])
+    patched([_fake_view("npu")], [1], [_fake_view("npu")], [1])
+
+    # The CPU call must not reach the batch copy, the NPU call must.
+    assert fallback_calls == [([0], [0])]
+    assert batch_calls == [[1]]
+
+
+def test_copy_rows_patch_falls_back_when_batch_copy_declines(monkeypatch):
+    from vllm.distributed.eplb import rebalance_execute
+
+    fallback_calls = []
+    monkeypatch.setattr(
+        rebalance_execute,
+        "copy_rows",
+        lambda dst, dst_rows, src, src_rows: fallback_calls.append(dst_rows),
+    )
+    monkeypatch.setattr(patch_eplb, "copy_rows_swap_blocks", lambda *args: False)
+    patch_eplb._patch_copy_rows()
+
+    rebalance_execute.copy_rows([_fake_view("npu")], [0], [_fake_view("npu")], [0])
+
+    # NZ storage, transposed rows or a missing extension all land here.
+    assert fallback_calls == [[0]]
