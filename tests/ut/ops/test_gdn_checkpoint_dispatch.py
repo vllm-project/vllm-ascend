@@ -115,7 +115,11 @@ def test_boundary_policy(transfer, drop, lookahead, expected):
     assert gdn_checkpoint._supports_checkpoint_boundary_policy(config) is not transfer
 
 
-def test_initialize_gdn_checkpoints(monkeypatch):
+@pytest.mark.parametrize(
+    ("value_dim", "prefill_value_dim", "enabled"),
+    [(128, None, True), (64, None, False), (64, 128, True)],
+)
+def test_initialize_gdn_checkpoints(monkeypatch, value_dim, prefill_value_dim, enabled):
     config = SimpleNamespace(gdn_internal_prefill_checkpoints=True)
     monkeypatch.setattr(gdn_checkpoint, "get_ascend_config", lambda: config)
     layer = torch.nn.Module()
@@ -126,14 +130,18 @@ def test_initialize_gdn_checkpoints(monkeypatch):
         scheduler_config=SimpleNamespace(max_num_batched_tokens=4096),
         kv_transfer_config=None,
     )
-    layer.head_k_dim = layer.head_v_dim = 128
+    layer.head_k_dim = 128
+    layer.head_v_dim = value_dim
+    if prefill_value_dim is not None:
+        layer.prefill_state_v_dim = prefill_value_dim
     layer.conv_kernel_size = 4
 
     gdn_checkpoint.initialize_gdn_checkpoints(layer)
 
-    assert layer._ascend_internal_checkpoint_enabled
-    assert layer._checkpoint_alignment == 64
-    assert layer._checkpoint_exporter.state_len == 3
+    assert getattr(layer, "_ascend_internal_checkpoint_enabled", False) is enabled
+    if enabled:
+        assert layer._checkpoint_alignment == 64
+        assert layer._checkpoint_exporter.state_len == 3
 
 
 def test_workspace_sharing_and_fallback():

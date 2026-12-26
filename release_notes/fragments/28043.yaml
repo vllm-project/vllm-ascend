@@ -1,0 +1,13 @@
+pr: 28043
+entries:
+  - category: feature
+    text: >-
+      Enabled prefix caching for Mistral 5 Nano on Ascend 950DT. Set
+      --additional-config '{"gdn_internal_prefill_checkpoints": true}' to opt
+      in to internal prefill checkpoints.
+  - category: performance
+    text: >-
+      Accelerated Mistral 5 Nano Gated DeltaProduct prefill and decode on
+      Ascend 950DT. Single-request decode throughput increased from 28.53 to
+      81.41 tokens/s with TP4, decode-only ACLGraph, 128 input tokens and 64
+      output tokens.

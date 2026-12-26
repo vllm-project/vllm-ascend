@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import unittest
 from importlib import import_module
+from itertools import accumulate
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -12,7 +13,6 @@ from vllm.config import CacheConfig, CompilationConfig, CompilationMode, CUDAGra
 from vllm_ascend.models.mistral5.config import Mistral5NanoConfig
 from vllm_ascend.models.mistral5.gdp_metadata import NanoGDPMetadataBuilder
 from vllm_ascend.models.mistral5.ops import (
-    batch_causal_conv,
     combine_tokens,
     copy_expert_shard,
     dequantize_expert_shard,
@@ -151,6 +151,91 @@ class TestMistral5Nano(unittest.TestCase):
             with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "FULL_DECODE_ONLY"):
                 Mistral5NanoConfig.verify_and_update_config(config)
 
+    def _gdp_layer_stub(self, cache_config):
+        """A built GDP layer as the checkpoint helpers read it."""
+        layer = torch.nn.Module()
+        layer.vllm_config = SimpleNamespace(
+            cache_config=cache_config,
+            parallel_config=SimpleNamespace(prefill_context_parallel_size=1, use_ubatching=False),
+            model_config=SimpleNamespace(dtype=torch.bfloat16),
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=2048, max_num_seqs=4),
+            compilation_config=SimpleNamespace(static_forward_context={}),
+            kv_transfer_config=None,
+        )
+        layer.head_k_dim, layer.head_v_dim = 128, 64
+        layer.prefill_state_v_dim = 128
+        layer.num_v_heads, layer.tp_size = 24, 4
+        layer.conv_kernel_size = 4
+        layer._checkpoint_alignment = None
+        return layer
+
+    def _initialize_checkpoints(self, layer, enabled):
+        from vllm_ascend.ops import gdn_checkpoint
+
+        flag = SimpleNamespace(gdn_internal_prefill_checkpoints=enabled)
+        with patch.object(gdn_checkpoint, "get_ascend_config", lambda: flag):
+            gdn_checkpoint.initialize_gdn_checkpoints(layer)
+        return gdn_checkpoint
+
+    def test_prefix_caching_leaves_prefill_splits_to_the_scheduler(self):
+        attention = self._import_nano("attention")
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(enforce_eager=True),
+            compilation_config=CompilationConfig(),
+            cache_config=CacheConfig(enable_prefix_caching=True),
+            parallel_config=ParallelConfig(tensor_parallel_size=1, distributed_executor_backend="mp"),
+            speculative_config=None,
+        )
+        Mistral5NanoConfig.verify_and_update_config(config)
+        self.assertEqual(config.cache_config.mamba_ssm_cache_dtype, "float32")
+        # Every prefill chunk length is exact, so Nano asks for no chunk
+        # alignment. Without the opt-in flag it takes no internal checkpoint
+        # either: a prefill then stores its state only at the end of its chunk,
+        # and the scheduler has to keep splitting prompts on block boundaries.
+        self.assertEqual(attention.NanoGDP.get_prefill_chunk_alignment(SimpleNamespace()), 1)
+        layer = self._gdp_layer_stub(config.cache_config)
+        self._initialize_checkpoints(layer, enabled=False)
+        self.assertIsNone(attention.NanoGDP.get_cache_checkpoint_alignment(layer))
+        self.assertFalse(getattr(layer, "_ascend_internal_checkpoint_enabled", False))
+        # Prefix caching and native MTP are accepted together; speculation
+        # keeps the checks the shared hook already applies.
+        config.model_config.hf_text_config = SimpleNamespace(hidden_size=3072)
+        config.speculative_config = SimpleNamespace(
+            method="mtp",
+            num_speculative_tokens=2,
+            draft_model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="mistral5_mtp")),
+        )
+        Mistral5NanoConfig.verify_and_update_config(config)
+
+    def test_gdp_checkpoints_snapshot_padded_values_and_store_cache_rows(self):
+        attention = self._import_nano("attention")
+        layer = self._gdp_layer_stub(CacheConfig(enable_prefix_caching=True))
+        gdn_checkpoint = self._initialize_checkpoints(layer, enabled=True)
+        # 64-wide value heads export; a 64-token grid is whole 64-step chunks.
+        self.assertEqual(attention.NanoGDP.get_cache_checkpoint_alignment(layer), 64)
+        self.assertTrue(layer._ascend_internal_checkpoint_enabled)
+
+        layer._exports_checkpoints = True
+        gdn_checkpoint.ensure_gdn_checkpoint_workspace(layer, torch.zeros(1))
+        # The Triton store writes the value dimension in two 64-wide halves.
+        self.assertEqual(tuple(layer._ascend_checkpoint_workspace.shape), (4, 6, 128, 128))
+
+        snapshots = layer._ascend_checkpoint_workspace[:2]
+        snapshots[:, :, :64] = 1.0
+        snapshots[:, :, 64:] = 7.0
+        layer.kv_cache = [None, torch.zeros(3, 6, 64, 128)]
+        stored = {}
+        layer._checkpoint_exporter = SimpleNamespace(export=lambda checkpoint, **kwargs: stored.update(kwargs))
+        gdn_checkpoint.export_gdn_checkpoint(
+            layer, object(), torch.zeros(5, 8), torch.zeros(3, 8, 3), torch.tensor([0, 5]), snapshots
+        )
+        rows = stored["recurrent_checkpoint"]
+        # Each row must be the contiguous block of one cache page, with the
+        # padded value channels left behind.
+        self.assertEqual(rows[0].numel(), layer.kv_cache[1][0].numel())
+        self.assertTrue(rows.is_contiguous())
+        torch.testing.assert_close(rows, torch.ones_like(rows))
+
     def test_prefill_chunks_follow_householder_steps_per_request(self):
         builder = object.__new__(NanoGDPMetadataBuilder)
         text = SimpleNamespace(linear_num_householder=3, linear_num_value_heads=24)
@@ -165,6 +250,7 @@ class TestMistral5Nano(unittest.TestCase):
             prefill_query_start_loc=torch.tensor(starts),
             has_initial_state=None,
             non_spec_prefill_metadata=None,
+            checkpoint=None,
         )
         builder._attach_non_spec_prefill_metadata(meta, SimpleNamespace(cu_seqlens_host=starts), torch.arange(4))
         prefill = meta.non_spec_prefill_metadata
@@ -172,20 +258,18 @@ class TestMistral5Nano(unittest.TestCase):
         self.assertEqual(prefill.step_offsets.tolist(), [0, 30, 60, 126])
         self.assertEqual(prefill.step_chunks.cu_seqlens_host, (0, 30, 60, 126))
         self.assertEqual(prefill.step_chunks.chunk_indices_chunk64.tolist(), [[0, 0], [1, 0], [2, 0], [2, 1]])
+        self.assertIsNone(prefill.step_checkpoint_offsets)
 
-    def test_mixed_batch_convolution_keeps_separate_histories(self):
-        x = torch.arange(21).view(7, 3).float() / 10
-        weight = torch.arange(12).view(3, 4).float() / 10
-        history = torch.arange(27).view(3, 3, 3).float()
-        inputs = [torch.cat((prev, part.T), dim=1) for prev, part in zip(history, x.split([1, 2, 4]))]
-        expected = [F.conv1d(seq, weight[:, None], groups=3).T for seq in inputs]
-        output = batch_causal_conv(x, history, weight, 1, (0, 2, 6))
-        torch.testing.assert_close(output, F.silu(torch.cat(expected)))
-        torch.testing.assert_close(history, torch.stack([seq[:, -3:] for seq in inputs]))
+        # The planner's token offsets become whole 64-step kernel chunks.
+        meta.checkpoint = SimpleNamespace(checkpoint_offsets=torch.tensor([0, 0, 64], dtype=torch.int32))
+        builder._attach_non_spec_prefill_metadata(meta, SimpleNamespace(cu_seqlens_host=starts), torch.arange(4))
+        step_checkpoints = meta.non_spec_prefill_metadata.step_checkpoint_offsets.tolist()
+        self.assertEqual(step_checkpoints, [0, 0, 192])
+        self.assertEqual([offset % 64 for offset in step_checkpoints], [0, 0, 0])
 
     def test_gdp_prefill_pads_kernel_values_only(self):
         attention = self._import_nano("attention")
-        layer = SimpleNamespace(num_householder=3)
+        layer = SimpleNamespace(num_householder=3, prefill_state_v_dim=128)
         q = torch.randn(2, 1, 128)
         k = torch.randn(2, 1, 3, 128)
         v = torch.randn(2, 1, 3, 64)
@@ -208,25 +292,62 @@ class TestMistral5Nano(unittest.TestCase):
     def test_gdp_prefill_hands_off_both_caches_to_decode(self):
         attention = self._import_nano("attention")
 
+        def normalize(x):
+            return x.double() / (x.double().square().sum(-1, keepdim=True) + 1e-6).sqrt()
+
         def chunk_reference(q, k, v, g, beta, *, initial_state, cu_seqlens, **kwargs):
-            self.assertEqual(cu_seqlens.tolist(), [0, 66])
-            q = q.double() / (q.double().square().sum(-1, keepdim=True) + 1e-6).sqrt()
-            k = k.double() / (k.double().square().sum(-1, keepdim=True) + 1e-6).sqrt()
+            self.assertEqual(cu_seqlens.tolist(), [0, q.size(1)])
+            q, k = normalize(q), normalize(k)
             state, outputs = initial_state.double(), []
-            for i in range(66):
+            for i in range(q.size(1)):
                 key, strength = k[:, i, :, :, None], beta[:, i, :, None, None]
                 state = g[:, i, :, None, None].exp() * ((torch.eye(2) - strength * key @ key.mT) @ state)
                 state = state + strength * key @ v[:, i, :, None, :].double()
                 outputs.append((q[:, i, :, None, :] @ state).squeeze(-2) / 2**0.5)
             return torch.stack(outputs, dim=1).float(), state.float()
 
-        # The two slots begin dirty. The unequal K/V dimensions expose state layout errors.
+        def conv_update(x, conv_state, weight, *, conv_state_indices, activation, **kwargs):
+            # The kernel takes [blocks, history, dim] states and [width, dim] filters.
+            self.assertEqual((conv_state.shape[1:], weight.shape), ((1, 11), (2, 11)))
+            inputs = torch.cat((conv_state[conv_state_indices], x[:, None]), dim=1)
+            conv_state[conv_state_indices] = inputs[:, 1:]
+            return F.silu((inputs * weight).sum(1))
+
+        def conv_prefill(x, weight, bias, *, conv_states, query_start_loc, cache_indices, has_initial_state, **kw):
+            self.assertEqual((conv_states.shape[1:], weight.shape, bias), ((1, 11), (2, 11), None))
+            outputs = []
+            for row, (start, end) in enumerate(zip(query_start_loc, query_start_loc[1:])):
+                slot = cache_indices[row]
+                history = conv_states[slot] * has_initial_state[row]
+                inputs = torch.cat((history, x[start:end]))
+                conv_states[slot] = inputs[1 - weight.size(0) :]
+                outputs.append(F.silu((inputs.unfold(0, weight.size(0), 1) * weight.T).sum(-1)))
+            return torch.cat(outputs)
+
+        def gather_states(state, indices, has_initial_state, **kwargs):
+            return state[indices.long()] * has_initial_state[:, None, None, None]
+
+        def scatter_states(state, indices, source):
+            self.assertTrue(source.is_contiguous())
+            state[indices.long()] = source
+
+        def decode_reference(q, k, v, g, beta, ssm_state, state_indices, query_start_loc):
+            # One token per request: decay once, then one update per Householder step.
+            rows = state_indices[:, 0]
+            state = ssm_state[rows].double() * g.exp()[..., None, None]
+            for step in range(k.size(2)):
+                key = normalize(k[:, :, step])
+                error = (v[:, :, step] - (state * key.unsqueeze(-2)).sum(-1)) * beta[:, :, step, None]
+                state = state + error.unsqueeze(-1) * key.unsqueeze(-2)
+            ssm_state[rows] = state.float()
+            return ((state * normalize(q).unsqueeze(-2)).sum(-1) / 2**0.5).float()
+
+        # Every slot begins dirty, each differently, so reusing a recycled slot's
+        # state diverges. The unequal K/V dimensions expose state layout errors.
         hidden = torch.randn(23, 11, generator=torch.Generator().manual_seed(21))
-        conv, state = torch.ones(2, 11, 1), torch.ones(2, 1, 1, 2)
+        conv, state = torch.ones(3, 11, 1), torch.ones(3, 1, 1, 2)
+        conv[1], state[1], conv[2], state[2] = 5.0, -3.0, -2.0, 7.0
         weight = torch.tensor([[0.2, 0.5]]).expand(11, 2)
-        prefill = SimpleNamespace(
-            chunk=SimpleNamespace(cu_seqlens_host=(0, 22)), step_offsets=torch.tensor([0, 66]), step_chunks=None
-        )
 
         def split(x):
             q, k, v = x.split((2, 6, 3), dim=1)
@@ -237,37 +358,72 @@ class TestMistral5Nano(unittest.TestCase):
             num_spec=0,
             local_v_heads=1,
             head_v_dim=1,
+            # Narrow synthetic heads, with the kernels patched out: no padding.
+            prefill_state_v_dim=1,
             kv_cache=(conv, state),
-            vllm_config=SimpleNamespace(compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE)),
             _project=lambda x, qkv_gate_input=None: (x, None, -x[:, :1].abs(), x[:, None, :3].sigmoid()),
             _split_qkv=split,
+            conv1d=SimpleNamespace(weight=weight),
+            _conv_filter_t=None,
+            _exports_checkpoints=False,
             _conv_state_and_weight=lambda: (conv, weight),
             o_norm=lambda x, _: x,
             o_proj=lambda x: (x, None),
         )
-        layer._prefill = attention.NanoGDP._prefill.__get__(layer)
-        layer._regular = attention.NanoGDP._regular.__get__(layer)
+        for name in ("_prefill", "_conv_filter", "_prefill_conv", "_regular"):
+            setattr(layer, name, getattr(attention.NanoGDP, name).__get__(layer))
 
-        def run(start, end, slot):
-            decode = int(end - start == 1)
+        def run(*spans):
+            """One forward over (start, end, slot) requests, decodes first.
+
+            A request's one-token chunk is a decode only once it has state.
+            """
+            lengths = [end - start for start, end, _ in spans]
+            decodes = sum(1 for start, end, _ in spans if end - start == 1 and start > 0)
+            starts = torch.tensor(tuple(accumulate(lengths, initial=0)))
+            prefill_starts = starts[decodes:] - starts[decodes]
             meta = SimpleNamespace(
-                num_decodes=decode,
+                num_decodes=decodes,
+                num_decode_tokens=decodes,
+                num_prefills=len(spans) - decodes,
+                num_actual_tokens=starts[-1],
+                non_spec_prefill_metadata=SimpleNamespace(
+                    step_offsets=3 * prefill_starts, step_chunks=None, step_checkpoint_offsets=None
+                ),
+                non_spec_query_start_loc=starts,
+                non_spec_state_indices_tensor=torch.tensor([slot for *_, slot in spans]),
+                prefill_query_start_loc=prefill_starts,
+                prefill_state_indices=torch.tensor([slot for *_, slot in spans[decodes:]]),
+                prefill_has_initial_state=torch.tensor([start > 0 for start, _, _ in spans[decodes:]]),
+                checkpoint=None,
                 num_spec_decodes=0,
-                num_decode_tokens=decode,
-                num_prefills=1 - decode,
-                num_actual_tokens=end - start,
-                non_spec_prefill_metadata=prefill,
-                non_spec_query_start_loc=torch.tensor([0, end - start]),
-                non_spec_state_indices_tensor=torch.tensor([slot]),
             )
             layer._metadata = lambda: meta
-            return attention.NanoGDP.forward(layer, torch.arange(start, end), hidden[start:end])
+            positions = torch.cat([torch.arange(start, end) for start, end, _ in spans])
+            tokens = torch.cat([hidden[start:end] for start, end, _ in spans])
+            return attention.NanoGDP.forward(layer, positions, tokens).split(lengths)
 
-        with patch.object(attention, "chunk_gated_delta_rule", chunk_reference):
-            chunked = torch.cat((run(0, 22, 0), run(22, 23, 0)))
-        tokenwise = torch.cat([run(i, i + 1, 1) for i in range(23)])
-        torch.testing.assert_close(chunked, tokenwise)
-        torch.testing.assert_close((conv[0], state[0]), (conv[1], state[1]))
+        # Slot 2 shares its batches with slot 1, so a prefill chunk and a decode
+        # of another request run together, as they do under continuous batching.
+        partners = {10: (0, 10, 2), 11: (10, 22, 2), 12: (22, 23, 2)}
+        with (
+            patch.object(attention, "chunk_gated_delta_rule", chunk_reference),
+            patch.object(attention, "causal_conv1d_update_varlen", conv_update),
+            patch.object(attention, "causal_conv1d_fn", conv_prefill),
+            patch.object(attention, "gather_ssm_states", gather_states),
+            patch.object(attention, "scatter_ssm_states_", scatter_states),
+            patch.object(attention, "gated_delta_net_decode", decode_reference),
+        ):
+            chunked = torch.cat(run((0, 22, 0)) + run((22, 23, 0)))
+            tokenwise, batched = [], []
+            for i in range(23):
+                outputs = run((i, i + 1, 1), *([partners[i]] if i in partners else []))
+                tokenwise.append(outputs[0])
+                batched.extend(outputs[1:])
+        torch.testing.assert_close(chunked, torch.cat(tokenwise))
+        torch.testing.assert_close(chunked, torch.cat(batched))
+        for slot in (1, 2):
+            torch.testing.assert_close((conv[0], state[0]), (conv[slot], state[slot]))
 
         # Resume from column 1 after a partial rejection, with one fewer token in the next window.
         conv[0].zero_()
@@ -299,11 +455,19 @@ class TestMistral5Nano(unittest.TestCase):
             patch.object(attention, "write_decode_states") as write,
             patch("vllm_ascend.models.mistral5.ops.fused_recurrent_gated_delta_rule_fwd_kernel") as kernel,
             patch("vllm_ascend.models.mistral5.ops.copy_conv_state", gather),
+            patch.object(attention, "chunk_gated_delta_rule", chunk_reference),
+            patch.object(attention, "causal_conv1d_update_varlen", conv_update),
+            patch.object(attention, "causal_conv1d_fn", conv_prefill),
+            patch.object(attention, "gather_ssm_states", gather_states),
+            patch.object(attention, "scatter_ssm_states_", scatter_states),
+            patch.object(attention, "gated_delta_net_decode", decode_reference),
         ):
             kernel.__getitem__.return_value.side_effect = recurrent
             out = attention.NanoGDP._verify(layer, meta, (conv, state, weight), x, decay, beta)
+            # The mocked writeback leaves slot 1 where the loop above left it,
+            # so the same two tokens replayed there are the reference.
+            expected = torch.cat(run((1, 2, 1)) + run((2, 3, 1)))
         self.assertEqual(write.call_args.args[4].tolist(), [0, 1, -1])
-        expected = torch.cat([run(i, i + 1, 1) for i in (1, 2)])
         torch.testing.assert_close(out.flatten(1), expected)
         torch.testing.assert_close(tuple(t[1] for t in write.call_args.args[2:4]), (conv[1], state[1]))
 

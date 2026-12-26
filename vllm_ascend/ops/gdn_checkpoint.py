@@ -29,7 +29,9 @@ def initialize_gdn_checkpoints(layer) -> None:
         or config.model_config.dtype != torch.bfloat16
         or config.parallel_config.use_ubatching
         or layer.head_k_dim != 128
-        or layer.head_v_dim != 128
+        or layer.head_v_dim not in (64, 128)
+        # The output kernel needs a full 128-wide value tile.
+        or getattr(layer, "prefill_state_v_dim", layer.head_v_dim) != 128
     ):
         return
     if not _supports_checkpoint_boundary_policy(config):
@@ -51,7 +53,9 @@ def ensure_gdn_checkpoint_workspace(layer, tensor):
         shape = (
             layer.vllm_config.scheduler_config.max_num_seqs,
             layer.num_v_heads // layer.tp_size,
-            layer.head_v_dim,
+            # As wide as the prefill's own states, which a layer whose values
+            # are narrower than its kernels' tile pads up to.
+            getattr(layer, "prefill_state_v_dim", layer.head_v_dim),
             layer.head_k_dim,
         )
         # With ubatching excluded, layer export is ordered before the next
@@ -69,6 +73,27 @@ def ensure_gdn_checkpoint_workspace(layer, tensor):
                 layer._ascend_checkpoint_workspace = workspace
                 return
         layer._ascend_checkpoint_workspace = tensor.new_empty(shape, dtype=torch.float32)
+
+
+def export_gdn_checkpoint(layer, checkpoint, raw_qkv, conv_state, cu_seqlens, states):
+    """Store each checkpoint's token history and recurrent state in its page.
+
+    `raw_qkv` holds the prefill's pre-convolution tokens and `conv_state` its
+    pages as [page, channel, history], the layout the shared exporter reads.
+    """
+    cache = layer.kv_cache[1]
+    if states.shape[-2] != cache.shape[-2]:
+        # The prefill's padded value channels stay zero; drop them, so that a
+        # snapshot row is the contiguous block one cache page holds.
+        states = states[..., : cache.shape[-2], :].contiguous()
+    layer._checkpoint_exporter.export(
+        checkpoint,
+        raw_qkv=raw_qkv,
+        conv_state=conv_state,
+        recurrent_checkpoint=states,
+        recurrent_state=cache,
+        cu_seqlens=cu_seqlens,
+    )
 
 
 def run_gdn_checkpoint_prefill(layer, metadata, raw_qkv, q, k, v, g, beta, initial_state):
@@ -89,14 +114,7 @@ def run_gdn_checkpoint_prefill(layer, metadata, raw_qkv, q, k, v, g, beta, initi
         checkpoint_state_dtype=layer.kv_cache[1].dtype,
     )
     if checkpoint is not None:
-        # Ascend's conv state is [page, history, channel]; the shared exporter
-        # accepts [page, channel, history]. Preserve its padded page strides.
-        layer._checkpoint_exporter.export(
-            checkpoint,
-            raw_qkv=raw_qkv,
-            conv_state=layer.kv_cache[0].transpose(-1, -2),
-            recurrent_checkpoint=states,
-            recurrent_state=layer.kv_cache[1],
-            cu_seqlens=cu_seqlens,
-        )
+        # Ascend's conv state is [page, history, channel]; transposing it
+        # preserves the padded page strides.
+        export_gdn_checkpoint(layer, checkpoint, raw_qkv, layer.kv_cache[0].transpose(-1, -2), cu_seqlens, states)
     return output, final_state.transpose(-1, -2).contiguous()
