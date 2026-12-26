@@ -32,6 +32,12 @@ import os
 import time
 from pathlib import Path
 
+from tools.bisect.tool_env import ensure_tool_environment
+
+# Bootstrap before importing the controller's third-party dependencies.
+if __name__ == "__main__":
+    ensure_tool_environment()
+
 from tools.bisect import git_ops, report
 from tools.bisect.build_manager import DEPLOY_ERRORS, BuildManager, BuildTransitionError
 from tools.bisect.config import (
@@ -499,7 +505,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    from tools.bisect.tool_env import ensure_tool_environment
-
-    ensure_tool_environment()
     raise SystemExit(main())
