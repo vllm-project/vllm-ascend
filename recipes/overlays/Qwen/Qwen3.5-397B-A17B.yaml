@@ -618,6 +618,8 @@ presets:
     - '0.90'
     roles:
       prefill:
+        remove_env:
+        - VLLM_SSM_CONV_STATE_LAYOUT
         nodes: 1
         parallelism: tep
         args:
@@ -654,6 +656,8 @@ presets:
               decode:
                 pp_size: null
       decode:
+        remove_env:
+        - VLLM_SSM_CONV_STATE_LAYOUT
         nodes: 1
         parallelism: tep
         args:
@@ -665,8 +669,6 @@ presets:
         - '1'
         - --data-parallel-size-local
         - '1'
-        - --data-parallel-rank
-        - '0'
         - --data-parallel-address
         - $DECODE_NODE_1
         - --data-parallel-rpc-port
