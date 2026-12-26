@@ -51,6 +51,7 @@ def _builder(tp_size: int = 4, **overrides) -> AscendIndexerKPoolMetadataBuilder
     """Builder with only the fields shard planning touches."""
     builder = AscendIndexerKPoolMetadataBuilder.__new__(AscendIndexerKPoolMetadataBuilder)
     builder.tp_size = tp_size
+    builder._prepare_score_hint = False
     builder.pcp_size = overrides.pop("pcp_size", 1)
     builder.compress_ratio = POOL_SIZE
     builder.device = torch.device("cpu")
@@ -157,6 +158,7 @@ def test_row_shard_slices_tile_rows_and_rebase_requests():
         with patch(f"{MODULE}.get_tensor_model_parallel_rank", return_value=rank):
             shard = builder._build_indexer_row_shard(common, graph_capture=False)
         assert shard is not None
+        assert shard.max_visible_pools is None
         assert shard.sizes[rank] == shard.stop - shard.start
         covered.append((shard.start, shard.stop))
         # CANN's TND layout requires the query prefix sum's last element
@@ -184,6 +186,7 @@ def test_row_shard_rebases_a_request_cut_midway():
     total_len = rows * 25  # deep history: clears the cumulative-cost floor
     common = _common_metadata([rows], [total_len])
     builder = _builder(tp_size=2)
+    builder._prepare_score_hint = True
     with patch(f"{MODULE}.get_tensor_model_parallel_rank", return_value=0):
         head = builder._build_indexer_row_shard(common, graph_capture=False)
     with patch(f"{MODULE}.get_tensor_model_parallel_rank", return_value=1):
@@ -195,6 +198,8 @@ def test_row_shard_rebases_a_request_cut_midway():
     tail_rows = tail.stop - tail.start
     # Rank 0's single sliced request ends at its last covered row.
     head_visible = total_len - rows + head_rows
+    assert head.max_visible_pools == head_visible // POOL_SIZE
+    assert tail.max_visible_pools == total_len // POOL_SIZE
     assert torch.equal(head.cum_query_lens, torch.tensor([head_rows], dtype=torch.int64))
     assert torch.equal(head.seq_lens, torch.tensor([head_visible // POOL_SIZE], dtype=torch.int64))
     assert torch.equal(head.pool_tail, torch.tensor([head_visible % POOL_SIZE], dtype=torch.int64))
