@@ -25,6 +25,40 @@ they are not wired into any CI lane.
 | `nightly_result_label.py` | Applies/removes the `nightly-failure` label; used by `bot_nightly_result_label.yaml`. |
 | `ai_review.py` | AI code review agent runner; used by `ai_review.yml`. |
 
+## PR triage
+
+| Workflow | [`pr_labeler.py`](pr_labeler.py) command | What it does |
+| --- | --- | --- |
+| [`bot_pr_create.yaml`](../bot_pr_create.yaml) | `label-first-timer` | Adds `first-time-contributor` when a first-time contributor opens a PR. |
+| [`bot_pr_labeler.yaml`](../bot_pr_labeler.yaml) | `sync` | Syncs path and conflict labels. Removes `fast-track` on a new commit or a confirmed conflict. |
+| [`bot_ci_gate_status.yaml`](../bot_ci_gate_status.yaml) | `update-fast-track` | Adds `fast-track` to eligible PRs when all tests selected for the current commit pass. Removes it if any fail. |
+
+On PR open, reopen or push, `sync` reads [`.github/labeler.yml`](../../labeler.yml)
+from the PR's base branch. The script runs directly on the CPU runner with
+only the Python standard library. Keep the file's block indentation and use
+one `changed-files` / `any-glob-to-any-file` rule per label with single-quoted
+globs. If a rule is unsupported, the bot skips all path label changes but
+still handles `merge-conflicts` and `fast-track`.
+
+A single `*` matches within a path segment and `**` spans directories.
+The bot adds matching labels and removes only configured path labels that no
+longer match. Branch scans and conflict retries skip path matching.
+
+The repository must already have `merge-conflicts` and the configured path
+labels. The bot creates `first-time-contributor` and `fast-track` on first use.
+A manual change to either review label stops the bot from managing that label
+for the rest of the PR.
+
+In `pr_labeler.py`, `FAST_TRACK_ALLOWLIST` and `FAST_TRACK_DENYLIST`
+start empty and accept lowercase author logins. They apply only to `fast-track`.
+The denylist takes precedence. The allowlist waives only the need for five
+merged PRs or a follow-up commit.
+
+The head commit counts as a follow-up when its `committedDate` is later than
+the latest `submittedAt` from another human reviewer. The check ignores who
+pushed the commit. It excludes reviews by the PR author and accounts with
+GitHub's `Bot` type or a `[bot]` suffix.
+
 ## Nightly, upstream and scheduled suites
 
 | File | Purpose |

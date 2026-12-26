@@ -32,7 +32,7 @@ from vllm.platforms import Platform, PlatformEnum
 # todo: please remove it when solve cuda hard code in vllm
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
-from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
+from vllm_ascend.ascend_config import AscendLogConfig, get_ascend_config, init_ascend_config
 from vllm_ascend.attention.backend_selector import _select_attn_backend_cls
 from vllm_ascend.attention.context_parallel.generic_dcp import (
     _validate_initial_dcp_kv_interleave,
@@ -612,8 +612,8 @@ class NPUPlatform(Platform):
         from vllm_ascend.logger import configure_ascend_file_logging, configure_ascend_logging
 
         # 1. Configure logging and early exit
-        additional_config = vllm_config.additional_config or {}
-        configure_ascend_file_logging(additional_config.get("ascend_log_path"))
+        ascend_log_cfg, old_log_dir = AscendLogConfig.from_config(vllm_config)
+        configure_ascend_file_logging(ascend_log_cfg, old_log_dir)
         configure_ascend_logging()
 
         device_config = getattr(vllm_config, "device_config", None)
@@ -1344,8 +1344,7 @@ def _configure_scheduler(vllm_config: VllmConfig, ascend_config) -> None:
             )
 
     # short_request_first_config requires FCFS and excludes batch-job and
-    # kv-consumer paths. When profiling-chunk is also enabled, the profiling
-    # chunk scheduler installs the SRF waiting queue itself.
+    # kv-consumer paths.
     if scheduler_extension_config.short_request_first_config.enabled:
         kv_transfer_config = vllm_config.kv_transfer_config
         kv_role = getattr(kv_transfer_config, "kv_role", None)
@@ -1374,9 +1373,8 @@ def _configure_scheduler(vllm_config: VllmConfig, ascend_config) -> None:
         # DyntraLB targets decoder-only inference on the decode side of a
         # PD-disaggregated deployment. It balances attention KV-cache load
         # across multiple data-parallel ranks within one node.
-        # It is not available on prefill or PD-mixed nodes, across multiple
-        # DP nodes, or together with the other scheduling modes rejected
-        # below.
+        # It is unavailable on prefill or PD-mixed nodes, across multiple
+        # DP nodes, or with balance scheduling.
         # Verified models: Qwen3-30B, Qwen3.5-35B
         if scheduler_extension_config.enable_balance_scheduling:
             raise ValueError("DyntraLB cannot be used with enable_balance_scheduling.")
@@ -1770,13 +1768,13 @@ def _setup_compile_backend(
 def _swa_bounded_replay_unsupported_mode(ascend_config) -> str | None:
     """Name the Ascend mode that cannot honor SWA bounded replay.
 
-    Upstream implements the rewind inside ``Scheduler.schedule()``. Four Ascend
+    Upstream implements the rewind inside ``Scheduler.schedule()``. Some Ascend
     modes replace that method with a verbatim copy of an older upstream body, so
     they neither rewind a prefix hit nor realize that the chunk they scheduled
     is a replay; activating any of them therefore has to turn the switch off.
 
-    The other two modes reach upstream's ``schedule()`` and inherit the rewind:
-    ``batch_job_aware_scheduler`` calls ``super()``, and
+    Modes that reach upstream's ``schedule()`` inherit the rewind.
+    For example, ``batch_job_aware_scheduler`` calls ``super()``, and
     ``short_request_first_scheduler`` does not override ``schedule()`` at all --
     it only installs a request queue. Note that ``enable_balance_scheduling`` is
     a fork despite being a monkeypatch rather than a ``scheduler_cls``, and that
