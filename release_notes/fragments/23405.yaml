@@ -1,0 +1,26 @@
+pr: 23405
+entries:
+  - category: performance
+    text: >-
+      DeepSeek-V4.1 decoder replay layers can run in their own ACL graphs, and
+      PIECEWISE prefill graphs of at least `decoder_replay_trim_threshold`
+      padded tokens (default 768) execute them on each request's trailing
+      sliding window instead of the whole batch. The path is enabled by default
+      for DeepSeek-V4.1: breakable ACL graph capture is in the architecture
+      allowlist and `compilation_config.cudagraph_decoder_replay` defaults to
+      true. Set `compilation_config.cudagraph_decoder_replay=false` to disable
+      only this path, or `VLLM_USE_BREAKABLE_CUDAGRAPH=0` to disable breakable
+      capture. It requires Model Runner V2 and a graph-enabled run; under
+      `--enforce-eager` no model graph capture occurs and the existing
+      bounded-replay behavior remains. It stays off under data parallelism,
+      prefill context parallelism (PCP > 1), sequence parallelism/microbatching,
+      LoRA, prompt embeddings, non-DSpark speculation or an incompatible draft
+      window, EP MoE when the selected communication method is AlltoAllV or
+      none, an uncapturable Engram producer, vision inputs with MegaMoE
+      image-mask replay, and configurations that do not require raw input
+      tokens. On 8 x Ascend910B3 at TP=8, EP=8, captured PIECEWISE prefill at
+      2048-token width gained 18% (1790-token prompt) and 27% (4 x 482-token
+      prompts) throughput with `decoder_replay_trim_threshold=2048`, while
+      active breaks on 512/1024-token graphs measured 8-13% slower; choose the
+      threshold for the deployment's capture sizes.
+    model: deepseek-v4.1

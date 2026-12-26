@@ -3,14 +3,18 @@
 
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 from vllm.config import CUDAGraphMode, KVTransferConfig
 
+import vllm_ascend.ascend_config as ascend_config
+from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.models.deepseek_v41 import decoder_replay_layers as replay_mod
 from vllm_ascend.models.deepseek_v41 import model as model_mod
 from vllm_ascend.models.deepseek_v41.model import DeepseekV41Model
+from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 
 def _pool_transfer(role="kv_producer", pool_layerwise=True):
@@ -73,6 +77,20 @@ def test_decoder_replay_with_parallel_layouts(pcp_size, prefix_caching, dp_size,
         return
     assert replay is not None
     assert model.decoder_replay_start == 1
+
+
+def test_decoder_replay_detects_early_aux_at_capture_time():
+    model, config = _replay_layout(1, 1, False, 1, 1, False)
+    model.aux_hidden_state_layers = (0,)
+    replay = replay_mod.make_decoder_replay(model, config)
+
+    assert replay is not None
+    assert replay.has_early_aux()
+
+    # Aux selection is set after model construction; the predicate must read it
+    # at capture time rather than caching the initial value.
+    model.aux_hidden_state_layers = (1,)
+    assert not replay.has_early_aux()
 
 
 @pytest.mark.parametrize(
@@ -416,6 +434,216 @@ def test_model_replays_only_layers_after_kv_sources(monkeypatch, num_layers, rep
         torch.testing.assert_close(actual[rows], reference[rows])
 
 
+def test_piecewise_replay_batch_follows_the_graph_token_count(monkeypatch):
+    graph_tokens = [2048]
+    replay = replay_mod.AscendDecoderReplayLayers(2, lambda *states: states, [])
+    monkeypatch.setattr(replay_mod, "in_piecewise_cudagraph", lambda: True)
+    monkeypatch.setattr(
+        replay_mod,
+        "get_forward_context",
+        lambda: SimpleNamespace(batch_descriptor=SimpleNamespace(num_tokens=graph_tokens[0])),
+    )
+
+    # Capture and replay agree on the graph's size, not on the live replay batch.
+    replay.trim_threshold = 768
+    assert replay.uses_replay_batch()
+    graph_tokens[0] = 768
+    assert replay.uses_replay_batch()
+    graph_tokens[0] = 767
+    assert not replay.uses_replay_batch()
+    graph_tokens[0] = 512
+    assert not replay.uses_replay_batch()
+    replay.trim_threshold = None
+    assert not replay.uses_replay_batch()
+
+    # Outside a graph the answer follows the replay batch the model state set.
+    monkeypatch.setattr(replay_mod, "in_piecewise_cudagraph", lambda: False)
+    assert not replay.uses_replay_batch()
+    replay.rows = torch.tensor([0, 1])
+    assert replay.uses_replay_batch()
+
+
+def test_piecewise_break_writes_fixed_output_buffers():
+    calls = []
+
+    def run_layers(hidden, pre_mix, positions, input_ids):
+        calls.append(1)
+        return hidden + 1, pre_mix + 2
+
+    replay = replay_mod.AscendDecoderReplayLayers(2, run_layers, [])
+    replay.context_factory = nullcontext
+    hidden = torch.arange(8).float().reshape(4, 2)
+    pre_mix = torch.zeros(4, 1)
+    positions = torch.arange(4)
+
+    replay.rows = torch.tensor([2, 3])
+    replay.num_actual_rows = 2
+    first = replay._run_in_graph_break(hidden, pre_mix, positions, None)
+    addresses = [out.data_ptr() for out in first]
+    torch.testing.assert_close(first[0], torch.tensor([[0.0, 0.0], [0.0, 0.0], [5.0, 6.0], [7.0, 8.0]]))
+    torch.testing.assert_close(first[1], torch.tensor([[0.0], [0.0], [2.0], [2.0]]))
+
+    # A second step reuses the same buffers: the next graph segment reads them.
+    replay.rows = torch.tensor([0, 1])
+    second = replay._run_in_graph_break(hidden, pre_mix, positions, None)
+    assert [out.data_ptr() for out in second] == addresses
+    torch.testing.assert_close(second[0], torch.tensor([[1.0, 2.0], [3.0, 4.0], [0.0, 0.0], [0.0, 0.0]]))
+
+    # A skip decided at replay time must also stay inside the break: the layers
+    # do not run, and the fixed buffers are zeroed in place.
+    replay.skip_decoder = True
+    third = replay._run_in_graph_break(hidden, pre_mix, positions, None)
+    assert [out.data_ptr() for out in third] == addresses
+    assert all(not out.count_nonzero() for out in third)
+    assert len(calls) == 2
+
+
+def _piecewise_replay_inputs(breakable: bool):
+    model, config = _replay_layout(1, 1, False, 1, 1, False)
+    # Only the PIECEWISE/breakable fields differ from the shared layout.
+    config.compilation_config = SimpleNamespace(
+        cudagraph_mode=CUDAGraphMode.PIECEWISE,
+        use_breakable_cudagraph=breakable,
+    )
+    return model, config
+
+
+@pytest.mark.parametrize(("breakable", "kept"), [(True, True), (False, False)])
+def test_piecewise_replay_needs_breakable_capture(breakable, kept):
+    model, config = _piecewise_replay_inputs(breakable)
+    replay = replay_mod.make_decoder_replay(model, config)
+    assert (replay is not None) is kept
+
+
+def _gate_state(**overrides):
+    state = SimpleNamespace(
+        max_num_reqs=16,
+        model=SimpleNamespace(requires_raw_input_tokens=True),
+        vllm_config=SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                cudagraph_decoder_replay=True,
+                cudagraph_mode=CUDAGraphMode.PIECEWISE,
+                use_breakable_cudagraph=True,
+                decoder_replay_trim_threshold=768,
+                max_cudagraph_capture_size=512,
+                decoder_replay_cudagraph_capture_sizes=[],
+            ),
+            parallel_config=SimpleNamespace(
+                prefill_context_parallel_size=1,
+                data_parallel_size=1,
+                tensor_parallel_size=8,
+            ),
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=512),
+            lora_config=None,
+            model_config=SimpleNamespace(enable_prompt_embeds=False),
+        ),
+    )
+    for key, value in overrides.items():
+        setattr(state, key, value)
+    return state
+
+
+@pytest.mark.parametrize(
+    ("mutate", "expected"),
+    [
+        pytest.param(lambda state, layers: None, 768, id="enabled"),
+        pytest.param(
+            lambda state, layers: setattr(state.vllm_config.parallel_config, "prefill_context_parallel_size", 2),
+            None,
+            id="pcp",
+        ),
+        pytest.param(
+            lambda state, layers: setattr(state.vllm_config.parallel_config, "data_parallel_size", 2),
+            None,
+            id="dp",
+        ),
+        pytest.param(
+            lambda state, layers: setattr(state.vllm_config.compilation_config, "cudagraph_decoder_replay", False),
+            None,
+            id="decoder-replay-off",
+        ),
+        pytest.param(
+            lambda state, layers: setattr(layers, "image_token_mask_replay", True), None, id="image-token-mask"
+        ),
+        pytest.param(lambda state, layers: setattr(state, "model", SimpleNamespace()), None, id="no-raw-input-tokens"),
+    ],
+)
+def test_trim_threshold_gate_basic_exclusions(mutate, expected):
+    state = _gate_state()
+    layers = SimpleNamespace(window=128, trim_threshold=None)
+    mutate(state, layers)
+
+    AscendModelState._initialize_replay_trim_threshold(state, layers)
+
+    assert layers.trim_threshold == expected
+
+
+@pytest.mark.parametrize(
+    ("enable_ep", "comm_type", "replay_sizes", "expected", "captured_width"),
+    [
+        (False, None, [], 768, None),
+        # DP=1 does not mean there is no EP MoE; the selector decides.
+        (True, "MC2", [], 768, 512),
+        (True, "ALLGATHER", [], 768, 512),
+        (True, "ALLTOALL", [], None, 512),
+        (True, None, [], None, 512),
+        # An explicit replay bucket wider than the model graph is part of the
+        # width the selector is asked about.
+        (True, "MC2", [1024], 768, 1024),
+        (True, "ALLTOALL", [1024], None, 1024),
+    ],
+)
+def test_trim_threshold_gate_expert_parallel_checks_selected_comm_method(
+    monkeypatch, enable_ep, comm_type, replay_sizes, expected, captured_width
+):
+    seen_widths = []
+
+    def select(width, config):
+        seen_widths.append(width)
+        return None if comm_type is None else MoECommType[comm_type]
+
+    monkeypatch.setattr("vllm_ascend.ascend_forward_context.select_moe_comm_method", select)
+    state = _gate_state()
+    state.vllm_config.parallel_config.enable_expert_parallel = enable_ep
+    state.vllm_config.compilation_config.decoder_replay_cudagraph_capture_sizes = replay_sizes
+    if replay_sizes:
+        state.vllm_config.scheduler_config.max_num_batched_tokens = max(512, max(replay_sizes))
+    layers = SimpleNamespace(window=128, trim_threshold=None)
+
+    AscendModelState._initialize_replay_trim_threshold(state, layers)
+
+    assert layers.trim_threshold == expected
+    assert seen_widths == ([] if captured_width is None else [captured_width])
+
+
+@pytest.mark.parametrize(("capturable", "expected"), [(True, 768), (False, None)])
+def test_trim_threshold_gate_requires_capturable_engram_lookups(capturable, expected):
+    inner = SimpleNamespace(has_engram=True, can_capture_engram_producer=lambda: capturable)
+    state = _gate_state(model=SimpleNamespace(model=inner, requires_raw_input_tokens=True))
+    layers = SimpleNamespace(window=128, trim_threshold=None)
+
+    AscendModelState._initialize_replay_trim_threshold(state, layers)
+
+    assert layers.trim_threshold == expected
+
+
+@pytest.mark.parametrize(("capturable", "expected"), [(True, 768), (False, None)])
+def test_trim_threshold_gate_reads_engram_attributes_through_vl_wrapper(capturable, expected):
+    inner = SimpleNamespace(has_engram=True, can_capture_engram_producer=lambda: capturable)
+    # The vision-language wrapper nests the language-model wrapper under
+    # `language_model`; it has no `.model` attribute of its own.
+    vl_wrapper = SimpleNamespace(
+        language_model=SimpleNamespace(model=inner),
+        requires_raw_input_tokens=True,
+    )
+    state = _gate_state(model=vl_wrapper)
+    layers = SimpleNamespace(window=128, trim_threshold=None)
+
+    AscendModelState._initialize_replay_trim_threshold(state, layers)
+
+    assert layers.trim_threshold == expected
+
+
 @pytest.mark.parametrize("num_late_aux", [0, 3])
 def test_skip_decoder_writes_cut_kv_and_zeros_late_aux(monkeypatch, num_late_aux):
     selected = tuple(range(num_late_aux))
@@ -430,3 +658,128 @@ def test_skip_decoder_writes_cut_kv_and_zeros_late_aux(monkeypatch, num_late_aux
     assert output.shape == (4, 1) and output.count_nonzero() == 0
     assert len(late_aux) == num_late_aux
     assert all(t.shape == (4, 1) and t.count_nonzero() == 0 for t in late_aux)
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        pytest.param(SimpleNamespace(), id="no-replay-state"),
+        pytest.param(SimpleNamespace(decoder_replay_state=SimpleNamespace(layers=None)), id="no-layers"),
+        pytest.param(
+            SimpleNamespace(decoder_replay_state=SimpleNamespace(layers=SimpleNamespace(trim_threshold=None))),
+            id="no-threshold",
+        ),
+    ],
+)
+def test_capture_inner_cudagraphs_skips_without_a_replay_batch(state):
+    assert AscendModelState.capture_inner_cudagraphs(state, None, None, None, None, None) is None
+
+
+def test_trim_threshold_must_exceed_the_replay_window():
+    state = _gate_state()
+    state.vllm_config.compilation_config.decoder_replay_trim_threshold = 64
+    layers = SimpleNamespace(window=128, trim_threshold=None)
+
+    with pytest.raises(ValueError, match="must exceed the replay window"):
+        AscendModelState._initialize_replay_trim_threshold(state, layers)
+
+
+def test_replay_graph_is_not_used_without_input_ids():
+    calls = []
+
+    def run_layers(hidden, pre_mix, positions, input_ids):
+        calls.append(input_ids)
+        return hidden + 1, pre_mix + 2
+
+    replay = replay_mod.AscendDecoderReplayLayers(2, run_layers, [])
+    replay.context_factory = nullcontext
+    replay.rows = torch.tensor([0, 1])
+    replay.num_actual_rows = 2
+    replay.num_padded_rows = 2
+    replay.run_graph = Mock()
+    hidden = torch.zeros(2, 2)
+    pre_mix = torch.zeros(2, 1)
+    positions = torch.arange(2)
+
+    outputs = replay._run_replay((hidden, pre_mix, positions, None))
+
+    replay.run_graph.assert_not_called()
+    assert calls == [None]
+    torch.testing.assert_close(outputs[0], torch.ones(2, 2))
+
+
+@pytest.mark.parametrize(
+    ("vision_n_layers", "mega", "expected"),
+    [(0, True, False), (2, False, False), (2, True, True)],
+)
+def test_make_decoder_replay_flags_the_image_token_mask(monkeypatch, vision_n_layers, mega, expected):
+    model, config = _piecewise_replay_inputs(True)
+    model.config.vision_n_layers = vision_n_layers
+    monkeypatch.setattr(ascend_config, "is_deepgemm_mega_moe_requested", lambda vllm_config=None: mega)
+
+    replay = replay_mod.make_decoder_replay(model, config)
+
+    assert replay is not None
+    assert replay.image_token_mask_replay is expected
+
+
+@pytest.mark.parametrize(
+    ("max_prefill", "prefill_sizes", "max_batch", "threshold", "expected"),
+    [
+        (256, [128, 256], 512, 768, True),
+        (512, [128, 256, 512], 512, 768, False),
+        (768, [128, 256, 512, 768], 768, 768, True),
+        (0, [], 512, 768, True),
+        (None, [], 512, 768, True),
+        (None, None, 512, 768, False),
+        (None, None, 2048, 768, True),
+    ],
+)
+def test_capture_inner_cudagraphs_uses_the_prefill_capture_range(
+    monkeypatch, max_prefill, prefill_sizes, max_batch, threshold, expected
+):
+    # Decode uses FULL graphs (up to 512) while prefill uses PIECEWISE graphs
+    # (up to max_prefill). A prefill beyond the prefill range runs eagerly and
+    # can still use the replay graphs.
+    compilation = SimpleNamespace(
+        cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+        use_breakable_cudagraph=True,
+        max_cudagraph_capture_size=max(512, max_prefill or 0),
+        max_prefill_cudagraph_capture_tokens=max_prefill,
+        prefill_cudagraph_capture_token_sizes=prefill_sizes,
+        decoder_replay_cudagraph_capture_sizes=None,
+    )
+    state = SimpleNamespace(
+        decoder_replay_state=SimpleNamespace(layers=SimpleNamespace(trim_threshold=threshold, window=128)),
+        max_num_reqs=16,
+        device=torch.device("cpu"),
+        vllm_config=SimpleNamespace(
+            compilation_config=compilation,
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=max_batch),
+            parallel_config=SimpleNamespace(tensor_parallel_size=8, use_sequence_parallel_moe=False),
+        ),
+    )
+    manager_class = Mock()
+    monkeypatch.setattr(
+        "vllm_ascend.models.deepseek_v41.decoder_replay_aclgraph.DecoderReplayAclGraphManager",
+        manager_class,
+    )
+
+    AscendModelState.capture_inner_cudagraphs(
+        state,
+        SimpleNamespace(input_ids=torch.zeros(1, dtype=torch.int32)),
+        None,
+        None,
+        None,
+        None,
+    )
+
+    if expected:
+        manager_class.assert_called_once()
+        assert state.decoder_replay_state.graphs is manager_class.return_value
+        assert state.decoder_replay_state.layers.rows is None
+        assert state.decoder_replay_state.layers.context_factory is None
+        assert state.decoder_replay_state.layers.num_padded_rows is None
+    else:
+        manager_class.assert_not_called()
+        assert not hasattr(state.decoder_replay_state, "graphs")

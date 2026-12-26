@@ -245,9 +245,16 @@ def test_decoder_replay_upload_skips_initialized_full_graph_steps(monkeypatch):
             self.copy_count += 1
             self.gpu[:count].copy_(torch.from_numpy(self.np[:count]))
 
+    class StubLayers:
+        trim_threshold = 8
+
+        def graph_uses_replay_batch(self, num_tokens):
+            return self.trim_threshold is not None and num_tokens >= self.trim_threshold
+
     class StubDecoderReplayState:
         def __init__(self):
             self.slots = None
+            self.layers = StubLayers()
             self.calls = []
 
         def prepare(self, inputs, mode, *, for_capture=False):
@@ -275,6 +282,7 @@ def test_decoder_replay_upload_skips_initialized_full_graph_steps(monkeypatch):
     batch = SimpleNamespace(
         num_reqs=1,
         num_reqs_after_padding=8,
+        num_tokens_after_padding=16,
         is_prefilling_np=np.array([False]),
         idx_mapping_np=np.array([0], dtype=np.int32),
         is_dummy=False,
@@ -305,6 +313,7 @@ def test_decoder_replay_upload_skips_initialized_full_graph_steps(monkeypatch):
     replay_batch = SimpleNamespace(
         num_reqs=1,
         num_reqs_after_padding=8,
+        num_tokens_after_padding=16,
         is_prefilling_np=np.array([True]),
         idx_mapping_np=np.array([0], dtype=np.int32),
         is_dummy=False,
@@ -313,4 +322,44 @@ def test_decoder_replay_upload_skips_initialized_full_graph_steps(monkeypatch):
     assert state._replay_start.copy_count == 3
     assert captured["model_specific_attn_metadata"] is not None
     expected = torch.tensor([12, 0, 0, 0, 0, 0, 0, 0], dtype=torch.int32)
+    torch.testing.assert_close(state.decoder_replay_state.calls[-1][0], expected)
+
+    # 6. A PIECEWISE break refreshes the boundaries even without prefix replay,
+    #    so the device buffer cannot keep the previous step's replay_start.
+    state._replay_start_np[0] = 0
+    state.prepare_attn(batch, CUDAGraphMode.PIECEWISE, (), slots, [], None)
+    assert state._replay_start.copy_count == 4
+    assert captured["model_specific_attn_metadata"] is None
+    torch.testing.assert_close(state.decoder_replay_state.calls[-1][0], torch.zeros(1, dtype=torch.int32))
+
+    # 7. Capture still skips the upload; capture never reads the boundaries.
+    state.prepare_attn(batch, CUDAGraphMode.PIECEWISE, (), slots, [], None, for_capture=True)
+    assert state._replay_start.copy_count == 4
+
+    # 8. A PIECEWISE graph below the trim threshold never breaks out, so it
+    #    does not upload boundaries.
+    narrow = SimpleNamespace(
+        num_reqs=1,
+        num_reqs_after_padding=8,
+        num_tokens_after_padding=4,
+        is_prefilling_np=np.array([False]),
+        idx_mapping_np=np.array([0], dtype=np.int32),
+        is_dummy=False,
+    )
+    state.prepare_attn(narrow, CUDAGraphMode.PIECEWISE, (), slots, [], None)
+    assert state._replay_start.copy_count == 4
+
+    # 9. With the replay optimization gated off (trim_threshold is None) no
+    #    PIECEWISE step can break out, so there is nothing to upload.
+    state.decoder_replay_state.layers.trim_threshold = None
+    state.prepare_attn(batch, CUDAGraphMode.PIECEWISE, (), slots, [], None)
+    assert state._replay_start.copy_count == 4
+
+    # 10. Hit -> miss -> hit again: after the miss cleared the device buffer,
+    #     the next prefix-cache replay carries its own replay_start.
+    state.decoder_replay_state.layers.trim_threshold = 8
+    state._replay_start_np[0] = 7
+    state.prepare_attn(replay_batch, CUDAGraphMode.PIECEWISE, (), slots, [], None)
+    assert state._replay_start.copy_count == 5
+    expected = torch.tensor([7], dtype=torch.int32)
     torch.testing.assert_close(state.decoder_replay_state.calls[-1][0], expected)
