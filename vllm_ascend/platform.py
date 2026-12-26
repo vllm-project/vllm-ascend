@@ -42,6 +42,7 @@ from vllm_ascend.device.hardware_profile import (
     DeviceAdaptorFamily,
     HardwareCapability,
     QuantizationBackendFamily,
+    WeightFormat,
     get_current_hardware_profile,
 )
 from vllm_ascend.feature_validation import (
@@ -122,9 +123,16 @@ class NPUPlatform(Platform):
         FP8_METHOD,
         "deepseek_v4_fp8",
         "inkling2",
+        "mxfp4",
         "modelopt_mxfp8",
         "mxfp8",
     ]
+
+    @classmethod
+    def verify_quantization(cls, quant: str) -> None:
+        super().verify_quantization(quant)
+        if quant == "mxfp4" and not get_current_hardware_profile().supports_weight_format(WeightFormat.MXFP4):
+            raise ValueError("Native mxfp4 quantization requires an Ascend device with MXFP4 weight support.")
 
     @classmethod
     def supports_eplb(cls) -> bool:
@@ -444,6 +452,7 @@ class NPUPlatform(Platform):
                 AscendFp8Config,
                 AscendModelOptMxFp8Config,
                 AscendModelSlimConfig,
+                AscendMxfp4Config,
             )
         else:
             from vllm_ascend._310p.quantization import AscendModelSlimConfig310  # noqa: F401

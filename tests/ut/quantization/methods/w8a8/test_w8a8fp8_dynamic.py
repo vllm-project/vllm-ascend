@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import torch
@@ -8,15 +9,27 @@ from tests.ut.quantization.conftest_quantization import (
     create_mock_vllm_config,
 )
 from vllm_ascend.ascend_forward_context import MoECommType
+from vllm_ascend.ops.fused_moe.shared_experts import AscendSharedExperts, SharedExpertMLPPath
 from vllm_ascend.quantization.methods.w8a8.w8a8fp8_dynamic import (
     AscendW8A8FP8DynamicFusedMoEMethod,
     AscendW8A8FP8DynamicLinearMethod,
 )
+from vllm_ascend.quantization.quant_type import QuantType
 
 
 class TestAscendW8A8FP8DynamicLinearMethod(TestBase):
     def setUp(self):
         self.method = AscendW8A8FP8DynamicLinearMethod()
+
+    def test_fp8_shared_linears_with_mxfp4_routed_experts(self):
+        linear = SimpleNamespace(weight_scale=torch.ones(1), quant_method=SimpleNamespace(quant_method=self.method))
+        shared = AscendSharedExperts.__new__(AscendSharedExperts)
+        shared.layer = SimpleNamespace(gate_up_proj=linear, down_proj=linear)
+        shared.quant_type = QuantType.W4A8MXFP
+        shared.enable_block_fp8_swiglu_mx = False
+        shared.lora_context = None
+        self.assertIs(shared._select_mlp_path(), SharedExpertMLPPath.LINEAR_WRAPPER)
+        self.assertIs(shared.quant_type, QuantType.W4A8MXFP)
 
     def test_act_quant_type(self):
         self.assertEqual(self.method.act_quant_type, torch.float8_e4m3fn)
@@ -59,8 +72,6 @@ class TestAscendW8A8FP8FusedMoEMethod(TestBase):
             self.quant_method = AscendW8A8FP8DynamicFusedMoEMethod()
 
     def test_quant_type_is_w8a8fp8(self):
-        from vllm_ascend.quantization.quant_type import QuantType
-
         self.assertEqual(self.quant_method.quant_type, QuantType.W8A8FP)
 
     def test_get_weight_dtype_is_float8_e4m3fn(self):
