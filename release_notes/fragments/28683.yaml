@@ -1,0 +1,15 @@
+pr: 28683
+entries:
+  - category: bugfix
+    text: >-
+      Step-5-Preview now honors `finegrained_tp_config.embedding_tensor_parallel_size`
+      for target and MTP input embeddings. Previously, data-parallel workers kept
+      duplicate copies of each tensor-parallel shard even when embedding sharding
+      was requested.
+  - category: breaking
+    text: >-
+      Step5 models with `tie_word_embeddings=true` now fail at startup if the
+      embedding and LM head use different shard counts. Previously, such a
+      configuration could return incorrect token scores. Set
+      `finegrained_tp_config.embedding_tensor_parallel_size` and
+      `finegrained_tp_config.lmhead_tensor_parallel_size` to the same value.
