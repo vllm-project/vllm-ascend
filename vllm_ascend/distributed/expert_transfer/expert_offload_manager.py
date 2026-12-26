@@ -16,10 +16,12 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
+from .decode_groups import MAX_LIST_EXPERTS, plan_borrow, plan_eager_split
 from .expert_offload_config import validate_expert_offload_layer
 from .expert_offload_utils import ExpertMapBuffer, ExpertWeightView, PreparedExpertTensor
 from .expert_weight_transfer import TorchExpertTransfer
 from .lrc_policy import LRCExpertCachePolicy
+from .prefill_borrow import BorrowWeights, prepare_borrow_weights
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.expert_transfer.dspark_expert_pool import DSparkExpertPool
@@ -189,6 +191,7 @@ class LayerOffloadBinding:
         self.num_slots = expert_offload_config.num_device_experts
         self.top_k = layer.top_k
         self.device = torch.device(layer.moe_config.device)
+        self.borrow_weights: BorrowWeights | None = None
         self.adapter = MXFPExpertAdapter(layer, quant_scheme)
         self.host_store = HostExpertStore(layer, self.adapter.tensor_names)
         self.slot_to_expert: tuple[int, ...]
@@ -244,7 +247,7 @@ class LayerOffloadBinding:
             getattr(layer, name).data = tensor
         self.slot_to_expert = tuple(range(self.num_slots))
 
-    def prepare(self, layer, topk_ids, topk_weights=None):
+    def prepare(self, layer, topk_ids, topk_weights=None, *, allow_split=False):
         # Loading attaches the manager and creates the map before any forward.
         manager = cast(ExpertOffloadManager, self.manager)
         mapping = cast(ExpertMapBuffer, self.mapping)
@@ -263,35 +266,49 @@ class LayerOffloadBinding:
                 manager.get_comm(self, layer.moe_config, self.num_slots),
             )
         if not manager.has_prefill:
-            # Only resident selection needs routes on the CPU; prefill loads all experts.
-            ids_cpu = topk_ids.detach().to(device="cpu", dtype=torch.long)
-            selected_expert_ids = set(ids_cpu.reshape(-1).tolist())
-            observed = None
+            pool_hit = allow_split and self in manager.full_pool.owners
             num_tokens = manager.num_observed_tokens
+            observed = None
+            if num_tokens or not pool_hit:
+                ids_cpu = topk_ids.detach().to(device="cpu", dtype=torch.long)
+                rows = ids_cpu.tolist()
             if num_tokens:
-                scores_cpu = None
+                scores = None
                 if self.lrc.router_weight:
                     if topk_weights is None:
                         raise ValueError("LRC router hotness requires topk_weights")
-                    scores_cpu = topk_weights.detach().to(device="cpu", dtype=torch.float32)
-                observed = self.lrc.observe(
-                    0,
-                    ids_cpu[:num_tokens].tolist(),
-                    None if scores_cpu is None else scores_cpu[:num_tokens].tolist(),
-                )
-            if len(selected_expert_ids) <= self.num_slots:
-                # The blocking route D2H above also fences the previous use of this host map.
-                slot_to_expert, expert_loads = self.plan_expert_loads(selected_expert_ids)
-                previous_residents = self.slot_to_expert
-                self.load_resident(slot_to_expert, expert_loads)
-                self.record_cache_stats(observed, previous_residents, len(expert_loads))
-                return (
-                    ExpertWeightView(layer, self.resident),
-                    mapping.remap(topk_ids),
-                    topk_weights,
-                    manager.get_comm(self, layer.moe_config, self.num_slots),
-                )
-        # Prefill and decode batches exceeding resident capacity use all experts.
+                    scores = topk_weights[:num_tokens].detach().to(device="cpu", dtype=torch.float32).tolist()
+                observed = self.lrc.observe(0, rows[:num_tokens], scores)
+            if not pool_hit:
+                selected = observed if observed is not None and num_tokens == len(rows) else set().union(*rows)
+                previous = self.slot_to_expert
+                if len(selected) <= self.num_slots:
+                    # Route D2H fences the previous use of the pinned host map.
+                    slots, loads = self.plan_expert_loads(selected)
+                    self.load_resident(slots, loads)
+                    self.record_cache_stats(observed, previous, len(loads))
+                    return (
+                        ExpertWeightView(layer, self.resident),
+                        mapping.remap(topk_ids),
+                        topk_weights,
+                        manager.get_comm(self, layer.moe_config, self.num_slots),
+                    )
+                budget = self.num_experts - self.num_slots
+                # Every nonresident expert must be loaded at least once.
+                if allow_split and len(selected.difference(previous)) < budget:
+                    if (
+                        self.borrow_weights is not None
+                        and num_tokens == len(rows)
+                        and len(selected) <= MAX_LIST_EXPERTS
+                        and not self._uses_dspark_expert_pool
+                        and not manager.graph_streams
+                    ):
+                        return manager.full_pool.borrow(self, layer, selected, topk_ids, topk_weights)
+                    plan = plan_eager_split(rows, previous, self.lrc, budget)
+                    if plan is not None:
+                        self.record_cache_stats(observed, previous, sum(len(t.loads) for t in plan.transfers))
+                        return plan
+        # Even a pool hit must join pending graph callbacks and prefetch streams.
         full_weights, host_loads = manager.full_pool.load_layer(self)
         if not manager.has_prefill:
             self.record_cache_stats(observed, self.slot_to_expert, host_loads, full_pool=True)
@@ -471,8 +488,7 @@ class FullExpertPool:
             self.load_stream.synchronize()
             self.inflight = False
 
-    def load_layer(self, binding) -> tuple[dict[str, torch.Tensor], int]:
-        """Return full weights and the host expert loads submitted for this layer."""
+    def _join_streams(self, binding) -> None:
         if binding.device.type == "npu":
             # Join graph callbacks before reading their resident bytes and slot map.
             if binding.manager.graph_streams and self.graph_residency_pending:
@@ -485,6 +501,31 @@ class FullExpertPool:
                 compute.wait_stream(self.load_stream)
             self.compute_stream = compute
 
+    def borrow(self, binding, layer, selected, ids, weights):
+        """Run one eager MoE with resident slots followed by temporary overflow slots."""
+        self._join_streams(binding)
+        previous = binding.slot_to_expert
+        resident, extra = plan_borrow(previous, selected)
+        comm = binding.manager.get_comm(binding, layer.moe_config, len(selected))
+        borrowed = binding.borrow_weights
+        view = borrowed.view(layer, len(extra))
+        # Invalidate before the first write, including on partial transfer failure.
+        # Both copies, the remap and both GEMMs are ordered on the compute stream.
+        self.owners[0] = None
+        for target, loads in ((self.buffers[0], extra), (binding.resident, resident.loads)):
+            TorchExpertTransfer.copy_experts(
+                binding.adapter, binding.host_store, target, loads, binding.device, stream=self.compute_stream
+            )
+        binding.slot_to_expert = resident.slots
+        binding.mapping.update(resident.slots)
+        # The blocking route D2H fenced the previous use of the pinned scratch map.
+        borrowed.mapping.update(resident.slots + tuple(expert for expert, _ in extra))
+        binding.record_cache_stats(selected, previous, len(resident.loads) + len(extra))
+        return view, borrowed.mapping.remap(ids), weights, comm
+
+    def load_layer(self, binding) -> tuple[dict[str, torch.Tensor], int]:
+        """Return full weights and the host expert loads submitted for this layer."""
+        self._join_streams(binding)
         index = self.bindings.index(binding)
         slot = index % len(self.buffers)
         host_loads = self._load(binding, slot)
@@ -535,7 +576,7 @@ class ExpertOffloadManager:
         self.num_observed_tokens: int = 0
         self.observation_tokens: torch.Tensor | None = None
         self.graph_load_stream: torch.npu.Stream | None = None
-        self.graph_streams = set()
+        self.graph_streams: set = set()
 
     @property
     def has_prefill(self):
@@ -711,6 +752,8 @@ class ExpertOffloadManager:
         for binding in self.bindings.values():
             binding.manager = self
         self.full_pool.allocate(self.bindings.values())
+        # Buffer 1 keeps its full-layer hit while eligible layers reuse the prefix of buffer 0.
+        prepare_borrow_weights(self.full_pool.bindings, self.full_pool.buffers[0])
         device = next(iter(self.bindings.values())).device
         self.observation_tokens = torch.zeros(1, dtype=torch.int32, device=device)
 

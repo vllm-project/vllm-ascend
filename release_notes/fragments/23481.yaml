@@ -1,0 +1,8 @@
+pr: 23481
+entries:
+  - category: performance
+    text: >-
+      On Ascend 950, expert offload can reduce host-to-device weight transfers by
+      splitting eager decode batches into groups that fit the resident expert slots.
+      Eligible W4A8-MXFP layers can reuse prefill storage for overflow experts
+      in a single pass. No configuration changes are required.
