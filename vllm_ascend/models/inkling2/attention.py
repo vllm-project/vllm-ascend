@@ -6,8 +6,12 @@ import math
 import torch
 import torch.nn.functional as F
 from torch import nn
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.distributed import divide, get_tp_group, tensor_model_parallel_all_reduce
+from vllm.forward_context import get_forward_context
 from vllm.ir.ops import rms_norm
+
+from vllm_ascend.device.device_config import is_950
 
 from .sconv import kv_conv
 
@@ -39,7 +43,7 @@ class AscendInkling2Attention(nn.Module):
         self.num_kv_heads = divide(cfg[prefix + "num_key_value_heads"], tp_size)
         self.cache_layers = nn.ModuleList()
 
-    def forward(self, inputs, w, cache, offset, tau):
+    def forward(self, inputs, w, cache, tau):
         cfg, local = self.cfg, self.is_local
         xq, xk, xv = inputs
         prefix = "swa_" if local else ""
@@ -52,25 +56,63 @@ class AscendInkling2Attention(nn.Module):
         q = clip_norm(
             project(xq, "wq_du").reshape(-1, heads, dim), cfg["qk_l2_clip_threshold"], w["attn.q_l2_clip.scale"].float()
         )
-        k = kv_conv(project(xk, "wk_dv"), xk, w, "attn.k_sconv", dim, cache)
+        k = kv_conv(project(xk, "wk_dv"), xk, w, "attn.k_sconv", cache)
         k = clip_norm(k.reshape(-1, kv_heads, dim), cfg["qk_l2_clip_threshold"])
-        v = kv_conv(project(xv, "wv_dv"), xv, w, "attn.v_sconv", dim, cache)
+        v = kv_conv(project(xv, "wv_dv"), xv, w, "attn.v_sconv", cache)
         v = rms_norm(v.float().reshape(-1, kv_heads, dim), None, cfg["rms_norm_eps"]).bfloat16()
         r = clip_norm(
             project(xq, "wr_du").reshape(-1, heads, cfg["d_rel"]),
             cfg["rel_l2_clip_threshold"],
             w["attn.rel_l2_clip.scale"].float(),
         )
-        cache.write_kv(k, v)
-        if "key" in cache:
-            k = torch.cat((cache["key"], k))
-            v = torch.cat((cache["value"], v))
         if not local:
             q = (q.float() * tau[:, None, None]).bfloat16()
             r = (r.float() * tau[:, None, None]).bfloat16()
-        attended = self._attend(q, k, v, r, w["attn.rel_logits_proj.proj"], project(xq, "attn_sink_proj"), offset)
+        projection = w["attn.rel_logits_proj.proj"]
+        sink = project(xq, "attn_sink_proj")
+        attended = torch.empty_like(q, dtype=torch.float32)
+        self._attend_batch(cache.owner, q, k, v, r, projection, sink, attended)
         gated = attended.reshape(len(xq), -1) * project(xq, "gate_attn").float().sigmoid()
         return tensor_model_parallel_all_reduce(project(gated.bfloat16(), "wo_ud"))
+
+    @eager_break_during_capture
+    def _attend_batch(self, owner, q, k, v, r, projection, sink, out):
+        ctx = get_forward_context()
+        batch = ctx.additional_kwargs["inkling2_batch"]
+        if batch is None:
+            out.copy_(self._attend(q, k, v, r, projection, sink, 0))
+            return
+
+        md = ctx.attn_metadata[owner.layer_name]
+        kc, vc = owner.kv_cache
+        head_major = owner.impl.use_bnsd_kv_cache
+        if head_major:
+            kc, vc = kc.transpose(1, 2), vc.transpose(1, 2)
+        # A request can hit a prefix page another request fills in this step.
+        count = md.num_actual_tokens
+        if count and k.device.type == "npu" and k.dtype == torch.bfloat16 and is_950():
+            from vllm_ascend.device.device_op import DeviceOperator
+
+            reshape_and_cache = DeviceOperator.reshape_and_cache
+            reshape_and_cache(
+                k[:count], v[:count], *owner.kv_cache, md.slot_mapping[:count], use_bnsd=head_major
+            )  # type: ignore[call-arg, misc]
+        else:
+            active, blocks, cols = batch.write_indices(md.slot_mapping, kc.shape[1])
+            kc[blocks, cols] = k[active]
+            vc[blocks, cols] = v[active]
+
+        out[count:].zero_()
+        window = owner.sliding_window
+        for rows, offset, read_indices in batch.requests:
+            first = max(0, offset - window + 1) if window is not None else 0
+            keys, values = k[rows], v[rows]
+            if first < offset:
+                blocks, cols = read_indices(md.block_tables, kc.shape[1], first)
+                keys = torch.cat((kc[blocks, cols], keys))
+                values = torch.cat((vc[blocks, cols], values))
+            out[rows].copy_(self._attend(q[rows], keys, values, r[rows], projection, sink[rows], offset))
+            del keys, values
 
     def _attend(self, q, k, v, r, projection, sink, offset):
         tokens, heads, dim = q.shape
@@ -103,3 +145,4 @@ class AscendInkling2Attention(nn.Module):
             result = probs.reshape(kv_heads, -1, right - left) @ values[:, span]
             output[start:stop] = result.view(heads, stop - start, dim).transpose(0, 1)
         return output
+
