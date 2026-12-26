@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from vllm_ascend.ops.tilelang.nova_kv import decode, schedule
+from vllm_ascend.ops.tilelang.nova_kv import _jit, decode, decode_prepare, schedule, transform
 
 
 class _Workspace:
@@ -276,3 +276,65 @@ class TestNovaKVDecode(unittest.TestCase):
         self.assertGreaterEqual(attention.split_tokens * attention.splits, work.max_tokens)
         with self.assertRaisesRegex(ValueError, "context length"):
             decode.NovaKVDecode(2**31, 1, 2, 6, self.device, 1 / 16)
+
+    def test_codec_registration_uses_local_heads_and_actual_cache_strides(self):
+        # Shape-only registration must never execute kernels or allocate device buffers.
+        for heads, groups in ((4, 6), (2, 6), (1, 6), (1, 3)):
+            stride = heads * 132 * 128 + 32
+            codes = torch.empty_strided((8, heads, 64, 128), (stride, 8192, 128, 1), dtype=torch.uint8, device="meta")
+            scales = torch.empty_strided(
+                (8, heads, 2, 128), (stride // 2, 256, 128, 1), dtype=torch.bfloat16, device="meta"
+            )
+            with self.subTest(heads=heads, groups=groups), patch.object(_jit, "_worker") as worker:
+                decode_prepare.register_codec((codes, codes, scales), (1, 2, 32, 33, 64, 65), 1, groups, True)
+                (keys,) = worker.return_value.register_warmup.call_args.args
+                writes = [k for k in keys if k.builder == "build_joint_write"]
+                self.assertEqual({k.specs[0][1][0] for k in writes}, {1, 2, 32, 33, 64})
+                self.assertTrue(all(k.specs[0][1][1] == 2 * heads for k in writes))
+                for key in writes:
+                    self.assertEqual(key.specs[4][2], codes.stride())
+                    self.assertEqual(key.specs[6][2], scales.stride())
+                self.assertIn("build_write", {k.builder for k in keys})
+                self.assertEqual(len(keys), len(set(keys)))
+                worker.return_value.kernel.assert_not_called()
+                self.assertIsNone(_jit._plan.get())
+
+    def test_codec_reuses_lazy_kernel_after_warmup(self):
+        # The runtime key omits warmup tensor specs but must reuse the same factory result.
+        with patch.object(_jit, "_worker") as worker:
+            decode_prepare.register_codec(self.views, (4,), 4, 6, False)
+            (keys,) = worker.return_value.register_warmup.call_args.args
+        key = next(k for k in keys if k.builder == "build_bounds")
+        factory = Mock()
+        module = f"{_jit.__package__}.kernels.causal_bounds"
+        with patch.dict(sys.modules, {module: SimpleNamespace(build_bounds=factory)}):
+            jit = _jit._CodecJit()
+            self.assertIs(jit.kernel(key), factory.return_value)
+            runtime_key = _jit._Key(key.module, key.builder, key.options)
+            self.assertIs(jit.kernel(runtime_key), factory.return_value)
+        factory.assert_called_once_with(*key.options)
+
+    def test_invariant_projection_keeps_the_same_reduction_tree(self):
+        weight = torch.empty((1, 256, 256), device="meta")
+        with (
+            patch.object(transform, "envs", SimpleNamespace(VLLM_BATCH_INVARIANT=True)),
+            patch.object(transform, "launch") as launch,
+        ):
+            for rows in (127, 128, 129):
+                transform.transform(torch.empty((rows, 1, 256), device="meta"), weight)
+            self.assertEqual([c.args[1] for c in launch.call_args_list], ["build_kv"] * 3)
+
+    def test_capture_codec_and_worker_scratch_are_isolated(self):
+        with patch.object(_jit, "current_workspace_manager", return_value=self.workspace):
+            decode_prepare.reserve_codec(self.device, 2, 65)
+            buffers = _jit._scratch(self.device)
+            self.assertEqual(buffers["pair_codes", torch.uint8].numel(), 64 * 4 * 64)
+            self.assertEqual(buffers["pair_rms", torch.float32].numel(), 64 * 4)
+            self.assertEqual(buffers["pair_projection", torch.float32].numel(), 64 * 4 * 256)
+        with patch.object(_jit, "_worker") as worker:
+            decode_prepare.register_codec(self.views, (4, 12), 4, 6, False)
+            (keys,) = worker.return_value.register_warmup.call_args.args
+            self.assertNotIn("build_joint_write", {k.builder for k in keys})
+            bounds = [k for k in keys if k.builder == "build_bounds"]
+            self.assertEqual({(k.specs[1][1][0], k.options[0]) for k in bounds}, {(4, 4), (12, 4)})
+            self.assertEqual({k.specs[0][0] for k in bounds}, {torch.int32, torch.int64})
