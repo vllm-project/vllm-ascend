@@ -347,6 +347,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     # The cache planner sizes the physical pages shared by KDA and MLA.
     use_contiguous_conv_indices = True
     use_shared_conv_output = True
+    _reuse_norm_output = False
 
     tp_size: int
     head_dim: int
@@ -562,6 +563,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         self._conv_state_dim_first = is_conv_state_dim_first()
         # Only piecewise capture needs a stable output address across the eager break.
         self._needs_output_buffer = compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
+        self._reuse_norm_output = not self._needs_output_buffer and bool(getattr(self.o_norm, "supports_out", False))
 
     @torch.inference_mode()
     def process_weights_after_loading(self, act_dtype: torch.dtype | None = None) -> None:
@@ -630,7 +632,11 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
 
         self._forward_core(qkv, g1, beta, core_attn_out)
 
-        output = self.o_norm(core_attn_out, g2)
+        # The core buffer is private and each gated norm row reads only its own input.
+        if self._reuse_norm_output and not torch.compiler.is_compiling() and not torch.is_grad_enabled():
+            output = self.o_norm(core_attn_out, g2, out=core_attn_out)
+        else:
+            output = self.o_norm(core_attn_out, g2)
         output = output.reshape(output.size(1), -1)
         return self.o_proj(output)[0]
 

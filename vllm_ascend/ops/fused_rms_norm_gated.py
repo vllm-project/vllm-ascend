@@ -22,19 +22,23 @@ class AscendFusedRMSNormGated(FusedRMSNormGated):
     """Use Ascend's fused kernel at the upstream FLA CustomOp boundary."""
 
     supports_token_indices: bool = False
+    supports_out: bool = False
 
     def dispatch_forward(self, compile_native: bool):
         # CustomOp selects its implementation once during initialization. Record
-        # the indexed-output contract through that hook, without inspecting its
-        # private dispatch storage. Native and other backends cannot select rows.
+        # the indexed- and direct-output contracts through that hook, without
+        # inspecting its private dispatch storage.
         forward = super().dispatch_forward(compile_native=compile_native)
+        use_oot = forward == self.forward_oot and type(self).forward is AscendFusedRMSNormGated.forward
         self.supports_token_indices = forward == self.forward_oot
+        self.supports_out = use_oot
         return forward
 
     def forward_oot(self, x, g, residual=None, prenorm=False, residual_in_fp32=False, out=None, *, token_indices=None):
-        """Keep FLA's positional arguments and add indexed output for PCP.
+        """Keep FLA's positional arguments and add direct/indexed output.
 
-        Callers must check supports_token_indices before passing token_indices.
+        Callers must check supports_out or supports_token_indices before passing
+        out or token_indices.
         """
         # TODO(https://github.com/vllm-project/vllm/issues/75821): Once the
         # minimum supported vLLM version provides indexed output for both

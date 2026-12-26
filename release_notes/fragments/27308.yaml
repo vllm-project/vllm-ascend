@@ -1,0 +1,7 @@
+pr: 27308
+entries:
+  - category: performance
+    text: >-
+      GLM-5.3-Flash uses less temporary NPU memory in regular tensor-parallel
+      inference on Ascend. For a 35,840-token BF16 prefill with TP8, the gated
+      normalization step saves 70 MiB per rank on A2.
