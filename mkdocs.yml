@@ -285,6 +285,7 @@ nav:
             - tutorials/models/Mixtral-8x7B-Instruct-v0.1.md
             - tutorials/models/Cohere-Transcribe.md
             - tutorials/models/InternVL3.5.md
+            - tutorials/models/InternLM2-20B-Chat.md
             - tutorials/models/Dots3-Note.md
     - Feature Tutorials:
         - tutorials/features/index.md
