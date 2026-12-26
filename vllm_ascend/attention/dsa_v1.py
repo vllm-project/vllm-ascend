@@ -2076,10 +2076,7 @@ class AscendDSAIndexerMetadataBuilder(AscendDSAAttentionMetadataBuilder):
         # Buffer capacity is pre-calculated from the device core count in __init__;
         # only the actual metadata words returned by the operator are copied here.
         metadata_size = qli_metadata.numel()
-        if metadata_size > self.qli_metadata_buffer.numel():
-            raise ValueError(
-                f"QLI metadata size {metadata_size} exceeds buffer capacity {self.qli_metadata_buffer.numel()}."
-            )
+
         self.qli_metadata_buffer[:metadata_size].copy_(qli_metadata)
         if use_specialized_metadata:
             metadata_cache["qli_output"] = (self.qli_metadata_buffer, qli_seqused_k, qli_cmp_residual_k)
