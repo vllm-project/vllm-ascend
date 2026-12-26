@@ -151,8 +151,9 @@ Choose at most one pool, with `cpu_offload=true`:
   the existing node-local DP/PCP sharing topology. Advanced owner-client options
   (`capacity`, `library_path`, `listen_port`, `local_comm_res`) remain
   available. Optional `timeout_seconds` controls the owner control-socket
-  connection and RPC timeout. When omitted, existing A2/A5 (120 seconds) and
-  A3 (30 seconds) defaults are preserved. It is not a pool readiness deadline.
+  connection and RPC timeout. The default is 120 seconds for A2/A5 network
+  endpoints and 30 seconds for A3 or an A5 Unix socket. Pool readiness has
+  a separate deadline.
 
 ```bash
 # Local Host UVA, without a shared pool:
@@ -525,9 +526,19 @@ python -m vllm_ascend.shared_engram --backend a5 \
     --model /path/to/checkpoint --endpoint /run/engram/run-01/owner.sock
 ```
 
-Wait for `POOL_READY`. Start each service with distinct devices and service
-ports, using the same single socket path. Merge the following configuration
-into the existing `--additional-config` object.
+Wait for `POOL_READY` before starting either service. From another shell,
+run `wait` and check its exit code. It waits up to 3600 seconds by default.
+For slower storage, use a positive `--wait-timeout` in seconds on this command.
+
+```bash
+python -m vllm_ascend.shared_engram --backend a5 wait \
+    --endpoint /run/engram/run-01/owner.sock --model /path/to/checkpoint --wait-timeout 5400
+```
+
+A timeout leaves the owner running. Check the owner process and its logs
+before retrying `wait` on the same socket. Use distinct devices and service
+ports for each service. Merge the following configuration into each
+service's existing `--additional-config` object.
 
 ```bash
 vllm serve /path/to/checkpoint --data-parallel-size 4 --shutdown-timeout 120 \
@@ -536,9 +547,11 @@ vllm serve /path/to/checkpoint --data-parallel-size 4 --shutdown-timeout 120 \
 
 The owner holds `owner.sock.lock` throughout its lifetime and publishes
 `owner.sock.ready` once. The two services pin its generation
-and independently verify the checkpoint fingerprint before attaching. The
-default attach wait is 1800 seconds. Optional `standalone_pool.timeout_seconds`
-sets the control socket timeout, independently of the attach wait.
+and independently verify the checkpoint fingerprint before attaching.
+Workers allow 3600 seconds for the ready record and 1800 seconds to attach
+each layer. The CLI flag only changes the `wait` command. The optional
+`standalone_pool.timeout_seconds` sets the worker's control socket timeout.
+The engine startup and client request timeouts are independent.
 If the owner exits after taking the lock, waiting clients stop retrying and
 report the recorded error when available. Monitor the owner process as well
 to catch failures before it takes the lock. Keep both files in place.
@@ -547,7 +560,7 @@ restarting the owner.
 
 Before copying the tables, the owner checks that they fit within 90% of
 available host memory and any visible cgroup memory headroom.
-Use `wait` to retry during owner startup and `status` to inspect lease counts.
+Use `status` to inspect lease counts.
 The `status` and `drain` commands do not retry connection failures.
 Stop all consumers before draining. The drain command uses the original ready
 record and verifies the specified checkpoint.

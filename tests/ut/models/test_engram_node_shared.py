@@ -54,7 +54,8 @@ def test_consumers_and_drain_pin_the_published_owner(tmp_path, monkeypatch):
     shared._publish_ready(endpoint, GENERATION, "fp")
     with pytest.raises(FileExistsError):
         shared._publish_ready(endpoint, "replacement", "fp")
-    assert shared.resolve_node_table(endpoint, "fp")["generation"] == GENERATION
+    config = shared.resolve_node_table(endpoint, "fp", timeout=180)
+    assert config["generation"] == GENERATION and config["timeout"] == 180
     with pytest.raises(ValueError, match="checkpoint mismatch"):
         shared.resolve_node_table(endpoint, "other")
 
@@ -69,12 +70,26 @@ def test_consumers_and_drain_pin_the_published_owner(tmp_path, monkeypatch):
 def test_only_wait_retries_owner_startup(tmp_path, monkeypatch, capsys):
     ready = dict(generation=GENERATION, fingerprint="fp", ok=True, state="ready")
     monkeypatch.setattr(shared, "_read_ready", lambda _: ready)
-    monkeypatch.setattr(shared, "request", Mock(side_effect=[FileNotFoundError(), dict(ready, state="loading"), ready]))
-    monkeypatch.setattr(shared.time, "sleep", lambda _: None)
+    loading = dict(ready, state="loading")
+    monkeypatch.setattr(shared, "request", Mock(side_effect=[FileNotFoundError(), loading, ready]))
+    # A cold 189 GiB table can still be loading after 39 minutes on A5.
+    clock = Mock(spec=time)
+    clock.monotonic.side_effect = lambda: 39 * 60 if clock.sleep.called else 0
+    monkeypatch.setattr(shared, "time", clock)
     run_cli("wait", "--endpoint", "/run/owner.sock")
     assert json.loads(capsys.readouterr().out)["state"] == "ready"
 
-    monkeypatch.setattr(shared.time, "sleep", lambda _: pytest.fail("unexpected retry"))
+    clock.reset_mock()
+    with patch.object(shared, "_read_ready", side_effect=[FileNotFoundError(), FileNotFoundError(), ready]):
+        config = shared.resolve_node_table("/run/owner.sock", "fp")
+    assert config["generation"] == GENERATION and config["timeout"] == 1800
+
+    clock.reset_mock()
+    monkeypatch.setattr(shared, "request", Mock(side_effect=[loading, ready]))
+    with pytest.raises(TimeoutError, match="waiting for Engram owner"):
+        run_cli("wait", "--endpoint", "/run/owner.sock", "--wait-timeout", "60")
+
+    clock.sleep.side_effect = AssertionError("unexpected retry")
     monkeypatch.setattr(shared, "request", lambda *_: ready)
     with pytest.raises(FileNotFoundError, match="config.json"):
         run_cli("wait", "--endpoint", "/run/owner.sock", "--model", str(tmp_path))
@@ -97,7 +112,7 @@ def test_owner_checks_parent_cgroup_before_copy(checkpoint, monkeypatch):
     monkeypatch.setattr(shared, "_load_sealed_memfd", lambda _: pytest.fail("allocated before preflight"))
     owner.load()
     assert owner.state == "failed"
-    assert "MemoryError" in owner.error and "20 bytes" in owner.error
+    assert owner.error and "MemoryError" in owner.error and "20 bytes" in owner.error
 
 
 def test_failed_scale_load_closes_codes_without_publishing(checkpoint, monkeypatch):
@@ -107,7 +122,7 @@ def test_failed_scale_load_closes_codes_without_publishing(checkpoint, monkeypat
     codes = os.open(os.devnull, os.O_RDONLY)
     monkeypatch.setattr(shared, "_load_sealed_memfd", Mock(side_effect=[codes, OSError("scale load failed")]))
     owner.load()
-    assert owner.state == "failed" and "scale load failed" in owner.error
+    assert owner.state == "failed" and owner.error and "scale load failed" in owner.error
     assert not owner.handles and not (checkpoint / "owner.sock.ready").exists()
     with pytest.raises(OSError):
         os.fstat(codes)
@@ -128,15 +143,14 @@ def test_waiters_see_startup_failure_after_owner_exits(checkpoint, monkeypatch):
 
 
 @pytest.fixture
-def ready_owner(checkpoint, capsys, monkeypatch):
-    monkeypatch.setattr(shared, "ATTACH_TIMEOUT", PROCESS_TIMEOUT)
+def ready_owner(checkpoint, capsys):
     endpoint = str(checkpoint / "owner.sock")
     with subprocess.Popen(
         [*CLI, "--model", str(checkpoint), "--endpoint", endpoint],
         stdout=subprocess.DEVNULL,
     ) as owner:
         try:
-            run_cli("wait", "--endpoint", endpoint)
+            run_cli("wait", "--endpoint", endpoint, "--wait-timeout", str(PROCESS_TIMEOUT))
             yield owner, json.loads(capsys.readouterr().out)
         finally:
             if owner.poll() is None:

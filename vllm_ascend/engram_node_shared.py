@@ -27,6 +27,8 @@ from typing import NamedTuple
 
 PROTOCOL_VERSION = 2
 MAX_SOCKET_PATH_BYTES = 107  # Linux sockaddr_un.sun_path includes a terminating NUL.
+# Copying a cold 189 GiB table can take about 40 minutes before any worker attaches.
+OWNER_READY_TIMEOUT = 3600
 ATTACH_TIMEOUT = 1800
 RPC_TIMEOUT = 30
 # Linux UAPI value on Ascend host architectures, including older Python builds.
@@ -83,10 +85,10 @@ def _check_owner_alive(endpoint: str) -> None:
     raise RuntimeError(f"Engram owner exited: {error or 'check the owner logs'}")
 
 
-def resolve_node_table(endpoint: str, fingerprint: str, *, rpc_timeout=None, timeout=ATTACH_TIMEOUT) -> dict:
+def resolve_node_table(endpoint: str, fingerprint: str, *, rpc_timeout=None, timeout=None) -> dict:
     """Pin the deployment identity before any layer connects, even if the socket is replaced."""
     validate_endpoint(endpoint)
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + (OWNER_READY_TIMEOUT if timeout is None else timeout)
     while True:
         try:
             record = _read_ready(endpoint)
@@ -102,7 +104,7 @@ def resolve_node_table(endpoint: str, fingerprint: str, *, rpc_timeout=None, tim
         endpoint=endpoint,
         generation=record["generation"],
         fingerprint=fingerprint,
-        timeout=timeout,
+        timeout=ATTACH_TIMEOUT if timeout is None else timeout,
         rpc_timeout=RPC_TIMEOUT if rpc_timeout is None else rpc_timeout,
     )
 
@@ -179,9 +181,18 @@ def checkpoint_layout(model_path):
     }
 
 
-def _recv_exact(connection, size):
+def _remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Timed out waiting for Engram owner")
+    return remaining
+
+
+def _recv_exact(connection, size, *, deadline=None):
     data = bytearray()
     while len(data) < size:
+        if deadline is not None:
+            connection.settimeout(_remaining(deadline))
         part = connection.recv(size - len(data))
         if not part:
             raise EOFError("Engram control connection closed")
@@ -196,19 +207,22 @@ def _send_json(connection, message):
     connection.sendall(struct.pack("!I", len(data)) + data)
 
 
-def _recv_json(connection, *, prefix=b""):
-    size = struct.unpack("!I", prefix + _recv_exact(connection, 4 - len(prefix)))[0]
+def _recv_json(connection, *, prefix=b"", deadline=None):
+    size = struct.unpack("!I", prefix + _recv_exact(connection, 4 - len(prefix), deadline=deadline))[0]
     if size > MAX_MESSAGE_BYTES:
         raise ValueError("Engram control message too large")
-    return json.loads(_recv_exact(connection, size))
+    return json.loads(_recv_exact(connection, size, deadline=deadline))
 
 
 def request(endpoint, message, timeout=RPC_TIMEOUT):
+    # A fragmented reply must not restart the timeout on each recv.
+    deadline = time.monotonic() + timeout
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         connection.settimeout(timeout)
         connection.connect(endpoint)
+        connection.settimeout(_remaining(deadline))
         _send_json(connection, message)
-        return _recv_json(connection)
+        return _recv_json(connection, deadline=deadline)
 
 
 def _close_fds(fds):
@@ -623,8 +637,16 @@ def run_cli(argv=None):
     parser.add_argument("--endpoint", required=True)
     parser.add_argument("--generation")
     parser.add_argument("--model")
+    parser.add_argument(
+        "--wait-timeout",
+        type=int,
+        metavar="SECONDS",
+        help=f"Owner startup limit for wait (default: {OWNER_READY_TIMEOUT})",
+    )
     args = parser.parse_args(argv)
     validate_endpoint(args.endpoint)
+    if args.wait_timeout is not None and (args.operation != "wait" or args.wait_timeout <= 0):
+        parser.error("--wait-timeout requires the wait operation and a positive number of seconds")
     if args.generation == "" or args.model == "":
         parser.error("supply nonempty values for --generation and --model")
     if args.operation == "serve":
@@ -634,24 +656,30 @@ def run_cli(argv=None):
             parser.error("the local owner generates its own generation")
         NodeTableOwner.serve(args.endpoint, args.model)
         return
+    wait = args.operation == "wait"
+    wait_timeout = args.wait_timeout or OWNER_READY_TIMEOUT
+    deadline = time.monotonic() + wait_timeout
+    fingerprint = checkpoint_layout(args.model)["fingerprint"] if args.model else None
     message = {"op": "status"}
     if args.operation == "drain":
         record = _read_ready(args.endpoint)
         if args.generation and args.generation != record["generation"]:
             raise RuntimeError("Engram generation mismatch")
-        if args.model and checkpoint_layout(args.model)["fingerprint"] != record["fingerprint"]:
+        if fingerprint and fingerprint != record["fingerprint"]:
             raise RuntimeError("Engram checkpoint mismatch")
         message = {
             "op": "drain_if_matches",
             "generation": record["generation"],
             "fingerprint": record["fingerprint"],
         }
-    deadline = time.monotonic() + ATTACH_TIMEOUT
     while True:
         try:
-            result = request(args.endpoint, message)
+            if wait:
+                result = request(args.endpoint, message, min(RPC_TIMEOUT, _remaining(deadline)))
+            else:
+                result = request(args.endpoint, message)
         except (TimeoutError, FileNotFoundError, ConnectionRefusedError):
-            if args.operation != "wait":
+            if not wait:
                 raise
             _check_owner_alive(args.endpoint)
         else:
@@ -659,26 +687,22 @@ def run_cli(argv=None):
                 raise RuntimeError(result["error"])
             if args.generation and result["generation"] != args.generation:
                 raise ValueError("Engram generation mismatch")
-            if (
-                args.model
-                and args.operation != "drain"
-                and result["fingerprint"] != checkpoint_layout(args.model)["fingerprint"]
-            ):
+            if fingerprint and args.operation != "drain" and result["fingerprint"] != fingerprint:
                 raise ValueError("Engram checkpoint mismatch")
-            if args.operation == "wait" and result["state"] == "ready":
+            if wait and result["state"] == "ready":
                 record = _read_ready(args.endpoint)
                 if any(record[key] != result[key] for key in ("generation", "fingerprint")):
                     raise ValueError("Engram owner does not match its ready record")
-            if args.operation != "wait" or result["state"] == "ready":
+                _remaining(deadline)
+            if not wait or result["state"] == "ready":
                 print(json.dumps(result, indent=2), flush=True)
                 if not result["ok"]:
                     raise RuntimeError(result["error"])
                 return
-            if result["state"] not in ("loading", "ready"):
+            if result["state"] != "loading":
                 raise RuntimeError(f"Engram owner unavailable: {result}")
-        if time.monotonic() >= deadline:
-            raise TimeoutError("Timed out waiting for Engram owner")
-        time.sleep(0.5)
+        # A half-second poll interval can miss most of a short explicit wait.
+        time.sleep(min(0.5, wait_timeout / 10, _remaining(deadline)))
 
 
 if __name__ == "__main__":
