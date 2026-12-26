@@ -825,7 +825,11 @@ presets:
       Use NPUs 0-3 for Prefill (`TP2 x DP2`, HTTP ports `28088, 28089`) and
       NPUs 4-7 for Decode (`TP2 x DP2`, HTTP ports `28092, 28093`).
 
-      1. Check that `/etc/hccl_rootinfo.json`, `/etc/hixlep` and `/lib/route.conf` exist on the host. The generated 950DT W4A8C8-MXFP command mounts them, maps `/dev/ummu` and `/dev/uburma`, and sets `--shm-size=500g`. Start the container and prepare Mooncake.
+      1. Check that `/etc/hccl_rootinfo.json` is a file and `/etc/hixlep` is a directory on the host.
+         The generated 950DT W4A8C8-MXFP command mounts both, maps `/dev/ummu` and `/dev/uburma`, and sets `--shm-size=500g`.
+         It also includes `-v /lib/route.conf:/lib/route.conf:ro` by default. For automatic UB, remove this mount on CANN 9.2.0 or later.
+         On CANN 9.1.0 or 9.1.1, keep it only if you explicitly enable Host UB (`ub_ctp:host`) and the driver cannot provide routing information through procfs.
+         If you keep the mount, verify that `/lib/route.conf` is a regular file on the host. Start the container and prepare Mooncake.
       2. Initialize CANN, AscendNPU IR, and ATB in each serving shell, unset proxy variables, and prepend the Mooncake library path:
 
          ```bash
