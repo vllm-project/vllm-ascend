@@ -44,15 +44,22 @@ def test_execute_uses_group_local_peer_ranks(communicator, monkeypatch):
     )
     p2p_op = MagicMock(side_effect=lambda *args, **kwargs: (args, kwargs))
     monkeypatch.setattr("vllm_ascend.distributed.eplb.eplb_communicator.P2POp", p2p_op)
+    stream = MagicMock()
+    communicator.set_stream(stream)
+
+    def start_p2p(_ops):
+        stream.record_event.return_value.synchronize.assert_called_once_with()
+        return []
+
     monkeypatch.setattr(
         "vllm_ascend.distributed.eplb.eplb_communicator.batch_isend_irecv",
-        lambda _ops: [],
+        start_p2p,
     )
-    current_stream = MagicMock()
-    monkeypatch.setattr(torch.accelerator, "current_stream", lambda: current_stream)
 
     communicator.execute()
 
+    stream.record_event.assert_called_once_with()
+    stream.synchronize.assert_not_called()
     assert p2p_op.call_args_list == [
         call(torch.distributed.isend, staging_tensors[0], group=communicator._cpu_group, group_peer=1),
         call(torch.distributed.irecv, staging_tensors[1], group=communicator._cpu_group, group_peer=0),
@@ -92,7 +99,9 @@ def test_execute_uses_current_device_stream_when_stream_is_unset(communicator, m
 
     communicator.execute()
 
-    current_stream.synchronize.assert_called_once_with()
+    current_stream.record_event.assert_called_once_with()
+    current_stream.record_event.return_value.synchronize.assert_called_once_with()
+    current_stream.synchronize.assert_not_called()
 
 
 @pytest.mark.parametrize(
