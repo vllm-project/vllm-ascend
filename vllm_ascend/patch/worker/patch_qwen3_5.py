@@ -487,6 +487,10 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
     @wraps(_GDN_ORIGINAL_INIT)
     def _gdn_init_with_packed_weight(self, *args, **kwargs):
         _GDN_ORIGINAL_INIT(self, *args, **kwargs)
+        if not hasattr(self, "use_packed_gdn"):
+            self.use_packed_gdn = getattr(self.out_proj, "pcp_group", None) is None and not (
+                getattr(self, "disable_tp_for_ba_proj", False) and self.tp_size > 1
+            )
         self.use_gdn_recoverssm = _uses_gdn_recoverssm(self.vllm_config)
         if self.use_gdn_recoverssm:
             self.use_replayssm = False
