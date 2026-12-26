@@ -4,6 +4,7 @@
 import importlib
 import inspect
 import sys
+from contextlib import nullcontext
 from types import MethodType, ModuleType, SimpleNamespace
 from unittest.mock import ANY, MagicMock, Mock, call
 
@@ -233,6 +234,7 @@ def test_shutdown_weight_transfer_engine_releases_trainer_connection(configured)
     # Keep the engine in a local so the optional type narrows for mypy.
     engine = Mock() if configured else None
     worker = object.__new__(NPUWorker)
+    worker._staging_future = None
     worker._weight_update_active = False
     worker.weight_transfer_engine = engine
 
@@ -486,7 +488,7 @@ def xlite_worker_module(monkeypatch):
     previous_module = sys.modules.get(name)
     previous_attribute = getattr(package, "xlite_worker", None)
     runner_module = ModuleType("vllm_ascend.xlite.xlite_model_runner")
-    runner_module.XliteModelRunnerV2 = Mock(__name__="XliteModelRunnerV2")  # type: ignore[attr-defined]
+    runner_module.XliteModelRunner = Mock(__name__="XliteModelRunner")  # type: ignore[attr-defined]
     with monkeypatch.context() as scoped:
         scoped.setitem(sys.modules, runner_module.__name__, runner_module)
         try:
@@ -527,8 +529,8 @@ def test_init_device_selects_runner_and_orders_registration(
         # Runner selection is the hook's job; the init_device skeleton stays inherited.
         assert "init_device" not in vars(xlite_worker.XliteWorker)
         assert "_make_model_runner" in vars(xlite_worker.XliteWorker)
-        factory = Mock(return_value=runner, __name__="XliteModelRunnerV2")
-        monkeypatch.setattr(xlite_worker, "XliteModelRunnerV2", factory)
+        factory = Mock(return_value=runner, __name__="XliteModelRunner")
+        monkeypatch.setattr(xlite_worker, "XliteModelRunner", factory)
     else:
         factory = Mock(return_value=runner, __name__="NPUModelRunner")
         runner_module = ModuleType("vllm_ascend.worker.v2.model_runner")
@@ -562,3 +564,67 @@ def test_init_device_selects_runner_and_orders_registration(
     assert worker.model_runner is runner
     if xlite:
         assert worker.xlite_runner is runner
+
+
+@pytest.mark.parametrize(
+    ("enable_sleep_mode", "connector_pool"),
+    [
+        pytest.param(False, nullcontext(), id="connector-pool"),
+        pytest.param(True, None, id="camem-fallback"),
+    ],
+)
+def test_initialize_from_config_selects_kv_pool(worker_constructor, monkeypatch, enable_sleep_mode, connector_pool):
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.worker import gpu_worker
+
+    worker = construct_worker(worker_constructor)
+    worker.model_config.enable_sleep_mode = enable_sleep_mode
+    worker.cache_config.enable_extensible_kv_cache = False
+    worker.vllm_config.kv_transfer_config = SimpleNamespace(
+        kv_connector="ExampleConnector", kv_connector_extra_config={}
+    )
+    worker.model_runner = Mock(speculator=None)
+    connector = Mock()
+    connector.get_mem_pool_context.return_value = connector_pool
+    monkeypatch.setattr(gpu_worker, "ensure_kv_transfer_initialized", Mock())
+    monkeypatch.setattr(gpu_worker, "has_kv_transfer_group", lambda: True)
+    monkeypatch.setattr(gpu_worker, "get_kv_transfer_group", lambda: connector)
+    pools = {"kv_cache": nullcontext(), "runtime": nullcontext()}
+    allocator = SimpleNamespace(use_memory_pool=lambda tag: pools[tag])
+    monkeypatch.setattr(worker_constructor.module.CaMemAllocator, "get_instance", lambda: allocator)
+
+    worker.initialize_from_config(KVCacheConfig(num_blocks=16, kv_cache_tensors=[], kv_cache_groups=[]))
+
+    connector.get_mem_pool_context.assert_called_once_with()
+    selected = worker.model_runner.initialize_kv_cache.call_args.kwargs["kv_cache_allocation_context"]
+    assert selected is (connector_pool if connector_pool is not None else pools["kv_cache"])
+
+
+@pytest.mark.parametrize("runner_fails", [False, True])
+def test_static_kernel_release_requires_successful_runner_shutdown(monkeypatch, runner_fails):
+    from vllm.v1.worker import gpu_worker
+
+    from vllm_ascend.worker.worker import NPUWorker
+
+    events = []
+
+    def stop_runner():
+        events.append("runner")
+        if runner_fails:
+            raise RuntimeError("runner shutdown failed")
+
+    worker = object.__new__(NPUWorker)
+    worker._static_kernel_runtime_initialized = True
+    worker.profiler = None
+    worker.elastic_ep_executor = Mock()
+    worker.model_runner = SimpleNamespace(model=None, shutdown=stop_runner)
+    monkeypatch.setattr(gpu_worker, "ensure_kv_transfer_shutdown", lambda: events.append("kv"))
+    monkeypatch.setattr(gpu_worker, "ensure_ec_transfer_shutdown", lambda: events.append("ec"))
+    monkeypatch.setattr(worker, "_release_static_kernel_runtime", lambda: events.append("static"))
+    if runner_fails:
+        with pytest.raises(RuntimeError, match="runner shutdown failed"):
+            worker.shutdown()
+        assert events == ["kv", "ec", "runner"]
+    else:
+        worker.shutdown()
+        assert events == ["kv", "ec", "runner", "static"]

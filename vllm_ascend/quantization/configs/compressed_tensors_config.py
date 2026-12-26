@@ -22,6 +22,8 @@ from typing import Any, Optional, cast
 import torch
 from compressed_tensors.config import CompressionFormat
 from compressed_tensors.quantization import QuantizationArgs, QuantizationStrategy, QuantizationType
+from vllm.config import get_current_vllm_config_or_none
+from vllm.config.quantization import quant_key_name, user_activation_override
 from vllm.logger import logger
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization import register_quantization_config
@@ -31,6 +33,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
     is_activation_quantization_format,
     should_ignore_layer,
 )
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp4Dynamic, kMxfp8Dynamic
 from vllm.model_executor.models.utils import WeightsMapper
 
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
@@ -40,6 +43,12 @@ from ..methods import AscendLinearScheme, AscendMoEScheme
 from ..utils import is_fused_moe_layer
 
 QUANTIZATION_SCHEME_MAP_TYPE = dict[str, dict[str, "QuantizationArgs"] | None]
+
+_MXFP4_MOE_SCHEMES = {
+    kMxfp4Dynamic: "W4A4_MXFP4",
+    kMxfp8Dynamic: "W4A8_MXFP",
+    None: "W4A16_MXFP4",  # Explicit null keeps BF16/FP16 activations.
+}
 
 
 @register_quantization_config(COMPRESSED_TENSORS_METHOD)
@@ -310,7 +319,7 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
         from ..methods import get_scheme_class
 
         # Determine the quantization type
-        quant_type = self._detect_quant_type(weight_quant, input_quant, format)
+        quant_type = self._detect_quant_type(weight_quant, input_quant, format, layer_type=layer_type)
 
         # Get the scheme class from registry
         scheme_cls = get_scheme_class(quant_type, layer_type)
@@ -327,6 +336,7 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
         weight_quant: "QuantizationArgs",
         input_quant: Optional["QuantizationArgs"],
         format: str | None,
+        layer_type: str = "linear",
     ) -> str:
         """Detect the quantization type from quantization arguments.
 
@@ -334,18 +344,22 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
             weight_quant: Weight quantization arguments.
             input_quant: Input activation quantization arguments.
             format: Per-layer format, if defined.
+            layer_type: Layer kind used to scope the MoE activation override.
 
         Returns:
             A string representing the quantization type (e.g., "W8A8", "W8A8_DYNAMIC").
         """
         # use the per-layer format if defined, otherwise, use global format
         format = format if format is not None else self.quant_format
-        # Native Kimi-K3 checkpoints contain packed MXFP4 weights without
-        # an activation recipe. Reuse the Ascend W4A8 backend, which performs
-        # dynamic MXFP8 activation quantization at runtime.
         if self._is_only_weight_mxfp4_packed(weight_quant, input_quant, format):
             assert self.quant_description is not None
             self.quant_description["group_size"] = weight_quant.group_size
+            if layer_type == "moe":
+                activation, specified = user_activation_override("moe", get_current_vllm_config_or_none())
+                if specified:
+                    if activation not in _MXFP4_MOE_SCHEMES:
+                        raise ValueError(f"Unsupported packed MXFP4 MoE activation: {quant_key_name(activation)}")
+                    return _MXFP4_MOE_SCHEMES[activation]
             return "W4A8_MXFP"
 
         act_quant_format = is_activation_quantization_format(format)

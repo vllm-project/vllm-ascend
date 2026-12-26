@@ -19,8 +19,9 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerMetadataBuilder
 from vllm_ascend.models.minimax_m3.ops import msa_m3_npu
 from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import index_decode_topk_fused
+from vllm_ascend.ops.triton.msa.msa_m3_index_topk import merge_index_pages
 from vllm_ascend.ops.triton.msa.remap_index_slots import remap_index_slots
-from vllm_ascend.ops.triton.sharded_indexer import build_local_key_lengths
+from vllm_ascend.ops.triton.sharded_indexer import build_local_key_lengths, pack_local_candidates
 
 
 @pytest.mark.parametrize("shards,rank", [(tp, rank) for tp in (2, 4) for rank in range(tp)])
@@ -94,6 +95,66 @@ def test_indexer_dcp_group_slots_on_graph_replay(shards, rank, pages_per_rank):
         live_tables = tables.gather_block_tables(req, 1)
         live_slots = tables.slot_mappings
         assert [x.data_ptr() for x in (live_tables[-1], live_slots[0], local_slots, cache)] == ptrs
+
+
+@pytest.mark.parametrize(
+    "world, lengths, query_len, init_blocks, local_blocks",
+    [
+        (4, [131072 + 4] * 7, 8, 0, 1),  # A5 decode, crossing a page boundary.
+        (4, [131072] * 12, 8, 0, 1),  # A3 decode.
+        (4, [131072], 1, 0, 1),  # Same TP4 kernel with a single query token.
+        (2, [129], 1, 0, 0),  # Partial pack tile and fewer than 16 pages.
+        (2, [1, 131072], 1, 1, 1),  # Overlapping and disjoint forced pages.
+    ],
+)
+def test_merge_index_pages(world, lengths, query_len, init_blocks, local_blocks):
+    """Simulate all TP peers on one NPU and compare with dense CPU selection."""
+    heads, topk, page_size = 4, 16, 128
+    seq_lens = torch.tensor(lengths, dtype=torch.int32)
+    tokens = len(lengths) * query_len
+    offsets = torch.arange(tokens, dtype=torch.int32) % query_len
+    pages = (seq_lens.repeat_interleave(query_len) - query_len + offsets + page_size) // page_size
+    recent = (pages - local_blocks).clamp_min(0)
+    width = max(world * topk, int(pages.max()))
+    page_ids = torch.arange(width, dtype=torch.int32).expand(heads, tokens, -1)
+    scores = torch.rand(heads, tokens, width, generator=torch.Generator().manual_seed(1024))
+    scores[0, -1] = 1  # Cross-rank tie at the cutoff.
+    # Give forced pages priority in the dense oracle. Pack must remove them
+    # from the ordinary candidates and merge must restore each exactly once.
+    scores.masked_fill_((page_ids < init_blocks) | (page_ids >= recent[:, None]), 2)
+    scores.masked_fill_(page_ids >= pages[:, None], -torch.inf)
+    winners = merge_topk_candidates(page_ids, scores, topk)
+    expected = winners.masked_fill(winners < 0, width).sort(dim=-1).values
+    expected.masked_fill_(expected == width, -1)
+
+    packed = []
+    for rank in range(world):
+        values, columns = scores[..., rank::world].sort(dim=-1, descending=True, stable=True)
+        values = values[..., :topk].contiguous()
+        columns = columns[..., :topk].int().masked_fill(~values.isfinite(), -1)
+        limits = (recent + world - 1 - rank) // world
+        ids = columns * world + rank
+        valid = (ids >= init_blocks) & (ids < recent[:, None])
+        gold = torch.stack((ids.masked_fill(~valid, -1), values.masked_fill(~valid, -torch.inf).view(torch.int32)), -1)
+        inputs = (columns.reshape(-1, 1, topk), values.reshape(-1, 1, topk), limits)
+        cols_npu, values_npu, limits_npu = (tensor.npu() for tensor in inputs)
+        pairs = pack_local_candidates(
+            cols_npu, values_npu, world, rank, 1, page_limits=limits_npu, init_blocks=init_blocks
+        )
+        torch.testing.assert_close(pairs.cpu(), gold.reshape(-1, topk, 2), rtol=0, atol=0)
+        for actual, original in zip((cols_npu, values_npu, limits_npu), inputs):
+            torch.testing.assert_close(actual.cpu(), original, rtol=0, atol=0)
+        packed.append(pairs)
+
+    gathered, lengths_npu = torch.cat(packed), seq_lens.npu()
+    for rank, owned in enumerate(expected.chunk(world)):
+        indices, counts = merge_index_pages(
+            gathered, lengths_npu, tokens, query_len, rank, world, init_blocks, local_blocks
+        )
+        torch.testing.assert_close(indices.cpu(), owned, rtol=0, atol=0)
+        torch.testing.assert_close(counts.cpu(), (owned >= 0).sum(-1).int(), rtol=0, atol=0)
+    torch.testing.assert_close(gathered, torch.cat(packed), rtol=0, atol=0)
+    torch.testing.assert_close(lengths_npu.cpu(), seq_lens, rtol=0, atol=0)
 
 
 @pytest.fixture(scope="module")

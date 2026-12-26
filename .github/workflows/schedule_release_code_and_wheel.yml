@@ -31,6 +31,7 @@ on:
         type: choice
         options:
           - main
+          - v0.35.0rc1
           - v0.34.0rc1
           - v0.32.0rc1
           - v0.26.0rc1
@@ -53,7 +54,7 @@ jobs:
     # either success or skip. Keep the allowlist below in sync with the
     # workflow_dispatch options above.
     if: ${{ github.event_name == 'workflow_dispatch' }}
-    runs-on: linux-amd64-cpu-1-hk
+    runs-on: linux-cpu-1
     permissions:
       contents: read
     steps:
@@ -62,7 +63,7 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           case "${TAG}" in
-            main|v0.34.0rc1|v0.32.0rc1|v0.26.0rc1|v0.23.0|v0.23.0rc1|v0.22.1rc1|v0.21.0rc1|v0.20.2rc1)
+            main|v0.35.0rc1|v0.34.0rc1|v0.32.0rc1|v0.26.0rc1|v0.23.0|v0.23.0rc1|v0.22.1rc1|v0.21.0rc1|v0.20.2rc1)
               echo "tag '${TAG}' is allowed";;
             "")
               echo "::error::tag input is required on workflow_dispatch"; exit 1;;
@@ -74,7 +75,7 @@ jobs:
     needs: [validate-tag]
     if: ${{ !cancelled() && (needs.validate-tag.result == 'success' || needs.validate-tag.result == 'skipped') }}
     name: release code
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     strategy:
       matrix:
         python-version: ["3.12"]
@@ -83,12 +84,14 @@ jobs:
         if: ${{ github.event_name != 'workflow_dispatch' }}
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           submodules: recursive
 
       - name: checkout vllm-ascend ${{ inputs.tag }}
         if: ${{ github.event_name == 'workflow_dispatch' }}
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           submodules: recursive
           ref: ${{ inputs.tag }}
 
@@ -138,12 +141,14 @@ jobs:
         if: ${{ github.event_name != 'workflow_dispatch' }}
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           submodules: recursive
 
       - name: checkout vllm-ascend ${{ inputs.tag }}
         if: ${{ github.event_name == 'workflow_dispatch' }}
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           submodules: recursive
           ref: ${{ inputs.tag }}
 
@@ -240,12 +245,14 @@ jobs:
         if: ${{ github.event_name != 'workflow_dispatch' }}
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           submodules: recursive
 
       - name: checkout vllm-ascend ${{ inputs.tag }}
         if: ${{ github.event_name == 'workflow_dispatch' }}
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           submodules: recursive
           ref: ${{ inputs.tag }}
 
@@ -336,12 +343,14 @@ jobs:
         if: ${{ github.event_name != 'workflow_dispatch' }}
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           submodules: recursive
 
       - name: checkout vllm-ascend ${{ inputs.tag }}
         if: ${{ github.event_name == 'workflow_dispatch' }}
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           submodules: recursive
           ref: ${{ inputs.tag }}
 
@@ -432,12 +441,14 @@ jobs:
         if: ${{ github.event_name != 'workflow_dispatch' }}
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           submodules: recursive
 
       - name: checkout vllm-ascend ${{ inputs.tag }}
         if: ${{ github.event_name == 'workflow_dispatch' }}
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           submodules: recursive
           ref: ${{ inputs.tag }}
 

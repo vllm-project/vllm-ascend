@@ -626,7 +626,9 @@ class TestGVALayerReceivingTaskOwnership(unittest.TestCase):
             block_ids_arr=np.asarray([1, 2]), block_gvas_arr=None, req_ids=["r1"], is_last_chunks=[False]
         )
 
-        thread._handle_range_request(meta, shared)
+        with self.assertLogs("vllm", level="ERROR") as logs:
+            thread._handle_range_request(meta, shared)
+        self.assertIn("('k1', -1)", logs.output[0])
 
         thread.m_store.batch_copy_get.assert_called_once_with(
             ["k0", "k1"], [[100], [200]], [[25], [5]], [[1000], [2000]]
@@ -818,7 +820,6 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
                 save_start_token=saved_tokens,
                 block_ids=block_ids,
                 block_hashes=["h0", "h1", "h2"][: token_len // 16],
-                skip_null_blocks_by_group=[True],
             )
             thread.add_stored_request(request)
             thread.request_queue.put(request)
@@ -1710,7 +1711,7 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
                 raise AssertionError("The complete historical mask must not be scanned")
 
         store = FakeStore([0, 0])
-        db = MaskedFakeTokenDatabase(masks=(StoreMask([True, True, False]),))
+        db = MaskedFakeTokenDatabase(masks=(StoreMask([True, True, False, True, True]),))
         t = KVCacheStoreSendingThread(
             m_store=store,
             token_database=db,
@@ -1724,10 +1725,10 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
         )
         req = ReqMeta(
             req_id="r1",
-            token_len_chunk=48,
+            token_len_chunk=80,
             save_start_token=32,
-            block_ids=[1, 2, 3],
-            block_hashes=["h0", "h1", "h2"],
+            block_ids=[1, 2, 3, 0, 4],
+            block_hashes=["h0", "h1", "h2", "h3", "h4"],
             current_event=None,
         )
         t.add_stored_request(req)
@@ -1735,8 +1736,9 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
         t.request_queue.put(req)
         t._handle_request(req)
         keys, _, _ = store.put_calls[0]
-        self.assertEqual([key.rsplit("@", 1)[1] for key in keys], ["h1"])
-        self.assertEqual(db.masks[0], [True, True, False])
+        # The mask selects h3, but its block is null. Skip it without changing the mask or dropping h4.
+        self.assertEqual([key.rsplit("@", 1)[1] for key in keys], ["h1", "h4"])
+        self.assertEqual(db.masks[0], [True, True, False, True, True])
 
     def test_handle_request_skips_compressed_hit_in_raw_token_domain(self):
         t, store = self._make_thread([0, 0], block_size=64)
@@ -2362,7 +2364,7 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
         req = ReqMeta(
             req_id="r1",
             token_len_chunk=32,
-            block_ids=[0, 1],
+            block_ids=[1, 2],
             block_hashes=[b"h0", b"h1"],  # type: ignore[arg-type]
             load_spec=load_spec,
         )
@@ -2371,6 +2373,28 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
         self.assertEqual(len(store.get_calls), 1)
         finished = t.get_and_clear_finished_requests()
         self.assertIn("r1", finished)
+
+        with patch.object(store, "get", return_value=[0]), self.assertLogs("vllm", level="ERROR") as logs:
+            t.request_queue.put(req)
+            t._handle_request(req)
+        self.assertIn("KV GET count mismatch req=r1 expected=2 actual=1", " ".join(logs.output))
+        self.assertEqual(t.get_and_clear_finished_requests(), {"r1"})
+        self.assertEqual(t._invalid_block_ids, set())
+
+    def test_malformed_bulk_get_fails_only_current_receive(self):
+        store = MagicMock(spec=MemcacheBackend)
+        store.get.side_effect = [[], [0]]
+        thread = KVCacheStoreRecvingThread(
+            store, make_projected_database(), [16, 16], tp_rank=0, host_memory_group_ids=frozenset({0})
+        )
+        for req_id in ("bad", "good"):
+            request = make_projected_request(1, for_load=True)
+            request.req_id = req_id
+            thread.request_queue.put(request)
+            thread._handle_request(request)
+
+        self.assertEqual(thread.get_and_clear_receive_results({"bad", "good"}, set()), ({"bad", "good"}, {"bad"}))
+        self.assertEqual(thread.request_queue.unfinished_tasks, 0)
 
     def test_async_get_uses_only_locally_projected_groups(self):
         store = FakeStore()
@@ -2382,17 +2406,17 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
             dcp_size=1,
             ready_event=threading.Event(),
         )
-        request = make_projected_request(0, for_load=True)
+        request = make_projected_request(1, for_load=True)
         thread.request_queue.put(request)
 
         thread._handle_request(request)
 
         keys, addrs, sizes = store.get_calls[0]
-        self.assertEqual((len(keys), addrs, sizes), (1, [[1000]], [[16]]))
+        self.assertEqual((len(keys), addrs, sizes), (1, [[1016]], [[16]]))
 
     def test_handle_request_applies_load_mask(self):
         store = FakeStore()
-        db = MaskedFakeTokenDatabase(masks=([True, False],))
+        db = MaskedFakeTokenDatabase(masks=([True, True, False],))
         t = KVCacheStoreRecvingThread(
             m_store=store,
             token_database=db,
@@ -2403,18 +2427,19 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
             invalid_block_ids=set(),
             invalid_block_ids_lock=threading.Lock(),
         )
-        load_spec = LoadSpec(vllm_cached_tokens=0, kvpool_cached_tokens=32, can_load=True, token_len=32)
+        load_spec = LoadSpec(vllm_cached_tokens=0, kvpool_cached_tokens=48, can_load=True, token_len=48)
         req = ReqMeta(
             req_id="r1",
-            token_len_chunk=32,
-            block_ids=[0, 1],
-            block_hashes=[b"h0", b"h1"],  # type: ignore[arg-type]
+            token_len_chunk=48,
+            block_ids=[0, 1, 2],
+            block_hashes=[b"h0", b"h1", b"h2"],  # type: ignore[arg-type]
             load_spec=load_spec,
         )
         t.request_queue.put(req)
         t._handle_request(req)
-        keys, _, _ = store.get_calls[0]
-        self.assertEqual(len(keys), 1)
+        keys, addrs, _ = store.get_calls[0]
+        self.assertEqual([key.rsplit("@", 1)[1] for key in keys], [b"h1".hex()])
+        self.assertEqual(addrs, [[1001]])
         self.assertEqual(t._invalid_block_ids, set())
 
     def test_rank_rotation_keeps_partial_get_failure_with_its_block(self):

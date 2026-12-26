@@ -206,7 +206,6 @@ class ReqMeta:
 
     current_event: torch.npu.Event | None = None
     kv_cache_group_ids: list[int] | None = None
-    skip_null_blocks_by_group: list[bool] | None = None
     num_prompt_tokens: int | None = None
 
     # The following parameters are only used for kv event generation
@@ -236,7 +235,6 @@ class ReqMeta:
         is_last_chunk: bool | None = None,
         current_event: torch.npu.Event | None = None,
         kv_cache_group_ids: list[int] | None = None,
-        skip_null_blocks_by_group: list[bool] | None = None,
         num_prompt_tokens: int | None = None,
         token_ids: list[int] | None = None,
         original_block_size: list[int] | int | None = None,
@@ -286,7 +284,6 @@ class ReqMeta:
         self.is_last_chunk = is_last_chunk
         self.current_event = current_event
         self.kv_cache_group_ids = kv_cache_group_ids
-        self.skip_null_blocks_by_group = skip_null_blocks_by_group
         self.num_prompt_tokens = num_prompt_tokens
         self.token_ids = token_ids
         self.original_block_size = original_block_size

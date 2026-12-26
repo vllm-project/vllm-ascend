@@ -29,10 +29,11 @@ from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     UnquantizedEmbeddingMethod,
+    VocabParallelEmbedding,
 )
 from vllm.model_executor.models.interfaces import EagleModelMixin, SupportsEagle3
 from vllm.model_executor.models.qwen3_vl import Qwen3VLDummyInputsBuilder
-from vllm.model_executor.models.utils import maybe_prefix
+from vllm.model_executor.models.utils import PPMissingLayer, maybe_prefix
 from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
@@ -59,7 +60,7 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import (
     hc_silu,
 )
 from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
-from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, maybe_trans_nz
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, maybe_trans_nz, vllm_version_is
 
 from . import ple_embedding  # noqa: F401 - register the OOT host embedding before model construction
 from .capabilities import use_fast_mtp_hidden_buffer, use_fused_mtp_entry, use_qwen4exp_lmhead_nz
@@ -231,6 +232,17 @@ def prepare_qwen4_exp_lm_head_nz(model: torch.nn.Module) -> bool:
     return True
 
 
+# TODO(qwen4_exp): Remove this wrapper and the upstream_model.VocabParallelEmbedding
+# binding once all supported vLLM versions pass the embed_tokens prefix in Qwen4Exp.
+def _build_token_embedding(*args, **kwargs) -> VocabParallelEmbedding:
+    # Older Qwen4Exp constructors omit the prefix used to select the embedding shard.
+    kwargs.setdefault("prefix", "embed_tokens")
+    return VocabParallelEmbedding(*args, **kwargs)
+
+
+upstream_model.VocabParallelEmbedding = _build_token_embedding
+
+
 def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLELayer:
     # Choose the backend before PLE allocates its host table and registers
     # the layer in the static forward context.
@@ -371,7 +383,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
-        """Reuse the upstream forward unless DFlash2 or MTP needs intermediate HC states."""
+        """Use the local HC loop for fast MTP writes or DFlash2 on vLLM 0.35.0."""
         pp_group = get_pp_group()
         if not pp_group.is_first_rank and self.use_hc_sequence_parallel and intermediate_tensors is not None:
             hidden_states = intermediate_tensors["hidden_states"]
@@ -380,7 +392,13 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                     {**intermediate_tensors.tensors, "hidden_states": sp_shard(hidden_states)}
                 )
 
-        if self.aux_hidden_state_layers or self._mtp_buffer_name is not None:
+        if self.aux_hidden_state_layers:
+            # Newer vLLM selects hc_mean or hc_mix and handles DeepStack in its own loop.
+            use_local_hc = vllm_version_is("0.35.0")
+        else:
+            use_local_hc = self._mtp_buffer_name is not None
+
+        if use_local_hc:
             output = self._forward_with_hc_outputs(
                 input_ids,
                 positions,
@@ -535,6 +553,11 @@ class AscendQwen4ExpForCausalLM(ExternalPLEWeightsMixin, upstream_model.Qwen4Exp
         shared_ple_config(vllm_config)
         super().__init__(vllm_config=vllm_config, prefix=prefix)
 
+    def set_embedding_num_tokens_padded(self, num_tokens_padded: int) -> None:
+        embed_tokens = self.model.embed_tokens
+        if not isinstance(embed_tokens, PPMissingLayer):
+            embed_tokens.set_embedding_num_tokens_padded(num_tokens_padded)
+
     def process_weights_after_loading(self) -> None:
         parent_hook = getattr(super(), "process_weights_after_loading", None)
         if parent_hook is not None:
@@ -600,6 +623,11 @@ class AscendQwen4ExpForConditionalGeneration(
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model") -> None:
         shared_ple_config(vllm_config)
         super().__init__(vllm_config=vllm_config, prefix=prefix)
+
+    def set_embedding_num_tokens_padded(self, num_tokens_padded: int) -> None:
+        embed_tokens = self.language_model.model.embed_tokens
+        if not isinstance(embed_tokens, PPMissingLayer):
+            embed_tokens.set_embedding_num_tokens_padded(num_tokens_padded)
 
     def process_weights_after_loading(self) -> None:
         parent_hook = getattr(super(), "process_weights_after_loading", None)

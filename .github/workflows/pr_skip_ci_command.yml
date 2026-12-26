@@ -43,7 +43,7 @@ permissions:
 jobs:
   skip-ci:
     name: Grant or revoke the revert CI waiver
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     timeout-minutes: 10
     steps:
       - name: Resolve command direction
@@ -90,14 +90,17 @@ jobs:
               print(f"::error::Failed to query permission for {actor}: {exc}", file=sys.stderr)
               print("authorized=false")
               raise SystemExit(0)
+          # Maintainer means write access or above (see governance.md).
+          # role_name lists the standard roles; the legacy `permission`
+          # field also catches custom repository roles that grant push.
           role = data.get("role_name") or ""
           legacy = data.get("permission") or ""
-          if role in ("maintain", "admin") or legacy == "admin":
+          if role in ("write", "maintain", "admin") or legacy in ("write", "admin"):
               print(f"User {actor} authorized (role_name={role}, permission={legacy}).", file=sys.stderr)
               print("authorized=true")
           else:
               print(
-                  f"::error::User {actor} does not have maintain+ permission (role={role}, permission={legacy}).",
+                  f"::error::User {actor} does not have write+ permission (role={role}, permission={legacy}).",
                   file=sys.stderr,
               )
               print("authorized=false")
@@ -114,7 +117,7 @@ jobs:
             ***
             > [!CAUTION]
             > **🤖 vLLM Ascend Bot** · `${{ steps.cmd.outputs.word }}` permission denied
-            > Only users with **maintain** permission or above can use `${{ steps.cmd.outputs.word }}`.
+            > Only users with **write** permission or above can use `${{ steps.cmd.outputs.word }}`.
           reactions: confused
 
       - name: Fail if unauthorized

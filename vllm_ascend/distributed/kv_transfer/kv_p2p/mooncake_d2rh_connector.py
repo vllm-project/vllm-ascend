@@ -25,10 +25,14 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.logger import logger
 from vllm.utils.network_utils import get_ip, make_zmq_path, make_zmq_socket
 from vllm.v1.core import kv_cache_utils
-from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.kv_cache_interface import KVCacheConfig
 
-from vllm_ascend.core.kv_cache_compat import get_group_layout
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
+    get_global_kv_cache_groups,
+    get_group_distinct_specs,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import (
     GroupPull,
     GroupTransferInfo,
@@ -477,18 +481,8 @@ def _build_block_map(remote_block_ids: BlockIds, local_block_ids: BlockIds) -> d
 
 def _is_sliding_group_spec(group_spec: Mapping[str, Any]) -> bool:
     """Return whether transfer ids were clipped to a live sliding-window tail."""
-    if "SlidingWindow" in str(group_spec.get("kv_cache_spec_type", "")):
-        return True
-    pending = [group_spec.get("kv_cache_spec")]
-    while pending:
-        value = pending.pop()
-        if isinstance(value, Mapping):
-            if value.get("sliding_window"):
-                return True
-            pending.extend(value.values())
-        elif isinstance(value, (list, tuple)):
-            pending.extend(value)
-    return False
+    sliding_window = group_spec.get("sliding_window")
+    return isinstance(sliding_window, int) and sliding_window > 0
 
 
 def _group_block_map_values(block_map: dict[tuple[int, int], int]) -> BlockIds:
@@ -1788,28 +1782,29 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
             self.listeningthread.start()
 
     def _get_scheduler_block_size(self) -> int:
-        for group in self.kv_cache_config.kv_cache_groups:
-            for spec in self._get_group_unique_specs(group):
-                if isinstance(spec, AscendSlidingWindowMLASpec) and spec.model_version == "deepseek_v4":
-                    return spec.block_size
+        for group in get_global_kv_cache_groups(self.kv_cache_config):
+            if issubclass(group.manager_cls, SlidingWindowManager) and any(
+                getattr(spec, "model_version", None) == "deepseek_v4" for spec in get_group_distinct_specs(group)
+            ):
+                return group.block_size
         return self.vllm_config.cache_config.block_size
 
     def _get_group_transfer_info(self, group: Any) -> GroupTransferInfo:
-        specs = self._get_group_unique_specs(group)
-        if specs and all(
-            isinstance(spec, AscendMLAAttentionSpec) and spec.model_version == "deepseek_v4" for spec in specs
+        specs = get_group_distinct_specs(group)
+        if (
+            specs
+            and not issubclass(group.manager_cls, SlidingWindowManager)
+            and all(isinstance(spec, AscendMLAAttentionSpec) and spec.model_version == "deepseek_v4" for spec in specs)
         ):
             # DeepSeek-V4 specs already express block_size in logical tokens;
             # storage_block_size accounts for compression inside the page.
             # Multiplying by compress_ratio again drops most prompt pages and
             # leaves their D-side destinations with stale KV after reuse.
-            block_sizes = {spec.block_size for spec in specs}
-            if len(block_sizes) != 1:
-                raise ValueError("D2RH compressed KV group has inconsistent logical block sizes")
             return GroupTransferInfo(
-                tokens_per_block=block_sizes.pop(),
+                tokens_per_block=group.block_size,
                 blocks_per_window=0,
                 is_state_group=False,
+                dcp_sharded=group.dcp_sharded,
             )
         return super()._get_group_transfer_info(group)
 
@@ -2045,7 +2040,7 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
             prefill_pp_rank = remote_rank // prefill_tp_size
             group_pulls: list[GroupPull] = []
             for group_id, group in enumerate(self.kv_cache_groups):
-                if isinstance(get_group_layout(group), MambaSpec):
+                if kv_cache_utils.is_mamba_group(group):
                     num_group_pulls = max(1, prefill_tp_size // self._decode_tp_size)
                 else:
                     group_spec = self._serialize_group_for_scheduler(group)
@@ -2071,7 +2066,7 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
 
     @staticmethod
     def _serialize_group_for_scheduler(group: Any) -> dict[str, Any]:
-        kv_cache_spec = get_group_layout(group)
+        kv_cache_spec = get_group_distinct_specs(group)[0]
         return {
             "kv_cache_spec_type": type(kv_cache_spec).__name__,
             "kv_cache_spec": {

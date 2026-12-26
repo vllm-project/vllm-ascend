@@ -21,9 +21,9 @@ Checks API with ``GITHUB_TOKEN`` / ``checks: write``, so its source app
 remains ``GitHub Actions`` and branch protection rules do not need to be
 weakened to ``Any source``). Aggregates live state on the PR head SHA:
 
-- the four suite statuses written by the PR CI workflow (one file, four
+- the three suite statuses written by the PR CI workflow (one file, three
   modes): ``ci-basic`` (the basic tier), ``ci-e2e`` (precise),
-  ``ci-e2e-a5`` and ``ci-e2e-main2main``;
+  ``ci-e2e-main2main``;
 - per-suite failure reasons from each run's ``ci-gate-result-*`` artifact
   (the artifact's ``status_context`` field maps it to its suite);
 - PR path categories (``non_ut_src``, ``ci_pipeline_logic``) computed live
@@ -39,8 +39,8 @@ Verdict rules, pinned by ``tests/test_ci_gate_status.py``: the nightly
 label blocks everything including a verified waiver; a verified waiver
 passes immediately (skipping CODEOWNERS, like the old gate); otherwise
 every REQUIRED suite status must be ``success`` - ci-basic always,
-ci-e2e for non-UT source or CI-pipeline paths, ci-e2e-a5 under
-ready-a5, ci-e2e-main2main under main2main (superseding precise); a
+ci-e2e for non-UT source or CI-pipeline paths,
+ci-e2e-main2main under main2main (superseding precise); a
 required pending status yields a pending gate; missing CODEOWNERS
 approval fails the gate once ci-basic is green (PR #22133).
 
@@ -83,6 +83,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pr_ci_prepare
@@ -92,16 +93,20 @@ from refresh_ci_gate import resolve_review_pull
 
 API_ROOT = "https://api.github.com"
 GATE_CONTEXT = "ci-gate"
-# ONE workflow serves all four modes (basic/e2e/a5/main2main); which
+# ONE workflow serves all modes (basic/e2e/main2main); which
 # suite a run produced is told by the status it wrote, not by the file.
 SUITE_PATH = ".github/workflows/pr_test.yaml"
-SUITE_ORDER = ("ci-basic", "ci-e2e", "ci-e2e-a5", "ci-e2e-main2main")
+SUITE_ORDER = ("ci-basic", "ci-e2e", "ci-e2e-main2main")
 SUITE_CONTEXTS = frozenset(SUITE_ORDER)
 RESULT_ARTIFACT_PREFIX = "ci-gate-result-"
 RETRY_DELAY_SECONDS = 2
 MAX_API_ATTEMPTS = 2
 STATUS_DESCRIPTION_LIMIT = 140
 REPORT_MARKER = "<!-- vllm-ascend-ci-gate-report -->"
+VLLM_MAIN_PREFIX = "- vLLM main: https://github.com/vllm-project/vllm/commit/"
+# Comment stamps are written for the humans reading the PR, in UTC+8 like the
+# other bot surfaces (update_daily_issue.py).
+REPORT_TIMEZONE = timezone(timedelta(hours=8))
 
 
 @dataclass
@@ -131,6 +136,7 @@ class GateInput:
     waiver_ineligible_reason: str = ""
     codeowners_ok: bool = True
     codeowners_reasons: list[str] = field(default_factory=list)
+    approval_failures: list[str] = field(default_factory=list)
     self_owned_files: list[str] = field(default_factory=list)
     ignored_files: list[str] = field(default_factory=list)
 
@@ -140,6 +146,10 @@ class GateVerdict:
     """The gate decision plus everything the PR report renders."""
 
     state: str  # "success", "failure" or "pending"
+    # The full first reason: the Problems list quotes every reason whole and
+    # the Checks API title (a surface without the report body) carries
+    # status_description()'s one-line cut, never mid-word. The comment banner
+    # shows the problem count instead of quoting.
     description: str
     reasons: list[str]
     required: list[str]
@@ -152,7 +162,7 @@ def required_suites(labels: set[str], context_facts: dict | None) -> list[str]:
     Conservative on missing facts: without a context artifact the verdict
     cannot prove the PR avoids NPU paths, so ci-e2e is treated as
     required. main2main supersedes the precise suite (the dual-vLLM
-    workflow runs the full suite); ready-a5 widens it without replacing.
+    workflow runs the full suite).
     """
     required = ["ci-basic"]
     facts = context_facts or {}
@@ -161,8 +171,6 @@ def required_suites(labels: set[str], context_facts: dict | None) -> list[str]:
         required.append("ci-e2e-main2main")
     elif needs_e2e or not facts:
         required.append("ci-e2e")
-    if "ready-a5" in labels:
-        required.append("ci-e2e-a5")
     return required
 
 
@@ -209,8 +217,6 @@ def suite_reason(context: str, suite: SuiteInput) -> str:
             " merge: a maintainer adds the 'ready-precise' label, then someone"
             " comments `/ci run`."
         )
-    if context == "ci-e2e-a5":
-        return "'ready-a5' is set but the A5 suite has not run on this commit yet. Comment `/ci run` to request it."
     return "'main2main' is set but the dual-vLLM suite has not run on this commit yet. Comment `/ci run` to request it."
 
 
@@ -260,8 +266,6 @@ def build_verdict(gate: GateInput) -> GateVerdict:
     else:
         state = "success"
         description = "all required CI suites and approvals passed"
-    if len(description) > STATUS_DESCRIPTION_LIMIT:
-        description = description[: STATUS_DESCRIPTION_LIMIT - 3].rstrip() + "..."
     return GateVerdict(
         state=state,
         description=description,
@@ -368,7 +372,7 @@ def find_suite_runs(
 ) -> list[int]:
     """The PR CI workflow runs for this SHA, newest (highest ID) first.
 
-    Dispatched runs (e2e / a5 / main2main) carry the default branch's head_sha
+    Dispatched runs (e2e / main2main) carry the default branch's head_sha
     in GitHub Actions, NOT the PR's head_sha, so ``actions/runs?head_sha=``
     never returns them. Their exact run IDs live in each suite status's
     ``target_url``. We combine those with ``pull_request`` runs matching
@@ -491,7 +495,7 @@ def current_pull(repo: str, token: str, pr_number: int) -> dict | None:
 
 
 def has_active_skip_command(repo_url: str, token: str, pr_number: int) -> bool:
-    """Return True if the newest maintain+ /ci skip command on the PR is a grant."""
+    """Return True if the newest write+ /ci skip command on the PR is a grant."""
     comments: list[dict] = []
     page = 1
     while True:
@@ -510,9 +514,12 @@ def has_active_skip_command(repo_url: str, token: str, pr_number: int) -> bool:
             data = gh_request(f"{repo_url}/collaborators/{login}/permission", token) or {}
         except (OSError, ValueError):
             data = {}
+        # Maintainer means write access or above (see governance.md). The
+        # legacy `permission` field also catches custom repository roles
+        # that grant push (their role_name is the custom role's name).
         role = data.get("role_name") or ""
         legacy = data.get("permission") or ""
-        allowed = role in ("maintain", "admin") or legacy == "admin"
+        allowed = role in ("write", "maintain", "admin") or legacy in ("write", "admin")
         perm_cache[login] = allowed
         return allowed
 
@@ -537,7 +544,7 @@ def verify_waiver(pull: dict, repo_url: str, token: str) -> tuple[bool, str]:
 
     Requires ALL of: revert title, skip_ci label applied by a write+ user,
     no protected .github/ paths touched, AND an active `/ci skip` command
-    from a maintain+ user (not superseded by `/ci skip revoke`).
+    from a write+ user (not superseded by `/ci skip revoke`).
     """
     title = (pull.get("title") or "").casefold()
     if "[revert]" not in title and not title.startswith('revert "'):
@@ -552,7 +559,7 @@ def verify_waiver(pull: dict, repo_url: str, token: str) -> tuple[bool, str]:
         if protected_paths:
             return False, "the PR touches protected paths under .github/."
         if not has_active_skip_command(repo_url, token, pull["number"]):
-            return False, "an active `/ci skip` approval comment from a maintain+ user is required."
+            return False, "an active `/ci skip` approval comment from a write+ user is required."
     except (OSError, ValueError, KeyError, TypeError) as error:
         return False, f"the waiver could not be verified ({error})."
     return True, ""
@@ -571,19 +578,28 @@ def read_nightly_label(repo: str, pr_number: int, token: str) -> tuple[bool, boo
     return any(label.get("name") == "nightly-failure" for label in labels or []), False
 
 
-def run_codeowners_checks(pr_number: int) -> tuple[bool, list[str]]:
-    """Run codeowner_gate.py's two checks; return (ok, reasons).
+def run_codeowners_checks(pr_number: int) -> tuple[bool, list[str], list[str]]:
+    """Run codeowner_gate.py's two checks; return (ok, reasons, per-file failures).
 
     Executes the trusted default-branch ``codeowner_gate.py`` sitting alongside
     this script, against the base-branch ``.github/CODEOWNERS`` and git index
-    prepared in the working directory. Output files land in RUNNER_TEMP.
+    prepared in the working directory. Output files land in RUNNER_TEMP. The
+    per-file approval failures are returned separately so render_report can
+    group them into the owner-approval table.
     """
     reasons: list[str] = []
+    approval_failures: list[str] = []
     ok = True
     codeowner_script = str(Path(__file__).resolve().parent / "codeowner_gate.py")
     for subcommand, marker in (
-        ("check-coverage", "CODEOWNERS coverage health check failed"),
-        ("check-approvals", "CODEOWNERS approval gate failed"),
+        (
+            "check-coverage",
+            "CODEOWNERS coverage health check failed (stale rules or files without a"
+            " CODEOWNERS owner): the file list is in the gate run log.",
+        ),
+        # The per-file approval detail is rendered by the owner-approval table
+        # in the report, so this reason stays a bare fact.
+        ("check-approvals", "CODEOWNERS approval gate failed."),
     ):
         completed = subprocess.run(
             [sys.executable, codeowner_script, subcommand, "--pr", str(pr_number)],
@@ -591,17 +607,15 @@ def run_codeowners_checks(pr_number: int) -> tuple[bool, list[str]]:
         )
         if completed.returncode != 0:
             ok = False
-            reasons.append(
-                f"{marker}: see the gate run log for which files need attention"
-                " (missing owners, missing owner approvals, or stale rules)."
-            )
+            reasons.append(marker)
     temp_dir = Path(os.environ.get("RUNNER_TEMP", "."))
     failures = Path(os.environ.get("APPROVAL_FAILURES_OUT") or (temp_dir / "approval_failures.txt"))
     if failures.exists():
-        missing = [line for line in failures.read_text(encoding="utf-8").splitlines() if line.strip()]
-        if missing:
-            reasons.append("Files still missing owner approval:\n" + "\n".join(f"  - {line}" for line in missing))
-    return ok, reasons
+        # A backtick inside a path would break the inline-code spans below.
+        approval_failures = [
+            line.strip().replace("`", "'") for line in failures.read_text(encoding="utf-8").splitlines() if line.strip()
+        ]
+    return ok, reasons, approval_failures
 
 
 def read_codeowner_notices() -> tuple[list[str], list[str]]:
@@ -650,18 +664,32 @@ def write_status(
     target_url: str,
     token: str,
     summary: str = "",
+    comment_url: str = "",
 ) -> None:
     """Write ``ci-gate`` as a GitHub Actions Check Run via the Checks API."""
+    # Only the one-line title is length-capped; the full reason goes into the
+    # report's Problems list (passed here as the summary) and the summary
+    # fallback.
+    title = status_description(verdict.description)
+    body = summary or verdict.description
+    # The check page has no path to the PR conversation; a permalink to the
+    # report comment (stable: the gate edits that comment in place) takes the
+    # reader from the Checks tab straight to the discussion.
+    if comment_url:
+        body = f"**Report comment:** [open the gate comment in the PR conversation]({comment_url})\n\n{body}"
     output = {
-        "title": verdict.description[:255],
-        "summary": (summary or verdict.description)[:65000],
+        "title": title,
+        "summary": body[:65000],
     }
     existing = find_gate_check_runs(repo, sha, token)
     in_progress_runs = [cr for cr in existing if cr.get("status") in ("queued", "in_progress")]
 
     if verdict.state == "pending":
+        # "queued" reads as a static "Queued" badge: nothing of this gate is
+        # executing while the suites run elsewhere, and it is non-terminal for
+        # branch protection exactly like "in_progress".
         payload: dict = {
-            "status": "in_progress",
+            "status": "queued",
             "details_url": target_url,
             "external_id": GATE_CHECK_EXTERNAL_ID,
             "output": output,
@@ -695,7 +723,7 @@ def write_status(
         "output": output,
     }
     # Complete ALL in-progress ci-gate check runs (parallel prepare runs for
-    # e2e/a5/main2main can each create one) so none stays spinning forever.
+    # e2e/main2main can each create one) so none stays spinning forever.
     if in_progress_runs:
         patched_any = False
         for cr in in_progress_runs:
@@ -734,14 +762,104 @@ def write_status(
     )
 
 
-def render_report(verdict: GateVerdict, gate: GateInput, target_url: str) -> str:
+def render_approval_status(failures: list[str]) -> list[str]:
+    """The grouped owner-approval table plus the collapsed per-file list.
+
+    Ported from the pre-phase-4 bot_ci_gate_comment.yaml builder: files are
+    grouped by (status, reviewer set) so pending change requests and missing
+    approvals stay visible at a glance, and the per-file detail always
+    collapses so the table stays the at-a-glance surface.
+    """
+    changes_sep = ": changes requested by "
+    waiting_sep = ": waiting for approval from one of: "
+    groups: dict[tuple[int, str, str], int] = {}
+    for line in failures:
+        if changes_sep in line:
+            reviewers = line.split(changes_sep, 1)[1].split(";", 1)[0].strip()
+            key = (0, "❌ Changes requested", reviewers)
+        elif waiting_sep in line:
+            reviewers = line.split(waiting_sep, 1)[1].strip()
+            key = (1, "⏳ Waiting for approval", reviewers)
+        else:
+            key = (2, "⚠️ Action required", "See file details")
+        groups[key] = groups.get(key, 0) + 1
+    out = [
+        "**Owner approval status** (every changed file needs owner approval and no unresolved change requests):",
+        "",
+        "| Status | Reviewer(s) | Files |",
+        "| --- | --- | --- |",
+    ]
+    for (_, status, reviewers), count in sorted(groups.items(), key=lambda kv: (kv[0][0], -kv[1], kv[0][2])):
+        out.append(f"| {status} | {reviewers} | {count} file{'s' if count != 1 else ''} |")
+    count = len(failures)
+    summary = f"View {'all ' if count != 1 else ''}{count} file{'s' if count != 1 else ''} requiring owner review"
+    out.extend(
+        [
+            "",
+            "<details>",
+            f"<summary>{summary}</summary>",
+            "",
+            *[f"- {line}" for line in failures],
+            "",
+            "</details>",
+            "",
+        ]
+    )
+    return out
+
+
+def one_line(text: str) -> str:
+    """Collapse a possibly multi-line reason into one Markdown line."""
+    return " ".join(text.split())
+
+
+def status_description(description: str) -> str:
+    """One line cut to the safe title length, ending on a word boundary."""
+    description = one_line(description)
+    if len(description) <= STATUS_DESCRIPTION_LIMIT:
+        return description
+    cut = description[: STATUS_DESCRIPTION_LIMIT - 3].rstrip()
+    space = cut.rfind(" ")
+    if space > 0:
+        cut = cut[:space]
+    return cut + "..."
+
+
+def evaluation_stamp(sha: str, now: float | None = None) -> str:
+    """Which commit the verdict is about, and when it was computed.
+
+    The gate edits one comment in place, so without this line a reader
+    cannot tell a fresh verdict from a stale one (PR #26893).
+    """
+    moment = datetime.now(REPORT_TIMEZONE) if now is None else datetime.fromtimestamp(now, REPORT_TIMEZONE)
+    evaluated = moment.strftime("%Y-%m-%d %H:%M UTC+8")
+    return f"commit `{sha[:12]}` · evaluated {evaluated}" if sha else f"evaluated {evaluated}"
+
+
+def render_report(
+    verdict: GateVerdict,
+    gate: GateInput,
+    target_url: str,
+    sha: str = "",
+    now: float | None = None,
+) -> str:
     """The PR comment the gate keeps updated in place."""
     icon = {"success": "TIP", "failure": "CAUTION", "pending": "NOTE"}[verdict.state]
+    if verdict.state == "failure":
+        # The Problems list below is the single place that states the reasons:
+        # quoting the first one here too repeated it verbatim in every
+        # single-problem report and led multi-problem ones with a wall of text.
+        count = len(verdict.reasons)
+        headline = f"{count} problem{'s' if count != 1 else ''} listed below"
+    else:
+        headline = verdict.description
     lines = [
         REPORT_MARKER,
         "***",
         f"> [!{icon}]",
-        f"> **🤖 vLLM Ascend Bot** · ci-gate: **{verdict.state}** - {verdict.description}",
+        f"> **🤖 vLLM Ascend Bot** · ci-gate: **{verdict.state}** - {headline}",
+        ">",
+        f"> {evaluation_stamp(sha, now)}",
         ">",
     ]
     rows = ["| Suite | Status |", "| --- | --- |"]
@@ -764,6 +882,14 @@ def render_report(verdict: GateVerdict, gate: GateInput, target_url: str) -> str
         for reason in verdict.reasons:
             lines.append(f"- {reason}")
         lines.append("")
+    # Same gating contract as build_verdict's CODEOWNERS verdict: the
+    # approval table renders only once ci-basic is green, so a lightweight
+    # failure or pending run is not drowned in the same report (PR #22133).
+    # And a verified waiver skips the CODEOWNERS gate, so no approval table
+    # leaks under a waived-green report either.
+    basic_green = (gate.suites.get("ci-basic") or SuiteInput()).state == "success"
+    if gate.approval_failures and not gate.waiver_verified and basic_green:
+        lines.extend(render_approval_status(gate.approval_failures))
     if gate.ignored_files:
         lines.append("**Waived owner approvals (warning):**")
         lines.append("")
@@ -783,8 +909,14 @@ def render_report(verdict: GateVerdict, gate: GateInput, target_url: str) -> str
     return "\n".join(lines)
 
 
-def post_or_update_report(repo: str, pr_number: int, body: str, token: str) -> None:
-    """Update the bot's previous report comment, or create it once."""
+def post_or_update_report(repo: str, pr_number: int, body: str, token: str) -> str:
+    """Update the bot's previous report comment, or create it once.
+
+    Returns the permalink to the report comment — stable across evaluations
+    because the comment is edited in place — or "" when it could not be
+    resolved (the caller proceeds without the link).
+    """
+    server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
     comments = gh_request(f"{API_ROOT}/repos/{repo}/issues/{pr_number}/comments?per_page=100", token)
     for comment in comments or []:
         if REPORT_MARKER in (comment.get("body") or ""):
@@ -795,11 +927,87 @@ def post_or_update_report(repo: str, pr_number: int, body: str, token: str) -> N
                     {"body": body},
                     method="PATCH",
                 )
-                return
+                return f"{server}/{repo}/pull/{pr_number}#issuecomment-{comment['id']}"
             except urllib.error.HTTPError as exc:
                 if exc.code not in (403, 404):
                     raise
-    gh_request(f"{API_ROOT}/repos/{repo}/issues/{pr_number}/comments", token, {"body": body}, method="POST")
+    created = gh_request(f"{API_ROOT}/repos/{repo}/issues/{pr_number}/comments", token, {"body": body}, method="POST")
+    comment_id = (created or {}).get("id")
+    return f"{server}/{repo}/pull/{pr_number}#issuecomment-{comment_id}" if comment_id else ""
+
+
+def update_vllm_main_line(body: str, commit: str) -> str:
+    """Replace only the bot's commit link, preserving the author's text and line endings."""
+    line = VLLM_MAIN_PREFIX + commit
+    if not body:
+        return line
+
+    lines = body.splitlines(keepends=True)
+    fence = ""
+    in_comment = False
+    for index, raw in enumerate(lines):
+        text = raw.strip()
+        # A PR can quote the bot's exact output in a code block or a template comment.
+        if fence:
+            if text.startswith(fence) and not text.strip(fence[0]):
+                fence = ""
+            continue
+        if not in_comment and text.startswith(("```", "~~~")):
+            fence = text[: len(text) - len(text.lstrip(text[0]))]
+            continue
+        if in_comment or "<!--" in text:
+            in_comment = "-->" not in text or text.rfind("<!--") > text.rfind("-->")
+            continue
+        if raw.startswith(VLLM_MAIN_PREFIX):
+            old_commit = text.removeprefix(VLLM_MAIN_PREFIX)
+            if pr_ci_prepare.is_valid_commit_sha(old_commit):
+                lines[index] = raw.replace(old_commit, commit, 1)
+                return "".join(lines)
+
+    # Appending inside an unfinished example or comment would hide the link.
+    if fence or in_comment:
+        return body
+    newline = "\r\n" if "\r\n" in body else "\n"
+    if not body.endswith("\n"):
+        return body + newline * 2 + line
+    separator = newline if lines[-1].strip() else ""
+    return body + separator + line + newline
+
+
+def published_suite_result(suites: dict[str, SuiteInput]) -> bool:
+    """Match the triggering PR CI run, so reviews cannot reuse an earlier result."""
+    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+    # Basic reports via workflow_run. Dispatched suites send their own run URL.
+    run_url = event.get("workflow_run", {}).get("html_url") or event.get("client_payload", {}).get("target_url")
+    return bool(run_url) and any(
+        suite.target_url == run_url and suite.state in ("success", "failure") for suite in suites.values()
+    )
+
+
+def refresh_vllm_main_line(repo: str, pull: dict, token: str) -> None:
+    """Use the pin from the same head SHA as PR CI, even when the fork is inaccessible."""
+    head = pull["head"]
+    head_repo = (head["repo"] or {}).get("full_name") or repo
+    path = ".github/vllm-main-verified.commit"
+    try:
+        commit = pr_ci_prepare.fetch_repo_file_text(head_repo, path, head["sha"], token)
+    except RuntimeError:
+        if head_repo == repo:
+            raise
+        commit = pr_ci_prepare.fetch_repo_file_text(repo, path, head["sha"], token)
+    if not pr_ci_prepare.is_valid_commit_sha(commit):
+        raise ValueError("invalid vLLM main commit")
+
+    # Gate evaluation can take minutes. Re-read immediately before editing so a
+    # new push or an author's edits during the checks don't get overwritten.
+    url = f"{API_ROOT}/repos/{repo}/pulls/{pull['number']}"
+    latest = gh_request(url, token)
+    if latest["state"] != "open" or latest["head"]["sha"] != head["sha"] or latest["base"]["ref"] != "main":
+        return
+    body = latest["body"] or ""
+    updated = update_vllm_main_line(body, commit)
+    if updated != body:
+        gh_request(url, token, {"body": updated}, method="PATCH")
 
 
 def gather_and_evaluate(
@@ -836,7 +1044,7 @@ def gather_and_evaluate(
     facts = read_pr_path_facts(repo, pr_number, token)
     nightly_failure, nightly_check_failed = read_nightly_label(repo, pr_number, token)
     waiver_ok, waiver_why = verify_waiver(pull, f"{API_ROOT}/repos/{repo}", token)
-    codeowners_ok, codeowners_reasons = run_codeowners_checks(pr_number)
+    codeowners_ok, codeowners_reasons, approval_failures = run_codeowners_checks(pr_number)
     self_owned_files, ignored_files = read_codeowner_notices()
 
     gate = GateInput(
@@ -849,16 +1057,29 @@ def gather_and_evaluate(
         waiver_ineligible_reason=waiver_why,
         codeowners_ok=codeowners_ok,
         codeowners_reasons=codeowners_reasons,
+        approval_failures=approval_failures,
         self_owned_files=self_owned_files,
         ignored_files=ignored_files,
     )
     verdict = build_verdict(gate)
-    report = render_report(verdict, gate, target_url)
-    write_status(repo, sha, verdict, target_url, effective_check_token, summary=report)
+    report = render_report(verdict, gate, target_url, sha)
+    # The comment comes first so the check-run summary can carry the comment's
+    # permalink; a comment failure must not cost the check run (the verdict's
+    # authoritative surface), so it degrades to a warning here.
+    comment_url = ""
+    try:
+        comment_url = post_or_update_report(repo, pr_number, report, effective_check_token) or ""
+    except Exception as error:  # noqa: BLE001 - the check run must not depend on comment delivery
+        print(f"::warning::could not post the gate report comment ({error}); the check run still carries the report.")
+    write_status(repo, sha, verdict, target_url, effective_check_token, summary=report, comment_url=comment_url)
+    try:
+        if suites and not waiver_ok and pull["base"]["ref"] == "main" and published_suite_result(suites):
+            refresh_vllm_main_line(repo, pull, effective_check_token)
+    except Exception as error:  # noqa: BLE001 - description maintenance must not change the verdict
+        print(f"::warning::could not refresh the vLLM main line on PR #{pr_number} ({error}).")
     print(f"ci-gate {verdict.state}: {verdict.description}")
     for reason in verdict.reasons:
         print(f"::error::{reason}")
-    post_or_update_report(repo, pr_number, report, effective_check_token)
     return 0 if verdict.state != "failure" else 1
 
 
