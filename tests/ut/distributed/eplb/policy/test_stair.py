@@ -49,8 +49,8 @@ class TestStairLoadStatistics(unittest.TestCase):
             )
 
         torch.testing.assert_close(result, torch.tensor([[0, 3, 2, 1]]))
-        np.testing.assert_array_equal(result.source_rank_ids, plan.source_rank_ids)
-        self.assertEqual(result.predicted_imbalance_summary, (1.4, 1.5, 1.1, 1.2))
+        np.testing.assert_array_equal(result.stair_plan.source_rank_ids, plan.source_rank_ids)
+        self.assertEqual(tuple(result.stair_plan.imbalance_ratios.mean(axis=0)), (1.4, 1.5, 1.1, 1.2))
 
     @patch("vllm_ascend.distributed.eplb.policy.stair.get_eplb_group")
     def test_rebalance_forwards_prepared_stats(self, get_eplb_group):

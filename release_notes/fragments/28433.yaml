@@ -1,0 +1,8 @@
+pr: 28433
+entries:
+  - category: performance
+    text: >-
+      For MoE models using asynchronous EPLB with HIXL, expert migration now
+      fences only the work it depends on instead of synchronizing the whole
+      NPU stream. Rebalancing no longer waits for unrelated inference work
+      submitted after the migration work.

@@ -209,24 +209,23 @@
 # ** 7. File: platform/patch_eplb.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.parallel.current_platform`
-#   2. `vllm.distributed.eplb.eplb_state._move_to_workspace`
+#   2. `vllm.distributed.eplb.async_worker._transfer_cycle`
+#   3. Initial expert mapping and static weight loading
 #    Why:
-#       Upstream EPLB owns the Model Runner V2 control plane, but its platform
-#       capability check excludes NPU. Its async workspace move also has no
-#       downstream callback after a per-layer map commit.
+#       Upstream has state and communicator hooks but cannot schedule sparse
+#       transfers, acknowledge an empty plan or select explicit source slots.
 #    How:
-#       Expose EPLB capability only inside vllm.config.parallel and refresh the
-#       Ascend lookup after an async layer commit. Router behavior and load
-#       scope are owned by downstream instances rather than patched upstream
-#       classes; upstream torch.distributed communication runs over HCCL.
-#    Related PR (if no, explain why):
-#       https://github.com/vllm-project/vllm/pull/49700
-#    Related RFC:
-#       https://github.com/vllm-project/vllm/issues/49702
+#       AscendEplbState selects its own model state and communicator. Only
+#       non-profile Ascend cycles use the sparse scheduler. Upstream owns
+#       worker startup, signal handling, recovery and shutdown.
+#    Related PR: https://github.com/vllm-project/vllm/pull/49700
+#    Related RFC: https://github.com/vllm-project/vllm/issues/49702
 #    Future Plan:
-#       Remove this patch once the upstream `EplbPlatformBackend` interface is
-#       available in the supported vLLM version. Retain only the NPU backend,
-#       operator, communicator, load normalization, and weight views.
+#       TODO: drop the cycle hook when core can stage mapping and counts together,
+#       coordinate cancellation before distributed planning, schedule explicit
+#       sources and changed layers, wait on the communicator and acknowledge
+#       the final changed layer or an empty plan. Remove configuration and loader
+#       adapters when core accepts NPU policies, transports and static layouts.
 #
 # Main2main November 12: vLLM #66859 replaces routed-scale booleans with
 # RoutedScaleMode. Translate Ascend model callers before router construction

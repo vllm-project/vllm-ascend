@@ -31,6 +31,7 @@ def test_step_keeps_skipped_samples_on_shared_time_axis(monkeypatch):
     upstream_step = MagicMock()
     monkeypatch.setattr(upstream_eplb_state.EplbState, "step", upstream_step)
     state = AscendEplbState.__new__(AscendEplbState)
+    state.ft_reset_epoch = state._load_stats_epoch = 0
     state._hixl_session = None
     state._close_error = None
     state.policy = _custom_policy()
@@ -75,6 +76,7 @@ def test_allgather_step_uses_remote_eligibility_for_owner_load(
     upstream_step = MagicMock()
     monkeypatch.setattr(upstream_eplb_state.EplbState, "step", upstream_step)
     state = AscendEplbState.__new__(AscendEplbState)
+    state.ft_reset_epoch = state._load_stats_epoch = 0
     state._hixl_session = None
     state._close_error = None
     state.policy = None
@@ -91,6 +93,7 @@ def test_allgather_step_uses_remote_eligibility_for_owner_load(
 def test_a5_default_policy_marks_freshness_only_on_actual_step(monkeypatch):
     monkeypatch.setattr(upstream_eplb_state.EplbState, "step", MagicMock())
     state = AscendEplbState.__new__(AscendEplbState)
+    state.ft_reset_epoch = state._load_stats_epoch = 0
     state._hixl_session = None
     state._close_error = None
     state.policy = None
@@ -112,6 +115,7 @@ def test_a5_default_policy_marks_freshness_only_on_actual_step(monkeypatch):
 
 def test_mapping_change_discards_old_samples():
     state = AscendEplbState.__new__(AscendEplbState)
+    state.ft_reset_epoch = state._load_stats_epoch = 0
     model_state = _model_state(
         _load_mapping_generation=2,
         _observed_load_mapping_generation=1,
@@ -133,6 +137,7 @@ def test_mapping_change_discards_old_samples():
 
 def test_initialize_load_stats_adds_empty_commit_anchors():
     state = AscendEplbState.__new__(AscendEplbState)
+    state.ft_reset_epoch = state._load_stats_epoch = 0
     state.expert_load_window_size = 3
     model_state = _model_state(model=SimpleNamespace(num_moe_layers=2))
 
@@ -160,6 +165,7 @@ def test_collect_global_load_stats_maps_physical_to_logical(monkeypatch):
         expert_load_window=torch.tensor([[[2, 3, 5]], [[7, 11, 13]], [[17, 19, 23]]]),
     )
     state = AscendEplbState.__new__(AscendEplbState)
+    state.ft_reset_epoch = state._load_stats_epoch = 0
     state.policy = _custom_policy()
     state.model_states = {"model": model_state}
     state.expert_load_window_size = 3
@@ -197,6 +203,7 @@ def test_maps_aggregated_physical_stats_to_logical():
 
 def test_collect_global_load_stats_skips_empty_window(monkeypatch):
     state = AscendEplbState.__new__(AscendEplbState)
+    state.ft_reset_epoch = state._load_stats_epoch = 0
     state.policy = _custom_policy()
     state.model_states = {"model": _model_state()}
     state._num_recorded_load_steps = 0
@@ -224,6 +231,7 @@ def test_publish_async_load_stats_is_atomic(monkeypatch):
         rebalanced=False,
     )
     state = AscendEplbState.__new__(AscendEplbState)
+    state.ft_reset_epoch = state._load_stats_epoch = 0
     state.model_states = {"model": model_state}
     state.get_rank_node_ids = MagicMock(return_value=np.array([0, 0, 1, 1]))
     state.rearrange_event = MagicMock()
@@ -231,7 +239,8 @@ def test_publish_async_load_stats_is_atomic(monkeypatch):
 
     state.publish_async_load_stats({"model": stats})
 
-    assert model_state._policy_load_stats is stats
+    assert model_state.eplb_stats.global_expert_load_window is stats.values
+    assert model_state.eplb_stats.sample_counts is stats.sample_counts
     assert model_state.eplb_stats.num_nodes == 2
     assert model_state.eplb_stats.num_gpus == 4
     assert model_state.rebalanced
@@ -256,6 +265,7 @@ def test_rank_node_ids_are_discovered_once(monkeypatch):
     )
     monkeypatch.setattr(state_module, "in_the_same_node_as", same_node)
     state = AscendEplbState.__new__(AscendEplbState)
+    state.ft_reset_epoch = state._load_stats_epoch = 0
 
     first = state.get_rank_node_ids()
     second = state.get_rank_node_ids()
