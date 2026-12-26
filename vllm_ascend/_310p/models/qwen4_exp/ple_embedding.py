@@ -3,7 +3,9 @@
 
 """Local checkpoint-backed PLE embedding for Qwen4 on 310P."""
 
+import ctypes
 import json
+import mmap
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,12 +14,31 @@ import regex as re
 import torch
 from safetensors import safe_open
 from vllm.config import get_current_vllm_config
+from vllm.logger import logger
 from vllm.models.qwen4_exp.common.ngram_embedding import Qwen4ExpPLEEmbedding, Qwen4ExpPLEPinnedHostEmbedding
+from vllm.utils.cpu_resource_utils import get_available_memory
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.models.deepseek_v41.engram.shared_pool import ple_checkpoint_index
 from vllm_ascend.models.host_offload import register_host_offload_owner
 from vllm_ascend.models.qwen4_exp.ple_embedding import PLECheckpoint
 from vllm_ascend.models.qwen4_exp.ple_quant import PLE_GROUP_SIZE, AscendPLEQuantizedEmbeddingMethod
+
+
+def _locked_rows(rows: int, width: int, dtype: torch.dtype) -> torch.Tensor:
+    # Use a dedicated mapping so that releasing the last tensor view also
+    # unlocks its pages without affecting unrelated allocations.
+    size = rows * width * dtype.itemsize
+    if size > get_available_memory():
+        raise MemoryError(f"Insufficient available host memory for {size} bytes")
+    buf = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    address = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.mlock(ctypes.c_void_p(address), ctypes.c_size_t(size)):
+        error = ctypes.get_errno()
+        buf.close()
+        raise OSError(error, f"Cannot lock {size} bytes for 310P PLE")
+    return torch.frombuffer(buf, dtype=dtype).view(rows, width)
 
 
 class PLECheckpoint310(PLECheckpoint):
@@ -32,6 +53,42 @@ class PLECheckpoint310(PLECheckpoint):
         # PLECheckpoint validates equal-sized shards except for a possibly shorter last shard.
         self._shard_size = self.shards[0][3]
         self._native_views: dict[int, np.ndarray] = {}
+        self._resident: SimpleNamespace | None = None
+
+    def _allocate_local(self, rows):
+        return SimpleNamespace(weight=_locked_rows(rows, self.width, torch.bfloat16))
+
+    def load_local(self, vocab_start: int, vocab_end: int) -> None:
+        start, end = max(0, vocab_start), min(self.rows, vocab_end)
+        if start >= end:
+            return
+        try:
+            local = self._allocate_local(end - start)
+        except (MemoryError, OSError, OverflowError) as exc:
+            logger.warning("310P PLE falling back to file-backed lookup for rows [%d, %d): %s", start, end, exc)
+            return
+
+        # Keep checkpoint errors outside the allocation fallback. Copy only
+        # the intersection with this rank and release each source promptly.
+        for i, (path, key, left, right) in enumerate(self.shards):
+            lo, hi = max(left, start), min(right, end)
+            if lo >= hi:
+                continue
+            dst, src = slice(lo - start, hi - start), slice(lo - left, hi - left)
+            with safe_open(path, framework="pt", device="cpu") as handle:
+                local.weight[dst].copy_(handle.get_tensor(key)[src])
+            if hasattr(local, "weight_scale"):
+                path, key = self.scales[i]
+                with safe_open(path, framework="pt", device="cpu") as handle:
+                    local.weight_scale[dst].copy_(handle.get_tensor(key)[src])
+        local.start = start
+        self._resident = local
+        logger.info("310P PLE locked local rows [%d, %d) in CPU memory", start, end)
+
+    def close(self) -> None:
+        self._resident = None
+        self._native_views.clear()
+        self._cpu_shard_files.clear()
 
     def _native_shard_view(self, shard):
         if shard not in self._native_views:
@@ -48,7 +105,12 @@ class PLECheckpoint310(PLECheckpoint):
         flat = ids.to(device="cpu", dtype=torch.int64).reshape(-1)
         bits = np.zeros((flat.numel(), self.width), dtype=np.int16)
         start, end = max(vocab_start, 0), min(vocab_end, self.rows)
-        if flat.numel() <= self._DIRECT_LOOKUP_MAX_IDS:
+        if self._resident is not None:
+            local = self._resident
+            values = flat.numpy()
+            owned = (values >= local.start) & (values < local.start + local.weight.shape[0])
+            bits[owned] = local.weight.view(torch.int16).numpy()[values[owned] - local.start]
+        elif flat.numel() <= self._DIRECT_LOOKUP_MAX_IDS:
             for i, token in enumerate(flat.tolist()):
                 if start <= token < end:
                     shard, offset = divmod(token, self._shard_size)
@@ -67,7 +129,7 @@ class PLECheckpoint310(PLECheckpoint):
 
 
 class QuantizedPLECheckpoint310(PLECheckpoint310):
-    """Map code and scale shards on the host, decoding only local rows."""
+    """Keep local codes and scales on the host and decode only requested rows."""
 
     def __init__(self, model, *, prefix, method):
         self.method = method
@@ -94,6 +156,14 @@ class QuantizedPLECheckpoint310(PLECheckpoint310):
             self.scales.append((path, name))
         self.weight_names |= frozenset(name for _, name in self.scales)
 
+    def _allocate_local(self, rows):
+        return SimpleNamespace(
+            weight=_locked_rows(rows, self.width, self.method.weight_dtype),
+            weight_scale=_locked_rows(
+                rows, self.width // PLE_GROUP_SIZE, torch.uint8 if self.method.mxfp8 else torch.float32
+            ),
+        )
+
     def _tensor(self, path, key):
         if path not in self._cpu_shard_files:
             self._cpu_shard_files[path] = safe_open(path, framework="pt", device="cpu")
@@ -103,7 +173,11 @@ class QuantizedPLECheckpoint310(PLECheckpoint310):
         flat = ids.to(device="cpu", dtype=torch.long).reshape(-1)
         output = torch.zeros((flat.numel(), self.width), dtype=dtype, device="cpu")
         owned = torch.where((flat >= max(0, vocab_start)) & (flat < min(self.rows, vocab_end)))[0]
-        if owned.numel():
+        if owned.numel() and self._resident is not None:
+            local = self._resident
+            layer = SimpleNamespace(weight=local.weight, weight_scale=local.weight_scale, params_dtype=dtype)
+            output[owned] = self.method.embedding(layer, flat[owned] - local.start)
+        elif owned.numel():
             shards = flat[owned] // self._shard_size
             for shard in shards.unique().tolist():
                 rows = owned[shards == shard]
@@ -140,6 +214,9 @@ class Ascend310PPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
             Qwen4ExpPLEEmbedding.__init__(self, *args, **kwargs)
             if self._cpu_checkpoint.width != self.embedding_dim:
                 raise ValueError("310P PLE checkpoint does not match embedding width")
+            if get_ascend_config().ple_cpu_resident:
+                shard = self.shard_indices
+                self._cpu_checkpoint.load_local(shard.org_vocab_start_index, shard.org_vocab_end_index)
             names = ("weight", "weight_scale") if self.uses_external_ple_scales else ("weight",)
             for name in names:
                 weight = self._parameters.pop(name)
@@ -150,8 +227,7 @@ class Ascend310PPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
 
     def close_host_offload(self) -> None:
         self._closing = True
-        self._cpu_checkpoint._native_views.clear()
-        self._cpu_checkpoint._cpu_shard_files.clear()
+        self._cpu_checkpoint.close()
 
     def allocate_embedding_weight(self, num_embeddings: int, embedding_dim: int, dtype: torch.dtype) -> torch.Tensor:
         return torch.empty((num_embeddings, embedding_dim), dtype=dtype, device="meta")

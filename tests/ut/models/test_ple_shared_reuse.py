@@ -77,6 +77,29 @@ def test_native_decode_ple_batched_shard_views(checkpoint, dtype, rows_count):
     assert len(table._native_views) == 2
 
 
+@pytest.mark.parametrize("lock_error", [False, True])
+def test_310p_ple_resident_local_rows_and_fallback(checkpoint, monkeypatch, lock_error):
+    from vllm_ascend._310p.models.qwen4_exp import ple_embedding as local
+
+    root, data = checkpoint
+    table = local.PLECheckpoint310(root)
+    libc = Mock()
+    libc.mlock.return_value = -1 if lock_error else 0
+    monkeypatch.setattr(local.ctypes, "CDLL", lambda *args, **kwargs: libc)
+    table.load_local(1, 4)
+    assert libc.mlock.call_args.args[1].value == 3 * data.stride(0) * data.element_size()
+    if not lock_error:
+        monkeypatch.setattr(local, "safe_open", Mock(side_effect=AssertionError("unexpected lookup I/O")))
+    ids = torch.tensor([[3, 1, 0, 4, -1, 2]])
+    expected = torch.zeros((1, 6, data.shape[1]), dtype=torch.bfloat16)
+    expected[0, [0, 1, 5]] = data[[3, 1, 2]]
+    assert torch.equal(table.lookup_cpu(ids, 1, 4, data.dtype), expected)
+    assert bool(table._native_views) == lock_error
+    table.close()
+    table.close()
+    assert table._resident is None and not table._cpu_shard_files
+
+
 def test_checkpoint_inference_and_padded_bm_publication(checkpoint, monkeypatch):
     root, data = checkpoint
     from vllm_ascend.models.deepseek_v41.engram.shared_pool import has_ple_checkpoint
@@ -575,12 +598,15 @@ def test_310p_ple_quantized_shards(tmp_path, mxfp8, defect, monkeypatch):
     group = SimpleNamespace(rank_in_group=0, world_size=1)
     monkeypatch.setattr(ngram_embedding, "get_etp_group", lambda: group)
     monkeypatch.setattr(ngram_embedding, "get_tp_group", lambda: group)
+    monkeypatch.setattr(local, "get_ascend_config", lambda: SimpleNamespace(ple_cpu_resident=True))
+    monkeypatch.setattr(local, "_locked_rows", lambda rows, width, dtype: torch.empty((rows, width), dtype=dtype))
     config = SimpleNamespace(model_config=SimpleNamespace(model=str(tmp_path)), additional_config={})
     monkeypatch.setattr(local, "get_current_vllm_config", lambda: config)
     layer = local.Ascend310PPLEHostEmbedding(
         5, 64, params_dtype=torch.float16, padding_size=1, prefix=prefix, embedding_method=method
     )
     assert layer.weight.is_meta and layer.weight_scale.is_meta
+    assert layer._cpu_checkpoint._resident is not None
     assert layer.ple_external_checkpoint_names == set(mapping)
     owner = SimpleNamespace(ngram_embedding=layer)
     assert load_ple_quantized_weights(owner, iter(()), lambda _, rest: set(rest)) == set()
