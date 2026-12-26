@@ -14,6 +14,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
+from tests.ut.kvpp_utils import native_cache_groups
 from vllm_ascend.attention.kv_cache_compat import (
     CircularBufferSpec,
     KVCacheGroupSpec,
@@ -34,7 +35,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
 )
 from vllm_ascend.models.qwen4_exp.cache_config import (
     get_qwen4_exp_kv_cache_config,
-    get_qwen4_exp_pool_bytes_per_block,
 )
 from vllm_ascend.models.qwen4_exp.cache_reuse import QWEN4_EXP_CACHE_REUSE_POLICY
 
@@ -116,7 +116,7 @@ def test_model_policy_resolves_through_common_registry(model_type):
 
 def test_rules_keep_ple_raw_and_hidden_resident():
     groups = _groups()
-    config = get_qwen4_exp_kv_cache_config(_runtime(), groups, get_qwen4_exp_pool_bytes_per_block(groups))
+    config = get_qwen4_exp_kv_cache_config(_runtime(), native_cache_groups(groups), num_blocks=1)
     specs = get_layerwise_kv_cache_specs(config)
     rules = QWEN4_EXP_CACHE_REUSE_POLICY.spec_reuse_rules
     for name, spec in specs.items():
@@ -132,9 +132,9 @@ def test_rules_keep_ple_raw_and_hidden_resident():
 def test_common_planner_allocates_native_qwen_views_and_accounts_once(buffers):
     groups = _groups()
     runtime = _runtime(buffers)
-    cost = get_qwen4_exp_pool_bytes_per_block(groups)
-    probe = get_qwen4_exp_kv_cache_config(runtime, groups, cost)
-    native = get_qwen4_exp_kv_cache_config(runtime, groups, 3 * cost)
+    cost = get_qwen4_exp_kv_cache_config(runtime, native_cache_groups(groups), num_blocks=1).kv_cache_tensors[0].size
+    probe = get_qwen4_exp_kv_cache_config(runtime, native_cache_groups(groups), num_blocks=1)
+    native = get_qwen4_exp_kv_cache_config(runtime, native_cache_groups(groups), num_blocks=3)
     specs = get_layerwise_kv_cache_specs(native)
     original_windows = get_cache_views(native, specs)
 
@@ -190,7 +190,7 @@ def test_common_planner_allocates_native_qwen_views_and_accounts_once(buffers):
 def test_no_rotation_preserves_native_qwen_descriptors(independent, buffers):
     groups = _groups()
     runtime = _runtime(buffers, independent)
-    config = get_qwen4_exp_kv_cache_config(runtime, groups, 3 * get_qwen4_exp_pool_bytes_per_block(groups))
+    config = get_qwen4_exp_kv_cache_config(runtime, native_cache_groups(groups), num_blocks=3)
     original = deepcopy(config.kv_cache_tensors)
     assert plan_layerwise_cache_reuse(config, runtime) is None
     assert config.kv_cache_tensors == original
@@ -206,7 +206,7 @@ def test_qwen_policy_selects_shared_buffer_backends(backend, model_type):
         extra_config.pop("backend")
     else:
         extra_config["backend"] = backend
-    config = get_qwen4_exp_kv_cache_config(runtime, groups, 3 * get_qwen4_exp_pool_bytes_per_block(groups))
+    config = get_qwen4_exp_kv_cache_config(runtime, native_cache_groups(groups), num_blocks=3)
     if backend == "unsupported":
         with pytest.raises(ValueError, match="requires the memcache or mooncake backend"):
             plan_layerwise_cache_reuse(config, runtime)
@@ -226,7 +226,7 @@ def test_common_planner_rejects_unsupported_qwen_state(unsupported):
     groups = _groups()
     runtime = _runtime()
     groups[2] = replace(groups[2], kv_cache_spec=replace(groups[2].kv_cache_spec, **unsupported))
-    config = get_qwen4_exp_kv_cache_config(runtime, groups, 3 * get_qwen4_exp_pool_bytes_per_block(groups))
+    config = get_qwen4_exp_kv_cache_config(runtime, native_cache_groups(groups), num_blocks=3)
     with pytest.raises(NotImplementedError, match="unsupported state semantics"):
         plan_layerwise_cache_reuse(config, runtime)
 
@@ -236,8 +236,7 @@ def test_draft_state_stays_resident():
     draft_name = "model.mtp.0.linear_attn"
     groups.append(KVCacheGroupSpec([draft_name], groups[2].kv_cache_spec))
     runtime = _runtime()
-    cost = get_qwen4_exp_pool_bytes_per_block(groups)
-    config = get_qwen4_exp_kv_cache_config(runtime, groups, 3 * cost)
+    config = get_qwen4_exp_kv_cache_config(runtime, native_cache_groups(groups), num_blocks=3)
     layout = plan_layerwise_cache_reuse(config, runtime)
     assert layout is not None
     assert draft_name not in layout.reused_cache_names
@@ -247,7 +246,7 @@ def test_draft_state_stays_resident():
 def test_unregistered_model_keeps_native_placement():
     groups = _groups()
     runtime = _runtime(model_type="unregistered")
-    config = get_qwen4_exp_kv_cache_config(runtime, groups, 3 * get_qwen4_exp_pool_bytes_per_block(groups))
+    config = get_qwen4_exp_kv_cache_config(runtime, native_cache_groups(groups), num_blocks=3)
     original = deepcopy(config.kv_cache_tensors)
     assert plan_layerwise_cache_reuse(config, runtime) is None
     assert config.kv_cache_tensors == original
@@ -257,13 +256,14 @@ def test_qwen4_layerwise_reuse_allocates_through_unified_path(monkeypatch):
     from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionBackend
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
+    from tests import kv_cache_utils as cache_storage
     from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
     from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend, AscendQSAIndexerBackend
-    from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
+    from vllm_ascend.worker.kv_cache_placement import expand_layerwise_aliases
 
     groups = _groups()
     runtime = _runtime(buffers=2)
-    native = get_qwen4_exp_kv_cache_config(runtime, groups, 3 * get_qwen4_exp_pool_bytes_per_block(groups))
+    native = get_qwen4_exp_kv_cache_config(runtime, native_cache_groups(groups), num_blocks=3)
     layout = plan_layerwise_cache_reuse(native, runtime)
     assert layout is not None
     worker_config = apply_layerwise_kv_cache_plan(native, runtime.kv_transfer_config, layout)
@@ -279,19 +279,20 @@ def test_qwen4_layerwise_reuse_allocates_through_unified_path(monkeypatch):
             backend = AscendQSABackend
         layers[name] = SimpleNamespace(get_attn_backend=lambda backend=backend: backend)
 
-    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: layers)
-    monkeypatch.setattr(attn_utils_v2, "get_shared_kv_cache_layers", lambda _: {})
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: layers)
+    worker_config.kv_cache_tensors = expand_layerwise_aliases(worker_config)
 
     block_sizes = [
-        128 if isinstance(g.kv_cache_spec, (AttentionSpec, UniformTypeKVCacheSpecs)) else g.kv_cache_spec.block_size
+        128 if any(isinstance(s, AttentionSpec) for s in g.kv_cache_specs.values()) else g.block_size
         for g in worker_config.kv_cache_groups
     ]
-    caches = attn_utils_v2.allocate_kv_cache_main(
+    caches = cache_storage.allocate_cache(
         worker_config,
         torch.device("cpu"),
         KVCacheLayout.LBNHC,
         block_sizes,
+        shared_layers={},
     )
     assert set(caches) == set(specs)
 

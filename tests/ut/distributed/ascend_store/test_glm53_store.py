@@ -21,6 +21,7 @@ from vllm.v1.kv_cache_interface import MambaSpec
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
 from tests.ut.distributed.ascend_store.test_mooncake_hybrid import MemoryRangeStore
 from tests.ut.distributed.ascend_store.test_pool_worker import make_worker, start_patch
+from tests.ut.kvpp_utils import make_layer_cache_configs
 from tests.ut.models.test_glm5next_cache_config import make_config, make_specs
 from vllm_ascend.attention.kv_cache_compat import UniformTypeKVCacheSpecs
 from vllm_ascend.attention.kv_cache_interface import AscendIndexerKPoolTailSpec
@@ -58,7 +59,7 @@ def make_glm53_plan(layer_offset=0, *, use_recoverssm=False):
     config = make_config()
     # Round-trip fixtures persist every recurrent checkpoint, not sparse tails.
     config.cache_config.prefix_cache_retention_interval = None
-    groups = get_glm5_next_kv_cache_groups(config, specs)
+    groups = get_glm5_next_kv_cache_groups(config, make_layer_cache_configs(specs))
     return get_glm5_next_kv_cache_config(config, groups, num_blocks=24)
 
 

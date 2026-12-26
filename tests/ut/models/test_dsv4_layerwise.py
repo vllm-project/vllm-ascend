@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from copy import copy
 from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
@@ -9,6 +10,7 @@ import numpy as np
 import pytest
 import torch
 from vllm.config import CUDAGraphMode, KVTransferConfig
+from vllm.v1.core import kv_cache_planning
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.kv_cache_utils import allocate_cache, patch_cache_allocator
@@ -130,6 +132,13 @@ def make_layout(model="flash", *, block_size=32, cache_format="a3", buffers=2, i
     return runtime, groups, specs
 
 
+def native_block_cost(builder, runtime, groups):
+    """Use Core's normal sizing path with layerwise reuse disabled."""
+    native = copy(runtime)
+    native.kv_transfer_config = None
+    return kv_cache_planning._pool_bytes_per_block_from_builder(builder, native, groups)
+
+
 def make_worker_config(runtime, groups, num_blocks):
     native = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(runtime, groups, num_blocks=num_blocks)
     layout = plan_layerwise_cache_reuse(native, runtime)
@@ -167,9 +176,11 @@ def test_real_allocator_and_typed_views_keep_block_ownership(cache_format, model
     config = make_worker_config(runtime, groups, num_blocks=num_blocks)
     layout = get_layerwise_reuse_layout(config)
     assert layout is not None and layout.has_layer_reuse
+    assert any(name.endswith(".swa_cache") for name in layout.reused_cache_names)
+    assert any(name.endswith(".compressor.state_cache") for name in layout.reused_cache_names)
     builder = AscendKVCacheConfigBuilder()
     cost = builder._get_pool_bytes_per_block(runtime, groups)
-    assert 0 < cost < builder._get_native_pool_bytes_per_block(runtime, groups)
+    assert 0 < cost < native_block_cost(builder, runtime, groups)
     caches, allocations = allocate_test_views(monkeypatch, runtime, config, specs)
     assert allocations == [num_blocks * cost]
     assert len({components[0].untyped_storage().data_ptr() for components in caches.values()}) == 1
@@ -277,8 +288,6 @@ def test_push_from_rotating_a5_to_resident_peer_preserves_indexer_bytes(monkeypa
 
 
 def make_capacity_inputs(monkeypatch, model):
-    from vllm.v1.core import kv_cache_planning
-
     runtime, groups, specs = make_layout(model, buffers=3, independent=[0, 1])
     runtime.model_config.original_max_model_len = runtime.model_config.max_model_len = 128
     runtime.max_in_flight_tokens = 32
@@ -289,13 +298,11 @@ def make_capacity_inputs(monkeypatch, model):
 
 
 def test_core_converges_worker_budgets_using_the_reused_physical_cost(monkeypatch):
-    from vllm.v1.core import kv_cache_planning
-
     builder, runtime, groups, specs = make_capacity_inputs(monkeypatch, "flash")
     block_cost = builder._get_pool_bytes_per_block(runtime, groups)
     required = kv_cache_planning._max_memory_usage_bytes_from_groups(builder, runtime, groups)
     budget = required + block_cost  # Block zero is reserved even for a single request.
-    assert budget < required // block_cost * builder._get_native_pool_bytes_per_block(runtime, groups)
+    assert budget < required // block_cost * native_block_cost(builder, runtime, groups)
     layer_configs = make_layer_cache_configs(specs)
     budgets = [budget + 2 * block_cost, budget]
     if vllm_version_is("0.35.0"):

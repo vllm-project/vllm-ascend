@@ -15,9 +15,8 @@ from vllm_ascend.attention.kv_cache_interface import (
 )
 from vllm_ascend.models.deepseek_v41.cache_config import (
     STATE_RING_ROWS,
-    get_deepseek_v41_kv_cache_config,
-    group_cache_specs,
-    make_cache_groups,
+    group_layer_configs,
+    place_deepseek_v41_cache,
 )
 from vllm_ascend.models.deepseek_v41.model import build_layer_plan
 
@@ -299,8 +298,10 @@ def make_cache_config(num_blocks, *, block_size=128, head_size=512, index_size=1
             cache_dtype_str="bfloat16",
             model_version="deepseek_v41",
         )
-    groups = make_cache_groups(group_cache_specs(specs))
-    return get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=num_blocks)
+    from tests.ut.kvpp_utils import make_layer_cache_configs
+
+    groups = group_layer_configs(make_layer_cache_configs(specs))
+    return place_deepseek_v41_cache(runtime, groups, num_blocks=num_blocks)
 
 
 def allocate_cache_views(config, device="cpu"):

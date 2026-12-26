@@ -60,7 +60,7 @@ from vllm_ascend.attention.dsa_v41 import (
     pad_sparse_indices,
     scatter_cache_sk,
 )
-from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec, KVCacheGroupSpec, get_group_layer_layouts
+from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec, KVCacheGroupSpec
 from vllm_ascend.attention.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
@@ -68,16 +68,14 @@ from vllm_ascend.attention.kv_cache_interface import (
 )
 from vllm_ascend.models.deepseek_v41.cache_config import (
     STATE_RING_ROWS,
-    get_deepseek_v41_kv_cache_config,
-    get_deepseek_v41_pool_bytes_per_block,
     get_layer_tuples,
-    group_cache_specs,
+    group_layer_configs,
     is_deepseek_v41_cache,
-    make_cache_groups,
     make_folded_index_cache_spec,
     make_index_cache_spec,
     make_mla_cache_spec,
     make_swa_cache_spec,
+    place_deepseek_v41_cache,
     validate_producer_dcp_cache_layout,
 )
 from vllm_ascend.models.deepseek_v41.calibration import C2Calibration
@@ -89,31 +87,18 @@ from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffe
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 
-def _planner_groups(groups):
-    from vllm.v1.kv_cache_interface import KVCacheGroup
-
-    return [
-        group
-        if isinstance(group, KVCacheGroup)
-        else KVCacheGroup.from_layers(make_layer_cache_configs(get_group_layer_layouts(group)))
-        for group in groups
-    ]
-
-
 def _pool_bytes_per_block(runtime, groups):
-    return kv_cache_planning._pool_bytes_per_block_from_builder(
-        AscendKVCacheConfigBuilder(), runtime, _planner_groups(groups)
-    )
+    return kv_cache_planning._pool_bytes_per_block_from_builder(AscendKVCacheConfigBuilder(), runtime, groups)
 
 
 def _plan_from_bytes(runtime, groups, available_bytes):
     blocks = available_bytes // _pool_bytes_per_block(runtime, groups)
-    return AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(runtime, _planner_groups(groups), blocks)
+    return AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(runtime, groups, blocks)
 
 
 def _max_memory_usage_bytes_from_groups(runtime, groups):
     builder = AscendKVCacheConfigBuilder()
-    return kv_cache_planning._max_memory_usage_bytes_from_groups(builder, runtime, _planner_groups(groups))
+    return kv_cache_planning._max_memory_usage_bytes_from_groups(builder, runtime, groups)
 
 
 @pytest.fixture(autouse=True)
@@ -246,7 +231,7 @@ def test_swa_only_reduced_backbone_uses_independent_slots(config, runtime, packe
     assert is_deepseek_v41_cache(specs)
 
     if packed_groups:
-        groups = make_cache_groups(group_cache_specs(specs))
+        groups = group_layer_configs(make_layer_cache_configs(specs))
     else:
         groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, make_layer_cache_configs(specs))
     assert is_deepseek_v41_cache(groups)
@@ -267,28 +252,27 @@ def test_swa_only_reduced_backbone_uses_independent_slots(config, runtime, packe
 
 def test_twelve_groups_share_four_layer_slots(config, runtime):
     original = collect_specs(runtime)
-    uniform = group_cache_specs(original)
-    assert [len(g.kv_cache_specs) for g in uniform] == [8, 3] + [4] * 10
-    assert [g.block_size for g in uniform] == [64, 32] + [64] * 10
-    groups = make_cache_groups(uniform)
+    groups = group_layer_configs(make_layer_cache_configs(original))
+    assert [len(g.kv_cache_specs) for g in groups] == [8, 3] + [4] * 10
+    assert [g.block_size for g in groups] == [64, 32] + [64] * 10
     assert is_deepseek_v41_cache(groups)
     for row, group in enumerate(groups[2:]):
         assert group.layer_names == [
             f"model.layers.{layer}.self_attn.swa_cache" for layer in range(row * 4, row * 4 + 4)
         ]
-    specs = {n: s for g in uniform for n, s in g.kv_cache_specs.items()}
+    specs = {n: s for g in groups for n, s in g.kv_cache_specs.items()}
     assert all(s.page_size_padded is None for s in original.values())
-    assert group_cache_specs(specs) == uniform  # Replanning cannot accumulate padding.
-    assert group_cache_specs(dict(reversed(list(original.items())))) == uniform
+    assert group_layer_configs(make_layer_cache_configs(specs)) == groups  # Replanning cannot accumulate padding.
+    assert group_layer_configs(make_layer_cache_configs(dict(reversed(list(original.items()))))) == groups
     page_sizes, layer_tuples = get_layer_tuples(specs)
-    cache_config = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=10)
+    cache_config = place_deepseek_v41_cache(runtime, groups, num_blocks=10)
     blocks = cache_config.num_blocks
     placements = {d.layers[0]: d for d in cache_config.kv_cache_tensors}
     assert blocks == 10 and len(placements) == len(original)
     raw, caches = allocate_cache_views(cache_config)
     assert len(raw) == 1
     backing = raw[0]
-    assert backing.numel() == blocks * get_deepseek_v41_pool_bytes_per_block(groups)
+    assert backing.numel() == blocks * _pool_bytes_per_block(runtime, groups)
     assert set(caches) == set(original)
     slot_offset = 0
     for page_size, layer_tuple in zip(page_sizes, layer_tuples):
@@ -322,8 +306,8 @@ def test_candidate_source_folded_index_cache_is_in_same_physical_slot(runtime):
     source_slot = next(i for i, slot in enumerate(tuples) if long_name in slot)
     assert tuples[source_slot][:3] == (long_name, index_name, name)
     assert page_sizes[source_slot] >= sum(specs[layer].unpadded_page_size_bytes for layer in tuples[source_slot][:3])
-    groups = make_cache_groups(group_cache_specs(specs))
-    planned = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=2)
+    groups = group_layer_configs(make_layer_cache_configs(specs))
+    planned = place_deepseek_v41_cache(runtime, groups, num_blocks=2)
     placements = {d.layers[0]: d for d in planned.kv_cache_tensors}
     slot_offset = planned.num_blocks * sum(page_sizes[:source_slot])
     assert placements[long_name].offset == slot_offset
@@ -367,8 +351,8 @@ def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_siz
     index = folded.removesuffix("_folded")
     long_kv = folded.removesuffix(".indexer.k_cache_folded") + ".long_kv_cache"
     specs[folded] = make_folded_index_cache_spec(block_size=runtime.cache_config.block_size)
-    groups = make_cache_groups(group_cache_specs(specs))
-    planned = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=2)
+    groups = group_layer_configs(make_layer_cache_configs(specs))
+    planned = place_deepseek_v41_cache(runtime, groups, num_blocks=2)
     layer_specs = get_layer_kv_cache_specs(planned)
     layers = {name: DeepseekV41CacheLayer(runtime, name, spec) for name, spec in layer_specs.items()}
     runtime.model_config.hf_text_config.model_type = "deepseek_v41_text"
@@ -390,12 +374,10 @@ def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_siz
         "get_kv_cache_shape",
         Mock(side_effect=AssertionError("legacy backend shapes")),
     )
-    caches = allocate_cache(
-        planned, torch.device("cpu"), KVCacheLayout.LBNHC, [g.kv_cache_spec.block_size for g in groups]
-    )
+    caches = allocate_cache(planned, torch.device("cpu"), KVCacheLayout.LBNHC, [g.block_size for g in groups])
     assert len(allocations) == 1
     backing = allocations[0]
-    assert backing.numel() == planned.num_blocks * get_deepseek_v41_pool_bytes_per_block(groups)
+    assert backing.numel() == planned.num_blocks * _pool_bytes_per_block(runtime, groups)
     if kv_transfer:
         assert backing.data_ptr() % (2 * 1024 * 1024) == 0
     placements = {d.layers[0]: d for d in planned.kv_cache_tensors}
@@ -493,12 +475,12 @@ def test_producer_dcp_resolves_layer_major_layout_and_allocates_unified_pool(run
     record_kv_cache_layout(runtime.cache_config, layout.name)
 
     dcp_specs = {name: layer.spec for name, layer in layers.items()}
-    groups = make_cache_groups(group_cache_specs(dcp_specs))
-    planned = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=2)
+    groups = group_layer_configs(make_layer_cache_configs(dcp_specs))
+    planned = place_deepseek_v41_cache(runtime, groups, num_blocks=2)
     monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
     monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: layers)
 
-    caches = allocate_cache(planned, torch.device("cpu"), layout, [g.kv_cache_spec.block_size for g in groups])
+    caches = allocate_cache(planned, torch.device("cpu"), layout, [g.block_size for g in groups])
     placements = {d.layers[0]: d for d in planned.kv_cache_tensors}
     backing_ptrs = {cache[0].untyped_storage().data_ptr() for cache in caches.values()}
     assert len(backing_ptrs) == 1
@@ -515,11 +497,11 @@ def test_producer_dcp_resolves_layer_major_layout_and_allocates_unified_pool(run
 def test_production_layout_matches_design(config, runtime):
     runtime.cache_config.block_size = 128
     specs = build_v41_cache_specs(SimpleNamespace(**(vars(config) | {"head_dim": 512, "index_head_dim": 128})), runtime)
-    groups = make_cache_groups(group_cache_specs(specs))
+    groups = group_layer_configs(make_layer_cache_configs(specs))
     assert len(groups) == 12
-    assert [g.kv_cache_spec.page_size_bytes for g in groups] == [540928, 393216] + [540928] * 10
-    assert get_deepseek_v41_pool_bytes_per_block(groups) == 540928
-    padded = {name: spec for group in groups for name, spec in group.kv_cache_spec.kv_cache_specs.items()}
+    assert [g.page_size_bytes for g in groups] == [540928, 393216] + [540928] * 10
+    assert _pool_bytes_per_block(runtime, groups) == 540928
+    padded = {name: spec for group in groups for name, spec in group.kv_cache_specs.items()}
     page_sizes, layer_tuples = get_layer_tuples(padded)
     assert page_sizes == [131072] * 3 + [147712]
     assert [len(layer_tuple) for layer_tuple in layer_tuples] == [13, 13, 13, 12]
@@ -537,16 +519,16 @@ def test_production_layout_matches_design(config, runtime):
         if n.endswith(".swa_cache") and ".mtp." not in f".{n}"
     ]
     assert swa_padding.count(0) == 30 and swa_padding.count(16640) == 10
-    cache_config = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=3)
+    cache_config = place_deepseek_v41_cache(runtime, groups, num_blocks=3)
     assert cache_config.num_blocks == 3
     _, caches = allocate_cache_views(cache_config)
     assert sum(caches[n].is_contiguous() for n in padded if n.endswith(".swa_cache") and ".mtp." not in f".{n}") == 30
 
 
 def test_shared_slots_isolate_groups_and_recycled_ids(config, runtime):
-    groups = make_cache_groups(group_cache_specs(collect_specs(runtime)))
+    groups = group_layer_configs(make_layer_cache_configs(collect_specs(runtime)))
     count = len(groups) + 1
-    cfg = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=count)
+    cfg = place_deepseek_v41_cache(runtime, groups, num_blocks=count)
     _, caches = allocate_cache_views(cfg)
     expected = []
     for group_idx, group in enumerate(groups):
@@ -592,34 +574,33 @@ def test_v2_view_with_nonzero_component_storage_offset():
 def test_request_accounting_counts_merged_full_context_once(runtime):
     runtime.model_config.max_model_len = 1024
     runtime.max_in_flight_tokens = 128
-    groups = make_cache_groups(group_cache_specs(collect_specs(runtime)))
+    groups = group_layer_configs(make_layer_cache_configs(collect_specs(runtime)))
     bounded = sum(
-        max(s.max_memory_usage_bytes(runtime) // s.page_size_bytes for s in g.kv_cache_spec.kv_cache_specs.values())
+        max(s.max_memory_usage_bytes(runtime) // s.page_size_bytes for s in g.kv_cache_specs.values())
         for g in groups[1:]
     )
-    page = get_deepseek_v41_pool_bytes_per_block(groups)
+    page = _pool_bytes_per_block(runtime, groups)
     required = _max_memory_usage_bytes_from_groups(runtime, groups)
     assert required // page == 1024 // 64 + bounded
 
 
 def test_materialization_preserves_core_capacity(runtime):
-    groups = make_cache_groups(group_cache_specs(collect_specs(runtime)))
-    page = get_deepseek_v41_pool_bytes_per_block(groups)
+    groups = group_layer_configs(make_layer_cache_configs(collect_specs(runtime)))
+    page = _pool_bytes_per_block(runtime, groups)
     runtime.cache_config.num_gpu_blocks_override = 3
-    config = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=5)
+    config = place_deepseek_v41_cache(runtime, groups, num_blocks=5)
     assert config.num_blocks == 5 and {t.size for t in config.kv_cache_tensors} == {5 * page}
 
 
 def test_upstream_entrypoint_and_admission_use_slot_reservation(runtime):
     runtime.model_config.max_model_len = 1024
     runtime.max_in_flight_tokens = 128
-    groups = make_cache_groups(group_cache_specs(collect_specs(runtime)))
-    page = get_deepseek_v41_pool_bytes_per_block(groups)
+    groups = group_layer_configs(make_layer_cache_configs(collect_specs(runtime)))
+    page = _pool_bytes_per_block(runtime, groups)
     config = _plan_from_bytes(runtime, groups, 100 * page)
     assert config.num_blocks == 100
     assert {t.size for t in config.kv_cache_tensors} == {100 * page}
     demand = _max_memory_usage_bytes_from_groups(runtime, groups) // page
-    assert _pool_bytes_per_block(runtime, groups) == page
     assert _max_memory_usage_bytes_from_groups(runtime, groups) == demand * page
     assert kv_cache_utils.get_max_concurrency_for_kv_cache_config(runtime, config) == 100 / demand
     if vllm_version_is("0.35.0"):
@@ -654,17 +635,17 @@ def test_dspark_is_one_additional_group_in_existing_slots(runtime):
     assert len(groups) == 13 and sum(len(g.layer_names) for g in groups) == 54
     assert groups[:12] == target.kv_cache_groups
     assert groups[12].layer_names == [f"mtp.{i}.self_attn.swa_cache" for i in range(3)]
-    assert all(isinstance(s, AscendSlidingWindowMLASpec) for s in groups[12].kv_cache_spec.kv_cache_specs.values())
+    assert all(isinstance(s, AscendSlidingWindowMLASpec) for s in groups[12].kv_cache_specs.values())
     assert len(draft.kv_cache_tensors) == len(target.kv_cache_tensors) + 3
     assert {t.size for t in draft.kv_cache_tensors} == {t.size for t in target.kv_cache_tensors}
-    assert get_deepseek_v41_pool_bytes_per_block(groups) == 540928
+    assert _pool_bytes_per_block(runtime, groups) == 540928
     added = (
         _max_memory_usage_bytes_from_groups(runtime, groups)
         - _max_memory_usage_bytes_from_groups(runtime, target.kv_cache_groups)
-    ) // get_deepseek_v41_pool_bytes_per_block(groups)
-    spec = next(iter(groups[12].kv_cache_spec.kv_cache_specs.values()))
+    ) // _pool_bytes_per_block(runtime, groups)
+    spec = next(iter(groups[12].kv_cache_specs.values()))
     assert added == (spec.max_memory_usage_bytes(runtime) + spec.page_size_bytes - 1) // spec.page_size_bytes
-    padded = {n: s for g in groups for n, s in g.kv_cache_spec.kv_cache_specs.items()}
+    padded = {n: s for g in groups for n, s in g.kv_cache_specs.items()}
     assert get_layer_tuples(padded) == get_layer_tuples(dict(reversed(list(padded.items()))))
     backings, views = allocate_cache_views(draft)
     assert sum(b.numel() for b in backings) == 17 * 540928
@@ -1164,7 +1145,7 @@ def test_batch_metadata_reuses_work_and_keeps_group_slots_separate(runtime, monk
     builders = []
     for group in groups:
         layers_by_spec: dict[Any, list[str]] = {}
-        for name, spec in group.kv_cache_spec.kv_cache_specs.items():
+        for name, spec in group.kv_cache_specs.items():
             layers_by_spec.setdefault(spec, []).append(name)
         builders.append(
             [
@@ -1315,7 +1296,7 @@ def test_batch_metadata_reuses_work_and_keeps_group_slots_separate(runtime, monk
 @pytest.mark.parametrize("end", [127, 128, 129, 255, 256, 257])
 def test_merged_metadata_preserves_nonconsecutive_block_ids(runtime, end):
     runtime.cache_config.block_size = 128
-    group = group_cache_specs(collect_specs(runtime))[0]
+    group = group_layer_configs(make_layer_cache_configs(collect_specs(runtime)))[0]
     table = torch.tensor([[7, 19, 3]], dtype=torch.int32)
     positions = torch.arange(end - 3, end)
     original_slots = table[0, positions // 128] * 128 + positions % 128
@@ -1357,7 +1338,7 @@ def test_merged_metadata_preserves_nonconsecutive_block_ids(runtime, end):
 
 @pytest.mark.parametrize("end", [15, 16, 17, 31, 32, 33, 127, 128, 129, 255, 256, 257])
 def test_state_boundary_mapping_with_padded_pages(runtime, end):
-    group = group_cache_specs(collect_specs(runtime))[1]
+    group = group_layer_configs(make_layer_cache_configs(collect_specs(runtime)))[1]
     positions = torch.arange(end - 2, end)
     common = SimpleNamespace(
         slot_mapping=torch.full((2,), -1),
@@ -1506,6 +1487,32 @@ def test_state_uses_one_ring_page_and_block_table_entry(config, runtime):
     assert spec.page_size_bytes == 32 * 16 * 4
     assert spec.max_num_blocks_per_req(runtime, 1024) == 1
     assert spec.max_memory_usage_bytes(runtime) == spec.page_size_bytes
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_c2_ring_binding_preserves_compressor_and_connector_layout(config, runtime, monkeypatch, packed):
+    from vllm_ascend.attention.kv_cache_interface import bind_ascend_kv_caches, resolve_connector_kv_caches
+
+    monkeypatch.setattr("vllm_ascend.models.deepseek_v41.compressor.uses_a5_packed_cache", lambda: packed)
+    runtime.scheduler_config.max_num_batched_tokens = 8
+    state = DeepseekV41Compressor(config, 2, runtime, prefix="compressor").state_cache
+    name = state.prefix
+    group = SimpleNamespace(kv_cache_specs={name: state.spec})
+    cache_config = SimpleNamespace(num_blocks=2, kv_cache_groups=[group])
+    context = {name: state}
+    page = torch.empty(2, 1, STATE_RING_ROWS, 2 * config.head_dim)
+    state.bind_kv_cache(page)
+    bind_ascend_kv_caches({}, context, cache_config)
+
+    ring = state.kv_cache
+    assert ring.squeeze(-2).shape == (2, STATE_RING_ROWS, 2 * config.head_dim)
+    assert ring.data_ptr() == page.data_ptr()
+    assert ring.stride(0) == page.stride(0)
+    raw = {name: page}
+    assert resolve_connector_kv_caches(raw, context)[name] is ring
+    assert raw[name].shape == (2, 1, STATE_RING_ROWS, 2 * config.head_dim)
+    other_page = torch.empty_like(page)
+    assert resolve_connector_kv_caches({name: other_page}, context)[name] is other_page
 
 
 @pytest.mark.parametrize("pcp", [False, True])

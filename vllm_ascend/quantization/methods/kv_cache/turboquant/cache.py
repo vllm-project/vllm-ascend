@@ -8,6 +8,7 @@ Block IDs can therefore never alias a different block ID in another group.
 
 import math
 from collections.abc import Sequence
+from dataclasses import replace
 
 from vllm.logger import logger
 from vllm.utils.math_utils import round_up
@@ -20,10 +21,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
 )
 
-from vllm_ascend.attention.kv_cache_compat import (
-    KVCacheGroupSpec,
-    UniformTypeKVCacheSpecs,
-)
+from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.utils import vllm_version_is
 
 from . import SLOT_BYTES, TURBOQUANT_CACHE_DTYPE
@@ -47,7 +45,7 @@ def uses_turboquant_groups(groups: Sequence[KVCacheGroup | KVCacheGroupSpec | No
     )
 
 
-def group_specs(grouped_specs):
+def group_specs(grouped_specs: list[KVCacheGroup]) -> list[KVCacheGroup]:
     # Keep C4 and its indexer in one metadata group. Preserve all per-layer
     # specs, including state padding; only C4 values are quantized.
     largest_page = max(spec.page_size_bytes for group in grouped_specs for spec in group.kv_cache_specs.values())
@@ -67,16 +65,12 @@ def group_specs(grouped_specs):
         used = 0
         for name, spec in specs.items():
             if chunk and used + spec.page_size_bytes > budget:
-                merged = UniformTypeKVCacheSpecs.from_specs(chunk)
-                assert merged is not None
-                groups.append(KVCacheGroupSpec(layer_names=list(chunk), kv_cache_spec=merged))
+                groups.append(replace(group, kv_cache_specs=chunk))
                 chunk, used = {}, 0
             chunk[name] = spec
             used += spec.page_size_bytes
         if chunk:
-            merged = UniformTypeKVCacheSpecs.from_specs(chunk)
-            assert merged is not None
-            groups.append(KVCacheGroupSpec(layer_names=list(chunk), kv_cache_spec=merged))
+            groups.append(replace(group, kv_cache_specs=chunk))
     return groups
 
 

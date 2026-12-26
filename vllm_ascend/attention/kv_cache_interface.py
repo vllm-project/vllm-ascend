@@ -34,6 +34,7 @@ from vllm_ascend.attention.kv_cache_compat import (
     legacy_block_table_width,
 )
 
+
 @dataclass(frozen=True, kw_only=True)
 class AscendGQASpec(kvi.AttentionSpec, kvi.MultiComponentSpec):
     """Each kernel page stores all K heads followed by all V heads."""
@@ -69,9 +70,11 @@ def _split_contiguous_gqa_planes(
         raise ValueError("Attention kernel block size must divide the manager block size.")
     runtime_blocks = num_blocks * (spec.block_size // kernel_block_size)
     if layout in (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC):
+
         def _shape(comp: KVCacheSpec) -> tuple[int, ...]:
             return (runtime_blocks, comp.num_kv_heads, kernel_block_size, comp.head_size)
     elif layout in (KVCacheLayout.LBNHC, KVCacheLayout.BLNHC):
+
         def _shape(comp: KVCacheSpec) -> tuple[int, ...]:
             return (runtime_blocks, kernel_block_size, comp.num_kv_heads, comp.head_size)
     else:
@@ -404,9 +407,7 @@ def _has_cross_group_slot_overlap(config, layer_name: str | None) -> bool:
     """Return True when a layer's physical slot is overlaid by another cache group."""
     if config is None or len(config.kv_cache_groups) <= 1:
         return False
-    group_by_layer = {
-        name: gid for gid, group in enumerate(config.kv_cache_groups) for name in group.layer_names
-    }
+    group_by_layer = {name: gid for gid, group in enumerate(config.kv_cache_groups) for name in group.layer_names}
     target_group = group_by_layer.get(layer_name) if layer_name is not None else None
     slots: dict[int, set[int]] = {}
     layer_slots: list[int] = []
@@ -447,6 +448,14 @@ def resolve_connector_kv_caches(
         layer = forward_context.get(name)
         bound = getattr(layer, "kv_cache", None)
         if isinstance(bound, tuple) and all(isinstance(t, torch.Tensor) and t.device == page.device for t in bound):
+            resolved[name] = bound
+        elif (
+            isinstance(bound, torch.Tensor)
+            and isinstance(getattr(layer, "spec", None), CircularBufferSpec)
+            and bound.device == page.device
+            and bound.data_ptr() == page.data_ptr()
+        ):
+            # Mooncake checks the ring's logical shape, even when both views share a page.
             resolved[name] = bound
     for reader, owner in shared_targets.items():
         if reader in resolved and owner in resolved:
@@ -607,7 +616,9 @@ class KVCacheViewMixin:
                 return _split_contiguous_gqa_planes(pages, spec, layout, blocks, size)
             parts = spec.split(page.view(torch.uint8))
             return tuple(
-                (part if layout in (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC) else part.transpose(1, 2)).view(comp.dtype)
+                (part if layout in (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC) else part.transpose(1, 2)).view(
+                    comp.dtype
+                )
                 for part, comp in zip(parts.values(), spec.components.values(), strict=True)
             )
         if isinstance(spec, AscendCacheComponents):

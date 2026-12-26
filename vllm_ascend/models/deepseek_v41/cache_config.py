@@ -25,8 +25,6 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm_ascend.attention.kv_cache_compat import (
     CircularBufferSpec,
     KVCacheBlockSpan,
-    KVCacheGroupSpec,
-    UniformTypeKVCacheSpecs,
 )
 from vllm_ascend.attention.kv_cache_interface import (
     AscendMLAAttentionSpec,
@@ -201,19 +199,11 @@ def make_folded_index_cache_spec(*, block_size):
 
 
 def is_deepseek_v41_cache(specs_or_groups):
-    if isinstance(specs_or_groups, dict):
-        specs = list(specs_or_groups.values())
-    else:
-        specs = []
-        for item in specs_or_groups:
-            if isinstance(item, KVCacheGroup):
-                specs.extend(item.kv_cache_specs.values())
-                continue
-            spec = getattr(item, "kv_cache_spec", item)
-            if isinstance(spec, UniformTypeKVCacheSpecs):
-                specs.extend(spec.kv_cache_specs.values())
-            else:
-                specs.append(spec)
+    specs = (
+        specs_or_groups.values()
+        if isinstance(specs_or_groups, dict)
+        else (spec for group in specs_or_groups for spec in group.kv_cache_specs.values())
+    )
     return any(getattr(spec, "model_version", None) == "deepseek_v41" for spec in specs)
 
 
@@ -316,10 +306,6 @@ def _group_layer_specs(specs):
     return groups
 
 
-def group_cache_specs(specs):
-    return [UniformTypeKVCacheSpecs.from_specs(group) for group in _group_layer_specs(specs)]
-
-
 def group_layer_configs(layer_configs):
     """Reuse the V4.1 slot topology with native block-table groups."""
     specs = {name: config.spec for name, config in layer_configs.items()}
@@ -330,22 +316,8 @@ def group_layer_configs(layer_configs):
     ]
 
 
-def make_cache_groups(grouped_specs):
-    return [KVCacheGroupSpec(layer_names=list(s.kv_cache_specs), kv_cache_spec=s) for s in grouped_specs]
-
-
 def _specs_from_groups(groups):
-    specs = {}
-    for group in groups:
-        if not isinstance(group, KVCacheGroupSpec):
-            specs.update(group.kv_cache_specs)
-            continue
-        for name in group.layer_names:
-            group_spec = group.kv_cache_spec
-            specs[name] = (
-                group_spec.kv_cache_specs[name] if isinstance(group_spec, UniformTypeKVCacheSpecs) else group_spec
-            )
-    return specs
+    return {name: spec for group in groups for name, spec in group.kv_cache_specs.items()}
 
 
 def _get_worker_layer_tuples(groups):
@@ -373,19 +345,6 @@ def _get_worker_layer_tuples(groups):
         for names in slots
     ]
     return page_sizes, slots
-
-
-def get_deepseek_v41_pool_bytes_per_block(groups):
-    page_sizes, _ = _get_worker_layer_tuples(groups)
-    return sum(page_sizes)
-
-
-def get_deepseek_v41_kv_cache_config(
-    vllm_config: VllmConfig,
-    groups: list[KVCacheGroupSpec],
-    num_blocks: int,
-) -> KVCacheConfig:
-    return place_deepseek_v41_cache(vllm_config, groups, num_blocks)
 
 
 class DeepseekV41KVCacheConfig(KVCacheConfig):

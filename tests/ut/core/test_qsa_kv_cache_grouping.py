@@ -63,11 +63,6 @@ def test_non_qsa_config_uses_upstream_vllm_planner(monkeypatch) -> None:
     )
     monkeypatch.setattr(
         kv_cache_config_builder,
-        "_is_deepseek_v4_groups",
-        lambda _: False,
-    )
-    monkeypatch.setattr(
-        kv_cache_config_builder,
         "_get_glm5_next_cache_layout",
         lambda _: None,
     )
