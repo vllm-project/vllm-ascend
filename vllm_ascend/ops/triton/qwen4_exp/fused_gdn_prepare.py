@@ -12,7 +12,7 @@ from vllm_ascend.ops.triton.fla.fused_gdn_prepare import GdnPrepareWarmupDescrip
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 
-@triton.jit(do_not_specialize=["tokens", "total_tasks"])
+@triton.jit(do_not_specialize=["tokens", "total_tasks", "zero_from_token"])
 def fused_gdn_projection_prepare_kernel(
     mixed_qkv,
     b,
@@ -30,6 +30,7 @@ def fused_gdn_projection_prepare_kernel(
     FEATURE_BLOCKS: tl.constexpr,
     BLOCK_TOKENS: tl.constexpr,
     BLOCK_FEATURES: tl.constexpr,
+    zero_from_token=0,
 ):
     """Copy and initialize packed GDN projections with balanced per-core work."""
     program = tl.program_id(0)
@@ -41,20 +42,25 @@ def fused_gdn_projection_prepare_kernel(
     token_offsets = tl.arange(0, BLOCK_TOKENS)
     columns = tl.arange(0, BLOCK_FEATURES)
     heads = tl.arange(0, triton.next_power_of_2(BA_WIDTH))
+    CORE_BLOCKS: tl.constexpr = (CORE_WIDTH + BLOCK_FEATURES - 1) // BLOCK_FEATURES
 
     for task in tl.range(first_task, last_task):
-        token = (task // FEATURE_BLOCKS).to(tl.int64) * BLOCK_TOKENS + token_offsets
+        token_base = (task // FEATURE_BLOCKS) * BLOCK_TOKENS
+        token = token_base.to(tl.int64) + token_offsets
         block = task % FEATURE_BLOCKS
         offsets = block * BLOCK_FEATURES + columns
         valid = token[:, None] < tokens
         qkv_mask = valid & (offsets[None, :] < QKV_WIDTH)
         values = tl.load(mixed_qkvz + token[:, None] * QKVZ_ROW_STRIDE + offsets[None, :], mask=qkv_mask, other=0)
         tl.store(mixed_qkv + token[:, None] * QKV_WIDTH + offsets[None, :], values, mask=qkv_mask)
-        tl.store(
-            core_attn_out + token[:, None] * CORE_WIDTH + offsets[None, :],
-            0.0,
-            mask=valid & (offsets[None, :] < CORE_WIDTH),
-        )
+        if block < CORE_BLOCKS:
+            if token_base + BLOCK_TOKENS > zero_from_token:
+                zero_mask = valid & (token[:, None] >= zero_from_token) & (offsets[None, :] < CORE_WIDTH)
+                tl.store(
+                    core_attn_out + token[:, None] * CORE_WIDTH + offsets[None, :],
+                    0.0,
+                    mask=zero_mask,
+                )
 
         if block == 0:
             ba_mask = valid & (heads[None, :] < BA_WIDTH)
@@ -96,11 +102,12 @@ class PackedGdnPrepareKernel(AscendTritonJitKernel["PackedGdnPrepareKernel.Compi
             ba=TritonWarmupTensor(key.ba_dtype, shape=(tokens, 2 * key.heads)),
         )
 
-    def __call__(self, qkv, b, a, core, packed, ba) -> None:
+    def __call__(self, qkv, b, a, core, packed, ba, *, zero_from_token: int = 0) -> None:
         tokens, width = qkv.shape
         _, heads, dim = core.shape
         core_width = heads * dim
-        block_tokens, block_features = 8, 1024
+        block_tokens = 8
+        block_features = 2048 if width >= 2048 and width % 2048 == 0 else 1024
         feature_blocks = triton.cdiv(max(width, core_width), block_features)
         total_tasks = triton.cdiv(tokens, block_tokens) * feature_blocks
         init_device_properties_triton()
@@ -118,9 +125,9 @@ class PackedGdnPrepareKernel(AscendTritonJitKernel["PackedGdnPrepareKernel.Compi
             block_features,
         )
         if self._warming:
-            self.kernel.warmup(qkv, b, a, core, packed, ba, *args, grid=grid)
+            self.kernel.warmup(qkv, b, a, core, packed, ba, *args, zero_from_token=0, grid=grid)
         else:
-            self.kernel[grid](qkv, b, a, core, packed, ba, *args)
+            self.kernel[grid](qkv, b, a, core, packed, ba, *args, zero_from_token=zero_from_token)
 
 
 _PACKED_GDN_PREPARE_KERNEL = PackedGdnPrepareKernel()
@@ -137,6 +144,8 @@ def fused_gdn_prepare(
     num_v_heads: int,
     head_v_dim: int,
     core_attn_out: torch.Tensor | None = None,
+    *,
+    zero_from_token: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Split packed QKVZ/BA projections and zero the padded GDN output.
 
@@ -186,7 +195,15 @@ def fused_gdn_prepare(
         raise ValueError("core_attn_out must be contiguous and match the expected shape, dtype, and device")
 
     if num_tokens > 0:
-        _PACKED_GDN_PREPARE_KERNEL(mixed_qkv, b, a, core_attn_out, mixed_qkvz, mixed_ba)
+        _PACKED_GDN_PREPARE_KERNEL(
+            mixed_qkv,
+            b,
+            a,
+            core_attn_out,
+            mixed_qkvz,
+            mixed_ba,
+            zero_from_token=max(0, min(int(zero_from_token), num_tokens)),
+        )
 
     z = mixed_qkvz[:, qkv_width:].reshape(num_tokens, num_v_heads, head_v_dim)
     return mixed_qkv, z, b, a, core_attn_out

@@ -4,12 +4,14 @@
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num  # noqa: F401
+
 # One bounded vector geometry for the strided expert outputs. Eight
 # rows preserve vector gate rounding and avoid the old small/large-batch split;
-# 512 features cap each program at 4096 elements. These are tiling choices,
-# not restrictions on supported rows or hidden widths.
+# persistent cores loop over row blocks while reusing the per-row sigmoid gate
+# across all feature chunks.
 _GATE_ADD_ROWS_PER_TILE = 8
-_GATE_ADD_FEATURES_PER_TILE = 512
+_GATE_ADD_FEATURES_PER_TILE = 2048
 
 
 def shared_expert_gate_add(
@@ -36,7 +38,17 @@ def shared_expert_gate_add(
     # enable_fp_fusion=False; the row kernel preserves both casts.
     block_m = _GATE_ADD_ROWS_PER_TILE
     block_n = min(_GATE_ADD_FEATURES_PER_TILE, triton.next_power_of_2(width))
-    _shared_expert_gate_add_kernel[(triton.cdiv(rows, block_m), triton.cdiv(width, block_n))](
+    row_blocks = triton.cdiv(rows, block_m)
+    vcn_fn = globals().get("get_vectorcore_num")
+    if callable(vcn_fn):
+        try:
+            vcn = vcn_fn()
+        except AssertionError:
+            vcn = 64
+        num_progs = min(vcn, row_blocks)
+    else:
+        num_progs = row_blocks
+    _shared_expert_gate_add_kernel[(num_progs,)](
         shared,
         gate,
         routed,
@@ -75,20 +87,37 @@ def _shared_expert_gate_add_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    row = (tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
-    col = (tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
-    mask = (row[:, None] < rows) & (col[None, :] < WIDTH)
-    s = tl.load(shared_ptr + row[:, None] * SHARED_STRIDE + col[None, :] * SHARED_COL_STRIDE, mask, 0).to(tl.float32)
-    routed_row = row + routed_row_offset
-    r = tl.load(
-        routed_ptr + routed_row[:, None] * ROUTED_STRIDE + col[None, :] * ROUTED_COL_STRIDE,
-        mask & (routed_row[:, None] < routed_rows),
-        0,
-    ).to(tl.float32)
-    g = tl.load(gate_ptr + row * GATE_STRIDE, row < rows, 0).to(tl.float32)
-    scale = tl.sigmoid(g).to(gate_ptr.dtype.element_ty).to(tl.float32)
-    gated = (s * scale[:, None]).to(shared_ptr.dtype.element_ty).to(tl.float32)
-    tl.store(output_ptr + row[:, None] * WIDTH + col[None, :], gated + r, mask)
+    pid = tl.program_id(0)
+    num_progs = tl.num_programs(0)
+    row_blocks = (rows + BLOCK_M - 1) // BLOCK_M
+    col_blocks: tl.constexpr = (WIDTH + BLOCK_N - 1) // BLOCK_N
+    per = row_blocks // num_progs
+    rem = row_blocks % num_progs
+    start_rb = pid * per + tl.minimum(pid, rem)
+    end_rb = start_rb + per + (pid < rem)
+    rm = tl.arange(0, BLOCK_M).to(tl.int64)
+    cn = tl.arange(0, BLOCK_N).to(tl.int64)
+    for rb in tl.range(start_rb, end_rb):
+        row = rb.to(tl.int64) * BLOCK_M + rm
+        row_mask = row < rows
+        g = tl.load(gate_ptr + row * GATE_STRIDE, row_mask, 0).to(tl.float32)
+        scale = tl.sigmoid(g).to(gate_ptr.dtype.element_ty).to(tl.float32)
+        routed_row = row + routed_row_offset
+        r_valid = row_mask & (routed_row < routed_rows)
+        for cb in tl.static_range(col_blocks):
+            col = cb * BLOCK_N + cn
+            cm = col < WIDTH
+            mask = row_mask[:, None] & cm[None, :]
+            s = tl.load(shared_ptr + row[:, None] * SHARED_STRIDE + col[None, :] * SHARED_COL_STRIDE, mask, 0).to(
+                tl.float32
+            )
+            r = tl.load(
+                routed_ptr + routed_row[:, None] * ROUTED_STRIDE + col[None, :] * ROUTED_COL_STRIDE,
+                r_valid[:, None] & cm[None, :],
+                0,
+            ).to(tl.float32)
+            gated = (s * scale[:, None]).to(shared_ptr.dtype.element_ty).to(tl.float32)
+            tl.store(output_ptr + row[:, None] * WIDTH + col[None, :], gated + r, mask)
 
 
 def _validate_inputs(
