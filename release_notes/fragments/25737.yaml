@@ -1,0 +1,10 @@
+pr: 25737
+entries:
+  - category: performance
+    text: >-
+      Improved DeepSeek-V4.1-Flash W4A8 prefill throughput with AllGather MoE
+      by routing and quantizing tokens on their owning ranks before
+      communication under DP=EP (TP=1, PCP=1), increasing throughput by
+      6.6%-9.3% on 8x Ascend A2 (DP8/EP8) at concurrency 8.
+    model: DeepSeek-V4.1-Flash
+    hardware: [A2]
