@@ -18,7 +18,7 @@ from vllm_ascend.ops import mega_gdn_decode_aot as aot
 
 @pytest.fixture
 def config(monkeypatch):
-    monkeypatch.setattr(aot, "_mega_gdn_decode", None)
+    aot._get_decode_op.cache_clear()
     monkeypatch.setattr(recoverssm, "_uses_gdn_recoverssm", lambda c: c.recover)
     hf = NS(
         hidden_size=2048,
@@ -28,24 +28,25 @@ def config(monkeypatch):
         linear_value_head_dim=128,
         linear_conv_kernel_dim=4,
     )
-    return NS(
+    yield NS(
         lora_config=None,
         recover=True,
         parallel_config=NS(tensor_parallel_size=1),
         cache_config=NS(mamba_ssm_cache_dtype="float32"),
         model_config=NS(hf_text_config=hf),
     )
+    aot._get_decode_op.cache_clear()
 
 
 def test_missing_flashinfer(config, monkeypatch):
     monkeypatch.setitem(sys.modules, "flashinfer._resources", None)
-    assert aot.get_mega_gdn_decode(config, preload=True) is None
     assert aot.get_mega_gdn_decode(config) is None
 
 
 @pytest.mark.parametrize("reason", ["lora", "tp", "cache", "geometry", "recover"])
 def test_ineligible_model_does_not_reuse_loaded_kernel(config, monkeypatch, reason):
-    monkeypatch.setattr(aot, "_mega_gdn_decode", Mock())
+    resolve = Mock()
+    monkeypatch.setattr(aot, "_get_decode_op", resolve)
     if reason == "lora":
         config.lora_config = object()
     elif reason == "tp":
@@ -56,11 +57,12 @@ def test_ineligible_model_does_not_reuse_loaded_kernel(config, monkeypatch, reas
         config.model_config.hf_text_config.hidden_size = 4096
     else:
         config.recover = False
-    assert aot.get_mega_gdn_decode(config, preload=True) is None
     assert aot.get_mega_gdn_decode(config) is None
+    resolve.assert_not_called()
 
 
-def test_wheel_requires_decode_package(config, tmp_path, monkeypatch):
+@pytest.mark.parametrize("soc", ["Ascend910C", "Ascend950", None])
+def test_layer_resolves_decode_without_loading_packages(config, tmp_path, monkeypatch, soc):
     packages = tmp_path / "op_packages"
     path = packages / "decode"
     path.mkdir(parents=True)
@@ -69,22 +71,13 @@ def test_wheel_requires_decode_package(config, tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "flashinfer._resources", NS(data_root=lambda: tmp_path))
     monkeypatch.setitem(sys.modules, "flashinfer.jit.op_package", NS(load_op_packages=loader))
     monkeypatch.setitem(sys.modules, "flashinfer.qwen", NS(mega_gdn_decode=kernel))
-    assert aot.get_mega_gdn_decode(config, preload=True) is None
-    assert aot.get_mega_gdn_decode(config) is None
+    if soc:
+        recipe = {"kernel_id": f"ascendc/qwen/mega_gdn_decode/catlass/op_package/{soc}"}
+        (path / "op-package.json").write_text(json.dumps({"recipe": recipe}))
+    expected = kernel if soc == "Ascend910C" else None
+    assert aot.get_mega_gdn_decode(config) is expected
+    assert aot.get_mega_gdn_decode(config) is expected
     loader.assert_not_called()
-    recipe = {"kernel_id": "ascendc/qwen/mega_gdn_decode/catlass/op_package/Ascend910C"}
-    (path / "op-package.json").write_text(json.dumps({"recipe": recipe}))
-    # Layer binding must never register vendors after device initialization.
-    assert aot.get_mega_gdn_decode(config) is None
-    loader.assert_not_called()
-    for soc in ("Ascend910C", "Ascend950"):
-        peer = packages / soc
-        peer.mkdir()
-        (peer / "op-package.json").write_text(json.dumps({"recipe": {"kernel_id": f"peer/{soc}"}}))
-    assert aot.get_mega_gdn_decode(config, preload=True) is kernel
-    assert aot.get_mega_gdn_decode(config) is kernel
-    assert aot.get_mega_gdn_decode(config, preload=True) is kernel
-    loader.assert_called_once_with([packages / "Ascend910C", path], target_soc="Ascend910C")
 
 
 @pytest.fixture

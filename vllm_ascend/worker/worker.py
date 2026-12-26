@@ -238,7 +238,6 @@ def _warmup_token_budget(free_bytes: int, headroom: int, max_num_tokens: int) ->
 class NPUWorker(GPUWorker):
     # A weights-only wake can leave bound KV views pointing at unmapped memory.
     _kv_cache_suspended = False
-    _mega_gdn_decode_ready = False
 
     def __init__(
         self,
@@ -625,15 +624,6 @@ class NPUWorker(GPUWorker):
         device = torch.device(f"{current_platform.device_type}:{visible_device_index}")
 
         torch.npu.set_device(device)
-
-        # Register FlashInfer vendors for the selected device before CANN caches the
-        # operator search path. Waiting until the first GDN forward can be too late.
-        # TODO: Remove this preload once FlashInfer registers vendors automatically
-        # before CANN caches the search path.
-        if get_current_hardware_profile().supports(HardwareCapability.FLASHINFER_MEGA_GDN):
-            from vllm_ascend.ops.mega_gdn_decode_aot import get_mega_gdn_decode
-
-            self._mega_gdn_decode_ready = get_mega_gdn_decode(self.vllm_config, preload=True) is not None
 
         # TODO: remove once the Step-3.7-Flash performance regression caused by
         # the torch/torch_npu upgrade is fixed upstream. It only reproduces on
@@ -1676,11 +1666,11 @@ class NPUWorker(GPUWorker):
     def _refresh_after_weight_update(self) -> None:
         self._refresh_recurrent_gate_biases()
         # TODO: Drop this refresh when the kernel accepts native INT8 weights.
-        if self._mega_gdn_decode_ready:
-            from vllm_ascend.attention.mega_gdn import pack_mega_gdn_weights
-
+        if get_current_hardware_profile().supports(HardwareCapability.FLASHINFER_MEGA_GDN):
             for layer in self.model_runner.get_model().modules():
                 if hasattr(layer, "_mega_gdn_weights"):
+                    from vllm_ascend.attention.mega_gdn import pack_mega_gdn_weights
+
                     pack_mega_gdn_weights(layer)
         refresh_mxfp_v_scales(self._forward_context_layers(), kv_resident=not self._kv_cache_suspended)
 
