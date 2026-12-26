@@ -1175,6 +1175,157 @@ Use the proxy paired with the actual connector, rather than choosing it by hardw
 
 Do not use a DP RPC port or a Mooncake KV-transfer port as a proxy backend. If requests reach the proxy but return no output, verify the P and D `/health` endpoints from the proxy host, confirm that the configured backend addresses exactly match each service's `--host` and HTTP port, and then run the end-to-end checks in [Section 6](#6-functional-verification).
 
+### 5.5 KV Cache Pooling with MemCache {: #55-kv-cache-pooling-with-memcache }
+
+Add a shared MemCache DRAM KV cache pool on top of the PD deployment in [Section 5.3](#53-prefill-decode-disaggregation-950pr950dt-products). Prefill (P) looks up and stores reusable prefixes through `AscendStoreConnector`, while Decode (D) still pulls the current request's KV from P through the Mooncake connector. Keep the device assignment, parallelism, service ports, `engine_id` values, `--kv-cache-dtype`, and every other flag from [Section 5.3](#53-prefill-decode-disaggregation-950pr950dt-products); only the KV-transfer configuration, the MemCache environment, and the pooled startup order change.
+
+Refer to the [MemCache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) for the connector reference, the standalone provider, and the network and transport requirements. On Atlas 800I A3, the same connectors apply on top of [Section 5.2](#52-prefill-decode-disaggregation-atlas-800i-a3) with `ock.mmc.local_service.protocol = device_sdma` and LingQu Computing Network 1.5 or later.
+
+!!! note
+
+    Validate the pool on your own hardware before relying on it in production. Pool capacity, supported transport, and MemCache package versions differ between products and releases.
+
+#### 5.5.1 Prepare MemCache
+
+Check that the image ships compatible MemCache and MemFabric packages, each at least version `1.3.0`:
+
+```bash
+python3 -m pip show memcache-hybrid memfabric-hybrid
+```
+
+If either package is missing, follow the software installation step in the [MemCache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) using the Python environment that runs `vllm`. On 950PR&950DT Products, also provide the UB devices and the HIXL endpoint resources described there, for example mounted at `/etc/hixlep`.
+
+Choose an absolute `<MEMCACHE_CONFIG_DIR>` inside the container and save the following block as `memcache-env.sh`. Set each library path to the corresponding package `Location` from `pip show` plus `/memcache_hybrid/lib` or `/memfabric_hybrid/lib`. Source this file for the MetaService and for both launchers so that they load the same libraries and share the same `PYTHONHASHSEED`.
+
+```bash
+export MEMCACHE_LIB_DIR="<MEMCACHE_LIBRARY_DIRECTORY>"
+export MEMFABRIC_LIB_DIR="<MEMFABRIC_LIBRARY_DIRECTORY>"
+export PYTHON_LIB_DIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR") or "")')"
+export LD_LIBRARY_PATH="${MEMCACHE_LIB_DIR}:${MEMFABRIC_LIB_DIR}${PYTHON_LIB_DIR:+:${PYTHON_LIB_DIR}}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+export PYTHONHASHSEED=0
+```
+
+Save the following as `mmc-meta.conf` in `<MEMCACHE_CONFIG_DIR>`. Replace `<META_SERVICE_IP>` with `127.0.0.1` for a single-container deployment, or with an address on the MetaService host that both P and D can reach. The example uses `55037` for the MetaService, `56037` for the ConfigStore, and `58037` for metrics; if you change a port, update the corresponding endpoint here and in `mmc-local.conf`.
+
+```ini
+ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:55037
+ock.mmc.meta_service.config_store_url = tcp://<META_SERVICE_IP>:56037
+ock.mmc.meta_service.metrics_url = http://<META_SERVICE_IP>:58037
+ock.mmc.log_level = info
+```
+
+Start one MetaService in its own terminal and leave it running:
+
+```bash
+source "<MEMCACHE_CONFIG_DIR>/memcache-env.sh"
+export MMC_META_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-meta.conf"
+python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
+```
+
+#### 5.5.2 Configure Prefill and Decode
+
+Save the following as `mmc-local.conf` in `<MEMCACHE_CONFIG_DIR>` on both the P and the D host. Size `ock.mmc.local_service.dram.size` for the prefix lengths under test and for the host memory left after reserving memory for both serving processes.
+
+```ini
+ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:55037
+ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:56037
+ock.mmc.log_level = info
+ock.mmc.local_service.world_size = 256
+ock.mmc.local_service.protocol = device_urma
+ock.mmc.local_service.dram.size = 1GB
+ock.mmc.local_service.max.dram.size = 1024GB
+ock.mmc.local_service.storage.enabled = false
+```
+
+In both the Prefill and the Decode launcher from [Section 5.3](#53-prefill-decode-disaggregation-950pr950dt-products), add the following after the existing runtime and library setup and before `vllm serve`:
+
+```bash
+source "<MEMCACHE_CONFIG_DIR>/memcache-env.sh"
+export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
+```
+
+Replace the existing `--kv-transfer-config` value in each launcher with the corresponding object below, enclosed in single quotes. `MultiConnector` groups the Mooncake connector with `AscendStoreConnector`. `lookup_rpc_port` identifies a local IPC socket, so P and D must use different identifiers.
+
+**Prefill**
+
+```json
+{
+  "kv_connector": "MultiConnector",
+  "kv_role": "kv_producer",
+  "kv_connector_extra_config": {
+    "connectors": [
+      {
+        "kv_connector": "MooncakeConnectorV1",
+        "kv_role": "kv_producer",
+        "kv_port": "58010",
+        "engine_id": "3",
+        "kv_connector_extra_config": {
+          "prefill": {"dp_size": 1, "tp_size": 1},
+          "decode": {"dp_size": 1, "tp_size": 1}
+        }
+      },
+      {
+        "kv_connector": "AscendStoreConnector",
+        "kv_role": "kv_producer",
+        "kv_connector_extra_config": {
+          "backend": "memcache",
+          "lookup_rpc_port": "0",
+          "use_layerwise": false
+        }
+      }
+    ]
+  }
+}
+```
+
+**Decode**
+
+```json
+{
+  "kv_connector": "MultiConnector",
+  "kv_role": "kv_consumer",
+  "kv_connector_extra_config": {
+    "connectors": [
+      {
+        "kv_connector": "MooncakeConnectorV1",
+        "kv_role": "kv_consumer",
+        "kv_port": "58080",
+        "engine_id": "2",
+        "kv_connector_extra_config": {
+          "prefill": {"dp_size": 1, "tp_size": 1},
+          "decode": {"dp_size": 1, "tp_size": 1}
+        }
+      },
+      {
+        "kv_connector": "AscendStoreConnector",
+        "kv_role": "kv_consumer",
+        "kv_connector_extra_config": {
+          "backend": "memcache",
+          "lookup_rpc_port": "1",
+          "use_layerwise": false
+        }
+      }
+    ]
+  }
+}
+```
+
+Set `use_layerwise` to `true` for per-layer KV access, which requires `save_decode_cache=true` on Decode and matching settings on both sides. Set `enable_lookup` to `true` if Decode should also load from the pool, and keep `kv_load_failure_policy` consistent across P and D.
+
+#### 5.5.3 Start and Verify the Pooled Deployment
+
+1. Export `VLLM_SERVER_DEV_MODE=1` in the Prefill terminal, wait for the MetaService to become ready, then run the Prefill and Decode launchers in separate terminals. Confirm LocalService registration and DRAM capacity in the MemCache logs or at the metrics endpoint configured above.
+2. Check the P and D `/health` endpoints on the service IP and their HTTP ports. Once both respond, start the Pull proxy as described in [Section 5.4](#54-request-forwarding) and send a short request to confirm that generation works and that the logs report a successful KV transfer.
+3. Send a long prompt through the proxy and wait for the Prefill logs to confirm that the prefix was saved to the pool.
+4. Clear only the local NPU prefix cache by calling Prefill directly; `reset_external=false` keeps the stored prefix in the shared pool:
+
+    ```bash
+    curl --noproxy '*' --fail --silent --show-error -X POST \
+      'http://<PREFILL_IP>:9090/reset_prefix_cache?reset_external=false'
+    ```
+
+5. Send the same long prefix again with a different suffix. The request should return generated text, the Prefill logs should report a positive `kvpool hit tokens` count, and the MemCache logs should show a successful read.
+
 ## 6 Functional Verification {: #6-functional-verification }
 
 After the service is started, the model can be invoked by sending a prompt. Two API interfaces are supported: `completions` and `chat/completions`. Use the `--served-model-name` you configured (`qwen3.8` for `Qwen3.8-27B`).
