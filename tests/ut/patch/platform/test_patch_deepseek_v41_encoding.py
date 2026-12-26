@@ -15,6 +15,7 @@
 # limitations under the License.
 
 import unittest
+from typing import Any
 
 from vllm.tokenizers import deepseek_v41_encoding
 
@@ -22,8 +23,8 @@ import vllm_ascend.patch.platform.patch_deepseek_v41_encoding  # noqa: F401
 
 
 class TestPatchDeepseekV41Encoding(unittest.TestCase):
-    def test_leading_system_rendering(self):
-        cases = [
+    def test_leading_system_rendering(self) -> None:
+        cases: list[tuple[str, list[dict[str, Any]], dict[str, Any], str]] = [
             (
                 "system_only_chat",
                 [{"role": "system", "content": "hi"}],
