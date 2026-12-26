@@ -28,7 +28,7 @@
 | **Hardware** | UCM supports Ascend NPUs (Atlas A2, A3, and A5 / 950DT & 950PR) and NVIDIA GPUs (e.g., H100, H20, L40, L20). The examples on this page target Ascend A5 (950DT); see the [UCM Support Matrix](https://ucm.readthedocs.io/en/latest/user-guide/support-matrix/) for the complete hardware and platform matrix. |
 | **Deployment Scenario** | Supports PD-Mixed, PD Disaggregation (Prefill-side UCM prefix caching), and Multimodal Encoder Cache Reuse (`ec_both` and EPD). |
 | **Model** | Demonstrated with `GLM-5.3-Flash` (`GLM-5.3-Flash-w8a8-mxfp8` on A5). For other verified models and hardware combinations, see the [UCM Model Tour](https://ucm.readthedocs.io/en/latest/user-guide/model-tour/vllm/) and [UCM Support Matrix](https://ucm.readthedocs.io/en/latest/user-guide/support-matrix/). |
-| **Software Dependencies** | Verified with UCM `v0.11.0` and vLLM Ascend `release/0.34.0` (matching upstream vLLM `v0.34.0`). Requires `ENABLE_UCM_PATCH=1`. |
+| **Software Dependencies** | Refer to the [UCM Support Matrix](https://ucm.readthedocs.io/en/latest/user-guide/support-matrix/). |
 | **Other Limitations** | When running `UCMConnector` and `UCMECConnector` together, use two separate YAML files and separate `storage_backends` directories. Set `posix_capacity_gb` within the usable capacity of the mounted filesystem. |
 
 ## Feature Usage
