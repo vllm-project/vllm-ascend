@@ -49,6 +49,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     LAYERWISE_REUSE_BACKING_BYTES,
     get_layerwise_reuse_backing_bytes,
 )
+from vllm_ascend.hisparse.layout import get_hisparse_layout
 from vllm_ascend.models import kv_cache_config_builder as builder_module
 from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.quantization.methods.kv_cache.turboquant import (
@@ -274,7 +275,7 @@ def test_pooled_hisparse_layout_and_fine_grained_hits(
     from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, MambaManager
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
-    from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec
+    from vllm_ascend.attention.kv_cache_interface import AscendIndexerKPoolTailSpec
 
     config, main, index, state = _make_pooled_hisparse_fixture(monkeypatch, dtype_mode=dtype_mode, tp_size=tp_size)
     tail = AscendIndexerKPoolTailSpec(

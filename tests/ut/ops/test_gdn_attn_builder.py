@@ -647,7 +647,12 @@ def test_glm5next_gdn_block_table_reuse_requires_hisparse_and_non_pcp(hisparse_e
     config.parallel_config.prefill_context_parallel_size = pcp_size
     if hisparse_enabled:
         config.attention_config = SimpleNamespace(hisparse_config=SimpleNamespace())
-    spec = LegacyMambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,), num_speculative_blocks=3)
+    spec = MambaLayout(
+        block_size=16,
+        shapes=((1,), (1,)),
+        dtypes=(torch.float32,),
+        params=MambaManager.Params(num_speculative_blocks=3),
+    )
     builder = Glm5NextGDNHostMetadataBuilder(spec, ["layer0"], config, torch.device("cpu"))
     assert builder.supports_update_block_table is (hisparse_enabled and pcp_size == 1)
     assert builder.batch_follower_finalize is (hisparse_enabled and pcp_size == 1)

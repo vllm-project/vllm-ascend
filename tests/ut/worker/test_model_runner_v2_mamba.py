@@ -32,6 +32,7 @@ from vllm_ascend.attention.kv_cache_interface import AscendGQASpec, AscendMLAAtt
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.models.glm5next.gdn_metadata import Glm5NextGDNHostMetadataBackend, Glm5NextGDNHostMetadataBuilder
 from vllm_ascend.ops.kimi_kda import KimiKDAHostMetadataBackend, KimiKDAHostMetadataBuilder
 from vllm_ascend.ops.triton.mamba.graph_state import GDNGraphStateUpdater
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask, TargetDeviceMetadata
@@ -1566,9 +1567,11 @@ def test_kda_group_metadata_reuse(builder_cls, num_groups, layers_per_group, cac
     groups, cache_groups = [], []
     for i in range(num_groups):
         names = [f"kda.{i}.{j}" for j in range(layers_per_group)]
-        config.compilation_config.static_forward_context[names[0]] = SimpleNamespace(use_contiguous_conv_indices=True)
-        builder = KimiKDAHostMetadataBuilder(spec, names, config, torch.device("cpu"))
-        group = cache_storage.AttentionGroup(KimiKDAHostMetadataBackend, names, spec, i, metadata_builders=[builder])
+        config.compilation_config.static_forward_context[names[0]] = SimpleNamespace(
+            use_contiguous_conv_indices=True, use_shared_conv_output=glm, local_projection_size=8
+        )
+        builder = builder_cls(spec, names, config, torch.device("cpu"))
+        group = cache_storage.AttentionGroup(backend, names, spec, i, metadata_builders=[builder])
         groups.append([group])
         cache_groups.append(KVCacheGroup.from_layers({name: MambaManager.layer_config(spec) for name in names}))
 

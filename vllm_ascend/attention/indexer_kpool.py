@@ -781,6 +781,9 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         return self.build(0, common_attn_metadata, fast_build=True, **kwargs)
 
 
+_SUPPORTED_KV_CACHE_LAYOUTS = (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC, KVCacheLayout.BLHNC)
+
+
 class AscendIndexerKPoolBackend(KVCacheViewMixin, AttentionBackend):
     """Cache-only backend for the compressed indexer keys."""
 

@@ -145,6 +145,10 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig, block_tables: BlockTables) -> None:
         self._ascend_kv_caches_bound = False
+        if isinstance(kv_cache_config, KVCacheConfig) and kv_cache_config.hisparse_host_num_blocks is not None:
+            mamba_block_sizes = {spec.block_size for spec in get_mamba_groups(kv_cache_config)}
+            if len(mamba_block_sizes) == 1:
+                self.cache_config.mamba_block_size = mamba_block_sizes.pop()
         super().initialize_kv_cache(kv_cache_config, block_tables)
         # TODO: Remove this override when upstream MambaHybridModelState calls
         # super() and reaches AscendKVCacheBindingMixin on every init path.
