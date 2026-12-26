@@ -59,6 +59,9 @@ variants:
         docker_serve_command: vllm serve
         install:
           pip: false
+        extra_args:
+          - '--served-model-name'
+          - dsv4-flash
         extra_env:
           ASCEND_RT_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
   ascend_w8a8_0731:
@@ -125,6 +128,9 @@ variants:
         docker_serve_command: vllm serve
         install:
           pip: false
+        extra_args:
+          - '--served-model-name'
+          - dsv4-flash
   default:
     hardware_overrides:
       ascend_950pr_8x:
@@ -406,6 +412,8 @@ presets:
         remove_args:
           - '--compilation-config'
         args:
+          - '--served-model-name'
+          - dsv4-flash
           - '--seed'
           - '1024'
           - '--max-num-batched-tokens'
@@ -446,6 +454,8 @@ presets:
         tp: 1
         pp: 1
         args:
+          - '--served-model-name'
+          - dsv4-flash
           - '--seed'
           - '1024'
           - '--max-num-batched-tokens'
