@@ -1,0 +1,11 @@
+pr: 23403
+entries:
+  - category: performance
+    text: >-
+      DeepSeek V4.1 Flash on Ascend A2/A3 keeps the unfused path for
+      disaggregated prefill and decode. Colocated deployments fuse mHC Post,
+      mHC Pre and RMSNorm at eligible Attention-to-FFN and FFN-to-Attention
+      boundaries, including DSpark draft and target layers. The fused path
+      produces an FP32 activation only when the MoE router uses it.
+      Above 128 local token rows, it computes mixing coefficients and
+      batched Sinkhorn normalization in parallel.

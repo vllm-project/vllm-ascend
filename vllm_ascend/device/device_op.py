@@ -68,8 +68,18 @@ def _mistral_ssmax(query: torch.Tensor, ssmax: SSMaxInputs) -> torch.Tensor:
     return query * scale
 
 
+def _split_mhc(x, residual, mixes, projection, scale, base, norm, hc_post, hc_pre):
+    residual = hc_post(x, residual, mixes.post, mixes.comb)
+    if hc_pre is None:
+        # Keep the original FFN Post / next-layer Attention Pre execution order.
+        return (residual, None, mixes.post, mixes.comb, mixes.pre), None, None
+    hidden, post, comb, pre = hc_pre(residual, projection, scale, base, mixes.pre)
+    return (residual, norm(hidden), post, comb, pre), None, None
+
+
 class BaseDeviceAdaptor:
     native_dcp_indexer = False
+    _hc_post_pre_norm = None
 
     @staticmethod
     def get_indexer_metadata_config(cache_spec, hf_config) -> "QLIMetadataConfig | None":
@@ -246,6 +256,72 @@ class BaseDeviceAdaptor:
             qli_metadata,
             topk,
         )
+
+    @classmethod
+    def megamhc(
+        cls,
+        x,
+        residual,
+        mixes,
+        projection,
+        scale,
+        base,
+        norm,
+        norm_eps,
+        hc_eps,
+        iterations,
+        *,
+        hc_post,
+        hc_pre=None,
+        return_fp32: bool = False,
+        is_disaggregated: bool = False,
+        deepgemm_enabled: bool = False,
+        can_pack_qkv=None,
+    ):
+        """Return mHC outputs, optional FP32 router input and optional packed QKV."""
+        # The A2/A3 kernel specializes the post-mix layout for DeepSeek V4.1 Flash.
+        if (
+            # TODO(#28480): Optimize HcPostPreNorm for disaggregated PD before enabling fusion here.
+            is_disaggregated
+            or x.shape[0] == 0
+            or residual.shape[1:] != (4, 5120)
+            or iterations < 1
+            or not (x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16)
+        ):
+            return _split_mhc(x, residual, mixes, projection, scale, base, norm, hc_post, hc_pre)
+
+        op = cls._hc_post_pre_norm
+        if op is None:
+            # Resolve lazily after device setup. Do not cache a missing registration.
+            from vllm_ascend.utils import enable_custom_op
+
+            if not enable_custom_op() or (op := getattr(torch.ops._C_ascend, "npu_hc_post_pre_norm", None)) is None:
+                return _split_mhc(x, residual, mixes, projection, scale, base, norm, hc_post, hc_pre)
+            cls._hc_post_pre_norm = op
+
+        bias_loaded = getattr(norm, "bias_loaded", False)
+        hidden, fp32, residual, post, comb, pre = op(
+            x,
+            residual,
+            mixes.post,
+            mixes.comb,
+            mixes.pre,
+            projection,
+            scale,
+            base,
+            norm.weight,
+            hc_sinkhorn_iters=iterations,
+            hc_eps=hc_eps,
+            hc_norm_eps=norm_eps,
+            ffn_norm_eps=norm.variance_epsilon,
+            return_fp32=return_fp32 and not bias_loaded,
+        )
+        if bias_loaded:
+            # Match AscendRMSNorm: add the bias in BF16 before widening for routing.
+            hidden.add_(norm.bias)
+            if return_fp32:
+                fp32 = hidden.float()
+        return (residual, hidden, post, comb, pre), fp32, None
 
     @staticmethod
     def get_dsv41_packed_cache_ops() -> type["MixedQuantPackedCacheOps"] | None:
@@ -1224,6 +1300,56 @@ class BaseDeviceAdaptor:
 
 class A5DeviceAdaptor(BaseDeviceAdaptor):
     native_dcp_indexer = True
+    _mega_mhc_ops = None
+
+    @classmethod
+    def megamhc(
+        cls,
+        x,
+        residual,
+        mixes,
+        projection,
+        scale,
+        base,
+        norm,
+        norm_eps,
+        hc_eps,
+        iterations,
+        *,
+        hc_post,
+        hc_pre=None,
+        return_fp32: bool = False,
+        is_disaggregated: bool = False,
+        deepgemm_enabled: bool = False,
+        can_pack_qkv=None,
+    ):
+        """Use DeepGEMM on A5, with optional packed QKV output."""
+        if not deepgemm_enabled or not (x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16):
+            return _split_mhc(x, residual, mixes, projection, scale, base, norm, hc_post, hc_pre)
+
+        if cls._mega_mhc_ops is None:
+            from vllm_ascend.models.deepseek_v41.mega_mhc import mega_mhc, mega_mhc_qkv
+
+            cls._mega_mhc_ops = (mega_mhc, mega_mhc_qkv)
+        mega_mhc, mega_mhc_qkv = cls._mega_mhc_ops
+        args = (
+            x,
+            residual,
+            mixes.pre,
+            mixes.post,
+            mixes.comb,
+            projection,
+            scale,
+            base,
+            norm.weight,
+            norm_eps,
+            hc_eps,
+            iterations,
+        )
+        if can_pack_qkv is not None and can_pack_qkv(x):
+            residual, hidden, post, comb, pre, activation, qkv_scale = mega_mhc_qkv(*args)
+            return (residual, hidden, post, comb, pre), None, (activation, qkv_scale)
+        return mega_mhc(*args), None, None
 
     @staticmethod
     def mistral_mla_query(
@@ -2397,6 +2523,26 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
 
 
 class Ascend310PDeviceAdaptor(BaseDeviceAdaptor):
+    @classmethod
+    def megamhc(
+        cls,
+        x,
+        residual,
+        mixes,
+        projection,
+        scale,
+        base,
+        norm,
+        norm_eps,
+        hc_eps,
+        iterations,
+        *,
+        hc_post,
+        hc_pre=None,
+        **kwargs,
+    ):
+        return _split_mhc(x, residual, mixes, projection, scale, base, norm, hc_post, hc_pre)
+
     @classmethod
     def reshape_and_cache(
         cls,
