@@ -39,7 +39,7 @@ from tests.e2e.common.spec_decode import (
     make_chat_warmup_fn,
     select_acceptance_case,
 )
-from tools.aisbench import AisbenchCleanupError, run_aisbench_cases
+from tools.aisbench import run_aisbench_cases
 from tools.profiling.capture import ProfileSpec, ServeManifest, profile_root
 
 logging.basicConfig(
@@ -197,85 +197,22 @@ api_keyword_args list length ({len(api_args_list)}) must match prompts length ({
 
 def _run_aisbench_group_ext(
     config: ExternalDPConfig,
-    ranks: list[RankInfo],
     cases: list[dict[str, Any]],
     task_name: str,
 ) -> list[Any]:
     """Run a subset of AISBench cases through the external DP proxy."""
     if not cases:
         return []
-
-    def run(group: list[dict[str, Any]]) -> list[Any]:
-        return run_aisbench_cases(
-            model=config.model,
-            port=config.routing.proxy_port,
-            aisbench_cases=group,
-            host_ip=config.routing.proxy_host,
-        )
-
     with _heartbeat(
         task_name,
         status_fn=lambda: format_http_status("proxy", proxy_server_health_url(config)),
     ):
-        if not any("prefix_cache_validation" in case for case in cases):
-            return run(cases)
-        return _run_prefix_cache_windows(ranks, cases, run)
-
-
-def _run_prefix_cache_windows(
-    ranks: list[RankInfo], cases: list[dict[str, Any]], run: Callable[[list[dict[str, Any]]], list[Any]]
-) -> list[Any]:
-    """Bracket selected performance cases, excluding separate warmup jobs."""
-    from tests.e2e.common.prefix_cache import (
-        capture_prefix_cache_metrics,
-        save_prefix_cache_window,
-        validate_prefix_cache_options,
-        validate_prefix_cache_ttft,
-        validate_prefix_cache_window,
-    )
-
-    if len(ranks) != 2 or {rank.role for rank in ranks} != {"prefiller", "decoder"}:
-        raise ValueError("prefix_cache_validation requires one Prefill and one Decode endpoint")
-    prefill, decode = sorted(ranks, key=lambda r: r.role == "decoder")
-    servers = {"P": ProxyServer(prefill.host, prefill.port), "D": ProxyServer(decode.host, decode.port)}
-    if servers["P"].url_root == servers["D"].url_root:
-        raise ValueError("Prefill and Decode metrics endpoints must be distinct")
-
-    results = []
-    errors = []
-    for case in cases:
-        name = case["benchmark_name"]
-        try:
-            if "prefix_cache_validation" not in case:
-                results.extend(run([case]))
-                continue
-            options = case["prefix_cache_validation"]
-            report_path = validate_prefix_cache_options(case["case_type"], options)
-            before = capture_prefix_cache_metrics(servers)
-            start = time.monotonic()
-            try:
-                result = run([case])[0]
-                validate_prefix_cache_ttft(result, options["max_p90_ttft_ms"])
-            except AisbenchCleanupError:
-                raise
-            except Exception as exc:
-                # A native throughput or TPOT failure must not discard the cache evidence.
-                errors.append(f"{name}: {exc}")
-                logger.exception("AISBench failed: %s", name)
-            else:
-                results.append(result)
-            after = capture_prefix_cache_metrics(servers)
-            report = save_prefix_cache_window(before, after, time.monotonic() - start, report_path)
-            validate_prefix_cache_window(report, options)
-        except AisbenchCleanupError:
-            raise
-        except Exception as exc:
-            # As in run_aisbench_cases, keep collecting evidence from the remaining benchmarks.
-            errors.append(f"{name}: {exc}")
-            logger.exception("Benchmark failed: %s", name)
-    if errors:
-        raise AssertionError("\n".join(errors))
-    return results
+        return run_aisbench_cases(
+            model=config.model,
+            port=config.routing.proxy_port,
+            aisbench_cases=cases,
+            host_ip=config.routing.proxy_host,
+        )
 
 
 def _run_benchmarks_with_acceptance_window_ext(
@@ -327,7 +264,7 @@ def _run_benchmarks_with_acceptance_window_ext(
             logger.error("Failed to capture spec decode baseline: %s", e)
 
         try:
-            results = _run_aisbench_group_ext(config, ranks, cases, "Running AISBench")
+            results = _run_aisbench_group_ext(config, cases, "Running AISBench")
         except Exception as e:
             errors.append(e)
             logger.error("AISBench run failed: %s", e)
@@ -348,12 +285,12 @@ def _run_benchmarks_with_acceptance_window_ext(
 
     if baseline_val is None:
         logger.warning("acceptance_rate.baseline not set in config, skipping validation")
-        write_results(_run_aisbench_group_ext(config, ranks, cases, "Running AISBench"))
+        write_results(_run_aisbench_group_ext(config, cases, "Running AISBench"))
         return
 
     def run_group(start_index: int, group: list[dict[str, Any]], task_name: str) -> None:
         try:
-            group_results = _run_aisbench_group_ext(config, ranks, group, task_name)
+            group_results = _run_aisbench_group_ext(config, group, task_name)
         except Exception as e:
             errors.append(e)
             logger.error("Benchmark group starting at %d failed: %s", start_index, e)
@@ -473,7 +410,7 @@ async def run_external_dp() -> None:
                         metrics_servers=metrics_servers,
                     )
                 else:
-                    results = _run_aisbench_group_ext(config, ranks, config.benchmark_cases, "Running AISBench")
+                    results = _run_aisbench_group_ext(config, config.benchmark_cases, "Running AISBench")
                     logger.info("AISBench completed: results=%d", len(results or []))
                     write_benchmark_results_json(
                         config=config,

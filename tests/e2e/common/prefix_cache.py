@@ -1,7 +1,10 @@
+import argparse
+import csv
 import json
 from dataclasses import dataclass
 from math import ceil, isfinite
 from pathlib import Path
+from time import monotonic
 from typing import Any
 from uuid import uuid4
 
@@ -456,10 +459,78 @@ def validate_prefix_cache_window(report: dict, options: dict) -> None:
         )
 
 
-def validate_prefix_cache_ttft(result: Any, limit_ms: float) -> None:
-    """Use the formal AISBench result directly, without searching previous runs on disk."""
-    table = result[0]
-    assert "TTFT" in table.index and "P90" in table.columns, "Missing TTFT P90 in AISBench results"
-    value = str(table.loc["TTFT", "P90"]).strip()
+def _aisbench_runs(artifact: str) -> set[Path]:
+    # AisbenchRunner creates one mkdtemp directory per invocation.
+    from tools.profiling import safe_name
+
+    return {path for path in (OUTPUT_ROOT / "aisbench_runs").glob(f"{safe_name(artifact)}-*") if path.is_dir()}
+
+
+def validate_prefix_cache_ttft(case: dict, run: Path) -> None:
+    """Read the total P90 from exactly one performance result for this invocation."""
+    dataset = case["dataset_conf"].split("/")[0]
+    files = list(run.glob(f"*/performances/*/{dataset}.csv"))
+    assert len(files) == 1, f"Expected one {dataset} performance CSV in {run}, found {files}"
+    with files[0].open(encoding="utf-8-sig", newline="") as stream:
+        rows = [
+            row for row in csv.DictReader(stream) if row["Performance Parameters"] == "TTFT" and row["Stage"] == "total"
+        ]
+    assert len(rows) == 1, f"Expected one total TTFT P90 row in {files[0]}, found {len(rows)}"
+    row = rows[0]
+    assert int(row["N"]) == case["num_prompts"], f"Unexpected TTFT sample count in {files[0]}: {row['N']}"
+    value = (row.get("P90") or "").strip()
     assert value.endswith("ms"), f"Expected TTFT P90 in ms, got {value!r}"
+    limit_ms = case["prefix_cache_validation"]["max_p90_ttft_ms"]
     assert 0 < float(value.removesuffix("ms")) <= limit_ms, f"TTFT P90 {value} outside (0, {limit_ms}] ms"
+
+
+def run_prefix_cache_command(action: str, benchmark: str) -> None:
+    """Bracket an existing 1P1D AISBench case with two curl_cmd steps."""
+    from tests.e2e.common.multi_node.external_dp.external_dp_config import ExternalDPConfigLoader, RankResolver
+    from tests.e2e.common.multi_node.utils import ProxyServer
+
+    config = ExternalDPConfigLoader.from_yaml()
+    case = next((item for item in config.benchmark_cases if item["benchmark_name"] == benchmark), None)
+    if case is None:
+        raise ValueError(f"Unknown benchmark: {benchmark}")
+    options = case["prefix_cache_validation"]
+    report = validate_prefix_cache_options(case["case_type"], options)
+    state = report.with_suffix(".before.json")
+    artifact = case["benchmark_artifact_name"]
+    # The runner continues to the next command on failure. Never pair a failed snapshot with an older run.
+    if action == "snapshot":
+        state.unlink(missing_ok=True)
+
+    ranks = RankResolver(config).resolve()
+    if len(ranks) != 2 or {rank.role for rank in ranks} != {"prefiller", "decoder"}:
+        raise ValueError("prefix_cache_validation requires one Prefill and one Decode endpoint")
+    servers = {"P" if r.role == "prefiller" else "D": ProxyServer(r.host, r.port) for r in ranks}
+    endpoints = {role: server.url_root for role, server in servers.items()}
+    if endpoints["P"] == endpoints["D"]:
+        raise ValueError("Prefill and Decode metrics endpoints must be distinct")
+
+    if action == "snapshot":
+        previous = sorted(path.name for path in _aisbench_runs(artifact))
+        counters = capture_prefix_cache_metrics(servers)
+        snapshot = dict(artifact=artifact, endpoints=endpoints, previous=previous, counters=counters, start=monotonic())
+        state.parent.mkdir(parents=True, exist_ok=True)
+        state.write_text(json.dumps(snapshot), encoding="utf-8")
+        return
+
+    snapshot = json.loads(state.read_text(encoding="utf-8"))
+    state.unlink()
+    assert snapshot["artifact"] == artifact and snapshot["endpoints"] == endpoints, "APC snapshot identity changed"
+    after = capture_prefix_cache_metrics(servers)
+    window = save_prefix_cache_window(snapshot["counters"], after, monotonic() - snapshot["start"], report)
+    validate_prefix_cache_window(window, options)
+    new_runs = [path for path in _aisbench_runs(artifact) if path.name not in snapshot["previous"]]
+    assert len(new_runs) == 1, f"Expected one new AISBench run for {benchmark}, found {new_runs}"
+    validate_prefix_cache_ttft(case, new_runs[0])
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Check an existing 1P1D prefix cache window")
+    parser.add_argument("action", choices=("snapshot", "validate"))
+    parser.add_argument("benchmark")
+    args = parser.parse_args()
+    run_prefix_cache_command(args.action, args.benchmark)
