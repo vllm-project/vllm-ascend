@@ -26,6 +26,7 @@ from vllm_ascend.attention.gdn_attn_builder import (
 )
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.ops import gdn_recoverssm_ascendc as ascendc
 from vllm_ascend.ops.triton.mamba import causal_conv1d
 
 
@@ -468,6 +469,77 @@ def test_mixed_non_spec_splits_conv_per_slice(initial_state) -> None:
             ]
         ),
     )
+
+
+@pytest.mark.parametrize("cores,expected", [(20, 20), (24, 24), (32, 24), (None, 24), (0, 24)])
+def test_recoverssm_verify_blocks(monkeypatch, cores, expected):
+    device = Mock(type="npu")
+    props = SimpleNamespace(cube_core_num=cores)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(get_device_properties=lambda _: props), raising=False)
+    assert ascendc._verify_blocks(device) == expected
+
+
+@pytest.mark.parametrize("extension", [True, False])
+@pytest.mark.parametrize("hk,hv,window", [(8, 32, 6), (4, 16, 8), (3, 9, 4)])
+def test_recoverssm_verify_preserves_packed_qkv_on_a3(monkeypatch, extension, hk, hv, window):
+    """Exercise the production split and backend selection across TP layouts and GQA ratios."""
+    layer = _make_layer()
+    layer.use_gdn_recoverssm = True
+    layer.num_spec = window - 1
+    tokens = 4 * window
+    stride = (2 * hk + hv) * 128
+    layer.head_k_dim = layer.head_v_dim = 128
+    layer.num_k_heads, layer.num_v_heads = hk, hv
+    layer.key_dim, layer.value_dim = hk * 128, hv * 128
+    layer.A_log = layer.dt_bias = torch.zeros(hv)
+    layer.kv_cache = (layer.kv_cache[0], torch.empty(5, hv, 128, 128), torch.empty(5, hv, window, 257))
+    meta = _make_mixed_metadata()
+    meta.num_decodes = meta.num_decode_tokens = meta.num_prefills = meta.num_prefill_tokens = 0
+    meta.num_actual_tokens = meta.num_spec_decode_tokens = tokens
+    meta.num_spec_decodes = 4
+    pages = torch.arange(1, 5, dtype=torch.int32)
+    meta.spec_state_indices_tensor = pages[:, None]
+    meta.spec_decode_metadata = GDNSpecDecodeMetadata(
+        spec_causal_conv1d=GDNSpecCausalConv1dMetadata(
+            query_start_loc=torch.arange(0, tokens + 1, window, dtype=torch.int32),
+            cache_indices=pages,
+            num_accepted_tokens=torch.ones_like(pages),
+        ),
+        actual_seq_lengths=None,
+    )
+    context = ForwardContext(
+        no_compile_layers={layer.prefix: layer}, attn_metadata={layer.prefix: meta}, slot_mapping={}
+    )
+    packed = torch.randn(tokens, stride, dtype=torch.bfloat16)
+    gate = torch.zeros(tokens, hv, dtype=packed.dtype)
+    output = torch.empty(tokens, hv, 128, dtype=packed.dtype)
+
+    def native(q, k, v, a, b, logs, bias, state, indices, starts, out, replay, blocks, scratch):
+        assert blocks == 24
+        assert scratch.numel() == blocks * 4 * ascendc._PROJECTION
+        assert all(x.stride(1) == stride for x in (q, k, v))
+        out.copy_(v)
+
+    def triton(logs, a, b, bias, q, k, v, **kwargs):
+        assert not extension
+        assert all(x.is_contiguous() for x in (q, k, v))
+        return v
+
+    ops = SimpleNamespace(gdn_recoverssm_verify=native) if extension else SimpleNamespace()
+    monkeypatch.setattr(torch.ops, "_C_ascend", ops)
+    with (
+        override_forward_context(context),
+        patch(
+            "vllm_ascend.ops.gdn_recoverssm_ascendc.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A3),
+        ),
+        patch("vllm_ascend.ops.tilelang.gdn_recoverssm_adapter._triton_verify", side_effect=triton),
+        patch("vllm_ascend.attention.gdn.get_pcp_group", return_value=SimpleNamespace(world_size=1)),
+        patch("vllm_ascend.attention.gdn.causal_conv1d_update", side_effect=lambda x, *args, **kwargs: x),
+        patch("vllm_ascend.attention.gdn.maybe_save_kv_layer_to_connector"),
+    ):
+        AscendGatedDeltaNetAttention._forward_core(layer, packed, gate, gate, output)
+    torch.testing.assert_close(output, packed[:, 2 * hk * 128 :].reshape(tokens, hv, 128))
 
 
 @pytest.mark.parametrize("speculative,adaptive", [(False, False), (True, False), (True, True)])

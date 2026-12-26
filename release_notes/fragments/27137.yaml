@@ -1,0 +1,7 @@
+pr: 27137
+entries:
+  - category: performance
+    text: >-
+      On Ascend A3, GDN models such as Qwen3.5-397B can use fused
+      RecoverSSM verification and grouped checkpoint updates with
+      one to seven draft tokens and BF16 or FP32 state caches.

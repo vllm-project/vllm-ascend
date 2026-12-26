@@ -13,6 +13,7 @@ from vllm.logger import logger
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.qwen4_exp.recoverssm_config import is_qwen4_exp_gdn_model
+from vllm_ascend.ops import gdn_recoverssm_ascendc as ascendc
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_commit import gdn_recoverssm_commit as _triton_commit
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import gdn_recoverssm_verify as _triton_verify
@@ -39,6 +40,18 @@ def _use_tilelang(window: int) -> bool:
     if not HAS_TILELANG or window not in _TILELANG_WINDOWS:
         return False
     return get_current_hardware_profile().supports(HardwareCapability.SUPPORT_TILELANG)
+
+
+def supports_packed_verify(
+    mixed_qkv: torch.Tensor, window: int, rows: int, state: torch.Tensor, replay: torch.Tensor
+) -> bool:
+    """Check the convolution output before the attention layer splits QKV."""
+    return (
+        window in ascendc.WINDOWS
+        and mixed_qkv.dtype == torch.bfloat16
+        and mixed_qkv.shape[-1] <= mixed_qkv.stride(0) <= 65536
+        and ascendc.supports_packed_verify(window, rows, state, replay)
+    )
 
 
 def uses_tilelang_gdn_recovery(config: Any) -> bool:
@@ -220,6 +233,30 @@ def gdn_recoverssm_verify(
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Verify strided Q/K/V, reusing a compatible optional output buffer."""
+    # Native Verify can also write a strided output. Check it before the
+    # contiguous-output requirement of the other backends.
+    if spec_query_len in ascendc.WINDOWS:
+        result = ascendc.try_verify(
+            A_log,
+            a,
+            b,
+            dt_bias,
+            q,
+            k,
+            v,
+            checkpoint_state=checkpoint_state,
+            replay_cache=replay_cache,
+            query_start_loc=query_start_loc,
+            state_indices=state_indices,
+            spec_query_len=spec_query_len,
+            scale=scale,
+            softplus_beta=softplus_beta,
+            softplus_threshold=softplus_threshold,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            out=out,
+        )
+        if result is not None:
+            return result
     kernels = _resolve_ops(checkpoint_state, q.shape[2], spec_query_len) if use_tilelang else None
     if out is not None and (out.shape != v.shape or out.dtype != v.dtype or not out.is_contiguous()):
         out = None
@@ -345,6 +382,15 @@ def gdn_recoverssm_commit(
             null_block_id=NULL_BLOCK_ID,
         )
     # 3. Compose accepted records backwards, then merge the checkpoint.
+    if context.spec_query_len in ascendc.WINDOWS and ascendc.try_commit(
+        reference.checkpoint,
+        reference.replay,
+        context._state_commit_cache_address_stride_table,
+        state_indices,
+        plan,
+        context.spec_query_len,
+    ):
+        return
     _triton_commit(
         reference.checkpoint,
         reference.replay,
