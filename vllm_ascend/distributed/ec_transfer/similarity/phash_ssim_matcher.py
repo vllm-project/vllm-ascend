@@ -324,11 +324,21 @@ class PhashSSIMCacheMatcher(CacheMatcher):
         return hamming_not_match_mm_hashes, candidate_resized_keys_by_hamming
 
     def shutdown(self) -> None:
-        self._similarity_compute_executor.shutdown(wait=True)
+        errors: list[Exception] = []
+        try:
+            self._similarity_compute_executor.shutdown(wait=True)
+        except Exception as error:
+            errors.append(error)
         try:
             self._tensor_store.shutdown()
-        finally:
+        except Exception as error:
+            errors.append(error)
+        try:
             self._index.close()
+        except Exception as error:
+            errors.append(error)
+        if errors:
+            raise errors[0]
 
     def _get_ssim_score_list(
         self,
