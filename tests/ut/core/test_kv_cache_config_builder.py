@@ -699,7 +699,8 @@ def test_planner_sets_zeroing_when_one_pipeline_stage_needs_it(monkeypatch):
     first = make_layer_cache_configs({"attn": attention})
     second = make_layer_cache_configs({"linear": mamba})
     groups = [KVCacheGroup.from_layers(first), KVCacheGroup.from_layers(second)]
-    assert not groups[0].has_mamba_layers and groups[1].has_mamba_layers
+    assert not any(isinstance(layer.spec, MambaSpec) for layer in first.values())
+    assert any(isinstance(layer.spec, MambaSpec) for layer in second.values())
     monkeypatch.setattr(upstream_builder_module, "get_kv_cache_config_builder", lambda _: builder)
     if hasattr(kv_cache_planning, "get_kv_cache_config_builder"):
         monkeypatch.setattr(kv_cache_planning, "get_kv_cache_config_builder", lambda _: builder)
@@ -720,6 +721,7 @@ def test_planner_sets_zeroing_when_one_pipeline_stage_needs_it(monkeypatch):
     )
     # Only the second PP stage holds a Mamba layer; planning owns the flag.
     assert scheduler.needs_kv_cache_zeroing
+    assert [worker.has_mamba_layers for worker in workers] == [False, True]
     assert [worker.needs_kv_cache_zeroing for worker in workers] == [True, True]
 
 
