@@ -122,3 +122,38 @@ def test_categorical_sampler_applies_markov_bias_before_cache_and_temperature(mo
     assert kernel.call_args.args[5] is True
     assert kernel.call_args.args[6] is cache
     assert kernel.call_args.kwargs["is_drafting"] is True
+
+
+@pytest.mark.parametrize(
+    "case, message",
+    [
+        ("missing_cache", "requires logits_cache"),
+        ("shape", "shape"),
+        ("device", "device"),
+        ("dtype", "dtype"),
+        ("bias", "bias"),
+    ],
+)
+def test_categorical_sample_invalid_cache_source(case, message):
+    logits = torch.zeros(2, 3)
+    source = logits.clone()
+    if case == "shape":
+        source = source[:, :2]
+    elif case == "device":
+        source = source.to("meta")
+    elif case == "dtype":
+        source = source.half()
+
+    with pytest.raises(ValueError, match=message):
+        categorical_sample(
+            logits,
+            torch.arange(2),
+            torch.ones(2),
+            torch.arange(2),
+            torch.arange(2),
+            apply_temperature=False,
+            is_drafting=True,
+            logits_cache=None if case == "missing_cache" else torch.empty(2, 1, 3),
+            logits_cache_source=source,
+            bias=logits if case == "bias" else None,
+        )

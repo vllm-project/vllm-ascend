@@ -1176,3 +1176,49 @@ def test_categorical_sample_near_one_uniform_stays_in_support(monkeypatch, path)
         assert set(sampled_cpu.tolist()).issubset(support), (
             f"out-of-support ids in {path} round {round_idx}: {set(sampled_cpu.tolist()) - support}"
         )
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
+@pytest.mark.parametrize("per_token_col", [False, True])
+def test_categorical_sample_separate_cache_source(dtype, per_token_col):
+    """Draft scores drive sampling while raw logits go to the mapped cache slots."""
+    torch.manual_seed(31)
+    vocab = 8195 if per_token_col else VOCAB_SIZE
+    logits = torch.randn(3, vocab, device=DEVICE)
+    mapping = torch.tensor([2, -1, 0], device=DEVICE, dtype=torch.int32)
+    cols = torch.tensor([0, 0, 1] if per_token_col else 1, device=DEVICE, dtype=torch.int32)
+    seed, pos = _seed_and_pos(3, 3)
+    args = (logits, mapping, torch.ones(3, device=DEVICE), seed, pos)
+    cache = torch.zeros(3, 2, vocab + 1, dtype=dtype, device=DEVICE)
+    expected = torch.zeros_like(cache)
+
+    for step in range(2):
+        # Cover a padded row stride and a non-unit vocabulary stride.
+        raw = torch.randn(3, 2 * vocab, dtype=dtype, device=DEVICE)
+        source = raw[:, ::2] if per_token_col else raw[:, :vocab]
+        expected[2, step if per_token_col else 1 - step, :vocab] = source[0]
+        expected[0, 1 - step, :vocab] = source[2]
+
+        # Match columns within each pair of calls because they salt the draft RNG.
+        baseline = categorical_sample(
+            *args,
+            apply_temperature=False,
+            is_drafting=True,
+            logits_cache=torch.zeros_like(cache, dtype=logits.dtype),
+            logits_cache_col=cols,
+        )
+        sampled = categorical_sample(
+            *args,
+            apply_temperature=False,
+            is_drafting=True,
+            logits_cache=cache,
+            logits_cache_col=cols,
+            logits_cache_source=source,
+        )
+        torch.testing.assert_close(sampled, baseline, rtol=0, atol=0)
+        torch.testing.assert_close(cache, expected, rtol=0, atol=0)
+        cols = 1 - cols
