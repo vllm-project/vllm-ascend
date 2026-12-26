@@ -182,6 +182,7 @@ def _dflash2_aux_source(vllm_config: VllmConfig) -> str | None:
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
     """Qwen4Exp backbone with Ascend graph and DFlash2 auxiliary outputs."""
 
+    embed_tokens: VocabParallelEmbedding | PPMissingLayer
     _use_local_aux_capture = False
     _use_dflash2_hc_mix = False
 
