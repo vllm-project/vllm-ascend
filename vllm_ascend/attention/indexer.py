@@ -407,7 +407,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         vllm_indexer.topk_indices_buffer = None  # delete topk_indices_buffer
 
         vllm_config = get_current_vllm_config()
-        self.enable_sparse_li_c8 = get_ascend_config().is_sparse_li_c8_layer(self.k_cache.prefix)
+        self.enable_sparse_li_c8, self.enable_sparse_li_c4 = self._resolve_cache_quantization(vllm_config)
         if self.enable_sparse_li_c8:
             self.c8_k_cache_dtype = kv_cache_dtype_str_to_dtype(
                 vllm_config.attention_config.indexer_kv_dtype,
@@ -418,7 +418,6 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             elif self.c8_k_cache_dtype == torch.int8:
                 self.c8_k_scale_cache_dtype = torch.float16
 
-        self.enable_sparse_li_c4 = get_ascend_config().is_sparse_li_c4_layer(self.k_cache.prefix)
         if self.enable_sparse_li_c4:
             self.c4_k_cache_dtype, self.c4_k_scale_cache_dtype = torch.uint8, torch.float8_e8m0fnu
             self.c4_k_op_dtype = torch_npu.float4_e2m1fn_x2
@@ -488,6 +487,10 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
     @property
     def enable_sparse_li_quant(self) -> bool:
         return self.enable_sparse_li_c8 or self.enable_sparse_li_c4
+
+    def _resolve_cache_quantization(self, vllm_config: VllmConfig) -> tuple[bool, bool]:
+        config = get_ascend_config()
+        return config.is_sparse_li_c8_layer(self.k_cache.prefix), config.is_sparse_li_c4_layer(self.k_cache.prefix)
 
     def _build_cache_spec(self, source: AttentionSpec, vllm_config: VllmConfig) -> AscendSFAIndexerCacheSpec:
         """Describe the data/scale format selected once in backend initialization."""

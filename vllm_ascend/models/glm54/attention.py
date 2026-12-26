@@ -2,15 +2,18 @@
 
 import torch
 import torch.nn.functional as F
+from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_ascend.ascend_config import AscendConfig
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAIndexerMetadataBuilder
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAImpl, AscendSFAMetadata, AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE, PreprocessType, merge_prefill_chunks
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.hisparse.c8 import compact_c8_indices
+from vllm_ascend.models.glm54.config import GLM54_MTP_TYPE
 
 
 def _bank_state(
@@ -67,6 +70,14 @@ class Glm54IndexerBackend(AscendSFAIndexerBackend):
         super().__init__(vllm_indexer, qk_rope_head_dim)
         self.is_rope_neox_style = False
         self.use_torch_npu_lightning_indexer = True
+
+    def _resolve_cache_quantization(self, vllm_config: VllmConfig) -> tuple[bool, bool]:
+        if vllm_config.model_config.hf_config.model_type != GLM54_MTP_TYPE:
+            return super()._resolve_cache_quantization(vllm_config)
+        # The target's expanded layer IDs cannot identify the physical predictor.
+        return AscendConfig.resolve_sparse_li_cache(
+            vllm_config.quant_config, self.k_cache.prefix, vllm_config.attention_config.indexer_kv_dtype
+        )
 
     @classmethod
     def supports_fused_cache_store(cls) -> bool:

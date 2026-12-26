@@ -13,6 +13,7 @@ from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current
 from vllm_ascend.models.glm54.layout import Glm54Layout, expand_glm54_config, map_quantization_layers
 
 GLM54_INDEX_TOPK = 2048
+GLM54_MTP_TYPE = "glm_loop_mtp"
 
 
 def _validate_loop_config(config) -> Glm54Layout:
@@ -77,8 +78,10 @@ class GlmLoopTextConfig(GlmMoeDsaConfig):
         return Glm54SFABackend, Glm54IndexerBackend
 
     def get_modelslim_mapper(self):
-        from vllm_ascend.models.glm54.quantization import Glm54ModelSlimMapper
+        from vllm_ascend.models.glm54.quantization import Glm54ModelSlimMapper, get_mtp_weights_mapper
 
+        if self.model_type == GLM54_MTP_TYPE:
+            return get_mtp_weights_mapper()
         return Glm54ModelSlimMapper(layout=Glm54Layout.from_config(self))
 
     def __post_init__(self, **kwargs):
@@ -169,9 +172,37 @@ class GlmLoopConfig(PreTrainedConfig):
         )
 
 
+GLM54_TARGET_TYPES = (GlmLoopConfig.model_type, GlmLoopTextConfig.model_type)
+
+
 class Glm54Architecture(ModelArchConfigConvertorBase):
     def is_deepseek_mla(self):
         return True
+
+
+class Glm54MTPArchitecture(Glm54Architecture):
+    def get_num_hidden_layers(self) -> int:
+        return self.hf_text_config.num_nextn_predict_layers
+
+
+def get_glm54_mtp_config(config: PreTrainedConfig) -> GlmLoopTextConfig:
+    """Keep the MTP checkpoint offset physical, even after the target expands its loop."""
+    text = deepcopy(config.get_text_config())
+    n_predict = getattr(text, "num_nextn_predict_layers", 0)
+    if type(n_predict) is not int or n_predict < 1:
+        raise ValueError("GLM-5.4 MTP requires num_nextn_predict_layers > 0")
+    quant = getattr(config, "quantization_config", None) or getattr(text, "quantization_config", None)
+    if hasattr(text, "loop_physical_num_hidden_layers"):
+        if quant:
+            quant = map_quantization_layers(quant, Glm54Layout.from_config(text), expand=False)
+        text.num_hidden_layers = text.loop_physical_num_hidden_layers
+        del text.loop_physical_num_hidden_layers
+    if quant:
+        text.quantization_config = _map_quantization_config(quant, "model.")
+    text.model_type = GLM54_MTP_TYPE
+    text.architectures = ["GlmLoopMTPModel"]
+    text.n_predict = n_predict
+    return text
 
 
 def _map_quantization_config(quant, language_prefix):
@@ -240,8 +271,9 @@ def validate_glm54_config(vllm_config):
             raise ValueError("GLM-5.4 INT8 KV requires latent512/RoPE64")
     if model.dtype != torch.bfloat16:
         raise ValueError("GLM-5.4 requires BF16")
-    if vllm_config.speculative_config is not None:
-        raise ValueError("GLM-5.4 text generation does not support speculative decoding")
+    spec = vllm_config.speculative_config
+    if spec is not None and getattr(spec, "method", None) != "mtp":
+        raise ValueError("GLM-5.4 only supports speculative decoding with method='mtp'")
     if vllm_config.kv_transfer_config is not None:
         raise ValueError("GLM-5.4 text generation requires colocated KV cache")
     if getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None:
