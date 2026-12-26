@@ -1232,12 +1232,16 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             run()
         return buffer
 
-    def _build_batch_metadata(self, common, num_reqs, num_actual_reqs, num_input_tokens):
-        (seq_lens,) = self._batch_seq_len_replay_views.get((self._seq_lens,), num_reqs)
+    def _build_batch_metadata(self, common, num_reqs, num_actual_reqs, num_input_tokens, *, reuse_seq_lens: bool):
         source_lens = common.seq_lens
-        seq_lens.copy_(source_lens if source_lens.shape[0] == num_reqs else source_lens[:num_reqs])
-        if num_actual_reqs < num_reqs:
-            self._seq_lens[num_actual_reqs:num_reqs].zero_()
+        if reuse_seq_lens:
+            # Eager PCP replay owns exact-length views, including a zero for an empty rank.
+            seq_lens = source_lens
+        else:
+            (seq_lens,) = self._batch_seq_len_replay_views.get((self._seq_lens,), num_reqs)
+            seq_lens.copy_(source_lens if source_lens.shape[0] == num_reqs else source_lens[:num_reqs])
+            if num_actual_reqs < num_reqs:
+                self._seq_lens[num_actual_reqs:num_reqs].zero_()
         seq_lens_cpu = getattr(common, "seq_lens_cpu", None)
         if seq_lens_cpu is None:
             seq_lens_cpu = getattr(common, "_seq_lens_cpu", None)
@@ -1306,7 +1310,9 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             **values,
         )
 
-    def build(self, common_prefix_len, common_attn_metadata, fast_build=False, **kwargs):
+    def build(
+        self, common_prefix_len, common_attn_metadata, fast_build=False, *, reuse_seq_lens: bool = False, **kwargs
+    ):
         self._device_metadata_tasks = ()
         common = common_attn_metadata
         num_reqs = int(getattr(common, "num_reqs", common.seq_lens.shape[0]))
@@ -1344,7 +1350,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         # group-local; compatible request coordinates span cache groups.
         if "batch" not in self.common_v41_batch_metadata:
             self.common_v41_batch_metadata["batch"] = self._build_batch_metadata(
-                common, num_reqs, num_actual_reqs, num_input_tokens
+                common, num_reqs, num_actual_reqs, num_input_tokens, reuse_seq_lens=reuse_seq_lens
             )
         is_runtime_idle_dp = kwargs.pop("is_runtime_idle_dp", False)
         metadata = self.build_req_metadata(common, num_actual_reqs, **kwargs)
@@ -1778,6 +1784,11 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
         max_ori_seq_len: int,
         **kwargs,
     ) -> None:
+        operator_ratio = 0 if req.cache_kind == "swa" else req.compress_ratio
+        ratios = kwargs.get("smla_plan_ratios")
+        # A2/A3 plan each ratio on its own cache builder. A5 plans all ratios on SWA.
+        if not self._uses_a5_packed_cache and ratios is not None and operator_ratio not in ratios:
+            return
         text_config = self.vllm_config.model_config.hf_text_config
         n_local_heads = int(
             kwargs.get(
@@ -1788,7 +1799,6 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
         )
         head_dim = int(get_config_value(text_config, "head_dim"))
         index_topk = int(get_config_value(text_config, "index_topk"))
-        operator_ratio = 0 if req.cache_kind == "swa" else req.compress_ratio
         metadata_tokens = req.num_input_tokens if self._device_metadata_in_graph else req.num_actual_tokens
         if (
             self._uses_a5_packed_cache
@@ -1800,7 +1810,6 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
             # Produce on DeviceMetadataExecutor's stream, never inside qsmla.
             # Index identities are score-dependent; their cardinality is not
             # for dense causal TopK (or a candidate pool with enough coverage).
-            ratios = kwargs.get("smla_plan_ratios")
             if ratios is None:
                 ratios = tuple(dict.fromkeys((0, *(get_config_value(text_config, "compress_ratios", ()) or ()))))
             noncausal = not bool(getattr(common, "causal", True))

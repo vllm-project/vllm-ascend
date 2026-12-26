@@ -198,6 +198,9 @@ a3-560t:
   multi_card:
     test_config:
       # pytest-driven tests
+      - name: deepseek-v41-replay-hccl
+        os: linux-aarch64-a3-800i-4
+        tests: tests/e2e/nightly/single_node/model_runner_v2/test_deepseek_v41_replay.py
       - name: structured_output_qwen3
         os: linux-aarch64-a3-800i-2
         tests: tests/SIT/cases/features/structured_output
