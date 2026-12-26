@@ -19,6 +19,7 @@
 
 import os
 from functools import wraps
+from types import MethodType
 
 import torch
 from vllm.config import VllmConfig
@@ -457,6 +458,16 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
             self.use_replayssm = False
         initialize_packed_conv_weight(self)
         initialize_gdn_checkpoints(self)
+        if self.use_gdn_recoverssm and get_current_hardware_profile().supports(HardwareCapability.FLASHINFER_MEGA_GDN):
+            from vllm_ascend.ops.mega_gdn_decode_aot import get_mega_gdn_decode
+
+            kernel = get_mega_gdn_decode(self.vllm_config)
+            if kernel is not None:
+                from vllm_ascend.attention.mega_gdn import mega_gdn_forward, supports_mega_gdn
+
+                if supports_mega_gdn(self):
+                    self._mega_gdn_decode = kernel
+                    self.forward = MethodType(mega_gdn_forward, self)
 
     _GDN_PATCH_TARGET.__init__ = _gdn_init_with_packed_weight
     _GDN_PATCH_TARGET.forward = AscendGatedDeltaNetAttention.forward

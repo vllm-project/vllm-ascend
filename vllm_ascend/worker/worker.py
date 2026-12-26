@@ -1556,6 +1556,13 @@ class NPUWorker(GPUWorker):
 
     def _refresh_after_weight_update(self) -> None:
         self._refresh_recurrent_gate_biases()
+        # TODO: Drop this refresh when the kernel accepts native INT8 weights.
+        if get_current_hardware_profile().supports(HardwareCapability.FLASHINFER_MEGA_GDN):
+            for layer in self.model_runner.get_model().modules():
+                if hasattr(layer, "_mega_gdn_weights"):
+                    from vllm_ascend.attention.mega_gdn import pack_mega_gdn_weights
+
+                    pack_mega_gdn_weights(layer)
         refresh_mxfp_v_scales(self._forward_context_layers(), kv_resident=not self._kv_cache_suspended)
 
     def reload_weights(self, *args, **kwargs) -> None:
