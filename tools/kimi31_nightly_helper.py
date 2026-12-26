@@ -1,9 +1,8 @@
-"""Prepare data and verify cache and DSpark counters for the Kimi K3.1 five-scene Nightly case."""
+"""Prepare data and collect cache counters for the Kimi K3.1 five-scene Nightly case."""
 
 import argparse
 import gzip
 import json
-import math
 from collections import defaultdict
 from os.path import commonprefix
 from pathlib import Path
@@ -32,18 +31,9 @@ ROUNDS = (
     ("s5_r1", DATASETS[131072], 500, 1, 48, "near_full_prefix"),
 )
 MIN_NEAR_FULL_PREFIX_CHAR_FRACTION = 0.98
-# P token hit rates, including AISBench's internal warmup. Four A3 runs
-# measured 89.49%, 93.76% and 99.61% respectively after checkpoint alignment.
-MIN_PREFIX_HIT_RATES = {"s2_r1": 0.85, "s4_r1": 0.90, "s5_r1": 0.95}
-DSPARK_ROUNDS = {"s4_r1", "s5_r1"}
 CACHE_FAMILIES = ("prefix_cache", "external_prefix_cache")
 COUNTERS = tuple(f"{family}_{kind}_total" for family in CACHE_FAMILIES for kind in ("queries", "hits"))
-COUNTERS += (
-    "num_preemptions_total",
-    "spec_decode_num_drafts_total",
-    "spec_decode_num_draft_tokens_total",
-    "spec_decode_num_accepted_tokens_total",
-)
+COUNTERS += ("num_preemptions_total",)
 COUNTER_LINE = re.compile(r"^vllm:(\w+)(?:\{.*\})?\s+(\S+)")
 SERVICE_PORT = 8080
 METRICS_TIMEOUT_SECONDS = 10
@@ -160,50 +150,13 @@ def read_counters(host):
 def cache_delta(previous, current):
     deltas = {}
     for counter, end in current.items():
-        start = previous.get(counter)
-        valid = start is not None and end is not None and 0 <= start <= end and math.isfinite(end)
-        deltas[counter] = end - start if valid else None
+        start = previous[counter]
+        deltas[counter] = end - start if end is not None and start is not None and end >= start else None
     for family in CACHE_FAMILIES:
         hits = deltas[f"{family}_hits_total"]
         queries = deltas[f"{family}_queries_total"]
         deltas[f"{family}_hit_rate"] = hits / queries if hits is not None and queries else None
     return deltas
-
-
-def checked_hit_rate(name, role, counters, family):
-    queries = counters.get(f"{family}_queries_total")
-    hits = counters.get(f"{family}_hits_total")
-    if queries is None or hits is None or not (0 <= hits <= queries and queries > 0):
-        raise AssertionError(f"{name} {role} invalid {family} deltas: hits={hits}, queries={queries}")
-    return hits / queries
-
-
-def validate_cache(name, report):
-    """Check P-local reuse separately from the KV handoff to D, which can also have local hits."""
-    rate = checked_hit_rate(name, "P", report["P"], "prefix_cache")
-    minimum = MIN_PREFIX_HIT_RATES.get(name)
-    if minimum is None:
-        if rate != 0:
-            raise AssertionError(f"{name} P cold requests unexpectedly hit the prefix cache: {rate:.4%}")
-    elif rate < minimum:
-        raise AssertionError(f"{name} P local hit rate {rate:.2%} below {minimum:.2%}")
-
-    if checked_hit_rate(name, "D", report["D"], "external_prefix_cache") == 0:
-        raise AssertionError(f"{name} D received no external KV tokens")
-
-
-def validate_dspark(name, report):
-    """Only the long-output rounds exercise speculative decoding reliably."""
-    if name not in DSPARK_ROUNDS:
-        return
-    decode = report["D"]
-    drafts = decode.get("spec_decode_num_drafts_total")
-    proposed = decode.get("spec_decode_num_draft_tokens_total")
-    accepted = decode.get("spec_decode_num_accepted_tokens_total")
-    if not (drafts and proposed and accepted and 0 < drafts <= proposed and 0 < accepted <= proposed):
-        raise AssertionError(
-            f"{name} D invalid DSpark deltas: drafts={drafts}, proposed={proposed}, accepted={accepted}"
-        )
 
 
 def snapshot(name, phase):
@@ -223,8 +176,6 @@ def snapshot(name, phase):
     report.update({role: cache_delta(before["nodes"][role], counters) for role, counters in nodes.items()})
     OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
     (OUTPUT_ROOT / f"{name}.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    validate_cache(name, report)
-    validate_dspark(name, report)
 
 
 def main():

@@ -1,5 +1,7 @@
+import json
 from dataclasses import dataclass
-from math import ceil
+from math import ceil, isfinite
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -323,3 +325,141 @@ def run_single_node_prefix_cache_test(config: Any, server: Any) -> None:
     """Run the local APC probe for a single-node OpenAI config."""
     assert config.service_mode == "openai", "Local APC probe requires a single OpenAI service"
     check_local_prefix_cache(server, config.model, **(config.extra_config.get("prefix_cache_args") or {}))
+
+
+LOCAL_CACHE_METRICS = ("vllm:prefix_cache_queries_total", "vllm:prefix_cache_hits_total")
+EXTERNAL_CACHE_METRICS = ("vllm:external_prefix_cache_queries_total", "vllm:external_prefix_cache_hits_total")
+OUTPUT_ROOT = Path("outputs")
+_SPEC_METRICS = (
+    "vllm:spec_decode_num_drafts_total",
+    "vllm:spec_decode_num_draft_tokens_total",
+    "vllm:spec_decode_num_accepted_tokens_total",
+)
+_WINDOW_METRICS = (*LOCAL_CACHE_METRICS, *EXTERNAL_CACHE_METRICS, "vllm:num_preemptions_total", *_SPEC_METRICS)
+
+
+def parse_apc_counters(content: str, names: tuple[str, ...], *, strict: bool = True) -> dict[str, float]:
+    """Aggregate Prometheus samples by name. Optional diagnostics may be absent on one role."""
+    values: dict[str, float] = {}
+    for family in text_string_to_metric_families(content):
+        for sample in family.samples:
+            if sample.name in names:
+                value = sample.value
+                if not isfinite(value) or value < 0:
+                    if strict:
+                        raise AssertionError(f"Invalid metric {sample.name}")
+                    value = float("nan")
+                values[sample.name] = values.get(sample.name, 0.0) + value
+    if strict:
+        assert all(name in values for name in names), f"Missing APC counters: {sorted(set(names) - values.keys())}"
+    return values
+
+
+def counter_deltas(
+    before: dict, after: dict, urls: tuple[str, ...], names: tuple[str, ...], *, strict: bool = True
+) -> dict[str, float]:
+    """Check each endpoint before summing. Omit invalid deltas from diagnostic snapshots."""
+    deltas = {}
+    for name in names:
+        total = 0.0
+        for url in urls:
+            start, end = before[url].get(name), after[url].get(name)
+            if start is None or end is None or not (0 <= start <= end and isfinite(end)):
+                if strict:
+                    raise AssertionError(f"Counter reset or missing at {url}: {name}")
+                break
+            total += end - start
+        else:
+            deltas[name] = total
+    return deltas
+
+
+def cache_hit_stats(deltas: dict, names: tuple[str, str]) -> dict:
+    queried, hit = (deltas[name] for name in names)
+    assert 0 <= hit <= queried, f"Invalid hit/query delta: {deltas}"
+    return {"queried_tokens": queried, "hit_tokens": hit, "hit_ratio": hit / queried if queried else None}
+
+
+def validate_prefix_cache_options(case_type: str, options: dict) -> Path:
+    if case_type != "performance" or not isinstance(options, dict):
+        raise ValueError("prefix_cache_validation requires a performance case and a mapping")
+    flags = {"expect_cold", "require_external_hits", "check_spec_decode"}
+    unknown = set(options) - flags - {"min_cache_hit_ratio", "max_p90_ttft_ms", "report"}
+    if unknown or any(not isinstance(options.get(key, False), bool) for key in flags):
+        raise ValueError(f"Invalid prefix_cache_validation options: {options}")
+    if options.get("expect_cold"):
+        if "min_cache_hit_ratio" in options:
+            raise ValueError("A cold window cannot require a minimum hit ratio")
+    else:
+        minimum = options.get("min_cache_hit_ratio")
+        if isinstance(minimum, bool) or not isinstance(minimum, (int, float)) or not 0 < minimum <= 1:
+            raise ValueError("min_cache_hit_ratio must be in (0, 1]")
+    limit = options.get("max_p90_ttft_ms")
+    if isinstance(limit, bool) or not isinstance(limit, (int, float)) or not isfinite(limit) or limit <= 0:
+        raise ValueError("max_p90_ttft_ms must be finite and positive")
+    report = options.get("report")
+    if not isinstance(report, str) or Path(report).is_absolute():
+        raise ValueError("APC report must be a relative path")
+    path = OUTPUT_ROOT / report
+    if path.suffix != ".json" or not path.resolve().is_relative_to(OUTPUT_ROOT.resolve()):
+        raise ValueError("APC report must be a JSON file under outputs")
+    return path
+
+
+def capture_prefix_cache_metrics(servers: dict[str, Any]) -> dict[str, dict[str, float]]:
+    return {
+        role: parse_apc_counters(fetch_metrics(server), _WINDOW_METRICS, strict=False)
+        for role, server in servers.items()
+    }
+
+
+def save_prefix_cache_window(before: dict, after: dict, elapsed: float, report_path: Path) -> dict:
+    """Preserve the cache artifact, including evidence for failed checks."""
+    report: dict[str, Any] = {
+        "counter_window": "formal_aisbench_task_including_its_internal_warmup",
+        "wall_seconds": round(elapsed, 3),
+    }
+    for role in ("P", "D"):
+        deltas = counter_deltas(before, after, (role,), _WINDOW_METRICS, strict=False)
+        row = {name.removeprefix("vllm:"): deltas.get(name) for name in _WINDOW_METRICS}
+        for family in ("prefix_cache", "external_prefix_cache"):
+            queries, hits = row[f"{family}_queries_total"], row[f"{family}_hits_total"]
+            row[f"{family}_hit_rate"] = hits / queries if queries and hits is not None else None
+        report[role] = row
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    return report
+
+
+def validate_prefix_cache_window(report: dict, options: dict) -> None:
+    """P-local reuse and D-external KV transfer are independent, even when D also has local hits."""
+
+    def hit_rate(role: str, names: tuple[str, str]) -> float:
+        counters = {name: report[role].get(name.removeprefix("vllm:")) for name in names}
+        assert None not in counters.values(), f"{role} missing or reset APC counters: {counters}"
+        rate = cache_hit_stats(counters, names)["hit_ratio"]
+        assert rate is not None, f"{role} no cache queries: {counters}"
+        return rate
+
+    rate = hit_rate("P", LOCAL_CACHE_METRICS)
+    if options.get("expect_cold"):
+        assert rate == 0, f"P cold requests unexpectedly hit the prefix cache: {rate:.4%}"
+    else:
+        minimum = options["min_cache_hit_ratio"]
+        assert rate >= minimum, f"P local hit rate {rate:.2%} below {minimum:.2%}"
+    if options.get("require_external_hits"):
+        assert hit_rate("D", EXTERNAL_CACHE_METRICS) > 0, "D received no external KV tokens"
+    if options.get("check_spec_decode"):
+        drafts, proposed, accepted = (report["D"].get(name.removeprefix("vllm:")) for name in _SPEC_METRICS)
+        assert drafts and proposed and accepted and 0 < drafts <= proposed and 0 < accepted <= proposed, (
+            f"D invalid speculative decoding deltas: drafts={drafts}, proposed={proposed}, accepted={accepted}"
+        )
+
+
+def validate_prefix_cache_ttft(result: Any, limit_ms: float) -> None:
+    """Use the formal AISBench result directly, without searching previous runs on disk."""
+    table = result[0]
+    assert "TTFT" in table.index and "P90" in table.columns, "Missing TTFT P90 in AISBench results"
+    value = str(table.loc["TTFT", "P90"]).strip()
+    assert value.endswith("ms"), f"Expected TTFT P90 in ms, got {value!r}"
+    assert 0 < float(value.removesuffix("ms")) <= limit_ms, f"TTFT P90 {value} outside (0, {limit_ms}] ms"
