@@ -13,6 +13,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
     MLAAttentionSpec,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
@@ -103,6 +104,11 @@ def get_glm54_kv_cache_groups(
 def get_glm54_kv_cache_config(
     vllm_config: VllmConfig, kv_cache_groups: list[KVCacheGroup], num_blocks: int
 ) -> KVCacheConfig:
+    # Only the layer-compact worker allocator shares the main and window backing.
+    layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+    if layout not in (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC):
+        raise ValueError(f"GLM-5.4 requires LBNHC or LBHNC KV cache layout, got {layout.name}")
+
     # The Top-K producer is independent of the MLA page layout. Ignore its
     # role only for this comparison, preserving the specs for Core and the worker.
     def slot_specs(group: KVCacheGroup):
@@ -119,8 +125,7 @@ def get_glm54_kv_cache_config(
             raise ValueError("GLM-5.4 overlaid cache slots require matching component layouts")
 
     place = kv_cache_planning.get_kv_cache_config_from_groups
-    layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
-    if not layout.is_layer_compact or hasattr(kv_cache_planning, "_overlaid_layers_match"):
+    if hasattr(kv_cache_planning, "_overlaid_layers_match"):
         return place(vllm_config, kv_cache_groups, num_blocks)
 
     # TODO: Remove this fallback once main2main supports matching prefixes with

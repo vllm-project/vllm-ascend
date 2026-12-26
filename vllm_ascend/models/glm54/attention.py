@@ -13,6 +13,8 @@ from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAImpl, Ascend
 from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE, PreprocessType, merge_prefill_chunks
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.hisparse.c8 import compact_c8_indices
+from vllm_ascend.models.glm54.quantization import Glm54MXFP8KVProjection
+from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 
 
 def _bank_state(
@@ -140,6 +142,12 @@ class Glm54SFABackend(AscendSFABackend):
 
 class Glm54SFAImpl(AscendSFAImpl):
     """The first pass owns the projections and the Top-K reused by later passes."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        scheme = self._get_layer_quant_method(self.kv_b_proj)
+        if isinstance(scheme, AscendW8A8MXFP8DynamicLinearMethod):
+            self.kv_b_proj.quant_method = Glm54MXFP8KVProjection(scheme)
 
     def retain_loop_topk(self) -> None:
         """Save this anchor's selection for the later passes sharing its buffer."""

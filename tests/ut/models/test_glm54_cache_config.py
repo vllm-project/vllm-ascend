@@ -120,24 +120,29 @@ def test_init_cache_with_source_layout(monkeypatch, requested, expected):
 
     specs = make_specs(layers=1, loop_layers=())
     main = specs["model.layers.0.attn"]
+    backends = config.model_config.hf_text_config.get_ascend_mla_backends()
     source = SimpleNamespace(
         layer_name="model.layers.0.attn",
         kv_lora_rank=main.kv_lora_rank,
         qk_rope_head_dim=main.qk_rope_head_dim,
         impl=Glm54SFAImpl.__new__(Glm54SFAImpl),
+        get_attn_backend=lambda: backends[0],
         get_kv_cache_spec=lambda _: main,
     )
     window = LoopKVCache(source, "model.layers.1.attn", 128, config)
     layers = make_layer_configs(specs)
     layers[window.layer_name] = window.get_kv_cache_config(config)
     assert layers[window.layer_name].spec is main
-    backends = config.model_config.hf_text_config.get_ascend_mla_backends()
     layouts = [[layout.name for layout in get_supported_kv_cache_layouts(backends)]]
     assert all(backend.supported_kv_cache_layouts() is None for backend in backends)
     assert resolve_kv_cache_layout(config, layouts, layers.values()) is expected
 
     groups = kv_cache_planning.get_global_kv_cache_groups(config, [layers])
     cost = sum(spec.page_size_bytes for spec in specs.values())
+    if expected == KVCacheLayout.BLHNC:
+        with pytest.raises(ValueError, match="BLHNC"):
+            kv_cache_planning.plan_kv_cache(config, [layers], [16 * cost], groups)
+        return
     _, (plan,) = kv_cache_planning.plan_kv_cache(config, [layers], [16 * cost], groups)
     full, sliding = plan.kv_cache_groups
     assert full.dcp_sharded == sliding.dcp_sharded == main.dcp_sharded
@@ -148,6 +153,16 @@ def test_init_cache_with_source_layout(monkeypatch, requested, expected):
     assert plan.kv_cache_tensors[0].layers == [source.layer_name]
     assert plan.kv_cache_tensors[-1].layers == [window.layer_name]
     assert plan.kv_cache_tensors[0].offset == plan.kv_cache_tensors[-1].offset == 0
+    caches = allocate_plan(monkeypatch, config, plan, expected)
+    for main_view, window_view in zip(caches[source.layer_name], caches[window.layer_name], strict=True):
+        assert main_view.data_ptr() == window_view.data_ptr()
+
+
+def test_glm54_rejects_block_outer_layout_before_worker_allocation():
+    config = make_config(KVCacheLayout.BLHNC)
+    groups = make_groups(config, make_specs())
+    with pytest.raises(ValueError, match="BLHNC"):
+        make_builder(config).get_kv_cache_config_from_groups(config, groups, num_blocks=8)
 
 
 @pytest.mark.skipif(
@@ -347,15 +362,21 @@ def allocate_worker_cache(monkeypatch, specs, num_blocks, layout=KVCacheLayout.L
     builder = make_builder(config)
     groups = builder.get_kv_cache_groups(config, make_layer_configs(specs))
     plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=num_blocks)
+    return allocate_plan(monkeypatch, config, plan, layout)
+
+
+def allocate_plan(monkeypatch, config, plan, layout):
     layers = {}
     sfa_backend, indexer_backend = config.model_config.hf_text_config.get_ascend_mla_backends()
-    for name, spec in specs.items():
-        backend = indexer_backend if isinstance(spec, AscendSFAIndexerCacheSpec) else sfa_backend
-        layers[name] = SimpleNamespace(get_attn_backend=lambda backend=backend: backend)
+    for group in plan.kv_cache_groups:
+        for name, spec in group.kv_cache_specs.items():
+            backend = indexer_backend if isinstance(spec, AscendSFAIndexerCacheSpec) else sfa_backend
+            layers[name] = SimpleNamespace(get_attn_backend=lambda backend=backend: backend)
+    layers.update(config.compilation_config.static_forward_context)
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *args: layers)
     monkeypatch.setattr(attn_utils, "get_shared_kv_cache_layers", lambda _: {})
-    return attn_utils.allocate_kv_cache_main(plan, torch.device("cpu"), layout, [128] * len(groups))
+    return attn_utils.allocate_kv_cache_main(plan, torch.device("cpu"), layout, [128] * len(plan.kv_cache_groups))
 
 
 @pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.LBHNC])

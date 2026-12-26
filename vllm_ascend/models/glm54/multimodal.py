@@ -61,17 +61,6 @@ class Glm54ProcessingInfo(Glm5NextProcessingInfo):
             return int(max_tokens) * self._pixels_per_token(image_processor)
         return self._processor_pixel_budget(image_processor)[1]
 
-    def _get_video_max_pixels(self) -> int:
-        mm_kwargs = self.ctx.get_merged_mm_kwargs({})
-        if (override := mm_kwargs.get("max_pixels")) is not None:
-            return int(override)
-        video_processor = self.get_hf_processor().video_processor
-        # Scoped call kwargs do not mutate the cached HF processor's attributes.
-        video_kwargs = mm_kwargs.get("videos_kwargs")
-        if isinstance(video_kwargs, Mapping) and (max_tokens := video_kwargs.get("max_image_tokens")) is not None:
-            return int(max_tokens) * self._pixels_per_token(video_processor)
-        return self._processor_pixel_budget(video_processor)[1]
-
     def _get_max_video_frames(self, max_tokens: int) -> int:
         if max_tokens <= 0:
             return 0

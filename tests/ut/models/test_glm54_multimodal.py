@@ -92,7 +92,7 @@ def test_glm54_image_budget_reaches_exact_8000_tokens():
     assert info.get_max_image_tokens() == 8000
 
 
-def test_glm54_processing_info_honors_scoped_image_and_video_token_overrides():
+def test_glm54_processing_info_keeps_checkpoint_video_budget_for_request_overrides():
     info = _make_processing_info(
         max_image_tokens=8000,
         max_video_tokens=30000,
@@ -103,7 +103,7 @@ def test_glm54_processing_info_honors_scoped_image_and_video_token_overrides():
     )
     pixels_per_token = 2 * 28 * 28
     assert info._get_image_max_pixels() == 1200 * pixels_per_token
-    assert info._get_video_max_pixels() == 4096 * pixels_per_token
+    assert info._get_video_max_pixels() == 30000 * pixels_per_token
     assert info.get_max_image_tokens() == 1200
 
 
