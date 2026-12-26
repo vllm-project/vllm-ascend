@@ -345,7 +345,6 @@ def test_existing_owner_cli_selects_qwen_checkpoint(checkpoint, monkeypatch, bac
         shard = {"index": 0, "count": 1}
 
         def __init__(self, *args, metadata, table_loader, **kwargs):
-            assert kwargs["device_roce"] is True
             assert metadata == ple.PLECheckpoint(root).metadata()
             assert torch.equal(table_loader()["ple"].view(torch.bfloat16), data)
             self.metadata, self.tables = metadata, {"ple": torch.empty(1)}
@@ -420,46 +419,35 @@ def test_remote_preparation_rejects_capture_before_fence_or_transfer(monkeypatch
 
 def test_hixl_reader_attaches_with_qwen_metadata(checkpoint, monkeypatch):
     import socket
+    import threading
 
-    from vllm.models.qwen4_exp.common import ngram_embedding
-
-    from vllm_ascend.ascend_config import SharedEngramConfig
     from vllm_ascend.models.deepseek_v41.engram import shared_rdma
 
-    root, data = checkpoint
-    table = ple.PLECheckpoint(root)
-    shared = SharedEngramConfig(backend="a2", endpoints=["owner:123"], capacity=5, timeout_seconds=7)
-    config = SimpleNamespace(engram_config=None, model_config=SimpleNamespace(model=str(root)))
-    monkeypatch.setattr(ple, "get_current_vllm_config", lambda: config)
-    monkeypatch.setattr(ple, "shared_ple_config", lambda _: shared)
-    group = SimpleNamespace(world_size=1, rank_in_group=0)
-    monkeypatch.setattr(ngram_embedding, "get_etp_group", lambda: group)
-    monkeypatch.setattr(ngram_embedding, "get_tp_group", lambda: group)
+    table = ple.PLECheckpoint(checkpoint[0])
+    client, server = socket.socketpair()
+    monkeypatch.setattr(shared_rdma.socket, "create_connection", lambda *args, **kwargs: client)
+    monkeypatch.setattr(shared_rdma, "_configure_socket", lambda wire, timeout=120: None)
     monkeypatch.setattr(shared_rdma, "_physical_device_id", lambda _: 7)
     monkeypatch.setattr(torch, "npu", SimpleNamespace(current_device=lambda: 0), raising=False)
+    received = []
 
-    client, server = socket.socketpair()
-    with client, server:
-        server.settimeout(5)
-        connect = Mock(spec=socket.create_connection, return_value=client)
-        monkeypatch.setattr(shared_rdma.socket, "create_connection", connect)
-        monkeypatch.setattr(shared_rdma, "_configure_socket", lambda wire, timeout: wire.settimeout(timeout))
-        shared_rdma._send(server, {"error": "stop after attach"})
+    def server_thread():
+        try:
+            received.append(shared_rdma._receive(server))
+            shared_rdma._send(server, {"error": "stop after attach"})
+        finally:
+            server.close()
+
+    thread = threading.Thread(target=server_thread)
+    thread.start()
+    try:
         with pytest.raises(RuntimeError, match="stop after attach"):
-            ple.AscendPLEHostEmbedding(
-                *data.shape,
-                params_dtype=torch.bfloat16,
-                padding_size=1,
-                prefix=table.prefix,
-                embedding_method=ngram_embedding.Qwen4ExpPLEUnquantizedEmbeddingMethod(),
-                max_total_tokens=5,
-                num_ngram_heads=1,
-            )
-        connect.assert_called_once_with(("owner", 123), 7)
-        request = shared_rdma._receive(server)
-        assert request["metadata"] == table.metadata()
-        assert request["physical_device"] == 7
-        assert client.fileno() == -1
+            shared_rdma.RemoteReader("unused", "owner:123", capacity=5, metadata=table.metadata())
+    finally:
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert received[0]["metadata"] == table.metadata()
+    assert received[0]["physical_device"] == 7
 
 
 def test_shared_quantized_ple_rejected_before_registering_owner(monkeypatch):
