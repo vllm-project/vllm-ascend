@@ -200,6 +200,49 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
 
             CudaGraphManager.capture(self, create_forward_fn, progress_bar_desc=progress_bar_desc)
 
+    def dispatch(
+        self,
+        num_reqs: int,
+        num_tokens: int,
+        uniform_token_count: int | None,
+        num_active_loras: int,
+        max_query_len: int | None = None,
+        num_ubatches: int = 1,
+    ) -> BatchExecutionDescriptor:
+        desc = super().dispatch(
+            num_reqs,
+            num_tokens,
+            uniform_token_count,
+            num_active_loras,
+            max_query_len=max_query_len,
+            num_ubatches=num_ubatches,
+        )
+        # Same prefill-graph guard as ModelAclGraphManager.dispatch: draft
+        # prefill token-keyed graphs are also captured with decode-shaped
+        # dummies (one query token per request), so a prefill-shaped replay
+        # (e.g. the chunked-prefill tail running through the drafter) crashes
+        # geometry-baked kernels such as the QSA LightningIndexerV2 with an AI
+        # Core MTE fault. Fall back to eager when the target batch of this
+        # step holds a genuine multi-token prefill; the flag is maintained by
+        # NPUModelRunner.gather_batch_req_state on the target runner and the
+        # draft prefill always runs the target's batch shape. Decode-shaped
+        # batches (uniform_token_count set) keep their geometry-matching
+        # graphs, so the draft decode manager is unaffected.
+        model_runner = getattr(getattr(self, "speculator", None), "model_runner", None)
+        if (
+            desc.cg_mode != CUDAGraphMode.NONE
+            and desc.uniform_token_count is None
+            and getattr(model_runner, "_prefill_shaped_batch", False)
+        ):
+            return BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.NONE,
+                num_tokens=num_tokens,
+                num_reqs=num_reqs,
+                num_active_loras=desc.num_active_loras,
+                num_ubatches=num_ubatches,
+            )
+        return desc
+
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Replay the draft ACL graph and update its attention parameters."""
         logger.info_once(
