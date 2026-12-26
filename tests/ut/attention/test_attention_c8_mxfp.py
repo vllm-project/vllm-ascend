@@ -116,7 +116,7 @@ class TestC8TransferConnector(TestBase):
             patch("vllm.v1.attention.ops.pcp.get_pcp_group") as group,
             patch("vllm_ascend.attention.attention_c8_mxfp.wait_for_kv_layer_from_connector"),
             patch("torch_npu.npu_dynamic_mx_quant", side_effect=lambda t, **kw: (t, t * 2), create=True),
-            patch("torch_npu.npu_quantize", side_effect=lambda t, *a, **kw: t, create=True),
+            patch("torch_npu.npu_quantize", side_effect=lambda t, *a, **kw: t * 3, create=True),
             patch.object(impl, "reshape_and_cache") as write,
             patch.object(impl, "_forward_mxfp8_attention") as attention,
         ):
@@ -127,7 +127,7 @@ class TestC8TransferConnector(TestBase):
         key, value, scale, _, _, slots = write.call_args.args
         expected = torch.tensor([0.0, 1.0, 2.0, 10.0, 11.0, 12.0])
         torch.testing.assert_close(key.flatten(), expected)
-        torch.testing.assert_close(value.flatten(), expected + 20)
+        torch.testing.assert_close(value.flatten(), (expected + 20) * 3)
         torch.testing.assert_close(scale.flatten(), expected * 2)
         torch.testing.assert_close(slots, metadata.slot_mapping)
         torch.testing.assert_close(attention.call_args.args[0], x[:2])
