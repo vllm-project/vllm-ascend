@@ -17,6 +17,7 @@ from tests.e2e.nightly.single_node.ops.singlecard_ops.test_hisparse_resolve_resi
 )
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.models.qwen4_exp.c8_formats import QSAKVCacheFormat
 from vllm_ascend.models.qwen4_exp.gbsa import (
     GBSA_COMPRESS_RATIO,
     GBSA_PAGE_SIZE,
@@ -28,6 +29,7 @@ from vllm_ascend.models.qwen4_exp.hisparse import (
     _expand_decode_indices,
     run_qsa_hisparse,
 )
+from vllm_ascend.models.qwen4_exp.hisparse_c8 import _resolved_qsa_c8_layout, _unpack_c8_pages
 from vllm_ascend.models.qwen4_exp.input_adapter import Qwen4ExpPreparedInputAdapter
 from vllm_ascend.models.qwen4_exp.lightning_indexer import (
     qsa_select_paged_tokens_lightning_v2,
@@ -46,6 +48,10 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     store_qsa_mxfp8_kv,
 )
 from vllm_ascend.ops.triton.qwen4_exp.qsa_hisparse import expand_qsa_decode_indices
+from vllm_ascend.ops.triton.qwen4_exp.qsa_int8_c8_gather import (
+    try_gather_qsa_c8_pages,
+    try_prepare_qsa_c8_decode_layout,
+)
 from vllm_ascend.utils import vllm_version_is
 
 pytestmark = pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available")
@@ -121,6 +127,31 @@ def test_gbsa_sort_preserves_wide_integer_group_ids(dtype, stride):
     assert counts.item() == 5
 
 
+@requires_qsa_devices
+def test_c8_decode_layout_and_gather():
+    fmt = QSAKVCacheFormat.MXFP8_C8 if get_ascend_device_type() == AscendDeviceType.A5 else QSAKVCacheFormat.INT8_C8
+    page = GBSA_PAGE_SIZE
+    backing = torch.randint(256, (4, page, 544), dtype=torch.uint8)
+    packed = backing.npu()[1::2].view(torch.bfloat16)
+    stride = packed.stride(0) // packed.stride(1)
+    # A group touching the gap is invalid. Skip it without losing repeated IDs or the residual tail.
+    ids = torch.full((2, 2051), -1, dtype=torch.int32)
+    ids[0, :12] = torch.tensor([0, 1, 0, 1, page, 2, 3, 4, stride, stride + 1, stride + 2, stride + 3])
+    ids[0, -3:] = torch.tensor([stride + 5, -1, stride + 7])
+    lengths = torch.empty(2, dtype=torch.int32, device="npu")
+    layout = try_prepare_qsa_c8_decode_layout(ids.npu(), lengths, len(packed), page, stride)
+    rows, compact, expected_lengths, table = _resolved_qsa_c8_layout(ids, len(packed), page, stride)
+    assert layout is not None
+    torch.testing.assert_close(lengths.cpu(), expected_lengths)
+    torch.testing.assert_close(layout[1].cpu(), compact)
+    planes = try_gather_qsa_c8_pages(packed, layout[0], table.size(1), 256, fmt)
+    assert planes is not None
+    padded = torch.nn.functional.pad(rows.clamp_min(0), (0, table.size(1) * page - rows.size(1)))
+    selected = backing[1::2].flatten(0, 1)[padded.long()].view(-1, page, 544)
+    for actual, target in zip(planes, _unpack_c8_pages(fmt, selected, 1, 256), strict=True):
+        assert torch.equal(actual.view(torch.uint8).cpu(), target.view(torch.uint8))
+
+
 @requires_a5
 @pytest.mark.parametrize(("tokens", "heads"), [(1023, 1), (256, 4), (257, 4)])
 def test_qsa_indexer_fp8_rounding(tokens, heads):
@@ -154,15 +185,22 @@ def test_qsa_mxfp8_store_across_pages(heads, hnd):
     key, value, scale = (row.npu() for row in rows)
     fp8 = torch.float8_e4m3fn
     slots = torch.tensor([127, -1, 256, 128], device="npu")
-    store_qsa_mxfp8_kv(
-        key.view(fp8), value.view(fp8), scale, caches[0].view(fp8), caches[1].view(fp8), caches[2], slots
-    )
+    args = key.view(fp8), value.view(fp8), scale, caches[0].view(fp8), caches[1].view(fp8), caches[2], slots
+    store_qsa_mxfp8_kv(*args)
     for cache, row in zip(backing, rows):
         expected = torch.zeros(cache.shape, dtype=torch.uint8)
         view = expected[:, :128].view(2, *axes, row.shape[-1])
         tokens = view.transpose(1, 2) if hnd else view
         tokens[0, 127], tokens[1, 0] = row[0], row[3]
         assert torch.equal(cache.cpu(), expected)
+
+    if heads == 2 and not hnd:
+        # Native HiSparse shares the slab. Refresh V scales even across an invalid slot.
+        channels = torch.randint(1, 255, (heads, 256), dtype=torch.uint8)
+        arena = torch.zeros((4, 2, heads, 256, 2), dtype=torch.uint8, device="npu")
+        store_qsa_mxfp8_kv(*args, v_scale=channels.flatten().npu(), v_scale_cache=arena[::2].view(torch.float8_e8m0fnu))
+        assert torch.equal(arena[::2].cpu(), channels[..., None].expand_as(arena[::2]))
+        assert not arena[1::2].any()
 
 
 @torch.inference_mode()
@@ -973,7 +1011,14 @@ def test_c4_decode_gbsa(dim):
         backing = torch.zeros(2, pitch, 1, dim // 2, dtype=torch.uint8, device="npu")
         k = backing[:, :GBSA_PAGE_SIZE]
         v = torch.empty_like(k) if pitch == GBSA_PAGE_SIZE else backing[:, GBSA_PAGE_SIZE : 2 * GBSA_PAGE_SIZE]
-        store_qsa_mxfp4_kv(keys.npu(), values.npu(), torch.ones(dim, device="npu"), k, v, ks, slots, is_hnd=False)
+        extra = {}
+        if dim == 256 and pitch > 2 * GBSA_PAGE_SIZE:
+            # GBSA must recover the same output when the store restores the shared V scales.
+            vs.view(torch.uint8).zero_()
+            extra = dict(v_scale=ks.new_full((dim,), E8M0_BIAS), v_scale_cache=vs)
+        store_qsa_mxfp4_kv(
+            keys.npu(), values.npu(), torch.ones(dim, device="npu"), k, v, ks, slots, is_hnd=False, **extra
+        )
         result = qsa_gbsa_attention(
             q, k, v, *metadata, torch.empty_like(query), q_scale=qs, k_scale=k_scale, v_scale=vs
         )

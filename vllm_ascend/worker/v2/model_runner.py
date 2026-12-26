@@ -145,7 +145,11 @@ from vllm_ascend.worker.v2.attn_utils import (
 )
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers, mamba_prefill_checkpoint_fields
-from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba_state_copy_after_load
+from vllm_ascend.worker.v2.kv_connector import (
+    MambaCopyKVConnector,
+    kv_connector_tree,
+    needs_mamba_state_copy_after_load,
+)
 from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.model_states import get_runner_model_state_cls
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
@@ -687,6 +691,10 @@ class NPUModelRunner(GPUModelRunner):
         if self.vllm_config.attention_config.hisparse_config is not None:
             self.kv_connector = adapt_pcp_hisparse_connector(self)
             self.kv_connector = overlap_target_host_mirror(self)
+            if has_kv_transfer_group():
+                for child in kv_connector_tree(get_kv_transfer_group()):
+                    if wrap := getattr(child, "wrap_hisparse_output", None):
+                        self.kv_connector = wrap(self.kv_connector)
 
     def shutdown(self) -> None:
         from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload

@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 import regex as re
 from vllm.config import VllmConfig
@@ -30,7 +30,20 @@ from vllm_ascend.core.kv_cache_compat import (
     get_group_layer_layouts,
 )
 from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio
-from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE
+from vllm_ascend.models.qwen4_exp.hisparse_transfer import is_qsa_pull, qsa_options
+from vllm_ascend.models.qwen4_exp.model_family import is_qwen4_target
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
+    GBSA_DECODE_GROUPS,
+    GBSA_GROUPS_PER_PAGE,
+    GBSA_PAGE_SIZE,
+    LRU_GROUP_LIMIT,
+    LRU_MAX_GROUPS,
+    LRU_MAX_ROWS,
+)
+from vllm_ascend.utils import vllm_version_is
+
+if TYPE_CHECKING:
+    from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
 QWEN4_EXP_MODEL_TYPES: Final = ("qwen4_exp", "qwen4_exp_text", "qwen4_exp_mtp")
 QSA_MAIN: Final = "qsa_main"
@@ -466,11 +479,127 @@ def _get_qwen4_exp_cache_slots(
 
 
 def is_qsa_hisparse_enabled(vllm_config: VllmConfig) -> bool:
-    """Return whether HiSparse is enabled for Qwen4Exp (Qwen3.8-Flash-Next)."""
-    if vllm_config.attention_config.hisparse_config is None:
-        return False
-    model_config = vllm_config.model_config
-    return model_config is not None and model_config.hf_config.model_type == "qwen4_exp"
+    """Enable QSA HiSparse only for registered Qwen3.8-Flash-Next and Qwen4 targets."""
+    return vllm_config.attention_config.hisparse_config is not None and is_qwen4_target(vllm_config.model_config)
+
+
+def align_qsa_indexer_pages(configs: dict[str, KVCacheLayerConfig]) -> dict[str, KVCacheLayerConfig]:
+    """Size Core's shared indexer stride for both quantized and BF16 draft pages."""
+    from vllm.v1.kv_cache_interface import SparseCacheRole
+
+    indexers = {
+        name: config.spec
+        for name, config in configs.items()
+        if isinstance(config.spec, MLAAttentionSpec) and config.spec.cache_role is SparseCacheRole.INDEXER
+    }
+    widths = {spec.page_size_bytes for spec in indexers.values()}
+    if len(widths) < 2:
+        return configs
+
+    # Core sizes a uniform slot from the mean page size before spreading
+    # indexers over a device block. Pad only the planning inputs so the slot
+    # fits the widest layer without changing its logical rows or dtype.
+    width = max(widths)
+    return configs | {
+        name: replace(configs[name], spec=replace(spec, page_size_padded=width))
+        for name, spec in indexers.items()
+        if spec.page_size_bytes < width
+    }
+
+
+def qsa_resident_max_len(vllm_config: VllmConfig) -> int | None:
+    """Opt into the native device layout for local KV or a completed P/D Pull."""
+    limit = qsa_options(vllm_config).get("qsa_resident_max_len")
+    if limit is None:
+        return None
+    if type(limit) is not int or limit <= 0 or limit != vllm_config.model_config.max_model_len:
+        raise ValueError("qsa_resident_max_len must match the positive max_model_len")
+    if vllm_version_is("0.35.0"):
+        raise NotImplementedError(
+            "qsa_resident_max_len requires the HiSparseDeviceManager and device residency API "
+            "from vLLM main. vLLM 0.35.0 does not support native QSA pages."
+        )
+    return limit
+
+
+# The cold-cache layout reuses each device block for this many logical
+# pages across layers. Scheduler, page remapping and refill share this stride.
+QSA_COLD_PAGES_PER_BLOCK: Final = 6
+# Keep the first 8K tokens resident unless the user selects another boundary.
+_DEFAULT_COLD_START: Final = 8192 // GBSA_PAGE_SIZE
+
+
+def qsa_resident_packing(vllm_config: VllmConfig) -> int:
+    """Number of resident 128-token pages charged to one device block."""
+    from .c8_formats import qsa_mx_format
+
+    cache = getattr(vllm_config, "cache_config", None)
+    fmt = qsa_mx_format(getattr(cache, "cache_dtype", "auto"))
+    return fmt.resident_packing if fmt is not None and qsa_resident_max_len(vllm_config) else 1
+
+
+def qsa_cold_range(vllm_config: VllmConfig) -> tuple[int, int]:
+    """Half-open interval of logical 128-token pages backed by Host KV."""
+    extra = qsa_options(vllm_config)
+    if "qsa_cold_pages" not in extra and "qsa_cold_start" not in extra:
+        return 0, 0
+    limit = qsa_resident_max_len(vllm_config)
+    if limit is None:
+        raise ValueError("QSA cold pages require qsa_resident_max_len")
+    start = extra.get("qsa_cold_start", _DEFAULT_COLD_START)
+    pages = extra.get("qsa_cold_pages")
+    if type(start) is not int or start < 0:
+        raise ValueError("qsa_cold_start must be a nonnegative page index")
+    if type(pages) is not int or pages <= 0 or pages % QSA_COLD_PAGES_PER_BLOCK:
+        raise ValueError(f"qsa_cold_pages must be a positive multiple of {QSA_COLD_PAGES_PER_BLOCK}")
+    if start % qsa_resident_packing(vllm_config):
+        raise ValueError("QSA cold range must start on a packed device block boundary")
+    end = start + pages
+    if end >= limit // GBSA_PAGE_SIZE:
+        raise ValueError("QSA cold range must leave at least one full resident tail page")
+    return start, end
+
+
+def qsa_lru_groups(vllm_config: VllmConfig) -> int:
+    """Per-request, per-layer capacity. Use only the existing cold HMA blocks."""
+    extra = qsa_options(vllm_config)
+    capacity = extra.get("qsa_lru_groups", 0)
+    if type(capacity) is not int or not 0 <= capacity <= LRU_MAX_GROUPS or capacity % GBSA_GROUPS_PER_PAGE:
+        raise ValueError(f"qsa_lru_groups must be a multiple of {GBSA_GROUPS_PER_PAGE} between 0 and {LRU_MAX_GROUPS}")
+    if capacity:
+        start, end = qsa_cold_range(vllm_config)
+        # Each target row can select disjoint groups. GBSA reads residual
+        # tokens in place, so only complete groups consume LRU slots.
+        speculative = getattr(vllm_config, "speculative_config", None)
+        draft = getattr(speculative, "num_speculative_tokens", None) or 0
+        rows = min(1 + draft, LRU_MAX_ROWS)
+        slots = (end - start) // QSA_COLD_PAGES_PER_BLOCK * GBSA_GROUPS_PER_PAGE
+        required = max(capacity, rows * GBSA_DECODE_GROUPS)
+        if slots < required or (end - start) * GBSA_GROUPS_PER_PAGE >= LRU_GROUP_LIMIT:
+            raise ValueError(
+                f"qsa_lru_groups needs {required} slots per layer and fewer than {LRU_GROUP_LIMIT} cold groups"
+            )
+    return capacity
+
+
+def validate_qsa_hisparse_transfer(vllm_config: VllmConfig) -> None:
+    """Validate the active layout and its supported local or disaggregated KV source."""
+    qsa_cold_range(vllm_config)
+    qsa_lru_groups(vllm_config)
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    if qsa_resident_max_len(vllm_config) is not None:
+        # The scheduler/worker child only sees the HiSparse options. Check
+        # the full transfer topology here, when validating the model.
+        if vllm_config.cache_config.enable_prefix_caching and transfer.kv_connector != "MultiConnector":
+            raise ValueError("Resident QSA prefix caching requires Decode-side MemFabric Pull")
+        return
+    if is_qsa_pull(transfer, native=False):
+        return
+    raise NotImplementedError(
+        "QSA HiSparse requires BF16 KV outside Decode-side Mooncake MemFabric Pull. "
+        "For C8, configure a kv_consumer MultiConnector with HiSparseConnector and "
+        "MooncakeConnectorV2 using transfer_backend='memfabric' without layerwise transfer."
+    )
 
 
 def get_qwen4_exp_pool_bytes_per_block(

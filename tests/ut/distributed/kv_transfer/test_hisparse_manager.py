@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Own the shared Host lifetime without replacing Core worker methods."""
 
+import ctypes
 from inspect import unwrap
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
@@ -305,6 +306,25 @@ def test_manager_rejects_foreign_host_pool():
 
     with pytest.raises(RuntimeError, match="manager-owned"):
         AscendHiSparseOffloadManager.from_host_pool(NS(registered=torch.empty(1)))
+
+
+def test_urma_mapping_failure_unpins_the_registered_range(monkeypatch):
+    from vllm_ascend.models.qwen4_exp import hisparse_host
+
+    acl = Mock()
+    acl.aclrtHostRegisterV2.return_value = acl.aclrtHostUnregister.return_value = 0
+    acl.aclrtHostGetDevicePointer.return_value = 17
+    monkeypatch.setattr(ctypes, "CDLL", lambda name: acl)
+    monkeypatch.setattr(hisparse_host.platform, "release", lambda: "6.6.0")
+    monkeypatch.setattr(torch, "npu", NS(current_device=lambda: 0), raising=False)
+    monkeypatch.setattr(host_pool, "aiv_mapping_capability", lambda lib, device: (0, True))
+    monkeypatch.setattr(hisparse_host, "check_hisparse_host_memory", lambda size: None)
+    alignment = 2 * 1024**2
+    with pytest.raises(RuntimeError, match="aclrtHostGetDevicePointer"):
+        hisparse_host._allocate_rank_local_urma_host(alignment + 1)
+    address, size, _ = acl.aclrtHostRegisterV2.call_args.args
+    assert address % alignment == 0 and size == 2 * alignment
+    acl.aclrtHostUnregister.assert_called_once_with(address)
 
 
 @pytest.mark.usefixtures("core_hisparse_backend")

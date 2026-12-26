@@ -1,0 +1,21 @@
+pr: 27770
+entries:
+  - category: feature
+    text: >-
+      Qwen3.8-Flash-Next and Qwen4 can use HiSparse Decode with C8 KV
+      and MemFabric Pull. Configure HiSparseConnector on Decode and
+      keep the same KV format and tensor parallel layout on both sides.
+    hardware: [A2, A3, A5]
+  - category: feature
+    text: >-
+      On A5, set `qsa_resident_max_len` in HiSparseConnector for native
+      MXFP4 or MXFP8 KV pages. Disaggregated Decode supports prefix
+      caching with MemFabric Pull over `device_urma`. For co-located
+      Prefill and Decode, disable prefix caching.
+    hardware: [A5]
+  - category: feature
+    text: >-
+      Move a range of native KV pages to Host memory with
+      `qsa_cold_start` and `qsa_cold_pages`. Set `qsa_lru_groups`
+      to reuse selected groups across Decode steps.
+    hardware: [A5]

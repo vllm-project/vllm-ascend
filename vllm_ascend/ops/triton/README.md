@@ -190,6 +190,10 @@ calls shared normalization, activation and attention-gate operators directly.
 | [qwen4_exp/prepare_qli_query.py](qwen4_exp/prepare_qli_query.py) | [A2/A3 INT8 QLI-v2 query quantization and head padding](docs/qwen4_exp_c8.md) |
 | [qwen4_exp/qsa.py](qwen4_exp/qsa.py) | [Compressed-key preparation](docs/qsa_compress_groups_with_ratio.md) and [FP8 indexer and MXFP8 cache writes](docs/qsa.md) |
 | [qwen4_exp/qsa_hisparse.py](qwen4_exp/qsa_hisparse.py) | [QSA HiSparse index expansion](docs/qsa_hisparse.md) |
+| [qwen4_exp/qsa_int8_c8_gather.py](qwen4_exp/qsa_int8_c8_gather.py) | [HiSparse INT8 and MXFP8 C8 decode layout and native GBSA page gather](docs/qsa_int8_c8_gather.md) |
+| [qwen4_exp/qsa_lru.py](qwen4_exp/qsa_lru.py) | [HiSparse local LRU for MXFP4 and MXFP8 groups](docs/qsa_residency.md) |
+| [qwen4_exp/qsa_mx_store.py](qwen4_exp/qsa_mx_store.py) | [Shared MXFP4 and MXFP8 V-scale page writes](docs/qsa.md) |
+| [qwen4_exp/qsa_residency.py](qwen4_exp/qsa_residency.py) | [HiSparse MXFP4 and MXFP8 group refill and page transfers for native GBSA](docs/qsa_residency.md) |
 | [qwen4_exp/quantize_qsa_query.py](qwen4_exp/quantize_qsa_query.py) | [A2/A3 INT8 GBSA query quantization](docs/qwen4_exp_c8.md) |
 | [qwen4_exp/store_qsa_c8_kv_rows.py](qwen4_exp/store_qsa_c8_kv_rows.py) | [A2/A3 INT8 GBSA strided KV cache writes](docs/qwen4_exp_c8.md) |
 | [qwen4_exp/store_qsa_c8_rows.py](qwen4_exp/store_qsa_c8_rows.py) | [A2/A3 INT8 QLI-v2 strided compressed-key cache writes](docs/qwen4_exp_c8.md) |

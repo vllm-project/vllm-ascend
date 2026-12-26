@@ -4,7 +4,7 @@
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_COMPRESS_RATIO, GBSA_RESIDUAL_TOKENS
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_COMPRESS_RATIO, GBSA_MIN_SORT_BLOCK, GBSA_RESIDUAL_TOKENS
 
 
 @triton.jit
@@ -29,6 +29,9 @@ def _prepare_qsa_gbsa_rows_kernel(
     cu_query,
     used_q,
     row_table,
+    group_map,
+    cold_start,
+    cold_width,
     indices_row_stride,
     indices_column_stride,
     table_row_stride,
@@ -48,6 +51,7 @@ def _prepare_qsa_gbsa_rows_kernel(
     SORT_COMPLETE_GROUPS: tl.constexpr,
     SAVED_ROW_LENGTHS: tl.constexpr,
     WRITE_USED_Q: tl.constexpr,
+    REMAP: tl.constexpr,
 ):
     row = tl.program_id(0)
     columns = tl.arange(0, GROUP_BLOCK)
@@ -89,6 +93,19 @@ def _prepare_qsa_gbsa_rows_kernel(
         ordered = tl.extra.cann.extension.sort(keys[None, :], dim=1, descending=False)
         ordered = ordered.reshape((GROUP_BLOCK,)).to(tl.int32, bitcast=True) - SORT_NORMAL_BIAS
         packed = tl.where(columns < count, ordered, -1)
+        if REMAP:
+            # Sort and filter LOGICAL groups first. Reordering the physical
+            # slots would change the accumulation order on every eviction.
+            offset = packed - cold_start
+            cold = (offset >= 0) & (offset < cold_width)
+            slot = tl.load(group_map + request * cold_width + tl.where(cold, offset, 0), cold, 0)
+            packed = tl.where(cold & (slot < 0), cold_start - slot - 1, packed)
+            # A failed refill invalidates this query, including its implicit
+            # tail. The worker reports the error before returning any tokens.
+            failed = tl.max(slot, 0) > 0
+            packed = tl.where(failed, -1, packed)
+            count = tl.where(failed, 0, count)
+            visible = tl.where(failed, 0, visible)
         for head in tl.static_range(KV_HEADS):
             tl.store(packed_indices + (head * rows + row) * GROUPS + columns, packed, columns < GROUPS)
     elif tl.sum(((columns < count) & (~valid)).to(tl.int32), 0) == 0:
@@ -127,6 +144,8 @@ def _prepare_qsa_gbsa_rows_kernel(
             page_columns < table_columns,
             other=-1,
         )
+        if REMAP:
+            stored_page = tl.where(failed, 0, stored_page)
         tl.store(row_table + row * table_columns + page_columns, stored_page, page_columns < table_columns)
 
 
@@ -142,6 +161,7 @@ def prepare_qsa_gbsa_inputs(
     sort_complete_groups: bool = True,
     saved_row_lengths: bool = False,
     used_q_out: torch.Tensor | None = None,
+    group_map: tuple[int, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Prepare full-group indices for GBSA implicit residual mode.
 
@@ -149,6 +169,10 @@ def prepare_qsa_gbsa_inputs(
     are implicit (residual_block_mode=1); explicit indices contain full groups only.
     The packed tail slots define the residual visibility so MTP skip-topk steps
     reuse both parts of the step-0 selection.
+    Optional group_map gives the first logical cold group and a contiguous
+    [requests, cold_groups] map of negative one-based slots, zero for
+    identity and positive for failed refills. Sort before remapping so
+    cache evictions never change the accumulation order.
     Every output element is written before use. No device-to-host reads or
     process-global tensor cache are introduced; inputs can change every call.
     """
@@ -186,7 +210,9 @@ def prepare_qsa_gbsa_inputs(
     group_block = triton.next_power_of_2(groups)
     # The native sorter operates on the padded tile; masked stores let partial
     # logical widths share it. Tiny widths retain the compacting fallback.
-    sort_complete_groups = sort_complete_groups and group_block >= 32
+    sort_complete_groups = sort_complete_groups and group_block >= GBSA_MIN_SORT_BLOCK
+    if group_map is not None and not sort_complete_groups:
+        raise ValueError("QSA LRU remapping requires sorted logical groups")
     if sort_complete_groups and compact_indices.stride(1) != 1:
         # Ascend sort misreads a strided load's buffer. Materialize only this
         # uncommon layout; the standard contiguous decode path stays unchanged.
@@ -212,6 +238,9 @@ def prepare_qsa_gbsa_inputs(
         cu_query,
         used_q_out if used_q_out is not None else visible,
         row_table,
+        group_map[1] if group_map is not None else None,
+        group_map[0] if group_map is not None else 0,
+        group_map[1].size(1) if group_map is not None else 0,
         compact_indices.stride(0),
         compact_indices.stride(1),
         block_table.stride(0),
@@ -231,6 +260,7 @@ def prepare_qsa_gbsa_inputs(
         SORT_COMPLETE_GROUPS=sort_complete_groups,
         SAVED_ROW_LENGTHS=saved_row_lengths,
         WRITE_USED_Q=used_q_out is not None,
+        REMAP=group_map is not None,
         num_warps=1,
     )
     return sparse_idx, sparse_count, visible, cu_query, row_table

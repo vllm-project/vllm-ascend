@@ -25,8 +25,13 @@ import torch
 from vllm.logger import logger
 from vllm.triton_utils import triton
 
+from vllm_ascend.hisparse.transfer import memfabric_pd_options as memfabric_pd_options
+from vllm_ascend.hisparse.transfer import uses_memfabric_pd
+from vllm_ascend.models.qwen4_exp.model_family import is_qwen4_target
+
 if TYPE_CHECKING:
     from vllm.config import KVTransferConfig
+    from vllm.v1.hisparse.runtime import HiSparseHostPool
 
 share_host_pool_for_planning: ContextVar[bool] = ContextVar("share_host_pool_for_planning", default=False)
 
@@ -162,6 +167,16 @@ class MemFabricSharedHostRegion:
         pass
 
 
+def aiv_mapping_capability(lib: ctypes.CDLL, device: int) -> tuple[int, int]:
+    """Return the ACL status and AIV Host mapping support for this device."""
+    query = lib.aclrtHostMemMapCapabilities
+    query.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+    query.restype = ctypes.c_int
+    capability = ctypes.c_int()
+    status = query(device, _ACL_HAC_AIV, ctypes.byref(capability))
+    return status, capability.value
+
+
 @dataclass
 class UrmaPool:
     arena: Any
@@ -193,9 +208,7 @@ class MappedHostTensor:
         self._memfabric_cleanup: ExitStack | None = None
         self._lib: ctypes.CDLL | None = None
         if memfabric_device_ptr is not None:
-            # MemFabric provides AIV host-memory mapping on older HDK releases such as 25.5.1.
-            # Reuse the device address from the MemFabric arena's existing mapping.
-            # The arena releases the mapping during cleanup.
+            # The transport pool owns this mapping independently of the HiSparse runtime.
             self.device_ptr = memfabric_device_ptr
             return
         # Native ACL AIV host-memory mapping requires HDK 26.1 or later.
@@ -210,14 +223,9 @@ class MappedHostTensor:
         self._lib.aclrtHostRegister.restype = ctypes.c_int
         self._lib.aclrtHostUnregister.argtypes = [ctypes.c_void_p]
         self._lib.aclrtHostUnregister.restype = ctypes.c_int
-        self._lib.aclrtHostMemMapCapabilities.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
-        self._lib.aclrtHostMemMapCapabilities.restype = ctypes.c_int
-        capability = ctypes.c_int()
-        status = self._lib.aclrtHostMemMapCapabilities(device_index, _ACL_HAC_AIV, ctypes.byref(capability))
-        if status or not capability.value:
-            raise RuntimeError(
-                f"HiSparse requires AIV host-memory mapping: status={status}, capability={capability.value}"
-            )
+        status, capability = aiv_mapping_capability(self._lib, device_index)
+        if status or not capability:
+            raise RuntimeError(f"HiSparse requires AIV host-memory mapping: status={status}, capability={capability}")
         # The upstream host-pool allocator supplies an aligned subview of a
         # larger backing allocation. Register that range, not its unaligned
         # storage base; retained tensor ownership still retains the backing.
@@ -403,31 +411,6 @@ def _uses_memfabric(transfer: KVTransferConfig | None) -> bool:
     )
 
 
-def memfabric_pd_options(transfer: KVTransferConfig | None) -> tuple[bool, dict | None]:
-    """Return whether this is MemFabric PD and the Decode options, if any."""
-    if transfer is None or transfer.kv_connector != "MultiConnector":
-        return False, None
-    producer = False
-    for child in (transfer.kv_connector_extra_config or {}).get("connectors", []):
-        if child.get("kv_connector") != "MooncakeConnectorV2":
-            continue
-        extra = child.get("kv_connector_extra_config") or {}
-        role = child.get("kv_role")
-        if role in ("kv_consumer", "kv_both"):
-            if extra.get("transfer_backend") == "memfabric":
-                return True, extra
-            if extra.get("hisparse_shared_urma") is True:
-                raise ValueError("hisparse_shared_urma=true requires transfer_backend=memfabric")
-        elif role == "kv_producer" and extra.get("transfer_backend") == "memfabric":
-            producer = True
-    return producer, None
-
-
-def uses_memfabric_pd(transfer: KVTransferConfig | None) -> bool:
-    _, consumer = memfabric_pd_options(transfer)
-    return consumer is not None
-
-
 @contextmanager
 def plan_shared_host_pool(transfer: KVTransferConfig | None) -> Iterator[None]:
     """Select a shared Host pool only for an explicitly configured MemFabric P/D path."""
@@ -440,7 +423,13 @@ def plan_shared_host_pool(transfer: KVTransferConfig | None) -> Iterator[None]:
 
 class AscendHiSparseOffloadManager:
     def __init__(
-        self, size: int, *, shared: bool, singleton_urma: bool = False, allow_urma_fallback: bool = False
+        self,
+        size: int,
+        *,
+        shared: bool,
+        singleton_urma: bool = False,
+        allow_urma_fallback: bool = False,
+        pool: HiSparseHostPool | None = None,
     ) -> None:
         from vllm.distributed import get_tp_group
 
@@ -450,6 +439,7 @@ class AscendHiSparseOffloadManager:
             raise ValueError("A SHARED singleton cannot back a TP-shared HiSparse layout")
         group = get_tp_group() if shared else None
         self.is_host_writer = group is None or group.rank_in_group == 0
+        self.shared_region: MemFabricSharedHostRegion | None = None
         registration = None
         fell_back = False
         if singleton_urma:
@@ -470,7 +460,6 @@ class AscendHiSparseOffloadManager:
                     exc,
                 )
         if registration is not None:
-            self.shared_region = None  # Core TP sharing is disabled for independent DP requests.
             assert registration._memfabric_cleanup is not None
             _pd_urma_owners.append((registration.tensor, registration._memfabric_cleanup))
             registration._memfabric_cleanup = None
@@ -479,7 +468,13 @@ class AscendHiSparseOffloadManager:
                 "auto" if allow_urma_fallback else "explicit",
                 size,
             )
-        else:
+        elif not shared and pool is not None and is_qwen4_target(getattr(pool.vllm_config, "model_config", None)):
+            from vllm_ascend.models.qwen4_exp.hisparse_host import try_allocate_qsa_host
+
+            owner = try_allocate_qsa_host(pool, size)
+            if owner is not None:
+                registration = owner._hisparse_registration
+        if registration is None:
             region = MemFabricSharedHostRegion([size], group=group)
             self.shared_region = region if group is not None else None
             registration = region.base_tensor._hisparse_registration
@@ -585,6 +580,7 @@ def install() -> None:
         manager = AscendHiSparseOffloadManager(
             size,
             shared=shared,
+            pool=pool,
             singleton_urma=mode.is_pd_urma,
             allow_urma_fallback=mode is UrmaMode.PD_URMA_AUTO,
         )

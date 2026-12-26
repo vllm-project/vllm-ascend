@@ -25,11 +25,17 @@ from enum import Enum
 from typing import Any, ClassVar, Final
 
 import torch
+from vllm.utils.math_utils import round_up
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightFormat, get_current_hardware_profile
 from vllm_ascend.ops.gbsa import GBSAQuantMode
-from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE, MX_GROUP_SIZE, MXFP4_VALUES_PER_BYTE
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
+    GBSA_PAGE_SIZE,
+    MX_GROUP_SIZE,
+    MXFP4_VALUES_PER_BYTE,
+    QSA_ROW_ALIGNMENT_BYTES,
+)
 
 from .qsa_quantization import modelslim_layer_recipe
 
@@ -56,6 +62,15 @@ class QSAKVCacheFormat(str, Enum):
         return self in (QSAKVCacheFormat.MXFP4_C4, QSAKVCacheFormat.MXFP8_C8)
 
     @property
+    def resident_packing(self) -> int:
+        """Number of native pages in one MX device slot."""
+        if self is QSAKVCacheFormat.MXFP4_C4:
+            return QSAMXFP4Spec.values_per_byte
+        if self is QSAKVCacheFormat.MXFP8_C8:
+            return QSAMXFP8Spec.values_per_byte
+        raise ValueError(f"QSA format {self} has no native MX page layout")
+
+    @property
     def gbsa_metadata(self) -> tuple[str, GBSAQuantMode]:
         """Metadata field and CANN mode shared by graph preparation and execution."""
         if self is QSAKVCacheFormat.MXFP4_C4:
@@ -67,6 +82,36 @@ class QSAKVCacheFormat(str, Enum):
         if self is QSAKVCacheFormat.INT8_C8:
             return "qsa_c8_gbsa_metadata", GBSAQuantMode.INT8_QK_DYNAMIC_V_STATIC
         raise ValueError(f"Unsupported QSA KV format {self}")
+
+
+def qsa_mx_format(cache_dtype: str) -> QSAKVCacheFormat | None:
+    """Resolve a cache dtype before the worker has loaded the target layers."""
+    if cache_dtype == "mxfp4":
+        return QSAKVCacheFormat.MXFP4_C4
+    if cache_dtype == "mxfp8":
+        return QSAKVCacheFormat.MXFP8_C8
+    return None
+
+
+def qsa_c8_key_scale_bytes(kv_format: QSAKVCacheFormat, head_dim: int) -> int:
+    """Return the byte width of one head's dynamic K scale in a HiSparse row."""
+    if kv_format is QSAKVCacheFormat.INT8_C8 and head_dim > 0 and head_dim % INT8_C8_SCALE_BYTES == 0:
+        return INT8_C8_SCALE_BYTES
+    if kv_format.is_mx and head_dim > 0 and head_dim % MX_GROUP_SIZE == 0:
+        return head_dim // MX_GROUP_SIZE
+    raise ValueError("QSA C8 HiSparse requires aligned INT8 or MX head geometry")
+
+
+def qsa_c8_row_width(kv_format: QSAKVCacheFormat, num_kv_heads: int, head_dim: int) -> int:
+    """Return the byte width of a padded opaque QSA C8 HiSparse token row."""
+    if num_kv_heads <= 0:
+        raise ValueError("QSA C8 HiSparse requires at least one KV head")
+    if kv_format is QSAKVCacheFormat.MXFP4_C4:
+        # Two packed E2M1 planes, E8M0 K scales and the two V-scale pairs
+        # per channel per page. An entire D256 page is 34,816 bytes.
+        return num_kv_heads * (head_dim + 2 * qsa_c8_key_scale_bytes(kv_format, head_dim))
+    head_width = 2 * head_dim + qsa_c8_key_scale_bytes(kv_format, head_dim)
+    return num_kv_heads * round_up(head_width, QSA_ROW_ALIGNMENT_BYTES)
 
 
 class QSAIndexerFormat(str, Enum):
@@ -152,11 +197,7 @@ def layer_kv_format(layer: Any, fallback_dtype: str = "auto") -> QSAKVCacheForma
     if isinstance(fmt, QSAKVCacheFormat):
         return fmt
     dtype = getattr(layer, "kv_cache_dtype", fallback_dtype)
-    if dtype == "mxfp4":
-        return QSAKVCacheFormat.MXFP4_C4
-    if dtype == "mxfp8":
-        return QSAKVCacheFormat.MXFP8_C8
-    return QSAKVCacheFormat.BF16
+    return qsa_mx_format(dtype) or QSAKVCacheFormat.BF16
 
 
 def is_qsa_kv_cache_layer_skipped(cache_config: Any, prefix: str) -> bool:
@@ -394,6 +435,9 @@ __all__ = [
     "QSAStaticInt8VParameters",
     "is_qsa_kv_cache_layer_skipped",
     "layer_kv_format",
+    "qsa_c8_key_scale_bytes",
+    "qsa_c8_row_width",
+    "qsa_mx_format",
     "qsa_int8_c8_indexer_cache_views",
     "quantize_qsa_rows",
     "quantize_qsa_values",

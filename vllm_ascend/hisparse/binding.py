@@ -114,6 +114,12 @@ def prepare_hisparse_cache_views(
     prepared_caches = kv_caches.copy()
     reserved = _align_hisparse_slab_views(kv_cache_config, prepared_caches)
     _bind_dspark_views(kv_cache_config, prepared_caches, forward_context)
+    for name, cache in prepared_caches.items():
+        layer = forward_context.get(name)
+        if getattr(layer, "is_draft_layer", False):
+            prepare = getattr(getattr(layer, "attn_backend", None), "prepare_hisparse_draft_cache", None)
+            if prepare is not None:
+                prepared_caches[name] = prepare(layer, cache)
     _bind_indexer_views(prepared_caches, get_hisparse_indexer_specs(kv_cache_config), forward_context)
     kv_caches.update(prepared_caches)
     for tensor in reserved:
@@ -172,7 +178,12 @@ def resolve_ascend_hisparse_specs(
 ) -> tuple[dict[str, KVCacheSpec], dict[str, Any]]:
     """Resolve HiSparse specs and apply Ascend indexer/packed-row alignment."""
     from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+    from vllm_ascend.models.qwen4_exp.model_family import is_qwen4_target
 
+    if is_qwen4_target(getattr(vllm_config, "model_config", None)):
+        from vllm_ascend.models.qwen4_exp.hisparse_binding import plan_qsa_hisparse_specs
+
+        kv_cache_spec = plan_qsa_hisparse_specs(vllm_config, kv_cache_spec, attn_layers)
     layout = get_hisparse_layout(kv_cache_spec.values())
     c8_sources = {name: spec for name, spec in kv_cache_spec.items() if is_hisparse_c8_source_spec(spec)}
     resolved_specs, resolved_configs = layout.resolve_specs(

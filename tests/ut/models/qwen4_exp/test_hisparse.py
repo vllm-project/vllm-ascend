@@ -394,3 +394,37 @@ def test_compact_selection_keeps_token_width_resolver_for_one_decode(monkeypatch
     logical = resolve.call_args.kwargs["logical_topk_indices"]
     torch.testing.assert_close(logical[0, :1026], torch.arange(1026, dtype=torch.int32))
     assert logical[0, -1] == -1
+
+
+def test_c8_transposed_single_head_scale_roundtrip():
+    from vllm_ascend.models.qwen4_exp.c8_formats import QSAKVCacheFormat
+    from vllm_ascend.models.qwen4_exp.hisparse_c8 import _pack_c8_components, _unpack_c8_pages
+
+    # A [128, 1] transpose can be contiguous with a non-unit last stride.
+    fmt = QSAKVCacheFormat.INT8_C8
+    k, v = torch.randint(-128, 128, (2, 128, 1, 256), dtype=torch.int8)
+    scale = torch.arange(128, dtype=torch.float32)[None]
+    rows = _pack_c8_components(fmt, k, v, scale.T)
+    keys, values, scales = _unpack_c8_pages(fmt, rows.view(torch.bfloat16)[None], 1, 256)
+    assert torch.equal(keys[0], k) and torch.equal(values[0], v) and torch.equal(scales[0], scale)
+
+
+def test_bf16_draft_crosses_padded_blocks_without_target_manager():
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+
+    from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
+    from vllm_ascend.models.qwen4_exp.qsa import AscendQSAHiSparseDraftBackend
+
+    layer = SimpleNamespace(
+        is_draft_layer=True, attn_backend=AscendQSAHiSparseDraftBackend, num_kv_heads=1, head_dim=256
+    )
+    # A5 shared C8/GDN slots include padding between six BF16 K/V pages.
+    pitch = 887808 // 2
+    backing = torch.zeros((2, pitch), dtype=torch.bfloat16)
+    views = {"draft": backing[:, : 2 * 768 * 256].view(2, 2, 768, 256)}
+    prepare_hisparse_cache_views(KVCacheConfig(2, [], []), views, {"draft": layer})
+    pages = views["draft"]
+    pages[5, 1, -1].fill_(7)
+    pages[6, 0, 0].fill_(11)
+    last = 5 * (pitch // 6) + 255 * 256
+    assert backing[0, last : last + 256].eq(7).all() and backing[1, :256].eq(11).all()

@@ -54,7 +54,7 @@ from vllm.utils.torch_utils import (
 from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport, AttentionImplBase, CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, KVQuantMode, MLAAttentionSpec, SparseCacheRole
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import get_sfa_pcp_global_metadata
@@ -118,13 +118,14 @@ from .c8_formats import (
     QSAMXSpec,
     QSAStaticInt8VParameters,
     layer_kv_format,
+    qsa_c8_row_width,
     qsa_mx_slot_bytes,
     resolve_qsa_indexer_format,
     resolve_qsa_kv_cache_format,
     uses_qsa_int8_c8_target_layers,
     validate_qsa_format_hardware_support,
 )
-from .cache_config import is_qsa_hisparse_enabled
+from .cache_config import is_qsa_hisparse_enabled, qsa_resident_max_len, validate_qsa_hisparse_transfer
 from .capabilities import use_qsa_hotpath
 from .gbsa import (
     C8_PROBABILITY_QUANT_SCALE,
@@ -419,6 +420,15 @@ def _qsa_cache_store_view(cache: torch.Tensor) -> torch.Tensor:
     ):
         return cache.view(cache.shape[0], cache.shape[1], 1, -1)
     return cache
+
+
+def _quantize_qsa_mxfp8_kv(
+    key: torch.Tensor, value: torch.Tensor, v_scale_reciprocal: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Produce the same MXFP8 codes and dynamic K scale bytes for dense and HiSparse pages."""
+    key, key_scale = torch_npu.npu_dynamic_mx_quant(key.contiguous(), dst_type=torch.float8_e4m3fn)
+    value_codes = torch_npu.npu_quantize(value.flatten(1), v_scale_reciprocal, None, torch.float8_e4m3fn, -1, False)
+    return key, value_codes.view_as(value), key_scale.view(torch.uint8).flatten(-2)
 
 
 def _store_qsa_cache_rows(
@@ -1195,11 +1205,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
             key = key.index_select(0, source_row_map)
             value = value.index_select(0, source_row_map)
         if kv_format is QSAKVCacheFormat.MXFP8_C8:
-            key, key_scale = torch_npu.npu_dynamic_mx_quant(key.contiguous(), dst_type=torch.float8_e4m3fn)
-            value = torch_npu.npu_quantize(
-                value.flatten(1), layer.v_cache_scale_reciprocal, None, torch.float8_e4m3fn, -1, False
-            ).view_as(value)
-            key_scale = key_scale.view(torch.uint8).flatten(-2)
+            key, value, key_scale = _quantize_qsa_mxfp8_kv(key, value, layer.v_cache_scale_reciprocal)
             store_qsa_mxfp8_kv(key, value, key_scale, key_cache, value_cache, kv_cache[2], slot_mapping)
             return
         if kv_format is QSAKVCacheFormat.INT8_C8:
@@ -1846,6 +1852,12 @@ class AscendQSABackend(UpstreamQSABackend):  # type: ignore[valid-type, misc]
     uses_qsa_page_major_kv_view = True
 
     @staticmethod
+    def prepare_hisparse_draft_cache(layer: Any, cache: Any) -> Any:
+        from .hisparse_binding import prepare_qsa_draft_cache
+
+        return prepare_qsa_draft_cache(layer, cache)
+
+    @staticmethod
     def get_name() -> str:
         return "QWEN4_EXP_QSA_ASCEND"
 
@@ -2351,10 +2363,14 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             raise NotImplementedError(
                 f"QSA DCP gather does not support the separate {effective_cache_dtype.upper()} K/V scale caches"
             )
+        if hisparse and use_mxfp4 and qsa_resident_max_len(vllm_config) is None:
+            raise NotImplementedError("MXFP4 HiSparse uses native pages. Set qsa_resident_max_len on HiSparseConnector")
+        if hisparse and (kv_format.is_mx or use_int8_c8):
+            validate_qsa_hisparse_transfer(vllm_config)
         if hisparse and use_pcp:
             raise NotImplementedError("QSA HiSparse requires PCP=1")
-        if hisparse and (use_int8_c8 or indexer_format is QSAIndexerFormat.INT8_DYNAMIC):
-            raise NotImplementedError("QSA HiSparse requires BF16 KV and does not support INT8 C8")
+        if hisparse and not use_int8_c8 and indexer_format is QSAIndexerFormat.INT8_DYNAMIC:
+            raise NotImplementedError("QSA HiSparse with an INT8 indexer requires INT8 C8 main KV")
         if use_pcp and (use_int8_c8 or indexer_format is QSAIndexerFormat.INT8_DYNAMIC):
             raise NotImplementedError("Qwen4Exp QSA INT8 C8 requires prefill context parallel size 1")
 
@@ -2470,8 +2486,17 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         ):
             self.attn_backend = AscendQSAHiSparseDraftBackend
 
+        # A resident C8 consumer accepts the same projected Q/K/V and indexer Q/K
+        # as dense C8. The HiSparse branch in _run_qsa still owns the KV update.
+        resident_c8_consumer = (
+            hisparse
+            and use_mxfp8
+            and kv_role == "kv_consumer"
+            and getattr(self, "_resident_qsa_limit", None) is not None
+            and getattr(self, "_qsa_cold_range", None) is None
+        )
         if (
-            not hisparse
+            (not hisparse or resident_c8_consumer)
             and (
                 (kv_format is QSAKVCacheFormat.BF16 and indexer_format is QSAIndexerFormat.BF16)
                 or (use_mxfp8 and indexer_format is QSAIndexerFormat.FP8_E4M3 and not use_pcp and not self.is_mtp_qsa)
@@ -2744,11 +2769,15 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         )
 
     def bind_kv_cache(self, kv_cache: QSAKVCache | torch.Tensor) -> None:
+        if self.hisparse_cache is not None:
+            # HiSparse binds its packed rows separately; V scales stay on the layer.
+            self.kv_cache = kv_cache
+            return
         if layer_kv_format(self).is_mx:
             QSAMXFPVScale.bind(self, kv_cache)
             return
 
-        if isinstance(kv_cache, torch.Tensor) and self.hisparse_cache is None:
+        if isinstance(kv_cache, torch.Tensor):
             # Core reserves both slots in every dense MTP cache block. GBSA
             # needs contiguous rows in each K and V page, even under BLNHC.
             num_blocks, _, block_size, head_width = kv_cache.shape
@@ -2761,14 +2790,30 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         self.kv_cache = kv_cache
 
     def get_kv_cache_config(self, vllm_config: VllmConfig):
-        if layer_kv_format(self) is not QSAKVCacheFormat.BF16:
-            return FullAttentionManager.layer_config(self.get_kv_cache_spec(vllm_config))
-        config = super().get_kv_cache_config(vllm_config)
+        kv_format = layer_kv_format(self)
         if self.hisparse_cache is None:
-            return config
+            if kv_format is not QSAKVCacheFormat.BF16:
+                return FullAttentionManager.layer_config(self.get_kv_cache_spec(vllm_config))
+            return super().get_kv_cache_config(vllm_config)
 
+        config = super().get_kv_cache_config(vllm_config)
+        spec = config.spec
+        if kv_format is not QSAKVCacheFormat.BF16:
+            # Carry packed codes and scales through Core's existing BF16 row views.
+            # Keep physical KV head count so Core's Host budget uses the right TP geometry.
+            row_bytes = qsa_c8_row_width(kv_format, self.num_kv_heads, self.head_dim)
+            spec = replace(
+                spec,
+                dtype=torch.bfloat16,
+                head_size_v=0,
+                kv_quant_mode=KVQuantMode.NONE,
+                num_head_slots=None,
+                state_content_bytes=row_bytes // self.num_kv_heads,
+                page_size_padded=None,
+                block_stride_alignment=row_bytes,
+            )
         spec = replace(
-            config.spec,
+            spec,
             cache_role=SparseCacheRole.SPARSE,
             topk_buffer_width=self.index_group.logical_topk_indices.shape[1],
             is_index_group_leader=True,
