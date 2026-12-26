@@ -34,14 +34,16 @@ class TestMemcacheLazyInitProtocol(unittest.TestCase):
             if protocol is not None:
                 handle.write(f"{self.PROTOCOL_KEY} = {protocol}\n")
         self.addCleanup(os.unlink, handle.name)
-        env = {key: value for key, value in os.environ.items() if key != "MF_DEVICE_UB_QOS"}
-        env["MMC_LOCAL_CONFIG_PATH"] = handle.name
-        with (
-            patch.dict(os.environ, env, clear=True),
-            patch.object(memcache_module.MemcacheBackend, "_setup_store") as setup_store,
-        ):
-            setup_store.return_value = MagicMock(name="store")
-            backend = memcache_module.MemcacheBackend(MagicMock(), device_id=0, lazy_init=lazy_init)
+        env_patcher = patch.dict(os.environ)
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        os.environ.pop("MF_DEVICE_UB_QOS", None)
+        os.environ["MMC_LOCAL_CONFIG_PATH"] = handle.name
+        setup_patcher = patch.object(memcache_module.MemcacheBackend, "_setup_store")
+        setup_store = setup_patcher.start()
+        self.addCleanup(setup_patcher.stop)
+        setup_store.return_value = MagicMock(name="store")
+        backend = memcache_module.MemcacheBackend(MagicMock(), device_id=0, lazy_init=lazy_init)
         return backend, setup_store
 
     def test_a2_device_rdma_disables_lazy_init(self):
@@ -60,6 +62,17 @@ class TestMemcacheLazyInitProtocol(unittest.TestCase):
         self.assertIsNone(backend.store)
         setup_store.assert_not_called()
         self.assertEqual(backend.exists(["block"]), [0])
+
+    def test_device_sdma_lazy_init_initializes_on_demand(self):
+        backend, setup_store = self._build_backend("device_sdma", lazy_init=True)
+        setup_store.assert_not_called()
+        backend.ensure_initialized()
+        self.assertTrue(backend._store_initialized)
+        self.assertIs(backend.store, setup_store.return_value)
+        setup_store.assert_called_once_with()
+        backend.store.batch_is_exist.return_value = [1]
+        self.assertEqual(backend.exists(["block"]), [1])
+        backend.store.batch_is_exist.assert_called_once_with(["block"])
 
     def test_explicit_non_lazy_init_always_initializes_store(self):
         backend, setup_store = self._build_backend("device_sdma", lazy_init=False)
