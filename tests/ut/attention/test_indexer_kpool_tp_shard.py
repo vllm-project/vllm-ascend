@@ -109,6 +109,54 @@ def test_balanced_row_shard_partitions_and_declines():
     assert balanced_indexer_row_shard(lens, lens, POOL_SIZE, 1, MIN_GLM53_INDEXER_TP_SHARD_ROWS_PER_RANK) is None
 
 
+def test_balanced_row_shard_closed_form_matches_per_row_searchsorted():
+    """Closed-form prefix inversion matches per-row cumsum + searchsorted bit-for-bit,
+    including padded zero-query entries, pooling ties, and oversized seq_lens buffers."""
+    gen = torch.Generator().manual_seed(2026)
+    cases = [
+        # Zero-length padded entries before, between, and after active requests.
+        ([0, 4096, 0, 4096, 0], [0, 32768, 0, 65536, 0, 99999], 8, 4),
+        # Shallow prefix with repeated zero pooled-key costs followed by deep request.
+        ([3, 8192], [3, 65536], 4, 8),
+    ]
+    for trial in range(40):
+        tp_size = (2, 4, 8)[trial % 3]
+        pool_size = (1, 4, 8)[trial % 3]
+        num_reqs = int(torch.randint(1, 10, (1,), generator=gen).item())
+        q_t = torch.randint(0, 4096, (num_reqs,), generator=gen, dtype=torch.int32)
+        s_t = q_t + torch.randint(0, 49152, (num_reqs,), generator=gen, dtype=torch.int32)
+        cases.append((q_t.tolist(), s_t.tolist(), tp_size, pool_size))
+
+    for q_vals, s_vals, tp_size, pool_size in cases:
+        query_lens = torch.tensor(q_vals, dtype=torch.int32)
+        seq_lens = torch.tensor(s_vals, dtype=torch.int32)
+        actual = balanced_indexer_row_shard(seq_lens, query_lens, pool_size, tp_size, 128)
+
+        q64 = query_lens.to(torch.int64)
+        s64 = seq_lens[: q64.shape[0]].to(torch.int64)
+        num_rows = int(q64.sum().item())
+        if tp_size < 2 or num_rows < 128 * tp_size:
+            expected = None
+        else:
+            first_key = torch.repeat_interleave(s64 - q64 + 1, q64)
+            row_in_req = torch.arange(num_rows, dtype=torch.int64) - torch.repeat_interleave(
+                torch.cumsum(q64, dim=0) - q64, q64
+            )
+            cum_cost = torch.cumsum((first_key + row_in_req) // pool_size, dim=0)
+            total_cost = int(cum_cost[-1].item()) if cum_cost.numel() else 0
+            if total_cost < 16 * 1024 * 1024:
+                expected = None
+            else:
+                targets = torch.arange(1, tp_size, dtype=torch.int64) * total_cost // tp_size
+                bounds = [0, *torch.searchsorted(cum_cost, targets).tolist(), num_rows]
+                for i in range(1, tp_size):
+                    bounds[i] = max(bounds[i], bounds[i - 1] + 1)
+                for i in range(tp_size - 1, 0, -1):
+                    bounds[i] = min(bounds[i], bounds[i + 1] - 1)
+                expected = tuple(bounds[i + 1] - bounds[i] for i in range(tp_size))
+        assert actual == expected
+
+
 def test_row_shard_gate_rejects_unsupported_configurations():
     """The gate is the whole safety envelope; nothing else guards the exchange."""
     rows = MIN_GLM53_INDEXER_TP_SHARD_ROWS_PER_RANK * 4

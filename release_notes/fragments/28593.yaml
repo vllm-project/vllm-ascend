@@ -1,0 +1,7 @@
+pr: 28593
+entries:
+  - category: performance
+    text: >-
+      Reduced host metadata-planning latency for GLM KeyPool tensor-parallel query row sharding on
+      chunked-prefill steps by replacing per-token cost-vector expansion with closed-form prefix
+      inversion (from 538.7-600.7 us to 49.3-52.9 us at 16k-36k query tokens on TP8).
