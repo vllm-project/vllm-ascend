@@ -210,12 +210,17 @@
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.parallel.current_platform`
 #   2. `vllm.distributed.eplb.eplb_state._move_to_workspace`
+#   3. `vllm.distributed.eplb.policy.EPLB_POLICIES`
 #    Why:
 #       Upstream EPLB owns the Model Runner V2 control plane, but its platform
 #       capability check excludes NPU. Its async workspace move also has no
-#       downstream callback after a per-layer map commit.
+#       downstream callback after a per-layer map commit, and direct upstream
+#       `EplbState.create_policy()` callers look up `EPLB_POLICIES["stair"]`
+#       after `NPUPlatform.check_and_update_eplb_config` defaults `policy` to
+#       `"stair"`.
 #    How:
-#       Expose EPLB capability only inside vllm.config.parallel and refresh the
+#       Expose EPLB capability only inside vllm.config.parallel, register
+#       `StairEplbPolicy` under `"stair"` in `EPLB_POLICIES`, and refresh the
 #       Ascend lookup after an async layer commit. Router behavior and load
 #       scope are owned by downstream instances rather than patched upstream
 #       classes; upstream torch.distributed communication runs over HCCL.

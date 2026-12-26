@@ -3552,3 +3552,32 @@ def test_stale_value_surviving_the_override_warns(_mega_aot_env, monkeypatch):
     _force_fx_aot_cache()
 
     assert warned and MEGA_AOT_ENV in warned[0]
+
+
+def test_npu_platform_dist_backend_initializes_hccl_without_gloo_fallback(monkeypatch):
+    import vllm.config as vllm_config_mod
+    from vllm.distributed import parallel_state
+
+    init_pg = MagicMock()
+    init_world = MagicMock(return_value=SimpleNamespace(cpu_group=object()))
+    monkeypatch.setattr(parallel_state, "_WORLD", None)
+    monkeypatch.setattr(parallel_state, "_NODE_COUNT", None, raising=False)
+    monkeypatch.setattr(parallel_state, "_node_count", lambda _: 1, raising=False)
+    monkeypatch.setattr(vllm_config_mod, "get_current_vllm_config_or_none", lambda: None)
+    monkeypatch.setattr(envs_vllm, "VLLM_DISTRIBUTED_USE_SPLIT_GROUP", False, raising=False)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    monkeypatch.setattr(torch.distributed, "is_backend_available", lambda backend: backend == "hccl")
+    monkeypatch.setattr(torch.distributed, "init_process_group", init_pg)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
+    monkeypatch.setattr(parallel_state, "init_world_group", init_world)
+
+    parallel_state.init_distributed_environment(
+        world_size=1,
+        rank=0,
+        distributed_init_method="tcp://127.0.0.1:29500",
+        local_rank=0,
+        backend=NPUPlatform().dist_backend,
+    )
+
+    assert init_pg.call_args.kwargs["backend"] == "hccl"
+    init_world.assert_called_once_with([0], 0, "hccl")
