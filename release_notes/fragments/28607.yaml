@@ -1,0 +1,4 @@
+pr: 28607
+entries:
+  - category: performance
+    text: Qwen4-35B-A3B decode on Ascend 910B3 now uses a fused QSA metadata path and shared indexer coordinate buffers for no-spec full-graph decode, reducing B=1 TPOT by 17-24% for 2K/5K-input, 64-output workloads.
