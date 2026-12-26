@@ -172,7 +172,10 @@ def _batch_experts(
         if expert not in keep:
             stats["skipped"] += 1
             continue
-        if len(local) == 1:
+        # A batched w13 copy can target a strided slice across experts.
+        # CANN ViewCopy does not support E8M0. Keep EP filtering but let
+        # the loader copy each contiguous expert scale separately.
+        if len(local) == 1 or tensor.dtype == torch.float8_e8m0fnu:
             yield name, tensor
             continue
         # Retiring a whole partial group allows subsequent projections to

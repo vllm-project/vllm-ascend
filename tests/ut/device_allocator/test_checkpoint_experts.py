@@ -58,6 +58,15 @@ class TestCheckpointExperts(TestCase):
             with self.subTest(key=key), patch.object(model.moe_layers[0].routed_experts, key, value, create=True):
                 self.assertIsNone(experts._local_experts(model))
 
+    def test_e8m0_scales_skip_strided_batch_copy_but_keep_ep_filter(self):
+        weights = [(str(i), torch.empty((4, 2), dtype=torch.float8_e8m0fnu)) for i in range(3)]
+        stats = {"skipped": 0, "batches": 0}
+        output = list(experts._batch_experts(weights, lambda name: (("scale", "w1"), int(name)), (2, 0), stats))
+        self.assertEqual(stats, {"skipped": 1, "batches": 0})
+        self.assertEqual([name for name, _ in output], ["0", "2"])
+        self.assertIs(output[0][1], weights[0][1])
+        self.assertIs(output[1][1], weights[2][1])
+
     def test_scale_batches_follow_model_mapping_and_bound_loader(self):
         runner = make_layer([1, -1, 0, -1])
         layer = runner.routed_experts

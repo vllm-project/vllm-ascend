@@ -231,7 +231,10 @@ def _transfer(path: Path, tensors, restore: bool):
     elif path.stat().st_size != size:
         raise RuntimeError("Weight storage changed since model loading")
 
-    buf = torch.from_file(str(path), shared=not restore, size=size, dtype=torch.uint8, device="cpu")
+    # On A5, H2D copies from a private mapping are much slower. Each rank
+    # owns its file and only reads the snapshot during synchronous restore.
+    shared = not restore or get_current_hardware_profile().prefers_shared_checkpoint_restore
+    buf = torch.from_file(str(path), shared=shared, size=size, dtype=torch.uint8, device="cpu")
     host = buf.data_ptr()
     for device, length in regions:
         if not length:

@@ -194,9 +194,21 @@ class TestCheckpointExecutor(TestCase):
             target.append(("alias", target[1][1][0]))
             with self.assertRaisesRegex(RuntimeError, "layout mismatch"):
                 storage._transfer(path, list(reversed(target)), restore=True)
-            storage._transfer(path, target, restore=True)
-            for (_, actual), (_, expected) in zip(target, source):
-                torch.testing.assert_close(actual, expected)
+            snapshot = path.read_bytes()
+            for shared in (False, True):
+                with (
+                    self.subTest(shared=shared),
+                    patch.object(storage, "get_current_hardware_profile") as profile,
+                    patch.object(torch, "from_file", wraps=torch.from_file) as mapped,
+                ):
+                    profile.return_value.prefers_shared_checkpoint_restore = shared
+                    for _, tensor in target:
+                        tensor.zero_()
+                    storage._transfer(path, target, restore=True)
+                    self.assertIs(mapped.call_args.kwargs["shared"], shared)
+                    self.assertEqual(path.read_bytes(), snapshot)
+                    for (_, actual), (_, expected) in zip(target, source):
+                        torch.testing.assert_close(actual, expected)
 
     @patch.object(storage, "collect_transferable_tensors", return_value=[("weight", torch.zeros(1))])
     @patch.object(storage.envs, "VLLM_USE_AOT_COMPILE", True)

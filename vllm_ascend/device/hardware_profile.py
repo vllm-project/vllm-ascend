@@ -376,6 +376,8 @@ class HardwareProfile:
     requires_checkpoint_page_reclaim: bool = False
     # Worker imports and ModelSlim metadata preparation leave HBM untouched.
     supports_checkpoint_preload: bool = False
+    # Prefer a shared mapping as the host source for Level 1 H2D copies.
+    prefers_shared_checkpoint_restore: bool = False
 
     def supports(self, capability: HardwareCapability) -> bool:
         """Return whether the exact documented ``capability`` contract is available."""
@@ -547,6 +549,8 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
         ),
         AscendDeviceType.A5: HardwareProfile(
             _device_type=AscendDeviceType.A5,
+            supports_checkpoint_preload=True,
+            prefers_shared_checkpoint_restore=True,
             # A5 uses CANN flash_attn by default. Step5 temporarily uses the
             # ecosystem FA3 operator because CANN flash_attn does not support it.
             # TODO: Route Step5 back to CANN flash_attn and remove this exception

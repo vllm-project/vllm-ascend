@@ -123,7 +123,7 @@ curl -f -X POST 'http://127.0.0.1:8000/wake_up'
   may stop while asleep, allow time for cleanup with `--shutdown-timeout 60`
   or a longer timeout. A zero timeout can kill EngineCore immediately and
   leave the full snapshot in `/dev/shm`.
-- On A3, Level 1 starts CPU imports and ModelSlim weight name mapping
+- On A3 and A5, Level 1 starts CPU imports and ModelSlim weight name mapping
   during the snapshot copy for TP. With DP, preparation starts after the
   copy to avoid competing with weight transfers for host bandwidth.
   Level 2 starts CPU preparation after the old workers exit when the load
@@ -165,6 +165,11 @@ hybrid load balancing, elastic EP, expert load balancing, fault tolerance,
 speculative decoding, LoRA, external transfer engines and extensible KV
 cache are unsupported.
 
+If Gloo warns that it cannot resolve the hostname, rebuilding process
+groups can delay each wake. Check hostname resolution or set
+`GLOO_SOCKET_IFNAME` to a reachable interface before starting the server.
+Use `lo` only when all ranks share the same network namespace.
+
 Start on idle devices. On A3, after unmapping the model and KV cache,
 each exiting worker briefly requests and frees 512 MiB of normal HBM pages
 to encourage device-side reclamation. This step is skipped if it would
@@ -172,10 +177,11 @@ leave less than 1 GiB of free normal pages. It is best effort and does
 not affect native sleep.
 
 When DCMI is available, each engine sums positive changes from the fixed
-pre-worker baseline per card. The target is 5 MiB per monitored chip
-(10 MiB for both chips of an A3 card). The engine checks for two consecutive
-readings within target. An empty process list alone is insufficient because
-driver teardown can still cause large HBM spikes.
+pre-worker baseline per card. The target is 5 MiB per monitored chip on
+A3 (10 MiB for both chips of a card) and 10 MiB per logical device on A5
+with DCMI v2. The engine checks for two consecutive readings within target.
+An empty process list alone is insufficient because driver teardown can
+still cause large HBM spikes.
 
 If all monitored chips are within 16 MiB of baseline and vary by at most
 2 MiB over five samples spaced 500 ms apart, the engine can end the wait

@@ -289,8 +289,9 @@ def test_hardware_profile_implementation_matrix(
     assert profile.device_adaptor_family is device_adaptor_family
     assert profile.device_addressing_mode is device_addressing_mode
     assert profile.weight_layout_policy is weight_layout_policy
+    assert profile.prefers_shared_checkpoint_restore is (device_type == AscendDeviceType.A5)
     assert profile.requires_checkpoint_page_reclaim is (device_type == AscendDeviceType.A3)
-    assert profile.supports_checkpoint_preload is (device_type == AscendDeviceType.A3)
+    assert profile.supports_checkpoint_preload is (device_type in (AscendDeviceType.A3, AscendDeviceType.A5))
     assert profile.moe_comm_policy is moe_comm_policy
     assert profile.quantization_backend_family is quantization_backend_family
     assert profile.native_weight_formats == native_weight_formats
