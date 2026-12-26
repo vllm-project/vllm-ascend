@@ -21,11 +21,15 @@ from vllm import envs
 from vllm.logger import _METHODS_TO_PATCH, _VllmLogger
 from vllm.logging_utils import ColoredFormatter, NewLineFormatter
 
+import vllm_ascend.envs as ascend_envs
+
 _FORMAT = "%(levelname)s %(asctime)s [%(fileinfo)s:%(lineno)d] %(message)s"
 _DATE_FORMAT = "%m-%d %H:%M:%S"
 
 _LOG_DIR = os.path.join(os.path.expanduser("~"), "ascend", "log", "vllm_ascend")
 _LOG_MAX_BYTES = 20 * 1024 * 1024
+_LOG_FILE_PREFIX = "vllm_ascend_"
+_DEFAULT_MAX_LOG_FILES = 10
 
 
 def init_logger_ascend(name: str) -> _VllmLogger:
@@ -232,6 +236,35 @@ class AscendColoredFormatter(ColoredFormatter):
         return _format_with_ascend_prefix(self, record, super().format)
 
 
+def _prune_old_log_files(log_dir: str, keep: int, protect: str | None = None) -> None:
+    """Delete the oldest vllm_ascend log files so at most ``keep`` remain.
+
+    Files are ordered by modification time, then name. ``protect`` (the file
+    currently open by a handler) is never deleted.
+    """
+    try:
+        entries = [
+            name
+            for name in os.listdir(log_dir)
+            if name.startswith(_LOG_FILE_PREFIX)
+            and name.endswith(".log")
+            and os.path.isfile(os.path.join(log_dir, name))
+        ]
+    except OSError:
+        return
+    if protect is not None:
+        protect_path = os.path.abspath(protect)
+        entries = [name for name in entries if os.path.abspath(os.path.join(log_dir, name)) != protect_path]
+    if len(entries) <= keep:
+        return
+    entries.sort(key=lambda name: (os.path.getmtime(os.path.join(log_dir, name)), name))
+    for name in entries[: len(entries) - keep]:
+        try:
+            os.remove(os.path.join(log_dir, name))
+        except OSError:
+            pass
+
+
 class RotatingAscendFileHandler(logging.FileHandler):
     """FileHandler that rotates log files when they exceed a size limit.
 
@@ -241,14 +274,17 @@ class RotatingAscendFileHandler(logging.FileHandler):
         vllm_ascend_{timestamp}_{pid}_003.log       <- third file
     """
 
-    def __init__(self, log_dir: str, max_bytes: int = _LOG_MAX_BYTES) -> None:
+    def __init__(self, log_dir: str, max_bytes: int = _LOG_MAX_BYTES, max_files: int | None = None) -> None:
         self._log_dir = log_dir
         self._max_bytes = max_bytes
-        self._sequence = 1
+        self._max_files = max_files if max_files and max_files > 0 else None
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        self._base_name = f"vllm_ascend_{timestamp}_{os.getpid()}"
+        self._base_name = f"{_LOG_FILE_PREFIX}{timestamp}_{os.getpid()}"
         log_file = os.path.join(log_dir, f"{self._base_name}.log")
         super().__init__(log_file, encoding="utf-8")
+        if self._max_files is not None:
+            _prune_old_log_files(log_dir, self._max_files, protect=self.baseFilename)
+        self._sequence = 1
 
     def emit(self, record) -> None:
         try:
@@ -272,10 +308,34 @@ class RotatingAscendFileHandler(logging.FileHandler):
             raise
         self._sequence = next_sequence
         previous_stream.close()
+        if self._max_files is not None:
+            _prune_old_log_files(self._log_dir, self._max_files, protect=self.baseFilename)
 
 
 _file_logging_configured = False
 _file_handler: logging.Handler | None = None
+
+
+def _resolve_file_log_level() -> int | None:
+    """Resolve the file sink level.
+
+    Returns ``None`` when the env var is unset (follow the console handler
+    level, preserving the historical behaviour), or a numeric level when
+    ``VLLM_ASCEND_FILE_LOGGING_LEVEL`` names a known level.
+    """
+    raw = ascend_envs.VLLM_ASCEND_FILE_LOGGING_LEVEL
+    if raw is None or not str(raw).strip():
+        return None
+    return _resolve_log_level(str(raw))
+
+
+def _resolve_max_log_files() -> int | None:
+    """Resolve the retention limit.
+
+    ``None`` env value means "use the built-in default"; ``0`` is invalid at
+    env-parse time (the env var requires a positive integer).
+    """
+    return ascend_envs.VLLM_ASCEND_FILE_LOGGING_MAX_FILES or _DEFAULT_MAX_LOG_FILES
 
 
 def _setup_file_logging(log_dir: str | None = None) -> None:
@@ -284,12 +344,14 @@ def _setup_file_logging(log_dir: str | None = None) -> None:
         return
     target_dir = log_dir or _LOG_DIR
     os.makedirs(target_dir, exist_ok=True)
-    file_handler = RotatingAscendFileHandler(target_dir)
+    file_handler = RotatingAscendFileHandler(target_dir, max_files=_resolve_max_log_files())
     vllm_logger = logging.getLogger("vllm")
     ascend_logger = logging.getLogger("vllm_ascend")
-    log_level = logging.INFO
-    if vllm_logger.handlers:
-        log_level = vllm_logger.handlers[0].level
+    log_level = _resolve_file_log_level()
+    if log_level is None:
+        log_level = logging.INFO
+        if vllm_logger.handlers:
+            log_level = vllm_logger.handlers[0].level
     file_handler.setLevel(log_level)
     file_handler.setFormatter(AscendFormatter(fmt=_FORMAT, datefmt=_DATE_FORMAT))
     vllm_logger.addHandler(file_handler)
@@ -298,18 +360,30 @@ def _setup_file_logging(log_dir: str | None = None) -> None:
     _file_logging_configured = True
 
 
-def configure_ascend_file_logging(log_dir: str | None) -> None:
-    """Configure file logging in the supplied directory, or the default for None."""
+def _disable_file_logging() -> None:
     global _file_logging_configured, _file_handler
+    vllm_logger = logging.getLogger("vllm")
+    ascend_logger = logging.getLogger("vllm_ascend")
+    if _file_handler is not None:
+        vllm_logger.removeHandler(_file_handler)
+        ascend_logger.removeHandler(_file_handler)
+        _file_handler.close()
+        _file_handler = None
+    _file_logging_configured = False
+
+
+def configure_ascend_file_logging(log_dir: str | None) -> None:
+    """Configure file logging in the supplied directory, or the default for None.
+
+    No-op when ``VLLM_ASCEND_FILE_LOGGING`` is set to ``0`` (and removes any
+    handler installed by an earlier call), so deployments can opt out of
+    file logging entirely.
+    """
+    if not ascend_envs.VLLM_ASCEND_FILE_LOGGING:
+        _disable_file_logging()
+        return
     if log_dir and log_dir != _LOG_DIR:
-        vllm_logger = logging.getLogger("vllm")
-        ascend_logger = logging.getLogger("vllm_ascend")
-        if _file_handler is not None:
-            vllm_logger.removeHandler(_file_handler)
-            ascend_logger.removeHandler(_file_handler)
-            _file_handler.close()
-            _file_handler = None
-        _file_logging_configured = False
+        _disable_file_logging()
     _setup_file_logging(log_dir)
 
 
