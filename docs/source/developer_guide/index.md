@@ -22,6 +22,7 @@ This section is for developers who want to contribute to vLLM Ascend or understa
 
 - **[Writing documentation](contribution/doc_writing.md)** — Templates, translation, and preview
 - **[Dependency version management](contribution/dependency_version_management.md)** — Where each dependency pin lives
+- **[Worker model-load hooks](worker_extensions.md)** — Run extension setup around model loading
 
 ## Design Documents
 
