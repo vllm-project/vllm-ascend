@@ -1,13 +1,15 @@
 import os
-from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import pytest
 import regex as re
-import yaml
 from jinja2 import Environment, FileSystemLoader
 from modelscope.msdatasets import MsDataset  # type: ignore[import-untyped]
 
 from tests.e2e.conftest import VllmRunner
+
+if TYPE_CHECKING:
+    from tests.e2e.models.conftest import EnvConfig
 
 # Allow up to 5 % relative degradation from the declared ground-truth accuracy.
 RTOL = 0.05
@@ -16,30 +18,6 @@ TEST_DIR = os.path.dirname(__file__)
 
 # Default system prompt for Qwen2.5-Math-RM style models.
 _DEFAULT_SYSTEM_PROMPT = "Please reason step by step, and put your final answer within \\boxed{}."
-
-
-@dataclass
-class EnvConfig:
-    vllm_version: str
-    vllm_commit: str
-    vllm_ascend_version: str
-    vllm_ascend_commit: str
-    cann_version: str
-    torch_version: str
-    torch_npu_version: str
-
-
-@pytest.fixture
-def env_config() -> EnvConfig:
-    return EnvConfig(
-        vllm_version=os.getenv("VLLM_VERSION", "unknown"),
-        vllm_commit=os.getenv("VLLM_COMMIT", "unknown"),
-        vllm_ascend_version=os.getenv("VLLM_ASCEND_VERSION", "unknown"),
-        vllm_ascend_commit=os.getenv("VLLM_ASCEND_COMMIT", "unknown"),
-        cann_version=os.getenv("CANN_VERSION", "unknown"),
-        torch_version=os.getenv("TORCH_VERSION", "unknown"),
-        torch_npu_version=os.getenv("TORCH_NPU_VERSION", "unknown"),
-    )
 
 
 def format_rm_input(system_prompt: str, problem: str, solution: str) -> str:
@@ -89,7 +67,7 @@ def generate_rm_report(
     eval_config: dict,
     report_data: dict,
     report_dir: str,
-    env_config: EnvConfig,
+    env_config: "EnvConfig",
 ) -> None:
     """Write a Markdown accuracy report using the shared Jinja2 template."""
     jinja_env = Environment(loader=FileSystemLoader(TEST_DIR))
@@ -135,18 +113,17 @@ def generate_rm_report(
         f.write(report_content)
 
 
-def test_rm_eval_param(config_filename, tp_size, report_dir, env_config):
-    """Parametrised reward-model accuracy test driven by a YAML config file.
+def test_rm_eval_param(eval_config, tp_size, report_dir, env_config):
+    model_type = eval_config.get("model_type", "vllm")
+    if model_type != "vllm-rm":
+        pytest.skip(f"Skipping model_type={model_type} in the RM evaluator")
+    evaluate_rm(eval_config, tp_size, report_dir, env_config)
 
-    Skips automatically when the config's model_type is not "vllm-rm".
-    """
-    eval_config = yaml.safe_load(config_filename.read_text(encoding="utf-8"))
 
-    if eval_config.get("model_type", "vllm") != "vllm-rm":
-        pytest.skip(f"Skipping non-RM config (model_type={eval_config.get('model_type', 'vllm')})")
-
+def evaluate_rm(eval_config: dict, tp_size: str, report_dir: str, env_config: "EnvConfig") -> None:
+    """Check reward model ranking accuracy against the configured thresholds."""
     model_name: str = eval_config["model_name"]
-    limit: int | None = eval_config.get("limit", None)
+    limit: int | None = eval_config.get("limit")
     batch_size: int = eval_config.get("batch_size", 4)
     system_prompt: str = eval_config.get("system_prompt", _DEFAULT_SYSTEM_PROMPT)
     serve_cfg: dict = eval_config.get("serve", {})
