@@ -293,6 +293,18 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         generate_draft.
         """
         self.input_batch = input_batch
+        if self.enable_adaptive_verification and dummy_run and input_batch.num_computed_tokens_np.any():
+            # Only adaptive cost profiling supplies a nonzero context_len on
+            # this dummy propose path. Core's set_dummy_context() clamps it and
+            # stores the applied context in num_computed_tokens_np (otherwise
+            # all zeros). It updates the batch lengths, but not Ascend's CPU
+            # buffer, which still holds query lengths; add the missing context.
+            # TODO: Remove this workaround once FIA tiling is lowered and no
+            # longer needs host-side sequence lengths.
+            assert isinstance(self.target_input_buffers, AscendInputBuffers)
+            self.target_input_buffers.seq_lens_cpu[: input_batch.num_reqs].add_(
+                torch.from_numpy(input_batch.num_computed_tokens_np[: input_batch.num_reqs])
+            )
         self._eplb_dummy_run = dummy_run
         # PCP can change the draft prefill token layout and uniform decode
         # shape. Negotiate its DP agreement instead of reusing the target's.

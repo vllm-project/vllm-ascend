@@ -464,6 +464,7 @@ def test_pcp_draft_metadata_preserves_other_attention_paths():
 @pytest.mark.parametrize("query_ends", [[2, 4, 6, 8], [2]])
 def test_non_pcp_propose_handles_target_graph_padding(mode, query_ends):
     speculator = object.__new__(AscendMTPSpeculator)
+    speculator.enable_adaptive_verification = False
     speculator.pcp_manager = None
     speculator.draft_attn_layer_names = {"mtp"}
     speculator.dp_size = 1

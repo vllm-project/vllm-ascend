@@ -16,7 +16,7 @@ from vllm.config.utils import hash_config_cached
 from vllm.model_executor import model_loader
 from vllm.model_executor.utils import get_live_param
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
-from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers, set_dummy_context
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
 )
@@ -34,7 +34,7 @@ from vllm_ascend.ops.fused_moe import routed_experts as experts
 from vllm_ascend.quantization.methods.w8a8 import w8a8_mxfp8 as mxfp8
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import pad_num_tokens, vllm_version_is
-from vllm_ascend.worker.v2.input_batch import AscendInputBuffers
+from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.spec_decode.mtp.speculator import AscendMTPSpeculator
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import (
     AscendTargetDependentARSpeculator,
@@ -62,6 +62,58 @@ def test_get_seq_lens_cpu():
     result = speculator._get_seq_lens_cpu(num_reqs_padded=4)
     expected = torch.tensor([10, 20, 30, 40], dtype=torch.int32)
     assert torch.equal(result, expected)
+
+
+def test_dummy_context_lengths_reach_decode_fia():
+    """Add the applied dummy context to FIA's CPU mirror without changing Core."""
+    buffers = AscendInputBuffers(4, 8, torch.device("cpu"))
+    spec = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+    spec.target_input_buffers = buffers
+    spec.pcp_manager = None
+    spec.dp_size = 1
+    spec.enable_adaptive_verification = True
+    spec.attn_architecture = "GQA"
+    spec.use_dcp = False
+    spec.num_speculative_steps = 3
+    spec.draft_attn_layer_names = {"draft"}
+
+    def consume(*args, **kwargs):
+        metadata = SimpleNamespace(
+            seq_lens_cpu=torch.zeros(4, dtype=torch.int32), block_tables=torch.zeros(4, 8, dtype=torch.int32)
+        )
+        spec._update_decode_attn_metadata({"draft": metadata}, step=1, num_reqs=spec.input_batch.num_reqs)
+        return spec.build_fia_params(4, {"draft": metadata}, False)
+
+    for num_reqs, tokens, context, limit, has_blocks in (
+        (2, 8, 20, 128, True),
+        (1, 3, 999, 16, True),
+        (2, 2, 8, 16, False),
+        (1, 3, 0, 16, True),
+    ):
+        with patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"):
+            batch = AscendInputBatch.make_dummy(num_reqs, tokens, buffers)
+        scheduled = batch.num_scheduled_tokens.copy()
+        upper_bound = batch.seq_lens_cpu_upper_bound
+        blocks = SimpleNamespace(
+            input_block_tables=[torch.zeros(4, 8, dtype=torch.int32)] if has_blocks else [], block_sizes=[4]
+        )
+        num_kv_blocks = 32 if vllm_version_is("0.35.0") else [32]
+        set_dummy_context(batch, blocks, context, num_kv_blocks, limit)
+        spec.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=limit))
+        with (
+            patch.object(spec, "_lmhead_pad_size_context", return_value=nullcontext()),
+            patch.object(TargetDependentARSpeculator, "propose", side_effect=consume),
+        ):
+            params = spec.propose(batch, None, *[None] * 9, dummy_run=True)
+        applied = min(context, limit - tokens // num_reqs) if has_blocks else 0
+        assert [p["actual_seq_kvlen"] for p in params] == [
+            np.minimum(scheduled + applied + step, limit).tolist() + [0] * (4 - num_reqs) for step in (1, 2)
+        ]
+        assert buffers.seq_lens_cpu.tolist() == (scheduled + applied).tolist() + [0] * (4 - num_reqs)
+        assert batch.seq_lens_cpu_upper_bound is upper_bound
+        np.testing.assert_array_equal(batch.seq_lens_np, scheduled + applied)
+        np.testing.assert_array_equal(batch.num_scheduled_tokens, scheduled)
+        assert not np.shares_memory(batch.seq_lens_np, buffers.seq_lens_np)
 
 
 def test_gather_without_out():
@@ -933,7 +985,7 @@ def test_propose_accepts_main_dp_sync_state_and_num_speculative_tokens(
     speculator.pcp_manager = None
     speculator.enable_adaptive_verification = adaptive
     speculator.speculative_config = SimpleNamespace(enforce_eager=enforce_eager)
-    input_batch = object()
+    input_batch = SimpleNamespace(num_computed_tokens_np=np.zeros(1, dtype=np.int32))
     attn_metadata = {"draft": object()}
     args = [object() for _ in range(9)]
     sync_kwargs = dict(
