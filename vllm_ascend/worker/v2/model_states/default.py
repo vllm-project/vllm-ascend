@@ -273,6 +273,19 @@ class AscendModelState(DefaultModelState):
         compilation = self.vllm_config.compilation_config
         parallel = self.vllm_config.parallel_config
         model = getattr(self, "model", None)
+        if (
+            not compilation.cudagraph_decoder_replay
+            or not compilation.cudagraph_mode.has_piecewise_cudagraphs()
+            or not supports_replay_graph_mode(compilation)
+            or parallel.prefill_context_parallel_size > 1
+            or parallel.data_parallel_size > 1
+            or getattr(layers, "image_token_mask_replay", False)
+            or not bool(getattr(model, "requires_raw_input_tokens", False))
+            or self.vllm_config.lora_config is not None
+            or self.vllm_config.model_config.enable_prompt_embeds
+        ):
+            return
+
         # The state holds the outer CausalLM wrapper, whose nesting differs:
         #   plain wrapper:           model.model -> inner model
         #   vision-language wrapper: model.language_model.model -> inner model
@@ -288,8 +301,9 @@ class AscendModelState(DefaultModelState):
             engram_capturable = bool(can_capture_engram())
         else:
             engram_capturable = bool(getattr(model, "supports_engram_graph_producer", False))
-        engram_uncapturable = has_engram and not engram_capturable
-        max_capture = getattr(compilation, "max_cudagraph_capture_size", 0)
+        if has_engram and not engram_capturable:
+            return
+        max_capture = getattr(compilation, "max_cudagraph_capture_size", None) or 0
         configured_replay = getattr(compilation, "decoder_replay_cudagraph_capture_sizes", None)
         if configured_replay:
             max_replay = max(configured_replay)
@@ -301,10 +315,10 @@ class AscendModelState(DefaultModelState):
                 getattr(self, "max_num_reqs", 0) * layers.window,
             )
         captured_width = max(max_capture, max_replay)
-        ep_capture_unsafe = False
         if getattr(parallel, "enable_expert_parallel", False):
             comm_type = select_moe_comm_method(captured_width, self.vllm_config)
-            ep_capture_unsafe = comm_type is None or comm_type == MoECommType.ALLTOALL
+            if comm_type is None or comm_type == MoECommType.ALLTOALL:
+                return
         # TODO(#19286): give the EP MoE custom ops a graph break and choose the
         # communication method from the replay bucket width, then drop the
         # AlltoAllV/None gate.
@@ -312,20 +326,6 @@ class AscendModelState(DefaultModelState):
         # _agree_across_dp flow) before enabling the feature under DP.
         # TODO(#19286): refresh Engram lookup inputs before a PIECEWISE replay so
         # an uncapturable lookup producer does not disable the feature.
-        if (
-            not compilation.cudagraph_decoder_replay
-            or not compilation.cudagraph_mode.has_piecewise_cudagraphs()
-            or not supports_replay_graph_mode(compilation)
-            or parallel.prefill_context_parallel_size > 1
-            or parallel.data_parallel_size > 1
-            or ep_capture_unsafe
-            or engram_uncapturable
-            or getattr(layers, "image_token_mask_replay", False)
-            or not bool(getattr(model, "requires_raw_input_tokens", False))
-            or self.vllm_config.lora_config is not None
-            or self.vllm_config.model_config.enable_prompt_embeds
-        ):
-            return
         # TODO: measure a per-hardware default for decoder_replay_trim_threshold
         # (A3/A5 and deployment shapes); upstream's default is 768.
         threshold = compilation.decoder_replay_trim_threshold
@@ -439,7 +439,12 @@ class AscendModelState(DefaultModelState):
             state.prepare_capture(inputs, bucket)
             return state.forward_context(cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE)
 
-        manager.capture(prepare, stream)
+        try:
+            manager.capture(prepare, stream)
+        finally:
+            layers.rows = None
+            layers.context_factory = None
+            layers.num_padded_rows = None
         state.graphs = manager
         logger.info_once("Captured decoder replay ACL graphs for buckets %s.", tuple(sizes))
 
@@ -501,7 +506,7 @@ class AscendModelState(DefaultModelState):
             and layers.trim_threshold is not None
             and input_batch.num_tokens_after_padding >= layers.trim_threshold
         )
-        if not force_replay_batch and (cudagraph_mode != CUDAGraphMode.NONE or getattr(input_batch, "is_dummy", False)):
+        if getattr(input_batch, "is_dummy", False) or (not force_replay_batch and cudagraph_mode != CUDAGraphMode.NONE):
             return
 
         common_by_group = self._decoder_replay_common_metadata

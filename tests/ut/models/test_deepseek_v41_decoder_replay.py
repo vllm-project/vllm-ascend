@@ -777,6 +777,9 @@ def test_capture_inner_cudagraphs_uses_the_prefill_capture_range(
     if expected:
         manager_class.assert_called_once()
         assert state.decoder_replay_state.graphs is manager_class.return_value
+        assert state.decoder_replay_state.layers.rows is None
+        assert state.decoder_replay_state.layers.context_factory is None
+        assert state.decoder_replay_state.layers.num_padded_rows is None
     else:
         manager_class.assert_not_called()
         assert not hasattr(state.decoder_replay_state, "graphs")

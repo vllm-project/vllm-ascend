@@ -206,7 +206,9 @@ class DecoderReplayAclGraphManager:
 
         with graph_capture(self.device, stream) as context:
             self.capture_stream = context.stream
-            for bucket in self.sizes:
+            # Match the outer graph manager's widest-first capture order so
+            # graph-pool reuse does not fragment as the buckets are recorded.
+            for bucket in reversed(self.sizes):
                 buffers = self.buffers[bucket]
                 inputs = [
                     buffers.hidden_states,

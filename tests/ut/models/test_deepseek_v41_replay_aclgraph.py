@@ -159,8 +159,9 @@ def test_graph_manager_capture_prepares_and_records_each_bucket(monkeypatch):
 
     manager.capture(prepare)
 
-    assert prepared == [4, 8]
-    assert calls == [[4, 4, 4, 4], [8, 8, 8, 8]]
+    # Capture widest first, matching the outer graph manager's order.
+    assert prepared == [8, 4]
+    assert calls == [[8, 8, 8, 8], [4, 4, 4, 4]]
 
 
 def test_slices_share_the_largest_buffers_storage():

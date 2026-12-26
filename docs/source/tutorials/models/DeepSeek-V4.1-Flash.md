@@ -415,16 +415,18 @@ DeepSeek-V4.1's decoder tail only needs each request's trailing sliding window.
 With PIECEWISE ACL Graphs and breakable ACL Graph capture, the decoder replay
 path trims the tail and runs it in dedicated inner ACL Graphs, reducing
 tail-layer compute and per-layer host launch overhead. It is enabled by default
-for this model when Prefill uses PIECEWISE ACL Graphs and breakable capture
-(the default); disable it with `cudagraph_decoder_replay=false` or
-`VLLM_USE_BREAKABLE_CUDAGRAPH=0`.
+for this model when Prefill uses PIECEWISE ACL Graphs, SWA bounded replay
+(`--swa-bounded-replay`), and breakable capture (the default); disable it with
+`cudagraph_decoder_replay=false` or `VLLM_USE_BREAKABLE_CUDAGRAPH=0`.
+Prefill examples that pass `--no-swa-bounded-replay` do not enable this path.
 
-Currently this is supported only for single-node colocated deployments with
-`DP=1`, `PCP=1`, Model Runner V2, and PIECEWISE Prefill Graphs with breakable
-capture. PD deployments, multi-node or DP>1/PCP>1 layouts (including the
-A3 series and 950DT&950PR single-node examples in this guide), and
-`--enforce-eager` / `FULL_DECODE_ONLY` Prefill are not active. It has currently
-been validated only on A2 (8 devices, TP=8, EP=8).
+Currently this has been validated only for single-node colocated deployments
+with `DP=1`, `PCP=1`, Model Runner V2, SWA bounded replay
+(`--swa-bounded-replay`), and PIECEWISE Prefill Graphs with breakable capture.
+PD deployments, multi-node layouts, and the A3 series and 950DT&950PR
+single-node examples in this guide are not currently validated. Configurations
+with `DP>1` or `PCP>1`, and Prefill using `--enforce-eager` or
+`FULL_DECODE_ONLY`, are currently excluded by the feature gates.
 
 `decoder_replay_trim_threshold` defaults to `768`. On the tested A2
 configuration:
