@@ -1,0 +1,9 @@
+pr: 28423
+entries:
+  - category: performance
+    text: >-
+      Qwen3.5-397B with INT8 QFA, BF16 DFlash5 and RecoverSSM can fit more KV
+      blocks in the same LBHNC cache budget. With 4,608-token blocks, an
+      independent 2,304-token draft window reduces the planned footprint per
+      block per rank from 144 to 54.35 MiB at TP2 with prefix caching. At TP4,
+      slot padding alone reduces it from 72 to 47.44 MiB.

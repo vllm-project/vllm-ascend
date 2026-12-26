@@ -31,6 +31,29 @@ from vllm_ascend.core.kv_cache_compat import (
 )
 
 
+@dataclass(kw_only=True)
+class SlotPaddedKVCacheGroup(KVCacheGroup):
+    """Keep slot padding out of the specs used to group attention metadata.
+
+    A layer sharing a slot with a wider page needs the wider stride only
+    for placement and allocation. Core may project a group onto a worker,
+    so only expand layers that are still present.
+    """
+
+    padded_specs: dict[str, KVCacheSpec]
+
+
+def get_slot_padded_groups(groups: list[KVCacheGroup]) -> list[KVCacheGroup] | None:
+    """Use the same physical specs for budgeting, placement and worker views."""
+    physical: list[KVCacheGroup] = []
+    for group in groups:
+        if not isinstance(group, SlotPaddedKVCacheGroup):
+            return None
+        specs = {name: group.padded_specs.get(name, spec) for name, spec in group.kv_cache_specs.items()}
+        physical.append(replace(group, kv_cache_specs=specs, padded_specs={}))
+    return physical or None
+
+
 @dataclass(frozen=True)
 class KVCacheBackingLayout:
     """Logical block span and the physical owner of each independently scheduled layer."""
