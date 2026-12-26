@@ -193,7 +193,6 @@ variants:
       - '--tokenizer-mode'
       - auto
     extra_env:
-      VLLM_USE_V2_MODEL_RUNNER: '1'
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
       HCCL_OP_EXPANSION_MODE: AIV
     hardware_overrides:
@@ -233,7 +232,6 @@ variants:
       - '--max-num-batched-tokens'
       - '16384'
     extra_env:
-      VLLM_USE_V2_MODEL_RUNNER: '1'
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
       TASK_QUEUE_ENABLE: '1'
     hardware_overrides:
@@ -276,7 +274,6 @@ variants:
       - '--additional-config'
       - '{"enable_flashcomm1":true,"enable_cpu_binding":true,"multistream_overlap_shared_expert":true}'
     extra_env:
-      VLLM_USE_V2_MODEL_RUNNER: '1'
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
       TASK_QUEUE_ENABLE: '1'
       HCCL_OP_EXPANSION_MODE: AIV
@@ -628,7 +625,7 @@ presets:
       VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '30000'
       HCCL_EXEC_TIMEOUT: '1800'
       HCCL_CONNECT_TIMEOUT: '1800'
-      ASCEND_TRANSFER_TIMEOUT: '20000'
+      ASCEND_TRANSFER_TIMEOUT: '10000'
       MC_TRANSFER_TIMEOUT: '120'
       GLOO_SOCKET_IFNAME: $IFACE_NAME
       TP_SOCKET_IFNAME: $IFACE_NAME
@@ -854,7 +851,7 @@ presets:
           decode:
             dp: 2
             tp: 8
-            args: [--decode-context-parallel-size, '8', --block-size, '128',
+            args: [--decode-context-parallel-size, '8', --block-size, '128', --gpu-memory-utilization, '0.92',
                    --cp-kv-cache-interleave-size, '128', --max-num-seqs, '40', --max-num-batched-tokens, '240']
             json_args:
               --additional-config:
@@ -1120,6 +1117,9 @@ presets:
             ock.mmc.log_level = info
             ock.mmc.local_service.world_size = 256
             ock.mmc.local_service.protocol = device_sdma
+            # 30GB is only an example for the two-tier KV cache pool.
+            # Estimated DRAM (bytes) = maximum input tokens per request
+            #                         × peak concurrent requests × KV cache bytes per token.
             ock.mmc.local_service.dram.size = 30GB
             ock.mmc.local_service.max.dram.size = 1024GB
             ock.mmc.local_service.storage.enabled = false
@@ -1129,7 +1129,7 @@ presets:
           ready_when: Check ports 19000 and 19001 and the metrics endpoint on port 19002.
         - id: provider
           host: proxy
-          label: Standalone 30 GB MemCache provider
+          label: Standalone MemCache provider
           memcache_config: standalone
           memcache_storage: dram
           ready_when: Wait for "Successfully initialized Memcache" and verify the provider registered capacity.
@@ -1236,12 +1236,13 @@ presets:
           - {id: d15, host: d1, dp_start: 15, local_dp: 1, devices: [14, 15], http_port: 8007}
     runbook: |
       For a new pool, prepare a separate A3 proxy host with a free NPU
-      visible as device 0 and 30 GB of host DRAM for the device_sdma
-      provider. Start it after MetaService and leave it running while
-      the four zero-capacity engine clients use the pool. For an existing
-      pool, make its approved `mmc-standalone.conf` readable on the proxy
-      for the endpoint checks. Use the proxy host's address reachable from all
-      four A3 hosts for `HOST_PROXY`. Start the layerwise proxy on port 8000
+      visible as device 0. Size host DRAM for the device_sdma provider
+      using the formula in `mmc-standalone.conf`. Start the provider
+      after MetaService and leave it running while the four zero-capacity
+      engine clients use the pool. For an existing pool, make its approved
+      `mmc-standalone.conf` readable on the proxy for the endpoint checks.
+      Use the proxy host's address reachable from all four A3 hosts for
+      `HOST_PROXY`. Start the layerwise proxy on port 8000
       once P0 and all 16 Decode endpoints are healthy. Allow callbacks from the
       four engine hosts on the proxy worker ports. Use model name `glm5`.
   ascend_950dt_w8a8c8_memcache:
@@ -1463,7 +1464,7 @@ presets:
     source:
       href: &a5_1m_url https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.2.md#L5107-L5690
     select: *pool_select
-    args: [--host, 0.0.0.0, --gpu-memory-utilization, '0.95', --async-scheduling,
+    args: [--host, 0.0.0.0, --gpu-memory-utilization, '0.92', --async-scheduling,
            --block-size, '128', --max-model-len, '1048576']
     env:
       <<: *a5_pd_env
@@ -1736,7 +1737,6 @@ presets:
           TP_SOCKET_IFNAME: $IFACE_NAME
           HCCL_ALGO: level0:fullmesh
           HCCL_BUFFSIZE: '1200'
-          VLLM_USE_V2_MODEL_RUNNER: '1'
           OMP_PROC_BIND: 'false'
           OMP_NUM_THREADS: '10'
           TASK_QUEUE_ENABLE: '1'
@@ -1786,7 +1786,6 @@ presets:
           HCCL_SOCKET_IFNAME: $IFACE_NAME
           GLOO_SOCKET_IFNAME: $IFACE_NAME
           TP_SOCKET_IFNAME: $IFACE_NAME
-          VLLM_USE_V2_MODEL_RUNNER: '1'
           VLLM_ASCEND_DP_ALLREDUCE_ON_NPU: '1'
           HCCL_ALGO: level0:fullmesh
           OMP_PROC_BIND: 'false'
