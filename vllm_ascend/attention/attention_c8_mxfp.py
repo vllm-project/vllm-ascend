@@ -38,6 +38,7 @@ from vllm.v1.attention.backend import (  # type: ignore
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_ascend.ascend_config import dflash_mxfp8_decode_enabled
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
     AscendAttentionBackendImpl,
@@ -541,7 +542,8 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         derivation against the refreshed buffers.
         """
         cache = self._qfa_step_cache(attn_metadata)
-        lengths = cache.get("lengths")
+        cache = cache.get("verify_plans", cache)
+        lengths = cache.get(("lengths", num_tokens))
         if lengths is None:
             # Clamp sanitizes the tail: unused query_start_loc slots carry -1
             # (FIA padding convention) and may hold stale entries from larger
@@ -552,7 +554,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
                 attn_metadata.query_start_loc_gpu.clamp(min=0, max=num_tokens).cummax(dim=0).values,
                 attn_metadata.seq_lens_gpu.clamp(min=1),
             )
-            cache["lengths"] = lengths
+            cache[("lengths", num_tokens)] = lengths
         return lengths
 
     def _qfa_k_scale_slot_index(
@@ -591,7 +593,10 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         treats ``metadata`` as a read-only input.
         """
         cache = self._qfa_step_cache(attn_metadata)
+        cache = cache.get("verify_plans", cache)
         plan_key = (
+            id(cu_seqlens_q),
+            id(seqused_kv),
             self.num_heads,
             self.num_kv_heads,
             self.head_size,
@@ -656,7 +661,16 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             return query_scale, QFA_LAYOUT_TND
         group_size = query_scale.shape[1] // self.num_kv_heads
         if group_size * max_seqlen_q > QFA_QSCALE_N2TGD_MAX_G_TIMES_QS:
-            return query_scale, QFA_LAYOUT_TND
+            # Only the measured six-row verification shape opts out of the
+            # operator's default tiling heuristic. Keep larger prefills on TND.
+            if not (
+                group_size == 16
+                and max_seqlen_q == 6
+                and self.num_kv_heads == 1
+                and self.head_size == 256
+                and dflash_mxfp8_decode_enabled(getattr(self, "vllm_config", None))
+            ):
+                return query_scale, QFA_LAYOUT_TND
         # Permute through a uint8 byte view: float8 transpose/contiguous fall
         # back to AICPU. _run_qfa bitcasts back to E8M0 at the call boundary.
         scale_bytes = query_scale.view(torch.uint8)

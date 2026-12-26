@@ -34,7 +34,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
-from vllm_ascend.ascend_config import KVPPConfig
+from vllm_ascend.ascend_config import KVPPConfig, dflash_mxfp8_decode_enabled
 from vllm_ascend.attention.context_parallel.generic_dcp import adjust_dcp_kv_cache_interleave_size
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
@@ -308,7 +308,12 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 else:
                     groups = _get_kimi_k3_dspark_mixed_kv_cache_groups(specs, layer_configs=configs)
         if groups is None:
-            return super().get_kv_cache_groups(vllm_config, configs)
+            native = super().get_kv_cache_groups(vllm_config, configs)
+            if dflash_mxfp8_decode_enabled(vllm_config):
+                from vllm_ascend.core.dflash_decode import compact_decode_groups
+
+                return compact_decode_groups(vllm_config, configs, native)
+            return native
         return [
             KVCacheGroup.from_layers(
                 {name: replace(configs[name], spec=layout) for name, layout in get_group_layer_layouts(group).items()},

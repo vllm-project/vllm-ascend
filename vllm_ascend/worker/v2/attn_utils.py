@@ -59,8 +59,8 @@ from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup, select_common_block_size
 
-from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_views_for_spec
+from vllm_ascend.ascend_config import dflash_mxfp8_decode_enabled, get_ascend_config
+from vllm_ascend.attention.attention_c8_mxfp import AscendC8MXFPMetadataBuilder, mxfp_cache_views_for_spec
 from vllm_ascend.attention.attention_int8_gqa import qfa_int8_cache_spec, qfa_int8_paged_cache_views
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
@@ -336,6 +336,7 @@ def build_attn_metadata(
     step_metadata_builders: list[tuple[list[str], Any]] = []
     # Share request-level DSA metadata across cache groups in one execution.
     common_ratio_to_sas_metadata: dict[Any, Any] = {}
+    qfa_verify_plans: dict[Any, Any] = {}
     common_v41_batch_metadata: dict[Hashable, Any] = {}
     flashmla_swa_groups: list[SWAGroup] = []
     packed_slot_groups: list[PackedSlotGroup] | None = (
@@ -550,6 +551,15 @@ def build_attn_metadata(
                     # Preserve sharing even if a builder replaces one of the
                     # dictionaries while constructing its metadata.
                     common_ratio_to_sas_metadata = attn_metadata_builder.common_ratio_to_sas_metadata  # type: ignore[assignment]
+                # Only length-derived plans are common. Slot mappings and
+                # K-scale indices stay private to each physical cache group.
+                if (
+                    isinstance(attn_metadata_builder, AscendC8MXFPMetadataBuilder)
+                    and dflash_mxfp8_decode_enabled(attn_metadata_builder.vllm_config)
+                    and metadata.query_start_loc_gpu is query_start_loc_gpu
+                    and metadata.seq_lens_gpu is active_seq_lens
+                ):
+                    metadata.qfa_metadata_cache["verify_plans"] = qfa_verify_plans
                 for layer_name in variant_names:
                     attn_metadata[layer_name] = metadata
     # Builders queue compatible SWA groups so one launch can refresh their persistent
@@ -1131,7 +1141,7 @@ def _allocate_kv_cache(
                 if type(layer_spec) is not FullAttentionSpec:
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
-                if is_c8_mxfp_kv_quant(vllm_config):
+                if layer_spec.dtype == torch.float8_e4m3fn and is_c8_mxfp_kv_quant(vllm_config):
                     # One packet-backed allocation holds K, V and both scales.
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue

@@ -850,6 +850,7 @@ class AscendConfig:
         )
     )
     enable_prefill_mc2: bool = False
+    enable_dflash_mxfp8_decode: bool = Field(default=False, strict=True)
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
     kv_pool_range_debug: bool = False
@@ -2455,6 +2456,24 @@ def clear_ascend_config():
     from vllm_ascend.utils import clear_enable_sp
 
     clear_enable_sp()
+
+
+def dflash_mxfp8_decode_enabled(config: VllmConfig) -> bool:
+    """Use the same opt-in on the scheduler and workers, including during planning."""
+    options = getattr(config, "additional_config", None)
+    if not options or options.get("enable_dflash_mxfp8_decode") is not True:
+        return False
+    transfer = config.kv_transfer_config
+    return (
+        is_950()
+        and getattr(config.speculative_config, "method", None) == "dflash"
+        and getattr(config.cache_config, "cache_dtype", None) == "mxfp8"
+        and not config.cache_config.enable_prefix_caching
+        and transfer is not None
+        and transfer.kv_connector == "MooncakeConnectorV2"
+        and transfer.is_kv_consumer
+        and not transfer.is_kv_producer
+    )
 
 
 def get_ascend_config():
