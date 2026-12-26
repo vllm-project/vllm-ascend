@@ -72,8 +72,10 @@ class HardwareCapability(Enum):
     SCATTER_ND_FP8_CACHE_STORE = auto()
     # Allow the CANN MegaMoe fused-MC2 path when its model, EP, and config checks pass.
     CANN_MEGAMOE = auto()
-    # Allow A5 MegaMoe's MXFP-only path and its A5-specific calling conventions.
+    # Allow A5 MegaMoe's MXFP path and its A5-specific calling conventions.
     CANN_MEGAMOE_MXFP = auto()
+    # A16W16 consumes stacked BF16 experts in checkpoint (out, in) order.
+    CANN_MEGAMOE_STACKED_BF16 = auto()
     # Allow the bundled Ascend DeepGEMM MegaMoE kernel for MXFP4 routed experts.
     DEEPGEMM_MEGA_MOE = auto()
     # Fuse the shared expert into the MegaMoe operator (enable_fused_mc2=3).
@@ -583,6 +585,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.SCATTER_ND_FP8_CACHE_STORE,
                     HardwareCapability.CANN_MEGAMOE,
                     HardwareCapability.CANN_MEGAMOE_MXFP,
+                    HardwareCapability.CANN_MEGAMOE_STACKED_BF16,
                     HardwareCapability.DEEPGEMM_MEGA_MOE,
                     HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
                     HardwareCapability.DEVICE_LENGTH_FLASH_ATTN,

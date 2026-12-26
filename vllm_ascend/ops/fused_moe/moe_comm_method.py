@@ -592,12 +592,18 @@ class FusedMC2CommImpl(MC2CommImpl):
             fused_experts_input.quant.quant_type
         )
 
+        profile = get_current_hardware_profile()
         if self.mega_moe_symm_buffer is None:
             self.mega_moe_symm_buffer = self._init_mega_moe_symm_buffer(
                 dispatch_quant_mode,
                 dispatch_quant_out_dtype,
                 is_decode_only_node=is_decode_only_node,
             )
+        elif (
+            profile.supports(HardwareCapability.CANN_MEGAMOE_STACKED_BF16)
+            and self.mega_moe_symm_buffer.dispatch_quant_mode != dispatch_quant_mode
+        ):
+            raise ValueError("BF16 and MXFP experts cannot share a MegaMoE buffer. Set enable_fused_mc2=0.")
         else:
             self.mega_moe_symm_buffer.dispatch_quant_mode = dispatch_quant_mode
             self.mega_moe_symm_buffer.dispatch_quant_out_dtype = dispatch_quant_out_dtype
@@ -605,7 +611,7 @@ class FusedMC2CommImpl(MC2CommImpl):
         x_active_mask = None
         # Ascend 950 (A5) MegaMoe only support a null x_active_mask, and it
         # must be passed as None. But on A2/A3 it must be valid.
-        if get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP):
+        if profile.supports(HardwareCapability.CANN_MEGAMOE_MXFP):
             x_active_mask = None
         else:
             if self.token_dispatcher.global_bs == 0 and fused_experts_input.routing.mc2_mask is not None:

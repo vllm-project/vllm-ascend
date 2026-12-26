@@ -293,17 +293,17 @@ def _get_cann_mega_moe_quant_settings(quant_type: QuantType) -> tuple[int, int |
     so keep the working values until the W4A8 accuracy root cause is found on
     the operator side.
 
-    Ascend 950 MegaMoe is MXFP‑only (dispatch_quant_mode == 4). The
-    dispatch_quant_out_dtype must bind to the activation dtype and the
-    weight_type to the weight dtype, per the A5 scenario table:
+    Ascend 950 MegaMoE uses (0, None, None) for unquantized BF16 (A16W16).
+    For MXFP (dispatch_quant_mode == 4), dispatch_quant_out_dtype specifies
+    the activation dtype and weight_type specifies the weight dtype.
       W8A8MXFP -> A8W8‑FP (act FP8, weight FP8)
       W4A8MXFP -> A8W4‑FP (act FP8, weight FP4)
       W4A4MXFP -> A4W4‑FP (act FP4, weight FP4)
     """
     if quant_type not in _QUANT_SETTING_MAP:
         raise RuntimeError(
-            "MegaMoe integration supports W8A8/W4A8 INT on A2/A3 and W8A8MXFP/W4A8MXFP/W4A4MXFP on A5 "
-            "MegaMoe platforms for now. "
+            "MegaMoE supports BF16 on A2/A3/A5, W8A8/W4A8 INT on A2/A3, "
+            "and W8A8MXFP/W4A8MXFP/W4A4MXFP on A5. "
             f"Unsupported quant type: {quant_type}."
         )
 
