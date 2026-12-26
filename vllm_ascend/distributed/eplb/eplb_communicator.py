@@ -462,9 +462,14 @@ class _HixlSession:
                 communicator._expert_buffer = ()
                 communicator._log_initialized()
         except Exception:
+            # The rollback below may replace this exception with a SystemExit,
+            # so record the real initialization failure first: the raised
+            # exception is serialized over RPC and its context is discarded.
+            logger.exception("HIXL EPLB session initialization failed; rolling back")
             try:
                 self.close()
             except Exception as cleanup_error:
+                logger.error("HIXL EPLB session rollback failed; worker must terminate: %s", cleanup_error)
                 # Keep the owner on the fatal exception chain until process exit.
                 # An ordinary RPC exception is serialized and then discarded.
                 cleanup_error.hixl_session = self  # type: ignore[attr-defined]
