@@ -15,8 +15,6 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
-from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
-from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -109,7 +107,7 @@ def profiles():
 
 @pytest.fixture
 def selection(monkeypatch, profiles):
-    runtime = NS(device=profiles.AscendDeviceType.A2, installed=True)
+    runtime = NS(device=profiles.AscendDeviceType.A2, installed=True, enable_dflash_fa3=True)
     target = NS(hf_config=NS(architectures=["MiniMaxM3SparseForConditionalGeneration"]))
     runtime.config = NS(
         model_config=target,
@@ -979,25 +977,17 @@ def test_scheduler_warmup_precedes_metadata_builder(
 
 
 @pytest.mark.parametrize(
-    "speculator,enabled,expected",
-    [
-        (DFlashSpeculatorConfig, True, True),
-        (DFlashSpeculatorConfig, False, False),
-        (DFlash2SpeculatorConfig, True, False),
-    ],
+    "arch,enabled,expected",
+    [("DFlashDraftModel", True, True), ("DFlashDraftModel", False, False), ("DFlash2DraftModel", True, False)],
 )
-def test_dflash_fa3_selection(selection, monkeypatch, speculator, enabled, expected):
+def test_dflash_fa3_selection(selection, arch, enabled, expected):
     r = selection
     r.device = r.profiles.AscendDeviceType.A3
     r.enable_dflash_fa3 = enabled
-    r.config.model_config.dtype = torch.bfloat16
-    r.config.cache_config.block_size = 4608
-    r.selector.head_size = 128
-    spec = r.config.speculative_config
-    spec.method = "dflash"
-    spec.speculator_config = speculator(spec)
+    r.config.cache_config.cache_dtype = "int8"
+    r.config.speculative_config.method = "dflash"
+    r.config.speculative_config.draft_model_config.architectures = [arch]
     sys.modules["vllm.compilation"].backends.model_tag = "dflash_head"
-    monkeypatch.setitem(sys.modules, "vllm_ascend.attention.flash_attention_v3", NS(AscendFlashAttentionBackend=Mock()))
     assert ("flash_attention_v3" in r.select()) is expected
 
 

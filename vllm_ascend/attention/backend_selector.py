@@ -193,21 +193,18 @@ def _validate_fa3_global_constraints(config, *, allow_local_draft: bool) -> bool
 
 
 def is_dflash_fa3_enabled(config: VllmConfig | None = None) -> bool:
-    """Check whether FA3 selection is enabled for the active DFlash draft."""
+    """Match the DFlash draft role for backend selection and cache isolation."""
     from vllm.compilation import backends
     from vllm.config import get_current_vllm_config_or_none
 
     if getattr(backends, "model_tag", None) != "dflash_head":
         return False
-    from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
-
     config = config or get_current_vllm_config_or_none()
     spec = config.speculative_config if config else None
-    draft = getattr(spec, "speculator_config", None)
-    # DFlash2 inherits the config and shares the loader tag, but uses a different speculator.
     return (
-        isinstance(draft, DFlashSpeculatorConfig)
-        and draft.speculator_class == DFlashSpeculatorConfig.speculator_class
+        spec is not None
+        and spec.draft_model_config is not None
+        and "DFlashDraftModel" in (spec.draft_model_config.architectures or ())
         and FlashAttentionNpu3Model.DFLASH in get_current_hardware_profile().flash_attn_npu_3_models
         and get_ascend_config().enable_dflash_fa3
     )
@@ -232,18 +229,7 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
 
     model_tag = getattr(backends, "model_tag", None)
     if is_dflash_fa3_enabled(config):
-        from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
-
-        if selector.head_size != 128 or not _validate_fa3_common_constraints(config, selector):
-            return False
-        if kv_cache_dtype_str_to_dtype(selector.kv_cache_dtype or "auto", config.model_config) != selector.dtype:
-            return False
-        try:
-            from vllm_ascend.attention.flash_attention_v3 import AscendFlashAttentionBackend
-        except (ImportError, OSError) as exc:
-            logger.warning_once("DFlash FA3 unavailable, keeping the default backend: %s", exc)
-            return False
-        return AscendFlashAttentionBackend.supports_block_size(config.cache_config.block_size)
+        return _validate_fa3_common_constraints(config, selector)
 
     target_hf_config = getattr(getattr(spec, "target_model_config", None), "hf_config", None)
     if (
