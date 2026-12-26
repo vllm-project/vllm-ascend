@@ -483,6 +483,11 @@ def test_initialize_builds_aux_output_connector_when_enabled():
     runner.jit_warmup_registry.activate.side_effect = nullcontext
     config = KVCacheConfig(num_blocks=3, kv_cache_tensors=[], kv_cache_groups=[])
 
+    # Newer runners delegate connector creation to attach_aux_output_connector.
+    factory_module = upstream
+    if not hasattr(upstream, "get_aux_output_connector"):
+        from vllm.distributed.aux_output_connector import worker as factory_module
+
     with (
         patch.object(upstream, "init_attn_backend", return_value=([], MagicMock(), [])),
         patch.object(upstream, "maybe_create_adaptive_verification_manager", return_value=None),
@@ -495,7 +500,7 @@ def test_initialize_builds_aux_output_connector_when_enabled():
         patch.object(upstream, "check_attention_cp_compatibility"),
         patch.object(upstream, "init_kv_cache", return_value=caches),
         patch.object(upstream, "get_kv_connector"),
-        patch.object(upstream, "get_aux_output_connector", return_value=connector) as get_aux,
+        patch.object(factory_module, "get_aux_output_connector", return_value=connector) as get_aux,
     ):
         upstream.GPUModelRunner.initialize_kv_cache(runner, config, is_profiling=False)
 
