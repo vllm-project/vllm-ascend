@@ -980,6 +980,7 @@ def run_pool_ab(
     after_perf: Callable[[Any], None] | None = None,
     perf_warmup_requests: int = AB_WARMUP_REQUESTS,
     perf_extra_concurrencies: Sequence[int] = (),
+    perf_extra_concurrency_max_wave_seconds: float | None = None,
 ) -> PoolABReport:
     """Compare pool/control legs, requiring A/B throughput >= ``throughput_ratio``.
 
@@ -988,8 +989,11 @@ def run_pool_ab(
     segment.
 
     ``perf_extra_concurrencies`` repeats the throughput waves in each leg at
-    other concurrency levels and only prints the results; the verdict still
-    comes from the default-concurrency measurement.
+    other concurrency levels, in the given order, and only prints the results
+    together with the mean time of one wave; the verdict still
+    comes from the default-concurrency measurement. When
+    ``perf_extra_concurrency_max_wave_seconds`` is set, a leg stops at the
+    first extra level whose mean wave takes longer than that.
     """
     perf_tokens = perf_prompt_tokens or prompt_tokens
     perf_probe: dict[str, dict[str, int]] = {}
@@ -1050,11 +1054,18 @@ def run_pool_ab(
                         warmup_requests=perf_warmup_requests,
                         concurrency=extra_concurrency,
                     )
+                    wave_seconds = extra_concurrency * perf_tokens / extra_throughput
                     print(
                         f"[kv_pool_ab] case={case_name} leg={leg} diagnostic "
-                        f"concurrency={extra_concurrency} throughput={extra_throughput:.1f}",
+                        f"concurrency={extra_concurrency} throughput={extra_throughput:.1f} "
+                        f"wave_seconds={wave_seconds:.3f}",
                         flush=True,
                     )
+                    if (
+                        perf_extra_concurrency_max_wave_seconds is not None
+                        and wave_seconds > perf_extra_concurrency_max_wave_seconds
+                    ):
+                        break
                 perf_probe[leg] = probe
                 if perf_assert_equal_hits:
                     print(f"[kv_pool_perf] leg={leg} hit={probe.get('hits', -1)}", flush=True)
