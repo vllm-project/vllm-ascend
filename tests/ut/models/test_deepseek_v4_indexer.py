@@ -8,10 +8,11 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 import torch
 
-from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.device_op import A5DeviceAdaptor, DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability
 from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata
 from vllm_ascend.models.deepseek_v4.indexer import (
+    AscendDeepseekV4IndexerCache,
     AscendIndexerMetadata,
     AscendIndexerOps,
     DeepseekV4Indexer,
@@ -22,6 +23,9 @@ from vllm_ascend.models.deepseek_v4.indexer import (
     rotate_activation,
 )
 from vllm_ascend.utils import super_kernel_scope
+
+# Capabilities the A5 profile exposes for the DeepSeek V4 indexer cache.
+_A5_INDEXER_CAPABILITIES = (HardwareCapability.DSV4_COMPRESSED_CACHE,)
 
 
 def _make_indexer(topk_indices_buffer: torch.Tensor | None) -> DeepseekV4Indexer:
@@ -171,6 +175,7 @@ class TestIndexerCacheUpdate:
             key_cache,
             full_cache,
             slot_mapping,
+            scale_cache=scale_cache,
         )
         indexer.ops.update_scale_cache.assert_called_once_with(
             key_scale,
@@ -403,7 +408,7 @@ class TestIndexerForward:
 
 class TestIndexerOps:
     def test_quantize_scatter_then_select_topk(self):
-        indexer_ops = AscendIndexerOps(index_topk=3)
+        indexer_ops = AscendIndexerOps(index_topk=3, indexer_k_dtype=torch.int8)
         key_cache = torch.empty((1, 1, 1, 4), dtype=torch.int8)
         scale_cache = torch.empty((1, 1, 1, 1), dtype=torch.float16)
         full_cache = torch.empty((1, 1, 1, 4), dtype=torch.uint8)
@@ -423,6 +428,7 @@ class TestIndexerOps:
             qli_seqused_k=torch.tensor([1], dtype=torch.int32),
             qli_cmp_residual_k=torch.tensor([0], dtype=torch.int32),
         )
+        qli = MagicMock(return_value=(topk_indices, None))
 
         with (
             patch.object(
@@ -433,24 +439,18 @@ class TestIndexerOps:
             patch.object(
                 DeviceOperator,
                 "prepare_dsa_indexer_weights",
-                side_effect=lambda value: value,
-            ),
-            patch.object(
-                DeviceOperator,
-                "prepare_dsa_indexer_query_scale",
-                side_effect=lambda value: value,
+                side_effect=lambda value, **kwargs: value,
             ),
             patch.object(
                 DeviceOperator,
                 "prepare_dsa_indexer_key_scale",
-                side_effect=lambda value: value,
+                side_effect=lambda value, **kwargs: value,
             ),
             patch.object(
-                torch.ops._C_ascend,
-                "npu_quant_lightning_indexer_v2",
-                create=True,
-                return_value=(topk_indices, None),
-            ) as qli,
+                DeviceOperator,
+                "get_dsa_lightning_indexer_op",
+                return_value=qli,
+            ),
         ):
             actual = indexer_ops.quantize_update_cache_and_select_topk(
                 query,
@@ -471,6 +471,7 @@ class TestIndexerOps:
             scale_cache,
             full_cache,
             slot_mapping,
+            dst_dtype=torch.int8,
         )
         qli_kwargs = qli.call_args.kwargs
         assert qli_kwargs["query"] is quantized_query
@@ -482,11 +483,67 @@ class TestIndexerOps:
         assert qli_kwargs["block_table"] is metadata.block_table
         assert qli_kwargs["metadata"] is metadata.qli_metadata
         assert qli_kwargs["topk"] == 3
-        assert qli_kwargs["quant_mode"] == DeviceOperator.get_dsa_indexer_quant_mode()
+        assert qli_kwargs["quant_mode"] == 2
         assert qli_kwargs["layout_q"] == "TND"
         assert qli_kwargs["layout_k"] == "PA_BBND"
         assert qli_kwargs["mask_mode"] == 3
         assert qli_kwargs["cmp_ratio"] == 4
+
+    def test_mxfp4_select_topk_routes_to_packed_operator(self):
+        indexer_ops = AscendIndexerOps(index_topk=5, indexer_k_dtype=torch.uint8)
+        query = torch.zeros((2, 2, 64), dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
+        key_cache = torch.zeros((1, 1, 1, 64), dtype=torch.uint8)
+        scale_cache = torch.zeros((1, 1, 1, 4), dtype=torch.uint8)
+        query_scale = torch.zeros((2, 2, 2, 2), dtype=torch.uint8).view(torch.float8_e8m0fnu)
+        weights = torch.ones((2, 2))
+        topk_indices = torch.tensor([[[1, 2]]], dtype=torch.int32)
+        metadata = SimpleNamespace(
+            block_table=torch.tensor([[0]], dtype=torch.int32),
+            qli_metadata=torch.empty(0, dtype=torch.int32),
+            qli_cu_seqlens_q=torch.tensor([0, 2], dtype=torch.int32),
+            qli_seqused_k=torch.tensor([1], dtype=torch.int32),
+            qli_cmp_residual_k=torch.tensor([0], dtype=torch.int32),
+        )
+        packaged_op = MagicMock(return_value=(topk_indices, None))
+
+        with (
+            patch.object(
+                DeviceOperator,
+                "get_dsa_lightning_indexer_op",
+                return_value=packaged_op,
+            ),
+            patch.object(DeviceOperator, "prepare_dsa_indexer_weights", side_effect=lambda value, **kwargs: value),
+            patch.object(DeviceOperator, "prepare_dsa_indexer_key_scale", side_effect=lambda value, **kwargs: value),
+        ):
+            actual = indexer_ops.select_topk(query, weights, query_scale, key_cache, scale_cache, metadata)
+
+        assert actual is topk_indices
+        packaged_op.assert_called_once()
+        kwargs = packaged_op.call_args.kwargs
+        assert kwargs["query"] is query
+        assert kwargs["key"] is key_cache
+        assert kwargs["quant_mode"] == 5
+        assert kwargs["query_dequant_scale"] is query_scale
+        assert kwargs["key_dequant_scale"] is scale_cache
+
+
+class TestA5IndexerOperatorGetters:
+    def test_a5_routes_to_the_packaged_pair(self):
+        fake_op = MagicMock()
+        fake_meta_op = MagicMock(return_value=object())
+        with (
+            patch.object(
+                A5DeviceAdaptor,
+                "_load_cann_quant_lightning_indexer_ops",
+                lambda: (fake_meta_op, fake_op),
+            ),
+            patch.object(torch.ops._C_ascend, "npu_quant_lightning_indexer_v2", create=True) as in_tree_op,
+        ):
+            assert A5DeviceAdaptor.get_dsa_lightning_indexer_op() is fake_op
+            result = A5DeviceAdaptor.get_dsa_lightning_indexer_metadata(quant_mode=5, device="npu:0")
+            assert result is fake_meta_op.return_value
+            fake_meta_op.assert_called_once_with(quant_mode=5)
+            in_tree_op.assert_not_called()
 
 
 def _make_vllm_config_for_k_dtype(indexer_kv_dtype: str) -> SimpleNamespace:
@@ -508,6 +565,7 @@ class TestGetIndexerKDtype:
             ("int8", False, torch.int8),
             ("auto", True, torch.float8_e4m3fn),
             ("fp8", True, torch.float8_e4m3fn),
+            ("mxfp4", True, torch.uint8),
         ],
     )
     def test_resolves_auto_to_platform_default_and_keeps_explicit_values(
@@ -521,9 +579,7 @@ class TestGetIndexerKDtype:
         with patch(
             "vllm_ascend.models.deepseek_v4.indexer.get_current_hardware_profile",
             return_value=SimpleNamespace(
-                supports=lambda capability: (
-                    supports_compressed_cache and capability == HardwareCapability.DSV4_COMPRESSED_CACHE
-                )
+                supports=lambda capability: supports_compressed_cache and capability in _A5_INDEXER_CAPABILITIES
             ),
         ):
             actual = get_indexer_k_dtype(vllm_config)
@@ -536,6 +592,7 @@ class TestGetIndexerKDtype:
             ("bf16", False),
             ("fp8", False),
             ("int8", True),
+            ("mxfp4", False),
         ],
     )
     def test_rejects_unsupported_dtype_with_actionable_error(
@@ -549,11 +606,86 @@ class TestGetIndexerKDtype:
             patch(
                 "vllm_ascend.models.deepseek_v4.indexer.get_current_hardware_profile",
                 return_value=SimpleNamespace(
-                    supports=lambda capability: (
-                        supports_compressed_cache and capability == HardwareCapability.DSV4_COMPRESSED_CACHE
-                    )
+                    supports=lambda capability: supports_compressed_cache and capability in _A5_INDEXER_CAPABILITIES
                 ),
             ),
             pytest.raises(ValueError, match="is not supported by the DeepSeek V4"),
         ):
             get_indexer_k_dtype(vllm_config)
+
+    def test_mapping_does_not_depend_on_kv_cache_handler_registration_order(self):
+        vllm_config = _make_vllm_config_for_k_dtype("fp8")
+        with (
+            patch(
+                "vllm_ascend.models.deepseek_v4.indexer.get_current_hardware_profile",
+                return_value=SimpleNamespace(supports=lambda capability: capability in _A5_INDEXER_CAPABILITIES),
+            ),
+            patch(
+                "vllm_ascend.models.deepseek_v4.indexer.kv_cache_dtype_str_to_dtype",
+                return_value=torch.uint8,
+                create=True,
+            ) as legacy_dtype_resolver,
+        ):
+            assert get_indexer_k_dtype(vllm_config) == torch.float8_e4m3fn
+
+        legacy_dtype_resolver.assert_not_called()
+
+
+@pytest.mark.parametrize("block_size", [32, 64, 128])
+def test_mxfp4_indexer_cache_spec_uses_packed_rows_and_keeps_c4_page_bucket(block_size):
+    from vllm_ascend.attention.dsa_v1 import AscendDSAIndexerBackend
+    from vllm_ascend.attention.utils import combine_cache_components
+    from vllm_ascend.models.layer.attention import layer as layer_module
+    from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
+
+    a5_profile = SimpleNamespace(supports=lambda capability: capability in _A5_INDEXER_CAPABILITIES)
+    cache_config = SimpleNamespace(block_size=block_size, cache_dtype="auto")
+    vllm_config = _make_vllm_config_for_k_dtype("mxfp4")
+    vllm_config.cache_config = cache_config
+
+    with patch.object(layer_module, "get_current_hardware_profile", return_value=a5_profile):
+        a5_block_sizes = layer_module.get_dsv4_block_sizes()
+        with (
+            patch.object(layer_module, "DSV4_BLOCK_SIZES", a5_block_sizes),
+            patch(
+                "vllm_ascend.models.deepseek_v4.indexer.get_current_hardware_profile",
+                return_value=a5_profile,
+            ),
+        ):
+            cache = AscendDeepseekV4IndexerCache.__new__(AscendDeepseekV4IndexerCache)
+            cache.compress_ratio = 4
+            cache.cache_config = cache_config
+            spec = cache.get_kv_cache_spec(vllm_config)
+
+    assert spec.num_states == block_size
+    assert spec.block_size == block_size * 4
+    assert spec.tokens_per_state == 4
+    assert (spec.head_size, spec.scale_dim, spec.scale_dtype) == (64, 4, torch.uint8)
+    assert spec.dtype == torch.uint8
+    assert spec.real_page_size_bytes == block_size * 68
+    assert spec.unpadded_page_size_bytes == block_size * 68
+    assert spec.page_size_padded == block_size * 132
+    assert spec.page_size_bytes == spec.page_size_padded
+
+    num_blocks = 2
+    pitch = spec.page_size_padded
+    backing = torch.zeros(num_blocks * pitch, dtype=torch.uint8)
+    shapes, dtypes = AscendDSAIndexerBackend.get_runtime_shapes_and_dtypes(spec, num_blocks)
+    data, scales = create_cache_component_views(backing, shapes, dtypes, pitch)
+    assert shapes == (
+        (num_blocks, block_size, 1, 64),
+        (num_blocks, block_size, 1, 4),
+    )
+    assert dtypes == (torch.uint8, torch.uint8)
+    assert data.stride(0) == scales.stride(0) == pitch
+    assert scales.data_ptr() - data.data_ptr() == block_size * 64
+    packed = combine_cache_components(data, scales)
+    assert packed.shape == (num_blocks, block_size, 1, 68)
+    assert packed.stride(0) == pitch
+
+    data[1, 0, 0, 0] = 3
+    scales[1, -1, 0, -1] = 5
+    second_page = backing[pitch : 2 * pitch]
+    assert second_page[0].item() == 3
+    assert second_page[block_size * 68 - 1].item() == 5
+    assert torch.count_nonzero(second_page[block_size * 68 :]) == 0

@@ -72,6 +72,13 @@ from vllm_ascend.worker.v2.pcp_manager import (
     AscendPCPManager,
 )
 
+
+@pytest.fixture(autouse=True)
+def _default_indexer_dtype():
+    with patch("vllm_ascend.attention.dsa_v1.get_indexer_k_dtype", return_value=torch.float8_e4m3fn):
+        yield
+
+
 _DSA_C_ASCEND_OPS = (
     "npu_sparse_attn_sharedkv",
     "npu_sparse_attn_sharedkv_metadata",
@@ -284,6 +291,12 @@ def _make_kv_cache_spec(compressor_ratio: int) -> SimpleNamespace:
         block_size=physical_block_size * logical_compress_ratio,
         num_states=physical_block_size,
         tokens_per_state=compressor_ratio,
+        # Indexer cache geometry the QLI metadata builder resolves its
+        # quantization mode from (fp8 on A5 here).
+        dtype=torch.float8_e4m3fn,
+        scale_dtype=torch.float32,
+        scale_dim=1,
+        head_size=128,
     )
 
 
@@ -334,7 +347,13 @@ def test_sas_metadata_buffers_match_selected_operator(
     assert builder.sas_metadata_buffer.numel() == expected_sas_size
     assert len(builder.spec_sas_metadata) == 3
     assert all(buffer.numel() == expected_sas_size for buffer in builder.spec_sas_metadata)
-    assert builder.qli_metadata_buffer.numel() == QLI_METADATA_BUFFER_SIZE
+    with patch.object(
+        torch.npu,
+        "get_device_properties",
+        return_value=SimpleNamespace(cube_core_num=48, vector_core_num=96),
+    ):
+        expected_qli_size = DeviceOperator.get_dsa_lightning_indexer_metadata_buffer_size(torch.device("cpu"))
+    assert builder.qli_metadata_buffer.numel() == expected_qli_size
 
 
 @pytest.mark.parametrize(("configured_tokens", "draft_steps"), [(16, 0), (5, 5)])
@@ -616,7 +635,7 @@ def test_qli_lengths_refresh_for_each_builder_when_metadata_is_reused():
     """Packed cache groups share tiling metadata, but own their length buffers."""
     builders = [_make_builder(), _make_builder()]
     addresses = [(b.qli_seqused_k.data_ptr(), b.qli_cmp_residual_k.data_ptr()) for b in builders]
-    generated_metadata = torch.arange(QLI_METADATA_BUFFER_SIZE, dtype=torch.int32)
+    generated_metadata = torch.arange(builders[0].qli_metadata_buffer.numel(), dtype=torch.int32)
 
     with patch.object(
         torch.ops._C_ascend,

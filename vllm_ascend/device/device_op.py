@@ -47,6 +47,48 @@ ACL_HOST_REG_PINNED = 0x10000000
 INT64_MAX = torch.iinfo(torch.int64).max
 _SFA_MAX_GENERIC_QUERY_GROUP_SIZE = 64
 _SFA_PADDED_QUERY_GROUP_SIZE = 128
+_INDEXER_QUANT_MODE_BY_DTYPE = {
+    torch.uint8: 5,
+    torch.float8_e4m3fn: 1,
+    torch.int8: 2,
+}
+
+
+def _pack_mxfp4_scale(scale: torch.Tensor) -> torch.Tensor:
+    """Present four E8M0 scale bytes as the operator's (D/64, 2) pairs."""
+    if tuple(scale.shape[-2:]) != (2, 2):
+        scale = scale.unflatten(-1, (2, 2))
+    return scale.view(torch.float8_e8m0fnu)
+
+
+def _write_index_key(dst_dtype: torch.dtype, key, slot_mapping, data_cache, scale_cache) -> None:
+    """Quantize index K rows and publish both cache planes via the packaged writer.
+
+    One cann_ops_transformer writer serves both formats: FP8 stores one FP32
+    scale per row (``round_scale=False`` keeps the per-token scale), MXFP4 one
+    E8M0 byte per 32 values.
+    """
+    if not key.is_contiguous():
+        key = key.contiguous()
+    from cann_ops_transformer.ops import indexer_quant_cache
+
+    if dst_dtype == torch.uint8:
+        indexer_quant_cache(
+            data_cache,
+            scale_cache,
+            key.reshape(-1, key.shape[-1]),
+            slot_mapping.reshape(-1).to(torch.int32),
+            quant_mode="mxfp4",
+        )
+    else:
+        indexer_quant_cache(
+            data_cache,
+            scale_cache,
+            key.reshape(-1, key.shape[-1]),
+            slot_mapping.reshape(-1).to(torch.int32),
+            quant_mode="fp8",
+            round_scale=False,
+        )
 
 
 if HAS_TRITON:
@@ -852,24 +894,51 @@ class BaseDeviceAdaptor:
     # ===== Indexer Quant + Scatter =====
 
     @staticmethod
-    def indexer_quantize_query(q):
+    def get_dsa_lightning_indexer_op():
+        """Return the quant-lightning-indexer operator for DeepSeek-V4."""
+        return torch.ops._C_ascend.npu_quant_lightning_indexer_v2
+
+    @staticmethod
+    def get_dsa_lightning_indexer_metadata(**kwargs):
+        """Return metadata for the DeepSeek-V4 QLI operator."""
+        return torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(**kwargs)
+
+    @staticmethod
+    def get_dsa_lightning_indexer_metadata_buffer_size(device: torch.device) -> int:
+        """Return the persistent int32 buffer capacity for QLI metadata."""
+        return 1024
+
+    @staticmethod
+    def get_dsa_indexer_quant_mode(dst_dtype: torch.dtype) -> int:
+        """Return the QLI quant_mode for the indexer cache dtype."""
+        return _INDEXER_QUANT_MODE_BY_DTYPE[dst_dtype]
+
+    @staticmethod
+    def indexer_quantize_query(q, dst_dtype: torch.dtype = torch.int8):
         """Quantize indexer query for lightning_indexer.
         Non-A5: int8 quant with float16 scale."""
-        q_quant, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=torch.int8)
+        q_quant, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=dst_dtype)
         q_scale = q_scale.to(torch.float16)
         return q_quant, q_scale
 
     @staticmethod
-    def indexer_quant_scatter(q, kv, indexer_k_cache, indexer_scale_cache, indexer_full_cache, slot_mapping):
+    def indexer_quant_scatter(
+        q,
+        kv,
+        indexer_k_cache,
+        indexer_scale_cache,
+        indexer_full_cache,
+        slot_mapping,
+        dst_dtype: torch.dtype = torch.int8,
+    ):
         """Quantize q and scatter kv into indexer cache.
         Non-A5: int8 quant + 2x scatter_nd_update_sk for k_cache and scale_cache."""
-        q, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=torch.int8)
-        q_scale = q_scale.to(torch.float16)
+        q, q_scale = BaseDeviceAdaptor.indexer_quantize_query(q, dst_dtype)
 
         kv_out = kv
         kv_scale_out = None
         if kv is not None:
-            kv_out, kv_scale_out = torch_npu.npu_dynamic_quant(kv, dst_type=torch.int8)
+            kv_out, kv_scale_out = torch_npu.npu_dynamic_quant(kv, dst_type=dst_dtype)
             kv_scale_out = kv_scale_out.unsqueeze(-1).to(torch.float16)
             if kv_scale_out.ndim < 4:
                 kv_scale_out = kv_scale_out.unsqueeze(-1)
@@ -879,13 +948,21 @@ class BaseDeviceAdaptor:
         return q, q_scale, kv_out, kv_scale_out
 
     @staticmethod
-    def indexer_quant_scatter_part1(kv, indexer_k_cache, indexer_full_cache, slot_mapping):
+    def indexer_quant_scatter_part1(
+        kv,
+        indexer_k_cache,
+        indexer_full_cache,
+        slot_mapping,
+        indexer_scale_cache=None,
+        dst_dtype: torch.dtype = torch.int8,
+    ):
         """Part1 of multi-stream indexer scatter.
         Non-A5: quantize kv + scatter k_cache.
-        Returns (kv_quant, kv_scale) for use in Part3, or (None, None) if kv is None."""
+        Returns (kv_quant, kv_scale) for use in Part3, or (None, None) if kv is None.
+        ``indexer_scale_cache`` is accepted for a uniform A5 call; Non-A5 writes it in Part3."""
         if kv is None:
             return None, None
-        kv_out, kv_scale = torch_npu.npu_dynamic_quant(kv, dst_type=torch.int8)
+        kv_out, kv_scale = torch_npu.npu_dynamic_quant(kv, dst_type=dst_dtype)
         kv_scale = kv_scale.unsqueeze(-1)
         torch.ops._C_ascend.npu_scatter_nd_update_sk(indexer_k_cache, slot_mapping, kv_out)
         return kv_out, kv_scale
@@ -916,21 +993,9 @@ class BaseDeviceAdaptor:
     # ===== Lightning Indexer Dtype Prep =====
 
     @staticmethod
-    def get_dsa_indexer_quant_mode() -> int:
-        """Non-A5: q/k are int8 with fp16 scales, so lightning indexer runs
-        in INT8 quant mode (QUANT_MODE_INT8 = 2 in
-        csrc/attention/quant_lightning_indexer_v2)."""
-        return 2
-
-    @staticmethod
     def prepare_dsa_indexer_weights(weights):
         """Non-A5: cast indexer weights to float16."""
         return weights.to(torch.float16)
-
-    @staticmethod
-    def prepare_dsa_indexer_query_scale(q_scale):
-        """Non-A5: q_scale already float16, pass through."""
-        return q_scale
 
     @staticmethod
     def prepare_dsa_indexer_key_scale(indexer_scale_cache):
@@ -1780,87 +1845,100 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     # ===== Indexer Quant + Scatter =====
 
     @staticmethod
-    def indexer_quantize_query(q):
-        """Quantize indexer query. A5: fp8 quant, no extra scale conversion."""
-        q_quant, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=torch.float8_e4m3fn)
-        return q_quant, q_scale
+    def get_dsa_lightning_indexer_op():
+        _, quant_li_op = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
+        return quant_li_op
 
     @staticmethod
-    def indexer_quant_scatter(q, kv, indexer_k_cache, indexer_scale_cache, indexer_full_cache, slot_mapping):
-        """Quantize q (fp8) and scatter kv via fused indexer_compress_epilog_v2.
-        On A5, the fused op handles kv quantization, k_cache scatter, and
-        scale_cache scatter internally. q is quantized separately for use
-        by lightning_indexer."""
-        q, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=torch.float8_e4m3fn)
-
-        kv_out = kv
-        kv_scale_out = None
-        if kv is not None:
-            torch.ops._C_ascend.indexer_compress_epilog_v2(
-                indexer_compress_cache=indexer_full_cache.view(torch.uint8),
-                x=kv,
-                slot_mapping=slot_mapping,
-                layout=2,
-            )
-
-        return q, q_scale, kv_out, kv_scale_out
+    def get_dsa_lightning_indexer_metadata(**kwargs):
+        kwargs.pop("device", None)
+        metadata_op, _ = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
+        return metadata_op(**kwargs)
 
     @staticmethod
-    def indexer_quant_scatter_part1(kv, indexer_k_cache, indexer_full_cache, slot_mapping):
+    def get_dsa_lightning_indexer_metadata_buffer_size(device: torch.device) -> int:
+        # Matches CANN quant_lightning_indexer_metadata._calculate_metadata_size:
+        # 8 int32 records per (AIC + AIV) core, rounded up to a 1024-int32 boundary.
+        properties = torch.npu.get_device_properties(device)
+        core_size = 8 * (properties.cube_core_num + properties.vector_core_num)
+        alignment = 1024
+        return max(alignment, ((core_size + alignment - 1) // alignment) * alignment)
+
+    @staticmethod
+    def indexer_quantize_query(q, dst_dtype: torch.dtype = torch.float8_e4m3fn):
+        """Quantize and prepare indexer query for QLI. A5: FP8 by default, packed MXFP4 when dst_dtype is uint8."""
+        if dst_dtype == torch.uint8:
+            q_quant, q_scale = torch_npu.npu_dynamic_mx_quant(q, dst_type=torch_npu.float4_e2m1fn_x2)
+            return q_quant.view(torch.float4_e2m1fn_x2), _pack_mxfp4_scale(q_scale)
+        q_quant, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=dst_dtype)
+        return q_quant, q_scale.float()
+
+    @staticmethod
+    def indexer_quant_scatter(
+        q,
+        kv,
+        indexer_k_cache,
+        indexer_scale_cache,
+        indexer_full_cache,
+        slot_mapping,
+        dst_dtype: torch.dtype = torch.float8_e4m3fn,
+    ):
+        """Quantize q and publish the KV rows into the packed indexer cache."""
+        q, q_scale = A5DeviceAdaptor.indexer_quantize_query(q, dst_dtype)
+        A5DeviceAdaptor.indexer_quant_scatter_part1(
+            kv,
+            indexer_k_cache,
+            indexer_full_cache,
+            slot_mapping,
+            indexer_scale_cache=indexer_scale_cache,
+            dst_dtype=dst_dtype,
+        )
+        return q, q_scale, kv, None
+
+    @staticmethod
+    def indexer_quant_scatter_part1(
+        kv,
+        indexer_k_cache,
+        indexer_full_cache,
+        slot_mapping,
+        indexer_scale_cache=None,
+        dst_dtype: torch.dtype = torch.float8_e4m3fn,
+    ):
         """Part1 of multi-stream indexer scatter.
-        A5: fused indexer_compress_epilog_v2 handles both k_cache and scale_cache.
-        Returns (kv, None) to signal Part3 is a no-op."""
+
+        The packaged writer publishes data and scale together, so Part3 stays a no-op
+        and ``None`` is returned as the KV scale."""
         if kv is None:
             return None, None
-        torch.ops._C_ascend.indexer_compress_epilog_v2(
-            indexer_compress_cache=indexer_full_cache.view(torch.uint8),
-            x=kv,
-            slot_mapping=slot_mapping,
-            layout=2,
-        )
+        _write_index_key(dst_dtype, kv, slot_mapping, indexer_k_cache, indexer_scale_cache)
         return kv, None
 
     @staticmethod
     def dsa_indexer_scatter_scale_part3(kv_scale, indexer_scale_cache, slot_mapping):
-        """Part3 of multi-stream indexer scatter.
-        A5: no-op — fused op in Part1 already handled scale_cache."""
+        """Part3 of multi-stream indexer scatter. A5: the Part1 writer already handled scale."""
         pass
 
     @staticmethod
     def warmup_indexer_quant_scatter(hidden_states, slot_mapping):
-        """Warmup profiling for indexer quant+scatter.
-        A5: fused indexer_compress_epilog_v2 with dummy cache tensor."""
-        dummy_cache_shape = (1, 1, 1, hidden_states.shape[-1])
-        indexer_full_cache_dummy = torch.zeros(dummy_cache_shape, dtype=torch.uint8, device=hidden_states.device)
-        torch.ops._C_ascend.indexer_compress_epilog_v2(
-            indexer_compress_cache=indexer_full_cache_dummy,
-            x=hidden_states,
-            slot_mapping=slot_mapping,
-            layout=2,
+        """Warm up the packaged FP8 indexer cache writer with one dummy cache row."""
+        key = hidden_states.new_zeros((1, 1, 1, hidden_states.shape[-1]), dtype=torch.float8_e4m3fn)
+        scale = hidden_states.new_zeros((1, 1, 1, 1), dtype=torch.float32)
+        A5DeviceAdaptor.indexer_quant_scatter_part1(
+            hidden_states, key, None, torch.full_like(slot_mapping, -1), indexer_scale_cache=scale
         )
 
     # ===== Lightning Indexer Dtype Prep =====
 
     @staticmethod
-    def get_dsa_indexer_quant_mode() -> int:
-        """A5: q/k are fp8_e4m3fn with fp32 scales, so lightning indexer runs
-        in FP8 quant mode (QUANT_MODE_FP8 = 1 in
-        csrc/attention/quant_lightning_indexer_v2)."""
-        return 1
-
-    @staticmethod
     def prepare_dsa_indexer_weights(weights):
-        """A5: cast indexer weights to float32 (fp8 scale format needs float)."""
+        """A5: cast indexer weights to float32."""
         return weights.float()
 
     @staticmethod
-    def prepare_dsa_indexer_query_scale(q_scale):
-        """A5: cast query dequant scale to float32."""
-        return q_scale.float()
-
-    @staticmethod
     def prepare_dsa_indexer_key_scale(indexer_scale_cache):
-        """A5: cast key dequant scale to float32."""
+        """A5: FP32 per-token key scale for FP8, packed (D/64, 2) E8M0 for MXFP4."""
+        if indexer_scale_cache.dtype == torch.uint8:
+            return _pack_mxfp4_scale(indexer_scale_cache)
         return indexer_scale_cache.squeeze(-2).float()
 
     # ===== Q RMS Norm =====
