@@ -1,0 +1,6 @@
+pr: 26794
+entries:
+  - category: bugfix
+    text: Fixed the remote KV block index computation in the layerwise Mooncake transfer path so non-square Decode context-parallel layouts (pcp_size != dcp_size) no longer produce negative block indices that silently swap remote KV blocks.
+  - category: bugfix
+    text: Fixed fine-grained tensor-parallel groups (otp/lmheadtp/emtp/mlptp) to follow the global (ExternalDP, DP, PP, PCP, TP) rank layout, so ranks from different pipeline stages are no longer mixed into one group and PCP>1 or ExternalDP>1 configurations no longer crash during group creation.
