@@ -97,6 +97,8 @@ def configuration():
 
 
 def groups():
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+
     # Full-history group intentionally mixes shared main and resident indexer.
     full, auxiliary = {}, {}
     for layer in range(43):
@@ -111,7 +113,13 @@ def groups():
             full[prefix + ".indexer.k_cache"] = Spec(128, head_size=4)
             auxiliary[prefix + ".indexer.compressor.state_cache"] = Spec(2, tokens_per_state=1, sliding_window=2)
     return [
-        NS(layer_names=list(specs), kv_cache_specs=specs, prefix_cacheable=True, manager_config=NS(params=NS()))
+        NS(
+            layer_names=list(specs),
+            kv_cache_specs=specs,
+            prefix_cacheable=True,
+            manager_config=NS(params=NS()),
+            manager_cls=FullAttentionManager if specs is full else SlidingWindowManager,
+        )
         for specs in (full, auxiliary)
     ]
 

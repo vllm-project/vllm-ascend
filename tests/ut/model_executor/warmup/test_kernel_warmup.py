@@ -320,6 +320,8 @@ def test_v2_initialize_kv_cache_upstream_holds_registry_window():
     registry = make_registry(config)
     runner = V2Runner.__new__(V2Runner)
     runner.jit_warmup_registry = registry
+    runner.vllm_config = SimpleNamespace(kv_transfer_config=None)
+    runner.device = torch.device("cpu")
 
     with patch.object(V2BaseRunner, "initialize_kv_cache") as super_init:
         # init_attn_backend constructs the DSA builder, which registers here.
@@ -329,6 +331,8 @@ def test_v2_initialize_kv_cache_upstream_holds_registry_window():
     assert len(registry) == 1
 
     bare = V2Runner.__new__(V2Runner)  # no jit_warmup_registry attribute
+    bare.vllm_config = SimpleNamespace(kv_transfer_config=None)
+    bare.device = torch.device("cpu")
     with patch.object(V2BaseRunner, "initialize_kv_cache") as super_init:
         bare._initialize_kv_cache_upstream(MagicMock(), None)
     super_init.assert_called_once()

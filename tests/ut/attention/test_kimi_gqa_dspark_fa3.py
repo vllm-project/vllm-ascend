@@ -71,6 +71,9 @@ def test_kimi_gqa_dspark_fa3_routing(monkeypatch, overrides, expected):
         cache_config=SimpleNamespace(cache_dtype="int8"),
         quant_config=SimpleNamespace(enable_c8_quant=True),
     )
+    if options["kv_cache_dtype"] == "int8":
+        config.cache_config.cache_dtype = "auto"
+        monkeypatch.setattr("vllm.config.get_current_vllm_config", lambda: config)
     profile = get_hardware_profile(options["device"])
     if not options["has_spec"]:
         config.speculative_config = None

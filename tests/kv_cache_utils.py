@@ -6,6 +6,7 @@ from copy import copy
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import torch
 from vllm.config import get_current_vllm_config, get_layers_from_vllm_config
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.kv_cache_interface import MambaSpec
@@ -174,3 +175,24 @@ def create_kv_cache_runtime_views(config, backing, groups, kernel_block_sizes, s
         shared_layers=shared,
         allocate=lambda size: backing[:size],
     )
+
+
+def split_mamba_states(spec, page):
+    """Use the state unpacker provided by the installed Core version."""
+    if hasattr(spec, "split_states"):
+        return spec.split_states(page)
+    from vllm.model_executor.layers.mamba.abstract import MambaBase
+
+    layer = SimpleNamespace(
+        get_state_shape=lambda: spec.shapes, get_state_dtype=lambda: spec.dtypes, state_alignment=spec.state_alignment
+    )
+    MambaBase.bind_kv_cache(layer, page)
+    return layer.kv_cache
+
+
+def cache_backing(caches, first_view):
+    """Return the single backing tensor, including on v0.35's plain dict path."""
+    if hasattr(caches, "memory"):
+        return caches.memory.base_tensors[0]
+    storage = first_view.untyped_storage()
+    return torch.empty(0, device=first_view.device, dtype=torch.int8).set_(storage)

@@ -50,6 +50,7 @@ from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
+from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
     from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import SWAGroup
@@ -63,6 +64,30 @@ def adapt_kv_cache_layer_configs(
     vllm_config: VllmConfig, configs: dict[str, KVCacheLayerConfig]
 ) -> dict[str, KVCacheLayerConfig]:
     """Attach Ascend storage layouts to Core's collected and customized layer configs."""
+    if vllm_version_is("0.35.0"):
+        from vllm.model_executor.layers.attention.attention import Attention
+        from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+        from vllm.v1.worker.utils import customize_layer_config
+
+        for name, config in configs.items():
+            spec = config.spec
+            if not config.is_draft or not issubclass(config.manager_cls, SlidingWindowManager):
+                continue
+            layer = vllm_config.compilation_config.static_forward_context.get(name)
+            if (
+                not isinstance(layer, Attention)
+                or spec.page_size_padded is None
+                or spec.page_size_padded >= spec.real_page_size_bytes
+            ):
+                continue
+            # v0.35 can propagate the target's undersized padding to a sliding draft.
+            draft_config = copy(vllm_config)
+            draft_config.cache_config = copy(vllm_config.cache_config)
+            draft_config.cache_config.skip_page_size_padded = None
+            draft = layer.get_kv_cache_config(draft_config)
+            assert draft is not None
+            draft = customize_layer_config(layer.get_attn_backend(), draft, name)
+            configs[name] = replace(draft, is_draft=True, spec=replace(draft.spec, dcp_sharded=spec.dcp_sharded))
     if getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None:
         from vllm_ascend.hisparse.binding import resolve_ascend_hisparse_specs
 
