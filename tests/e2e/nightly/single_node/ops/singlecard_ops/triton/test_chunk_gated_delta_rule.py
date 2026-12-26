@@ -171,6 +171,7 @@ def test_fla_chunk_kernels_batched_decay_and_optional_guards():
     # 4. wy_fast (batched multi-chunk tail T=100 + GQA H=4, Hg=2 + varlen)
     Hg, H4, BT = 2, 4, 64
     k_wy = torch.ones((B, T2, Hg, K), dtype=torch.float32, device="npu")
+    k_wy[:, :, 1, :] = 3.0
     v_wy = torch.ones((B, T2, H4, V), dtype=torch.float32, device="npu")
     A_wy = torch.zeros((B, T2, H4, BT), dtype=torch.float32, device="npu")
     for t_idx in range(T2):
@@ -184,6 +185,7 @@ def test_fla_chunk_kernels_batched_decay_and_optional_guards():
     expected_u[1, :, 2, :] = 2.0
     expected_w = torch.ones((B, T2, H4, K), dtype=torch.float32)
     expected_w[1, :, 2, :] = 2.0 * ref_decay
+    expected_w[:, :, 2:, :] *= 3.0
     torch.testing.assert_close(u_out.cpu(), expected_u, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(w_out.cpu(), expected_w, rtol=1e-4, atol=1e-4)
 
