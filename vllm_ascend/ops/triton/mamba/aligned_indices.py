@@ -3,13 +3,8 @@
 
 """Gather each Mamba group's physical state indices into its persistent output."""
 
-from typing import TYPE_CHECKING
-
 import torch
 from vllm.triton_utils import tl, triton
-
-if TYPE_CHECKING:
-    from vllm.v1.worker.mamba_utils import MambaSpecDecodeGPUContext
 
 
 @triton.jit(do_not_specialize=["num_reqs"])
@@ -41,42 +36,53 @@ def _aligned_indices_kernel(
             tl.store(destination + slot, value)
 
 
-def compute_aligned_state_indices(
-    self: "MambaSpecDecodeGPUContext", seq_lens: torch.Tensor, num_reqs: int
-) -> torch.Tensor:
-    """Gather the live rows of every group's state IDs into the context's output."""
-    assert self.is_initialized and self.aligned_state_indices is not None
-    output = self.aligned_state_indices
-    # Newer contexts keep batch-ordered gather pointers separate from state-copy pointers.
-    table_ptrs = getattr(self, "aligned_index_block_table_ptrs", self.block_table_ptrs)
-    table_stride = self.block_table_stride_req
-    cache_block_size = self.block_size
+def launch_get_aligned_state_indices_multi_group_kernel(
+    block_table_ptrs_ptr: torch.Tensor,
+    seq_lens_ptr: torch.Tensor,
+    state_indices_ptr: torch.Tensor,
+    block_table_stride_req: int,
+    seq_lens_stride: int,
+    state_indices_stride_0: int,
+    state_indices_stride_1: int,
+    state_indices_stride_2: int,
+    num_requests: int,
+    CACHE_BLOCK_SIZE: int,
+    NUM_GROUPS: int,
+    BLOCK_GROUPS: int,
+    NUM_STATE_SLOTS: int,
+    BLOCK_STATE_SLOTS: int,
+    BLOCK_ROWS: int,
+    **launch_options,
+) -> None:
+    """Launch the Ascend gather with one program per (request, group)."""
+    output = state_indices_ptr
+    table_ptrs = block_table_ptrs_ptr
     assert output.ndim == 3 and output.dtype == torch.int32 and output.is_contiguous()
     num_groups, max_reqs, state_slots = output.shape
-    assert num_groups > 0 and state_slots > 0 and cache_block_size > 0
-    assert 0 <= num_reqs <= min(max_reqs, seq_lens.shape[0])
-    assert state_slots <= table_stride
-    assert seq_lens.ndim == 1 and seq_lens.dtype in (torch.int32, torch.int64)
+    assert num_groups == NUM_GROUPS
+    assert num_groups > 0 and state_slots > 0 and CACHE_BLOCK_SIZE > 0
+    assert 0 <= num_requests <= min(max_reqs, seq_lens_ptr.shape[0])
+    assert state_slots <= block_table_stride_req
+    assert seq_lens_ptr.ndim == 1 and seq_lens_ptr.dtype in (torch.int32, torch.int64)
     assert (
         table_ptrs.ndim == 1
         and table_ptrs.shape[0] == num_groups
         and table_ptrs.dtype == torch.int64
         and table_ptrs.is_contiguous()
     )
-    assert table_ptrs.device == seq_lens.device == output.device
-    if num_reqs == 0:
-        return output[:, :0]
-    _aligned_indices_kernel[(num_reqs, num_groups)](
+    assert table_ptrs.device == seq_lens_ptr.device == output.device
+    if num_requests == 0:
+        return
+    _aligned_indices_kernel[(num_requests, num_groups)](
         table_ptrs,
-        seq_lens,
+        seq_lens_ptr,
         output,
-        table_stride,
-        seq_lens.stride(0),
-        num_reqs,
+        block_table_stride_req,
+        seq_lens_stride,
+        num_requests,
         MAX_REQS=max_reqs,
         STATE_SLOTS=state_slots,
-        CACHE_BLOCK_SIZE=cache_block_size,
+        CACHE_BLOCK_SIZE=CACHE_BLOCK_SIZE,
         multibuffer=False,
         unit_flag=False,
     )
-    return output[:, :num_reqs]

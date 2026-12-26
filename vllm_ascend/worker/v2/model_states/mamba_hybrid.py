@@ -143,6 +143,8 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         self._layerwise_mamba_copy: _LayerwiseMambaCopyState | None = None
         self._layer_state_ranges: dict[str, tuple[int, int]] | None = None
         self._pending_bulk_copy: tuple[MambaSpecDecodeGPUContext, int, torch.Tensor] | None = None
+        self._mamba_persistent_block_tables: list[torch.Tensor] | None = None
+        self._mamba_input_block_tables: list[torch.Tensor] | None = None
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig, block_tables: BlockTables) -> None:
         if kv_cache_config.hisparse_host_num_blocks is not None:
@@ -152,6 +154,13 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                 if isinstance(layer.kv_cache, torch.Tensor):
                     layer.bind_kv_cache(layer.kv_cache)
         super().initialize_kv_cache(kv_cache_config, block_tables)
+        if self._mamba_ctx is not None:
+            mamba_group_ids = self._mamba_ctx.mamba_group_ids
+            # Keep both tables for lazy context creation in _ensure_align_ctx:
+            # state copies read persistent request-slot tables while aligned
+            # state indices read the batch-ordered input tables.
+            self._mamba_persistent_block_tables = [block_tables.block_tables[gid].gpu for gid in mamba_group_ids]
+            self._mamba_input_block_tables = [block_tables.input_block_tables[gid] for gid in mamba_group_ids]
 
     def _get_aligned_state_index_views(self, indices: torch.Tensor) -> tuple[torch.Tensor, ...]:
         # The gather refreshes values in fixed storage. Reuse only row views;
@@ -314,11 +323,17 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             )
         ctx = self._mamba_ctx
         if not ctx.is_initialized:
+            persistent_tables = self._mamba_persistent_block_tables
+            input_tables = self._mamba_input_block_tables
+            if persistent_tables is None or input_tables is None:
+                persistent_tables = [block_tables[gid] for gid in mamba_group_ids]
+                input_tables = list(persistent_tables)
             ctx.initialize_from_forward_context(
                 kv_cache_config,
                 self.vllm_config.compilation_config.static_forward_context,
                 self._mamba_state_copy_funcs,
-                [block_tables[gid] for gid in mamba_group_ids],
+                persistent_tables,
+                input_tables,
             )
         return ctx
 
