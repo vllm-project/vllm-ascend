@@ -366,21 +366,31 @@ def test_cross_layer_collects_on_primary_slots(mobile):
         counts = replicas.return_value.rebalance.call_args.args[0].sum(dim=0)
         assert counts.tolist() == [[4, 8, 0, 0], [4, 8, 0, 0]]
 
-        # A missing target must never cause another model's histogram to be used.
+        # A missing target must not consume the load or use a different model's histogram.
         key = next(iter(ctrl.state.model_states))
         sample = SimpleNamespace(values=counts.unsqueeze(0), sample_counts=None)
         other = SimpleNamespace(values=torch.zeros_like(sample.values))
         replicas.return_value.rebalance.reset_mock()
-        with (
-            patch.object(ctrl.state, "_has_global_fresh_recorded_load", return_value=True),
-            patch.object(
-                ctrl.state, "collect_global_load_stats", side_effect=[{"other": other}, {"other": other, key: sample}]
-            ),
+        ctrl.state._has_fresh_recorded_load = True
+        with patch.object(
+            ctrl.state, "collect_global_load_stats", side_effect=[{"other": other}, {"other": other, key: sample}]
         ):
             ctrl.state.rearrange()
             replicas.return_value.rebalance.assert_not_called()
+            assert ctrl.state._has_fresh_recorded_load
+            # Retry without recording new load. A valid no-op consumes the sample.
             ctrl.state.rearrange()
             replicas.return_value.rebalance.assert_called_once_with(sample.values, sample.sample_counts)
+            assert not ctrl.state._has_fresh_recorded_load
+
+        # No eligible steps in the window. Wait for fresh load instead of polling an empty window.
+        ctrl.state._has_fresh_recorded_load = True
+        with patch.object(ctrl.state, "collect_global_load_stats", return_value=None) as collect:
+            ctrl.state.rearrange()
+            assert not ctrl.state._has_fresh_recorded_load
+            ctrl.state.rearrange()
+            collect.assert_called_once_with()
+        ctrl.state._has_fresh_recorded_load = True
         replicas.return_value.pending = object()
         replicas.return_value.poll.return_value = False
         ctrl.step(is_dummy=True, is_profile=True)

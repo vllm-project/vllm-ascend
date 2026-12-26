@@ -102,11 +102,17 @@ class CrossLayerEplbState(AscendEplbState):
     ) -> torch.Tensor | None:
         if self._suspended or self._online is None or is_profile or rank_mapping is not None:
             return None
-        if self._online.pending is None and self._has_global_fresh_recorded_load():
-            stats = self.collect_global_load_stats()
-            sample = stats.get(self._target_key) if stats is not None else None
-            if sample is not None:
-                self._online.rebalance(sample.values, sample.sample_counts)
-                self._discard_samples_from_old_mapping()
-            self._has_fresh_recorded_load = False
+        if self._online.pending is not None or not self._has_global_fresh_recorded_load():
+            return None
+
+        stats = self.collect_global_load_stats()
+        if stats is not None:
+            sample = stats.get(self._target_key)
+            if sample is None:
+                # A missing target is unexpected. Allow a retry at the next interval.
+                return None
+            self._online.rebalance(sample.values, sample.sample_counts)
+            self._discard_samples_from_old_mapping()
+        # An empty window or a valid evaluation with no moves still consumes freshness.
+        self._has_fresh_recorded_load = False
         return None
