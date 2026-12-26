@@ -48,6 +48,8 @@ variants:
         docker_serve_command: vllm serve
         docker_shm_size: 512g
 meta:
+  supported_variants:
+    ascend_910c: [ascend_bf16]
   hardware:
     ascend_910c: verified
 strategy_hardware:

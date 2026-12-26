@@ -5,6 +5,7 @@ meta:
     ascend_950pr_8x: [default]
     ascend_910b: [ascend_w8a8c8, bf16]
     ascend_910c: [ascend_w8a8c8, bf16]
+    ascend_950dt: [default, bf16, ascend_w8a8c8_mxfp8, ascend_w4a4c8_mxfp4]
   hardware:
     ascend_950pr_8x: supported
     ascend_910b: supported

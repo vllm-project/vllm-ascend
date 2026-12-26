@@ -1,5 +1,8 @@
 meta:
   date_updated: '2026-12-01'
+  supported_variants:
+    ascend_910b: [default]
+    ascend_910c: [default]
   hardware:
     ascend_910b: supported
     ascend_910c: verified

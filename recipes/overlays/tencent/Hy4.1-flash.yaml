@@ -4,6 +4,8 @@ meta:
     ascend_950dt: supported
   default_variant:
     ascend_950dt: ascend_w4a4_w4a8_950dt
+  supported_variants:
+    ascend_950dt: [ascend_w4a4_w4a8_950dt]
 
 strategy_hardware:
   single_node_tp:

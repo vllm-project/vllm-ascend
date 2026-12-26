@@ -12,6 +12,10 @@ meta:
     ascend_910b: ascend_w4a8
     ascend_910c: ascend_w4a8c8
     ascend_950dt: ascend_a5_w4a8c8_mxfp
+  supported_variants:
+    ascend_910b: [fp8, bf16, ascend_w4a8]
+    ascend_910c: [fp8, bf16, ascend_w4a8c8]
+    ascend_950dt: [fp8, bf16, ascend_a5_w4a8c8_mxfp]
 
 strategy_hardware:
   single_node_tp:
