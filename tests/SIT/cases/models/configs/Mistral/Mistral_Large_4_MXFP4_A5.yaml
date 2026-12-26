@@ -1,0 +1,65 @@
+test_cases:
+  - name: Mistral-Large-4-MXFP4-A5
+    model: /root/.cache/modelscope/hub/models/Eco-Tech/Mistral-Large-4-1T-A52B-W4A4C8
+    envs:
+      SERVER_PORT: "DEFAULT_PORT"
+      VLLM_USE_V2_MODEL_RUNNER: "1"
+      HCCL_OP_EXPANSION_MODE: "AIV"
+      PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+    server_cmd:
+      - "--port"
+      - "$SERVER_PORT"
+      - "--tensor-parallel-size"
+      - "8"
+      - "--enable-expert-parallel"
+      - "--tokenizer-mode"
+      - "mistral"
+      - "--trust-remote-code"
+      - "--seed"
+      - "1024"
+      - "--quantization"
+      - "ascend"
+      - "--config-format"
+      - "mistral"
+      - "--safetensors-load-strategy"
+      - "lazy"
+      - "--max-model-len"
+      - "134096"
+      - "--max-num-batched-tokens"
+      - "4096"
+      - "--max-num-seqs"
+      - "8"
+      - "--gpu-memory-utilization"
+      - "0.92"
+      - "--generation-config"
+      - "vllm"
+      - "--attention-config"
+      - '{"indexer_kv_dtype":"fp8"}'
+      - "--compilation-config"
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      - "--speculative-config"
+      - '{"method":"dspark","num_speculative_tokens":3,"enforce_eager":false}'
+      - "--additional-config"
+      - '{"enable_flashcomm1":false,"enable_shared_expert_dp":false,"multistream_overlap_shared_expert":true}'
+    benchmarks:
+      acc_aime2026:
+        case_type: accuracy
+        dataset_path: /root/.cache/modelscope/hub/datasets/vllm-ascend/aime2026
+        request_conf: vllm_api_general_chat
+        dataset_conf: aime2026/aime2026_gen_0_shot_chat_prompt
+        max_out_len: 130000
+        batch_size: 8
+        temperature: 1.0
+        top_p: 0.95
+        ignore_eos: false
+      perf_gsm8k:
+        case_type: performance
+        dataset_path: vllm-ascend/GSM8K-in3500-bs2800
+        request_conf: vllm_api_stream_chat
+        dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+        num_prompts: 32
+        max_out_len: 128
+        batch_size: 8
+        request_rate: 0
+        temperature: 0
+        ignore_eos: true
