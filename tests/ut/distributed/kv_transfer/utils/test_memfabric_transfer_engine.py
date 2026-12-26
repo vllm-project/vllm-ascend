@@ -194,3 +194,27 @@ def test_memfabric_transfer_protocol_rejects_unknown_value():
 
     with pytest.raises(ValueError, match="Invalid MemFabric transfer_protocol"):
         manager.configure(role=MEMFABRIC_ROLE_DECODE, device_id=0, transfer_protocol="rocev2")
+
+
+def test_memfabric_register_buffer_rolls_back_on_partial_failure():
+    raw_engine = MagicMock()
+    raw_engine.get_rpc_port.return_value = 23456
+    raw_engine.initialize.return_value = 0
+    raw_engine.register_memory.side_effect = [0, 0, -1]
+    raw_engine.unregister_memory.return_value = 0
+    manager = GlobalMemfabricTE()
+    manager.configure(role=MEMFABRIC_ROLE_PREFILL, device_id=0)
+
+    with patch.dict(sys.modules, {"memfabric_hybrid": _fake_memfabric(raw_engine)}):
+        manager.get_transfer_engine("127.0.0.1")
+
+    with pytest.raises(RuntimeError, match="registration failed"):
+        manager.register_buffer([0x1000, 0x2000, 0x3000], [64, 64, 64])
+
+    assert raw_engine.unregister_memory.call_args_list == [call(0x2000), call(0x1000)]
+    assert not manager._is_buffer_registered
+
+    # A subsequent retry should be able to register cleanly.
+    raw_engine.register_memory.side_effect = [0, 0, 0]
+    manager.register_buffer([0x1000, 0x2000, 0x3000], [64, 64, 64])
+    assert manager._is_buffer_registered
