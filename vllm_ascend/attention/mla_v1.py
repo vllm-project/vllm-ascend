@@ -30,7 +30,6 @@ from vllm.v1.attention.backends.utils import PAD_SLOT_ID  # type: ignore
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode, MLAAttentionSpec
-from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.workspace import current_workspace_manager
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -61,7 +60,6 @@ from vllm_ascend.attention.utils import (
     MLA_FLASH_SUPPORTED_Q_HEADS,
     MLAPO_MAX_SUPPORTED_TOKENS,
     AscendCommonAttentionMetadata,
-    KVCacheRuntimeShapes,
     PreprocessType,
     apply_prefill_as_decode_mask,
     ascend_chunked_prefill_workspace_size,
@@ -168,11 +166,10 @@ class AscendMLABackend(KVCacheViewMixin, AttentionBackend):
         return spec.contiguous_cache_components
 
     @classmethod
-    def bind_kv_cache(cls, layer, page, spec, config=None, *, size=None):
-        """MLA kernels consume physical [B, N, H, C] views in storage dtype elements."""
-        if spec.mla_cache_layout is None:
+    def bind_kv_cache(cls, layer, page, spec, config=None):
+        if isinstance(spec, AscendMLAAttentionSpec) and spec.mla_cache_layout is None:
             raise ValueError("MLA runtime views require an explicit mla_cache_layout.")
-        super().bind_kv_cache(layer, page, spec, config=config, size=size)
+        super().bind_kv_cache(layer, page, spec, config)
 
     @staticmethod
     def get_impl_cls() -> type["MLAAttentionImpl"]:

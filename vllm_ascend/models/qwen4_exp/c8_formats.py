@@ -28,12 +28,25 @@ import torch
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.attention.kv_cache_interface import AscendCacheComponents
+from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec
+from vllm_ascend.attention.kv_cache_interface import (
+    AscendCacheComponents,
+    create_cache_component_views,
+    create_contiguous_cache_component_views,
+)
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightFormat, get_current_hardware_profile
 from vllm_ascend.ops.gbsa import GBSAQuantMode
-from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE, MX_GROUP_SIZE, MXFP4_VALUES_PER_BYTE
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
+    GBSA_PAGE_SIZE,
+    INDEXER_HEAD_DIM,
+    INDEXER_MXFP4_KEY_BYTES,
+    INDEXER_MXFP4_SCALE_BYTES,
+    MX_GROUP_SIZE,
+    MX_SCALE_PACK_SIZE,
+    MXFP4_VALUES_PER_BYTE,
+)
 
-from .qsa_quantization import modelslim_layer_recipe
+from .qsa_quantization import INDEXER_MXFP4_PACKET_BYTES, modelslim_layer_recipe
 
 INT8_C8_SCALE_BYTES: Final = 4
 INT8_C8_QUANT_MAX: Final = 127
@@ -104,6 +117,75 @@ def _qsa_view_shape(
 
 
 @dataclass(frozen=True)
+class QSAPageSpec:
+    """GBSA stores a complete K/V pair in each 128-token kernel page."""
+
+    spec: AttentionSpec
+
+    def split(self, pages: torch.Tensor, block_size: int, layout: KVCacheLayout) -> tuple[torch.Tensor, ...]:
+        spec = self.spec
+        if spec.head_size != spec.head_size_v:
+            raise ValueError("QSA page-major K/V slots require symmetric head sizes")
+        if isinstance(spec, (QSAMXSpec, QSAInt8C8Spec)):
+            return spec.split(pages, block_size, layout=layout)
+        if block_size != GBSA_PAGE_SIZE or spec.block_size % block_size:
+            raise ValueError("QSA manager blocks must split into 128-token kernel pages")
+        blocks = pages.shape[0] * (spec.block_size // block_size)
+        shape = _qsa_view_shape(blocks, spec.num_kv_heads, block_size, spec.head_size, layout)
+        if spec.page_size_bytes != 2 * spec.block_size * spec.num_kv_heads * spec.head_size * spec.dtype.itemsize:
+            raise ValueError("QSA manager pages must contain contiguous kernel K/V pairs")
+        return create_cache_component_views(pages, (shape, shape), (spec.dtype, spec.dtype))
+
+
+@dataclass(frozen=True)
+class QSAIndexerSpec:
+    """Raw key rings and compressed indexer packets always use token-major order."""
+
+    spec: AttentionSpec
+
+    def split(self, pages: torch.Tensor, kernel_block_size: int, *, contiguous: bool) -> tuple[torch.Tensor, ...]:
+        spec = self.spec
+        if isinstance(spec, CircularBufferSpec):
+            # A request owns one full raw ring, independent of GBSA's pages.
+            block_size = spec.block_size
+        else:
+            block_size = kernel_block_size
+        if block_size <= 0 or spec.block_size % block_size or block_size % spec.tokens_per_state:
+            raise ValueError("QSA indexer block size must divide the manager block and align to compression")
+        runtime_blocks = pages.shape[0] * (spec.block_size // block_size)
+        num_states = spec.get_num_kernel_states(block_size)
+        if not isinstance(spec, CircularBufferSpec) and spec.dtype == torch.uint8:
+            if spec.num_kv_heads != 1:
+                raise ValueError("Quantized QSA indexer requires a single key head")
+            if spec.head_size == INDEXER_MXFP4_PACKET_BYTES:
+                shapes = (
+                    (runtime_blocks, num_states, 1, INDEXER_MXFP4_KEY_BYTES),
+                    (
+                        runtime_blocks,
+                        num_states,
+                        1,
+                        INDEXER_MXFP4_SCALE_BYTES // MX_SCALE_PACK_SIZE,
+                        MX_SCALE_PACK_SIZE,
+                    ),
+                )
+                dtypes = (torch.uint8, torch.float8_e8m0fnu)
+            elif spec.head_size == INDEXER_HEAD_DIM + torch.float32.itemsize:
+                shapes = ((runtime_blocks, num_states, 1, INDEXER_HEAD_DIM), (runtime_blocks, num_states, 1, 1))
+                dtypes = (torch.float8_e4m3fn, torch.float32)
+            else:
+                raise ValueError(f"Unsupported quantized QSA indexer packet width {spec.head_size}")
+        else:
+            # Indexer caches (raw_key_cache / compressed_key_cache) are single-head
+            # and downstream indexer kernels always consume [B, N, H, D] views even
+            # when main QSA negotiates HND (LBHNC / BLHNC).
+            shapes = ((runtime_blocks, num_states, spec.num_kv_heads, spec.head_size),)
+            dtypes = (spec.dtype,)
+        if contiguous and len(shapes) > 1:
+            return create_contiguous_cache_component_views(pages, shapes, dtypes, pages.nbytes)
+        return create_cache_component_views(pages, shapes, dtypes)
+
+
+@dataclass(frozen=True)
 class QSAMXSpec(AttentionSpec, AscendCacheComponents):
     """QSA payload with logical head dimensions and separate E8M0 scale pages."""
 
@@ -126,7 +208,9 @@ class QSAMXSpec(AttentionSpec, AscendCacheComponents):
             raise ValueError("QSA manager blocks must split into 128-token kernel pages")
         num_blocks, pitch = self._resolve_raw_blocks(raw, page_stride, min_blocks)
         runtime_blocks = num_blocks * (self.block_size // block_size)
-        kv_shape = _qsa_view_shape(runtime_blocks, self.num_kv_heads, block_size, self.head_size // self.values_per_byte, layout)
+        kv_shape = _qsa_view_shape(
+            runtime_blocks, self.num_kv_heads, block_size, self.head_size // self.values_per_byte, layout
+        )
         shapes = (
             kv_shape,
             kv_shape,

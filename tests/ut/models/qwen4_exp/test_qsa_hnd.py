@@ -84,12 +84,10 @@ def test_unified_qsa_runtime_views_respect_kv_layout(layout_name: str, expected_
     assert value.stride(0) == expected_page_stride
     assert value.data_ptr() - key.data_ptr() == page_bytes
     assert AscendQSABackend.supported_kv_cache_layouts() == (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
-    from tests.kv_cache_utils import bind_kv_cache_views
-
-    bad_page = torch.empty(num_blocks, main_spec.num_states, 2, main_spec.head_size, dtype=main_spec.dtype)
+    page = backing.view(dtype).view(num_blocks, heads, main_spec.num_states, -1)
     for unsupported in (KVCacheLayout.BLNHC, KVCacheLayout.BLHNC):
         with pytest.raises(ValueError, match="does not support KV cache layout"):
-            bind_kv_cache_views(AscendQSABackend, main_spec, bad_page, layout=unsupported)
+            cache_storage.bind_cache(AscendQSABackend, main_spec, page, layout=unsupported)
 
 
 @pytest.mark.parametrize(

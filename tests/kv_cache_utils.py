@@ -18,6 +18,15 @@ from vllm_ascend.distributed.kv_transfer.utils import utils as transfer_utils
 from vllm_ascend.worker.v2 import attn_metadata as metadata_ops
 
 
+def bind_cache(backend, spec, page, *, layout=None):
+    """Exercise the production binding on a layer using Core's default storage."""
+    layer = SimpleNamespace(kv_cache=page)
+    layer.bind_kv_cache = AttentionLayerBase.bind_kv_cache.__get__(layer)
+    config = SimpleNamespace(kv_cache_layout=layout) if layout is not None else None
+    backend.bind_kv_cache(layer, page, spec, config)
+    return layer.kv_cache
+
+
 def get_kv_cache_layer_configs(config):
     """Run Core collection against the lightweight layer doubles used by CPU fixtures."""
     layers = get_layers_from_vllm_config(config, AttentionLayerBase)
@@ -132,17 +141,3 @@ def create_kv_cache_runtime_views(config, backing, groups, kernel_block_sizes, s
         shared_layers=shared,
         allocate=lambda size: backing[:size],
     )
-
-
-def bind_kv_cache_views(backend, spec, page, *, layout=None, config=None, size=None):
-    """Bind a Core page through backend.bind_kv_cache and return the bound views."""
-    from types import SimpleNamespace
-
-    holder = SimpleNamespace(layer_name="layer.0", kv_cache=page)
-    holder.bind_kv_cache = lambda value: setattr(holder, "kv_cache", value)
-    if config is None and layout is not None:
-        config = SimpleNamespace(kv_cache_layout=layout, kv_cache_groups=[])
-    elif config is not None and layout is not None and not hasattr(config, "kv_cache_layout"):
-        config = SimpleNamespace(**vars(config), kv_cache_layout=layout)
-    backend.bind_kv_cache(holder, page, spec, config=config, size=size)
-    return holder.kv_cache

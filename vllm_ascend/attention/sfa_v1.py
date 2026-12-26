@@ -473,9 +473,9 @@ class AscendSFABackend(SFACacheBackendMixin, AttentionBackend):
     accept_output_buffer: bool = True
 
     @classmethod
-    def bind_kv_cache(cls, layer, page, spec, config=None, *, size=None):
+    def bind_kv_cache(cls, layer, page, spec, config=None):
         """Colocated offload keeps Core's device pages and adds pinned host mirrors."""
-        super().bind_kv_cache(layer, page, spec, config=config, size=size)
+        super().bind_kv_cache(layer, page, spec, config)
         if not getattr(spec, "store_on_host", False):
             return
         device_views = layer.kv_cache

@@ -15,9 +15,7 @@ from vllm.config.cache import CacheDType
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionBackend, CacheOnlyAttentionImpl
 from vllm.triton_utils import HAS_TRITON
-from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
-from vllm.v1.kv_cache_interface import compute_layer_kv_cache_shape_bytes
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.kv_cache_interface import KVCacheViewMixin
@@ -182,20 +180,6 @@ class FlashAttentionBackend(KVCacheViewMixin, CacheOnlyAttentionBackend):
     @staticmethod
     def get_impl_cls():
         return FlashAttentionImpl
-
-    @classmethod
-    def bind_kv_cache(cls, layer, page, spec, config=None, *, size=None):
-        layer_name = getattr(layer, "layer_name", None) or getattr(layer, "prefix", None)
-        _, num_blocks, kernel_block_size, planes = cls._resolve_page_grid(
-            spec, page, config=config, size=size, name=layer_name, cls=cls
-        )
-        blocks, heads, tokens, content_bytes = compute_layer_kv_cache_shape_bytes(spec, num_blocks, kernel_block_size)
-        dtype = spec.dtype
-        shapes = ((blocks, heads, tokens, content_bytes // get_dtype_size(dtype)),)
-        dtypes = (dtype,)
-        layer.bind_kv_cache(
-            cls._slice_view_from_page(spec, page, shapes, dtypes, blocks=num_blocks, planes=planes, config=config)
-        )
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:

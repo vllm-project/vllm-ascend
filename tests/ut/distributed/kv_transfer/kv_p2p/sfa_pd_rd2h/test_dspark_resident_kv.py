@@ -11,6 +11,7 @@ from vllm.config import CUDAGraphMode, KVTransferConfig
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheTensor
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
+from tests.kv_cache_utils import bind_cache
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention import sfa_v1
 from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
@@ -502,7 +503,7 @@ def test_hot_cache_rows_follow_request_slots_not_query_width(monkeypatch, width,
 
 def test_sfa_backend_adds_host_mirrors_only_for_offloaded_layers(monkeypatch):
     spec = replace(_mla_spec(), kv_lora_rank=512, qk_rope_head_dim=64)
-    page = torch.zeros(3, spec.page_size_bytes, dtype=torch.int8)
+    page = torch.zeros(3, 1, spec.num_states, spec.head_size, dtype=spec.dtype)
     monkeypatch.setattr(sfa_v1, "get_tp_group", lambda: SimpleNamespace(rank_in_group=0))
     monkeypatch.setattr(sfa_v1, "get_current_vllm_config", lambda: None)
     monkeypatch.setattr(sfa_v1, "get_ascend_config", lambda: SimpleNamespace(sparse_kv_offload_config=None))
@@ -512,18 +513,8 @@ def test_sfa_backend_adds_host_mirrors_only_for_offloaded_layers(monkeypatch):
         lambda sizes, alignment: [torch.empty(size, dtype=torch.int8) for size in sizes],
     )
     monkeypatch.setattr(sfa_v1, "allocate_kv_offload_topk_buffer_pair", lambda *_: (None, None))
-    from tests.kv_cache_utils import bind_kv_cache_views
-
-    target = bind_kv_cache_views(
-        sfa_v1.AscendSFABackend, spec, page, config=SimpleNamespace(num_blocks=3, kv_cache_groups=[]), size=128
-    )
-    draft = bind_kv_cache_views(
-        sfa_v1.AscendSFABackend,
-        replace(spec, store_on_host=False),
-        page.clone(),
-        config=SimpleNamespace(num_blocks=3, kv_cache_groups=[]),
-        size=128,
-    )
+    target = bind_cache(sfa_v1.AscendSFABackend, spec, page)
+    draft = bind_cache(sfa_v1.AscendSFABackend, replace(spec, store_on_host=False), page.clone())
     assert len(target) == 6 and len(draft) == 2
     for device, host, private in zip(target[:2], target[2:4], draft, strict=True):
         assert device.shape == host.shape == private.shape

@@ -2190,11 +2190,6 @@ class _DeepseekV41RoleBackend(DeepseekV41CacheBackend):
 class DeepseekV41StateBackend(_DeepseekV41RoleBackend):
     metadata_role = "State"
 
-    @classmethod
-    def bind_kv_cache(cls, layer, page, spec, config=None, *, size=None):
-        # The C2 compressor squeezes the head axis of [blocks, rows, heads, width].
-        AscendDSABackend.bind_kv_cache(layer, page, spec, config=config, size=size)
-
 
 class DeepseekV41SWABackend(_DeepseekV41RoleBackend):
     metadata_role = "SWA"

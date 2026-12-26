@@ -57,39 +57,43 @@ class AscendGQASpec(kvi.AttentionSpec, kvi.MultiComponentSpec):
             for name, dim in (("k", self.head_size), ("v", self.head_size_v))
         }
 
+    def split_kv(self, page: torch.Tensor, layout: KVCacheLayout) -> tuple[torch.Tensor, ...]:
+        """Core splits byte pages in BHNC order, including padded and shared slots."""
+        parts = self.split(page.view(torch.uint8))
+        head_major = layout in (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC)
+        return tuple((part if head_major else part.transpose(1, 2)).view(self.dtype) for part in parts.values())
 
-def _split_contiguous_gqa_planes(
-    pages: torch.Tensor,
-    spec: AscendGQASpec,
-    layout: KVCacheLayout,
-    num_blocks: int,
-    kernel_block_size: int,
-) -> tuple[torch.Tensor, ...]:
-    """Slice a contiguous component-major GQA buffer directly from spec.components."""
-    if kernel_block_size <= 0 or spec.block_size % kernel_block_size:
-        raise ValueError("Attention kernel block size must divide the manager block size.")
-    runtime_blocks = num_blocks * (spec.block_size // kernel_block_size)
-    if layout in (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC):
-
-        def _shape(comp: KVCacheSpec) -> tuple[int, ...]:
-            return (runtime_blocks, comp.num_kv_heads, kernel_block_size, comp.head_size)
-    elif layout in (KVCacheLayout.LBNHC, KVCacheLayout.BLNHC):
-
-        def _shape(comp: KVCacheSpec) -> tuple[int, ...]:
-            return (runtime_blocks, kernel_block_size, comp.num_kv_heads, comp.head_size)
-    else:
-        raise ValueError(f"Unsupported KV cache layout {layout.name}.")
-    flat = pages.view(torch.int8).view(-1)
-    offset = 0
-    views: list[torch.Tensor] = []
-    for comp in spec.components.values():
-        shape = _shape(comp)
-        nbytes = math.prod(shape) * get_dtype_size(comp.dtype)
-        views.append(flat[offset : offset + nbytes].view(comp.dtype).view(shape))
-        offset += nbytes
-    if offset != flat.numel():
-        raise ValueError("Contiguous cache components require dense unpadded layer blocks.")
-    return tuple(views)
+    @staticmethod
+    def split_dense(
+        spec: kvi.AttentionSpec,
+        pages: torch.Tensor,
+        block_size: int,
+        layout: KVCacheLayout,
+        *,
+        contiguous: bool,
+    ) -> tuple[torch.Tensor, ...]:
+        """Unpacked Core attention specs and PA's layer-wide K/V planes."""
+        if block_size <= 0 or spec.block_size % block_size:
+            raise ValueError("Attention kernel block size must divide the manager block size.")
+        if (
+            spec.tokens_per_state != 1
+            or spec.num_head_slots is not None
+            or spec.state_content_bytes is not None
+            or spec.kv_quant_mode not in (kvi.KVQuantMode.NONE, kvi.KVQuantMode.FP8_PER_TENSOR, kvi.KVQuantMode.CUSTOM)
+        ):
+            raise ValueError("Dense attention runtime views require one unpacked K/V row per token.")
+        blocks = pages.shape[0] * (spec.block_size // block_size)
+        if layout in (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC):
+            prefix = (blocks, spec.num_kv_heads, block_size)
+        elif layout in (KVCacheLayout.LBNHC, KVCacheLayout.BLNHC):
+            prefix = (blocks, block_size, spec.num_kv_heads)
+        else:
+            raise ValueError(f"Unsupported KV cache layout {layout.name}.")
+        shapes = ((*prefix, spec.head_size), (*prefix, spec.head_size_v))
+        dtypes = (spec.dtype, spec.dtype)
+        if contiguous:
+            return create_contiguous_cache_component_views(pages, shapes, dtypes, pages.nbytes)
+        return create_cache_component_views(pages, shapes, dtypes)
 
 
 def is_dense_kv_spec(spec: KVCacheSpec) -> bool:
@@ -405,7 +409,7 @@ def _resolve_page_layout(page: torch.Tensor, config=None) -> KVCacheLayout:
 
 def _has_cross_group_slot_overlap(config, layer_name: str | None) -> bool:
     """Return True when a layer's physical slot is overlaid by another cache group."""
-    if config is None or len(config.kv_cache_groups) <= 1:
+    if len(getattr(config, "kv_cache_groups", ())) <= 1:
         return False
     group_by_layer = {name: gid for gid, group in enumerate(config.kv_cache_groups) for name in group.layer_names}
     target_group = group_by_layer.get(layer_name) if layer_name is not None else None
@@ -531,103 +535,93 @@ def bind_ascend_kv_caches(
     return bound_kv_caches
 
 
-def _split_gqa_page_views(
-    spec: AscendGQASpec,
-    page: torch.Tensor,
-    layout: KVCacheLayout,
-) -> tuple[torch.Tensor, ...]:
-    """Split a Core 4D GQA page via upstream MultiComponentSpec.split()."""
-    parts = spec.split(page.view(torch.uint8))
-    return tuple(
-        (part if layout in (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC) else part.transpose(1, 2)).view(comp.dtype)
-        for part, comp in zip(parts.values(), spec.components.values(), strict=True)
-    )
+def can_use_component_planes(pages: torch.Tensor, config, layer) -> bool:
+    """Whole-layer planes require exclusive, tightly packed manager pages."""
+    if pages.stride(0) != pages.shape[1] or not pages.is_contiguous():
+        return False
+    name = getattr(layer, "layer_name", None) or getattr(layer, "prefix", None)
+    return not _has_cross_group_slot_overlap(config, name)
+
+
+def manager_cache_pages(spec: KVCacheSpec, page: torch.Tensor, config=None) -> tuple[torch.Tensor, int]:
+    """Recover manager byte pages and kernel block size from Core's [B, H, N, C] view."""
+    ratio, rem = divmod(spec.num_states, page.shape[2])
+    if rem or not ratio:
+        raise ValueError("Cache rows do not form whole manager pages.")
+    blocks = getattr(config, "num_blocks", None)
+    if blocks is None:
+        blocks, rem = divmod(page.shape[0], ratio)
+        if rem:
+            raise ValueError("Cache rows do not form whole manager pages.")
+    if not blocks or page.shape[0] % blocks:
+        raise ValueError("Core views must contain whole manager pages.")
+    pitch = page.stride(0) * page.element_size() * (page.shape[0] // blocks)
+    pages = page.view(torch.int8).as_strided((blocks, spec.page_size_bytes), (pitch, 1))
+    # An indexer's logical block can span several CP ranks.
+    size = page.shape[2] if isinstance(spec, AscendSFAIndexerCacheSpec) else spec.block_size // ratio
+    return pages, size
+
+
+@dataclass(frozen=True)
+class DSACacheSpec:
+    """Physical DSA layout shared by full, sliding-window and compressor specs."""
+
+    spec: kvi.AttentionSpec
+
+    def split(self, page: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        # Core has already mapped compression and kernel blocks. Keep each
+        # slot's own stride, including gaps between slots of one manager page.
+        spec = self.spec
+        blocks, heads, states, _ = page.shape
+        prefix = (blocks, states, heads)
+        shapes = ((*prefix, spec.head_size),)
+        dtypes = (spec.dtype,)
+        if getattr(spec, "scale_dim", 0):
+            shapes += ((*prefix, spec.scale_dim),)
+            dtypes += (spec.scale_dtype,)
+        return create_cache_component_views(page, shapes, dtypes)
+
+    def split_kpool(self, page: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """KPool stores one compressed key and an optional scale per state."""
+        spec = self.spec
+        if spec.num_kv_heads != 1:
+            raise ValueError(f"Indexer KPool cache requires one KV head, got {spec.num_kv_heads}.")
+        kernel_block_size = page.shape[2] * get_kv_cache_compression_ratio(spec)
+        if kernel_block_size <= 0 or spec.block_size % kernel_block_size:
+            raise ValueError(
+                f"Invalid KPool kernel block size {kernel_block_size} for block_size={spec.block_size} "
+                f"and compression_ratio={spec.tokens_per_state}."
+            )
+        return self.split(page)
 
 
 class KVCacheViewMixin:
-    """Interpret bound Core pages without changing the manager tensors."""
+    """Bind the physical layout described by the layer spec to Core's allocation."""
 
     @classmethod
-    def bind_kv_cache(cls, layer, page, spec, config=None, *, size=None):
-        layout = _resolve_page_layout(page, config)
-        layer_name = getattr(layer, "layer_name", None) or getattr(layer, "prefix", None)
-        if isinstance(spec, AscendGQASpec):
-            dense = getattr(cls, "get_dense_kv_cache_layout", None)
-            if (
-                config is not None
-                and not _has_cross_group_slot_overlap(config, layer_name)
-                and dense is not None
-                and dense(spec, layout) == "planes"
-            ):
-                layout, blocks, kernel_size, planes = cls._resolve_page_grid(
-                    spec, page, layout=layout, config=config, size=size, name=layer_name, cls=cls
-                )
-                ratio, remainder = divmod(page.shape[0], blocks)
-                if remainder or not ratio:
-                    raise ValueError("Core views must contain whole manager pages.")
-                pitch = page.stride(0) * page.element_size() * ratio
-                pages = page.view(torch.int8).as_strided((blocks, spec.page_size_bytes), (pitch, 1))
-                if planes and pitch == spec.page_size_bytes and pages.is_contiguous():
-                    layer.bind_kv_cache(_split_contiguous_gqa_planes(pages, spec, layout, blocks, kernel_size))
-                else:
-                    layer.bind_kv_cache(_split_gqa_page_views(spec, page, layout))
-            else:
-                layer.kv_cache = _split_gqa_page_views(spec, page, layout)
-        elif isinstance(spec, AscendCacheComponents):
-            layout, blocks, kernel_size, planes = cls._resolve_page_grid(
-                spec, page, layout=layout, config=config, size=size, name=layer_name, cls=cls
-            )
-            ratio, remainder = divmod(page.shape[0], blocks)
-            if remainder or not ratio:
-                raise ValueError("Core views must contain whole manager pages.")
-            pitch = page.stride(0) * page.element_size() * ratio
-            pages = page.view(torch.int8).as_strided((blocks, spec.page_size_bytes), (pitch, 1))
-            contiguous = planes and pitch == spec.page_size_bytes and pages.is_contiguous()
-            layer.bind_kv_cache(spec.split(pages, kernel_size, pitch, contiguous=contiguous, min_blocks=blocks))
-        elif type(spec) in (kvi.AttentionSpec, SlidingWindowSpec) or isinstance(
-            spec, (AscendSlidingWindowMLASpec, FullAttentionSpec)
+    def bind_kv_cache(cls, layer, page, spec, config=None):
+        if not isinstance(spec, (AscendGQASpec, AscendCacheComponents, FullAttentionSpec)) and type(spec) not in (
+            kvi.AttentionSpec,
+            SlidingWindowSpec,
         ):
-            raise NotImplementedError(f"{cls.__name__} does not implement bind_kv_cache for {type(spec).__name__}.")
-
-    @staticmethod
-    def _resolve_page_grid(spec, page, *, layout=None, config=None, size=None, name=None, cls=None):
-        if layout is None:
-            layout = _resolve_page_layout(page, config)
-        ratio, rem = divmod(spec.num_states, page.shape[2])
-        if rem or not ratio:
-            raise ValueError("Cache rows do not form whole manager pages.")
-        if config is None or not hasattr(config, "num_blocks"):
-            if page.shape[0] % ratio:
-                raise ValueError("Cache rows do not form whole manager pages.")
-            blocks = page.shape[0] // ratio
-        else:
-            blocks = config.num_blocks
-        # The logical block can span several indexer CP ranks.
-        if isinstance(spec, AscendSFAIndexerCacheSpec):
-            size = page.shape[2] if size is None else min(size, spec.num_states)
-        elif size is None:
-            size = spec.block_size // ratio
-        dense = getattr(cls, "get_dense_kv_cache_layout", None) if cls is not None else None
-        cross_group_overlap = _has_cross_group_slot_overlap(config, name)
-        planes = not cross_group_overlap and (
-            (cls is not None and uses_contiguous_cache_components(cls, spec))
-            or (config is not None and dense is not None and dense(spec, layout) == "planes")
+            return
+        layout = _resolve_page_layout(page, config)
+        dense = getattr(cls, "get_dense_kv_cache_layout", None)
+        planes = dense is not None and dense(spec, layout) == "planes" and config is not None
+        if isinstance(spec, AscendGQASpec) and not planes:
+            layer.kv_cache = spec.split_kv(page, layout)
+            return
+        pages, size = manager_cache_pages(spec, page, config)
+        contiguous = (planes or uses_contiguous_cache_components(cls, spec)) and can_use_component_planes(
+            pages, config, layer
         )
-        return layout, blocks, size, planes
-
-    @staticmethod
-    def _slice_view_from_page(spec, page, shapes, dtypes, *, blocks, planes, config=None):
-        if not (planes and len(shapes) > 1) and config is None and shapes[0][0] == page.shape[0]:
-            return create_cache_component_views(page, shapes, dtypes)
-        # Core can already expose several kernel blocks per manager page.
-        ratio, remainder = divmod(page.shape[0], blocks)
-        if remainder or not ratio:
-            raise ValueError("Core views must contain whole manager pages.")
-        pitch = page.stride(0) * page.element_size() * ratio
-        pages = page.view(torch.int8).as_strided((blocks, spec.page_size_bytes), (pitch, 1))
-        if planes and len(shapes) > 1 and pitch == spec.page_size_bytes and pages.is_contiguous():
-            return create_contiguous_cache_component_views(pages, shapes, dtypes, blocks * pitch)
-        return create_cache_component_views(pages, shapes, dtypes)
+        if isinstance(spec, AscendCacheComponents):
+            views = spec.split(pages, size, contiguous=contiguous)
+        elif isinstance(spec, AscendGQASpec) and not contiguous:
+            views = spec.split_kv(page, layout)
+        else:
+            views = AscendGQASpec.split_dense(spec, pages, size, layout, contiguous=contiguous)
+        layer.bind_kv_cache(views)
 
 
 class SFACacheBackendMixin(KVCacheViewMixin):
@@ -1181,12 +1175,6 @@ class AscendIndexerKPoolTailSpec(kvi.AttentionSpec, AscendCacheComponents):
     @property
     def num_retained_tokens(self) -> int:
         return self.sliding_window - 1 + self.extra_retained_tokens
-
-    def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
-        return legacy_allocation_blocks(self, vllm_config) * self.page_size_bytes
-
-    def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
-        return legacy_block_table_width(self, vllm_config, max_len)
 
     @property
     def is_circular(self) -> bool:

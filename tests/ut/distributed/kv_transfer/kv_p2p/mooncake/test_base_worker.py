@@ -21,7 +21,6 @@ from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec, UniformTypeK
 from vllm_ascend.attention.kv_cache_interface import (
     AscendMiniMaxM3Int8CacheSpec,
     AscendSFAIndexerCacheSpec,
-    create_cache_component_views,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
@@ -30,7 +29,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKVConnectorStats
 from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerBackend, AscendMiniMaxM3SparseBackend
 from vllm_ascend.models.qwen4_exp.c8_formats import QSAInt8C8Spec, QSAMXFP8Spec
-from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend
 
 from .helpers import make_full_spec, make_kv_cache_tensor, make_sfa_indexer_spec, make_sliding_spec
 
@@ -259,11 +257,7 @@ def test_register_int8_component_layouts(monkeypatch, qsa, layout, heads):
     num_blocks = 2
     raw = torch.empty(num_blocks * spec.page_size_bytes, dtype=torch.int8)
     if qsa:
-        from tests.kv_cache_utils import bind_kv_cache_views
-
-        row_bytes = spec.page_size_bytes // spec.num_states
-        page = raw.as_strided((num_blocks, 1, spec.num_states, row_bytes), (spec.page_size_bytes, spec.page_size_bytes, row_bytes, 1))
-        caches = bind_kv_cache_views(AscendQSABackend, spec, page, layout=layout)
+        caches = spec.split(raw.view(num_blocks, -1), spec.block_size, layout=layout)
     else:
         caches = qfa_int8_paged_cache_views(raw, num_blocks, heads, spec.head_size, spec.block_size)
     worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
