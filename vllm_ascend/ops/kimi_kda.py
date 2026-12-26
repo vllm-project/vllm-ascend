@@ -3,6 +3,7 @@
 """Ascend Kimi K3 delta attention with TP x PCP head-sharded state."""
 
 from os import getenv
+from typing import Any
 
 import torch
 import torch_npu
@@ -92,6 +93,26 @@ def _pack_qkv_beta(qkv: torch.Tensor, beta: torch.Tensor) -> torch.Tensor:
             if fast_concat is not None and qkv.shape[-1] + beta_width <= 7680:
                 return fast_concat(qkv, beta)
     return torch.cat((qkv, beta), dim=-1)
+
+
+def _kda_output_send_buffer(
+    norm_input: torch.Tensor | None, core_out: torch.Tensor, layout: KDAInputProjectionTPLayout
+) -> tuple[torch.Tensor, int]:
+    """Keep the collective identical for Verify, mixed, short and idle owners."""
+    capacity = core_out.shape[1]
+    shape = (layout.size, capacity, layout.heads, layout.head_dim)
+    if norm_input is not None and norm_input.shape == shape:
+        return norm_input, capacity
+    valid = 0 if norm_input is None else norm_input.shape[1]
+    if norm_input is None:
+        return core_out.view(shape).zero_(), 0
+    # A mixed result can alias core_out, so don't overwrite its live prefix.
+    owner = core_out if valid < capacity else norm_input
+    if valid < capacity:
+        owner[:, :valid].copy_(norm_input)
+        owner[:, valid:].zero_()
+    send = owner.view(capacity, layout.size, layout.heads, layout.head_dim).transpose(0, 1).contiguous()
+    return send, valid
 
 
 class KimiKDAInputParallelLinear(_KimiGDNMergedColumnParallelLinear, HeadParallelMergedColumnLinear):
@@ -395,6 +416,25 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 and get_ascend_device_type() == AscendDeviceType.A3
                 and self.qkv_layout.size in _PACKED_CONV_LOCAL_TP_SIZES
             )
+            # The send and receive layouts do not depend on the convolution backend.
+            self._local_tp_exchange_supported = (
+                self.use_recoverssm
+                and self.num_spec in (3, 7)
+                and self.local_num_heads == self.num_heads == 96
+                and self.head_dim == 128
+                and self.qkv_layout.size in (8, 16)
+                and self.model_config.dtype == torch.bfloat16
+            )
+            # All peers must agree on the exchange count, including idle owners.
+            # The same coordinator guarantees identical source and head order.
+            self._gate_at_output = (
+                self._local_tp_exchange_supported
+                and self._local_tp_fused_norm_layout_supported
+                and qkv_group is gate_group
+                and isinstance(o_proj, OProjRowParallelOp)
+                and gate_group is o_proj.comm_group
+                and o_proj.bias is None
+            )
         elif uses_mixed_projection:
             # vLLM 0.27 packs all KDA input projections into one linear.  A
             # QuaRot checkpoint instead stores q/k/v as W8A8 and keeps B/F/G
@@ -588,11 +628,19 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         packed_qkv_beta = None
         received_for_conv = None
         received = None
+        exchange_work = None
         if layout.group is not None:
             if qkv.dtype != beta.dtype:
                 raise RuntimeError("Kimi QKV/beta exchange requires equal raw projection dtypes.")
             packed_qkv_beta = _pack_qkv_beta(qkv, beta)
-            if getenv("HCCL_OP_EXPANSION_MODE") not in ("AIV", "AIV_ONLY"):
+            if self._local_tp_exchange_supported and not get_mrv2_in_profile_run():
+                # Both AIV and CCU use the same producer/consumer dependency.
+                # Keep the send and receive buffers on main until Work.wait().
+                received = torch.empty_like(packed_qkv_beta)
+                exchange_work = torch.distributed.all_to_all_single(
+                    received, packed_qkv_beta, group=layout.group.device_group, async_op=True
+                )
+            elif getenv("HCCL_OP_EXPANSION_MODE") not in ("AIV", "AIV_ONLY"):
                 # Launch the exchange after packing so it can overlap G on main.
                 qkv_beta_ready = main.record_event()
                 with npu_stream_switch(aux):
@@ -603,11 +651,13 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         if gate_layout.group is not None:
             gate = gate.contiguous()
         if packed_qkv_beta is not None:
-            if received is not None:
+            if exchange_work is not None:
+                exchange_work.wait()
+            elif received is not None:
                 main.wait_stream(aux)
                 received.record_stream(main)
             else:
-                # AIV and AIV_ONLY use the synchronous exchange on main.
+                # Retain the synchronous fallback for AIV.
                 received = layout.all_to_all(packed_qkv_beta)
             if self._packed_conv_eligible and hasattr(torch.ops._C_ascend, "causal_conv1d_update_packed_qkv_beta"):
                 received_for_conv = received.view(layout.size, capacity, 3 * layout.width + layout.heads)
@@ -617,6 +667,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             beta = beta.unsqueeze(0)
         forget = forget.view(1, capacity, self.num_heads, self.head_dim)
 
+        gate_at_output = use_fused_norm and self._gate_at_output
         received_gate = gate if gate_layout.group is None else None
 
         def launch_gate_exchange():
@@ -632,9 +683,25 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             forget,
             beta,
             core_out,
-            launch_gate=launch_gate_exchange if gate_layout.group is not None else None,
+            launch_gate=launch_gate_exchange if gate_layout.group is not None and not gate_at_output else None,
             packed_qkv_beta=received_for_conv,
+            rank_major_out=gate_at_output,
         )
+        if gate_at_output:
+            assert fused_norm is not None and isinstance(o_proj, OProjRowParallelOp)
+            send, valid = _kda_output_send_buffer(norm_input, core_out, gate_layout)
+            rows = capacity * gate_layout.size
+            # Each destination already has G for every source row. TP=1 in
+            # the norm op means a single contiguous segment on this rank.
+            local = gate_layout.all_to_all(send).view(1, rows, gate_layout.heads, self.head_dim)
+            gated = fused_norm(local, gate.view_as(local), self.o_norm.weight, rows, self.o_norm.eps)
+            if norm_input is not None:
+                maybe_save_kv_layer_to_connector("", [])
+            projected = o_proj.apply_received_input(gated.view(rows, gate_layout.width), capacity)[0]
+            if valid < capacity:
+                # Padded G can contain NaNs. RS returns only this owner's rows.
+                projected[valid:].zero_()
+            return projected[: hidden.shape[0]]
         if gate_layout.group is not None:
             if received_gate is None:
                 # An idle owner still owes its peers their gate shards.
@@ -981,7 +1048,16 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         return True
 
     def _forward_core(
-        self, mixed_qkv, g1, beta, core_attn_out, *, beta_is_preprocessed=False, launch_gate=None, packed_qkv_beta=None
+        self,
+        mixed_qkv,
+        g1,
+        beta,
+        core_attn_out,
+        *,
+        beta_is_preprocessed=False,
+        launch_gate=None,
+        packed_qkv_beta=None,
+        rank_major_out=False,
     ):
         """Original conv/spec/recurrent dispatch, with no dependency on output G."""
         forward_context = get_forward_context()
@@ -1114,6 +1190,22 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 records = self.recoverssm_records
                 if records is None:
                     raise RuntimeError("Kimi RecoverSSM verify records are not initialized")
+                # Layout selection is local. All owners still issue one output
+                # exchange, regardless of padding, masks or the verifier backend.
+                direct = (
+                    rank_major_out
+                    and not HAS_TILELANG
+                    and mixed_non_spec is None
+                    and num_actual_tokens == core_attn_out.shape[1]
+                    and num_actual_tokens > 0
+                )
+                verify_options: dict[str, Any] = {}
+                if direct:
+                    layout = self.gate_layout
+                    verify_options = {
+                        "out": core_attn_out.view(layout.size, num_actual_tokens, layout.heads, self.head_dim),
+                        "rank_major_out": True,
+                    }
                 core_spec = kda_recoverssm_verify(
                     q_spec,
                     k_spec,
@@ -1131,7 +1223,10 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                     self.num_spec + 1,
                     decay_cache=records.decay_cache,
                     normalized_key_cache=records.normalized_key_cache,
+                    **verify_options,
                 )
+                if direct:
+                    return core_spec
             else:
                 core_spec = self._run_recurrent(
                     q_spec,

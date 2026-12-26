@@ -80,7 +80,8 @@ An optional argument's default is part of its description.
 | `query_start_loc` | Input | Nondecreasing token offsets `[B + 1]` | INT32 / INT64 | Strided 1D |
 | `state_indices` | Input | Source page per speculative row `[B]`; values at or below `NULL_BLOCK_ID` select null rows | INT32 | Strided 1D |
 | `spec_query_len` | Attribute | `Q`, normally `num_speculative_tokens + 1` | Python int | Positive scalar |
-| `out` | Output | Output `[1, T, H, V]`; default `None` allocates an output with `v`'s shape and dtype; returns the supplied buffer when present | Same dtype as `v` in validated callers | ND |
+| `rank_major_out` | Attribute | Default false. Kimi LocalTP8/16 may supply contiguous BF16 `out[TP,T,96/TP,128]` for 4- or 8-token windows with 96 heads, K=V=128 and no chunked workspace. | bool | Specialized by heads per rank |
+| `out` | Output | Default layout `[1, T, H, V]`; default `None` allocates an output with `v`'s shape and dtype; returns the supplied buffer when present | Same dtype as `v` in validated callers | ND |
 | `decay_cache` | Output | Required per-token decay records `[R, H, Q, K]`, written by verify and consumed by commit | BF16 / FP32 | Contiguous ND |
 | `normalized_key_cache` | Output | Required per-token normalized-key records `[R, H, Q, K]`, written by verify and consumed by commit | BF16 / FP32 | Contiguous ND |
 
@@ -447,3 +448,17 @@ described in the model-specific feature guide. The operator test does not
 establish model dataset accuracy or serving performance.
 
 See [KDA RecoverSSM Chunked Verify](kda_chunked_verify.md) for the Atlas A3 verify path.
+
+## Kimi LocalTP output exchange on A3 and A5
+
+With `L = 96 // TP`, the direct store writes head `h` to
+`out[h // L, token, h % L, :]`. A null page and the unused tail are zero.
+The last request clears the rows after its end offset. The token count
+is a runtime argument. The two nonzero head widths are 6 and 12.
+All state and record offsets keep their original head and token indices.
+The contiguous buffer must be separate from inputs and state. The model
+exchanges this buffer once, applies sigmoid gated RMSNorm on the O rank
+using its local gate, then projects and reduce-scatters in source order.
+Mixed and idle ranks pack locally and participate in the same exchange.
+Run `test_kda_rank_major_verify` in the single-card RecoverSSM suite to check
+the permutation, padding and record identity against token-major Verify.

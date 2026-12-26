@@ -1,0 +1,4 @@
+pr: 27558
+entries:
+  - category: performance
+    text: Kimi K3 speculative decode on A3 and A5 avoids one gate exchange per eligible KDA layer when LocalTP8 or LocalTP16 shares the QKV, gate and output projection group.
