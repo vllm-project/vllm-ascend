@@ -4,7 +4,6 @@ import subprocess
 import sys
 from typing import Any
 
-import pytest
 import vllm
 
 from tests.e2e.common.multi_node.benchmark_results import (
@@ -318,8 +317,7 @@ def _configure_profiling(config: MultiNodeConfig, spec: ProfileSpec) -> None:
     config.server_cmd = configure_profiler_command(config.server_cmd, instances[config.cur_node.index], spec)
 
 
-@pytest.mark.asyncio
-async def test_multi_node() -> None:
+async def run_internal_dp() -> None:
     config = MultiNodeConfigLoader.from_yaml()
     _configure_profiling(config, ProfileSpec.from_env())
     if config.special_dependencies:

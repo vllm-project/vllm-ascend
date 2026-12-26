@@ -95,7 +95,7 @@ class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
         self,
         vllm_config: VllmConfig,
         use_layerwise: bool,
-        kv_cache_config: KVCacheConfig | None = None,
+        kv_cache_config: KVCacheConfig,
     ) -> None:
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
         self._wait_for_ssd_prefetch = self.use_scheduler_lookup and memcache_meta_prefetch_configured()
