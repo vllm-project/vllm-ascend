@@ -79,8 +79,45 @@ The following table lists additional configuration options available in vLLM Asc
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
 | `expert_offload_config` | dict | `{}` | Single-device MoE expert offload and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
+| `ascend_log_path`                   | str  | `"~/ascend/log/vllm_ascend"` | Deprecated: use `ascend_log_config` with `config_enabled: true` instead; this option will be removed in a future release. Directory for vLLM-Ascend service log files when `ascend_log_config.config_enabled` is `false` (the default). Files are named `vllm_ascend_{YYYYmmdd_HHMMSS}_{pid}.log`. Keep this path on local disk. See [Unified output directory](unified_output_directory.md#unified-output-directory) for the full logging layout and examples. |
+| `ascend_log_config`                 | dict | `{}`    | Ascend service file-log writer selection and settings. `config_enabled` selects the legacy writer or the configurable writer; the optional `file` object controls `enable`, `path`, `level`, `max_bytes`, and `backup_count`. See <a href="#ascend_log_config">ascend_log_config</a>. |
 
 The details of each configuration option are as follows:
+
+<span id="ascend_log_config"></span>**ascend_log_config**
+
+!!! warning "Deprecated `ascend_log_path`"
+    `ascend_log_path` is deprecated and will be removed in a future release. Use `ascend_log_config` with `config_enabled: true` instead.
+
+Controls the vLLM-Ascend service log file writer. The default
+`config_enabled: false` keeps the legacy writer: files are written to
+`ascend_log_path` as `vllm_ascend_{YYYYmmdd_HHMMSS}_{pid}.log`, the sink
+is always enabled, the file inherits the console level, and the file
+rotates at 20 MiB into `_002`, `_003`, and later segments. When
+`config_enabled` is `false`, the `file` object is ignored and
+`ascend_log_path` remains effective.
+
+Set `config_enabled: true` to configure file logging through the `file`
+object:
+`--additional-config '{"ascend_log_config":{"config_enabled":true,"file":{...}}}'`.
+The configurable writer also names files
+`vllm_ascend_{YYYYmmdd_HHMMSS}_{pid}.log` and rotates them with standard
+`.1`, `.2`, and later backups. When `config_enabled` is `true`,
+`ascend_log_path` no longer applies. Keep the log path on local disk, and
+disable the sink before any file is created with
+`{"config_enabled":true,"file":{"enable":false}}`.
+
+| Name | Type | Default | Description |
+| ---- | ---- | ------- | ----------- |
+| `config_enabled` | bool | `false` | Selects the file-log writer. `false` writes to `ascend_log_path` and ignores `file`; `true` uses every field under `file` and makes `ascend_log_path` ineffective. |
+| `file.enable` | bool | `true` | Enable the configurable file sink. Only applies when `config_enabled` is `true`. |
+| `file.path` | str | `"~/ascend/log/vllm_ascend"` | Directory for log files when `config_enabled` is `true`. An empty value falls back to the default. |
+| `file.level` | str | `""` | File-only log level, for example `"INFO"` or `"DEBUG"`. An empty value inherits `VLLM_LOGGING_LEVEL`. The file level is independent of the console handler level. Only applies when `config_enabled` is `true`. |
+| `file.max_bytes` | int | `20971520` (20 MiB) | Size threshold that rotates the current file. Must be non-negative; `0` falls back to the default. Only applies when `config_enabled` is `true`. |
+| `file.backup_count` | int | `10` | Number of rotated backups to keep. Must be non-negative; `0` falls back to the default. Only applies when `config_enabled` is `true`. |
+
+For a complete example and interaction with other output paths, see
+[Unified output directory](unified_output_directory.md#unified-output-directory).
 
 <span id="expert_offload_config"></span>**expert_offload_config**
 
