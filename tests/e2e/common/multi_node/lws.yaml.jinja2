@@ -34,7 +34,11 @@ spec:
             image: {{ image | default("swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend:nightly-a3") }}
             env:
 {% set needs_install = is_pr_test | default("false") == "true" or vllm_ref | default("") %}
-{% if needs_install %}
+{% set use_squid = needs_install and squid_enabled | default("true") | trim | lower == "true" %}
+{% if use_squid %}
+              - &squid-enabled
+                name: SQUID_ENABLED
+                value: "true"
               - &squid-no-proxy
                 name: SQUID_NO_PROXY
                 value: {{ runner_no_proxy | default("") | tojson }}
@@ -137,7 +141,7 @@ spec:
             ports:
               - containerPort: 8080
             volumeMounts:
-{% if needs_install %}
+{% if use_squid %}
               - &squid-ca-mount
                 name: squid-ca
                 mountPath: /etc/squid-ca
@@ -163,7 +167,7 @@ spec:
               - mountPath: /dev/shm
                 name: dshm
         volumes:
-{% if needs_install %}
+{% if use_squid %}
         - &squid-ca-volume
           name: squid-ca
           secret:
@@ -238,7 +242,8 @@ spec:
             imagePullPolicy: Always
             image: {{ image | default("swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend:nightly-a3") }}
             env:
-{% if needs_install %}
+{% if use_squid %}
+              - *squid-enabled
               - *squid-no-proxy
 {% endif %}
               - name: CONFIG_YAML_PATH
@@ -331,7 +336,7 @@ spec:
                 cpu: 125
 {% endif %}
             volumeMounts:
-{% if needs_install %}
+{% if use_squid %}
               - *squid-ca-mount
               - *ca-bundle-mount
 {% endif %}
@@ -346,7 +351,7 @@ spec:
               - mountPath: /dev/shm
                 name: dshm
         volumes:
-{% if needs_install %}
+{% if use_squid %}
         - *squid-ca-volume
         - *ca-bundle-volume
 {% endif %}

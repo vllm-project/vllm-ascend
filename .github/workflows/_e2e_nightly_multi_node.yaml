@@ -341,6 +341,7 @@ jobs:
       - name: Launch cluster
         id: launch
         env:
+          SQUID_ENABLED: ${{ vars.SQUID_ENABLED || 'true' }}
           SCRIPT_DIR: ${{ steps.prepare-scripts.outputs.script_dir }}
           RUN_ON_RECIPE: ${{ inputs.run_on_recipe }}
           BISECT_GOOD_COMMIT: ${{ inputs.bisect_good_commit }}
@@ -404,6 +405,7 @@ jobs:
 
           jinja2 tests/e2e/common/multi_node/lws.yaml.jinja2 "$RUNNER_TEMP/profile-env.json" \
             -D lws_name="$LWS_NAME" \
+            -D squid_enabled="$SQUID_ENABLED" \
             -D runner_no_proxy="${NO_PROXY:-${no_proxy:-}}" \
             -D script_dir="${SCRIPT_DIR:?}" \
             -D log_prefix="$LOG_PREFIX" \

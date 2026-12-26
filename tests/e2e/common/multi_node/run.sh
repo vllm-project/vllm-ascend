@@ -267,14 +267,14 @@ checkout_and_install_vllm() {
     # "git fetch origin <tag>" only fetches the commit object and leaves
     # no local tag ref, so vllm's setuptools_scm falls back to a wrong
     # 0.1.dev1+g<sha> version instead of the release version.
-    if ! git fetch --depth 1 origin "+refs/tags/${VLLM_REF}:refs/tags/${VLLM_REF}" 2>/dev/null; then
-        if ! git fetch --depth 1 origin "$VLLM_REF"; then
-            git fetch --depth 1 origin "refs/heads/$VLLM_REF" || \
+    if ! run_download git fetch --depth 1 origin "+refs/tags/${VLLM_REF}:refs/tags/${VLLM_REF}" 2>/dev/null; then
+        if ! run_download git fetch --depth 1 origin "$VLLM_REF"; then
+            run_download git fetch --depth 1 origin "refs/heads/$VLLM_REF" || \
                 { echo "ERROR: cannot fetch vllm ref '$VLLM_REF' (use a full commit SHA, tag, or branch name)"; return 1; }
         fi
     fi
     git checkout -f FETCH_HEAD
-    VLLM_TARGET_DEVICE=empty pip install -e . --no-input --disable-pip-version-check
+    VLLM_TARGET_DEVICE=empty run_download pip install -e . --no-input --disable-pip-version-check
     # setuptools_scm falls back to 0.1.dev1+g<sha> when the ref carries no tag
     # information (bare SHA / branch); surface it instead of silently
     # misrouting every vllm_version_is() check in vllm-ascend.
@@ -284,42 +284,51 @@ checkout_and_install_vllm() {
         echo "WARNING: vllm version fell back to '$installed_vllm_version': ref '$VLLM_REF' carries no tag info. Version-gated code paths in vllm-ascend may misbehave; prefer a release tag for reliable results."
     fi
 }
+
+clone_vllm_ascend() {
+    # A failed recursive clone can leave a checkout with incomplete submodules.
+    rm -rf "${WORKSPACE:?}/vllm-ascend" || return 1
+    git clone --depth 1 --recurse-submodules "$VLLM_ASCEND_REMOTE_URL" "$WORKSPACE/vllm-ascend"
+}
+
+list_pr_refs() {
+    # Truncate any partial response from the first attempt.
+    git ls-remote origin 'refs/pull/*/head' > "$1"
+}
+
 checkout_src() {
     echo "====> Checkout source code"
     mkdir -p "$WORKSPACE"
     cd "$WORKSPACE"
     pip uninstall -y vllm-ascend || true
     cp -r "$WORKSPACE/vllm-ascend/benchmark" /tmp/aisbench-backup || true
-    rm -rf "$WORKSPACE/vllm-ascend"
+    echo "Cloning vllm-ascend from $VLLM_ASCEND_REMOTE_URL"
+    run_download clone_vllm_ascend
+    cd "$WORKSPACE/vllm-ascend"
 
-    if [ ! -d "$WORKSPACE/vllm-ascend" ]; then
-        echo "Cloning vllm-ascend from $VLLM_ASCEND_REMOTE_URL"
-        git clone --depth 1 --recurse-submodules "$VLLM_ASCEND_REMOTE_URL" "$WORKSPACE/vllm-ascend"
-        cd "$WORKSPACE/vllm-ascend"
-        # Under `set -euo pipefail` grep exits 1 when VLLM_ASCEND_REF is a
-        # branch name (e.g. main) that matches no refs/pull/*/head entry,
-        # which silently killed the whole script right after cloning. Add
-        # `|| true` so "no PR ref matched" falls through to the branch
-        # checkout in the else branch below, as intended.
-        PR_REF=$(git ls-remote origin 'refs/pull/*/head' | grep "^${VLLM_ASCEND_REF}" | awk '{print $2}' | head -1 || true)
-        if [ -n "$PR_REF" ]; then
-            git fetch --depth 1 origin "$PR_REF"
-            git checkout FETCH_HEAD
-        elif [[ "$VLLM_ASCEND_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
-            # A historical commit may be absent from the shallow clone.
-            git fetch --depth 1 origin "$VLLM_ASCEND_REF"
-            git checkout --detach "$VLLM_ASCEND_REF"
-        else
-            git fetch origin '+refs/pull/*/head:refs/remotes/pull/*' 2>/dev/null || true
-            git checkout "$VLLM_ASCEND_REF"
-        fi
-        git submodule update --init --recursive
+    # Keep the retry decision in this shell, even when looking up a PR ref.
+    local refs pr_ref
+    refs=$(mktemp)
+    run_download list_pr_refs "$refs" || true
+    pr_ref=$(grep "^${VLLM_ASCEND_REF}" "$refs" | awk '{print $2}' | head -1 || true)
+    rm -f "$refs"
+    if [ -n "$pr_ref" ]; then
+        run_download git fetch --depth 1 origin "$pr_ref"
+        git checkout FETCH_HEAD
+    elif [[ "$VLLM_ASCEND_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+        # A historical commit may be absent from the shallow clone.
+        run_download git fetch --depth 1 origin "$VLLM_ASCEND_REF"
+        git checkout --detach "$VLLM_ASCEND_REF"
+    else
+        run_download git fetch origin '+refs/pull/*/head:refs/remotes/pull/*' 2>/dev/null || true
+        git checkout "$VLLM_ASCEND_REF"
     fi
+    run_download git submodule update --init --recursive
 }
 
 install_vllm_ascend() {
     echo "====> Install vllm-ascend"
-    pip install -r "$WORKSPACE/vllm-ascend/requirements-nightly.txt"
+    run_download pip install -r "$WORKSPACE/vllm-ascend/requirements-nightly.txt"
     # Keep the daily-built packages shipped by the image (torch/torch-npu/
     # torchvision/torchaudio, triton-ascend, memfabric/memcache) while still
     # installing the other runtime dependencies declared by requirements.txt.
@@ -327,8 +336,8 @@ install_vllm_ascend() {
     # this script runs with `set -euo pipefail`.
     grep -vE '^(torch|torch-npu|torchvision|torchaudio|triton-ascend|memfabric_hybrid|memcache_hybrid)[=<>!]' \
         "$WORKSPACE/vllm-ascend/requirements.txt" > /tmp/requirements-runtime.txt || true
-    pip install -r /tmp/requirements-runtime.txt
-    pip install -e "$WORKSPACE/vllm-ascend" --no-deps
+    run_download pip install -r /tmp/requirements-runtime.txt
+    run_download pip install -e "$WORKSPACE/vllm-ascend" --no-deps
 }
 
 install_aisbench() {
@@ -339,10 +348,63 @@ install_aisbench() {
     cp -r /tmp/aisbench-backup "$BENCH_DIR"
 
     cd "$BENCH_DIR"
-    pip install -e . \
+    run_download pip install -e . \
         -r requirements/api.txt \
         -r requirements/extra.txt
 
+}
+
+# Scope overrides to one invocation so the caller's exact environment is available on retry.
+with_setup_network() {
+    if [[ "$squid_active" == true ]]; then
+        local -x HTTP_PROXY="$proxy" HTTPS_PROXY="$proxy" http_proxy="$proxy" https_proxy="$proxy"
+        # Always keep the in-cluster Git CDN and loopback off the proxy.
+        local bypass="${SQUID_NO_PROXY:-0.0.0.0,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.buildkitd,api.github.com}"
+        local -x NO_PROXY="$bypass,localhost,127.0.0.1,.svc.cluster.local,.cluster.local"
+        local -x no_proxy="$NO_PROXY"
+        local -x SSL_CERT_FILE="$bundle" CURL_CA_BUNDLE="$bundle" REQUESTS_CA_BUNDLE="$bundle"
+        local -x GIT_SSL_CAINFO="$bundle" PIP_CERT="$bundle" NODE_EXTRA_CA_CERTS="$squid_ca"
+    fi
+    "$@"
+}
+
+is_network_error() {
+    local errors='ProxyError|Tunnel connection failed|CONNECT tunnel failed|Could not resolve (host|proxy)'
+    errors+='|Failed to (connect|establish a new connection)|Network is unreachable|Name or service not known'
+    errors+='|Connection (reset|refused|broken|timed out|aborted)|Read timed out|ReadTimeout|ConnectTimeout'
+    errors+='|Temporary failure in name resolution|RemoteDisconnected|incomplete-download|IncompleteRead'
+    errors+='|curl (5|6|7|18|28|35|52|55|56|92) |certificate verify failed|SSL certificate problem'
+    errors+='|HTTP (code )?50[0234]|returned error: 50[0234]|50[0234] Server Error|early EOF|unexpected disconnect|operation timed out'
+    # pip can report only retries followed by "no matching distribution" on an unreachable index.
+    # A recovered retry warning alone should not cause an unrelated build failure to be replayed.
+    if grep -Ei "$errors" "$1" | grep -Eiv 'WARNING: (Retrying|Attempting to resume)' >/dev/null; then
+        return 0
+    fi
+    grep -Eiq 'No matching distribution found|Could not find a version that satisfies' "$1" &&
+        grep -Eiq "WARNING: Retrying.*($errors)" "$1"
+}
+
+run_download() {
+    if [[ "$squid_active" != true ]]; then
+        "$@"
+        return
+    fi
+
+    # Stream diagnostics even during a long install. Inspect only this command's stderr.
+    local log rc=0
+    log=$(mktemp) || return 1
+    { with_setup_network "$@" 2>&1 >&3 | tee "$log" >&2; } 3>&1 || rc=$?
+    # Git uses 128 for fatal fetch errors. Never retry a terminated process.
+    if (( rc == 0 || rc > 128 )) || ! is_network_error "$log"; then
+        rm -f "$log"
+        return "$rc"
+    fi
+    rm -f "$log"
+    # Stay on the original network for the rest of this Pod's setup.
+    squid_active=false
+    # Some speculative git fetches silence stderr. Always report a change of network on stdout.
+    echo "WARNING: Squid network error. Retrying once with the original network settings."
+    "$@"
 }
 
 prepare_dependencies() {
@@ -351,34 +413,30 @@ prepare_dependencies() {
         return
     fi
 
-    # Keep Squid local to setup so probes and benchmarks talk directly to the other pods.
+    local squid_active=false
     local proxy=http://squid-cache.squid.svc.cluster.local:3128
     local squid_ca=/etc/squid-ca/squid-ca.pem
     local bundle=/etc/ca-bundle/squid-bundle.pem
-    local system_ca
-    for system_ca in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
-        if [[ -s "$system_ca" ]]; then
-            break
+    if [[ "${SQUID_ENABLED:-false}" == true ]]; then
+        local system_ca
+        for system_ca in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
+            if [[ -s "$system_ca" ]]; then
+                break
+            fi
+        done
+        # A namespace may have the CA even when the proxy is unavailable.
+        if [[ -s "$squid_ca" && -s "$system_ca" ]] &&
+            { cat "$system_ca" && printf '\n' && cat "$squid_ca"; } > "$bundle" &&
+            curl -fsSI --max-time 8 --proxy "$proxy" --noproxy "" --cacert "$bundle" \
+                https://mirrors.huaweicloud.com/repository/pypi/simple/pip/ >/dev/null; then
+            squid_active=true
+            echo "====> Squid enabled for dependency setup"
+        else
+            echo "WARNING: Squid CA or proxy unavailable, keeping the existing network settings" >&2
         fi
-    done
-    # A namespace may have the CA even when the proxy is unavailable.
-    if [[ -s "$squid_ca" && -s "$system_ca" ]] &&
-        { cat "$system_ca" && printf '\n' && cat "$squid_ca"; } > "$bundle" &&
-        curl -fsSI --max-time 8 --proxy "$proxy" --noproxy "" --cacert "$bundle" \
-            https://mirrors.huaweicloud.com/repository/pypi/simple/pip/ >/dev/null; then
-        local -x HTTP_PROXY="$proxy" HTTPS_PROXY="$proxy" http_proxy="$proxy" https_proxy="$proxy"
-        # Always keep the in-cluster Git CDN and loopback off the proxy.
-        local bypass="${SQUID_NO_PROXY:-0.0.0.0,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.buildkitd,api.github.com}"
-        local -x NO_PROXY="$bypass,localhost,127.0.0.1,.svc.cluster.local,.cluster.local"
-        local -x no_proxy="$NO_PROXY"
-        local -x SSL_CERT_FILE="$bundle" CURL_CA_BUNDLE="$bundle" REQUESTS_CA_BUNDLE="$bundle"
-        local -x GIT_SSL_CAINFO="$bundle" PIP_CERT="$bundle" NODE_EXTRA_CA_CERTS="$squid_ca"
-        echo "====> Squid enabled for dependency setup"
-    else
-        echo "WARNING: Squid CA or proxy unavailable, keeping the existing network settings" >&2
     fi
 
-    check_and_config
+    with_setup_network check_and_config
     if [ -n "${VLLM_REF:-}" ]; then
         checkout_and_install_vllm
     fi
