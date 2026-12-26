@@ -1347,7 +1347,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
             # quick fix to make sure slots is int32 for cross attention case.
             # see: https://github.com/vllm-project/vllm/blob/ce88756b967c2c5006746a424c15dd59a284ed8c/vllm/model_executor/layers/attention/cross_attention.py#L117
             slots_to_cache = slots[: attn_metadata.num_actual_tokens] if not encoder_decoder else slots.to(torch.int32)
-            ownership = attn_metadata.cache_writer_ownership
+            ownership = getattr(attn_metadata, "cache_writer_ownership", None)
             has_ownership = isinstance(ownership, CacheWriterOwnership)
             if has_ownership:
                 if ownership.num_tokens != attn_metadata.num_actual_tokens:
@@ -1958,7 +1958,7 @@ class AscendC8AttentionBackendImpl(AscendAttentionBackendImpl):
             key_to_cache = key[: attn_metadata.num_actual_tokens] if not encoder_decoder else key
             value_to_cache = value[: attn_metadata.num_actual_tokens] if not encoder_decoder else value
             slots_to_cache = slots[: attn_metadata.num_actual_tokens] if not encoder_decoder else slots
-            ownership = attn_metadata.cache_writer_ownership
+            ownership = getattr(attn_metadata, "cache_writer_ownership", None)
             has_ownership = isinstance(ownership, CacheWriterOwnership)
             if has_ownership:
                 if ownership.num_tokens != attn_metadata.num_actual_tokens:
