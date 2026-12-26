@@ -322,3 +322,68 @@ def test_gdn_prefill_shape_dispatch(monkeypatch, key_dim, value_dim, layout, use
         torch.testing.assert_close(final[1].cpu(), state[1], atol=0, rtol=0)
     torch.testing.assert_close(output.cpu().float(), expected.float(), atol=0.001, rtol=0.01)
     torch.testing.assert_close(final.cpu().float(), expected_final, atol=0.001, rtol=0.01)
+
+
+@pytest.fixture
+def worker_compile_mode():
+    # Register the custom OPP path before the first NPU operation.
+    enable_custom_op()
+    # Match NPUWorker310.init_device and avoid JIT-compiling the Torch WY fallback.
+    previous = not torch_npu.npu.is_jit_compile_false()
+    torch_npu.npu.set_compile_mode(jit_compile=False)
+    try:
+        yield
+    finally:
+        torch_npu.npu.set_compile_mode(jit_compile=previous)
+
+
+def test_internal_checkpoint_matches_split_prefill_310(worker_compile_mode):
+    """The checkpoint on a padded varlen row must equal its standalone prefix state."""
+    from functools import partial
+    from types import SimpleNamespace
+
+    from vllm_ascend._310p.attention.gdn_checkpoint import GDNCheckpoint310
+    from vllm_ascend._310p.ops.fla.chunk_gated_delta_rule import chunk_gated_delta_rule_310
+
+    torch.manual_seed(28438)
+    # A decode, two prefills, and a checkpoint 128 tokens into the last row.
+    tokens, heads, dim = 1 + 73 + 145, 2, 128
+    q, k = [torch.randn(1, tokens, 1, dim).half().npu() for _ in range(2)]
+    v = (torch.randn(1, tokens, heads, dim) * 0.2).half().npu()
+    g = (-torch.rand(1, tokens, heads) * 0.025).npu()
+    beta = (0.1 + torch.rand(1, tokens, heads) * 0.8).half().npu()
+    initial = (torch.randn(3, heads, dim, dim) * 0.02).half().npu()
+    plan = GDNCheckpoint310.build(
+        SimpleNamespace(
+            num_decodes=1,
+            num_decode_tokens=1,
+            prefill_query_start_loc=torch.tensor([0, 73, 218], dtype=torch.int32, device="npu"),
+            checkpoint=SimpleNamespace(
+                checkpoint_offsets=torch.tensor([0, 128], dtype=torch.int32, device="npu"),
+                state_indices=torch.tensor([0, 2], dtype=torch.int32, device="npu"),
+            ),
+        )
+    )
+    raw = torch.randn(tokens, 512).half().npu()
+    conv = torch.zeros(4, 3, 512, device="npu", dtype=torch.float16)
+    ssm = torch.zeros(4, heads, dim, dim, device="npu", dtype=torch.float16)
+    inputs = (q, k, v, g, beta)
+    chunk_gated_delta_rule_310(
+        *inputs,
+        initial_state=initial,
+        cu_seqlens=torch.tensor([0, 1, 74, tokens]),
+        output_final_state=True,
+        use_qk_l2norm_in_kernel=True,
+        export_checkpoint=partial(plan.export, raw_qkv=raw, conv=conv, ssm=ssm),
+    )
+    _, reference = chunk_gated_delta_rule_310(
+        *(x[:, 74:202].contiguous() for x in inputs),
+        initial_state=initial[2:],
+        cu_seqlens=torch.tensor([0, 128]),
+        output_final_state=True,
+        use_qk_l2norm_in_kernel=True,
+    )
+    torch.testing.assert_close(ssm[2].cpu(), reference[0].cpu(), rtol=0, atol=0)
+    torch.testing.assert_close(conv[2].cpu(), raw[199:202].cpu(), rtol=0, atol=0)
+    assert torch.count_nonzero(ssm.cpu()[[0, 1, 3]]) == 0
+    assert torch.count_nonzero(conv.cpu()[[0, 1, 3]]) == 0

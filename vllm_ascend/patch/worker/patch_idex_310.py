@@ -1,7 +1,10 @@
+from functools import wraps
+
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
 from vllm.third_party.flash_linear_attention.ops import index as fla_index
 
 from vllm_ascend._310p.attention.gdn_310 import AscendGatedDeltaNetAttention310
+from vllm_ascend._310p.attention.gdn_checkpoint import initialize_gdn_checkpoints_310
 from vllm_ascend._310p.ops.fla.idex import (
     prepare_chunk_indices_310,
     prepare_chunk_offsets_310,
@@ -11,6 +14,16 @@ from vllm_ascend.utils import is_rc_device
 fla_index.prepare_chunk_indices = prepare_chunk_indices_310
 fla_index.prepare_chunk_offsets = prepare_chunk_offsets_310
 
+_original_gdn_init = QwenGatedDeltaNetAttention.__init__
+
+
+@wraps(_original_gdn_init)
+def _gdn_init_310(self, *args, **kwargs):
+    _original_gdn_init(self, *args, **kwargs)
+    initialize_gdn_checkpoints_310(self)
+
+
+QwenGatedDeltaNetAttention.__init__ = _gdn_init_310
 # Patch _warmup_prefill_kernels to no-op on 310P: triton.next_power_of_2 does
 # not exist in the triton version used on 310P CI, and NPU does not use these
 # CUDA warmup kernel anyway.
