@@ -268,6 +268,7 @@ class RemoteReqInfo:
 class SendReqInfo:
     local_request_id: str
     metadata: PushSendReqMeta | None = None
+    selection_index: int = 0
     start_time: float = field(default_factory=time.monotonic)
     # Available end token and device fence for each persistent cache layer.
     available_layers: dict[str, tuple[int, Any]] = field(default_factory=dict)
@@ -314,8 +315,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 name: stage_indices[layout.cache_layer_indices[name]] for name in layout.reused_cache_names
             }
         self._remote_metadata: LRUCache[tuple[str, str], Future] = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
+        self._next_replica = 0
         self._transfer_partition_cache: LRUCache[
-            str, tuple[MooncakeTransferMetadataGroups, dict[WorkerRank, dict[str, TransferPartition]]]
+            str, tuple[MooncakeTransferMetadataGroups, dict[tuple[WorkerRank, int], dict[str, TransferPartition]]]
         ] = LRUCache(maxsize=self._remote_metadata.maxsize)
         self._sender_executor: ThreadPoolExecutor | None = None
         self._done_executors: dict[str, _DoneExecutor] = {}
@@ -533,6 +535,10 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 sock.close(linger=0)
 
     def _prepare_destinations(self, state: SendReqInfo, request: PushSendReqMeta) -> None:
+        # P workers see the same admission order. Keep one index across all
+        # chunks and let each layer select a complete replica group.
+        state.selection_index = self._next_replica
+        self._next_replica += 1
         path = make_zmq_path("tcp", request.remote_host, request.remote_port)
         params = dict(
             request_id=request.request_id,
@@ -576,25 +582,28 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         return get_spec_dcp_size(spec, self.dcp_size, is_circular=is_circular), pp.layer_dcp_sizes[index]
 
     def _get_transfer_partitions(
-        self, remote: MooncakeTransferMetadataGroups, rank: WorkerRank
+        self, remote: MooncakeTransferMetadataGroups, rank: WorkerRank, selection_index: int = 0
     ) -> Mapping[str, TransferPartition]:
-        """Build each rank's owned layers once per engine snapshot on the runner thread."""
+        """Cache each rank's owned layers by replica phase within the engine snapshot."""
         cached = self._transfer_partition_cache.get(remote.engine_id)
         if cached is None or cached[0] is not remote:
             # Replace the entire entry so in-flight requests keep their old maps.
             cached = (remote, {})
             self._transfer_partition_cache[remote.engine_id] = cached
-        by_rank = cached[1]
-        if rank not in by_rank:
-            by_rank[rank] = {
+        # Every layer's replica count divides the number of local TP x PCP workers.
+        phase = selection_index % (self.tp_size * self.pcp_size)
+        key = (rank, phase)
+        partitions = cached[1]
+        if key not in partitions:
+            partitions[key] = {
                 name: partition
                 for name in self._layer_indices
-                if (partition := self._compute_transfer_partition(name, remote, rank)) is not None
+                if (partition := self._compute_transfer_partition(name, remote, rank, phase)) is not None
             }
-        return by_rank[rank]
+        return partitions[key]
 
     def _compute_transfer_partition(
-        self, layer_name: str, remote: MooncakeTransferMetadataGroups, rank: WorkerRank
+        self, layer_name: str, remote: MooncakeTransferMetadataGroups, rank: WorkerRank, selection_index: int = 0
     ) -> TransferPartition | None:
         """Return source/destination head offsets and count, or None for a non-owner."""
         local_index = self._layer_indices[layer_name]
@@ -635,7 +644,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             # Choose one complete P DCP group per D worker. Every source shard
             # in that group may contribute; other groups are redundant copies.
             replicas = self.tp_size * self.pcp_size // local_dcp_size
-            owner = (rank[2] * remote.pcp_size + rank[1]) % replicas
+            owner = (rank[2] * remote.pcp_size + rank[1] + selection_index) % replicas
             local_group = (self.tp_rank * self.pcp_size + self.pcp_rank) // local_dcp_size
             return (0, 0, 1) if local_group == owner else None
         if not isinstance(spec, AttentionSpec) or not issubclass(manager, (FullAttentionManager, SlidingWindowManager)):
@@ -1116,7 +1125,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                             raise ValueError("D worker endpoints do not match its topology")
                         state.expected_ranks = expected
                     if destination.required_layers is None:
-                        destination.required_layers = self._get_transfer_partitions(remote, rank)
+                        destination.required_layers = self._get_transfer_partitions(remote, rank, state.selection_index)
                     for layer_name in state.layers_to_send:
                         partition = destination.required_layers.get(layer_name)
                         if partition is None:
