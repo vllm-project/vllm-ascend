@@ -257,16 +257,21 @@ class DumpQuota:
         self.sync_from_config()
 
     def sync_from_config(self) -> None:
-        self._max_times = int(self._runtime_config.auto_dump_max_times())
-        self._cooldown = float(self._runtime_config.auto_dump_cooldown_seconds())
+        max_times = int(self._runtime_config.auto_dump_max_times())
+        cooldown = float(self._runtime_config.auto_dump_cooldown_seconds())
+        with self._lock:
+            self._max_times = max_times
+            self._cooldown = cooldown
 
     @property
     def total_count(self) -> int:
-        return self._total_count
+        with self._lock:
+            return self._total_count
 
     @property
     def max_times(self) -> int:
-        return self._max_times
+        with self._lock:
+            return self._max_times
 
     def reject_reason(self, *, consume_quota: bool = True) -> str | None:
         """Why ``try_consume`` would fail, or ``None`` if allowed.
@@ -341,7 +346,8 @@ class DumpQuota:
             self._last_ts = None
 
     def snapshot(self) -> tuple[int, int]:
-        return self._total_count, self._max_times
+        with self._lock:
+            return self._total_count, self._max_times
 
 
 # ---- request store ----
@@ -422,17 +428,20 @@ class RequestGuardStore:
         return cls._instance
 
     def set_drain_probe(self, probe: Callable[[str], bool] | None) -> None:
-        self._drain_probe = probe
+        with self._lock:
+            self._drain_probe = probe
 
     @classmethod
     def reset_for_tests(cls) -> None:
         """Drop singleton (unit tests only)."""
-        cls._instance = None
+        with cls._instance_lock:
+            cls._instance = None
 
     def register_on_clear(self, hook: Callable[[str], None]) -> None:
         """Register a per-req cleanup hook (idempotent by function identity)."""
-        if hook not in self._on_clear:
-            self._on_clear.append(hook)
+        with self._lock:
+            if hook not in self._on_clear:
+                self._on_clear.append(hook)
 
     def get_state(self, req_id: str) -> RequestGuardState | None:
         if not req_id:
