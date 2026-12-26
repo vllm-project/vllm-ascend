@@ -53,7 +53,11 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
-from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_gdn_checkpoint_prefill
+from vllm_ascend.ops.gdn_checkpoint import (
+    ensure_gdn_checkpoint_workspace,
+    run_fused_checkpoint_prefill,
+    run_gdn_checkpoint_prefill,
+)
 from vllm_ascend.ops.tilelang.gdn_recoverssm_adapter import gdn_recoverssm_verify, uses_tilelang_gdn_recovery
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import fused_gdn_prepare as fla_fused_gdn_prepare
@@ -91,6 +95,15 @@ def _get_fla_gdn_prefill_op():
     ):
         return partial(chunk_gated_delta_rule_fwd, output_beta_eff=False)
     return chunk_gated_delta_rule_fwd
+
+
+def supports_fused_checkpoint_prefill() -> bool:
+    profile = get_current_hardware_profile()
+    return (
+        profile.supports(HardwareCapability.FLA_GDN_PREFILL)
+        and not profile.supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
+        and _get_fla_gdn_prefill_op() is not None
+    )
 
 
 def _get_base_conv1d(layer: nn.Module) -> nn.Module:
@@ -1222,9 +1235,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             use_checkpoint_prefill = (
                 getattr(self, "_ascend_internal_checkpoint_enabled", False) and self._exports_checkpoints
             )
+            plan = attn_metadata.non_spec_prefill_metadata.chunk.checkpoint_plan if use_checkpoint_prefill else None
             supports_fused_prefill = (
                 query_non_spec.dtype == torch.bfloat16
-                and not use_checkpoint_prefill
+                and (not use_checkpoint_prefill or plan is not None)
                 and (head_sharded_pcp or get_pcp_group().world_size == 1)
             )
             use_fla_gdn_prefill = supports_fused_prefill and get_current_hardware_profile().supports(
@@ -1254,14 +1268,34 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             # dispatch on the Triton-compatible path even when its availability
             # probe was cached globally.
             use_fused_chunk = (
-                fla_gdn_prefill_op is None
+                not use_checkpoint_prefill
+                and fla_gdn_prefill_op is None
                 and supports_fused_prefill
                 and query_non_spec.device.type != "cpu"
                 and AscendGatedDeltaNetAttention._probe_fused_chunk()
             )
-            # Keep the same numerical recurrence on cold requests and
-            # cache-hit tails, even when the tail creates no new checkpoint.
-            if use_checkpoint_prefill:
+            # A host-only plan is created only for an available fused backend.
+            # No-export tails follow the ordinary native branch below.
+            if plan is not None and fla_gdn_prefill_op is None:
+                raise RuntimeError("GDN fused checkpoint plan requires the FLA prefill backend")
+            if plan is not None and plan.cut:
+                initial_state = gather_ssm_states(
+                    ssm_state,
+                    prefill_state_indices,
+                    prefill_has_initial_state,
+                )
+                core_attn_out_non_spec, last_recurrent_state = run_fused_checkpoint_prefill(
+                    self,
+                    attn_metadata,
+                    raw_prefill_qkv,
+                    (query_non_spec, key_non_spec, value_non_spec, g_non_spec, beta_non_spec),
+                    initial_state,
+                    partial(DeviceOperator.fla_gdn_prefill, fused_fwd=fla_gdn_prefill_op),
+                )
+                scatter_ssm_states_(
+                    ssm_state, prefill_state_indices, last_recurrent_state.to(ssm_state.dtype).contiguous()
+                )
+            elif use_checkpoint_prefill and plan is None:
                 initial_state = gather_ssm_states(ssm_state, prefill_state_indices, prefill_has_initial_state)
                 core_attn_out_non_spec, last_recurrent_state = run_gdn_checkpoint_prefill(
                     self,

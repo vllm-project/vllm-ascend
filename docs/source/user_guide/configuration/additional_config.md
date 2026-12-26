@@ -606,8 +606,15 @@ scratch pages remain local. Decode behavior is unchanged.
 Legacy transfer and speculative scheduling modes that cannot preserve the
 checkpoint boundary keep the existing prefill fallback.
 
+At an exported boundary, the suffix starts from the configured SSM cache
+precision, matching the state restored by a prefix hit. A persistent FP32
+scratch buffer is allocated during profiling. Compatible layers share it.
+Small prefix match units can increase checkpoint traffic.
+
 For Qwen4-35B-A3B and Qwen4Exp, the option also enables PLE short-convolution checkpoints when
-PP=1, PCP=1, ReplaySSM is disabled, and the convolution cache uses the model dtype or FP32.
+`--max-num-seqs 1`, PP=1, PCP=1, ReplaySSM is disabled, and the convolution
+cache uses the model dtype or FP32. Multiple clients can queue submissions while
+the scheduler runs one active request.
 The prefix match unit (or Mamba block size if unset) must cover the full convolution history. All
 recurrent layers must support checkpoint export; otherwise the existing split
 scheduling remains in use. PCP keeps its dedicated PLE backend and does not
@@ -615,5 +622,17 @@ advertise internal checkpoints. PLE exports the raw input history using cache
 views without changing the convolution calculation. Checkpoint blocks and
 export kernels add memory and execution overhead, so qualify the combined GDN
 and PLE path for accuracy and net performance on the deployment hardware.
+
+For unquantized BF16 Qwen4 with PLE and indexed attention in eager mode,
+the native FLA chunk64 backend can process a fresh or block-aligned resumed prefill in two
+segments. The suffix starts from the same cache-precision state that a later
+prefix hit restores. Single-request prefills without an export use the ordinary
+fused backend. For prompts longer than one cache block, token-wise projections
+and MoE follow the last full block and checkpoint boundaries to reduce
+shape-dependent rounding differences. This may add kernel launches.
+This path excludes speculative decoding, LoRA, ReplaySSM, expert and sequence
+parallelism, and requires DP=PP=PCP=DCP=1. Unsupported backends and resumes
+starting inside a block retain the general checkpoint path. Compare both cold
+and prefix-hit requests under the intended concurrency before deployment.
 
 Validate correctness, quality and performance on the deployment hardware before deploying in production.
