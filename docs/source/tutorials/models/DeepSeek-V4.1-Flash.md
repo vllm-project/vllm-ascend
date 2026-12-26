@@ -807,7 +807,7 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
         --renderer-num-workers 4 \
         --swa-bounded-replay \
         --enforce-eager \
-        --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true}' \
+        --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true,"draft_enable_eplb":false}' \
         --additional-config '{
             "multistream_engram_overlap": false
         }' \
@@ -1225,7 +1225,7 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
         --max-model-len 1048576 \
         --max-num-batched-tokens 8192 \
         --max-num-seqs 16 \
-        --speculative-config '{"num_speculative_tokens":5,"method":"dspark"}' \
+        --speculative-config '{"num_speculative_tokens":5,"method":"dspark","draft_enable_eplb":false}' \
         --trust-remote-code \
         --block-size 128 \
         --tokenizer-mode deepseek_v41 \
@@ -2205,7 +2205,7 @@ Select the tab for the target hardware.
         --renderer-num-workers 4 \
         --swa-bounded-replay \
         --enforce-eager \
-        --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true}' \
+        --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true,"draft_enable_eplb":false}' \
         --additional-config '{
             "multistream_engram_overlap": false
         }' \
@@ -2532,7 +2532,8 @@ Select the tab for the target hardware.
         --max-num-seqs 16 \
         --speculative-config '{
             "num_speculative_tokens": 5,
-            "method": "dspark"
+            "method": "dspark",
+            "draft_enable_eplb": false
         }' \
         --trust-remote-code \
         --block-size 128 \
