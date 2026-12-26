@@ -74,6 +74,7 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from vllm_ascend.ascend_config import (
     EngramOffloadConfig,
+    EngramSsdConfig,
     SharedEngramConfig,
     get_ascend_config,
     is_deepgemm_mega_moe_requested,
@@ -160,6 +161,7 @@ from .engram.local_shared_vmm import (
 from .engram.offload import EngramOffloadPool
 from .engram.parallel import gather_engram_hashes, resolve_dp_shared_memory
 from .engram.shared_pool import checkpoint_identity, rollback_shared_engram
+from .engram.ssd import EngramSsdPool
 from .engram_lifecycle import close_engram_on_init_failure
 from .indexer import DeepseekV41Indexer
 
@@ -1565,7 +1567,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         self.engram_layout = EngramLayout.from_config(config) if self.has_engram else None
         self.engram_offload_pool = None
         shared_config = get_ascend_config().shared_engram
-        offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
+        offload_config = shared_config if isinstance(shared_config, (EngramOffloadConfig, EngramSsdConfig)) else None
         shared_config = shared_config if isinstance(shared_config, SharedEngramConfig) else None
         remote_engram = shared_config if shared_config is not None and shared_config.backend in ("a2", "a5") else None
         remote_reader: RemoteReader | ShardedRemoteReader | None = None
@@ -1635,7 +1637,18 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                     elif native_mxfp8 and vllm_config.quant_config is not None:
                         storage_dtype = torch.float8_e4m3fn
                     storage_dtypes[layer_id] = storage_dtype
-                if offload_config is not None:
+                if offload_config is not None and isinstance(offload_config, EngramSsdConfig):
+                    self.engram_offload_pool = EngramSsdPool(
+                        offload_config,
+                        list(config.engram_layer_ids),
+                        list(config.engram_num_embeddings),
+                        config.engram_head_dim,
+                        storage_dtypes,
+                        get_tensor_model_parallel_rank(),
+                        get_tensor_model_parallel_world_size(),
+                    )
+                    self.engram_dp_shared_memory = True
+                elif offload_config is not None:
                     if len(set(storage_dtypes.values())) != 1:
                         raise ValueError("Engram offload requires a uniform storage dtype across tables")
                     self.engram_offload_pool = EngramOffloadPool(
@@ -1733,6 +1746,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             rollback.pop_all()
 
     def validate_weight_reload(self) -> None:
+        if isinstance(getattr(self, "engram_offload_pool", None), EngramSsdPool):
+            raise RuntimeError("SSD Engram tables are immutable; restart to reload weights")
         if self._engram_edp_buffer is not None:
             raise RuntimeError("Cross-DP Engram does not support weight reload; restart the model to load new weights")
 
@@ -2234,12 +2249,15 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             main = torch.npu.current_stream()
             if self._engram_prepare_stream is not None:
                 main.wait_stream(self._engram_prepare_stream)
+            pool = getattr(self, "engram_offload_pool", None)
             if reset_events:
                 # A failed forward may skip a captured wait/reset. Clear old
                 # records after joining, before the next producer reuses them.
                 for mask_ready, events in self._engram_graph_events.values():
                     for event in (mask_ready, *events.values()):
                         event.reset(main)
+            if pool is not None and isinstance(pool, EngramSsdPool):
+                pool.finish_step()
 
     def _get_engram_input_buffers(self):
         """Persistent capacity-sized lookup/mask buffers shared by all runs."""
@@ -2412,7 +2430,11 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                     tensor.record_stream(stream)
             graph_inputs["engram_mask"].record_stream(stream)
             with torch.npu.stream(stream):
-                prepare()
+                pool = getattr(self, "engram_offload_pool", None)
+                if pool is not None and isinstance(pool, EngramSsdPool) and cg_mode == CUDAGraphMode.NONE:
+                    pool.prepare_step(prepare)
+                else:
+                    prepare()
         except Exception:
             self.retire_engram_lookups(reset_events=True)
             raise

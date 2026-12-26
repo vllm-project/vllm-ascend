@@ -74,7 +74,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `enable_pcp_embedding_lmhead_weight_sharding` | bool | `True` | Whether PCP shards embedding and LM Head weights across PCP ranks inside each TP shard. This option is enabled by default, takes effect when PCP size is greater than 1, and is incompatible with batch-sharded sampling (`enable_batch_sharded_sampling`) and fine-grained TP for these modules. |
 | `rejection_sampler_config`          | dict | `{}`    | Configures entropy verification for speculative decoding. |
 | `multistream_dsv4_dsa_overlap`      | bool | `True`  | Whether to enable DSA multi-stream overlap for DeepSeek V4. For PCP batches with global prefill, this option controls overlap of local Q projection with global cache preparation on nonempty query shards. Set it to `false` to run these operations serially.  |
-| `engram_config` | dict | `None` | Engram storage options with an optional `embedded_pool` or `standalone_pool`. Without either pool, preserve the existing local storage path. See <a href="#engram_config">engram_config</a>. |
+| `engram_config` | dict | `None` | Engram storage options with an optional `embedded_pool`, `standalone_pool` or `ssd` backend. See <a href="#engram_config">engram_config</a>. |
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
 | `expert_offload_config` | dict | `{}` | Single-device MoE expert offload and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
@@ -175,7 +175,7 @@ reuse vLLM's `EngramConfig` defaults and validation. For example,
 `{"engram_config":{"cpu_offload":true}}` retains Host UVA, while
 `cpu_offload=false` selects HBM. Neither form creates a shared pool.
 
-Choose at most one pool, with `cpu_offload=true`:
+Choose at most one backend with `cpu_offload=true`.
 
 - `embedded_pool`: serving workers contribute table shards directly. Its fields
   are `store_url`, `world_size`, `contribute`, and optional `timeout_seconds`.
@@ -188,6 +188,8 @@ Choose at most one pool, with `cpu_offload=true`:
   available. Optional `timeout_seconds` controls the owner control-socket
   connection and RPC timeout. When omitted, existing A2/A5 (120 seconds) and
   A3 (30 seconds) defaults are preserved. It is not a pool readiness deadline.
+- `ssd` reads preloaded Engram codes from a local MFlashKV target through
+  MemFabric. Each TP rank stores its own scale shard in HBM.
 
 ```bash
 # Local Host UVA, without a shared pool:
@@ -205,6 +207,35 @@ fields in this object take precedence. Inputs are normalized before upstream
 Engram validation. Only one shared pool may be configured per instance; model
 and backend requirements continue to use their existing validation. Other
 additional configuration keys are preserved.
+
+**ssd — read-only local Engram tables**
+
+This backend targets DeepSeek V4.1 on a single Ascend 950 node with
+DP, PP and PCP all set to 1. Set TP to the number of provisioned endpoints.
+Use an indexed, lazily loaded safetensors checkpoint with group-32 E8M0 scales.
+Disable sleep mode, THP and DP sharing. Restart workers to change weights.
+
+```bash
+--additional-config '{"engram_config":{"cpu_offload":true,"dp_shared_memory":false,"ssd":{"manifest":"/run/engram/manifest.json","connection":"/run/engram/connections.json","model_revision":"<verified-checkpoint-revision>"}}}'
+```
+
+Provision the target and verify the SSD contents before starting workers.
+The plugin never writes weights or binds an NVMe device. Install a MemFabric
+build exposing `memfabric_hybrid.ssd_offload.SsdSession` and the matching
+native library. Use trusted, worker-readable configuration files.
+
+- `manifest` points to a verified `engram_raw_v1` manifest. Set `model_revision`
+  to the revision for the checkpoint being served. Each layer needs a unique
+  `layer_id`, a byte offset (`offset_bytes`), `rows`, `row_bytes` and `dtype`.
+  The loader validates metadata and tensor headers. It does not rehash SSD data.
+- `connection` points to an `engram_ssd_connections_v1` file with `library`,
+  `data_bytes`, optional `capacity` and one entry in `workers` per TP rank.
+  Each worker specifies `tp_rank`, `physical_device`, `cpu_device`, `npu_eid`
+  and a distinct live `endpoint`. Regenerate endpoints when restarting the target.
+
+Lookup uses layer-global row IDs and splits requests at the session capacity.
+Invalid IDs produce zeros. SSD failures propagate to the caller, including
+after captured lookup replay. Keep the target running until workers exit.
 
 **embedded_pool: MemFabric worker pools**
 
