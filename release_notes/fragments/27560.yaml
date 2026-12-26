@@ -1,0 +1,6 @@
+pr: 27560
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a hang during long, chunked prefills with asynchronous scheduling
+      when AscendStore was still saving KV cache blocks to the pool.

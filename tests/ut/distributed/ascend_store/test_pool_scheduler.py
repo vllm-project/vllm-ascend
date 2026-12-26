@@ -2363,7 +2363,12 @@ class TestKVPoolSchedulerUpdateConnectorOutput(unittest.TestCase):
         scheduler._block_pool.touch.assert_called_once_with(scheduler._block_pool.blocks[2:3])
 
     def test_store_job_pins_mamba_blocks_until_all_workers_finish(self):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
+
         scheduler = self._make_scheduler()
+        connector = object.__new__(AscendStoreConnector)
+        connector.connector_scheduler = scheduler
+        self.assertFalse(connector.has_pending_block_frees())
         scheduler.use_hybrid = True
         scheduler.num_mamba_speculative_blocks_by_group = {0: 1}
         scheduler._block_pool.blocks = [MagicMock() for _ in range(4)]
@@ -2387,13 +2392,16 @@ class TestKVPoolSchedulerUpdateConnectorOutput(unittest.TestCase):
         scheduler._block_pool.touch.assert_called_once_with(pinned_blocks)
         self.assertEqual(scheduler._in_flight_save_blocks.sending_blocks, {event_id: [2]})
         self.assertTrue(scheduler.has_pending_push_work())
+        self.assertTrue(connector.has_pending_block_frees())
 
         output = KVConnectorOutput(kv_connector_worker_meta=AscendStoreKVConnectorWorkerMetadata({event_id: 1}))
         scheduler.update_connector_output(output)
         scheduler._block_pool.free_blocks.assert_not_called()
         self.assertTrue(scheduler.has_pending_push_work())
+        self.assertTrue(connector.has_pending_block_frees())
         scheduler.update_connector_output(output)
         self.assertFalse(scheduler.has_pending_push_work())
+        self.assertFalse(connector.has_pending_block_frees())
         scheduler._block_pool.free_blocks.assert_called_once_with(list(reversed(pinned_blocks)))
 
     def test_pending_block_frees_require_saves_to_hold_all_references(self):

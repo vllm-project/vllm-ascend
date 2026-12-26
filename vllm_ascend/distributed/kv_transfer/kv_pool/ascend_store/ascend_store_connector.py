@@ -730,6 +730,12 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             per_engine_labelvalues,
         )
 
+    def has_pending_block_frees(self) -> bool:
+        # Bulk saves pin source blocks until all workers report completion.
+        # Let the scheduler drain those saves before preempting a running prefill.
+        scheduler = self.connector_scheduler
+        return isinstance(scheduler, KVPoolScheduler) and scheduler.has_pending_push_work()
+
     def has_pending_push_work(self) -> bool:
         return bool(self.connector_scheduler and self.connector_scheduler.has_pending_push_work())
 
