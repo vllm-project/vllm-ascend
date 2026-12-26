@@ -152,7 +152,10 @@ def test_initialize_hisparse_slab_padding_survives_both_runner_copies():
     runner.vllm_config.aux_output_config.enabled = False
     runner.vllm_config.attention_config.hisparse_config = None
     runner.vllm_config.kv_transfer_config.kv_role = "kv_both"
-    runner.vllm_config.kv_transfer_config.has_connector = lambda name: name == "AscendStoreConnector"
+    runner.vllm_config.kv_transfer_config.has_connector = lambda name: name in (
+        "HiSparseConnector",
+        "AscendStoreConnector",
+    )
     runner.ascend_config.sparse_kv_offload_config.enabled = False
     host = torch.empty(3 * page, dtype=torch.int8)
     backing = torch.empty(size + alignment - 1, dtype=torch.int8)

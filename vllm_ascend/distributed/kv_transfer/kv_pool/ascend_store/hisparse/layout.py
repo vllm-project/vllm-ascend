@@ -10,6 +10,7 @@ import os
 from collections.abc import Callable
 from copy import copy
 from dataclasses import dataclass, fields
+from enum import Enum, auto
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -25,7 +26,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import infer_group_block_sizes
 
 if TYPE_CHECKING:
-    from vllm.config import LoadConfig, ModelConfig, VllmConfig
+    from vllm.config import KVTransferConfig, LoadConfig, ModelConfig, VllmConfig
 
 _HISPARSE_POOL_KEY_NAMESPACE = "hisparse-ascendstore-v1"
 _CP_SPAN_POOL_KEY_NAMESPACE = "cp-span-v2"
@@ -43,9 +44,31 @@ def has_hisparse_cache_layout(config: KVCacheConfig | None) -> bool:
     )
 
 
-def uses_hisparse_store_views(transfer: Any) -> bool:
+class HiSparseStoreMode(Enum):
+    COLOCATED = auto()
+    DECODE_CAPACITY = auto()
+
+
+def hisparse_store_mode(transfer: KVTransferConfig | None) -> HiSparseStoreMode | None:
+    """Classify the parent topology before Core expands the Store child."""
+    if (
+        transfer is None
+        or not transfer.has_connector("HiSparseConnector")
+        or not transfer.has_connector("AscendStoreConnector")
+    ):
+        return None
+    if transfer.kv_role == "kv_consumer":
+        return HiSparseStoreMode.DECODE_CAPACITY
+    if transfer.kv_role == "kv_both":
+        return HiSparseStoreMode.COLOCATED
+    raise ValueError(
+        "HiSparse with AscendStore requires kv_both or kv_consumer. PD disaggregation is unsupported for producers."
+    )
+
+
+def uses_hisparse_store_views(transfer: KVTransferConfig | None) -> bool:
     """Only the colocated Store imports Host Source and Indexer pages."""
-    return transfer is not None and transfer.kv_role == "kv_both" and transfer.has_connector("AscendStoreConnector")
+    return hisparse_store_mode(transfer) is HiSparseStoreMode.COLOCATED
 
 
 def is_hisparse_ascendstore_enabled(vllm_config: Any, config: KVCacheConfig | None) -> bool:

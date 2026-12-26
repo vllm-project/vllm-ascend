@@ -14,7 +14,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import uses_sfa_dspark_kv_transfer
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import has_hisparse_cache_layout
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import (
+    HiSparseStoreMode,
+    has_hisparse_cache_layout,
+    hisparse_store_mode,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     get_layerwise_reuse_layout,
 )
@@ -71,9 +75,31 @@ def _normalize_hisparse_metrics(data: dict[str, Any]) -> None:
             data[MooncakeConnectorV2.__name__] = entry
 
 
+class _DecodeCapacityShutdown:
+    """Track unfinished cleanup without changing Core's child order."""
+
+    def __init__(self, child_names: list[str]) -> None:
+        self._store_index: int | None = child_names.index("AscendStoreConnector")
+        self._pending = [i for i in range(len(child_names)) if i != self._store_index]
+
+    def shutdown(self, children: list["KVConnectorBaseType"]) -> None:
+        # On construction failure only the successfully built prefix exists.
+        try:
+            if self._store_index is not None and self._store_index < len(children):
+                children[self._store_index].shutdown()
+            self._store_index = None
+        finally:
+            # Store owns no request buffers. PD must stop before HiSparse can
+            # release Host memory. Keep a failing index for the next attempt.
+            while self._pending:
+                index = self._pending[-1]
+                if index < len(children):
+                    children[index].shutdown()
+                self._pending.pop()
+
+
 class AscendMultiConnector(MultiConnector, SupportsHMA):
     _async_restore_source: "HiSparseConnector | None" = None
-    _pending_capacity_store: "KVConnectorBaseType | None" = None
 
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
@@ -108,12 +134,12 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         if any(transfer.has_connector(name) for name in ("MooncakeConnectorV2", "MooncakePullConnector")):
             MooncakeSFACompatibleConnector._uses_sparse_offload(vllm_config)
         has_hisparse = transfer.has_connector("HiSparseConnector")
-        hisparse_decode = has_hisparse and transfer.kv_role == "kv_consumer"
+        decode_capacity = hisparse_store_mode(transfer) is HiSparseStoreMode.DECODE_CAPACITY
         children = super()._get_connector_classes_and_configs(vllm_config)
         for index, (connector_cls, config) in enumerate(children):
             child_transfer = config.kv_transfer_config
             assert child_transfer is not None
-            if hisparse_decode and child_transfer.kv_connector == "AscendStoreConnector":
+            if decode_capacity and child_transfer.kv_connector == "AscendStoreConnector":
                 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
                     validate_hisparse_decode_store,
                 )
@@ -160,18 +186,21 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         transfer = vllm_config.kv_transfer_config
         assert transfer is not None
         children = transfer.kv_connector_extra_config.get("connectors", ())
-        names = {child.get("kv_connector") for child in children}
-        colocated_pair = {"HiSparseConnector", "AscendStoreConnector"}
+        child_names = [child.get("kv_connector", "") for child in children]
+        names = set(child_names)
         if "HiSparseConnector" in names and "MooncakeConnectorStoreV1" in names:
             raise ValueError("Use AscendStoreConnector when combining the pool with HiSparseConnector.")
         self._hisparse_store_shutdown_order: tuple[int, int] | None = None
-        self._decode_capacity = transfer.kv_role == "kv_consumer" and colocated_pair <= names
-        if self._decode_capacity:
+        self._decode_shutdown: _DecodeCapacityShutdown | None = None
+        mode = hisparse_store_mode(transfer)
+        if mode is HiSparseStoreMode.DECODE_CAPACITY:
             _validate_hisparse_decode_topology(vllm_config)
-        elif colocated_pair <= names:
+            self._decode_shutdown = _DecodeCapacityShutdown(child_names)
+        elif mode is HiSparseStoreMode.COLOCATED:
+            colocated_pair = {"HiSparseConnector", "AscendStoreConnector"}
             # Both children share the local Host Source and Indexer import path.
             # Reject other transfer topologies before creating any child.
-            if transfer.kv_role != "kv_both" or any(child.get("kv_role") != "kv_both" for child in children):
+            if any(child.get("kv_role") != "kv_both" for child in children):
                 raise ValueError(
                     "HiSparse with AscendStore requires kv_role='kv_both' on MultiConnector and all children. "
                     "PD disaggregation is unsupported for this combination."
@@ -193,7 +222,6 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
                 raise ValueError(
                     f"HiSparse with AscendStore requires single-node colocated Prefill and Decode, got {nnodes} nodes."
                 )
-            child_names = [child["kv_connector"] for child in children]
             self._hisparse_store_shutdown_order = (
                 child_names.index("AscendStoreConnector"),
                 child_names.index("HiSparseConnector"),
@@ -206,8 +234,8 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
                 kv_cache_config=kv_cache_config,
             )
         except Exception:
-            if self._decode_capacity:
-                self._shutdown_decode_capacity()
+            if self._decode_shutdown is not None:
+                self._decode_shutdown.shutdown(getattr(self, "_connectors", []))
             raise
         # Only standalone Push can keep WRITEs in flight across the step boundary.
         for child in self._connectors:
@@ -246,7 +274,7 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         self._draft_host_mirror_save_hook: HiSparseDraftHostMirrorSaveHook | None = None
         if (
             role == KVConnectorRole.WORKER
-            and not self._decode_capacity
+            and mode is not HiSparseStoreMode.DECODE_CAPACITY
             and has_hisparse_cache_layout(kv_cache_config)
             and vllm_config.speculative_config is not None
         ):
@@ -352,30 +380,9 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         for provider in self._layerwise_slot_release_providers:
             provider.wait_for_layer_reuse(layer_idx)
 
-    def _shutdown_decode_capacity(self) -> None:
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
-
-        # The independent Store can appear anywhere, even in a partially built list.
-        children = getattr(self, "_connectors", [])
-        for index, child in enumerate(children):
-            if isinstance(child, AscendStoreConnector):
-                self._pending_capacity_store = children.pop(index)
-                break
-
-        try:
-            if self._pending_capacity_store is not None:
-                self._pending_capacity_store.shutdown()
-                self._pending_capacity_store = None
-        finally:
-            # Stop PD before freeing HiSparse Host memory. Pop only on success
-            # so failed children remain available for retry.
-            while children:
-                children[-1].shutdown()
-                children.pop()
-
     def shutdown(self) -> None:
-        if self._decode_capacity:
-            self._shutdown_decode_capacity()
+        if self._decode_shutdown is not None:
+            self._decode_shutdown.shutdown(self._connectors)
             return
         if self._hisparse_store_shutdown_order is not None:
             store_index, hisparse_index = self._hisparse_store_shutdown_order

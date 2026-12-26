@@ -304,6 +304,42 @@ def test_hybrid_hisparse_rejects_unsupported_attention():
         AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, builder_inputs(specs))
 
 
+def test_decode_capacity_preserves_native_resident_admission():
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import is_hisparse_ascendstore_enabled
+
+    runtime = make_hisparse_runtime(layout=KVCacheLayout.BLHNC)
+    runtime.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_consumer",
+        kv_connector_extra_config={
+            "connectors": [
+                {
+                    "kv_connector": "HiSparseConnector",
+                    "kv_role": "kv_consumer",
+                    "kv_connector_extra_config": {"host_pool_gib": 1},
+                },
+                {
+                    "kv_connector": "MooncakeConnectorV2",
+                    "kv_role": "kv_consumer",
+                    "kv_connector_extra_config": {"transfer_backend": "memfabric"},
+                },
+                {"kv_connector": "AscendStoreConnector", "kv_role": "kv_consumer"},
+            ],
+        },
+    )
+    assert not is_hisparse_ascendstore_enabled(runtime, SimpleNamespace(hisparse_host_num_blocks=8))
+    builder = AscendKVCacheConfigBuilder()
+    groups = builder.get_kv_cache_groups(runtime, builder_inputs(sparse_attention_specs()))
+    assert not any(
+        getattr(spec, "requires_aligned_device_slab", False)
+        for group in groups
+        for spec in group.kv_cache_specs.values()
+    )
+    runtime.kv_transfer_config.kv_connector_extra_config["connectors"].pop()
+    control = builder.get_kv_cache_groups(runtime, builder_inputs(sparse_attention_specs()))
+    assert [group.manager_cls for group in groups] == [group.manager_cls for group in control]
+
+
 def test_hybrid_hisparse_groups_recurrent_layers_by_resolved_device_stride():
     runtime = make_hisparse_runtime()
     sparse = sparse_attention_specs()
