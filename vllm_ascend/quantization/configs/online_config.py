@@ -17,7 +17,6 @@
 from typing import Optional
 
 import torch
-import torch_npu
 from vllm.config import get_current_vllm_config_or_none
 from vllm.config.quantization import QuantSpec
 from vllm.model_executor.layers.fused_moe import RoutedExperts
@@ -37,7 +36,8 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.utils import replace_parameter
 
-from vllm_ascend.utils import is_rl_weight_update_enabled, maybe_trans_nz
+from vllm_ascend.quantization.methods.wna16.w8a16 import AscendW8A16LinearMethod
+from vllm_ascend.utils import is_rl_weight_update_enabled
 
 
 def _register_or_replace_parameter(
@@ -98,6 +98,7 @@ class AscendOnlineW8A16LinearMethod(OnlineLinearBase):
     def __init__(self, activation_quant_key: QuantKey | None = None) -> None:
         super().__init__()
         self.activation_quant_key = self.resolve_activation_quant_key(activation_quant_key, explicit=True)
+        self._w8a16_scheme = AscendW8A16LinearMethod()
 
     @classmethod
     def resolve_activation_quant_key(cls, activation_quant_key: QuantKey | None, explicit: bool) -> QuantKey | None:
@@ -115,16 +116,12 @@ class AscendOnlineW8A16LinearMethod(OnlineLinearBase):
 
         weight = self.get_weight_for_quantization(layer)
         codes, scales = quantize_int8_per_channel_sym(weight)
-        weight_t = codes.transpose(0, 1).contiguous()
-        if not getattr(layer, "skip_weight_nz_conversion", False):
-            weight_t = maybe_trans_nz(weight_t)
-
-        scales = scales.contiguous()
         offsets = torch.zeros_like(scales)
 
-        replace_parameter(layer, "weight", weight_t)
+        replace_parameter(layer, "weight", codes)
         _register_or_replace_parameter(layer, "weight_scale", torch.nn.Parameter(scales, requires_grad=False))
         _register_or_replace_parameter(layer, "weight_offset", torch.nn.Parameter(offsets, requires_grad=False))
+        self._w8a16_scheme.process_weights_after_loading(layer)
         vllm_config = get_current_vllm_config_or_none()
         if vllm_config is None or not is_rl_weight_update_enabled(vllm_config):
             self.release_requantization_source_weights(layer)
@@ -136,13 +133,7 @@ class AscendOnlineW8A16LinearMethod(OnlineLinearBase):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return torch_npu.npu_weight_quant_batchmatmul(
-            x=x,
-            weight=layer.weight,
-            antiquant_scale=layer.weight_scale,
-            antiquant_offset=layer.weight_offset,
-            bias=bias,
-        )
+        return self._w8a16_scheme.apply(layer, x, bias=bias)
 
 
 # Sentinel distinguishing an omitted activation field (reserved for future

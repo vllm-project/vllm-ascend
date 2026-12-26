@@ -67,3 +67,18 @@ class TestAscendW8A16LinearMethod(TestBase):
         self.assertEqual(layer.weight_scale.data.shape, (128,))
         self.assertEqual(layer.weight_offset.data.shape, (128,))
         mock_npu_format_cast.assert_called_once()
+
+    @patch("vllm_ascend.quantization.methods.wna16.w8a16.maybe_trans_nz")
+    def test_process_weights_after_loading_respects_skip_weight_nz_conversion(self, mock_maybe_trans_nz):
+        layer = MagicMock()
+        layer.skip_weight_nz_conversion = True
+        layer.weight.data = torch.randint(-128, 127, (128, 256), dtype=torch.int8)
+        layer.weight_scale.data = torch.randn(128, 1)
+        layer.weight_offset.data = torch.randn(128, 1)
+
+        self.method.process_weights_after_loading(layer)
+
+        self.assertEqual(layer.weight.data.shape, (256, 128))
+        self.assertEqual(layer.weight_scale.data.shape, (128,))
+        self.assertEqual(layer.weight_offset.data.shape, (128,))
+        mock_maybe_trans_nz.assert_not_called()

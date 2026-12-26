@@ -169,7 +169,7 @@ def test_online_w8a16_process_weights_and_apply():
         method = AscendOnlineW8A16LinearMethod()
 
     with patch(
-        "vllm_ascend.quantization.configs.online_config.maybe_trans_nz",
+        "vllm_ascend.quantization.methods.wna16.w8a16.maybe_trans_nz",
         side_effect=lambda t: t,
     ) as mock_nz:
         method.process_weights_after_loading(layer)
@@ -187,7 +187,7 @@ def test_online_w8a16_process_weights_and_apply():
     x = torch.randn(4, 64, dtype=torch.bfloat16)
     expected = torch.randn(4, 32, dtype=torch.bfloat16)
     with patch(
-        "vllm_ascend.quantization.configs.online_config.torch_npu.npu_weight_quant_batchmatmul",
+        "vllm_ascend.quantization.methods.wna16.w8a16.torch_npu.npu_weight_quant_batchmatmul",
         return_value=expected,
         create=True,
     ) as mock_mm:
@@ -213,7 +213,7 @@ def test_online_w8a16_respects_skip_weight_nz_conversion():
     with _make_vllm_config_patch():
         method = AscendOnlineW8A16LinearMethod()
 
-    with patch("vllm_ascend.quantization.configs.online_config.maybe_trans_nz") as mock_nz:
+    with patch("vllm_ascend.quantization.methods.wna16.w8a16.maybe_trans_nz") as mock_nz:
         method.process_weights_after_loading(layer)
 
     mock_nz.assert_not_called()
