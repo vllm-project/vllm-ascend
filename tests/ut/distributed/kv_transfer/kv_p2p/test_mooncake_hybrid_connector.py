@@ -24,6 +24,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (  # noqa: E402
 from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec  # noqa: E402
 from vllm.v1.request import RequestStatus  # noqa: E402
 
+from vllm_ascend.distributed.kv_transfer.utils.utils import dp_rank_for_port  # noqa: E402
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector import (  # noqa: E402
     MAX_REQUESTS_PER_PEER_HANDLER,
     KVCacheRecvingThread,
@@ -34,7 +35,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector import
     MooncakeConnectorMetadata,
     MooncakeConnectorScheduler,
     MooncakeConnectorWorker,
-    _dp_rank_for_port,
     _reconstruct_shared_pages,
 )
 
@@ -1301,11 +1301,11 @@ class TestDpRankForPort(unittest.TestCase):
     def test_uses_index_not_rank_after_dense_reset(self):
         """Non-MoE ranks have data_parallel_rank=0 but keep data_parallel_index."""
         pc = self._pc(data_parallel_rank=0, data_parallel_index=3)
-        self.assertEqual(_dp_rank_for_port(pc), 3)
+        self.assertEqual(dp_rank_for_port(pc), 3)
 
     def test_falls_back_to_rank_when_index_missing(self):
         pc = self._pc(data_parallel_rank=2, data_parallel_index=None)
-        self.assertEqual(_dp_rank_for_port(pc), 2)
+        self.assertEqual(dp_rank_for_port(pc), 2)
 
     def test_non_moe_dp2_gets_distinct_handshake_ports(self):
         """TP1 x DP2 non-MoE: each rank must land on its own port."""
@@ -1315,9 +1315,22 @@ class TestDpRankForPort(unittest.TestCase):
         for dp_rank in range(2):
             # reconfigure_for_independent_dp_rank() zeroes data_parallel_rank
             pc = self._pc(data_parallel_rank=0, data_parallel_index=dp_rank)
-            side = kv_port + _dp_rank_for_port(pc) * tp * pp * pcp
+            side = kv_port + dp_rank_for_port(pc) * tp * pp * pcp
             ports.add(side)  # device_index == 0 when tp_rank == pp_rank == pcp_rank == 0
         self.assertEqual(ports, {30000, 30001})
+
+    def test_port_uses_index_for_every_parallel_product(self):
+        """Port offset scales the serving index by tp * pp * pcp."""
+        for tp in (1, 2, 4):
+            for pp in (1, 2):
+                for pcp in (1, 2):
+                    for index in (0, 3, 7):
+                        with self.subTest(tp=tp, pp=pp, pcp=pcp, index=index):
+                            pc = self._pc(data_parallel_rank=0, data_parallel_index=index)
+                            self.assertEqual(
+                                dp_rank_for_port(pc) * tp * pp * pcp,
+                                index * tp * pp * pcp,
+                            )
 
     def test_scheduler_uses_index_after_dense_reset(self):
         """Scheduler runs in EngineCore, which is where the reset happens."""

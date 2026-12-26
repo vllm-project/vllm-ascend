@@ -1179,20 +1179,21 @@ def test_prefill_to_decode_tp_rank_mapping(p_tp, d_tp, p_rank, expected_d_rank):
 
 
 @pytest.mark.parametrize(
-    ("dp_rank", "tp_size", "expected_port"),
+    ("dp_rank", "dp_index", "tp_size", "expected_port"),
     [
         # Single-host DP4 (tp_size=4): global ranks 0..3 -> disjoint port ranges.
-        (0, 4, 1000),
-        (1, 4, 1004),
-        (2, 4, 1008),
-        (3, 4, 1012),
-        # Multi-host DP4: same global-rank formula applies per host (host disambiguates).
-        (3, 4, 1012),
+        (0, 0, 4, 1000),
+        (1, 1, 4, 1004),
+        (2, 2, 4, 1008),
+        (3, 3, 4, 1012),
         # Unequal-TP decode side (D tp_size=4), wider DP.
-        (5, 4, 1020),
+        (5, 5, 4, 1020),
+        # Dense DP rank reset: data_parallel_rank is zeroed, the serving index
+        # still carries the rank and must keep the port unique.
+        (0, 3, 2, 1006),
     ],
 )
-def test_d_side_control_plane_port_uses_global_dp_rank(dp_rank, tp_size, expected_port):
+def test_d_side_control_plane_port_uses_global_dp_rank(dp_rank, dp_index, tp_size, expected_port):
     """SFAPDRD2HScheduler must derive the TP control-plane port from the GLOBAL
     data_parallel_rank (never the per-host local rank) so single-host and
     multi-host DP both get disjoint per-engine port ranges."""
@@ -1206,6 +1207,7 @@ def test_d_side_control_plane_port_uses_global_dp_rank(dp_rank, tp_size, expecte
         parallel_config=SimpleNamespace(
             tensor_parallel_size=tp_size,
             data_parallel_rank=dp_rank,
+            data_parallel_index=dp_index,
             data_parallel_rank_local=0,  # SPMD local rank; must NOT drive the port
             data_parallel_size=8,
             data_parallel_size_local=4,
