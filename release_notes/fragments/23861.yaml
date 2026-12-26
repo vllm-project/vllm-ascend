@@ -1,0 +1,4 @@
+pr: 23861
+entries:
+  - category: performance
+    text: On Ascend A3, compatible Gated DeltaNet layers can run the BA and QKVZ matrix multiplications concurrently after dynamic W8A8 activation quantization during multi-token eager inference.
