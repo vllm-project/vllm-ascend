@@ -62,12 +62,43 @@ from vllm_ascend.utils import (
 from vllm_ascend.weight_switch import WeightSwitchGatherSpec, WeightSwitchMixin
 
 
+_ASCEND_INVARIANT_GEMM_CHUNK = 32
+_ASCEND_DECODE_BYPASS_M = 8
+_ASCEND_INVARIANT_MIN_K = 4096
+_ASCEND_INVARIANT_MAX_M = 64
+
+
 def unquantized_gemm(
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    return torch.nn.functional.linear(x, weight, bias)
+    # Ascend BF16 GEMM is not numerically invariant to M (see #27839 and the
+    # kernel scan evidence). Piecewise prefill pads M to a capture size, so
+    # the same prefix can diverge between eager and graph execution. The 52-case
+    # scan showed divergence only for K>=4096 and short prefill M<=64; align
+    # both sides to fixed (32,K,N) blocks there and leave all other shapes
+    # on the original single-GEMM fast path.
+    m = x.shape[0]
+    k = weight.shape[1] if weight.ndim >= 2 else 0
+    if (
+        m <= _ASCEND_DECODE_BYPASS_M
+        or k < _ASCEND_INVARIANT_MIN_K
+        or m > _ASCEND_INVARIANT_MAX_M
+    ):
+        return torch.nn.functional.linear(x, weight, bias)
+    outs = []
+    for i in range(0, m, _ASCEND_INVARIANT_GEMM_CHUNK):
+        blk = x[i:i + _ASCEND_INVARIANT_GEMM_CHUNK]
+        real = blk.shape[0]
+        if real < _ASCEND_INVARIANT_GEMM_CHUNK:
+            blk = torch.cat(
+                [blk, blk.new_zeros((_ASCEND_INVARIANT_GEMM_CHUNK - real, *blk.shape[1:]))],
+                dim=0,
+            )
+        y = torch.nn.functional.linear(blk, weight, bias)
+        outs.append(y[:real])
+    return torch.cat(outs, dim=0)
 
 
 def unquantized_gemm_fake(
