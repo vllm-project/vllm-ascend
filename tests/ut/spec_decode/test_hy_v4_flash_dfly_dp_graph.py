@@ -209,7 +209,6 @@ def test_draft_config_isolated_from_target_for_loading_and_execution(monkeypatch
     assert target.speculative_config.draft_parallel_config.is_moe_model is True
 
 
-@pytest.mark.skipif(vllm_version_is("0.36.0"), reason="slot0 sample_from_anchor is a main DFly option")
 def test_slot0_sample_from_anchor_sets_query_width_and_step_columns(monkeypatch):
     target = make_speculator()
     draft_model_config = SimpleNamespace(
