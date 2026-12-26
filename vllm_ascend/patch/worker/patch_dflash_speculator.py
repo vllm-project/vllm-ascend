@@ -25,7 +25,7 @@ import vllm.v1.worker.gpu.spec_decode.dflash.speculator as speculator_module
 import vllm.v1.worker.gpu.spec_decode.dflash2.speculator as speculator2_module
 from vllm.config import ParallelConfig
 
-from vllm_ascend.attention.backend_selector import get_dflash_fa3_config
+from vllm_ascend.attention.backend_selector import is_dflash_fa3_enabled
 from vllm_ascend.attention.utils import is_replicated_draft_model_tag
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
@@ -82,7 +82,7 @@ _original_cached_get_attn_backend = selector_module._cached_get_attn_backend
 def _cached_get_attn_backend(backend, attn_selector_config, *args, **kwargs):
     if attn_selector_config.use_pcp and is_replicated_draft_model_tag():
         attn_selector_config = attn_selector_config._replace(use_pcp=False)
-    if get_dflash_fa3_config() is not None:
+    if is_dflash_fa3_enabled():
         # An all-causal draft can have the exact same key as its target.
         # Run vLLM's lookup without reading or replacing the target's entry.
         return _original_cached_get_attn_backend.__wrapped__(backend, attn_selector_config, *args, **kwargs)

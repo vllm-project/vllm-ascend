@@ -19,7 +19,6 @@ from vllm_ascend.models.config import _MINIMAX_M3_ARCHITECTURES
 
 if TYPE_CHECKING:
     from vllm.config import SpeculativeConfig, VllmConfig
-    from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 
 _STEP3P5_ARCHITECTURES = frozenset(
     {
@@ -193,27 +192,25 @@ def _validate_fa3_global_constraints(config, *, allow_local_draft: bool) -> bool
     )
 
 
-def get_dflash_fa3_config(config: VllmConfig | None = None) -> DFlashSpeculatorConfig | None:
-    """Return the active DFlash draft config for FA3 selection and graph capture."""
+def is_dflash_fa3_enabled(config: VllmConfig | None = None) -> bool:
+    """Check whether FA3 selection is enabled for the active DFlash draft."""
     from vllm.compilation import backends
     from vllm.config import get_current_vllm_config_or_none
 
     if getattr(backends, "model_tag", None) != "dflash_head":
-        return None
+        return False
     from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 
     config = config or get_current_vllm_config_or_none()
     spec = config.speculative_config if config else None
     draft = getattr(spec, "speculator_config", None)
     # DFlash2 inherits the config and shares the loader tag, but uses a different speculator.
-    if (
+    return (
         isinstance(draft, DFlashSpeculatorConfig)
         and draft.speculator_class == DFlashSpeculatorConfig.speculator_class
         and FlashAttentionNpu3Model.DFLASH in get_current_hardware_profile().flash_attn_npu_3_models
         and get_ascend_config().enable_dflash_fa3
-    ):
-        return draft
-    return None
+    )
 
 
 def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
@@ -234,7 +231,7 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     from vllm.compilation import backends
 
     model_tag = getattr(backends, "model_tag", None)
-    if get_dflash_fa3_config(config) is not None:
+    if is_dflash_fa3_enabled(config):
         from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 
         if selector.head_size != 128 or not _validate_fa3_common_constraints(config, selector):

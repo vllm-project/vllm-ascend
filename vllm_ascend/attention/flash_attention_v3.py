@@ -28,7 +28,6 @@ from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
-from vllm_ascend.attention.backend_selector import get_dflash_fa3_config
 from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs, get_pcp_num_replicated_tokens
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
@@ -203,10 +202,7 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
         self.max_num_reqs = get_cp_max_num_reqs(vllm_config)
         self.capture_sizes = set(vllm_config.compilation_config.cudagraph_capture_sizes or [])
         self.capture_query_len = None
-        if (dflash := get_dflash_fa3_config(vllm_config)) is not None:
-            # Anchor-first drafts use K queries per request, other DFlash drafts use K + 1.
-            self.capture_query_len = dflash.num_query_tokens
-        elif vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY:
+        if vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY:
             speculative = vllm_config.speculative_config
             self.capture_query_len = 1 + (speculative.num_speculative_tokens if speculative else 0)
         self.block_size = kv_cache_spec.block_size

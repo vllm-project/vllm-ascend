@@ -154,7 +154,7 @@ def selection(monkeypatch, profiles):
         path,
         {
             "_validate_flash_attn_npu_3",
-            "get_dflash_fa3_config",
+            "is_dflash_fa3_enabled",
             "_validate_fa3_common_constraints",
             "_validate_fa3_global_constraints",
             "_uses_minimax_fa3",
@@ -293,7 +293,6 @@ def fa3(monkeypatch):
         "CUDAGraphMode": NS(FULL_DECODE_ONLY="full_decode_only"),
         "logger": NS(info_once=lambda *args, **kwargs: None),
         "get_scheduler_metadata": Mock(),
-        "get_dflash_fa3_config": lambda config: None,
         "get_current_vllm_config_or_none": lambda: None,
         "_FA3_WARMUP_KEYS": set(),
         "flash_attn_with_kvcache": Mock(),
@@ -835,19 +834,14 @@ def test_fa3_draft_decode_updates_captured_tiling_in_place(fa3):
         assert captured.item() == length
 
 
-@pytest.mark.parametrize("dflash", [False, True])
-def test_fa3_draft_capture_registers_actual_token_bucket(fa3, dflash):
-    # Four requests capture 28 tokens outside the target's configured buckets.
-    fa3.get_dflash_fa3_config = lambda _: NS(num_query_tokens=7) if dflash else None
-    config = NS(
-        speculative_config=NS(num_speculative_tokens=7),
-        parallel_config=NS(prefill_context_parallel_size=1),
-        scheduler_config=NS(max_num_seqs=4),
-        compilation_config=NS(
-            cudagraph_capture_sizes=[8, 16, 24, 32], cudagraph_mode=fa3.CUDAGraphMode.FULL_DECODE_ONLY
-        ),
-    )
-    builder = fa3.AscendFlashAttentionMetadataBuilder(NS(block_size=128), [], config, torch.device("cpu"))
+def test_fa3_draft_capture_registers_actual_token_bucket(fa3):
+    builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
+    builder.device = torch.device("cpu")
+    # DSpark uses seven query tokens; four requests capture 28 tokens even
+    # though the target's configured token buckets do not include 28.
+    builder.capture_sizes = {1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64}
+    builder.capture_query_len = 8
+    builder.max_num_reqs, builder.block_size = 4, 128
     spec = (16, 1, 128, torch.bfloat16, 0.1, 0.0, 4096)
     builder.scheduler_specs, builder.scheduler_buffers = {spec}, {}
     offsets = torch.arange(5, dtype=torch.int32) * 7
@@ -870,7 +864,6 @@ def test_fa3_draft_capture_registers_actual_token_bucket(fa3, dflash):
 
     with patch.object(fa3, "get_scheduler_metadata", side_effect=scheduler):
         captured = builder.build_for_cudagraph_capture(common)
-        assert captured.max_query_len == (7 if dflash else 8)
         captured_tiling = captured.scheduler_metadata[spec]
         captured_address = captured_tiling.data_ptr()
         for live_length in (131071, 131078, 4097):

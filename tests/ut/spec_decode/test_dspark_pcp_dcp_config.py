@@ -193,9 +193,7 @@ def test_selector_cache_isolates_backbone_and_replicated_draft(monkeypatch):
         # A causal DFlash draft can share the exact selector key of a local target.
         local = selector_cfg._replace(use_pcp=False)
         monkeypatch.setattr(
-            patch_dflash_speculator,
-            "get_dflash_fa3_config",
-            lambda: local if backends.model_tag == "dflash_head" else None,
+            patch_dflash_speculator, "is_dflash_fa3_enabled", lambda: backends.model_tag == "dflash_head"
         )
         monkeypatch.setattr("vllm.platforms.current_platform.get_attn_backend_cls", lambda *args, **kwargs: "fa3")
         with set_model_tag("dflash_head"):
