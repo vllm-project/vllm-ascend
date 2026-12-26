@@ -22,7 +22,7 @@ from vllm_ascend.attention.mxfp_v_scale import refresh_mxfp_v_scales, restore_mx
 from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
-from vllm_ascend.models.qwen4_exp import oscar, qsa, union_layout
+from vllm_ascend.models.qwen4_exp import oscar, qsa
 from vllm_ascend.models.qwen4_exp.c8_formats import (
     QSAIndexerFormat,
     QSAKVCacheFormat,
@@ -488,7 +488,7 @@ def test_mx_v_scale_bind_reload_and_wake(monkeypatch, hnd, cache_dtype):
 
 @pytest.mark.parametrize("cache_dtype", ["mxfp4", "mxfp8"])
 @pytest.mark.parametrize("role", ["kv_producer", "kv_consumer", "kv_both", None])
-def test_prefill_reuses_union_layout_only_for_request_supersets(monkeypatch, cache_dtype, role):
+def test_mx_prefill_uses_original_pages_on_producer(monkeypatch, cache_dtype, role):
     # The padded table exceeds the page budget, but its active columns fit.
     table = torch.zeros(20, 2048, dtype=torch.int32)
     lengths = torch.full((20,), 131072, dtype=torch.int32)
@@ -523,38 +523,13 @@ def test_prefill_reuses_union_layout_only_for_request_supersets(monkeypatch, cac
         assert torch.equal(meta.qsa_request_cu_q, starts)
         return
     meta = builder.build(0, cast(Any, common))
-    assert meta.qsa_step_union_active_cols == 1024
-    assert meta.qsa_step_union_superset_ok
     assert meta.slot_mapping.numel() == 635
     common.num_actual_tokens = 641
     with pytest.raises(ValueError, match="slot mapping is shorter"):
         builder.build(0, cast(Any, common))
     common.num_actual_tokens = 635
-    rows = torch.zeros(635, dtype=torch.int32)
-    side = SimpleNamespace(seq_lens=lengths.clone(), logical_positions=rows, token_to_req=rows)
-    layer.kv_cache = (torch.empty(1024),)
-    layer.indexer.raw_key_cache.prefix = "raw"
-    layer.indexer.compress_ratio = 4
-    layer.topk_indices_buffer = torch.empty(635, 515, dtype=torch.int32)
-    pages = Mock(return_value=(rows[:1], rows, torch.zeros(1024, dtype=torch.int32), None))
-    monkeypatch.setattr(union_layout, "prepare_union_pages", pages)
-
-    # Sparse selections depend on the layer. Only request-level mappings can be shared.
-    layer.indexer.token_topk = 32
-    builder._prepare_request_layout(layer, meta, {"raw": side})
-    pages.assert_not_called()
-    layer.indexer.token_topk = 2048
-    builder._prepare_request_layout(layer, meta, {"raw": side})
-    # Forward must reuse the primed layout with the same active page bound.
-    qsa._prepare_step_union_layout(meta, 1024, layer.topk_indices_buffer, rows, side.seq_lens, rows)
-    pages.assert_called_once()
-    assert pages.call_args.args[4] is side.seq_lens
-    assert pages.call_args.kwargs["active_table_cols"] == 1024
-
-    meta.qsa_dense_page_layouts = {}
-    layer.indexer.token_topk = 32
-    builder._prepare_request_layout(layer, meta, {"raw": side})
-    assert meta.qsa_dense_page_layouts
+    assert meta.qsa_packed_prefill
+    assert meta.qsa_request_plan is not None
 
 
 def test_idle_c8_attention_initializes_output_without_quantizing(monkeypatch):
@@ -584,44 +559,57 @@ def test_idle_c8_attention_initializes_output_without_quantizing(monkeypatch):
     quantize.assert_not_called()
 
 
-@pytest.mark.parametrize("hnd", [False, True])
-def test_c4_union_warmup_uses_bound_page_strides(monkeypatch, hnd):
-    from tests.ut.model_executor.warmup.helpers import make_registry
-    from vllm_ascend.ops.triton.qwen4_exp import union_cache
+@pytest.mark.parametrize("dim", [192, 256])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_c4_union_reads_packed_pages(monkeypatch, dim, dtype):
+    from vllm_ascend.ops.triton.qwen4_exp import mxfp4
 
-    heads, dim = 2, 192
-    shape = (heads, 128, dim // 2) if hnd else (128, heads, dim // 2)
-    # K, V, and scales are views into differently padded pools.
-    k = torch.empty(2, 2, *shape, dtype=torch.uint8)[:, 0]
-    v = torch.empty(2, 3, *shape, dtype=torch.uint8)[:, 0]
-    scale_shape = (heads, 128, dim // 32) if hnd else (128, heads, dim // 32)
-    ks = torch.empty(2, 4, *scale_shape, dtype=torch.uint8)[:, 0]
-    vs = torch.empty(2, 5, *scale_shape, dtype=torch.uint8)[:, 0]
-    restore = union_cache.union_restore
-    registry = make_registry()
-    layers = [SimpleNamespace(index=i, head_dim=dim) for i in range(2)]
-    with registry.activate():
-        for layer in layers:
-            restore.register_warmup(layer, torch.bfloat16)
-    # Cache binding follows construction. Equal layouts should compile only once.
-    for layer in layers:
-        layer.kv_cache = (k, v, ks, vs)
-    kernel = Mock()
-    monkeypatch.setattr(restore, "kernel", kernel)
-    monkeypatch.setattr(union_cache, "_union_grid", lambda tasks: (tasks,))
-    monkeypatch.setattr("vllm.distributed.is_global_first_rank", lambda: False)
-    registry.warmup()
-    kernel.warmup.assert_called_once()
-    args, meta = kernel.warmup.call_args
-    assert (args[0].dtype, args[1].dtype) == (torch.int64, torch.int32)
-    assert (meta["HEADS"], meta["HND"], meta["DIM"]) == (heads, hnd, dim)
-    assert (meta["K_PAGE_STRIDE"], meta["V_PAGE_STRIDE"]) == (k.stride(0), v.stride(0))
-    assert (meta["KS_PAGE_STRIDE"], meta["VS_PAGE_STRIDE"]) == (ks.stride(0), vs.stride(0))
+    layer = SimpleNamespace(
+        qsa_kv_format=QSAKVCacheFormat.MXFP4_C4,
+        indexer=SimpleNamespace(token_topk=32, compress_ratio=4),
+        topk_indices_buffer=torch.zeros(2, 11, dtype=torch.int32),
+    )
+    table = torch.tensor([[1]], dtype=torch.int32)
+    plan = SimpleNamespace(covered_rows=2)
+    metadata = SimpleNamespace(num_actual_tokens=2, qsa_request_plan=plan, block_table=table)
+    impl = qsa.AscendQSAImpl(2, dim, dim**-0.5, 1, "mxfp4")
+    k, v = torch.empty(2, 2, 128, 1, dim // 2, dtype=torch.uint8).unbind(1)
+    ks = torch.empty(2, 128, 1, dim // 32, dtype=torch.uint8)
+    vs = torch.empty(2, 2, 1, dim * 2, dtype=torch.uint8)
+    q = torch.zeros(2, 2, dim, dtype=dtype)
+    packed = torch.empty(2, 2, dim // 2, dtype=torch.uint8)
+    scales = torch.empty(2, 2, dim // 64, 2, dtype=torch.uint8)
+    quant = Mock(return_value=(packed, scales))
+    monkeypatch.setattr(qsa.torch_npu, "npu_dynamic_mx_quant", quant)
+    monkeypatch.setattr(qsa.torch_npu, "float4_e2m1fn_x2", object(), raising=False)
+    pack = Mock(return_value=(packed, scales.view(torch.float8_e8m0fnu)))
+    monkeypatch.setattr(mxfp4, "quantize_qsa_mxfp4", pack)
+    dispatch = Mock()
+    monkeypatch.setattr(qsa, "dispatch_qsa_attention", dispatch)
+    rows = torch.zeros(2, dtype=torch.int32)
+    impl._dispatch_qsa(layer, q, (k, v, ks, vs), metadata, torch.empty_like(q), rows, rows, rows[:1])
+    params = dispatch.call_args.kwargs["scales"]
+    packed_q, qs = params.prepare_query(q)
+    assert packed_q.data_ptr() == packed.data_ptr()
+    if dtype == torch.bfloat16:
+        pack.assert_not_called()
+        quant.assert_called_once()
+        kwargs = quant.call_args.kwargs
+        assert (kwargs["scale_alg"], kwargs["block_size"], kwargs["dst_type_max"]) == (2, 32, 6.999)
+    else:
+        quant.assert_not_called()
+        pack.assert_called_once_with(q)
+    args, kwargs = dispatch.call_args
+    assert args[4] is table and args[-1] is plan
+    for actual, expected in zip(args[:3], (q, k, v)):
+        assert actual.data_ptr() == expected.data_ptr()
+    for actual, expected in zip((qs, params.k, params.v), (scales, ks, vs)):
+        assert actual.data_ptr() == expected.data_ptr()
+        assert actual.dtype == torch.float8_e8m0fnu
 
 
 def test_mxfp4_writers_reject_missing_rows_before_launch():
     from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import store_mxfp4_indexer_keys, store_qsa_mxfp4_kv
-    from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages
 
     slots = torch.arange(2)
     keys = torch.empty(1, 32, 1, 64, dtype=torch.uint8)
@@ -634,8 +622,6 @@ def test_mxfp4_writers_reject_missing_rows_before_launch():
     ks = torch.empty(1, 128, 1, 8, dtype=torch.uint8)
     with pytest.raises(ValueError, match="K/V row for every slot"):
         store_qsa_mxfp4_kv(row, row, torch.ones(256), cache, cache, ks, slots, is_hnd=False)
-    with pytest.raises(ValueError, match="K/V row for every destination"):
-        materialize_prepared_pages((cache, cache, ks, ks), (row.expand(2, -1, -1), row), slots[:1], slots)
 
 
 def test_unified_fp8_indexer_binding_and_int8_c8_views(monkeypatch) -> None:

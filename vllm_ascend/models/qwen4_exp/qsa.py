@@ -102,7 +102,6 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
 )
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_kv_rows import store_qsa_c8_kv_rows
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_rows import store_qsa_c8_rows
-from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages, union_restore
 from vllm_ascend.quantization.methods.kv_cache.mxfp_c8 import _quant_weight_loader, normalize_mxfp_v_scale
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import attention_calculation_stream
@@ -135,6 +134,7 @@ from .gbsa import (
     qsa_int8_c8_attention,
     resolve_qsa_kv_layout,
 )
+from .gbsa_union import UnionScales
 from .lightning_indexer import (
     INDEXER_MXFP4_PACKET_BYTES,
     QSAIndexerMetadataProtocol,
@@ -178,7 +178,6 @@ from vllm_ascend.ops.triton.qwen4_exp import qsa as _qsa_kernels
 
 from .qsa_dcp import QSAGatherBatch, qsa_gather_batches, reserve_qsa_gather_workspace
 from .topk_buffer import share_topk_buffer
-from .union_layout import UnionPageLayout, active_superset_page_bounds, fits_dense_page_budget, prepare_union_layout
 
 # The optional bundle extends these wrappers with source_row_map. Keep that
 # capability-gated ABI at this boundary rather than changing the base kernels.
@@ -1122,34 +1121,6 @@ def _compact_qsa_indices(layer, num_tokens: int) -> torch.Tensor:
     return layer.topk_indices_buffer[:num_tokens, : _compact_qsa_width(layer)]
 
 
-def _prepare_step_union_layout(
-    metadata,
-    num_pages: int,
-    indices: torch.Tensor,
-    positions: torch.Tensor,
-    lengths: torch.Tensor,
-    token_to_req: torch.Tensor,
-) -> UnionPageLayout:
-    """Use identical page bounds and cache keys for metadata priming and forward."""
-    rows = metadata.num_actual_tokens
-    return prepare_union_layout(
-        num_pages,
-        metadata.slot_mapping,
-        indices,
-        positions[:rows],
-        lengths,
-        token_to_req[:rows],
-        metadata.block_table,
-        metadata.qsa_request_plan,
-        getattr(metadata, "qsa_dense_page_layouts", None),
-        step_layouts=getattr(metadata, "qsa_step_union_layouts", None),
-        packed_prefill=getattr(metadata, "qsa_packed_prefill", False),
-        single_seq_len_bound=getattr(metadata, "qsa_single_seq_len_bound", None),
-        active_table_cols=getattr(metadata, "qsa_step_union_active_cols", 0),
-        superset_page_budget_ok=getattr(metadata, "qsa_step_union_superset_ok", False),
-    )
-
-
 class AscendQSAImpl(AttentionImplBase[Any]):
     """Minimal QSA attention implementation independent of FlashAttention."""
 
@@ -1241,7 +1212,6 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         token_to_req: torch.Tensor,
         logical_positions: torch.Tensor | None = None,
         seq_lens: torch.Tensor | None = None,
-        current_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         dcp_topk: DCPTopK | None = None,
     ) -> torch.Tensor:
         if logical_positions is None or seq_lens is None:
@@ -1257,7 +1227,6 @@ class AscendQSAImpl(AttentionImplBase[Any]):
             token_to_req,
             logical_positions,
             seq_lens,
-            current_kv,
             dcp_topk,
         )
 
@@ -1271,7 +1240,6 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         token_to_req: torch.Tensor,
         logical_positions: torch.Tensor,
         seq_lens: torch.Tensor,
-        current_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         dcp_topk: DCPTopK | None = None,
     ) -> torch.Tensor:
         """Run Union for planned prefill batches and format-specific GBSA otherwise."""
@@ -1328,26 +1296,22 @@ class AscendQSAImpl(AttentionImplBase[Any]):
 
         if request_plan is not None:
             table = attn_metadata.block_table
-            if kv_format.is_mx or kv_format is QSAKVCacheFormat.INT8_C8:
-                if current_kv is None:
-                    raise ValueError("Quantized Union prefill requires current K/V")
-                layout = _prepare_step_union_layout(
-                    attn_metadata, kv_cache[0].shape[0], compact_indices, logical_positions, seq_lens, token_to_req
+            scales = None
+            if kv_format is QSAKVCacheFormat.INT8_C8:
+                if len(kv_cache) < 3:
+                    raise ValueError("QSA INT8 Union requires K, V and K scales")
+                k_scale = kv_cache[2]
+                scales = UnionScales(
+                    k_scale.squeeze(-1) if k_scale.ndim == 4 else k_scale, layer.fa_v.scale, layer.c8_p_scale
                 )
-                table, request_plan = layout.block_table, layout.request_plan
-                v_scale = layer.fa_v.scale if kv_format is QSAKVCacheFormat.INT8_C8 else None
-                key_cache, value_cache = materialize_prepared_pages(
-                    kv_cache,
-                    current_kv,
-                    layout.pages,
-                    layout.current_destinations,
-                    v_scale=v_scale,
-                    restore_indices=layout.restore_indices,
+            elif kv_format.is_mx:
+                if len(kv_cache) < 4:
+                    raise ValueError("QSA MX Union requires K, V and both scale tensors")
+                scales = UnionScales(
+                    kv_cache[2].view(torch.float8_e8m0fnu).unflatten(-1, (self.head_size // 64, 2)),
+                    kv_cache[3].view(torch.float8_e8m0fnu).unflatten(-1, (self.head_size, 2)),
+                    is_c4=kv_format is QSAKVCacheFormat.MXFP4_C4,
                 )
-                if kv_format is QSAKVCacheFormat.MXFP4_C4:
-                    logger.info_once("QSA Union prefill uses step-local BF16 pages from the C4 cache.")
-                else:
-                    logger.info_once("QSA Union prefill uses step-local BF16 pages from the C8 cache.")
             return dispatch_qsa_attention(
                 query[:num_tokens],
                 key_cache,
@@ -1359,6 +1323,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 seq_lens,
                 output[:num_tokens],
                 request_plan,
+                scales=scales,
             )
 
         if kv_format is QSAKVCacheFormat.INT8_C8:
@@ -1481,8 +1446,6 @@ def _resolve_union_config(
             return None
         if index and _compact_qsa_width(member) - 3 != candidate_slots:
             return None
-        # C4/C8 restore preserves the page/head axes. Use the logical head dimension,
-        # since the packed MXFP4 cache stores two values per byte.
         kv_heads, layout = resolve_qsa_kv_layout(cache[0])
         layer_gbsa_metadata_config = (member.num_heads, kv_heads, member.head_dim, layout)
         if gbsa_metadata_config is not None and gbsa_metadata_config != layer_gbsa_metadata_config:
@@ -1510,7 +1473,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
 
     def uses_prefill_union(self) -> bool:
         # Quantized formats use packed GBSA on the consumer, including prompt
-        # tails and local recomputes. Only a dedicated producer restores pages.
+        # tails and local recomputes. Only a dedicated producer uses Union.
         if not self.uses_quantized_cache():
             return False
         transfer = getattr(self.vllm_config, "kv_transfer_config", None)
@@ -1641,10 +1604,14 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             return
 
         # build() only plans quantized Union batches for a dedicated KV producer.
-        config = getattr(self, "_union_config", None) if request_plan.union_batches else None
+        # Native quantized Union needs actual layer counts and mode-specific metadata.
+        share_schedule = request_plan.union_batches and not isinstance(
+            getattr(self, "kv_cache_spec", None), (QSAMXSpec, QSAInt8C8Spec)
+        )
+        config = getattr(self, "_union_config", None) if share_schedule else None
         if config is None:
             candidate_slots = _compact_qsa_width(layer) - 3
-            if request_plan.union_batches:
+            if share_schedule:
                 config = _resolve_union_config(context, layer_names, candidate_slots)
                 self._union_config = config
         if config is not None:
@@ -1658,34 +1625,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             candidate_slots=candidate_slots,
             gbsa_metadata_config=gbsa_metadata_config,
         )
-        self._prepare_request_layout(layer, main_metadata, attn_metadata)
         prepared_metadata_ids.add(id(main_metadata))
-
-    @staticmethod
-    def _prepare_request_layout(layer, metadata, attn_metadata) -> None:
-        """Prime the dispatch cache only when indices are irrelevant to page selection."""
-        from vllm_ascend.ops.triton.qwen4_exp.union_cache import uses_request_superset_pages
-
-        dense = getattr(metadata, "qsa_dense_page_layouts", None)
-        step = getattr(metadata, "qsa_step_union_layouts", None)
-        cols = getattr(metadata, "qsa_step_union_active_cols", 0)
-        if not cols or (dense is None and step is None):
-            return
-        cache = getattr(layer, "kv_cache", None)
-        if cache is None or not _qsa_cache_is_bound(cache) or not cache:
-            return
-        # Match the raw indexer lengths used by _run_qsa, including their storage identity.
-        side = attn_metadata.get(layer.indexer.raw_key_cache.prefix)
-        if side is None:
-            return
-        indices = _compact_qsa_indices(layer, metadata.num_actual_tokens)
-        table = metadata.block_table
-        bounded = getattr(metadata, "qsa_step_union_superset_ok", False)
-        if dense is None and not uses_request_superset_pages(indices, table, superset_page_budget_ok=bounded):
-            return
-        _prepare_step_union_layout(
-            metadata, cache[0].shape[0], indices, side.logical_positions, side.seq_lens, side.token_to_req
-        )
 
     def build(
         self,
@@ -1763,27 +1703,12 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
                 common_attn_metadata.num_actual_tokens,
                 phases,
             )
-            if not quantized:
+            if not isinstance(self.kv_cache_spec, QSAMXSpec):
                 return metadata
-            # For dense prefill, materialize a bounded superset of the selected
-            # pages. The indexer and the Union mask still select the exact groups.
+            # QLI read64 requires a complete prefill suffix on this rank.
             n = common_attn_metadata.num_reqs
             lengths_bound = common_attn_metadata.seq_lens_cpu_upper_bound
-            if pcp_context is None:
-                metadata.qsa_step_union_layouts = {}
-            if n == metadata.block_table.shape[0]:
-                active_cols, superset_ok = active_superset_page_bounds(
-                    lengths_bound,
-                    n,
-                    metadata.block_table.shape[1],
-                )
-                if active_cols > 0:
-                    metadata.qsa_step_union_active_cols = active_cols
-                if superset_ok:
-                    metadata.qsa_step_union_superset_ok = True
             plan = metadata.qsa_request_plan
-            # Only complete prefill suffixes can replace every current row.
-            # PCP and mixed batches retain the general restore path.
             if (
                 pcp_context is None
                 and n > 0
@@ -1795,12 +1720,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
                 and lengths_bound is not None
                 and lengths_bound.device.type == "cpu"
             ):
-                total_bound = int(lengths_bound[:n].sum())
                 metadata.qsa_packed_prefill = True
-                if n == 1:
-                    metadata.qsa_single_seq_len_bound = total_bound
-                if fits_dense_page_budget(n, metadata.num_actual_tokens, total_bound):
-                    metadata.qsa_dense_page_layouts = {}
         else:
             if has_prefill and isinstance(self.kv_cache_spec, QSAInt8C8Spec) and metadata.block_table.shape[0] == 1:
                 single_plan = build_qsa_request_plan(
@@ -2421,8 +2341,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             self.indexer.raw_key_cache.cache_config = vllm_config.cache_config
             self.indexer.compressed_key_cache.cache_config = vllm_config.cache_config
             self._qsa_model_dtype = vllm_config.model_config.dtype
-            if use_mxfp4 and kv_role == "kv_producer":
-                union_restore.register_warmup(self, self._qsa_model_dtype)
             self.binds_materialized_kv_cache = True
             self.kv_cache_dtype = effective_cache_dtype
             self.kv_cache_torch_dtype = torch.uint8 if use_mxfp4 else torch.float8_e4m3fn
@@ -2990,7 +2908,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 token_to_req=side_metadata.token_to_req,
                 logical_positions=side_metadata.logical_positions,
                 seq_lens=side_metadata.seq_lens,
-                current_kv=(write_key, write_value),
                 dcp_topk=dcp_topk,
             )
         restore_oscar_output_(self, output)

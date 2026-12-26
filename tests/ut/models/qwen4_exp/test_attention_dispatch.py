@@ -26,13 +26,15 @@ def run_stub_batch(monkeypatch, phases, query_lengths, kv_lengths):
         out.fill_(7)
         return out
 
-    def union(q, k, v, idx, table, requests, positions, lengths, out, *, request_index, prepared):
+    def union(q, k, v, idx, table, requests, positions, lengths, out, *, request_index, prepared, scales=None):
         assert torch.all(requests == request_index)
         calls.append(("union", q.flatten().tolist()))
         out.fill_(7)
         return out
 
-    def union_batch(q, k, v, idx, table, requests, positions, lengths, out, *, query_starts, request_indices, prepared):
+    def union_batch(
+        q, k, v, idx, table, requests, positions, lengths, out, *, query_starts, request_indices, prepared, scales=None
+    ):
         assert query_starts[0] == 0 and query_starts[-1] == q.shape[0]
         for start, end, request in zip(query_starts, query_starts[1:], request_indices):
             assert torch.all(requests[start:end] == request)
@@ -196,6 +198,8 @@ def test_metadata_builder_uses_phase_flags_for_prefill(builder):
 )
 def test_union_schedule_reuses_gbsa_metadata_config(builder, monkeypatch, spec, dtype, shape, layout):
     builder.kv_cache_spec = Mock(spec=spec) if spec else None
+    if spec:
+        builder.kv_cache_spec.head_size = 256
     config = builder.vllm_config
     config.kv_transfer_config = SimpleNamespace(is_kv_producer=True, is_kv_consumer=False)
     config.scheduler_config = SimpleNamespace(max_num_batched_tokens=32, max_num_seqs=2)
@@ -232,6 +236,10 @@ def test_union_schedule_reuses_gbsa_metadata_config(builder, monkeypatch, spec, 
         metadata = {"main": main, "other": main, "compressed": common}
         builder.prepare_step_metadata(metadata, list(layers), sum(lengths), set())
 
+        if spec is not None:
+            schedule.assert_not_called()
+            assert main.qsa_request_plan.prepared_union_batches[0].gbsa_metadata is None
+            continue
         assert resolve.call_count == len(layers)
         assert schedule.call_count == step
         assert main.qsa_request_plan.prepared_union_batches[0].gbsa_metadata is schedule.return_value
