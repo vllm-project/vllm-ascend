@@ -92,6 +92,7 @@ def test_scheduler_conversion_retains_resident_draft_in_shared_block_group():
     )
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="kimi_k3")),
+        cache_config=SimpleNamespace(num_gpu_blocks_override=None),
         attention_config=SimpleNamespace(hisparse_config=None),
         parallel_config=SimpleNamespace(pipeline_parallel_size=1),
         speculative_config=SimpleNamespace(method="dspark"),
