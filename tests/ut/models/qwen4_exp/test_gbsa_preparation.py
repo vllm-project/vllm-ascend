@@ -244,6 +244,7 @@ def test_pack_wide_positions_and_strided_buffers(dtype):
             BLOCK_TOPK=512,
             COMPRESS_RATIO=4,
             OUTPUT_WIDTH=515,
+            BLOCK_SIZE=1024,
             num_warps=1,
         )
         expected = torch.full_like(storage, -777)

@@ -16,7 +16,12 @@ def packing():
     tree = ast.parse(source.read_text(encoding="utf-8"))
     function = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "pack_qsa_group_indices_npu")
     launch = MagicMock()
-    namespace = {"torch": torch, "HAS_TRITON": True, "_pack_qsa_group_indices_kernel": launch}
+    namespace = {
+        "torch": torch,
+        "HAS_TRITON": True,
+        "_pack_qsa_group_indices_kernel": launch,
+        "triton": SimpleNamespace(next_power_of_2=lambda n: 1 << (n - 1).bit_length()),
+    }
     exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), "exec"), namespace)
     return namespace[function.name], launch
 
