@@ -262,6 +262,7 @@ class AscendIndexerOps:
         scale_cache: torch.Tensor,
         metadata: typing.Any,
     ) -> torch.Tensor:
+        """Run QLI on query operands already quantized/prepared by indexer_quantize_query."""
         wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(metadata.qli_metadata))
         topk_idxs, _ = self.device_operator.get_dsa_lightning_indexer_op()(
             query=query,

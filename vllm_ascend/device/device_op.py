@@ -928,8 +928,7 @@ class BaseDeviceAdaptor:
     ):
         """Quantize q and scatter kv into indexer cache.
         Non-A5: int8 quant + 2x scatter_nd_update_sk for k_cache and scale_cache."""
-        q, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=dst_dtype)
-        q_scale = q_scale.to(torch.float16)
+        q, q_scale = BaseDeviceAdaptor.indexer_quantize_query(q, dst_dtype)
 
         kv_out = kv
         kv_scale_out = None
@@ -1853,7 +1852,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
 
     @staticmethod
     def indexer_quantize_query(q, dst_dtype: torch.dtype = torch.float8_e4m3fn):
-        """Quantize indexer query. A5: FP8 by default, MXFP4 when dst_dtype is uint8."""
+        """Quantize and prepare indexer query for QLI. A5: FP8 by default, packed MXFP4 when dst_dtype is uint8."""
         if dst_dtype == torch.uint8:
             q_quant, q_scale = torch_npu.npu_dynamic_mx_quant(q, dst_type=torch_npu.float4_e2m1fn_x2)
             return q_quant.view(torch.float4_e2m1fn_x2), _pack_mxfp4_scale(q_scale)
