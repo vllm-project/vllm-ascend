@@ -1,0 +1,4 @@
+pr: 26462
+entries:
+  - category: feature
+    text: Added an opt-in repair in the disaggregated-prefill proxy for orphan DSML closers: with `--dsml-repair-mode on`, a turn that would otherwise end with `finish_reason="stop"` and no tool call now returns a valid `tool_calls` entry.
