@@ -903,6 +903,20 @@ guide_sections:
     cold-start compilation; enable `"enable_static_kernel": true` on Decode or single-node services
     when tuning steady-state decode throughput.
 
+    #### What the page selects on Ascend
+
+    The Variant row also lists NVFP4, FP8 and BF16 from the shared recipe.
+    To reproduce the presets, use W4A8 on A2, W4A8C8 on A3 and W4A8C8-MXFP
+    on 950DT. Keep Frontend set to Python.
+
+    For two-node A2 W4A8, set Nodes to one per pool. The preset selects Ascend Router
+    under PD Router and Mooncake (Ascend) under PD Connector (`MooncakeConnectorV2`).
+    This guide does not cover vLLM Router with NIXL for that deployment.
+
+    Leave KV Offload set to Off and Advanced empty to reproduce the preset commands.
+    Validate options such as LMCache and extra tuning flags on your target hardware
+    before using them.
+
     #### Two-node A2 1P1D prerequisites and placeholders
 
     - **`--shm-size 128g` and `/etc/hccn.conf`**: the decode pool's Engram table (51B rows)
