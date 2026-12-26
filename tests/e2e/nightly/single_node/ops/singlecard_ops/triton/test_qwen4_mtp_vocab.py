@@ -14,13 +14,15 @@ pytestmark = pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available"
 
 def test_qwen4_mtp_vocab_shard_boundaries():
     generator = torch.Generator().manual_seed(42)
-    weight = torch.randn(16, 2048, generator=generator, dtype=torch.bfloat16)
-    ids = torch.tensor([[31, 32], [47, 48]], dtype=torch.int32)
-    actual = vocab_parallel_embedding_lookup(ids.npu(), weight.npu(), 32, 48)
-    expected = torch.zeros(2, 2, 2048, dtype=weight.dtype)
-    expected[0, 1] = weight[0]
-    expected[1, 0] = weight[-1]
-    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    weight = torch.randn(16, 2048, generator=generator, dtype=torch.bfloat16).npu()
+    ids = torch.tensor([[31, 32], [47, 48]], dtype=torch.int32, device="npu")
+    actual = vocab_parallel_embedding_lookup(ids, weight, 32, 48)
+    # Compare with the unfused mask, lookup and zero-fill on the same device.
+    outside = (ids < 32) | (ids >= 48)
+    local_ids = (ids - 32).masked_fill(outside, 0).long()
+    expected = torch.nn.functional.embedding(local_ids, weight)
+    expected.masked_fill_(outside.unsqueeze(-1), 0)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("tp_size", [2, 4])
@@ -35,6 +37,10 @@ def test_qwen4_mtp_local_argmax_ties(tp_size):
     logits[4, :512] = torch.nan
     logits[5, :] = -torch.inf
     logits[5, 512:] = torch.nan
+    # Place signed zeros on opposite shards in both orders.
+    logits[6:8, :] = -1
+    logits[6, 511], logits[6, 512] = -0.0, 0.0
+    logits[7, 511], logits[7, 512] = 0.0, -0.0
     logits = logits.npu()
     pairs = []
     for rank, shard in enumerate(logits.chunk(tp_size, dim=-1)):

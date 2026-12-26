@@ -63,7 +63,6 @@ from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, maybe_trans_nz, vllm_version_is
 
 from . import ple_embedding  # noqa: F401 - register the OOT host embedding before model construction
-from .capabilities import use_fast_mtp_hidden_buffer, use_fused_mtp_entry, use_qwen4exp_lmhead_nz
 from .hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
 from .ple import AscendPCPPLELayer, AscendPLELayer, patch_upstream_ple_short_conv
 from .ple_embedding import ExternalPLEWeightsMixin, shared_ple_config
@@ -157,7 +156,7 @@ direct_register_custom_op(
 _register_effectful_op(torch.ops.vllm.qwen4_exp_record_mtp_hidden.default, _EffectType.ORDERED)
 
 
-def try_fused_vocab_embedding(embed: torch.nn.Module | None, input_ids: torch.Tensor) -> torch.Tensor | None:
+def _try_fused_vocab_embedding(embed: torch.nn.Module | None, input_ids: torch.Tensor) -> torch.Tensor | None:
     """Fuse the target and draft lookups only for plain, standard TP vocabulary shards."""
     shard = getattr(embed, "shard_indices", None)
     group = getattr(embed, "output_reduce_group", None)
@@ -181,10 +180,8 @@ def try_fused_vocab_embedding(embed: torch.nn.Module | None, input_ids: torch.Te
     return torch.ops.vllm.all_reduce(local, group.unique_name)
 
 
-def prepare_qwen4_exp_lm_head_nz(model: torch.nn.Module) -> bool:
+def _prepare_lm_head_nz(model: torch.nn.Module) -> bool:
     """Convert untied unquantized BF16/FP16 ParallelLMHead weight in-place to FRACTAL_NZ."""
-    if not use_qwen4exp_lmhead_nz():
-        return False
     config = getattr(model, "config", None)
     text_cfg = getattr(config, "text_config", config)
     if bool(getattr(config, "tie_word_embeddings", False)) or bool(getattr(text_cfg, "tie_word_embeddings", False)):
@@ -277,7 +274,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
     """Qwen4Exp backbone with Ascend graph and DFlash2 auxiliary outputs."""
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
-        self._fuse_vocab_embedding = vllm_config.lora_config is None and use_fused_mtp_entry()
+        self._fuse_vocab_embedding = vllm_config.lora_config is None
         parallel = vllm_config.parallel_config
         use_pcp = parallel.prefill_context_parallel_size > 1
         head_parallel_group = None
@@ -310,7 +307,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                 layer.linear_attn.use_contiguous_conv_indices = True
                 layer.linear_attn.use_packed_gdn = True
         self._mtp_buffer_name: str | None = None
-        if getattr(self, "_mtp_hidden_buffer", None) is not None and use_fast_mtp_hidden_buffer():
+        if getattr(self, "_mtp_hidden_buffer", None) is not None:
             name = maybe_prefix(prefix, "mtp_hidden_buffer")
             context = vllm_config.compilation_config.static_forward_context
             if name in context:
@@ -343,7 +340,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         if self._fuse_vocab_embedding:
-            output = try_fused_vocab_embedding(self.embed_tokens, input_ids)
+            output = _try_fused_vocab_embedding(self.embed_tokens, input_ids)
             if output is not None:
                 return output
         return super().embed_input_ids(input_ids)
@@ -563,7 +560,7 @@ class AscendQwen4ExpForCausalLM(ExternalPLEWeightsMixin, upstream_model.Qwen4Exp
         if parent_hook is not None:
             parent_hook()
         prepare_model_textgr_weights(self)
-        prepare_qwen4_exp_lm_head_nz(self)
+        _prepare_lm_head_nz(self)
 
     @classmethod
     def get_gdn_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
@@ -636,7 +633,7 @@ class AscendQwen4ExpForConditionalGeneration(
         prepare_model_textgr_weights(self)
         language_model = getattr(self, "language_model", None)
         if language_model is not None:
-            prepare_qwen4_exp_lm_head_nz(language_model)
+            _prepare_lm_head_nz(language_model)
 
     @classmethod
     def get_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
@@ -661,5 +658,4 @@ __all__ = [
     "AscendQwen4ExpForCausalLM",
     "AscendQwen4ExpForConditionalGeneration",
     "AscendQwen4ExpModel",
-    "prepare_qwen4_exp_lm_head_nz",
 ]

@@ -29,7 +29,6 @@ def _build_embedding(monkeypatch, group):
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
     )
     monkeypatch.setattr(model, "get_ascend_device_type", lambda: None)
-    monkeypatch.setattr(model, "use_fused_mtp_entry", lambda: True)
     monkeypatch.setattr(head_parallel, "get_head_parallel_size", lambda _: 2)
     monkeypatch.setattr(model.upstream_model, "is_hc_sequence_parallel_enabled", lambda _: False)
     monkeypatch.setattr(model.upstream_model, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True))

@@ -36,8 +36,7 @@ from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 
 # Import the target wrapper first so the upstream decoder resolves Ascend QSA
 # and HyperConnection components before the MTP module is initialized.
-from .capabilities import use_fused_mtp_entry, use_mtp_local_argmax
-from .model import filter_skipped_qsa_scales, prepare_qwen4_exp_lm_head_nz, try_fused_vocab_embedding
+from .model import _prepare_lm_head_nz, _try_fused_vocab_embedding, filter_skipped_qsa_scales
 from .recoverssm_config import QWEN4_MTP_ARCHITECTURES
 
 _MTP_LAYER_PREFIX = re.compile(r"^(?:model\.(?:language_model\.)?)?mtp\.layers\.(\d+)(?=\.)")
@@ -215,7 +214,7 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         # Direct quant_method.apply bypasses LoRA linear wrappers.
-        self._fuse_mtp_entry = vllm_config.lora_config is None and use_fused_mtp_entry()
+        self._fuse_mtp_entry = vllm_config.lora_config is None
 
     def _can_fuse_entry_projections(self) -> bool:
         if not self._fuse_mtp_entry:
@@ -232,7 +231,7 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         if self._fuse_mtp_entry:
-            output = try_fused_vocab_embedding(self.embed_tokens, input_ids)
+            output = _try_fused_vocab_embedding(self.embed_tokens, input_ids)
             if output is not None:
                 return output
         return super().embed_input_ids(input_ids)
@@ -348,17 +347,17 @@ class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
 
     @property
     def prefers_local_argmax_reduction(self) -> bool:
-        return use_mtp_local_argmax() and self.lm_head.parallel_mode is VocabParallelMode.STANDARD
+        return getattr(self.lm_head, "parallel_mode", None) is VocabParallelMode.STANDARD
 
     def get_top_tokens(self, hidden_states: torch.Tensor, spec_step_idx: int = 0) -> torch.Tensor:
         """Greedy Qwen draft token IDs using the standard TP vocabulary shards."""
         del spec_step_idx
-        lm_head = self.lm_head
-        processor = self.logits_processor
-        if lm_head.parallel_mode is not VocabParallelMode.STANDARD:
+        if not self.prefers_local_argmax_reduction:
             logits = self.compute_logits(hidden_states)
             assert logits is not None
             return greedy_argmax(logits)
+        lm_head = self.lm_head
+        processor = self.logits_processor
         if processor.scale <= 0:
             raise ValueError("Local argmax requires positive logit scaling")
         rows = hidden_states.shape[0]
@@ -388,7 +387,7 @@ class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
         parent_hook = getattr(super(), "process_weights_after_loading", None)
         if parent_hook is not None:
             parent_hook()
-        prepare_qwen4_exp_lm_head_nz(self)
+        _prepare_lm_head_nz(self)
         prepare_model_textgr_weights(self)
 
     def embed_input_ids(

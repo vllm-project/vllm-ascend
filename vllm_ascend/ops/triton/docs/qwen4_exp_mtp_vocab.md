@@ -31,7 +31,8 @@ the full-logit gather. The wrappers provide PyTorch references on CPU.
 ## Tests
 
 Run `pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_mtp_vocab.py`
-on Ascend to check shard boundaries, ties and NaNs on simulated TP2 and TP4.
+on Ascend to compare the lookup with unfused NPU operations and check ties,
+signed zeros and NaNs against full-vocabulary sampling on simulated TP2 and TP4.
 
 ## Example
 

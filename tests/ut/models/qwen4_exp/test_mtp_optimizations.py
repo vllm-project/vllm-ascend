@@ -155,13 +155,11 @@ def test_mtp_local_argmax_matches_full_vocab(monkeypatch, tp_size: int, org_voca
         assert torch.equal(model.get_top_tokens(shard), ref_tokens)
 
 
-def test_lm_head_nz_skips_tied_and_disabled(monkeypatch):
+def test_lm_head_nz_skips_tied_and_missing_heads():
     from vllm_ascend.models.qwen4_exp import model
 
-    monkeypatch.setattr(model, "use_qwen4exp_lmhead_nz", lambda: True)
-    assert not model.prepare_qwen4_exp_lm_head_nz(SimpleNamespace(config=SimpleNamespace(tie_word_embeddings=True)))
-    monkeypatch.setattr(model, "use_qwen4exp_lmhead_nz", lambda: False)
-    assert not model.prepare_qwen4_exp_lm_head_nz(None)
+    assert not model._prepare_lm_head_nz(SimpleNamespace(config=SimpleNamespace(tie_word_embeddings=True)))
+    assert not model._prepare_lm_head_nz(SimpleNamespace(lm_head=None))
 
 
 @pytest.mark.parametrize("mode", [0, 1, 2])
@@ -174,7 +172,6 @@ def test_lm_head_nz_respects_global_weight_layout(monkeypatch, mode):
     profile = SimpleNamespace(weight_layout_policy=utils.WeightLayoutPolicy.CONFIGURABLE)
     monkeypatch.setattr(utils, "get_current_hardware_profile", lambda: profile)
     monkeypatch.setattr(utils, "get_ascend_config", lambda: SimpleNamespace(weight_nz_mode=mode))
-    monkeypatch.setattr(model, "use_qwen4exp_lmhead_nz", lambda: True)
     weight = Mock(spec=torch.Tensor, dtype=torch.bfloat16, ndim=2, shape=(64, 16), is_meta=False)
     weight.device = SimpleNamespace(type="npu")
     weight.detach.return_value.contiguous.return_value = weight
@@ -184,7 +181,7 @@ def test_lm_head_nz_respects_global_weight_layout(monkeypatch, mode):
     monkeypatch.setattr(torch_npu, "get_npu_format", lambda w: utils.ACL_FORMAT_FRACTAL_NZ if w is nz_weight else 2)
     monkeypatch.setattr(torch_npu, "npu_format_cast", lambda w, fmt: nz_weight)
 
-    assert model.prepare_qwen4_exp_lm_head_nz(SimpleNamespace(lm_head=head)) is (mode == 2)
+    assert model._prepare_lm_head_nz(SimpleNamespace(lm_head=head)) is (mode == 2)
     assert head.weight is weight
     assert weight.data is (nz_weight if mode == 2 else nd_weight)
 
@@ -299,21 +296,22 @@ def test_mtp_auto_argmax_requires_model_capability_and_compatible_sampling(
     assert spec.use_local_argmax_reduction is expected
 
 
-def test_qwen4_optimization_config_validates_independent_switches():
-    from pydantic import ValidationError
+def test_local_argmax_requires_standard_vocab_shards():
+    from vllm_ascend.models.qwen4_exp import mtp
 
-    from vllm_ascend.ascend_config import AscendConfig
+    model = object.__new__(mtp.AscendQwen4ExpMTP)
+    nn.Module.__init__(model)
+    model.lm_head = None
+    assert not model.prefers_local_argmax_reduction
+    model.lm_head = SimpleNamespace(parallel_mode=mtp.VocabParallelMode.STANDARD)
+    assert model.prefers_local_argmax_reduction
 
-    def parse(**options):
-        return AscendConfig(sparse_kv_offload_config=None, **options).qwen4_exp
-
-    assert parse().mtp_local_argmax
-    cfg = parse(qwen4_exp={"mtp_local_argmax": False})
-    assert not cfg.mtp_local_argmax
-    assert cfg.fast_mtp_hidden_buffer
-    for invalid in ({"mtp_local_argmax": "invalid"}, {"unknown_option": True}):
-        with pytest.raises(ValidationError):
-            parse(qwen4_exp=invalid)
+    model.lm_head.parallel_mode = mtp.VocabParallelMode.PCP_X_TP
+    assert not model.prefers_local_argmax_reduction
+    model.compute_logits = Mock(return_value=torch.tensor([[1.0, 3.0, 2.0]]))
+    hidden = torch.zeros(1, 4)
+    assert model.get_top_tokens(hidden).tolist() == [1]
+    model.compute_logits.assert_called_once_with(hidden)
 
 
 @pytest.mark.parametrize("tp_size", [2, 4])
@@ -397,7 +395,7 @@ def test_mtp_load_hook_preserves_entry_weights(monkeypatch):
     hooks = Mock()
     monkeypatch.setattr(mtp.upstream_mtp.Qwen4ExpMTP, "process_weights_after_loading", hooks.parent, raising=False)
     monkeypatch.setattr(hc_fused, "prepare_model_textgr_weights", hooks.hc)
-    monkeypatch.setattr(mtp, "prepare_qwen4_exp_lm_head_nz", hooks.lm_head)
+    monkeypatch.setattr(mtp, "_prepare_lm_head_nz", hooks.lm_head)
 
     wrapper.process_weights_after_loading()
 
