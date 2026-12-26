@@ -83,12 +83,18 @@ def make_hccl_pg_key(
     if not _global_ranks_match_requested_ranks(ranks, pg_options):
         return None
 
-    return HcclPgKey(
+    key = HcclPgKey(
         backend=backend,
         ranks=tuple(ranks),
         options_key=normalized_options,
         reuse_domain=reuse_domain,
     )
+    try:
+        hash(key)
+    except TypeError:
+        logger.warning("Disabling HCCL process-group reuse because normalized pg_options are not hashable")
+        return None
+    return key
 
 
 class HcclPgRegistry:
@@ -125,15 +131,23 @@ class HcclPgRegistry:
 
         handle = create_fn()
 
+        destroy_duplicate = False
         with self._registry_lock:
             existing = self._entries.get(key)
             if existing is None:
                 self._entries[key] = RegistryEntry(handle=handle, refcount=1)
                 return handle
             existing.refcount += 1
-            if not _is_non_group_member(handle):
+            existing_handle = existing.handle
+            destroy_duplicate = not _is_non_group_member(handle)
+
+        if destroy_duplicate:
+            try:
                 _destroy_process_group(handle)
-            return existing.handle
+            except Exception:
+                self.release(key)
+                raise
+        return existing_handle
 
     def release(self, key: HcclPgKey) -> object | None:
         with self._registry_lock:
