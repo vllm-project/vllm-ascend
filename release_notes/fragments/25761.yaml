@@ -1,0 +1,6 @@
+pr: 25761
+entries:
+  - category: bugfix
+    text: >-
+      Fixed incorrect MXFP4 and MXFP8 linear layer outputs when a tensor-parallel
+      shard starts inside a scale group and needs an extra scale for its last columns.

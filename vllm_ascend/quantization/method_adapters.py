@@ -40,13 +40,8 @@ def _forwardable_weight_attrs(extra_weight_attrs: dict) -> dict:
     return {key: value for key, value in extra_weight_attrs.items() if key not in _VLLM_PARAMETER_CTOR_ATTRS}
 
 
-def _make_mx_scale_weight_loader(
-    weight_loader,
-    tp_rank: int,
-    input_size_per_partition: int,
-    group_size: int,
-):
-    """Load scales without losing the global MX group phase at TP boundaries."""
+def _make_mx_scale_weight_loader(weight_loader, scale_start: int | None):
+    """Load shared MX groups, delegating aligned shards to the original loader."""
 
     def mx_scale_weight_loader(param: torch.nn.Parameter, loaded_weight: torch.Tensor):
         # Some checkpoint loaders provide an already sharded tensor. Accept an
@@ -57,11 +52,7 @@ def _make_mx_scale_weight_loader(
             return None
 
         input_dim = getattr(param, "input_dim", None)
-        if input_dim is not None and input_size_per_partition % group_size != 0:
-            global_start = tp_rank * input_size_per_partition
-            # A TP boundary can split an MX group. Start from the scale of
-            # that shared boundary group instead of evenly chunking scales.
-            scale_start = global_start // group_size
+        if input_dim is not None and scale_start is not None:
             scale_count = param.shape[input_dim]
             loaded_weight = loaded_weight.narrow(input_dim, scale_start, scale_count)
             copy_weight_(param.data, loaded_weight)
@@ -141,13 +132,22 @@ class AscendLinearMethod(LinearMethodBase):
         if wrap_loader and weight_loader:
             layer.deq_scale.weight_loader = wrap_loader(weight_loader)
 
-        # NOTE: In w4a8 quantization implementation,
-        # for down_proj and o_proj scale_bias shape is [output_size, 16],
-        # others are [output_size, 1]
-        layer_type = "row" if isinstance(layer, RowParallelLinear) else "others"
+        scale_input_size = input_size_per_partition
+        mx_scale_loader = None
+        if layer_type == "row" and getattr(self.quant_method, "supports_unaligned_tp_groups", False):
+            group_size = getattr(self.quant_method, "group_size", None)
+            if not isinstance(group_size, int) or group_size <= 0:
+                raise ValueError(f"Unaligned MX shards require a positive integer group_size, got {group_size!r}")
+
+            scale_start = None
+            if input_size_per_partition % group_size:
+                # MX groups count logical columns even when two FP4 weights share a byte.
+                scale_start, offset = divmod(layer.tp_rank * input_size_per_partition, group_size)
+                scale_input_size += offset
+            mx_scale_loader = _make_mx_scale_weight_loader(weight_loader, scale_start)
 
         pergroup_dict = self.quant_method.get_pergroup_param(
-            input_size_per_partition, output_size_per_partition, params_dtype, layer_type=layer_type
+            scale_input_size, output_size_per_partition, params_dtype, layer_type=layer_type
         )
         scale_packed_dim = pergroup_dict.pop("_packed_dim", None)
         scale_packed_factor = pergroup_dict.pop("_packed_factor", None)
@@ -193,16 +193,8 @@ class AscendLinearMethod(LinearMethodBase):
                 or is_mx_quant_type(self.quant_method)
             ):
                 param.input_dim = 1
-            if isinstance(layer, RowParallelLinear) and getattr(
-                self.quant_method, "supports_unaligned_tp_groups", False
-            ):
-                assert hasattr(self.quant_method, "group_size")
-                param.weight_loader = _make_mx_scale_weight_loader(
-                    weight_loader,
-                    layer.tp_rank,
-                    input_size_per_partition,
-                    self.quant_method.group_size,
-                )
+            if mx_scale_loader is not None:
+                param.weight_loader = mx_scale_loader
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if hasattr(self.quant_method, "process_weights_after_loading"):
