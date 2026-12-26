@@ -407,6 +407,35 @@ def gdn_recoverssm_commit(
     batch = state_indices.numel()
     num_layers = state_commit_cache_address_stride_table.shape[2]
     _, hv, dv, dk = state.shape
+    # A3 builds register this op alongside the existing Ascend extension.
+    # Mega GDN and the Triton verifier share the same packed replay records.
+    table = state_commit_cache_address_stride_table
+    plan = (commit_lens, final_state_indices, boundary_state_indices, boundary_recovery_lens)
+    if (
+        spec_query_len in (4, 6, 8)
+        and 2 <= batch <= 128
+        and state.device.type == "npu"
+        and state.dtype == replay.dtype == torch.float32
+        and 0 < state.size(0) < 2**31
+        and (hv, dv, dk) == (32, 128, 128)
+        and state.stride()[1:] == (16384, 128, 1)
+        and state.stride(0) >= 32 * 16384
+        and replay.shape == (state.size(0), 32, spec_query_len, 257)
+        and replay.stride()[1:] == (spec_query_len * 257, 257, 1)
+        and replay.stride(0) >= 32 * spec_query_len * 257
+        and table.dtype == torch.int64
+        and table.shape == (2, 2, num_layers)
+        and 0 < num_layers <= 1024
+        and table.is_contiguous()
+        and state_indices.ndim == 1
+        and state_indices.dtype == torch.int32
+        and state_indices.stride(0) < 2**24
+        and all(t.ndim == 1 and t.numel() >= batch and t.dtype == torch.int32 and t.is_contiguous() for t in plan)
+        and hasattr(torch.ops._C_ascend, "gdn_recoverssm_commit_a3")
+    ):
+        torch.ops._C_ascend.gdn_recoverssm_commit_a3(state, replay, table, state_indices, *plan)
+        return
+
     block_k = triton.next_power_of_2(dk)
     matrix_element_size = replay.element_size()
     is_a5 = is_950()

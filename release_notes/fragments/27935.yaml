@@ -1,0 +1,8 @@
+pr: 27935
+entries:
+  - category: performance
+    text: >-
+      Qwen3.6-35B speculative decoding on Atlas A3 can commit accepted GDN states
+      across layers in one launch for 3, 5 or 7 draft tokens. Rebuild the Ascend
+      extension to enable the native operator.
+    hardware: [A3]
