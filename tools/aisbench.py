@@ -54,6 +54,22 @@ class AisbenchCleanupError(RuntimeError):
     """A failed cleanup must stop scheduling further benchmark cases."""
 
 
+class AccuracyVerificationError(AssertionError):
+    """A measured accuracy score fell outside the configured bounds."""
+
+    def __init__(self, message: str, score: float):
+        super().__init__(message)
+        self.score = score
+
+
+class AisbenchCasesError(AssertionError):
+    """One or more cases failed, possibly after producing a measurement."""
+
+    def __init__(self, results: list):
+        super().__init__("some aisbench cases failed, info were shown above.")
+        self.results = results
+
+
 class AisbenchRunner:
     RESULT_MSG = {
         "performance": "Performance Result files located in ",
@@ -515,11 +531,12 @@ class AisbenchRunner:
     def _accuracy_verify(self):
         self._get_result_accuracy()
         acc_value = self.result
-        assert self.baseline - self.threshold <= acc_value <= self.baseline + self.threshold, (
-            "Accuracy verification failed. "
-            f"The accuracy of {self.dataset_path} is {acc_value}, "
-            f"which is not within {self.threshold} relative to baseline {self.baseline}."
-        )
+        if not self.baseline - self.threshold <= acc_value <= self.baseline + self.threshold:
+            raise AccuracyVerificationError(
+                f"Accuracy verification failed. The accuracy of {self.dataset_path} is {acc_value}, "
+                f"which is not within {self.threshold} relative to baseline {self.baseline}.",
+                acc_value,
+            )
 
     def _accuracy_verify_ge(self):
         self._get_result_accuracy()
@@ -529,11 +546,12 @@ class AisbenchRunner:
         # re-baselining hint, per the team review decision that accuracy
         # exceeding the upper bound should not fail a case.
         lower_bound = self.baseline - self.threshold if self.threshold is not None else self.baseline
-        assert acc_value >= lower_bound, (
-            "Accuracy verification failed. "
-            f"The accuracy of {self.dataset_path} is {acc_value}, "
-            f"which is not greater than or equal to the lower bound {lower_bound}."
-        )
+        if not acc_value >= lower_bound:
+            raise AccuracyVerificationError(
+                f"Accuracy verification failed. The accuracy of {self.dataset_path} is {acc_value}, "
+                f"which is not greater than or equal to the lower bound {lower_bound}.",
+                acc_value,
+            )
         if self.threshold is not None and acc_value > self.baseline + self.threshold:
             logging.warning(
                 "Accuracy of %s is %s, above baseline %s + threshold %s; consider re-baselining this case.",
@@ -590,7 +608,7 @@ def run_aisbench_cases(model, port, aisbench_cases, server_args="", host_ip="loc
         except AisbenchCleanupError:
             raise
         except Exception as e:
-            aisbench_results.append("")
+            aisbench_results.append(e.score if isinstance(e, AccuracyVerificationError) else "")
             aisbench_errors.append([aisbench_case, e])
             logging.error("[%d/%d] Benchmark failed: %s, reason: %s", idx, total, benchmark_name, e)
             print(e)
@@ -599,7 +617,8 @@ def run_aisbench_cases(model, port, aisbench_cases, server_args="", host_ip="loc
         if server_args:
             error_msg += f"\nserver_args are {server_args}"
         logging.error(error_msg)
-    assert not aisbench_errors, "some aisbench cases failed, info were shown above."
+    if aisbench_errors:
+        raise AisbenchCasesError(aisbench_results)
     return aisbench_results
 
 
