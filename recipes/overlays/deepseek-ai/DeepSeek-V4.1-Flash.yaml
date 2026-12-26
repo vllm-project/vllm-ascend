@@ -382,6 +382,8 @@ presets:
     variants: [default, fp8_1214]
     default: true
     select: *single_node
+    env:
+      VLLM_ENGINE_READY_TIMEOUT_S: '3600'
     args:
       - '--served-model-name'
       - dsv41
