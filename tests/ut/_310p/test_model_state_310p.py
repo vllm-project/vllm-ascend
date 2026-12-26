@@ -714,8 +714,6 @@ def test_enforced_eager_preserves_prefill_flags():
 
 
 def test_ple_verify_uses_query_boundaries_and_real_tokens():
-    from vllm_ascend._310p.models.qwen4_exp.ple import ple_ngram_ids
-
     state = object.__new__(AscendQwen4Exp310ModelState)
     layer = Mock(eos_token_id=99, heads_per_ngram=1)
     state._graph_ple_layers = [layer]
@@ -726,7 +724,7 @@ def test_ple_verify_uses_query_boundaries_and_real_tokens():
     )
     history = torch.tensor([[5], [6]])
     state._stage_ple_rows(batch, None, history)
-    expected = ple_ngram_ids(batch.input_ids, batch.query_start_loc, history, *constants, 99, 1)
+    expected = torch.tensor([[1 ^ 10], [2 ^ 2], [3 ^ 12], [4 ^ 6]])
     assert torch.equal(layer.ngram_embedding.stage_310p_graph_rows.call_args.args[0], expected)
 
 
@@ -760,8 +758,8 @@ def test_ple_four_taps_match_strided_decode(batch, dilation):
 
 
 @pytest.mark.parametrize("n", [1, 3, 4, 33])
-def test_decode_hash_partial_heads_and_strided_history(n):
-    from vllm_ascend._310p.models.qwen4_exp.ple import ple_decode_ngram_ids, ple_ngram_ids
+def test_ple_hash_partial_heads_and_strided_history(n):
+    from vllm_ascend._310p.models.qwen4_exp.ple import ple_ngram_ids
 
     tokens = torch.arange(n, dtype=torch.int32) + 101
     history = torch.arange(n * 6, dtype=torch.int32).view(n, 6)[:, ::2]
@@ -769,9 +767,18 @@ def test_decode_hash_partial_heads_and_strided_history(n):
     history[1::4, 2] = 99
     history[3::4] = 99
     constants = (torch.tensor([2**62 + 3, 7, 2**61 + 13, 19]), torch.arange(5) + 17, torch.arange(5) * 29)
-    actual = ple_decode_ngram_ids(tokens, history, *constants, 99, 2)
-    expected = ple_ngram_ids(tokens, torch.arange(n + 1), history, *constants, 99, 2, return_cpu=True)
-    assert torch.equal(actual, expected)
+    factors, sizes, offsets = constants
+    expected = torch.empty((n, len(sizes)), dtype=torch.long)
+    for row, token in enumerate(tokens):
+        value = token * factors[0]
+        crossed = False
+        for shift, prev in enumerate(history[row].flip(0), 1):
+            crossed |= prev.item() == 99
+            value ^= (99 if crossed else prev) * factors[shift]
+            cols = slice((shift - 1) * 2, shift * 2)
+            expected[row, cols] = value % sizes[cols] + offsets[cols]
+    for starts in (None, torch.arange(n + 1)):
+        assert torch.equal(ple_ngram_ids(tokens, starts, history, *constants, 99, 2), expected)
 
 
 @pytest.mark.parametrize("n", [32, 33, 64])

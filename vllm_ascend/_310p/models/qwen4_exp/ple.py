@@ -20,34 +20,9 @@ from vllm.v1.attention.backends.short_conv_attn import (
 from vllm_ascend.models.qwen4_exp.ops import grouped_gemma_rmsnorm
 
 
-def ple_decode_ngram_ids(
-    tokens: torch.Tensor,
-    history: torch.Tensor,
-    multipliers: torch.Tensor,
-    sizes: torch.Tensor,
-    offsets: torch.Tensor,
-    eos_token_id: int,
-    heads_per_ngram: int,
-) -> torch.Tensor:
-    """Hash one CPU token per request, with history ordered oldest first."""
-    sizes_np = sizes.numpy()
-    factors = multipliers.numpy()
-    # Multiplication in signed int64 must wrap before the per-head remainder.
-    value = tokens.numpy().astype(np.int64, copy=False) * factors[0]
-    ids = np.empty((len(tokens), len(sizes_np)), dtype=np.int64)
-    crossed = np.zeros(len(tokens), dtype=bool)
-    for shift, prev in enumerate(history.numpy().T[::-1], 1):
-        crossed |= prev == eos_token_id
-        value ^= np.where(crossed, eos_token_id, prev).astype(np.int64, copy=False) * factors[shift]
-        columns = slice((shift - 1) * heads_per_ngram, shift * heads_per_ngram)
-        np.remainder(value[:, None], sizes_np[columns], out=ids[:, columns])
-    ids += offsets.numpy()
-    return torch.from_numpy(ids)
-
-
 def ple_ngram_ids(
     input_ids: torch.Tensor,
-    query_start_loc: torch.Tensor,
+    query_start_loc: torch.Tensor | np.ndarray | None,
     ngram_context: torch.Tensor,
     layer_multipliers: torch.Tensor,
     ngram_heads_vocab_sizes: torch.Tensor,
@@ -58,39 +33,47 @@ def ple_ngram_ids(
     *,
     return_cpu: bool = False,
 ) -> torch.Tensor:
-    device = input_ids.device
-    tokens = input_ids.reshape(-1).to(device="cpu", dtype=torch.int64)
-    starts = query_start_loc.to(device="cpu", dtype=torch.int64)
-    context = ngram_context.to(device="cpu", dtype=torch.int64)
-    multipliers = layer_multipliers.cpu()
-    sizes = ngram_heads_vocab_sizes.cpu()
-    offsets = ngram_heads_offsets.cpu()
-    positions = torch.arange(tokens.numel())
-    if context.shape[0] == 0:
-        ids = torch.zeros((tokens.numel(), sizes.numel()), dtype=torch.int64)
+    """Compute each n-gram once per token. None denotes one token per context row."""
+    tokens = input_ids.cpu().numpy().reshape(-1).astype(np.int64, copy=False)
+    context = ngram_context.cpu().numpy()
+    factors = layer_multipliers.cpu().numpy()
+    sizes = ngram_heads_vocab_sizes.cpu().numpy()
+    offsets = ngram_heads_offsets.cpu().numpy()
+    result = np.empty((tokens.size, sizes.size), dtype=np.int64)
+    if not len(context):
+        result.fill(0)
     else:
-        request = torch.searchsorted(starts[1:], positions, right=True).clamp_max(context.shape[0] - 1)
-        chunk_position = positions - starts[request]
-        context_length = context.shape[1]
-        orders = torch.arange(sizes.numel()) // heads_per_ngram + 2
-        hashes = (tokens * multipliers[0])[:, None].expand(-1, sizes.numel())
-        crossed_eos = torch.zeros_like(tokens, dtype=torch.bool)
-        for shift in range(1, context_length + 1):
-            history_column = (context_length - shift + chunk_position).clamp(0, context_length - 1)
-            candidate = torch.where(
-                chunk_position >= shift,
-                tokens[(positions - shift).clamp_min(0)],
-                context[request, history_column],
-            )
-            candidate = torch.where(crossed_eos, eos_token_id, candidate)
-            crossed_eos |= candidate == eos_token_id
-            term = candidate[:, None] * multipliers[shift]
-            hashes = hashes ^ torch.where(orders > shift, term, 0)
-        ids = hashes.remainder(sizes) + offsets
+        if query_start_loc is not None:
+            starts = query_start_loc.cpu().numpy() if isinstance(query_start_loc, torch.Tensor) else query_start_loc
+            positions = np.arange(tokens.size)
+            request = np.searchsorted(starts[1:], positions, side="right").clip(max=len(context) - 1)
+            within = positions - starts[request]
+
+        # Signed int64 multiplication must wrap before the per-head remainder.
+        value = tokens * factors[0]
+        crossed = np.zeros(tokens.size, dtype=bool)
+        # Write head groups as soon as their order is complete. If history
+        # is shorter than configured, all remaining heads use the last hash.
+        first = 0
+        for shift, previous in enumerate(context.T[::-1], 1):
+            if query_start_loc is not None:
+                # A packed query can use earlier tokens in its own chunk only.
+                col = (context.shape[1] - shift + within).clip(0, context.shape[1] - 1)
+                previous = np.where(within >= shift, tokens[(positions - shift).clip(min=0)], context[request, col])
+            crossed |= previous == eos_token_id
+            value ^= np.where(crossed, eos_token_id, previous).astype(np.int64, copy=False) * factors[shift]
+            if shift * heads_per_ngram >= sizes.size or shift == context.shape[1]:
+                break
+            columns = slice(first, shift * heads_per_ngram)
+            np.remainder(value[:, None], sizes[columns], out=result[:, columns])
+            first = columns.stop
+        np.remainder(value[:, None], sizes[first:], out=result[:, first:])
+        result += offsets
+    ids = torch.from_numpy(result)
     if output is not None:
         output.copy_(ids)
         return output
-    return ids if return_cpu else ids.to(device=device)
+    return ids if return_cpu else ids.to(device=input_ids.device)
 
 
 def ple_gate(
@@ -367,7 +350,7 @@ class Ascend310PNGramEmbedding(Qwen4ExpNGramEmbedding):
 
             if not isinstance(embedding, Ascend310PPLEHostEmbedding) or embedding.etp_data_parallel_size != 1:
                 return super().forward(input_ids, query_start_loc, ngram_context)
-            # Keep IDs on the host from hashing through mmap lookup. Only the
+            # Keep IDs on the host from hashing through local lookup. Only the
             # resulting local embeddings need to reach the device for ETP.
             ids = ple_ngram_ids(
                 input_ids,
