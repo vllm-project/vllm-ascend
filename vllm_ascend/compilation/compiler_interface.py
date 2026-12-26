@@ -19,7 +19,7 @@ import copy
 import functools
 import os
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from typing import Any, cast
 
 import torch
@@ -158,6 +158,37 @@ def _configure_backend(
             )
 
 
+def _atomic_write_text(path: str, content: str) -> None:
+    """Write *content* to *path* atomically.
+
+    A SIGKILL / OOM / driver restart while a plain ``open(path, "w")`` is in
+    progress leaves a truncated file behind.  The next process happily reads it
+    and ``exec``-s it as a compiled graph, which crashes later with an input
+    arity mismatch (e.g. ``too many values to unpack (expected N)``).  Writing
+    to a sibling temp file and ``os.replace``-ing it into place keeps the update
+    atomic, so a reader always observes either the previous complete file or the
+    new complete file.
+    """
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    tmp_path = f"{path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    finally:
+        with suppress(OSError):
+            os.remove(tmp_path)
+
+
+def _remove_cache_files(path: str) -> None:
+    with suppress(OSError):
+        os.remove(path)
+
+
 @_without_aot_autograd_cache()
 def npugraph_ex_compile(
     graph: fx.GraphModule,
@@ -206,9 +237,7 @@ def npugraph_ex_compile(
                             cache_path,
                         )
                     else:
-                        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
-                        with open(cache_path, "w") as f:
-                            f.write(py_code)
+                        _atomic_write_text(cache_path, py_code)
                         logger.info("Saved compiled graph to cache: %s", cache_path)
             return compiled_gm
 
@@ -318,25 +347,19 @@ class AscendCompiler(CompilerInterface):
 
     def load(self, handle, graph, example_inputs, graph_index, compile_range):
         key, path = handle
-        # Cache file may be absent when the graph was skipped at save time (e.g. it
-        # contained Triton kernels whose kernel_side_table indices are process-local
-        # and cannot be serialized).  Fall back to a fresh compilation so the Triton
-        # kernels are properly registered in the current process.
-        if not path or not os.path.exists(path):
-            logger.info(
-                "npugraph_ex cache miss for key %s (file absent or not saved), recompiling",
-                key,
-            )
+
+        def recompile() -> Callable[..., Any]:
             # Mirror the same pre-processing done in compile(): deepcopy the graph
             # to prevent make_graph_return_tuple from mutating the caller's copy,
             # and re-wrap FakeTensor inputs under the current fake mode to avoid
             # "fake mode mismatch" in aot_module_simplified.
-            graph = copy.deepcopy(graph)
+            compiled_graph = copy.deepcopy(graph)
             from torch._guards import detect_fake_mode
 
             current_fake_mode = detect_fake_mode()
+            inputs = example_inputs
             if current_fake_mode is not None:
-                example_inputs = [
+                inputs = [
                     current_fake_mode.from_tensor(inp)
                     if (
                         isinstance(inp, torch.Tensor)
@@ -349,8 +372,8 @@ class AscendCompiler(CompilerInterface):
             ascend_compilation_config = get_ascend_config().ascend_compilation_config
             assert hasattr(self, "vllm_config")
             compiled_fn, _ = npugraph_ex_compile(
-                graph,
-                example_inputs,
+                compiled_graph,
+                inputs,
                 {},
                 self.vllm_config,
                 ascend_compilation_config,
@@ -358,16 +381,42 @@ class AscendCompiler(CompilerInterface):
                 key,
                 getattr(self, "cache_dir", None),
             )
+            assert compiled_fn is not None, "npugraph_ex_compile returned no callable"
             return compiled_fn
 
+        # Cache file may be absent when the graph was skipped at save time (e.g. it
+        # contained Triton kernels whose kernel_side_table indices are process-local
+        # and cannot be serialized).  Fall back to a fresh compilation so the Triton
+        # kernels are properly registered in the current process.
+        if not path or not os.path.exists(path):
+            logger.info(
+                "npugraph_ex cache miss for key %s (file absent or not saved), recompiling",
+                key,
+            )
+            return recompile()
+
+        # The cache file is written atomically (see _atomic_write_text), so an
+        # interrupted write can no longer leave a truncated artifact behind.  If a
+        # stale or corrupted cache is encountered anyway, the load-time try/except
+        # below drops it and recompiles.
         from npugraph_ex.npu_fx_compiler import _CompiledFxArtifacts, _CompiledFxGraph
 
-        with open(path) as f:
-            py_code = f.read()
-        artifacts = _CompiledFxArtifacts()
-        artifacts.py_code = py_code
+        try:
+            with open(path, encoding="utf-8") as f:
+                py_code = f.read()
+            artifacts = _CompiledFxArtifacts()
+            artifacts.py_code = py_code
+            compiled_fn = cast(Callable[..., Any], _CompiledFxGraph.load_artifacts(artifacts))
+        except Exception:
+            logger.warning(
+                "Failed to load npugraph_ex cache %s; dropping it and recompiling",
+                path,
+                exc_info=True,
+            )
+            _remove_cache_files(path)
+            return recompile()
+
         logger.info("Loaded npugraph_ex compilation cache from %s", path)
-        compiled_fn = cast(Callable[..., Any], _CompiledFxGraph.load_artifacts(artifacts))
 
         # The saved code was compiled from the graph after make_graph_return_tuple mutated it
         # to return a flat tuple. If the original graph didn't return a tuple, we need to
