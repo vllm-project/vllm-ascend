@@ -486,10 +486,10 @@ QFA_LAYOUT_PA_NZ = "PA_NZ"
 # MXFP8 takes the q scale in one of two layouts, and the choice selects the
 # kernel: TND (Q_T, Q_N, D/64, 2) compiles the prefill template, N2TGD
 # (KV_N, Q_T, G, D/64, 2) the decode one, which merges the S1 and G axes.
-# The operator doc puts the boundary at G*Q_S, recommending N2TGD at or below
-# this value. Both layouts hold the same scales, so the split is a performance
-# choice, not a correctness one.
-QFA_QSCALE_N2TGD_MAX_G_TIMES_QS = 80
+# Include eight-token verification windows with 16 query heads per KV head.
+# On Ascend 950 the decode template avoids the prefill cost for this shape.
+# Both layouts hold the same scales.
+QFA_QSCALE_N2TGD_MAX_G_TIMES_QS = 128
 
 
 class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
@@ -650,7 +650,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         split into ``(KV_N, G)``, KV-head half hoisted in front of the token
         axis; query heads are GQA-contiguous, so the split is a reshape and
         a permute). The split is a throughput choice -- both layouts carry
-        identical scales -- following the operator doc's G*Q_S boundary.
+        identical scales -- using G*Q_S to bound the merged decode axis.
 
         The decision reads the query shape, not the scheduler state, so MTP
         verify steps take the decode layout too.
