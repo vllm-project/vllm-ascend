@@ -12,7 +12,6 @@ import torch
 from vllm.logger import logger
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.models.qwen4_exp.recoverssm_config import is_qwen4_exp_gdn_model
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_commit import gdn_recoverssm_commit as _triton_commit
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import gdn_recoverssm_verify as _triton_verify
@@ -35,19 +34,11 @@ _SHORT_WINDOWS = (2, 3)
 _TILELANG_WINDOWS = (*_SHORT_WINDOWS, 4)
 
 
-def _use_tilelang(window: int) -> bool:
+def can_use_tilelang_gdn_recovery(window: int) -> bool:
+    """Check package, window and hardware support once during GDN layer initialization."""
     if not HAS_TILELANG or window not in _TILELANG_WINDOWS:
         return False
     return get_current_hardware_profile().supports(HardwareCapability.SUPPORT_TILELANG)
-
-
-def uses_tilelang_gdn_recovery(config: Any) -> bool:
-    """Check the target model's ReplaySSM configuration before registering TileLang warmup."""
-    spec = getattr(config, "speculative_config", None)
-    if spec is None or not is_qwen4_exp_gdn_model(config):
-        return False
-    num_spec = getattr(spec, "num_speculative_tokens", 0) or 0
-    return _use_tilelang(num_spec + 1) and bool(getattr(getattr(config, "cache_config", None), "use_replayssm", False))
 
 
 def _gdn_checkpoint_dtype(config: Any) -> torch.dtype:
@@ -105,11 +96,9 @@ def _tilelang_ops(device: torch.device, hk: int, hv: int, state_dtype: torch.dty
 
 
 def _resolve_ops(checkpoint: torch.Tensor, hk: int, window: int):
-    """Called only for active GDN recovery. The hardware policy is shared by warmup, Verify and Commit."""
+    """Resolve kernels for a TileLang candidate using the actual checkpoint."""
     # Only BF16 short windows have been validated for TileLang Commit.
     if window in _SHORT_WINDOWS and checkpoint.dtype != torch.bfloat16:
-        return None
-    if not _use_tilelang(window):
         return None
     return _tilelang_ops(checkpoint.device, hk, checkpoint.shape[1], checkpoint.dtype, window)
 
@@ -251,14 +240,10 @@ def gdn_recoverssm_verify(
     )
 
 
-def prepare_gdn_commit(context: GDNRecoverSSMCommitContext, config: Any) -> CommitDescriptors | None:
+def prepare_gdn_commit(context: GDNRecoverSSMCommitContext, *, use_tilelang: bool) -> CommitDescriptors | None:
     """Prepare layout data once without binding a kernel to the group."""
     cache = context.layer_caches[0]
-    kernels = (
-        _resolve_ops(cache.checkpoint, cache.num_key_heads, context.spec_query_len)
-        if uses_tilelang_gdn_recovery(config)
-        else None
-    )
+    kernels = _resolve_ops(cache.checkpoint, cache.num_key_heads, context.spec_query_len) if use_tilelang else None
     if kernels is None:
         if cache.checkpoint.device.type == "npu":
             init_device_properties_triton()

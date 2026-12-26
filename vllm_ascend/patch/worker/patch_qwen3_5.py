@@ -45,8 +45,10 @@ from vllm_ascend.models.qwen_gdn_recoverssm import (
     _uses_gdn_recoverssm,
     gdn_mamba_state_dtype_from_config,
     gdn_mamba_state_shape_from_config,
+    supports_tilelang_gdn_recoverssm,
 )
 from vllm_ascend.ops.gdn_checkpoint import initialize_gdn_checkpoints
+from vllm_ascend.ops.tilelang.gdn_recoverssm_adapter import can_use_tilelang_gdn_recovery
 
 _GDN_PATCH_TARGET = _GDNBaseCls
 _GDN_ORIGINAL_INIT = _GDN_PATCH_TARGET.__init__
@@ -453,6 +455,11 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
     def _gdn_init_with_packed_weight(self, *args, **kwargs):
         _GDN_ORIGINAL_INIT(self, *args, **kwargs)
         self.use_gdn_recoverssm = _uses_gdn_recoverssm(self.vllm_config)
+        self.use_tilelang_gdn_recoverssm = (
+            self.use_gdn_recoverssm
+            and supports_tilelang_gdn_recoverssm(self.vllm_config)
+            and can_use_tilelang_gdn_recovery(self.num_spec + 1)
+        )
         if self.use_gdn_recoverssm:
             self.use_replayssm = False
         initialize_packed_conv_weight(self)

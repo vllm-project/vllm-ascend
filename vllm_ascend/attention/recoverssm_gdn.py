@@ -272,7 +272,10 @@ class GDNRecoverSSMCommitContext:
             _conv_cache_address_stride_table=_create_conv_cache_address_stride_table(layer_caches),
             _state_commit_cache_address_stride_table=_create_state_commit_cache_address_stride_table(layer_caches),
         )
-        context.commit_layout = gdn_ops.prepare_gdn_commit(context, getattr(layers[0], "vllm_config", None))
+        # Commit updates the entire group in one launch.
+        context.commit_layout = gdn_ops.prepare_gdn_commit(
+            context, use_tilelang=all(getattr(layer, "use_tilelang_gdn_recoverssm", False) for layer in layers)
+        )
         return context
 
     def commit(
@@ -346,18 +349,16 @@ class GDNRecoverSSMCommitContext:
 
 def prepare_gdn_recoverssm(vllm_config: Any, kv_cache_config: Any) -> None:
     """Bind the final GDN cache views while the worker warmup registry is active."""
-    if not gdn_ops.uses_tilelang_gdn_recovery(vllm_config):
-        return
     forward_ctx = vllm_config.compilation_config.static_forward_context
-    window = int(vllm_config.speculative_config.num_speculative_tokens) + 1
     for group in kv_cache_config.kv_cache_groups:
         layers = [
-            forward_ctx[name]
+            layer
             for name in group.layer_names
-            if name in forward_ctx and getattr(forward_ctx[name], "use_gdn_recoverssm", False)
+            if (layer := forward_ctx.get(name)) is not None and getattr(layer, "use_tilelang_gdn_recoverssm", False)
         ]
         if not layers or not getattr(layers[0], "kv_cache", None):
             continue
+        window = layers[0].num_spec + 1
         caches = tuple(GDNRecoverSSMLayerCache.from_layer(layer) for layer in layers)
         gdn_ops.register_gdn_warmup(
             vllm_config,
