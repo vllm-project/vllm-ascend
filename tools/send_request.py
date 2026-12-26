@@ -141,8 +141,7 @@ def validate_response(response_json: dict, expected: dict | None, max_model_len:
 
     print(f"Token usage - prompt: {prompt_tokens}, completion: {completion_tokens}, total: {total_tokens}")
 
-    if not expected:
-        return
+    expected = expected or {}
 
     if "prompt_tokens" in expected:
         expected_prompt_tokens = expected["prompt_tokens"]
