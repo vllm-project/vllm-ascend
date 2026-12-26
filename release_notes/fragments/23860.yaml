@@ -1,0 +1,8 @@
+pr: 23860
+entries:
+  - category: performance
+    text: >-
+      Enable in-graph decode metadata refresh for eligible non-causal SWA
+      AscendDSAV41MetadataBuilder draft groups inside FULL ACLGraphs, falling
+      back safely when persistent capture positions or static bounds are
+      unavailable.

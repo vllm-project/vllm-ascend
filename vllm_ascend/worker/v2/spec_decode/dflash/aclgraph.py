@@ -77,11 +77,19 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
                 progress_bar_desc=progress_bar_desc,
                 **prepare_kwargs,
             )
+        # Re-sync speculator-level eligibility after capture so any builder that
+        # failed closed (e.g., unbound persistent capture positions or int32
+        # bounds) restores host-side metadata rebuilds on replay.
+        reconfigure = getattr(self.speculator, "_configure_decode_metadata_update", None)
+        if callable(reconfigure):
+            reconfigure()
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
-        if all(backend is AscendFlashAttentionBackend for backend in self.speculator.attn_backends.values()):
-            # Length preparation and FlashAttn tiling run inside the graph,
+        if getattr(self.speculator, "supports_decode_metadata_update", False) or all(
+            backend is AscendFlashAttentionBackend for backend in self.speculator.attn_backends.values()
+        ):
+            # Length preparation and SWA/FlashAttn tiling run inside the graph,
             # reading the draft's persistent device buffers on every replay.
             return super().run_fullgraph(desc)
         if self.graphs[desc].tasks:

@@ -757,3 +757,325 @@ def test_gate_rejects_non_pow2_block_size(bad_block_size):
 )
 def test_gate_accepts_valid_config():
     assert dspark_swa_indices_supported(128, 64)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("use_graph", [False, True], ids=["eager-launch", "npu-graph-replay"])
+@pytest.mark.parametrize("window_size", [128, 944], ids=["w128-width256", "w944-width1024"])
+@torch.inference_mode()
+def test_logical_swa_indices_strided_npu_graph_replay(monkeypatch, use_graph, window_size):
+    """Real-NPU capture + shrinking/strided replay for build_dspark_swa_indices_triton.
+
+    Captures a larger active batch (8 requests, 48 tokens) with non-contiguous
+    strided query_start_loc (stride 2) and seq_lens (stride 3) plus preallocated
+    indices_output / lengths_output, then replays with changed strided query
+    starts and smaller/zero/re-expanded active counts at the exact same buffer
+    addresses, comparing every index and length (including padded rows) against
+    the existing build_dspark_swa_indices reference builder.
+    """
+    from vllm_ascend.attention import dsa_v1 as dsa_v1_module
+    from vllm_ascend.ops.triton.spec_decode.dspark_swa_indices import build_dspark_swa_indices_triton
+
+    num_reqs_bucket = 8
+    query_width = 6
+    num_tokens = num_reqs_bucket * query_width
+    index_width = dsa_v1_module._aligned_dspark_index_width(window_size, query_width)
+    block_table = torch.zeros((num_reqs_bucket, 4), dtype=torch.int32, device=DEVICE)
+
+    # Non-contiguous persistent views with poison sentinels in skipped stride lanes.
+    q_backing = torch.full((num_reqs_bucket + 1, 2), 99999, dtype=torch.int32, device=DEVICE)
+    s_backing = torch.full((num_reqs_bucket, 3), 88888, dtype=torch.int32, device=DEVICE)
+    q_strided = q_backing[:, 0]
+    s_strided = s_backing[:, 0]
+    assert q_strided.stride(0) == 2
+    assert s_strided.stride(0) == 3
+
+    indices_buf = torch.full((num_tokens, 1, index_width), 12345, dtype=torch.int32, device=DEVICE)
+    lengths_buf = torch.full((num_tokens, 1), 777, dtype=torch.int32, device=DEVICE)
+    indices_ptr = indices_buf.data_ptr()
+    lengths_ptr = lengths_buf.data_ptr()
+    q_ptr = q_strided.data_ptr()
+    s_ptr = s_strided.data_ptr()
+
+    # Initial capture state: full 8 active requests.
+    q_strided.copy_(torch.tensor([0, 6, 12, 18, 24, 30, 36, 42, 48], dtype=torch.int32))
+    s_strided.copy_(torch.tensor([18, 140, 310, 64, 960, 1200, 12, 512], dtype=torch.int32))
+
+    def launch():
+        return build_dspark_swa_indices_triton(
+            q_strided,
+            s_strided,
+            num_tokens=num_tokens,
+            index_width=index_width,
+            window_size=window_size,
+            indices_output=indices_buf,
+            lengths_output=lengths_buf,
+        )
+
+    launch()
+    torch.npu.synchronize()
+    if use_graph:
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            out_idx, out_len = launch()
+
+    replay_cases = [
+        # Full 8 active requests with updated lengths.
+        ([0, 6, 12, 18, 24, 30, 36, 42, 48], [24, 150, 400, 70, 980, 1500, 30, 600]),
+        # Smaller active count (5 requests) + variable strided query starts (total 27 active rows, 21 padded rows).
+        ([0, 4, 10, 15, 21, 27, 27, 27, 27], [40, 200, 1050, 15, 512, 777, 888, 999]),
+        # Shrunk to 2 active requests (12 active rows, 36 padded rows) with stale non-zero tail seq_lens.
+        ([0, 6, 12, 12, 12, 12, 12, 12, 12], [131, 1400, 555, 666, 777, 888, 999, 1111]),
+        # Zero active requests (all 48 rows padded).
+        ([0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0]),
+        # Re-expanded to 6 active requests (36 active rows, 12 padded rows) to verify zero sticky -1/0 rows.
+        ([0, 6, 12, 18, 24, 30, 36, 36, 36], [10, 129, 256, 950, 1800, 72, 0, 0]),
+    ]
+
+    for offsets, lens in replay_cases:
+        q_cpu = torch.tensor(offsets, dtype=torch.int32)
+        s_cpu = torch.tensor(lens, dtype=torch.int32)
+        q_strided.copy_(q_cpu)
+        s_strided.copy_(s_cpu)
+        if use_graph:
+            graph.replay()
+        else:
+            out_idx, out_len = launch()
+        torch.npu.synchronize()
+
+        assert q_strided.data_ptr() == q_ptr
+        assert s_strided.data_ptr() == s_ptr
+        assert out_idx.data_ptr() == indices_ptr
+        assert out_len.data_ptr() == lengths_ptr
+        assert torch.all(q_backing[:, 1] == 99999)
+        assert torch.all(s_backing[:, 1:] == 88888)
+
+        # Compare every index and length (including all padded rows) against the existing eager builder.
+        ref_idx_buf = torch.full_like(indices_buf, -77)
+        ref_len_buf = torch.full_like(lengths_buf, -33)
+        q_ref = q_strided.clone()
+        s_ref = s_strided.clone()
+        # Zero inactive seq_lens for the reference builder just as prepare_dflash_inputs_triton does.
+        s_ref[q_ref.diff() == 0] = 0
+        with monkeypatch.context() as m:
+            m.setattr(dsa_v1_module, "build_dspark_swa_indices_triton", None)
+            ref_idx, ref_len = dsa_v1_module.build_dspark_swa_indices(
+                block_table,
+                query_width - 1,
+                window_size,
+                128,
+                q_ref,
+                s_ref,
+                num_tokens,
+                index_width=index_width,
+                indices_output=ref_idx_buf,
+                use_logical_indices=True,
+                num_query_per_req=query_width,
+                lengths_output=ref_len_buf,
+            )
+
+        assert torch.equal(indices_buf, ref_idx)
+        assert torch.equal(lengths_buf, ref_len)
+        active_rows = offsets[-1]
+        assert torch.all(indices_buf[active_rows:] == -1)
+        assert torch.all(lengths_buf[active_rows:] == 0)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
+    reason="Requires Ascend A2/A3 standard SWA path",
+)
+@torch.inference_mode()
+def test_v41_in_graph_refresh_npu_graph_replay():
+    """Real-NPU 4-stage update_draft_decode_metadata capture + shrinking-batch replay."""
+    from types import SimpleNamespace
+
+    from vllm_ascend.attention.dsa_v41 import AscendDSAV41SWAMetadataBuilder
+    from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
+    from vllm_ascend.ops.rope_dsv4 import _ROPE_STATE
+    from vllm_ascend.utils import enable_custom_op
+
+    enable_custom_op()
+    device = torch.device("npu")
+    window_size = 512
+    query_width = 6
+    num_reqs_bucket = 8
+    num_tokens = num_reqs_bucket * query_width
+    rotary_dim = 64
+    layer_name = "test_draft_23860.layers.0.self_attn.attn"
+    config_key = "test_draft_23860_rope_cfg"
+
+    kv_spec = AscendSlidingWindowMLASpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.bfloat16,
+        sliding_window=window_size,
+    )
+    vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(block_size=128),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=num_tokens, max_num_seqs=num_reqs_bucket),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            tensor_parallel_size=1,
+        ),
+        speculative_config=SimpleNamespace(
+            method="dspark",
+            num_speculative_tokens=query_width - 1,
+            speculator_config=SimpleNamespace(num_query_tokens=query_width),
+        ),
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(
+                sliding_window=window_size,
+                num_attention_heads=16,
+                head_dim=512,
+                qk_rope_head_dim=rotary_dim,
+                index_topk=512,
+            )
+        ),
+    )
+
+    full_cos = torch.cos(
+        torch.arange(4096 * rotary_dim, dtype=torch.float32, device=device).view(4096, 1, 1, rotary_dim) * 0.01
+    )
+    full_sin = torch.sin(
+        torch.arange(4096 * rotary_dim, dtype=torch.float32, device=device).view(4096, 1, 1, rotary_dim) * 0.01
+    )
+    buf_cos = torch.ones((num_tokens, 1, 1, rotary_dim), dtype=torch.float32, device=device)
+    buf_sin = torch.zeros((num_tokens, 1, 1, rotary_dim), dtype=torch.float32, device=device)
+
+    _ROPE_STATE.layer_info[layer_name] = (config_key, ["default"])
+    _ROPE_STATE.registry_summary[config_key] = {"default"}
+    _ROPE_STATE.full_rope_cache[config_key] = (full_cos, full_sin)
+    _ROPE_STATE.runtime_buffer[config_key] = {"default": (buf_cos, buf_sin)}
+    try:
+        builder = AscendDSAV41SWAMetadataBuilder(kv_spec, [layer_name], vllm_config, device)
+        builder.configure_draft_decode_metadata_update(causal=False, query_width=query_width)
+        assert builder.supports_draft_decode_metadata_update is True
+
+        # Persistent device input buffers mutated before each replay.
+        query_start_loc = torch.arange(
+            0, (num_reqs_bucket + 1) * query_width, query_width, dtype=torch.int32, device=device
+        )
+        seq_lens = torch.tensor([24, 180, 640, 96, 1024, 530, 42, 700], dtype=torch.int32, device=device)
+        slot_mapping = torch.arange(100, 100 + num_tokens, dtype=torch.int64, device=device)
+        positions = torch.arange(10, 10 + num_tokens, dtype=torch.int64, device=device)
+        block_table = torch.arange(num_reqs_bucket * 16, dtype=torch.int32, device=device).view(num_reqs_bucket, 16)
+
+        common = SimpleNamespace(
+            num_reqs=num_reqs_bucket,
+            num_actual_tokens=num_tokens,
+            num_input_tokens=num_tokens,
+            max_query_len=query_width,
+            max_seq_len=4096,
+            query_start_loc=query_start_loc,
+            query_start_loc_cpu=query_start_loc.cpu(),
+            seq_lens=seq_lens,
+            seq_lens_cpu=None,
+            positions=positions,
+            slot_mapping=slot_mapping,
+            block_table_tensor=block_table,
+            causal=False,
+        )
+        req = builder.build_for_cudagraph_capture(common)
+        assert builder.supports_draft_decode_metadata_update is True
+        assert req.flat_slot_mapping is not None
+        assert req.ori_sparse_indices is not None
+        assert req.ori_topk_length is not None
+        assert req.smla_metadata is not None
+
+        slot_ptr = req.slot_mapping.data_ptr()
+        flat_ptr = req.flat_slot_mapping.data_ptr()
+        idx_ptr = req.ori_sparse_indices.data_ptr()
+        len_ptr = req.ori_topk_length.data_ptr()
+        smla_ptr = req.smla_metadata.data_ptr()
+        cos_ptr = req.cos[layer_name].data_ptr()
+
+        # Warmup and capture the 4-stage refresh inside NPUGraph.
+        builder.update_draft_decode_metadata(req)
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            builder.update_draft_decode_metadata(req)
+
+        ref_builder = AscendDSAV41SWAMetadataBuilder(kv_spec, [layer_name], vllm_config, device)
+        ref_builder.configure_draft_decode_metadata_update(causal=False, query_width=query_width)
+
+        for active_reqs, base_pos, base_slot in [(8, 30, 300), (3, 75, 900), (1, 140, 1500), (6, 210, 2200)]:
+            active_tokens = active_reqs * query_width
+            q_cpu = [min(i, active_reqs) * query_width for i in range(num_reqs_bucket + 1)]
+            s_cpu = [base_pos + (i + 1) * 90 if i < active_reqs else 0 for i in range(num_reqs_bucket)]
+            # Leave stale non-negative slots in padded tail rows to verify in-graph -1 masking.
+            slots_cpu = [base_slot + i if i < active_tokens else 7000 + i for i in range(num_tokens)]
+            pos_cpu = [base_pos + i if i < active_tokens else 0 for i in range(num_tokens)]
+
+            query_start_loc.copy_(torch.tensor(q_cpu, dtype=torch.int32))
+            seq_lens.copy_(torch.tensor(s_cpu, dtype=torch.int32))
+            slot_mapping.copy_(torch.tensor(slots_cpu, dtype=torch.int64))
+            positions.copy_(torch.tensor(pos_cpu, dtype=torch.int64))
+
+            graph.replay()
+            torch.npu.synchronize()
+
+            assert req.slot_mapping.data_ptr() == slot_ptr
+            assert req.flat_slot_mapping.data_ptr() == flat_ptr
+            assert req.ori_sparse_indices.data_ptr() == idx_ptr
+            assert req.ori_topk_length.data_ptr() == len_ptr
+            assert req.smla_metadata.data_ptr() == smla_ptr
+            assert req.cos[layer_name].data_ptr() == cos_ptr
+
+            assert torch.all(req.slot_mapping[active_tokens:] == -1)
+            assert torch.all(req.flat_slot_mapping[active_tokens:] == -1)
+            assert torch.all(req.ori_sparse_indices[active_tokens:] == -1)
+            assert torch.all(req.ori_topk_length[active_tokens:] == 0)
+
+            # Build fresh reference metadata on the same padded FULL bucket inputs (with padded slots masked to -1).
+            ref_slots = slot_mapping.clone()
+            ref_slots[active_tokens:] = -1
+            ref_common = SimpleNamespace(
+                num_reqs=num_reqs_bucket,
+                num_actual_tokens=num_tokens,
+                num_input_tokens=num_tokens,
+                max_query_len=query_width,
+                max_seq_len=4096,
+                query_start_loc=query_start_loc,
+                query_start_loc_cpu=query_start_loc.cpu(),
+                seq_lens=seq_lens,
+                seq_lens_cpu=None,
+                positions=positions,
+                slot_mapping=ref_slots,
+                block_table_tensor=block_table,
+                causal=False,
+            )
+            ref_cos_snap = req.cos[layer_name].clone()
+            ref_sin_snap = req.sin[layer_name].clone()
+            # Probe which words of the 1024-int smla_metadata carrier are written by this SKU's AscendC kernel
+            # (e.g. 20 AIC * 45 ints = 900 words on 20-AIC A3; trailing padding words come from torch.empty).
+            p1 = torch.full((1024,), 0x11111111, dtype=torch.int32, device=device)
+            del p1
+            ref_req_1 = ref_builder.build(0, ref_common, full_graph_mode=True)
+            assert ref_req_1.smla_metadata is not None
+            smla_1 = ref_req_1.smla_metadata.clone()
+            p2 = torch.full((1024,), 0x22222222, dtype=torch.int32, device=device)
+            del p2
+            ref_req = ref_builder.build(0, ref_common, full_graph_mode=True)
+            assert ref_req.smla_metadata is not None
+            written_mask = smla_1 == ref_req.smla_metadata
+            assert int(written_mask.sum().item()) >= 64
+
+            assert torch.equal(req.slot_mapping, ref_req.slot_mapping)
+            assert torch.equal(req.flat_slot_mapping, ref_req.flat_slot_mapping)
+            assert torch.equal(req.ori_sparse_indices, ref_req.ori_sparse_indices)
+            assert torch.equal(req.ori_topk_length, ref_req.ori_topk_length)
+            assert torch.equal(ref_cos_snap, full_cos[positions])
+            assert torch.equal(ref_sin_snap, full_sin[positions])
+            assert torch.equal(req.smla_metadata[written_mask], ref_req.smla_metadata[written_mask])
+    finally:
+        _ROPE_STATE.layer_info.pop(layer_name, None)
+        _ROPE_STATE.registry_summary.pop(config_key, None)
+        _ROPE_STATE.full_rope_cache.pop(config_key, None)
+        _ROPE_STATE.runtime_buffer.pop(config_key, None)
