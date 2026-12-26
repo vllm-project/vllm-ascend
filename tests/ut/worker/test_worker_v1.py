@@ -1,4 +1,5 @@
 import importlib
+import tempfile
 import unittest
 from contextlib import ExitStack
 from types import SimpleNamespace
@@ -251,6 +252,11 @@ class TestNPUWorker(TestBase):
                 # str(ascend_log_path); a fresh mock keeps that path unique
                 # across cases instead of colliding with the previous one.
                 mock_init_ascend_config.return_value = MagicMock()
+                # configure_ascend_file_logging() reads these attributes; keep the
+                # mock on the legacy path so it does not select the v2 file handler
+                # whose int comparisons fail against MagicMock values.
+                mock_init_ascend_config.return_value.ascend_log_config.config_enabled = False
+                mock_init_ascend_config.return_value.ascend_log_path = tempfile.mkdtemp()
                 self.model_config_mock.enable_sleep_mode = enable_sleep_mode
                 mock_ops.register_dummy_fusion_op.return_value = None
                 mock_ascend_config = MagicMock()

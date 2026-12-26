@@ -1160,8 +1160,9 @@ def test_platform_startup_log_directory(tmp_path, monkeypatch, use_custom_path):
     config.model_config = None  # The platform logs a startup warning before full config initialization.
 
     monkeypatch.setattr(ascend_config, "_ASCEND_CONFIG", None)
+    monkeypatch.setattr(ascend_config, "_DEFAULT_ASCEND_LOG_PATH", str(default_dir))
     monkeypatch.setattr(ascend_logger, "_LOG_DIR", str(default_dir))
-    monkeypatch.setattr(ascend_logger, "_file_logging_configured", False)
+    monkeypatch.setattr(ascend_logger, "_file_logging_dir", "")
     monkeypatch.setattr(ascend_logger, "_file_handler", None)
     for name in ("vllm", "vllm_ascend"):
         monkeypatch.setattr(logging.getLogger(name), "handlers", [])
