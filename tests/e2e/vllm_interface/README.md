@@ -12,6 +12,8 @@ All implementation code for this check is kept in this directory:
 tests/e2e/vllm_interface/
 ├── vllm_interface_contracts/  # source analyzer and CLI
 ├── contract_incubation/       # incubating vendor-neutral contract tests (pure CPU)
+├── adapters/                  # bucket-1 adapters reusing tests/ut sentinels (mirrors tests/ut layout)
+├── platform_ut/               # bucket-2 sentinels pinning patch assumptions (mirrors vllm_ascend/patch layout)
 ├── test_vllm_pr_interface_compatibility.py
 └── README.md
 ```
@@ -169,4 +171,27 @@ Run locally against an installed vLLM:
 
 ```bash
 pytest -q tests/e2e/vllm_interface/contract_incubation/
+```
+
+## Adapters and platform UT sentinels
+
+`adapters/` (bucket 1) holds thin adapters that re-pin existing `tests/ut` sentinels to the real upstream contract in
+this interface channel. Each adapter mirrors the original's `tests/ut` relative path (for example
+`adapters/patch/platform/test_initial_expert_layout.py` mirrors `tests/ut/patch/platform/test_initial_expert_layout.py`)
+and reuses the original test bodies via `pytest.importorskip`, which doubles as the skew guard: if the skewed vllm@main
+breaks the imports behind the original module, the adapter skips gracefully. The originals stay in `tests/ut`.
+
+`platform_ut/` (bucket 2) holds sentinels pinning the assumptions that vllm-ascend patches make about vLLM internals.
+Each sentinel mirrors the guarded patch's `vllm_ascend/patch/` relative path (for example
+`platform_ut/worker/test_patch_input_batch.py` guards `vllm_ascend/patch/worker/patch_input_batch.py`). These tests need
+the torch_npu + vllm-ascend stack installed (they import `vllm_ascend` or the vLLM worker modules the patches target),
+but remain pure CPU and do not require an NPU card.
+
+Like `contract_incubation/`, these directories are not collected by the single-file pytest job yet; directory collection
+and the runtime installation they need will be proposed in the paired vLLM NPU job script PR.
+
+Run locally against an installed vLLM + vllm-ascend stack:
+
+```bash
+pytest -q tests/e2e/vllm_interface/adapters/ tests/e2e/vllm_interface/platform_ut/
 ```
