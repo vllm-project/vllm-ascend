@@ -33,11 +33,11 @@ def selector(monkeypatch):
 
     def fake_pack(groups, positions, lengths, mapping, ratio, topk, out):
         # Check buffer wiring; real packing arithmetic is covered on NPU.
-        out.fill_(-1)
         out[positions >= 0] = 7
+        out[positions < 0] = -1
 
     packing = ModuleType("vllm_ascend.ops.triton.qwen4_exp.qsa")
-    packing.__dict__.update(pack_qsa_group_indices_npu=Mock(side_effect=fake_pack))
+    packing.__dict__.update(pack_qsa_group_indices_npu=Mock(side_effect=fake_pack), quantize_qsa_indexer_rows=Mock())
     utilities = ModuleType("vllm.utils.torch_utils")
     utilities.__dict__.update(canonicalize_singleton_dim_strides=Mock(side_effect=lambda tensor: tensor))
     preparation = ModuleType("vllm_ascend.ops.triton.qwen4_exp.lightning_v2_prepare")
@@ -53,10 +53,12 @@ def selector(monkeypatch):
         )
 
     preparation.__dict__.update(prepare_qsa_lightning_v2_inputs=Mock(side_effect=reference_prepare))
-    for module in (upstream, packing, utilities, preparation):
+    capabilities = ModuleType("vllm_ascend.models.qwen4_exp.capabilities")
+    capabilities.__dict__.update(use_qsa_hotpath=Mock(return_value=True))
+    for module in (upstream, packing, utilities, preparation, capabilities):
         monkeypatch.setitem(sys.modules, module.__name__, module)
     source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/lightning_indexer.py"
-    spec = importlib.util.spec_from_file_location("qsa_liv2_contract", source)
+    spec = importlib.util.spec_from_file_location("vllm_ascend.models.qwen4_exp.qsa_liv2_contract", source)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -77,8 +79,24 @@ def _inputs():
         ),
         token_topk=2048,
         compress_ratio=4,
-        out=torch.full((6, 2051), 99, dtype=torch.int32),
+        out=torch.full((6, 515), 99, dtype=torch.int32),
     )
+
+
+def test_non_a3_preserves_wide_output_fallback(selector, monkeypatch):
+    module, _, packing, _ = selector
+    monkeypatch.setattr(module, "use_qsa_hotpath", lambda: False)
+    inputs = _inputs()
+    inputs["out"] = torch.full((6, 2051), 99, dtype=torch.int32)
+
+    result = module.qsa_select_paged_tokens_lightning_v2(**inputs)
+
+    assert result is inputs["out"]
+    assert torch.all(result[:4, :515] == 7)
+    assert torch.all(result[4:, :515] == -1)
+    assert torch.all(result[:, 515:] == -1)
+    pack_out = packing.pack_qsa_group_indices_npu.call_args.args[6]
+    assert pack_out.shape == (6, 515)
 
 
 @pytest.mark.parametrize("prepared", [False, True])
@@ -109,12 +127,17 @@ def test_padded_bounds_preserve_output_and_metadata(selector, monkeypatch, rows,
         layer = AscendQwen4ExpQSAAttention()
         adapter = adapter_cls([layer])
         inputs["attn_metadata"].num_actual_tokens = rows
-        adapter._prepare_lightning(layer, inputs["attn_metadata"], prepared_this_step={})
+        adapter._prepare_lightning(
+            layer,
+            inputs["attn_metadata"],
+            full_graph=False,
+            prepared_this_step={},
+        )
     result = module.qsa_select_paged_tokens_lightning_v2(**inputs)
     assert result is inputs["out"]
-    assert torch.all(result[:4, :515] == 7)
-    assert torch.all(result[:4, 515:] == -1)
-    assert torch.all(result[4:] == -1)
+    assert torch.all(result[: min(rows, 4)] == 7)
+    assert torch.all(result[4:rows] == -1)
+    assert torch.all(result[rows:] == 99)
     bindings.lightning_indexer_v2_metadata.assert_called_once()
     metadata = (
         inputs["attn_metadata"].qsa_lightning_v2_metadata
@@ -152,17 +175,80 @@ def test_padded_bounds_preserve_output_and_metadata(selector, monkeypatch, rows,
     packing.pack_qsa_group_indices_npu.assert_called_once()
 
 
-def test_empty_query_clears_output_without_launch(selector):
+def test_empty_query_preserves_output_without_launch(selector):
     module, bindings, packing, _ = selector
     inputs = _inputs()
     inputs["query"] = inputs["query"][:0]
     result = module.qsa_select_paged_tokens_lightning_v2(**inputs)
     assert result is inputs["out"]
-    assert torch.all(result == -1)
+    assert torch.all(result == 99)
     bindings.lightning_indexer_v2.assert_not_called()
     bindings.lightning_indexer_v2_metadata.assert_not_called()
     packing.pack_qsa_group_indices_npu.assert_not_called()
     module.prepare_qsa_lightning_v2_inputs.assert_not_called()
+
+
+@pytest.mark.parametrize("hisparse_enabled", [False, True])
+@pytest.mark.parametrize("device, rows, contiguous", [("A3", 160, False), ("A5", 1088, True)])
+def test_bf16_pages_are_remapped_only_with_hisparse(selector, monkeypatch, hisparse_enabled, device, rows, contiguous):
+    module, bindings, _, _ = selector
+    inputs = _inputs()
+    table = inputs["attn_metadata"].block_table
+    cache = Mock(spec=torch.Tensor, dtype=torch.bfloat16, shape=(2, rows, 1, 128))
+    cache.device.type = "npu"
+    cache.is_contiguous.return_value = contiguous
+    remapped = inputs["compressed_key_cache"], table + 1
+    monkeypatch.setattr(module, "get_ascend_device_type", lambda: module.AscendDeviceType[device])
+    monkeypatch.setattr(module, "_remap_bf16_indexer_pages", lambda *_: remapped)
+
+    inputs["compressed_key_cache"] = cache
+    module.qsa_select_paged_tokens_lightning_v2(**inputs, hisparse_page_tables={} if hisparse_enabled else None)
+
+    args, kwargs = bindings.lightning_indexer_v2.call_args
+    expected_cache, expected_table = remapped if hisparse_enabled else (cache, table)
+    assert args[1] is expected_cache
+    assert kwargs["block_table"].data_ptr() == expected_table.data_ptr()
+
+
+def test_oversized_indexer_pages_split_without_copying(selector):
+    module, _, _, _ = selector
+    cache = torch.empty(2, 1088, 1, 128, dtype=torch.bfloat16)
+    table = torch.tensor([[1, -1]], dtype=torch.int32)
+    dense, remapped = module._remap_bf16_indexer_pages(cache, table, {})
+    assert dense.data_ptr() == cache.data_ptr()
+    assert dense.shape[1] == 64
+    assert remapped.tolist() == [list(range(17, 34)) + [-1] * 17]
+
+
+def test_bf16_unaligned_pages_require_a_remap_only_above_the_operator_limit(selector):
+    module, _, _, _ = selector
+    cache = torch.empty(2, 1089, 1, 128, dtype=torch.bfloat16)
+    table = torch.tensor([[0, 1]], dtype=torch.int32)
+    small = cache[:, :128]
+    assert module._remap_bf16_indexer_pages(small, table, {})[0] is small
+    with pytest.raises(ValueError, match="oversized BF16 LightningIndexerV2"):
+        module._remap_bf16_indexer_pages(cache, table, {})
+
+
+def test_bf16_page_remap_reuses_only_matching_layouts_within_a_step(selector):
+    remap = selector[0]._remap_bf16_indexer_pages
+    cache, other_layer = torch.empty(2, 8, 128, 1, 128, dtype=torch.bfloat16)[:, ::2]
+    table = torch.tensor([[0, -1, 2]], dtype=torch.int32)
+    step_tables: dict[tuple[object, ...], torch.Tensor] = {}
+
+    dense, remapped = remap(cache, table, step_tables)
+    other_dense, reused = remap(other_layer, table, step_tables)
+    assert reused is remapped
+    assert dense.is_contiguous() and dense.data_ptr() == cache.data_ptr()
+    assert other_dense.data_ptr() == other_layer.data_ptr()
+
+    _, different_layout = remap(cache[:, :96], table, step_tables)
+    assert different_layout.shape != remapped.shape
+
+    # The cache uses every other page. Padding stays at -1.
+    for view in (table[:, :2], table[:, ::2], table.clone().fill_(-1)):
+        _, actual = remap(cache, view, step_tables)
+        torch.testing.assert_close(actual, torch.where(view < 0, -1, view * 2))
 
 
 def test_further_trimmed_query_regenerates_prepared_schedule(selector):
@@ -170,7 +256,9 @@ def test_further_trimmed_query_regenerates_prepared_schedule(selector):
     inputs = _inputs()
     inputs["attn_metadata"].qsa_lightning_v2_metadata = torch.empty(1024, dtype=torch.int32)
     inputs["query"] = inputs["query"][:4]
-    module.qsa_select_paged_tokens_lightning_v2(**inputs)
+    inputs["out"] = None
+    allocated = module.qsa_select_paged_tokens_lightning_v2(**inputs)
+    assert allocated.shape == (4, 515) and torch.all(allocated == 7)
     bindings.lightning_indexer_v2_metadata.assert_called_once()
     assert (
         bindings.lightning_indexer_v2.call_args.kwargs["metadata"]
@@ -180,3 +268,53 @@ def test_further_trimmed_query_regenerates_prepared_schedule(selector):
         bindings.lightning_indexer_v2_metadata.call_args.kwargs["cu_seqlens_q"],
         torch.tensor([0, 2, 4, 4], dtype=torch.int32),
     )
+
+
+@pytest.mark.parametrize("fp8_quantized", [False, True])
+def test_cross_layer_prepared_inputs_are_reused(selector, monkeypatch, fp8_quantized):
+    module, bindings, _, _ = selector
+    inputs = _inputs()
+    metadata = inputs["attn_metadata"]
+    metadata.qsa_num_live_tokens = inputs["query"].shape[0]
+    schedule = torch.empty(1024, dtype=torch.int32)
+    field = "qsa_quant_lightning_v2_metadata" if fp8_quantized else "qsa_lightning_v2_metadata"
+    setattr(metadata, field, schedule)
+    quant_metadata = Mock()
+    quant_indexer = Mock(return_value=(torch.zeros(6, 1, 512, dtype=torch.int32), torch.empty(0)))
+    monkeypatch.setattr(
+        torch.ops.cann_ops_transformer, "quant_lightning_indexer_metadata", quant_metadata, raising=False
+    )
+    monkeypatch.setattr(torch.ops.cann_ops_transformer, "quant_lightning_indexer", quant_indexer, raising=False)
+    if fp8_quantized:
+        inputs["compressed_key_cache"] = (
+            inputs["compressed_key_cache"].to(torch.float8_e4m3fn),
+            torch.ones(4, 16, 1, 1),
+        )
+        inputs["query"].fill_(0)
+    metadata.qsa_compressed_lengths = torch.tensor([8, 8, 0], dtype=torch.int32)
+    metadata.qsa_residual_lengths = torch.tensor([1, 2, 0], dtype=torch.int32)
+    metadata.qsa_cu_seqlens_q = torch.tensor([0, 2, 4, 6], dtype=torch.int32)
+    metadata.qsa_score_weights = torch.full((8, 4), 0.125, dtype=torch.float32)
+    inputs["out"].fill_(123)
+
+    module.qsa_select_paged_tokens_lightning_v2(**inputs)
+
+    bindings.lightning_indexer_v2_metadata.assert_not_called()
+    indexer = quant_indexer if fp8_quantized else bindings.lightning_indexer_v2
+    quant_metadata.assert_not_called()
+    indexer.assert_called_once()
+    args, kwargs = indexer.call_args
+    assert kwargs["metadata"] is schedule
+    if fp8_quantized:
+        bindings.lightning_indexer_v2.assert_not_called()
+        assert args[0].dtype == args[1].dtype == torch.float8_e4m3fn
+        assert kwargs["quant_mode"] == 1
+        torch.testing.assert_close(args[3], torch.ones(6, 4))
+        torch.testing.assert_close(args[4], torch.ones(4, 16, 1))
+    assert kwargs["seqused_k"].data_ptr() == metadata.qsa_compressed_lengths.data_ptr()
+    assert kwargs["cmp_residual_k"].data_ptr() == metadata.qsa_residual_lengths.data_ptr()
+    assert kwargs["cu_seqlens_q"].data_ptr() == metadata.qsa_cu_seqlens_q.data_ptr()
+    assert args[2].data_ptr() == metadata.qsa_score_weights.data_ptr()
+    # Prepared metadata/weights are reusable, but the selection output is not:
+    # packing leaves row-dependent unused columns untouched.
+    assert not torch.any(inputs["out"] == 123)

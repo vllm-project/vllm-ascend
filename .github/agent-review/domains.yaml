@@ -35,6 +35,22 @@ domains:
       - "vllm_ascend/ops/triton/docs/*.md"
       - "vllm_ascend/ops/tilelang/docs/*.md"
       - "docs/source/locale/zh_CN/LC_MESSAGES/*.po"
+  - name: agent-instructions
+    description: coding agent instructions, module discovery, skills and client compatibility
+    paths:
+      - "AGENTS.md"
+      - "*/AGENTS.md"
+      - "CLAUDE.md"
+      - "GEMINI.md"
+      - ".github/copilot-instructions.md"
+      - ".agents/skills/*/SKILL.md"
+      - "docs/source/developer_guide/contribution/editing_agent_instructions.md"
+  - name: external-interface
+    description: user-facing configuration surface in ascend_config.py and envs.py
+      (new switches, documentation, validation)
+    paths:
+      - "vllm_ascend/ascend_config.py"
+      - "vllm_ascend/envs.py"
   - name: ci
     description: CI workflows, bot jobs, runner images, test selection
     paths:
@@ -59,11 +75,85 @@ domains:
       - "vllm_ascend/_310p/**"
       - "vllm_ascend/attention/**"
       - "vllm_ascend/compilation/**"
+  - name: rl
+    description: RL rollout lifecycle, weight transfer and reload, sleep and wake-up,
+      batch invariance, training consistency, routing and sampling replay
+    paths:
+      - "vllm_ascend/ascend_config.py"
+      - "vllm_ascend/platform.py"
+      - "vllm_ascend/triton_kernel_overrides.py"
+      - "vllm_ascend/distributed/weight_transfer/**"
+      # Shared reload hooks. Only review changes reachable from an RL update.
+      - "vllm_ascend/models/deepseek_v41/model.py"
+      - "vllm_ascend/models/glm5next/kda.py"
+      - "vllm_ascend/models/qwen4_exp/hc_fused.py"
+      - "vllm_ascend/models/qwen4_exp/model_state.py"
+      - "vllm_ascend/ops/kimi_kda.py"
+      - "vllm_ascend/attention/indexer_kpool.py"
+      - "vllm_ascend/quantization/methods/w4a8/w4a8_mxfp4.py"
+      - "vllm_ascend/quantization/methods/w8a8/w8a8_mxfp8.py"
+      - "vllm_ascend/device_allocator/sleep*.py"
+      - "vllm_ascend/device_allocator/camem.py"
+      - "csrc/camem_allocator.cpp"
+      - "vllm_ascend/worker/worker.py"
+      - "vllm_ascend/batch_invariant.py"
+      - "vllm_ascend/ops/triton/batch_invariant/**"
+      - "csrc/build_batch_invariant_ops.sh"
+      - "vllm_ascend/attention/fa3_v1.py"
+      - "vllm_ascend/ops/fused_moe/routed_experts_capture.py"
+      - "vllm_ascend/ops/fused_moe/fused_moe.py"
+      - "vllm_ascend/worker/v2/sample/trace_replay.py"
+      - "vllm_ascend/ops/triton/sample/sampling_mask.py"
+      - "examples/rl/**"
+      - "examples/offline_reload_weight.py"
+      - "examples/offline_inference_sleep_mode_npu.py"
+      - "docs/source/user_guide/feature_guide/rl.md"
+      - "docs/source/user_guide/feature_guide/sleep_mode.md"
+      - "docs/source/user_guide/feature_guide/batch_invariance.md"
+      - "tests/ut/distributed/weight_transfer/**"
+      - "tests/ut/**/test_*weight_reload.py"
+      - "tests/ut/models/test_*weight_loader_reload.py"
+      - "tests/ut/models/test_qwen4_exp_ple_sleep.py"
+      - "tests/ut/**/test_*_sleep_ownership.py"
+      - "tests/ut/ops/test_fused_mc2_sleep_state.py"
+      - "tests/ut/sleep_utils.py"
+      - "tests/ut/ops/test_kimi_kda.py"
+      - "tests/ut/quantization/methods/w4a8/test_w4a8_mxfp4.py"
+      - "tests/ut/quantization/methods/w8a8/test_w8a8_mxfp8.py"
+      - "tests/ut/device_allocator/test_sleep*.py"
+      - "tests/ut/device_allocator/test_camem.py"
+      - "tests/ut/worker/test_sleep*.py"
+      - "tests/ut/worker/test_worker_weight_checker.py"
+      - "tests/ut/**/test_batch_invarian*.py"
+      - "tests/ut/worker/test_routing_replay.py"
+      - "tests/ut/model_executor/test_routed_experts_capture.py"
+      - "tests/e2e/**/rlhf/**"
+      - "tests/e2e/**/test_qsa_v_scale_reload_a5.py"
+      - "tests/e2e/**/test_sparse_hccl_checkpoint.py"
+      - "tests/e2e/**/test_packed_clone_order.py"
+      - "tests/e2e/**/test_batch_invariant_ops.py"
+      - "tests/e2e/**/test_sampling_mask.py"
+      - "tests/e2e/**/test_trace_replay.py"
+  - name: graph-mode
+    description: ACL Graph dispatch, capture and replay, Breakable ACLGraph and static kernel compilation
+    paths:
+      - "vllm_ascend/compilation/**"
+      - "vllm_ascend/platform.py"
+      - "vllm_ascend/models/__init__.py"
+      - "vllm_ascend/worker/worker.py"
+      - "vllm_ascend/*worker/v2/model_runner.py"
+      - "vllm_ascend/*aclgraph*.py"
+      - "vllm_ascend/*acl_graph*.py"
+      - "vllm_ascend/worker/sentinel/graph_recovery.py"
+      - "tests/ut/compilation/**"
+      - "tests/*aclgraph*.py"
+      - "tests/*acl_graph*.py"
+      - "tests/e2e/*/test_graph_mode.py"
   - name: speculative-decoding
     description: draft dispatch, target verification, and speculative state and parallelism
     paths:
       - "vllm_ascend/worker/v2/spec_decode/**"
-      - "vllm_ascend/worker/v2/sample/rejection_greedy.py"
+      - "vllm_ascend/_310p/worker/v2/sample/rejection_greedy.py"
       - "vllm_ascend/worker/spec_decode_utils.py"
       - "vllm_ascend/worker/dspark_utils.py"
       - "vllm_ascend/_310p/worker/v2/spec_decode/**"
@@ -72,6 +162,16 @@ domains:
       - "tests/ut/spec_decode/**"
       - "tests/ut/_310p/spec_decode/**"
       - "tests/e2e/**/spec_decode/**"
+  - name: replay-ssm
+    description: ReplaySSM and RecoverSSM verification, state commit, and operator dispatch
+    paths:
+      - "vllm_ascend/*recoverssm*.py"
+      - "vllm_ascend/*replayssm*.py"
+      - "vllm_ascend/ops/*recoverssm*.md"
+      - "vllm_ascend/ops/triton/mamba/compact_conv_state.py"
+      - "vllm_ascend/ops/triton/mamba/prepare_commit_plan.py"
+      - "tests/*recoverssm*.py"
+      - "tests/*replayssm*.py"
   - name: triton
     description: Triton operator contracts, kernel indexing, numerics and specialization
     paths:
@@ -87,3 +187,24 @@ domains:
       - "tests/ut/model_executor/warmup/*tilelang*.py"
       - "tests/e2e/pull_request/one_card/test_tilelang_integration.py"
       - "tests/e2e/nightly/single_node/ops/tilelang/**"
+  # Keep these paths in sync with the speculative-decoding and replay-ssm domains.
+  - name: speculative-decoding-common
+    description: shared implementation and test checks for speculative decoding and ReplaySSM
+    paths:
+      - "vllm_ascend/worker/v2/spec_decode/**"
+      - "vllm_ascend/_310p/worker/v2/sample/rejection_greedy.py"
+      - "vllm_ascend/worker/spec_decode_utils.py"
+      - "vllm_ascend/worker/dspark_utils.py"
+      - "vllm_ascend/_310p/worker/v2/spec_decode/**"
+      - "vllm_ascend/_310p/worker/v2/rejection_sampler.py"
+      - "vllm_ascend/ops/triton/spec_decode/**"
+      - "tests/ut/spec_decode/**"
+      - "tests/ut/_310p/spec_decode/**"
+      - "tests/e2e/**/spec_decode/**"
+      - "vllm_ascend/*recoverssm*.py"
+      - "vllm_ascend/*replayssm*.py"
+      - "vllm_ascend/ops/*recoverssm*.md"
+      - "vllm_ascend/ops/triton/mamba/compact_conv_state.py"
+      - "vllm_ascend/ops/triton/mamba/prepare_commit_plan.py"
+      - "tests/*recoverssm*.py"
+      - "tests/*replayssm*.py"

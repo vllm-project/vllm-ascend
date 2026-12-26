@@ -8,8 +8,9 @@ from unittest.mock import Mock
 import pytest
 import torch
 from vllm.v1.core.kv_cache_utils import BlockHash
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MambaSpec
 
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec, SlidingWindowSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import coordinator as coordinator_module
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import (
     AscendStoreCoordinator as StoreCoordinator,
@@ -27,13 +28,13 @@ def chunk_hashes_for_block_size(hashes, hash_size, block_size):
     return get_block_hashes(hashes, block_size, hash_size)
 
 
+def _group(layer_names, layer_config):
+    return KVCacheGroup.from_layers(dict.fromkeys(layer_names, layer_config))
+
+
 def _mamba_align(block_size=32):
-    return LegacyMambaSpec(
-        block_size=block_size,
-        shapes=((1, 1),),
-        dtypes=(torch.float32,),
-        mamba_cache_mode="align",
-    )
+    spec = MambaSpec(block_size=block_size, shapes=((1, 1),), dtypes=(torch.float32,))
+    return MambaManager.layer_config(spec, enable_prefix_caching=True)
 
 
 def _make_coord(
@@ -47,7 +48,7 @@ def _make_coord(
     """Construct a coordinator using the natural LCM of group block sizes as
     the scheduler block size — mirrors ``resolve_kv_cache_block_sizes`` for
     the test fixtures."""
-    block_sizes = [g.kv_cache_spec.block_size for g in groups]
+    block_sizes = [g.block_size for g in groups]
     scheduler_block_size = lcm(*block_sizes)
     return StoreCoordinator(
         groups,
@@ -102,23 +103,15 @@ def test_external_cached_block_pool_unknown_hash():
 
 
 def _full(block_size=16, sliding_window=None):
-    return FullAttentionSpec(
-        block_size=block_size,
-        num_kv_heads=8,
-        head_size=64,
-        dtype=None,
-        sliding_window=sliding_window,
-    )
+    spec = AttentionSpec(block_size=block_size, num_kv_heads=8, head_size=64, dtype=None)
+    if sliding_window is not None:
+        return SlidingWindowManager.layer_config(spec, sliding_window=sliding_window)
+    return FullAttentionManager.layer_config(spec)
 
 
 def _swa(block_size=16, sliding_window=32):
-    return SlidingWindowSpec(
-        block_size=block_size,
-        num_kv_heads=8,
-        head_size=64,
-        dtype=None,
-        sliding_window=sliding_window,
-    )
+    spec = AttentionSpec(block_size=block_size, num_kv_heads=8, head_size=64, dtype=None)
+    return SlidingWindowManager.layer_config(spec, sliding_window=sliding_window)
 
 
 def _hashes(n: int) -> list[BlockHash]:
@@ -129,7 +122,7 @@ def _hashes(n: int) -> list[BlockHash]:
 
 
 def test_coordinator_single_full_attention_all_hits():
-    groups = [KVCacheGroupSpec(["L0"], _full(16))]
+    groups = [_group(["L0"], _full(16))]
     coord = _make_coord(groups, hash_block_size=16)
     hs = _hashes(4)
     cmap = ExternalCachedBlockPool(16, {(0, bytes(h)) for h in hs})
@@ -139,7 +132,7 @@ def test_coordinator_single_full_attention_all_hits():
 
 
 def test_coordinator_single_full_attention_partial_prefix():
-    groups = [KVCacheGroupSpec(["L0"], _full(16))]
+    groups = [_group(["L0"], _full(16))]
     coord = _make_coord(groups, hash_block_size=16)
     hs = _hashes(4)
     cmap = ExternalCachedBlockPool(16, {(0, bytes(hs[0])), (0, bytes(hs[1]))})
@@ -149,7 +142,7 @@ def test_coordinator_single_full_attention_partial_prefix():
 
 
 def test_coordinator_single_full_attention_no_hits():
-    groups = [KVCacheGroupSpec(["L0"], _full(16))]
+    groups = [_group(["L0"], _full(16))]
     coord = _make_coord(groups, hash_block_size=16)
     hs = _hashes(4)
     cmap = ExternalCachedBlockPool(16, set())
@@ -161,7 +154,7 @@ def test_coordinator_single_full_attention_no_hits():
 def test_coordinator_single_swa_tautological_pool_masks_pre_window():
     """SWA tautological-pool: hit_length spans full prefix, mask is
     tail-window only."""
-    groups = [KVCacheGroupSpec(["L0"], _swa(block_size=16, sliding_window=32))]
+    groups = [_group(["L0"], _swa(block_size=16, sliding_window=32))]
     coord = _make_coord(groups, hash_block_size=16)
     hs = _hashes(4)  # 4 chunks * 16 tokens
     cmap = ExternalCachedBlockPool(16)
@@ -177,8 +170,8 @@ def test_coordinator_single_swa_tautological_pool_masks_pre_window():
 
 def test_coordinator_hybrid_full_plus_swa_all_hit():
     groups = [
-        KVCacheGroupSpec(["L0"], _full(16)),
-        KVCacheGroupSpec(["L1"], _swa(16, 32)),
+        _group(["L0"], _full(16)),
+        _group(["L1"], _swa(16, 32)),
     ]
     coord = _make_coord(groups, hash_block_size=16)
     hs = _hashes(4)
@@ -189,8 +182,8 @@ def test_coordinator_hybrid_full_plus_swa_all_hit():
 
 def test_coordinator_hybrid_hole_in_full_clips_both():
     groups = [
-        KVCacheGroupSpec(["L0"], _full(16)),
-        KVCacheGroupSpec(["L1"], _swa(16, 32)),
+        _group(["L0"], _full(16)),
+        _group(["L1"], _swa(16, 32)),
     ]
     coord = _make_coord(groups, hash_block_size=16)
     hs = _hashes(4)
@@ -205,8 +198,8 @@ def test_coordinator_group_block_size_double_hash():
     """Group block_size=32 over hash_block_size=16 hashes: adjacent
     hashes merge before pool lookup."""
     groups = [
-        KVCacheGroupSpec(["L0"], _full(16)),
-        KVCacheGroupSpec(["L1"], _full(32)),
+        _group(["L0"], _full(16)),
+        _group(["L1"], _full(32)),
     ]
     coord = _make_coord(groups, hash_block_size=16)
     hs = _hashes(4)
@@ -223,7 +216,7 @@ def test_coordinator_group_block_size_double_hash():
 
 
 def test_store_mask_full_attention_all_true():
-    groups = [KVCacheGroupSpec(["L0"], _full(16))]
+    groups = [_group(["L0"], _full(16))]
     coord = _make_coord(groups, hash_block_size=16)
     masks = coord.store_mask(64)
     assert masks == ([True] * 4,)
@@ -231,8 +224,8 @@ def test_store_mask_full_attention_all_true():
 
 def test_store_mask_zero_aligned_returns_empty_per_group():
     groups = [
-        KVCacheGroupSpec(["L0"], _full(16)),
-        KVCacheGroupSpec(["L1"], _swa(16, 32)),
+        _group(["L0"], _full(16)),
+        _group(["L1"], _swa(16, 32)),
     ]
     coord = _make_coord(groups, hash_block_size=16)
     masks = coord.store_mask(0)
@@ -246,7 +239,7 @@ def test_store_mask_swa_only_window_around_each_lcm_boundary():
     participate in any future hit."""
     full = _full(32)
     swa = _swa(block_size=8, sliding_window=8)
-    groups = [KVCacheGroupSpec(["L0"], full), KVCacheGroupSpec(["L1"], swa)]
+    groups = [_group(["L0"], full), _group(["L1"], swa)]
     coord = _make_coord(groups, hash_block_size=8)
     masks = coord.store_mask(64)
     # Full-attn: 2 chunks * 32 tokens.
@@ -260,7 +253,7 @@ def test_store_mask_swa_wider_window_covers_more_blocks_per_lcm():
     boundary should now span two SWA tail blocks."""
     full = _full(32)
     swa = _swa(block_size=8, sliding_window=16)
-    groups = [KVCacheGroupSpec(["L0"], full), KVCacheGroupSpec(["L1"], swa)]
+    groups = [_group(["L0"], full), _group(["L1"], swa)]
     coord = _make_coord(groups, hash_block_size=8)
     masks = coord.store_mask(64)
     assert masks[0] == [True] * 2
@@ -272,7 +265,7 @@ def test_store_mask_swa_wider_window_covers_more_blocks_per_lcm():
 def test_store_mask_swa_prefix_stable_as_aligned_length_grows():
     full = _full(32)
     swa = _swa(block_size=8, sliding_window=8)
-    groups = [KVCacheGroupSpec(["L0"], full), KVCacheGroupSpec(["L1"], swa)]
+    groups = [_group(["L0"], full), _group(["L1"], swa)]
     coord = _make_coord(groups, hash_block_size=8)
 
     shorter = coord.store_mask(64)[1]
@@ -294,11 +287,11 @@ def test_store_mask_dsv4_5_groups_full_mla_plus_4_swa():
     swa_4_sw16 = _swa(block_size=4, sliding_window=16)
     swa_8_sw64 = _swa(block_size=8, sliding_window=64)
     groups = [
-        KVCacheGroupSpec(["L0"], full_mla),
-        KVCacheGroupSpec(["L1"], swa_64_sw128),
-        KVCacheGroupSpec(["L2"], swa_64_sw512),
-        KVCacheGroupSpec(["L3"], swa_4_sw16),
-        KVCacheGroupSpec(["L4"], swa_8_sw64),
+        _group(["L0"], full_mla),
+        _group(["L1"], swa_64_sw128),
+        _group(["L2"], swa_64_sw512),
+        _group(["L3"], swa_4_sw16),
+        _group(["L4"], swa_8_sw64),
     ]
     coord = _make_coord(groups, hash_block_size=4)
     assert coord.lcm_block_size == 256
@@ -324,7 +317,7 @@ def test_store_mask_fast_path_all_block_sizes_equal_lcm():
     fast path returns all-True without invoking find_longest_cache_hit."""
     full = _full(block_size=64)
     swa = _swa(block_size=64, sliding_window=128)
-    groups = [KVCacheGroupSpec(["L0"], full), KVCacheGroupSpec(["L1"], swa)]
+    groups = [_group(["L0"], full), _group(["L1"], swa)]
     coord = _make_coord(groups, hash_block_size=64)
     assert coord.lcm_block_size == 64
     masks = coord.store_mask(256)
@@ -336,7 +329,7 @@ def test_store_mask_fast_path_single_attention_group():
     """Two groups sharing the same SWA spec collapse to one attention group;
     no lcm filter applies, every chunk is True."""
     swa = _swa(block_size=16, sliding_window=32)
-    groups = [KVCacheGroupSpec(["L0"], swa), KVCacheGroupSpec(["L1"], swa)]
+    groups = [_group(["L0"], swa), _group(["L1"], swa)]
     coord = _make_coord(groups, hash_block_size=16)
     assert len(coord.attention_groups) == 1
     masks = coord.store_mask(64)
@@ -350,22 +343,16 @@ def test_store_mask_fast_path_single_attention_group():
 def test_replay_boundary_core_signature_compatibility(monkeypatch, lookahead_tokens):
     replay = Mock(wraps=coordinator_module.replay_boundaries)
     monkeypatch.setattr(coordinator_module, "replay_boundaries", replay)
-    coord = _make_coord([KVCacheGroupSpec(["L0"], _mamba_align())], hash_block_size=8, retention_interval=0)
+    coord = _make_coord([_group(["L0"], _mamba_align())], hash_block_size=8, retention_interval=0)
     coord.num_hash_lookahead_tokens = lookahead_tokens
     coord.store_mask(64, num_prompt_tokens=65)
-    if vllm_version_is("0.34.0"):
-        if lookahead_tokens:
-            replay.assert_not_called()
-        else:
-            replay.assert_called_once_with(65, 32, use_eagle=False)
-    else:
-        replay.assert_called_once_with(65, lookahead_tokens)
+    replay.assert_called_once_with(65, lookahead_tokens)
 
 
 @pytest.mark.parametrize("partial_hits", [False, True])
 def test_mamba_positional_save_mask_is_only_disabled_for_partial_hits(partial_hits):
     coord = _make_coord(
-        [KVCacheGroupSpec(["L0"], _mamba_align())],
+        [_group(["L0"], _mamba_align())],
         hash_block_size=8,
         retention_interval=None,
         enable_partial_hash_hits=partial_hits,
@@ -379,7 +366,7 @@ def _retention_groups():
     densely keeps one tail block per 32-token boundary."""
     full = _full(32)
     swa = _swa(block_size=8, sliding_window=8)
-    return [KVCacheGroupSpec(["L0"], full), KVCacheGroupSpec(["L1"], swa)]
+    return [_group(["L0"], full), _group(["L1"], swa)]
 
 
 def test_store_mask_retention_interval_sparsifies_swa_tails():
@@ -409,7 +396,7 @@ def test_store_mask_retention_interval_zero_eagle_keeps_lookup_tail():
     back from it. The retained SWA tail must span the ``need`` contiguous
     blocks the lookup requires (cdiv(8 - 1, 8) + 1 = 2 here); the non-EAGLE
     boundary leaves only one of them inside the saved prefix."""
-    lookahead_tokens = 0 if vllm_version_is("0.34.0") else 5
+    lookahead_tokens = 5
     coord = _make_coord(
         _retention_groups(),
         hash_block_size=8,
@@ -422,11 +409,11 @@ def test_store_mask_retention_interval_zero_eagle_keeps_lookup_tail():
     assert masks[0] == [True] * 3
     # Whole-page external lookup does not drop: keep its tail at 96 too.
     # Main retains both the hash-proven resend and the extension boundary.
-    tails = (7, 8, 11) if vllm_version_is("0.34.0") else (7, 11)
+    tails = (7, 11)
     assert masks[1] == [i in tails for i in range(12)]
     # Aligned num_prompt=96 -> boundaries 32 (resend) and 64 (longer sibling).
     masks = coord.store_mask(96, num_prompt_tokens=96)
-    tails = (3, 4, 7, 8) if vllm_version_is("0.34.0") else (7, 11)
+    tails = (7, 11)
     assert masks[1] == [i in tails for i in range(12)]
 
 
@@ -437,7 +424,7 @@ def test_store_mask_retention_interval_zero_eagle_round_trip(num_prompt_tokens):
     96). The unaligned prompt hit 0 before the fix; the aligned one already
     hit."""
     groups = _retention_groups()
-    lookahead_tokens = 0 if vllm_version_is("0.34.0") else 5
+    lookahead_tokens = 5
     coord = _make_coord(
         groups,
         hash_block_size=8,
@@ -449,14 +436,14 @@ def test_store_mask_retention_interval_zero_eagle_round_trip(num_prompt_tokens):
     exists: set[tuple[int, bytes]] = set()
     store_masks = coord.store_mask(96, num_prompt_tokens=num_prompt_tokens)
     for gid, (group, mask) in enumerate(zip(groups, store_masks, strict=True)):
-        group_hashes = get_block_hashes(hashes, group.kv_cache_spec.block_size, coord.hash_block_size)
+        group_hashes = get_block_hashes(hashes, group.block_size, coord.hash_block_size)
         for chunk_id, block_hash in enumerate(group_hashes):
             if mask is None or mask[chunk_id]:
                 exists.add((gid, bytes(block_hash)))
 
     _masks, hit = coord.find_longest_cache_hit(
         hashes,
-        max_length=96 if vllm_version_is("0.34.0") else num_prompt_tokens - lookahead_tokens,
+        max_length=num_prompt_tokens - lookahead_tokens,
         cached_block_pool=ExternalCachedBlockPool(
             coord.hash_block_size, exists, num_hash_lookahead_tokens=lookahead_tokens
         ),
@@ -490,16 +477,21 @@ def test_store_mask_excludes_mamba_groups_lookup_unaffected():
     probe mamba boundaries: their keys come from the pinned snapshot/CoW
     hand-off path instead."""
     groups = [
-        KVCacheGroupSpec(["L0"], _full(16)),
-        KVCacheGroupSpec(["L1"], _mamba_align(16)),
+        _group(["L0"], _full(16)),
+        _group(["L1"], _mamba_align(16)),
     ]
     coord = _make_coord(groups, hash_block_size=16, enable_partial_hash_hits=True)
     masks = coord.store_mask(64)
     assert masks[0] == [True] * 4  # full attn stays dense
     assert masks[1] == [False] * 4
 
-    coord = _make_coord(groups, hash_block_size=16, retention_interval=32, enable_partial_hash_hits=True)
-    assert coord.store_mask(64)[1] == [False] * 4
+    periodic = _make_coord(groups, hash_block_size=16, retention_interval=32, enable_partial_hash_hits=True)
+    if vllm_version_is("0.35.0"):
+        assert periodic.store_mask(64)[1] == [False] * 4
+        assert periodic.lookup_mask(64)[1] is None
+    else:
+        with pytest.raises(ValueError, match="must be 0 or None"):
+            periodic.store_mask(64)
 
     assert coord.lookup_mask(64)[1] is None
 
@@ -510,8 +502,8 @@ def test_store_mask_excludes_mamba_groups_lookup_unaffected():
 def test_lookup_with_eagle_pops_last_full_attention_block():
     """Sanity: with use_eagle, find_longest_cache_hit drops the last block.
     Pairs with the load_mask test below to lock the round-trip contract."""
-    groups = [KVCacheGroupSpec(["L0"], _full(16))]
-    lookahead_tokens = 0 if vllm_version_is("0.34.0") else 2
+    groups = [_group(["L0"], _full(16))]
+    lookahead_tokens = 2
     coord = _make_coord(groups, hash_block_size=16, use_eagle=True, num_hash_lookahead_tokens=lookahead_tokens)
     hs = _hashes(4)
     cmap = ExternalCachedBlockPool(16, {(0, bytes(h)) for h in hs})
@@ -532,8 +524,8 @@ def test_load_mask_with_eagle_does_not_double_prune_full_attention():
     silently skipped — leaving the trailing block of the loaded prefix
     uninitialized in local KV.
     """
-    groups = [KVCacheGroupSpec(["L0"], _full(16))]
-    lookahead_tokens = 0 if vllm_version_is("0.34.0") else 2
+    groups = [_group(["L0"], _full(16))]
+    lookahead_tokens = 2
     coord = _make_coord(groups, hash_block_size=16, use_eagle=True, num_hash_lookahead_tokens=lookahead_tokens)
     hs = _hashes(4)
     cmap = ExternalCachedBlockPool(16, {(0, bytes(h)) for h in hs})
@@ -554,10 +546,10 @@ def test_load_mask_with_eagle_hybrid_full_plus_swa():
     in [0, token_len) for the FullAttn group; SWA group keeps its
     tail-window mask."""
     groups = [
-        KVCacheGroupSpec(["L0"], _full(16)),
-        KVCacheGroupSpec(["L1"], _swa(16, 32)),
+        _group(["L0"], _full(16)),
+        _group(["L1"], _swa(16, 32)),
     ]
-    lookahead_tokens = 0 if vllm_version_is("0.34.0") else 2
+    lookahead_tokens = 2
     coord = _make_coord(groups, hash_block_size=16, use_eagle=True, num_hash_lookahead_tokens=lookahead_tokens)
     hs = _hashes(4)
     exists = {(g, bytes(h)) for g in (0, 1) for h in hs}
@@ -577,7 +569,7 @@ def test_load_mask_with_eagle_hybrid_full_plus_swa():
 
 def test_load_mask_without_eagle_unchanged():
     """Sanity: when eagle is off, load_mask is identical to the pre-fix path."""
-    groups = [KVCacheGroupSpec(["L0"], _full(16))]
+    groups = [_group(["L0"], _full(16))]
     coord = _make_coord(groups, hash_block_size=16, use_eagle=False)
     hs = _hashes(4)
     cmap = ExternalCachedBlockPool(16, {(0, bytes(h)) for h in hs})
@@ -588,12 +580,7 @@ def test_load_mask_without_eagle_unchanged():
 
 
 def _mamba(block_size=16):
-    return LegacyMambaSpec(
-        block_size=block_size,
-        shapes=((1, 1),),
-        dtypes=(torch.float32,),
-        mamba_cache_mode="align",
-    )
+    return _mamba_align(block_size)
 
 
 def test_lookup_with_eagle_hybrid_full_plus_mamba_no_overrun():
@@ -608,16 +595,15 @@ def test_lookup_with_eagle_hybrid_full_plus_mamba_no_overrun():
     isinstance(spec, MambaSpec)`` pins the hit to the attention-verified 48.
     """
     groups = [
-        KVCacheGroupSpec(["L0"], _full(16)),
-        KVCacheGroupSpec(["L1"], _mamba(16)),
+        _group(["L0"], _full(16)),
+        _group(["L1"], _mamba(16)),
     ]
     coord = _make_coord(groups, hash_block_size=16, use_eagle=True)
     hs = _hashes(4)
     exists = {(g, bytes(h)) for g in (0, 1) for h in hs}
-    if not vllm_version_is("0.34.0"):
-        # The recurrent snapshot exists at 64, while full attention has
-        # hashes only through 48.
-        exists.remove((0, bytes(hs[-1])))
+    # The recurrent snapshot exists at 64, while full attention has
+    # hashes only through 48.
+    exists.remove((0, bytes(hs[-1])))
     cmap = ExternalCachedBlockPool(16, exists)
     _masks, hit = coord.find_longest_cache_hit(hs, max_length=64, cached_block_pool=cmap)
     # FullAttn matches 4 blocks, eagle pops 1 -> 48 verified tokens. The
@@ -628,46 +614,46 @@ def test_lookup_with_eagle_hybrid_full_plus_mamba_no_overrun():
 def test_eagle_flag_propagates_to_all_merged_swa_groups():
     """Regression for MTP x PD external-store 0% prefix hit.
 
-    DSV4 splits SWA layers into several KV cache groups sharing one spec, and
-    only the group containing the MTP layer is annotated ``is_eagle_group``.
-    The lookup merges equal-spec groups, applies the eagle drop to the merged
-    group, and requires each chunk hash to exist in EVERY member group — so
-    the save-side masks must eagle-shift every member, not just the annotated
-    one. Without propagation the non-annotated groups never store the eagle
-    proof-run chunks and every external lookup returns 0.
+    DSV4 splits SWA layers into several KV cache groups sharing one policy,
+    and lookahead-dependent retention must keep the same replay boundary across
+    every merged SWA group so the combined lookup still finds a prefix hit.
     """
     swa = _swa(block_size=16, sliding_window=32)
     groups = [
-        KVCacheGroupSpec(["L0"], _full(64)),
-        KVCacheGroupSpec(["L1"], swa),
-        KVCacheGroupSpec(["L2"], swa, is_eagle_group=True),
+        _group(["L0"], _full(64)),
+        _group(["L1"], swa),
+        _group(["L2"], swa),
     ]
-    lookahead_tokens = 0 if vllm_version_is("0.34.0") else 3
-    coord = _make_coord(groups, hash_block_size=16, use_eagle=True, num_hash_lookahead_tokens=lookahead_tokens)
-    if vllm_version_is("0.34.0"):
-        assert coord.eagle_group_ids == {2}
-        assert coord.eagle_reachable_group_ids == {1, 2}
-    else:
-        assert [ids for _, ids, _ in coord.attention_groups] == [[0], [1, 2]]
+    lookahead_tokens = 3
+    coord = _make_coord(
+        groups,
+        hash_block_size=16,
+        use_eagle=True,
+        retention_interval=0,
+        num_hash_lookahead_tokens=lookahead_tokens,
+    )
+    assert [g.group_ids for g in coord.attention_groups] == [[0], [1, 2]]
 
-    # Save side: both SWA groups must produce identical (eagle-shifted) masks.
+    # Save side: with retention_interval=0, replay_boundaries(130, 3) retains
+    # both the lookahead resend boundary at 64 (blocks 2-3) and the extension
+    # boundary at 128 (blocks 6-7) across both merged SWA groups.
     prompt_tokens = 130
     masks = coord.store_mask(128, num_prompt_tokens=prompt_tokens)
-    assert masks[1] == masks[2]
+    assert masks[1] == masks[2] == [False, False, True, True, False, False, True, True]
 
     # Round trip: everything store_mask kept is in the store; the eagle
     # lookup must then serve a non-zero hit (it was 0 before the fix).
     hs = _hashes(128 // 16)
     exists = set()
     for g_idx, g in enumerate(groups):
-        ghashes = chunk_hashes_for_block_size(hs, 16, g.kv_cache_spec.block_size)
+        ghashes = chunk_hashes_for_block_size(hs, 16, g.block_size)
         mask = masks[g_idx]
-        for i in range(128 // g.kv_cache_spec.block_size):
+        for i in range(128 // g.block_size):
             if mask is None or mask[i]:
                 exists.add((g_idx, bytes(ghashes[i])))
     _masks, hit = coord.find_longest_cache_hit(
         hs,
-        max_length=128 if vllm_version_is("0.34.0") else prompt_tokens - lookahead_tokens,
+        max_length=prompt_tokens - lookahead_tokens,
         cached_block_pool=ExternalCachedBlockPool(16, exists, num_hash_lookahead_tokens=lookahead_tokens),
     )
     assert hit == 64
@@ -682,13 +668,13 @@ def test_dsv4_five_group_eagle_store_lookup_round_trip():
     """
     swa_64_sw128 = _swa(block_size=64, sliding_window=128)
     groups = [
-        KVCacheGroupSpec(["full_mla"], _full(block_size=256)),
-        KVCacheGroupSpec(["swa"], swa_64_sw128),
-        KVCacheGroupSpec(["mtp"], swa_64_sw128, is_eagle_group=True),
-        KVCacheGroupSpec(["c4_state"], _swa(block_size=4, sliding_window=8)),
-        KVCacheGroupSpec(["c128_state"], _swa(block_size=8, sliding_window=128)),
+        _group(["full_mla"], _full(block_size=256)),
+        _group(["swa"], swa_64_sw128),
+        _group(["mtp"], swa_64_sw128),
+        _group(["c4_state"], _swa(block_size=4, sliding_window=8)),
+        _group(["c128_state"], _swa(block_size=8, sliding_window=128)),
     ]
-    lookahead_tokens = 0 if vllm_version_is("0.34.0") else 4
+    lookahead_tokens = 4
     coord = _make_coord(groups, hash_block_size=4, use_eagle=True, num_hash_lookahead_tokens=lookahead_tokens)
     token_len = 768
     hashes = _hashes(token_len // coord.hash_block_size)
@@ -698,14 +684,14 @@ def test_dsv4_five_group_eagle_store_lookup_round_trip():
     exists: set[tuple[int, bytes]] = set()
     store_masks = coord.store_mask(token_len)
     for gid, (group, mask) in enumerate(zip(groups, store_masks, strict=True)):
-        group_hashes = get_block_hashes(hashes, group.kv_cache_spec.block_size, coord.hash_block_size)
+        group_hashes = get_block_hashes(hashes, group.block_size, coord.hash_block_size)
         for chunk_id, block_hash in enumerate(group_hashes):
             if mask is None or mask[chunk_id]:
                 exists.add((gid, bytes(block_hash)))
 
     _masks, hit = coord.find_longest_cache_hit(
         hashes,
-        max_length=token_len if vllm_version_is("0.34.0") else token_len - lookahead_tokens,
+        max_length=token_len - lookahead_tokens,
         cached_block_pool=ExternalCachedBlockPool(
             coord.hash_block_size, exists, num_hash_lookahead_tokens=lookahead_tokens
         ),

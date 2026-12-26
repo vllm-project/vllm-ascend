@@ -19,7 +19,6 @@ from vllm_ascend.ops.fused_moe.dataclass.shared_experts import (
     RoutedMoEMilestones,
 )
 from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
-from vllm_ascend.ops.fused_moe.shared_experts import AscendSharedExperts
 
 
 def _build_runner() -> AscendMoERunner310:
@@ -35,33 +34,6 @@ def _build_weight_layer():
         w13_weight=nn.Parameter(torch.randn(2, 3, 4)),
         w2_weight=nn.Parameter(torch.randn(2, 4, 3)),
     )
-
-
-def test_routed_experts_310_uses_parent_unquantized_method_during_init(monkeypatch):
-    moe_config = MagicMock()
-    parent_method = MagicMock()
-    specialized_method = object()
-
-    def parent_init(layer, *args, **kwargs):
-        nn.Module.__init__(layer)
-        layer.quant_config = None
-        layer.moe_config = moe_config
-        layer.quant_method = parent_method
-        layer.custom_routing_function = None
-        layer.e_score_correction_bias = None
-
-    monkeypatch.setattr(fused_moe_310_module.AscendRoutedExperts, "__init__", parent_init)
-    specialized_method_factory = MagicMock(return_value=specialized_method)
-    monkeypatch.setattr(
-        fused_moe_310_module,
-        "AscendUnquantizedFusedMoEMethod310",
-        specialized_method_factory,
-    )
-
-    routed_experts = AscendRoutedExperts310(n_shared_experts=3)
-
-    assert routed_experts.quant_method is specialized_method
-    specialized_method_factory.assert_called_once_with(moe_config)
 
 
 @pytest.mark.parametrize("quant_config", [None, object()])
@@ -138,30 +110,6 @@ def test_runner_310_installs_specialized_comm(with_shared_experts):
         parent_init.assert_called_once()
 
 
-def test_process_weights_after_loading_310_uses_version_specific_layout(
-    monkeypatch,
-):
-    method = AscendUnquantizedFusedMoEMethod310.__new__(AscendUnquantizedFusedMoEMethod310)
-    method._maybe_pad_weight = MagicMock(side_effect=lambda weight: weight)
-    layer = _build_weight_layer()
-    original_w13 = layer.w13_weight.detach().clone()
-    original_w2 = layer.w2_weight.detach().clone()
-
-    monkeypatch.setattr(fused_moe_310_module, "maybe_trans_nz", lambda weight: weight)
-    monkeypatch.setattr(
-        fused_moe_310_module.UnquantizedFusedMoEMethod,
-        "process_weights_after_loading",
-        lambda self, layer: None,
-    )
-
-    method.process_weights_after_loading(layer)
-
-    torch.testing.assert_close(layer.w13_weight, original_w13.transpose(1, 2))
-    torch.testing.assert_close(layer.w2_weight, original_w2.transpose(1, 2))
-    assert layer.w13_weight.is_contiguous() is True
-    assert layer.w2_weight.is_contiguous() is True
-
-
 def test_unquantized_apply_310_uses_preselected_experts():
     method = AscendUnquantizedFusedMoEMethod310.__new__(AscendUnquantizedFusedMoEMethod310)
     expert_map = torch.tensor([0, 1], dtype=torch.int32)
@@ -210,35 +158,6 @@ def test_unquantized_apply_310_uses_preselected_experts():
     # quant_method dispatcher.
     assert fused_experts_input.layer is layer
     assert comm_method.fused_experts.call_args.kwargs["quant_method"] is method
-
-
-class _Projection(nn.Module):
-    def forward(self, hidden_states):
-        return hidden_states * 2.0 + 1.0, None
-
-
-class _Gate(nn.Module):
-    def forward(self, hidden_states):
-        return torch.zeros((*hidden_states.shape[:-1], 1), dtype=hidden_states.dtype), None
-
-
-@pytest.mark.parametrize("with_gate", [False, True])
-def test_shared_experts_part2_310_applies_optional_gate(with_gate):
-    shared_experts_layer = SimpleNamespace(
-        down_proj=_Projection(),
-        expert_gate=_Gate() if with_gate else None,
-    )
-    shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
-    shared_experts.layer = shared_experts_layer
-    hidden_states = torch.randn(3, 4)
-    shared_act = torch.randn(3, 4)
-
-    output = shared_experts.part2(hidden_states, shared_act)
-
-    expected = shared_act * 2.0 + 1.0
-    if with_gate:
-        expected = expected * 0.5
-    torch.testing.assert_close(output, expected)
 
 
 @pytest.mark.parametrize("has_shared_experts", [False, True])

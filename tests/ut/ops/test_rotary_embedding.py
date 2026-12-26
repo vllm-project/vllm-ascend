@@ -35,6 +35,7 @@ from vllm_ascend.ops.rotary_embedding import (
     AscendYaRNRotaryEmbedding,
     rope_forward_oot,
 )
+from vllm_ascend.utils import vllm_version_is
 
 HEAD_SIZE = 64
 ROTARY_DIM = 64
@@ -444,52 +445,33 @@ class TestAscendEmbeddingForwardOOT:
 
         mock_rope.assert_not_called()
 
+    @pytest.mark.parametrize(
+        "self_neox, override, expected",
+        [
+            # is_neox_style_override=True wins over self.is_neox_style=False
+            (False, True, True),
+            # is_neox_style_override=False wins over self.is_neox_style=True
+            (True, False, False),
+            # When override is None, self.is_neox_style is used unchanged
+            (True, None, True),
+        ],
+    )
     @patch("torch.ops.vllm.npu_rotary_embedding")
     @patch("vllm_ascend.ascend_forward_context.get_forward_context")
-    def test_neox_style_override_true(self, mock_get_forward_context, mock_npu_op, make_embedding):
-        """is_neox_style_override=True wins over self.is_neox_style=False."""
+    def test_neox_style_override(
+        self, mock_get_forward_context, mock_npu_op, make_embedding, self_neox, override, expected
+    ):
         mock_get_forward_context.return_value = MagicMock()
         mock_get_forward_context.return_value.is_draft_model = False
         mock_npu_op.return_value = MagicMock()
 
-        emb = make_embedding(is_neox_style=False)
+        emb = make_embedding(is_neox_style=self_neox)
         positions, query, key = _make_tensors()
 
-        emb.forward_oot(positions, query, key, is_neox_style_override=True)
+        emb.forward_oot(positions, query, key, is_neox_style_override=override)
 
-        _, kwargs = mock_npu_op.call_args
         # Verify the override was forwarded correctly
-        assert mock_npu_op.call_args[0][-1] is True  # last positional arg = is_neox_style
-
-    @patch("torch.ops.vllm.npu_rotary_embedding")
-    @patch("vllm_ascend.ascend_forward_context.get_forward_context")
-    def test_neox_style_override_false(self, mock_get_forward_context, mock_npu_op, make_embedding):
-        """is_neox_style_override=False wins over self.is_neox_style=True."""
-        mock_get_forward_context.return_value = MagicMock()
-        mock_get_forward_context.return_value.is_draft_model = False
-        mock_npu_op.return_value = MagicMock()
-
-        emb = make_embedding(is_neox_style=True)
-        positions, query, key = _make_tensors()
-
-        emb.forward_oot(positions, query, key, is_neox_style_override=False)
-
-        assert mock_npu_op.call_args[0][-1] is False
-
-    @patch("torch.ops.vllm.npu_rotary_embedding")
-    @patch("vllm_ascend.ascend_forward_context.get_forward_context")
-    def test_neox_style_override_none_uses_self(self, mock_get_forward_context, mock_npu_op, make_embedding):
-        """When override is None, self.is_neox_style is used unchanged."""
-        mock_get_forward_context.return_value = MagicMock()
-        mock_get_forward_context.return_value.is_draft_model = False
-        mock_npu_op.return_value = MagicMock()
-
-        emb = make_embedding(is_neox_style=True)
-        positions, query, key = _make_tensors()
-
-        emb.forward_oot(positions, query, key, is_neox_style_override=None)
-
-        assert mock_npu_op.call_args[0][-1] is True
+        assert mock_npu_op.call_args[0][-1] is expected  # last positional arg = is_neox_style
 
     def test_parent_init_signature_has_not_changed(self):
         """
@@ -765,6 +747,16 @@ class TestAscendGemma4RotaryEmbedding:
         torch.testing.assert_close(cos[:, rope_angles:], torch.ones_like(cos[:, rope_angles:]))
         torch.testing.assert_close(sin[:, rope_angles:], torch.zeros_like(sin[:, rope_angles:]))
 
+    @pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Proportional frequency scaling is available on main")
+    def test_proportional_scaling_halves_rotary_frequencies(self):
+        config = MagicMock()
+        config.compilation_config.custom_ops = ["all"]
+        with set_current_vllm_config(config):
+            base = Gemma4RotaryEmbedding(HEAD_SIZE, HEAD_SIZE // 4, MAX_POS, BASE, True, DTYPE)
+            scaled = Gemma4RotaryEmbedding(HEAD_SIZE, HEAD_SIZE // 4, MAX_POS, BASE, True, DTYPE, scaling_factor=2.0)
+        assert isinstance(scaled, AscendGemma4RotaryEmbedding)
+        torch.testing.assert_close(scaled.cos_sin_cache[2], base.cos_sin_cache[1])
+
     def test_parent_init_signature_has_not_changed(self):
         """
         Fail loudly if Gemma4RotaryEmbedding.__init__ adds, removes, or renames
@@ -772,7 +764,9 @@ class TestAscendGemma4RotaryEmbedding:
         accordingly.
         """
         check_parent_init_signature_has_not_changed(
-            Gemma4RotaryEmbedding.__init__, AscendGemma4RotaryEmbedding.__init__
+            Gemma4RotaryEmbedding.__init__,
+            AscendGemma4RotaryEmbedding.__init__,
+            allowed_child_extra=("scaling_factor",) if vllm_version_is("0.35.0") else (),
         )
 
 

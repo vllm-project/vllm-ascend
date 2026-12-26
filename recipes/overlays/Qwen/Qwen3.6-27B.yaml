@@ -1,25 +1,151 @@
 # Source: https://github.com/vllm-project/vllm/blob/52a65d7b19e9e3ad86bf1e3b6954e4e11eeec7da/recipes/models/Qwen/Qwen3.6-27B.yaml
 # Extracted with vllm-project/recipes@b08ad73889f9e33319d8ac9c887dec6a0975c55d.
+meta:
+  default_variant:
+    ascend_910b: ascend_w8a8
+    ascend_910c: ascend_w8a8
+    ascend_950dt: ascend_w8a8_mxfp8
+  date_updated: 2026-12-17
+  hardware:
+    ascend_950dt: verified
+    ascend_910c: verified
+    ascend_910b: verified
+
+hardware_opt_in_features:
+  ascend_910b: [tool_calling]
+  ascend_910c: [tool_calling]
+  ascend_950dt: [tool_calling, reasoning]
+
+features:
+  spec_decoding:
+    modes:
+      qwen3_5_mtp:
+        # The core mode pins enforce_eager:true; on Ascend the draft head
+        # replays the aclgraph, so each hardware replaces the mode args with
+        # the tutorial's three-token config without it.
+        hardware_overrides:
+          ascend_910b: &mtp
+            args:
+              - '--speculative-config'
+              - '{"method":"qwen3_5_mtp","num_speculative_tokens":3}'
+          ascend_910c: *mtp
+          ascend_950dt: *mtp
+
 variants:
+  default:
+    hardware_overrides:
+      ascend_910b: &a2
+        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1
+        docker_serve_command: vllm serve
+        docker_shm_size: 1g
+        install: &install
+          pip: false
+          docker: { vllm_version: '0.34.0' }
+      ascend_910c: &a3
+        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
+        docker_serve_command: vllm serve
+        docker_shm_size: 1g
+        install: *install
+      ascend_950dt: &a5_dt
+        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
+        docker_serve_command: vllm serve
+        docker_shm_size: 1g
+        docker_ub: true
+        install:
+          pip: false
+          docker:
+            vllm_version: '0.34.0'
+            note: >-
+              Check the UB devices /dev/ummu and /dev/uburma and host files
+              /usr/bin/urma_admin and /lib/route.conf before launch. The UB
+              profile mounts /etc/hccl_rootinfo.json, /etc/hixlep and
+              /usr/local/sbin. Add -v /usr/lib64:/usr/lib64 per section 4.1.
+
+  ascend_w8a8:
+    hub: modelscope
+    model_id: Eco-Tech/Qwen3.6-27B-w8a8
+    precision: int8
+    label: W8A8 (Ascend A2/A3)
+    vram_minimum_gb: 33
+    supported_hardware:
+      - ascend_910c
+      - ascend_910b
+    # The Ascend images ship no vllm-rs binary, so the Rust frontend aborts at
+    # startup (FileNotFoundError: vllm-rs).
+    supported_frontends: [python]
+    tp: 2
+    min_vllm_version: 0.30.0
+    default_modes:
+      spec_decoding: qwen3_5_mtp
+    description: >-
+      ModelSlim INT8 W8A8 checkpoint. A2 and A3 serve the tutorial's TP2
+      shape with three-token MTP; the Table 2 presets below scale DP.
+    extra_args: &a23_args
+      - '--host'
+      - 0.0.0.0
+      - '--port'
+      - '8000'
+      - '--data-parallel-size'
+      - '1'
+      - '--quantization'
+      - ascend
+      - '--served-model-name'
+      - qwen3.6
+      - '--max-num-seqs'
+      - '32'
+      - '--max-model-len'
+      - '133120'
+      - '--max-num-batched-tokens'
+      - '16384'
+      - '--allowed-local-media-path'
+      - '/'
+      - '--dtype'
+      - bfloat16
+      - '--mm-processor-cache-gb'
+      - '0'
+      - '--mm-processor-cache-type'
+      - shm
+      - '--gpu-memory-utilization'
+      - '0.85'
+      - '--compilation-config'
+      - '{"cudagraph_capture_sizes":[1,4,8,12,16,20,24,28,32,36,40,44,48,52,56,60,64,68,72,76,80,84,88,92,96,100,104,108,112,116,120,124,128],"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      - '--additional-config'
+      - '{"enable_cpu_binding":true}'
+    extra_env: &a23_env
+      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+      HCCL_BUFFSIZE: '512'
+    hardware_overrides:
+      ascend_910b:
+        <<: *a2
+      ascend_910c:
+        <<: *a3
+
   ascend_w8a8_mxfp8:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.6-27B-w8a8c8-mxfp8
     precision: mxfp8
-    label: W8A8C8 MXFP8 (Ascend A5, FP8 KV)
+    label: W8A8C8 MXFP8 (Ascend 950DT, FP8 KV)
     vram_minimum_gb: 33
     supported_hardware:
       - ascend_950dt
-    tp: 1
+    # The a5 images ship no vllm-rs binary, so the Rust frontend aborts at
+    # startup (FileNotFoundError: vllm-rs).
+    supported_frontends: [python]
+    tp: { ascend_950dt: 1 }
     min_vllm_version: 0.30.0
     default_modes:
       spec_decoding: qwen3_5_mtp
+    description: >-
+      ModelSlim W8A8 with an MXFP8 KV cache, the 950DT long-sequence lane.
+      The TP1+DP1 baseline serves the 153600-token window; the Table 2
+      presets below scale to TP1+DP8.
     extra_args:
       - '--host'
       - 0.0.0.0
       - '--port'
       - '8000'
       - '--data-parallel-size'
-      - '8'
+      - '1'
       - '--quantization'
       - ascend
       - '--kv-cache-dtype'
@@ -32,271 +158,157 @@ variants:
       - '153600'
       - '--max-num-batched-tokens'
       - '16384'
-      - '--trust-remote-code'
       - '--allowed-local-media-path'
       - '/'
-      - '--reasoning-parser'
-      - qwen3
       - '--mm-processor-cache-gb'
       - '0'
-      - '--mm-encoder-tp-mode'
-      - data
       - '--mm-processor-cache-type'
       - shm
       - '--gpu-memory-utilization'
       - '0.90'
       - '--compilation-config'
-      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      - '{"cudagraph_capture_sizes":[1,4,8,12,16,20,24,28,32,36,40,44,48,52,56,60,64,68,72,76,80,84,88,92,96,100,104,108,112,116,120,124,128],"cudagraph_mode":"FULL_DECODE_ONLY"}'
       - '--additional-config'
-      - '{"enable_cpu_binding": true, "enable_flashcomm1": true}'
+      - '{"enable_cpu_binding":true,"enable_flashcomm1":true}'
     extra_env:
-      HCCL_BUFFSIZE: '1024'
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
-      OMP_PROC_BIND: 'false'
-      OMP_NUM_THREADS: '1'
-      TASK_QUEUE_ENABLE: '1'
+      HCCL_BUFFSIZE: '1024'
     hardware_overrides:
       ascend_950dt:
-        docker_image: quay.io/ascend/vllm-ascend:v0.30.0-a5
-        docker_serve_command: vllm serve
-        install:
-          pip: false
-  ascend_w8a8:
-    hub: modelscope
-    model_id: Eco-Tech/Qwen3.6-27B-w8a8
-    precision: int8
-    label: W8A8 (Ascend A2/A3)
-    vram_minimum_gb: 33
-    supported_hardware:
-      - ascend_910c
-      - ascend_910b
-    tp: 2
-    min_vllm_version: 0.30.0
-    default_modes:
-      spec_decoding: qwen3_5_mtp
-    description: "ModelSlim INT8 W8A8 checkpoint. A3 uses TP2+DP8, 133120 context and MTP; A2 uses TP2+DP1, 262144 context and the Python frontend with MTP off."
-    hardware_overrides:
-      ascend_910c:
-        docker_image: quay.io/ascend/vllm-ascend:v0.30.0-a3
-        docker_serve_command: vllm serve
-        install:
-          pip: false
-        extra_args:
-          - '--host'
-          - 0.0.0.0
-          - '--port'
-          - '8000'
-          - '--data-parallel-size'
-          - '8'
-          - '--quantization'
-          - ascend
-          - '--served-model-name'
-          - qwen3.6
-          - '--max-num-seqs'
-          - '32'
-          - '--max-model-len'
-          - '133120'
-          - '--max-num-batched-tokens'
-          - '16384'
-          - '--trust-remote-code'
-          - '--allowed-local-media-path'
-          - '/'
-          - '--dtype'
-          - bfloat16
-          - '--reasoning-parser'
-          - qwen3
-          - '--mm-processor-cache-gb'
-          - '0'
-          - '--mm-encoder-tp-mode'
-          - data
-          - '--mm-processor-cache-type'
-          - shm
-          - '--gpu-memory-utilization'
-          - '0.85'
-          - '--compilation-config'
-          - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
-          - '--additional-config'
-          - '{"enable_cpu_binding":true}'
-        extra_env:
-          PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
-          HCCL_BUFFSIZE: '512'
-          OMP_PROC_BIND: 'false'
-          OMP_NUM_THREADS: '1'
-          TASK_QUEUE_ENABLE: '1'
-      ascend_910b:
-        docker_image: quay.io/ascend/vllm-ascend:v0.32.0rc1
-        install:
-          pip: false
-        docker_serve_command: vllm serve
-        extra_args:
-          - '--data-parallel-size'
-          - '1'
-          - '--quantization'
-          - ascend
-          - '--served-model-name'
-          - qwen3.6
-          - '--max-num-seqs'
-          - '128'
-          - '--max-model-len'
-          - '262144'
-          - '--max-num-batched-tokens'
-          - '25600'
-          - '--gpu-memory-utilization'
-          - '0.94'
-          - '--compilation-config'
-          - '{"cudagraph_capture_sizes":[1,2,3,4,8,12,16,24,32,48],"cudagraph_mode":"FULL_DECODE_ONLY"}'
-          - '--trust-remote-code'
-          - '--async-scheduling'
-          - '--no-enable-prefix-caching'
-          - '--mm-processor-cache-gb'
-          - '0'
-          - '--additional-config'
-          - '{"enable_cpu_binding":true}'
-          - '--reasoning-parser'
-          - qwen3
-          - '--mm-encoder-tp-mode'
-          - data
-        extra_env:
-          PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
-          HCCL_OP_EXPANSION_MODE: AIV
-          HCCL_BUFFSIZE: '1024'
-          OMP_PROC_BIND: 'false'
-          OMP_NUM_THREADS: '1'
-          TASK_QUEUE_ENABLE: '1'
-  default:
-    tp:
-      ascend_910c: 2
-      ascend_910b: 2
-    hardware_overrides:
-      ascend_910c:
-        docker_image: quay.io/ascend/vllm-ascend:v0.30.0-a3
-        docker_serve_command: vllm serve
-        install:
-          pip: false
-        extra_args:
-          - '--data-parallel-size'
-          - '8'
-          - '--served-model-name'
-          - qwen3.6
-          - '--max-num-seqs'
-          - '32'
-          - '--max-model-len'
-          - '133120'
-          - '--max-num-batched-tokens'
-          - '16384'
-          - '--gpu-memory-utilization'
-          - '0.90'
-          - '--no-enable-prefix-caching'
-          - '--compilation-config'
-          - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
-          - '--async-scheduling'
-        extra_env:
-          VLLM_USE_MODELSCOPE: 'True'
-          PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
-          HCCL_BUFFSIZE: '512'
-          OMP_PROC_BIND: 'false'
-          OMP_NUM_THREADS: '1'
-          TASK_QUEUE_ENABLE: '1'
-      ascend_910b:
-        docker_image: quay.io/ascend/vllm-ascend:v0.30.0
-        docker_serve_command: vllm serve
-        install:
-          pip: false
-        extra_args:
-          - '--host'
-          - '0.0.0.0'
-          - '--port'
-          - '8000'
-        extra_env:
-          VLLM_USE_MODELSCOPE: 'True'
-meta:
-  hardware:
-    ascend_950dt: supported
-    ascend_910c: verified
-    ascend_910b: verified
-strategy_overrides:
-  multi_node_tp:
-    hardware_overrides:
-      # TP already spans every device in this strategy. The single-node DP8
-      # setting must not create eight copies of that cluster-wide TP group.
-      ascend_910c:
-        extra_args: ['--data-parallel-size', '1']
-      ascend_950dt:
-        extra_args: ['--data-parallel-size', '1']
-      ascend_910b:
-        extra_args: ['--data-parallel-size', '1']
-# The A2 tutorial launches without --speculative-config, but this variant's
-# default_modes force-enables the qwen3_5_mtp feature on every hardware.
-# Per-hardware default_modes are not expressible, so the mode itself is opted
-# out on 910B: no allowed mode remains, synthesis emits no --speculative-config
-# there, while 910C/950DT keep their MTP rendering untouched.
-features:
-  spec_decoding:
-    modes:
-      qwen3_5_mtp:
-        hardware:
-          ascend_910b: unsupported
+        <<: *a5_dt
+
 # The Ascend images ship no vllm-rs binary, so the Rust frontend aborts at
-# startup (FileNotFoundError: vllm-rs). The preset below pins the Python
-# frontend on 910B only — presets match their hardware exactly, so 910C/950DT
-# renderings keep whatever the core recipe selects for them.
+# startup (FileNotFoundError: vllm-rs). The frontend presets pin the Python
+# frontend for the core variants; both Ascend variants pin it directly.
 presets:
   ascend_910b_python:
-    label: Python frontend (no vllm-rs in the A2 image)
+    label: A2 Python frontend
     hardware: ascend_910b
     default: true
+    select: { frontend: python }
+  ascend_910c_python:
+    label: A3 Python frontend
+    hardware: ascend_910c
+    default: true
+    select: { frontend: python }
+  ascend_950dt_python:
+    label: 950DT Python frontend
+    hardware: ascend_950dt
+    default: true
+    select: { frontend: python }
+
+  # Section 9.1, Table 2: the recommended single-node shapes. Opt-in
+  # presets; the baseline keeps the tutorial's single-instance launch.
+  ascend_910c_tp2dp8:
+    label: A3 high throughput (TP2+DP8, 128k)
+    hardware: ascend_910c
+    strategy: single_node_tp
     variants: [ascend_w8a8]
-    source:
-      label: Modelers.cn deployment guide — Qwen3.6-27B on Atlas 800I A2
-      href: https://modelers.cn/models/vLLM_Ascend/Qwen3.6-27B
-    select:
-      frontend: python
+    select: { frontend: python }
+    source: &table2
+      label: Qwen3.5-27B & Qwen3.6-27B tutorial, section 9.1 Table 2
+      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.5-27B-Qwen3.6-27B.html#table-2-detailed-node-configuration
+    args: ['--data-parallel-size', '8', '--async-scheduling']
+  ascend_910c_low_latency:
+    label: A3 low latency (TP2+DP8, 128k)
+    hardware: ascend_910c
+    strategy: single_node_tp
+    variants: [ascend_w8a8]
+    select: { frontend: python }
+    source: *table2
+    args:
+      - '--data-parallel-size'
+      - '8'
+      - '--max-num-seqs'
+      - '4'
+      - '--max-num-batched-tokens'
+      - '4096'
+      - '--async-scheduling'
+  ascend_910c_tp8dp2:
+    label: A3 long context (TP8+DP2, 256k)
+    hardware: ascend_910c
+    strategy: single_node_tp
+    variants: [ascend_w8a8]
+    tp: 8
+    select: { frontend: python }
+    source: *table2
+    args:
+      - '--data-parallel-size'
+      - '2'
+      - '--max-num-seqs'
+      - '8'
+      - '--max-num-batched-tokens'
+      - '8192'
+      - '--max-model-len'
+      - '262144'
+      - '--async-scheduling'
+  ascend_950dt_tp1dp8_128k:
+    label: 950DT high throughput (TP1+DP8, 128k)
+    hardware: ascend_950dt
+    strategy: single_node_tp
+    variants: [ascend_w8a8_mxfp8]
+    select: { frontend: python }
+    source: *table2
+    args:
+      - '--data-parallel-size'
+      - '8'
+      - '--max-model-len'
+      - '133120'
+      - '--async-scheduling'
+  ascend_950dt_tp1dp8_256k:
+    label: 950DT long context (TP1+DP8, 256k)
+    hardware: ascend_950dt
+    strategy: single_node_tp
+    variants: [ascend_w8a8_mxfp8]
+    select: { frontend: python }
+    source: *table2
+    args:
+      - '--data-parallel-size'
+      - '8'
+      - '--max-model-len'
+      - '262144'
+      - '--async-scheduling'
+
 guide_sections:
   ascend: |
-    ### Huawei Ascend 910B-w8a8 (vLLM Ascend)
+    ### Single-node serving with vLLM Ascend 0.34
 
-    Verified on Atlas 800I A2 (8x Ascend 910B, 64 GB each), TP2+DP1, vLLM Ascend
-    from the `quay.io/ascend/vllm-ascend:v0.32.0rc1` image, following the
-    [Modelers.cn deployment guide](https://modelers.cn/models/vLLM_Ascend/Qwen3.6-27B).
+    Follow the
+    [Qwen3.5-27B & Qwen3.6-27B tutorial](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.5-27B-Qwen3.6-27B.html)
+    for the per-product container setup: the images come from Quay
+    (`quay.io/ascend/vllm-ascend`, with the `-a3` and `-a5` suffixes), while
+    the W8A8 and W8A8C8 weights come from ModelScope -- the commands this
+    page generates carry the ModelScope hub setting, so only pass a local
+    path if you host the weights yourself.
 
-    The ModelSlim INT8 build (`Eco-Tech/Qwen3.6-27B-w8a8`) is the checkpoint to
-    use here. `--quantization ascend` is what selects the ModelSlim scheme —
-    without it the loader treats the weights as float. The guide's A2 launch
-    line runs the full 262,144-token window with async scheduling and no
-    speculative decoding: MTP is not enabled on this hardware.
+    A2 and A3 serve the tutorial's
+    [W8A8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-27B-w8a8) lane
+    with TP2, `--dtype bfloat16`, the 133120-token window and three-token MTP.
+    The section 9.1 presets scale the DP width per Table 2: A3 TP2+DP8, an A3
+    low-latency shape (`--max-num-seqs 4`,
+    `--max-num-batched-tokens 4096`), and A3 TP8+DP2 for the 262144-token
+    window, all with async scheduling on.
 
-    Both the weight and the image come from ModelScope, not HuggingFace: set
-    `VLLM_USE_MODELSCOPE=True` or pass a local path.
+    On 950DT products the
+    [W8A8C8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-27B-w8a8c8-mxfp8)
+    lane runs TP1 with `--kv-cache-dtype mxfp8` and the 153600-token window;
+    the presets scale it to TP1+DP8 at 133120 and 262144 tokens. The
+    checkpoint fits a single 950DT NPU (96 GB), so TP1 plus DP for request
+    batches is the tutorial's DP-first shape. The C8 KV cache stores the
+    full-attention layers as FP8 (E4M3) with E8M0 scales on the QFA kernel,
+    which brings the long-sequence gains, and `--block-size` must stay a
+    multiple of 512 (it defaults to 512). For short sequences (e.g. 16K
+    input) serve the
+    [W8A8 MXFP8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-27B-w8a8-mxfp8)
+    weights instead and drop `--kv-cache-dtype mxfp8`; C8 quantization is
+    supported on 950PR & 950DT products only.
 
-    ```bash
-    export VLLM_USE_MODELSCOPE=True
-    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export HCCL_OP_EXPANSION_MODE=AIV
-    export HCCL_BUFFSIZE=1024
-    export OMP_NUM_THREADS=1
-    export TASK_QUEUE_ENABLE=1
+    The three-token `qwen3_5_mtp` speculative config carries no
+    `enforce_eager`: the draft head replays the aclgraph. Read MTP acceptance
+    from `vllm:spec_decode_num_{accepted,draft}_tokens_total` before tuning
+    `num_speculative_tokens` -- throughput alone cannot tell a working
+    drafter from one that loaded and was ignored.
 
-    vllm serve Eco-Tech/Qwen3.6-27B-w8a8 \
-      --tensor-parallel-size 2 \
-      --data-parallel-size 1 \
-      --quantization ascend \
-      --served-model-name qwen3.6 \
-      --max-model-len 262144 \
-      --max-num-batched-tokens 25600 \
-      --max-num-seqs 128 \
-      --gpu-memory-utilization 0.94 \
-      --compilation-config '{"cudagraph_capture_sizes":[1,2,3,4,8,12,16,24,32,48],"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-      --trust-remote-code \
-      --async-scheduling \
-      --no-enable-prefix-caching \
-      --mm-processor-cache-gb 0 \
-      --additional-config '{"enable_cpu_binding":true}' \
-      --enable-auto-tool-choice \
-      --tool-call-parser qwen3_coder \
-      --reasoning-parser qwen3 \
-      --mm-encoder-tp-mode data
-    ```
-
-    The draft-free A2 launch trades the MTP speedup for the guide's verified
-    stability; if you enable speculative decoding anyway, spell the method
-    `qwen3_5_mtp` and re-check memory headroom at the 262K window.
+    The Ascend images ship no `vllm-rs` binary, so the Rust frontend aborts
+    at startup; every Ascend variant and preset above pins the Python
+    frontend.

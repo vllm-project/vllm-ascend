@@ -32,6 +32,7 @@ def make_runner(tokens=16384, pcp=16, requests=64, query=4, method="mtp", dcp=1)
         max_num_new_slots_for_drafting=0,
     )
     runner.vllm_config.speculative_config = runner.speculative_config
+    runner.num_speculative_steps = runner.speculative_config.num_speculative_tokens
     runner.speculator = None  # Non-last PP stages have no local drafter.
     return runner
 

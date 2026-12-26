@@ -16,20 +16,29 @@ pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5,
 
 @pytest.mark.parametrize("fp4", [True, False], ids=["mxfp4_alg2", "mxfp8_alg1"])
 @pytest.mark.parametrize("group_list_type", [0, 1], ids=["prefix", "count"])
+@pytest.mark.parametrize(
+    ("n", "padding", "has_tokens"),
+    [(128, 0, True), (128, 1, True), (640, 65, True), (6144, 1600, False)],
+    ids=["unpadded", "unaligned_tail", "multi_tile_tail", "all_padding"],
+)
 @torch.inference_mode()
-def test_gmm_swiglu_oai_mx_quant(fp4, group_list_type):
+def test_gmm_swiglu_oai_mx_quant(fp4, group_list_type, n, padding, has_tokens):
     torch.npu.set_device(0)
     assert enable_custom_op()
-    e, k, n = 3, 128, 128
-    counts = torch.tensor([2, 0, 3] if fp4 else [768, 0, 771], dtype=torch.int64)
+    e, k = 3, 128
+    expert_counts = [2, 0, 3] if fp4 else [768, 0, 771]
+    counts = torch.tensor(expert_counts if has_tokens else [0] * e, dtype=torch.int64)
     m = int(counts.sum())
+    input_rows = m + padding
     # Use an isolated K coordinate and different gate/up values per expert and
     # output block so an incorrect NZ orientation cannot give the right result.
     gate = torch.tensor([[1.0, 4.0], [1.0, 1.0], [4.0, 1.0]])
     up = torch.tensor([[2.0, 6.0], [1.0, 1.0], [-6.0, 2.0]])
+    gate = gate.repeat(1, n // 128)
+    up = up.repeat(1, n // 128)
     magnitudes = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
     columns = torch.cat((gate, up), dim=1).repeat_interleave(32, dim=1)
-    x = torch.zeros((m + 1, k), dtype=torch.uint8)
+    x = torch.zeros((input_rows, k), dtype=torch.uint8)
     w = torch.zeros((e, k, n), dtype=torch.uint8)
     if fp4:
         x[:, 33] = 2
@@ -50,12 +59,11 @@ def test_gmm_swiglu_oai_mx_quant(fp4, group_list_type):
         ws = torch.full((e, k // 64, n, 2), 127, dtype=torch.uint8, device="npu")
         ws[0, 0, :, 1] = 126
         ws[2, 0, :, 1] = 128
-    xs = torch.full((m + 1, k // 64, 2), 127, dtype=torch.uint8, device="npu")
+    xs = torch.full((input_rows, k // 64, 2), 127, dtype=torch.uint8, device="npu")
     xs[:, 0, 1] = 128
     groups = (counts.cumsum(0) if group_list_type == 0 else counts).npu()
-    output, scale = torch.ops._C_ascend.gmm_swiglu_oai_mx_quant(
-        x, [w], [ws], xs, groups, group_list_type=group_list_type
-    )
+    op = torch.ops._C_ascend.gmm_swiglu_oai_mx_quant
+    output, scale = op(x, [w], [ws], xs, groups, group_list_type=group_list_type)
 
     # BF16 is the rounding boundary before MX encoding in the original PR.
     dequant = torch.tensor([[1.0], [2.0], [4.0]])
@@ -63,7 +71,7 @@ def test_gmm_swiglu_oai_mx_quant(fp4, group_list_type):
     up = (up * dequant).clamp(-7.0, 7.0)
     act = (gate * torch.sigmoid(1.702 * gate) * (up + 1)).to(torch.bfloat16).float()
     exponent = torch.ceil(torch.log2(act.abs() / (6 if fp4 else 448)))
-    want_scale = ((exponent + 127).to(torch.uint8).repeat_interleave(counts, dim=0)).view(m, 1, 2)
+    want_scale = ((exponent + 127).to(torch.uint8).repeat_interleave(counts, dim=0)).view(m, n // 128, 2)
     scaled = act * torch.exp2(-exponent)
     if fp4:
         # RNE picks the even code on ties.
@@ -73,17 +81,33 @@ def test_gmm_swiglu_oai_mx_quant(fp4, group_list_type):
         code |= (scaled < 0).to(torch.uint8) << 3
         want_output = (code * 17).repeat_interleave(16, dim=1)
         assert output.dtype == torch.float4_e2m1fn_x2
-        assert output.shape == (m + 1, n // 4)
+        assert output.shape == (input_rows, n // 4)
     else:
         want_output = scaled.repeat_interleave(32, dim=1).to(torch.float8_e4m3fn).view(torch.uint8)
         assert output.dtype == torch.float8_e4m3fn
-        assert output.shape == (m + 1, n // 2)
+        assert output.shape == (input_rows, n // 2)
     want_output = want_output.repeat_interleave(counts, dim=0)
     assert scale.dtype == torch.float8_e8m0fnu
-    assert scale.shape == (m + 1, n // 128, 2)
+    assert scale.shape == (input_rows, n // 128, 2)
     torch.testing.assert_close(output.view(torch.uint8).cpu()[:m], want_output, rtol=0, atol=0)
     torch.testing.assert_close(scale.view(torch.uint8).cpu()[:m], want_scale, rtol=0, atol=0)
     assert torch.count_nonzero(scale.view(torch.uint8).cpu()[m:]) == 0
+
+    if n == 640:
+        # Reuse the same output buffer as valid rows become padding, then live again.
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            graph_output, graph_scale = op(x, [w], [ws], xs, groups, group_list_type=group_list_type)
+        graph.replay()
+        torch.testing.assert_close(graph_scale.view(torch.uint8).cpu(), scale.view(torch.uint8).cpu(), rtol=0, atol=0)
+        saved_groups = groups.clone()
+        groups.zero_()
+        graph.replay()
+        assert torch.count_nonzero(graph_scale.view(torch.uint8).cpu()) == 0
+        groups.copy_(saved_groups)
+        graph.replay()
+        torch.testing.assert_close(graph_output.view(torch.uint8).cpu()[:m], want_output, rtol=0, atol=0)
+        torch.testing.assert_close(graph_scale.view(torch.uint8).cpu(), scale.view(torch.uint8).cpu(), rtol=0, atol=0)
 
 
 def test_gmm_swiglu_oai_mx_quant_meta():

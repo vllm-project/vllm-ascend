@@ -1,0 +1,9 @@
+pr: 25046
+entries:
+  - category: feature
+    text: >-
+      Added end-to-end HND KV cache layout support for Qwen4Exp and Qwen3.8 QSA
+      attention. MooncakeConnectorV2 now automatically negotiates HND (`BLHNC`)
+      for multi-head TP=1 and heterogeneous-TP P/D deployments without extra
+      configuration, and users can also explicitly select HND via
+      `VLLM_KV_CACHE_LAYOUT=BLHNC`.

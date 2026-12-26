@@ -1,9 +1,12 @@
+from typing import TYPE_CHECKING, cast
+
 import torch
-import vllm
+import vllm.lora.utils
 from torch import nn
 from transformers import PretrainedConfig
 from vllm.config import LoRAConfig
 from vllm.lora.layers import (
+    BaseLayerWithLoRA,
     ColumnParallelLinearWithLoRA,
     MergedColumnParallelLinearWithLoRA,
     MergedQKVParallelLinearWithLoRA,
@@ -23,7 +26,65 @@ from vllm_ascend.lora.fused_moe import (
     AscendFusedMoE3DWithLoRA,
     AscendFusedMoEWithLoRA,
 )
-from vllm_ascend.ops.linear import AscendQKVParallelLinear
+
+if TYPE_CHECKING:
+    from vllm.distributed.parallel_state import GroupCoordinator
+    from vllm.lora.model_manager import LoRAModelManager
+
+
+def finalize_mla_lora(model: nn.Module, *, pp_group: "GroupCoordinator | None") -> None:
+    """Bind MLA/SFA projections and register KV-B exclusions before the first adapter load."""
+    from vllm_ascend.attention.projection_binding import rebind_mla_projections
+    from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention
+
+    manager = cast("LoRAModelManager", model.lora_manager)
+    # Adapter switches update the existing wrappers' weight slots in place.
+    wrappers = {id(layer.base_layer): layer for layer in manager.modules.values() if hasattr(layer, "base_layer")}
+    # Include absorbed KV-B layers excluded by the deployment target filter.
+    # Wrapped projections carry the marker on their original base layer.
+    absorbed_kv_b: set[str] = set()
+    for name, module in model.named_modules():
+        if isinstance(module, AscendMultiHeadLatentAttention):
+            rebind_mla_projections(module.mla_attn.impl, wrappers)
+        if getattr(module, "_ascend_mla_absorbed_kv_b", False) is not True:
+            continue
+        canonical_name = name.removesuffix(".base_layer")
+        absorbed_kv_b.add(canonical_name)
+        # Match the pooling fallback in LoRAModelManager._get_lora_layer_weights.
+        if manager.is_pooling_model:
+            absorbed_kv_b.add(canonical_name.removeprefix("model."))
+        absorbed_kv_b.update(manager._get_text_lora_names(canonical_name))
+
+    if pp_group is not None:
+        # Even stages without local KV-B layers must reject the same payload
+        # before any stage replaces an existing adapter in place.
+        per_stage: list[set[str]] = [set() for _ in range(pp_group.world_size)]
+        torch.distributed.all_gather_object(per_stage, absorbed_kv_b, group=pp_group.cpu_group)
+        absorbed_kv_b.update(*per_stage)
+    manager.unsupported_lora_modules.update(absorbed_kv_b)
+
+
+class AscendLoRAValidation(BaseLayerWithLoRA):
+    """Validate selected targets before dispatch; never replace a layer itself."""
+
+    @classmethod
+    def can_replace_layer(
+        cls,
+        source_layer: nn.Module,
+        lora_config: LoRAConfig,
+        packed_modules_list: list,
+        model_config: PretrainedConfig | None = None,
+    ) -> bool:
+        path = getattr(source_layer, "_fused_preprocess_lora_unsupported", None)
+        if isinstance(path, str):
+            projection = getattr(source_layer, "prefix", type(source_layer).__name__)
+            children = f" (packed targets: {', '.join(packed_modules_list)})" if packed_modules_list else ""
+            raise ValueError(
+                f"LoRA on {projection}{children} is not supported with {path}: "
+                "fused preprocessing reads the base projection weights directly. "
+                "Exclude this projection from LoRA target_modules or use native preprocessing."
+            )
+        return False
 
 
 def _apply_packed_lora(layer, x: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
@@ -129,6 +190,8 @@ class AscendMergedQKVParallelLinearWithLoRA(_PackedLoRAAWeightsMixin, MergedQKVP
         packed_modules_list: list,
         model_config: PretrainedConfig | None,
     ) -> bool:
+        from vllm_ascend.ops.linear import AscendQKVParallelLinear
+
         return (
             lora_config.max_loras == 1
             and type(source_layer) is AscendQKVParallelLinear
@@ -194,13 +257,41 @@ class _SingleLinearLoRAWrapper(_TransposedLoRABMixin):
 class AscendRowParallelLinearWithLoRA(_SingleLinearLoRAWrapper, RowParallelLinearWithLoRA):
     base_layer_cls = RowParallelLinear
 
+    @classmethod
+    def can_replace_layer(
+        cls,
+        source_layer: nn.Module,
+        lora_config: LoRAConfig,
+        packed_modules_list: list,
+        model_config: PretrainedConfig | None,
+    ) -> bool:
+        custom_op = getattr(source_layer, "custom_op", None)
+        if custom_op is not None:
+            from vllm_ascend.ops.linear_op import OProjRowParallelOp
+
+            if isinstance(custom_op, OProjRowParallelOp):
+                # The manager has already applied the LoRA target filter.
+                # TODO: Allow this once LoRA supports O-TP communication,
+                # weight sharding, and token-to-adapter mapping.
+                raise ValueError(
+                    "LoRA on o_proj does not support fine-grained output-projection "
+                    "tensor parallelism (oproj_tensor_parallel_size > 1). "
+                    "Exclude o_proj from LoRA target_modules or disable fine-grained O-TP."
+                )
+        return super().can_replace_layer(
+            source_layer=source_layer,
+            lora_config=lora_config,
+            packed_modules_list=packed_modules_list,
+            model_config=model_config,
+        )
+
 
 class AscendColumnParallelLinearWithLoRA(_SingleLinearLoRAWrapper, ColumnParallelLinearWithLoRA):
     base_layer_cls = ColumnParallelLinear
 
 
 def refresh_all_lora_classes():
-    ascend_classes = (
+    register_lora_wrappers(
         AscendRowParallelLinearWithLoRA,
         AscendColumnParallelLinearWithLoRA,
         AscendMergedColumnParallelLinearWithLoRA,
@@ -208,8 +299,10 @@ def refresh_all_lora_classes():
         AscendFusedMoEWithLoRA,
         AscendFusedMoE3DWithLoRA,
     )
-    existing_classes = tuple(cls for cls in vllm.lora.utils._all_lora_classes if cls not in ascend_classes)
-    vllm.lora.utils._all_lora_classes = (
-        *ascend_classes,
-        *existing_classes,
-    )
+
+
+def register_lora_wrappers(*wrappers: type[BaseLayerWithLoRA]) -> None:
+    """Keep validation first and deduplicate vLLM's ordered wrapper dispatch."""
+    existing = vllm.lora.utils._all_lora_classes
+    # from_layer stops at the first match, including model-specific selectors.
+    vllm.lora.utils._all_lora_classes = tuple(dict.fromkeys((AscendLoRAValidation, *wrappers, *existing)))

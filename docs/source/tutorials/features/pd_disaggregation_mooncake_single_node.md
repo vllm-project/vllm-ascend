@@ -63,7 +63,7 @@ Execute the following commands in sequence. The results must all be `success` an
 
 Start a Docker container. The command needs [Ascend Docker Runtime](../../getting_started/installation.md#installation-ascend-docker-runtime) on the host and selects the NPUs with `ASCEND_VISIBLE_DEVICES`.
 
-```bash
+```shell
 # Update the vllm-ascend image
 export IMAGE=m.daocloud.io/quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}
 export NAME=vllm-ascend
@@ -225,7 +225,7 @@ We can run the following scripts to launch a server on the prefiller/decoder NPU
       }'
     ```
 
-If you want to run "2P1D" (two Prefiller and one Decoder), please set ASCEND_RT_VISIBLE_DEVICES and port to different values for each P process.
+If you want to run "2P1D" (two Prefiller and one Decoder), please set `ASCEND_RT_VISIBLE_DEVICES` and port to different values for each P process.
 
 ## 7. Example Proxy for Deployment
 

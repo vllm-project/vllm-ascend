@@ -24,17 +24,17 @@ This template aims to serve as a reference for writing model deployment document
 **Content Writing Requirements:**
 
 - Provide a single paragraph that describes the model's basic architecture, core features, and primary application scenarios, along with the purpose and intended outcomes of this document.
-- Specify the version of vLLM-Ascend used in the document and the version support status of the model,**If 0day or POC models are involved, a relevant description must be provided to explain the model's adaptation status.**
+- Specify the version of vLLM-Ascend used in the document and the version support status of the model, **If 0day or POC models are involved, a relevant description must be provided to explain the model's adaptation status.**
 
 **Example 1: Model Introduction**
 
-DeepSeek-V3.2 is a sparse attention model. Its core architecture is similar to that of DeepSeek-V3.1, but it employs a sparse attention mechanism, aiming to explore and validate optimization solutions for training and inference efficiency in long-context scenarios.This document will demonstrate the primary validation steps for the model, including supported features, feature configuration, environment preparation, single-node and multi-node deployment, as well as accuracy and performance evaluation.
+DeepSeek-V3.2 is a sparse attention model. Its core architecture is similar to that of DeepSeek-V3.1, but it employs a sparse attention mechanism, aiming to explore and validate optimization solutions for training and inference efficiency in long-context scenarios. This document will demonstrate the primary validation steps for the model, including supported features, feature configuration, environment preparation, single-node and multi-node deployment, as well as accuracy and performance evaluation.
 
 **Example 2: Version Information and Adaptation Status Description**
 
 - **Official releases**: This document is validated and written based on **vLLM-Ascend v0.13.0**. The current model (XXX) is fully supported in this version and can run stably on **v0.13.0 and later versions**. For access to the latest features (e.g., PD separation, MTP, etc.), it is recommended to use the latest release candidate or official release.
 
-- **Experimental releases (0day/POC)**: The Kimi K3 support in vLLM-Ascend 0.26.0rc is an initial experimental release. It is intended solely for evaluation and validation following the fixed deployment configuration outlined in this guide. Supported scenarios, performance, and configuration interfaces are subject to change in subsequent releases; please do not interpret this guide as a production support commitment.
+- **Experimental releases (0day/POC)**: The Kimi-K3 support in vLLM-Ascend v0.26.0rc is an initial experimental release. It is intended solely for evaluation and validation following the fixed deployment configuration outlined in this guide. Supported scenarios, performance, and configuration interfaces are subject to change in subsequent releases; please do not interpret this guide as a production support commitment.
 
 ## 2 Supported Features
 
@@ -67,15 +67,15 @@ Please refer to the [Feature Guide](../user_guide/feature_guide/index.md) for fe
 **Content Writing Requirements:**
 
 - Describe the hardware resources and model files required for deployment.
-- Weight download links from both `Hugging Face` and `ModelScope` must be provided.
+- Weight download links from both *Hugging Face* and *ModelScope* must be provided.
 - Path description: After providing the download link, a path description example must be included, clearly reminding users to note the actual storage path and explaining that this path will be used in subsequent deployment commands.
 
 **Example:**
 
 |  Weight Version | Hardware Requirements | Download Links |
 |-----------------|-----------------------|----------------|
-| `DeepSeek-V3.2-Exp-W8A8` |  1 Atlas 800 A3 (64GB × 16) node or 2 Atlas 800 A2 (64GB × 8) nodes | [ModelScope](https://www.modelscope.cn/models/vllm-ascend/DeepSeek-V3.2-Exp-W8A8) \| [Hugging Face](https://huggingface.co/deepseek-ai/DeepSeek-V3.2) |
-| `DeepSeek-V3.2-W8A8` | 1 Atlas 800 A3 (64GB × 16) node or 2 Atlas 800 A2 (64GB × 8) nodes | [ModelScope](https://www.modelscope.cn/models/vllm-ascend/DeepSeek-V3.2-W8A8/) \| [Hugging Face](https://huggingface.co/deepseek-ai/DeepSeek-V3.2) |
+| `DeepSeek-V3.2-Exp-W8A8` |  1 Atlas 800I A3 (64GB × 16) node or 2 Atlas 800I A2 (64GB × 8) nodes | [ModelScope](https://www.modelscope.cn/models/vllm-ascend/DeepSeek-V3.2-Exp-W8A8) \| [Hugging Face](https://huggingface.co/deepseek-ai/DeepSeek-V3.2) |
+| `DeepSeek-V3.2-W8A8` | 1 Atlas 800I A3 (64GB × 16) node or 2 Atlas 800I A2 (64GB × 8) nodes | [ModelScope](https://www.modelscope.cn/models/vllm-ascend/DeepSeek-V3.2-W8A8/) \| [Hugging Face](https://huggingface.co/deepseek-ai/DeepSeek-V3.2) |
 
 >**Path description:** Please download the model weights to a directory of your choice and record this path. For example: `/root/.cache/modelscope/hub/models/vllm-ascend/DeepSeek-V3.2-W8A8`. In subsequent deployment commands, the placeholder `<YOUR_MODEL_PATH>` will be used; please replace it with the path you have recorded here.
 
@@ -91,12 +91,12 @@ If multi-node deployment is required, please follow the [Verify Multi-node Commu
 
 - Provide specific installation steps and commands (parameters should be explained with meaning, value range, units, etc.).
 - **Version Number Writing Specification:** Prefer using placeholders (values are centrally configured). If a fixed value is used and it differs from the documented validation version, a comment MUST be added stating: "Please replace with your actual version."
-- Provide verification commands and expected status: guide users to check the installation result by executing commands (e.g., docker ps), specifying success criteria such as status codes or output characteristics,**and provide a complete example of the echo output**.
-- If the model supports only a single hardware series (e.g., Atlas 300I DUO only), explicitly state this at the beginning of the installation section. If multiple hardware series are supported(e.g., A3/A2 series), use tabbed syntax to present them separately, with newer models listed first. For syntax differences between MkDocs and Sphinx frameworks, refer to [Syntax Supplement](template-supplement.md#3-tabs).
+- Provide verification commands and expected status: guide users to check the installation result by executing commands (e.g., docker ps), specifying success criteria such as status codes or output characteristics, **and provide a complete example of the echo output**.
+- If the model supports only a single hardware series (e.g., Atlas 300I Duo only), explicitly state this at the beginning of the installation section. If multiple hardware series are supported(e.g., A3/A2 series), use tabbed syntax to present them separately, with newer models listed first. For syntax differences between MkDocs and Sphinx frameworks, refer to [Syntax Supplement](template-supplement.md#4-tabs).
 
 ### 4.1 Docker Image Installation
 
-**Example: (For MkDocs + Material tab syntax (`=== "label"`) and Sphinx + MyST-Parser tab syntax (`::::{tab-item}`), please refer to the [Syntax Supplement](template-supplement.md#3-tabs).)**
+**Example: (For MkDocs + Material tab syntax (`=== "label"`) and Sphinx + MyST-Parser tab syntax (`::::{tab-item}`), please refer to the [Syntax Supplement](template-supplement.md#4-tabs).)**
 
 === "A3 series"
 
@@ -123,7 +123,7 @@ If multi-node deployment is required, please follow the [Verify Multi-node Commu
 - Provide troubleshooting guidance below the startup commands. If the issue is already covered in the public FAQ, a direct link to it may be used.
 - **Model path specification**: In deployment commands, the model path must use the variable placeholder `<YOUR_MODEL_PATH>`, with a comment reminding users to replace this placeholder with the path recorded in Section 3.1.
 - The configuration script for the **Commercial Model** shall be strictly aligned with the optimal performance configuration validated for the specific version release scenario. The use of generic default startup scripts that have not undergone performance tuning and verification is prohibited.
-- If the model supports only a single hardware series (e.g., Atlas 300I DUO only), explicitly state this at the beginning of the installation section. If multiple hardware series are supported(e.g., A3/A2 series), use tabbed syntax to present them separately, with newer models listed first. For syntax differences between MkDocs and Sphinx frameworks, refer to [Syntax Supplement](template-supplement.md#3-tabs).
+- If the model supports only a single hardware series (e.g., Atlas 300I Duo only), explicitly state this at the beginning of the installation section. If multiple hardware series are supported(e.g., A3/A2 series), use tabbed syntax to present them separately, with newer models listed first. For syntax differences between MkDocs and Sphinx frameworks, refer to [Syntax Supplement](template-supplement.md#4-tabs).
 - Provide the output example when the startup is successful.
 
 ### 5.1 Single-Node Online Deployment
@@ -156,7 +156,7 @@ INFO:     Application startup complete.
 
 Common Issues Tip: If you encounter XXX issues, please refer to the [Public FAQs](../faqs.md) for troubleshooting.
 
-### 5.2  Multi-Node Online Deployment
+### 5.2 Multi-Node Online Deployment
 
 **Content Writing Requirements:**
 
@@ -239,7 +239,7 @@ lm_eval \
 
 **Content Writing Requirements:**
 
-Provide recommended configurations for three typical scenarios (long context, low latency, high throughput). Clearly state that the configurations are not globally optimal and guide users to perform tuning based on their actual circumstances.**For the detailed configuration tables in the examples below, present only the columns applicable to your actual use case.**
+Provide recommended configurations for three typical scenarios (long context, low latency, high throughput). Clearly state that the configurations are not globally optimal and guide users to perform tuning based on their actual circumstances. **For the detailed configuration tables in the examples below, present only the columns applicable to your actual use case.**
 
 **Example:**
 

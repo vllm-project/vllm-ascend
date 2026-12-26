@@ -4,6 +4,7 @@
 """Physical-K profiling, native confidence snapshots and verification budgets on CPU."""
 
 from contextlib import nullcontext
+from inspect import signature
 from types import MethodType
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
@@ -62,6 +63,9 @@ def make_manager(width=7):
             prefill_len=NS(np=np.zeros(2)),
             device="cpu-fixture",
         ),
+        _early_exit=None,
+        _undrafted=None,
+        kv_cost_ms_per_token=0.0,
         _stale_idx=0,
         _stale_confidences=[Buffer(width), Buffer(width)],
         _copy_events=[Mock(), Mock()],
@@ -69,7 +73,7 @@ def make_manager(width=7):
         _pending_resets=[[], []],
         _confidence_probs=torch.ones((2, width)),
         cost_tables=(np.ones(3), np.ones(128)),
-        batches_to_profile=lambda sizes: [{"num_tokens": 2, "context_len": 1024}],
+        batches_to_profile=lambda sizes: [{"num_tokens": 2, "num_reqs": 2, "context_len": 1024}],
         set_initial_cost_curves=lambda samples: None,
     )
     manager.get_num_tokens = MethodType(native_av.AdaptiveVerificationManager.get_num_tokens, manager)
@@ -95,7 +99,11 @@ def record(manager, width):
 
 
 def get(manager, width, request="r"):
-    manager.get_num_tokens({request: width + 1}, {request: list(range(width))})
+    if "slots" in signature(native_av.AdaptiveVerificationManager.get_num_tokens).parameters:
+        slot = manager.req_states.req_id_to_index[request]
+        manager.get_num_tokens(np.array([width + 1]), np.array([width]), np.array([slot]))
+    else:
+        manager.get_num_tokens({request: width + 1}, {request: list(range(width))})
     return manager._physical_k_recommendation
 
 
@@ -130,7 +138,7 @@ def test_profile_uses_captured_graph_timings():
     cases = list(manager.batches_to_profile([2]))
     assert cases[0]["profile_physical_k"] == 4
     samples = [
-        NS(num_reqs=case["num_tokens"], physical_k=case["profile_physical_k"], drafter_ms=10.0, full_cudagraph=True)
+        NS(num_reqs=case["num_reqs"], physical_k=case["profile_physical_k"], drafter_ms=10.0, full_cudagraph=True)
         for case in cases
     ]
     next(sample for sample in samples if sample.physical_k == 3 and sample.num_reqs == 1).drafter_ms = 6000

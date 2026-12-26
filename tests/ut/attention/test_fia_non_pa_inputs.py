@@ -24,7 +24,7 @@ def _make_impl(impl_cls=AscendAttentionBackendImpl):
     impl.head_size = 4
     impl.scale = 0.5
     impl.attn_type = AttentionType.DECODER
-    impl.use_bnsd_kv_cache = False
+    impl.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(kv_cache_layout="LBNHC"))
     impl.key_cache = None
     impl.value_cache = None
     impl.sliding_window = None
@@ -95,7 +95,7 @@ def test_non_pa_params_preserve_current_kv_inputs(contiguous, cross_attention):
 )
 def test_pa_params_preserve_cache_storage_and_stride(use_bnsd, state):
     impl = _make_impl()
-    impl.use_bnsd_kv_cache = use_bnsd
+    impl.vllm_config.cache_config.kv_cache_layout = "LBHNC" if use_bnsd else "LBNHC"
     shape = (2, 2, 1, 3, 4) if use_bnsd else (2, 2, 3, 1, 4)
     backing = torch.arange(48, dtype=torch.float32).view(shape)
     impl.key_cache, impl.value_cache = backing[:, 0], backing[:, 1]
@@ -177,10 +177,12 @@ def test_non_causal_fia_mask_params(window, expected_mode, expected_tokens):
         builder_cls.assert_called_once()
 
 
+@pytest.mark.parametrize("window", [None, 2048])
 @pytest.mark.parametrize("v2", [False, True])
 @pytest.mark.parametrize("use_pa", [False, True])
-def test_graph_workspace_and_task_preserve_fia_layout_contract(v2, use_pa):
+def test_graph_workspace_and_task_preserve_fia_layout_contract(v2, use_pa, window):
     impl = _make_impl()
+    impl.sliding_window = window
     metadata = _make_metadata(AscendAttentionState.DecodeOnly if use_pa else AscendAttentionState.PrefillNoCache)
     query = torch.zeros(3, 2, 4)
     key, value = _strided_kv(), _strided_kv()
@@ -211,6 +213,7 @@ def test_graph_workspace_and_task_preserve_fia_layout_contract(v2, use_pa):
     expected_key = impl.key_cache.view(2, 3, 4) if use_pa else key
     expected_value = impl.value_cache.view(2, 3, 4) if use_pa else value
     for kwargs in (workspace_kwargs, task_kwargs):
+        assert kwargs["pre_tokens"] == (2047 if window else attn_module.SWA_INT_MAX)
         assert kwargs["block_table"] is (metadata.block_tables if use_pa else None)
         for name, original in (("key", expected_key), ("value", expected_value)):
             assert kwargs[name].is_contiguous() == (not use_pa)
@@ -231,6 +234,95 @@ def test_graph_workspace_and_task_preserve_fia_layout_contract(v2, use_pa):
         assert runtime_kwargs["value"] is task_kwargs["value"]
     assert result is output
     assert num_tokens == 3
+
+
+@pytest.fixture(params=["BLHNC", "LBNHC"])
+def c8_paged_cache(request, monkeypatch):
+    config = SimpleNamespace(cache_config=SimpleNamespace(kv_cache_layout=request.param, block_size=256))
+    monkeypatch.setattr(attn_module, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(attn_module.envs_vllm, "VLLM_KV_CACHE_LAYOUT", request.param)
+    shape = attn_module.AscendAttentionBackend.get_kv_cache_shape(4, 128, 8, 128, "int8")
+    impl = _make_impl(AscendC8AttentionBackendImpl)
+    impl.vllm_config = config
+    impl.enable_c8_quant = True
+    impl.num_heads = impl.num_kv_heads = 8
+    impl.head_size = 128
+    # NZ storage is identical for both outer shapes. Mark each physical page
+    # so a gather across the 128-token boundary also checks the page order.
+    impl.key_cache, impl.value_cache = torch.empty(shape, dtype=torch.int8).unbind()
+    for i in range(4):
+        impl.key_cache[i].fill_(i)
+        impl.value_cache[i].fill_(-i)
+    layer = SimpleNamespace(_c8_k_scale=2, _c8_v_scale=3, _c8_k_aq_scale_nz_bnsd=1, _c8_v_aq_scale_nz_bnsd=1)
+    return impl, layer
+
+
+def test_c8_paged_write_uses_cache_geometry(c8_paged_cache):
+    impl, _ = c8_paged_cache
+    impl.kv_sharing_target_layer_name = None
+    impl.vllm_config.cache_config.block_size = 256
+    metadata = _make_metadata()
+    metadata.slot_mapping = torch.arange(3)
+    query = torch.zeros(3, 8, 128)
+    key = value = torch.zeros_like(query, dtype=torch.int8)
+    with (
+        patch.object(attn_module.torch_npu, "npu_scatter_pa_kv_cache", create=True) as scatter,
+        patch.object(attn_module, "notify_kv_cache_written"),
+    ):
+        impl._reshape_and_cache(
+            query, key, value, (impl.key_cache, impl.value_cache), metadata, torch.empty_like(query)
+        )
+    for name in ("key_cache", "value_cache"):
+        assert scatter.call_args.kwargs[name].shape == (4, 8, 4, 128, 32)
+
+
+@pytest.mark.parametrize("capture", [False, True])
+def test_c8_paged_decode_uses_token_dimension(c8_paged_cache, capture):
+    impl, layer = c8_paged_cache
+    metadata = _make_metadata(AscendAttentionState.DecodeOnly)
+    metadata.actual_seq_lengths_q = [1]
+    metadata.num_actual_tokens = 1
+    query = torch.zeros(1, 8, 128)
+    output = torch.empty_like(query)
+    with (
+        patch.object(attn_module, "_EXTRA_CTX", SimpleNamespace(is_draft_model=False)),
+        patch.object(attn_module.torch_npu, "npu_fused_infer_attention_score", create=True) as fia,
+        patch.object(attn_module, "get_capture_resource"),
+        patch.object(attn_module, "register_task") as register,
+    ):
+        if capture:
+            impl.full_graph_fia(query, None, None, metadata, output, layer)
+            params = register.call_args.args[1]
+            key, value = params["key"], params["value"]
+        else:
+            fia.return_value = (query.unsqueeze(2), None)
+            impl._forward_c8_decode(query, metadata, output, layer)
+            params = fia.call_args.kwargs
+            key, value = fia.call_args.args[1:3]
+    assert params["block_size"] == 128
+    assert key.shape == value.shape == (4, 8, 4, 128, 32)
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_c8_paged_prefill_gathers_across_blocks(c8_paged_cache, chunked):
+    impl, layer = c8_paged_cache
+    metadata = _make_metadata(AscendAttentionState.ChunkedPrefill if chunked else AscendAttentionState.PrefillCacheHit)
+    metadata.num_decodes = metadata.num_decode_tokens = int(chunked)
+    metadata.seq_lens_list = [3, 129] if chunked else [129]
+    metadata.actual_seq_lengths_q = [1, 3] if chunked else [3]
+    metadata.block_tables = torch.tensor([[0, 0], [2, 1]] if chunked else [[2, 1]], dtype=torch.int32)
+    query = torch.zeros(3, 8, 128)
+    with patch.object(attn_module.torch_npu, "npu_fused_infer_attention_score", create=True) as fia:
+        fia.side_effect = lambda query, *args, **kwargs: (query, None)
+        forward = impl._forward_c8_chunked_prefill if chunked else impl._forward_c8_fused_infer_attention
+        forward(query, None, None, metadata, torch.empty_like(query), layer)
+    assert len(fia.call_args_list) == 1 + int(chunked)
+    assert all(call.kwargs["block_size"] == 128 for call in fia.call_args_list)
+    for name, scale in (("key", 2), ("value", -3)):
+        dense = fia.call_args.kwargs[name]
+        assert dense.shape == (129, 8, 128)
+        assert torch.all(dense[:128] == 2 * scale)
+        assert torch.all(dense[128] == scale)
 
 
 @pytest.mark.parametrize("continuing_prefill", [False, True])

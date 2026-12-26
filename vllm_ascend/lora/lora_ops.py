@@ -19,6 +19,10 @@ from typing import Any
 
 import torch
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.triton_utils import HAS_TRITON
+from vllm.utils.torch_utils import direct_register_custom_op, eager_bypass_custom_op
+
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 
 try:
     import triton  # type: ignore[import-untyped]
@@ -331,8 +335,20 @@ if _HAS_TRITON:
 
 
 def _lora_is_capturing() -> bool:
+    if is_forward_context_available():
+        try:
+            if bool(getattr(get_forward_context(), "capturing", False)):
+                return True
+        except RuntimeError:
+            pass
+        try:
+            if bool(getattr(_EXTRA_CTX, "capturing", False)):
+                return True
+        except (AssertionError, AttributeError, RuntimeError):
+            pass
     try:
-        return is_forward_context_available() and bool(get_forward_context().capturing)
+        npu = getattr(torch, "npu", None)
+        return bool(npu is not None and npu.is_current_stream_capturing())
     except (AttributeError, RuntimeError):
         return False
 
@@ -463,8 +479,7 @@ _LORA_WRAPPERS: weakref.WeakValueDictionary[int, Any] = weakref.WeakValueDiction
 _LORA_WRAPPER_IDS = itertools.count()
 
 
-@torch.library.custom_op("_vllm_ascend_lora::lora_linear", mutates_args={"y"})
-def lora_linear(
+def _lora_linear_impl(
     wrapper_id: int,
     y: torch.Tensor,
     x: torch.Tensor,
@@ -482,12 +497,33 @@ def lora_linear(
             f"LoRA Punica wrapper id {wrapper_id} is no longer registered "
             "(the PunicaWrapperNPU instance may have been garbage-collected)."
         )
+    if getattr(wrapper, "no_lora", False):
+        return
     packed = len(lora_a_stacked) == 1 or (packed_lora_a is not None and packed_lora_b is not None)
-    use_kernel = not wrapper._single_lora_slot or not packed
+    # The direct expand kernels require hidden_in (rank) <= hidden_out (slice
+    # size). Tensor parallelism can shard an output below max_lora_rank, so
+    # fall back to the matmul path when the shape is unsupported and the mask
+    # that path needs is available.
+    rank = lora_b_stacked[0].size(-1)
+    kernel_shape_supported = all(size >= rank for size in output_slices)
+    matmul_available = wrapper._single_lora_mask is not None
+    use_kernel = (not wrapper._single_lora_slot or not packed) and (kernel_shape_supported or not matmul_available)
+    # The single-slot path multiplies without casting and adds the packed
+    # delta to the entire output. Use sliced projections for padded outputs.
+    if getattr(wrapper, "_use_triton_lora", False):
+        use_kernel = not (
+            HAS_TRITON
+            and wrapper._single_lora_slot
+            and packed
+            and kernel_shape_supported
+            and x.dtype == lora_a_stacked[0].dtype == lora_b_stacked[0].dtype == y.dtype
+            and y.size(-1) == sum(output_slices)
+            and add_inputs
+        )
     if use_kernel:
-        wrapper._lora_linear_kernel(y, x, lora_a_stacked, lora_b_stacked, scale, output_slices)
+        wrapper._lora_linear_kernel(y, x, lora_a_stacked, lora_b_stacked, scale, output_slices, add_inputs)
     else:
-        if _try_lora_linear_triton(
+        if wrapper._single_lora_slot and _try_lora_linear_triton(
             wrapper,
             y,
             x,
@@ -512,7 +548,6 @@ def lora_linear(
         )
 
 
-@lora_linear.register_fake
 def _lora_linear_fake(
     wrapper_id,
     y,
@@ -526,3 +561,17 @@ def _lora_linear_fake(
     add_inputs,
 ) -> None:
     pass
+
+
+# Retain the graph boundary and the mutation schema. In eager inference vLLM
+# can invoke the Python implementation without a dispatcher round trip.
+_LORA_LIB = torch.library.Library("_vllm_ascend_lora", "FRAGMENT")
+direct_register_custom_op(
+    op_name="lora_linear",
+    op_func=_lora_linear_impl,
+    mutates_args=["y"],
+    fake_impl=_lora_linear_fake,
+    target_lib=_LORA_LIB,
+    dispatch_key="PrivateUse1",
+)
+lora_linear = eager_bypass_custom_op("lora_linear", _lora_linear_impl, target_lib=_LORA_LIB)

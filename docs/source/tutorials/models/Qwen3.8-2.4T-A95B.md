@@ -69,6 +69,8 @@ communication environment according to
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 Select an image based on your machine type and start the Docker image on your
 node. Refer to [using a prebuilt image](../../getting_started/installation.md#installation-prebuilt-image).
 
@@ -180,6 +182,8 @@ Before starting the service:
 
         # Ensure the model path matches the directory recorded during download
         vllm serve $MODEL_PATH \
+            --enable-auto-tool-choice \
+            --tool-call-parser qwen3_coder \
             --host 0.0.0.0 \
             --port $PORT \
             --served-model-name qwen3.8 \
@@ -235,6 +239,8 @@ Before starting the service:
 
         # Ensure the model path matches the directory recorded during download
         vllm serve $MODEL_PATH \
+            --enable-auto-tool-choice \
+            --tool-call-parser qwen3_coder \
             --headless \
             --host 0.0.0.0 \
             --port $PORT \
@@ -279,6 +285,7 @@ Before starting the service:
     | `--data-parallel-size-local 1` | Runs one DP rank on the current node. |
     | `--data-parallel-start-rank` | Selects the global DP rank of a worker node. |
     | `--enable-expert-parallel` | Enables expert parallelism for the MoE layers. |
+    | `--enable-auto-tool-choice` and `--tool-call-parser qwen3_coder` | Enables automatic tool selection and parses Qwen tool calls into OpenAI-compatible `tool_calls` responses. |
     | `--max-model-len 131072` | Sets the maximum combined input and output length. |
     | `--quantization ascend` | Enables Ascend W8A8 quantization. |
     | `--safetensors-load-strategy lazy` | Avoids prefetching the complete 2.33 TiB checkpoint from NFS. |
@@ -344,6 +351,8 @@ Before starting the service:
 
         # Ensure the model path matches the directory recorded during download
         vllm serve $MODEL_PATH \
+            --enable-auto-tool-choice \
+            --tool-call-parser qwen3_coder \
             --host 0.0.0.0 \
             --port $PORT \
             --served-model-name qwen3.8 \
@@ -408,6 +417,8 @@ Before starting the service:
 
         # Ensure the model path matches the directory recorded during download
         vllm serve $MODEL_PATH \
+            --enable-auto-tool-choice \
+            --tool-call-parser qwen3_coder \
             --headless \
             --host 0.0.0.0 \
             --port $PORT \
@@ -452,6 +463,7 @@ Before starting the service:
     | `--data-parallel-size-local 1` | Runs one DP rank on the current node. |
     | `--data-parallel-start-rank` | Selects the global DP rank of a worker node. |
     | `--enable-expert-parallel` | Enables expert parallelism for the MoE layers. |
+    | `--enable-auto-tool-choice` and `--tool-call-parser qwen3_coder` | Enables automatic tool selection and parses Qwen tool calls into OpenAI-compatible `tool_calls` responses. |
     | `--max-model-len 262144` | Sets the maximum combined input and output length. |
     | `--quantization ascend` | Enables Ascend W4A8 quantization for the validated checkpoint. |
     | `--safetensors-load-strategy lazy` | Avoids prefetching the complete checkpoint from NFS. |
@@ -685,3 +697,7 @@ No. Keep `enable_thinking=true`. The response starts with reasoning in a
 Select TP, PP, DP, and EP together according to model compatibility, weight
 memory, KV-cache capacity, and communication performance. Validate the
 complete topology on the target cluster.
+
+### Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

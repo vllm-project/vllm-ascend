@@ -22,6 +22,8 @@ import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation, as_quantized_activation
+from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8DynamicTokenSym
 from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -114,18 +116,25 @@ class AscendW8A8DynamicLinearMethod(AscendLinearScheme):
     def apply(
         self,
         layer: torch.nn.Module,
-        x: torch.Tensor | PreparedLinearInput,
+        x: torch.Tensor | PreparedLinearInput | QuantizedActivation,
         bias: torch.Tensor | None = None,
         tp_rank: int | None = 0,
     ) -> torch.Tensor:
+        qa = as_quantized_activation(x, self.input_quant_key())
+
         if isinstance(x, PreparedLinearInput):
             quantized_x = x.quantized
             assert x.scale is not None
             pertoken_scale = x.scale
             output_dtype = x.output_dtype
+        elif qa is not None:
+            quantized_x = qa.data
+            pertoken_scale = qa.scale
+            output_dtype = qa.orig_dtype
         else:
             quantized_x, pertoken_scale = torch_npu.npu_dynamic_quant(x, dst_type=self.act_quant_type)
             output_dtype = x.dtype
+
         need_unsqz = False
         if pertoken_scale.dim() == 2:
             need_unsqz = True
@@ -142,6 +151,11 @@ class AscendW8A8DynamicLinearMethod(AscendLinearScheme):
         if need_unsqz:
             output = output.unsqueeze(dim=1)
         return output
+
+    def input_quant_key(self):
+        if self.act_quant_type is torch.int8:
+            return kInt8DynamicTokenSym
+        return None
 
     def process_weights_after_loading(self, layer):
         layer.weight.data = layer.weight.data.transpose(0, 1).contiguous()
@@ -336,14 +350,8 @@ class AscendW8A8DynamicFusedMoEMethod(AscendMoEScheme):
             layer.cann_mega_moe_fused_w2_scale_list = list(
                 layer.fused_w2_scale.view(layer.w2_weight.shape[0], -1).data.unbind(dim=0)
             )
-            # MegaMoe reads the fused int64 scale lists above exclusively for
-            # activations whose fused MC2 path supports the scale layout.
-            # swigluoai_uninterleave still uses the standard GMM path, which
-            # reads the fp32 scale copy during forward.
-            activation = getattr(layer, "activation", "silu")
-            activation = getattr(activation, "value", activation)
-            if activation != "swigluoai_uninterleave":
-                del layer.w13_weight_scale_fp32
+            # MegaMoe reads the fused int64 scale lists above; the non-fused
+            # prefill path still reads w13_weight_scale_fp32 during forward.
 
     def _get_mlp_weights(self, layer: torch.nn.Module) -> tuple:
         """Return (w1, w1_scale, w2, w2_scale) in the standard MLP layout."""

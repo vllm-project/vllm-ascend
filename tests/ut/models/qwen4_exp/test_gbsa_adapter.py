@@ -1,39 +1,145 @@
 from __future__ import annotations
 
-import ast
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import torch
 
 from tests.ut.models.qwen4_exp.test_gbsa_preparation import load_cpu_preparation
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+from vllm_ascend.models.qwen4_exp import gbsa
+from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend
+from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
 
-def _load_cache_views():
-    import math
+@pytest.fixture
+def gbsa_ops(monkeypatch):
+    metadata = Mock(return_value=torch.empty(0))
+    attention = Mock(
+        side_effect=lambda query, *a, **kw: (torch.zeros_like(query, dtype=torch.bfloat16), torch.empty(0))
+    )
+    monkeypatch.setattr(gbsa, "prepare_qsa_gbsa_inputs", load_cpu_preparation())
+    monkeypatch.setattr(gbsa, "generic_block_sparse_attention_metadata", metadata)
+    monkeypatch.setattr(gbsa, "generic_block_sparse_attention", attention)
+    return metadata, attention
 
-    source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/cache_config.py"
-    module = ast.parse(source.read_text())
-    names = {"make_slab_view", "make_qsa_kernel_page_cache"}
-    module.body = [node for node in module.body if isinstance(node, ast.FunctionDef) and node.name in names]
-    namespace = {
-        "torch": torch,
-        "prepare_qsa_gbsa_inputs": load_cpu_preparation(),
-        "math": math,
-        "get_dtype_size": lambda dtype: torch.empty((), dtype=dtype).element_size(),
-    }
-    exec(compile(module, str(source), "exec"), namespace)
-    return namespace
+
+def _make_qsa_kernel_page_cache(
+    backing: torch.Tensor,
+    *,
+    dtype: torch.dtype,
+    num_blocks: int,
+    manager_block_size: int,
+    kernel_block_size: int,
+    num_kv_heads: int,
+    head_size: int,
+    head_size_v: int,
+    storage_offset: int,
+    block_stride: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build interleaved [K, V] kernel-page views via production AscendQSABackend helpers."""
+    spec = FullAttentionSpec(
+        block_size=manager_block_size,
+        num_kv_heads=num_kv_heads,
+        head_size=head_size,
+        head_size_v=head_size_v,
+        dtype=dtype,
+    )
+    shapes, dtypes = AscendQSABackend.get_runtime_shapes_and_dtypes(
+        spec,
+        num_blocks,
+        kernel_block_size=kernel_block_size,
+    )
+    kernel_pages = manager_block_size // kernel_block_size
+    assert block_stride % kernel_pages == 0
+    raw = backing[storage_offset : storage_offset + num_blocks * block_stride]
+    key, value = create_cache_component_views(raw, shapes, dtypes, block_stride // kernel_pages)
+    return key, value
+
+
+@pytest.mark.parametrize(("heads", "hnd"), [(1, False), (1, True), (2, False), (2, True)])
+def test_mxfp8_operator_attributes(gbsa_ops, heads, hnd):
+    query = torch.empty(1, 12, 256, dtype=torch.float8_e4m3fn)
+    axes = (heads, 128) if hnd else (128, heads)
+    groups = (heads, 2) if hnd else (2, heads)
+    keys = torch.empty(2, *axes, 256, dtype=query.dtype)
+    scale = torch.float8_e8m0fnu
+    gbsa.qsa_gbsa_attention(
+        query,
+        keys,
+        keys,
+        torch.tensor([[0, -1, -1, -1]], dtype=torch.int32),
+        torch.tensor([[0, 1]], dtype=torch.int32),
+        torch.tensor([0], dtype=torch.int32),
+        torch.tensor([3], dtype=torch.int32),
+        torch.tensor([4], dtype=torch.int32),
+        torch.empty_like(query, dtype=torch.bfloat16),
+        q_scale=torch.empty(1, 12, 4, 2, dtype=scale),
+        k_scale=torch.empty(2, *axes, 4, 2, dtype=scale),
+        v_scale=torch.empty(2, *groups, 256, 2, dtype=scale),
+    )
+    for op in gbsa_ops:
+        op.assert_called_once()
+        assert op.call_args.kwargs["layout_kv"] == ("PA_BNBD" if hnd else "PA_BBND")
+        assert op.call_args.kwargs["quant_mode"] == 6
+        assert op.call_args.kwargs["mask_mode"] == 1
+
+
+@pytest.mark.parametrize("hnd", [False, True])
+def test_mxfp8_accepts_non_contiguous_aligned_scales_and_rejects_unaligned(gbsa_ops, hnd):
+    query = torch.empty(1, 12, 256, dtype=torch.float8_e4m3fn)
+    axes = (1, 128) if hnd else (128, 1)
+    groups = (1, 2) if hnd else (2, 1)
+    scale = torch.float8_e8m0fnu
+    stride_ok = 67584  # 132 * 512 bytes (MXFP8 block-packed kernel page stride)
+    backing = torch.empty(2 * stride_ok, dtype=torch.uint8)
+    keys = backing.view(torch.float8_e4m3fn).as_strided((2, *axes, 256), (stride_ok, 256, 256, 1))
+    k_scale = backing.view(scale).as_strided((2, *axes, 4, 2), (stride_ok, 8, 8, 2, 1), storage_offset=65536)
+    v_scale = backing.view(scale).as_strided((2, *groups, 256, 2), (stride_ok, 512, 512, 2, 1), storage_offset=66560)
+    assert not k_scale.is_contiguous() and not v_scale.is_contiguous()
+    gbsa.qsa_gbsa_attention(
+        query,
+        keys,
+        keys,
+        torch.tensor([[0, -1, -1, -1]], dtype=torch.int32),
+        torch.tensor([[0, 1]], dtype=torch.int32),
+        torch.tensor([0], dtype=torch.int32),
+        torch.tensor([3], dtype=torch.int32),
+        torch.tensor([4], dtype=torch.int32),
+        torch.empty_like(query, dtype=torch.bfloat16),
+        q_scale=torch.empty(1, 12, 4, 2, dtype=scale),
+        k_scale=k_scale,
+        v_scale=v_scale,
+    )
+    gbsa_ops[0].assert_called_once()
+
+    # CANN GBSA requires vDequantScale stride(0) aligned to 512 bytes (EZ0028).
+    stride_bad = 65792  # +256B unaligned
+    bad_backing = torch.empty(2 * stride_bad, dtype=torch.uint8)
+    bad_v_scale = bad_backing.view(scale).as_strided((2, *groups, 256, 2), (stride_bad, 512, 512, 2, 1))
+    with pytest.raises(ValueError, match="512 bytes"):
+        gbsa.qsa_gbsa_attention(
+            query,
+            keys,
+            keys,
+            torch.tensor([[0, -1, -1, -1]], dtype=torch.int32),
+            torch.tensor([[0, 1]], dtype=torch.int32),
+            torch.tensor([0], dtype=torch.int32),
+            torch.tensor([3], dtype=torch.int32),
+            torch.tensor([4], dtype=torch.int32),
+            torch.empty_like(query, dtype=torch.bfloat16),
+            q_scale=torch.empty(1, 12, 4, 2, dtype=scale),
+            k_scale=k_scale,
+            v_scale=bad_v_scale,
+        )
 
 
 @pytest.mark.parametrize("group_ids", [(0, 1), (31, 32), (95, 96)])
 @pytest.mark.parametrize("storage_page_size", [128, 384, 768])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("tail_tokens", range(4))
-def test_qsa_gbsa_uses_kernel_paged_cache(dtype, tail_tokens, storage_page_size, group_ids):
-    source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/gbsa.py"
-    module = ast.parse(source.read_text())
-    module.body = [node for node in module.body if not isinstance(node, (ast.Import, ast.ImportFrom))]
+def test_qsa_gbsa_uses_kernel_paged_cache(gbsa_ops, dtype, tail_tokens, storage_page_size, group_ids):
     calls = []
 
     def metadata(indices, counts, query_heads, kv_heads, head_dim, block_shape, **kwargs):
@@ -63,13 +169,8 @@ def test_qsa_gbsa_uses_kernel_paged_cache(dtype, tail_tokens, storage_page_size,
             results.append(torch.einsum("hs,shd->hd", probabilities, selected_values))
         return torch.stack(results).to(query.dtype), torch.empty(0)
 
-    namespace = {
-        "torch": torch,
-        "prepare_qsa_gbsa_inputs": load_cpu_preparation(),
-        "generic_block_sparse_attention_metadata": metadata,
-        "generic_block_sparse_attention": attention,
-    }
-    exec(compile(module, str(source), "exec"), namespace)
+    gbsa_ops[0].side_effect = metadata
+    gbsa_ops[1].side_effect = attention
 
     torch.manual_seed(42 + tail_tokens)
     query = torch.randn(1, 4, 128, dtype=dtype)
@@ -91,7 +192,7 @@ def test_qsa_gbsa_uses_kernel_paged_cache(dtype, tail_tokens, storage_page_size,
     page_bytes = 128 * 2 * 128 * dtype_size
     block_stride = subpages
     backing = torch.zeros(3 * block_stride * 2 * page_bytes, dtype=torch.int8)
-    input_keys, input_values = _load_cache_views()["make_qsa_kernel_page_cache"](
+    input_keys, input_values = _make_qsa_kernel_page_cache(
         backing,
         dtype=dtype,
         num_blocks=3,
@@ -110,7 +211,7 @@ def test_qsa_gbsa_uses_kernel_paged_cache(dtype, tail_tokens, storage_page_size,
             input_values[page].copy_(values[manager, subpage * 128 : (subpage + 1) * 128])
     input_table = block_table
 
-    result = namespace["qsa_gbsa_attention"](
+    result = gbsa.qsa_gbsa_attention(
         query,
         input_keys,
         input_values,
@@ -139,42 +240,14 @@ def test_qsa_gbsa_uses_kernel_paged_cache(dtype, tail_tokens, storage_page_size,
     torch.testing.assert_close(calls[0][2], expected.flatten(1).to(torch.int32))
 
 
-def test_qsa_gbsa_reuses_step_zero_mtp_tail():
-    source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/gbsa.py"
-    module = ast.parse(source.read_text())
-    module.body = [node for node in module.body if not isinstance(node, (ast.Import, ast.ImportFrom))]
-    calls = []
-
-    def metadata(indices, counts, query_heads, kv_heads, head_dim, block_shape, **kwargs):
-        calls.append((indices.clone(), counts.clone(), kwargs["seqused_kv"].clone()))
-        return torch.empty(0)
-
-    def attention(query, keys, values, indices, counts, block_shape, **kwargs):
-        return torch.zeros_like(query), torch.empty(0)
-
-    namespace = {
-        "torch": torch,
-        "prepare_qsa_gbsa_inputs": load_cpu_preparation(),
-        "generic_block_sparse_attention_metadata": metadata,
-        "generic_block_sparse_attention": attention,
-    }
-    exec(compile(module, str(source), "exec"), namespace)
-
+def test_qsa_gbsa_reuses_step_zero_mtp_tail(gbsa_ops):
     query = torch.randn(4, 4, 128, dtype=torch.bfloat16)
     keys = torch.randn(2, 128, 2, 128, dtype=torch.bfloat16)
     values = torch.randn_like(keys)
-    compact_indices = torch.tensor(
-        [
-            [24, 25, 100, 101, -1],
-            [24, 25, 100, 101, -1],
-            [24, 25, 100, 101, -1],
-            [24, 25, 100, 101, -1],
-        ],
-        dtype=torch.int32,
-    )
+    compact_indices = torch.tensor([[24, 25, 100, 101, -1]] * 4, dtype=torch.int32)
     output = torch.empty_like(query)
 
-    namespace["qsa_gbsa_attention"](
+    gbsa.qsa_gbsa_attention(
         query,
         keys,
         values,
@@ -186,39 +259,16 @@ def test_qsa_gbsa_reuses_step_zero_mtp_tail():
         output,
     )
 
-    indices, counts, visible_lengths = calls[0]
+    call = gbsa_ops[0].call_args
+    indices, counts = call.args[:2]
+    visible_lengths = call.kwargs["seqused_kv"]
     assert visible_lengths.tolist() == [102, 102, 102, 102]
     assert counts[0].tolist() == [1, 1, 1, 1]
-    assert indices[0, :, :2].tolist() == [
-        [24, 25],
-        [24, 25],
-        [24, 25],
-        [24, 25],
-    ]
+    assert indices[0, :, :2].tolist() == [[24, 25]] * 4
 
 
 @pytest.mark.parametrize("tail", range(4))
-def test_qsa_gbsa_preserves_all_512_groups_with_implicit_tail(tail):
-    source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/gbsa.py"
-    module = ast.parse(source.read_text())
-    module.body = [node for node in module.body if not isinstance(node, (ast.Import, ast.ImportFrom))]
-    calls = []
-
-    def metadata(indices, counts, query_heads, kv_heads, head_dim, block_shape, **kwargs):
-        calls.append((indices.clone(), counts.clone(), kwargs["seqused_kv"].clone()))
-        return torch.empty(0)
-
-    def attention(query, keys, values, indices, counts, block_shape, **kwargs):
-        return torch.zeros_like(query), torch.empty(0)
-
-    namespace = {
-        "torch": torch,
-        "prepare_qsa_gbsa_inputs": load_cpu_preparation(),
-        "generic_block_sparse_attention_metadata": metadata,
-        "generic_block_sparse_attention": attention,
-    }
-    exec(compile(module, str(source), "exec"), namespace)
-
+def test_qsa_gbsa_preserves_all_512_groups_with_implicit_tail(gbsa_ops, tail):
     tail_indices = torch.arange(2048, 2048 + tail, dtype=torch.int32)
     compact_indices = torch.cat(
         (
@@ -231,7 +281,7 @@ def test_qsa_gbsa_preserves_all_512_groups_with_implicit_tail(tail):
     keys = torch.randn(17, 128, 2, 128, dtype=torch.bfloat16)
     values = torch.randn_like(keys)
 
-    namespace["qsa_gbsa_attention"](
+    gbsa.qsa_gbsa_attention(
         query,
         keys,
         values,
@@ -243,7 +293,9 @@ def test_qsa_gbsa_preserves_all_512_groups_with_implicit_tail(tail):
         torch.empty_like(query),
     )
 
-    indices, counts, visible_lengths = calls[0]
+    call = gbsa_ops[0].call_args
+    indices, counts = call.args[:2]
+    visible_lengths = call.kwargs["seqused_kv"]
     assert indices.shape == (2, 1, 512)
     assert visible_lengths.tolist() == [2048 + tail]
     assert counts[:, 0].tolist() == [512, 512]
@@ -265,13 +317,12 @@ def test_gbsa_uses_cann_transformer_op_api_without_bundled_sources():
 @pytest.mark.parametrize("manager_block_size", [128, 384, 896])
 @pytest.mark.parametrize("head_size", [64, 128])
 def test_kernel_page_views_preserve_packed_addresses(manager_block_size, head_size):
-    namespace = _load_cache_views()
     kernel_size, heads, num_blocks = 128, 1, 3
     page_bytes = kernel_size * heads * head_size * 2
     manager_bytes = manager_block_size * heads * head_size * 2
     block_stride = 2 * manager_bytes
     backing = torch.zeros(num_blocks * block_stride + 32, dtype=torch.int8)
-    cache = namespace["make_qsa_kernel_page_cache"](
+    cache = _make_qsa_kernel_page_cache(
         backing,
         dtype=torch.float16,
         num_blocks=num_blocks,
@@ -339,7 +390,7 @@ def test_whole_page_kernel_pairs_reuse_mrv2_ids(num_kv_heads):
     page_bytes = kernel_size * num_kv_heads * head_size * 2
     manager_bytes = 7 * 2 * page_bytes
     backing = torch.zeros(num_blocks * manager_bytes, dtype=torch.int8)
-    keys, values = _load_cache_views()["make_qsa_kernel_page_cache"](
+    keys, values = _make_qsa_kernel_page_cache(
         backing,
         dtype=torch.bfloat16,
         num_blocks=num_blocks,
@@ -374,18 +425,8 @@ def test_whole_page_kernel_pairs_reuse_mrv2_ids(num_kv_heads):
         assert keys[page, token].data_ptr() - backing.data_ptr() == expected
 
 
-def test_qsa_gbsa_validates_packed_query_boundaries_and_max_len():
-    source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/gbsa.py"
-    module = ast.parse(source.read_text())
-    module.body = [node for node in module.body if not isinstance(node, (ast.Import, ast.ImportFrom))]
-    namespace = {
-        "torch": torch,
-        "prepare_qsa_gbsa_inputs": load_cpu_preparation(),
-        "generic_block_sparse_attention_metadata": lambda *args, **kwargs: torch.empty(0),
-        "generic_block_sparse_attention": lambda query, *args, **kwargs: (torch.zeros_like(query), torch.empty(0)),
-    }
-    exec(compile(module, str(source), "exec"), namespace)
-    fn = namespace["qsa_gbsa_attention"]
+def test_qsa_gbsa_validates_packed_query_boundaries_and_max_len(gbsa_ops):
+    fn = gbsa.qsa_gbsa_attention
     query = torch.randn(3, 4, 128, dtype=torch.bfloat16)
     keys = torch.randn(2, 128, 2, 128, dtype=torch.bfloat16)
     indices = torch.tensor([[0, -1, -1, -1, -1]] * 3, dtype=torch.int32)
@@ -411,15 +452,6 @@ def test_qsa_gbsa_validates_packed_query_boundaries_and_max_len():
     # Seven live requests replay an eight-row single-token draft graph.
     offsets = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7, 7], dtype=torch.int64)
     lengths = torch.tensor([1] * 7 + [0], dtype=torch.int32)
-    seen = []
-
-    def check_geometry(*args, **kwargs):
-        torch.testing.assert_close(kwargs["cu_seqlens_q"], torch.arange(9))
-        torch.testing.assert_close(kwargs["seqused_kv"], lengths)
-        seen.append(True)
-        return torch.empty(0)
-
-    namespace["generic_block_sparse_attention_metadata"] = check_geometry
     query = torch.zeros(8, 4, 128, dtype=torch.bfloat16)
     fn(
         query,
@@ -434,4 +466,47 @@ def test_qsa_gbsa_validates_packed_query_boundaries_and_max_len():
         query_start_loc=offsets,
         max_query_len=1,
     )
-    assert seen == [True]
+    metadata, _ = gbsa_ops
+    metadata.assert_called_once()
+    torch.testing.assert_close(metadata.call_args.kwargs["cu_seqlens_q"], torch.arange(9))
+    torch.testing.assert_close(metadata.call_args.kwargs["seqused_kv"], lengths)
+
+
+def test_mxfp8_packed_query_length_dispatch(gbsa_ops, monkeypatch):
+    # Execute the preparation kernel via the CPU interpreter. Observe which buffer reaches GBSA.
+    prepare = Mock(wraps=gbsa.prepare_qsa_gbsa_inputs)
+    monkeypatch.setattr(gbsa, "prepare_qsa_gbsa_inputs", prepare)
+    keys = torch.empty(2, 128, 1, 256, dtype=torch.float8_e4m3fn)
+    scale = torch.float8_e8m0fnu
+
+    def run(offsets, rows, supplied=None):
+        query = torch.empty(rows, 12, 256, dtype=keys.dtype)
+        gbsa.qsa_gbsa_attention(
+            query,
+            keys,
+            keys,
+            torch.full((rows, 5), -1, dtype=torch.int32),
+            torch.tensor([[0], [1]], dtype=torch.int32),
+            torch.zeros(rows, dtype=torch.int32),
+            torch.arange(rows, dtype=torch.int32),
+            torch.tensor([1, 0], dtype=torch.int32),
+            torch.empty_like(query, dtype=torch.bfloat16),
+            query_start_loc=offsets,
+            max_query_len=2,
+            used_q=supplied,
+            q_scale=torch.empty(rows, 12, 4, 2, dtype=scale),
+            k_scale=torch.empty(2, 128, 1, 4, 2, dtype=scale),
+            v_scale=torch.empty(2, 2, 1, 256, 2, dtype=scale),
+        )
+        return prepare.call_args.kwargs.get("used_q_out"), gbsa_ops[1].call_args.kwargs["seqused_q"]
+
+    offsets = torch.tensor([0, 2, 2])
+    written, used = run(offsets, 2)
+    assert written is used and used.tolist() == [1, 0]
+    supplied = torch.tensor([0, 0], dtype=torch.int32)
+    written, used = run(offsets, 2, supplied)
+    assert written is None and used is supplied
+    # No writer for the second request, or offsets incompatible with contiguous loads.
+    for boundaries, rows in [(torch.tensor([0, 1, 1]), 1), (torch.tensor([0, 9, 2, 9, 2])[::2], 2)]:
+        written, used = run(boundaries, rows)
+        assert written is None and used.tolist() == [1, 0]

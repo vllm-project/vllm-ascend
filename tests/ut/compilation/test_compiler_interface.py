@@ -1,4 +1,4 @@
-"""Tests for static kernel sym_range selection in _configure_backend."""
+"""Tests for Ascend compiler configuration and graph caching."""
 
 import sys
 from types import ModuleType, SimpleNamespace
@@ -29,7 +29,7 @@ except ImportError:
         "npugraph_ex._acl_concrete_graph.static_kernel"
     )
 
-from vllm_ascend.compilation.compiler_interface import _configure_backend  # noqa: E402
+from vllm_ascend.compilation.compiler_interface import _configure_backend, npugraph_ex_compile  # noqa: E402
 
 for _name in _installed_stub_names:
     # Drop the temporary stubs again so importlib.util.find_spec() keeps
@@ -125,4 +125,38 @@ def test_super_kernel_options_enabled():
     options = _run_configure_backend(CUDAGraphMode.PIECEWISE, [16], enable_super_kernel=True)
 
     assert options["super_kernel_optimize"] is True
-    assert options["super_kernel_optimize_options"] == {"dcci_after_kernel_end": [".*"]}
+
+
+@pytest.mark.parametrize("cache_dir", ["cache", None])
+def test_patch_restored_after_compile_failure(monkeypatch, cache_dir):
+    class Compiler:
+        _get_compiled_gm = MagicMock()
+
+    original = Compiler._get_compiled_gm
+
+    def fail_compile(graph, example_inputs):
+        assert Compiler._get_compiled_gm is not original
+        raise RuntimeError("compile failed")
+
+    nge = MagicMock()
+    nge.npu_fx_compiler = SimpleNamespace(_NpuFxCompiler=Compiler)
+    nge.get_npu_backend.return_value = fail_compile
+    monkeypatch.setitem(sys.modules, "npugraph_ex", nge)
+    monkeypatch.setitem(sys.modules, "npugraph_ex.npu_fx_compiler", nge.npu_fx_compiler)
+    monkeypatch.setitem(sys.modules, "npugraph_ex.configs.compiler_config", MagicMock())
+    monkeypatch.setattr("torch.npu", MagicMock(), raising=False)
+    monkeypatch.setattr("vllm_ascend.compilation.compiler_interface.graph_returns_tuple", lambda graph: True)
+
+    with pytest.raises(RuntimeError, match="compile failed"):
+        npugraph_ex_compile(
+            graph=MagicMock(),
+            example_inputs=[],
+            compiler_config={},
+            vllm_config=MagicMock(),
+            ascend_compilation_config=SimpleNamespace(enable_static_kernel=False),
+            compile_range=MagicMock(),
+            key="backbone",
+            cache_dir=cache_dir,
+        )
+
+    assert Compiler._get_compiled_gm is original

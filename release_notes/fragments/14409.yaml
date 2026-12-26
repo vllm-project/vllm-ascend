@@ -1,0 +1,8 @@
+pr: 14409
+entries:
+  - category: feature
+    text: >-
+      DSpark and DFlash on model runner V2 can adjust the number of draft tokens
+      using measured hardware costs and acceptance feedback. To opt in, enable
+      adaptive verification and set `dynamic_spec_config.physical_k` to `{}`
+      with the matching `dynamic_spec_config.method` in `--additional-config`.

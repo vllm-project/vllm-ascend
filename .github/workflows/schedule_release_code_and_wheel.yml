@@ -23,6 +23,7 @@ on:
       - 'v*'
   workflow_dispatch:
     inputs:
+      # Keep the options list in sync with the validate-tag job's allowlist.
       tag:
         description: 'Docker tag for build results'
         default: main
@@ -30,6 +31,7 @@ on:
         type: choice
         options:
           - main
+          - v0.35.0rc1
           - v0.34.0rc1
           - v0.32.0rc1
           - v0.26.0rc1
@@ -43,9 +45,37 @@ permissions:
   contents: read
 
 jobs:
+  validate-tag:
+    # The workflow_dispatch API does not enforce `choice` input options, so
+    # the tag input is checked here before any job checks it out or uploads
+    # with it: only the tags listed in the workflow_dispatch options (plus
+    # main, for the image-tag flow) may be built. Push events skip this job
+    # (they carry the pushed tag ref instead), and the build jobs run on
+    # either success or skip. Keep the allowlist below in sync with the
+    # workflow_dispatch options above.
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: linux-cpu-1
+    permissions:
+      contents: read
+    steps:
+      - name: Check the tag input against the allowed list
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          case "${TAG}" in
+            main|v0.35.0rc1|v0.34.0rc1|v0.32.0rc1|v0.26.0rc1|v0.23.0|v0.23.0rc1|v0.22.1rc1|v0.21.0rc1|v0.20.2rc1)
+              echo "tag '${TAG}' is allowed";;
+            "")
+              echo "::error::tag input is required on workflow_dispatch"; exit 1;;
+            *)
+              echo "::error::tag '${TAG}' is not in the allowed workflow_dispatch options"; exit 1;;
+          esac
+
   build_and_release_code:
+    needs: [validate-tag]
+    if: ${{ !cancelled() && (needs.validate-tag.result == 'success' || needs.validate-tag.result == 'skipped') }}
     name: release code
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     strategy:
       matrix:
         python-version: ["3.12"]
@@ -54,12 +84,14 @@ jobs:
         if: ${{ github.event_name != 'workflow_dispatch' }}
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           submodules: recursive
 
       - name: checkout vllm-ascend ${{ inputs.tag }}
         if: ${{ github.event_name == 'workflow_dispatch' }}
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           submodules: recursive
           ref: ${{ inputs.tag }}
 
@@ -95,6 +127,8 @@ jobs:
           python3 -m twine upload dist/* -u __token__ -p ${{ secrets.PYPI_TOKEN }}
 
   build_and_release_wheel:
+    needs: [validate-tag]
+    if: ${{ !cancelled() && (needs.validate-tag.result == 'success' || needs.validate-tag.result == 'skipped') }}
     name: build and release wheel
     strategy:
       matrix:
@@ -107,17 +141,19 @@ jobs:
         if: ${{ github.event_name != 'workflow_dispatch' }}
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           submodules: recursive
 
       - name: checkout vllm-ascend ${{ inputs.tag }}
         if: ${{ github.event_name == 'workflow_dispatch' }}
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           submodules: recursive
           ref: ${{ inputs.tag }}
 
       - name: Free up disk space
-        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
+        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
         with:
           tool-cache: true
           docker-images: false
@@ -195,6 +231,8 @@ jobs:
 
 
   build_and_release_wheel_a3:
+    needs: [validate-tag]
+    if: ${{ !cancelled() && (needs.validate-tag.result == 'success' || needs.validate-tag.result == 'skipped') }}
     name: build and release wheel (A3)
     strategy:
       matrix:
@@ -207,17 +245,19 @@ jobs:
         if: ${{ github.event_name != 'workflow_dispatch' }}
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           submodules: recursive
 
       - name: checkout vllm-ascend ${{ inputs.tag }}
         if: ${{ github.event_name == 'workflow_dispatch' }}
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           submodules: recursive
           ref: ${{ inputs.tag }}
 
       - name: Free up disk space
-        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
+        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
         with:
           tool-cache: true
           docker-images: false
@@ -289,6 +329,8 @@ jobs:
 
 
   build_and_release_wheel_310p:
+    needs: [validate-tag]
+    if: ${{ !cancelled() && (needs.validate-tag.result == 'success' || needs.validate-tag.result == 'skipped') }}
     name: build and release wheel (310P)
     strategy:
       matrix:
@@ -301,17 +343,19 @@ jobs:
         if: ${{ github.event_name != 'workflow_dispatch' }}
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           submodules: recursive
 
       - name: checkout vllm-ascend ${{ inputs.tag }}
         if: ${{ github.event_name == 'workflow_dispatch' }}
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           submodules: recursive
           ref: ${{ inputs.tag }}
 
       - name: Free up disk space
-        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
+        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
         with:
           tool-cache: true
           docker-images: false
@@ -383,6 +427,8 @@ jobs:
 
 
   build_and_release_wheel_a5:
+    needs: [validate-tag]
+    if: ${{ !cancelled() && (needs.validate-tag.result == 'success' || needs.validate-tag.result == 'skipped') }}
     name: build and release wheel (A5)
     strategy:
       matrix:
@@ -395,17 +441,19 @@ jobs:
         if: ${{ github.event_name != 'workflow_dispatch' }}
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           submodules: recursive
 
       - name: checkout vllm-ascend ${{ inputs.tag }}
         if: ${{ github.event_name == 'workflow_dispatch' }}
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           submodules: recursive
           ref: ${{ inputs.tag }}
 
       - name: Free up disk space
-        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
+        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
         with:
           tool-cache: true
           docker-images: false
@@ -470,17 +518,12 @@ jobs:
           echo "Staged plain wheels for platform ${PLATFORM}:"
           ls "dist/platforms/${PLATFORM}/"
 
-      - name: Verify A5 wheel contents
-        if: >-
-          matrix.os == 'ubuntu-24.04-arm' && matrix.python-version == '3.12' &&
-          hashFiles('cmake/deepgemm/build.cmake') != ''
-        run: python3 -I -S tools/deepgemm/verify_install.py --wheel dist/platforms/950/*.whl
-
       - name: Archive wheel
         uses: actions/upload-artifact@v7
         with:
           name: vllm-ascend-a5-${{ matrix.os }}-py${{ matrix.python-version }}-wheel
           path: dist/
+
 
   generate_and_upload_variant_index:
     name: generate and upload variant index

@@ -16,7 +16,6 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
 )
 from vllm_ascend.core.kv_cache_compat import create_legacy_cache_groups as create_kv_cache_group_specs
-from vllm_ascend.utils import vllm_version_is
 
 _KIMI_K3_TARGET_LAYER_PREFIX = "language_model.model.layers."
 _KIMI_K3_DRAFT_LAYER_PREFIX = "model.layers."
@@ -78,8 +77,6 @@ def _get_kimi_k3_dspark_mixed_kv_cache_groups(
     """
 
     def is_full_attention(name, spec):
-        if vllm_version_is("0.34.0"):
-            return isinstance(spec, FullAttentionSpec)
         if layer_configs is None:
             return isinstance(spec, (FullAttentionSpec, MLAAttentionSpec))
         from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager

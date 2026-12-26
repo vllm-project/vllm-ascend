@@ -1,0 +1,49 @@
+# Preemption outcomes on the Ascend scheduler paths that the framework's
+# base-class counter cannot see: the request went back to P for recomputation,
+# the request was aborted under fine-grained TP, or the request was paused by
+# the DyntraLB load balancer.
+#
+# The three outcomes are three entries of one series, and the reason is the
+# label of the entry, so the configuration states the mapping between the
+# outcome and its label.
+#
+# The entries use the framework's own phase_all_handler: it counts one per call
+# for a counter without an expression and evaluates the label expression
+# against the return value of the hooked function, so it stays on the plain
+# wrap path. The framework's default handler cannot be used here - an entry
+# with a label asks it for the locals of the hooked function, and the
+# framework captures those by injecting bytecode into the function. The
+# injection inserts its exit hook before RETURN_VALUE, and Python 3.12 - the
+# version of the deployment images - emits RETURN_CONST instead, so the exit
+# hook is never inserted and the sample is never recorded.
+#
+# The ordinary preemption is not listed: the framework counts it on
+# Scheduler._preempt_request, and the Ascend scheduler families have no
+# single choke point for it, so counting it here would double count.
+
+- symbol: vllm_ascend.core.recompute_scheduler:RecomputeScheduler._finish_recomputed_request
+  handler: ms_service_metric.provider_handlers:phase_all_handler
+  metrics:
+    - name: scheduler:ascend_preempt_outcome_total
+      type: counter
+      labels:
+        - name: reason
+          expr: "'recompute'"
+
+- symbol: vllm_ascend.core.recompute_scheduler:RecomputeScheduler._abort_request_for_fine_grained_tp
+  handler: ms_service_metric.provider_handlers:phase_all_handler
+  metrics:
+    - name: scheduler:ascend_preempt_outcome_total
+      type: counter
+      labels:
+        - name: reason
+          expr: "'aborted'"
+
+- symbol: vllm_ascend.core.dyntra_lb_scheduler:DyntraLBPolicyMixin._lb_pause_request
+  handler: ms_service_metric.provider_handlers:phase_all_handler
+  metrics:
+    - name: scheduler:ascend_preempt_outcome_total
+      type: counter
+      labels:
+        - name: reason
+          expr: "'lb_pause'"

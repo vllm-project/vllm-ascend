@@ -8,15 +8,18 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 from vllm.config.compilation import CUDAGraphMode
-from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec
 from vllm.v1.worker.mamba_utils import MambaSpecDecodeGPUContext
 from vllm.v1.worker.utils import AttentionGroup
 
 from tests.ut.ops.test_gdn_attn_builder import _make_vllm_config
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend, AscendGDNHostMetadataBackend
+from vllm_ascend.ops.kimi_kda import KimiKDAHostMetadataBackend
 from vllm_ascend.ops.triton.mamba.cached_decode import materialize_cached_gdn_decode
 from vllm_ascend.ops.triton.mamba.graph_state import GDNGraphStateUpdater
-from vllm_ascend.utils import adapt_patch, vllm_version_is
+from vllm_ascend.utils import adapt_patch
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
 
 
@@ -116,13 +119,18 @@ def test_aligned_state_indices_aclgraph_replay(num_groups, max_reqs, num_reqs, s
 
 
 @pytest.mark.parametrize(
-    ("backend", "mode"), [(AscendGDNAttentionBackend, "none"), (AscendGDNHostMetadataBackend, "align")]
+    ("backend", "mode"),
+    [
+        (AscendGDNAttentionBackend, "none"),
+        (AscendGDNHostMetadataBackend, "align"),
+        (KimiKDAHostMetadataBackend, "none"),
+        (KimiKDAHostMetadataBackend, "align"),
+    ],
 )
 def test_gdn_shared_metadata_aclgraph_reads_updated_group_states(backend, mode):
     torch.npu.set_device(0)
     graph_reqs, width = 4, 4
-    legacy_spec_fields = {"num_speculative_blocks": 3} if vllm_version_is("0.34.0") else {}
-    spec = MambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,), **legacy_spec_fields)
+    spec = MambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,))
     config = _make_vllm_config(
         max_model_len=1024,
         max_num_batched_tokens=1024,
@@ -131,7 +139,14 @@ def test_gdn_shared_metadata_aclgraph_reads_updated_group_states(backend, mode):
         mamba_cache_mode=mode,
         cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
     )
-    config.model_config.hf_text_config = SimpleNamespace(model_type="qwen3_5", linear_attn_config={"num_heads": 8})
+    is_kda = backend is KimiKDAHostMetadataBackend
+    config.model_config.hf_text_config = SimpleNamespace(
+        model_type="kimi_k31" if is_kda else "qwen3_5", linear_attn_config={"num_heads": 8}
+    )
+    if is_kda:
+        config.compilation_config.static_forward_context = {
+            f"layer{i}": SimpleNamespace(use_contiguous_conv_indices=True) for i in range(24)
+        }
     builders = [backend.get_builder_cls()(spec, [f"layer{i}"], config, torch.device("npu")) for i in range(24)]
     table = torch.arange(graph_reqs * (width + 2), dtype=torch.int32, device="npu").view(graph_reqs, width + 2)
     group_tables = [table + i * 1000 for i in range(24)]
@@ -141,9 +156,15 @@ def test_gdn_shared_metadata_aclgraph_reads_updated_group_states(backend, mode):
         for i, builder in enumerate(builders)
     ]
     # The test supplies the per-group tables directly instead of gathering them from a live runner.
-    state = SimpleNamespace(vllm_config=config, max_model_len=1024, mamba_prefix_caching=False)
+    state = SimpleNamespace(
+        vllm_config=config,
+        max_model_len=1024,
+        mamba_prefix_caching=False,
+        with_idle_dp_attn_metadata=lambda metadata: metadata,
+    )
     slot_mappings = torch.empty((len(groups), graph_reqs * width), dtype=torch.int64, device="npu")
-    kv_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)] * len(groups))
+    kv_groups = [KVCacheGroup.from_layers({f"layer{i}": MambaManager.layer_config(spec)}) for i in range(len(groups))]
+    kv_config = KVCacheConfig(1, [], kv_groups)
 
     def prepare(count, step):
         query = np.minimum(np.arange(graph_reqs + 1, dtype=np.int32), count) * width
@@ -156,6 +177,7 @@ def test_gdn_shared_metadata_aclgraph_reads_updated_group_states(backend, mode):
             num_tokens_after_padding=graph_reqs * width,
             is_prefilling_np=np.zeros(count, dtype=bool),
             prefill_runs_as_decode_np=None,
+            mamba_prefill_checkpoints=None,
             idx_mapping=torch.arange(count, device="npu"),
             num_draft_tokens_per_req=np.full(count, width - 1, dtype=np.int32),
             num_scheduled_tokens=np.diff(query),
@@ -184,6 +206,7 @@ def test_gdn_shared_metadata_aclgraph_reads_updated_group_states(backend, mode):
     stream = torch.npu.Stream()
     graph = torch.npu.NPUGraph()
     state_outputs = torch.empty((24, graph_reqs, width), dtype=torch.int32, device="npu")
+    conv_outputs = torch.empty_like(state_outputs[:, :, 0]) if is_kda else None
     accepted_output = torch.empty(graph_reqs, dtype=torch.int32, device="npu")
     query_output = torch.empty(graph_reqs + 1, dtype=torch.int32, device="npu")
     mask_output = torch.empty(graph_reqs, dtype=torch.bool, device="npu")
@@ -197,6 +220,8 @@ def test_gdn_shared_metadata_aclgraph_reads_updated_group_states(backend, mode):
         def consume():
             for i, metadata in enumerate(captured):
                 state_outputs[i].copy_(metadata.spec_state_indices_tensor)
+                if conv_outputs is not None:
+                    conv_outputs[i].copy_(metadata.spec_decode_metadata.spec_causal_conv1d.cache_indices)
             accepted_output.copy_(captured[0].num_accepted_tokens)
             query_output.copy_(captured[0].spec_query_start_loc)
             mask_output.copy_(captured[0].spec_sequence_masks)
@@ -207,29 +232,36 @@ def test_gdn_shared_metadata_aclgraph_reads_updated_group_states(backend, mode):
         with torch.npu.graph(graph, stream=stream):
             consume()
         snapshots = []
-        # Repeat layouts while refreshing accepted offsets and group-local IDs.
-        for step, count in enumerate([1, 1, 3, 3, 2, 2], start=2):
+        # Repeat layouts, deactivate the speculative branch, then resume it.
+        reorder_step = 5
+        for step, count in enumerate([1, 1, 3, 3, 0, 2, 2], start=2):
             for bt in group_tables:
                 bt.add_(100)
-            if step == 5:
-                # Replace the source allocations while graph destinations stay
-                # stable. Pointer-table caching must bind the new tables.
-                group_tables[:] = [bt.clone() for bt in group_tables]
+            if step == reorder_step:
+                # Reorder requests and replace the source allocations in the same step.
+                group_tables[:] = [bt.flip(0) for bt in group_tables]
             # A layout cache must restore graph inputs, not assume the last
             # execution left their contents intact.
             builders[0].spec_query_start_loc.fill_(-1)
             builders[0].spec_sequence_masks.fill_(False)
             builders[0].spec_actual_seq_lengths.fill_(-1)
             current = prepare(count, step)
-            for before, after in zip(captured, current):
-                assert before.spec_state_indices_tensor.data_ptr() == after.spec_state_indices_tensor.data_ptr()
-                assert before.num_accepted_tokens.data_ptr() == after.num_accepted_tokens.data_ptr()
+            if count:
+                for before, after in zip(captured, current):
+                    assert before.spec_state_indices_tensor.data_ptr() == after.spec_state_indices_tensor.data_ptr()
+                    assert before.num_accepted_tokens.data_ptr() == after.num_accepted_tokens.data_ptr()
+                    if is_kda:
+                        indices = after.spec_decode_metadata.spec_causal_conv1d.cache_indices
+                        assert indices.ndim == 1 and indices.is_contiguous()
+                        captured_indices = before.spec_decode_metadata.spec_causal_conv1d.cache_indices
+                        assert indices.data_ptr() == captured_indices.data_ptr()
             graph.replay()
             snapshots.append(
                 (
                     count,
                     step,
                     state_outputs.clone(),
+                    conv_outputs.clone() if conv_outputs is not None else None,
                     accepted_output.clone(),
                     query_output.clone(),
                     mask_output.clone(),
@@ -237,12 +269,17 @@ def test_gdn_shared_metadata_aclgraph_reads_updated_group_states(backend, mode):
                 )
             )
     torch.npu.synchronize()
-    for count, step, states, accepted, query, masks, lengths in snapshots:
+    for count, step, states, conv, accepted, query, masks, lengths in snapshots:
         col = 1 if mode == "align" else 0  # seq_len=32 and block_size=16
         expected = torch.stack([table.cpu()[:, col : col + width] + i * 1000 + (step - 1) * 100 for i in range(24)])
-        expected[:, count:].zero_()
+        if step >= reorder_step:
+            expected = expected.flip(1)
+        expected[:, count:].fill_(NULL_BLOCK_ID if count else PAD_SLOT_ID)
         torch.testing.assert_close(states.cpu(), expected, rtol=0, atol=0)
-        assert accepted.cpu().tolist() == [(step - 1) % width + 1] * count + [1] * (graph_reqs - count)
+        if conv is not None:
+            torch.testing.assert_close(conv.cpu(), expected[:, :, 0], rtol=0, atol=0)
+        padded_accepted = 1 if count else 0
+        assert accepted.cpu().tolist() == [(step - 1) % width + 1] * count + [padded_accepted] * (graph_reqs - count)
         assert query.cpu().tolist() == [min(i, count) * width for i in range(graph_reqs + 1)]
         assert masks.cpu().tolist() == [True] * count + [False] * (graph_reqs - count)
         assert lengths.cpu().tolist() == [0] + [width] * count + [0] * (graph_reqs - count)

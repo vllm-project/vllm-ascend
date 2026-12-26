@@ -10,7 +10,7 @@ import struct
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
@@ -21,19 +21,130 @@ import torch
 import zmq
 from vllm import envs
 from vllm.logger import logger
+from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import make_zmq_socket
 
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     RegisterRegions,
     tensor_storage_key,
 )
-from vllm_ascend.utils import get_kv_cache_tensor_layers
+from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheSpec
 
 
 KV_CACHE_BUFFER_ALIGNMENT = 2 * 1024 * 1024
+# Count remote DP engine identities, not their individual ranks or layers.
+REMOTE_ENGINE_CACHE_MAX_SIZE = 16000
+
+
+def align_swa_blocks(
+    local_blocks: list[int] | tuple[int, ...],
+    remote_blocks: list[int] | tuple[int, ...],
+    local_origin: int,
+    remote_origin: int,
+    local_page_size: int,
+    remote_page_size: int,
+    local_scale: int,
+    remote_scale: int,
+    start_token: int,
+    end_token: int,
+) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint64]]:
+    """Map the shared sliding-window interval to physical blocks on both workers."""
+    block_size, remainder = divmod(local_page_size, local_scale)
+    if remainder or remote_page_size != remote_scale * block_size:
+        raise ValueError("Mooncake SWA requires the same P/D kernel block size")
+    first = max(local_origin * local_scale, remote_origin * remote_scale, start_token // block_size)
+    stop = min(
+        (local_origin + len(local_blocks)) * local_scale,
+        (remote_origin + len(remote_blocks)) * remote_scale,
+        cdiv(end_token, block_size),
+    )
+    count = max(0, stop - first) if start_token < end_token else 0
+
+    def expand(blocks, origin, scale):
+        page, offset = divmod(first, scale)
+        begin = page - origin
+        pages = np.asarray(blocks[begin : begin + cdiv(offset + count, scale)], dtype=np.uint64)
+        return (pages[:, None] * scale + np.arange(scale, dtype=np.uint64)).ravel()[offset : offset + count]
+
+    local = expand(local_blocks, local_origin, local_scale)
+    remote = expand(remote_blocks, remote_origin, remote_scale)
+    # All offsets of logical page zero are padding.
+    resident = (local >= local_scale) & (remote >= remote_scale)
+    return local[resident], remote[resident]
+
+
+def truncate_request_for_prefill(request, *, hash_block_size: int | None = None, lookahead: int = 0) -> None:
+    """Leave the last prompt token to D, before P performs prefix lookup.
+
+    Shared by direct-transfer and pool-backed PD. Callers decide whether the
+    cache contract requires truncation and retain any original prompt identity.
+    """
+    params = request.kv_transfer_params
+    if params is None or params.get("_p_side_truncated") or request.num_prompt_tokens <= 1:
+        return
+    if request.prompt_token_ids is not None:
+        request.prompt_token_ids.pop()
+    elif request.prompt_embeds is not None:
+        request.prompt_embeds = request.prompt_embeds[:-1]
+    else:
+        return
+    request._all_token_ids.pop()
+    request.num_prompt_tokens -= 1
+    request.max_tokens = 1
+    if hash_block_size is None:
+        request.block_hashes.clear()
+        request.update_block_hashes()
+    elif callable(truncate_hashes := getattr(request, "truncate_block_hashes", None)):
+        truncate_hashes(hash_block_size, lookahead)
+    else:
+        from vllm_ascend.distributed.kv_transfer.utils.utils import truncate_block_hashes_fallback
+
+        truncate_block_hashes_fallback(request, hash_block_size, lookahead)
+    params["_p_side_truncated"] = True
+
+
+def get_global_kv_cache_groups(kv_cache_config: "KVCacheConfig") -> Sequence["KVCacheGroup"]:
+    """Return unprojected KV cache groups across vLLM v0.35.0 and main."""
+    if not vllm_version_is("0.35.0"):
+        global_groups = getattr(kv_cache_config, "global_kv_cache_groups", ())
+        if isinstance(global_groups, (tuple, list)) and global_groups:
+            return global_groups
+    return kv_cache_config.kv_cache_groups
+
+
+def get_group_distinct_specs(group: "KVCacheGroup") -> tuple["KVCacheSpec", ...]:
+    """Return the deduplicated physical specs of a KV cache group."""
+    if vllm_version_is("0.35.0"):
+        return group.distinct_specs
+    return tuple(dict.fromkeys(group.kv_cache_specs.values()))
+
+
+def get_spec_dcp_size(spec: "KVCacheSpec", ordinary_dcp_size: int, *, is_circular: bool) -> int:
+    """Resolve per-layer sequence sharding without changing the scheduler spec.
+
+    Ordinary DCP and Indexer CP are mutually exclusive today; the latter's
+    TP width applies only to the sharded Index K layers, not the connector.
+    """
+    if is_circular:
+        return 1
+    if isinstance(spec, AscendSFAIndexerCacheSpec):
+        # Replicated indexer pages already contain all sequence pieces.
+        if spec.sfa_dcp_replicated_indexer_size > 1:
+            return 1
+        if spec.indexer_cp_size > 1:
+            return spec.indexer_cp_size
+    return ordinary_dcp_size if spec.dcp_sharded else 1
+
+
+def get_spec_dcp_rank(spec: "KVCacheSpec", ordinary_dcp_rank: int, tp_rank: int) -> int:
+    """Indexer CP owns historical pages by TP rank; other layers use DCP."""
+    if isinstance(spec, AscendSFAIndexerCacheSpec) and spec.indexer_cp_size > 1:
+        return tp_rank
+    return ordinary_dcp_rank
 
 
 class MooncakeMetaserverClient:
@@ -345,6 +456,40 @@ def group_concurrent_contiguous(
     return src_groups, dst_groups
 
 
+def coalesce_adjacent_page_components(
+    components: Sequence[tuple[int, int, int, int, int]],
+) -> list[tuple[int, int, int, int, int]]:
+    """Merge byte-adjacent same-page components into one transfer span.
+
+    Each tuple is ``(local_addr, remote_addr, local_stride, remote_stride,
+    transfer_len)`` for a whole-block component transfer. Adjacent components
+    whose per-peer block strides match across components and have zero gap
+    between them on both peers are combined into one contiguous span without
+    crossing either peer's page stride.
+    """
+    merged: list[tuple[int, int, int, int, int]] = []
+    for local_addr, remote_addr, local_stride, remote_stride, transfer_len in components:
+        if transfer_len <= 0:
+            merged.append((local_addr, remote_addr, local_stride, remote_stride, transfer_len))
+            continue
+        if merged:
+            prev_local, prev_remote, prev_lstride, prev_rstride, prev_len = merged[-1]
+            combined_len = prev_len + transfer_len
+            if (
+                prev_len > 0
+                and prev_lstride == local_stride
+                and prev_rstride == remote_stride
+                and local_addr == prev_local + prev_len
+                and remote_addr == prev_remote + prev_len
+                and combined_len <= local_stride
+                and combined_len <= remote_stride
+            ):
+                merged[-1] = (prev_local, prev_remote, prev_lstride, prev_rstride, combined_len)
+                continue
+        merged.append((local_addr, remote_addr, local_stride, remote_stride, transfer_len))
+    return merged
+
+
 def split_if_not_byte_contiguous(
     src_groups: list[list[int]],
     dst_groups: list[list[int]],
@@ -417,11 +562,15 @@ def ensure_zmq_recv(
 
 
 __all__ = [
+    "REMOTE_ENGINE_CACHE_MAX_SIZE",
     "SizedDict",
     "as_kv_cache_tensors",
+    "coalesce_adjacent_page_components",
     "collect_configured_register_regions",
     "ensure_zmq_recv",
     "ensure_zmq_send",
+    "get_global_kv_cache_groups",
+    "get_group_distinct_specs",
     "group_concurrent_contiguous",
     "split_if_not_byte_contiguous",
     "string_to_int64_hash",

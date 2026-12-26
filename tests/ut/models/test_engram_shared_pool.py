@@ -11,6 +11,7 @@ import threading
 import types
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from typing import Any
 
 import pytest
 import torch
@@ -472,6 +473,7 @@ def test_model_construction_rolls_back_first_layer_when_second_attach_fails(pool
         shared_pool_endpoint=["pool"],
         shared_pool_identity="model-a",
         shared_config=types.SimpleNamespace(timeout_seconds=None),
+        should_use_deep_ep_host_offload=lambda *args, **kwargs: False,
         offload_config=None,
         cpu_offload=True,
         torch=torch,
@@ -529,6 +531,7 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory):
     )
     context: dict[str, object] = {}
     vc = types.SimpleNamespace(
+        additional_config={},
         load_config=types.SimpleNamespace(load_format="real"),
         quant_config=object(),
         scheduler_config=types.SimpleNamespace(max_num_batched_tokens=64),
@@ -564,11 +567,12 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory):
         ),
         HardwareCapability=types.SimpleNamespace(ENGRAM_MXFP8="mxfp8", ENGRAM_LOCAL_HOST_VMM="host_vmm"),
         remote_reader=None,
+        should_use_deep_ep_host_offload=lambda *args, **kwargs: False,
         get_ascend_config=lambda: types.SimpleNamespace(multistream_engram_overlap=False),
         EngramSharedInitError=type("EngramSharedInitError", (RuntimeError,), {}),
         get_rotation_path=lambda _: "rotation",
         load_engram_rotation_block=lambda *args: rotation,
-        create_engram_hash_state=lambda *args: "hash",
+        create_engram_hash_state=lambda *args, **kwargs: "hash",
         make_decoder_replay=lambda *args: replay,
         prefix="model",
         rollback_shared_engram=lambda fn: fn(),
@@ -576,10 +580,11 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory):
     exec(compile(tree, str(path), "exec"), ns)
     torch.testing.assert_close(model_obj.engram_rotation, rotation)
     assert model_obj.engram_hash == "hash" and model_obj.decoder_replay_layers is replay
-    assert context == {"model.decoder_replay": replay}
+    assert context == {}
     assert len(embedding_options) == 1
     options = embedding_options[0]
     assert options.get("local_vmm", False) is False
+    assert options["deep_ep_offload"] is False
     assert options["dp_shared_memory"] is dp_shared_memory
     assert options["offload_pool"] is None
     assert options["remote_reader"] is None
@@ -604,7 +609,7 @@ def test_shutdown_retry_after_model_deletion_releases_tcp_lease(pool_module, own
     assert isinstance(runner_class, ast.ClassDef)
     runner_class.body = [shutdown]
     tree = ast.fix_missing_locations(ast.Module(body=[runner_class], type_ignores=[]))
-    ns = dict(Parent=Parent, C8KVBlockZeroer=type("C8KVBlockZeroer", (), {}))
+    ns: dict[str, Any] = {"Parent": Parent}
     exec(compile(tree, str(path), "exec"), ns)
     runner = ns["Runner"]()
     runner.ascend_config = types.SimpleNamespace(
@@ -622,6 +627,9 @@ def test_shutdown_retry_after_model_deletion_releases_tcp_lease(pool_module, own
 
 @pytest.mark.parametrize("cleanup_fails", [False, True])
 def test_outer_model_init_failure_releases_attached_engram(pool_module, owner, cleanup_fails):
+    from vllm.config import AttentionConfig
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/deepseek_v41/model.py"
     module = ast.parse(path.read_text())
     cls = next(n for n in module.body if isinstance(n, ast.ClassDef) and n.name == "AscendDeepseekV41LLMForCausalLM")
@@ -646,6 +654,7 @@ def test_outer_model_init_failure_releases_attached_engram(pool_module, owner, c
 
     ns = dict(
         Base=object,
+        AttentionBackendEnum=AttentionBackendEnum,
         close_engram_on_init_failure=lifecycle_decorator(),
         get_ascend_config=lambda: types.SimpleNamespace(
             shared_engram=SharedEngramConfig(backend="a3", endpoint=owner.endpoint)
@@ -662,7 +671,11 @@ def test_outer_model_init_failure_releases_attached_engram(pool_module, owner, c
     exec(compile(tree, str(path), "exec"), ns)
     ns["Model"].model_cls = staticmethod(lambda **kwargs: inner)
     config = types.SimpleNamespace(vocab_size=1, hidden_size=1)
-    vc = types.SimpleNamespace(model_config=types.SimpleNamespace(hf_config=config), quant_config=None)
+    vc = types.SimpleNamespace(
+        attention_config=AttentionConfig(),
+        model_config=types.SimpleNamespace(hf_config=config),
+        quant_config=None,
+    )
     try:
         with pytest.raises(RuntimeError, match="head failed"):
             ns["Model"](vllm_config=vc)
@@ -777,7 +790,7 @@ def test_v2_shutdown_finds_shared_embedding_inside_vl_wrapper(pool_module, owner
     assert isinstance(runner_class, ast.ClassDef)
     runner_class.body = [shutdown]
     tree = ast.fix_missing_locations(ast.Module(body=[runner_class], type_ignores=[]))
-    ns = dict(Parent=Parent, C8KVBlockZeroer=type("C8KVBlockZeroer", (), {}))
+    ns: dict[str, Any] = {"Parent": Parent}
     exec(compile(tree, str(path), "exec"), ns)
     runner = ns["Runner"]()
     runner.ascend_config = types.SimpleNamespace(

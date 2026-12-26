@@ -19,104 +19,19 @@ name: PR Create
 
 on:
   pull_request_target:
-    # opened + synchronize cover everything meaningful: the welcome comment
-    # fires on opened, and label/description maintenance re-runs when the
-    # pushed file set changes. Other actions (labeled, edited, ...) only
-    # re-run idempotent no-ops.
-    types: [opened, synchronize]
-
-concurrency:
-  # The steps are idempotent maintenance (welcome comment + labels), so a
-  # rapid synchronize burst (e.g. a mass rebase) only needs the newest run:
-  # older in-flight ones are cancelled instead of piling up in the queue.
-  group: ${{ github.workflow }}-${{ github.event.pull_request.head.sha }}
-  cancel-in-progress: true
+    types: [opened]
 
 permissions:
   pull-requests: write
 
 jobs:
   pr-create:
-    permissions:
-      contents: read
-      pull-requests: write
     name: PR create action
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/act-environments-ubuntu:act-22.04
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     steps:
-      - name: Install system dependencies
-        run: |
-          sudo mkdir -p -m 755 /etc/apt/keyrings
-          curl -sL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg > /dev/null
-          sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
-          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null
-          sudo apt-get update -y
-          sudo apt-get install gh -y
-
-      - name: Fetch required files
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          REPO="${{ github.repository }}"
-          REF="${{ github.event.pull_request.base.ref }}"
-          mkdir -p .github
-          for file in vllm-main-verified.commit labeler.yml; do
-            curl -sSf -H "Authorization: Bearer $GITHUB_TOKEN" \
-              "https://api.github.com/repos/$REPO/contents/.github/$file?ref=$REF" \
-              | jq -r '.content' | base64 -d > ".github/$file"
-          done
-
-      - name: Get vLLM main commit
-        run: |
-          VLLM_COMMIT=$(tr -d '[:space:]' < .github/vllm-main-verified.commit)
-          echo "VLLM_COMMIT=https://github.com/vllm-project/vllm/commit/$VLLM_COMMIT" >> "$GITHUB_ENV"
-
-      - name: Update PR description
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          PR_NUMBER=${{ github.event.number }}
-          VLLM_COMMIT=${{ env.VLLM_COMMIT }}
-          OLD=/tmp/orig_pr_body.txt
-          NEW=/tmp/new_pr_body.txt
-          FINAL=/tmp/final_pr_body.txt
-
-          gh pr view --json body --template "{{.body}}" "${PR_NUMBER}" > "${OLD}"
-          cp "${OLD}" "${NEW}"
-
-          # Remove notes in pr description and add vLLM main commit
-          sed -i '/<!--/,/-->/d' "${NEW}"
-          sed -i '/- vLLM .*$/d' "${NEW}"
-          {
-              echo ""
-              echo "- vLLM main: $VLLM_COMMIT"
-          } >> "${NEW}"
-
-          # Remove redundant empty lines
-          uniq "${NEW}" > "${FINAL}"
-
-          # Run this only if ${NEW} is different than ${OLD}
-          if ! cmp -s "${OLD}" "${FINAL}"; then
-              echo
-              echo "Updating PR body:"
-              echo
-              cat "${NEW}"
-              gh pr edit --body-file "${FINAL}" "${PR_NUMBER}"
-          else
-              echo "No changes needed"
-          fi
-
-      - name: Label the PR
-        uses: actions/labeler@v7
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-          configuration-path: .github/labeler.yml
-          sync-labels: true
-
       - name: Remind contributors on PR open
-        if: github.event.action == 'opened'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
@@ -125,20 +40,71 @@ jobs:
             const isFeature = title.includes('[feature]');
             const typeLabel = isBugFix && isFeature ? '[BugFix]/[Feature]' : (isBugFix ? '[BugFix]' : '[Feature]');
 
-            let body = '👋 Hi! Thank you for contributing to the vLLM Ascend project. The following points will speed up your PR merge:‌‌\n\n' +
-              '- A PR should do only one thing, smaller PRs enable faster reviews.\n' +
-              '- Every PR should include unit tests and end-to-end tests ‌to ensure it works and is not broken by other future PRs.\n' +
-              '- Write the commit message by fulfilling the PR description to help reviewer and future developers understand.\n\n' +
-              'If CI fails, you can run linting and testing checks locally according [Contributing](https://docs.vllm.ai/projects/ascend/zh-cn/latest/developer_guide/contribution/index.html) and [Testing](https://docs.vllm.ai/projects/ascend/zh-cn/latest/developer_guide/contribution/testing.html).\n\n' +
-              '## :robot: How to trigger CI\n\n' +
-              '> CI runs automatically when the PR is opened or reopened. **Pushing a new commit no longer re-runs the E2E CI** (to save NPU runner resources), so use the comment commands below when needed. They are available to the PR author and users with triage permission or above:\n\n' +
-              '- `/run` — run the full PR CI gate on the latest commit.\n' +
-              '- `/rerun` — re-run the failed CI jobs (e.g. after a flaky failure).\n' +
-              '- `/e2e` — run selected E2E tests instead of the full gate.\n' +
-              '- `/nightly` / `/presmoke` / `/weekly` — run the corresponding large-scale tests (triage permission or above; blocked during the nightly maintenance window).\n' +
-              '- `/cancel` — cancel a running CI on this PR.\n\n' +
-              '> [!NOTE]\n' +
-              '> Until the CI gate has run on a commit, the required `ci-gate` check stays pending and the PR cannot merge — remember to comment `/run` after pushing.\n';
+            let body = '👋 Hi! Thank you for contributing to **vLLM Ascend**. Keep PRs focused, include unit/E2E tests, and fill in the PR description.\n' +
+              'Local lint & test guides: [Contributing](https://docs.vllm.ai/projects/ascend/zh-cn/latest/developer_guide/contribution/index.html) · ' +
+              '[Testing](https://docs.vllm.ai/projects/ascend/zh-cn/latest/developer_guide/contribution/testing.html) · ' +
+              '[Slash Commands](https://docs.vllm.ai/projects/ascend/en/latest/community/slash-commands.html)\n\n' +
+              '> [!IMPORTANT]\n' +
+              '> **✨ How to trigger CI**\n' +
+              '> - CI runs automatically when you open or reopen a PR.\n' +
+              '> - **Pushing new commits does not re-run E2E.** Comment `/ci run` after pushing so `ci-gate` can pass.\n\n' +
+              '> [!IMPORTANT]\n' +
+              '> **🤖 How to use AI Review**\n' +
+              '> - Ask a maintainer to add the `ai-review` label, then post **`/review`** as a new PR comment to start your first review.\n' +
+              '> - After you push fixes or reply to findings, post **`/review`** again to request another round.\n' +
+              '> - For more details, expand **AI Review — Detailed usage and examples** below.\n\n' +
+              '### Common PR Commands *(PR author or triage+)*\n\n' +
+              '| Command | Required Label | What it does |\n' +
+              '| :--- | :--- | :--- |\n' +
+              '| `/ci run` | `ready-precise` / `main2main` *(for E2E tests)* | Run PR CI gate on the latest commit (unlabeled runs `pre-commit` + `unit-test` only) |\n' +
+              '| `/ci rerun` | — | Retry only failed CI jobs on the latest commit |\n' +
+              '| `/ci cancel` | — | Cancel in-flight CI runs on this PR |\n' +
+              '| `/ci e2e <paths...>` | `ready-precise` / `main2main` | Run selected PR E2E test files |\n' +
+              '| `/image build [target]`<br>`/image nightly [target]` | `image-build` | Build-only release / nightly Docker image verification |\n' +
+              '| `/review [focus]` | `ai-review` | Start or continue an AI review |\n' +
+              '| `/review waive <ID\\|all> <reason>` | `ai-review` | Waive findings without using a review round |\n' +
+              '| `/pr cherry-pick <branch>` | — | Backport this PR onto a release branch |\n\n' +
+              '<details>\n' +
+              '<summary>AI Review — Detailed usage and examples</summary>\n\n' +
+              'All `/review` commands require the `ai-review` label. Anyone with **triage+** access can apply it. ' +
+              'Adding the label alone does not start a review.\n\n' +
+              'The first round covers the full PR. Follow the links in the summary to inspect findings and reply in their threads. ' +
+              'To review your fixes and replies, post a new `/review` comment in the **Conversation** tab.\n\n' +
+              '| Command | What it does | Who can use it |\n' +
+              '| :--- | :--- | :--- |\n' +
+              '| `/review [focus]` | Start a review or check changes and replies since the last round. | PR author or triage+ |\n' +
+              '| `/review waive <ID\\|all> <reason>` | Waive one or all open findings without using a round. | PR author or triage+ |\n' +
+              '| `/review restart [focus]` | Start a new session at Round 1. Previous comments stay visible. | Triage+ |\n' +
+              '| `/review clean` | Delete AI Review comments and threads, including human replies. | Triage+ |\n' +
+              '| `/review stop` | Remove `ai-review` and `ai-review-passed` to disable AI Review. Existing comments stay visible. Running jobs are not canceled. | Triage+ |\n\n' +
+              '**Request a focused review**\n\n' +
+              'Name an area to check, as in `/review check error handling`, or ask a specific question.\n\n' +
+              '```text\n/review Does the new implementation support 310P?\n```\n\n' +
+              '**Waive multiple findings with different reasons**\n\n' +
+              '```text\n/review waive\nF001 The caller already validates inputs.\nF004 This version is unsupported.\n```\n\n' +
+              '[AI Review guide](https://docs.vllm.ai/projects/ascend/en/latest/community/ai-review.html)\n\n' +
+              '</details>\n\n' +
+              '<details>\n' +
+              '<summary>More commands (triage+ / maintainers) &amp; PR label reference</summary>\n\n' +
+              '#### Maintainer &amp; Triage+ Commands\n\n' +
+              '| Command | Required Label | Who | What it does |\n' +
+              '| :--- | :--- | :--- | :--- |\n' +
+              '| `/review restart [focus]`<br>`/review clean` / `/review stop` | `ai-review` | triage+ | Restart AI Review, delete AI comments, or disable AI Review |\n' +
+              '| `/ci nightly` / `/ci weekly` / `/ci presmoke` | — | triage+ | Run large-scale regression or pre-merge smoke suites |\n' +
+              '| `/ci download` | — | triage+ | Download PR-added models/datasets into CI caches |\n' +
+              '| `/ci ignore-owner [paths...]`<br>`/ci ignore-owner clear` | — | write+ | Waive or restore CODEOWNERS approval gate |\n' +
+              '| `/ci skip [revoke]` | `skip_ci` *(for skip)* | write+ | Grant or revoke the CI waiver for an eligible `[Revert]` PR |\n' +
+              '| `/pr revert` | — | Author / triage+ | Create a revert PR for a merged PR |\n\n' +
+              '#### PR Labels\n\n' +
+              '| Label | Purpose |\n' +
+              '| :--- | :--- |\n' +
+              '| `ready-precise` | Authorize precision-recommended NPU E2E subset |\n' +
+              '| `main2main` | Authorize full suite against verified vLLM main + release tag |\n' +
+              '| `skip_ci` | Authorize `/ci skip` on eligible `[Revert]` PRs (label and command by write+) |\n' +
+              '| `image-build` | Authorize `/image build` and `/image nightly` (passive label) |\n' +
+              '| `ai-review` | Authorize `/review` commands (passive label) |\n\n' +
+              'Auto-applied path labels (`documentation`, `recipe`, `ci/build`, `module:*`) are informational only.\n' +
+              '</details>\n';
 
             if (isBugFix || isFeature) {
               body += '\n---\n\n' +

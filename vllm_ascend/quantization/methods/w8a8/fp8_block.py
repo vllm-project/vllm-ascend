@@ -36,6 +36,7 @@ such a checkpoint into the model dtype doubles the weight footprint to run an
 unquantized GEMM, which is silent dequantization rather than a fallback.
 """
 
+from collections.abc import Iterator
 from typing import Any
 
 import torch
@@ -43,7 +44,12 @@ import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import logger
-from vllm.model_executor.utils import replace_parameter
+from vllm.model_executor.utils import (
+    move_parameter,
+    replace_parameter,
+    retire_parameter,
+    set_kernel_parameter,
+)
 from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
@@ -92,19 +98,7 @@ def _swap_block_axes(tensor: torch.Tensor) -> torch.Tensor:
     return swapped
 
 
-def resolve_block_scales(
-    weight: torch.Tensor,
-    scale_inv: torch.Tensor,
-    block_n: int,
-    block_k: int,
-    out_dtype: torch.dtype,
-) -> torch.Tensor:
-    """Expand a block-wise FP8 matrix into a dense ``out_dtype`` matrix.
-
-    ``weight`` is ``[out_features, in_features]`` and ``scale_inv`` carries one
-    scale per ``block_n x block_k`` tile. The scales stay in float32 during the
-    multiply so a block's shared scale is not itself rounded to bfloat16.
-    """
+def _validate_block_scale_shape(weight: torch.Tensor, scale_inv: torch.Tensor, block_n: int, block_k: int) -> None:
     if weight.dim() != 2:
         raise ValueError(f"Expected a 2D block-quantized weight, got shape {tuple(weight.shape)}.")
 
@@ -118,7 +112,20 @@ def resolve_block_scales(
             "`weight_scale_inv` are mismatched or unpaired."
         )
 
-    resolved = torch.empty((out_features, in_features), dtype=out_dtype, device=weight.device)
+
+def _iter_resolved_bands(
+    weight: torch.Tensor,
+    scale_inv: torch.Tensor,
+    block_n: int,
+    block_k: int,
+) -> Iterator[tuple[int, int, torch.Tensor]]:
+    """Yield ``(row_start, row_end, band)`` float32 row bands of a block matrix.
+
+    Bands are cut on ``block_n`` boundaries so one band needs only its own
+    slice of ``scale_inv``, and each band is a fresh tensor: the caller may
+    write back over the rows it was just handed.
+    """
+    out_features, in_features = weight.shape
     rows_per_step = max(block_n, _ROWS_PER_DEQUANT_STEP // block_n * block_n)
     for row_start in range(0, out_features, rows_per_step):
         row_end = min(row_start + rows_per_step, out_features)
@@ -129,8 +136,57 @@ def resolve_block_scales(
         )
         row_scales = row_scales.repeat_interleave(block_n, dim=0)[: row_end - row_start]
         row_scales = row_scales.repeat_interleave(block_k, dim=1)[:, :in_features]
-        resolved[row_start:row_end] = weight[row_start:row_end].to(torch.float32) * row_scales
+        yield row_start, row_end, weight[row_start:row_end].to(torch.float32) * row_scales
+
+
+def resolve_block_scales(
+    weight: torch.Tensor,
+    scale_inv: torch.Tensor,
+    block_n: int,
+    block_k: int,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Expand a block-wise FP8 matrix into a dense ``out_dtype`` matrix.
+
+    ``weight`` is ``[out_features, in_features]`` and ``scale_inv`` carries one
+    scale per ``block_n x block_k`` tile. The scales stay in float32 during the
+    multiply so a block's shared scale is not itself rounded to bfloat16.
+    """
+    _validate_block_scale_shape(weight, scale_inv, block_n, block_k)
+
+    resolved = torch.empty(weight.shape, dtype=out_dtype, device=weight.device)
+    for row_start, row_end, band in _iter_resolved_bands(weight, scale_inv, block_n, block_k):
+        resolved[row_start:row_end] = band
     return resolved
+
+
+def requantize_block_fp8_to_mx_inplace(
+    weight: torch.Tensor,
+    scale_inv: torch.Tensor,
+    block_n: int,
+    block_k: int,
+    band_dtype: torch.dtype,
+    scale_alg: int,
+    mx_scale_out: torch.Tensor,
+) -> None:
+    """Rewrite one block-wise FP8 matrix to MXFP8 in place, a band at a time.
+
+    The arithmetic is the same as resolving the whole matrix and quantizing it
+    in one call: an MXFP8 group runs along the reduction dim, and a band only
+    ever splits output rows, so every group still sees all of its own elements
+    and lands on the same shared exponent. What the band loop avoids is the
+    dense ``band_dtype`` copy of the matrix that the resolve-then-quantize
+    pair has to hold -- for a Mistral Large 4 expert that copy is 151 MB of
+    ``w13`` per expert, allocated and read once more on every one of them.
+    """
+    _validate_block_scale_shape(weight, scale_inv, block_n, block_k)
+
+    for row_start, row_end, band in _iter_resolved_bands(weight, scale_inv, block_n, block_k):
+        quantized, band_scale = _mx_quantize(band.to(band_dtype), scale_alg)
+        weight[row_start:row_end].copy_(quantized)
+        mx_scale_out[row_start:row_end].copy_(
+            band_scale.view(torch.uint8).reshape(mx_scale_out[row_start:row_end].shape)
+        )
 
 
 def _mx_quantize(resolved: torch.Tensor, scale_alg: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -288,7 +344,6 @@ class AscendFp8BlockLinearMethod(_BlockWiseFp8LinearScheme):
             self.block_k,
             self.model_dtype,
         )
-        del layer.weight_scale_inv
 
         if _is_absorbed_by_attention(layer):
             # The attention backend splits this layer and disposes of it, so
@@ -296,6 +351,7 @@ class AscendFp8BlockLinearMethod(_BlockWiseFp8LinearScheme):
             # the matmul nor the weight switch may describe this layer as MXFP8;
             # and since each layer owns its own scheme instance, this stays local.
             self.use_mxfp8 = False
+            retire_parameter(layer, "weight_scale_inv")
             replace_parameter(layer, "weight", resolved)
             layer.weight.data = maybe_trans_nz(layer.weight.data)
             return
@@ -310,10 +366,14 @@ class AscendFp8BlockLinearMethod(_BlockWiseFp8LinearScheme):
                 self.mxfp8_method.group_size,
                 self.model_dtype,
             )
+            retire_parameter(layer, "weight_scale_inv")
             replace_parameter(layer, "weight", resolved)
             layer.weight.data = maybe_trans_nz(layer.weight.data)
             return
 
+        # Keep releasing weight_scale_inv on the MXFP8 requantization path until
+        # the delegated MXFP8 linear method adopts the standard reload guard.
+        del layer.weight_scale_inv
         quantized, mx_scale = _mx_quantize(resolved, self.mxfp8_method.dynamic_mx_quant_scale_alg)
         # mx_scale_pairs: CANN 9.1 npu_dynamic_mx_quant packs two E8M0 scales
         # per entry on a 2D weight, so the native result is [out, in // 64, 2]
@@ -455,7 +515,7 @@ class AscendFp8BlockFusedMoEMethod(_BlockWiseFp8MoEScheme):
                 replace_parameter(layer, f"{weight_name}_scale", mx_scale)
             else:
                 replace_parameter(layer, weight_name, self._resolve_experts(layer, weight_name, scale_name))
-            delattr(layer, scale_name)
+            retire_parameter(layer, scale_name)
 
         if self.use_mxfp8:
             self.quant_type = self.mxfp8_method.quant_type
@@ -477,8 +537,9 @@ class AscendFp8BlockFusedMoEMethod(_BlockWiseFp8MoEScheme):
     def _requantize_experts_inplace(self, layer: torch.nn.Module, weight_name: str, scale_name: str) -> torch.Tensor:
         """Rewrite every expert of one MoE weight from block-wise FP8 to MXFP8.
 
-        The FP8 weight buffer is reused, so peak memory is one expert of staging
-        rather than a dense copy of the whole expert stack.
+        The FP8 weight buffer is reused and each expert is converted a row band
+        at a time, so the staging buffer is one band rather than a dense copy of
+        either the expert stack or any single expert.
         """
         scale_alg = self._mx_scale_alg
         weight = getattr(layer, weight_name).data
@@ -491,12 +552,15 @@ class AscendFp8BlockFusedMoEMethod(_BlockWiseFp8MoEScheme):
             device=weight.device,
         )
         for expert in range(num_experts):
-            resolved = resolve_block_scales(
-                weight[expert], scale_inv[expert], self.block_n, self.block_k, self.model_dtype
+            requantize_block_fp8_to_mx_inplace(
+                weight[expert],
+                scale_inv[expert],
+                self.block_n,
+                self.block_k,
+                self.model_dtype,
+                scale_alg,
+                mx_scale[expert],
             )
-            quantized, expert_scale = _mx_quantize(resolved, scale_alg)
-            weight[expert].copy_(quantized)
-            mx_scale[expert].copy_(expert_scale.view(torch.uint8).reshape(mx_scale[expert].shape))
         return mx_scale
 
     def get_eplb_weight_views(self, layer: torch.nn.Module) -> list[torch.Tensor]:
@@ -608,7 +672,7 @@ class AscendNativeFp8BlockLinearMethod(_BlockWiseFp8LinearScheme):
                 self.block_k,
                 self.model_dtype,
             )
-            delattr(layer, "weight_scale_inv")
+            retire_parameter(layer, "weight_scale_inv")
             replace_parameter(layer, "weight", resolved)
             layer.weight.data = maybe_trans_nz(layer.weight.data)
             return
@@ -616,9 +680,11 @@ class AscendNativeFp8BlockLinearMethod(_BlockWiseFp8LinearScheme):
         # G-B ``npu_quant_matmul`` consumes a [in, out] weight with an
         # [in / block, out / block] scale, so transpose both. The weight is
         # stored in NZ when ``weight_nz_mode`` allows it; the scale stays ND.
-        layer.weight.data = maybe_trans_nz(_swap_block_axes(layer.weight.data))
-        replace_parameter(layer, "weight_scale", _swap_block_axes(layer.weight_scale_inv.data))
-        delattr(layer, "weight_scale_inv")
+        replace_parameter(layer, "weight", _swap_block_axes(layer.weight.data))
+        layer.weight.data = maybe_trans_nz(layer.weight.data)
+        scale = _swap_block_axes(layer.weight_scale_inv.data)
+        move_parameter(layer, "weight_scale_inv", "weight_scale")
+        set_kernel_parameter(layer, "weight_scale", scale)
 
     def prepare_input_for_overlap(
         self,
@@ -685,11 +751,11 @@ class AscendNativeFp8BlockFusedMoEMethod(_BlockWiseFp8MoEScheme):
         """
         for weight_name in ("w13_weight", "w2_weight"):
             scale_name = f"{weight_name}_scale_inv"
-            weight = getattr(layer, weight_name)
-            scale = getattr(layer, scale_name).data
-            weight.data = _swap_block_axes(weight.data)
-            replace_parameter(layer, f"{weight_name}_scale", _swap_block_axes(scale))
-            delattr(layer, scale_name)
+            runtime_scale_name = f"{weight_name}_scale"
+            scale = _swap_block_axes(getattr(layer, scale_name).data)
+            replace_parameter(layer, weight_name, _swap_block_axes(getattr(layer, weight_name).data))
+            move_parameter(layer, scale_name, runtime_scale_name)
+            set_kernel_parameter(layer, runtime_scale_name, scale)
 
     def apply_gmm1(self, mlp_compute_input: MoEMlpComputeInput) -> torch.Tensor:
         # Block-wise FP8 is not a dispatch-quantized type, so the tokens arrive in

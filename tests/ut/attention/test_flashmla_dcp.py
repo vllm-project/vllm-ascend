@@ -17,7 +17,7 @@ from enum import Enum
 from pathlib import Path
 from types import MethodType, ModuleType, SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
@@ -147,6 +147,7 @@ def runtime(monkeypatch):
         return install(name, **runpy.run_path(str(ROOT / relative), run_name=name))
 
     install("vllm_ascend")
+    install("vllm.triton_utils", HAS_TRITON=False)
     utils = install(
         "vllm_ascend.attention.utils",
         get_flashmla_ops=lambda: None,
@@ -177,7 +178,11 @@ def runtime(monkeypatch):
         values = positions[:, None, None, None].expand(-1, 1, 1, 64).to(torch.bfloat16)
         return values, -values
 
-    install("vllm_ascend.ops.rotary_embedding", get_cos_and_sin_mla=rope)
+    def gather_rope(cache, positions):
+        cos, sin = cache.index_select(0, positions).chunk(2, dim=-1)
+        return cos.repeat(1, 2)[:, None, None, :], sin.repeat(1, 2)[:, None, None, :]
+
+    install("vllm_ascend.ops.rotary_embedding", get_cos_and_sin_mla=rope, gather_mla_rope=gather_rope)
     load("vllm_ascend.attention.a3_mla_sink", "vllm_ascend/attention/a3_mla_sink.py")
     api = load("vllm_ascend.attention.flashmla", "vllm_ascend/attention/flashmla.py")
 
@@ -207,6 +212,8 @@ def runtime(monkeypatch):
         dtype=torch.float16,
         use_rope=False,
         speculative=True,
+        window=None,
+        rope_source=None,
         quantized=False,
         query_capacity=None,
         max_requests=8,
@@ -220,15 +227,18 @@ def runtime(monkeypatch):
             scale=0.125,
             dtype=dtype,
             use_mla_rope=use_rope,
+            rope_metadata_source=rope_source,
             use_quant_flashmla=quantized,
-            sliding_window=sliding_window,
+            sliding_window=window if window is not None else sliding_window,
             dcp_size=size,
             dcp_rank=rank,
             pcp_group=SimpleNamespace(world_size=pcp_size),
             vllm_config=SimpleNamespace(
                 parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=interleave),
                 model_config=SimpleNamespace(max_model_len=140000),
-                speculative_config=SimpleNamespace(method="dspark") if speculative else None,
+                speculative_config=SimpleNamespace(method="dflash" if sliding_window is not None else "dspark")
+                if speculative
+                else None,
             ),
         )
         adapter = None
@@ -316,9 +326,23 @@ def runtime(monkeypatch):
 def draft_metadata_scope():
     """Execute the production draft-metadata helpers without importing the NPU runtime."""
     path = ROOT / "vllm_ascend/worker/v2/spec_decode/draft_metadata.py"
-    scope: dict[str, Any] = {}
-    exec(compile(ast.parse(path.read_text(encoding="utf-8")), str(path), "exec"), scope)
-    return scope
+    with patch.dict(sys.modules, {"vllm_ascend.attention.attention_v1": Mock()}):
+        return runpy.run_path(str(path))
+
+
+class DraftMetadataParent:
+    arange_np: np.ndarray
+
+    def _build_attn_metadata(self, **kwargs):
+        raise NotImplementedError
+
+    def _build_uniform_attn_metadata(self, batch_desc, num_reqs, num_query_per_req, **kwargs):
+        return self._build_attn_metadata(
+            batch_desc=batch_desc,
+            num_reqs=num_reqs,
+            query_start_loc_np=self.arange_np[: num_reqs + 1] * num_query_per_req,
+            **kwargs,
+        )
 
 
 def dspark_metadata_class(parent):
@@ -330,18 +354,11 @@ def dspark_metadata_class(parent):
     cls.body = [
         n
         for n in cls.body
-        if isinstance(n, ast.FunctionDef)
-        and n.name
-        in {
-            "_build_uniform_attn_metadata",
-            "_build_attn_metadata",
-            "build_draft_attn_metadatas",
-            "_update_draft_attn_metadata",
-        }
+        if isinstance(n, ast.Assign) or (isinstance(n, ast.FunctionDef) and n.name == "_build_attn_metadata")
     ]
+    helpers = draft_metadata_scope()
     scope = dict(
         Parent=parent,
-        AscendAttentionBackend=type("AscendAttentionBackend", (), {}),
         torch=torch,
         np=np,
         Any=Any,
@@ -351,7 +368,8 @@ def dspark_metadata_class(parent):
         AscendAttentionState=SimpleNamespace(ChunkedPrefill="chunked"),
         build_attn_metadata_wrapper=nullcontext,
         build_attn_metadata_factory=lambda *args, **kwargs: nullcontext(),
-        active_draft_request_count=draft_metadata_scope()["active_draft_request_count"],
+        _idle_dp_attn_metadata=lambda *args, **kwargs: nullcontext(),
+        update_draft_attn_metadata=helpers["update_draft_attn_metadata"],
     )
     exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])), str(path), "exec"), scope)
     return scope[cls.name]
@@ -368,22 +386,7 @@ def configure_dspark_metadata(spec, provider):
     spec._group_causal = True
     spec.input_buffers = SimpleNamespace(positions=torch.arange(6))
     spec.attn_vllm_config = SimpleNamespace(parallel_config=object())
-    spec._prepare_draft_dcp_metadata_inputs = lambda *args: (None, torch.zeros(2, dtype=torch.bool))
-
-
-@pytest.mark.parametrize("provider", ["a3", "a5", "fia"])
-def test_graph_refresh_uses_uniform_entry(provider):
-    class Parent:
-        def _build_uniform_attn_metadata(self, **kwargs):
-            return kwargs
-
-    spec = dspark_metadata_class(Parent)()
-    configure_dspark_metadata(spec, provider)
-    lengths = torch.tensor([23, 11])
-    (args,) = spec.build_draft_attn_metadatas(2, lengths)
-    assert args["seq_lens_cpu_upper_bound"] is lengths
-    assert args["num_query_per_req"] == args["step"] == 3
-    assert args["batch_desc"].cg_mode == "full"
+    spec._prepare_draft_dcp_metadata_inputs = lambda *args: None
 
 
 @pytest.mark.parametrize("size", [1, 8])
@@ -405,25 +408,16 @@ def test_dspark_full_graph_refreshes_schedules_once_per_round(runtime, monkeypat
     flash = builder.build(inputs, 2, 6, False, retain_for_graph=True)
     assert (flash.current is not None) == (size > 1)
     pointers = addresses(flash)
+    draft_builder = SimpleNamespace(use_a3_mla_sink=True)
     draft = SimpleNamespace(
-        layer_names=["draft.0"], get_metadata_builder=lambda _: SimpleNamespace(use_a3_mla_sink=True)
+        layer_names=["draft.0"], metadata_builders=[draft_builder], get_metadata_builder=lambda _: draft_builder
     )
     target = SimpleNamespace(layer_names=["target.0"], get_metadata_builder=lambda _: object())
     groups = [[target], [draft]]
     filtered = runtime.api.target_attn_groups_without_draft_flashmla(groups, {"draft.0"})
     assert filtered == [[target], []] and groups == [[target], [draft]]
 
-    class Parent:
-        arange_np: np.ndarray
-
-        def _build_uniform_attn_metadata(self, batch_desc, num_reqs, num_query_per_req, **kwargs):
-            return self._build_attn_metadata(
-                num_reqs=num_reqs,
-                batch_desc=batch_desc,
-                query_start_loc_np=self.arange_np[: num_reqs + 1] * num_query_per_req,
-                **kwargs,
-            )
-
+    class Parent(DraftMetadataParent):
         def _build_attn_metadata(self, **kwargs):
             current = builder.build(inputs, 2, 6, False)
             return {"draft.0": SimpleNamespace(external_flashmla=current)}
@@ -438,21 +432,17 @@ def test_dspark_full_graph_refreshes_schedules_once_per_round(runtime, monkeypat
         for bucket in filtered:
             for group in bucket:
                 assert group is target
-        # Upstream propose's unused FULL-graph metadata result is skipped.
-        assert (
-            spec._build_uniform_attn_metadata(
-                num_reqs=2,
-                batch_desc=SimpleNamespace(cg_mode="full", num_reqs=2, num_tokens=6),
-                num_query_per_req=3,
-                seq_lens_cpu_upper_bound=torch.tensor(lengths),
-                step=3,
-                causal=True,
-            )
-            is None
+        # The first build refreshes captured buffers; replay reuses this object.
+        metadata = spec._build_uniform_attn_metadata(
+            num_reqs=2,
+            batch_desc=SimpleNamespace(cg_mode="full", num_reqs=2, num_tokens=6),
+            num_query_per_req=3,
+            seq_lens_cpu_upper_bound=torch.tensor(lengths),
+            step=3,
+            causal=True,
         )
-        assert not calls and runtime.metadata_op.call_count == 0
-        # The real graph-manager entry refreshes the captured buffers once.
-        result = spec.build_draft_attn_metadatas(2, torch.tensor(lengths))[0]["draft.0"].external_flashmla
+        assert spec.draft_graph_replay_metadata is metadata
+        result = metadata["draft.0"].external_flashmla
         assert result is flash and addresses(result) == pointers
         assert len(calls) == (2 if size > 1 else 1)
         expected = (
@@ -467,37 +457,46 @@ def test_dspark_full_graph_refreshes_schedules_once_per_round(runtime, monkeypat
 def test_dspark_metadata_dispatch_preserves_non_full_and_fia(provider, mode):
     calls = []
 
-    class Parent:
-        def _build_uniform_attn_metadata(self, batch_desc, **kwargs):
+    class Parent(DraftMetadataParent):
+        def _build_attn_metadata(self, **kwargs):
             calls.append(kwargs)
-            return {"draft.0": SimpleNamespace(external_flashmla=None, decode=SimpleNamespace())}
+            external = None if provider == "fia" else object()
+            decode = SimpleNamespace(actual_seq_lengths_q=None)
+            return {"draft.0": SimpleNamespace(external_flashmla=external, decode=decode)}
 
     spec = dspark_metadata_class(Parent)()
     configure_dspark_metadata(spec, provider)
+    spec.draft_graph_replay_metadata = None
+    lengths = torch.tensor([17, 9])
     result = spec._build_uniform_attn_metadata(
         batch_desc=SimpleNamespace(cg_mode=mode, num_reqs=2, num_tokens=6),
         num_reqs=2,
         num_query_per_req=3,
-        seq_lens_cpu_upper_bound=torch.tensor([17, 9]),
+        seq_lens_cpu_upper_bound=lengths,
         step=3,
     )
-    skipped = mode == "full" and provider == "a3"
-    assert (result is None) == skipped
-    assert len(calls) == int(not skipped)
-    if calls:
-        assert calls[0]["num_query_per_req"] == calls[0]["step"] == 3
+    assert result is not None
+    assert len(calls) == 1
+    assert calls[0]["seq_lens_cpu_upper_bound"] is lengths
+    assert calls[0]["step"] == 3
+    np.testing.assert_array_equal(calls[0]["query_start_loc_np"], [0, 3, 6])
+    assert spec.draft_graph_replay_metadata is (result if mode == "full" else None)
+    expected_q = [3, 6] if mode == "full" and provider == "fia" else None
+    assert result["draft.0"].decode.actual_seq_lengths_q == expected_q
 
 
 def test_target_group_filter_keeps_other_backends_mixed_and_empty_groups(runtime):
     def group(names, **builder_flags):
-        return SimpleNamespace(layer_names=names, get_metadata_builder=lambda _: SimpleNamespace(**builder_flags))
+        builder = SimpleNamespace(**builder_flags)
+        return SimpleNamespace(layer_names=names, metadata_builders=[builder], get_metadata_builder=lambda _: builder)
 
     fia = group(["draft.fia"])
     a5 = group(["draft.a5"], use_a3_mla_sink=False, flashmla_state=object())
     mixed = group(["target", "draft.mixed"], use_a3_mla_sink=True)
     empty = group([], use_a3_mla_sink=True)
-    groups = [[fia, a5, mixed], [], [empty]]
-    draft_names = {"draft.fia", "draft.a5", "draft.mixed"}
+    builderless = SimpleNamespace(layer_names=["draft.kv"], metadata_builders=[])
+    groups = [[fia, builderless, a5, mixed], [], [empty]]
+    draft_names = {"draft.fia", "draft.kv", "draft.a5", "draft.mixed"}
     assert runtime.api.target_attn_groups_without_draft_flashmla(groups, draft_names) is groups
 
 
@@ -923,7 +922,7 @@ def test_a3_dcp_defers_normalization_to_matching_consumers(runtime, monkeypatch,
 
     def provider(q, *args, **kwargs):
         tokens, heads = q.shape[:2]
-        return torch.ones(tokens, heads, 512, dtype=q.dtype), torch.zeros(heads, tokens), None, None
+        return torch.ones(tokens, heads, 512, dtype=q.dtype), torch.zeros(heads, tokens)
 
     adapter = a3.A3MLAAdapter(
         a3.A3MLAConfig(8, 0.125, dtype=torch.bfloat16),
@@ -989,14 +988,6 @@ def test_a3_dcp_defers_normalization_to_matching_consumers(runtime, monkeypatch,
     assert not any(event[0] == "query_copy" for event in runtime.events)
     if causal:
         assert any(t is flash.current.output_mask and stream.name == "attn" for t, stream in runtime.recorded_streams)
-
-
-def test_dcp_rejects_legacy_graph_parameter_updates():
-    update = load_method(
-        "vllm_ascend/attention/context_parallel/mla_cp.py", "AscendMlaDCPImpl", "update_graph_params", {}
-    )
-    with pytest.raises(NotImplementedError, match="UpdatableGraph"):
-        update(None, None, 4)
 
 
 @pytest.mark.parametrize("bad_lse", ["layout", "dtype"])
@@ -1101,6 +1092,70 @@ def test_causal_target_and_noncausal_draft_do_not_share_schedules(runtime):
     assert target.schedule.data_ptr() != draft.schedule.data_ptr()
     assert target.current is not None and draft.current is None
     assert target.cache_lens[0] == 1 and draft.cache_lens[0] == 2
+
+
+def test_a_windowed_dspark_draft_is_refused_under_dcp(runtime):
+    with pytest.raises(NotImplementedError, match="decode context parallelism"):
+        runtime.builder(size=8, window=512)
+
+
+def test_a_windowed_dspark_draft_is_kept_without_dcp(runtime):
+    assert runtime.builder(size=1, window=512).window_size == 512
+    assert runtime.builder(size=8, window=512, speculative=False).window_size is None
+
+
+def test_draft_window_and_local_rope_refresh_on_replay(runtime):
+    cache = torch.arange(32 * 64, dtype=torch.float32).reshape(32, 64)
+    builder = runtime.builder(
+        size=1, window=135, use_rope=True, dtype=torch.float32, rope_source=SimpleNamespace(cos_sin_cache=cache)
+    )
+    batch = common([277, 0, 17], [2, 0, 1], tokens=8, causal=False)
+    flash = builder.build(batch, 3, 3, False, retain_for_graph=True)
+    window = flash.draft_window
+    assert flash.adapter.config.mask_mode == 4
+    assert flash.adapter.config.window_kwargs() == {"win_left": 134, "win_right": 0}
+    assert window.cu.tolist() == list(range(9))
+    assert window.used_q.tolist() == [1, 1, 1, 0, 0, 0, 0, 0]
+    assert window.cache_lens.tolist() == [149, 149, 17, 0, 0, 0, 0, 0]
+    assert window.block_table[0].tolist() == [1, 2, 2]
+    assert flash.cos[2, 0, 0, 0] == cache[2, 0]
+    assert flash.sin[2, 0, 0, 0] == cache[2, 32]
+    addresses = (window.used_q.data_ptr(), window.cache_lens.data_ptr(), window.block_table.data_ptr())
+
+    batch.seq_lens[0] = 0
+    batch.positions += 7
+    replay = builder.build(batch, 3, 3, False)
+    assert replay is flash and replay.draft_window is window
+    assert (window.used_q.data_ptr(), window.cache_lens.data_ptr(), window.block_table.data_ptr()) == addresses
+    assert window.used_q.tolist() == [0, 0, 1, 0, 0, 0, 0, 0]
+    assert window.cache_lens.tolist() == [0, 0, 17, 0, 0, 0, 0, 0]
+    assert flash.slots[:2].tolist() == [-1, -1]
+    assert flash.cos[2, 0, 0, 0] == cache[9, 0]
+
+
+def test_draft_window_graph_provider_refreshes_the_visible_tail():
+    window_cls = runpy.run_path(str(ROOT / "vllm_ascend/attention/mla_draft_window.py"))["MLADraftWindow"]
+    resolve = load_method("vllm_ascend/attention/mla_v1.py", "MLAParamProvider", "resolve", {"Any": object})
+    window = window_cls(window_size=7, block_size=4, query_width=3)
+    provider = SimpleNamespace(layer_name="draft", is_draft_model=True, draft_window=window)
+    table = torch.tensor([[5, 7, 11, 13, 17]], dtype=torch.int32)
+    decode = SimpleNamespace(actual_seq_lengths_q=[3], seq_lens_list=[16], block_table=table)
+    metadata = {"draft": SimpleNamespace(decode=decode)}
+
+    params = resolve(provider, metadata)
+    torch.testing.assert_close(params["block_table"], table[:, 2:5])
+    assert params["actual_seq_qlen"] == [3]
+    assert params["actual_seq_kvlen"] == [8]
+    assert params["atten_mask"][0, :, 0].all()
+    addresses = (params["block_table"].data_ptr(), params["atten_mask"].data_ptr())
+
+    decode.seq_lens_list = [4]
+    updated = resolve(provider, metadata)
+    assert (updated["block_table"].data_ptr(), updated["atten_mask"].data_ptr()) == addresses
+    torch.testing.assert_close(updated["block_table"], table[:, :3])
+    assert updated["actual_seq_kvlen"] == [4]
+    assert not updated["atten_mask"].any()
+    assert decode.seq_lens_list == [4]
 
 
 def test_band_replay_refreshes_valid_query_prefix_and_write_slots(runtime):

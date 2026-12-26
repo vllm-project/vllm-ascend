@@ -73,7 +73,7 @@ def make_forward(path, batch, wait):
         num_decode_tokens=decode_tokens,
         num_decodes=int(decode_tokens > 0),
         num_prefills=int(prefill_tokens > 0),
-        uses_pcp_sharded_layout=False,
+        pcp_partitioned=False,
         external_flashmla=None,
         slot_mapping=torch.arange(tokens),
         decode=SimpleNamespace(cos=torch.zeros(tokens, 2), sin=torch.zeros(tokens, 2)),
@@ -126,11 +126,13 @@ def make_forward(path, batch, wait):
         execution_order.append("cache_access")
         writes.append(kind)
 
-    def decode(*_args):
+    def decode(*_args, projected_q=None):
+        assert projected_q is None
         record_write("decode")
         return decode_result(None, None, *cache)
 
-    def prefill(*_args):
+    def prefill(*_args, projected_q=None):
+        assert projected_q is None
         record_write("prefill")
         return prefill_result(None, None, *cache, None)
 
@@ -139,8 +141,12 @@ def make_forward(path, batch, wait):
         q = torch.zeros(hidden.shape[0], 1, 2)
         return q, q.clone(), None
 
+    class BaseLayerWithLoRA:
+        pass
+
     scope = {
         "torch": torch,
+        "BaseLayerWithLoRA": BaseLayerWithLoRA,
         "_EXTRA_CTX": SimpleNamespace(num_tokens=tokens),
         "MLAPO_MAX_SUPPORTED_TOKENS": 16,
         "wait_for_kv_layer_from_connector": connector_wait,
@@ -167,7 +173,6 @@ def make_forward(path, batch, wait):
         enable_kv_nz=False,
         use_pcp=False,
         use_dcp=False,
-        pcp_enabled=False,
         dcp_enabled=False,
         is_pcp_decode_sharded=False,
         layerwise_kv_cache_hook=None,
@@ -317,6 +322,7 @@ def test_ascend_store_saves_only_at_layer_end(block_key_hybrid, can_put, use_lay
     connector = SimpleNamespace(
         use_layerwise=use_layerwise,
         can_put=can_put,
+        shared_pool_enabled=False,
         connector_worker=worker,
         _get_connector_metadata=lambda: object(),
     )

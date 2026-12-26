@@ -16,7 +16,7 @@ from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.worker.gpu.states import RequestState
 
 import vllm_ascend.core.dyntra_lb_scheduler as dyntra_lb_scheduler_module
-from tests.ut.kv_offload.utils import (
+from tests.ut.distributed.kv_transfer.kv_connector_utils import (
     create_model_runner_output,
     create_request,
     create_vllm_config,
@@ -35,7 +35,6 @@ from vllm_ascend.core.recompute_scheduler import (
     AsyncDyntraLBRecomputeScheduler,
     DyntraLBRecomputeScheduler,
 )
-from vllm_ascend.utils import vllm_version_is
 
 SchedulerT = TypeVar("SchedulerT", bound=Scheduler)
 
@@ -110,7 +109,7 @@ def create_dyntra_lb_scheduler(
     scheduler = scheduler_cls(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
-        **{"log_stats" if vllm_version_is("0.34.0") else "collect_stats": True},
+        collect_stats=True,
         block_size=block_size,
         structured_output_manager=StructuredOutputManager(vllm_config),
     )
@@ -232,7 +231,12 @@ def test_dyntra_lb_invalid_async_load_scans_kv_holding_waiting(monkeypatch):
         _capture_requests,
     )
 
-    assert scheduler._handle_invalid_blocks({1}, {}) == set()
+    from vllm_ascend.utils import vllm_version_is
+
+    if vllm_version_is("0.35.0"):
+        assert scheduler._handle_invalid_blocks({1}, {}) == set()
+    else:
+        assert scheduler._handle_invalid_blocks({1}) == set()
     assert scanned_requests[0] == [request]
 
 
@@ -256,7 +260,64 @@ def test_dyntra_lb_prepare_moves_prefetched_request_to_kv_holding_waiting():
     assert request in scheduler.kv_holding_waiting
     assert request not in scheduler.waiting
     assert request not in candidates
-    assert request in scheduler._inflight_prefills
+    assert scheduler._parked_reservations[request] == scheduler._request_remaining_blocks(request)
+    assert request not in scheduler._inflight_prefills
+
+
+def test_dyntra_lb_prefetch_rejects_full_sequence_exceeding_parked_reservations(monkeypatch):
+    from vllm_ascend.utils import vllm_version_is
+
+    if vllm_version_is("0.35.0"):
+        pytest.skip("Async full-sequence admission gate is vLLM main only")
+
+    block_size = 16
+    vllm_config = make_dyntra_test_config(block_size=block_size)
+    scheduler = create_dyntra_lb_scheduler(
+        vllm_config,
+        scheduler_cls=DyntraLBScheduler,
+        num_blocks=6,
+    )
+    first = create_request(request_id=1, num_tokens=3 * block_size, block_size=block_size)
+    second = create_request(request_id=2, num_tokens=3 * block_size, block_size=block_size)
+    scheduler.add_request(first)
+    scheduler.add_request(second)
+    scheduler._lb_kv_prefetch_enabled = True
+    monkeypatch.setattr(
+        scheduler.connector,
+        "get_num_new_matched_tokens",
+        lambda request, num_local_tokens: (block_size, True),
+    )
+    monkeypatch.setattr(
+        scheduler.connector,
+        "update_state_after_alloc",
+        lambda *args, **kwargs: None,
+    )
+    allocate_kwargs = []
+    real_allocate = scheduler.kv_cache_manager.allocate_slots
+
+    def record_allocate(request, num_new_tokens, **kwargs):
+        allocate_kwargs.append(kwargs)
+        return real_allocate(request, num_new_tokens, **kwargs)
+
+    monkeypatch.setattr(scheduler.kv_cache_manager, "allocate_slots", record_allocate)
+
+    not_ready_req_ids = scheduler._run_lb_kv_prefetch()
+
+    assert first.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert first in scheduler.kv_holding_waiting
+    assert scheduler._parked_reservations[first] == scheduler._request_remaining_blocks(first)
+    assert scheduler._parked_reservations[first] > 0
+    assert second.status == RequestStatus.WAITING
+    assert second in scheduler.waiting
+    assert second not in scheduler.kv_holding_waiting
+    assert second not in scheduler._parked_reservations
+    assert second.request_id in not_ready_req_ids
+    assert allocate_kwargs[0]["full_sequence_must_fit"] is True
+    assert allocate_kwargs[0]["reserved_blocks"] == 0
+    assert allocate_kwargs[0]["num_decode_step_tokens"] == 0
+    assert allocate_kwargs[1]["full_sequence_must_fit"] is True
+    assert allocate_kwargs[1]["reserved_blocks"] == scheduler._parked_reservations[first]
+    assert allocate_kwargs[1]["num_decode_step_tokens"] == 0
 
 
 def test_dyntra_lb_priority_drains_kv_holders_before_waiting():
@@ -444,7 +505,7 @@ def test_dyntra_lb_reconciles_connector_hit_with_local_partial_tail(monkeypatch)
     monkeypatch.setattr(
         scheduler.kv_cache_manager,
         "get_computed_blocks_for_connector",
-        lambda request: (empty_blocks, 5, 0, False),
+        lambda request, max_cache_hit_length=None: (empty_blocks, 5, 0, False),
         raising=False,
     )
 
@@ -615,7 +676,7 @@ def test_dyntra_lb_v026_uses_release_connector_lookup(monkeypatch):
     monkeypatch.setattr(
         scheduler.kv_cache_manager,
         "get_computed_blocks",
-        lambda request: (empty_blocks, 5, 0),
+        lambda request, max_cache_hit_length=None: (empty_blocks, 5, 0),
     )
 
     def get_num_new_matched_tokens(request, num_local_tokens):
@@ -809,6 +870,84 @@ def test_dyntra_lb_prefetch_tracks_allocation_failure(monkeypatch):
 
     assert not_ready_req_ids == {request.request_id}
     assert request in scheduler.waiting
+
+
+@pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, DyntraLBRecomputeScheduler])
+def test_dyntra_lb_failed_kv_load_recomputes_locally(monkeypatch, scheduler_cls):
+    from vllm_ascend.utils import vllm_version_is
+
+    if vllm_version_is("0.35.0"):
+        pytest.skip("Failed-load external KV skip is vLLM main only")
+
+    block_size = 16
+    vllm_config = make_dyntra_test_config(block_size=block_size)
+    scheduler = create_dyntra_lb_scheduler(
+        vllm_config,
+        scheduler_cls=scheduler_cls,
+        num_blocks=10,
+    )
+    request = create_request(
+        request_id=1,
+        num_tokens=6 * block_size,
+        block_size=block_size,
+    )
+    scheduler.add_request(request)
+    scheduler._lb_kv_prefetch_enabled = True
+    remote_hit_tokens = 5 * block_size
+    connector_lookups = []
+    update_state_calls = []
+
+    def get_num_new_matched_tokens(req, num_local_tokens):
+        connector_lookups.append(req.request_id)
+        return remote_hit_tokens, True
+
+    def update_state_after_alloc(req, blocks, external_tokens):
+        update_state_calls.append((req.request_id, external_tokens))
+
+    monkeypatch.setattr(
+        scheduler.connector,
+        "get_num_new_matched_tokens",
+        get_num_new_matched_tokens,
+    )
+    monkeypatch.setattr(
+        scheduler.connector,
+        "update_state_after_alloc",
+        update_state_after_alloc,
+    )
+
+    candidates = scheduler.prepare_dyntra_lb_step()
+
+    assert candidates == []
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert request in scheduler.kv_holding_waiting
+    assert scheduler._parked_reservations[request] == scheduler._request_remaining_blocks(request)
+    assert update_state_calls == [(request.request_id, remote_hit_tokens)]
+
+    # Simulate the async load failing without any valid prefix.
+    request.has_failed_kv_load = True
+    request.num_computed_tokens = 0
+    scheduler.failed_recving_kv_req_ids.add(request.request_id)
+    scheduler.finished_recving_kv_req_ids.add(request.request_id)
+    assert scheduler._handle_blocked_waiting_request(request)
+    scheduler._reserve_parked(request)
+    assert request.status == RequestStatus.WAITING
+    assert scheduler._parked_reservations[request] == 6
+    assert scheduler._inflight_prefill_reserved_blocks() == 6
+
+    update_state_calls.clear()
+    candidates = scheduler.prepare_dyntra_lb_step()
+
+    assert candidates == [request]
+    assert request.status == RequestStatus.WAITING
+    assert update_state_calls == []
+    assert connector_lookups[-1] == request.request_id
+
+    scheduler_output = scheduler.schedule()
+
+    assert request.request_id in scheduler_output.num_scheduled_tokens
+    assert request.status == RequestStatus.RUNNING
+    assert request not in scheduler._parked_reservations
+    assert update_state_calls == [(request.request_id, 0)]
 
 
 def test_dyntra_lb_in_blk_builds_admission_mask():

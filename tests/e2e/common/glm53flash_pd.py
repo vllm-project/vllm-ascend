@@ -7,10 +7,12 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vllm_ascend.utils import vllm_version_is
+
 
 def all_dp_results(result):
-    # The API broadcasts collective_rpc to DP engines but returns only the
-    # first engine's result. Gather on Gloo so assertions see every DP rank.
+    # The v0.35.0 API broadcasts collective_rpc to DP engines but returns only
+    # the first engine's result. Gather on Gloo so assertions see every DP rank.
     from vllm.distributed import get_dp_group
 
     group = get_dp_group()
@@ -32,32 +34,33 @@ class FlashPDWorker:
         from vllm.platforms import current_platform
 
         layers = [m for m in self.model_runner.model.modules() if type(m).__name__ == "Glm5NextLinearAttention"]
-        return all_dp_results(
-            {
-                "physical_device": current_platform.visible_device_id_to_physical_device_id(torch.npu.current_device()),
-                "comm_resources": json.loads(os.environ.get("ASCEND_LOCAL_COMM_RES", "{}")),
-                "visible_devices": os.environ.get("ASCEND_RT_VISIBLE_DEVICES"),
-                "quant_methods": sorted(
-                    {
-                        type(getattr(m.quant_method, "quant_method", m.quant_method)).__name__
-                        for m in self.model_runner.model.modules()
-                        if hasattr(m, "quant_method")
-                    }
-                ),
-                "kv_dtype": self.vllm_config.cache_config.cache_dtype,
-                "tp": get_tp_group().world_size,
-                "pcp": get_pcp_group().world_size,
-                "dp": get_dp_group().world_size,
-                "ep": get_ep_group().world_size,
-                "dp_rank": get_dp_group().rank_in_group,
-                "kda_heads": [layer.local_num_heads for layer in layers],
-                "replayssm": all(layer.use_recoverssm for layer in layers),
-                "mtp_tokens": self.vllm_config.speculative_config.num_speculative_tokens,
-                "has_speculator": self.model_runner.speculator is not None,
-                "prefix_caching": self.vllm_config.cache_config.enable_prefix_caching,
-                "graph_mode": self.vllm_config.compilation_config.cudagraph_mode.name,
-            }
-        )
+        result = {
+            "physical_device": current_platform.visible_device_id_to_physical_device_id(torch.npu.current_device()),
+            "comm_resources": json.loads(os.environ.get("ASCEND_LOCAL_COMM_RES", "{}")),
+            "visible_devices": os.environ.get("ASCEND_RT_VISIBLE_DEVICES"),
+            "quant_methods": sorted(
+                {
+                    type(getattr(m.quant_method, "quant_method", m.quant_method)).__name__
+                    for m in self.model_runner.model.modules()
+                    if hasattr(m, "quant_method")
+                }
+            ),
+            "kv_dtype": self.vllm_config.cache_config.cache_dtype,
+            "tp": get_tp_group().world_size,
+            "pcp": get_pcp_group().world_size,
+            "dp": get_dp_group().world_size,
+            "ep": get_ep_group().world_size,
+            "dp_rank": get_dp_group().rank_in_group,
+            "kda_heads": [layer.local_num_heads for layer in layers],
+            "replayssm": all(layer.use_recoverssm for layer in layers),
+            "mtp_tokens": self.vllm_config.speculative_config.num_speculative_tokens,
+            "has_speculator": self.model_runner.speculator is not None,
+            "prefix_caching": self.vllm_config.cache_config.enable_prefix_caching,
+            "graph_mode": self.vllm_config.compilation_config.cudagraph_mode.name,
+        }
+        if vllm_version_is("0.35.0"):
+            return all_dp_results(result)
+        return result
 
     def flash_pd_probe(self):
         from tests.e2e.common.glm53flash_pd_checks import observe_state_copy
@@ -76,4 +79,12 @@ class FlashPDWorker:
         return {"observer": "MooncakePullRecvingThread._append_mamba_transfer_addresses"}
 
     def flash_pd_records(self):
-        return all_dp_results({"copies": list(self._flash_pd_copies)})
+        from vllm.distributed import get_dp_group
+
+        from tests.e2e.common.glm53flash_pd_checks import write_state_records
+
+        # After generation, one rank can still be running a dummy batch when
+        # another enters this RPC. A nested Gloo gather can block both ranks.
+        rank = get_dp_group().rank_in_group
+        write_state_records(os.environ["ASCEND_PROCESS_LOG_PATH"], rank, self._flash_pd_copies)
+        return {"dp_rank": rank}

@@ -34,15 +34,10 @@ class Spec:
         return self.block_size // self.tokens_per_state * self.head_size * 2
 
 
-class Uniform(NS):
-    pass
-
-
 @pytest.fixture
 def make_plan(monkeypatch):
     policy = layerwise_cache_layout.CacheReusePolicy(spec_reuse_rules={Spec: True}, supported_backends=("mooncake",))
     monkeypatch.setattr(cache_planner, "resolve_obj_by_qualname", lambda _: policy)
-    monkeypatch.setattr(layerwise_cache_layout, "UniformTypeKVCacheSpecs", Uniform)
     monkeypatch.setattr(layerwise_cache_layout, "get_dtype_size", lambda dtype: 2)
     monkeypatch.setattr(cache_planner, "round_up", lambda size, alignment: -(-size // alignment) * alignment)
 
@@ -52,7 +47,7 @@ def make_plan(monkeypatch):
         for group in groups:
             by_stride = defaultdict(list)
             for name in group.layer_names:
-                by_stride[group.kv_cache_spec.kv_cache_specs[name].page_size_bytes].append(name)
+                by_stride[group.kv_cache_specs[name].page_size_bytes].append(name)
             buckets.extend(sorted(by_stride.items()))
         backing_size = sum(num_blocks * stride * len(names) for stride, names in buckets)
         tensors = []
@@ -116,7 +111,7 @@ def groups():
             full[prefix + ".indexer.k_cache"] = Spec(128, head_size=4)
             auxiliary[prefix + ".indexer.compressor.state_cache"] = Spec(2, tokens_per_state=1, sliding_window=2)
     return [
-        NS(layer_names=list(specs), kv_cache_spec=Uniform(kv_cache_specs=specs), prefix_cacheable=True)
+        NS(layer_names=list(specs), kv_cache_specs=specs, prefix_cacheable=True, manager_config=NS(params=NS()))
         for specs in (full, auxiliary)
     ]
 
@@ -147,7 +142,7 @@ def test_dspark_draft_is_excluded_from_rotation(make_plan):
     cache_groups = groups()
     draft = "model.layers.43.self_attn"
     cache_groups[0].layer_names.append(draft)
-    cache_groups[0].kv_cache_spec.kv_cache_specs[draft] = Spec()
+    cache_groups[0].kv_cache_specs[draft] = Spec()
     plan = make_plan(config, cache_groups, 7)
     assert plan.layerwise_reuse_layout.draft_entry_names == frozenset({draft})
     assert draft not in plan.layerwise_reuse_layout.reused_cache_names
@@ -159,11 +154,13 @@ def make_shared_window_worker(page_tokens, *, window, transfer_granularity=None)
         grouped_block_size=[page_tokens],
         group_uses_align_state=[False],
         cache_transfer_granularity=page_tokens if transfer_granularity is None else transfer_granularity,
-        kv_cache_config=NS(kv_cache_groups=[NS(kv_cache_spec=NS(num_retained_tokens=window - 1))]),
+        group_num_layers={0: 1},
+        kv_cache_config=NS(kv_cache_groups=[NS(sliding_window_reach=window - 1)]),
         vllm_config=NS(speculative_config=NS(method="mtp")),
         _reused_layers_by_group={0: {0}},
         _block_key_snapshots={},
         _is_layerwise_save_owner=lambda group: True,
+        _layerwise_save_mask=lambda *_: None,
         _make_layerwise_full_key=lambda group, key: key,
     )
 
@@ -223,7 +220,7 @@ def test_window_continuation_reuses_committed_private_key_across_three_chunks(mo
         save_start_token=0,
         can_save=True,
         block_ids_by_group=[[10, 11]],
-        store_masks=[[True, False]],
+        transfer=NS(store_masks=[[True, False]]),
         load_spec=None,
         block_hashes=[b"first", b"second"],
     )
@@ -237,7 +234,7 @@ def test_window_continuation_reuses_committed_private_key_across_three_chunks(mo
     request.target_token_len = 96
     request.save_start_token = 64
     request.block_ids_by_group = [[10, 11, 12]]
-    request.store_masks = [[True, False, True]]
+    request.transfer.store_masks = [[True, False, True]]
     request.block_hashes = [b"first", b"second", b"third"]
     request.load_spec = NS(can_load=True, layerwise_previous_step=True, kvpool_cached_tokens=64)
     block_key_offload.prepare_offload_sessions(worker, [request], "second")
@@ -279,7 +276,7 @@ def test_pcp_replica_tracks_same_private_snapshot_without_puts(monkeypatch):
             save_start_token=0,
             can_save=True,
             block_ids_by_group=[block_ids],
-            store_masks=[[False, True]],
+            transfer=NS(store_masks=[[False, True]]),
             load_spec=None,
             block_hashes=[b"first", b"second"],
         )
@@ -304,12 +301,6 @@ def test_prefill_uses_same_window_for_save_and_continuation(method):
     window = block_key_offload._continuation_window
     worker = make_shared_window_worker(2, window=8)
     worker.vllm_config.speculative_config = NS(method=method) if method else None
-    group = worker.kv_cache_config.kv_cache_groups[0]
-    group.layer_names = ["swa"]
-    group.kv_cache_spec.dcp_sharded = False
-    group.kv_cache_spec = block_key_offload.UniformTypeKVCacheSpecs(
-        block_size=2, kv_cache_specs={"swa": group.kv_cache_spec}
-    )
     saved = NS(target_token_len=114688, num_prompt_tokens=118046)
     resumed = NS(target_token_len=118046, num_prompt_tokens=118046)
     assert window(worker, 0, 114688, 2, saved) == slice(57340, 57344)
@@ -329,12 +320,12 @@ def test_aligned_prefill_saves_live_window_outside_public_store_mask():
         save_start_token=0,
         can_save=True,
         block_ids_by_group=[[0] * 251 + [320, 321, 322, 323, 324]],
-        store_masks=[[False] * 255 + [True]],
+        transfer=NS(store_masks=[[False] * 255 + [True]]),
         load_spec=None,
     )
     hashes = [index.to_bytes(2, "big") for index in range(256)]
     snapshots: dict[int, block_key_offload.BlockKeySnapshot] = {}
-    view = NS()
+    view = NS(transfer=NS())
     saved = block_key_offload._save_entries(worker, request, view, 0, hashes, snapshots, "incarnation")
     assert view.partial_block_index is None
     assert set(snapshots) == {252, 253, 254}
@@ -362,7 +353,7 @@ def test_window_save_bounds_private_suffix_at_clamp_and_final_chunk(last_chunk):
         save_start_token=0,
         can_save=True,
         block_ids_by_group=[list(range(1, complete_pages + 2))],
-        store_masks=[[True] * hit_pages + [False] * (complete_pages + 1 - hit_pages)],
+        transfer=NS(store_masks=[[True] * hit_pages + [False] * (complete_pages + 1 - hit_pages)]),
         load_spec=None
         if last_chunk
         else NS(
@@ -372,24 +363,25 @@ def test_window_save_bounds_private_suffix_at_clamp_and_final_chunk(last_chunk):
     )
     hashes = [index.to_bytes(2, "big") for index in range(hit_pages + 1)]
     snapshots: dict[int, block_key_offload.BlockKeySnapshot] = {}
-    view = NS()
+    view = NS(transfer=NS())
     saved = block_key_offload._save_entries(worker, request, view, 0, hashes, snapshots, "scope")
 
     expected_public: list[tuple[str, int | None]] = (
         [(key.hex(), index) for index, key in enumerate(hashes[:hit_pages])] if last_chunk else []
     )
-    assert view.save_key_block_offset == (0 if last_chunk else hit_pages)
+    assert view.transfer.save_key_block_offset == (0 if last_chunk else hit_pages)
     assert view.partial_block_index == complete_pages
     assert set(snapshots) == set(range(first_live_page, complete_pages + 1))
     assert saved == expected_public + [
-        (snapshots[index].key, index - view.save_key_block_offset) for index in range(first_live_page, complete_pages)
+        (snapshots[index].key, index - view.transfer.save_key_block_offset)
+        for index in range(first_live_page, complete_pages)
     ] + [(snapshots[complete_pages].key, None)]
 
     if not last_chunk:
         worker._block_key_snapshots = {"request": {0: snapshots}}
         request.target_token_len = request.num_prompt_tokens
         request.load_spec = NS(can_load=True, layerwise_previous_step=True, kvpool_cached_tokens=endpoint)
-        assert block_key_offload._load_entries(worker, request, 0, hashes, request.store_masks[0]) == [
+        assert block_key_offload._load_entries(worker, request, 0, hashes, request.transfer.store_masks[0]) == [
             (snapshots[index].key, index) for index in range(first_live_page, complete_pages + 1)
         ]
 

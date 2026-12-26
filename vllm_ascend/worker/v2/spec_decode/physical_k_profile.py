@@ -23,7 +23,12 @@ from vllm_ascend.dynamic_spec import (
     physical_k_runtime_enabled,
     resolve_physical_k,
 )
-from vllm_ascend.worker.v2.spec_decode.av_budget import configure_av_budget, select_av_budget
+from vllm_ascend.worker.v2.spec_decode.av_budget import (
+    av_batch_arrays,
+    av_context_cost,
+    configure_av_budget,
+    select_av_budget,
+)
 
 _PROFILE_K: ContextVar[int | None] = ContextVar("ascend_profile_physical_k", default=None)
 _MIN_PREDICTED_DOWNSHIFT_GAIN = 0.03
@@ -108,7 +113,7 @@ def _extend_profile_batches(
     result = list(base)
     if not base or max_num_reqs < min_batch_size:
         return result
-    existing = {int(batch["num_tokens"]) for batch in base}
+    existing = {int(batch.get("num_reqs", batch["num_tokens"])) for batch in base}
     wanted: set[int] = {max_num_reqs}
     size = _batch_bucket(min_batch_size)
     while size < max_num_reqs:
@@ -117,7 +122,10 @@ def _extend_profile_batches(
     template = base[0]
     for num_tokens in sorted(wanted - existing):
         for _ in range(3):
-            result.append({**template, "num_tokens": num_tokens})
+            case = {**template, "num_tokens": num_tokens}
+            if "num_reqs" in template:
+                case["num_reqs"] = num_tokens
+            result.append(case)
     return result
 
 
@@ -175,7 +183,7 @@ def configure_physical_k_profiling(manager: Any, vllm_config: Any):
     manager._physical_k_confidence_widths = [
         np.zeros(int(manager.req_states.max_num_reqs), dtype=np.int32) for _ in manager._stale_confidences
     ]
-    manager._physical_k_single_request_id = None
+    manager._physical_k_single_slot = None
     manager._physical_k_score_new_request = False
 
     # vLLM's multi-buffer manager resets each stale snapshot independently.
@@ -186,6 +194,8 @@ def configure_physical_k_profiling(manager: Any, vllm_config: Any):
 
         def add_request(self, req_idx):
             original_add_request(req_idx)
+            if self._physical_k_single_slot == req_idx:
+                self._physical_k_single_slot = None
             self._physical_k_global_confidence_widths[req_idx] = 0
             for widths in self._physical_k_confidence_widths:
                 widths[req_idx] = 0
@@ -297,19 +307,13 @@ def configure_physical_k_profiling(manager: Any, vllm_config: Any):
         # requests absent from this batch. Its CPU provenance must do so too.
         np.copyto(self._physical_k_confidence_widths[write_idx], self._physical_k_global_confidence_widths)
 
-    def readable_confidence_width(self, req_ids, draft_tokens) -> int | None:
+    def readable_confidence_width(self, active_slots) -> int | None:
+        if not len(active_slots):
+            return None
         widths = self._physical_k_confidence_widths[self._stale_idx]
-        available = []
-        for req_id in req_ids:
-            if not draft_tokens.get(req_id):
-                continue
-            slot = self.req_states.req_id_to_index[req_id]
-            # Untracked slots, including requests beyond measured coverage,
-            # cannot establish the provenance of a full-width prediction.
-            if not 0 <= slot < len(widths):
-                return 0
-            available.append(int(widths[slot]))
-        return min(available, default=None)
+        if np.any(active_slots < 0) or np.any(active_slots >= len(widths)):
+            return 0
+        return int(widths[active_slots].min())
 
     def lookup_cost(self, physical_k: int, batch_size: int) -> float | None:
         table = self._physical_k_draft_costs
@@ -333,6 +337,7 @@ def configure_physical_k_profiling(manager: Any, vllm_config: Any):
         num_reqs,
         non_draft,
         num_sampling_requests,
+        kv_cost,
     ):
         draft_cost = lookup_cost(self, physical_k, batch_size)
         if draft_cost is None:
@@ -360,7 +365,7 @@ def configure_physical_k_profiling(manager: Any, vllm_config: Any):
                 num_sampling_requests + np.cumsum(scores),
             )
         )
-        verify_costs = verify_cost[non_draft : non_draft + max_budget + 1]
+        verify_costs = kv_cost + verify_cost[non_draft : non_draft + max_budget + 1]
         # Native AV still selects its budget using the unchanged max-K draft
         # curve. Price the budget it will actually execute, rather than an
         # independently optimized budget based on this candidate's draft cost.
@@ -372,15 +377,11 @@ def configure_physical_k_profiling(manager: Any, vllm_config: Any):
         )
         return float(expected[budget] / (draft_cost + verify_costs[budget]))
 
-    def recommend(self, num_tokens_per_req, draft_tokens):
+    def recommend(self, scheduled, drafts, all_slots, slots, fresh_width):
         if self._physical_k_draft_costs is None or self.cost_tables is None:
             return None
-        req_ids = list(num_tokens_per_req)
-        num_reqs = len(req_ids)
-        active = [req_id for req_id in req_ids if draft_tokens.get(req_id)]
-        batch_size = len(active)
-        if not batch_size:
-            return None
+        num_reqs = len(all_slots)
+        batch_size = len(slots)
         # Only non-empty active batches are scored. Cost tables cover every
         # power-of-two request bucket, including small RL rollout tails.
         if batch_size < min_batch_size:
@@ -390,7 +391,6 @@ def configure_physical_k_profiling(manager: Any, vllm_config: Any):
         # Current drafts and CPU confidence snapshots belong to different
         # producer steps. Only the readable buffer's own label can establish
         # that all candidate prefixes were actually evaluated at full width.
-        fresh_width = readable_confidence_width(self, req_ids, draft_tokens)
         if fresh_width is None or fresh_width < max_k:
             return None
         # Require complete measured coverage. Do not prune a narrow K solely
@@ -398,30 +398,11 @@ def configure_physical_k_profiling(manager: Any, vllm_config: Any):
         # verification budget even when the two draft graphs cost the same.
         if any(lookup_cost(self, k, batch_size) is None for k in candidates):
             return None
-        all_slots = np.fromiter(
-            (self.req_states.req_id_to_index[req_id] for req_id in req_ids),
-            dtype=np.intp,
-            count=num_reqs,
-        )
-        slots = np.fromiter(
-            (self.req_states.req_id_to_index[req_id] for req_id in active),
-            dtype=np.intp,
-            count=batch_size,
-        )
         confidence = self._stale_confidences[self._stale_idx].np[slots].astype(np.float64)
         survival = np.cumprod(confidence, axis=1)
-        num_non_draft = np.fromiter(
-            (num_tokens_per_req[req_id] - len(draft_tokens.get(req_id, ())) for req_id in req_ids),
-            dtype=np.int32,
-            count=num_reqs,
-        )
+        num_non_draft = scheduled - drafts
         non_draft = int(num_non_draft.sum())
-        num_sampling_requests = int(
-            np.count_nonzero(
-                self.req_states.num_computed_tokens_np[all_slots] + num_non_draft
-                >= self.req_states.prefill_len.np[all_slots]
-            )
-        )
+        num_sampling_requests, kv_cost = av_context_cost(self, all_slots, num_non_draft)
         scored = [
             (score, k)
             for k in candidates
@@ -435,6 +416,7 @@ def configure_physical_k_profiling(manager: Any, vllm_config: Any):
                     num_reqs,
                     non_draft,
                     num_sampling_requests,
+                    kv_cost,
                 )
             )
             is not None
@@ -473,33 +455,33 @@ def configure_physical_k_profiling(manager: Any, vllm_config: Any):
             self._physical_k_last_logged[bucket] = selected
         return batch_size, selected
 
-    def get_num_tokens(self, num_tokens_per_req, draft_tokens) -> int:
-        result = original_get_num_tokens(num_tokens_per_req, draft_tokens)
-        # Avoid request-list construction only for an empty batch. Every
-        # non-empty concurrency can now use a bucket-specific recommendation.
-        # Confidence scoring is amortized per bucket: score on first entry and
-        # then once every N decode steps, while scheduler acceptance feedback
-        # continues to update the controller on every step.
-        if len(num_tokens_per_req) < min_batch_size:
+    def get_num_tokens(self, scheduled_tokens, scheduled_drafts, slots=None) -> int:
+        if slots is None:
+            result = original_get_num_tokens(scheduled_tokens, scheduled_drafts)
+        else:
+            result = original_get_num_tokens(scheduled_tokens, scheduled_drafts, slots)
+        scheduled, drafts, slots = av_batch_arrays(self, scheduled_tokens, scheduled_drafts, slots)
+        if len(slots) < min_batch_size or getattr(self, "_early_exit", None) is not None:
             self._physical_k_recommendation = None
             self._physical_k_cost_saving = None
         else:
-            if len(num_tokens_per_req) == 1:
-                request_id = next(iter(num_tokens_per_req))
-                if request_id != self._physical_k_single_request_id:
+            if len(slots) == 1:
+                slot = int(slots[0])
+                if slot != self._physical_k_single_slot:
                     # The scheduler resets the width when this new request's
                     # first output arrives. Price its own confidence on the
                     # first subsequent full-width draft, not 128 steps later.
-                    self._physical_k_single_request_id = request_id
+                    self._physical_k_single_slot = slot
                     self._physical_k_score_new_request = True
             else:
-                self._physical_k_single_request_id = None
+                self._physical_k_single_slot = None
                 self._physical_k_score_new_request = False
-            bucket = _batch_bucket(len(num_tokens_per_req))
+            bucket = _batch_bucket(len(slots))
             steps = self._physical_k_score_steps[bucket]
             self._physical_k_score_steps[bucket] = steps + 1
             probe_due = False
-            confidence_width = readable_confidence_width(self, num_tokens_per_req, draft_tokens)
+            active_slots = slots[drafts > 0]
+            confidence_width = readable_confidence_width(self, active_slots)
             if confidence_width is not None:
                 if confidence_width < max_k:
                     self._physical_k_seen_narrow_confidence[bucket] = True
@@ -510,13 +492,15 @@ def configure_physical_k_profiling(manager: Any, vllm_config: Any):
                     self._physical_k_seen_narrow_confidence[bucket] = False
             new_request_ready = (
                 self._physical_k_score_new_request
-                and len(num_tokens_per_req) == 1
+                and len(slots) == 1
                 and confidence_width is not None
                 and confidence_width >= max_k
             )
             if steps % PHYSICAL_K_RECOMMEND_INTERVAL == 0 or probe_due or new_request_ready:
                 self._physical_k_cost_saving = None
-                self._physical_k_recommendation = recommend(self, num_tokens_per_req, draft_tokens)
+                self._physical_k_recommendation = recommend(
+                    self, scheduled, drafts, slots, active_slots, confidence_width
+                )
                 if self._physical_k_recommendation is not None:
                     self._physical_k_score_new_request = False
                 if self._physical_k_recommendation is not None and self._physical_k_recommendation[1] == max_k:

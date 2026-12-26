@@ -13,13 +13,15 @@
   plans. `HiSparseNPUOps` validates them and launches the kernels below on the
   current stream. Completion dependencies remain owned by the runtime/connector.
 - **Supported modes**: 950PR&950DT Products with the qualified CANN 9.2 stack.
-  A2/A3 use batched written-slot invalidation for small writes. Refill, layout and written-slot
+  A2/A3 use batched written-slot invalidation for small writes. A3 also supports
+  batched recycled-block invalidation. Refill, layout and written-slot
   invalidation have eager and ACLGraph test cases. Recycled-block invalidation
   runs outside capture and uses an initialization-time sentinel warmup.
 
 Source: `vllm_ascend/ops/triton/hisparse.py`. Launch wrappers are in
 `vllm_ascend/hisparse/cache_ops.py` and
-`vllm_ascend/hisparse/recycled_invalidate.py`.
+`vllm_ascend/hisparse/recycled_invalidate.py`. For URMA, `prefetch_followers`
+in `vllm_ascend/hisparse/urma_prefetch.py` calls the public wrapper in `hisparse.py`.
 
 ## Parameters
 
@@ -62,21 +64,74 @@ Warmup compiles metadata without executing atomics. Runtime uses explicitly boun
 arguments to avoid repeated Python signature binding. The launcher retains no
 request tensors or outputs.
 
+### `build_urma_descriptors`
+
+On Ascend 950, HiSparse FULL decode uses one launch to prepare the three
+follower packets. The operator computes addresses only. The caller retains
+the registered buffers and submits the copies on the URMA stream.
+
+| Parameter | Direction | Description | Type and layout |
+| --- | --- | --- | --- |
+| `source`, `destination` | Input | Host and Hot row indices | Contiguous INT32 [rows, topk] |
+| `counts` | Input | Number of entries per row | Contiguous INT32 [rows] |
+| `bank` | Output, in place | Three packets with a 64-byte aligned packet stride | Contiguous UINT8 [3, stride_bytes] |
+| `bindings` | Input | Three tuples of arena, Host base, Hot base and shared zero-row address | Runtime byte addresses |
+| `layouts` | Input | Host rows, Hot rows, row bytes, page rows and page stride in bytes per follower | Three integer tuples |
+| `block`, `lanes` | Optional | Tile width (default 128) and programs per row (chosen from rows and topk by default) | Launch parameters |
+
+The caller provides same-device tensors, 1 to 1024 rows and a positive topk
+with fewer than 2^31 slots. Counts are clamped to [0, topk]. Each row starts
+after the sum of preceding clamped counts. Negative indices or out-of-range
+destinations produce zero-length entries. An out-of-range nonnegative source
+with a valid destination reads from the zero row.
+
+Host and Hot row limits are runtime scalars. Their values can vary within
+the same integer type without specializing on each capacity. Two static
+flags let F2 and F3 independently reuse F1's operands when their respective
+Host and Hot limits match F1's. A different limit keeps that follower's
+own bounds. Width, page size and byte stride remain
+per-follower constants. Graph replay uses the limits captured for that graph.
+
+For N = rows × topk, a packet contains N source and N target INT64 byte
+addresses, N INT32 lengths and one INT32 used count per batch of up to
+`MAX_BATCH = 65,536` entries. Column offsets, active byte span and 64-byte
+aligned packet stride are defined once in `vllm_ascend/hisparse/urma_layout.py`
+and shared by bank allocation, Triton descriptor generation and frame unpacking.
+Column offsets use actual N even in a larger bank, while the physical packet
+stride comes from the allocated bank. The wrapper returns `None`. Ignore hole
+addresses and unused packet tails.
+
+When `lanes` is omitted, the wrapper derives a small-batch scheduling target
+from half the device vector cores (`target = max(1, get_vectorcore_num() // 2)`),
+chooses `lanes = min(max(1, (target + rows // 2) // rows), ceil_div(topk, block), 64)`,
+and launches `grid = rows * lanes` programs. This heuristic spreads column tiles
+across multiple programs for small `rows` without starving concurrent
+main-stream AIV kernels, while ensuring at least one program per row for larger
+batches. Rounding to nearest avoids halving parallelism on lower-core SKUs
+(e.g., 56 AIV at `rows = 16` still launches 32 programs), and capping `lanes` by
+`ceil_div(topk, block)` avoids empty tiles and limits repeated per-program
+`counts` prefix scans.
+
 ### `gather_rows_kernel`
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
-| `host_address` | Input | Device-accessible base address of registered Host KV | Mapped pointer to UINT8 | Contiguous Host rows |
-| `hot` | Output | Destination device KV storage | UINT8 | Paged, dense rows |
-| `source`, `destination` | Input | Source Host and destination device row IDs | INT32 | Contiguous `[queries, top_k]` |
+| `host_address` | Input | Device-accessible base address of registered Host KV | Mapped pointer to UINT8 | Contiguous `[host_rows, row_bytes]` byte view |
+| `hot` | Output | Destination device KV storage | UINT8 | `[blocks, block_size, row_bytes]`, dense within each block |
+| `source`, `destination` | Input | Source Host and destination device row IDs | INT32 | Contiguous `[queries, plan_width]` |
 | `counts` | Input | Compact plan length per query; used when `PARALLEL_COLUMNS > 0` | INT32 | `[queries]` |
 | `mask_ptr` | Input | Select plan entries in the noncompact path | BOOL, UINT8 or INT32 | Same shape as `source` |
 | `attention` | Output | Optional mapped Attention row IDs | INT32 | Same shape as `source` |
 | `state` | Input | Optional request-state IDs; negative means padded query | INT32 | `[queries]` |
-| `HOST_ROWS`, `HOT_ROWS`, `TOP_K` | Attribute | Source capacity, destination capacity and plan width | Integer | Scalar |
-| `ROW_BYTES`, `HOT_BLOCK`, `HOT_STRIDE_BYTES` | Attribute | Bytes per row, rows per page and physical page stride in bytes | Integer | Scalar |
-| `ATTENTION_BLOCK`, `HAS_ATTENTION`, `HAS_STATE` | Attribute | Attention page stride in rows and optional-input flags | Integer / boolean | Scalar |
+| `HOST_ROWS`, `HOT_ROWS`, `TOP_K` | Attribute | Host row capacity, device row capacity and plan width | Integer | Compile-time scalars |
+| `prefill_hot_rows`, `prefill_plan_width` | Input | Prefill staging capacity in rows and plan row stride in elements | Integer or `None` | Runtime scalars when supplied |
+| `ROW_BYTES`, `HOT_BLOCK`, `HOT_STRIDE_BYTES` | Attribute | Bytes per row, rows per device block and block stride in bytes including padding | Integer | Scalar |
+| `ATTENTION_BLOCK`, `HAS_ATTENTION`, `HAS_STATE` | Attribute | Attention block stride in rows and optional-output/state flags | Integer / boolean | Scalar |
 | `BLOCK`, `PARALLEL_COLUMNS` | Attribute | Byte tile and compact-plan parallelism; zero selects mask mode | Integer | Scalar |
+
+Prefill staging supplies both sizes at runtime to reuse the same kernel across
+staging sizes. Compact and other masked launches keep the `None` defaults and
+use `HOT_ROWS` and `TOP_K`.
 
 ### `invalidate_kernel` and `invalidate_written_slots_batched`
 
@@ -147,16 +202,20 @@ the maximum INT64 sentinel. Sorting is performed by the Python wrapper.
 | `SOURCE_STRIDE`, `DEST_STRIDE` | Attribute | Physical page strides in bytes | Integer | Scalar |
 | `ROW_BYTES`, `BLOCK_ROWS`, `BLOCK_BYTES` | Attribute | Payload bytes and launch tiles | Integer | Scalar |
 
-### `_invalidate_recycled_groups`
+### `_invalidate_recycled_range`, `_invalidate_recycled_groups` and `_invalidate_recycled_flags`
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
 | `tables` | Input | Pointers to nonoverlapping live group tag tables | INT64 | `[groups]` |
-| `blocks` | Input | Sorted recycled Host block IDs, padded by repeating the last ID | INT32 | `[BLOCK_COUNT]` |
 | `state_indices` | Input | Live scheduler state indices; negative sentinel masks warmup | INT64 | Contiguous 1D |
 | Tables addressed by `tables` | Input/Output | Tags whose `tag // PAGE_ROWS` is recycled become `-1` | INT32 | Contiguous `[STATES, HOT]` |
 | `STATES`, `HOT`, `PAGE_ROWS` | Attribute | State count, Hot capacity and Host block rows | Integer | Scalar |
-| `BLOCK_COUNT`, `ITERATIONS`, `TILE` | Attribute | Eight-ID bucket, search iterations and tag scan tile | Integer | Scalar |
+| `TILE` | Attribute | Number of tags per program | Integer | Scalar |
+| `first`, `last` | Input | Inclusive Host block bounds for a consecutive range | INT32 | Scalars |
+| `blocks` | Input | Recycled Host block IDs for a sparse batch | INT32 | Fixed-length tuple of runtime scalars |
+| `flags` | Input | Membership of each subpage in the current window | UINT8 | Contiguous 4096 entries |
+| `base` | Input | First subpage in the current window | INT32 | Scalar |
+| `SHIFT` | Attribute | Number of low slot bits to remove to obtain a subpage ID | Integer | Scalar |
 
 ## Constraints
 
@@ -175,11 +234,29 @@ the maximum INT64 sentinel. Sorting is performed by the Python wrapper.
 - Resident gather follows Core's negative-ID-to-row-zero convention; it is not
   a skip convention. IDs above the source capacity leave staging unchanged.
   Source and destination must have matching row byte widths and separate storage.
-- Recycled invalidation supports the bound tables and stream on 950PR&950DT Products only. Its
+- Recycled invalidation supports the bound tables and stream on A3 and 950PR&950DT Products. Its
   initialization launch uses state `-1`, so no payload/tag memory is modified.
   Unsupported geometry, changed owners/stream, capture or disabled warmup retain
-  the upstream worker path. Recycled block lists are deduplicated and split into
-  eight-ID buckets before launch.
+  the upstream worker path. The worker sorts and deduplicates recycled IDs.
+  A single block or a consecutive run needs one scan using inclusive bounds.
+  For more than 64 distinct IDs in exactly two consecutive runs, the worker
+  finds the gap by binary search and launches one scan per run. This leaves
+  tags in the gap intact and saves at least one launch.
+  For other sparse inputs, a window of 4096 subpages uses one scan if it
+  contains at least 256 recycled blocks, or at least 65 blocks with eight or
+  more active states. A subpage is the largest power of two dividing the
+  page size. A 128-row page uses one flag and a 1792-row page uses seven.
+  Each such scan uploads 4 KiB from fresh pinned memory and reuses the device
+  buffer on the bound stream. Tags outside the window stay intact.
+  Smaller batches pass 32 IDs, repeating the last ID to fill unused entries.
+  Warmup checks whether the compiled launcher takes a tuple or requires
+  separate scalar arguments. Runtime calls reuse that choice.
+  Power-of-two pages use a bit mask and other page sizes
+  use inclusive integer slot bounds. Both stay exact at the largest supported slot.
+  All three kernels are prewarmed with a negative state sentinel. The worker
+  compiles the tuple signature once. Changing IDs or the number of active states
+  changes runtime arguments or the launch grid.
+  Each program covers up to 2048 tags for one group and active state.
 - These operations do not change quantization or Attention arithmetic. Pure
   copies and tag updates are tested exactly (`rtol=0`, `atol=0`), including
   neighboring bytes, page gaps and invalid rows.
@@ -197,9 +274,18 @@ the maximum INT64 sentinel. Sorting is performed by the Python wrapper.
 
 ## Test Cases
 
+The URMA test compares packet fields against a CPU reference on Ascend 950.
+The PR integration test replays a graph across the 65,536-entry boundary.
+
+```bash
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hisparse.py -k urma
+pytest -sv tests/e2e/pull_request/one_card/test_hisparse_integration.py -k urma_triton_descriptors
+```
+
 The operator suite covers compact and masked refill, page gaps, padding, changing
 Graph inputs, direct/sorted written-slot invalidation, packed KV write/read,
-Resident BF16-576 and C8-656 rows, and recycled-block bucket boundaries.
+Resident BF16-576 and C8-656 rows, recycled-block bucket boundaries, and
+successive flag windows with different membership at the same offsets.
 Native resolver/DMA and direct-mirror integration cases remain separately in
 `tests/e2e/pull_request/one_card/test_hisparse_integration.py`; they are not Triton-only
 operator tests.
@@ -233,4 +319,12 @@ runtime.cache_ops.hisparse_gather_compact(
     miss_device_rows,
     miss_counts,
 )
+```
+
+With the follower bindings, layouts and bank prepared by the runtime:
+
+```python
+from vllm_ascend.ops.triton.hisparse import build_urma_descriptors
+
+build_urma_descriptors(source, destination, counts, bank, bindings, layouts)
 ```

@@ -12,7 +12,7 @@ from vllm.v1.request import RequestStatus
 
 from tests.ut.core.test_dyntra_lb_scheduler import create_dyntra_lb_scheduler, make_dyntra_test_config
 from tests.ut.core.test_score_encoder_cache_scheduler import _request as make_mm_request
-from tests.ut.kv_offload.utils import create_model_runner_output, create_request
+from tests.ut.distributed.kv_transfer.kv_connector_utils import create_model_runner_output, create_request
 from vllm_ascend.ascend_config import FinegrainedTPConfig
 from vllm_ascend.core.dyntra_lb_scheduler import DyntraLBPolicyMixin
 from vllm_ascend.core.recompute_scheduler import (
@@ -22,9 +22,9 @@ from vllm_ascend.core.recompute_scheduler import (
     RecomputeReqInfo,
     RecomputeScheduler,
     RecomputeSchedulerConfig,
-    _normalize_encoder_schedule_result,
 )
 from vllm_ascend.ec_manager.score_ec_manager import ScoreEncoderCacheManager
+from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.fixture(autouse=True)
@@ -132,9 +132,14 @@ def test_preempt_without_offload_hook_sends_request_back_to_p(connector):
     assert scheduler._recomputed_reqs == [RecomputeReqInfo("req-1", 2)]
 
 
-def test_preempt_offload_failure_sends_request_back_to_p():
+@pytest.mark.parametrize("failure", ["insufficient_capacity", "raises"])
+def test_preempt_offload_failure_sends_request_back_to_p(failure):
     connector = MagicMock()
-    connector.update_state_before_preempt.return_value = False
+    if failure == "insufficient_capacity":
+        # The hook returns False when capacity is insufficient.
+        connector.update_state_before_preempt.return_value = False
+    else:
+        connector.update_state_before_preempt.side_effect = RuntimeError("offload failed")
     scheduler = _make_preempt_scheduler(connector=connector)
     request = SimpleNamespace(
         request_id="req-1",
@@ -252,29 +257,6 @@ def test_preempt_without_computed_kv_still_uses_recompute_fallback():
     scheduler.finish_requests.assert_called_once()
 
 
-def test_preempt_offload_exception_uses_recompute_fallback():
-    connector = MagicMock()
-    connector.update_state_before_preempt.side_effect = RuntimeError("offload failed")
-    scheduler = _make_preempt_scheduler(connector=connector)
-    request = SimpleNamespace(
-        request_id="req-1",
-        client_index=0,
-        num_computed_tokens=17,
-    )
-    scheduler.finish_requests = MagicMock(return_value=[request])
-
-    with (
-        patch.object(Scheduler, "_preempt_request") as upstream_preempt,
-        patch("vllm_ascend.core.recompute_scheduler.logger.warning") as warning,
-    ):
-        locally_preempted = scheduler._preempt_or_recompute(request, 1.5)
-
-    assert not locally_preempted
-    warning.assert_called_once()
-    upstream_preempt.assert_not_called()
-    scheduler.finish_requests.assert_called_once()
-
-
 def test_recomputed_output_precedes_regular_output():
     scheduler = RecomputeScheduler.__new__(RecomputeScheduler)
     scheduler_output = SimpleNamespace(recomputed_reqs=[RecomputeReqInfo("recomputed-request", 0)])
@@ -344,6 +326,48 @@ def test_schedule_does_not_preempt_when_blocks_cannot_be_reused(policy, pending_
 
     preempt.assert_not_called()
     connector.update_state_before_preempt.assert_not_called()
+    assert scheduler.running == original_running
+    assert [scheduler.kv_cache_manager.get_block_ids(r.request_id) for r in requests] == original_blocks
+    assert all(r.status == RequestStatus.RUNNING for r in requests)
+    assert not output.num_scheduled_tokens
+    assert not output.recomputed_reqs
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Connector preemption veto is a vLLM main scheduler hook")
+@pytest.mark.parametrize("policy", [SchedulingPolicy.FCFS, SchedulingPolicy.PRIORITY])
+def test_schedule_does_not_preempt_when_connector_vetoes_in_flight_send(policy):
+    scheduler = _make_schedule_test_scheduler()
+    requests = [create_request(request_id=i) for i in (1, 2)]
+    for request in requests:
+        scheduler.add_request(request)
+    output = scheduler.schedule()
+    scheduler.update_from_output(output, create_model_runner_output(requests))
+    scheduler.policy = policy
+    scheduler.defer_block_free = True
+    scheduler.processed_step_seq = 0
+    for request in requests:
+        request.last_sched_seq = 0
+    connector = MagicMock()
+    connector.has_pending_block_frees.return_value = False
+    connector.can_preempt.return_value = False
+    scheduler.connector = connector
+    original_running = list(scheduler.running)
+    original_blocks = [scheduler.kv_cache_manager.get_block_ids(r.request_id) for r in requests]
+    victim = (
+        max(scheduler.running, key=lambda r: (r.priority, r.arrival_time))
+        if policy == SchedulingPolicy.PRIORITY
+        else scheduler.running[-1]
+    )
+
+    with (
+        patch.object(scheduler.kv_cache_manager, "allocate_slots", return_value=None),
+        patch.object(scheduler, "_preempt_or_recompute") as preempt,
+    ):
+        output = scheduler.schedule()
+
+    preempt.assert_not_called()
+    connector.update_state_before_preempt.assert_not_called()
+    connector.can_preempt.assert_called_once_with(victim.request_id)
     assert scheduler.running == original_running
     assert [scheduler.kv_cache_manager.get_block_ids(r.request_id) for r in requests] == original_blocks
     assert all(r.status == RequestStatus.RUNNING for r in requests)
@@ -424,9 +448,6 @@ def _capture_recompute_encoder_refs(scheduler, request, captured):
     return patch.object(scheduler, "_update_after_schedule", side_effect=record)
 
 
-@pytest.mark.skipif(
-    not hasattr(Scheduler, "_allocate_encoder_inputs"), reason="Requires the main duplicate-reference API"
-)
 def test_waiting_multimodal_duplicate_cache_tracking():
     scheduler = _make_mm_recompute_scheduler()
     scheduler.max_num_scheduled_tokens = 8
@@ -451,9 +472,6 @@ def test_waiting_multimodal_duplicate_cache_tracking():
     manager._check_invariant()
 
 
-@pytest.mark.skipif(
-    not hasattr(Scheduler, "_allocate_encoder_inputs"), reason="Requires the main duplicate-reference API"
-)
 def test_running_multimodal_duplicate_cache_tracking():
     scheduler = _make_mm_recompute_scheduler()
     scheduler.max_num_scheduled_tokens = 2
@@ -474,7 +492,10 @@ def test_running_multimodal_duplicate_cache_tracking():
         output = scheduler.schedule()
 
     assert output.scheduled_encoder_inputs[request.request_id] == [1]
-    allocate.assert_called_once_with(request, [1], [2])
+    if vllm_version_is("0.35.0"):
+        allocate.assert_called_once_with(request, [1], [2])
+    else:
+        allocate.assert_called_once_with(request, [1], [], [2], [])
     manager = scheduler.encoder_cache_manager
     assert {1, 2} <= refs_before_update[0]
     manager._check_invariant()
@@ -484,42 +505,62 @@ def test_running_multimodal_duplicate_cache_tracking():
     manager._check_invariant()
 
 
-@pytest.mark.parametrize("result", [([1], 8, 16, [2]), ([1], 8, 16, [2], [3])])
-def test_normalize_encoder_schedule_result_preserves_contract(result):
-    normalized = _normalize_encoder_schedule_result(result)
-    assert normalized[:4] == result[:4]
-    assert normalized[4] == (result[4] if len(result) == 5 else [])
-    if len(result) == 5:
-        assert normalized is result
-
-
 @pytest.mark.parametrize("with_connector", [False, True])
-def test_release_encoder_allocation_preserves_notifications(monkeypatch, with_connector):
-    monkeypatch.setattr(Scheduler, "_allocate_encoder_inputs", None, raising=False)
-    scheduler = RecomputeScheduler.__new__(RecomputeScheduler)
-    scheduler.encoder_cache_manager = MagicMock()
-    scheduler.ec_connector = MagicMock() if with_connector else None
-    request = SimpleNamespace(request_id="mm")
+def test_schedule_applies_encoder_plan_and_notifies_connector(with_connector):
+    scheduler = _make_mm_recompute_scheduler()
+    manager = scheduler.encoder_cache_manager
+    connector = MagicMock() if with_connector else None
+    scheduler.ec_connector = connector
+    request = make_mm_request("mm", [("local", [True, True]), ("external", [True, True]), ("local", [True, True])])
+    scheduler.add_request(request)
+    # Isolate the planner's output so the allocation path sees local, loaded and duplicate inputs in one step.
+    plan = ([0], 6, 30, [1], [2])
+    evictions = [("old", 2)]
+    if vllm_version_is("0.35.0"):
+        planner = patch.object(scheduler, "_try_schedule_encoder_inputs", return_value=plan)
+    else:
+        planner = patch.object(scheduler, "_plan_encoder_inputs", return_value=(*plan, evictions))
 
-    scheduler._allocate_encoder_inputs(request, [0, 2], [])
+    with (
+        planner as plan_inputs,
+        patch.object(
+            scheduler, "_allocate_encoder_inputs", wraps=scheduler._allocate_encoder_inputs
+        ) as native_allocate,
+        patch.object(manager, "commit_evictions") as evict,
+        patch.object(manager, "allocate", wraps=manager.allocate) as allocate,
+        patch.object(manager, "check_and_update_cache", wraps=manager.check_and_update_cache) as cache_hit,
+    ):
+        output = scheduler.schedule()
 
-    assert scheduler.encoder_cache_manager.allocate.call_args_list == [call(request, 0), call(request, 2)]
-    if scheduler.ec_connector is not None:
-        assert scheduler.ec_connector.update_state_after_alloc.call_args_list == [call(request, 0), call(request, 2)]
+    plan_inputs.assert_called_once()
+    assert output.scheduled_encoder_inputs == {request.request_id: [0]}
+    cache_hit.assert_called_once_with(request, 2)
+    if vllm_version_is("0.35.0"):
+        native_allocate.assert_called_once_with(request, [0, 1], [2])
+        evict.assert_not_called()
+        assert allocate.call_args_list == [call(request, 0), call(request, 1)]
+        if connector is not None:
+            assert connector.update_state_after_alloc.call_args_list == [call(request, 0), call(request, 1)]
+            connector.commit_local_encode.assert_not_called()
+    else:
+        native_allocate.assert_called_once_with(request, [0], [1], [2], evictions)
+        evict.assert_called_once_with(evictions)
+        assert allocate.call_args_list == [call(request, 1), call(request, 0)]
+        if connector is not None:
+            assert connector.on_encoder_cache_allocated.call_args_list == [
+                call(request, 1, external_load=True),
+                call(request, 0, external_load=False),
+            ]
+            connector.assert_has_calls([call.commit_local_encode(request, 0), call.build_connector_meta(output)])
+    if connector is not None:
+        connector.build_connector_meta.assert_called_once_with(output)
+        assert output.ec_connector_metadata is connector.build_connector_meta.return_value
+    else:
+        assert output.ec_connector_metadata is None
 
 
 @pytest.mark.parametrize("running", [False, True])
-def test_release_encoder_contract_in_both_schedule_paths(monkeypatch, running):
-    original_schedule = Scheduler._try_schedule_encoder_inputs
-
-    def release_schedule(*args, **kwargs):
-        result = original_schedule(*args, **kwargs)
-        if len(result) == 5:
-            assert result[4] == []
-        return result[:4]
-
-    monkeypatch.setattr(Scheduler, "_try_schedule_encoder_inputs", release_schedule)
-    monkeypatch.setattr(Scheduler, "_allocate_encoder_inputs", None, raising=False)
+def test_encoder_contract_in_both_schedule_paths(running):
     scheduler = _make_mm_recompute_scheduler()
     scheduler.max_num_scheduled_tokens = 2 if running else 8
     request = make_mm_request("mm", [("first", [True, True]), ("second", [True, True])])
@@ -543,18 +584,3 @@ def test_release_encoder_contract_in_both_schedule_paths(monkeypatch, running):
     scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     assert request.request_id not in manager.request_cached_ids
     manager._check_invariant()
-
-
-def test_main_encoder_allocation_uses_native_helper(monkeypatch):
-    native_allocate = MagicMock()
-    monkeypatch.setattr(Scheduler, "_allocate_encoder_inputs", native_allocate, raising=False)
-    scheduler = RecomputeScheduler.__new__(RecomputeScheduler)
-    scheduler.encoder_cache_manager = MagicMock()
-    scheduler.ec_connector = MagicMock()
-    request = SimpleNamespace(request_id="mm")
-
-    scheduler._allocate_encoder_inputs(request, [1], [2])
-
-    native_allocate.assert_called_once_with(request, [1], [2])
-    scheduler.encoder_cache_manager.allocate.assert_not_called()
-    scheduler.ec_connector.update_state_after_alloc.assert_not_called()

@@ -1,0 +1,10 @@
+pr: 25124
+entries:
+  - category: performance
+    text: >-
+      On Ascend A5 with expert parallelism and MegaMoe enabled
+      (`--additional-config '{"enable_fused_mc2": 2}'` or `3`), MXFP8 (FP8)
+      expert weights now load in FRACTAL_NZ instead of ND. On
+      MiniMax-M3.1-Flash, FP8 MegaMoe kernel time per decode step drops
+      5.5-6.0% (per-call p50 -4.1% to -5.2%) with bit-exact outputs.
+      No configuration change or action is required.

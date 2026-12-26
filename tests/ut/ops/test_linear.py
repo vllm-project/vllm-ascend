@@ -13,6 +13,7 @@ from tests.ut.base import TestBase
 from vllm_ascend import ascend_config
 from vllm_ascend.distributed import parallel_state
 from vllm_ascend.ops import linear, linear_op
+from vllm_ascend.ops.fused_moe.shared_experts import AscendSharedExperts
 from vllm_ascend.ops.head_parallel import HeadParallelMergedColumnLinear
 from vllm_ascend.ops.linear import (
     AscendDCPGroupColumnParallelLinear,
@@ -25,7 +26,6 @@ from vllm_ascend.ops.linear import (
 from vllm_ascend.ops.linear_op import DCPGroupColumnParallelOp
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
-from vllm_ascend.utils import vllm_version_is
 
 
 class BaseLinearTest(unittest.TestCase):
@@ -88,30 +88,19 @@ class TestAscendUnquantizedLinearMethod(TestBase):
 
     @patch("vllm_ascend.utils.get_ascend_config")
     @mock.patch("torch_npu.npu_format_cast")
-    def test_process_weights_after_loading_with_nz0(self, mock_format_cast, mock_get_config):
-        mock_config = MagicMock()
-        mock_config.weight_nz_mode = 0
-        mock_get_config.return_value = mock_config
-        self.method.process_weights_after_loading(self.layer)
-        mock_format_cast.assert_not_called()
-
-    @patch("vllm_ascend.utils.get_ascend_config")
-    @mock.patch("torch_npu.npu_format_cast")
-    def test_process_weights_after_loading_with_nz1(self, mock_format_cast, mock_get_config):
-        mock_config = MagicMock()
-        mock_config.weight_nz_mode = 1
-        mock_get_config.return_value = mock_config
-        self.method.process_weights_after_loading(self.layer)
-        mock_format_cast.assert_not_called()
-
-    @patch("vllm_ascend.utils.get_ascend_config")
-    @mock.patch("torch_npu.npu_format_cast")
-    def test_process_weights_after_loading_with_nz2(self, mock_format_cast, mock_get_config):
-        mock_config = MagicMock()
-        mock_config.weight_nz_mode = 2
-        mock_get_config.return_value = mock_config
-        self.method.process_weights_after_loading(self.layer)
-        mock_format_cast.assert_called_once()
+    def test_process_weights_after_loading_with_nz_modes(self, mock_format_cast, mock_get_config):
+        # Only weight_nz_mode 2 converts the weight; 0 and 1 leave it alone.
+        for nz_mode, expect_cast in ((0, False), (1, False), (2, True)):
+            with self.subTest(weight_nz_mode=nz_mode):
+                mock_config = MagicMock()
+                mock_config.weight_nz_mode = nz_mode
+                mock_get_config.return_value = mock_config
+                self.method.process_weights_after_loading(self.layer)
+                if expect_cast:
+                    mock_format_cast.assert_called_once()
+                else:
+                    mock_format_cast.assert_not_called()
+                mock_format_cast.reset_mock()
 
     @patch("vllm_ascend.utils.get_ascend_config")
     @mock.patch("torch_npu.npu_format_cast")
@@ -203,8 +192,8 @@ class TestShouldReshapeWoATo3d(unittest.TestCase):
         profile = SimpleNamespace(
             supports=lambda capability: False, weight_layout_policy=WeightLayoutPolicy.CONFIGURABLE
         )
-        for weight in (original, expected):
-            with self.subTest(shape=tuple(weight.shape)):
+        for weight, mode in ((original, 2), (expected, 2), (original, 1)):
+            with self.subTest(shape=tuple(weight.shape), mode=mode):
                 layer = SimpleNamespace(
                     prefix="model.layers.0.self_attn.wo_a",
                     weight=torch.nn.Parameter(weight.clone(), requires_grad=False),
@@ -212,7 +201,12 @@ class TestShouldReshapeWoATo3d(unittest.TestCase):
                     o_lora_rank=16,
                 )
 
-                def convert(final_weight, fmt):
+                checkpoint = layer.weight.detach()
+
+                def convert(final_weight, fmt, checkpoint=checkpoint):
+                    if checkpoint.ndim == 2:
+                        # NZ packing uses the storage's base shape, not a 3D view of the checkpoint.
+                        self.assertNotEqual(final_weight.data_ptr(), checkpoint.data_ptr())
                     self.assertEqual(tuple(final_weight.shape), (2, 64, 16))
                     self.assertTrue(final_weight.is_contiguous())
                     torch.testing.assert_close(final_weight, expected)
@@ -221,11 +215,15 @@ class TestShouldReshapeWoATo3d(unittest.TestCase):
                 with (
                     patch.object(linear, "get_current_hardware_profile", return_value=profile),
                     patch("vllm_ascend.utils.get_current_hardware_profile", return_value=profile),
-                    patch("vllm_ascend.utils.get_ascend_config", return_value=SimpleNamespace(weight_nz_mode=2)),
+                    patch("vllm_ascend.utils.get_ascend_config", return_value=SimpleNamespace(weight_nz_mode=mode)),
                     patch("torch_npu.npu_format_cast", side_effect=convert) as cast,
                 ):
                     AscendUnquantizedLinearMethod().process_weights_after_loading(layer)
-                cast.assert_called_once()
+                if mode == 2:
+                    cast.assert_called_once()
+                else:
+                    cast.assert_not_called()
+                    self.assertEqual(layer.weight.data_ptr(), checkpoint.data_ptr())
                 torch.testing.assert_close(layer.weight, expected)
 
 
@@ -266,42 +264,37 @@ class TestAscendRowParallelLinear(BaseLinearTest):
         "vllm_ascend.ops.linear.AscendUnquantizedLinearMethod.apply",
         new=lambda self, layer, x, bias=None: torch.nn.functional.linear(x, layer.weight, bias),
     )
-    def test_mlp_optimize(self, mock_get_current_vllm_config):
-        ascend_config._ASCEND_CONFIG = MagicMock()
-        ascend_config._ASCEND_CONFIG.scheduler_config.recompute_scheduler_enable = False
-        ascend_config._ASCEND_CONFIG.finegrained_tp_config.mlp_tensor_parallel_size = 2
-        ascend_config._ASCEND_CONFIG.ascend_scheduler_config.enabled = False
+    def test_prefix_routes_row_parallel_into_its_tp_group(self, mock_get_current_vllm_config):
+        # down_proj and o_proj route into their dedicated comm groups when the
+        # matching finegrained_tp_config tensor-parallel size is enabled.
+        cases = [
+            ("mlp_tensor_parallel_size", "down_proj", parallel_state._MLP_TP),
+            ("oproj_tensor_parallel_size", "o_proj", parallel_state._OTP),
+        ]
+        for config_key, prefix, expected_group in cases:
+            with self.subTest(prefix=prefix):
+                ascend_config._ASCEND_CONFIG = MagicMock()
+                ascend_config._ASCEND_CONFIG.scheduler_config.recompute_scheduler_enable = False
+                setattr(ascend_config._ASCEND_CONFIG.finegrained_tp_config, config_key, 2)
+                ascend_config._ASCEND_CONFIG.ascend_scheduler_config.enabled = False
 
-        linear = AscendRowParallelLinear(
-            input_size=16,
-            output_size=8,
-            prefix="down_proj",
-        )
-        self.assertEqual(linear.custom_op.comm_group, parallel_state._MLP_TP)
+                linear = AscendRowParallelLinear(
+                    input_size=16,
+                    output_size=8,
+                    prefix=prefix,
+                )
+                self.assertEqual(linear.custom_op.comm_group, expected_group)
 
-        input_tensor = torch.randn(16, 8)
-        linear(input_tensor)
+                if prefix == "o_proj":
+                    with patch("vllm_ascend.ops.linear_op.dist.all_to_all_single") as all_to_all:
+                        all_to_all.side_effect = lambda recv, send, *, group: recv.copy_(send)
+                        linear(torch.randn(16, 16))
 
-    @patch("vllm_ascend.ops.linear.get_current_vllm_config", return_value=MagicMock())
-    @patch(
-        "vllm_ascend.ops.linear.AscendUnquantizedLinearMethod.apply",
-        new=lambda self, layer, x, bias=None: torch.nn.functional.linear(x, layer.weight, bias),
-    )
-    def test_oproj_tp(self, mock_get_current_vllm_config):
-        ascend_config._ASCEND_CONFIG = MagicMock()
-        ascend_config._ASCEND_CONFIG.scheduler_config.recompute_scheduler_enable = False
-        ascend_config._ASCEND_CONFIG.finegrained_tp_config.oproj_tensor_parallel_size = 2
-        ascend_config._ASCEND_CONFIG.ascend_scheduler_config.enabled = False
-
-        linear = AscendRowParallelLinear(
-            input_size=16,
-            output_size=8,
-            prefix="o_proj",
-        )
-        self.assertEqual(linear.custom_op.comm_group, parallel_state._OTP)
-
-        input_tensor = torch.randn(16, 8)
-        linear(input_tensor)
+                    all_to_all.assert_called_once()
+                    send_buf = all_to_all.call_args.args[1]
+                    self.assertEqual(send_buf.numel(), 256)
+                else:
+                    linear(torch.randn(16, 8))
 
 
 class TestAscendMergedColumnParallelLinear(BaseLinearTest):
@@ -383,12 +376,6 @@ class TestAscendMergedColumnParallelLinear(BaseLinearTest):
             kwargs: dict[str, Any] = dict(
                 input_size=8, output_sizes=[4, 6], bias=True, disable_tp=True, padding_size=padding_size
             )
-            if vllm_version_is("0.34.0") and padding_size:
-                # v0.34.0 lacks the upstream pad-fill helpers, so the layer
-                # refuses padded allocations instead of mismatching weights.
-                with self.assertRaisesRegex(ValueError, "requires the verified"):
-                    AscendMergedColumnParallelLinear(**kwargs)
-                continue
             layer = AscendMergedColumnParallelLinear(**kwargs)
             self.assertEqual(tuple(layer.weight.shape), (10 + padding_size, 8))
             for value in (1.0, 2.0):
@@ -463,14 +450,7 @@ class TestAscendMergedColumnParallelLinear(BaseLinearTest):
 
 
 class TestAscendReplicatedLinear(BaseLinearTest):
-    def test_init_disable_tp(self):
-        linear = AscendReplicatedLinear(
-            input_size=16,
-            output_size=8,
-        )
-        self.assertTrue(isinstance(linear.quant_method, AscendUnquantizedLinearMethod))
-
-    def test_init_without_disable_tp(self):
+    def test_init(self):
         linear = AscendReplicatedLinear(
             input_size=16,
             output_size=8,
@@ -743,6 +723,123 @@ class TestAscendDCPGroupColumnParallelLinear(unittest.TestCase):
                 expected_local *= scales[local_slice].flatten()
                 torch.testing.assert_close(local_result, expected_local)
                 matmul.assert_called_once()
+
+
+class TestPrequantizedInput(unittest.TestCase):
+    def setUp(self):
+        self.activation = (torch.ones(2, 4, dtype=torch.int8), torch.ones(2, 1))
+
+    def test_unrelated_tuples_follow_upstream_dispatch(self):
+        x, scale = self.activation
+        for cls, activation in (
+            (linear.AscendMergedColumnParallelLinear, (x,)),
+            (linear.AscendColumnParallelLinear, (None, scale)),
+            (linear.AscendRowParallelLinear, (x, None)),
+        ):
+            layer = cls.__new__(cls)
+            torch.nn.Module.__init__(layer)
+            layer.custom_op = None
+            with self.subTest(layer=cls.__name__), patch.object(cls.__base__, "forward") as forward:
+                self.assertIs(layer.forward(activation), forward.return_value)
+                forward.assert_called_once_with(activation)
+
+    def _check_forward(self, cls, activation, *, size=2, rank=0, communicate=True, skip=False, return_bias=True):
+        layer = SimpleNamespace(
+            custom_op=None,
+            quant_method=mock.Mock(),
+            bias=torch.ones(4),
+            tp_size=size,
+            skip_bias_add=skip,
+            return_bias=return_bias,
+        )
+        if cls is linear.AscendRowParallelLinear:
+            layer.tp_rank = rank
+            layer.input_is_parallel = True
+            layer.reduce_results = communicate
+            collective = "tensor_model_parallel_all_reduce"
+        else:
+            layer.gather_output = communicate
+            collective = "tensor_model_parallel_all_gather"
+        with patch.object(linear_op, collective) as collect:
+            result = cls.forward(layer, activation)
+        layer.quant_method.apply.assert_called_once_with(layer, activation, bias=None if skip or rank else layer.bias)
+        self.assertIs(layer.quant_method.apply.call_args.args[1], activation)
+        output = layer.quant_method.apply.return_value
+        if communicate and size > 1:
+            collect.assert_called_once_with(output)
+            output = collect.return_value
+        else:
+            collect.assert_not_called()
+        if return_bias:
+            result, bias = result
+            self.assertIs(bias, layer.bias if skip else None)
+        self.assertIs(result, output)
+
+    def test_column_contract(self):
+        merged = linear.AscendMergedColumnParallelLinear
+        for shape in ((2, 4), (2, 3, 4)):
+            with self.subTest(shape=shape):
+                activation = (torch.ones(shape, dtype=torch.int8), torch.ones(shape[:-1]))
+                self._check_forward(merged, activation, skip=True)
+                self._check_forward(merged, linear.PreparedLinearInput(*activation, torch.bfloat16))
+        self._check_forward(linear.AscendColumnParallelLinear, self.activation, size=1)
+        self._check_forward(linear.AscendColumnParallelLinear, self.activation, communicate=False, return_bias=False)
+
+    def test_row_contract(self):
+        row = linear.AscendRowParallelLinear
+        prepared = linear.PreparedLinearInput(*self.activation, torch.bfloat16)
+        self._check_forward(row, self.activation)
+        self._check_forward(row, prepared, rank=1, return_bias=False)
+        self._check_forward(row, self.activation, communicate=False, skip=True)
+        self._check_forward(row, prepared, size=1, return_bias=False)
+
+    def test_reject_unsharded_scales(self):
+        layer = SimpleNamespace(custom_op=None, input_is_parallel=False, tp_size=2)
+        with self.assertRaisesRegex(ValueError, "sharded"):
+            linear.AscendRowParallelLinear.forward(layer, self.activation)
+
+    def test_shared_stages_use_registered_linear_forward(self):
+        expert = AscendSharedExperts.__new__(AscendSharedExperts)
+        gate_up = linear.AscendMergedColumnParallelLinear.__new__(linear.AscendMergedColumnParallelLinear)
+        down = linear.AscendRowParallelLinear.__new__(linear.AscendRowParallelLinear)
+        for layer in (gate_up, down):
+            torch.nn.Module.__init__(layer)
+            layer.custom_op = None
+            layer.bias = None
+            layer.skip_bias_add = False
+            layer.return_bias = True
+            layer.tp_size = 1
+            layer.tp_rank = 0
+            layer.quant_method = mock.Mock()
+        gate_up.gather_output = False
+        down.input_is_parallel = True
+        down.reduce_results = False
+        gate_up.quant_method.apply.return_value = torch.full((2, 4), 2.0)
+        down.quant_method.apply.return_value = torch.full((2, 4), 3.0)
+        expert.layer = SimpleNamespace(gate_up_proj=gate_up, down_proj=down)
+        expert._apply_output_gate = lambda hidden, output: output
+        for packet in (self.activation, linear.PreparedLinearInput(*self.activation, torch.bfloat16)):
+            with self.subTest(packet=type(packet).__name__):
+                torch.testing.assert_close(expert.part1(packet), torch.full((2, 4), 2.0))
+                torch.testing.assert_close(expert.part2(torch.ones(2, 4), packet), torch.full((2, 4), 3.0))
+                for layer in (gate_up, down):
+                    self.assertIs(layer.quant_method.apply.call_args.args[1], packet)
+
+    def test_tensor_uses_upstream_flatten(self):
+        from vllm.model_executor.layers import linear as upstream_linear
+
+        if not hasattr(upstream_linear, "apply_flattened"):
+            self.skipTest("This vLLM version predates apply_flattened")
+        layer = linear.AscendMergedColumnParallelLinear.__new__(linear.AscendMergedColumnParallelLinear)
+        torch.nn.Module.__init__(layer)
+        layer.custom_op = None
+        layer.bias = None
+        layer.skip_bias_add = layer.return_bias = layer.gather_output = False
+        layer.quant_method = mock.Mock()
+        layer.quant_method.apply.side_effect = lambda _, x, bias: x
+        x = torch.randn(2, 3, 4)
+        torch.testing.assert_close(layer.forward(x), x)
+        self.assertEqual(layer.quant_method.apply.call_args.args[1].shape, (6, 4))
 
 
 if __name__ == "__main__":

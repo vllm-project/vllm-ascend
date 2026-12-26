@@ -46,3 +46,16 @@ def test_manager_keeps_native_default_and_uses_only_scheduled_candidates(monkeyp
     manager._max_total_logits = 3
     assert manager.get_num_tokens({"a": 3}, {"a": [1, 2]}) == 3
     assert manager._batch_budget[-1] == 2
+
+    # Main keeps the batch in slot order, including rows without drafts.
+    manager.req_states.num_computed_tokens_np = np.array([1, 100])
+    manager.req_states.prefill_len.np = np.array([1, 1])
+    manager._stale_confidences[0].np = np.array([[0.1, 0.1], [0.8, 0.5]])
+    manager._max_total_logits = 4
+    manager.cost_tables = (np.ones(3), np.array([1.0, 1.0, 1.0, 1.0, 1.46]))
+    scheduled, drafts, slots = np.array([3, 1]), np.array([2, 0]), np.array([1, 0])
+    assert manager.get_num_tokens(scheduled, drafts, slots) == 3
+    manager.kv_cost_ms_per_token = 0.1
+    assert manager.get_num_tokens(scheduled, drafts, slots) == 4
+    assert manager._batch_budget[0] is drafts
+    np.testing.assert_array_equal(manager._batch_budget[1], [1, 1])

@@ -188,7 +188,7 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
     # The w2 experts go through the shared FP4 recipe, which casts in its own
     # module and reads torch_npu's FP4 enum there.
     @patch("vllm_ascend.quantization.nz.torch_npu")
-    def test_megamoe_uses_semantic_e8m0_scale_dtype(self, mock_nz_npu, _mock_cast, _mock_use_megamoe, mock_vllm):
+    def test_megamoe_exposes_runtime_weights_to_eplb(self, mock_nz_npu, _mock_cast, _mock_use_megamoe, mock_vllm):
         mock_nz_npu.npu_format_cast.side_effect = lambda weight, _fmt, **_kwargs: weight.clone()
         mock_vllm.return_value = create_mock_vllm_config()
         layer = nn.Module()
@@ -227,9 +227,17 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
                 self.assertEqual(expert_scale.dtype, torch.float8_e8m0fnu)
                 torch.testing.assert_close(expert_scale.view(torch.uint8), expected, rtol=0, atol=0)
 
+        w13, w2, w13_scale, w2_scale = self.scheme.get_eplb_weight_views(layer)
+        self.assertIs(w13, layer.cann_mega_moe_w13_weight_list)
+        self.assertIs(w2[0], layer.cann_mega_moe_w2_weight_list[0])
+        self.assertIs(w13_scale, scale_lists[0])
+        self.assertIs(w2_scale, scale_lists[1])
+        self.assertEqual(w2.nz_cast_spec.cast_kwargs(), mock_nz_npu.npu_format_cast.call_args.kwargs)
+
     @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.get_current_vllm_config")
     @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.use_cann_megamoe", return_value=False)
     def test_process_weights_transposes_weights(self, mock_use_cann_megamoe, mock_vllm):
+        mock_vllm.return_value.parallel_config.enable_eplb = True
         layer = nn.Module()
         layer.w13_weight = nn.Parameter(torch.randint(0, 255, (8, 256, 64), dtype=torch.uint8), requires_grad=False)
         layer.w2_weight = nn.Parameter(torch.randint(0, 255, (8, 128, 128), dtype=torch.uint8), requires_grad=False)
@@ -328,7 +336,9 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
         mlp_compute_input.group_list = torch.tensor([4], dtype=torch.int64)
         mlp_compute_input.group_list_type = 0
 
-        self.scheme.apply_gmm1(mlp_compute_input)
+        # The shared activation quantizer resolves torch_npu in the base module.
+        with patch("vllm_ascend.quantization.methods.base.torch_npu", mock_npu):
+            self.scheme.apply_gmm1(mlp_compute_input)
 
         kwargs = mock_npu.npu_grouped_matmul.call_args.kwargs
         self.assertEqual(kwargs["x_dtype"], mock_npu.float4_e2m1fn_x2)
@@ -468,6 +478,43 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
         config.lora_config = None
         return config
 
+    def test_gmm2_nz_before_transpose(self):
+        module = AscendW4A4MXFP4DynamicFusedMoEMethod.__module__
+        config = self._make_swiglu_oai_vllm_config()
+        for mode, method, intermediate, expect_nz in (
+            (0, "ascend", 128, False),
+            (1, "ascend", 128, True),
+            (2, COMPRESSED_TENSORS_METHOD, 128, True),
+            (1, "ascend", 352, False),
+        ):
+            args = (2, intermediate, 128, torch.bfloat16)
+            packed_k = intermediate // 2
+            config.quant_config.get_name.return_value = method
+            with (
+                self.subTest(mode=mode, method=method, intermediate=intermediate),
+                patch(f"{module}.get_current_vllm_config", return_value=config),
+                patch(f"{module}.use_cann_megamoe", return_value=False),
+                patch("vllm_ascend.utils.get_current_hardware_profile"),
+                patch("vllm_ascend.utils.get_ascend_config", return_value=SimpleNamespace(weight_nz_mode=mode)),
+                patch("vllm_ascend.utils.torch_npu.npu_format_cast", side_effect=lambda w, fmt: w + 1) as cast,
+            ):
+                layer = nn.Module()
+                params = self.scheme.get_weight(*args) | self.scheme.get_dynamic_quant_param(*args)
+                for name, tensor in params.items():
+                    setattr(layer, name, nn.Parameter(tensor.zero_(), requires_grad=False))
+                self.scheme.process_weights_after_loading(layer)
+                if expect_nz:
+                    cast.assert_called_once()
+                    weight, fmt = cast.call_args.args
+                    self.assertEqual(weight.shape, (2, 128, packed_k))
+                    self.assertEqual(fmt, ACL_FORMAT_FRACTAL_NZ)
+                else:
+                    cast.assert_not_called()
+                self.assertEqual(layer.w2_weight.shape, (2, packed_k, 128))
+                self.assertTrue(torch.all(layer.w2_weight == int(expect_nz)))
+                self.assertEqual(layer.w2_weight.stride(), (128 * packed_k, 1, packed_k))
+                self.assertEqual(layer.w2_weight_scale.shape, (2, (intermediate + 63) // 64, 128, 2))
+
     def test_swiglu_oai_fusion_falls_back_when_ineligible(self):
         cases: tuple[tuple[str, dict[str, Any], bool, DynamicMXQuantScaleAlg, bool], ...] = (
             ("zero_limit", {"swiglu_limit": 0.0}, False, DynamicMXQuantScaleAlg.CEIL, True),
@@ -506,10 +553,15 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
                         return_value=custom_op_enabled,
                     ),
                     patch("vllm_ascend.quantization.nz.torch_npu.npu_format_cast") as mock_cast,
+                    patch(
+                        "vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.maybe_trans_nz", side_effect=lambda w: w
+                    ) as w2_cast,
                 ):
                     self.scheme.process_weights_after_loading(layer)
 
                 mock_cast.assert_not_called()
+                # A global LoRA config disables W13 fusion but still allows standard W2 NZ.
+                self.assertEqual(w2_cast.called, not enable_eplb)
                 self.assertFalse(self.scheme._swiglu_oai_weight_ready)
                 self.assertFalse(self.scheme.supports_fused_activation(MoEActivation.SWIGLUOAI_UNINTERLEAVE))
                 self.assertEqual(layer.w13_weight.shape, (experts, packed_k, n))
@@ -549,6 +601,7 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
                 return_value=DynamicMXQuantScaleAlg.CEIL,
             ),
             patch("vllm_ascend.quantization.utils.enable_custom_op", return_value=True),
+            patch("vllm_ascend.utils._should_trans_nz", return_value=True),
             patch(
                 "vllm_ascend.quantization.nz.torch_npu.npu_format_cast",
                 side_effect=lambda weight, _fmt, **_kwargs: weight.clone(),
@@ -556,10 +609,13 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
         ):
             scheme.process_weights_after_loading(layer)
 
-        mock_cast.assert_called_once()
-        self.assertEqual(mock_cast.call_args.args[0].dtype, torch.int8)
-        self.assertEqual(mock_cast.call_args.args[1], ACL_FORMAT_FRACTAL_NZ)
-        self.assertEqual(mock_cast.call_args.kwargs, {"customize_dtype": torch.int8})
+        w13_cast, w2_cast = mock_cast.call_args_list
+        self.assertEqual(w13_cast.args[0].dtype, torch.int8)
+        self.assertEqual(w13_cast.args[1], ACL_FORMAT_FRACTAL_NZ)
+        self.assertEqual(w13_cast.kwargs, {"customize_dtype": torch.int8})
+        self.assertEqual(w2_cast.args[0].dtype, torch.uint8)
+        self.assertEqual(w2_cast.args[1], ACL_FORMAT_FRACTAL_NZ)
+        self.assertEqual(w2_cast.kwargs, {})
         self.assertTrue(scheme._swiglu_oai_weight_ready)
         self.assertTrue(scheme.supports_fused_activation(MoEActivation.SWIGLUOAI_UNINTERLEAVE))
         self.assertEqual(layer.w13_weight.shape, (8, 256, 64))
