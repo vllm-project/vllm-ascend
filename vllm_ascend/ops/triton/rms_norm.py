@@ -22,6 +22,7 @@ def triton_rms_kernel(
     hidden_state_ptr,
     hidden_state_stride_bs,
     norm_output_ptr,
+    norm_output_stride_bs,
     variance_epsilon,
     total_batch,
     DIM: tl.constexpr,
@@ -35,17 +36,25 @@ def triton_rms_kernel(
     offset_d = tl.arange(0, DIM)
 
     for row_start in tl.range(start_batch, end_batch, BLOCK_M):
-        offset_row = row_start + tl.arange(0, BLOCK_M)
-        mask_r = offset_row < total_batch
+        in_row_base = row_start.to(tl.int64) * hidden_state_stride_bs
+        offset_row = tl.arange(0, BLOCK_M)
+        mask_r = (row_start + offset_row) < end_batch
         mask_row = mask_r[:, None]
-        offset_hidden = offset_row[:, None] * hidden_state_stride_bs + offset_d[None, :]
+        offset_in = offset_row[:, None] * hidden_state_stride_bs + offset_d[None, :]
 
-        x = tl.load(hidden_state_ptr + offset_hidden, mask=mask_row)
+        x = tl.load(hidden_state_ptr + in_row_base + offset_in, mask=mask_row, other=0.0)
+        x_f32 = x.to(tl.float32)
 
-        variance = tl.sum(x * x, axis=-1) / DIM
-        output = x * tl.rsqrt(variance[:, None] + variance_epsilon)
+        variance = tl.sum(x_f32 * x_f32, axis=-1) / DIM
+        output = x_f32 * tl.rsqrt(variance[:, None] + variance_epsilon)
 
-        tl.store(norm_output_ptr + offset_hidden, output, mask=mask_row)
+        out_row_base = row_start.to(tl.int64) * norm_output_stride_bs
+        offset_out = offset_row[:, None] * norm_output_stride_bs + offset_d[None, :]
+        tl.store(
+            norm_output_ptr + out_row_base + offset_out,
+            output.to(norm_output_ptr.dtype.element_ty),
+            mask=mask_row,
+        )
 
 
 def _rms_row_block_size(dim: int, dtype: torch.dtype) -> int:
@@ -147,6 +156,7 @@ class TritonQRmsKernel(AscendTritonJitKernel["TritonQRmsKernel.CompileKey"]):
     ) -> LaunchSpec:
         return (num_vectorcore,), {
             "hidden_state_stride_bs": hidden_state.stride(0),
+            "norm_output_stride_bs": norm_output.stride(0),
         }
 
 
