@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from typing_extensions import Self
+from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.distributed import get_pcp_group, get_pp_group, get_tp_group
 from vllm.forward_context import get_forward_context
@@ -159,6 +160,9 @@ def filter_skipped_qsa_scales(
     return ((name, weight) for name, weight in weights if name not in skipped)
 
 
+@support_torch_compile(
+    dynamic_arg_dims={"input_ids": 0, "positions": -1, "intermediate_tensors": 0, "inputs_embeds": 0}
+)
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
     """Qwen4Exp backbone with Ascend graph and DFlash2 auxiliary outputs."""
 

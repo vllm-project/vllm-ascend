@@ -28,7 +28,7 @@ import torch_npu
 from vllm.distributed import get_pcp_group
 from vllm.logger import logger
 from vllm.models.qwen4_exp.amd.ple_layer import Qwen4ExpPLELayer
-from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.utils.torch_utils import async_tensor_h2d, direct_register_custom_op
 from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionBackend,
     PleShortConvAttentionMetadataBuilder,
@@ -500,6 +500,40 @@ def _patch_legacy_prefill(ple_layer_cls: type[Any]) -> None:
     setattr(ple_layer_cls, method_name, _short_conv_dilated_prefill_batched)
 
 
+def _ascend_ple_short_conv_op(
+    inputs: torch.Tensor, residual: torch.Tensor, outer_residual: torch.Tensor | None, layer_name: str
+) -> None:
+    """Keep NPU format options and per-request convolution state outside Dynamo."""
+    from vllm.forward_context import get_forward_context
+
+    layer = get_forward_context().no_compile_layers[layer_name]
+    layer._ascend_short_conv_impl(inputs, residual, outer_residual)
+
+
+def _ascend_ple_short_conv_fake(
+    inputs: torch.Tensor, residual: torch.Tensor, outer_residual: torch.Tensor | None, layer_name: str
+) -> None:
+    return None
+
+
+direct_register_custom_op(
+    op_name="qwen4_exp_ascend_ple_short_conv_",
+    op_func=_ascend_ple_short_conv_op,
+    fake_impl=_ascend_ple_short_conv_fake,
+    mutates_args=["residual"],
+    dispatch_key="PrivateUse1",
+)
+
+
+def _ascend_ple_short_conv(
+    self: Any, inputs: torch.Tensor, residual: torch.Tensor, outer_residual: torch.Tensor | None
+) -> None:
+    if torch.compiler.is_compiling():
+        torch.ops.vllm.qwen4_exp_ascend_ple_short_conv_(inputs, residual, outer_residual, self.prefix)
+    else:
+        self._ascend_short_conv_impl(inputs, residual, outer_residual)
+
+
 def patch_upstream_ple_short_conv() -> None:
     """Install Ascend PLE runtime adaptations on the upstream classes."""
     from vllm.models.qwen4_exp.amd import ple_layer as upstream_ple_layer
@@ -515,7 +549,8 @@ def patch_upstream_ple_short_conv() -> None:
     if not hasattr(Qwen4ExpPLELayer, original_attr):
         original = Qwen4ExpPLELayer._short_conv
         setattr(Qwen4ExpPLELayer, original_attr, original)
-        Qwen4ExpPLELayer._short_conv = _wrap_ple_short_conv(original)
+        Qwen4ExpPLELayer._ascend_short_conv_impl = _wrap_ple_short_conv(original)
+        Qwen4ExpPLELayer._short_conv = _ascend_ple_short_conv
 
     patch_modelslim_ple()
 
