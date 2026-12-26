@@ -299,21 +299,29 @@ def make_worker(
     config.model_config.max_model_len = 1024
     config.model_config.use_mla = use_mla
     config.model_config.hf_text_config = MagicMock(spec=[])
+    config.model_config.hf_config = config.model_config.hf_text_config
     if use_sparse:
         config.model_config.hf_text_config.index_topk = 32
     if num_hidden_layers is not None:
         config.model_config.hf_text_config.num_hidden_layers = num_hidden_layers
     config.model_config.get_num_layers.return_value = num_layers
+    config.model_config.get_total_num_hidden_layers.return_value = num_layers * pp_size
     config.model_config.get_total_num_kv_heads.return_value = num_kv_heads
     config.parallel_config.data_parallel_rank = 0
     config.parallel_config.rank = (pp_rank * pcp_size + pcp_rank) * tp_size + tp_rank
     config.parallel_config.pipeline_parallel_size = pp_size
     if pp_size > 1:
         config.model_config.get_layers_start_end_indices.return_value = (layer_offset, layer_offset + num_layers)
-        config.model_config.get_total_num_hidden_layers.return_value = num_layers * pp_size
     config.parallel_config.tensor_parallel_size = tp_size
     config.parallel_config.prefill_context_parallel_size = pcp_size
     config.parallel_config.decode_context_parallel_size = dcp_size
+    config.model_config.compute_hash.return_value = "test-model-config"
+    config.cache_config.compute_hash.return_value = "test-cache-config"
+    config.model_config.compile_factors.side_effect = lambda: {"identity": config.model_config.compute_hash()}
+    config.cache_config.compile_factors.side_effect = lambda: {"identity": config.cache_config.compute_hash()}
+    config.cache_config.cache_dtype = "auto"
+    config.attention_config.indexer_kv_dtype = "auto"
+    config.speculative_config = None
     if pp_partition is not None:
         pcp_stride = tp_size * pcp_size
         config.parallel_config.pipeline_parallel_size = len(pp_partition)
@@ -322,15 +330,6 @@ def make_worker(
             sum(pp_partition[: parallel.rank // pcp_stride + 1]),
         )
         config.model_config.get_total_num_hidden_layers.return_value = sum(pp_partition)
-        config.model_config.compute_hash.return_value = "test-model-config"
-        config.cache_config.compute_hash.return_value = "test-cache-config"
-        # Exercise main's native hash protocol while retaining the release
-        # fixture's mutable identity used by the topology-isolation assertions.
-        config.model_config.compile_factors.side_effect = lambda: {"identity": config.model_config.compute_hash()}
-        config.cache_config.compile_factors.side_effect = lambda: {"identity": config.cache_config.compute_hash()}
-        config.cache_config.cache_dtype = "auto"
-        config.attention_config.indexer_kv_dtype = "auto"
-        config.speculative_config = None
     config.additional_config = {"enable_kvpp": use_kvpp}
     if hybrid_without_prefix:
         config.kv_transfer_config.kv_connector = "AscendStoreConnector"
@@ -686,8 +685,9 @@ class TestPCPPoolWorker(unittest.TestCase):
                     self.assertEqual(worker.num_layers, end - start)
                     self.assertEqual(worker.total_layers, 78)
 
-    def test_pcp_allows_tp_replicas_but_keeps_dcp_save_leaders(self):
-        for dcp_size, tp_rank, expected in ((1, 3, True), (2, 0, False), (2, 1, True), (2, 3, False)):
+    def test_nonzero_pcp_rank_saves_each_physical_memcache_key_with_dcp(self):
+        keys = set()
+        for dcp_size, tp_rank in ((1, 3), (2, 1), (2, 3)):
             with self.subTest(dcp_size=dcp_size, tp_rank=tp_rank):
                 worker = make_worker(
                     self,
@@ -701,7 +701,10 @@ class TestPCPPoolWorker(unittest.TestCase):
                     dcp_size=dcp_size,
                     dcp_rank=dcp_size - 1,
                 )
-                self.assertEqual(worker._is_layerwise_save_owner(0), expected)
+                self.assertTrue(worker._is_layerwise_save_owner(0))
+                if dcp_size > 1:
+                    keys.add(worker._make_layerwise_full_key(0, "hash"))
+        self.assertEqual(len(keys), 2)
 
     def test_non_align_sharded_mamba_save_ownership_respects_write_role(self):
         spec = LegacyMambaSpec(block_size=16, shapes=((8,),), dtypes=(torch.float32,), mamba_cache_mode="all")
@@ -5511,7 +5514,8 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
         worker._data_plane._alloc_gvas_for_save([request])
 
         keys = worker.m_store.batch_alloc.call_args.args[0]
-        self.assertEqual(keys, ["llama-7b@h1@0", "llama-7b@h3@0"])
+        self.assertEqual([key.split("@layout:")[0] for key in keys], ["llama-7b@h1@1", "llama-7b@h3@1"])
+        self.assertTrue(all(key.endswith("@pcp_size:2@pcp_rank:1") for key in keys))
         self.assertEqual(request.transfer.save_keys, keys)
         self.assertEqual(request.transfer.block_gvas_by_group_np[0].tolist(), [0, 101, 0, 103])
 

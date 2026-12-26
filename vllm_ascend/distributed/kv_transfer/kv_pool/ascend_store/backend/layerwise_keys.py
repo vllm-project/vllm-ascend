@@ -16,6 +16,7 @@ from vllm.config.utils import hash_config
 from vllm.distributed.utils import get_pp_indices
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 
+from vllm_ascend.core.kv_cache_compat import get_dcp_pool_storage_formats
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import infer_group_block_sizes
 
 
@@ -64,6 +65,8 @@ def layerwise_cp_layout_digest(vllm_config: Any, kv_cache_config: KVCacheConfig,
         partitions,
         block_sizes,
     )
+    if parallel.decode_context_parallel_size > 1:
+        identity = (*identity, *get_dcp_pool_storage_formats(kv_cache_config))
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 

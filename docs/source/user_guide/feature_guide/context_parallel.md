@@ -58,7 +58,7 @@ DCP supports eager and graph execution, prefix caching, chunked prefill, specula
 | 950PR&950DT Products | MLA | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility |
 | 950PR&950DT Products | GQA | ❌ Not supported | ❌ Not supported | ❌ Not supported | ❌ Not supported | ❌ Not supported | ❌ Not supported |
 | 950PR&950DT Products | SFA | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility |
-| 950PR&950DT Products | KDA + SFA/KPool (GLM-5.3-Flash) | ✅ Full compatibility | ✅ Full compatibility | 🟠 Partial compatibility (`FULL_DECODE_ONLY`) | ❌ Not supported | ❌ Not supported | ❌ Not supported |
+| 950PR&950DT Products | KDA + SFA/KPool (GLM-5.3-Flash producer) | ✅ Full compatibility | ✅ Full compatibility | 🟠 Partial compatibility (`FULL_DECODE_ONLY`) | 🟠 Partial compatibility (pooled Prefill with `MooncakeConnectorV2`) | 🟠 Partial compatibility (MTP) | ✅ Full compatibility |
 | 950PR&950DT Products | DSA V4.1 producer | ✅ Full compatibility | 🟠 Partial compatibility | ❌ Not supported | 🟠 Partial compatibility (P-side DCP) | 🟠 Partial compatibility (fixed-length DSpark) | ✅ Full compatibility |
 | 950PR&950DT Products | KDA + MLA (Kimi-K3) | ✅ Full compatibility | ✅ Full compatibility | 🟠 Partial compatibility (`FULL_DECODE_ONLY`) | ✅ Full compatibility (`MooncakeConnectorV2`) | 🟠 Partial compatibility (DSpark) | Unverified |
 | 950PR&950DT Products | KDA + SFA (Kimi-K3.1-Pro) | ✅ Full compatibility | ✅ Full compatibility | 🟠 Partial compatibility (`FULL_DECODE_ONLY`) | ✅ Full compatibility (`MooncakeConnectorV2`) | 🟠 Partial compatibility (DSpark) | ✅ Full compatibility |
@@ -187,6 +187,11 @@ When both PCP and DCP are enabled (`prefill_context_parallel_size>1` and `decode
 
 - **MLA and SFA**: Support `DCP_SIZE = PCP_SIZE` and `DCP_SIZE = PCP_SIZE * TP_SIZE`.
 - **GQA**: Decode Context Parallelism (DCP) is not supported for GQA models.
+
+For GLM-5.3-Flash on Ascend 950, enable DCP only on a pure Prefill producer with `PP_SIZE = 1` and `PCP_SIZE > 1`.
+Use `MultiConnector` with `MooncakeConnectorV2` for P/D transfer and an `AscendStoreConnector` pool with `use_layerwise=true`.
+Set `kv_role=kv_producer` on both connectors. Mooncake Pull and Push both require the layerwise pool.
+Keep `--decode-context-parallel-size 1` for standalone inference, Decode, mixed producer/consumer roles, pipeline parallelism or P/D without layerwise pooling.
 
 DCP reuses the ranks introduced by PCP and TP, so stacking DCP does not add ranks beyond the PCP world size. For example, `TP2 + PCP2 + DCP4` is a supported MLA/SFA topology.
 

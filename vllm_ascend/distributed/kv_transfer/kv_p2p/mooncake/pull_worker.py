@@ -35,11 +35,20 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
-from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.core.kv_cache_compat import (
+    FullAttentionSpec,
+    SlidingWindowMLASpec,
+    SlidingWindowSpec,
+)
+from vllm_ascend.core.kv_cache_interface import (
+    AscendIndexerKPoolSpec,
+    AscendSFAIndexerCacheSpec,
+    is_circular_kv_cache_spec,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
     MooncakeBaseConnectorWorker,
     MooncakeTransferAddressMixin,
+    get_indexer_replication_size,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
@@ -572,7 +581,12 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         *,
         is_circular: bool = False,
     ) -> tuple[int, int]:
-        """Resolve local sharding and respect the producer's per-layer transfer width."""
+        """Resolve each endpoint's sequence layout from its cache spec."""
+        if (
+            isinstance(spec, AscendIndexerKPoolSpec)
+            and remote_metadata.indexer_replication_sizes[remote_layer_index] > 1
+        ):
+            raise ValueError("Mooncake P/D requires the same GLM KPool cache layout on both endpoints.")
         local_size = get_spec_dcp_size(spec, self.dcp_size, is_circular=is_circular)
         return local_size, remote_metadata.layer_dcp_sizes[remote_layer_index]
 
@@ -922,8 +936,9 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         if local_dcp_size is None:
             local_dcp_size = get_spec_dcp_size(spec, self.dcp_size, is_circular=is_circular)
         local_dcp_rank = get_spec_dcp_rank(spec, self.dcp_rank, self.tp_rank) if local_dcp_size > 1 else 0
-        is_replicated_sfa_indexer = isinstance(spec, AscendSFAIndexerCacheSpec) and (
-            spec.sfa_dcp_replicated_indexer_size > 1 or remote_indexer_replication_size > 1
+        replication_size = get_indexer_replication_size(spec)
+        is_replicated_sfa_indexer = replication_size > 1 or (
+            replication_size == 1 and remote_indexer_replication_size > 1
         )
         params = group.manager_config.params
         full_attention = issubclass(group.manager_cls, FullAttentionManager)

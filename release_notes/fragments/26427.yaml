@@ -1,0 +1,6 @@
+pr: 26427
+entries:
+  - category: feature
+    text: GLM-5.3-Flash DCP now requires an Ascend 950 Prefill-only producer with PP=1, PCP>1, MooncakeConnectorV2 and layerwise AscendStore pooling. Set --decode-context-parallel-size 1 for standalone inference, Decode and other configurations.
+  - category: bugfix
+    text: GLM-5.3-Flash uses separate MemCache keys for sharded and replicated KPool pages so a layout change cannot reuse incompatible indexer data.

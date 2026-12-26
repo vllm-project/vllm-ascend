@@ -14,8 +14,14 @@ from vllm_ascend.core.kv_cache_compat import (
     LegacyMambaSpec,
     register_all_kvcache_specs,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+    LAYERWISE_REUSE_BACKING_BYTES,
+)
 from vllm_ascend.patch.platform import patch_mamba_manager
-from vllm_ascend.patch.platform.patch_kv_cache_coordinator import AscendHybridKVCacheCoordinator
+from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
+    AscendHybridKVCacheCoordinator,
+    get_kv_cache_coordinator,
+)
 from vllm_ascend.patch.platform.patch_mamba_manager import AscendMambaManager
 from vllm_ascend.utils import vllm_version_is
 
@@ -115,6 +121,51 @@ def test_external_extension_of_partial_local_hit_counts_state_once():
     base = upstream_reservation(manager, **kwargs)
     expected = base + 1 if vllm_version_is("0.35.0") else base
     assert manager.get_num_blocks_to_allocate(**kwargs) == expected
+
+
+@pytest.mark.parametrize(
+    "reuse, full_pages, expected",
+    [(True, True, 9216), (False, True, 13824), (True, False, 13824)],
+)
+def test_dcp8_layerwise_hit_keeps_the_loadable_kda_page(reuse, full_pages, expected):
+    register_all_kvcache_specs(None)
+    attention = FullAttentionSpec(block_size=1152, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    kda = LegacyMambaSpec(block_size=1152, shapes=((1,),), dtypes=(torch.float32,), mamba_cache_mode="align")
+    config = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec(["attn"], attention), KVCacheGroupSpec(["state"], kda)],
+    )
+    # A storage key version alone must neither enable nor disable alignment.
+    if full_pages:
+        config.requires_full_dcp_page_checkpoints = True
+    else:
+        config.dcp_pool_storage_formats = ("glm-kpool-dcp-sharded",)
+    if reuse:
+        config.kv_transfer_config = SimpleNamespace(kv_connector_extra_config={LAYERWISE_REUSE_BACKING_BYTES: 4096})
+    coordinator = get_kv_cache_coordinator(
+        config,
+        max_model_len=32768,
+        max_in_flight_tokens=16384,
+        enable_caching=True,
+        enable_kv_cache_events=False,
+        dcp_world_size=8,
+        scheduler_block_size=9216,
+        hash_block_size=1152,
+    )
+    request = SimpleNamespace(
+        request_id="warm",
+        block_hashes=[bytes([i]) * 32 for i in range(13)],
+        num_prompt_tokens=14756,
+        shared_prefix_boundary=9216,
+    )
+    for end in (9216, 13824):
+        coordinator.allocate_new_blocks("warm", end, end)
+        coordinator.cache_blocks(request, end)
+        coordinator.new_step_starts()
+    hits, length, *_ = coordinator.find_longest_cache_hit(request.block_hashes, 14755)
+    assert length == expected
+    assert not hits[1][expected // 1152 - 1].is_null
 
 
 def test_dcp8_prefix_reuses_checkpoint_and_copies_partial_attention_tail():

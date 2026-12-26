@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
@@ -23,6 +24,9 @@ from vllm_ascend.core.kv_cache_compat import (
     KVCacheGroupSpec,
     LegacyMambaSpec,
     register_all_kvcache_specs,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+    LAYERWISE_REUSE_BACKING_BYTES,
 )
 
 
@@ -108,6 +112,89 @@ def _make_scheduler(
         block_size=16,
         structured_output_manager=StructuredOutputManager(config),
     )
+
+
+def _kpool_scheduler(
+    monkeypatch, *, scheduler_cls=Scheduler, dcp=8, backend="memcache", reuse=True, full_pages=True, apc=True
+):
+    register_all_kvcache_specs(None)
+    config = create_vllm_config(max_num_batched_tokens=34816, block_size=1152)
+    config.parallel_config.decode_context_parallel_size = dcp
+    config.cache_config.num_gpu_blocks = 128
+    config.cache_config.enable_prefix_caching = apc
+    store = {"backend": backend, "use_layerwise": True, "layerwise_num_shared_buffers": 3}
+    extra = {"connectors": [{"kv_connector": "AscendStoreConnector", "kv_connector_extra_config": store}]}
+    if reuse:
+        extra[LAYERWISE_REUSE_BACKING_BYTES] = 4096
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector", kv_role="kv_producer", kv_connector_extra_config=extra
+    )
+    monkeypatch.setattr(scheduler_module.KVConnectorFactory, "create_connector", lambda **kwargs: MagicMock())
+    cache = KVCacheConfig(
+        num_blocks=128,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["attention"], FullAttentionSpec(block_size=1152, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+            ),
+            KVCacheGroupSpec(
+                ["state"],
+                LegacyMambaSpec(block_size=1152, shapes=((1,),), dtypes=(torch.float32,), mamba_cache_mode="align"),
+            ),
+        ],
+    )
+    cache.kv_transfer_config = config.kv_transfer_config
+    cache.requires_full_dcp_page_checkpoints = full_pages
+    return scheduler_cls(
+        vllm_config=config,
+        kv_cache_config=cache,
+        block_size=1152 * dcp,
+        hash_block_size=1152,
+        structured_output_manager=StructuredOutputManager(config),
+    )
+
+
+@pytest.mark.parametrize("scheduler_cls", [Scheduler, AsyncScheduler])
+@pytest.mark.parametrize("local, external", [(9216, 0), (0, 9216)])
+def test_kpool_memcache_finishes_after_full_dcp_page(monkeypatch, scheduler_cls, local, external):
+    scheduler = _kpool_scheduler(monkeypatch, scheduler_cls=scheduler_cls)
+    request = SimpleNamespace(
+        num_tokens=16395, num_prompt_tokens=16395, num_computed_tokens=0, shared_prefix_boundary=0
+    )
+    assert scheduler._mamba_block_aligned_split(request, 7179, local, external) == 7179
+    assert scheduler.vllm_config.cache_config.block_size == scheduler.hash_block_size == 1152
+
+
+@pytest.mark.parametrize(
+    "length,budget,expected",
+    [
+        (29502, 34816, [27648, 29502]),
+        (27648, 34816, [18432, 27648]),
+        (8000, 34816, [8000]),
+        (16395, 4096, [4096, 8192, 9216, 13312, 16395]),
+        (65536, 34816, [27648, 55296, 64512, 65536]),
+    ],
+)
+def test_kpool_memcache_keeps_last_reusable_dcp_page(monkeypatch, length, budget, expected):
+    scheduler = _kpool_scheduler(monkeypatch)
+    scheduler.max_num_scheduled_tokens = budget
+    request = SimpleNamespace(
+        num_tokens=length, num_prompt_tokens=length, num_computed_tokens=0, shared_prefix_boundary=0
+    )
+    for end in expected:
+        request.num_computed_tokens += scheduler._mamba_block_aligned_split(
+            request, min(budget, length - request.num_computed_tokens)
+        )
+        assert request.num_computed_tokens == end
+
+
+@pytest.mark.parametrize(
+    "opts", [{"dcp": 1}, {"reuse": False}, {"backend": "mooncake"}, {"full_pages": False}, {"apc": False}]
+)
+def test_kpool_memcache_split_scope(monkeypatch, opts):
+    scheduler = _kpool_scheduler(monkeypatch, **opts)
+    assert scheduler.cache_config is scheduler.vllm_config.cache_config
+    assert scheduler.cache_config.block_size == 1152
 
 
 def _prefill_intervals(scheduler, request):

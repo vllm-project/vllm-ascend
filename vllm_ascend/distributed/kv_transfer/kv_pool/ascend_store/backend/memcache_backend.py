@@ -336,20 +336,24 @@ class MemcacheBackend(Backend):
         pcp_size = getattr(parallel, "prefill_context_parallel_size", 1)
         dcp_size = getattr(parallel, "decode_context_parallel_size", 1)
         pcp_sharded_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
-
         # With TP1 and PCP=DCP, distinct KV owners all have head rank zero.
         # Their GVA payloads start at offset zero: use separate objects instead
         # of the shared-region layout used by standalone TP+DCP. Recurrent
         # states already have separate PCP head-shard keys, not DCP token shards.
         separate_dcp_shards = parallel.tensor_parallel_size == 1 and pcp_size == dcp_size and dcp_size > 1
-        groups = kv_cache_config.kv_cache_groups
+        # Outside the one-to-one TP1 layout, keep each physical PCP/TP
+        # worker's GVA shard addressable through its own completion key.
+        use_physical_shards = pcp_size > 1 and dcp_size > 1 and not separate_dcp_shards
+        if use_physical_shards:
+            pcp_sharded_group_ids = set(range(num_groups))
+        groups = kv_cache_config.kv_cache_groups if kv_cache_config is not None else None
         raw_block_sizes = infer_group_block_sizes(1, groups)
         corrected_state_spans = infer_group_block_sizes(1, groups, dcp_size=dcp_size) != [
             size * dcp_size for size in raw_block_sizes
         ]
         namespace = (
             _cp_layout_namespace(vllm_config, kv_cache_config, grouped_block_size)
-            if separate_dcp_shards or corrected_state_spans
+            if separate_dcp_shards or use_physical_shards or corrected_state_spans
             else ""
         )
 
