@@ -107,7 +107,7 @@ def profiles():
 
 @pytest.fixture
 def selection(monkeypatch, profiles):
-    runtime = NS(device=profiles.AscendDeviceType.A2, installed=True, enable_dflash_fa3=True)
+    runtime = NS(device=profiles.AscendDeviceType.A2, installed=True, enable_dflash_fa3=False)
     target = NS(hf_config=NS(architectures=["MiniMaxM3SparseForConditionalGeneration"]))
     runtime.config = NS(
         model_config=target,
