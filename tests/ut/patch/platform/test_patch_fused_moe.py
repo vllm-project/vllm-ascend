@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+from inspect import signature
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -258,6 +259,34 @@ def test_factory_forwards_positional_args_without_keyword_collision(positional_a
     assert received["params_dtype"] is expected_dtype
     assert received["renormalize"] is expected_renormalize
     assert received["kwargs"]["router"] is router
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "extra_kwargs", "expected"),
+    [
+        ((), {}, True),
+        ((), {"renormalize": False}, False),
+        ((None, torch.float16, False), {"hidden_size": 999}, False),
+    ],
+)
+def test_factory_uses_effective_renormalize_for_router(extra_args, extra_kwargs, expected):
+    router = _Router()
+    runner = SimpleNamespace(router=router)
+    factory_signature = signature(patch_fused_moe._original_FusedMoE)
+
+    def strict_factory(*args, **kwargs):
+        factory_signature.bind(*args, **kwargs)
+        return runner
+
+    with (
+        patch.object(patch_fused_moe, "_original_FusedMoE", side_effect=strict_factory) as original_factory,
+        patch.object(patch_fused_moe, "create_ascend_fused_moe_router", return_value=router) as router_factory,
+    ):
+        result = patch_fused_moe._ascend_FusedMoE(8, 2, 64, 128, *extra_args, **extra_kwargs)
+
+    assert result is runner
+    assert router_factory.call_args.kwargs["renormalize"] is expected
+    assert original_factory.call_args.kwargs["router"] is router
 
 
 def test_ling_routed_experts_use_swiglustep_only_for_a_configured_limit():

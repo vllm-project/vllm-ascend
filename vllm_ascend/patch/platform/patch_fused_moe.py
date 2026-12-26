@@ -142,6 +142,11 @@ def _ascend_FusedMoE(
     image_sentinel_lo: int = 129257,
     **kwargs,
 ):
+    # The wrapper makes renormalize keyword-only, but upstream also accepts it
+    # positionally. The router must see the same value as the upstream factory.
+    positional_values = dict(zip(_FACTORY_POSITIONAL_NAMES[2:], args))
+    renormalize = positional_values.get("renormalize", renormalize)
+
     # Ascend-owned model callers retain the release booleans; native main
     # callers pass the enum introduced by vLLM #66859. Normalize before
     # constructing either the router or the native factory to scale once.
