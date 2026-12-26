@@ -606,8 +606,6 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             z, _ = self.in_proj_z(hidden_states)
             z = z.reshape(z.size(0), -1, self.head_v_dim)
             b, a = self._split_ba_for_tp(ba)
-            b = b.contiguous()
-            a = a.contiguous()
         else:
             if not self.gqa_interleaved_layout and getattr(self, "use_packed_gdn", False):
                 if torch.compiler.is_compiling():
@@ -648,8 +646,6 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     mixed_qkv, z = mixed_qkvz.split([qkv_size, z_size], dim=-1)
                     z = z.reshape(num_tokens, -1, self.head_v_dim)
                     b, a = self._split_ba_for_tp(ba)
-                    b = b.contiguous()
-                    a = a.contiguous()
             else:
                 projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
                 projected_states_ba, _ = self.in_proj_ba(hidden_states)
@@ -1073,7 +1069,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 )
         elif has_spec_decode or attn_metadata.num_decodes > 0:
             if fuse_recurrent:
-                g, beta = a.unsqueeze(0), b.unsqueeze(0)
+                g, beta = a.contiguous().unsqueeze(0), b.contiguous().unsqueeze(0)
             else:
                 g, beta = DeviceOperator.fused_gdn_gating(self.A_log, a, b, self.dt_bias)
             if is_mixed_batch:
@@ -1244,8 +1240,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             else:
                 g_non_spec, beta_non_spec = DeviceOperator.fused_gdn_gating(
                     self.A_log,
-                    a_non_spec.contiguous(),
-                    b_non_spec.contiguous(),
+                    a_non_spec,
+                    b_non_spec,
                     self.dt_bias,
                     # Chunk32 applies sigmoid internally.
                     output_raw_beta=use_chunk32,
