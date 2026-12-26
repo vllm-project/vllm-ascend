@@ -151,8 +151,8 @@ def test_pd_forwards_pool_checkpoint_completion_and_releases_pins():
     free([blocks[1]])
     for rank in range(8):
         worker = object.__new__(KVPoolWorker)
-        worker.shared_pool = SimpleNamespace(completed_events={meta.event_id: 1})
-        connector.worker = SimpleNamespace(pool=worker)
+        worker.shared_pool = SimpleNamespace(completed_events={meta.event_id: 1})  # type: ignore[assignment]
+        connector.worker = SimpleNamespace(pool=worker)  # type: ignore[assignment]
         ack = connector.build_connector_worker_meta()
         assert connector.build_connector_worker_meta() is None
         connector.update_connector_output(
@@ -469,7 +469,8 @@ def test_digest_includes_prefix_salt_and_lora():
     reference = prompt_digest(base)
     assert prompt_digest(request([9, 2, 3])) != reference
     assert prompt_digest(request([1, 2, 3], cache_salt="tenant")) != reference
-    assert prompt_digest(request([1, 2, 3], lora_request=SimpleNamespace(lora_name="a", lora_path="p"))) != reference
+    lora = SimpleNamespace(lora_name="a", lora_path="p", lora_version=None)
+    assert prompt_digest(request([1, 2, 3], lora_request=lora)) != reference
     assert prompt_digest(request([1, 2, 3], request_id="another")) == reference
 
 
@@ -762,7 +763,7 @@ def test_pd_layerwise_restores_checkpoint_before_runner_state_copy():
     connector.requires_mamba_state_copy_after_layer_load = True
     connector._mamba_state = None
     calls = []
-    connector.worker = SimpleNamespace(
+    connector.worker = SimpleNamespace(  # type: ignore[assignment]
         transfer=SimpleNamespace(layerwise=True, load_layer=lambda name: calls.append(("load", name)))
     )
     state = SimpleNamespace(do_mamba_copy_for_layer=lambda name: calls.append(("copy", name)))
