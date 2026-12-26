@@ -335,8 +335,7 @@ _GMM_SWIGLU_OAI_NK_ALIGNMENT = 128
 
 def can_use_gmm_swiglu_oai_mx_quant(vllm_config, *, n: int, k: int) -> bool:
     return (
-        not vllm_config.parallel_config.enable_eplb
-        and vllm_config.lora_config is None
+        vllm_config.lora_config is None
         and get_dynamic_mx_quant_scale_alg(vllm_config) == DynamicMXQuantScaleAlg.CEIL
         and enable_custom_op()
         and n % _GMM_SWIGLU_OAI_NK_ALIGNMENT == 0

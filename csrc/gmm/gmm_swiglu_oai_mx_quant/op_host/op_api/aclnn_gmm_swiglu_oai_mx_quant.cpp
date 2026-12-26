@@ -38,12 +38,21 @@ aclnnStatus aclnnGmmSwigluOaiMxQuantGetWorkspaceSize(const aclTensor* x, const a
   if (!x || !xScale || !groupList || !weight || !weightScale || !y || !yScale || !workspaceSize || !executor) {
     return ACLNN_ERR_PARAM_NULLPTR;
   }
-  if (weight->Size() != 1 || weightScale->Size() != 1 || !(*weight)[0] || !(*weightScale)[0]) {
+  if (groupList->GetViewShape().GetDimNum() != 1 || weight->Size() == 0 || weight->Size() != weightScale->Size() ||
+      (weight->Size() != 1 && weight->Size() != static_cast<size_t>(groupList->GetViewShape().GetDim(0)))) {
     return ACLNN_ERR_PARAM_INVALID;
   }
   // The launcher uses origin dimensions and NZ storage dimensions separately.
-  const std::initializer_list<const aclTensor*> tensors{x, xScale, groupList, (*weight)[0], (*weightScale)[0],
-                                                        y, yScale};
+  for (size_t i = 0; i < weight->Size(); ++i) {
+    const auto* w = (*weight)[i];
+    const auto* scale = (*weightScale)[i];
+    if (!w || !scale || w->GetDataType() != x->GetDataType() || scale->GetDataType() != DataType::DT_FLOAT8_E8M0) {
+      return ACLNN_ERR_PARAM_INVALID;
+    }
+    w->SetOriginalShape(w->GetViewShape());
+    scale->SetOriginalShape(scale->GetViewShape());
+  }
+  const std::initializer_list<const aclTensor*> tensors{x, xScale, groupList, y, yScale};
   for (const auto* tensor : tensors) {
     tensor->SetOriginalShape(tensor->GetViewShape());
   }

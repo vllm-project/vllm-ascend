@@ -600,15 +600,21 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
 
         vllm_config = get_current_vllm_config()
         use_mega_moe = use_cann_megamoe(vllm_config)
-        if not use_mega_moe and not self.use_expert_weight_list:
+        if use_mega_moe or self.use_expert_weight_list:
+            self._process_expert_weights(layer, use_mega_moe)
+            torch.npu.empty_cache()
+        else:
             self._process_batched_weights(layer)
-            _, k, n = layer.w13_weight.shape
-            self._swiglu_oai_weight_ready = is_internal_npu_format(
-                layer.w13_weight
-            ) and can_use_gmm_swiglu_oai_mx_quant(vllm_config, n=n, k=k)
-            layer._already_called_process_weights_after_loading = True
-            return
 
+        self._swiglu_oai_weight_ready = False
+        if not use_mega_moe:
+            weights = self._get_weights(layer, "w13_weight")
+            k, n = weights[0].shape[-2:]
+            is_nz = all(is_internal_npu_format(w) for w in weights)
+            self._swiglu_oai_weight_ready = is_nz and can_use_gmm_swiglu_oai_mx_quant(vllm_config, n=n, k=k)
+        layer._already_called_process_weights_after_loading = True
+
+    def _process_expert_weights(self, layer: torch.nn.Module, use_mega_moe: bool) -> None:
         for weight_name in ("w13_weight", "w2_weight"):
             scale_name = f"{weight_name}_scale"
             weight = getattr(layer, weight_name)
@@ -631,10 +637,6 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
 
         for tensor_name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
             replace_parameter(layer, tensor_name, getattr(layer, tensor_name).new_empty(0))
-
-        self._swiglu_oai_weight_ready = False
-        layer._already_called_process_weights_after_loading = True
-        torch.npu.empty_cache()
 
     @staticmethod
     def _process_batched_weights(layer: torch.nn.Module) -> None:
@@ -777,15 +779,16 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
             and mlp_compute_input.activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE
             and mlp_compute_input.swiglu_limit > 0
             # PR 16147 selects TensorAPI only when floor(M/E) exceeds 512.
-            and mlp_compute_input.hidden_states.shape[0] >= _MIN_AVG_ROWS_PER_EXPERT * layer.w13_weight.shape[0]
+            and mlp_compute_input.hidden_states.shape[0]
+            >= _MIN_AVG_ROWS_PER_EXPERT * mlp_compute_input.group_list.shape[0]
         ):
             hidden_states, pertoken_scale = self._quant_hidden_states(
                 mlp_compute_input.hidden_states, mlp_compute_input.dynamic_scale
             )
             out, out_scale = torch.ops._C_ascend.gmm_swiglu_oai_mx_quant(
                 hidden_states,
-                [layer.w13_weight],
-                [layer.w13_weight_scale],
+                self._get_weights(layer, "w13_weight"),
+                self._get_weights(layer, "w13_weight_scale"),
                 pertoken_scale,
                 mlp_compute_input.group_list,
                 mlp_compute_input.group_list_type,
