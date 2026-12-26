@@ -734,6 +734,7 @@ def test_prepare_dflash_inputs_query_overflow_clamped_to_max_num_tokens() -> Non
     tails = (
         outputs.input_buffers.input_ids[query_capacity:],
         outputs.input_buffers.positions[query_capacity:],
+        outputs.input_buffers.is_padding[query_capacity:],
         outputs.query_slot_mapping[query_capacity:],
     )
     initial = [tail.clone() for tail in tails]
