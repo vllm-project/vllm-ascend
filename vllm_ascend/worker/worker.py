@@ -393,14 +393,41 @@ class NPUWorker(GPUWorker):
 
         return apply_process_metrics_level(level)
 
-    def sleep(self, level: int = 1) -> None:
+    def _extra_cleanup_requested(self) -> bool:
+        if getattr(self.model_config, "enable_nccl_comm_suspend", False):
+            return True
         rl_config = get_ascend_config().rl_config
-        if rl_config.enabled and rl_config.sleep_mode_extra_cleanup:
+        return bool(rl_config.enabled and rl_config.sleep_mode_extra_cleanup)
+
+    @contextmanager
+    def _defer_upstream_comm_suspend(self):
+        """Keep GPUWorker memory sleep, but leave HCCL suspend to SleepWakeupManager.
+
+        ``GPUWorker`` binds ``suspend_device_comms`` at import time and, when
+        ``enable_nccl_comm_suspend`` is set, would suspend communicators again
+        after the Ascend lifecycle has already torn them down. The Ascend path
+        also covers PG-only groups that the upstream traversal skips.
+        """
+        model_config = self.vllm_config.model_config
+        enabled = bool(getattr(model_config, "enable_nccl_comm_suspend", False))
+        if enabled:
+            model_config.enable_nccl_comm_suspend = False
+        try:
+            yield
+        finally:
+            if enabled:
+                model_config.enable_nccl_comm_suspend = True
+
+    def sleep(self, level: int = 1) -> None:
+        if self._extra_cleanup_requested():
+            if not self.sleep_wakeup_manager.validate_sleep():
+                return
             self.synchronize_device()
             self._extra_cleanup_pending = True
             self.sleep_wakeup_manager.sleep()
 
-        super().sleep(level)
+        with self._defer_upstream_comm_suspend():
+            super().sleep(level)
         self._kv_cache_suspended = True
 
     def disconnect_kv_transfer_peers(self) -> None:
@@ -427,12 +454,16 @@ class NPUWorker(GPUWorker):
         from vllm_ascend.worker.v2.model_runner import NPUModelRunner
         from vllm_ascend.worker.v2.utils import MXFPVScaleBlockZeroer
 
+        if self._extra_cleanup_requested():
+            self.sleep_wakeup_manager.validate_wakeup(tags)
+
         # Weights stay resident across a KV-only release/wake, so FRACTAL_NZ
         # weights are unaffected and only weight-bearing wakes reject NZ.
         wake_weights = tags is None or "weights" in tags
         if wake_weights:
             self._check_nz_disabled()
-        super().wake_up(tags)
+        with self._defer_upstream_comm_suspend():
+            super().wake_up(tags)
         wake_kv = tags is None or "kv_cache" in tags
         clear_null_block = wake_kv and isinstance(self.model_runner, NPUModelRunner)
         if clear_null_block and not wake_weights:

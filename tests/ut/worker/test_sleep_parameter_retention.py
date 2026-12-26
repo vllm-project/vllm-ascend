@@ -28,12 +28,13 @@ def worker(monkeypatch):
     worker._extra_cleanup_pending = False
     worker._sleep_mode_backend = MagicMock(spec=CaMemBackend)
     worker.sleep_wakeup_manager = MagicMock()
+    worker.sleep_wakeup_manager.validate_sleep.return_value = True
     monkeypatch.setattr(worker, "synchronize_device", MagicMock())
     monkeypatch.setattr(torch.accelerator, "synchronize", MagicMock())
     monkeypatch.setattr(
         torch.accelerator,
         "get_memory_info",
-        MagicMock(side_effect=[(100, 200), (150, 200)]),
+        MagicMock(side_effect=[(100, 200), (150, 200), (100, 200), (150, 200)]),
         raising=False,
     )
     monkeypatch.setattr(
@@ -77,3 +78,32 @@ def test_sleep_discards_only_unpreserved_parameters_and_keeps_buffers(worker, le
     assert not hasattr(worker, "_sleep_saved_buffers")
     assert model.get_buffer("_dsa_hadamard") is buffer
     assert torch.equal(buffer, hadamard)
+
+
+def test_upstream_sleep_flag_runs_ascend_cleanup_once(worker):
+    worker.model_config.enable_nccl_comm_suspend = True
+    worker.sleep()
+
+    worker.sleep_wakeup_manager.sleep.assert_called_once_with()
+    worker.sleep_mode_backend.suspend.assert_called_once()
+    assert worker.model_config.enable_nccl_comm_suspend is True
+
+
+def test_sleep_lifecycle_error_prevents_memory_suspend(worker):
+    worker.model_config.enable_nccl_comm_suspend = True
+    worker.sleep_wakeup_manager.sleep.side_effect = RuntimeError("teardown failed")
+
+    with pytest.raises(RuntimeError, match="teardown failed"):
+        worker.sleep()
+
+    worker.sleep_mode_backend.suspend.assert_not_called()
+
+
+def test_repeated_sleep_skips_memory_suspend_when_already_asleep(worker):
+    worker.model_config.enable_nccl_comm_suspend = True
+    worker.sleep_wakeup_manager.validate_sleep.return_value = False
+
+    worker.sleep(level=2)
+
+    worker.sleep_mode_backend.suspend.assert_not_called()
+    worker.sleep_wakeup_manager.sleep.assert_not_called()
