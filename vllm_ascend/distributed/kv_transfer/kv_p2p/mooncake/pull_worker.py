@@ -48,6 +48,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeTransferMetadataGroups,
     ReqMeta,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_receipts import PullReadTracker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transport import _MemFabricTransport
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     REMOTE_ENGINE_CACHE_MAX_SIZE,
@@ -78,6 +79,8 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
     submission belong in the selected queue-processing strategy.
     """
 
+    tracker: PullReadTracker | None = None
+
     def __init__(
         self,
         engine: Any,
@@ -104,6 +107,15 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         self.engine = engine
         self.vllm_config = vllm_config
         self.pull_transfer_mode = self._get_pull_transfer_mode(vllm_config)
+        transfer = vllm_config.kv_transfer_config
+        if transfer is not None and transfer.get_from_extra_config("pull_receipt_dir", None) is not None:
+            if self.pull_transfer_mode != "request":
+                raise ValueError("Mooncake handoff probes require request mode")
+            parallel = getattr(vllm_config, "parallel_config", None)
+            serving_dp_rank = getattr(parallel, "data_parallel_index", dp_rank)
+            if type(serving_dp_rank) is not int:
+                serving_dp_rank = dp_rank
+            self.tracker = PullReadTracker(tp_rank, dp_rank=serving_dp_rank, pp_rank=pp_rank)
         self._process_next = (
             self._process_next_request if self.pull_transfer_mode == "request" else self._process_next_batch
         )
@@ -201,6 +213,8 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
     ) -> None:
         """Queue requests for one remote engine."""
         if requests:
+            if self.tracker is not None:
+                self.tracker.enqueue(requests)
             self.request_queue.put((remote_engine_id, requests))
 
     def get_and_clear_finished_requests(self) -> KVConnectorTransferResults:
@@ -332,7 +346,10 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         """Publish completion only after all submitted reads have stopped."""
         if failed:
             self._mark_request_failed(request)
-        self.finished_requests.put((request_id, failed))
+        if self.tracker is not None:
+            self.tracker.finish(request_id, request, failed, self.finished_requests)
+        else:
+            self.finished_requests.put((request_id, failed))
 
     def _track_request(
         self,
@@ -1541,6 +1558,8 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             )
         for action in post_read_actions:
             action()
+        if self.tracker is not None and self.tracker.armed is not None:
+            self.tracker.record_read(request_ids, int(lengths.sum()))
         transfer_elapsed_ms = (time.perf_counter() - transfer_start_time) * 1000
         logger.info(
             "KV cache transfer for requests %s took %.2f ms (%d ranges, %d bytes). "

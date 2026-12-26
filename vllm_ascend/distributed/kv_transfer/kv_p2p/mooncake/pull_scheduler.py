@@ -37,6 +37,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.heartbeat import (
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_receipts import PullReceipts
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     ensure_zmq_recv,
     ensure_zmq_send,
@@ -82,6 +83,7 @@ class MooncakeSchedulerSendingThread(MooncakeMetadataThread):
         self.delayed_free_requests: OrderedDict[str, float] = OrderedDict()
         self.renewed_requests: OrderedDict[str, float] = OrderedDict()
         self.kv_lease_duration = kv_lease_duration
+        self.lease_expired = False
         self.lease_extension = kv_lease_duration * 2 // 3
         self.finished_requests: queue.SimpleQueue[str] = queue.SimpleQueue()
         self.state_lock = threading.Lock()
@@ -108,6 +110,7 @@ class MooncakeSchedulerSendingThread(MooncakeMetadataThread):
                     unknown += 1
                     continue
                 if now >= expiry:
+                    self.lease_expired = True
                     self._mark_finished_locked(request_id)
                     expired.append((request_id, now - expiry))
                 elif now + self.lease_extension > expiry:
@@ -249,6 +252,7 @@ class MooncakeSchedulerSendingThread(MooncakeMetadataThread):
                 request_id, expiry = next(iter(requests.items()))
                 if now < expiry:
                     break
+                self.lease_expired = True
                 self._mark_finished_locked(request_id)
                 expired.append((request_id, now - expiry))
         return expired
@@ -292,6 +296,7 @@ class MooncakeSchedulerRecvingThread(threading.Thread):
         super().__init__(daemon=True, name="MooncakeSchedulerRecvingThread")
         self.ready_event = ready_event
         self.stop_event = threading.Event()
+        self.notification_failed = False
         self.request_queue: queue.Queue[tuple[str, int, str] | None] = queue.Queue()
         self.encoder = msgspec.msgpack.Encoder()
         self.remote_sockets: dict[str, deque[Any]] = defaultdict(deque)
@@ -329,6 +334,7 @@ class MooncakeSchedulerRecvingThread(threading.Thread):
                         break
                     self._send_done_recving(*request)
                 except Exception:
+                    self.notification_failed = True
                     # The socket helpers already retry. Let P's delayed-free
                     # timeout reclaim blocks if this notification cannot arrive.
                     logger.exception(
@@ -396,6 +402,8 @@ class MooncakeSchedulerRecvingThread(threading.Thread):
 class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
     """Scheduler-side Mooncake pull connector implementation."""
 
+    receipts: PullReceipts | None = None
+
     def __init__(
         self,
         vllm_config: "VllmConfig",
@@ -426,6 +434,15 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         )
         if type(self._kv_lease_duration) is not int or self._kv_lease_duration < 6:
             raise ValueError("Mooncake kv_lease_duration must be an integer of at least 6 seconds")
+
+        directory = self.kv_transfer_config.get_from_extra_config("pull_receipt_dir", None)
+        if directory is not None:
+            parallel = vllm_config.parallel_config
+            self.receipts = PullReceipts(
+                directory,
+                dp_rank=parallel.data_parallel_index,
+                dp_size=parallel.data_parallel_size,
+            )
 
         logger.debug(
             "MooncakeHeartbeat event=config engine_id=%s kv_role=%s "
@@ -570,6 +587,8 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
                     )
                     if not params.get("do_virtual", False):
                         self._reqs_recv_info[request.request_id] = remote
+                        if self.receipts is not None:
+                            self.receipts.record(request.request_id, external_tokens=num_external_tokens)
                 elif not params.get("do_virtual", False):
                     if self._recving_thread is None:
                         raise RuntimeError("Producer Mooncake scheduler cannot acknowledge a receive request")
@@ -620,6 +639,15 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             self._reqs_in_batch.discard(request.request_id)
             params["do_remote_prefill"] = False
             return False, None
+        if self.receipts is not None and self.kv_transfer_config.is_kv_consumer:
+            normal = request.status in (RequestStatus.FINISHED_STOPPED, RequestStatus.FINISHED_LENGTH_CAPPED)
+            consumed = bool(
+                normal
+                and not request.num_preemptions
+                and request.output_token_ids
+                and self.receipts.received(request.request_id)
+            )
+            self.receipts.record(request.request_id, consumed=consumed, status=request.status.name)
         # Keep renewing in-flight READs even after client cancellation. Their
         # workers must finish before P can release the source blocks.
         if self._heartbeat_thread is not None and request.request_id not in self._reqs_recv_info:
@@ -674,6 +702,8 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             if self._sending_thread is None:
                 raise RuntimeError("Mooncake scheduler metadata has not been initialized")
             self._sending_thread.add_delayed_request(request.request_id)
+            if self.receipts is not None:
+                self.receipts.record(request.request_id, offered_blocks=num_computed_blocks)
 
         return delay_free_blocks, {
             "do_remote_prefill": True,
@@ -702,6 +732,10 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
                 if self._recving_thread is None:
                     raise RuntimeError("Producer Mooncake scheduler received a receive-completion event")
                 self._recving_thread.add_request(*remote)
+                if self.receipts is not None:
+                    self.receipts.record(
+                        req_id, remote_request_id=remote[2], failed=req_id in connector_output.failed_recving
+                    )
                 if req_id in connector_output.failed_recving:
                     logger.error(
                         "Mooncake D receive failed after worker aggregation: request_id=%s, "
@@ -722,6 +756,8 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         if finished_sending:
             for req_id in finished_sending:
                 self._reqs_need_send.pop(req_id, None)
+                if self.receipts is not None:
+                    self.receipts.record(req_id, finished_sending=True)
             if connector_output.finished_sending is None:
                 connector_output.finished_sending = finished_sending
             else:

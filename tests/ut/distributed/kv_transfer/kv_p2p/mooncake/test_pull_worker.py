@@ -3189,6 +3189,8 @@ def test_transfer_bucket_caches_remote_interleave_separately() -> None:
 
 @pytest.mark.parametrize("mode,read_count", [("batch", 1), ("request", 2)])
 def test_pull_modes_preserve_addresses_and_select_read_granularity(mode, read_count) -> None:
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_receipts import PullReadTracker
+
     options = {} if mode == "request" else {"pull_transfer_mode": mode}
     config = SimpleNamespace(kv_transfer_config=SimpleNamespace(get_from_extra_config=options.get))
     thread = make_thread(pull_transfer_mode=MooncakePullRecvingThread._get_pull_transfer_mode(config))
@@ -3202,6 +3204,10 @@ def test_pull_modes_preserve_addresses_and_select_read_granularity(mode, read_co
         "a": make_req_meta(local=([1, 2],), remote=([3, 4],)),
         "b": make_req_meta(local=([5, 6],), remote=([7, 8],)),
     }
+    if mode == "request":
+        thread.tracker = PullReadTracker(0)
+        thread.is_alive = lambda: True
+        thread.tracker.snapshot(thread, "arm", "a")
     thread.add_requests("engine-p", requests)
     thread._process_next()
 
@@ -3214,6 +3220,16 @@ def test_pull_modes_preserve_addresses_and_select_read_granularity(mode, read_co
     assert [length for call in calls for length in call.args[3]] == [256, 256]
     assert thread.get_and_clear_finished_requests() == KVConnectorTransferResults(finished_recving={"a", "b"})
     assert all(call.args[0] == thread._execute_tp_transfer_bucket for call in thread.executor.submit.call_args_list)
+    if mode == "request":
+        result = thread.tracker.snapshot(thread, "finish", "a")
+        assert (result["dp_rank"], result["pp_rank"], result["tp_rank"]) == (0, 0, 0)
+        (witness,) = result["kv_handoff_witness"]
+        assert witness["bytes_transferred"] == 256
+        assert witness["num_blocks"] == 2
+        assert witness["request_id"] == "a"
+        assert witness["remote_request_id"] == "request-p"
+        assert (witness["dp_rank"], witness["pp_rank"], witness["tp_rank"]) == (0, 0, 0)
+        assert not witness["failed"]
 
 
 @pytest.mark.parametrize("failure", ["submit", "read"])
