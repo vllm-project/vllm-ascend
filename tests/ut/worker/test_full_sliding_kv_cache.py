@@ -11,8 +11,10 @@ import pytest
 import torch
 from vllm.config import AttentionConfig
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheTensor, KVQuantMode
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
@@ -232,6 +234,36 @@ def test_memory_budget_sources_preserve_physical_capacity(monkeypatch, budget_so
     pool_bytes = builder._get_pool_bytes_per_block(config, _native_groups(cache))
     shares_pool = sliding_groups == 0 or model_type in ("step3p5", "step3p7", "gemma4_text")
     assert pool_bytes == (None if shares_pool else per_group_bytes * (sliding_groups + 1))
+
+
+@pytest.mark.parametrize("model_type", ["step3p5", "step3p7"])
+def test_step3p5_and_step3p7_unified_full_and_sliding_cache(monkeypatch, model_type):
+    config = _config()
+    config.additional_config = {}
+    config.model_config.hf_text_config.model_type = model_type
+    cache = _cache_config(sliding_groups=3)
+    layer = SimpleNamespace(get_attn_backend=lambda: AscendAttentionBackend)
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: dict.fromkeys(_specs(cache), layer))
+    monkeypatch.setattr(attn_utils, "_allocate_kv_cache", Mock(side_effect=AssertionError("legacy allocation")))
+
+    kernel_sizes = [group.kv_cache_spec.block_size for group in cache.kv_cache_groups]
+    caches = attn_utils.allocate_kv_cache_main(cache, torch.device("cpu"), KVCacheLayout.LBNHC, kernel_sizes)
+
+    # Full and sliding layers overlay the same slots, but own distinct live block IDs.
+    for group_id, group in enumerate(cache.kv_cache_groups):
+        spec = group.kv_cache_spec
+        for slot, name in enumerate(group.layer_names):
+            k, v = caches[name]
+            assert k.shape == v.shape == (cache.num_blocks, spec.block_size, spec.num_kv_heads, spec.head_size)
+            assert k.data_ptr() == caches[cache.kv_cache_groups[0].layer_names[slot]][0].data_ptr()
+            k[group_id].fill_(group_id + slot + 1)
+            v[group_id].fill_(-group_id - slot - 1)
+    for group_id, group in enumerate(cache.kv_cache_groups):
+        for slot, name in enumerate(group.layer_names):
+            k, v = caches[name]
+            assert torch.all(k[group_id] == group_id + slot + 1)
+            assert torch.all(v[group_id] == -group_id - slot - 1)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
