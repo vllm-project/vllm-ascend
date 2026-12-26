@@ -202,6 +202,11 @@ public:
         }
 
         initBuffer(params);
+        firstPassExperts = params.epilogueGranularity;
+        const auto rows = params.problemShape.m();
+        smallBatch = rows >= 8 && rows <= 32 && params.EP == 8 && params.topK == 8 &&
+            params.expertPerRank == 36 && params.problemShape.n() == 4096 && params.problemShape.k() == 4096 &&
+            (params.listLen == 1 || params.listLen == params.expertPerRank);
     }
 
     CATLASS_DEVICE
@@ -447,6 +452,37 @@ private:
         int64_t preCurrentmSum = 0;
         int32_t syncLoopIdx = -1;
 
+        // Before routing completes, use idle cube cores to bring a bounded
+        // prefix of W1 into L2. The normal GEMM still handles any routing,
+        // including empty experts. No L1 tile is live at this point.
+        constexpr uint32_t expertsToWarm = 9;
+        if (smallBatch) {
+            constexpr uint32_t width = 4096;
+            constexpr uint32_t kTile = L1TileShape::K;
+            constexpr uint32_t nTile = L1TileShape::N;
+            constexpr uint32_t c0 = 32 / sizeof(ElementB);
+            constexpr uint32_t tiles = width / nTile;
+            constexpr uint32_t kt = width / kTile;
+            static_assert(width % kTile == 0 && width % nTile == 0 && nTile % c0 == 0);
+            static_assert(2 * kTile * nTile * sizeof(ElementB) <= ArchTag::L1_SIZE);
+            auto tmp = resource.l1Buf.template GetBufferByByte<ElementB>(0);
+            // Each NZ column block consists of width consecutive 32-byte blocks.
+            AscendC::DataCopyParams copy{nTile / c0, kTile, width - kTile, 0};
+            // Match the NZ strides and skew the K tile across the cube cores.
+            for (uint32_t tile = coreIdx; tile < expertsToWarm * tiles; tile += coreNum) {
+                const uint32_t expert = tile / tiles;
+                const uint32_t index = params.listLen == 1 ? 0 : expert;
+                const uint32_t base = (params.listLen == 1 ? expert * width * width : 0) +
+                                      (tile % tiles) * nTile * width;
+                AscendC::GlobalTensor<ElementB> weights;
+                weights.SetGlobalBuffer(GetTensorAddr<int8_t>(index, params.ptrB1) + base);
+                for (uint32_t t = 0; t < kt / 2; ++t) {
+                    const uint32_t offset = ((4 * (t / 2) + t % 2 + coreIdx) % kt) * kTile * c0;
+                    AscendC::DataCopy(tmp[(t % 2) * kTile * nTile], weights[offset], copy);
+                }
+            }
+            AscendC::PipeBarrier<PIPE_MTE2>();
+        }
         uint16_t syncgmmIdx = 0;
         AscendC::CrossCoreWaitFlag<0x2>(syncgmmIdx / CROSS_CORE_FLAG_MAX_SET_COUNT); // Wait for AIV to finish cumsum for matmul
         syncgmmIdx++;
@@ -463,7 +499,7 @@ private:
             int32_t arrayGroupIdx = params.listLen == 1 ? 0 : groupIdx;
             gmB1.SetGlobalBuffer(reinterpret_cast<__gm__ ElementB *>(GetTensorAddr<int8_t>(arrayGroupIdx, params.ptrB1)));
             gmS.SetGlobalBuffer(reinterpret_cast<__gm__ ElementScale *>(GetTensorAddr<int64_t>(arrayGroupIdx, params.ptrScale1)));
-            if (currentM <= L1TileShape::M) {
+            if (currentM <= L1TileShape::M && !(smallBatch && groupIdx < expertsToWarm)) {
                 gmB1.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             }
             GemmCoord inGroupProblemShape{currentM, params.problemShape.n(), params.problemShape.k()};
@@ -506,7 +542,8 @@ private:
                 }
             }
  
-            if ((groupIdx + 1) == params.epilogueGranularity  && (groupIdx < params.expertPerRank - 1)) {
+            SelectFirstPass(groupIdx, preCurrentmSum + currentM);
+            if ((groupIdx + 1) == firstPassExperts && (groupIdx < params.expertPerRank - 1)) {
                 syncLoopIdx ++;
                 if constexpr (BlockMmad::DispatchPolicy::ASYNC) {
                     blockMmad.SynchronizeBlock();
@@ -555,8 +592,8 @@ private:
         int32_t syncLoopIdx = -1;
         uint32_t lastDequantExpertNum = params.expertPerRank;
 
-        if (params.epilogueGranularity < params.expertPerRank) {
-            lastDequantExpertNum = params.expertPerRank - params.epilogueGranularity;
+        if (firstPassExperts < params.expertPerRank) {
+            lastDequantExpertNum = params.expertPerRank - firstPassExperts;
         }
 
         for (uint32_t groupIdx = 0; groupIdx < params.expertPerRank; ++groupIdx) {
@@ -870,7 +907,7 @@ private:
             prevGroupSum1 += currentM;
 
             // Token count and truncation logic for the first SwiGLU operation
-            if (groupIdx + 1 <= params.epilogueGranularity) {
+            if (groupIdx + 1 <= firstPassExperts) {
                 if (dequantSum1 + currentM <= params.maxOutputSize) {
                     dequantSum1 += currentM;
                 } else if (dequantSum1 < params.maxOutputSize) {
@@ -878,8 +915,9 @@ private:
                 }
             }
 
+            SelectFirstPass(groupIdx, dequantSum1);
             // Token count and truncation logic for the second SwiGLU operation
-            if (groupIdx + 1 > params.epilogueGranularity && dequantSum1 < params.maxOutputSize) {
+            if (groupIdx + 1 > firstPassExperts && dequantSum1 < params.maxOutputSize) {
                 if (dequantSum1 + dequantSum2 + currentM <= params.maxOutputSize) {
                     dequantSum2 += currentM;
                 } else if (dequantSum1 + dequantSum2 < params.maxOutputSize) {
@@ -936,7 +974,7 @@ private:
         // Synchronization signal: SwiGLU notifies GMM2 [1]
         AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(SYNCFLAGV2C);
         
-        if ((params.epilogueGranularity < params.expertPerRank && params.epilogueGranularity > 0)) {
+        if (firstPassExperts < params.expertPerRank && firstPassExperts > 0) {
             // Synchronous wait: SwiGLU waits for GMM1 [2]
             AscendC::CrossCoreWaitFlag<0x2>(SYNCFLAGC2V);
             AscendC::SyncAll<true>();
@@ -1163,6 +1201,21 @@ private:
 
     Arch::Resource<ArchTag> resource;
 
+    // Keep both GEMMs and SwiGLU on the same boundary. Each core derives
+    // the decision from the same capacity-clipped prefix of expert counts.
+    CATLASS_DEVICE
+    void SelectFirstPass(uint32_t groupIdx, uint32_t rows)
+    {
+        // Overlap the first SwiGLU pass with the last nine experts. Keep
+        // the original split if that pass would have no work.
+        constexpr uint32_t earlySplit = 27;
+        if (smallBatch && groupIdx + 1 == earlySplit && rows > 0) {
+            firstPassExperts = earlySplit;
+        }
+    }
+
+    uint32_t firstPassExperts;
+    bool smallBatch;
     uint32_t coreIdx;
     uint32_t coreNum;
 

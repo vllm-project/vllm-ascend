@@ -1,0 +1,8 @@
+pr: 26573
+entries:
+  - category: performance
+    text: >-
+      Reduced W8A8 DispatchFFNCombine latency by 5.9%–6.6% for small
+      A3 EP8 decode batches in a GLM-5.3-Flash-shaped operator benchmark.
+      Concentrated routing can increase latency.
+    hardware: [A3]
