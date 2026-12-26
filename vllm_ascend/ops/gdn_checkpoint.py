@@ -8,7 +8,6 @@ import torch
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.core.gdn_checkpoint_policy import is_gdn_checkpoint_eligible
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule_checkpoint
@@ -18,7 +17,28 @@ GDN_CHECKPOINT_ALIGNMENT = 64
 
 
 def _supports_checkpoint_boundary_policy(config) -> bool:
-    return is_gdn_checkpoint_eligible(config)
+    transfer = config.kv_transfer_config
+    if transfer is None:
+        # Local prefill keeps the original checkpoint eligibility. Layer
+        # initialization performs the model and cache capability checks.
+        return True
+
+    # Limit PD to the non-pooled pull producer. Its prefix lookup and final
+    # state transfer share the same truncated prompt endpoint.
+    extra_config = transfer.kv_connector_extra_config or {}
+    return not (
+        transfer.kv_connector != "MooncakeConnectorV2"
+        or transfer.kv_role != "kv_producer"
+        or not {"prefill", "decode"} <= set(extra_config)
+        or "pool" in extra_config
+        or extra_config.get("use_layerwise", False)
+        or not getattr(config.model_config, "enforce_eager", False)
+        or not getattr(config.cache_config, "enable_prefix_caching", False)
+        or getattr(config.cache_config, "prefix_cache_retention_interval", None) != 0
+        or getattr(config.parallel_config, "prefill_context_parallel_size", 1) != 1
+        or getattr(config.parallel_config, "decode_context_parallel_size", 1) != 1
+        or getattr(config.parallel_config, "use_ubatching", False)
+    )
 
 
 def initialize_gdn_checkpoints(layer) -> None:

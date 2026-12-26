@@ -8,7 +8,6 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from vllm_ascend.core.gdn_checkpoint_policy import is_gdn_checkpoint_eligible
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops import gdn_checkpoint
@@ -135,7 +134,6 @@ def producer_config():
 def test_unsupported_pd_keeps_split_prefill(section, field, value):
     config = producer_config()
     setattr(getattr(config, section), field, value)
-    assert not is_gdn_checkpoint_eligible(config)
     assert not gdn_checkpoint._supports_checkpoint_boundary_policy(config)
 
 
@@ -143,13 +141,13 @@ def test_local_prefill_allows_default_retention_interval():
     config = producer_config()
     config.kv_transfer_config = None
     config.cache_config.prefix_cache_retention_interval = None
-    assert is_gdn_checkpoint_eligible(config)
+    assert gdn_checkpoint._supports_checkpoint_boundary_policy(config)
 
 
 def test_producer_allows_additional_connector_options():
     config = producer_config()
     config.kv_transfer_config.kv_connector_extra_config["kv_lease_duration"] = 60
-    assert is_gdn_checkpoint_eligible(config)
+    assert gdn_checkpoint._supports_checkpoint_boundary_policy(config)
 
 
 @pytest.mark.parametrize("producer", [False, True])
