@@ -2,5 +2,5 @@ pr: 28665
 entries:
   - category: performance
     text: >-
-      HiSparse can pack multiple C8 Indexer pages into a device block to reduce KV cache padding on hybrid SFA models.
-      With automatic prefix caching, larger blocks may reduce prefix reuse, and some continuations can miss entirely on vLLM 0.35.0.
+      On hybrid SFA models such as Kimi K3.1, HiSparse can reduce KV cache
+      padding by packing multiple C8 Indexer pages into one device block.
