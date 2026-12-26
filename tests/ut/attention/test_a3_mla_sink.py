@@ -585,11 +585,13 @@ def test_current_and_persistent_caches_preserve_packed_components():
     assert content.shape == (12, 128, 1, 512) and rope.shape == (12, 128, 1, 64)
     assert content.is_contiguous() and rope.is_contiguous()
     assert content.untyped_storage().data_ptr() != rope.untyped_storage().data_ptr()
+    from vllm.v1 import kv_cache_interface as kvi
+
     scope = {
         "torch": torch,
         "math": math,
         "Sequence": Sequence,
-        "kvi": SimpleNamespace(),
+        "kvi": kvi,
         "get_dtype_size": lambda dtype: torch.empty(0, dtype=dtype).element_size(),
     }
     ast_symbols("vllm_ascend/attention/kv_cache_interface.py", ["create_cache_component_views"], scope)
