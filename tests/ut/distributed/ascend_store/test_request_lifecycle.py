@@ -707,9 +707,14 @@ def test_private_only_layout_rejected(devices_and_store, role, prefix_unit):
 
 
 @pytest.mark.parametrize("backend", ["memcache", "mooncake"])
-def test_bulk_memcache_keeps_mtp_prefix_in_hbm(devices_and_store, monkeypatch, backend):
+def test_bulk_memcache_keeps_mtp_prefix_in_hbm(devices_and_store, monkeypatch, backend, tmp_path):
     """Replay a one-page prefix, then verify an external load and a boundary fork."""
-    monkeypatch.setitem(backend_map, backend, backend_map["cpu"])
+    for registry in (backend_map, pool_worker.backend_map):
+        monkeypatch.setitem(registry, backend, registry["cpu"])
+    if backend == "memcache":
+        settings = tmp_path / "mmc-local.conf"
+        settings.write_text("ock.mmc.local_service.dram.size = 0GB\n", encoding="utf-8")
+        monkeypatch.setenv("MMC_LOCAL_CONFIG_PATH", str(settings))
     config = create_vllm_config(
         max_num_batched_tokens=256,
         speculative_method="mtp",

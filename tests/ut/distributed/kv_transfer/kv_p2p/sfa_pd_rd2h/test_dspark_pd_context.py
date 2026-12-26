@@ -109,6 +109,7 @@ def test_scheduler_conversion_retains_resident_draft_in_shared_block_group():
     builder = AscendKVCacheConfigBuilder()
     with patch.object(AscendKVCacheConfigBuilder, "_get_native_groups", return_value=[group]):
         groups = builder.get_kv_cache_groups(vllm_config, layers)
+    config.kv_cache_groups = groups
     with patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_config_from_groups", return_value=config):
         physical = builder.get_kv_cache_config_from_groups(vllm_config, groups, 8)
     assert physical.kv_cache_groups[0].kv_cache_specs == uniform
@@ -676,7 +677,9 @@ def test_p_runner_excludes_persistent_draft_from_target_scratch_plan(monkeypatch
     runner.ascend_config = SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False))
     runner.is_last_pp_rank = True
     runner.speculator = SimpleNamespace(draft_attn_layer_names={"draft.layers.0.attn"})
-    original = SimpleNamespace(dspark_draft_layer_names=("draft.layers.0.attn",))
+    original = SimpleNamespace(
+        dspark_draft_layer_names=("draft.layers.0.attn",), kv_cache_groups=[], kv_cache_tensors=[]
+    )
     register = Mock()
     monkeypatch.setattr(module, "configure_dspark_kv_transfer", register)
 
