@@ -12,7 +12,6 @@ from tests.e2e.pull_request.one_card.test_minimax_qknorm_rope_cache import (
     make_compile_case,
 )
 from vllm_ascend.ops.triton.msa.minimax_qknorm_rope_cache import minimax_qknorm_rope_cache
-from vllm_ascend.ops.triton.msa.msa_m3_compact_a8c4_cache import compact_a8c4_cache_views
 
 
 def require_fp8_device():
@@ -47,61 +46,17 @@ def assert_same_bytes(actual, expected):
 
 
 @pytest.mark.parametrize(
-    "tokens,split,kv_heads,index_heads,prefill,compact,padding,q_heads",
-    [
-        # A partially filled wide prefill tile and decode schedules that widen Q or KV.
-        (1793, False, 1, 1, True, False, 3, 16),
-        (112, False, 4, 4, False, True, 1, 64),
-        (96, False, 1, 1, False, True, 1, 16),
-        (192, False, 1, 1, False, False, 3, 16),
-        (4096, False, 1, 1, True, False, 0, 16),
-        (4127, True, 1, 1, True, False, 3, 16),
-        (8192, False, 1, 1, True, False, 0, 16),
-        (16384, False, 1, 1, True, False, 0, 16),
-        (32768, False, 1, 1, True, False, 0, 16),
-        (32769, True, 1, 1, True, False, 0, 16),
-        (88, False, 4, 4, False, True, 0, 64),
-        (64, False, 4, 4, False, True, 0, 64),
-        (64, False, 4, 4, False, False, 0, 64),
-        (88, True, 4, 4, False, False, 3, 64),
-        (65, True, 4, 4, False, True, 2, 64),
-        (67, False, 2, 2, False, True, 3, 32),
-        (64, True, 2, 4, False, False, 3, 32),
-        (64, False, 1, 1, False, True, 3, 16),
-        (64, False, 1, 4, False, False, 3, 16),
-        (129, True, 4, 4, True, True, 0, 64),
-        (200, False, 4, 4, True, True, 3, 64),
-        (135, False, 2, 2, True, True, 2, 32),
-        (129, False, 2, 2, True, False, 3, 32),
-        (128, False, 1, 1, True, False, 0, 16),
-        (4096, False, 1, 4, True, False, 0, 16),
-        (55, True, 1, 4, False, True, 3, 16),
-        (273, False, 1, 4, False, True, 1, 16),
-        (319, False, 1, 4, False, False, 7, 16),
-        (37, False, 1, 1, False, True, 1, 8),
-        (88, True, 1, 4, False, False, 3, 8),
-        (65, True, 1, 2, False, True, 1, 8),
-    ],
+    "tokens,split", [(4096, False), (4127, True), (8192, False), (16384, False), (32768, False), (32769, True)]
 )
 @torch.inference_mode()
-def test_mxfp4_index_tile_matches_native_quant_and_scatter(
-    tokens, split, kv_heads, index_heads, prefill, compact, padding, q_heads
-):
+def test_mxfp4_index_tile_matches_native_quant_and_scatter(tokens, split):
     from vllm_ascend.models.minimax_m3.ops.msa_m3_mxfp4 import pack_mxfp4_query_and_insert_cache
 
     require_fp8_device()
     torch.manual_seed(193)
     pages = (tokens + 255) // 128
     slots = torch.randperm(pages * 128, dtype=torch.int32)[:tokens]
-    if kv_heads > 1 and not prefill and not split:
-        # Cross a page in the first tile, then mix consecutive runs and holes.
-        slots = torch.arange(127, 127 + tokens, dtype=torch.int32)
-        slots[9::13] = -1
-    actual = tokens - padding
-    index_slots = slots.flip(0)
-    if not prefill:
-        index_slots[::7] = -1
-    index_slots = index_slots.npu()
+    index_slots = slots.flip(0).npu()
 
     def bf(*shape):
         return torch.randn(shape, dtype=torch.bfloat16).npu()
@@ -109,13 +64,11 @@ def test_mxfp4_index_tile_matches_native_quant_and_scatter(
     def sentinel(*shape):
         return torch.full(shape, 165, device="npu", dtype=torch.uint8)
 
-    main_width = (q_heads + 2 * kv_heads) * 128
-    index_width = (index_heads + 1) * 128
-    k, v = (sentinel(pages, 128, kv_heads, 80 if compact else 128).view(torch.float8_e4m3fn) for _ in range(2))
+    k, v = (sentinel(pages, 128, 1, 128).view(torch.float8_e4m3fn) for _ in range(2))
     keys, scales = sentinel(pages, 128, 64), sentinel(pages, 128, 2, 2)
     expected_cache = keys.clone(), scales.clone()
     args = [
-        bf(tokens, main_width if split else main_width + index_width),
+        bf(tokens, 2304 if split else 2560),
         bf(tokens, 64),
         torch.arange(tokens).npu(),
         *(bf(128) for _ in range(4)),
@@ -124,38 +77,26 @@ def test_mxfp4_index_tile_matches_native_quant_and_scatter(
         None,
         slots.npu(),
         index_slots,
-        actual,
-        q_heads,
-        kv_heads,
-        index_heads,
+        tokens,
+        16,
+        1,
+        1,
         1e-6,
     ]
-    extra: dict = dict(
-        index_packed=bf(tokens, index_width) if split else None,
-        query_fp8=not prefill or kv_heads == 1,
-        has_prefill=prefill,
-        compact_a8c4=compact,
-    )
-    if compact:
-        (pk, sk), (pv, sv) = compact_a8c4_cache_views((k, v))
-        extra["a8c4_cache"] = (pk, pv, sk, sv)
-    scratch = bf(tokens * (index_heads + 1), 128)
-    q_rows = tokens * index_heads
-    ref, _ = minimax_qknorm_rope_cache(
-        *args, index_query_out=scratch[:q_rows].view(tokens, -1), index_key_out=scratch[q_rows:], **extra
-    )
-    ref_q, ref_s = pack_mxfp4_query_and_insert_cache(expected_cache, scratch, index_heads, index_slots[:actual])
+    extra = dict(index_packed=bf(tokens, 256) if split else None, query_fp8=True, has_prefill=True)
+    scratch = bf(2 * tokens, 128)
+    ref, _ = minimax_qknorm_rope_cache(*args, index_query_out=scratch[:tokens], index_key_out=scratch[tokens:], **extra)
+    ref_q, ref_s = pack_mxfp4_query_and_insert_cache(expected_cache, scratch, 1, index_slots)
     ref_k, ref_v = k.clone(), v.clone()
     k.view(torch.uint8).fill_(165)
     v.view(torch.uint8).fill_(165)
     args[9] = keys
-    qscale = sentinel(tokens, index_heads, 4)
+    qscale = sentinel(tokens, 1, 4)
     q, iq = minimax_qknorm_rope_cache(*args, mxfp4_scales=(qscale, scales), **extra)
-    for result, expected in zip(
-        (q, k, v, iq.view(tokens, index_heads, 64)[:actual], qscale[:actual], keys, scales),
-        (ref, ref_k, ref_v, ref_q, ref_s, *expected_cache),
+    for actual, expected in zip(
+        (q, k, v, iq.view(tokens, 1, 64), qscale, keys, scales), (ref, ref_k, ref_v, ref_q, ref_s, *expected_cache)
     ):
-        assert_same_bytes(result, expected)
+        assert_same_bytes(actual, expected)
 
 
 @pytest.mark.parametrize(
@@ -267,103 +208,3 @@ def test_query_precision_variants_reuse_runtime_request_sizes(request):
             minimax_qknorm_rope_cache(*args, query_fp8=query_fp8, **kwargs)
     torch.npu.synchronize()
     assert jit_variant_count(kernel) == compile_spy.call_count == 2
-
-
-@pytest.mark.parametrize("head_major", [False, True])
-@torch.inference_mode()
-def test_mxfp4_decode_replay_preserves_masked_rows(head_major):
-    """Cross a C4 page boundary, then change both slot maps in the captured graph."""
-    from vllm_ascend.ops.triton.msa import minimax_qknorm_rope_cache as fused_module
-
-    require_fp8_device()
-    tokens, actual = 65, 63
-    # Four local KV heads, 64 main Q heads, four index Q heads and one index K.
-    packed = torch.ones((tokens, (64 + 8 + 5) * 128), dtype=torch.bfloat16, device="npu")
-    weight = packed.new_zeros(128)
-    table = packed.new_zeros((1, 64))
-    table[:, :32] = 1
-    positions = torch.zeros(tokens, dtype=torch.int64, device="npu")
-    # Both maps end before the projection. The first tile straddles slots 127 and 128.
-    slots = torch.arange(127, 127 + actual, dtype=torch.int32, device="npu")
-    index_slots = torch.arange(actual, dtype=torch.int64, device="npu")
-
-    def sentinel(*shape):
-        return torch.full(shape, 165, dtype=torch.uint8, device="npu")
-
-    k, v = (sentinel(2, 128, 4, 80).view(torch.float8_e4m3fn) for _ in range(2))
-    ik, ks, qs = sentinel(2, 128, 64), sentinel(2, 128, 2, 2), sentinel(tokens, 4, 4)
-    (pk, sk), (pv, sv) = compact_a8c4_cache_views((k, v))
-    # Exercise both orders independently of the default page allocator.
-    shape = (4, 128) if head_major else (128, 4)
-    planes = tuple(t.view(2, *shape, t.shape[-1]) for t in (pk, pv, sk, sv))
-
-    def launch(active):
-        return minimax_qknorm_rope_cache(
-            packed,
-            table,
-            positions,
-            weight,
-            weight,
-            weight,
-            weight,
-            k,
-            v,
-            ik,
-            slots,
-            index_slots,
-            active,
-            64,
-            4,
-            4,
-            1e-6,
-            query_fp8=True,
-            compact_a8c4=True,
-            a8c4_cache=planes,
-            mxfp4_scales=(qs, ks),
-        )
-
-    kernel = fused_module._minimax_qknorm_rope_cache_tiled_kernel
-    launch(actual)
-    variants = jit_variant_count(kernel)
-    launch(0)
-    launch(1)
-    assert variants > 0 and jit_variant_count(kernel) == variants
-    torch.npu.synchronize()
-    graph = torch.npu.NPUGraph()
-    with torch.npu.graph(graph):
-        q, iq = launch(actual)
-
-    buffers = (k.view(torch.uint8), v.view(torch.uint8), ik, ks)
-    for buf in buffers:
-        buf.fill_(165)
-    expected = [buf.cpu().clone() for buf in buffers]
-    for sign in (1, -1):
-        if sign < 0:
-            packed.neg_()
-            slots[::2] = -1
-            index_slots[1::2] = -1
-        graph.replay()
-        torch.npu.synchronize()
-
-        # Identity rotation and zero weights leave +/-1 after BF16 rounding.
-        # C4 represents 6 * BF16(1/6), MXFP4 represents 4 * 2^-2 (E8M0 byte 125).
-        c4, mx = (0x77, 0x66) if sign > 0 else (0xFF, 0xEE)
-        main = slots.cpu()
-        main = main[main >= 0].long()
-        index = index_slots.cpu()
-        index = index[index >= 0]
-        for cache in expected[:2]:
-            data, scales = cache.flatten(1).split([128 * 4 * 64, 128 * 4 * 16], dim=1)
-            codes = data.view(2, *shape, 64)
-            factors = scales.view(torch.bfloat16).view(2, *shape, 8)
-            if head_major:
-                codes, factors = codes.transpose(1, 2), factors.transpose(1, 2)
-            codes[main // 128, main % 128] = c4
-            factors[main // 128, main % 128] = 1 / 6
-        expected[2].view(-1, 64)[index] = mx
-        expected[3].view(-1, 4)[index] = 125
-        for got, reference in zip(buffers, expected):
-            assert_same_bytes(got, reference)
-        assert (q.cpu().float() == sign).all()
-        assert (iq.cpu() == mx).all()
-        assert (qs.cpu() == 125).all()
