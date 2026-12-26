@@ -100,13 +100,19 @@ def _uses_model_rope(vllm_config):
     return "mrope_section" in (vllm_config.model_config.hf_text_config.rope_parameters or {})
 
 
-class Glm54IndexerMetadataBuilder(AscendSFAIndexerMetadataBuilder):
-    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+class _Glm54RoPEMixin:
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device, **kwargs):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device, **kwargs)
         self.use_rope = self.use_rope and not _uses_model_rope(vllm_config)
 
 
-class Glm54IndexerBackend(AscendSFAIndexerBackend):
+class Glm54IndexerMetadataBuilder(_Glm54RoPEMixin, AscendSFAIndexerMetadataBuilder):
+    pass
+
+
+class _Glm54IndexerMixin:
+    """Keep GLM-5.4 scoring independent of the cache writer and metadata builder."""
+
     def __init__(self, vllm_indexer, qk_rope_head_dim):
         super().__init__(vllm_indexer, qk_rope_head_dim)
         self.is_rope_neox_style = False
@@ -120,6 +126,8 @@ class Glm54IndexerBackend(AscendSFAIndexerBackend):
             vllm_config.quant_config, self.k_cache.prefix, vllm_config.attention_config.indexer_kv_dtype
         )
 
+
+class Glm54IndexerBackend(_Glm54IndexerMixin, AscendSFAIndexerBackend):
     @classmethod
     def supports_fused_cache_store(cls) -> bool:
         return True
@@ -129,10 +137,8 @@ class Glm54IndexerBackend(AscendSFAIndexerBackend):
         return Glm54IndexerMetadataBuilder
 
 
-class Glm54SFAMetadataBuilder(AscendSFAMetadataBuilder):
-    def __init__(self, kv_cache_spec, layer_names, vllm_config, device, **kwargs):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device, **kwargs)
-        self.use_rope = self.use_rope and not _uses_model_rope(vllm_config)
+class Glm54SFAMetadataBuilder(_Glm54RoPEMixin, AscendSFAMetadataBuilder):
+    pass
 
 
 class Glm54SFABackend(AscendSFABackend):

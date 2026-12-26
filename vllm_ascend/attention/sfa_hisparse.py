@@ -240,9 +240,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
     """Keep HiSparse residency decisions on device, with an SFA layout bridge."""
 
     has_kv_reuse_cache = False
-    on_hisparse_decode_selected: Callable[[torch.Tensor, bool], None] | None = None
 
-    _loop_decode_kv: tuple[torch.Tensor, torch.Tensor] | None = None
+    _loop_decode_kv: tuple[torch.Tensor, torch.Tensor, bool] | None = None
 
     def retain_loop_topk(self) -> None:
         """Keep the anchor selection even when the first loop layer shares its indexer."""
@@ -322,6 +321,46 @@ class AscendHiSparseImpl(AscendSFAImpl):
             (self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim), dim=-1
         )
         return self.q_a_layernorm(q_c), kv
+
+    def forward_window(
+        self,
+        hidden_states: torch.Tensor,
+        window_cache: tuple[torch.Tensor, ...],
+        window_metadata: AscendSFAMetadata,
+        output: torch.Tensor,
+        *,
+        main_metadata: AscendHiSparseMetadata,
+        slots: torch.Tensor,
+        attend: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
+    ) -> torch.Tensor:
+        """Project and write only the local window. Main owns the HiSparse swap state."""
+        from vllm_ascend.hisparse.c8 import pack_c8_components
+
+        count = window_metadata.num_actual_tokens
+        cos, sin = main_metadata.cos[:count], main_metadata.sin[:count]
+        q_c, kv = self._project_native_qkv(hidden_states[:count])
+        # The HiSparse overrides scatter to Main and suppress the local C8 store.
+        # A window instead owns device-local slots and must never update Main.
+        rope, latent, scales = super()._exec_kv_local(kv, cos, sin, window_cache, slots, window_metadata)
+        if self.c8_cache_dtype == torch.int8:
+            super()._store_packed_kv_cache(rope, latent, scales, window_cache, slots, window_metadata)
+        else:
+            payload = pack_c8_components(latent.contiguous(), rope.contiguous(), scales.contiguous())
+            valid = (
+                main_metadata.query_start_loc[-1:] if getattr(main_metadata, "hisparse_for_capture", False) else None
+            )
+            cache_ops.scatter_packed_kv(
+                payload, payload[:, :0], window_cache[0].squeeze(2).view(torch.uint8), slots, valid
+            )
+        q_latent, q_rope = self._q_proj_and_k_up_proj(q_c)
+        q_rope = self.rope_single(q_rope, cos, sin)
+        self._prefetch_o_proj_in_preprocess()
+        self._prefetch_o_proj_before_attention(main_metadata)
+        indices = self._get_indexcache_topk_indices(count).squeeze(1)
+        result = attend(q_latent, q_rope, indices)
+        self._finalize_o_proj(self._v_up_proj(result), output[:count])
+        output[count:].zero_()
+        return output
 
     def _process_weights_for_fused_prolog_v3(self, *, keep_native: bool = False) -> None:
         # A later GLM loop pass can still project Q and KV through the native layers.
@@ -497,7 +536,6 @@ class AscendHiSparseImpl(AscendSFAImpl):
     def forward(self, layer_name, hidden_states, kv_cache, attn_metadata, output=None):
         if self.has_kv_reuse_cache:
             self._loop_decode_kv = None
-            self.loop_selection = None
         if self.enable_sparse_sfa_c8:
             self._c8_length_workspace()
             if self.use_pcp:
@@ -928,10 +966,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 if overlap is not None:
                     overlap_inputs = overlap.all_hit_inputs(num_decode)
             mapped = overlap_inputs is not None or cache.runtime.cache_ops.attention_capacity > 0
-            if self.on_hisparse_decode_selected is not None:
-                self.on_hisparse_decode_selected(physical, mapped)
-            elif self.has_kv_reuse_cache:
-                self._loop_decode_kv = (physical_cache, physical)
+            if self.has_kv_reuse_cache:
+                self._loop_decode_kv = (physical_cache, physical, mapped)
 
             output = self._attention_physical(
                 decode_query,

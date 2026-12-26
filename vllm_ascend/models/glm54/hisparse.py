@@ -4,18 +4,42 @@ import torch
 import torch.nn.functional as F
 from vllm.forward_context import get_forward_context, is_forward_context_available
 
-from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
+from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend, AscendHiSparseIndexerMetadataBuilder
+from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl, AscendHiSparseMetadataBuilder
+from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.attention.utils import merge_prefill_chunks
-from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.c8 import (
     c8_storage_view,
     compact_c8_indices,
     map_c8_physical_indices,
-    pack_c8_components,
     physical_slot_tables,
     scaled_window_table,
 )
-from vllm_ascend.models.glm54.attention import _merge_banks
+from vllm_ascend.models.glm54.attention import _Glm54IndexerMixin, _Glm54RoPEMixin, _merge_banks
+
+
+class Glm54HiSparseIndexerMetadataBuilder(_Glm54RoPEMixin, AscendHiSparseIndexerMetadataBuilder):
+    pass
+
+
+class Glm54HiSparseIndexerBackend(_Glm54IndexerMixin, AscendHiSparseIndexerBackend):
+    @staticmethod
+    def get_builder_cls():
+        return Glm54HiSparseIndexerMetadataBuilder
+
+
+class Glm54HiSparseMetadataBuilder(_Glm54RoPEMixin, AscendHiSparseMetadataBuilder):
+    pass
+
+
+class Glm54HiSparseSFABackend(AscendSFABackend):
+    @staticmethod
+    def get_builder_cls():
+        return Glm54HiSparseMetadataBuilder
+
+    @staticmethod
+    def get_impl_cls():
+        return AscendHiSparseImpl
 
 
 def two_bank_mla_hisparse(
@@ -70,19 +94,17 @@ def two_bank_mla_hisparse(
         return_lse=True,
         packed_query=torch.cat((q_latent, q_rope), dim=-1),
     )
-    group = sfa_impl.index_group
-    layer = sfa_impl.index_group_index
     decode = metadata.num_decode_tokens
     results = []
     if decode:
-        if physical_selection is None or physical_selection[0].shape[0] != decode:
+        if physical_selection is None or physical_selection[1].shape[0] != decode:
             raise RuntimeError("Loop decode requires its first-pass HiSparse physical selection")
-        indices, mapped = physical_selection
+        history, indices, mapped = physical_selection
         results.append(
             sfa_impl._c8_physical_attention(
                 q_latent[:decode],
                 q_rope[:decode],
-                group.physical_kv_cache(layer),
+                history,
                 indices,
                 indices_are_mapped=mapped,
                 return_lse=True,
@@ -179,17 +201,29 @@ def _hisparse_two_bank_batches(impl, q_latent, q_rope, logical, metadata, window
     if num_decode:
         if impl._loop_decode_kv is None:
             raise RuntimeError("GLM-5.4 Loop2 requires Loop1's physical decode rows")
-        history, physical = impl._loop_decode_kv
+        history, physical, mapped = impl._loop_decode_kv
         # Every later cycle reuses this view until the next source forward clears it.
         yield prepare(
             history,
             physical[:num_decode],
             slice(0, num_decode),
             slice(0, num_decodes),
-            indices_are_mapped=impl.hisparse_cache.runtime.cache_ops.attention_capacity > 0,
+            indices_are_mapped=mapped,
         )
     if num_decode < num_tokens:
-        indices = logical[num_decode:]
+        # Staging replaces logical positions with physical slots. Apply causality
+        # before that conversion, while a comparison with the query is meaningful.
+        indices = logical[num_decode:num_tokens]
+        if query_positions is not None:
+            positions = query_positions[num_decode:]
+        else:
+            requests = metadata.req_id_per_token[num_decode:num_tokens].long()
+            positions = metadata.seq_lens[requests] - metadata.query_start_loc[requests + 1]
+            positions = positions + torch.arange(num_decode, num_tokens, device=indices.device)
+        invalid = indices > positions[:, None]
+        if metadata.prefill_valid_token_mask is not None:
+            invalid = invalid | ~metadata.prefill_valid_token_mask[num_decode:num_tokens]
+        indices = indices.masked_fill(invalid, -1)
         resident = impl._c8_resident_prefill_view(metadata)
         if resident is None:
             history, indices = impl._stage_prefill_topk(indices, metadata)
@@ -333,11 +367,6 @@ class HiSparseLoopAttentionImpl:
         impl = source.impl
         impl.use_index_cache = True
         impl.has_kv_reuse_cache = True
-        if impl.c8_cache_dtype == torch.int8:
-            impl.on_hisparse_decode_selected = self.save_physical_topk
-
-    def save_physical_topk(self, indices, mapped):
-        self.source.impl.loop_selection = (indices, mapped)
 
     def forward(self, layer_name, hidden_states, kv_cache, attn_metadata, output):
         if attn_metadata is None or not attn_metadata.num_actual_tokens or not attn_metadata.cum_query_lens.numel():
@@ -354,42 +383,29 @@ class HiSparseLoopAttentionImpl:
             slots = torch.where(slots >= 0, slots // page * (page * stride) + slots % page, -1)
             table = scaled_window_table(table, stride, context.additional_kwargs.setdefault("glm54_window_tables", {}))
 
-        cos, sin = metadata.cos[:count], metadata.sin[:count]
-        q_c, kv = impl._project_native_qkv(hidden_states[:count])
-        rope, latent, scales = AscendSFAImpl._exec_kv_local(impl, kv, cos, sin, kv_cache, slots, attn_metadata)
-        packed = kv_cache[0].squeeze(2)
-        if impl.c8_cache_dtype == torch.int8:
-            AscendSFAImpl._store_packed_kv_cache(impl, rope, latent, scales, kv_cache, slots, attn_metadata)
-        else:
-            payload = pack_c8_components(latent.contiguous(), rope.contiguous(), scales.contiguous())
-            valid = metadata.query_start_loc[-1:] if getattr(metadata, "hisparse_for_capture", False) else None
-            cache_ops.scatter_packed_kv(payload, payload[:, :0], packed.view(torch.uint8), slots, valid)
-        q_latent, q_rope = impl._q_proj_and_k_up_proj(q_c)
-        q_rope = impl.rope_single(q_rope, cos, sin)
-        impl._prefetch_o_proj_in_preprocess()
-        impl._prefetch_o_proj_before_attention(metadata)
-        indices = impl._get_indexcache_topk_indices(count).squeeze(1)
-        if impl.c8_cache_dtype == torch.int8:
-            result = two_bank_mla_hisparse(
-                q_latent,
-                q_rope,
-                self.source.kv_cache,
-                kv_cache,
-                indices,
-                metadata.block_table,
-                metadata.query_start_loc,
-                metadata.seq_lens,
-                self.window,
-                impl.scale,
-                local_block_table=table,
-                quant_block_size=impl.sfa_qsfa_tile_size,
-                sfa_impl=impl,
-                metadata=metadata,
-                physical_selection=impl.loop_selection,
-            )
-        else:
+        def attend(q_latent, q_rope, indices):
+            if impl.c8_cache_dtype == torch.int8:
+                return two_bank_mla_hisparse(
+                    q_latent,
+                    q_rope,
+                    self.source.kv_cache,
+                    kv_cache,
+                    indices,
+                    metadata.block_table,
+                    metadata.query_start_loc,
+                    metadata.seq_lens,
+                    self.window,
+                    impl.scale,
+                    local_block_table=table,
+                    quant_block_size=impl.sfa_qsfa_tile_size,
+                    sfa_impl=impl,
+                    metadata=metadata,
+                    physical_selection=impl._loop_decode_kv,
+                )
+            packed = kv_cache[0].squeeze(2)
             batches = _hisparse_two_bank_batches(impl, q_latent, q_rope, indices, metadata, packed, table, self.window)
-            result = _run_two_bank_attention(batches, self.window, impl.scale, impl.sfa_qsfa_tile_size)
-        impl._finalize_o_proj(impl._v_up_proj(result), output[:count])
-        output[count:].zero_()
-        return output
+            return _run_two_bank_attention(batches, self.window, impl.scale, impl.sfa_qsfa_tile_size)
+
+        return impl.forward_window(
+            hidden_states, kv_cache, attn_metadata, output, main_metadata=metadata, slots=slots, attend=attend
+        )

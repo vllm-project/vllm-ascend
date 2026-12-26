@@ -171,8 +171,9 @@ def test_mtp_registers_separately_from_expanded_target(parent):
         (AscendDeviceType.A5, "mxfp4", None, None, True, torch.bfloat16),
     ],
 )
+@pytest.mark.parametrize("hisparse", [False, True])
 def test_mtp_indexer_uses_physical_layer_cache_policy(
-    device, requested, projection, quant_type, target_quantized, expected
+    hisparse, device, requested, projection, quant_type, target_quantized, expected
 ):
     prefix = "model.language_model.layers.78.self_attn.indexer"
     description = {"model.language_model.layers.2.self_attn.indexer.wq_b.weight": "W8A8_MXFP8"}
@@ -192,7 +193,7 @@ def test_mtp_indexer_uses_physical_layer_cache_policy(
     indexer.k_cache.get_kv_cache_config.return_value.spec = MLAAttentionSpec(
         block_size=128, num_kv_heads=1, head_size=132, dtype=torch.uint8
     )
-    _, backend_cls = draft.config.get_ascend_mla_backends()
+    config.attention_config.hisparse_config = SimpleNamespace() if hisparse else None
     with (
         set_current_vllm_config(config),
         patch.dict("vllm.utils.torch_utils.STR_DTYPE_TO_TORCH_DTYPE", fp8=torch.float8_e4m3fn),
@@ -203,6 +204,7 @@ def test_mtp_indexer_uses_physical_layer_cache_policy(
     ):
         target.return_value.is_sparse_li_c8_layer.return_value = target_quantized and requested != "mxfp4"
         target.return_value.is_sparse_li_c4_layer.return_value = target_quantized and requested == "mxfp4"
+        _, backend_cls = draft.config.get_ascend_mla_backends()
         backend = backend_cls(indexer, qk_rope_head_dim=64)
         target.return_value.is_sparse_li_c8_layer.assert_not_called()
         target.return_value.is_sparse_li_c4_layer.assert_not_called()

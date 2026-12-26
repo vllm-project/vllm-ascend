@@ -67,7 +67,8 @@ def test_hisparse_loop1_retains_exact_decode_view_and_indices(monkeypatch, legac
 
     resolver.assert_called_once()
     assert resolver.call_args.kwargs["block_table"] is table
-    retained_cache, retained_indices = impl._loop_decode_kv
+    retained_cache, retained_indices, mapped = impl._loop_decode_kv
+    assert not mapped
     assert retained_cache is cache and retained_indices is physical
 
 
@@ -89,8 +90,8 @@ def test_hisparse_decode_reuses_physical_history(monkeypatch, indices_are_mapped
         seq_lens=torch.tensor([4]),
     )
     impl = Mock()
-    impl._loop_decode_kv = (history, physical if indices_are_mapped else virtual)
-    impl.hisparse_cache.runtime.cache_ops.attention_capacity = int(indices_are_mapped)
+    impl._loop_decode_kv = (history, physical if indices_are_mapped else virtual, indices_are_mapped)
+    impl.hisparse_cache.runtime.cache_ops.attention_capacity = int(not indices_are_mapped)
     impl.sfa_qsfa_tile_size = 128
     impl.scale = 0.0625
     attention_mock = Mock(return_value=query)
@@ -115,19 +116,23 @@ def test_hisparse_decode_reuses_physical_history(monkeypatch, indices_are_mapped
 
 @pytest.mark.parametrize("num_decode", [0, 1])
 @pytest.mark.parametrize("resident", [False, True])
-def test_hisparse_prefill_and_mixed(monkeypatch, num_decode, resident):
+@pytest.mark.parametrize("pcp_partitioned", [False, True])
+def test_hisparse_prefill_and_mixed(monkeypatch, num_decode, resident, pcp_partitioned):
     cache = torch.zeros((2, 128, 656), dtype=torch.uint8).view(torch.float8_e4m3fn)
     window_table = torch.tensor([[0], [1]], dtype=torch.int32)
     resident_table = 1 - window_table[num_decode:]
     query = torch.ones((3, 1, 512), dtype=torch.bfloat16)
     rope = query[..., :64]
-    logical = torch.tensor([[0], [1], [2]], dtype=torch.int32)
-    staged_rows = logical[num_decode:] + 128
+    logical = torch.tensor([[0], [11 if pcp_partitioned else 14], [16]], dtype=torch.int32)
+    expected = logical[num_decode:].clone()
+    expected[-1, 0] = -1
+    staged_rows = torch.where(expected >= 0, expected + 128, -1)
     metadata = SimpleNamespace(
         num_decode_tokens=num_decode,
         num_decodes=num_decode,
         num_actual_tokens=3,
-        pcp_partitioned=True,
+        prefill_valid_token_mask=None,
+        pcp_partitioned=pcp_partitioned,
         positions=torch.tensor([7, 11, 15]),
         query_start_loc=torch.tensor([0, 1, 3]),
         cum_query_lens=torch.tensor([1, 3]),
@@ -135,7 +140,7 @@ def test_hisparse_prefill_and_mixed(monkeypatch, num_decode, resident):
         seq_lens=torch.tensor([8, 16]),
     )
     impl = Mock(scale=0.0625, sfa_qsfa_tile_size=128)
-    impl._loop_decode_kv = (cache, logical[:num_decode]) if num_decode else None
+    impl._loop_decode_kv = (cache, logical[:num_decode], True) if num_decode else None
     impl.hisparse_cache.runtime.cache_ops.attention_capacity = 256
     impl._c8_resident_prefill_view.return_value = (cache, resident_table) if resident else None
     impl._stage_prefill_topk.return_value = (cache, staged_rows)
@@ -159,10 +164,13 @@ def test_hisparse_prefill_and_mixed(monkeypatch, num_decode, resident):
     prefill = calls[-1]
     if resident:
         assert prefill[5] is resident_table
-        torch.testing.assert_close(prefill[4], logical[num_decode:])
-        torch.testing.assert_close(prefill[-1]["query_positions"], metadata.positions[num_decode:])
+        torch.testing.assert_close(prefill[4], expected)
+        torch.testing.assert_close(
+            prefill[-1]["query_positions"], metadata.positions[num_decode:] if pcp_partitioned else None
+        )
         torch.testing.assert_close(prefill[-1]["local_block_table"], window_table[num_decode:])
     else:
+        torch.testing.assert_close(impl._stage_prefill_topk.call_args.args[0], expected)
         torch.testing.assert_close(prefill[5], staged_rows)
         assert prefill[-1]["query_positions"] is None
     torch.testing.assert_close(result[num_decode:], torch.full_like(result[num_decode:], 1 + num_decode))
@@ -193,7 +201,7 @@ def test_hisparse_graph_masks_window_rows_using_live_query_end(attention_update,
     impl.hisparse_cache.runtime.cache_ops.attention_capacity = 256
 
     def run():
-        impl._loop_decode_kv = (window, logical)
+        impl._loop_decode_kv = (window, logical, True)
         batches = loop_module._hisparse_two_bank_batches(impl, query, rope, logical, metadata, window, table, 128)
         return loop_module._run_two_bank_attention(batches, 128, 0.0625, 128)
 

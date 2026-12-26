@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from types import SimpleNamespace as NS
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
 import torch_npu
 from vllm.config import KVTransferConfig
-from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block
+from vllm.v1.core.kv_cache_planning import _max_memory_usage_bytes_from_groups, _pool_bytes_per_block
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import MLAAttentionSpec, SparseCacheRole
 
@@ -17,10 +17,13 @@ from tests.ut.models.test_glm54_cache_config import make_builder
 from tests.ut.models.test_glm54_model import attention_update as cpu_attention_update
 from tests.ut.models.test_glm54_model import config
 from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.hisparse.binding import _bind_glm54_window_views
+from vllm_ascend.hisparse import cache_ops
+from vllm_ascend.hisparse.binding import _bind_glm54_window_views, align_hisparse_indexer_specs
 from vllm_ascend.models.glm54 import hisparse as sparse
+from vllm_ascend.models.glm54.cache_config import Glm54WindowLayerConfig
 from vllm_ascend.models.glm54.config import GlmLoopConfig, validate_glm54_config
 from vllm_ascend.models.glm54.hisparse import two_bank_mla_hisparse
 
@@ -81,11 +84,30 @@ def test_window_alias_preserves_offset_and_neighbor_bytes(dtype, stride):
     torch.testing.assert_close(raw, original, atol=0, rtol=0)
 
 
-def test_hisparse_selects_platform_backends(monkeypatch):
+@pytest.mark.parametrize("model_type", ["glm_loop_text", "glm_loop_mtp"])
+def test_hisparse_preserves_glm54_indexer_math(monkeypatch, model_type):
+    from vllm_ascend.attention import indexer
+    from vllm_ascend.ops.mla import IndexerWrapper
+
     value = config()
+    value.model_config.hf_config.model_type = model_type
     value.attention_config = NS(hisparse_config=NS())
+    value.parallel_config = NS(prefill_context_parallel_size=1, pcp_shard_decode_requests=False)
     monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: value)
-    assert value.model_config.hf_config.get_ascend_mla_backends() == (None, None)
+    monkeypatch.setattr(indexer, "get_current_vllm_config", lambda: value)
+    monkeypatch.setattr(indexer, "enable_sfa_dcp_sharded_indexer", lambda: False)
+    monkeypatch.setattr(indexer.AscendSFAIndexerBackend, "_resolve_cache_quantization", lambda *_: (False, False))
+    monkeypatch.setattr(indexer.AscendSFAIndexerBackend, "_build_cache_spec", lambda *_: None)
+    monkeypatch.setattr(indexer, "AscendSFAIndexerCache", lambda source, *args, **kwargs: source)
+    value.quant_config = None
+    value.attention_config.indexer_kv_dtype = "auto"
+    source = Mock(config=NS(index_rope_dim=64), head_dim=128)
+    source.k_cache.get_attn_backend.return_value = indexer.AscendHiSparseIndexerBackend
+    sfa, backend = value.model_config.hf_config.get_ascend_mla_backends()
+    assert sfa.get_impl_cls() is AscendHiSparseImpl
+    impl = IndexerWrapper(source, 64, backend).impl
+    assert isinstance(impl, indexer.AscendHiSparseIndexerBackend)
+    assert (impl.is_rope_neox_style, impl.use_torch_npu_lightning_indexer) == (False, True)
 
 
 def test_mixed_second_pass_reuses_decode_selection_and_restages_only_prefill(monkeypatch):
@@ -137,7 +159,7 @@ def test_mixed_second_pass_reuses_decode_selection_and_restages_only_prefill(mon
         quant_block_size=128,
         sfa_impl=impl,
         metadata=metadata,
-        physical_selection=(saved, True),
+        physical_selection=(hot, saved, True),
     )
     torch.testing.assert_close(result[0], torch.full_like(result[0], 3))
     torch.testing.assert_close(result[1:], torch.full_like(result[1:], 5))
@@ -150,6 +172,57 @@ def test_mixed_second_pass_reuses_decode_selection_and_restages_only_prefill(mon
     args = group.stage_prefill_rows.call_args.args
     assert args[0] == 1 and args[2] is metadata
     assert args[1].data_ptr() == host.data_ptr()
+
+
+@pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])
+@pytest.mark.parametrize("indexer", [False, True])
+def test_hisparse_first_build_defers_mrope(monkeypatch, dtype, indexer):
+    from tests.ut.attention.test_indexer import _make_common_metadata
+    from vllm_ascend.attention import sfa_hisparse, sfa_v1
+    from vllm_ascend.ops import rotary_embedding
+
+    value = config()
+    text = value.model_config.hf_config
+    text.rope_parameters = {"mrope_section": [8, 12, 12]}
+    value.model_config.hf_text_config = text
+    value.model_config.get_head_size = lambda: 576
+    value.model_config.max_model_len = 512
+    value.parallel_config.pcp_shard_decode_requests = False
+    value.attention_config = NS(hisparse_config=NS())
+    value.scheduler_config = NS(max_num_seqs=4, max_num_batched_tokens=16)
+    value.compilation_config.static_forward_context = {"layer": NS(qk_rope_head_dim=64)}
+    value.compilation_config.max_cudagraph_capture_size = 0
+    monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: value)
+    monkeypatch.setattr(sfa_v1, "get_current_vllm_config", lambda: value)
+    monkeypatch.setattr(sfa_v1, "AttentionMaskBuilder", MagicMock())
+    monkeypatch.setattr(sfa_hisparse, "_TRITON_SCATTER_MIN_REPRESENTATIVES", Mock())
+    monkeypatch.setattr(sfa_hisparse, "compute_token_to_req_indices", Mock(return_value=torch.tensor([0, 0, 1, 1])))
+    monkeypatch.setattr(sfa_hisparse, "build_hisparse_prefill_staging_plan", Mock())
+    monkeypatch.setattr("vllm_ascend.attention.indexer.get_ascend_config", MagicMock())
+    monkeypatch.setattr(DeviceOperator, "get_indexer_metadata_config", lambda *_: None)
+    for name in ("_cos_cache", "_sin_cache", "_cos_sin_flat"):
+        monkeypatch.setattr(rotary_embedding, name, None)
+    for name in ("_cos_mla", "_sin_mla"):
+        monkeypatch.setattr(rotary_embedding, name, torch.empty(16, 1, 1, 64))
+    backend = text.get_ascend_mla_backends()[int(indexer)]
+    spec = MLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=128 if indexer else 656, dtype=dtype)
+    builder = backend.get_builder_cls()(spec, ["layer"], value, torch.device("cpu"))
+    result = builder.build(0, _make_common_metadata())
+    assert not builder.use_rope
+    assert result.cos.shape[0] == 4
+
+
+def test_local_hisparse_connector_before_core_infers_config():
+    value = config()
+    value.cache_config.cache_dtype = "int8"
+    value.attention_config = NS(hisparse_config=None)
+    value.kv_transfer_config = KVTransferConfig(
+        kv_connector="HiSparseConnector", kv_role="kv_both", kv_connector_extra_config={"host_pool_gib": 8}
+    )
+    validate_glm54_config(value)
+    value.kv_transfer_config.kv_role = "kv_producer"
+    with pytest.raises(ValueError):
+        validate_glm54_config(value)
 
 
 def test_hisparse_configuration_retains_transfer_boundary():
@@ -199,9 +272,15 @@ def test_hisparse_planner_keeps_source_hot_and_window_owners():
 
 
 @pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])
-def test_window_layers_do_not_inflate_shared_hisparse_pages(dtype):
+def test_window_device_budget_against_independent_hisparse_plan(dtype):
     value, _ = _cache_configs(pool_connector=None, block_size=128)
     value.model_config.hf_config.model_type = "glm_loop_text"
+    value.model_config.max_model_len = 1 << 20
+    value.kv_transfer_config.kv_connector_extra_config["host_pool_gib"] = 64
+    value.cache_config.kv_cache_layout = value.cache_config.get_resolved_kv_cache_layout()
+    value.scheduler_config.max_num_batched_tokens = 256
+    value.parallel_config.prefill_context_parallel_size = 1
+    value.speculative_config = None
     leaders = {0, 1, *range(2, 78, 4)}
     specs = {
         f"layers.{layer}.main": MLAAttentionSpec(
@@ -216,11 +295,14 @@ def test_window_layers_do_not_inflate_shared_hisparse_pages(dtype):
     }
     specs.update(
         {
-            f"layers.{layer}.indexer": MLAAttentionSpec(
+            f"layers.{layer}.indexer": AscendSFAIndexerCacheSpec(
                 block_size=128,
                 num_kv_heads=1,
-                head_size=130,
-                dtype=torch.int8,
+                head_size=128,
+                dtype=dtype,
+                scale_dim=1,
+                scale_dtype=torch.float16 if dtype == torch.int8 else torch.float32,
+                cache_sparse_li_c8=True,
                 cache_role=SparseCacheRole.INDEXER,
             )
             for layer in sorted(leaders)
@@ -242,13 +324,21 @@ def test_window_layers_do_not_inflate_shared_hisparse_pages(dtype):
         }
     )
     builder = make_builder(value)
-    layers = builder_inputs(specs)
-    for name, spec in specs.items():
-        if name.endswith("window"):
-            layers[name] = SlidingWindowManager.layer_config(spec, sliding_window=128)
-    groups = builder.get_kv_cache_groups(value, layers)
+
+    def plan(inputs):
+        layers = builder_inputs(align_hisparse_indexer_specs(inputs, packed_row_bytes=656))
+        for name, spec in inputs.items():
+            if name.endswith(".window"):
+                layers[name] = Glm54WindowLayerConfig(
+                    spec=spec,
+                    manager_config=SlidingWindowManager.config(sliding_window=128),
+                    source_layer_name=name.removesuffix(".window") + ".main",
+                )
+        return builder.get_kv_cache_groups(value, layers)
+
+    others = plan({name: spec for name, spec in specs.items() if not name.endswith(".window")})
+    groups = plan(specs)
     windows = [group for group in groups if group.manager_cls is SlidingWindowManager]
-    others = [group for group in groups if group.manager_cls is not SlidingWindowManager]
     names = [name for group in windows for name in group.layer_names]
     assert len(names) == len(set(names)) == 28
     assert set(names) == {name for name in specs if name.endswith(".window")}
@@ -256,9 +346,25 @@ def test_window_layers_do_not_inflate_shared_hisparse_pages(dtype):
         not group.host_resident and all(spec.uses_packed_sfa_main_cache for spec in group.kv_cache_specs.values())
         for group in windows
     )
-    # Window pages may add alignment, but must not multiply the page width
-    # of the full-length Indexer or the existing Resident/Hot groups.
-    assert _pool_bytes_per_block(value, groups) <= 2 * _pool_bytes_per_block(value, others)
+    # Isolate alignment overhead within the same grouping. Removing an already
+    # planned window cannot measure the cost of changing the grouping itself.
+    same_grouping = [group for group in groups if group.manager_cls is not SlidingWindowManager]
+    stride = _pool_bytes_per_block(value, groups)
+    assert stride <= 2 * _pool_bytes_per_block(value, same_grouping)
+
+    # Independently planned C8 baselines for this 1M fixture. With native
+    # 128-token Indexer blocks the 28-layer window sets the shared stride.
+    base_stride = _pool_bytes_per_block(value, others)
+    base_bytes = _max_memory_usage_bytes_from_groups(builder, value, others)
+    window_bytes = _max_memory_usage_bytes_from_groups(builder, value, groups)
+    indexer_blocks = value.model_config.max_model_len // 128
+    assert base_stride == 356_864
+    assert stride == 28 * 128 * 656
+    # Resident, Hot and Window share the same pool. Their combined block
+    # count changes with grouping, even though Indexer still needs 8192 blocks.
+    assert base_bytes == base_stride * (indexer_blocks + 80)
+    assert window_bytes == stride * (indexer_blocks + 16)
+    assert window_bytes / base_bytes == pytest.approx(6.53726)
     cache = builder.get_kv_cache_config_from_groups(value, groups, num_blocks=14)
     tensors = [tensor for tensor in cache.kv_cache_tensors if set(tensor.layers) & set(names)]
     assert sum(len(tensor.layers) for tensor in tensors) == 28
@@ -270,11 +376,23 @@ def test_window_forward_uses_scaled_local_slots_and_saved_selection(monkeypatch,
     q = torch.ones(2, 1, 512, dtype=torch.bfloat16)
     rope = torch.zeros(2, 1, 64, dtype=torch.bfloat16)
     indices = torch.tensor([[1], [0]], dtype=torch.int32)
-    impl = Mock(c8_cache_dtype=dtype, scale=0.0625, sfa_qsfa_tile_size=128)
+    impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+    impl.c8_cache_dtype, impl.scale, impl.sfa_qsfa_tile_size = dtype, 0.0625, 128
+    impl.hisparse_cache = Mock()
+    for name in (
+        "fused_qkv_a_proj",
+        "_q_proj_and_k_up_proj",
+        "rope_single",
+        "_v_up_proj",
+        "_finalize_o_proj",
+        "_get_indexcache_topk_indices",
+        "_prefetch_o_proj_in_preprocess",
+        "_prefetch_o_proj_before_attention",
+    ):
+        setattr(impl, name, Mock())
     impl.q_lora_rank, impl.kv_lora_rank, impl.qk_rope_head_dim = 512, 512, 64
     impl.fused_qkv_a_proj.return_value = (torch.cat((q, q, rope), dim=-1).squeeze(1),)
     impl.q_a_layernorm = torch.nn.Identity()
-    impl._project_native_qkv = AscendHiSparseImpl._project_native_qkv.__get__(impl)
     impl._q_proj_and_k_up_proj.return_value = (q, rope)
     impl.rope_single.return_value = rope
     impl._v_up_proj.side_effect = lambda result: result.squeeze(1)
@@ -302,25 +420,23 @@ def test_window_forward_uses_scaled_local_slots_and_saved_selection(monkeypatch,
     )
     cache = (torch.zeros(4, 128, 1, 656, dtype=dtype),)
     parts = (rope, torch.zeros(2, 512, dtype=dtype), torch.ones(2, 4))
-    monkeypatch.setattr(sparse.AscendSFAImpl, "_exec_kv_local", Mock(return_value=parts))
+    monkeypatch.setattr(AscendSFAImpl, "_exec_kv_local", Mock(return_value=parts))
     store = Mock()
-    monkeypatch.setattr(sparse.AscendSFAImpl, "_store_packed_kv_cache", store)
+    monkeypatch.setattr(AscendSFAImpl, "_store_packed_kv_cache", store)
     scatter = Mock()
-    monkeypatch.setattr(sparse.cache_ops, "scatter_packed_kv", scatter)
+    monkeypatch.setattr(cache_ops, "scatter_packed_kv", scatter)
     attention = Mock(return_value=q)
+    impl._loop_decode_kv = (cache[0].squeeze(2), indices, True)
     if dtype == torch.int8:
-        impl.on_hisparse_decode_selected(indices, True)
         monkeypatch.setattr(sparse, "two_bank_mla_hisparse", attention)
     else:
-        impl._loop_decode_kv = (cache[0].squeeze(2), indices)
-        impl.hisparse_cache.runtime.cache_ops.attention_capacity = 512
         monkeypatch.setattr(sparse, "two_bank_mla", attention)
     output = torch.empty(3, 512, dtype=q.dtype)
     layer.forward("window", q.squeeze(1), cache, local, output)
     if dtype == torch.int8:
-        assert store.call_args.args[4] is cache
-        slots = store.call_args.args[5]
-        assert attention.call_args.kwargs["physical_selection"][0] is indices
+        assert store.call_args.args[3] is cache
+        slots = store.call_args.args[4]
+        assert attention.call_args.kwargs["physical_selection"][1] is indices
         torch.testing.assert_close(attention.call_args.kwargs["local_block_table"], local.block_table * 3)
     else:
         assert scatter.call_args.args[2].data_ptr() == cache[0].data_ptr()

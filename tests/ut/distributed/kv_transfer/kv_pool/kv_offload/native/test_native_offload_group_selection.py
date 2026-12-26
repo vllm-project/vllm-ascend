@@ -18,7 +18,8 @@ import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     get_offloading_group_ids,
 )
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, KVCacheGroupRole
 from vllm.v1.kv_offload.base import CanonicalKVCaches
 
@@ -268,3 +269,74 @@ def test_hisparse_host_pool_registers_only_indexer_groups(
     canonical = captured[0]
     assert len(canonical.group_data_refs) == 1
     assert [ref.page_size_bytes for ref in canonical.group_data_refs[0]] == [12, 12]
+
+
+def _prefix_connector(*, model_type="glm_loop_text", with_window=True):
+    groups = [
+        _group("host", host_resident=True),
+        _group("indexer", role=KVCacheGroupRole.HISPARSE_INDEXER),
+    ]
+    if with_window:
+        groups.append(
+            KVCacheGroup.from_layers(
+                {
+                    "window": SlidingWindowManager.layer_config(
+                        AttentionSpec(block_size=128, num_kv_heads=1, head_size=656, dtype=torch.int8),
+                        sliding_window=128,
+                    )
+                }
+            )
+        )
+    connector = connector_mod.AscendOffloadingConnector.__new__(connector_mod.AscendOffloadingConnector)
+    connector._kv_cache_config = _config(groups, hisparse_host_num_blocks=8)
+    connector._vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type=model_type))
+    )
+    connector._kv_cache_manager = SimpleNamespace(get_num_cached_tokens_per_group=lambda req: (256, 128, 256))
+    return connector
+
+
+@pytest.mark.parametrize("model_type", ["glm_loop_text", "glm_loop"])
+def test_hisparse_offload_does_not_skip_unclaimed_window(model_type):
+    connector = _prefix_connector(model_type=model_type)
+    request = SimpleNamespace(request_id="partial", num_tokens=257, block_hashes=[b"a", b"b"])
+    config = connector._kv_cache_config
+    assert get_offloading_group_ids(config) == (1,)
+    pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=128)
+    window = SlidingWindowManager(
+        config.kv_cache_groups[2],
+        block_pool=pool,
+        enable_caching=True,
+        kv_cache_group_id=2,
+        scheduler_block_size=128,
+        max_admission_blocks_per_request=4,
+    )
+    cached = pool.get_new_blocks(2)
+    pool.cache_full_blocks(request, cached, 0, 2, 128, 2, materialized=True)
+    pool.free_blocks(cached)
+
+    def hit(end):
+        (blocks,), length = window.find_longest_cache_hit(
+            request.block_hashes, end, [2], pool, 128, window.manager_config, 128
+        )
+        assert length == end
+        return blocks
+
+    assert hit(256)[1] is cached[1]
+    local = 128
+    extra = connector._max_loadable_tokens(request, local)
+    window.add_local_computed_blocks(request.request_id, hit(local), local, extra)
+    window.allocate_external_computed_blocks(request.request_id, local, extra, num_tokens_main_model=257)
+    # The first token after the hit reads the preceding 127 rows. Its window
+    # must still reference the cached page, never a fresh allocation.
+    blocks = window.req_to_blocks[request.request_id]
+    assert blocks[(local + extra - 1) // 128] is cached[(local + extra - 1) // 128]
+    assert extra == 0
+    assert cached[0].ref_cnt == 1
+    assert cached[1].ref_cnt == 0
+
+
+@pytest.mark.parametrize("model_type,with_window", [("glm_moe_dsa", False), ("glm_loop_text", False), ("other", True)])
+def test_native_offload_keeps_other_prefix_bounds(model_type, with_window):
+    connector = _prefix_connector(model_type=model_type, with_window=with_window)
+    assert connector._max_loadable_tokens(SimpleNamespace(num_tokens=257), 128) == 128

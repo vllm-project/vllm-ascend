@@ -77,8 +77,9 @@ class GlmLoopTextConfig(GlmMoeDsaConfig):
 
         current = get_current_vllm_config_or_none()
         if getattr(getattr(current, "attention_config", None), "hisparse_config", None) is not None:
-            # Let the platform select HiSparse and its indexer instead of the layer-major backends.
-            return None, None
+            from vllm_ascend.models.glm54.hisparse import Glm54HiSparseIndexerBackend, Glm54HiSparseSFABackend
+
+            return Glm54HiSparseSFABackend, Glm54HiSparseIndexerBackend
 
         from vllm_ascend.models.glm54.attention import Glm54IndexerBackend, Glm54SFABackend
 
@@ -282,7 +283,11 @@ def validate_glm54_config(vllm_config):
     if spec is not None and getattr(spec, "method", None) != "mtp":
         raise ValueError("GLM-5.4 only supports speculative decoding with method='mtp'")
     transfer = vllm_config.kv_transfer_config
-    if getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None:
+    # Core infers HiSparseConfig from a local connector after the model hook.
+    local_hisparse = (
+        transfer is not None and transfer.kv_connector == "HiSparseConnector" and transfer.kv_role == "kv_both"
+    )
+    if local_hisparse or getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None:
         if transfer is not None and not transfer.has_connector("HiSparseConnector"):
             raise ValueError("GLM-5.4 supports only local HiSparse KV transfer")
         if cache_dtype not in ("int8", "fp8"):
