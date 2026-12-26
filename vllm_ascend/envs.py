@@ -49,6 +49,10 @@ def _bool_env(name: str, default: bool) -> bool:
 
 
 env_variables: dict[str, Callable[[], Any]] = {
+    # Optional MegaMoE provider for enable_fused_mc2=2. CANN is the default.
+    "VLLM_ASCEND_MEGAMOE_BACKEND": lambda: os.getenv("VLLM_ASCEND_MEGAMOE_BACKEND", "cann").strip().lower(),
+    # DeepEP symmetric window in tokens per rank. Zero derives it from scheduler capacity.
+    "VLLM_ASCEND_DEEPEP_WINDOW": lambda: int(os.getenv("VLLM_ASCEND_DEEPEP_WINDOW", "0")),
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
     # means all number of CPU cores will be used.

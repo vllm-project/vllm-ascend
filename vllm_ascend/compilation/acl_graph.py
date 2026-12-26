@@ -17,7 +17,7 @@ from vllm.forward_context import BatchDescriptor, get_forward_context, is_forwar
 from vllm.logger import logger
 from vllm.platforms import current_platform
 
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_config import get_ascend_config, get_mega_moe_backend
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 
 from ..utils import super_kernel_scope, weak_ref_tensors
@@ -26,6 +26,15 @@ from .updatable_graph import (
     SharedSource,
     UpdatableGraph,
 )
+
+
+def _capture_stream_kwargs(mode: CUDAGraphMode) -> dict[str, Any]:
+    # DeepEP owns scratch on the caller stream. Switching streams during capture
+    # would wait on an event recorded outside the graph.
+    if mode == CUDAGraphMode.PIECEWISE and get_mega_moe_backend() == "deepep":
+        return {"stream": torch.npu.current_stream()}
+    return {}
+
 
 _acl_graph_wrappers: weakref.WeakSet[Any] = weakref.WeakSet()
 
@@ -201,7 +210,7 @@ class ACLGraphWrapper:
                 get_offloader().sync_prev_onload()
                 forward_context.capturing = True
                 try:
-                    with torch.npu.graph(aclgraph, pool=self.graph_pool):
+                    with torch.npu.graph(aclgraph, pool=self.graph_pool, **_capture_stream_kwargs(self.runtime_mode)):
                         # `output` is managed by pytorch's aclgraph pool
                         with super_kernel_scope("full_model", self.enable_super_kernel):
                             output = self.runnable(*args, **kwargs)

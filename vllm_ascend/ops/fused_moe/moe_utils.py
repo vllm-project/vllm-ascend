@@ -189,6 +189,12 @@ def load_cann_mega_moe_ops():
     return get_symm_buffer_for_mega_moe, mega_moe
 
 
+def load_deepep_mega_moe_ops():
+    """Load the experimental DeepEP MegaMoE API without initializing a device."""
+    module = import_module("deep_ep_experimental.megamoe")
+    return module.SymmBuffer, module.mega_moe, module.transform_weights_for_mega_moe
+
+
 def select_mega_moe_activation_kwargs(
     mega_moe_op: Callable[..., Any],
     *,

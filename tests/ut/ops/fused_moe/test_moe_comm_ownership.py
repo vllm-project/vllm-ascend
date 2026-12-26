@@ -95,3 +95,68 @@ def test_local_prepare_preserves_an_empty_rank(monkeypatch):
     assert prepared.hidden_states is tokens and prepared.router_logits is logits
     assert local.pad_and_split_input_ids(ids) is ids
     assert local.finalize(tokens, False) is tokens
+
+
+@pytest.mark.parametrize("change", [None, "hidden", "group"])
+def test_deepep_reuses_only_compatible_runtime(monkeypatch, change):
+    group = object()
+    params = dict(num_experts=16, num_max_tokens_per_rank=256, num_topk=2, hidden=1024, intermediate_hidden=512)
+    buffer = SimpleNamespace(group=group, **params)
+    if change:
+        setattr(buffer, change, object())
+    previous = SimpleNamespace(mega_moe_backend="deepep", mega_moe_symm_buffer=buffer)
+    monkeypatch.setattr(comm, "get_moe_comm_method", lambda *_: previous)
+    monkeypatch.setattr(comm, "get_mc2_group", lambda: SimpleNamespace(device_group=group))
+    monkeypatch.setattr(torch, "npu", Mock(), raising=False)
+    method = SimpleNamespace(
+        mega_moe_backend="deepep",
+        moe_config=object(),
+        mega_moe_buffer_params=lambda *_: params,
+        token_dispatcher=SimpleNamespace(fault_tolerance_enabled=False),
+    )
+    init = comm.FusedMC2CommImpl._init_mega_moe_symm_buffer
+    if change:
+        with pytest.raises(ValueError, match="symmetric buffer shape"):
+            init(method, is_decode_only_node=False)
+    else:
+        assert init(method, is_decode_only_node=False) is buffer
+
+
+@pytest.mark.parametrize("tokens", [1, 2, 64, 256, 257, 490])
+def test_deepep_direct_dispatch(tokens):
+    inputs = SimpleNamespace(
+        hidden_states=torch.ones(tokens, 16),
+        topk_ids=torch.zeros(tokens, 2, dtype=torch.long),
+        topk_weights=torch.ones(tokens, 2, dtype=torch.bfloat16),
+        quant=SimpleNamespace(quant_type=comm.QuantType.W4A8MXFP),
+    )
+    weights = SimpleNamespace(shared_w1=None, w1=object(), w2=object())
+    method = SimpleNamespace(
+        token_dispatcher=SimpleNamespace(max_num_tokens_per_rank=490),
+        mega_moe_symm_buffer=object(),
+        mega_moe=Mock(),
+    )
+    forward = comm.FusedMC2CommImpl._apply_deepep_mega_moe
+    assert forward(method, inputs, weights) is method.mega_moe.return_value
+    x, ids, scores, w1, w2, buf = method.mega_moe.call_args.args
+    assert x is inputs.hidden_states and ids.shape == scores.shape == (tokens, 2)
+    assert ids.dtype == torch.int32 and scores.dtype == torch.float32
+    assert (w1, w2, buf) == (weights.w1, weights.w2, method.mega_moe_symm_buffer)
+    method.token_dispatcher.max_num_tokens_per_rank = tokens - 1
+    with pytest.raises(ValueError, match="symmetric buffer"):
+        forward(method, inputs, weights)
+    method.mega_moe.assert_called_once()
+
+
+def test_deepep_provider_is_opt_in(monkeypatch):
+    from vllm_ascend import ascend_config
+
+    monkeypatch.delenv("VLLM_ASCEND_MEGAMOE_BACKEND", raising=False)
+    assert ascend_config.get_mega_moe_backend() == "cann"
+    monkeypatch.setenv("VLLM_ASCEND_MEGAMOE_BACKEND", "unavailable")
+    with pytest.raises(ValueError, match="cann or deepep"):
+        ascend_config.get_mega_moe_backend()
+    monkeypatch.setenv("VLLM_ASCEND_MEGAMOE_BACKEND", "deepep")
+    monkeypatch.setattr(ascend_config.importlib.util, "find_spec", lambda name: None)
+    with pytest.raises(ImportError, match="deep_ep_experimental"):
+        ascend_config._has_mega_moe_provider()
