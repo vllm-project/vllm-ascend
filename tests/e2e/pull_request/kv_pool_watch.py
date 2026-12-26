@@ -702,12 +702,13 @@ def _collect_perf(
     pool_leg: bool = False,
     trim_waves: bool = True,
     warmup_requests: int = AB_WARMUP_REQUESTS,
+    concurrency: int = AB_CONCURRENCY,
 ) -> float:
     """Return input throughput of the timed waves.
 
     The default sampling is two warmup rounds of ``warmup_requests`` requests
-    (two by default), eight waves of sixteen requests, the first wave
-    discarded, and the mean of waves 2-8 after
+    (two by default), eight waves of ``concurrency`` requests (sixteen by
+    default), the first wave discarded, and the mean of waves 2-8 after
     dropping the two lowest and the highest per-wave throughput. A single wave
     can stall for a process-wide reason that has nothing to do with the pool
     (graph capture, a lazily built collective path, a store poll), and a plain
@@ -753,7 +754,7 @@ def _collect_perf(
     if seed_concurrency:
         # Seed the tail block at the target concurrency so the timed waves do
         # not measure an under-populated block.
-        runner.generate_greedy([warmup_prompt] * AB_CONCURRENCY, 1)
+        runner.generate_greedy([warmup_prompt] * concurrency, 1)
     for _ in range(AB_WARMUP_ROUNDS):
         runner.generate_greedy([warmup_prompt] * warmup_requests, 1)
     time.sleep(AB_PERF_SETTLE_SECONDS)
@@ -789,12 +790,12 @@ def _collect_perf(
             _reset_local_prefix_cache(runner)
         before_wave = snapshot_metrics(runner) if pool_leg and reset_local_cache else None
         wave_start = request_index
-        prompts = [timed_prompt(request_index + offset) for offset in range(AB_CONCURRENCY)]
-        request_index += AB_CONCURRENCY
+        prompts = [timed_prompt(request_index + offset) for offset in range(concurrency)]
+        request_index += concurrency
         wave_begin = time.perf_counter()
         runner.generate_greedy(prompts, 1)
         wave_elapsed = time.perf_counter() - wave_begin
-        wave_throughput = AB_CONCURRENCY * prompt_tokens / wave_elapsed
+        wave_throughput = concurrency * prompt_tokens / wave_elapsed
         if timed:
             timed_elapsed.append(wave_elapsed)
             timed_throughputs.append(wave_throughput)
@@ -825,7 +826,7 @@ def _collect_perf(
                 continue
             if reset_local_cache:
                 _reset_local_prefix_cache(runner)
-            retry_prompts = [timed_prompt(timed_start_indices[index] + offset) for offset in range(AB_CONCURRENCY)]
+            retry_prompts = [timed_prompt(timed_start_indices[index] + offset) for offset in range(concurrency)]
             retry_begin = time.perf_counter()
             runner.generate_greedy(retry_prompts, 1)
             retry_elapsed = time.perf_counter() - retry_begin
@@ -835,11 +836,11 @@ def _collect_perf(
             )
             if retry_elapsed < slow_elapsed:
                 timed_elapsed[index] = retry_elapsed
-                timed_throughputs[index] = AB_CONCURRENCY * prompt_tokens / retry_elapsed
+                timed_throughputs[index] = concurrency * prompt_tokens / retry_elapsed
     elapsed = sum(timed_elapsed)
     print(
-        f"[kv_pool_perf] prompt_tokens={prompt_tokens} concurrency={AB_CONCURRENCY} "
-        f"batch_requests={AB_WAVES * AB_CONCURRENCY} elapsed_ms={elapsed * 1000.0:.1f}",
+        f"[kv_pool_perf] prompt_tokens={prompt_tokens} concurrency={concurrency} "
+        f"batch_requests={AB_WAVES * concurrency} elapsed_ms={elapsed * 1000.0:.1f}",
         flush=True,
     )
 
@@ -856,7 +857,7 @@ def _collect_perf(
     if trim_waves:
         # Seven timed waves, ascending: drop the two slowest and the fastest.
         return fmean(sorted(timed_throughputs)[2:-1])
-    return AB_TIMED_REQUESTS * prompt_tokens / elapsed
+    return len(timed_elapsed) * concurrency * prompt_tokens / elapsed
 
 
 def _control_hit_outputs(
@@ -978,12 +979,17 @@ def run_pool_ab(
     trim_perf_waves: bool = True,
     after_perf: Callable[[Any], None] | None = None,
     perf_warmup_requests: int = AB_WARMUP_REQUESTS,
+    perf_extra_concurrencies: Sequence[int] = (),
 ) -> PoolABReport:
     """Compare pool/control legs, requiring A/B throughput >= ``throughput_ratio``.
 
     ``after_perf`` runs on the pool leg after the timed waves so a case can
     assert tier-3 storage/readback after the workload has overflowed the DRAM
     segment.
+
+    ``perf_extra_concurrencies`` repeats the throughput waves in each leg at
+    other concurrency levels and only prints the results; the verdict still
+    comes from the default-concurrency measurement.
     """
     perf_tokens = perf_prompt_tokens or prompt_tokens
     perf_probe: dict[str, dict[str, int]] = {}
@@ -1031,6 +1037,24 @@ def run_pool_ab(
                     trim_waves=trim_perf_waves,
                     warmup_requests=perf_warmup_requests,
                 )
+                for extra_concurrency in perf_extra_concurrencies:
+                    extra_throughput = _collect_perf(
+                        runner,
+                        perf_tokens,
+                        reset_local_cache=perf_reset_local if use_pool else reset_control_local,
+                        seed_concurrency=perf_seed_concurrency,
+                        shared_tokens=perf_shared_tokens,
+                        seed_block_tokens=perf_seed_block_tokens,
+                        pool_leg=use_pool,
+                        trim_waves=trim_perf_waves,
+                        warmup_requests=perf_warmup_requests,
+                        concurrency=extra_concurrency,
+                    )
+                    print(
+                        f"[kv_pool_ab] case={case_name} leg={leg} diagnostic "
+                        f"concurrency={extra_concurrency} throughput={extra_throughput:.1f}",
+                        flush=True,
+                    )
                 perf_probe[leg] = probe
                 if perf_assert_equal_hits:
                     print(f"[kv_pool_perf] leg={leg} hit={probe.get('hits', -1)}", flush=True)
