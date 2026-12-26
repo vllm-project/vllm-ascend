@@ -286,16 +286,16 @@ def test_int8_writer_scatters_nope_kv_without_rope_tables(monkeypatch):
     assert positions.tolist() == [5, 44, 0]
 
 
-def test_int8_decode_dispatches_before_the_nope_short_circuit(monkeypatch):
+def test_int8_decode_dispatches_before_the_nope_short_circuit():
     """The INT8 writer must win over `use_mla_rope=False`, which K3 sets."""
     cache = (MagicMock(), MagicMock())
     impl = SimpleNamespace(
         use_quant_flashmla_int8=True,
         use_mla_rope=False,
+        _should_use_strided_kv_writer=lambda *args, **kwargs: False,
         _exec_quant_flashmla_int8_kv_writer=MagicMock(return_value=("pe", "nope")),
         _exec_kv_no_rope=MagicMock(return_value=("bad_pe", "bad_nope")),
     )
-    monkeypatch.setattr(AscendMLAImpl, "_should_use_strided_kv_writer", lambda *args, **kwargs: False)
 
     assert AscendMLAImpl.exec_kv_decode(impl, torch.empty(1), None, None, cache, torch.empty(1)) == (
         cache[1],
