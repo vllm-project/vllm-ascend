@@ -75,7 +75,7 @@ Follow linked references as needed.
 `bash format.sh ci` runs the pre-commit hooks, including four repository-specific rules:
 
 - Use `import regex as re`. `import re` is forbidden.
-- Log with `from vllm.logger import logger`. `init_logger(__name__)` is forbidden in `vllm_ascend/` modules because their log records are silently dropped.
+- Log with the shared `from vllm.logger import logger`, or, in code that must be level-controlled from `runtime_config.json`, with `logger = init_logger_ascend(__name__)` from `vllm_ascend.logger`. `init_logger(__name__)` is forbidden in `vllm_ascend/` modules: on Ascend deployments vLLM's `init_logger` is replaced by the UCM logging framework, whose loggers ignore Python `setLevel`. Only `init_logger_ascend` loggers can be targeted by `ascend_log.debug` / `ascend_log.modules`.
 - Never combine context managers with `and` / `or` in a `with` statement. Nest the statements instead.
 - A function longer than 100 lines needs a docstring or a comment explaining it.
 
