@@ -11,7 +11,7 @@ from vllm.compilation import backends
 from vllm.compilation.backends import set_model_tag
 from vllm.config import ParallelConfig, set_current_vllm_config
 from vllm.v1.attention import selector as selector_module
-from vllm.v1.attention.selector import AttentionSelectorConfig
+from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.worker.gpu.spec_decode.dflash import speculator as dflash_speculator
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
@@ -64,9 +64,6 @@ def _config(*, pp=1, pcp=8, dcp=8, dp=1, use_mla=True, method="dspark", model_ty
 def test_replicated_draft_constructor_keeps_physical_pcp_topology(
     monkeypatch, speculator_cls, method, pcp, dcp, use_mla
 ):
-    # TODO(vllm-project/vllm#65643): Remove this assertion and the direct
-    # replace() validation below with the patch. Keep the topology checks.
-    assert dflash_speculator.replace is patch_dflash_speculator._preserve_pcp_replace
     config = _config(pcp=pcp, dcp=dcp, use_mla=use_mla, method=method)
     observed = []
 
@@ -146,7 +143,7 @@ def test_runner_parent_constructs_upstream_dspark_with_preserved_pcp_and_dcp(mon
     assert config.parallel_config.prefill_context_parallel_size == 8
 
 
-# TODO(vllm-project/vllm#65643): Remove once patch_dflash_speculator._preserve_pcp_replace is deleted.
+@pytest.mark.skipif(hasattr(CommonAttentionMetadata, "pcp_partitioned"), reason="Only pre-#65643 builds patch replace")
 def test_preserve_pcp_replace_keeps_other_validation_and_thread_isolation():
     config = _config(pcp=8, dcp=8)
 
@@ -169,25 +166,34 @@ def test_preserve_pcp_replace_keeps_other_validation_and_thread_isolation():
     unrelated_thread()
 
 
-# TODO(vllm-project/vllm#65643): Exercise this via get_attn_backend() once
-# upstream selects use_pcp before the cache lookup.
 def test_selector_cache_isolates_backbone_and_replicated_draft(monkeypatch):
     def get_attn_backend_cls(backend, *, attn_selector_config, num_heads):
         return "pcp" if attn_selector_config.use_pcp else "local"
 
     monkeypatch.setattr("vllm.platforms.current_platform", SimpleNamespace(get_attn_backend_cls=get_attn_backend_cls))
     monkeypatch.setattr(selector_module, "resolve_obj_by_qualname", lambda path: path)
-    selector_cfg = AttentionSelectorConfig(
-        head_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto", block_size=128, use_pcp=True
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=4, decode_context_parallel_size=1),
+        attention_config=SimpleNamespace(backend=None, backend_per_kind={}, use_non_causal=False),
+        cache_config=None,
+        kv_transfer_config=None,
+        speculative_config=None,
+        model_config=None,
     )
-    select = selector_module._cached_get_attn_backend
-    select.cache_clear()
+    monkeypatch.setattr("vllm.config.get_current_vllm_config", lambda: config)
+
+    def select():
+        return selector_module.get_attn_backend(head_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto", num_heads=8)
+
+    cache = selector_module._cached_get_attn_backend
+    cache.cache_clear()
     try:
-        assert select(None, selector_cfg, num_heads=8) == "pcp"
+        assert select() == "pcp"
         for tag in ("dspark_head", "dflash_head"):
             with set_model_tag(tag):
-                assert select(None, selector_cfg, num_heads=8) == "local"
-        assert select.cache_info().currsize == 2
-        assert select.cache_info().hits == 1
+                assert select() == "local"
+        assert select() == "pcp"
+        assert cache.cache_info().currsize == 2
+        assert cache.cache_info().hits == 2
     finally:
-        select.cache_clear()
+        cache.cache_clear()

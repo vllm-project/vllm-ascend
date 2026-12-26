@@ -905,7 +905,7 @@
 #      `vllm.v1.worker.gpu.spec_decode.dflash.speculator.replace`, and
 #      `vllm.v1.attention.selector._cached_get_attn_backend`
 #    Why:
-#       Upstream `DFlashSpeculator.__init__` rewrites
+#       Before vLLM #65643 (including 0.35.0), `DFlashSpeculator.__init__` rewrites
 #       `prefill_context_parallel_size=1`, which breaks topologies whose
 #       parallelism depends on PCP (e.g. TP1/PCP4/DCP4, TP1/PCP8/DCP8, and
 #       TP1/PCP16/DP1 with EP+EPLB). Meanwhile upstream `selector.py` still
@@ -918,10 +918,8 @@
 #    Related PR:
 #       https://github.com/vllm-project/vllm/pull/65643
 #    Future Plan:
-#       TODO(vllm-project/vllm#65643): Remove both overrides once upstream
-#       vLLM merges #65643 and all supported vLLM versions preserve physical
-#       `prefill_context_parallel_size` in `DFlashSpeculator.__init__` and
-#       clear `use_pcp` for `dflash_head`/`dspark_head` in `selector.py`.
+#       Remove both legacy overrides when all supported vLLM versions
+#       include #65643.
 #
 # ** 25. File: worker/patch_eagle_speculator.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
