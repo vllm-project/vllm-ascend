@@ -17,7 +17,7 @@ def plan_dflash_groups(
     if getattr(config.cache_config, "cache_dtype", None) != "mxfp8":
         return groups
     groups = _split_mixed_groups(groups, layers)
-    if not _can_align_windows(config) or any(g.unprojected_specs for g in groups):
+    if not _can_align_windows(config) or any(getattr(g, "unprojected_specs", None) for g in groups):
         return groups
 
     # The draft may be replicated while target pages are interleaved across

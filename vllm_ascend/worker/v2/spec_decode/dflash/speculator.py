@@ -29,7 +29,7 @@ from vllm_ascend.ops.triton.spec_decode.prepare_dflash_inputs import prepare_dfl
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata_factory, build_attn_metadata_wrapper
-from vllm_ascend.worker.v2.spec_decode.dflash.local_features import project_context_shard
+from vllm_ascend.worker.v2.spec_decode.dflash.local_features import configure_local_projection
 from vllm_ascend.worker.v2.spec_decode.draft_metadata import prepare_draft_fia_lengths, update_draft_attn_metadata
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 from vllm_ascend.worker.v2.spec_decode.pcp_utils import prepare_replicated_draft_profile_inputs
@@ -137,6 +137,13 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
             model.post_process(self.vllm_config)
         return model
 
+    _projects_local_features: bool = False
+
+    def load_model(self, target_model: torch.nn.Module) -> None:
+        super().load_model(target_model)
+        draft = self.model if self.context_kv_only and self.vllm_config.model_config.enforce_eager else None
+        self._projects_local_features = configure_local_projection(target_model, draft, self.dtype)
+
     def _store_hidden_states(
         self,
         num_tokens: int,
@@ -144,14 +151,11 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         aux_hidden_states: list[torch.Tensor] | None,
         num_graph_tokens: int = 0,
     ) -> None:
-        # Keep graph staging and draft generation on the upstream path.
-        if (
-            self.context_kv_only
-            and not num_graph_tokens
-            and aux_hidden_states
-            and project_context_shard(self.model, aux_hidden_states, self.hidden_states[:num_tokens])
-        ):
-            return
+        # Only a complete multi-tap projection produces a singleton. Raw
+        # features and graph staging still use the upstream projection.
+        if self._projects_local_features and not num_graph_tokens and aux_hidden_states and len(aux_hidden_states) == 1:
+            last_hidden_states = aux_hidden_states[0]
+            aux_hidden_states = None
         super()._store_hidden_states(num_tokens, last_hidden_states, aux_hidden_states, num_graph_tokens)
 
     def _build_attn_metadata(

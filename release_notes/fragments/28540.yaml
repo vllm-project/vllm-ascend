@@ -2,7 +2,7 @@ pr: 28540
 entries:
   - category: performance
     text: >-
-      DFlash prefill producers can split the context projection across tensor
-      parallel ranks when the draft projection is replicated. Eligible MXFP8
-      producers can also store more draft sliding-window tokens per page
-      without allocating extra bytes.
+      DFlash prefill producers can project local auxiliary features before
+      the target's sequence-parallel gather, reducing the data it carries.
+      Eligible MXFP8 producers can also store more draft sliding-window
+      tokens per page without allocating extra bytes.
