@@ -53,6 +53,7 @@ from vllm_ascend.ops.fused_moe.shared_experts import (
     SubmittedSharedExpertGateUp,
     shared_expert_gate_add_is_local,
 )
+from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import super_kernel_scope
 
 
@@ -766,6 +767,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         self,
         prepared_shared_input: PreparedSharedExpertInput,
         shared_input_ready: torch.npu.Event,
+        record_quant_ready: bool = False,
     ) -> PreparedSharedExpertExecution | None:
         shared_experts = self.ascend_shared_experts
         assert shared_experts is not None
@@ -774,6 +776,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         return shared_experts.prepare_for_router_overlap(
             prepared_shared_input,
             shared_input_ready,
+            **({"record_quant_ready": True} if record_quant_ready else {}),
         )
 
     def _prepare_router_and_milestones(
@@ -781,6 +784,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         prepared_shared_input: PreparedSharedExpertInput,
         shared_hidden_states: torch.Tensor,
         router_logits: torch.Tensor,
+        record_quant_ready: bool = False,
     ) -> tuple[
         torch.Tensor,
         torch.npu.Event | None,
@@ -799,6 +803,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             prepared_execution = self._prepare_shared_for_router_overlap(
                 prepared_shared_input,
                 shared_input_ready,
+                record_quant_ready=record_quant_ready,
             )
             router_logits = self._apply_router_linear(router_input)
             router_output_ready = maybe_record_event()
@@ -807,6 +812,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             prepared_execution = self._prepare_shared_for_router_overlap(
                 prepared_shared_input,
                 shared_input_ready,
+                record_quant_ready=record_quant_ready,
             )
             router_output_ready = shared_input_ready
         # Submit Gate-Up now, before routed_experts.forward_impl enqueues TopK
@@ -887,17 +893,26 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 if shared_input_is_gathered
                 else self.ascend_shared_experts.prepare_input_before_routed(shared_hidden_states)
             )
+            record_quant_ready = (
+                multistream_overlap
+                and shared_hidden_states is hidden_states
+                and getattr(self.routed_experts, "quant_type", None) == QuantType.W8A8
+                and get_moe_comm_type_for_layer(_EXTRA_CTX, getattr(self, "layer_name", None)) is MoECommType.ALLGATHER
+            )
             router_logits, shared_input_ready, router_output_ready, submitted_gate_up = (
                 self._prepare_router_and_milestones(
                     prepared_shared_input,
                     shared_hidden_states,
                     router_logits,
+                    **({"record_quant_ready": True} if record_quant_ready else {}),
                 )
             )
+            prequantized_w8a8 = getattr(submitted_gate_up, "prequantized_w8a8", None) if record_quant_ready else None
             routed_out, milestones = self.routed_experts.forward_impl(
                 hidden_states=hidden_states,
                 router_logits=router_logits,
                 input_ids=input_ids,
+                **({"prequantized_w8a8": prequantized_w8a8} if prequantized_w8a8 is not None else {}),
             )
             assert isinstance(milestones, RoutedMoEMilestones)
             milestones.shared_input_ready = shared_input_ready

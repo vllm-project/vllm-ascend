@@ -506,6 +506,7 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         router_logits: torch.Tensor,
         replace_allreduce: bool = False,
         quant_type=QuantType.NONE,
+        prequantized_w8a8: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.npu.Event] | None = None,
     ) -> MoEPrepareOutput:
         """
         Preparation steps:
@@ -515,16 +516,27 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             MoEPrepareOutput with global tensors.
         """
         if self._use_ep_sequence_parallel():
-            return self._prepare_with_ep_group(hidden_states, router_logits, quant_type)
+            return self._prepare_with_ep_group(hidden_states, router_logits, quant_type, prequantized_w8a8)
 
         return self._prepare_with_dp_group(hidden_states, router_logits, replace_allreduce, quant_type)
 
     def _prepare_with_ep_group(
-        self, hidden_states: torch.Tensor, router_logits: torch.Tensor, quant_type=QuantType.NONE
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        quant_type=QuantType.NONE,
+        prequantized_w8a8: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.npu.Event] | None = None,
     ) -> MoEPrepareOutput:
         pertoken_scale = None
         if quant_type == QuantType.W8A8:
-            hidden_states, pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states)
+            if prequantized_w8a8 is not None and prequantized_w8a8[0] is hidden_states:
+                _, hidden_states, pertoken_scale, quant_ready_event = prequantized_w8a8
+                cur_stream = torch.npu.current_stream()
+                cur_stream.wait_event(quant_ready_event)
+                hidden_states.record_stream(cur_stream)
+                pertoken_scale.record_stream(cur_stream)
+            else:
+                hidden_states, pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states)
         elif quant_type in (QuantType.W8A8MXFP, QuantType.W4A8MXFP):
             hidden_states, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
                 hidden_states,

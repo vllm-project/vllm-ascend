@@ -146,6 +146,7 @@ class PreparedSharedExpertExecution:
     hidden_states: torch.Tensor
     gate_up_input: LinearInput
     local_dp_metadata: tuple[int, int] | None
+    prequantized_w8a8: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.npu.Event] | None = None
 
 
 @dataclass(frozen=True)
@@ -158,6 +159,7 @@ class SubmittedSharedExpertGateUp:
     local_dp_metadata: tuple[int, int] | None
     path: SharedExpertMLPPath
     routed_output: PendingRoutedOutput | None = None
+    prequantized_w8a8: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.npu.Event] | None = None
 
 
 class AscendSharedExperts:
@@ -1090,6 +1092,7 @@ class AscendSharedExperts:
         self,
         prepared_input: PreparedSharedExpertInput,
         shared_input_ready: torch.npu.Event,
+        record_quant_ready: bool = False,
     ) -> PreparedSharedExpertExecution | None:
         """Queue Gate-Up input preparation before the router matmul.
 
@@ -1108,6 +1111,7 @@ class AscendSharedExperts:
 
         mode = self.parallel_mode()
         milestones = RoutedMoEMilestones(shared_input_ready=shared_input_ready)
+        prequantized_w8a8 = None
         with npu_stream_switch(shared_experts_calculation_stream(), enabled=True):
             hidden_states, local_dp_metadata = self._prepare_execution_input(
                 prepared_input,
@@ -1115,10 +1119,21 @@ class AscendSharedExperts:
                 mode,
             )
             gate_up_input = self._prepare_gate_up_input(hidden_states)
+            if (
+                record_quant_ready
+                and mode is SharedExpertParallelMode.SEQUENCE_PARALLEL_SEDP
+                and isinstance(gate_up_input, tuple)
+                and self._select_mlp_path() is SharedExpertMLPPath.A8_INT_FUSED
+                and hidden_states.shape[0] > 0
+                # Exclude W4A8 int32-packed weights whose matmul overwrites INT8 activations in place.
+                and getattr(getattr(self.layer.gate_up_proj, "weight", None), "dtype", None) == torch.int8
+            ):
+                prequantized_w8a8 = (hidden_states, *gate_up_input, torch.npu.current_stream().record_event())
         return PreparedSharedExpertExecution(
             hidden_states=hidden_states,
             gate_up_input=gate_up_input,
             local_dp_metadata=local_dp_metadata,
+            prequantized_w8a8=prequantized_w8a8,
         )
 
     def _prepare_gate_up_input(self, hidden_states: torch.Tensor) -> LinearInput:
@@ -1197,6 +1212,7 @@ class AscendSharedExperts:
             gate_up_input_scale=gate_up_input_scale,
             local_dp_metadata=prepared_execution.local_dp_metadata,
             path=path,
+            prequantized_w8a8=getattr(prepared_execution, "prequantized_w8a8", None),
         )
 
     def _run_a8_int_mlp(
