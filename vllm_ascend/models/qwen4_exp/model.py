@@ -29,6 +29,7 @@ from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.common.ops.sequence_parallel import (
@@ -51,6 +52,7 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import (
 from vllm_ascend.utils import vllm_version_is
 
 from . import ple_embedding  # noqa: F401 - register the OOT host embedding before model construction
+from .checkpoint import configure_checkpoint_projections
 from .hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
 from .ple import AscendPCPPLELayer, AscendPLELayer, patch_upstream_ple_short_conv
 from .ple_embedding import ExternalPLEWeightsMixin, shared_ple_config
@@ -119,8 +121,18 @@ upstream_model.GatedResidual = AscendTextGatedResidual
 def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLELayer:
     # Choose the backend before PLE allocates its host table and registers
     # the layer in the static forward context.
-    if vllm_config.parallel_config.prefill_context_parallel_size > 1:
+    parallel = vllm_config.parallel_config
+    if parallel.prefill_context_parallel_size > 1:
         return AscendPCPPLELayer(config, vllm_config=vllm_config, **kwargs)
+    cache = vllm_config.cache_config
+    if (
+        cache.enable_prefix_caching
+        and not cache.use_replayssm
+        and parallel.pipeline_parallel_size == 1
+        and get_ascend_config().gdn_internal_prefill_checkpoints
+        and vllm_config.scheduler_config.max_num_seqs != 1
+    ):
+        raise ValueError("Qwen4 PLE internal prefill checkpoints require max_num_seqs=1")
     return AscendPLELayer(config, vllm_config=vllm_config, **kwargs)
 
 
@@ -185,6 +197,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             for layer in model_layers:
                 if hasattr(layer, "linear_attn"):
                     shard_gdn_heads_over_pcp(layer.linear_attn, parallel, head_parallel_group=self._head_parallel_group)
+        self._checkpoint_projections = configure_checkpoint_projections(model_layers, vllm_config)
         # With max_num_seqs=1 the PLE query-start buffer has a static length of
         # two. Marking that length dynamic makes TorchDynamo reject the static
         # specialization used by PLE during FULL_DECODE_ONLY graph capture.
@@ -250,6 +263,15 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         if self.aux_hidden_state_layers and vllm_version_is("0.35.0"):
             # Main selects hc_mean or hc_mix and handles DeepStack in its own loop.
             output = self._forward_with_dflash2_aux(
+                input_ids,
+                positions,
+                intermediate_tensors=intermediate_tensors,
+                inputs_embeds=inputs_embeds,
+                **kwargs,
+            )
+        elif self._checkpoint_projections is not None and positions.shape[-1] > 1:
+            output = self._checkpoint_projections.run(
+                super().forward,
                 input_ids,
                 positions,
                 intermediate_tensors=intermediate_tensors,

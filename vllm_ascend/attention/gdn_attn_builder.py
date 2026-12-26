@@ -130,6 +130,48 @@ def _treat_single_token_prefills_with_state_as_decodes(
     return common_attn_metadata.replace(is_prefilling=is_prefilling)
 
 
+@dataclass(frozen=True)
+class GDNCheckpointPlan:
+    """Single-request fused prefill. A zero cut means no page to export."""
+
+    cut: int
+    projection_lengths: tuple[int, ...] = ()
+
+
+def _checkpoint_plan(m: CommonAttentionMetadata, checkpoint, block_size: int) -> GDNCheckpointPlan | None:
+    # Only use host metadata. Keep the general recurrence for padded or
+    # non-block-aligned rows.
+    n = m.num_actual_tokens
+    if m.num_reqs != 1 or n <= 1 or m.query_start_loc_cpu.tolist() != [0, n]:
+        return None
+    if checkpoint is None:
+        return GDNCheckpointPlan(0)
+    if not checkpoint.offsets or len(checkpoint.offsets) != 1 or checkpoint.query_lens != [n]:
+        return None
+    cut = checkpoint.offsets[0]
+    # Detached pages have a host-side reservation. Never round an offset
+    # masked out by this cache group, or synchronize the device to read it.
+    reservations = m.mamba_prefill_checkpoints
+    page = reservations.get(0) if reservations else None
+    if page is None or page[0] != cut or page[1] <= NULL_BLOCK_ID:
+        return None
+    if not 0 < cut < n or cut % _GDN_CHUNK_SIZE or block_size <= 0:
+        return None
+    if m.seq_lens_cpu_upper_bound is None:
+        return None
+    start = int(m.seq_lens_cpu_upper_bound[0]) - n
+    if start < 0 or start % block_size:
+        return None
+    # Reproduce the baseline scheduler's last full block and prefix boundary
+    # for token-wise matmuls. GDN only needs to materialize the actual cut.
+    last_block = (n - 1) // block_size * block_size
+    if not last_block:
+        # A short prompt only needs the native recurrence split.
+        return GDNCheckpointPlan(cut)
+    points = sorted({0, last_block, cut, n})
+    return GDNCheckpointPlan(cut, tuple(b - a for a, b in zip(points, points[1:])))
+
+
 @dataclass
 class GDNChunkedPrefillMetadata:
     cu_seqlens_host: tuple[int, ...]
@@ -146,6 +188,7 @@ class GDNChunkedPrefillMetadata:
     head_sharded_pcp: bool = False
     # A5 chunk32 uses the compacted kernel sequence IDs; shared across layers.
     chunk_indices_chunk32_host: tuple[int, ...] | None = None
+    checkpoint_plan: GDNCheckpointPlan | None = None
 
 
 @dataclass
@@ -408,6 +451,7 @@ def _split_gdn_batch(
 class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
     build_device_chunk_metadata = True
+    _fused_checkpoint_prefill = False
 
     def _supports_block_table_update(self) -> bool:
         # Derived builders can own additional per-group state (e.g. RecoverSSM).
@@ -448,6 +492,11 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             or not all(getattr(context.get(name), "_ascend_internal_checkpoint_enabled", False) for name in layer_names)
         ):
             raise ValueError("Internal GDN checkpoint specs require Ascend-owned checkpoint-capable layers")
+        self._fused_checkpoint_prefill = (
+            self._ascend_gdn_checkpoints
+            and not self.build_device_chunk_metadata
+            and all(getattr(context[name], "use_fused_checkpoint_prefill", False) for name in layer_names)
+        )
         self.supports_update_block_table = (
             self._supports_block_table_update()
             # Checkpoint offsets are masked against each group's actual state pages.
@@ -1265,6 +1314,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 prefill_state_indices = non_spec_state_indices_tensor
 
             assert prefill_query_start_loc_cpu is not None
+            plan = None
             if self._ascend_gdn_checkpoints:
                 assert prefill_state_indices is not None
                 if spec_sequence_masks_cpu is None:
@@ -1285,7 +1335,15 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     )
                     prefill_query_start_loc = prefill_query_start_loc_cpu.to(query_start_loc.device, non_blocking=True)
                 checkpoint = self.checkpoint_builder.build(m, prefill_rows)
-                if checkpoint is not None:
+                if (
+                    self._fused_checkpoint_prefill
+                    and self._USE_COMMON_KERNEL_METADATA
+                    and num_prefills == 1
+                    and not num_decodes
+                    and not num_spec_decodes
+                ):
+                    plan = _checkpoint_plan(m, checkpoint, self.vllm_config.cache_config.block_size)
+                if checkpoint is not None and plan is None:
                     # Do not round at a boundary without a reserved cache page.
                     checkpoint.checkpoint_offsets.masked_fill_(checkpoint.state_indices == NULL_BLOCK_ID, 0)
             if self._USE_COMMON_KERNEL_METADATA:
@@ -1293,8 +1351,10 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     self,
                     prefill_query_start_loc_cpu,
                     query_start_loc.device,
-                    build_device_metadata=self.build_device_chunk_metadata or self._ascend_gdn_checkpoints,
+                    build_device_metadata=self.build_device_chunk_metadata
+                    or (self._ascend_gdn_checkpoints and plan is None),
                 )
+                non_spec_chunked_prefill_metadata.checkpoint_plan = plan
                 # Common GDN/KDA callers also consume the upstream chunk fields.
                 chunk_indices = non_spec_chunked_prefill_metadata.chunk_indices_chunk64
                 chunk_offsets = non_spec_chunked_prefill_metadata.chunk_offsets_chunk64

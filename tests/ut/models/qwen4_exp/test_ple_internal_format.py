@@ -566,15 +566,21 @@ def test_pcp_ple_does_not_advertise_internal_checkpoints() -> None:
     assert layer.get_cache_checkpoint_alignment() is None
 
 
-def test_pcp_wrap_preserves_gather_scatter_without_checkpoint_export(monkeypatch) -> None:
+@pytest.mark.parametrize("local_pcp", [False, True])
+def test_pcp_wrap_preserves_residuals_without_checkpoint_export(monkeypatch, local_pcp) -> None:
     monkeypatch.setattr(ple, "_get_allow_internal_format", lambda: True)
     monkeypatch.setattr(ple, "_set_allow_internal_format", Mock())
     monkeypatch.setattr(ple, "wait_for_kv_layer_from_connector", Mock())
     monkeypatch.setattr(ple, "get_pcp_group", lambda: SimpleNamespace(world_size=2))
     exporter = Mock()
     gathered = torch.randn(4, 4)
-    monkeypatch.setattr(ple, "pcp_gather_tokens", lambda *_args: gathered)
-    monkeypatch.setattr(ple, "pcp_scatter_tokens", lambda tensor, *_args: tensor[:2])
+    windows = torch.randn(3, 12, 4)
+    gather = Mock(return_value=gathered)
+    scatter = Mock(side_effect=lambda tensor, *_args: tensor[:2])
+    prefill_state = Mock(return_value=windows)
+    monkeypatch.setattr(ple, "pcp_gather_tokens", gather)
+    monkeypatch.setattr(ple, "pcp_scatter_tokens", scatter)
+    monkeypatch.setattr(ple, "_pcp_prefill_state", prefill_state)
     calls = []
 
     def dispatch(**kwargs):
@@ -584,14 +590,26 @@ def test_pcp_wrap_preserves_gather_scatter_without_checkpoint_export(monkeypatch
     layer = _make_ple_layer(torch.randn(3, 14, 4), dispatch)
     metadata = _DummyPLEMetadata()
     layer._checkpoint_exporter = exporter
-    metadata.pcp_restore_idx = object()
-    metadata.checkpoint = object()  # PCP must never export from rank-local inputs.
+    if local_pcp:
+        metadata.pcp_local = _DummyPLEMetadata()
+    else:
+        metadata.pcp_restore_idx = object()
+        metadata.checkpoint = object()  # PCP must never export from rank-local inputs.
     mamba_utils = _install_ple_forward_context(monkeypatch, {layer.prefix: metadata})
     monkeypatch.setattr(mamba_utils, "is_conv_state_dim_first", lambda: False)
+    inputs = torch.randn(2, 4)
     residual = torch.zeros(2, 4)
-    ple._wrap_ple_short_conv(Mock())(layer, torch.randn(2, 4), residual, torch.ones(2, 4))
+    ple._wrap_ple_short_conv(Mock())(layer, inputs, residual, torch.ones(2, 4))
 
-    assert calls[0]["inputs"] is gathered
+    if local_pcp:
+        assert calls[0]["inputs"] is inputs
+        assert calls[0]["metadata"] is metadata.pcp_local
+        assert calls[0]["conv_state"] is windows
+        gather.assert_not_called()
+        scatter.assert_not_called()
+    else:
+        assert calls[0]["inputs"] is gathered
+        prefill_state.assert_not_called()
     assert calls[0]["outer_residual"] is None
     assert calls[0]["metadata"].checkpoint is None
     torch.testing.assert_close(residual, torch.full_like(residual, 3))

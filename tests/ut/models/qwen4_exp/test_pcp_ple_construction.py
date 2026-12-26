@@ -93,6 +93,7 @@ def test_ple_construction_and_registration(monkeypatch, dp, pcp, expected):
     text = SimpleNamespace(linear_num_key_heads=16, linear_num_value_heads=24)
     config = SimpleNamespace(
         model_config=SimpleNamespace(hf_text_config=text),
+        cache_config=SimpleNamespace(enable_prefix_caching=False),
         parallel_config=SimpleNamespace(
             use_ubatching=False,
             data_parallel_size=dp,
@@ -133,3 +134,132 @@ def test_ple_construction_and_registration(monkeypatch, dp, pcp, expected):
     assert calls == expected
     assert registry[prefix] is backbone.layers[0].ple
     assert backbone.layers[1].ple is None
+
+
+@pytest.mark.parametrize(
+    ("max_num_seqs", "pcp", "pp", "prefix_caching", "replay", "opt_in", "expected"),
+    [
+        (2, 1, 1, True, False, True, None),
+        (1, 1, 1, True, False, True, "base"),
+        (2, 2, 1, True, False, True, "pcp"),
+        (2, 1, 2, True, False, True, "base"),
+        (2, 1, 1, False, False, True, "base"),
+        (2, 1, 1, True, True, True, "base"),
+        (2, 1, 1, True, False, False, "base"),
+    ],
+)
+def test_ple_checkpoint_requires_one_active_sequence(
+    monkeypatch, max_num_seqs, pcp, pp, prefix_caching, replay, opt_in, expected
+):
+    monkeypatch.setattr(model, "get_ascend_config", lambda: SimpleNamespace(gdn_internal_prefill_checkpoints=opt_in))
+    monkeypatch.setattr(model, "AscendPLELayer", lambda *args, **kwargs: "base")
+    monkeypatch.setattr(model, "AscendPCPPLELayer", lambda *args, **kwargs: "pcp")
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp, pipeline_parallel_size=pp),
+        cache_config=SimpleNamespace(enable_prefix_caching=prefix_caching, use_replayssm=replay),
+    )
+    if expected is None:
+        with pytest.raises(ValueError, match="max_num_seqs=1"):
+            model._build_ascend_ple(None, config)
+    else:
+        assert model._build_ascend_ple(None, config) == expected
+
+
+def test_checkpoint_projections_preserve_rows_and_restore_context(monkeypatch):
+    from vllm_ascend.models.qwen4_exp import checkpoint
+
+    plan = SimpleNamespace(projection_lengths=(4, 2, 1))
+    prefill = SimpleNamespace(chunk=SimpleNamespace(checkpoint_plan=plan))
+    ctx = SimpleNamespace(attn_metadata={"gdn": SimpleNamespace(non_spec_prefill_metadata=prefill)})
+    monkeypatch.setattr(checkpoint, "get_forward_context", lambda: ctx)
+    adapter = checkpoint.CheckpointProjections("gdn")
+    lengths = []
+    bias = torch.ones(3)
+    scratch = torch.empty(7, 3)
+
+    def linear(x):
+        lengths.append(len(x))
+        return x + 1, bias
+
+    def mlp(x):
+        scratch[: len(x)].copy_(x * 2)
+        return scratch[: len(x)]
+
+    projection = SimpleNamespace(forward=linear)
+    moe = SimpleNamespace(forward=mlp)
+    adapter.bind(projection)
+    adapter.bind(moe, mlp=True)
+    x = torch.arange(21).view(7, 3).float()
+
+    def run():
+        y, shared = projection.forward(x)
+        assert shared is bias
+        return moe.forward(y)
+
+    torch.testing.assert_close(adapter.run(run), (x + 1) * 2)
+    assert lengths == [4, 2, 1]
+    with pytest.raises(RuntimeError, match="unsharded"):
+        adapter.run(projection.forward, x[:3])
+    assert adapter.lengths.get() == ()
+    prefill.chunk.checkpoint_plan = None
+    adapter.run(run)
+    assert lengths == [4, 2, 1, 7]
+
+
+@pytest.mark.parametrize(
+    "unsupported", ["disabled", "concurrent", "graph", "quant", "spec", "sp", "dp", "no_indexer", "backend", None]
+)
+def test_fused_checkpoint_projection_scope(monkeypatch, unsupported):
+    from vllm_ascend.models.qwen4_exp import checkpoint
+
+    monkeypatch.setattr(checkpoint, "supports_fused_checkpoint_prefill", lambda: unsupported != "backend")
+
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=2 if unsupported == "concurrent" else 1),
+        model_config=SimpleNamespace(enforce_eager=unsupported != "graph", dtype=torch.bfloat16),
+        parallel_config=SimpleNamespace(
+            data_parallel_size=2 if unsupported == "dp" else 1,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            enable_expert_parallel=False,
+            use_ubatching=False,
+        ),
+        cache_config=SimpleNamespace(use_replayssm=False),
+        quant_config=object() if unsupported == "quant" else None,
+        speculative_config=object() if unsupported == "spec" else None,
+        lora_config=None,
+    )
+    linear = torch.nn.Identity
+    gdn = SimpleNamespace(
+        prefix="gdn",
+        _ascend_internal_checkpoint_enabled=unsupported != "disabled",
+        in_proj_qkvz=linear(),
+        in_proj_ba=linear(),
+        out_proj=linear(),
+    )
+    qsa = SimpleNamespace(qkv_proj=linear(), o_proj=linear())
+    if unsupported != "no_indexer":
+        qsa.indexer = SimpleNamespace(index_qk_proj=linear())
+    common = dict(use_hc_sequence_parallel=False, use_sequence_parallel=unsupported == "sp")
+    layers = [
+        SimpleNamespace(linear_attn=gdn, ple=SimpleNamespace(kv_proj=linear()), mlp=linear(), **common),
+        SimpleNamespace(self_attn=qsa, ple=None, mlp=linear(), **common),
+    ]
+    adapter = checkpoint.configure_checkpoint_projections(layers, config)
+    assert (adapter is not None) == (unsupported is None)
+    assert getattr(gdn, "use_fused_checkpoint_prefill", False) == (unsupported is None)
+    for module in (
+        gdn.in_proj_qkvz,
+        gdn.in_proj_ba,
+        gdn.out_proj,
+        qsa.qkv_proj,
+        qsa.o_proj,
+        layers[0].ple.kv_proj,
+        layers[0].mlp,
+        layers[1].mlp,
+    ):
+        assert ("forward" in vars(module)) == (unsupported is None)
+    if adapter is not None:
+        assert "forward" in vars(qsa.indexer.index_qk_proj)

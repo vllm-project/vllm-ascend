@@ -1433,6 +1433,51 @@ def test_host_builder_materializes_device_chunks_for_checkpoint_enabled_prefill(
     builder.checkpoint_builder.build.assert_called_once_with(common, [0])
 
 
+@pytest.mark.parametrize(
+    ("query", "seq", "cut", "page", "expected"),
+    [
+        (127, 127, 64, (64, 1), 64),
+        (63, 127, None, None, 0),
+        (127, 191, 64, (64, 1), 64),
+        (127, 192, 64, (64, 1), None),
+        (127, 191, 64, None, None),
+        (127, 191, 64, (64, 0), None),
+        (127, 191, 64, (32, 1), None),
+    ],
+)
+def test_qwen4_checkpoint_host_plan_and_resumed_fallback(monkeypatch, query, seq, cut, page, expected):
+    _patch_missing_runtime_cdiv(monkeypatch)
+    builder = _make_builder(
+        device=torch.device("cpu"), num_heads=1, num_speculative_tokens=0, builder_cls=AscendGDNHostMetadataBuilder
+    )
+    builder.vllm_config.cache_config.block_size = 64
+    builder._ascend_gdn_checkpoints = True
+    builder._fused_checkpoint_prefill = True
+    checkpoint = None
+    if cut is not None:
+        checkpoint = SimpleNamespace(
+            offsets=[cut], query_lens=[query], checkpoint_offsets=torch.tensor([cut]), state_indices=torch.tensor([1])
+        )
+    builder.checkpoint_builder = SimpleNamespace(build=Mock(return_value=checkpoint))
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=[seq], query_lens=[query]), block_size=16, device=torch.device("cpu")
+    )
+    common.seq_lens_cpu_upper_bound = torch.tensor([seq], dtype=torch.int32)
+    common.mamba_prefill_checkpoints = {0: page} if page else None
+    metadata = builder.build(0, common, num_actual_reqs=1)
+    chunk = metadata.non_spec_prefill_metadata.chunk
+    if expected is None:
+        assert chunk.checkpoint_plan is None
+        assert chunk.chunk_indices_chunk64 is not None
+    else:
+        assert chunk.checkpoint_plan.cut == expected
+        if expected:
+            assert chunk.checkpoint_plan.projection_lengths == (64, 63)
+        assert chunk.chunk_indices_chunk64 is None
+        assert chunk.chunk_offsets_chunk64 is None
+    assert metadata.checkpoint is checkpoint
+
+
 @pytest.mark.parametrize("builder_cls", [AscendGDNHostMetadataBuilder, KimiKDAHostMetadataBuilder])
 def test_checkpoint_offsets_follow_each_groups_reserved_page(monkeypatch, builder_cls):
     _patch_missing_runtime_cdiv(monkeypatch)
@@ -2992,15 +3037,19 @@ def test_adaptive_fused_descriptors_keep_prepared_conv_indices():
 
 
 @pytest.mark.parametrize("creates_checkpoint", [False, True])
-def test_forward_core_uses_checkpoint_recurrence_for_cold_and_cache_hit_prefills(monkeypatch, creates_checkpoint):
+@pytest.mark.parametrize("native_chunk", [None, 64])
+def test_forward_core_uses_checkpoint_recurrence_for_cold_and_cache_hit_prefills(
+    monkeypatch, creates_checkpoint, native_chunk
+):
     from vllm_ascend.ops import gdn_checkpoint
 
     builder = _make_builder(device=torch.device("cpu"), num_heads=1, num_speculative_tokens=0)
-    common = create_common_attn_metadata(BatchSpec(seq_lens=[4], query_lens=[4]), 16, torch.device("cpu"))
+    n = 127 if creates_checkpoint else 63
+    common = create_common_attn_metadata(BatchSpec(seq_lens=[127], query_lens=[n]), 16, torch.device("cpu"))
     metadata = builder.build(0, common, num_actual_reqs=1)
-    metadata.checkpoint = SimpleNamespace(checkpoint_offsets=torch.tensor([0])) if creates_checkpoint else None
-    qkv = torch.randn(4, 384, dtype=torch.bfloat16)
-    q = torch.randn(1, 4, 1, 128, dtype=torch.bfloat16)
+    metadata.checkpoint = SimpleNamespace(checkpoint_offsets=torch.tensor([64])) if creates_checkpoint else None
+    qkv = torch.randn(n, 384, dtype=torch.bfloat16)
+    q = torch.randn(1, n, 1, 128, dtype=torch.bfloat16)
     initial = torch.zeros(1, 1, 128, 128)
     expected_output = torch.ones_like(q)
     expected_state = torch.ones_like(initial)
@@ -3033,9 +3082,9 @@ def test_forward_core_uses_checkpoint_recurrence_for_cold_and_cache_hit_prefills
     monkeypatch.setattr(ascend_gdn, "_get_packed_conv_weights", lambda _: torch.empty(4, 384))
     monkeypatch.setattr(ascend_gdn, "causal_conv1d_fn", lambda x, *args, **kwargs: x.clone())
     monkeypatch.setattr(ascend_gdn, "_split_head_first_conv_output", lambda *args: (q, q, q))
-    gating = Mock(return_value=(torch.zeros(1, 4, 1), torch.ones(1, 4, 1)))
+    gating = Mock(return_value=(torch.zeros(1, n, 1), torch.ones(1, n, 1)))
     monkeypatch.setattr(ascend_gdn.DeviceOperator, "fused_gdn_gating", gating)
-    monkeypatch.setattr(ascend_gdn, "gather_ssm_states", lambda *args: initial)
+    monkeypatch.setattr(ascend_gdn, "gather_ssm_states", lambda *args, **kwargs: initial)
     scatter = Mock()
     monkeypatch.setattr(ascend_gdn, "scatter_ssm_states_", scatter)
     backend = Mock(return_value=(expected_output, expected_state))
@@ -3043,16 +3092,32 @@ def test_forward_core_uses_checkpoint_recurrence_for_cold_and_cache_hit_prefills
     alternative = Mock(side_effect=AssertionError("checkpoint-enabled prefill selected another recurrence"))
     monkeypatch.setattr(ascend_gdn, "chunk_gated_delta_rule", alternative)
     monkeypatch.setattr(ascend_gdn, "_get_fla_gdn_prefill_op", alternative)
-    output = torch.empty(4, 1, 128, dtype=torch.bfloat16)
+    if native_chunk:
+        metadata.non_spec_prefill_metadata.chunk.checkpoint_plan = ascend_gdn_attn_builder.GDNCheckpointPlan(
+            64 if creates_checkpoint else 0
+        )
+        profile = SimpleNamespace(
+            supports=lambda cap: cap == ascend_gdn.HardwareCapability.FLA_GDN_PREFILL or native_chunk == 32
+        )
+        monkeypatch.setattr(ascend_gdn, "get_current_hardware_profile", lambda: profile)
+        monkeypatch.setattr(ascend_gdn, "_get_fla_gdn_prefill_op", lambda: object())
+        native = Mock(side_effect=lambda **kw: (torch.ones_like(kw["v"]), expected_state))
+        monkeypatch.setattr(ascend_gdn.DeviceOperator, "fla_gdn_prefill", native)
+    output = torch.empty(n, 1, 128, dtype=torch.bfloat16)
 
-    AscendGatedDeltaNetAttention._forward_core(layer, qkv, torch.empty(4, 1), torch.empty(4, 1), output)
+    AscendGatedDeltaNetAttention._forward_core(layer, qkv, torch.empty(n, 1), torch.empty(n, 1), output)
 
     gating.assert_called_once()
-    assert gating.call_args.kwargs["output_raw_beta"] is False
-    backend.assert_called_once()
-    assert backend.call_args.args[6] is metadata.prefill_query_start_loc
-    assert backend.call_args.kwargs["checkpoint_state_dtype"] == torch.bfloat16
-    assert (backend.call_args.args[8] is None) == (not creates_checkpoint)
+    assert gating.call_args.kwargs["output_raw_beta"] == (native_chunk == 32)
+    if native_chunk:
+        backend.assert_not_called()
+        lengths = [call.kwargs["q"].shape[1] for call in native.call_args_list]
+        assert lengths == ([64, 63] if creates_checkpoint else [63])
+    else:
+        backend.assert_called_once()
+        assert backend.call_args.args[6] is metadata.prefill_query_start_loc
+        assert backend.call_args.kwargs["checkpoint_state_dtype"] == torch.bfloat16
+        assert (backend.call_args.args[8] is None) == (not creates_checkpoint)
     assert exporter.export.call_count == int(creates_checkpoint)
     if creates_checkpoint:
         raw = exporter.export.call_args.kwargs["raw_qkv"]

@@ -193,3 +193,87 @@ def test_chunk_forward_only_returns_converted_intermediates_when_requested(monke
         assert result[4] is q
         torch.testing.assert_close(result[5], h)
         torch.testing.assert_close(result[6], v_new)
+
+
+@pytest.mark.parametrize(
+    "n,block,cut,expected",
+    [
+        (4095, 1152, 4032, (3456, 576, 63)),
+        (1151, 1152, 1088, ()),
+        (2048, 1024, 1024, (1024, 1024)),
+        (65, 128, 64, ()),
+    ],
+)
+def test_single_checkpoint_plan(n, block, cut, expected):
+    from vllm_ascend.attention.gdn_attn_builder import _checkpoint_plan
+
+    m = SimpleNamespace(
+        num_reqs=1,
+        num_actual_tokens=n,
+        query_start_loc_cpu=torch.tensor([0, n]),
+        seq_lens_cpu_upper_bound=torch.tensor([n]),
+        mamba_prefill_checkpoints={0: (cut, 1)},
+    )
+    checkpoint = SimpleNamespace(offsets=[cut], query_lens=[n])
+    plan = _checkpoint_plan(m, checkpoint, block)
+    assert plan.cut == cut and plan.projection_lengths == expected
+    assert _checkpoint_plan(m, None, block).cut == 0
+    for offsets in (None, [], [0], [cut - 1], [n], [cut, cut]):
+        assert _checkpoint_plan(m, SimpleNamespace(offsets=offsets, query_lens=[n]), block) is None
+    m.mamba_prefill_checkpoints = {0: (cut, 0)}
+    assert _checkpoint_plan(m, checkpoint, block) is None
+    m.mamba_prefill_checkpoints = {0: (cut, 2)}
+    assert _checkpoint_plan(m, checkpoint, block) == plan
+    m.seq_lens_cpu_upper_bound += 64
+    assert _checkpoint_plan(m, checkpoint, block) is None
+    m.num_reqs = 2
+    assert _checkpoint_plan(m, None, block) is None
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("tail", [1, 63, 64])
+def test_fused_checkpoint_matches_cache_resume(dtype, tail):
+    n = 128 + tail
+    checkpoint = SimpleNamespace(offsets=[128])
+    chunk_meta = SimpleNamespace(checkpoint_plan=SimpleNamespace(cut=128))
+    metadata = SimpleNamespace(
+        checkpoint=checkpoint,
+        prefill_query_start_loc=torch.tensor([0, n]),
+        non_spec_prefill_metadata=SimpleNamespace(chunk=chunk_meta),
+    )
+    cache = torch.zeros(3, 2, 4, 4, dtype=dtype)
+    initial = torch.zeros_like(cache[:1])
+    conv = torch.zeros(3, 3, 24)
+    raw = torch.randn(n, 24)
+    layer = SimpleNamespace(kv_cache=(conv, cache), _checkpoint_exporter=Mock())
+    q = torch.randn(1, 2, n, 4).transpose(1, 2)
+    gate = torch.randn(1, n, 2)
+    calls = []
+
+    def kernel(q, k, v, g, beta, initial_state, scale, **kwargs):
+        length = q.shape[1]
+        assert g.shape[1] == beta.shape[1] == length
+        assert q.transpose(1, 2).is_contiguous()
+        meta = kwargs["prebuilt_meta"]
+        assert meta.cu_seqlens_host == (0, length)
+        indices = meta.chunk_indices_chunk64_host
+        assert indices[1::2] == tuple(range((length + 63) // 64))
+        assert not any(indices[::2])
+        calls.append((length, initial_state))
+        return v + initial_state.float().mean(), initial_state.float() + 1.003
+
+    output, final = gdn_checkpoint.run_fused_checkpoint_prefill(
+        layer, metadata, raw, (q, q, q, gate, gate), initial, kernel
+    )
+    assert [length for length, _ in calls] == [128, tail]
+    layer._checkpoint_exporter.export.assert_called_once()
+    args, kwargs = layer._checkpoint_exporter.export.call_args
+    assert args[0] is checkpoint and kwargs["raw_qkv"] is raw
+    assert kwargs["conv_state"].stride() == conv.transpose(1, 2).stride()
+    assert kwargs["recurrent_state"] is cache
+    assert calls[1][1] is kwargs["recurrent_checkpoint"]
+    expected = (initial.float() + 1.003).to(dtype)
+    torch.testing.assert_close(calls[1][1], expected, atol=0, rtol=0)
+    torch.testing.assert_close(output[:, :128], q[:, :128])
+    torch.testing.assert_close(output[:, 128:], q[:, 128:] + expected.float().mean())
+    torch.testing.assert_close(final, expected.float() + 1.003)

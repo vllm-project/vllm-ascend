@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""GDN checkpoint export from FP32 chunk-start recurrent states."""
+"""GDN recurrent-state and convolution-history export at prefill boundaries."""
+
+from dataclasses import dataclass
+from functools import lru_cache
 
 import torch
 from vllm.logger import logger
@@ -100,3 +103,57 @@ def run_gdn_checkpoint_prefill(layer, metadata, raw_qkv, q, k, v, g, beta, initi
             cu_seqlens=cu_seqlens,
         )
     return output, final_state.transpose(-1, -2).contiguous()
+
+
+@dataclass(frozen=True)
+class _FusedSegment:
+    cu_seqlens_host: tuple[int, int]
+    chunk_indices_chunk64_host: tuple[int, ...]
+    keep_meta: None = None
+
+
+@lru_cache(maxsize=64)
+def _fused_segment(length: int) -> _FusedSegment:
+    # Each native call sees one sequence starting at zero.
+    alignment = GDN_CHECKPOINT_ALIGNMENT
+    indices = tuple(x for i in range((length + alignment - 1) // alignment) for x in (0, i))
+    return _FusedSegment((0, length), indices)
+
+
+def run_fused_checkpoint_prefill(layer, metadata, raw_qkv, inputs, initial_state, fla):
+    """Run the same native recurrence on both sides of the cache boundary."""
+    cut = metadata.non_spec_prefill_metadata.chunk.checkpoint_plan.cut
+    starts = metadata.prefill_query_start_loc
+    scale = inputs[1].shape[-1] ** -0.5
+    # Preserve the baseline's BNSD kernel selection across token slices.
+    head_first = all(t.transpose(1, 2).is_contiguous() for t in inputs[:3])
+
+    def run(start, end, state):
+        q, k, v, g, beta = (x[:, start:end] for x in inputs)
+        if head_first:
+            q, k, v = (x.transpose(1, 2).contiguous().transpose(1, 2) for x in (q, k, v))
+        return fla(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            initial_state=state,
+            scale=scale,
+            prebuilt_meta=_fused_segment(end - start),
+        )
+
+    prefix, state = run(0, cut, initial_state)
+    # The suffix and a later cache hit must start from exactly the same
+    # cache-precision [request, head, value, key] state.
+    state = state.to(layer.kv_cache[1].dtype).contiguous()
+    layer._checkpoint_exporter.export(
+        metadata.checkpoint,
+        raw_qkv=raw_qkv,
+        conv_state=layer.kv_cache[0].transpose(-1, -2),
+        recurrent_checkpoint=state,
+        recurrent_state=layer.kv_cache[1],
+        cu_seqlens=starts,
+    )
+    suffix, final = run(cut, inputs[0].shape[1], state)
+    return torch.cat((prefix, suffix), dim=1), final
