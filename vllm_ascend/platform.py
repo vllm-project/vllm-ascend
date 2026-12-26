@@ -1723,8 +1723,7 @@ def _setup_compile_backend(
             raise AssertionError(
                 "Compilation mode should be CompilationMode.VLLM_COMPILE "
                 "when cudagraph_mode piecewise cudagraphs is used, "
-                "cudagraph_mode=%s",
-                graph_mode,
+                f"cudagraph_mode={graph_mode}."
             )
         compilation_config.set_splitting_ops_for_v1(
             all2all_backend=vllm_config.parallel_config.all2all_backend,
