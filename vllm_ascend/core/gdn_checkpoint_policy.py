@@ -29,7 +29,7 @@ def is_gdn_checkpoint_eligible(vllm_config: VllmConfig) -> bool:
     # Limit PD to the non-pooled pull producer. Its prefix lookup and final
     # state transfer share the same truncated prompt endpoint.
     extra_config = transfer.kv_connector_extra_config or {}
-    if (
+    return not (
         transfer.kv_connector != "MooncakeConnectorV2"
         or transfer.kv_role != "kv_producer"
         or not {"prefill", "decode"} <= set(extra_config)
@@ -41,10 +41,7 @@ def is_gdn_checkpoint_eligible(vllm_config: VllmConfig) -> bool:
         or getattr(vllm_config.parallel_config, "prefill_context_parallel_size", 1) != 1
         or getattr(vllm_config.parallel_config, "decode_context_parallel_size", 1) != 1
         or getattr(vllm_config.parallel_config, "use_ubatching", False)
-    ):
-        return False
-
-    return True
+    )
 
 
 def get_gdn_scheduler_cls(vllm_config: VllmConfig) -> str | None:
