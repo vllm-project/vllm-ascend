@@ -981,8 +981,6 @@ def _decode_capacity_config():
         (2, "use_layerwise", True),
         (2, "enable_lookup", "false"),
         (2, "store_tp_size", 1),
-        (2, "consumer_is_to_put", False),
-        (2, "consumer_is_to_load", False),
         (2, "store_tp_size", None),
     ],
 )

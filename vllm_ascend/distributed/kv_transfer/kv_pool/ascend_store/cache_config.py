@@ -49,12 +49,8 @@ def validate_hisparse_decode_store(config: VllmConfig) -> None:
     if (
         str(store.get("backend", "mooncake")).lower() not in ("memcache", "mooncake")
         or store.get("use_layerwise", False) is not False
-        or "consumer_is_to_put" in store
-        or "consumer_is_to_load" in store
     ):
-        raise ValueError(
-            "HiSparse Decode requires backend=memcache or mooncake, use_layerwise=false without legacy options"
-        )
+        raise ValueError("HiSparse Decode requires backend=memcache or mooncake, use_layerwise=false")
 
 
 class PoolCachePolicy:
