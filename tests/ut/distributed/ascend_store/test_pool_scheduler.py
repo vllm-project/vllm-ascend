@@ -2246,6 +2246,7 @@ def test_abort_after_deferred_load_is_released_before_worker_dispatch(_):
     core.finished_recving_kv_req_ids = set()
     core.failed_recving_kv_req_ids = set()
     core._aborted_kv_loads = set()
+    core._req_transfer_generation = {}
     core._kv_transfer_req_ids = set()
     core.aux_output_connector = core.ec_connector = None
     core._inflight_prefills = set()
@@ -2278,7 +2279,7 @@ def test_abort_after_deferred_load_is_released_before_worker_dispatch(_):
 
     worker = KVPoolWorker.__new__(KVPoolWorker)
     worker.kv_recv_thread = MagicMock(spec=KVCacheStoreRecvingThread)
-    worker.kv_recv_thread.get_and_clear_receive_results.return_value = (set(), set())
+    worker.kv_recv_thread.get_and_clear_receive_results_with_generations.return_value = (set(), set(), {})
     worker.kv_send_thread = None
     worker.load_async = True
     worker.use_layerwise = False
@@ -2290,7 +2291,15 @@ def test_abort_after_deferred_load_is_released_before_worker_dispatch(_):
         worker.start_load_kv(meta)
         _, finished = worker.get_finished(set(), meta)
         worker_output = KVConnectorOutput(finished_recving=finished, failed_recving=worker.get_failed_requests())
-        completed = aggregator.aggregate([SimpleNamespace(kv_connector_output=worker_output)]).kv_connector_output
+        # The contract-present aggregator counts distinct rank voters, so the
+        # reporting rank's output must sit at its own index across the two
+        # polls; the legacy aggregator counts notifications and completes on
+        # the same two polls.
+        outputs = [
+            SimpleNamespace(kv_connector_output=worker_output if output_rank == rank else KVConnectorOutput())
+            for output_rank in range(2)
+        ]
+        completed = aggregator.aggregate(outputs).kv_connector_output
         core._update_from_kv_xfer_finished(completed)
         if rank == 0:
             assert "req" in core.requests
@@ -3757,6 +3766,7 @@ def test_hybrid_lookup_loads_only_reachable_prefixes(
         if hit:
             worker = KVPoolWorker.__new__(KVPoolWorker)
             worker.group_uses_align_state = [False, family == "mamba"]
+            worker.evidence_buffer = None
             worker.kv_recv_thread = MagicMock()
             worker.load_async = True
             worker.cache_transfer_granularity = 16

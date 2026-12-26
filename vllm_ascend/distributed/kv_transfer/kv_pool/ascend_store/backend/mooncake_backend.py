@@ -304,6 +304,58 @@ def _inject_store_qos(extra_config: dict[str, Any] | None) -> None:
     )
 
 
+# Mooncake ErrorCode values (mooncake-store/include/types.h at the pinned
+# 0.3.14.post1 source). A GET result carries one integer per key: a
+# non-negative value means the key's transfer completed; a negative value is
+# the ErrorCode of the failure.
+#
+# The pinned client has no per-attempt handle, cancel, join or status API:
+# ``batch_get_into_multi_buffers`` is a blocking call that returns only the
+# per-key result codes (mooncake-integration/store/store_py.cpp:3452,
+# mooncake-store/src/real_client.cpp:8684). The only safe discriminator is the
+# result code itself, never the elapsed time.
+#
+# These codes are returned by the pinned client before a native transfer for
+# that key is submitted: BatchQuery, replica selection or input validation
+# (real_client.cpp:8746 batch_get_into_multi_buffers_internal and
+# client_service.cpp:1781 Client::BatchGet). No writer exists for such a key.
+MOONCAKE_NEVER_SUBMITTED_ERROR_CODES = frozenset({-600, -702, -704, -710})
+# These are reported only after the batch transfer completed and future.get()
+# returned OK (CHECKSUM_MISMATCH) or after a completed transfer/read whose
+# master lease had expired (LEASE_EXPIRED): the writer stopped.
+MOONCAKE_TERMINAL_FAILURE_ERROR_CODES = frozenset({-707, -801})
+
+
+def writer_state_unknown(result: list[int] | None) -> bool:
+    """Whether a failed GET may still have a native writer running.
+
+    A non-negative code proves that key's transfer completed. A
+    pre-submission error code proves that key was never submitted. A
+    terminal-failure code is reported after the transfer completed. Any
+    other failure -- notably TRANSFER_FAIL (-800), including the 60 s batch
+    wait timeout (transfer_task.cpp:957) -- may still have a native writer,
+    whatever the duration of the call: the pinned Ascend direct transport has
+    no cancel/join API and can return from a timed-out attempt while the
+    native transfer is still running (transfer_executor_base.cpp:152-192,
+    sync_transfer_executor.cpp:75, kTransferRetryTimes = 2). Treat it as
+    unknown so the caller keeps the destination blocks out of the allocator
+    (permanent quarantine on a contract-present Core, fail closed on a legacy
+    pin). ``None`` means the binding raised, so any submitted transfer's
+    state is unknown. A batch is unknown if any of its keys is unknown.
+    """
+    if result is None:
+        return True
+    for code in result:
+        if code >= 0:
+            continue
+        if code in MOONCAKE_NEVER_SUBMITTED_ERROR_CODES:
+            continue
+        if code in MOONCAKE_TERMINAL_FAILURE_ERROR_CODES:
+            continue
+        return True
+    return False
+
+
 class MooncakeBackend(Backend):
     layerwise_data_plane: str | None = "block_key"
     LAYERWISE_SEND_FENCE_BACKLOG = 8
@@ -875,6 +927,18 @@ class MooncakeBackend(Backend):
         *,
         memory_location: MemoryLocation | None = None,
     ):
+        return self.get_with_writer_state(keys, addrs, sizes, memory_location=memory_location)[0]
+
+    def get_with_writer_state(
+        self,
+        keys: list[str],
+        addrs: list[list[int]],
+        sizes: list[list[int]],
+        *,
+        memory_location: MemoryLocation | None = None,
+    ) -> tuple[list[int] | None, bool]:
+        """`get()`, plus whether the result may come with a native writer
+        still running (`writer_state_unknown`)."""
         if self._lazy_init and not self._store_initialized:
             logger.error(
                 "Failed to get %d keys out of %d. Store is not initialized; "
@@ -883,7 +947,8 @@ class MooncakeBackend(Backend):
                 len(keys),
             )
             logger.debug("Failed to get key details. keys=%s", keys)
-            return
+            # Nothing was submitted: no writer can exist.
+            return None, False
         assert self.store is not None
         logger.debug(
             "MooncakeBackend.get enter keys=%d sample_keys=%s",
@@ -908,7 +973,7 @@ class MooncakeBackend(Backend):
             for i, value in enumerate(res_list):
                 if value > 0:
                     res_list[i] = 0
-            return res_list
+            return res_list, writer_state_unknown(res_list)
         except Exception as e:
             logger.error(
                 "Failed to get %d keys out of %d. type=%s, error=%s. Check store state and network.",
@@ -918,7 +983,8 @@ class MooncakeBackend(Backend):
                 e,
             )
             logger.debug("Failed to get key details. keys=%s", keys)
-            return None
+            # The binding raised: the state of any submitted transfer is unknown.
+            return None, True
 
 
 @dataclass

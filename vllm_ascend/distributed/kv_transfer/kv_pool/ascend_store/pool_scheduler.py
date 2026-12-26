@@ -18,6 +18,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
+from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     resolve_backend,
 )
@@ -27,7 +28,12 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config impor
     infer_tp_mismatch_info,
     uses_hybrid_kv_cache,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.contract import (
+    load_attestations_field_available,
+    terminal_identity_contract_available,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.evidence import contract_available, evidence_enabled
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import has_hisparse_cache_layout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import InFlightSaveBlockTracker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import LookupKeyClient
@@ -138,6 +144,42 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
         )
         self.tp_mismatch = tp_mismatch_info.enabled
         self.shared_pool_enabled = "store_tp_size" in extra_config
+        self.use_kvpp = KVPPConfig.from_vllm_config(vllm_config).size > 1
+        # The terminal receive attempt-identity contract is independent of the
+        # repair policy: when the Core echoes finished_recving_generations the
+        # connector opts in and must carry every attempt's identity, including
+        # the legacy fail/recompute loads. On pins without the contract this
+        # stays False and no identity is captured.
+        self._terminal_identity_enabled = terminal_identity_contract_available()
+
+        # Hole-repair evidence contract (kv_load_failure_policy="repair"):
+        # the scheduler-side half only captures the transfer identity the
+        # v1 scheduler assigns at admission and echoes it on the request's
+        # load spec. The worker decides evidence production. Under every
+        # other policy (including the default "fail") this stays fully
+        # inert: no state is kept and the flat failure channels behave
+        # exactly as before.
+        self._evidence_enabled = evidence_enabled(
+            getattr(vllm_config.kv_transfer_config, "kv_load_failure_policy", None),
+            contract_importable=contract_available(),
+            num_prefix_cacheable_groups=len(self.cacheable_group_ids),
+            num_kv_cache_groups=len(self.kv_cache_group_ids),
+            use_hybrid=self.use_hybrid,
+            use_layerwise=use_layerwise,
+            tp_mismatch=self.tp_mismatch,
+            use_kvpp=self.use_kvpp,
+            dcp_size=self.dcp_size,
+            pcp_size=self.pcp_size,
+            pp_size=vllm_config.parallel_config.pipeline_parallel_size,
+            group_uses_align_state=bool(self.num_mamba_speculative_blocks_by_group),
+        )
+        # request_id -> the transfer identity of its latest scheduled
+        # external load attempt. Consumed once, when the attempt's request
+        # metadata is built; a request rescheduled later (preempted and
+        # resumed, a fresh admission) receives a NEW identity from the v1
+        # scheduler's note_transfer_attempt, so a late metadata build can
+        # never attach a consumed attempt's identity to a newer one.
+        self._transfer_generations: dict[str, int] = {}
 
         if backend_class is None:
             raise ValueError(f"Unsupported KV pool backend: {self.backend_name}")
@@ -206,6 +248,39 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
 
     def _floor_to_cache_transfer_granularity(self, token_len: int) -> int:
         return token_len // self.cache_transfer_granularity * self.cache_transfer_granularity
+
+    def note_transfer_attempt(self, request: "Request", transfer_generation: int) -> None:
+        """Record the identity the v1 scheduler assigned to a newly admitted
+        external load attempt.
+
+        Stored whenever the terminal-identity contract is present (the
+        connector opts in and must echo the generation for every attempt,
+        whatever the failure policy) or the hole-repair evidence path is
+        active. On a Core without the contract the scheduler never calls
+        this hook, so the request metadata is built exactly as before.
+        """
+        if self._terminal_identity_enabled or self._evidence_enabled:
+            self._transfer_generations[request.request_id] = transfer_generation
+
+    def _attach_transfer_generation(self, req_id: str, load_spec: LoadSpec | None) -> None:
+        """Echo the attempt's captured identity onto its load spec.
+
+        Consumed exactly once per attempt: the identity is popped when the
+        request metadata carrying the load is built. A later attempt for
+        the same request carries a fresh identity from its own
+        note_transfer_attempt, so a stale metadata build cannot attach an
+        old attempt's identity to a new one.
+        """
+        if load_spec is None or not (self._terminal_identity_enabled or self._evidence_enabled):
+            return
+        load_spec.transfer_generation = self._transfer_generations.pop(req_id, None)
+
+    def _discard_transfer_generation(self, req_id: str) -> int | None:
+        """Drop a captured attempt identity that will never build metadata."""
+        generations = getattr(self, "_transfer_generations", None)
+        if generations is None:
+            return None
+        return generations.pop(req_id, None)
 
     @property
     def _requires_aligned_state(self) -> bool:
@@ -433,6 +508,7 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
             last_chunk_tokens_num = request_tracker.prefill_end_tokens or len(prompt_token_ids)
         else:
             last_chunk_tokens_num = self._get_last_chunk_tokens_num(prompt_token_ids)
+        self._attach_transfer_generation(request_tracker.req_id, load_spec)
         meta = ReqMeta.from_request_tracker(
             request_tracker,
             self.cache_transfer_granularity,
@@ -612,6 +688,7 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
         load_spec = self.load_specs.pop(request_id, None)
         if not load_spec:
             return None
+        self._attach_transfer_generation(request_id, load_spec)
         num_tokens_to_compute = load_spec.kvpool_cached_tokens
         if (
             not self._uses_bounded_lookup
@@ -659,18 +736,30 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
         force_skip_save = self.kv_role == "kv_consumer"
 
         cancelled_load_req_ids = set()
+        cancelled_load_generations: dict[str, int] = {}
         for finished_req_id in scheduler_output.finished_req_ids:
             load_spec = self.load_specs.pop(finished_req_id, None)
             if load_spec is not None and load_spec.can_load and finished_req_id in self._async_loading_req_ids:
                 # Core is waiting for receive completion once it hands us the
                 # destination pages. A spec still present here was never sent.
                 cancelled_load_req_ids.add(finished_req_id)
+                generation = self._discard_transfer_generation(finished_req_id)
+                if generation is not None:
+                    cancelled_load_generations[finished_req_id] = generation
+            # A finished request never builds its load metadata again: drop
+            # any captured attempt identity so an aborted admission cannot
+            # accumulate state or leak into a later request reusing the ID.
+            self._discard_transfer_generation(finished_req_id)
             self._request_trackers.pop(finished_req_id, None)
             self._unfinished_requests.pop(finished_req_id, None)
             self._preempted_req_ids.discard(finished_req_id)
 
         for req_id in scheduler_output.preempted_req_ids:
             self._preempted_req_ids.add(req_id)
+            # A preempted request's captured identity belongs to the attempt
+            # that was superseded: the next external load admission receives a
+            # new generation from note_transfer_attempt.
+            self._discard_transfer_generation(req_id)
             self._request_trackers.pop(req_id, None)
             # Preserve new allocations, including loads not yet scheduled for compute.
             if req_id not in self._newly_allocated_req_ids:
@@ -682,6 +771,7 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
             scheduler_output.preempted_req_ids,
             self._async_loading_req_ids.copy(),
             cancelled_load_req_ids=cancelled_load_req_ids,
+            cancelled_load_generations=cancelled_load_generations,
         )
 
         writeback_starts = writeback_starts or {}
@@ -911,6 +1001,19 @@ class KVPoolScheduler(BaseKVPoolScheduler):
                 request_and_blocks = self._unfinished_requests.get(request_id)
                 if request_and_blocks is not None and not request_and_blocks[0].is_finished():
                     self._failed_external_load_req_ids.add(request_id)
+        # A non-terminal attestation is a liveness statement of a receive that
+        # failed with an unknown transport writer state: no finished record
+        # will follow for it. The channel only exists on a Core that ships the
+        # recovery evidence contract; on the supported pins the legacy flat
+        # channels own every outcome.
+        attestations = (
+            getattr(connector_output, "load_attestations", None) if load_attestations_field_available() else None
+        )
+        uncertain = {attestation.request_id for attestation in attestations or () if not attestation.terminal}
+        if uncertain:
+            # Stop naming them as loading and never offer the hit again.
+            self._async_loading_req_ids.difference_update(uncertain)
+            self._failed_external_load_req_ids.update(uncertain)
         super().update_connector_output(connector_output)
         meta = connector_output.kv_connector_worker_meta
         if isinstance(meta, AscendStoreKVConnectorWorkerMetadata) and self._block_pool is not None:

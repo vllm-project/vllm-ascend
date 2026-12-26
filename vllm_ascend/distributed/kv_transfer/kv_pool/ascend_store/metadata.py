@@ -131,6 +131,15 @@ class LoadSpec:
     layerwise_previous_step: bool = False
     # Append protocol extensions to preserve legacy positional construction.
     tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
+    # First block stored under request-scoped keys, including unhashed full blocks.
+    layerwise_snapshot_start_block: int | None = None
+    # The identity of this external load attempt, assigned by the v1 scheduler
+    # at admission (the hole-repair policy's transfer-identity contract) and
+    # captured once here when the request metadata is built. None marks an
+    # attempt scheduled without the identity contract (every policy other
+    # than "repair"): the worker's evidence path stays disabled and the flat
+    # failure channels own the outcome, exactly as before.
+    transfer_generation: int | None = None
 
     @property
     def pool_hit_tokens(self) -> int:
@@ -428,11 +437,17 @@ class AscendConnectorMetadata(KVConnectorMetadata):
         loading_req_ids: set[str] | None = None,
         *,
         cancelled_load_req_ids: set[str] | None = None,
+        cancelled_load_generations: dict[str, int] | None = None,
     ):
         self.requests: list[ReqMeta] = []
         self.preempted_req_ids = preempted_req_ids
         self.loading_req_ids = loading_req_ids or set()
         self.cancelled_load_req_ids = cancelled_load_req_ids if cancelled_load_req_ids is not None else set()
+        # The transfer-attempt identity of each cancelled load the worker must
+        # acknowledge (the scheduler role consumed the attempt's identity when
+        # it admitted the load). Additive: empty on cores without the
+        # terminal-identity contract.
+        self.cancelled_load_generations = cancelled_load_generations if cancelled_load_generations is not None else {}
         self.scheduler_gva_read_lease: SchedulerGvaReadLease | None = None
         self.snapshot_batch_id: str | None = None
 

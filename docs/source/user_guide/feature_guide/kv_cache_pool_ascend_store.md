@@ -82,6 +82,64 @@ pass `--prefix-cache-retention-interval None`; omitting the argument selects `0`
 To migrate an intended interval of `4096`, pass `--prefix-cache-retention-interval 4096`
 on the same instances that previously exported the environment variable.
 
+### KV Load Failure Repair (kv_load_failure_policy="repair")
+
+When an external KV load fails, vLLM can handle the failure with `kv_load_failure_policy`:
+`fail` (default) fails the request, `recompute` reschedules it to recompute the affected
+blocks, and `repair` (the upstream vLLM v1 policy) asks the scheduler to repair only the
+failed block range in a dedicated repair step instead of discarding or fully recomputing
+the request. AscendStore produces the structured failure reports and per-rank terminal
+transfer attestations this policy consumes, from the actual blockwise store GET outcomes
+of each load attempt (sync and async).
+
+**Requirements and supported scope**
+
+| Requirement | Detail |
+| :--- | :--- |
+| Policy | `kv_load_failure_policy="repair"` in the KV transfer configuration. |
+| vLLM build | The vLLM v1 structured load-evidence contract (`KVLoadFailureReport` / `KVLoadAttestation`, `get_load_failure_reports` / `get_load_attestations`, `note_transfer_attempt`) must be present. The default `fail`/`recompute` policies keep working against vLLM builds without it; an explicitly configured `repair` policy without the contract fails closed at startup instead of silently degrading. |
+| Layout | Token-major layouts only: `VLLM_KV_CACHE_LAYOUT=LBNHC` (or its legacy alias `NHD`). Head-major `HND`/`LBHNC` and `BLHNC` are refused at engine start by the companion repair-layout capability gate (#22650); `BLHNC` is a validation restriction because its storage family depends on the attention backend, not a demonstrated repair failure. |
+| Graph mode | `NONE` (eager) or `FULL` only. Other graph modes are refused at startup by the companion gate. |
+| Backend | Blockwise transfer only: `use_layerwise` is not supported with `repair`. |
+| Speculative decoding | EAGLE/MTP speculative decoding is not supported with `repair`. |
+| Parallelism | Single full-attention KV cache group, TP-only (PP/DP/CP/DCP/PCP = 1), no hybrid/align-state group. |
+| Runtime guard | The companion repair-policy capability gate (#22650) is an independent runtime prerequisite: it validates the layout, graph mode, and Core repair executor/view-binding contract. This evidence layer does not duplicate or bypass it. |
+
+**Evidence produced per load attempt**
+
+The connector reports, per load attempt and per TP rank, the actual blockwise GET outcomes
+in the scheduler's `(block, layer)` cell unit: the expected block set is the attempt's
+transfer promise (including a tail block the enumeration could not attempt), a failed key
+poisons its whole block across every layer, and a healthy attempt emits a terminal
+attestation. A missing failure report is never treated as proof of health: a rank with
+unaccounted expected objects, an interrupted attempt, or a failure geometry the single-region
+contract cannot represent fails the delivery closed to the recompute fallback. The transfer
+generation assigned by the scheduler at admission is captured once when the attempt starts
+and echoed unchanged, so a delayed or duplicate old attempt cannot authorize or dissolve a
+newer attempt.
+
+**Content verification per backend (`evidence_certification`)**
+
+The repair policy never reuses unverified external KV. What a store can honestly verify
+about loaded content depends on the backend, and the connector reports it as the
+certification level:
+
+| Backend | Certification | Consequence under `repair` |
+| :--- | :--- | :--- |
+| Mooncake (default) | `content` by default - the store object keys are content-addressed and its object model guarantees atomic whole-object writes, so a successful read returns the bytes bound to that key. | Repair benefits are available: the healthy prefix before the failure is kept and only the failed range is repaired. |
+| Memcache / Yuanrong | Forced to `none` - the pool storage keys address tokens and model identity but not the full content determinants (dtype, quantization), and neither backend documents a binding the connector could verify against, so the connector cannot claim content verification. | Behaves as a safe recompute fallback: a failed load is rescheduled to recompute, with no repair benefit. The policy is still safe to configure. |
+
+`evidence_certification` is a `kv_connector_extra_config` key (not an engine argument).
+`content` (default for Mooncake) or `none` are accepted; `sha256` is rejected. On
+Mooncake, deployments that do not trust the store key-to-data binding can set
+`evidence_certification="none"`, which also selects the safe recompute fallback.
+Payload-digest verification is not implemented on any backend today.
+
+**Operational consequence**: choose `kv_load_failure_policy="repair"` together with a
+content-certifiable backend (Mooncake under the store-trust assumption) and the companion
+layout/graph capability gate. On backends certified `none`, the policy degenerates to the
+recompute fallback - requests always recover safely, but no repair saving is realized.
+
 ## Scenario 1: Mooncake Backend
 
 With whole-block Mooncake pooling (`use_layerwise: false`), MTP can reuse HBM blocks whose cache hashes include the draft model's lookahead tokens. The pool can restore the remaining prefix on an HBM miss. In PD deployments, use matching hash and drafter settings on both sides. Existing pool entries written with legacy MTP hashes miss and are repopulated as requests run.

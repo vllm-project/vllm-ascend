@@ -40,6 +40,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_b
     validate_standalone_memcache_worker_config,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import is_capacity_only
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.contract import (
+    terminal_identity_contract_available,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import DSparkPrefixKeys
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import has_hisparse_cache_layout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
@@ -177,6 +180,20 @@ class AscendStoreKVEvents(KVConnectorKVEvents):
 
 class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
     shared_pool_enabled = False
+
+    @property
+    def supports_attempt_terminal_identity(self) -> bool:
+        """Echo the scheduler-assigned attempt generation on terminal receives.
+
+        Only when the running Core actually declares the terminal-identity
+        contract: the scheduler binds the generation at dispatch
+        (note_transfer_attempt), the worker captures it from the attempt's
+        LoadSpec and reports it atomically with the finished receive, and the
+        connector forwards finished_recving_generations from the exact
+        retired operation. Legacy Core pins never see this opt-in and keep
+        their ID-only behavior.
+        """
+        return terminal_identity_contract_available()
 
     @classmethod
     def supports_lookahead_block_hashes(cls, kv_transfer_config: KVTransferConfig) -> bool:
@@ -369,6 +386,17 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
     def update_state_after_alloc(self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.update_state_after_alloc(request, blocks, num_external_tokens)
+
+    def note_transfer_attempt(self, request: "Request", transfer_generation: int) -> None:
+        """Forward the v1 scheduler's transfer identity to the pool scheduler.
+
+        No-op unless the hole-repair evidence path is active: under the
+        fail/recompute policies (and every layout the gate refuses) the
+        base class default applies and the connector behaves exactly as
+        before.
+        """
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.note_transfer_attempt(request, transfer_generation)
 
     def build_connector_meta(
         self,
@@ -637,9 +665,16 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         done_sending, done_recving = self.get_finished(finished_req_ids)
         assert self.connector_worker is not None
         failed = self.connector_worker.get_failed_requests()
-        return KVConnectorTransferResults(
+        results = KVConnectorTransferResults(
             finished_sending=done_sending, finished_recving=done_recving, failed_recving=failed
         )
+        if terminal_identity_contract_available():
+            # The generation captured when each attempt started, drained
+            # atomically with the finished set; absent on pins without the
+            # additive field (the constructor above already bound the legacy
+            # positional fields unchanged).
+            results.finished_recving_generations = self.connector_worker.get_last_recv_generations()
+        return results
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         """Drain load failures and report block IDs the scheduler can handle."""
@@ -654,6 +689,26 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             )
             return set()
         return invalid_blocks
+
+    def get_load_failure_reports(self) -> list:
+        """Structured KV load-failure reports of the hole-repair policy.
+
+        Empty unless the evidence path is active: an inactive worker has no
+        evidence buffer and the flat channels own load failures, exactly
+        as before (#9701).
+        """
+        assert self.connector_worker is not None
+        return self.connector_worker.get_load_failure_reports()
+
+    def get_load_attestations(self) -> list:
+        """Positive per-rank terminal attestations of completed load attempts.
+
+        One terminal attestation per rank per completed load attempt
+        (healthy attempts included). Empty unless the evidence path is
+        active.
+        """
+        assert self.connector_worker is not None
+        return self.connector_worker.get_load_attestations()
 
     def get_kv_connector_kv_cache_events(self) -> AscendStoreKVEvents | None:
         """Return this poll's events, including an empty batch.

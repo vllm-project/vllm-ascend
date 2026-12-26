@@ -2164,6 +2164,8 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
         scheduler.requests = {"r1": request}
         hisparse.connector_scheduler.requests = {"r1": request}
         scheduler._aborted_kv_loads = set()
+        scheduler._req_transfer_generation = {}
+        scheduler._aborted_kv_load_generations = {}
         scheduler._kv_transfer_req_ids = set()
         scheduler.deferred_loads = {}
         scheduler.finished_recving_kv_req_ids = set()
