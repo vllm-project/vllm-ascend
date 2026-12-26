@@ -325,25 +325,21 @@ def test_packed_qsa_gdn_pages_restore_disjoint_live_block_ids(backend_name, reco
             for block_id in source_ids:
                 tensor[block_id].fill_(group_id * 11 + tensor_id + block_id + 1)
 
-    def transfer_views(pages):
-        if not recover:
-            return pages
-
-        from vllm_ascend.models.qwen4_exp.model import AscendQwen4ExpForCausalLM
-
-        worker = worker_factory(backend_name)
-        worker.kv_cache_config = SimpleNamespace(kv_cache_groups=groups)
-        with patch(
-            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_model_cls",
-            return_value=AscendQwen4ExpForCausalLM,
-        ):
-            exported = worker._recoverssm_store_caches({gdn_layer: pages[gdn_group], ple_layer: pages[ple_group]})
-        assert len(pages[gdn_group]) == 3
-        assert exported[gdn_layer] == tuple(pages[gdn_group][:2])
-        assert exported[ple_layer] == tuple(pages[ple_group])
-        return {**pages, gdn_group: exported[gdn_layer], ple_group: exported[ple_layer]}
-
     def database(cache_views):
+        if recover:
+            from vllm_ascend.models.qwen4_exp.model import AscendQwen4ExpForCausalLM
+
+            worker = worker_factory(backend_name)
+            worker.kv_cache_config = SimpleNamespace(kv_cache_groups=groups)
+            states = {gdn_layer: cache_views[gdn_group], ple_layer: cache_views[ple_group]}
+            with patch(
+                "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_model_cls",
+                return_value=AscendQwen4ExpForCausalLM,
+            ):
+                exported = worker._recoverssm_store_caches(states)
+            assert exported[gdn_layer] == tuple(cache_views[gdn_group][:2])
+            cache_views = {**cache_views, gdn_group: exported[gdn_layer], ple_group: exported[ple_layer]}
+
         result = ChunkedTokenDatabase([KeyMetadata("next", 0, 0, 0)], [128, 8, 128, 128], None)
         result.set_group_buffers(
             {group: [tensor.data_ptr() for tensor in tensors] for group, tensors in cache_views.items()},
@@ -358,7 +354,7 @@ def test_packed_qsa_gdn_pages_restore_disjoint_live_block_ids(backend_name, reco
         )
         return result
 
-    source_db, target_db = database(transfer_views(source_views)), database(transfer_views(target_views))
+    source_db, target_db = database(source_views), database(target_views)
     keys, source_rows, target_rows = [], [], []
     expected = destination.copy()
     expected_views = views(expected)

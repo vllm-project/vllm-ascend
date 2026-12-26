@@ -167,44 +167,40 @@ def test_qwen4_memcache_pd_delegates_pool_policy(role, architecture, model_type,
     config.model_config.hf_config = NS(architectures=[architecture])
     config.model_config.hf_text_config.model_type = model_type
     pd = {"kv_connector": pd_connector, "kv_role": role}
-    store = {"kv_connector": "AscendStoreConnector", "kv_role": role}
+    # AscendStore owns backend selection. Exercise both MemCache and a different backend.
+    backend = "memcache" if role == "kv_consumer" else "mooncake"
+    store = {"kv_connector": "AscendStoreConnector", "kv_role": role, "kv_connector_extra_config": {"backend": backend}}
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector", kv_role=role, kv_connector_extra_config={"connectors": [pd, store]}
+    )
+    validate = helpers["validate_qwen_gdn_recoverssm"]
+    validate(config)
 
-    def validate(*children):
-        config.kv_transfer_config = KVTransferConfig(
-            kv_connector="MultiConnector", kv_role=role, kv_connector_extra_config={"connectors": list(children)}
-        )
-        helpers["validate_qwen_gdn_recoverssm"](config)
+    if role == "kv_consumer":
+        # Qwen3.5 must still reject the same valid connector pair.
+        config.model_config = make_config().model_config
+        with pytest.raises(ValueError, match="requires MooncakeConnectorV2 or MooncakePullConnector"):
+            validate(config)
+        return
 
-    if role == "kv_producer":
-        # A model-level MemCache allowlist would incorrectly reject this backend.
-        validate(pd, {**store, "kv_connector_extra_config": {"backend": "mooncake"}})
-        with pytest.raises(ValueError, match=r"connectors\[1\]\.kv_role"):
-            validate(pd, {**store, "kv_role": "kv_consumer"})
-        with pytest.raises(ValueError, match="Mooncake P/D child connector"):
-            validate(store)
-        with pytest.raises(ValueError, match=r"connectors\[1\]\.kv_connector must be a string"):
-            validate(pd, {**store, "kv_connector": ["AscendStoreConnector"]})
-    else:
-        validate(pd, {**store, "kv_connector_extra_config": {"backend": "memcache"}})
-        with pytest.raises(ValueError, match="non-empty connectors list"):
-            validate()
-        for extra in (pd, store, {**store, "kv_connector": "MooncakeLayerwiseConnector"}):
-            with pytest.raises(ValueError, match="Unexpected or duplicate"):
-                validate(pd, store, extra)
+    for children, error in (
+        ([], "non-empty connectors list"),
+        ([store], "Mooncake P/D child connector"),
+        ([pd, {**store, "kv_role": "kv_consumer"}], r"connectors\[1\]\.kv_role"),
+        ([pd, {**store, "kv_connector": ["AscendStoreConnector"]}], r"connectors\[1\]\.kv_connector must be a string"),
+        ([pd, pd], "Unexpected or duplicate"),
+        ([pd, store, store], "Unexpected or duplicate"),
+        ([pd, {**store, "kv_connector": "MooncakeLayerwiseConnector"}], "Unexpected or duplicate"),
+    ):
+        config.kv_transfer_config.kv_connector_extra_config["connectors"] = children
+        with pytest.raises(ValueError, match=error):
+            validate(config)
 
 
 @pytest.mark.parametrize("connector", ["AscendStoreConnector", "MooncakeLayerwiseConnector", "MultiConnector", None])
 def test_pd_rejects_connectors_without_the_supported_state_transfer_contract(connector):
     config = make_config()
     config.kv_transfer_config = NS(kv_connector=connector, kv_role="kv_consumer")
-    if connector == "MultiConnector":
-        # Even a valid P/D pair is outside the supported scope for Qwen3.5.
-        config.kv_transfer_config.kv_connector_extra_config = {
-            "connectors": [
-                {"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer"},
-                {"kv_connector": "AscendStoreConnector", "kv_role": "kv_consumer"},
-            ]
-        }
     with pytest.raises(ValueError, match="requires MooncakeConnectorV2 or MooncakePullConnector"):
         helpers["validate_qwen_gdn_recoverssm"](config)
 
