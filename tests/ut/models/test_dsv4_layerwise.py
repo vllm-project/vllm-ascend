@@ -9,12 +9,12 @@ import numpy as np
 import pytest
 import torch
 from vllm.config import CUDAGraphMode, KVTransferConfig
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from tests.ut.kvpp_utils import make_layer_cache_configs
-from vllm_ascend.core.kv_cache_compat import get_group_layout, register_all_kvcache_specs
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import MooncakeMetadataThread
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeTransferMetadataGroups
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import LayerTransferBatch, LayerTransferRequest
@@ -71,62 +71,73 @@ def make_layout(model="flash", *, block_size=32, cache_format="a3", buffers=2, i
     main_dtype = torch.float8_e4m3fn if packed else torch.bfloat16
     large = block_size * (608 if packed else 1024)
     small = block_size * (132 if a5 else 130)
-    specs = {}
+    layer_configs: dict[str, KVCacheLayerConfig] = {}
     for layer, ratio in enumerate(ratios):
         prefix = f"model.layers.{layer}.self_attn"
         if ratio > 1:
             state_rows = block_size // (16 if ratio == 4 else (8 if a5 else 4))
-            specs[prefix + ".compressor.state_cache"] = AscendSlidingWindowMLASpec(
-                block_size=state_rows,
-                num_kv_heads=1,
-                head_size=2048 if ratio == 4 else 1024,
-                dtype=torch.float32,
-                sliding_window=8 if ratio == 4 else 128,
-                page_size_padded=large,
-            )
-            if ratio == 4:
-                specs[prefix + ".indexer.k_cache"] = AscendMLAAttentionSpec(
-                    block_size=block_size * ratio,
-                    tokens_per_state=ratio,
-                    num_kv_heads=1,
-                    head_size=128,
-                    dtype=torch.float8_e4m3fn if a5 else torch.int8,
-                    scale_dim=1,
-                    scale_dtype=torch.float32 if a5 else torch.float16,
-                    model_version="deepseek_v4",
-                )
-                specs[prefix + ".indexer.compressor.state_cache"] = AscendSlidingWindowMLASpec(
+            layer_configs[prefix + ".compressor.state_cache"] = SlidingWindowManager.layer_config(
+                AscendMLAAttentionSpec(
                     block_size=state_rows,
                     num_kv_heads=1,
-                    head_size=512,
+                    head_size=2048 if ratio == 4 else 1024,
                     dtype=torch.float32,
-                    sliding_window=8,
-                    page_size_padded=small,
+                    page_size_padded=large,
+                ),
+                sliding_window=8 if ratio == 4 else 128,
+            )
+            if ratio == 4:
+                layer_configs[prefix + ".indexer.k_cache"] = FullAttentionManager.layer_config(
+                    AscendMLAAttentionSpec(
+                        block_size=block_size * ratio,
+                        tokens_per_state=ratio,
+                        num_kv_heads=1,
+                        head_size=128,
+                        dtype=torch.float8_e4m3fn if a5 else torch.int8,
+                        scale_dim=1,
+                        scale_dtype=torch.float32 if a5 else torch.float16,
+                        model_version="deepseek_v4",
+                    )
                 )
-        specs[prefix + ".swa_cache"] = AscendSlidingWindowMLASpec(
-            block_size=block_size,
-            num_kv_heads=1,
-            head_size=main_dim,
-            dtype=main_dtype,
-            sliding_window=128,
-            model_version="deepseek_v4",
-        )
-        if ratio > 1:
-            specs[prefix + ".attn"] = AscendMLAAttentionSpec(
-                block_size=block_size * ratio,
-                tokens_per_state=ratio,
+                layer_configs[prefix + ".indexer.compressor.state_cache"] = SlidingWindowManager.layer_config(
+                    AscendMLAAttentionSpec(
+                        block_size=state_rows,
+                        num_kv_heads=1,
+                        head_size=512,
+                        dtype=torch.float32,
+                        page_size_padded=small,
+                    ),
+                    sliding_window=8,
+                )
+        layer_configs[prefix + ".swa_cache"] = SlidingWindowManager.layer_config(
+            AscendMLAAttentionSpec(
+                block_size=block_size,
                 num_kv_heads=1,
                 head_size=main_dim,
                 dtype=main_dtype,
                 model_version="deepseek_v4",
+            ),
+            sliding_window=128,
+        )
+        if ratio > 1:
+            layer_configs[prefix + ".attn"] = FullAttentionManager.layer_config(
+                AscendMLAAttentionSpec(
+                    block_size=block_size * ratio,
+                    tokens_per_state=ratio,
+                    num_kv_heads=1,
+                    head_size=main_dim,
+                    dtype=main_dtype,
+                    model_version="deepseek_v4",
+                )
             )
     if mtp:
         runtime.speculative_config = SimpleNamespace(method="mtp", num_speculative_tokens=1, use_eagle=lambda: True)
         runtime.num_hash_lookahead_tokens = 0
-        specs["mtp.layers.0.self_attn.swa_cache"] = replace(specs["model.layers.0.self_attn.swa_cache"], is_draft=True)
-    layer_configs = make_layer_cache_configs(specs)
+        layer_configs["mtp.layers.0.self_attn.swa_cache"] = replace(
+            layer_configs["model.layers.0.self_attn.swa_cache"], is_draft=True
+        )
     groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, layer_configs)
-    return runtime, groups, specs
+    return runtime, groups, layer_configs
 
 
 def make_worker_config(runtime, groups, num_blocks):
@@ -137,12 +148,7 @@ def make_worker_config(runtime, groups, num_blocks):
     return apply_layerwise_kv_cache_plan(native, runtime.kv_transfer_config, layout)
 
 
-@pytest.fixture(autouse=True)
-def register_specs():
-    register_all_kvcache_specs(None)
-
-
-def allocate_test_views(monkeypatch, runtime, config, specs):
+def allocate_test_views(monkeypatch, runtime, config, layer_configs):
     from vllm_ascend.attention.dsa_v1 import AscendDSABackend
     from vllm_ascend.worker.v2 import attn_utils
 
@@ -157,16 +163,16 @@ def allocate_test_views(monkeypatch, runtime, config, specs):
     # DSV4 attention, SWA, state and indexer backends inherit the same runtime
     # view method. Supply the layer registry and use the normal MRv2 entry.
     layer = SimpleNamespace(get_attn_backend=lambda: AscendDSABackend)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: dict.fromkeys(specs, layer))
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: dict.fromkeys(layer_configs, layer))
     monkeypatch.setattr(attn_utils, "get_shared_kv_cache_layers", lambda _: {})
-    kernel_block_sizes = [get_group_layout(group).block_size for group in config.kv_cache_groups]
+    kernel_block_sizes = [group.block_size for group in config.kv_cache_groups]
     caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, kernel_block_sizes)
     return caches, allocations
 
 
 @pytest.mark.parametrize("cache_format,model", [("a3", "flash"), ("a5_packed", "pro")])
 def test_real_allocator_and_typed_views_keep_block_ownership(cache_format, model, monkeypatch):
-    runtime, groups, specs = make_layout(model, cache_format=cache_format, independent=[0, 1, 4], mtp=True)
+    runtime, groups, layer_configs = make_layout(model, cache_format=cache_format, independent=[0, 1, 4], mtp=True)
     runtime.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.PIECEWISE)
     num_blocks = 2 * len(groups) + 1
     config = make_worker_config(runtime, groups, num_blocks=num_blocks)
@@ -175,11 +181,11 @@ def test_real_allocator_and_typed_views_keep_block_ownership(cache_format, model
     builder = AscendKVCacheConfigBuilder()
     cost = builder._get_pool_bytes_per_block(runtime, groups)
     assert 0 < cost < builder._get_native_pool_bytes_per_block(runtime, groups)
-    caches, allocations = allocate_test_views(monkeypatch, runtime, config, specs)
+    caches, allocations = allocate_test_views(monkeypatch, runtime, config, layer_configs)
     assert allocations == [num_blocks * cost]
     assert len({components[0].untyped_storage().data_ptr() for components in caches.values()}) == 1
     draft_group = next(
-        gid for gid, group in enumerate(groups) if any(specs[name].is_draft for name in group.layer_names)
+        gid for gid, group in enumerate(groups) if any(layer_configs[name].is_draft for name in group.layer_names)
     )
     for component in caches["mtp.layers.0.self_attn.swa_cache"]:
         component[draft_group + 1].fill_(64)
@@ -296,12 +302,11 @@ def make_capacity_inputs(monkeypatch, model):
 def test_core_converges_worker_budgets_using_the_reused_physical_cost(monkeypatch):
     from vllm.v1.core import kv_cache_planning
 
-    builder, runtime, groups, specs = make_capacity_inputs(monkeypatch, "flash")
+    builder, runtime, groups, layer_configs = make_capacity_inputs(monkeypatch, "flash")
     block_cost = builder._get_pool_bytes_per_block(runtime, groups)
     required = kv_cache_planning._max_memory_usage_bytes_from_groups(builder, runtime, groups)
     budget = required + block_cost  # Block zero is reserved even for a single request.
     assert budget < required // block_cost * builder._get_native_pool_bytes_per_block(runtime, groups)
-    layer_configs = make_layer_cache_configs(specs)
     budgets = [budget + 2 * block_cost, budget]
     if vllm_version_is("0.35.0"):
         with pytest.raises(ValueError, match="KV cache"):
@@ -329,10 +334,10 @@ def test_mtp_members_keep_hbm_and_enter_native_store_layers(request, monkeypatch
 
     from tests.ut.distributed.ascend_store import test_pool_worker
 
-    runtime, groups, specs = make_layout("flash", mtp=True)
+    runtime, groups, layer_configs = make_layout("flash", mtp=True)
     pool_extra = runtime.kv_transfer_config.kv_connector_extra_config
     config = make_worker_config(runtime, groups, 8)
-    draft = {name for name, spec in specs.items() if spec.is_draft}
+    draft = {name for name, lc in layer_configs.items() if lc.is_draft}
     assert draft
     layout = get_layerwise_reuse_layout(config)
     assert draft == layout.draft_entry_names
