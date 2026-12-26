@@ -206,6 +206,7 @@ class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecov
         self._megakdn_tracker = None
         from vllm_ascend.models.glm5next.megakdn import (
             WatermarkPendingTracker,
+            _resolve_config_checkpoint_dtype,
             can_use_megakdn_deferred_commit,
             clamp_watermark,
         )
@@ -214,7 +215,10 @@ class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecov
             from vllm_ascend.ascend_config import get_ascend_config
 
             num_spec = int(vllm_config.speculative_config.num_speculative_tokens)
-            safe_wm = clamp_watermark(num_spec, int(get_ascend_config().megakdn_commit_watermark))
+            ckpt_dt = _resolve_config_checkpoint_dtype(vllm_config)
+            safe_wm = clamp_watermark(
+                num_spec, int(get_ascend_config().megakdn_commit_watermark), checkpoint_dtype=ckpt_dt
+            )
             max_recs = max(
                 int(vllm_config.scheduler_config.max_num_seqs),
                 int(getattr(self, "spec_state_indices_tensor", torch.empty(0)).shape[0]),

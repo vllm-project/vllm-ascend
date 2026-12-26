@@ -536,8 +536,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 )
 
                 requested_wm = int(ascend_cfg.megakdn_commit_watermark)
+                ckpt_dt = self.get_state_dtype()[1]
                 if can_use_watermark_lazy_commit(vllm_config):
-                    safe_wm = clamp_watermark(self.num_spec, requested_wm)
+                    safe_wm = clamp_watermark(self.num_spec, requested_wm, checkpoint_dtype=ckpt_dt)
                     if safe_wm < requested_wm:
                         logger.warning_once(
                             "Clamping megakdn_commit_watermark from %d to safe ceiling %d for num_spec=%d.",
@@ -545,7 +546,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                             safe_wm,
                             self.num_spec,
                         )
-                    record_window = compute_watermark_record_window(self.num_spec, safe_wm)
+                    record_window = compute_watermark_record_window(
+                        self.num_spec, safe_wm, checkpoint_dtype=ckpt_dt
+                    )
                     self._kda_commit_watermark = safe_wm
                 else:
                     self._kda_commit_watermark = 1

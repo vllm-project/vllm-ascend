@@ -27,13 +27,66 @@ _EXPECTED_HEADS = 96
 _EXPECTED_HEAD_DIM = 128
 _MAX_BATCH = 80
 _MAX_CAPACITY = 640
+_MAX_CAPACITY_BF16 = 1360
 _MAX_STEP_WINDOW = 8
+_MAX_STEP_WINDOW_BF16 = 17
 _MAX_FOLD_LEN = 20
+_MAX_FOLD_LEN_BF16 = 32
 _MAX_RECORD_WINDOW = 24
+_MAX_RECORD_WINDOW_BF16 = 32
 _DEFAULT_COMMIT_WATERMARK = 15
 
 _COMM_CTX_LOCK = Lock()
 _SHARED_COMM_CTX: dict[tuple[int, int, int], Any] = {}
+
+
+def _is_bf16_ckpt_dtype(checkpoint_dtype: torch.dtype | str | None) -> bool:
+    return checkpoint_dtype in (torch.bfloat16, "bfloat16", "bf16")
+
+
+def _max_fold_len_for_dtype(checkpoint_dtype: torch.dtype | str | None = None) -> int:
+    return _MAX_FOLD_LEN_BF16 if _is_bf16_ckpt_dtype(checkpoint_dtype) else _MAX_FOLD_LEN
+
+
+def _max_record_window_for_dtype(checkpoint_dtype: torch.dtype | str | None = None) -> int:
+    return _MAX_RECORD_WINDOW_BF16 if _is_bf16_ckpt_dtype(checkpoint_dtype) else _MAX_RECORD_WINDOW
+
+
+def _max_step_window_for_dtype(checkpoint_dtype: torch.dtype | str | None = None) -> int:
+    return _MAX_STEP_WINDOW_BF16 if _is_bf16_ckpt_dtype(checkpoint_dtype) else _MAX_STEP_WINDOW
+
+
+def _max_capacity_for_dtype(checkpoint_dtype: torch.dtype | str | None = None) -> int:
+    return _MAX_CAPACITY_BF16 if _is_bf16_ckpt_dtype(checkpoint_dtype) else _MAX_CAPACITY
+
+
+def _resolve_config_checkpoint_dtype(vllm_config: Any) -> torch.dtype:
+    cache_cfg = getattr(vllm_config, "cache_config", None)
+    model_cfg = getattr(vllm_config, "model_config", None)
+    ssm_dt = getattr(cache_cfg, "mamba_ssm_cache_dtype", None) if cache_cfg is not None else None
+    mamba_dt = getattr(cache_cfg, "mamba_cache_dtype", None) if cache_cfg is not None else None
+    if _is_bf16_ckpt_dtype(ssm_dt):
+        return torch.bfloat16
+    if ssm_dt in (torch.float32, "float32", "float", "fp32"):
+        return torch.float32
+    if _is_bf16_ckpt_dtype(mamba_dt):
+        return torch.bfloat16
+    if mamba_dt in (torch.float32, "float32", "float", "fp32"):
+        return torch.float32
+    if model_cfg is not None and cache_cfg is not None and (ssm_dt is not None or mamba_dt is not None):
+        try:
+            from vllm.model_executor.layers.mamba.mamba_utils import MambaStateDtypeCalculator
+
+            _, ckpt_dt = MambaStateDtypeCalculator.kda_state_dtype(
+                model_cfg.dtype,
+                getattr(cache_cfg, "mamba_cache_dtype", "auto"),
+                getattr(cache_cfg, "mamba_ssm_cache_dtype", "auto"),
+            )
+            if isinstance(ckpt_dt, torch.dtype):
+                return ckpt_dt
+        except Exception:
+            pass
+    return torch.float32
 
 
 def clamp_watermark(
@@ -41,16 +94,18 @@ def clamp_watermark(
     requested_wm: int,
     *,
     record_window: int | None = None,
+    checkpoint_dtype: torch.dtype | str | None = None,
 ) -> int:
     """Clamp requested commit_watermark to the hardware-safe ceiling for ``num_spec`` and ``record_window``.
 
     A lazy request can hold at most ``wm - 1`` accumulated records before Verify appends up to
-    ``step_window = num_spec + 1`` candidate tokens. The kernel folds at most ``_MAX_FOLD_LEN = 20``
-    records in Pre-Fold, so ``(wm - 1) + step_window <= min(record_window, _MAX_FOLD_LEN)`` must hold
-    to prevent record overrun or silent token drop.
+    ``step_window = num_spec + 1`` candidate tokens. Pre-Fold folds up to ``20`` records for FP32
+    checkpoint and ``32`` records for BF16 checkpoint, so ``(wm - 1) + step_window <= min(record_window, max_fold)``
+    must hold to prevent record overrun or silent token drop.
     """
     step_window = int(num_spec) + 1
-    max_wm = min(16, _MAX_FOLD_LEN - step_window + 1)
+    max_fold = _max_fold_len_for_dtype(checkpoint_dtype)
+    max_wm = min(16, max_fold - step_window + 1)
     if record_window is not None:
         max_wm = min(max_wm, int(record_window) - step_window + 1)
     return max(1, min(int(requested_wm), max(1, max_wm)))
@@ -80,7 +135,9 @@ def _check_megakdn_deferred_preconditions(vllm_config: Any, *, min_watermark: in
     if spec_cfg is None:
         return False
     num_spec = getattr(spec_cfg, "num_speculative_tokens", None)
-    if num_spec is None or not (1 <= int(num_spec) <= 7):
+    ckpt_dt = _resolve_config_checkpoint_dtype(vllm_config)
+    max_num_spec = _max_step_window_for_dtype(ckpt_dt) - 1
+    if num_spec is None or not (1 <= int(num_spec) <= max_num_spec):
         return False
     if getattr(spec_cfg, "enable_adaptive_verification", False):
         return False
@@ -107,7 +164,7 @@ def _check_megakdn_deferred_preconditions(vllm_config: Any, *, min_watermark: in
         if getattr(cache_cfg, "enable_prefix_caching", False):
             return False
 
-    return clamp_watermark(int(num_spec), requested_wm) >= min_watermark
+    return clamp_watermark(int(num_spec), requested_wm, checkpoint_dtype=ckpt_dt) >= min_watermark
 
 
 def can_use_watermark_lazy_commit(vllm_config: Any) -> bool:
@@ -173,12 +230,17 @@ def compute_may_cross_boundary(
     return False
 
 
-def compute_watermark_record_window(num_spec: int, commit_watermark: int = _DEFAULT_COMMIT_WATERMARK) -> int:
+def compute_watermark_record_window(
+    num_spec: int,
+    commit_watermark: int = _DEFAULT_COMMIT_WATERMARK,
+    *,
+    checkpoint_dtype: torch.dtype | str | None = None,
+) -> int:
     """Compute required RecoverSSM record window W_buf for per-request watermark lazy commit.
 
     A request with up to ``commit_watermark - 1`` accumulated lazy tokens appends up to
     ``num_spec + 1`` candidate tokens during Verify, requiring ``(commit_watermark - 1) + (num_spec + 1)``
-    slots (padded to a multiple of 4 and capped at ``_MAX_RECORD_WINDOW = 24``).
+    slots (padded to a multiple of 4 and capped at ``24`` for FP32 or ``32`` for BF16).
     """
     step_window = int(num_spec) + 1
     wm = int(commit_watermark)
@@ -186,7 +248,8 @@ def compute_watermark_record_window(num_spec: int, commit_watermark: int = _DEFA
         return step_window
     needed = (wm - 1) + step_window
     aligned = ((needed + 3) // 4) * 4
-    return min(_MAX_RECORD_WINDOW, max(step_window, aligned))
+    max_rw = _max_record_window_for_dtype(checkpoint_dtype)
+    return min(max_rw, max(step_window, aligned))
 
 
 def _apply_lazy_flush_plan(
@@ -206,11 +269,12 @@ def _apply_lazy_flush_plan(
         else 0
     )
     window = int(correction.size(2))
+    max_fold = _max_fold_len_for_dtype(recurrent_state.dtype)
     flushed = 0
     for pg, rec, raw_plen, acc_val in plan:
         if pg <= 0 or pg >= recurrent_state.size(0) or rec < 0 or rec >= correction.size(0):
             continue
-        plen = min(window, _MAX_FOLD_LEN, raw_plen)
+        plen = min(window, max_fold, raw_plen)
         if plen > 0:
             state = recurrent_state[pg].float()
             d_old = decay_cache[rec, :, :plen].float()
@@ -774,20 +838,26 @@ def _warmup_runner(
     *,
     channel_first: bool,
     checkpoint_dtype: torch.dtype = torch.float32,
+    max_step_window: int | None = None,
 ) -> None:
     warmup_fn = getattr(runner, "warmup", None)
     if not callable(warmup_fn):
         return
     accepts_ckpt_dtype = False
+    accepts_max_step = False
     try:
         sig = inspect.signature(warmup_fn)
-        accepts_ckpt_dtype = "checkpoint_dtype" in sig.parameters or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-        )
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        accepts_ckpt_dtype = "checkpoint_dtype" in sig.parameters or has_varkw
+        accepts_max_step = "max_step_window" in sig.parameters or has_varkw
     except (TypeError, ValueError):
         accepts_ckpt_dtype = False
+        accepts_max_step = False
     if accepts_ckpt_dtype:
-        warmup_fn(comm_ctx, channel_first=channel_first, checkpoint_dtype=checkpoint_dtype)
+        kwargs: dict[str, Any] = {"channel_first": channel_first, "checkpoint_dtype": checkpoint_dtype}
+        if accepts_max_step and max_step_window is not None:
+            kwargs["max_step_window"] = int(max_step_window)
+        warmup_fn(comm_ctx, **kwargs)
     elif checkpoint_dtype == torch.float32:
         warmup_fn(comm_ctx, channel_first=channel_first)
     else:
@@ -866,12 +936,22 @@ def initialize_prepared(model: torch.nn.Module) -> Any | None:
         runner = runner_fn()
         supported_ckpt = _op_supported_checkpoint_dtypes(mega_op)
         warmup_specs = {
-            (bool(getattr(m, "_conv_state_dim_first", False)), _resolve_layer_checkpoint_dtype(m))
+            (
+                bool(getattr(m, "_conv_state_dim_first", False)),
+                _resolve_layer_checkpoint_dtype(m),
+                int(getattr(m, "num_spec", 5)) + 1,
+            )
             for m in layers
         }
-        for layout, ckpt_dtype in warmup_specs:
+        for layout, ckpt_dtype, max_sw in warmup_specs:
             if ckpt_dtype in supported_ckpt:
-                _warmup_runner(runner, ctx, channel_first=layout, checkpoint_dtype=ckpt_dtype)
+                _warmup_runner(
+                    runner,
+                    ctx,
+                    channel_first=layout,
+                    checkpoint_dtype=ckpt_dtype,
+                    max_step_window=max_sw,
+                )
 
     bound = 0
     eff_wm = 1
@@ -1038,22 +1118,28 @@ class MegaKdnBinding:
             )
             return None
 
+        ckpt_dtype = _resolve_layer_checkpoint_dtype(layer)
+        max_rw = _max_record_window_for_dtype(ckpt_dtype)
+        max_sw = _max_step_window_for_dtype(ckpt_dtype)
+        max_fold = _max_fold_len_for_dtype(ckpt_dtype)
         record_window = int(records.correction.shape[2])
-        if not (1 <= record_window <= _MAX_RECORD_WINDOW):
+        if not (1 <= record_window <= max_rw):
             logger.warning_once(
                 "enable_megakdn requires record window in [1, %d], got %d; "
                 "falling back to standard KDA path.",
-                _MAX_RECORD_WINDOW,
+                max_rw,
                 record_window,
             )
             return None
 
-        step_window = int(getattr(layer, "num_spec", min(record_window, _MAX_STEP_WINDOW) - 1)) + 1
+        step_window = int(getattr(layer, "num_spec", min(record_window, max_sw) - 1)) + 1
         configured_wm = _resolve_configured_watermark(layer) if commit_watermark is None else int(commit_watermark)
         if not _op_accepts_commit_watermark(mega_op):
             effective_wm = 1
         else:
-            effective_wm = clamp_watermark(step_window - 1, configured_wm, record_window=record_window)
+            effective_wm = clamp_watermark(
+                step_window - 1, configured_wm, record_window=record_window, checkpoint_dtype=ckpt_dtype
+            )
         if configured_wm > effective_wm:
             logger.warning_once(
                 "Clamping megakdn_commit_watermark from %d to safe ceiling %d "
@@ -1062,7 +1148,7 @@ class MegaKdnBinding:
                 effective_wm,
                 step_window,
                 record_window,
-                _MAX_FOLD_LEN,
+                max_fold,
             )
 
         w_in_nz, s_in = in_packed
@@ -1076,13 +1162,13 @@ class MegaKdnBinding:
             if warmup:
                 runner_fn = getattr(mega_op, "get_runner", None)
                 if callable(runner_fn):
-                    ckpt_dtype = _resolve_layer_checkpoint_dtype(layer)
                     if ckpt_dtype in _op_supported_checkpoint_dtypes(mega_op):
                         _warmup_runner(
                             runner_fn(),
                             comm_ctx,
                             channel_first=bool(getattr(layer, "_conv_state_dim_first", False)),
                             checkpoint_dtype=ckpt_dtype,
+                            max_step_window=step_window,
                         )
         except Exception as exc:
             logger.warning_once(
@@ -1199,7 +1285,7 @@ class MegaKdnBinding:
         if not hidden_states.is_contiguous():
             return False
         capacity = self._effective_capacity(layer, hidden_states)
-        if not (1 <= capacity <= _MAX_CAPACITY):
+        if not (1 <= capacity <= _MAX_CAPACITY_BF16):
             return False
 
         md, is_kda_verify = _resolve_verify_metadata(attn_metadata)
@@ -1268,17 +1354,25 @@ class MegaKdnBinding:
         for attr in ("correction", "key_gate", "decay_cache", "normalized_key_cache"):
             if getattr(records, attr, None) is None:
                 return False
+        conv_state, recurrent_state = layer.kv_cache
+        if conv_state.dtype != torch.bfloat16 or recurrent_state.dtype not in self._supported_checkpoint_dtypes:
+            return False
+        ckpt_dt = recurrent_state.dtype
+        max_cap = _max_capacity_for_dtype(ckpt_dt)
+        ctx_cap = getattr(self.comm_ctx, "max_capacity", None)
+        if isinstance(ctx_cap, int) and ctx_cap > 0:
+            max_cap = min(max_cap, ctx_cap)
+        if not (1 <= capacity <= max_cap):
+            return False
+        max_sw = _max_step_window_for_dtype(ckpt_dt)
+        max_rw = _max_record_window_for_dtype(ckpt_dt)
         record_window = int(records.correction.shape[2])
-        step_window = int(getattr(layer, "num_spec", min(record_window, _MAX_STEP_WINDOW) - 1)) + 1
-        if not (1 <= step_window <= _MAX_STEP_WINDOW) or not (step_window <= record_window <= _MAX_RECORD_WINDOW):
+        step_window = int(getattr(layer, "num_spec", min(record_window, max_sw) - 1)) + 1
+        if not (1 <= step_window <= max_sw) or not (step_window <= record_window <= max_rw):
             return False
         if records.correction.dtype != torch.float32 or records.key_gate.dtype != torch.bfloat16:
             return False
         if records.decay_cache.dtype != torch.float32 or records.normalized_key_cache.dtype != torch.float32:
-            return False
-
-        conv_state, recurrent_state = layer.kv_cache
-        if conv_state.dtype != torch.bfloat16 or recurrent_state.dtype not in self._supported_checkpoint_dtypes:
             return False
         if recurrent_state.ndim != 4 or tuple(recurrent_state.shape[1:]) != (
             _EXPECTED_HEADS,
