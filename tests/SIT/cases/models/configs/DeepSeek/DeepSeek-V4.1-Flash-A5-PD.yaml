@@ -10,6 +10,8 @@ recipe:
   variant: default
   deploy_type: pd_cluster
   preset: ascend_a5_pd
+  extra_env:
+    VLLM_USE_MODELSCOPE: "true"
 
 routing:
   type: "disaggregated_prefill"

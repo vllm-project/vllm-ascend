@@ -245,13 +245,13 @@ a3-560t:
 
 a5:
   multi_node:
-    test_config:
-      - name: DeepSeek-V4.1-Flash-A5-PD
-        config_file_path: DeepSeek-V4.1-Flash-A5-PD.yaml
-        config_base_path: tests/SIT/cases/models/configs/DeepSeek
-        size: 2
-        # /nightly DeepSeek-V4.1-Flash-A5-PD
-        run-on-recipe: true
+    # Keep the matrix empty until A5 dual-node PD is supported.
+    test_config: []
+#      - name: DeepSeek-V4.1-Flash-A5-PD
+#        config_file_path: DeepSeek-V4.1-Flash-A5-PD.yaml
+#        config_base_path: tests/SIT/cases/models/configs/DeepSeek
+#        size: 2
+#        run-on-recipe: true
 #      - name: GLM-5.3-Flash-W8A8-MXFP8-A5-PD
 #        config_file_path: GLM-5.3-Flash-W8A8-MXFP8-A5-PD.yaml
 #        config_base_path: tests/SIT/cases/models/configs/GLM
