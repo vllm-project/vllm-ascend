@@ -118,14 +118,12 @@ class AscendDFlash2Speculator(DFlash2Speculator, AscendDFlashSpeculator):
     the NPU attention-metadata building (build_draft_attn_metadatas), the
     aclgraph manager wiring (init_cudagraph_manager), KV-cache/slot bookkeeping
     (set_attn), and the propose wrapper. Placing DFlash2Speculator first in
-    the MRO makes its ``__init__`` (selector buffers) and its
-    ``_generate_draft`` override win: the
-    candidate top-k, selector scoring, sequential path walk, and draft-logits
-    scatter run instead of plain DFlash drafting -- including inside the
-    aclgraph capture, which captures ``self._generate_draft``. Selector scoring
-    inherits the upstream context-free call: any internal ACLGraphWrapper
-    bypasses its own capture/replay, while device operations still participate
-    in an active outer draft capture.
+    the MRO initializes its selector buffers in ``__init__``, while
+    ``AscendDFlash2Speculator._generate_draft`` fuses pairwise candidate edge
+    scoring into the sequential selector walk (including inside aclgraph
+    capture, which captures ``self._generate_draft``), falling back to
+    ``DFlash2Speculator._generate_draft`` when draft watermarking requires full
+    transition matrices.
     """
 
     # The model's compute_candidates aligns DP rows and exchanges TopK

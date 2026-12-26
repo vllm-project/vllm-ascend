@@ -119,6 +119,7 @@ def _dflash2_fused_score_walk_kernel(
             choice_scores = tl.where(sampled_scores == sampled_scores, sampled_scores, -float("inf"))
 
         _, index = tl.max(tl.where(mask_k, choice_scores, -float("inf")), axis=0, return_indices=True)
+        index = tl.minimum(index, TOP_K - 1)
         tl.store(
             realized_scores_ptr + row * scores_stride_req + step * scores_stride_step + offs_k,
             scores,
@@ -185,10 +186,10 @@ def dflash2_fused_score_walk(
         unary_logits = unary_logits.contiguous()
     if projected_hidden.stride(-1) != 1:
         projected_hidden = projected_hidden.contiguous()
-    if sample_pos.stride(-1) != 1:
-        sample_pos = sample_pos.contiguous()
-    if req_state_idx.stride(-1) != 1:
-        req_state_idx = req_state_idx.contiguous()
+    sample_pos = sample_pos.contiguous()
+    req_state_idx = req_state_idx.contiguous()
+    temperature = temperature.contiguous()
+    seeds = seeds.contiguous()
     if realized_scores.stride(-1) != 1:
         raise ValueError("realized_scores must have unit inner stride.")
 
