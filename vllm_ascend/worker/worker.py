@@ -518,6 +518,13 @@ class NPUWorker(GPUWorker):
         if isinstance(state, AscendEplbState):
             state.close()
         super().shutdown()
+        # A new engine built later in this process must boot under the startup
+        # ceiling again; NPUWorker.shutdown() is this engine's end of life.
+        from vllm_ascend.ops.vocab_parallel_embedding import (
+            reset_embedding_tp_serving_started,
+        )
+
+        reset_embedding_tp_serving_started()
         # All runners must release their graphs before the static kernel barrier.
         if self._static_kernel_runtime_initialized:
             self._release_static_kernel_runtime()
@@ -1256,6 +1263,13 @@ class NPUWorker(GPUWorker):
         set_random_seed(self.model_config.seed)
         # Skip startup objects in cyclic collections during inference, as GPUWorker does.
         freeze_gc_heap()
+        # PR#27561 boot-window fix: compile/warmup/capture finished; from the
+        # first serving step the strict decode-only boot ceiling applies again.
+        from vllm_ascend.ops.vocab_parallel_embedding import (
+            mark_embedding_tp_serving_started,
+        )
+
+        mark_embedding_tp_serving_started()
         return CompilationTimes(
             language_model=self.vllm_config.compilation_config.compilation_time,
             # `encoder_compilation_time` was added after v0.19.1 (vLLM #39240); fall
