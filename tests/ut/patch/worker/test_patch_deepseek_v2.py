@@ -240,6 +240,65 @@ def test_aux_capture_gathers_and_trims_sequence_parallel_states(monkeypatch, wit
     assert gather.call_args.args[1] == 0
 
 
+def test_aux_capture_clones_contiguous_hidden_when_residual_is_none():
+    hidden = torch.ones((4, 4), dtype=torch.float32)
+    assert hidden.is_contiguous()
+
+    captured: list[torch.Tensor] = []
+    patch_deepseek_v2._capture_aux_hidden_state(
+        SimpleNamespace(aux_hidden_state_layers=(0,)),
+        captured,
+        0,
+        hidden,
+        None,
+        torch.arange(4),
+    )
+    hidden.mul_(0.5)
+
+    assert len(captured) == 1
+    assert captured[0].data_ptr() != hidden.data_ptr()
+    assert captured[0].is_contiguous()
+    torch.testing.assert_close(captured[0], torch.ones((4, 4), dtype=torch.float32))
+
+
+def test_layer0_aux_capture_materializes_transposed_embeds_in_pp_output(monkeypatch):
+    group = SimpleNamespace(is_first_rank=True, is_last_rank=False)
+    monkeypatch.setattr(patch_deepseek_v2, "get_pp_group", lambda: group)
+
+    def mutating_layer(positions, hidden_states, residual, scaling):
+        hidden_states.mul_(0.5)
+        next_residual = torch.zeros_like(hidden_states).contiguous() if residual is None else residual
+        return hidden_states.contiguous(), next_residual
+
+    model = SimpleNamespace(
+        config=SimpleNamespace(llama_4_scaling=None),
+        layers=[mutating_layer],
+        start_layer=0,
+        end_layer=1,
+        hidden_size=4,
+        use_sequence_parallel_moe=False,
+        aux_hidden_state_layers=(0,),
+        send_pp_topk_indices=False,
+        topk_indices_buffer=None,
+        pack_local_aux_hidden_states=lambda states: {"aux_hidden_states_0": states[0]},
+    )
+    transposed_embeds = torch.ones((4, 4), dtype=torch.float32).t()
+    assert not transposed_embeds.is_contiguous()
+
+    pp_output = _patched_forward(
+        model,
+        input_ids=None,
+        positions=torch.arange(4),
+        intermediate_tensors=None,
+        inputs_embeds=transposed_embeds,
+    )
+    aux0 = pp_output["aux_hidden_states_0"]
+    assert aux0.data_ptr() != transposed_embeds.data_ptr()
+    assert aux0.is_contiguous()
+    assert pp_output["hidden_states"].is_contiguous()
+    torch.testing.assert_close(aux0, torch.ones((4, 4), dtype=torch.float32))
+
+
 @pytest.mark.skipif(vllm_version_is("0.35.0"), reason="vLLM main tracks the intermediate tensor layout explicitly")
 def test_forward_tracks_sequence_parallel_layout_for_a_single_token(monkeypatch):
     group = SimpleNamespace(is_first_rank=False, is_last_rank=False)

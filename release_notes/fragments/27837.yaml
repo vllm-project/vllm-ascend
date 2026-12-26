@@ -1,0 +1,7 @@
+pr: 27837
+entries:
+  - category: bugfix
+    text: >-
+      Fixed incorrect auxiliary hidden states and potential
+      pipeline-parallel transfer failures when capturing layer-0
+      embeddings on DeepSeek-V2/V3 and GLM-5.x models.
