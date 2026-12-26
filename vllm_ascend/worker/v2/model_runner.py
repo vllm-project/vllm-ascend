@@ -587,12 +587,21 @@ class NPUModelRunner(GPUModelRunner):
                 if sparse_cfg.use_fused_copy_sfa
                 else set()
             )
+            # Register sparse offload caches inside ModelState.initialize_kv_cache,
+            # which runs after binding and before get_kv_connector() (required by
+            # sfa_pd_rd2h consumer registration).
+            self.model_state._on_kv_cache_bound = self._register_sparse_kv_caches_from_context
         allocation_config = kv_cache_config
         if is_hisparse_ascendstore_enabled(self.vllm_config, kv_cache_config):
             allocation_config = aligned_hisparse_allocation_config(kv_cache_config)
         with graph_manager_wrapper(self):
             self._initialize_kv_cache_upstream(allocation_config, kv_cache_allocation_context)
-            if sparse_cfg.enabled and hasattr(self, "kv_caches_by_layer"):
+            # Fallback if a custom/mocked ModelState skipped the on_bound hook.
+            if (
+                sparse_cfg.enabled
+                and hasattr(self, "kv_caches_by_layer")
+                and getattr(self.model_state, "_on_kv_cache_bound", None) is not None
+            ):
                 self._register_sparse_kv_caches(self.kv_caches_by_layer)
             # PCP owns the local-row capacity; FIA may append one padding
             # request for either target or draft metadata.
@@ -752,6 +761,16 @@ class NPUModelRunner(GPUModelRunner):
                     del pending[index]
             if errors:
                 raise EngramSharedReleaseError("; ".join(errors))
+
+    def _register_sparse_kv_caches_from_context(self) -> None:
+        context = self.compilation_config.static_forward_context
+        kv_caches = {
+            name: page
+            for name, layer in context.items()
+            if (page := getattr(layer, "kv_cache", None)) is not None
+        }
+        self.model_state._on_kv_cache_bound = None
+        self._register_sparse_kv_caches(kv_caches)
 
     def _register_sparse_kv_caches(self, kv_caches: dict[str, Any]) -> None:
         """Register the bound layer views with the sparse offload manager."""
