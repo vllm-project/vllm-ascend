@@ -23,7 +23,6 @@ from tests import kv_cache_utils as cache_storage
 from tests.ut.kvpp_utils import cache_block_bytes, make_layer_cache_configs, native_cache_groups
 from vllm_ascend.attention.kv_cache_compat import (
     CircularBufferSpec,
-    FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMambaSpec,
     SlidingWindowSpec,
@@ -54,7 +53,7 @@ def _groups() -> list[KVCacheGroupSpec]:
         "model.layers.47.self_attn",
         "model.mtp.layers.48.self_attn",
     ]
-    main = FullAttentionSpec(
+    main = AttentionSpec(
         block_size=256,
         num_kv_heads=1,
         head_size=64,
@@ -120,7 +119,7 @@ def _groups() -> list[KVCacheGroupSpec]:
 
 
 def _ungrouped_qwen_specs() -> dict[str, KVCacheSpec]:
-    main = FullAttentionSpec(
+    main = AttentionSpec(
         block_size=256,
         num_kv_heads=1,
         head_size=64,
@@ -260,7 +259,7 @@ def test_qsa_76_input_specs_restore_composite_block_table_lifetimes() -> None:
     assert sum(name.endswith(".attn") for name in composite[0].layer_names) == 13
     assert sum(name.endswith(".indexer.compressed_key_cache") for name in composite[0].layer_names) == 13
     first_composite_spec = next(iter(composite[0].kv_cache_specs.values()))
-    assert isinstance(first_composite_spec, FullAttentionSpec)
+    assert isinstance(first_composite_spec, AttentionSpec)
     assert not isinstance(first_composite_spec, MLAAttentionSpec)
     assert "model.layers.51.self_attn.attn" in composite[0].layer_names
     assert len(raw) == 1
@@ -617,7 +616,7 @@ def test_mx_hybrid_block_alignment_and_grouping(
         "model.layers.11.self_attn.indexer.raw_key_cache": raw_spec,
     }
     if include_skipped_bf16_target:
-        bf16_spec = FullAttentionSpec(
+        bf16_spec = AttentionSpec(
             block_size=cache.block_size,
             num_kv_heads=2,
             head_size=256,
@@ -1554,7 +1553,7 @@ def test_qwen4_exp_planner_is_identical_and_pure_across_raw_and_aligned_specs() 
     main_page = max(
         spec.page_size_bytes
         for name, spec in base_specs.items()
-        if name.endswith(".attn") and isinstance(spec, FullAttentionSpec)
+        if name.endswith(".attn") and isinstance(spec, AttentionSpec)
     )
     raw_specs = {
         name: replace(spec, page_size_padded=main_page) if isinstance(spec, MambaSpec) else spec
@@ -1563,7 +1562,7 @@ def test_qwen4_exp_planner_is_identical_and_pure_across_raw_and_aligned_specs() 
     aligned_specs = {
         name: (
             replace(spec, page_size_padded=main_page)
-            if isinstance(spec, (FullAttentionSpec, CircularBufferSpec, MLAAttentionSpec))
+            if isinstance(spec, (AttentionSpec, CircularBufferSpec, MLAAttentionSpec))
             and spec.page_size_bytes < main_page
             else spec
         )

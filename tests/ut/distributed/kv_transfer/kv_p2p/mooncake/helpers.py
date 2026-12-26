@@ -11,7 +11,6 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, KVCacheSpec,
 
 from vllm_ascend.attention.kv_cache_compat import (
     CircularBufferSpec,
-    FullAttentionSpec,
     LegacyMambaSpec,
     SlidingWindowSpec,
 )
@@ -58,8 +57,8 @@ def make_attention_spec(block_size: int = 16) -> AttentionSpec:
     return AttentionSpec(block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.float16, dcp_sharded=False)
 
 
-def make_full_spec(block_size: int = 16, num_kv_heads: int = 1) -> FullAttentionSpec:
-    return FullAttentionSpec(
+def make_full_spec(block_size: int = 16, num_kv_heads: int = 1) -> AttentionSpec:
+    return AttentionSpec(
         block_size=block_size,
         num_kv_heads=num_kv_heads,
         head_size=8,

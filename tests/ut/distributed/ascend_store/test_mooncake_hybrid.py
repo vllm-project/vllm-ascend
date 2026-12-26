@@ -14,12 +14,11 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
 
 # isort: split
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 
 from tests.ut.distributed.ascend_store import test_pool_scheduler as scheduler_tests
 from tests.ut.distributed.ascend_store.test_pool_worker import make_worker
 from vllm_ascend.attention.kv_cache_compat import (
-    FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMambaSpec,
     SlidingWindowSpec,
@@ -134,11 +133,11 @@ class TestMooncakeHybrid(unittest.TestCase):
         groups = [
             KVCacheGroupSpec(
                 ["model.layers.0.kv", "model.layers.2.kv"],
-                FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8"),
+                AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8"),
             ),
             KVCacheGroupSpec(
                 ["model.layers.1.c4", "model.layers.2.c4", "model.layers.3.c4"],
-                FullAttentionSpec(block_size=32, num_kv_heads=1, head_size=1, dtype="uint8"),
+                AttentionSpec(block_size=32, num_kv_heads=1, head_size=1, dtype="uint8"),
             ),
             KVCacheGroupSpec(
                 ["model.layers.0.state", "model.layers.3.state"],
@@ -158,7 +157,7 @@ class TestMooncakeHybrid(unittest.TestCase):
 
             # A private ring's capacity is unrelated to token/hash pages.
             # Wrap it like the per-layer specs supplied to real workers.
-            class PrivateTailSpec(FullAttentionSpec):
+            class PrivateTailSpec(AttentionSpec):
                 @property
                 def prefix_cacheable(self):
                     return False
@@ -449,7 +448,7 @@ class TestMooncakeHybrid(unittest.TestCase):
             kv_cache_groups=[
                 KVCacheGroupSpec(
                     ["model.layers.0.kv"],
-                    FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8"),
+                    AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8"),
                 ),
             ]
         )
@@ -458,17 +457,17 @@ class TestMooncakeHybrid(unittest.TestCase):
         config.kv_cache_groups[0].layer_names.append("model.layers.1.kv")
         self.assertNotEqual(original, hybrid_layout_id(config))
         config.kv_cache_groups[0].layer_names.pop()
-        config.kv_cache_groups[0].kv_cache_spec = FullAttentionSpec(
+        config.kv_cache_groups[0].kv_cache_spec = AttentionSpec(
             block_size=16, num_kv_heads=1, head_size=1, dtype="float16"
         )
         self.assertEqual(original, hybrid_layout_id(config))
-        config.kv_cache_groups[0].kv_cache_spec = FullAttentionSpec(
+        config.kv_cache_groups[0].kv_cache_spec = AttentionSpec(
             block_size=32, num_kv_heads=1, head_size=1, dtype="float16"
         )
         self.assertNotEqual(original, hybrid_layout_id(config))
 
     def test_layout_fingerprint_normalizes_uniform_wrapper(self):
-        spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8")
+        spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8")
         layer_names = ["model.layers.0.kv", "model.layers.1.kv"]
         scheduler_config = SimpleNamespace(kv_cache_groups=[KVCacheGroupSpec(layer_names, spec)])
         worker_config = SimpleNamespace(
@@ -500,11 +499,11 @@ class TestMooncakeHybrid(unittest.TestCase):
             kv_cache_groups=[
                 KVCacheGroupSpec(
                     ["model.layers.0.kv"],
-                    FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8"),
+                    AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8"),
                 ),
                 KVCacheGroupSpec(
                     ["model.layers.1.kv"],
-                    FullAttentionSpec(block_size=32, num_kv_heads=1, head_size=1, dtype="uint8"),
+                    AttentionSpec(block_size=32, num_kv_heads=1, head_size=1, dtype="uint8"),
                 ),
             ],
         )
@@ -769,7 +768,7 @@ class TestMooncakeHybrid(unittest.TestCase):
             kv_cache_groups=[
                 KVCacheGroupSpec(
                     ["model.layers.0.kv"],
-                    FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8"),
+                    AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8"),
                 ),
                 KVCacheGroupSpec(
                     ["model.layers.1.state"],
