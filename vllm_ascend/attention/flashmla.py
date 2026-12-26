@@ -584,6 +584,10 @@ class FlashMLAMetadataBuilder:
         self.cp_interleave = impl.vllm_config.parallel_config.cp_kv_cache_interleave_size if self.dcp_size > 1 else 1
         if adapter is None:
             adapter = getattr(impl, "a3_mla_adapter", None)
+            # Kimi DSpark finalizes the YaRN scale after creating the A3 adapter.
+            # Bind it once before deriving the history and current adapters.
+            if adapter is not None and adapter.config.softmax_scale != impl.scale:
+                adapter = replace(adapter, config=replace(adapter.config, softmax_scale=impl.scale))
         if adapter is None:
             window = getattr(impl, "sliding_window", None) if not is_dspark and self.use_spec_decode else None
             adapter = FlashMLAImpl.load(

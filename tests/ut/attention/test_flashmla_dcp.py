@@ -8,6 +8,7 @@ attention is the independent reference; this is not NPU or ACL graph evidence.
 """
 
 import ast
+import math
 import runpy
 import sys
 from collections.abc import Mapping
@@ -220,11 +221,12 @@ def runtime(monkeypatch):
         pcp_size=1,
         sliding_window=None,
         a3_adapter=None,
+        scale=0.125,
     ):
         impl = SimpleNamespace(
             a3_mla_adapter=a3_adapter,
             num_heads=heads,
-            scale=0.125,
+            scale=scale,
             dtype=dtype,
             use_mla_rope=use_rope,
             rope_metadata_source=rope_source,
@@ -973,16 +975,21 @@ def test_a3_dcp_normalizes_history_before_exchange(runtime, monkeypatch, causal)
     a3 = sys.modules["vllm_ascend.attention.a3_mla_sink"]
     monkeypatch.setattr(a3.A3MLAAdapter, "_check_lengths", lambda self, lengths, cu, used: lengths.numel())
 
+    # DSpark applies YaRN after the MLA implementation has created its A3 adapter.
+    initial_scale = 192**-0.5
+    final_scale = initial_scale if causal else initial_scale * (1 + 0.1 * math.log(32)) ** 2
+
     def provider(q, *args, **kwargs):
+        assert kwargs["softmax_scale"] == final_scale
         tokens, heads = q.shape[:2]
         return torch.ones(tokens, heads, 512, dtype=q.dtype), torch.zeros(heads, tokens)
 
     adapter = a3.A3MLAAdapter(
-        a3.A3MLAConfig(8, 0.125, dtype=torch.bfloat16),
+        a3.A3MLAConfig(8, initial_scale, dtype=torch.bfloat16),
         provider,
         lambda *args, **kwargs: torch.zeros(32, dtype=torch.uint8),
     )
-    flash = runtime.builder(size=2, dtype=torch.bfloat16, a3_adapter=adapter).build(
+    flash = runtime.builder(size=2, dtype=torch.bfloat16, a3_adapter=adapter, scale=final_scale).build(
         common([1, 3], [1, 1], tokens=4, causal=causal),
         2,
         2,
