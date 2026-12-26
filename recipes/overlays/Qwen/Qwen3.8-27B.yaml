@@ -122,7 +122,8 @@ variants:
     min_vllm_version: 0.34.0
     precision: int8
     label: W8A8 (Ascend)
-    description: 'ModelSlim INT8 W8A8 checkpoint measured on a single Ascend 910B host (1P1D): prefill TP2, decode TP2, 4 NPUs total. Requires --quantization ascend. Published on ModelScope at https://modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8.'
+    description: >-
+      Quantized W8A8 checkpoint for 910B and 910C. https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8
     vram_minimum_gb: 39
     supported_hardware:
     - ascend_910b
@@ -201,8 +202,9 @@ variants:
     model_id: Eco-Tech/Qwen3.8-27B-w8a8c8
     min_vllm_version: 0.34.0
     precision: int8
-    label: W8A8C8 INT8 (A2 / A3, single node)
-    description: Optional TP2 with INT8 KV cache and three-token MTP. Requires a checkpoint with QK_INT8_DYNAMIC_V_INT8 attention layers and a build that ships the matching FlashInfer Ascend wheel. Use plain W8A8 for shorter prompts or A3 3P1D.
+    label: W8A8C8 (Ascend)
+    description: >-
+      Quantized W8A8C8 INT8 checkpoint for 910B and 910C. https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8c8
     vram_minimum_gb: 39
     supported_hardware:
     - ascend_910b
@@ -283,8 +285,10 @@ variants:
     model_id: Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8
     min_vllm_version: 0.34.0
     precision: mxfp8
-    label: W8A8C8 MXFP8 (950DT / 950PR)
-    description: MXFP8 KV cache for long prompts with three-token MTP.
+    label: W8A8C8 MXFP8 (Ascend)
+    description: >-
+      Quantized W8A8C8 MXFP8 checkpoint for 950DT and 950PR.
+      https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8
     vram_minimum_gb: 39
     supported_hardware:
     - ascend_950dt
@@ -346,8 +350,9 @@ variants:
     model_id: Eco-Tech/Qwen3.8-27B-w8a8-mxfp8-mtp
     min_vllm_version: 0.34.0
     precision: mxfp8
-    label: W8A8 MXFP8 (950DT / 950PR)
-    description: W8A8 for shorter prompts with the default KV cache and three-token MTP.
+    label: W8A8 MXFP8 (Ascend)
+    description: >-
+      Quantized W8A8 MXFP8 checkpoint for 950DT. https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8-mxfp8-mtp
     vram_minimum_gb: 45
     supported_hardware:
     - ascend_950dt
@@ -393,8 +398,12 @@ presets:
     default: true
     select:
       frontend: python
+    runbook: |
+
   ascend_a3_w8a8c8:
-    label: A3 W8A8C8 · TP2 with INT8 KV cache
+    label: 1 node Colocated 256K
+    description: >-
+      One 910C host (64GB × 16 NPUs), colocated Prefill and Decode; int8 KV cache.
     hardware: ascend_910c
     strategy: single_node_tp
     variants: &id010
@@ -412,6 +421,12 @@ presets:
         encoder_parallel: true
         tool_calling: false
     runbook: |
+      Measured on Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`
+
+      ## Deployment
+
+      Start one engine on Atlas 800I A3 with `vllm serve` and the preset args; the API listens on port 8000. Wait for the HTTP health check to answer before sending requests.
+
       Use the v0.34.0rc1 image for your hardware with the matching FlashInfer
       Ascend wheel (QFA INT8 support landed after the initial RC1 tag cut;
       verify your image build includes it). Check access to the tutorial
@@ -425,10 +440,15 @@ presets:
       host-wide `sysctl` settings in section 5.1 separately. For prefill-heavy
       workloads with long inputs, omit `HCCL_OP_EXPANSION_MODE=AIV` from the
       launch environment. Confirm the startup log reports
-      `A3 QFA INT8 KV cache attention enabled`.
+      `910C QFA INT8 KV cache attention enabled`.
+
+      ## Config rationale
+
+      Prefill and decode share 1 node(s): one engine per node. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 262144.
   ascend_a3_3p1d:
-    label: A3 W8A8C8 3P1D (one host, manual Prefill devices)
-    description: Use one A3 host and the same IP for all four workers. Before starting each Prefill, export ASCEND_RT_VISIBLE_DEVICES in a separate shell. Assign NPUs 8–9, 10–11 and 12–13 to Prefill and 14–15 to Decode.
+    label: 2 nodes PD 256K
+    description: >-
+      Prefill: 3 hosts, topo TP2; Decode: 1 host. 910C hosts (64GB × 16 NPUs each); int8 KV cache.
     hardware: ascend_910c
     variants:
     - ascend_w8a8c8
@@ -545,7 +565,13 @@ presets:
             kv_port: '58080'
             engine_id: '7'
     runbook: |
-      Run all workers and the Pull proxy on one A3 host. In Endpoints, set
+      Measured on Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`
+
+      ## Deployment
+
+      Start 1 Prefill host(s) and 1 Decode host(s) on Atlas 800I A3. Prefill serves HTTP on port 8000 and Decode on port 8088. Only the first rank on each host serves HTTP; additional ranks run headless (rank start 1, HTTP port unused). Wait until every port answers, then on the proxy host run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` and start the proxy on port 8199.
+
+      Run all workers and the Pull proxy on one 910C host. In Endpoints, set
       `PREFILL_NODE_1` through `PREFILL_NODE_3` and `DECODE_NODE_1` to
       `127.0.0.1`. Set `IFACE_NAME` to the active service NIC, never `lo`.
       Follow the Atlas 800I A3 tab of section 5.2 for host tuning. In each worker shell, run
@@ -569,9 +595,14 @@ presets:
       Start Decode in another shell on NPUs 14,15 with AIV enabled. Check
       `/health` on all three Prefill ports and Decode port 8088, then start
       the proxy on port 8199 and send requests for `qwen3.8`.
+
+      ## Config rationale
+
+      Prefill: 1 host, topo TP2; Decode: 1 host. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 262144.
   ascend_950dt_4p1d:
-    label: 950DT W8A8C8 MXFP8 4P1D (one host, manual Prefill devices)
-    description: Use one eight-NPU host and the same IP for all five workers. Before starting each Prefill, export ASCEND_RT_VISIBLE_DEVICES in a separate shell for NPU 0, 1, 2 or 3. Decode uses NPU 4.
+    label: 2 nodes PD 256K
+    description: >-
+      Prefill: 4 hosts; Decode: 1 host. 950DT hosts (96GB × 8 NPUs each); mxfp8 KV cache.
     hardware: ascend_950dt
     variants: &id015
     - ascend_w8a8c8_mxfp8
@@ -678,6 +709,12 @@ presets:
             kv_port: '58080'
             engine_id: '2'
     runbook: |
+      Measured on 950DT with `quay.io/ascend/vllm-ascend:v0.34.0rc1-a5`
+
+      ## Deployment
+
+      Start 1 Prefill host(s) and 1 Decode host(s) on 950DT. Prefill serves HTTP on port 8000 and Decode on port 10000. Only the first rank on each host serves HTTP; additional ranks run headless (rank start 1, HTTP port unused). Wait until every port answers, then on the proxy host run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` and start the proxy on port 8090.
+
       Run all workers and the Pull proxy on one eight-NPU 950DT or 950PR host.
       Use the same W8A8C8 MXFP8 revision, tokenizer and quantization metadata
       for all five workers. Keep the default C8 block size of 512. In Endpoints,
@@ -714,9 +751,14 @@ presets:
       Prefill ports and Decode port 10000, then start the proxy on port
       8090 and send requests for `qwen3.8`. For local media, restrict
       `--allowed-local-media-path` to a trusted mounted directory.
+
+      ## Config rationale
+
+      Prefill: 1 host, topo TP1; Decode: 1 host. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 262144.
   ascend_950pr_4p1d:
-    label: 950PR 8x W8A8C8 MXFP8 4P1D (one host, manual Prefill devices)
-    description: Use one eight-NPU host and the same IP for all five workers. Before starting each Prefill, export ASCEND_RT_VISIBLE_DEVICES in a separate shell for NPU 0, 1, 2 or 3. Decode uses NPU 4.
+    label: 2 nodes PD 256K
+    description: >-
+      Prefill: 4 hosts; Decode: 1 host. 950PR hosts (64GB × 8 NPUs each); mxfp8 KV cache.
     hardware: ascend_950pr_8x
     variants: *id015
     strategy: pd_cluster
@@ -729,6 +771,12 @@ presets:
     env: *id020
     roles: *id021
     runbook: |
+      Measured on 950PR with `quay.io/ascend/vllm-ascend:v0.34.0rc1-a5`
+
+      ## Deployment
+
+      Start 1 Prefill host(s) and 1 Decode host(s) on 950PR. Prefill serves HTTP on port 8000 and Decode on port 10000. Only the first rank on each host serves HTTP; additional ranks run headless (rank start 1, HTTP port unused). Wait until every port answers, then on the proxy host run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` and start the proxy on port 8090.
+
       Run all workers and the Pull proxy on one eight-NPU 950DT or 950PR host.
       Use the same W8A8C8 MXFP8 revision, tokenizer and quantization metadata
       for all five workers. Keep the default C8 block size of 512. In Endpoints,
@@ -765,9 +813,13 @@ presets:
       Prefill ports and Decode port 10000, then start the proxy on port
       8090 and send requests for `qwen3.8`. For local media, restrict
       `--allowed-local-media-path` to a trusted mounted directory.
+
+      ## Config rationale
+
+      Prefill: 1 host, topo TP1; Decode: 1 host. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 262144.
     default: true
   pd_measured:
-    label: PD Disaggregation (Measured Config)
+    label: 2 nodes PD 256K
     hardware: ascend_910b
     strategy: pd_cluster
     shared_node: false
@@ -781,11 +833,8 @@ presets:
         tool_calling: true
     router_port: 8080
     description: >-
-      Measured 1P1D on one A2 host (2026-12-19): Prefill TP2 on NPU 0-1 (port 18081),
-      Decode TP2 on NPU 4-5 (port 18188); MooncakeConnectorV2 kv ports 58010/58180 with
-      engine_id 0/100; both roles keep prefix caching and qwen3_5_mtp x4 MTP.
-      Run both roles on the same host: set PREFILL_NODE_1 and DECODE_NODE_1 to
-      that host's service IP.
+      Prefill: 1 host, topo TP2; Decode: 1 host, topo TP2. 910B hosts (64GB × 8 NPUs each); 4-token speculative
+      decoding.
     env:
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
       HCCL_BUFFSIZE: '1024'
@@ -893,6 +942,16 @@ presets:
               decode:
                 dp_size: 1
                 tp_size: 2
+    runbook: |
+      Measured on Atlas 800I A2 with `quay.io/ascend/vllm-ascend:v0.34.0rc1`
+
+      ## Deployment
+
+      Start 1 Prefill host(s) and 1 Decode host(s) on Atlas 800I A2. Prefill serves HTTP on port 18081 and Decode on port 18188. Only the first rank on each host serves HTTP; additional ranks run headless (rank start 1, HTTP port unused). Wait until every port answers, then on the proxy host run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` and start the proxy on port 8080.
+
+      ## Config rationale
+
+      Prefill: 1 host, topo TP2; Decode: 1 host, topo TP2. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 262144 `--speculative-config` runs `spec` with 4 draft tokens.
 guide_sections:
   ascend: |
     ### Huawei Atlas 800I A2 (Ascend 910B) w8a8 (vLLM Ascend)
