@@ -458,6 +458,14 @@ class EplbConfig:
 
 
 @config
+class AdaptiveVerificationConfig:
+    """Optional decode cost calibration and graph selection for Model Runner V2."""
+
+    cost_mode: Literal["static", "shadow", "online"] = "static"
+    dp_mode: Literal["local", "shadow", "joint"] = "local"
+
+
+@config
 class RejectionSamplerConfig:
     """Configuration for Block Verify and Entropy Verify in Rejection Sampler.
 
@@ -976,6 +984,9 @@ class AscendConfig:
     ascend_warmup_config: AscendWarmupConfig = dataclasses.field(default_factory=AscendWarmupConfig)
     eplb_config: EplbConfig = dataclasses.field(default_factory=EplbConfig)
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
+    adaptive_verification_config: AdaptiveVerificationConfig = dataclasses.field(
+        default_factory=AdaptiveVerificationConfig
+    )
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
 

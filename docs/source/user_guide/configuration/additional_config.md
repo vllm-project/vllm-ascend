@@ -73,6 +73,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `enable_pcp_o_proj_weight_sharding` | bool | `True` | Whether PCP shards O-projection weights across the PCP group. This option controls SFA-PCP `o_proj` and DSA-PCP two-stage O-projection (`wo_a`/`wo_b`). If the weight method or PCP partition does not support sharding, the option is disabled with a warning. Set it to `false` at server startup to disable sharding. Other attention backends do not use this option. |
 | `enable_pcp_embedding_lmhead_weight_sharding` | bool | `True` | Whether PCP shards embedding and LM Head weights across PCP ranks inside each TP shard. This option is enabled by default, takes effect when PCP size is greater than 1, and is incompatible with batch-sharded sampling (`enable_batch_sharded_sampling`) and fine-grained TP for these modules. |
 | `rejection_sampler_config`          | dict | `{}`    | Configures entropy verification for speculative decoding. |
+| `adaptive_verification_config` | dict | `{}` | Controls online timing calibration and joint data-parallel graph selection for adaptive verification. |
 | `multistream_dsv4_dsa_overlap`      | bool | `True`  | Whether to enable DSA multi-stream overlap for DeepSeek V4. For PCP batches with global prefill, this option controls overlap of local Q projection with global cache preparation on nonempty query shards. Set it to `false` to run these operations serially.  |
 | `engram_config` | dict | `None` | Engram storage options with an optional `embedded_pool` or `standalone_pool`. Without either pool, preserve the existing local storage path. See <a href="#engram_config">engram_config</a>. |
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
@@ -404,6 +405,41 @@ For deployment requirements, tuning, and diagnostics, see the
 | `long_req_block_threshold` | int | `700` | In dynamic mode, a newly added request above this block count activates balancing. The default threshold corresponds to approximately 89,600 tokens when `block_size=128`. |
 | `dynamic_max_step` | int | `256` | Stop dynamic balancing after this many active steps without another newly added long request. |
 | `enable_diagnostics` | bool | `False` | Enable verbose logs for feature validation and debugging only. It is disabled by default and should remain disabled in production. |
+
+**adaptive_verification_config**
+
+For DeepSeek-V4.1 DSpark on Model Runner V2, enable adaptive verification
+in the speculative config and capture variable-length FULL decode graphs.
+Use the same configuration on every decode rank.
+
+```bash
+--speculative-config '{"method":"dspark","num_speculative_tokens":5,"enable_adaptive_verification":true}' \
+--additional-config '{"adaptive_verification_config":{"cost_mode":"online","dp_mode":"joint"}}'
+```
+
+| Key | Type | Default | Behavior |
+| --- | --- | --- | --- |
+| `cost_mode` | string | `static` | `static` uses startup profiling. `shadow` measures runtime costs and logs a candidate budget. `online` also applies it once enough samples are available. |
+| `dp_mode` | string | `local` | `local` keeps the usual DP dispatch. `shadow` scores common graphs for comparison. `joint` applies a common graph when its predicted group throughput improves. |
+
+Calibration groups completed steps by request count and mean context length.
+It charges target execution by padded graph size and sampling by the actual
+number of logits. The remaining time includes postprocessing and drafting.
+Until a bucket has enough observations, the runner uses startup costs.
+The two modes are independent. Set both to `shadow` to observe choices
+without changing the executed budget. Look for `DSpark AV` at debug level.
+
+Joint scoring uses the sum of expected output tokens divided by the slowest
+rank's predicted step time. It accounts for the drafts that vLLM can refill
+after DP padding. Both DP experiments add a CPU group vote and exchange
+costs when eligible ranks disagree on token count. They skip joint selection
+when DP coordination is disabled or any rank is idle, prefilling, or using
+an incompatible cost table. Measure end-to-end throughput including this
+communication overhead before enabling the feature in production.
+
+These options target the vLLM main runner with a single bonus token,
+TP=PP=PCP=DCP=1, no LoRA, no LM head sharding and no microbatching.
+Unsupported runners keep the default policy. No prefill configuration change is required.
 
 **rejection_sampler_config**
 

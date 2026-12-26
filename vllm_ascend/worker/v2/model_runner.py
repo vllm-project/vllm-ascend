@@ -33,7 +33,7 @@ from vllm.compilation.cuda_graph import CUDAGraphWrapper
 from vllm.config import VllmConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
-from vllm.distributed.parallel_state import get_pp_group
+from vllm.distributed.parallel_state import get_dp_group, get_pp_group
 from vllm.distributed.utils import get_distributed_timeout_or_none
 from vllm.logger import logger
 from vllm.model_executor.offloader.base import set_offloader
@@ -42,7 +42,7 @@ from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
-from vllm.v1.worker.dp_utils import skip_dp_coordination
+from vllm.v1.worker.dp_utils import should_skip_dp_coordination, skip_dp_coordination
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -143,6 +143,7 @@ from vllm_ascend.worker.v2.attn_utils import (
     get_kv_cache_layer_configs,
     initialize_kernel_block_table_buffers,
 )
+from vllm_ascend.worker.v2.av_policy import DecodePolicy, joint_choice
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers, mamba_prefill_checkpoint_fields
 from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba_state_copy_after_load
@@ -178,6 +179,8 @@ def _should_skip_dp_metadata_sync(config: VllmConfig, collective_draft: bool) ->
 
 class NPUModelRunner(GPUModelRunner):
     """Model runner for Ascend NPUs."""
+
+    _av_policy: DecodePolicy | None = None
 
     # The base runner initializes this using self.pcp_manager_cls.
     pcp_manager: AscendPCPManager | None
@@ -436,6 +439,8 @@ class NPUModelRunner(GPUModelRunner):
         state = self.execute_model_state
         self._lmhead_pad_size = self._get_lmhead_pad_size(state) if state is not None and lmhead_tp_enable() else None
         output = super().sample_tokens(grammar_output)
+        if self._av_policy is not None:
+            self._av_policy.finish()
         d2h_record_source_ready(self)
         self._lmhead_pad_size = None
         # Close the per-step msprobe dump cycle on the normal last-PP-rank
@@ -767,7 +772,7 @@ class NPUModelRunner(GPUModelRunner):
             layer = self.compilation_config.static_forward_context[layer_name]
             layer.impl.bind_copy_sfa_kv_cache(manager, layer_name)
 
-    def profile_adaptive_verification(self) -> None:
+    def _profile_verification_costs(self) -> None:
         # Scope writable state to Core's timing loop, after graph capture.
         from vllm_ascend.models.deepseek_v41.calibration import C2Calibration
 
@@ -810,6 +815,45 @@ class NPUModelRunner(GPUModelRunner):
         if not profile_only:
             self._zero_null_block()
         return size
+
+    def profile_adaptive_verification(self) -> None:
+        self._av_policy = None
+        self._profile_verification_costs()
+        cfg = self.ascend_config.adaptive_verification_config
+        if cfg.cost_mode == "static" and cfg.dp_mode == "local":
+            return
+        parallel = self.parallel_config
+        if (
+            vllm_version_is("0.35.0")
+            or self.adaptive_verification is None
+            or self.speculative_config is None
+            or self.speculative_config.method != "dspark"
+            or not getattr(self.get_model(), "supports_calibrated_dspark_verification", False)
+            or self.adaptive_verification.num_bonus_tokens != 1
+            or parallel.tensor_parallel_size != 1
+            or parallel.pipeline_parallel_size != 1
+            or parallel.prefill_context_parallel_size != 1
+            or parallel.decode_context_parallel_size != 1
+            or self.lora_config is not None
+            or self.ubatch_runner is not None
+            or lmhead_tp_enable()
+            or self.cudagraph_manager is None
+        ):
+            logger.warning_once("Adaptive verification policy unavailable for this runner. Keeping upstream budgets.")
+            return
+        graphs = sorted(
+            {
+                desc.num_tokens
+                for desc in self.cudagraph_manager.graphs
+                if desc.cg_mode == CUDAGraphMode.FULL
+                and desc.max_query_len == self.decode_query_len
+                and desc.uniform_token_count is None
+                and not desc.num_active_loras
+            }
+        )
+        if graphs:
+            self._av_policy = DecodePolicy(cfg, graphs, lambda: torch.npu.Event(enable_timing=True))
+            logger.info("DSpark AV cost_mode=%s dp_mode=%s graphs=%s", cfg.cost_mode, cfg.dp_mode, graphs)
 
     # runtime_guard_step must stay INNER (below @torch.inference_mode()) so the
     # wave sync keeps running inside the inference-mode context.
@@ -1044,6 +1088,34 @@ class NPUModelRunner(GPUModelRunner):
                 _, _, budget = manager._batch_budget
                 drafts = batch_state.num_draft_tokens_np
                 manager._batch_budget = (drafts, batch_state.num_scheduled_tokens - drafts, budget)
+        if self._av_policy is not None:
+            policy = self._av_policy
+            manager = self.adaptive_verification
+            assert manager is not None
+            eligible = not scheduler_output.has_structured_output_requests and not scheduler_output.skip_drafts
+            plan = policy.plan(manager, batch_state if eligible else None)
+            graph = None
+            # Ineligible ranks must still veto the joint decision, including
+            # idle ranks that are running a dummy target step.
+            if policy.config.dp_mode != "local" and self.dp_size > 1 and not should_skip_dp_coordination():
+                graph = joint_choice(plan, policy.graphs, self.dp_rank, self.dp_size, get_dp_group().cpu_all_reduce_)
+            if plan is not None:
+                assert batch_state is not None and manager._batch_budget is not None
+                drafts, non_drafts, original = manager._batch_budget
+                if graph is not None and policy.config.dp_mode == "joint":
+                    plan.k = min(graph - plan.n, len(plan.expected) - 1)
+                if plan.k != original:
+                    manager._batch_budget = (drafts, non_drafts, plan.k)
+                    batch_state = batch_state._replace(num_tokens=plan.n + plan.k)
+                    uniform_token_count = None
+                logger.debug(
+                    "DSpark AV N=%d static_K=%d online_K=%s joint_G=%s dispatch_K=%d",
+                    plan.n,
+                    original,
+                    plan.online_k,
+                    graph,
+                    plan.k,
+                )
         if self.pcp_manager is not None:
             self.pcp_manager.set_dispatch_batch_req_state(batch_state)
         expert_offload.prepare_batch(self, batch_state)
@@ -1368,7 +1440,14 @@ class NPUModelRunner(GPUModelRunner):
         # only feeds FastPrefillHelper, which this Ascend path does not use.
         if self.input_buffers.use_upstream_inputs:
             return super().prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
-        return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
+        inputs = self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
+        if (
+            self._av_policy is not None
+            and batch_desc.cg_mode == CUDAGraphMode.FULL
+            and batch_desc.max_query_len is not None
+        ):
+            self._av_policy.start(batch_desc.num_tokens, inputs.num_tokens)
+        return inputs
 
     def _lmhead_tp_max_num_logits(self) -> int:
         """Logits row capacity every rank agrees on (config-derived:
@@ -1388,7 +1467,13 @@ class NPUModelRunner(GPUModelRunner):
         compute_logits the same row count — pad up to ``_lmhead_tp_max_num_logits()``
         and trim back; prompt_logprobs stays unsupported (same as V1)."""
         if not lmhead_tp_enable():
-            return super().sample(hidden_states, input_batch, grammar_output)
+            events = self._av_policy.active if self._av_policy is not None else None
+            if events is not None:
+                events[1].record()
+            result = super().sample(hidden_states, input_batch, grammar_output)
+            if events is not None:
+                events[2].record()
+            return result
 
         num_logits = input_batch.logits_indices.shape[0]
         capacity = getattr(self, "_lmhead_pad_size", None) or self._lmhead_tp_max_num_logits()
