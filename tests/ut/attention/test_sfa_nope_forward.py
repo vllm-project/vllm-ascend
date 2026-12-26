@@ -325,6 +325,9 @@ def test_sparse_mla_full_forward_uses_real_rows_and_latent_values(graph_mode, em
         seq_lens_cpu=torch.tensor([3, 2], dtype=torch.int32),
         cum_query_lens=torch.tensor([2, 3], dtype=torch.int32),
         num_actual_tokens=num_tokens,
+        # Row ``num_tokens`` is graph padding; the mask is built from
+        # num_actual_tokens exactly like SparseMLAMetadataState.prepare does.
+        smla_valid_mask=torch.tensor([[True], [True], [True], [False]]),
         # One two-token prefill and one one-token decode share this TND call.
         num_prefills=2,
         max_query_len=2,
