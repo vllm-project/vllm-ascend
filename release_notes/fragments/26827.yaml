@@ -1,7 +1,0 @@
-pr: 26827
-entries:
-  - category: bugfix
-    text: >-
-      Fixed an ERR01007 failure when updating Qwen3.5 W4A8 MXFP4 weights
-      over HCCL or NPU IPC on Ascend 950. Both direct and layerwise
-      reloads support full weight updates with weight_nz_mode=0.
