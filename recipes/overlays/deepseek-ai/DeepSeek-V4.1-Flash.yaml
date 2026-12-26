@@ -1408,7 +1408,6 @@ presets:
         - {start: [proxy]}
       container:
         ipc: host
-        devices: [/dev/loop0]
         note: >-
           Set the local W4A8 checkpoint path and writable configuration directory on both hosts.
           Install memfabric-hybrid and memcache-hybrid from the linked backend guide and fastokens>=0.3.5 in each container.
