@@ -575,27 +575,49 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
             permutated_local_input_tokens,
             reversed_local_input_permutation_mapping,
             tokens_per_expert,
-            input_splits,
-            output_splits,
-            global_input_tokens_local_experts_indices,
+            num_global_tokens_per_local_expert,
+            input_splits_cpu,
+            output_splits_cpu,
+            splits_copy_done,
             hidden_shape,
             hidden_shape_before_permute,
-        ) = self._dispatch_preprocess(hidden_states, topk_ids)
+        ) = self._prepare_dispatch_inputs(hidden_states, topk_ids)
 
-        dynamic_scale_after_all2all = None
+        dynamic_scale = None
         if with_quant:
+            # Dynamic quant only depends on host-known permute shapes; enqueue
+            # it before waiting on split D2H copies to overlap on device.
             permutated_local_input_tokens, dynamic_scale = DeviceOperator.npu_dynamic_quant(
                 permutated_local_input_tokens, act_quant_type=dst_type, use_mxfp_quant=use_mxfp_quant
             )
+
+        splits_copy_done.synchronize()
+        # Convert small pinned split buffers directly to Python lists, skipping
+        # intermediate numpy arrays while isolating metadata from buffer reuse.
+        input_splits = input_splits_cpu.tolist()
+        output_splits = output_splits_cpu.tolist()
+
+        # Enqueue both async AllToAllV collectives and expert-index repeat
+        # construction before waiting so host dispatch stays ahead of HCCL.
+        dynamic_scale_after_all2all = None
+        permute2_ep_all_to_all_handle = None
+        if with_quant:
             _, dynamic_scale_after_all2all, permute2_ep_all_to_all_handle = async_all_to_all(
                 dynamic_scale, output_splits, input_splits, self.ep_group
             )
-            permute2_ep_all_to_all_handle.wait()
-            dynamic_scale.untyped_storage().resize_(0)
 
         _, global_input_tokens, permute1_ep_all_to_all_handle = async_all_to_all(
             permutated_local_input_tokens, output_splits, input_splits, self.ep_group
         )
+
+        global_input_tokens_local_experts_indices = self._build_local_expert_indices(
+            num_global_tokens_per_local_expert, output_splits
+        )
+
+        if permute2_ep_all_to_all_handle is not None:
+            permute2_ep_all_to_all_handle.wait()
+            dynamic_scale.untyped_storage().resize_(0)
+
         permute1_ep_all_to_all_handle.wait()
         permutated_local_input_tokens.untyped_storage().resize_(0)
 
@@ -655,7 +677,7 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
 
         return output
 
-    def _dispatch_preprocess(self, hidden_states, topk_ids):
+    def _prepare_dispatch_inputs(self, hidden_states, topk_ids):
         hidden_shape = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_states.size(-1))
         (
@@ -683,31 +705,27 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
                 reversed_permutation_mapping=reversed_local_input_permutation_mapping,
             )
 
-        splits_copy_done.synchronize()
-        # The staging buffers are reused by the next dispatch. Copy the small
-        # split arrays so this dispatch retains ownership of its metadata.
-        input_splits = input_splits_cpu.numpy().copy()
-        output_splits = output_splits_cpu.numpy().copy()
-
-        global_input_tokens_local_experts_indices = None
-        if self.num_local_experts > 1:
-            # An explicit host-side output_size prevents repeat_interleave from
-            # reading the device-side repeats to infer its output length.
-            global_input_tokens_local_experts_indices = torch.repeat_interleave(
-                self.expert_ids_per_ep_rank,
-                num_global_tokens_per_local_expert.ravel(),
-                output_size=int(output_splits.sum()),
-            )
-
         return (
             permutated_local_input_tokens,
             reversed_local_input_permutation_mapping,
             tokens_per_expert,
-            input_splits,
-            output_splits,
-            global_input_tokens_local_experts_indices,
+            num_global_tokens_per_local_expert,
+            input_splits_cpu,
+            output_splits_cpu,
+            splits_copy_done,
             hidden_shape,
             hidden_shape_before_permute,
+        )
+
+    def _build_local_expert_indices(self, num_global_tokens_per_local_expert, output_splits):
+        if self.num_local_experts <= 1:
+            return None
+        # An explicit host-side output_size prevents repeat_interleave from
+        # reading the device-side repeats to infer its output length.
+        return torch.repeat_interleave(
+            self.expert_ids_per_ep_rank,
+            num_global_tokens_per_local_expert.ravel(),
+            output_size=int(sum(output_splits)),
         )
 
     def _preprocess(self, topk_ids: torch.Tensor):

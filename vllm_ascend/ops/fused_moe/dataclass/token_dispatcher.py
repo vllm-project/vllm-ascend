@@ -54,8 +54,8 @@ class MoEAllGatherCombineMetadata:
 
 @dataclass(frozen=True, slots=True)
 class MoEAllToAllCombineMetadata:
-    input_splits: np.ndarray
-    output_splits: np.ndarray
+    input_splits: list[int] | np.ndarray
+    output_splits: list[int] | np.ndarray
     topk_weights: torch.Tensor
     reversed_local_input_permutation_mapping: torch.Tensor
     reversed_global_input_permutation_mapping: torch.Tensor | None
