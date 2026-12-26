@@ -9,6 +9,8 @@ from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm_ascend.ops.triton.kda.conv_state import copy_conv_state
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen
 
+_QKV_GROUPS = 3
+
 
 def causal_conv1d(
     x: torch.Tensor,
@@ -21,16 +23,19 @@ def causal_conv1d(
     initial_state_mode: torch.Tensor | None = None,
     num_accepted_tokens: torch.Tensor | None = None,
     output_buffer: torch.Tensor | None = None,
+    split_qkv: bool = False,
     use_upstream_conv: bool = False,
     max_query_len: int = 1,
 ) -> torch.Tensor:
-    """Consume GDN metadata and update the caller's [cache, state_len, dim] state."""
+    """Update convolution state and optionally write prefill output as [3, tokens, local_width]."""
     output = None
     if output_buffer is not None:
         output = output_buffer[: x.shape[0]]
         if output.shape != x.shape:
             raise ValueError("Convolution output buffer must cover the input rows and match its feature shape")
     if cache_indices.shape[0] == 0:
+        if run_mode == 0 and split_qkv:
+            return x.new_zeros((_QKV_GROUPS, x.shape[0], x.shape[1] // _QKV_GROUPS))
         return torch.zeros_like(x) if output is None else output
     kernel_state = conv_state
     # GLM metadata shares a contiguous vector across this group's layers.
@@ -77,6 +82,7 @@ def causal_conv1d(
             activation="silu",
             pad_slot_id=PAD_SLOT_ID,
             null_block_id=null_block_id,
+            head_num=_QKV_GROUPS if split_qkv else 0,
         )
     else:
         # Metadata resets the shared destination once per step. Standalone

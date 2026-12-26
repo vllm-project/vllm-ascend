@@ -2,11 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GLM bounded-gate contracts for the AscendC KDA operators."""
 
+import torch
+
 from vllm_ascend.models.glm5next.ops.state_ops import gather_initial_states, scatter_states
 from vllm_ascend.ops.kda import run_chunk_kda, run_recurrent_kda
 from vllm_ascend.ops.triton.kda.output_writeback import write_recurrent_output
 
 KDA_MAX_RECURRENT_TOKENS = 8
+_MAX_QUEUED_CHUNKS = 64
+_MAX_QUEUED_HEAD_CHUNKS = 1024
 
 
 def recurrent_kda(
@@ -74,6 +78,22 @@ def recurrent_kda(
     return output
 
 
+def _prefer_queued_kda_prefill(q, k, v, raw_gate, raw_beta, lower_bound, chunk_indices) -> bool:
+    # A direct TileLang launch drains the CANN queue. Keep small batches on that queue.
+    chunks = len(chunk_indices) // 2
+    return (
+        0 < chunks <= _MAX_QUEUED_CHUNKS
+        and chunks * q.shape[2] <= _MAX_QUEUED_HEAD_CHUNKS
+        and q.is_contiguous()
+        and k.is_contiguous()
+        and v.is_contiguous()
+        and raw_beta.is_contiguous()
+        and lower_bound is not None
+        and raw_beta.dtype == raw_gate.dtype == q.dtype == torch.bfloat16
+        and not torch.npu.is_current_stream_capturing()
+    )
+
+
 def chunk_kda(
     q,
     k,
@@ -87,26 +107,53 @@ def chunk_kda(
     a_log,
     dt_bias,
     lower_bound,
+    *,
+    tilelang_prefill=None,
+    prefill_query_start_loc=None,
+    output_buffer=None,
 ):
-    """Run prefill with CPU chunk descriptors prepared by the GDN builder."""
-    if metadata.keep_meta is not None:
-        state_indices = state_indices[metadata.keep_meta]
-        has_initial_state = has_initial_state[metadata.keep_meta]
+    """Run TileLang or CANN with the cache group's prepared prefill state."""
+    cu_seqlens_host = metadata.cu_seqlens_host if metadata.cu_seqlens_kern is None else metadata.cu_seqlens_kern
+    has_tilelang = tilelang_prefill is not None and prefill_query_start_loc is not None
+    use_queued = has_tilelang and _prefer_queued_kda_prefill(
+        q, k, v, raw_gate, raw_beta, lower_bound, metadata.chunk_indices_chunk64_host
+    )
+    if has_tilelang and not use_queued:
+        output = tilelang_prefill(
+            q,
+            k,
+            v,
+            raw_gate,
+            raw_beta,
+            state,
+            state_indices,
+            has_initial_state,
+            a_log,
+            dt_bias,
+            lower_bound,
+            output_buffer,
+            cu_seqlens_host=getattr(metadata, "kda_prefill_offsets", None) or cu_seqlens_host,
+            chunk_indices_host=metadata.chunk_indices_chunk64_host,
+            cu_tokens=prefill_query_start_loc,
+        )
+        if output is not None:
+            return output
+
     initial_state = gather_initial_states(state, state_indices, has_initial_state).float().contiguous()
-    cu_seqlens = metadata.cu_seqlens_host if metadata.cu_seqlens_kern is None else metadata.cu_seqlens_kern
     output, final_state = run_chunk_kda(
         q,
         k,
         v,
         raw_gate,
-        raw_beta.float().sigmoid(),
+        raw_beta if use_queued else raw_beta.float().sigmoid(),
         initial_state,
-        cu_seqlens,
+        cu_seqlens_host,
         metadata.chunk_indices_chunk64_host,
         a_log,
         dt_bias,
         lower_bound=lower_bound,
         use_qk_l2norm_in_kernel=True,
+        use_beta_sigmoid_in_kernel=use_queued,
     )
     scatter_states(state, final_state.to(state.dtype), state_indices)
     return output

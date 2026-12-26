@@ -104,6 +104,7 @@ def test_projection_tp_matches_dense_weights_with_ragged_and_idle_owners(monkeyp
         state = thread.state
         state[:count].mul_(forget[0, :count].sigmoid()).add_(q * k + v * beta[0, :count, :, None].sigmoid())
         output[0, :count].copy_(state[:count])
+        return output
 
     monkeypatch.setattr(ascend_forward_context, "get_forward_context", lambda: thread.context)
     monkeypatch.setattr(model_kda, "get_forward_context", lambda: thread.context)
