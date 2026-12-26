@@ -101,7 +101,10 @@ variants:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.5-397B-A17B-w8a8-mtp
     precision: int8
-    label: W8A8 MTP (Ascend)
+    label: W8A8 (Ascend)
+    description: >-
+      Quantized W8A8 checkpoint for 910B, 910C and 950DT.
+      https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w8a8-mtp
     vram_minimum_gb: 477
     supported_hardware:
     - ascend_910b
@@ -211,7 +214,10 @@ variants:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.5-397B-A17B-w4a4-mxfp4
     precision: mxfp4
-    label: W4A4 MXFP4 (950DT)
+    label: W4A4 MXFP4 (Ascend)
+    description: >-
+      Quantized W4A4 MXFP4 checkpoint for 950DT.
+      https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a4-mxfp4
     vram_minimum_gb: 239
     supported_hardware:
     - ascend_950dt
@@ -270,7 +276,10 @@ variants:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.5-397B-A17B-w8a8-mxfp8
     precision: mxfp8
-    label: W8A8 MXFP8 (950DT)
+    label: W8A8 MXFP8 (Ascend)
+    description: >-
+      Quantized W8A8 MXFP8 checkpoint for 950DT.
+      https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w8a8-mxfp8
     vram_minimum_gb: 477
     supported_hardware:
     - ascend_950dt
@@ -336,7 +345,10 @@ variants:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.5-397B-A17B-w4a8-mtp
     precision: int4
-    label: W4A8 MTP (Ascend)
+    label: W4A8 (Ascend)
+    description: >-
+      Quantized W4A8 checkpoint for 910B and 910C.
+      https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a8-mtp
     vram_minimum_gb: 238
     supported_hardware:
     - ascend_910b
@@ -512,14 +524,19 @@ variants:
         docker_serve_command: vllm serve
         install:
           pip: false
-    description: 'ModelSlim INT4 W4A8C8 checkpoint measured on a 2-node Ascend 910B, prefill/decode cluster: prefill DP1 + TP8 across 1 nodes, decode DP4 + TP2 across 1 nodes. A3 PD reuses the same checkpoint with the fixed MTP3 args restored on ascend_910c. Requires --quantization ascend.'
+    description: >-
+      Quantized W4A8C8 checkpoint for 910C and 910B.
+      https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a8c8
     tp:
       ascend_910b: 8
   ascend_w4a8c8_mxfp:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.5-397B-A17B-w4a8c8-mxfp
     precision: int4
-    label: W4A8C8 MXFP (950DT PD)
+    label: W4A8C8 MXFP (Ascend)
+    description: >-
+      Quantized W4A8C8 MXFP checkpoint for 950DT.
+      https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a8c8-mxfp
     vram_minimum_gb: 239
     supported_hardware:
     - ascend_950dt
@@ -581,7 +598,9 @@ strategy_overrides:
         ascend_910b: 2
 presets:
   ascend_a3_w8a8_tp16:
-    label: A3 W8A8 TP16
+    label: 1 node Colocated 130K
+    description: >-
+      One 910C host (64GB × 16 NPUs), colocated Prefill and Decode.
     hardware: ascend_910c
     strategy: single_node_tp
     variants:
@@ -596,8 +615,20 @@ presets:
         tool_calling: false
         reasoning: false
         encoder_parallel: false
+    runbook: |
+      Measured on Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`
+
+      ## Deployment
+
+      Start one engine on Atlas 800I A3 with `vllm serve` and the preset args; the API listens on port 8000. Wait for the HTTP health check to answer before sending requests.
+
+      ## Config rationale
+
+      Prefill and decode share 1 node(s): one engine per node. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 133000.
   ascend_a2_w4a8_mtp_pd:
-    label: A2 W4A8-MTP PD separation (1P1D)
+    label: 2 nodes PD 130K
+    description: >-
+      Prefill: 1 host; Decode: 1 host. 910B hosts (64GB × 8 NPUs each).
     hardware: ascend_910b
     strategy: pd_cluster
     variants:
@@ -697,8 +728,20 @@ presets:
                 pp_size: null
               decode:
                 pp_size: null
+    runbook: |
+      Measured on Atlas 800I A2 with `quay.io/ascend/vllm-ascend:v0.34.0rc1`
+
+      ## Deployment
+
+      Start 1 Prefill host(s) and 1 Decode host(s) on Atlas 800I A2. Prefill serves HTTP on port 30060 and Decode on port 30050. Only the first rank on each host serves HTTP; additional ranks run headless (rank start 1, HTTP port unused). Wait until every port answers, then on the proxy host run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` and start the proxy on port 8000.
+
+      ## Config rationale
+
+      Prefill: 1 host; Decode: 1 host. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 133120.
   ascend_a3_w4a8_mtp_pd:
-    label: A3 W4A8-MTP PD (one host)
+    label: 1 node PD 130K
+    description: >-
+      Prefill: 1 host; Decode: 1 host, topo TP4. 910C hosts (64GB × 16 NPUs each).
     hardware: ascend_910c
     strategy: pd_cluster
     variants:
@@ -789,13 +832,25 @@ presets:
               decode:
                 pp_size: null
     runbook: |
-      The A3 preset needs CANN MegaMoE support for `enable_fused_mc2=2`.
+      Measured on Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`
+
+      ## Deployment
+
+      Start 1 Prefill host(s) and 1 Decode host(s) on Atlas 800I A3. Prefill serves HTTP on port 30060 and Decode on port 30050. Only the first rank on each host serves HTTP; additional ranks run headless (rank start 1, HTTP port unused). Wait until every port answers, then on the proxy host run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` and start the proxy on port 8000.
+
+      The 910C preset needs CANN MegaMoE support for `enable_fused_mc2=2`.
       The preset sets `ASCEND_GLOBAL_RESOURCE_CONFIG` and
-      `ASCEND_LOCAL_COMM_RES` to the validated A3 values.
+      `ASCEND_LOCAL_COMM_RES` to the validated 910C values.
       Use the host's service IP for `PD_WORKER_HOST` and the owning NIC for
       `IFACE_NAME`. Prefill uses devices 0–7 and Decode uses devices 8–15.
+
+      ## Config rationale
+
+      Prefill: 1 host; Decode: 1 host, topo TP4. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 133120.
   ascend_950dt_w4a8c8_pd:
-    label: 950DT W4A8C8 PD (two hosts)
+    label: 2 nodes PD 256K
+    description: >-
+      Prefill: 1 host; Decode: 1 host, topo TP2. 950DT hosts (96GB × 8 NPUs each); mxfp8 KV cache.
     hardware: ascend_950dt
     strategy: pd_cluster
     variants:
@@ -909,6 +964,12 @@ presets:
               decode:
                 pp_size: null
     runbook: |
+      Measured on 950DT with `quay.io/ascend/vllm-ascend:v0.34.0rc1-a5`
+
+      ## Deployment
+
+      Start 1 Prefill host(s) and 1 Decode host(s) on 950DT. Prefill serves HTTP on port 30060 and Decode on port 30050. Only the first rank on each host serves HTTP; additional ranks run headless (rank start 1, HTTP port unused). Wait until every port answers, then on the proxy host run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` and start the proxy on port 8000.
+
       Add `--ulimit memlock=-1` before the image name on both hosts.
       Prepare each host's own `/etc/hccl_rootinfo.json` and
       `/lib/route.conf` before launching the containers with read-only UB mounts.
@@ -916,8 +977,15 @@ presets:
       on both hosts. Confirm the runtime preserves MXFP8 KV scales during
       Mooncake V2 transfers. Check generated answers for repetition and
       accuracy with the procedure in section 5.5.4 before benchmarking.
+
+      ## Config rationale
+
+      Prefill: 1 host; Decode: 1 host, topo TP2. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 262144.
   ascend_a3_w4a8c8_pd:
-    label: A3 W4A8C8 PD (two hosts)
+    label: 2 nodes PD 256K
+    description: >-
+      Prefill: 1 host, topo TP16; Decode: 1 host, topo TP2 × DP8 (8 per host). 910C hosts (64GB × 16 NPUs each); int8
+      KV cache.
     hardware: ascend_910c
     strategy: pd_cluster
     variants:
@@ -1033,13 +1101,26 @@ presets:
                 dp_size: 8
                 tp_size: 2
     runbook: |
+      Measured on Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`
+
+      ## Deployment
+
+      Start 1 Prefill host(s) and 1 Decode host(s) on Atlas 800I A3. Prefill serves HTTP on port 30060 and Decode on port 30050. Only the first rank on each host serves HTTP; additional ranks run headless (rank start 1, HTTP port unused). Wait until every port answers, then on the proxy host run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` and start the proxy on port 8000.
+
       The preset sets `ASCEND_GLOBAL_RESOURCE_CONFIG` and
-      `ASCEND_LOCAL_COMM_RES` to the validated A3 values.
+      `ASCEND_LOCAL_COMM_RES` to the validated 910C values.
       Use each host's service IP for `PREFILL_NODE_1` / `DECODE_NODE_1` and the
       owning NIC for `IFACE_NAME`. Add `-v /etc/hccn.conf:/etc/hccn.conf:ro`
       before the image name on both hosts.
+
+      ## Config rationale
+
+      Prefill: 1 host, topo TP16; Decode: 1 host, topo TP2 × DP8. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 262144.
   ascend_a3_memcache_pd:
-    label: A3 W4A8 MTP 1P1D MemCache (validation only)
+    label: 2 nodes PD Memcache 130K
+    description: >-
+      Prefill: 1 host, topo TP8; Decode: 1 host, topo TP4. 910C hosts (64GB × 16 NPUs each); KV offloaded to the
+      MemCache pool.
     hardware: ascend_910c
     strategy: pd_cluster
     variants:
@@ -1303,15 +1384,30 @@ presets:
           local_dp: 2
           http_port: 30050
     runbook: |
-      Use one A3 host with LingQu Computing Network 1.5 or later. Check free
+      Measured on Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`
+
+      ## Deployment
+
+      Start 1 Prefill host(s) and 1 Decode host(s) on Atlas 800I A3. Prefill serves HTTP on port 8000 and Decode on port 8000. Only the first rank on each host serves HTTP; additional ranks run headless (rank start 1, HTTP port unused). Wait until every port answers, then on the proxy host run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` and start the proxy on port 8000.
+
+      Use one 910C host with LingQu Computing Network 1.5 or later. Check free
       host memory and adjust the example 80 GB standalone pool before starting
       LocalService. Keep both embedded clients at 0 GB.
       Set `IFACE_NAME` and `MEMCACHE_CONFIG_DIR` inside the prepared container
       on each host. Load the Mooncake, MemCache and MemFabric library paths
       in each shell. After startup, repeat a long prefix and verify pool hits
       as described in section 5.9.
+
+      Prepare the MemCache pool on the participating host PD0 (both roles run on this host): write `mmc-meta.conf`, `mmc-local.conf` (vLLM clients) and `mmc-local-standalone.conf` (80GB DRAM provider) under `${MEMCACHE_CONFIG_DIR}`, export `MMC_META_CONFIG_PATH` and `MMC_LOCAL_CONFIG_PATH`, and start MetaService on PD0 (`tcp://<HOST_PD0>:5000`, config store `:6000`).
+
+      ## Config rationale
+
+      Prefill: 1 host, topo TP8; Decode: 1 host, topo TP4. `--kv-cache-dtype` is the model default and `kv_offload` is ascend_store_memcache; `--max-model-len` is 133120. `kv_offload` is `ascend_store_memcache` with a standalone 80GB DRAM provider on PD0, so KV is shared between the Prefill and Decode engines on the same host.
   ascend_a3_w4a8c8_memcache_pd:
-    label: A3 W4A8C8 1P1D MemCache (validation only)
+    label: 2 nodes PD Memcache 256K
+    description: >-
+      Prefill: 1 host, topo TP16; Decode: 1 host, topo TP2. 910C hosts (64GB × 16 NPUs each); int8 KV cache; KV
+      offloaded to the MemCache pool.
     hardware: ascend_910c
     strategy: pd_cluster
     variants:
@@ -1603,6 +1699,12 @@ presets:
           local_dp: 8
           http_port: 30050
     runbook: |
+      Measured on Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`
+
+      ## Deployment
+
+      Start 1 Prefill host(s) and 1 Decode host(s) on Atlas 800I A3. Prefill serves HTTP on port 8000 and Decode on port 8000. Only the first rank on each host serves HTTP; additional ranks run headless (rank start 1, HTTP port unused). Wait until every port answers, then on the proxy host run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` and start the proxy on port 8000.
+
       This validation-only preset can create an example MemCache pool or reuse
       an existing pool described in section 5.9. Check free host memory and
       adjust the example 80 GB standalone pool before starting LocalService.
@@ -1610,8 +1712,17 @@ presets:
       `IFACE_NAME` in each container. Load the Mooncake, MemCache and MemFabric
       library paths in each shell. After startup, repeat a long prefix and
       verify pool hits as described in section 5.9.
+
+      Prepare the MemCache pool on the participating hosts P and D before launch: `mmc-meta.conf` on P, `mmc-local.conf` (vLLM clients) and `mmc-local-standalone.conf` (80GB DRAM provider) on each host; export `MMC_META_CONFIG_PATH` and `MMC_LOCAL_CONFIG_PATH`, and start MetaService on P (`tcp://<HOST_P>:5000`, config store `:6000`).
+
+      ## Config rationale
+
+      Prefill: 1 host, topo TP16; Decode: 1 host, topo TP2. `--kv-cache-dtype` is the model default and `kv_offload` is ascend_store_memcache; `--max-model-len` is 262144. `kv_offload` is `ascend_store_memcache` with a standalone 80GB DRAM provider on P and D, so Prefill prefixes are reused across hosts.
   ascend_950dt_memcache_pd:
-    label: 950DT W4A8C8 1P1D MemCache
+    label: 2 nodes PD Memcache 256K
+    description: >-
+      Prefill: 1 host, topo TP8; Decode: 1 host, topo TP2. 950DT hosts (96GB × 8 NPUs each); mxfp8 KV cache; KV
+      offloaded to the MemCache pool.
     hardware: ascend_950dt
     strategy: pd_cluster
     variants:
@@ -1852,6 +1963,12 @@ presets:
           local_dp: 4
           http_port: 30050
     runbook: |
+      Measured on 950DT with `quay.io/ascend/vllm-ascend:v0.34.0rc1-a5`
+
+      ## Deployment
+
+      Start 1 Prefill host(s) and 1 Decode host(s) on 950DT. Prefill serves HTTP on port 8000 and Decode on port 8000. Only the first rank on each host serves HTTP; additional ranks run headless (rank start 1, HTTP port unused). Wait until every port answers, then on the proxy host run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` and start the proxy on port 8000.
+
       Prepare this host's `/lib/route.conf` before Docker
       mounts it read-only. Check the UB devices and mounts
       for `device_urma`. Reserve 1 GB per embedded LocalService and check
@@ -1860,12 +1977,17 @@ presets:
       on each host. Load the Mooncake, MemCache and MemFabric library paths
       in each shell. After startup, repeat a long prefix and verify pool hits
       as described in section 5.8.
+
+      Prepare the MemCache pool on the participating hosts P and D before launch: `mmc-meta.conf` on P and `mmc-local.conf` on both hosts (1GB DRAM per worker) under `${MEMCACHE_CONFIG_DIR}`; export `MMC_META_CONFIG_PATH` on P and `MMC_LOCAL_CONFIG_PATH` on every member, and start MetaService on P (`tcp://<HOST_P>:5000`, config store `:6000`).
+
+      ## Config rationale
+
+      Prefill: 1 host, topo TP8; Decode: 1 host, topo TP2. `--kv-cache-dtype` is the model default and `kv_offload` is ascend_store_memcache; `--max-model-len` is 262144. `kv_offload` is `ascend_store_memcache`: KV is offloaded to the DRAM pool on P and D, so Prefill prefixes are reused across hosts.
   ascend_a2_w4a8c8_pd:
-    label: A2 W4A8C8 PD (two hosts, measured)
+    label: 2 nodes PD 256K
     description: >-
-      Measured round: script collected 2026-12-18 11:09 on two A2 hosts.
-      Prefill TP8 x DP1 on one host, Decode DP4 x TP2 on the other;
-      MooncakeConnectorV2 with kv ports 55220 (producer) and 55320 (consumer).
+      Prefill: 1 host, topo TP8; Decode: 1 host, topo TP2 × DP4 (4 per host). 910B hosts (64GB × 8 NPUs each); int8 KV
+      cache.
     hardware: ascend_910b
     strategy: pd_cluster
     variants: [ascend_w4a8c8]
@@ -1991,25 +2113,35 @@ presets:
                 dp_size: 4
                 tp_size: 2
     runbook: |
-      ## Topology (measured 2026-12-18 11:09)
+      Measured on Atlas 800I A2 with `quay.io/ascend/vllm-ascend:v0.34.0rc1`
 
-      Two A2 hosts: Prefill TP8 x DP1 on one host (port 30050), Decode
+      ## Deployment
+
+      Start 1 Prefill host(s) and 1 Decode host(s) on Atlas 800I A2. Prefill serves HTTP on port 30050 and Decode on port 30060. Only the first rank on each host serves HTTP; additional ranks run headless (rank start 1, HTTP port unused). Wait until every port answers, then on the proxy host run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` and start the proxy on port 8000.
+
+      ### Topology (measured 2026-12-18 11:09)
+
+      Two 910B hosts: Prefill TP8 x DP1 on one host (port 30050), Decode
       DP4 x TP2 on the other (port 30060) — 8 NPUs per host, 64 GB HBM.
       MooncakeConnectorV2: kv_producer on Prefill (kv_port 55220,
       engine_id 0), kv_consumer on Decode (kv_port 55320, engine_id 100),
       pull topology prefill dp1/tp8 and decode dp4/tp2.
 
-      ## Environment
+      ### Environment
 
       Set $PREFILL_NODE_1 / $DECODE_NODE_1 / $IFACE_NAME per host. The
       variant env carries FASTOKENS, HCCL_BUFFSIZE 1024,
       VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS 30000, AIV, TASK_QUEUE, OMP and
       ASCEND_BUFFER_POOL. Ports are site-injected.
 
-      ## Health checks
+      ### Health checks
 
       Check /health on Prefill 30050 and the four Decode engines (30060 and
       peers), then verify KV transfer completes before routing traffic.
+
+      ## Config rationale
+
+      Prefill: 1 host, topo TP8; Decode: 1 host, topo TP2 × DP4. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 262144.
 
 notes:
 - title: Use Mooncake for the 950DT W4A8C8 KV cache
