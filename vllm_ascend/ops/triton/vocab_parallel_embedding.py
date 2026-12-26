@@ -2,18 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Fused Triton kernel for tensor-parallel VocabParallelEmbedding."""
 
-from functools import lru_cache
+from functools import cache
+from typing import Any
 
 import torch
 import torch.nn.functional as F
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
-from vllm_ascend.ops.triton.triton_utils import (
-    get_ub_size_bytes,
-    get_vectorcore_num,
-    init_device_properties_triton,
-)
+from vllm_ascend.ops.triton.triton_utils import DEFAULT_UB_SIZE_BYTES
 from vllm_ascend.utils import is_internal_npu_format
 
 # Minimum hidden-dimension tile (256 B in BF16/FP16 = 8x 32B Ascend vector blocks).
@@ -25,6 +22,16 @@ _MAX_BLOCK_H = 8192
 # plus compiler double-buffering/scratch). Allows 8192 lanes on 192 KB UB (A2/A3/A5)
 # and automatically steps down on smaller UB devices.
 _UB_BYTES_PER_LANE = 24
+# Minimum plausible UB size in bytes and candidate driver property keys
+# (matching vllm_ascend.ops.triton.triton_utils).
+_MIN_UB_SIZE_BYTES = 4 * 1024
+_UB_SIZE_PROPERTY_KEYS = (
+    "ub_size",
+    "max_ub_size",
+    "unified_buffer_size",
+    "max_shared_memory",
+    "max_shared_mem",
+)
 
 
 def _next_power_of_2(n: int) -> int:
@@ -47,23 +54,34 @@ def _select_block_h(hidden_size: int, ub_size_bytes: int) -> int:
     return min(max(_next_power_of_2(hidden_size), _MIN_BLOCK_H), ub_cap)
 
 
-@lru_cache(maxsize=1)
-def _query_triton_device_properties() -> tuple[int, int]:
-    try:
-        num_vectorcores = int(get_vectorcore_num())
-        ub_size_bytes = int(get_ub_size_bytes())
-    except AssertionError:
-        init_device_properties_triton()
-        num_vectorcores = int(get_vectorcore_num())
-        ub_size_bytes = int(get_ub_size_bytes())
-    if num_vectorcores <= 0 or ub_size_bytes <= 0:
-        raise ValueError(f"Invalid Triton device properties: vectorcores={num_vectorcores}, ub_bytes={ub_size_bytes}")
+def _resolve_device_index(device: torch.device) -> int:
+    if device.index is not None:
+        return int(device.index)
+    return int(torch.npu.current_device())
+
+
+def _get_triton_device_properties_dict(device_index: int) -> dict[str, Any]:
+    return triton.runtime.driver.active.utils.get_device_properties(device_index)
+
+
+@cache
+def _query_triton_device_properties(device_index: int) -> tuple[int, int]:
+    device_properties = _get_triton_device_properties_dict(device_index)
+    num_vectorcores = int(device_properties.get("num_vectorcore", -1))
+    if num_vectorcores <= 0:
+        raise ValueError(f"Invalid Triton num_vectorcore for device {device_index}: {num_vectorcores}")
+    ub_size_bytes = DEFAULT_UB_SIZE_BYTES
+    for key in _UB_SIZE_PROPERTY_KEYS:
+        value = device_properties.get(key)
+        if isinstance(value, (int, float)) and value >= _MIN_UB_SIZE_BYTES:
+            ub_size_bytes = int(value)
+            break
     return num_vectorcores, ub_size_bytes
 
 
-def _get_triton_device_properties() -> tuple[int, int] | None:
+def _get_triton_device_properties(device: torch.device) -> tuple[int, int] | None:
     try:
-        return _query_triton_device_properties()
+        return _query_triton_device_properties(_resolve_device_index(device))
     except Exception:
         return None
 
@@ -183,7 +201,7 @@ def _ascend_fused_vocab_parallel_embedding(
         return weight.new_zeros((*input_.shape, hidden_size))
 
     device_props = (
-        _get_triton_device_properties()
+        _get_triton_device_properties(weight.device)
         if (
             HAS_TRITON
             and _is_npu_tensor_pair(input_, weight)

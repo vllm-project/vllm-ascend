@@ -999,7 +999,7 @@ def test_fused_vpe_falls_back_to_pytorch_before_allocating_output(monkeypatch):
     module = "vllm_ascend.ops.triton.vocab_parallel_embedding"
     monkeypatch.setattr(f"{module}.HAS_TRITON", True)
     monkeypatch.setattr(f"{module}._is_npu_tensor_pair", lambda _i, _w: True)
-    monkeypatch.setattr(f"{module}._get_triton_device_properties", lambda: (40, 192 * 1024))
+    monkeypatch.setattr(f"{module}._get_triton_device_properties", lambda _dev: (40, 192 * 1024))
     format_calls = 0
 
     def spy_internal_format(_w):
@@ -1048,35 +1048,36 @@ def test_fused_vpe_falls_back_to_pytorch_before_allocating_output(monkeypatch):
 def test_vpe_device_properties_init_and_failure_fallback(monkeypatch):
     module = "vllm_ascend.ops.triton.vocab_parallel_embedding"
     _query_triton_device_properties.cache_clear()
-    calls = {"init": 0, "vec": 0, "ub": 0}
+    queried_indices: list[int] = []
 
-    def fake_get_vec():
-        calls["vec"] += 1
-        if calls["vec"] == 1:
-            raise AssertionError("not initialized")
-        return 40
+    props_by_device = {
+        0: {"num_vectorcore": 40, "max_shared_mem": 1},  # sentinel UB -> DEFAULT_UB_SIZE_BYTES (192 KB)
+        1: {"num_vectorcore": 48, "ub_size": 256 * 1024},
+    }
 
-    def fake_get_ub():
-        calls["ub"] += 1
-        return 192 * 1024
+    def fake_get_props(device_index: int):
+        queried_indices.append(device_index)
+        return props_by_device[device_index]
 
-    def fake_init():
-        calls["init"] += 1
-
-    monkeypatch.setattr(f"{module}.get_vectorcore_num", fake_get_vec)
-    monkeypatch.setattr(f"{module}.get_ub_size_bytes", fake_get_ub)
-    monkeypatch.setattr(f"{module}.init_device_properties_triton", fake_init)
+    monkeypatch.setattr(f"{module}._get_triton_device_properties_dict", fake_get_props)
+    dev0 = SimpleNamespace(type="npu", index=0)
+    dev1 = SimpleNamespace(type="npu", index=1)
+    dev_unindexed = SimpleNamespace(type="npu", index=None)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_device=lambda: 1), raising=False)
     try:
-        assert _get_triton_device_properties() == (40, 192 * 1024)
-        assert _get_triton_device_properties() == (40, 192 * 1024)
-        assert calls == {"init": 1, "vec": 2, "ub": 1}
+        assert _get_triton_device_properties(dev0) == (40, 192 * 1024)
+        assert _get_triton_device_properties(dev1) == (48, 256 * 1024)
+        # Subsequent queries hit the per-device cache without re-querying or mixing devices.
+        assert _get_triton_device_properties(dev0) == (40, 192 * 1024)
+        assert _get_triton_device_properties(dev_unindexed) == (48, 256 * 1024)
+        assert queried_indices == [0, 1]
     finally:
         _query_triton_device_properties.cache_clear()
 
-    # Failed device query must return None (not a hardcoded core count) and fall back cleanly.
+    # Failed device query must return None (not cached) and fall back cleanly before output allocation.
     fail_calls = 0
 
-    def fail_get_vec():
+    def fail_get_props(_device_index: int):
         nonlocal fail_calls
         fail_calls += 1
         raise RuntimeError("device query failed")
@@ -1089,13 +1090,13 @@ def test_vpe_device_properties_init_and_failure_fallback(monkeypatch):
         new_empty_calls += 1
         return orig_new_empty(self, *args, **kwargs)
 
-    monkeypatch.setattr(f"{module}.get_vectorcore_num", fail_get_vec)
+    monkeypatch.setattr(f"{module}._get_triton_device_properties_dict", fail_get_props)
     monkeypatch.setattr(f"{module}.HAS_TRITON", True)
     monkeypatch.setattr(f"{module}._is_npu_tensor_pair", lambda _i, _w: True)
     monkeypatch.setattr(f"{module}.is_internal_npu_format", lambda _w: False)
     monkeypatch.setattr(torch.Tensor, "new_empty", spy_new_empty)
     try:
-        assert _get_triton_device_properties() is None
+        assert _get_triton_device_properties(dev0) is None
         weight = torch.arange(6, dtype=torch.float32).view(2, 3)
         out = _ascend_fused_vocab_parallel_embedding(
             torch.tensor([0, 1, 5], dtype=torch.int64),
@@ -1134,7 +1135,7 @@ def test_fused_vpe_non_npu_and_device_mismatch_fallback(monkeypatch):
         format_calls += 1
         return False
 
-    def spy_props():
+    def spy_props(_dev):
         nonlocal prop_calls
         prop_calls += 1
         return (40, 192 * 1024)
