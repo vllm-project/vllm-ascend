@@ -19,7 +19,7 @@ find_package(Torch REQUIRED)
 
 run_python(TORCH_VERSION
   "import torch; print(torch.__version__)" "Failed to locate torch path")
-set(TORCH_REQUIRED_VERSION "2.13.0")
+set(TORCH_REQUIRED_VERSION "2.13.0+cpu")
 if(NOT "${TORCH_VERSION}" VERSION_EQUAL "${TORCH_REQUIRED_VERSION}")
   message(FATAL_ERROR "Expected PyTorch version ${TORCH_REQUIRED_VERSION}, but found ${TORCH_VERSION}")
 endif()

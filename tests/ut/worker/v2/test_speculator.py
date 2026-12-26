@@ -184,6 +184,8 @@ def test_mtp_load_records_expert_layouts(monkeypatch, tmp_path, mixed, resolve_l
 
     speculator = AscendMTPSpeculator.__new__(AscendMTPSpeculator)
     speculator.method = "mtp"
+    speculator.use_draft_logits = False
+    speculator.use_acceptance_estimator = False
     parallel = SimpleNamespace(
         enable_expert_parallel=True,
         prefill_context_parallel_size=1,
@@ -194,6 +196,8 @@ def test_mtp_load_records_expert_layouts(monkeypatch, tmp_path, mixed, resolve_l
     model = SimpleNamespace(runner_type="generate", hf_text_config=SimpleNamespace(num_experts_per_tok=4))
     draft = SimpleNamespace(dtype=torch.bfloat16, hf_config=SimpleNamespace(), hf_text_config=model.hf_text_config)
     spec = SimpleNamespace(
+        method=speculator.method,
+        use_local_argmax_reduction=None,
         draft_model_config=draft,
         draft_load_config=None,
         draft_lm_head_quantization=None,
@@ -359,9 +363,11 @@ def test_run_model_scopes_draft_routing_before_upstream_forward():
     assert get_mrv2_draft_routing_config() is None
 
 
-def test_decode_updates_attn_metadata():
+@pytest.mark.parametrize("supports_update", [False, True])
+def test_decode_updates_attn_metadata(supports_update):
     """Test updating attention metadata during draft decoding."""
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+    speculator.supports_decode_metadata_update = supports_update
     attn_metadata = {"layer.0": MagicMock()}
     speculator._update_decode_attn_metadata = MagicMock()
     with patch.object(TargetDependentARSpeculator, "_decode") as parent_generate:
@@ -372,7 +378,10 @@ def test_decode_updates_attn_metadata():
     # vLLM #60335 added `num_speculative_steps` on main.
     expected_args = (*expected_args, 3)
     parent_generate.assert_called_once_with(*expected_args)
-    speculator._update_decode_attn_metadata.assert_called_once_with(attn_metadata, 1, 2)
+    if supports_update:
+        speculator._update_decode_attn_metadata.assert_not_called()
+    else:
+        speculator._update_decode_attn_metadata.assert_called_once_with(attn_metadata, 1, 2)
 
 
 def test_decode_skips_update_without_attn_metadata():
@@ -544,6 +553,7 @@ def test_prefill_forwards_skip_sample_on_main(skip_sample):
 def _make_decode_speculator() -> AscendTargetDependentARSpeculator:
     """Bare speculator pre-wired for decode-only metadata build tests."""
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+    speculator.supports_decode_metadata_update = False
     speculator._sparse_kv_offload_metadata = SimpleNamespace(build_kwargs=MagicMock(return_value=None))
     speculator.model_state = object()
     speculator.input_batch = SimpleNamespace(is_prefilling_np=np.array([False, False]))
@@ -594,6 +604,7 @@ def test_build_uniform_attn_metadata_sets_decode_only():
 def test_build_attn_metadata_sets_decode_only():
     """Test attention metadata is marked decode-only."""
     speculator = _make_decode_speculator()
+    speculator.supports_decode_metadata_update = True
     metadata = SimpleNamespace(attn_state=None)
     batch_desc = SimpleNamespace(num_tokens=2)
     query_start_loc_np = np.array([0, 1, 2], dtype=np.int32)
@@ -622,11 +633,7 @@ def test_build_attn_metadata_sets_decode_only():
     assert metadata.attn_state == AscendAttentionState.DecodeOnly
     parent_build.assert_called_once()
     speculator._sparse_kv_offload_metadata.build_kwargs.assert_called_once()
-    speculator._update_decode_attn_metadata.assert_called_once_with(
-        {"draft": metadata},
-        1,
-        2,
-    )
+    speculator._update_decode_attn_metadata.assert_not_called()
 
 
 def test_build_attn_metadata_delegates_offload_kwargs_once():
@@ -805,6 +812,23 @@ def test_build_fia_params_decode():
     assert result[1]["actual_seq_lengths_kv"] == [12, 30, 0]
 
 
+def test_build_fia_params_decode_binds_per_layer_block_tables():
+    speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+    speculator.use_dcp = False
+    draft_attn_metadata = {
+        "draft.0": SimpleNamespace(block_tables=torch.tensor([[1]], dtype=torch.int32)),
+        "draft.1": SimpleNamespace(block_tables=torch.tensor([[2, 3]], dtype=torch.int32)),
+    }
+    speculator.draft_attn_layer_names = {"draft.0", "draft.1"}
+    speculator.input_batch = SimpleNamespace(num_reqs=1, seq_lens_np=np.array([10]))
+    speculator.num_speculative_steps = 3
+    speculator.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=32))
+    result = speculator.build_fia_params(1, draft_attn_metadata, False)
+    assert len(result) == 4
+    for entry in result:
+        assert entry["block_table"] is draft_attn_metadata[entry["layer_name"]].block_tables
+
+
 def test_build_fia_params_mla_dcp_decode_uses_local_lengths():
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
     speculator.use_dcp = True
@@ -911,9 +935,11 @@ def test_capture_single_step_only_captures_prefill():
 
 
 @pytest.mark.parametrize("verification_width", [3] if vllm_version_is("0.35.0") else [3, 0])
-def test_capture_multi_step_respects_target_verification(verification_width):
+@pytest.mark.parametrize("supports_update", [False, True])
+def test_capture_multi_step_respects_target_verification(verification_width, supports_update):
     """A prefill producer can keep a multi-step drafter but verify no drafts."""
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+    speculator.supports_decode_metadata_update = supports_update
     speculator.last_token_indices = MagicMock()
     speculator.idx_mapping = torch.ones(2, dtype=torch.int32)
     speculator.max_num_reqs = 2
@@ -937,11 +963,16 @@ def test_capture_multi_step_respects_target_verification(verification_width):
     ):
         speculator.capture()
     assert speculator._eplb_source_is_padding.all()
+    assert speculator.idx_mapping.tolist() == [-1, -1]
     speculator.prefill_cudagraph_manager.capture.assert_called_once()
     if verification_width == 0:
         speculator.decode_cudagraph_manager.capture.assert_not_called()
     else:
         speculator.decode_cudagraph_manager.capture.assert_called_once()
+        decode = speculator.decode_cudagraph_manager.capture.call_args
+        assert decode.args[0] == (
+            speculator._fused_multi_step_decode if supports_update else speculator._multi_step_decode
+        )
 
 
 @pytest.mark.parametrize(
@@ -962,6 +993,9 @@ def test_propose_accepts_main_dp_sync_state_and_num_speculative_tokens(
     # vLLM #60754 renamed the DP-sync argument to `dp_sync_state` on main and
     # vLLM #60335 added `num_speculative_tokens`; both are keyword-only upstream.
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+    speculator.vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
+    )
     speculator.dp_size = 2
     speculator.pcp_manager = None
     speculator.enable_adaptive_verification = adaptive
@@ -1005,12 +1039,18 @@ def test_propose_accepts_main_dp_sync_state_and_num_speculative_tokens(
     assert parent_propose.call_args.kwargs.get("num_speculative_tokens") == 2
 
 
-def test_eager_mtp_dummy_reuses_sp_padded_dp_agreement():
-    num_reqs, logical_tokens = 1, 2
-    parallel_config = SimpleNamespace(tensor_parallel_size=16, use_sequence_parallel_moe=True)
-    vllm_config = SimpleNamespace(parallel_config=parallel_config)
+@pytest.mark.parametrize(
+    "mode,enforce_eager,logical_tokens,tp_size,padded",
+    [(CUDAGraphMode.FULL_DECODE_ONLY, True, 2, 16, 16), (CUDAGraphMode.NONE, False, 3, 2, 4)],
+)
+def test_eager_mtp_dummy_reuses_sp_padded_dp_agreement(mode, enforce_eager, logical_tokens, tp_size, padded):
+    num_reqs = 1
+    parallel_config = SimpleNamespace(tensor_parallel_size=tp_size, use_sequence_parallel_moe=True)
+    vllm_config = SimpleNamespace(
+        parallel_config=parallel_config, compilation_config=SimpleNamespace(cudagraph_mode=mode)
+    )
     padded_tokens = pad_num_tokens(logical_tokens, vllm_config)
-    assert padded_tokens == 16
+    assert padded_tokens == padded
     dp_token_counts = torch.full((2,), padded_tokens, dtype=torch.int32)
     dp_sync = DPSyncState(
         num_tokens_across_dp=dp_token_counts,
@@ -1032,7 +1072,7 @@ def test_eager_mtp_dummy_reuses_sp_padded_dp_agreement():
     speculator.dp_size, speculator.dp_rank = 2, 1
     speculator.pcp_manager = None
     speculator.enable_adaptive_verification = False
-    speculator.speculative_config = SimpleNamespace(enforce_eager=True)
+    speculator.speculative_config = SimpleNamespace(enforce_eager=enforce_eager)
     vllm_config.model_config = SimpleNamespace(max_model_len=padded_tokens * 2)
     speculator.vllm_config = vllm_config
     speculator.max_num_reqs = num_reqs

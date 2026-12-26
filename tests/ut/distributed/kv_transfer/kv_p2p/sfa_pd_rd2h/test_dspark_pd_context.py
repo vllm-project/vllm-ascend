@@ -30,6 +30,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_kv import (
     build_draft_kv_metadata,
     build_draft_kv_read_batches,
 )
+from vllm_ascend.utils import vllm_version_is
 
 
 def _descriptor(request_id="request", generation="allocation-1", prompt_tokens=6):
@@ -80,8 +81,6 @@ def test_scheduler_does_not_require_dspark_groups_on_legacy_paths(method):
 
 
 def test_scheduler_conversion_retains_resident_draft_in_shared_block_group():
-    from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
-
     host_spec = AscendMLAAttentionSpec(
         block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16, store_on_host=True
     )
@@ -95,6 +94,7 @@ def test_scheduler_conversion_retains_resident_draft_in_shared_block_group():
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="kimi_k3")),
         attention_config=SimpleNamespace(hisparse_config=None),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
         speculative_config=SimpleNamespace(method="dspark"),
         kv_transfer_config=None,
     )
@@ -114,7 +114,17 @@ def test_scheduler_conversion_retains_resident_draft_in_shared_block_group():
     assert physical.kv_cache_groups[0].kv_cache_specs == uniform.kv_cache_specs
     assert physical.dspark_context_group_ids == (0,)
     assert physical.dspark_draft_only_group_ids == ()
-    scheduler_config = generate_scheduler_kv_cache_config([physical])
+    if vllm_version_is("0.35.0"):
+        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+
+        scheduler_config = generate_scheduler_kv_cache_config([physical])
+    else:
+        from vllm.v1.engine.core import plan_kv_cache
+
+        # Core constructs a fresh scheduler config without worker-specific attributes.
+        scheduler_plan = replace(physical, kv_cache_tensors=[])
+        with patch("vllm.v1.core.kv_cache_planning.plan_kv_cache", return_value=(scheduler_plan, [physical])):
+            scheduler_config, _ = plan_kv_cache(vllm_config, [{}], [0], scheduler_plan.kv_cache_groups)
     scheduler_group = scheduler_config.kv_cache_groups[0]
     assert scheduler_group.kv_cache_specs["target"].store_on_host is True
     assert scheduler_group.kv_cache_specs["draft"].store_on_host is False

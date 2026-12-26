@@ -15,7 +15,8 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_rmsnorm_mrope import triton_qsa_rmsnor
 
 pytestmark = [
     pytest.mark.skipif(
-        get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5), reason="Requires Ascend A3/A5"
+        get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+        reason="Requires Ascend A2/A3/A5",
     ),
     pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available"),
 ]
@@ -150,3 +151,57 @@ def test_compression_transaction_preserves_ring_across_steps(compress_norm_store
         torch.testing.assert_close(cache, expected, rtol=0, atol=0, msg=f"compressed state at step {step}")
         torch.testing.assert_close(args[2], reference_args[2], rtol=0, atol=0)
         torch.testing.assert_close(args[9], reference_args[9], rtol=0, atol=0)
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="MXFP8 C8 requires A5")
+# Replay tiny rows with stored positions; cover partial and full pages without a Cartesian sweep.
+@pytest.mark.parametrize(("chunk", "with_positions"), [(4, True), (342, False), (1366, True)])
+@torch.inference_mode()
+def test_compressed_indexer_fp8_packet(chunk, with_positions):
+    from vllm_ascend.models.qwen4_exp.lightning_indexer import indexer_cache_views, quantize_indexer_rows
+
+    args, weight, rotary, cache = _inputs(with_positions, chunk)
+    # The short replay writes both sides of the page boundary (slots 127 and 128).
+    pages = max(2, (cache.shape[0] + 127) // 128)
+    raw = torch.full((pages, 128, 1, 132), 17, dtype=torch.uint8, device="npu")
+    expected = raw.clone()
+    keys, scales = indexer_cache_views(raw)
+    ref_keys, ref_scales = indexer_cache_views(expected)
+    before = args[2].clone()
+
+    def reference():
+        pooled, first = qsa_compress_groups_with_ratio(*args)
+        gathered = rotary[first.T.clamp(0, rotary.shape[0] - 1)]
+        normalized = triton_qsa_rmsnorm_mrope(pooled, weight, gathered, 1e-6, [11, 11, 10], 64)
+        codes, factors = quantize_indexer_rows(normalized)
+        qsa_store_cache_rows(ref_keys.view(torch.uint8), args[7], codes.view(torch.uint8))
+        qsa_store_cache_rows(ref_scales.unsqueeze(-1), args[7], factors)
+
+    def fused():
+        _segmented(*args, norm_weight=weight, rotary_cache=rotary, compressed_cache=keys, compressed_scale_cache=scales)
+
+    reference()
+    fused()
+    torch.testing.assert_close(raw.cpu(), expected.cpu(), rtol=0, atol=0)
+    torch.testing.assert_close(args[2], before, rtol=0, atol=0)
+    if chunk == 4:
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            fused()
+        for slot in (127, 0, 128):
+            args[0].add_(0.125)
+            args[7][0] = -1
+            args[7][4] = slot
+            args[7][8] = 3
+            if slot == 128:
+                # An all-zero pooled key must store a unit scale, not zero or NaN.
+                args[0].zero_()
+                args[2].zero_()
+            expected.fill_(17)
+            raw.fill_(17)
+            reference()
+            graph.replay()
+            torch.testing.assert_close(raw.cpu(), expected.cpu(), rtol=0, atol=0)
+            if slot == 128:
+                assert scales[1, 0, 0].item() == 1.0

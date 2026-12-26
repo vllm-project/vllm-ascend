@@ -41,6 +41,7 @@ def facade():
     return execute(
         "kv_p2p/mooncake/connector.py",
         {
+            "MooncakeKVCacheMixin": type("MooncakeKVCacheMixin", (), {}),
             "KVConnectorBase_V1": type("Base", (), {}),
             "SupportsHMA": type("HMA", (), {}),
         },

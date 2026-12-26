@@ -65,14 +65,11 @@ def _entropy_partials_kernel(
 
 
 @triton.jit
-def _entropy_verify(
+def _compute_entropy_threshold(
     entropy_partials_ptr,
     target_local_sumexp_stride,
     logit_idx,
     vocab_num_blocks,
-    target_log_prob,
-    draft_log_prob,
-    u,
     PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
     POSTERIOR_THRESHOLD: tl.constexpr,
     POSTERIOR_ALPHA: tl.constexpr,
@@ -89,6 +86,31 @@ def _entropy_verify(
             0,
         )
         threshold = tl.minimum(tl.exp(-entropy * POSTERIOR_ALPHA), POSTERIOR_THRESHOLD)
+    return threshold
+
+
+@triton.jit
+def _entropy_verify(
+    entropy_partials_ptr,
+    target_local_sumexp_stride,
+    logit_idx,
+    vocab_num_blocks,
+    target_log_prob,
+    draft_log_prob,
+    u,
+    PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
+    POSTERIOR_THRESHOLD: tl.constexpr,
+    POSTERIOR_ALPHA: tl.constexpr,
+):
+    threshold = _compute_entropy_threshold(
+        entropy_partials_ptr,
+        target_local_sumexp_stride,
+        logit_idx,
+        vocab_num_blocks,
+        PADDED_VOCAB_NUM_BLOCKS,
+        POSTERIOR_THRESHOLD,
+        POSTERIOR_ALPHA,
+    )
     target_prob = tl.exp(target_log_prob)
     draft_prob = tl.exp(draft_log_prob)
     valid_prob = draft_prob > 0.0

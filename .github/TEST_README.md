@@ -6,9 +6,9 @@ This document describes the CI workflows for `vllm-ascend`, how to add tests, an
 
 | Workflow | Trigger | What it runs |
 |----------|---------|---------------|
-| `pr_test.yaml` | PR opened/reopened, a label is added, or a `/run` comment | Lint + selective tests (UT + E2E) |
+| `pr_test.yaml` | PR opened/reopened (basic mode) or a `/ci run` comment (per-label suites; labels themselves trigger nothing) | Lint + selective tests (UT + E2E), one commit status per suite |
 | `_selected_tests.yaml` | Called by `pr_test.yaml` | Runs tests selected by `select_tests.py` |
-| `pr_e2e_command.yml` | PR comment `/e2e` | Runs specific E2E tests |
+| `pr_e2e_command.yml` | PR comment `/ci e2e` | Runs specific E2E tests |
 | `schedule_nightly_test_a2.yaml` | External scheduler (`workflow_dispatch`) | Nightly E2E on A2 runners |
 | `schedule_nightly_test_a3.yaml` | External scheduler (`workflow_dispatch`) | Nightly E2E on A3 runners |
 | `schedule_weekly_test_a3.yaml` | External scheduler (`workflow_dispatch`) | Weekly E2E on A3 runners |
@@ -67,11 +67,23 @@ Pre-commit and its cache builder pull from the SWR Hong Kong mirror at
 - Release branches: `lint-releases-v*`, selected from the PR target branch or
   cache workflow branch.
 
-**Image Build Lint** publishes `lint-main` daily and when build inputs change
-on `main`. Creating a `releases/v*` branch publishes its own AMD64 lint image.
-Wait for the tag to sync to SWR before opening the first PR. To rebuild an
-image, run the workflow manually on the target branch. PRs that change build
-inputs only validate the build.
+**Image Build Lint** publishes an initial AMD64 lint image when a `releases/v*`
+branch is created. Pushes to `main` or `releases/v*` that change build inputs
+rebuild only that branch's image. The daily schedule refreshes only `lint-main`.
+PRs that change build inputs only validate the build.
+
+To rebuild an older release, run **Image Build Lint** from `main` and set
+`release_branch` to the full branch name. For example:
+
+```bash
+gh workflow run schedule_lint_image_build.yaml -R vllm-project/vllm-ascend \
+  --ref main -f release_branch=releases/v0.30.0
+```
+
+This uses the workflow from `main` and the Dockerfile, requirements and verified
+vLLM commit from `releases/v0.30.0` to publish `lint-releases-v0.30.0`. Wait for
+the tag to sync to SWR before switching the release's CI to it. Leaving
+`release_branch` blank builds the branch selected in **Run workflow**.
 
 Both image builders publish to `quay.io/atlas-ci/vllm-ascend-ci` using the
 repository variable `QUAY_ASCEND_CI_USERNAME` and secret `QUAY_ASCEND_CI_PASSWORD`.
@@ -79,16 +91,16 @@ Other CI helper jobs use the [lightweight tools image](../docs/source/developer_
 
 ## Selective Testing System
 
-When a PR changes source files, the precision-testing pipeline
-(`test_selector.py`) recommends tests from historical coverage data and the
-PR diff, then `select_tests.py` routes the recommended tests to runners and
-emits a GitHub Actions matrix.
+When a PR changes source files, the precision-test plugin
+(`lb-actions/precision-test`) recommends tests from historical coverage data
+and the PR diff, then `select_tests.py` routes the recommended tests to
+runners and emits a GitHub Actions matrix.
 
 ```text
 PR changed files
     │
     ▼
-test_selector.py (coverage + AST) ──► recommended pytest targets
+precision-test plugin ──► recommended pytest targets
                                          │
                               select_tests.py --test-list-file
                                          │
@@ -109,20 +121,23 @@ test_selector.py (coverage + AST) ──► recommended pytest targets
 
 | File | Role |
 |------|------|
-| `.github/workflows/scripts/test_selector.py` | Recommends tests from coverage data and the PR diff (AST based) |
+| `lb-actions/precision-test` | Recommends tests from coverage data and the PR diff |
 | `.github/workflows/scripts/select_tests.py` | Routes test targets to runners and emits the matrix |
-| `.github/workflows/scripts/test_config.yaml` | Routing metadata: curated suites, skip list, runner mapping, partitions |
-| `.github/workflows/scripts/estimated_times.yaml` | Per-file estimated seconds for load-balanced partitioning |
-| `.github/workflows/scripts/runner_label.json` | Defines runner labels, chip types, NPU count, and image tags |
+| `.github/workflows/configs/test_config.yaml` | Routing metadata: curated suites, skip list, runner mapping, partitions |
+| `.github/workflows/configs/estimated_times.yaml` | Per-file estimated seconds for load-balanced partitioning |
+| `.github/workflows/configs/runner_label.json` | Defines runner labels, chip types, NPU count, and image tags |
 
 `runner_mapping` maps test paths to default logical partitions such as
-`a3-2` or `a3-4`. After selection, skip filtering, and containment-aware
-deduplication, `pinned_routes` can move selected files into dedicated logical
-partitions without changing their technical directory structure. A file-level
-pin also applies when only one of its `::nodeid` targets is selected. If both a
-bare file and one of its nodeids are selected, the bare file wins to prevent
-duplicate execution. Each entry in `partition` selects an exact key from
-`runner_label.json` and sets the load-balanced group count.
+`a3-2` or `a3-4`. An optional `also` field copies the selected files onto one
+or more extra partitions after skip filtering and the global dedup pass, so
+the same files can run on a second runner. After selection, skip filtering,
+and containment-aware deduplication, `pinned_routes` can move selected files
+into dedicated logical partitions without changing their technical directory
+structure. A file-level pin also applies when only one of its `::nodeid`
+targets is selected. If both a bare file and one of its nodeids are selected,
+the bare file wins to prevent duplicate execution. Each entry in `partition`
+selects an exact key from `runner_label.json` and sets the load-balanced
+group count.
 Logical partition names are display aliases such as `a3-2` and `a3-4`; each
 maps to an exact `runner_label.json` key (now `linux-aarch64-a3-800i-N`).
 GitHub jobs render them as `a3-2 card-(part 1-3)` while the numeric
@@ -137,8 +152,8 @@ a transient single-shard partition for that invocation.
 
 | Mode | Flag | Used by |
 |------|------|---------|
-| Recommended | `--test-list-file <file>` | PR precision testing (coverage/AST recommendation) |
-| Explicit | `--explicit-e2e-tests <path>...` | `/e2e` PR comment command |
+| Recommended | `--test-list-file <file>` | PR precision testing (plugin recommendation) |
+| Explicit | `--explicit-e2e-tests <path>...` | `/ci e2e` PR comment command |
 | Full suite | `--all-tests` | `main2main` PRs, scheduled full scans |
 | Curated | `--curated <name>` | Curated suites (e.g. A5) |
 
@@ -155,13 +170,16 @@ branch's pinned `.github/vllm-main-verified.commit` for the static checks
 |-------|-------------|
 | `curated_tests` | Named test lists selected via `--curated <name>` |
 | `skip_tests` | Test files removed from any selection after scanning |
-| `runner_mapping` | Regex patterns mapping test paths to logical partitions |
+| `runner_mapping` | Regex patterns mapping test paths to logical partitions; optional `also` copies matches onto extra partitions |
 | `pinned_routes` | Files moved to dedicated partitions after selection |
 | `partition` | Logical partition → runner label + load-balanced group count |
 
-`estimated_times.yaml` holds per-test estimated seconds for load-balanced
-partitioning. It is a separate file so timing-only PRs do not trigger the
-full suite; changes to `test_config.yaml` still do.
+`estimated_times.yaml` holds per-file estimated seconds for load-balanced
+partitioning. The selector uses that estimate first, including for selected
+pytest node IDs, and falls back to 45 seconds for operator files under
+`two_card/ops/` without an estimate. New PR E2E files still need an entry.
+The timing file is separate so timing-only PRs do not trigger the full suite;
+changes to `test_config.yaml` still do.
 
 ## Runner Routing
 
@@ -176,6 +194,7 @@ All E2E tests run on NPU. E2E routing is determined by the `runner_mapping` patt
 | Pattern | Runner |
 |---------|--------|
 | `tests/e2e/pull_request/one_card/` | A2 NPU x1 |
+| `tests/e2e/pull_request/two_card/ops/` | Generic A3 NPU x2 (`a3-2-ops`, one group), plus A5 NPU x1 (`also: a5-1`) |
 | `tests/e2e/pull_request/two_card/` | A3 NPU x2 |
 | `tests/e2e/pull_request/four_card/` | A3 NPU x4 |
 | `tests/e2e/pull_request/one_card/_310p/` | 310P NPU x1 |
@@ -200,22 +219,24 @@ No configuration change is needed: the precision-testing recommendation and `--a
 
 2. Add one line for the file under `estimated_times:` in `estimated_times.yaml`. A rough estimate in seconds is enough. `coverage.py` fails the `select-tests` job when a PR E2E test file has no entry.
 
-3. For a test that runs only on A5, add a `runner_mapping` rule with `default: a5-4` and append the file to `curated_tests.a5` in `test_config.yaml`.
+3. For a test that runs only on A5, add a `runner_mapping` rule with `default: a5-4` in `test_config.yaml`.
 
 The directory decides the default runner. The routing metadata needs no other change.
 
 ## Adding a Curated Suite
 
-Add a named list to `curated_tests` in `.github/workflows/scripts/test_config.yaml`:
+Add a named list to `curated_tests` in `.github/workflows/configs/test_config.yaml`:
 
 ```yaml
 curated_tests:
-  a5:
-    - tests/e2e/pull_request/four_card/test_data_parallel_tp2.py
+  kvpp:
+    - tests/e2e/pull_request/two_card/test_kvpp.py
 ```
 
-Then run it with `select_tests.py --curated a5` (optionally combined with
-`--runner-label-override`).
+Then run it with `select_tests.py --curated kvpp` (optionally combined with
+`--runner-label-override`). Note `curated_tests.a5` is kept for manual local
+runs only; no workflow references it since the A5 tests joined the regular
+selection.
 
 ## Running Selective Tests Locally
 
@@ -224,7 +245,7 @@ Then run it with `select_tests.py --curated a5` (optionally combined with
 printf 'tests/ut/config/test_envs.py\ntests/e2e/pull_request/one_card/test_foo.py\n' > /tmp/recommended.txt
 python3 .github/workflows/scripts/select_tests.py --test-list-file /tmp/recommended.txt
 
-# Run a specific subset of e2e tests (mirrors the /e2e slash command)
+# Run a specific subset of e2e tests (mirrors the /ci e2e slash command)
 python3 .github/workflows/scripts/select_tests.py \
   --explicit-e2e-tests tests/e2e/pull_request/one_card/test_foo.py \
                         tests/e2e/pull_request/two_card/test_bar.py
@@ -238,7 +259,7 @@ python3 .github/workflows/scripts/select_tests.py \
 python3 .github/workflows/scripts/select_tests.py --all-tests
 
 # Run a curated suite
-python3 .github/workflows/scripts/select_tests.py --curated a5
+python3 .github/workflows/scripts/select_tests.py --curated kvpp
 ```
 
 ## Testing Changes to the CI Workflow Scripts

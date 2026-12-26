@@ -89,7 +89,7 @@ def test_mtp_sp_preserves_full_recycled_states(monkeypatch, use_sp, num_tokens, 
     predictor.shared_head = nn.Module()
     predictor.shared_head.norm = _Norm()
     # Isolate the unrelated fused input normalization kernel.
-    monkeypatch.setattr(torch.ops.vllm, "glm5next_mtp_eh_norm", lambda p, e, h, *args: e + h)
+    monkeypatch.setattr(mtp_module, "fused_eh_norm", lambda p, e, h, *args: e + h)
 
     collectives: list[str] = []
 

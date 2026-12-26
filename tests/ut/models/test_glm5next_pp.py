@@ -52,6 +52,19 @@ def _pp_group(*, is_first_rank: bool, is_last_rank: bool):
     return lambda: SimpleNamespace(is_first_rank=is_first_rank, is_last_rank=is_last_rank, world_size=2)
 
 
+def test_pp_skips_nonlocal_fp8_indexer_weights():
+    model = _stub_model(mhc=False)
+    model.config.n_routed_experts = None
+    model.layers = nn.ModuleList([nn.Identity(), PPMissingLayer()])
+    prefix = "layers.1.self_attn.indexer.wk."
+    weights = [
+        (prefix + "weight", torch.zeros(128, 128, dtype=torch.float8_e4m3fn)),
+        (prefix + "weight_scale_inv", torch.ones(1, 1)),
+    ]
+
+    assert model.load_weights(weights) == set()
+
+
 class _DeferredStateLayer(nn.Module):
     """Emulates an mHC decoder layer.
 

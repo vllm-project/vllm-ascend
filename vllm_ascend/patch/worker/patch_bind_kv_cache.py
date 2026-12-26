@@ -14,9 +14,10 @@ def bind_kv_cache_to_layers(
     Upstream ``init_kv_cache`` routes binding through ``bind_kv_cache_to_layers``,
     which calls each layer's ``bind_kv_cache`` with the standardized single-tensor
     layout (vLLM #51718). Ascend materializes per-layer ``(k, v)`` tuples and
-    Mamba state lists/tuples directly, so assign the raw allocation unless the
-    layer explicitly unpacks its cache in ``bind_kv_cache``. HY4 Flash receives
-    its packed cache as a one-element tuple and unpacks it in its own hook.
+    Mamba state lists/tuples directly. Known unpackers (including HY4 Flash
+    with its one-element tuple) and opted-in layers receive these views through
+    their hooks. A layer can register a ``kv_cache_adapter`` for extra setup
+    without replacing its upstream hook.
     """
     unpacking_layers: tuple[type[Any], ...] = (
         DeepseekV41CacheLayer,
@@ -26,7 +27,9 @@ def bind_kv_cache_to_layers(
     )
     for layer_name, kv_cache in kv_caches.items():
         layer = forward_context[layer_name]
-        if isinstance(layer, unpacking_layers):
+        if isinstance(layer, unpacking_layers) or getattr(layer, "binds_materialized_kv_cache", False) is True:
             layer.bind_kv_cache(kv_cache)
+        elif (adapter := getattr(layer, "kv_cache_adapter", None)) is not None:
+            adapter(layer, kv_cache)
         else:
             layer.kv_cache = kv_cache

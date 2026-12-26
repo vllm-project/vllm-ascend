@@ -163,6 +163,8 @@ def test_kv_zeroing_preserves_only_async_loaded_groups(scheduler_cls, loaded_gro
             for index, dtype in enumerate([torch.float16, torch.float32])
         ],
     )
+    if not vllm_version_is("0.35.0"):
+        kv_cache_config.needs_kv_cache_zeroing = kv_cache_config.has_mixed_precision_kv_cache
     scheduler = scheduler_cls(
         vllm_config=config,
         kv_cache_config=kv_cache_config,

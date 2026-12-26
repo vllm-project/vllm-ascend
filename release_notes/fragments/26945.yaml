@@ -1,0 +1,4 @@
+pr: 26945
+entries:
+  - category: bugfix
+    text: Fixed a startup failure for text-only DeepSeek V4 when pipeline parallelism places a Hash-MoE layer on a stage after the first.

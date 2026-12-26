@@ -34,6 +34,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_co
     AscendOffloadingConnectorWorker,
     _canonicalize_split_cache,
 )
+from vllm_ascend.utils import vllm_version_is
 
 
 def _make_config(extra_config: dict[str, object]) -> OffloadingConfig:
@@ -84,7 +85,8 @@ def test_npu_offloading_spec_uses_upstream_cpu_manager() -> None:
     spec = NPUOffloadingSpec(_make_config({"cpu_bytes_to_use": 10 * aligned_bytes_per_chunk}))
 
     assert spec.num_chunks == 10
-    assert isinstance(spec.get_manager(), CPUOffloadingManager)
+    manager = spec.get_manager() if vllm_version_is("0.35.0") else spec.get_manager(None)
+    assert isinstance(manager, CPUOffloadingManager)
 
 
 def test_npu_offloading_spec_loads_through_vllm_factory() -> None:
@@ -96,6 +98,21 @@ def test_npu_offloading_spec_loads_through_vllm_factory() -> None:
     )
 
     assert spec_cls is NPUOffloadingSpec
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Main validates offloading options before spec construction")
+def test_npu_tiering_validates_shared_mmap_option() -> None:
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import validate_extra_config
+
+    options = {
+        "spec_name": "NPUTieringOffloadingSpec",
+        "spec_module_path": "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.npu",
+        "pin_shared_mmap": True,
+        "secondary_tiers": [],
+    }
+    validate_extra_config(_make_config(options))
+    with pytest.raises(ValueError, match="pin_shared_typo"):
+        validate_extra_config(_make_config({**options, "pin_shared_typo": True}))
 
 
 def test_npu_worker_reuses_upstream_worker_protocol() -> None:
@@ -124,7 +141,7 @@ def test_ascend_connector_replaces_worker_with_current_vllm_config(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     vllm_config = object()
-    kv_cache_config = object()
+    kv_cache_config = SimpleNamespace(kv_cache_groups=[])
     spec = SimpleNamespace(
         replicated_layout=False,
         async_init=False,
