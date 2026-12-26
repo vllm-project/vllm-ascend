@@ -271,3 +271,5 @@ estimated_times:
   tests/e2e/pull_request/four_card/fault_tolerance/test_fault_tolerance_e2e.py: 900
   # A5 Qwen3.8-27B mooncake pool watch (two A/B legs + weight load).
   tests/e2e/pull_request/four_card_a5/pool/test_qwen38_27b_w8a8_mxfp8_pool.py: 900
+  # A5 DeepSeek-V4.1-Flash DP8 memcache+SSD pool watch (two A/B legs + cold DP load).
+  tests/e2e/pull_request/four_card_a5/pool/test_pool_ssd_hit.py: 7200
