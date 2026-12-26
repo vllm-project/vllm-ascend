@@ -16,6 +16,7 @@ estimated_times:
   tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_ple_host_lookup.py: 30
   tests/e2e/pull_request/one_card/test_qwen4_resident_fp8_ple.py: 30
   tests/e2e/pull_request/one_card/test_mc2_local_padding.py: 50
+  tests/e2e/pull_request/one_card/test_mla_empty_context.py: 40
   tests/e2e/pull_request/one_card/test_mla_prolog_head_padding.py: 70
   tests/e2e/pull_request/one_card/model_runner_v2/test_uva_prefix.py: 60
   tests/e2e/pull_request/one_card/test_kv_pool_accuracy.py: 420
@@ -156,6 +157,7 @@ estimated_times:
   tests/e2e/pull_request/two_card/test_shared_expert_dp.py: 210
   tests/e2e/pull_request/two_card/test_shared_expert_dp_graph.py: 200
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_qwen_ipc.py: 760
+  tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/mxfp/test_qwen_ipc_mxfp8.py: 510
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/draft/test_qwen_ipc.py: 480
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_glm_ipc.py: 730
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_kimi_ipc.py: 800
@@ -165,9 +167,11 @@ estimated_times:
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_deepseek_vision_ipc.py: 300
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_step5_ipc.py: 300
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/target/test_qwen_hccl.py: 650
+  tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/target/mxfp/test_qwen_hccl_mxfp8.py: 650
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/draft/test_qwen_hccl.py: 900
   # Collection only while the module-level DeepSeek HCCL skip remains in place.
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/draft/test_deepseek_hccl.py: 20
+  tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_deepseek_v4_ipc.py: 425
   tests/e2e/pull_request/two_card/test_xlite.py: 840
   tests/e2e/pull_request/two_card/_310p/test_dense_model_310p.py: 230
   tests/e2e/pull_request/two_card/_310p/test_moe_model_310p.py: 250
@@ -267,3 +271,5 @@ estimated_times:
   tests/e2e/pull_request/one_card/test_mistral_large4.py: 360
   tests/e2e/pull_request/two_card/test_mistral_large4.py: 360
   tests/e2e/pull_request/four_card/fault_tolerance/test_fault_tolerance_e2e.py: 900
+  # A5 Qwen3.8-27B mooncake pool watch (two A/B legs + weight load).
+  tests/e2e/pull_request/four_card_a5/pool/test_qwen38_27b_w8a8_mxfp8_pool.py: 900

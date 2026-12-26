@@ -221,9 +221,31 @@ vLLM Ascend revision.
     [FAQ 26](../../faqs.md#faq-host-pinned-memory-207001) for checks and
     recovery commands.
 
-### 5.1 Patch for Ascend 950 NPUs with 36 Cube Cores {: #950-36-core-patch }
+### 5.1 Highlights
 
-This patch applies to the DeepSeek-V4.1-Flash-1214 DP8 examples for 950DT&950PR
+#### 5.1.1 Fixed Acceptance Length and Peak-to-Mean Load Ratio
+
+To reduce run-to-run variation and make performance measurements more
+reproducible, we use fixed targets for the mean acceptance length and the
+peak-to-mean load ratio. Based on production traffic observations and DeepSWE
+tests, we chose values that represent typical daily averages.
+
+For performance benchmarks, modify the standard
+[1P1D launch commands in Section 5.3](#53-1p1d-pd-disaggregated-deployment)
+as follows.
+
+- **Prefill** — Remove `--enable-eplb` and `--eplb-config`. Add
+  `"enable_force_eplb": true` and `"force_eplb_peak_to_mean": 1.1` to
+  `--additional-config` to set the target peak-to-mean load ratio to **1.1**.
+- **Decode** — Add `"rejection_sample_method": "synthetic"` and
+  `"synthetic_acceptance_length": 3.51` to `--speculative-config` to set the
+  target mean acceptance length to **3.51 tokens per decoding step**.
+
+For normal serving and accuracy evaluation, use the original deployment commands.
+
+#### 5.1.2 Hardware Compatibility for Ascend 950 NPUs {: #950-36-core-patch }
+
+The following requirements apply to the DeepSeek-V4.1-Flash-1214 DP8 examples for 950DT&950PR
 products in [Section 5.3](#53-1p1d-pd-disaggregated-deployment) and
 [Section 5.4.1](#541-memcache-kv-cache-pool). The core count refers to the
 number of Cube cores per NPU (`cube_core_num`).
@@ -828,7 +850,7 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
         --decoder-ports 7100 7101 7102 7103 7104 7105 7106 7107
     ```
 
-    Alternatively, run MindIE-Motor Coordinator on the Prefill node after
+    Alternatively, run MindIE Motor Coordinator on the Prefill node after
     all Prefill and Decode endpoints pass their `/health` checks.
 
     ```shell
@@ -1427,6 +1449,20 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
     - Both roles use DSpark with five speculative tokens. Prefill runs the target
       model in eager mode. Decode uses `FULL_DECODE_ONLY` for the target model
       and allows graph execution for the DSpark draft model as well.
+
+      For A3 W4A8 performance tests with direct PD or a Memcache pool, you can
+      use a fixed DSpark acceptance rate to reduce performance fluctuations.
+      To do so, replace `--speculative-config` only on the Decode node as shown below.
+
+      ```bash
+      --speculative-config '{
+        "method": "dspark",
+        "num_speculative_tokens": 5,
+        "rejection_sample_method": "synthetic",
+        "synthetic_acceptance_length": 4.4
+      }'
+      ```
+
     - `--engram-config '{"cpu_offload":true,"dp_shared_memory":true}'` keeps the
       Engram table in host memory and lets local DP ranks share the host-memory
       allocation. `dp_shared_memory` is required on A3 when `cpu_offload` is
@@ -1832,7 +1868,7 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
     - Both roles use `MooncakeConnectorV2` with
       `"pull_transfer_mode": "batch"`. The default `request` mode can trigger
       `507001` on idle DP-rank dummy-batch graph replay; batch mode was used
-      for the validated 16K, 128K, and 1M matrix, including high-concurrency
+      for the validated 16k, 128k, and 1M matrix, including high-concurrency
       pure-Decode and PD runs.
     - `HCCL_IF_IP` and the socket interface variables must select the same
       high-speed service network used by the configured node IPs.
@@ -1894,7 +1930,12 @@ Select the tab for the target hardware.
 
     For the container mounts and host prerequisites, follow the
     [Memcache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
-    Use `device_urma` for Device UB, or `device_uboe` for UBOE.
+    Use `device_urma` for Device UB. For UBoE, check the
+    [MemFabric hardware support table](https://memfabric-hybrid.readthedocs.io/zh-cn/latest/wiki/user_guide/basic_configuration/hardware_support/#a5)
+    for your server model. On supported UBoE systems, use `device_uboe` with
+    MemFabric 1.3.x starting at 1.3.1. With MemFabric 1.5.0 or later, keep
+    `device_urma` and run `export MF_DEVICE_URMA_ENABLE_UBOE=1` before
+    starting vLLM on both Prefill and Decode nodes.
 
     **Reusing a running pool:** Keep the existing MetaService and approved
     configuration files on both hosts. Before starting workers, verify that
@@ -2209,7 +2250,7 @@ Select the tab for the target hardware.
         --decoder-ports 7100 7101 7102 7103 7104 7105 7106 7107
     ```
 
-    Alternatively, run MindIE-Motor Coordinator on the Prefill node after
+    Alternatively, run MindIE Motor Coordinator on the Prefill node after
     all Prefill and Decode endpoints pass their `/health` checks.
 
     ```shell
@@ -2795,7 +2836,7 @@ Select the tab for the target hardware.
 
     Each vLLM worker starts an embedded LocalService. `dram.size` is the
     DRAM contributed by each LocalService. With eight workers per node,
-    `25GB` per worker contributes 200 GB per node. `10` GiB of UBS IO per
+    `25GB` per worker contributes 200 GB per node. `10` GiB of UBS I/O per
     worker reserves another 80 GiB per node; reserve host memory for Engram,
     model loading, and the operating system on top of that. `max.dram.size`
     must be at least the largest `dram.size` contributed by any LocalService;
@@ -3447,7 +3488,7 @@ output length, and concurrency. Keep DP4/TP4 for A3 single-node deployment.
 For A3 W4A8 PD deployment, the defaults are DP4/PCP4/TP1 for Prefill and
 DP16/TP1 for Decode. [DP16/PCP1/TP1](#922-a3-prefill-dp16) is an optional
 peak-performance Prefill configuration that improved performance in the
-128K-token input benchmark.
+128k-token input benchmark.
 
 For A2 PD deployment, keep
 Prefill DP2/TP1/PCP4 with `--max-num-batched-tokens` at `4096`, Prefill KV
@@ -3502,7 +3543,7 @@ for parameter details.
 
 The A3 W4A8 Prefill node supports DP16/PCP1/TP1 for peak-performance
 benchmarks. DP16 can deliver larger gains on long-sequence workloads.
-In our benchmark with 128K-token inputs, Prefill performance improved
+In our benchmark with 128k-token inputs, Prefill performance improved
 compared with the default DP4/PCP4/TP1 configuration.
 
 Use the A3 Prefill script from [standard 1P1D](#deepseek-v41-a3-prefill)
@@ -3619,7 +3660,7 @@ For common environment, installation, and parameter issues, refer to the
   validated with W4A8 weights for startup, smoke requests, and 16k-input
   serving only; long-context and high-concurrency performance remain
   unqualified. The A2 Memcache KV Cache Pool variant has been validated with
-  W4A8 weights for startup, smoke requests, and 128K multi-prefix serving at
+  W4A8 weights for startup, smoke requests, and 128k multi-prefix serving at
   concurrency 30; higher concurrency and other workloads are not qualified.
 - In the A2 PD example, both Prefill and Decode fix the KV cache with
   `--kv-cache-memory-bytes`, so `--gpu-memory-utilization` does not determine

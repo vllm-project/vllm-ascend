@@ -14,6 +14,7 @@ from mooncake.store import ReplicateConfig  # type: ignore
 from vllm.config import ParallelConfig
 from vllm.logger import logger
 from vllm.utils.network_utils import get_ip
+from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_layerwise
@@ -312,7 +313,7 @@ class MooncakeBackend(Backend):
         cls,
         *,
         vllm_config: Any,
-        kv_cache_config: Any,
+        kv_cache_config: KVCacheConfig,
         model_name: str,
         use_hybrid: bool,
         grouped_block_size: list[int],
@@ -370,9 +371,7 @@ class MooncakeBackend(Backend):
                 parallel.rank,
                 pp_size,
                 vllm_config.cache_config.block_size,
-                [mooncake_layerwise.group_block_size_signature(g) for g in kv_cache_config.kv_cache_groups]
-                if kv_cache_config is not None
-                else [],
+                [mooncake_layerwise.group_block_size_signature(g) for g in kv_cache_config.kv_cache_groups],
                 owner_stages,
             )
         if use_hybrid:
@@ -421,7 +420,7 @@ class MooncakeBackend(Backend):
         self.store: Any | None = None
         # Track who registered the KV regions, including standalone shared-TE stores.
         self._uses_global_te = False
-        self._device_regions: dict[int, int] = {}
+        self._registered_regions: dict[int, int] = {}
         self._released_regions: set[int] = set()
         self.local_seg: str | None = None
         self._configure_transfer_engine(extra_config)
@@ -449,7 +448,7 @@ class MooncakeBackend(Backend):
                 self.local_seg = None
                 self._store_initialized = False
                 self._uses_global_te = False
-                self._device_regions.clear()
+                self._registered_regions.clear()
                 self._released_regions.clear()
 
     def _configure_transfer_engine(self, extra_config: dict[str, Any] | None) -> None:
@@ -634,16 +633,30 @@ class MooncakeBackend(Backend):
 
     @classmethod
     def validate_hisparse_colocated_config(cls) -> None:
-        # Closing the client after the SDK reports a timeout cannot protect a
-        # pool allocation that the master has already made available for reuse.
-        raise ValueError(
-            "HiSparse with Mooncake is disabled because a timed-out PUT can overwrite another pool object "
-            "(kvcache-ai/Mooncake#4491). Set backend=memcache and configure the host_tcp protocol."
+        """Warn if the HIXL configuration lacks Host or Device endpoints."""
+        config = json.loads(os.getenv("ASCEND_GLOBAL_RESOURCE_CONFIG") or "{}")
+        # A Store-specific section replaces the shared configuration.
+        if isinstance(config, dict) and "store" in config:
+            config = config["store"]
+
+        protocol = config.get("comm_resource_config.protocol_desc") if isinstance(config, dict) else None
+        if protocol == "ub_ctp":
+            return
+        if isinstance(protocol, list) and "ub_ctp:host" in protocol and "ub_ctp:device" in protocol:
+            return
+
+        logger.warning(
+            "HiSparse with Mooncake needs Host and Device endpoints. On Ascend 950, configure "
+            "ub_ctp:host and ub_ctp:device in ASCEND_GLOBAL_RESOURCE_CONFIG to avoid duplicate Host registration."
         )
 
     def register_buffer(self, buffers: list[BufferDescriptor]) -> None:
         if any(buffer.memory_location is MemoryLocation.HOST for buffer in buffers):
-            raise ValueError("Mooncake does not support Host pool buffers")
+            if not self._use_store_independent_te:
+                raise ValueError("Mooncake Host buffers require a Store-owned transfer engine")
+            if self.config.enable_ssd_offload or self.config.enable_ssd_prefetch:
+                raise ValueError("Mooncake Host buffers require a DDR Store without SSD offload or prefetch")
+
         ptrs, sizes = buffer_arrays(buffers)
         if self._use_store_independent_te or self._prefetch_conf.use_dict_setup:
             assert self.store is not None
@@ -658,7 +671,7 @@ class MooncakeBackend(Backend):
                         "partially registered regions."
                     )
                 else:
-                    self._device_regions[ptr] = size
+                    self._registered_regions[ptr] = size
         elif not self._use_fabric_mem:
             local_hostname = get_ip()
             global_te.get_transfer_engine(local_hostname, device_name=None)
@@ -670,7 +683,7 @@ class MooncakeBackend(Backend):
             # A P/D sibling can share these regions. GlobalTE deduplicates per pointer.
             global_te.unregister_buffer()
             return
-        for ptr in self._device_regions:
+        for ptr in self._registered_regions:
             if ptr in self._released_regions:
                 continue
             assert self.store is not None
@@ -683,7 +696,7 @@ class MooncakeBackend(Backend):
         if self._uses_global_te:
             global_te.reregister_buffer()
             return
-        for ptr, size in self._device_regions.items():
+        for ptr, size in self._registered_regions.items():
             if ptr not in self._released_regions:
                 continue
             assert self.store is not None
@@ -821,8 +834,6 @@ class MooncakeBackend(Backend):
     ) -> list[bool] | bool:
         # session_ids (per-key session affinity) is a MemCache-only placement
         # hint; mooncake placement is governed by its own replicate config.
-        if memory_location is MemoryLocation.HOST:
-            raise ValueError("Mooncake does not support Host pool transfers")
         self.ensure_initialized()
         assert self.store is not None
         try:
@@ -864,8 +875,6 @@ class MooncakeBackend(Backend):
         *,
         memory_location: MemoryLocation | None = None,
     ):
-        if memory_location is MemoryLocation.HOST:
-            raise ValueError("Mooncake does not support Host pool transfers")
         if self._lazy_init and not self._store_initialized:
             logger.error(
                 "Failed to get %d keys out of %d. Store is not initialized; "

@@ -26,7 +26,6 @@ def test_swa_handoff_retains_history_for_last_prompt_token() -> None:
     group = KVCacheGroup.from_layers({"layer": SlidingWindowManager.layer_config(spec, sliding_window=window_size)})
     scheduler.kv_cache_groups = [group]
     manager_config = {"kv_cache_group": group}
-    scheduler.group_unique_specs = [[spec]]
     scheduler.need_truncate = scheduler._needs_prefill_token_truncation()
     tokens = list(range(prompt_len))
     producer = make_request(

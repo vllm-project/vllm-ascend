@@ -77,7 +77,7 @@ The rules live in the `runner_mapping` section of `configs/test_config.yaml`. Th
 | Test path | Partition | Hardware |
 | --- | --- | --- |
 | `tests/e2e/pull_request/one_card/` | `a2-1` | A2, one card |
-| `tests/e2e/pull_request/two_card/ops/` | `a3-2-ops` | Generic A3, two cards |
+| `tests/e2e/pull_request/two_card/ops/` | `a3-2-ops`, plus `also: a5-1` | Generic A3, two cards, and A5, one card |
 | `tests/e2e/pull_request/two_card/` | `a3-2` | A3, two cards |
 | `tests/e2e/pull_request/four_card/` | `a3-4` | A3, four cards |
 | A pinned A5 test | `a5-4` | A5, four cards |
@@ -92,7 +92,7 @@ The rules live in the `runner_mapping` section of `configs/test_config.yaml`. Th
 
 The `partition` section of the same file maps each partition to the exact runner label and says how many balanced groups it is split into.
 
-`a3-2-ops` keeps single-card operator tests together in one group. For device runs without coverage, the runner distributes the selected tests across both cards and runs one pytest process per card. When partitioning by time, the selector uses the per-file value from `estimated_times.yaml` first (also for `::nodeid` selections) and falls back to 45 seconds for operator files without an estimate. New PR E2E files still need an estimated-time entry.
+`a3-2-ops` keeps single-card operator tests together in one group. For device runs without coverage, the runner distributes the selected tests across both cards and runs one pytest process per card. The `also: a5-1` entry in `runner_mapping` schedules the same selected files on the single-card A5 runner `linux-a5-1`, and they run there as one pytest batch. When partitioning by time, the selector uses the per-file value from `estimated_times.yaml` first (also for `::nodeid` selections) and falls back to 45 seconds for operator files without an estimate. New PR E2E files still need an estimated-time entry.
 
 `tests/e2e/pull_request/eight_card/` holds no test files and has no routing rule. A test placed there is not selected. With `/ci e2e` it is skipped with a warning, and the run fails with `No valid test paths matched` when nothing else is left. Do not place a test there.
 
@@ -190,21 +190,15 @@ require new tools. PRs validate both architectures without publishing.
 See [Lint Images](https://github.com/vllm-project/vllm-ascend/blob/main/.github/TEST_README.md#lint-images)
 for pre-commit images and registry credentials.
 
-CodeQL container images are built per branch from
-`.github/workflows/dockerfiles/Dockerfile.codeql`.
+PR scans use the CodeQL image for the target branch (`codeql-main` or
+`codeql-releases-v*`). They reuse the bundled CLI when its version matches
+`github/codeql-action`. Python scans also reuse the image's overlay-base
+database for incremental analysis. If the database is missing, Python runs
+a full scan.
 
-- `.../vllm-ascend-ci:codeql-main` for main.
-- `.../vllm-ascend-ci:codeql-releases-v*` for release branches.
-
-Each branch pins the CodeQL bundle version compatible with its
-`github/codeql-action` version.
-
-Upgrading main does not change release-branch images.
-
-Run **Image Build CodeQL** manually (optionally with `release_branch`) to
-publish a new bundle version to Quay.
-
-Wait for the image to sync to SWR before merging the consumer workflow.
+To upgrade a branch, update the bundle version in `Dockerfile.codeql` and
+`pr_test.yaml`. Run **Image Build CodeQL** (set `release_branch` for a release)
+and wait for the image to sync from Quay to SWR before merging the workflow change.
 
 ### Authoring a workflow
 
