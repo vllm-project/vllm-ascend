@@ -15,8 +15,8 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests import kv_cache_utils as cache_storage
 from tests.kv_cache_utils import allocate_cache, cache_groups
+from tests.ut.cache_fixtures import make_cache_group
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
-from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.worker import worker as worker_module
 
 
@@ -208,10 +208,7 @@ def test_v2_shares_storage_and_keeps_distinct_blocks_isolated(monkeypatch, dtype
 def test_uniform_group_wrappers_share_the_same_pool(monkeypatch):
     cache = _cache_config()
     cache.kv_cache_groups = [
-        KVCacheGroupSpec(
-            group.layer_names, UniformTypeKVCacheSpecs(block_size=group.block_size, kv_cache_specs=group.kv_cache_specs)
-        )
-        for group in cache.kv_cache_groups
+        make_cache_group(group.layer_names, group.kv_cache_specs) for group in cache.kv_cache_groups
     ]
     allocate = Mock(side_effect=lambda size: torch.zeros(size, dtype=torch.int8))
     raw = _allocate_shared(monkeypatch, cache, allocate)

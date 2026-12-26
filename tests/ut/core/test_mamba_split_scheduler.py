@@ -10,17 +10,15 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 from vllm.v1.core.sched import scheduler as scheduler_module
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.structured_output import StructuredOutputManager
 
+from tests.ut.cache_fixtures import MambaLayout, make_cache_group
 from tests.ut.distributed.kv_transfer.kv_connector_utils import (
     create_model_runner_output,
     create_request,
     create_vllm_config,
-)
-from vllm_ascend.attention.kv_cache_compat import (
-    KVCacheGroupSpec,
-    LegacyMambaSpec,
 )
 
 
@@ -80,19 +78,21 @@ def _make_scheduler(
     monkeypatch.setattr(scheduler_module.KVConnectorFactory, "create_connector", lambda **kwargs: connector)
 
     groups = [
-        KVCacheGroupSpec(["attention"], AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32))
+        make_cache_group(["attention"], AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32))
     ]
     if has_mamba:
         groups.append(
-            KVCacheGroupSpec(
+            make_cache_group(
                 ["state"],
-                LegacyMambaSpec(
+                MambaLayout(
                     block_size=16,
                     shapes=((1,),),
                     dtypes=(torch.float32,),
-                    mamba_cache_mode=cache_mode,
-                    num_prefill_checkpoint_blocks=int(checkpoint_alignment is not None),
-                    prefill_checkpoint_alignment=checkpoint_alignment,
+                    params=MambaManager.Params(
+                        enable_prefix_caching=cache_mode == "align",
+                        num_prefill_checkpoint_blocks=int(checkpoint_alignment is not None),
+                        prefill_checkpoint_alignment=checkpoint_alignment,
+                    ),
                 ),
             )
         )

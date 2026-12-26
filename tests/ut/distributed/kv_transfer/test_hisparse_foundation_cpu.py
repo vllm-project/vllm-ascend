@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, Mock
 import pytest
 import torch
 
+from tests.ut.cache_fixtures import first_layout
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from tests.ut.model_executor.warmup.helpers import make_mock_vllm_config, make_registry
 from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend
@@ -37,7 +38,6 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention import sfa_hisparse
-from vllm_ascend.attention.kv_cache_compat import get_group_layer_layouts, get_group_layout
 from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.attention.sfa_hisparse import (
     AscendHiSparseImpl,
@@ -905,17 +905,17 @@ def test_c8_subpage_alignment_planner_allocation_chain(monkeypatch):
         )
         assert aligned["layer_0.attn"].block_stride_alignment == MultipleOf(16)
         (source_group,) = [g for g in groups if g.host_resident]
-        hot_specs = [spec for g in groups if isinstance(spec := get_group_layout(g), HiSparseHotSpec)]
+        hot_specs = [spec for g in groups if isinstance(spec := first_layout(g), HiSparseHotSpec)]
         resident_specs = [
             spec
             for g in groups
-            if isinstance(spec := get_group_layout(g), HiSparseResidentSpec | HiSparseHotSpec)
+            if isinstance(spec := first_layout(g), HiSparseResidentSpec | HiSparseHotSpec)
             and not isinstance(spec, HiSparseHotSpec)
         ]
         assert resident_specs and all(spec.block_stride_alignment is None for spec in resident_specs)
         assert hot_specs
 
-        source_specs = get_group_layer_layouts(source_group).values()
+        source_specs = source_group.kv_cache_specs.values()
         assert sum(spec.page_size_bytes for spec in source_specs) == num_layers * 128 * C8_ROW_BYTES
         assert all(spec.page_size_bytes == 128 * C8_ROW_BYTES for spec in source_specs)
         (host_tensor,) = [t for t in kv_cache_config.kv_cache_tensors if t.host_resident]
@@ -945,11 +945,11 @@ def test_c8_subpage_alignment_planner_allocation_chain(monkeypatch):
         monkeypatch, block_size=24, num_layers=22, use_c8_indexer=False
     )
     assert aligned["layer_0.attn"].block_stride_alignment is None
-    hot_specs = [spec for g in groups if isinstance(spec := get_group_layout(g), HiSparseHotSpec)]
+    hot_specs = [spec for g in groups if isinstance(spec := first_layout(g), HiSparseHotSpec)]
     resident_specs = [
         spec
         for g in groups
-        if isinstance(spec := get_group_layout(g), HiSparseResidentSpec | HiSparseHotSpec)
+        if isinstance(spec := first_layout(g), HiSparseResidentSpec | HiSparseHotSpec)
         and not isinstance(spec, HiSparseHotSpec)
     ]
     assert resident_specs and all(spec.block_stride_alignment is None for spec in resident_specs)

@@ -29,7 +29,7 @@ from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
-from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
+from tests.ut.cache_fixtures import make_cache_group
 
 EOS_TOKEN_ID = 50256
 
@@ -158,7 +158,7 @@ def create_scheduler(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
+            make_cache_group(
                 ["layer"], AttentionSpec(block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float16)
             )
         ],

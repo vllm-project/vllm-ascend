@@ -15,8 +15,7 @@ from vllm.logger import logger
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec, MLAAttentionSpec
 
-from vllm_ascend.attention.kv_cache_compat import SlidingWindowMLASpec
-from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec, AscendSlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakePPTransferMetadata,
     MooncakeTransferMetadata,
@@ -255,7 +254,7 @@ class MooncakeSFAPullRecvingThread(MooncakePullRecvingThread):
         is_circular = self._is_circular_layer(first_local_layer_index)
         transfer_whole_block = is_circular or isinstance(
             spec,
-            (MLAAttentionSpec, SlidingWindowMLASpec, AscendSFAIndexerCacheSpec),
+            (MLAAttentionSpec, AscendSlidingWindowMLASpec, AscendSFAIndexerCacheSpec),
         )
         if transfer_whole_block:
             for (local_layer_index, remote_layer_index), transfer_entries in transfer_entries_by_layer.items():
@@ -650,7 +649,7 @@ class MooncakeSFAConnectorWorker(MooncakePullConnectorWorker):
             caches = as_kv_cache_tensors(self.kv_caches[name])
             shared = (
                 self._get_shared_page_metadata(caches)
-                if isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
+                if isinstance(spec, (MLAAttentionSpec, AscendSlidingWindowMLASpec))
                 and not isinstance(spec, AscendSFAIndexerCacheSpec)
                 else None
             )

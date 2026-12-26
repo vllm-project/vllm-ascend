@@ -30,6 +30,7 @@ from uuid import uuid4
 
 import numpy as np
 import pytest
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
@@ -42,11 +43,7 @@ from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 
-from vllm_ascend.attention.kv_cache_compat import (
-    KVCacheGroupSpec,
-    LegacyMambaSpec,
-    UniformTypeKVCacheSpecs,
-)
+from tests.ut.cache_fixtures import MambaLayout, make_cache_group
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import (
     AscendStoreConnector,
     create_kv_pool_scheduler,
@@ -501,11 +498,14 @@ class TestPCPPoolWorker(unittest.TestCase):
         for block_size, hash_size in ((1792, 989184), (1536, 430080)):
             with self.subTest(block_size=block_size):
                 attention = AttentionSpec(block_size=block_size, num_kv_heads=1, head_size=4, dtype=torch.bfloat16)
-                state = LegacyMambaSpec(
-                    block_size=hash_size, shapes=((4,),), dtypes=(torch.float32,), mamba_cache_mode="none"
+                state = MambaLayout(
+                    block_size=hash_size,
+                    shapes=((4,),),
+                    dtypes=(torch.float32,),
+                    params=MambaManager.Params(enable_prefix_caching=False),
                 )
                 cache = SimpleNamespace(
-                    kv_cache_groups=[KVCacheGroupSpec(["layer.0"], attention), KVCacheGroupSpec(["layer.1"], state)],
+                    kv_cache_groups=[make_cache_group(["layer.0"], attention), make_cache_group(["layer.1"], state)],
                     hash_block_size=hash_size,
                     cache_hit_alignment_tokens=hash_size,
                     prefix_cache_retention_interval=None,
@@ -577,7 +577,7 @@ class TestPCPPoolWorker(unittest.TestCase):
             ):
                 spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=4, dtype=torch.bfloat16)
                 cache = SimpleNamespace(
-                    kv_cache_groups=[KVCacheGroupSpec(["layer.0"], spec)],
+                    kv_cache_groups=[make_cache_group(["layer.0"], spec)],
                     hash_block_size=4,
                     cache_hit_alignment_tokens=alignment,
                     prefix_cache_retention_interval=None,
@@ -594,7 +594,7 @@ class TestPCPPoolWorker(unittest.TestCase):
             with self.subTest(dcp=dcp, alignment=alignment, host_blocks=host_blocks):
                 spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=4, dtype=torch.bfloat16)
                 cache = SimpleNamespace(
-                    kv_cache_groups=[KVCacheGroupSpec(["layer.0"], spec)],
+                    kv_cache_groups=[make_cache_group(["layer.0"], spec)],
                     hash_block_size=4,
                     cache_hit_alignment_tokens=alignment,
                     prefix_cache_retention_interval=None,
@@ -629,7 +629,7 @@ class TestPCPPoolWorker(unittest.TestCase):
             with self.subTest(alignment=alignment, layerwise=layerwise):
                 spec = AttentionSpec(block_size=640, num_kv_heads=1, head_size=4, dtype=torch.bfloat16)
                 cache = SimpleNamespace(
-                    kv_cache_groups=[KVCacheGroupSpec(["layer.0"], spec)],
+                    kv_cache_groups=[make_cache_group(["layer.0"], spec)],
                     hash_block_size=32,
                     cache_hit_alignment_tokens=alignment,
                     prefix_cache_retention_interval=None,
@@ -640,7 +640,7 @@ class TestPCPPoolWorker(unittest.TestCase):
     def test_hash_hits_use_core_geometry_and_keep_physical_pages(self):
         spec = AttentionSpec(block_size=640, num_kv_heads=1, head_size=4, dtype=torch.bfloat16)
         core_config = SimpleNamespace(
-            kv_cache_groups=[KVCacheGroupSpec(["layer.0"], spec)],
+            kv_cache_groups=[make_cache_group(["layer.0"], spec)],
             hash_block_size=32,
             cache_hit_alignment_tokens=32,
             prefix_cache_retention_interval=None,
@@ -703,8 +703,13 @@ class TestPCPPoolWorker(unittest.TestCase):
                 self.assertEqual(worker._is_layerwise_save_owner(0), expected)
 
     def test_non_align_sharded_mamba_save_ownership_respects_write_role(self):
-        spec = LegacyMambaSpec(block_size=16, shapes=((8,),), dtypes=(torch.float32,), mamba_cache_mode="all")
-        plan = SimpleNamespace(kv_cache_groups=[KVCacheGroupSpec(["model.layers.0.attn"], spec)])
+        spec = MambaLayout(
+            block_size=16,
+            shapes=((8,),),
+            dtypes=(torch.float32,),
+            params=MambaManager.Params(enable_prefix_caching=False),
+        )
+        plan = SimpleNamespace(kv_cache_groups=[make_cache_group(["model.layers.0.attn"], spec)])
         for tp_size, tp_rank, pcp_size, pcp_rank in ((2, 1, 1, 0), (1, 0, 2, 1)):
             worker = make_worker(
                 self,
@@ -732,13 +737,13 @@ class TestPCPPoolWorker(unittest.TestCase):
     def test_single_mamba_group_uses_pcp_state_shards(self):
         plan = SimpleNamespace(
             kv_cache_groups=[
-                KVCacheGroupSpec(
+                make_cache_group(
                     ["model.layers.0.attn"],
-                    LegacyMambaSpec(
+                    MambaLayout(
                         block_size=16,
                         shapes=((8,),),
                         dtypes=(torch.float32,),
-                        mamba_cache_mode="align",
+                        params=MambaManager.Params(enable_prefix_caching=True),
                     ),
                 )
             ]
@@ -767,12 +772,9 @@ class TestPCPPoolWorker(unittest.TestCase):
             num_blocks=2,
             prefix_cache_retention_interval=0,
             kv_cache_groups=[
-                KVCacheGroupSpec(
+                make_cache_group(
                     layer_names=target_names + draft_names,
-                    kv_cache_spec=UniformTypeKVCacheSpecs(
-                        block_size=16,
-                        kv_cache_specs=dict.fromkeys(target_names, target) | dict.fromkeys(draft_names, draft),
-                    ),
+                    kv_cache_spec=dict.fromkeys(target_names, target) | dict.fromkeys(draft_names, draft),
                 ),
             ],
             dspark_draft_layer_names=tuple(draft_names),
@@ -841,7 +843,7 @@ class TestPCPPoolWorker(unittest.TestCase):
         # Adding same-spec draft layers must not turn a non-reused target
         # layout into scratch reuse: allocation keeps those draft pages private.
         config.kv_cache_groups = [
-            KVCacheGroupSpec(layer_names=target_names + draft_names, kv_cache_spec=target),
+            make_cache_group(layer_names=target_names + draft_names, kv_cache_spec=target),
         ]
         worker = make_worker(
             self,
@@ -910,9 +912,9 @@ class TestDFlashLayerwiseKV(unittest.TestCase):
         spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float32)
         plan = SimpleNamespace(
             kv_cache_groups=(
-                [KVCacheGroupSpec(target_names, spec), KVCacheGroupSpec(draft_names, spec)]
+                [make_cache_group(target_names, spec), make_cache_group(draft_names, spec)]
                 if separate_groups
-                else [KVCacheGroupSpec(target_names + draft_names, spec)]
+                else [make_cache_group(target_names + draft_names, spec)]
             ),
             prefix_cache_retention_interval=None,
         )
@@ -1210,8 +1212,11 @@ class TestDFlashLayerwiseKV(unittest.TestCase):
 class TestLayerwiseAttentionSave(unittest.TestCase):
     def test_memcache_early_save_uses_pp_local_tail_and_submits_once(self):
         full_spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float32)
-        gdn_spec = LegacyMambaSpec(
-            block_size=16, shapes=((8,), (8,)), dtypes=(torch.float32, torch.float32), mamba_cache_mode="align"
+        gdn_spec = MambaLayout(
+            block_size=16,
+            shapes=((8,), (8,)),
+            dtypes=(torch.float32, torch.float32),
+            params=MambaManager.Params(enable_prefix_caching=True),
         )
         cases = {
             # layer ID, tail spec, has save tasks, enters window, early save
@@ -1225,8 +1230,8 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
             with self.subTest(name=name):
                 plan = SimpleNamespace(
                     kv_cache_groups=[
-                        KVCacheGroupSpec(["model.layers.2.attn"], full_spec),
-                        KVCacheGroupSpec(["model.layers.3.attn"], tail_spec),
+                        make_cache_group(["model.layers.2.attn"], full_spec),
+                        make_cache_group(["model.layers.3.attn"], tail_spec),
                     ],
                     prefix_cache_retention_interval=None,
                 )
@@ -1288,7 +1293,7 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
     def make_worker(self):
         plan = SimpleNamespace(
             kv_cache_groups=[
-                KVCacheGroupSpec(
+                make_cache_group(
                     [f"model.layers.{layer}.attn"],
                     AttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float32),
                 )
@@ -1411,13 +1416,13 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
     def test_single_group_recurrent_layer_keeps_post_compute_save(self):
         plan = SimpleNamespace(
             kv_cache_groups=[
-                KVCacheGroupSpec(
+                make_cache_group(
                     ["model.layers.7.attn"],
-                    LegacyMambaSpec(
+                    MambaLayout(
                         block_size=16,
                         shapes=((8,), (8,)),
                         dtypes=(torch.float32, torch.float32),
-                        mamba_cache_mode="align",
+                        params=MambaManager.Params(enable_prefix_caching=True),
                     ),
                 )
             ]
@@ -1431,22 +1436,21 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
         self.assertEqual(worker._recurrent_layers, {0})
 
     def test_pp_maps_global_mamba_layer_to_local_post_compute_save(self):
-        from vllm_ascend.attention.kv_cache_compat import UniformTypeKVCacheSpecs
 
         full_spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float32)
-        mamba_spec = LegacyMambaSpec(
+        mamba_spec = MambaLayout(
             block_size=16,
             shapes=((8,), (8,)),
             dtypes=(torch.float32, torch.float32),
-            mamba_cache_mode="align",
+            params=MambaManager.Params(enable_prefix_caching=True),
         )
         for wrapped in (False, True):
             with self.subTest(wrapped=wrapped):
                 groups = []
                 for layer, spec in zip((2, 3), (full_spec, mamba_spec), strict=True):
                     layer_name = f"model.layers.{layer}.attn"
-                    group_spec = UniformTypeKVCacheSpecs.from_specs({layer_name: spec}) if wrapped else spec
-                    groups.append(KVCacheGroupSpec([layer_name], group_spec))
+                    group_spec = {layer_name: spec} if wrapped else spec
+                    groups.append(make_cache_group([layer_name], group_spec))
                 worker = make_worker(
                     self,
                     num_layers=2,
@@ -1556,7 +1560,7 @@ class TestKVPPPoolWorker(unittest.TestCase):
             caches = {name: torch.zeros((4, 16, 8)) for name in names}
             for rank in (0, 2, 3, 4, 5, 6, 7, 1):
                 with self.subTest(stage=stage, rank=rank):
-                    cache_config = SimpleNamespace(kv_cache_groups=[KVCacheGroupSpec(names, spec)], num_blocks=4)
+                    cache_config = SimpleNamespace(kv_cache_groups=[make_cache_group(names, spec)], num_blocks=4)
                     worker = make_worker(
                         self,
                         use_mla=True,
@@ -3168,11 +3172,11 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         worker.kv_cache_config = SimpleNamespace(
             num_blocks=16,
             kv_cache_groups=[
-                KVCacheGroupSpec(
+                make_cache_group(
                     layer_names=[target_names[0]] + ([draft_names[0]] if mixed else []), kv_cache_spec=spec
                 ),
-                KVCacheGroupSpec(layer_names=draft_names[1:] if mixed else draft_names, kv_cache_spec=spec),
-                KVCacheGroupSpec(layer_names=[target_names[1]], kv_cache_spec=spec),
+                make_cache_group(layer_names=draft_names[1:] if mixed else draft_names, kv_cache_spec=spec),
+                make_cache_group(layer_names=[target_names[1]], kv_cache_spec=spec),
             ],
             dspark_draft_layer_names=tuple(draft_names),
         )
@@ -5567,10 +5571,14 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
         self.assertCountEqual(written, ["llama-7b@h2@0", "llama-7b@h3@0", partial_key])
 
     def test_pcp_shares_writes_only_among_replicas_of_the_same_key(self):
-        align = LegacyMambaSpec(
-            block_size=16, shapes=((8,),), dtypes=(torch.float32,), mamba_cache_mode="align", tp_replicated=True
+        align = MambaLayout(
+            block_size=16,
+            shapes=((8,),),
+            dtypes=(torch.float32,),
+            tp_replicated=True,
+            params=MambaManager.Params(enable_prefix_caching=True),
         )
-        align_config = SimpleNamespace(kv_cache_groups=[KVCacheGroupSpec(["model.layers.0.state"], align)])
+        align_config = SimpleNamespace(kv_cache_groups=[make_cache_group(["model.layers.0.state"], align)])
         for config, key_ranks in ((None, 2), (align_config, 4)):
             written = []
             for pcp_rank, tp_rank in product(range(2), range(4)):

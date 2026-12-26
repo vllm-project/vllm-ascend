@@ -18,6 +18,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from tests.ut.cache_fixtures import fixture_policy
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec, KVCacheViewMixin
 from vllm_ascend.worker.kv_cache_placement import (
     apply_kvpp_kv_cache_plan,
@@ -116,24 +117,12 @@ def make_layer_cache_configs(specs, draft_names=(), manager_config=None):
             name: KVCacheLayerConfig(manager_config, spec, is_draft=name in draft_names) for name, spec in specs.items()
         }
 
-    from vllm_ascend.attention.kv_cache_compat import legacy_manager_config
-
     return {
         name: KVCacheLayerConfig(
-            legacy_manager_config(spec), spec, is_draft=name in draft_names or getattr(spec, "is_draft", False)
+            fixture_policy(spec), spec, is_draft=name in draft_names or getattr(spec, "is_draft", False)
         )
         for name, spec in specs.items()
     }
-
-
-def native_cache_groups(groups):
-    """Materialize fixture layouts with their native manager policies."""
-    return [
-        group
-        if isinstance(group, KVCacheGroup)
-        else KVCacheGroup.from_layers(make_layer_cache_configs(group.kv_cache_specs))
-        for group in groups
-    ]
 
 
 def project_cache_groups(groups, local_names):

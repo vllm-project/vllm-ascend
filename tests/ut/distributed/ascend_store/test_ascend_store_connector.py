@@ -34,7 +34,7 @@ from vllm.distributed.kv_events import BlockStored
 from tests.ut.distributed.ascend_store import test_request_lifecycle as lifecycle
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, MambaSpec
-from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
+from tests.ut.cache_fixtures import make_cache_group
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import (
     AscendStoreConnector,
     AscendStoreKVEvents,
@@ -533,7 +533,7 @@ class TestAscendStoreConnector(unittest.TestCase):
                 config = self._make_vllm_config()
                 config.parallel_config.tensor_parallel_size = tp_size
                 config.parallel_config.prefill_context_parallel_size = pcp_size
-                cache = types.SimpleNamespace(kv_cache_groups=[KVCacheGroupSpec(["layer"], spec)])
+                cache = types.SimpleNamespace(kv_cache_groups=[make_cache_group(["layer"], spec)])
                 with patch(f"{module}.create_kv_pool_scheduler") as scheduler:
                     connector = AscendStoreConnector(config, KVConnectorRole.SCHEDULER, cache)
                     scheduler.assert_called_once_with(config, False, cache)

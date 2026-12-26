@@ -8,10 +8,10 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec, get_group_layer_layouts, get_group_layout
 from vllm_ascend.attention.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
+    CircularBufferSpec,
 )
 from vllm_ascend.models.deepseek_v41.cache_config import (
     STATE_RING_ROWS,
@@ -308,7 +308,7 @@ def allocate_cache_views(config, device="cpu"):
     from tests.kv_cache_utils import cache_groups, create_kv_cache_runtime_views
     from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheLayer
 
-    specs = {name: spec for group in config.kv_cache_groups for name, spec in get_group_layer_layouts(group).items()}
+    specs = {name: spec for group in config.kv_cache_groups for name, spec in group.kv_cache_specs.items()}
     context = SimpleNamespace(
         compilation_config=SimpleNamespace(static_forward_context={}),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
@@ -319,7 +319,7 @@ def allocate_cache_views(config, device="cpu"):
         config,
         raw,
         cache_groups(config, layers),
-        [get_group_layout(group).block_size for group in config.kv_cache_groups],
+        [group.block_size for group in config.kv_cache_groups],
         {},
     )
     for name, cache in caches.items():

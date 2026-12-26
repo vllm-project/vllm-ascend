@@ -21,7 +21,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
 )
 
-from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.utils import vllm_version_is
 
 from . import SLOT_BYTES, TURBOQUANT_CACHE_DTYPE
@@ -31,7 +30,7 @@ from . import SLOT_BYTES, TURBOQUANT_CACHE_DTYPE
 PHYSICAL_STRIDE_ALIGNMENT = 256
 
 
-def uses_turboquant_groups(groups: Sequence[KVCacheGroup | KVCacheGroupSpec | None]) -> bool:
+def uses_turboquant_groups(groups: Sequence[KVCacheGroup | None]) -> bool:
     # A pipeline rank may own only C128/SWA layers. Its grouping and physical
     # allocation must still use the same TQ planner as ranks containing C4.
     # Speculator metadata factories may carry ``None`` placeholders for groups

@@ -4,12 +4,13 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 
 from tests import kv_cache_utils as cache_storage
 from tests.kv_cache_utils import get_kv_cache_layer_configs
-from vllm_ascend.attention.kv_cache_compat import LegacyMambaSpec as MambaSpec
-from vllm_ascend.attention.kv_cache_compat import legacy_manager_config
+from tests.ut.cache_fixtures import MambaLayout as MambaSpec
+from tests.ut.cache_fixtures import fixture_policy
 from vllm_ascend.attention.kv_cache_interface import AscendIndexerKPoolTailSpec
 
 
@@ -18,7 +19,10 @@ from vllm_ascend.attention.kv_cache_interface import AscendIndexerKPoolTailSpec
 def test_actual_ascend_spec_builder_preserves_module_ownership(monkeypatch, kind, draft):
     if kind == "state":
         source = MambaSpec(
-            block_size=640, shapes=((4, 8), (2, 4, 4)), dtypes=(torch.bfloat16, torch.float32), mamba_cache_mode="align"
+            block_size=640,
+            shapes=((4, 8), (2, 4, 4)),
+            dtypes=(torch.bfloat16, torch.float32),
+            params=MambaManager.Params(enable_prefix_caching=True),
         )
     elif kind == "ring":
         source = AscendIndexerKPoolTailSpec(
@@ -34,7 +38,7 @@ def test_actual_ascend_spec_builder_preserves_module_ownership(monkeypatch, kind
         source = AttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
     layer = SimpleNamespace(
         is_draft_layer=draft,
-        get_kv_cache_config=lambda _: KVCacheLayerConfig(legacy_manager_config(source), source),
+        get_kv_cache_config=lambda _: KVCacheLayerConfig(fixture_policy(source), source),
         get_attn_backend=lambda: SimpleNamespace(
             customize_spec=lambda spec: spec,
             get_supported_kernel_block_sizes=lambda spec: [],

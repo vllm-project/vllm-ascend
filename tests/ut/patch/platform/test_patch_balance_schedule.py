@@ -65,8 +65,8 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.request import RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
+from tests.ut.cache_fixtures import make_cache_group
 from tests.ut.distributed.kv_transfer.kv_connector_utils import create_request, create_vllm_config
-from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.core.short_request_first_scheduler import ShortRequestFirstRequestQueue
 
 _UPSTREAM_SCHED_FILE = _upstream_sched_mod.__file__
@@ -291,7 +291,7 @@ def test_mamba_waiting_path_schedules_without_argument_mismatch():
         num_blocks=64,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
+            make_cache_group(
                 ["layer"],
                 AttentionSpec(
                     block_size=block_size,
@@ -548,10 +548,10 @@ def _make_balance_scheduler(*, dp_size=2, max_num_seqs=16, policy="fcfs", num_bl
 
     import torch
     from vllm.config import CacheConfig, ModelConfig, SchedulerConfig, VllmConfig
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
     from vllm.v1.structured_output import StructuredOutputManager
 
-    from vllm_ascend.attention.kv_cache_compat import AttentionSpec, KVCacheGroupSpec
+    from tests.ut.cache_fixtures import make_cache_group
     from vllm_ascend.patch.platform import patch_balance_schedule as pbs
 
     ascend_config = SimpleNamespace(
@@ -615,7 +615,7 @@ def _make_balance_scheduler(*, dp_size=2, max_num_seqs=16, policy="fcfs", num_bl
             num_blocks=num_blocks,
             kv_cache_tensors=[],
             kv_cache_groups=[
-                KVCacheGroupSpec(
+                make_cache_group(
                     ["layer"],
                     AttentionSpec(block_size=_BLOCK_SIZE, num_kv_heads=1, head_size=1, dtype=torch.float32),
                 )

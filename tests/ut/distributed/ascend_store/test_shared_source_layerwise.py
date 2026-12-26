@@ -19,9 +19,9 @@ import numpy as np
 import torch
 from vllm.v1.kv_cache_interface import AttentionSpec
 
+from tests.ut.cache_fixtures import make_cache_group
 from tests.ut.distributed.ascend_store import test_pool_worker
 from tests.ut.distributed.ascend_store.test_mooncake_hybrid import MemoryRangeStore
-from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import (
     AscendStoreConnector,
     create_kv_pool_worker,
@@ -155,7 +155,7 @@ def make_shared_worker(
         groups.append(["model.mtp.layers.0.attn.kv_cache"])
     spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.uint8)
     cache_config = SimpleNamespace(
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=group, kv_cache_spec=spec) for group in groups],
+        kv_cache_groups=[make_cache_group(layer_names=group, kv_cache_spec=spec) for group in groups],
         dspark_draft_layer_names=set(groups[-1]) if draft and mark_dspark_draft else set(),
         num_blocks=4,
         prefix_cache_retention_interval=0,

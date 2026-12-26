@@ -134,7 +134,7 @@ def main():
         }
         for name, spec in captured.items()
     }
-    target_only = {name: spec for name, spec in captured.items() if not name.startswith("model.layers.")}
+    target_only = {name: spec for name, spec in configs.items() if not name.startswith("model.layers.")}
     groups = paired_sfa_cache.paired_sfa_cache_groups(config, target_only)
     print(
         json.dumps(

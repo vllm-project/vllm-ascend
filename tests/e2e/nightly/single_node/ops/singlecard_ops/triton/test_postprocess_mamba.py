@@ -13,12 +13,13 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     is_conv_state_dim_first,
 )
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.mamba_utils import MambaSpecDecodeGPUContext
 
 import vllm_ascend.patch.worker.patch_mamba_utils  # noqa: F401
+from tests.ut.cache_fixtures import MambaLayout
 from tests.ut.kvpp_utils import make_layer_cache_configs
-from vllm_ascend.attention.kv_cache_compat import LegacyMambaSpec
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 
@@ -107,11 +108,11 @@ def test_matches_python_postprocess_mamba():
     conv_dim_first = is_conv_state_dim_first()
     conv_shape = (cfg.conv_inner_dim, cfg.conv_width) if conv_dim_first else (cfg.conv_width, cfg.conv_inner_dim)
     temporal_shape = (cfg.temporal_state_dim,)
-    mamba_spec = LegacyMambaSpec(
+    mamba_spec = MambaLayout(
         block_size=cfg.block_size,
         shapes=(conv_shape, temporal_shape),
         dtypes=(cfg.dtype, cfg.dtype),
-        mamba_cache_mode="align",
+        params=MambaManager.Params(enable_prefix_caching=True),
     )
     from vllm.v1.kv_cache_interface import KVCacheGroup
 

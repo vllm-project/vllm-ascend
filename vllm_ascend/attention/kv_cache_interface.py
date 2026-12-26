@@ -24,14 +24,6 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.attention.kv_cache_compat import (
-    CircularBufferSpec,
-    SlidingWindowMLASpec,
-    UniformTypeKVCacheSpecs,
-    legacy_allocation_blocks,
-    legacy_block_table_width,
-)
-
 
 @dataclass(frozen=True, kw_only=True)
 class AscendGQASpec(kvi.AttentionSpec, kvi.MultiComponentSpec):
@@ -138,24 +130,7 @@ def get_kv_cache_compression_ratio(kv_cache_spec: KVCacheSpec) -> int:
 
 
 def is_circular_kv_cache_spec(kv_cache_spec: KVCacheSpec) -> bool:
-    """Resolve the fixed-block addressing capability through grouped specs."""
-    if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
-        specs = tuple(kv_cache_spec.kv_cache_specs.values())
-        return bool(specs) and all(is_circular_kv_cache_spec(spec) for spec in specs)
     return isinstance(kv_cache_spec, CircularBufferSpec) or getattr(kv_cache_spec, "is_circular", False)
-
-
-def is_prefix_cacheable(kv_cache_spec: KVCacheSpec) -> bool:
-    """Resolve cacheability through uniform wrappers.
-
-    ``prefix_cacheable`` is the upstream API on the lanes that define it; the
-    release lane predates it, so an unset attribute means cacheable.
-    """
-    if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
-        return all(is_prefix_cacheable(spec) for spec in kv_cache_spec.kv_cache_specs.values())
-    return bool(getattr(kv_cache_spec, "prefix_cacheable", True)) and bool(
-        getattr(kv_cache_spec, "participates_in_prefix_caching", True)
-    )
 
 
 def declared_kwarg(owner: type, name: str, value: Any) -> dict[str, Any]:
@@ -825,12 +800,9 @@ class AscendMLAAttentionSpec(MLAAttentionSpec, AscendCacheComponents):
         first_spec = specs[0]
         assert all(spec == first_spec for spec in specs), "All MLA layers must use the same cache layout."
         # A merged mixed group must remain in the target lookup. Per-layer
-        # draft ownership is retained by UniformTypeKVCacheSpecs where
+        # draft ownership is retained by the group where
         # target and draft have distinct physical layouts.
         return replace(first_spec, is_draft=all(spec.is_draft for spec in specs))
-
-    def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
-        return legacy_block_table_width(self, vllm_config, max_len)
 
     def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
         max_model_len = vllm_config.model_config.max_model_len
@@ -931,9 +903,6 @@ class AscendPackedAttentionSpec(kvi.AttentionSpec, AscendCacheComponents):
     is_draft: bool = field(default=False, compare=False)
     non_causal: bool = False
     non_causal_multi_token_decode: bool = False
-
-    def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
-        return legacy_block_table_width(self, vllm_config, max_len)
 
     def split(
         self,
@@ -1042,12 +1011,6 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec, AscendCacheComponents):
             shapes, dtypes = (key, scale), (self.dtype, self.scale_dtype)
         return self._slice_component_views(raw, shapes, dtypes, num_blocks, pitch, contiguous=contiguous)
 
-    def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
-        return legacy_allocation_blocks(self, vllm_config) * self.page_size_bytes
-
-    def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
-        return legacy_block_table_width(self, vllm_config, max_len)
-
     def copy_with_new_block_size(self, block_size: int) -> Self:
         return replace(
             super().copy_with_new_block_size(block_size),
@@ -1108,8 +1071,12 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec, AscendCacheComponents):
 
 
 @dataclass(frozen=True, kw_only=True)
-class AscendSlidingWindowMLASpec(SlidingWindowMLASpec):
+class AscendSlidingWindowMLASpec(kvi.AttentionSpec):
     """Sliding window attention with MLA cache format."""
+
+    head_size_v: int = 0
+    sliding_window: int
+    extra_retained_tokens: int = 0
 
     cache_dtype_str: str | None = None
     # DeepseekV4-only: see MLAAttentionSpec.model_version.
@@ -1118,6 +1085,10 @@ class AscendSlidingWindowMLASpec(SlidingWindowMLASpec):
     indexes_kv_by_block_stride: bool = False
     bounded_replay: bool = False
     is_draft: bool = False
+
+    @property
+    def num_retained_tokens(self) -> int:
+        return self.sliding_window - 1 + self.extra_retained_tokens
 
     @property
     def prefix_cacheable(self) -> bool:
@@ -1166,10 +1137,6 @@ class AscendIndexerKPoolTailSpec(kvi.AttentionSpec, AscendCacheComponents):
     model_version: str = "glm5_next"
     cache_role: str = "indexer_tail"
     indexes_kv_by_block_stride: bool = True
-
-    @property
-    def num_retained_tokens(self) -> int:
-        return self.sliding_window - 1 + self.extra_retained_tokens
 
     @property
     def is_circular(self) -> bool:
@@ -1242,6 +1209,25 @@ class AscendIndexerKPoolTailSpec(kvi.AttentionSpec, AscendCacheComponents):
             and spec.ring_capacity == self.ring_capacity
             for spec in kv_cache_specs.values()
         )
+
+
+@dataclass(frozen=True, kw_only=True)
+class CircularBufferSpec(kvi.AttentionSpec):
+    dcp_sharded: bool = False
+
+    @property
+    def uses_slot_mapping(self) -> bool:
+        return False
+
+    @property
+    def prefix_cacheable(self) -> bool:
+        return False
+
+    @classmethod
+    def merge(cls, specs):
+        first = specs[0]
+        assert all(spec == first for spec in specs), "All circular layers must use the same cache layout."
+        return first
 
 
 @dataclass(frozen=True, kw_only=True)

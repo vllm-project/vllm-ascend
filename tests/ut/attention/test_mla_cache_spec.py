@@ -14,10 +14,10 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests import kv_cache_utils as cache_storage
 from tests.kv_cache_utils import allocate_cache, get_kv_cache_spec
+from tests.ut.cache_fixtures import make_cache_group
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
-from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec, LegacyMLAAttentionSpec
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLABackend, AscendMLAImpl
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAImpl
@@ -42,7 +42,7 @@ def _mock_parent_cache_spec(monkeypatch, source):
     ],
 )
 def test_mla_owner_preserves_upstream_spec_metadata(monkeypatch, model_type, num_head_slots, query_heads):
-    source = LegacyMLAAttentionSpec(
+    source = AscendMLAAttentionSpec(
         block_size=128,
         num_kv_heads=1,
         num_head_slots=num_head_slots,
@@ -146,7 +146,7 @@ def test_windowed_mla_owner_preserves_window_and_non_causal_flag(monkeypatch):
 
 
 def _get_owner_spec(monkeypatch, layer, *, model_type="glm_moe_dsa", is_draft=False):
-    source = LegacyMLAAttentionSpec(
+    source = AscendMLAAttentionSpec(
         block_size=128,
         num_kv_heads=1,
         head_size=layer.kv_lora_rank + layer.qk_rope_head_dim,
@@ -267,7 +267,7 @@ def test_kimi_mla_runtime_views_and_binding(monkeypatch, cache_dtype, fused, ker
         kv_cache_tensors=[
             KVCacheTensor(size=raw.nbytes, layers=[name], layer_stride=raw.nbytes, block_stride=spec.page_size_bytes)
         ],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)],
+        kv_cache_groups=[make_cache_group(layer_names=[name], kv_cache_spec=spec)],
     )
     runtime = SimpleNamespace(
         additional_config={},

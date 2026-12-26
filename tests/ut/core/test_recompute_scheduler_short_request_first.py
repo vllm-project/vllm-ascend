@@ -25,7 +25,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.structured_output import StructuredOutputManager
 
 from tests.ut.base import TestBase
-from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
+from tests.ut.cache_fixtures import make_cache_group
 from vllm_ascend.core.short_request_first_scheduler import (
     ShortRequestFirstRequestQueue,
 )
@@ -100,7 +100,7 @@ class TestRecomputeSchedulerWithoutShortRequestFirst(TestBase):
             num_blocks=10000,
             kv_cache_tensors=[],
             kv_cache_groups=[
-                KVCacheGroupSpec(
+                make_cache_group(
                     ["layer"],
                     AttentionSpec(
                         block_size=BLOCK_SIZE,

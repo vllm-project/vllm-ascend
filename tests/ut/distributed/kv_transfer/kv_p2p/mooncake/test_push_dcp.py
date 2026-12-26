@@ -196,7 +196,7 @@ def test_mamba_dcp_rejects_noninteger_tp_ratio_before_write(worker, monkeypatch,
 def test_effective_dcp_depends_on_cache_layout(worker, monkeypatch, kind):
     remote = configure(worker, monkeypatch)
     spec_type = {
-        "swa": push_worker.SlidingWindowMLASpec,
+        "swa": push_worker.AscendSlidingWindowMLASpec,
         "circular": push_worker.MLAAttentionSpec,
         "replicated_indexer": AscendSFAIndexerCacheSpec,
         "sharded_indexer": AscendSFAIndexerCacheSpec,

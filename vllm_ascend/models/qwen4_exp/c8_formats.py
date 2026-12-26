@@ -28,9 +28,9 @@ import torch
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec
 from vllm_ascend.attention.kv_cache_interface import (
     AscendCacheComponents,
+    CircularBufferSpec,
     create_cache_component_views,
     create_contiguous_cache_component_views,
 )

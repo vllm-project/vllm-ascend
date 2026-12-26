@@ -283,7 +283,7 @@ class _FakeMLAAttentionSpec(_FakeAttentionSpec):
     pass
 
 
-class _FakeSlidingWindowMLASpec(_FakeKVCacheSpec):
+class _FakeWindowLayout(_FakeKVCacheSpec):
     def __init__(self, block_size=16, sliding_window=32, num_retained_tokens=None, **kwargs):
         super().__init__(block_size=block_size, sliding_window=sliding_window, **kwargs)
         # The window-continuation path reads the retained-token budget that
@@ -295,29 +295,6 @@ class _FakeMambaSpec(_FakeKVCacheSpec):
     def __init__(self, block_size=16, **kwargs):
         super().__init__(block_size=block_size, **kwargs)
         self.num_speculative_blocks = getattr(self, "num_speculative_blocks", 0)
-
-
-class _FakeUniformTypeKVCacheSpecs(_FakeKVCacheSpec):
-    def __init__(self, block_size=16, kv_cache_specs=None, **kwargs):
-        super().__init__(block_size=block_size, **kwargs)
-        self.kv_cache_specs = kv_cache_specs or {}
-
-    @classmethod
-    def from_specs(cls, kv_cache_specs):
-        if not kv_cache_specs:
-            return None
-        first_spec = next(iter(kv_cache_specs.values()))
-        return cls(
-            block_size=getattr(first_spec, "block_size", 16),
-            kv_cache_specs=kv_cache_specs,
-        )
-
-
-class _FakeKVCacheGroupSpec:
-    def __init__(self, layer_names=None, kv_cache_spec=None, is_eagle_group=False):
-        self.layer_names = layer_names or []
-        self.kv_cache_spec = kv_cache_spec or _FakeAttentionSpec()
-        self.is_eagle_group = is_eagle_group
 
 
 class _FakeKVCacheConfig:
@@ -441,7 +418,7 @@ _single_type_mod.MambaManager = _FakeSingleTypeKVCacheManager  # type: ignore[at
 _single_type_mod.spec_manager_map = {  # type: ignore[attr-defined]
     _FakeAttentionSpec: _FakeSingleTypeKVCacheManager,
     _FakeMLAAttentionSpec: _FakeSingleTypeKVCacheManager,
-    _FakeSlidingWindowMLASpec: _FakeSlidingWindowManager,
+    _FakeWindowLayout: _FakeSlidingWindowManager,
     _FakeMambaSpec: _FakeSingleTypeKVCacheManager,
 }
 
@@ -449,15 +426,12 @@ _kv_interface_mod: Any = sys.modules["vllm.v1.kv_cache_interface"] if _MOCK_VLLM
 _kv_interface_mod.KVCacheSpec = _FakeKVCacheSpec  # type: ignore[attr-defined]
 _kv_interface_mod.AttentionSpec = _FakeAttentionSpec  # type: ignore[attr-defined]
 _kv_interface_mod.MLAAttentionSpec = _FakeMLAAttentionSpec  # type: ignore[attr-defined]
-_kv_interface_mod.SlidingWindowMLASpec = _FakeSlidingWindowMLASpec  # type: ignore[attr-defined]
 _kv_interface_mod.CircularBufferSpec = type(  # type: ignore[attr-defined]
     "CircularBufferSpec", (_FakeKVCacheSpec,), {"prefix_cacheable": False}
 )
 _kv_interface_mod.MambaSpec = _FakeMambaSpec  # type: ignore[attr-defined]
-_kv_interface_mod.RSWASpec = type("RSWASpec", (_FakeSlidingWindowMLASpec,), {})
+_kv_interface_mod.RSWASpec = type("RSWASpec", (_FakeWindowLayout,), {})
 _kv_interface_mod.HiddenStateCacheSpec = type("HiddenStateCacheSpec", (_FakeKVCacheSpec,), {})
-_kv_interface_mod.UniformTypeKVCacheSpecs = _FakeUniformTypeKVCacheSpecs  # type: ignore[attr-defined]
-_kv_interface_mod.KVCacheGroupSpec = _FakeKVCacheGroupSpec  # type: ignore[attr-defined]
 _kv_interface_mod.KVCacheConfig = _FakeKVCacheConfig  # type: ignore[attr-defined]
 _kv_interface_mod.KVCacheTensor = _FakeKVCacheTensor  # type: ignore[attr-defined]
 

@@ -18,7 +18,6 @@ from tests.kv_cache_utils import allocate_cache
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
-from vllm_ascend.attention.kv_cache_compat import get_group_layout
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker, push_worker
@@ -214,7 +213,7 @@ def _register_push_worker(runtime, config, caches, engine_id):
     worker.vllm_config = runtime
     worker.kv_cache_config = config
     worker.ascend_config = SimpleNamespace(kvpp_config=KVPPConfig.from_vllm_config(runtime))
-    worker.block_size = get_group_layout(config.kv_cache_groups[0]).block_size
+    worker.block_size = config.kv_cache_groups[0].block_size
     worker.tp_size = worker.pcp_size = worker.dcp_size = 1
     worker.tp_rank = worker.pcp_rank = 0
     worker.engine_id = engine_id

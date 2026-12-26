@@ -23,8 +23,9 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from tests import kv_cache_utils as cache_storage
 from tests.kv_cache_utils import allocate_cache
+from tests.ut.cache_fixtures import make_cache_group
+from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
-from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.attention.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
@@ -100,7 +101,7 @@ def make_paired_cache(config, scale_dtype, with_draft=True, local_layers=None, d
                 is_draft=True,
                 non_causal_multi_token_decode=True,
             )
-    groups = paired_sfa_cache_groups(config, specs)
+    groups = paired_sfa_cache_groups(config, make_layer_cache_configs(specs))
     if local_layers is not None:
         groups = [
             replace(
@@ -147,7 +148,7 @@ def test_k31_unified_views_keep_components_in_each_kernel_page(monkeypatch, vllm
         cache_sparse_li_c8=True,
         sfa_dcp_replicated_indexer_size=replicas,
     )
-    groups = paired_sfa_cache_groups(vllm_config, {main_name: main, indexer_name: indexer})
+    groups = paired_sfa_cache_groups(vllm_config, make_layer_cache_configs({main_name: main, indexer_name: indexer}))
     plan = paired_sfa_cache_config(vllm_config, groups, num_blocks=NUM_BLOCKS)
     layers = {
         main_name: SimpleNamespace(get_attn_backend=lambda: AscendSFABackend),
@@ -442,9 +443,9 @@ def test_generic_sfa_mixed_group_keeps_private_caches(monkeypatch, vllm_config, 
         num_blocks=NUM_BLOCKS,
         kv_cache_tensors=descriptors,
         kv_cache_groups=[
-            KVCacheGroupSpec(
+            make_cache_group(
                 layer_names=list(specs),
-                kv_cache_spec=UniformTypeKVCacheSpecs(block_size=BLOCK_SIZE, kv_cache_specs=specs),
+                kv_cache_spec=specs,
             )
         ],
     )

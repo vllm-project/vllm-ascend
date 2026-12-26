@@ -11,7 +11,7 @@ from vllm.v1.core.kv_cache_planning import _approximate_gcd, _bucket_layers
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig, KVCacheTensor
 
-from vllm_ascend.attention.kv_cache_compat import SlidingWindowMLASpec
+from vllm_ascend.attention.kv_cache_interface import AscendSlidingWindowMLASpec
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
 
@@ -35,7 +35,7 @@ def is_deepseek_v4_groups(groups: list[KVCacheGroup]) -> bool:
 
 def get_deepseek_v4_groups(configs: dict[str, KVCacheLayerConfig]) -> list[KVCacheGroup] | None:
     """Use Core's block-table compatibility rules, then align V4 shared slots."""
-    if not any(isinstance(layer.spec, SlidingWindowMLASpec) for layer in configs.values()):
+    if not any(isinstance(layer.spec, AscendSlidingWindowMLASpec) for layer in configs.values()):
         return None
     turboquant = any(
         getattr(layer.spec, "cache_dtype_str", None) == TURBOQUANT_CACHE_DTYPE for layer in configs.values()

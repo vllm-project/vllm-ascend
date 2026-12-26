@@ -3,10 +3,9 @@ from unittest.mock import Mock
 
 import torch
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, KVCacheSpec
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
-from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.models import kv_cache_config_builder
 
 
@@ -35,7 +34,7 @@ def test_non_qsa_grouping_delegates_to_upstream_vllm(monkeypatch) -> None:
     specs = _ordinary_specs()
     specs = make_layer_cache_configs(specs)
     vllm_config = _ordinary_config()
-    expected = [Mock(spec=KVCacheGroupSpec)]
+    expected = [Mock(spec=KVCacheGroup)]
     upstream_grouping = Mock(return_value=expected)
     monkeypatch.setattr(
         DefaultKVCacheConfigBuilder,

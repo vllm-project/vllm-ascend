@@ -6,7 +6,6 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from vllm_ascend.attention.kv_cache_compat import UniformTypeKVCacheSpecs
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload import (
     sparse_kv_offload_manager as manager_module,
 )
@@ -166,40 +165,36 @@ class _FakeKVCacheSpec:
         self,
         *,
         page_size_bytes,
-        max_blocks_per_request,
         store_on_host,
         block_size=128,
     ):
         self.page_size_bytes = page_size_bytes
-        self.max_blocks_per_request = max_blocks_per_request
         self.store_on_host = store_on_host
         self.block_size = block_size
-        # vLLM main's UniformTypeKVCacheSpecs reads this from each member spec.
         self.dcp_sharded = False
-
-    def max_memory_usage_bytes(self, _vllm_config):
-        return self.max_blocks_per_request * self.page_size_bytes
 
 
 def _make_memory_plan_inputs(max_num_seqs=2):
     specs = {
         "host.0": _FakeKVCacheSpec(
             page_size_bytes=1024,
-            max_blocks_per_request=100,
             store_on_host=True,
         ),
         "host.1": _FakeKVCacheSpec(
             page_size_bytes=1024,
-            max_blocks_per_request=100,
             store_on_host=True,
         ),
         "device.0": _FakeKVCacheSpec(
             page_size_bytes=512,
-            max_blocks_per_request=100,
             store_on_host=False,
         ),
     }
-    vllm_config = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs))
+    vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
+        model_config=SimpleNamespace(max_model_len=12800),
+        max_in_flight_tokens=128,
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+    )
     alignment_reserve = 2 * manager_module._CPU_CACHE_MAX_ALIGNMENT_OVERHEAD_PER_LAYER
     return specs, vllm_config, alignment_reserve
 
@@ -320,7 +315,6 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
                     **specs,
                     "device.1": _FakeKVCacheSpec(
                         page_size_bytes=512,
-                        max_blocks_per_request=100,
                         store_on_host=False,
                         block_size=64,
                     ),
@@ -346,7 +340,7 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
             kv_cache_groups=[
                 SimpleNamespace(
                     layer_names=[name],
-                    kv_cache_spec=spec,
+                    kv_cache_specs={name: spec},
                 )
                 for name, spec in specs.items()
             ],
@@ -359,16 +353,12 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
 
     def test_cpu_pool_size_supports_uniform_specs(self):
         specs, _, alignment_reserve = _make_memory_plan_inputs()
-        uniform_specs = UniformTypeKVCacheSpecs(
-            block_size=128,
-            kv_cache_specs=specs,
-        )
         kv_cache_config = SimpleNamespace(
             num_blocks=200,
             kv_cache_groups=[
                 SimpleNamespace(
                     layer_names=list(specs),
-                    kv_cache_spec=uniform_specs,
+                    kv_cache_specs=specs,
                 )
             ],
         )
@@ -385,7 +375,7 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
             kv_cache_groups=[
                 SimpleNamespace(
                     layer_names=["device.0"],
-                    kv_cache_spec=specs["device.0"],
+                    kv_cache_specs={"device.0": specs["device.0"]},
                 )
             ],
         )
@@ -396,12 +386,13 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
     def _make_manager_init_inputs(self, dram_size_per_dp_gb=1, store_port_base=8500):
         spec = _FakeKVCacheSpec(
             page_size_bytes=1024,
-            max_blocks_per_request=100,
             store_on_host=True,
         )
         kv_cache_config = SimpleNamespace(
             num_blocks=200,
-            kv_cache_groups=[SimpleNamespace(layer_names=["host.0"], kv_cache_spec=spec)],
+            kv_cache_groups=[
+                SimpleNamespace(layer_names=["host.0"], block_size=spec.block_size, kv_cache_specs={"host.0": spec})
+            ],
         )
         vllm_config = SimpleNamespace(
             model_config=SimpleNamespace(

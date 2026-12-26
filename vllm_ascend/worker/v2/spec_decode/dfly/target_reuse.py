@@ -8,8 +8,6 @@ import torch
 from torch import nn
 from vllm.transformers_utils.configs.hy_v4 import HYV4Config
 
-from vllm_ascend.attention.kv_cache_compat import get_group_layer_layouts
-
 from .attention_metadata import DFlyAttentionMetadataBuilder
 
 
@@ -66,7 +64,7 @@ class AscendDFlyTargetReuse:
         tables = {
             name: block_tables.input_block_tables[group_id]
             for group_id, group in enumerate(config.kv_cache_groups)
-            for name in get_group_layer_layouts(group)
+            for name in group.layer_names
         }
         self.builder.bind_target_tables(tables[source.layer_name] for source in self.kv_layers)
 

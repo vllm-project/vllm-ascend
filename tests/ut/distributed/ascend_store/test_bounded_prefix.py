@@ -9,9 +9,10 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import torch
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 
-from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec, LegacyMambaSpec
+from tests.ut.cache_fixtures import MambaLayout, make_cache_group
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import lookup_key
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVCacheStoreSendingThread
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
@@ -40,7 +41,7 @@ def _scheduler(monkeypatch, state_group, *, shared=False):
     config.num_hash_lookahead_tokens = 0
     config.cache_config.prefix_cache_retention_interval = 0
     att = AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
-    groups = [KVCacheGroupSpec(["attention"], att), state_group]
+    groups = [make_cache_group(["attention"], att), state_group]
     cache = KVCacheConfig(num_blocks=16, kv_cache_tensors=[], kv_cache_groups=groups)
     monkeypatch.setattr(get_backend_class(backend), "create_scheduler_client", MagicMock())
     if shared:
@@ -143,10 +144,14 @@ def test_shared_stateful_restore_uses_the_scheduled_checkpoint(monkeypatch):
     original, buffers, _ = state(1, 0, False, get_conv_state_layout(), store_tp=2)
     name, spec = next(iter(original.specs.items()))
     spec = replace(spec, block_size=16)
-    scheduler_spec = LegacyMambaSpec(
-        block_size=16, shapes=spec.shapes, dtypes=spec.dtypes, mamba_type=spec.mamba_type, mamba_cache_mode="align"
+    scheduler_spec = MambaLayout(
+        block_size=16,
+        shapes=spec.shapes,
+        dtypes=spec.dtypes,
+        mamba_type=spec.mamba_type,
+        params=MambaManager.Params(enable_prefix_caching=True),
     )
-    scheduler = _scheduler(monkeypatch, KVCacheGroupSpec(["state"], scheduler_spec), shared=True)
+    scheduler = _scheduler(monkeypatch, make_cache_group(["state"], scheduler_spec), shared=True)
     backend = MemoryBackend()
     pool, _ = transfer(backend, 1, 0, False, False, kv_role="kv_consumer")
     try:

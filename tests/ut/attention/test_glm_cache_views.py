@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -29,7 +29,6 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, AscendIndexerKPoolTailBackend
-from vllm_ascend.attention.kv_cache_compat import get_group_layer_layouts, get_group_layout
 from vllm_ascend.attention.kv_cache_interface import (
     AscendGQASpec,
     AscendIndexerKPoolTailSpec,
@@ -127,7 +126,7 @@ def _allocate_unified(
 ):
     layers: dict[str, object] = {}
     for group in config.kv_cache_groups:
-        for name, spec in get_group_layer_layouts(group).items():
+        for name, spec in group.kv_cache_specs.items():
             if isinstance(spec, AscendSFAIndexerCacheSpec):
                 backend = AscendSFAIndexerBackend
             elif isinstance(spec, AscendIndexerKPoolTailSpec):
@@ -149,7 +148,7 @@ def _allocate_unified(
 
     size = config.kv_cache_tensors[0].size
     raw = torch.full((size,), 33, dtype=torch.int8)
-    sizes = kernel_block_sizes or [get_group_layout(group).block_size for group in config.kv_cache_groups]
+    sizes = kernel_block_sizes or [group.block_size for group in config.kv_cache_groups]
     with (
         patch.object(cache_storage, "get_current_vllm_config", return_value=runtime),
         patch.object(cache_storage, "get_layers_from_vllm_config", return_value=layers),
@@ -636,7 +635,7 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
     monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
     monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: layers)
 
-    sizes = [get_group_layout(group).block_size for group in config.kv_cache_groups]
+    sizes = [group.block_size for group in config.kv_cache_groups]
     caches = allocate_cache(config, torch.device("cpu"), layout, sizes)
     if vllm_version_is("0.35.0"):
         assert caches is legacy.return_value
@@ -1088,7 +1087,7 @@ def test_mooncake_v2_registers_single_backing_for_glm5_next_pd(connector, monkey
 def test_glm5_next_layerwise_buffer_reuse_routes_to_unified_allocator():
     from vllm.config import KVTransferConfig
 
-    from vllm_ascend.attention.kv_cache_compat import LegacyMambaSpec
+    from tests.ut.cache_fixtures import MambaLayout
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
         plan_layerwise_cache_reuse,
     )
@@ -1110,8 +1109,11 @@ def test_glm5_next_layerwise_buffer_reuse_routes_to_unified_allocator():
         },
     )
     base = _glm5_next_specs()
-    mamba = LegacyMambaSpec(
-        block_size=8, shapes=((2, 4), (2, 4, 4)), dtypes=(torch.bfloat16, torch.float32), mamba_cache_mode="align"
+    mamba = MambaLayout(
+        block_size=8,
+        shapes=((2, 4), (2, 4, 4)),
+        dtypes=(torch.bfloat16, torch.float32),
+        params=MambaManager.Params(enable_prefix_caching=True),
     )
     specs: dict[str, object] = {f"model.layers.{i}.linear_attn": mamba for i in (0, 2, 4)}
     for layer_id in (1, 3, 5):
@@ -1306,7 +1308,7 @@ def test_glm_kvpp_unified_allocation_binds_runtime_mooncake_and_ascend_store(mon
     monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
     monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: layers)
     monkeypatch.setattr(transfer_utils, "allocate_transfer_buffer", _capture_alloc)
-    sizes = [get_group_layout(group).block_size for group in worker_config.kv_cache_groups]
+    sizes = [group.block_size for group in worker_config.kv_cache_groups]
     caches = allocate_cache(worker_config, torch.device("cpu"), KVCacheLayout.LBNHC, sizes)
     assert len(allocations) == 1
     assert allocations[0].numel() == backing_size

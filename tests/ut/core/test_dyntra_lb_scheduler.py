@@ -16,12 +16,12 @@ from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.worker.gpu.states import RequestState
 
 import vllm_ascend.core.dyntra_lb_scheduler as dyntra_lb_scheduler_module
+from tests.ut.cache_fixtures import make_cache_group
 from tests.ut.distributed.kv_transfer.kv_connector_utils import (
     create_model_runner_output,
     create_request,
     create_vllm_config,
 )
-from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.core.dyntra_lb_scheduler import (
     AsyncDyntraLBScheduler,
     DyntraLBPolicyMixin,
@@ -93,7 +93,7 @@ def create_dyntra_lb_scheduler(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
+            make_cache_group(
                 ["layer"],
                 AttentionSpec(
                     block_size=block_size,

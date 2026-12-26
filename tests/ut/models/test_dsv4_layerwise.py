@@ -15,7 +15,6 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.kv_cache_utils import allocate_cache, patch_cache_allocator
 from tests.ut.kvpp_utils import make_layer_cache_configs
-from vllm_ascend.attention.kv_cache_compat import get_group_layout
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import MooncakeMetadataThread
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeTransferMetadataGroups
@@ -163,7 +162,7 @@ def allocate_test_views(monkeypatch, runtime, config, specs):
     # view method. Supply the layer registry and use the normal MRv2 entry.
     layer = SimpleNamespace(get_attn_backend=lambda: AscendDSABackend)
     monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: dict.fromkeys(specs, layer))
-    kernel_block_sizes = [get_group_layout(group).block_size for group in config.kv_cache_groups]
+    kernel_block_sizes = [group.block_size for group in config.kv_cache_groups]
     caches = allocate_cache(config, torch.device("cpu"), KVCacheLayout.LBNHC, kernel_block_sizes)
     return caches, allocations
 

@@ -38,11 +38,11 @@ from vllm_ascend.attention.dsa_v1 import (
     dsv4_dsa_overlap_stream,
     get_dspark_num_query_per_req,
 )
-from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec
 from vllm_ascend.attention.kv_cache_interface import (
     AscendCircularBufferSpec,
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
+    CircularBufferSpec,
     KVCacheViewMixin,
     get_kv_cache_compression_ratio,
 )

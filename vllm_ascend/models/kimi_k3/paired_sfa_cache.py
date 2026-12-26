@@ -24,11 +24,11 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
 )
 
-from vllm_ascend.attention.kv_cache_compat import (
-    SlidingWindowMLASpec,
-    legacy_manager_config,
+from vllm_ascend.attention.kv_cache_interface import (
+    AscendMLAAttentionSpec,
+    AscendSFAIndexerCacheSpec,
+    AscendSlidingWindowMLASpec,
 )
-from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.models.kimi_k3.cache_config import make_kimi_cache_groups
 
 
@@ -47,12 +47,8 @@ def _validate_paired_sfa_pages(specs) -> None:
         raise ValueError("Paired SFA recurrent pages must match the main MLA page size.")
 
 
-def paired_sfa_cache_groups(config, specs, *, layer_configs=None) -> list[KVCacheGroup]:
-    if layer_configs is None:
-        layer_configs = {
-            name: KVCacheLayerConfig(legacy_manager_config(spec), spec, is_draft=getattr(spec, "is_draft", False))
-            for name, spec in specs.items()
-        }
+def paired_sfa_cache_groups(config, layer_configs: dict[str, KVCacheLayerConfig]) -> list[KVCacheGroup]:
+    specs = {name: layer.spec for name, layer in layer_configs.items()}
     target = {name: spec for name, spec in specs.items() if not layer_configs[name].is_draft}
     groups = _paired_sfa_target_cache_groups(config, target, layer_configs)
     if len(target) == len(specs):
@@ -70,7 +66,7 @@ def paired_sfa_cache_groups(config, specs, *, layer_configs=None) -> list[KVCach
                 spec = replace(spec, is_draft=True)
         layer = replace(layer_configs[name], spec=spec)
         sliding = issubclass(layer.manager_cls, (SlidingWindowManager, DFlashSlidingWindowManager))
-        if sliding and not isinstance(spec, SlidingWindowMLASpec) and spec.tokens_per_state == 1:
+        if sliding and not isinstance(spec, AscendSlidingWindowMLASpec) and spec.tokens_per_state == 1:
             # Preserve the manager's block size and policy, removing only target page padding.
             windows[name] = replace(layer, spec=replace(spec, page_size_padded=None))
         elif sliding or spec.dcp_sharded != full.dcp_sharded:

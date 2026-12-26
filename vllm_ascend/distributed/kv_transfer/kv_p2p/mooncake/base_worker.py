@@ -34,8 +34,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
-from vllm_ascend.attention.kv_cache_compat import SlidingWindowMLASpec
-from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec, AscendSlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
     MooncakePPTransferMetadata,
@@ -524,7 +523,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         if (
             is_circular
             or not isinstance(spec, AttentionSpec)
-            or isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec, AscendSFAIndexerCacheSpec))
+            or isinstance(spec, (MLAAttentionSpec, AscendSlidingWindowMLASpec, AscendSFAIndexerCacheSpec))
         ):
             return shape, False
 
@@ -718,7 +717,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 # indexer addresses even when packed into one local page.
                 shared_page_metadata = (
                     self._get_shared_page_metadata(caches)
-                    if isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
+                    if isinstance(spec, (MLAAttentionSpec, AscendSlidingWindowMLASpec))
                     and not isinstance(spec, AscendSFAIndexerCacheSpec)
                     else None
                 )

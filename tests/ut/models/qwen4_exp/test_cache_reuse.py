@@ -8,20 +8,15 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.config import KVTransferConfig
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     HiddenStateCacheSpec,
     MLAAttentionSpec,
 )
 
-from tests.ut.kvpp_utils import native_cache_groups
-from vllm_ascend.attention.kv_cache_compat import (
-    CircularBufferSpec,
-    KVCacheGroupSpec,
-    LegacyMambaSpec,
-    UniformTypeKVCacheSpecs,
-)
-from vllm_ascend.attention.kv_cache_interface import create_cache_component_views
+from tests.ut.cache_fixtures import MambaLayout, first_layout, make_cache_group
+from vllm_ascend.attention.kv_cache_interface import CircularBufferSpec, create_cache_component_views
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     LayerwiseCachePlanner,
     get_cache_reuse_policy,
@@ -59,28 +54,32 @@ def _groups(*, padded: bool = False):
         tokens_per_state=4,
         page_size_padded=page_size_padded,
     )
-    state = LegacyMambaSpec(
+    state = MambaLayout(
         block_size=256,
         shapes=((3, 64), (8, 32, 32)),
         dtypes=(torch.bfloat16, torch.float32),
-        mamba_cache_mode="align",
         page_size_padded=page_size_padded,
+        params=MambaManager.Params(enable_prefix_caching=True),
     )
-    ple = LegacyMambaSpec(
-        block_size=256, shapes=((3, 64),), dtypes=(torch.bfloat16,), mamba_cache_mode="align", tp_replicated=True
+    ple = MambaLayout(
+        block_size=256,
+        shapes=((3, 64),),
+        dtypes=(torch.bfloat16,),
+        tp_replicated=True,
+        params=MambaManager.Params(enable_prefix_caching=True),
     )
     composite = {f"{source}.attn": main for source in sources}
     composite.update({f"{source}.indexer.compressed_key_cache": compressed for source in sources})
     return [
-        KVCacheGroupSpec([f"{source}.indexer.raw_key_cache" for source in sources], raw),
-        KVCacheGroupSpec(list(composite), UniformTypeKVCacheSpecs.from_specs(composite)),
+        make_cache_group([f"{source}.indexer.raw_key_cache" for source in sources], raw),
+        make_cache_group(list(composite), composite),
         *[
-            KVCacheGroupSpec([f"model.layers.{layer}.linear_attn" for layer in layers], state)
+            make_cache_group([f"model.layers.{layer}.linear_attn" for layer in layers], state)
             for layers in (
                 tuple(layer for layer in range(start, start + 16) if layer % 4 != 3) for start in (0, 16, 32)
             )
         ],
-        KVCacheGroupSpec(["model.layers.1.ple"], ple),
+        make_cache_group(["model.layers.1.ple"], ple),
     ]
 
 
@@ -116,7 +115,7 @@ def test_model_policy_resolves_through_common_registry(model_type):
 
 def test_rules_keep_ple_raw_and_hidden_resident():
     groups = _groups()
-    config = get_qwen4_exp_kv_cache_config(_runtime(), native_cache_groups(groups), num_blocks=1)
+    config = get_qwen4_exp_kv_cache_config(_runtime(), groups, num_blocks=1)
     specs = get_layerwise_kv_cache_specs(config)
     rules = QWEN4_EXP_CACHE_REUSE_POLICY.spec_reuse_rules
     for name, spec in specs.items():
@@ -132,9 +131,9 @@ def test_rules_keep_ple_raw_and_hidden_resident():
 def test_common_planner_allocates_native_qwen_views_and_accounts_once(buffers):
     groups = _groups()
     runtime = _runtime(buffers)
-    cost = get_qwen4_exp_kv_cache_config(runtime, native_cache_groups(groups), num_blocks=1).kv_cache_tensors[0].size
-    probe = get_qwen4_exp_kv_cache_config(runtime, native_cache_groups(groups), num_blocks=1)
-    native = get_qwen4_exp_kv_cache_config(runtime, native_cache_groups(groups), num_blocks=3)
+    cost = get_qwen4_exp_kv_cache_config(runtime, groups, num_blocks=1).kv_cache_tensors[0].size
+    probe = get_qwen4_exp_kv_cache_config(runtime, groups, num_blocks=1)
+    native = get_qwen4_exp_kv_cache_config(runtime, groups, num_blocks=3)
     specs = get_layerwise_kv_cache_specs(native)
     original_windows = get_cache_views(native, specs)
 
@@ -190,7 +189,7 @@ def test_common_planner_allocates_native_qwen_views_and_accounts_once(buffers):
 def test_no_rotation_preserves_native_qwen_descriptors(independent, buffers):
     groups = _groups()
     runtime = _runtime(buffers, independent)
-    config = get_qwen4_exp_kv_cache_config(runtime, native_cache_groups(groups), num_blocks=3)
+    config = get_qwen4_exp_kv_cache_config(runtime, groups, num_blocks=3)
     original = deepcopy(config.kv_cache_tensors)
     assert plan_layerwise_cache_reuse(config, runtime) is None
     assert config.kv_cache_tensors == original
@@ -206,7 +205,7 @@ def test_qwen_policy_selects_shared_buffer_backends(backend, model_type):
         extra_config.pop("backend")
     else:
         extra_config["backend"] = backend
-    config = get_qwen4_exp_kv_cache_config(runtime, native_cache_groups(groups), num_blocks=3)
+    config = get_qwen4_exp_kv_cache_config(runtime, groups, num_blocks=3)
     if backend == "unsupported":
         with pytest.raises(ValueError, match="requires the memcache or mooncake backend"):
             plan_layerwise_cache_reuse(config, runtime)
@@ -225,8 +224,8 @@ def test_qwen_policy_selects_shared_buffer_backends(backend, model_type):
 def test_common_planner_rejects_unsupported_qwen_state(unsupported):
     groups = _groups()
     runtime = _runtime()
-    groups[2] = replace(groups[2], kv_cache_spec=replace(groups[2].kv_cache_spec, **unsupported))
-    config = get_qwen4_exp_kv_cache_config(runtime, native_cache_groups(groups), num_blocks=3)
+    groups[2] = make_cache_group(groups[2].layer_names, replace(first_layout(groups[2]), **unsupported))
+    config = get_qwen4_exp_kv_cache_config(runtime, groups, num_blocks=3)
     with pytest.raises(NotImplementedError, match="unsupported state semantics"):
         plan_layerwise_cache_reuse(config, runtime)
 
@@ -234,9 +233,9 @@ def test_common_planner_rejects_unsupported_qwen_state(unsupported):
 def test_draft_state_stays_resident():
     groups = _groups()
     draft_name = "model.mtp.0.linear_attn"
-    groups.append(KVCacheGroupSpec([draft_name], groups[2].kv_cache_spec))
+    groups.append(make_cache_group([draft_name], first_layout(groups[2])))
     runtime = _runtime()
-    config = get_qwen4_exp_kv_cache_config(runtime, native_cache_groups(groups), num_blocks=3)
+    config = get_qwen4_exp_kv_cache_config(runtime, groups, num_blocks=3)
     layout = plan_layerwise_cache_reuse(config, runtime)
     assert layout is not None
     assert draft_name not in layout.reused_cache_names
@@ -246,7 +245,7 @@ def test_draft_state_stays_resident():
 def test_unregistered_model_keeps_native_placement():
     groups = _groups()
     runtime = _runtime(model_type="unregistered")
-    config = get_qwen4_exp_kv_cache_config(runtime, native_cache_groups(groups), num_blocks=3)
+    config = get_qwen4_exp_kv_cache_config(runtime, groups, num_blocks=3)
     original = deepcopy(config.kv_cache_tensors)
     assert plan_layerwise_cache_reuse(config, runtime) is None
     assert config.kv_cache_tensors == original
@@ -263,7 +262,7 @@ def test_qwen4_layerwise_reuse_allocates_through_unified_path(monkeypatch):
 
     groups = _groups()
     runtime = _runtime(buffers=2)
-    native = get_qwen4_exp_kv_cache_config(runtime, native_cache_groups(groups), num_blocks=3)
+    native = get_qwen4_exp_kv_cache_config(runtime, groups, num_blocks=3)
     layout = plan_layerwise_cache_reuse(native, runtime)
     assert layout is not None
     worker_config = apply_layerwise_kv_cache_plan(native, runtime.kv_transfer_config, layout)
@@ -271,7 +270,7 @@ def test_qwen4_layerwise_reuse_allocates_through_unified_path(monkeypatch):
     specs = get_layerwise_kv_cache_specs(worker_config)
     layers = {}
     for name, spec in specs.items():
-        if isinstance(spec, LegacyMambaSpec):
+        if isinstance(spec, MambaLayout):
             backend = PleShortConvAttentionBackend if spec.tp_replicated else AscendGDNAttentionBackend
         elif isinstance(spec, (CircularBufferSpec, MLAAttentionSpec)):
             backend = AscendQSAIndexerBackend
