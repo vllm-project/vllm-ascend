@@ -23,6 +23,7 @@ import torch
 import torch_npu
 import vllm.envs as envs_vllm
 from vllm.config import VllmConfig, get_current_vllm_config, get_current_vllm_config_or_none
+from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
@@ -43,6 +44,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.attention.alibi import forward_alibi_sqrt
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
@@ -135,6 +137,19 @@ class AscendAttentionBackend(AttentionBackend):
     @staticmethod
     def get_name() -> str:
         return "CUSTOM"
+
+    @classmethod
+    def supports_alibi_sqrt(cls) -> bool:
+        # Derived backends and context parallelism use other attention paths.
+        if cls is not AscendAttentionBackend:
+            return False
+        config = get_current_vllm_config_or_none()
+        if config is None:
+            return True
+        if is_qfa_int8_kv_quant(config):
+            return False
+        parallel = config.parallel_config
+        return parallel.prefill_context_parallel_size == 1 and parallel.decode_context_parallel_size == 1
 
     @classmethod
     def supports_batch_invariance(cls) -> bool:
@@ -600,6 +615,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         attn_type: str,
         kv_sharing_target_layer_name: str | None,
         sinks: torch.Tensor = None,
+        use_alibi_sqrt: bool = False,
         **kwargs,
     ) -> None:
         self.vllm_config = get_current_vllm_config()
@@ -617,6 +633,15 @@ class AscendAttentionBackendImpl(AttentionImpl):
         self.hidden_size = self.num_heads * self.head_size
         self.sliding_window = sliding_window
         self._non_causal_swa_attn_mask: torch.Tensor | None = None
+        self.use_alibi_sqrt = use_alibi_sqrt
+        if use_alibi_sqrt:
+            if alibi_slopes is None or len(alibi_slopes) != num_heads:
+                raise ValueError("Square-root ALiBi requires one slope per local query head.")
+            if attn_type != AttentionType.DECODER or sliding_window is not None or sinks is not None or logits_soft_cap:
+                raise NotImplementedError("Square-root ALiBi requires full decoder attention without sinks or caps.")
+            compilation = self.vllm_config.compilation_config
+            if compilation.mode != CompilationMode.NONE or compilation.cudagraph_mode != CUDAGraphMode.NONE:
+                raise NotImplementedError("Square-root ALiBi requires eager execution. Use --enforce-eager.")
         if alibi_slopes is not None:
             alibi_slopes = torch.tensor(alibi_slopes, dtype=torch.float32, device="npu")
         self.alibi_slopes = alibi_slopes
@@ -631,6 +656,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
             self.vllm_config.kv_transfer_config is not None and self.vllm_config.kv_transfer_config.is_kv_producer
         )
         self.kv_cache_dtype = kv_cache_dtype_str_to_dtype(kv_cache_dtype, self.vllm_config.model_config)
+        if use_alibi_sqrt and (self.kv_cache_dtype != torch.bfloat16 or self.use_bnsd_kv_cache):
+            raise NotImplementedError("Square-root ALiBi requires a BF16 token-major KV cache.")
         self.enable_c8_quant = self.vllm_config.quant_config is not None and getattr(
             self.vllm_config.quant_config, "enable_c8_quant", False
         )
@@ -1408,6 +1435,22 @@ class AscendAttentionBackendImpl(AttentionImpl):
             if attn_metadata.num_actual_tokens == 0:
                 return output.zero_()
 
+            # Both PA decode and the default TND FIA path omit the positional bias.
+            if self.use_alibi_sqrt:
+                key, value, block_size, block_table, _ = self._get_fia_params(key, value, attn_metadata, kv_cache)
+                return forward_alibi_sqrt(
+                    query,
+                    key,
+                    value,
+                    output,
+                    attn_metadata,
+                    slopes=self.alibi_slopes,
+                    scale=self.scale,
+                    num_kv_heads=self.num_kv_heads,
+                    block_table=block_table,
+                    block_size=block_size,
+                )
+
             diffusion_causal = getattr(attn_metadata, "diffusion_causal", None)
             if isinstance(diffusion_causal, torch.Tensor):
                 # KV has already been written once by forward(). Both calls
@@ -1469,6 +1512,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
         num_tokens = query.shape[0]
         if attn_metadata is None:
             return output.fill_(0)
+        if self.use_alibi_sqrt and (not attn_metadata.causal or attn_metadata.diffusion_causal is not None):
+            raise NotImplementedError("Square-root ALiBi requires causal attention.")
 
         # Initialize key_cache and value_cache from kv_cache if not already set.
         # This is needed for DecodeOnly mode where key/value are None but we still
