@@ -97,6 +97,13 @@ class ACLGraphWrapper:
     workspaces, handles and attention parameters stay keyed by one execution
     identity instead of the batch descriptor alone. When it is omitted, the
     batch descriptor remains the only key.
+
+    .. warning::
+        Since ``execution_identity_fn`` is called on the hot path of every model
+        forward step, it must be extremely lightweight and must not perform any
+        host-device synchronization (such as calling ``.item()``, ``.cpu()``, or
+        ``.tolist()`` on NPU tensors) or data-dependent control flow on device
+        tensors, as this would stall the AsyncScheduler.
     """
 
     def __init__(
