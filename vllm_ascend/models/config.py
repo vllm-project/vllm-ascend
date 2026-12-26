@@ -310,3 +310,12 @@ def validate_model_constraints(vllm_config: VllmConfig, ascend_config: AscendCon
 def apply_model_overrides(vllm_config: VllmConfig) -> None:
     """Setup hook: apply model-specific config overrides after validation."""
     _configure_minimax_m3_a5_mixed_kv_cache(vllm_config)
+    quant = getattr(vllm_config, "quant_config", None)
+    if quant is not None and vllm_config.cache_config.cache_dtype in ("int8", "mxfp8"):
+        from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
+
+        model = vllm_config.model_config
+        if isinstance(quant, AscendModelSlimConfig) and model is not None and not model.use_mla:
+            quant.configure_gqa_kv_cache(
+                vllm_config.cache_config, getattr(model.hf_text_config, "num_hidden_layers", 0)
+            )

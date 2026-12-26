@@ -60,10 +60,7 @@ _MOE_WEIGHT_LOADER_NAME_MAP = {
 
 # Older ModelSlim checkpoints declare the MXFP8 KV cache once, model-wide, as
 # ``kv_cache_type``. Newer ones drop that key and state the recipe per layer
-# instead, which is also how a hybrid model says that only its full-attention
-# layers have a KV cache at all. We still enable the scheme model-wide, since
-# the backend has no per-layer switch, and the linear-attention layers never
-# reach it.
+# instead. Only the declared full-attention layers use the quantized cache.
 _MXFP_C8_KV_CACHE_TYPE = "K_DYNAMIC_V_STATIC_MXFP8_PER_CHANNEL"
 _MXFP_C8_LAYER_QUANT_TYPE_SUFFIX = ".self_attn.quant_type"
 _MXFP_C8_LAYER_QUANT_TYPES = ("QK_MXFP8_DYNAMIC_V_MXFP8_PER_CHANNEL",)
@@ -541,6 +538,7 @@ class AscendModelSlimConfig(QuantizationConfig):
         self.model_type: str | None = None
         self.hf_to_vllm_mapper: WeightsMapper | None = None
         self._mapper_applied = False
+        self._skipped_gqa_layers: set[int] = set()
         self._add_kvcache_quant_metadata()
 
     @property
@@ -679,6 +677,14 @@ class AscendModelSlimConfig(QuantizationConfig):
                 self.quant_description.get("fa_quant_type", ""),
             )
             self.enable_fa_quant = False
+        if self._skipped_gqa_layers:
+            skipped = "|".join(map(str, sorted(self._skipped_gqa_layers)))
+            regex_map[
+                re.compile(
+                    rf"(?:^|\.)layers\.(?:{skipped})\.(?:self_attn\.)?"
+                    r"(?:[kv]_proj\.kv_cache_(?:scale|offset)|fa_v\.(?:scale|offset))$"
+                )
+            ] = None
         if self.enable_c8_quant:
             suffix_map.update(
                 {
@@ -985,20 +991,23 @@ class AscendModelSlimConfig(QuantizationConfig):
             return AscendLinearMethod(scheme)
 
         elif isinstance(layer, AttentionLayerBase):
-            if self.is_fa_quant_layer(prefix):
-                fa_quant_type = self.quant_description["fa_quant_type"]
-                scheme = create_scheme_for_layer(fa_quant_type, prefix, "attention")
-            elif self.is_indexer_quant_layer(prefix):
-                # This is a support for revert quantization layers from int8 to float.
-                quant_type = self.quant_description.get(f"{prefix}.indexer.quant_type")
-                if quant_type is None:
-                    quant_type = self.quant_description["indexer_quant_type"]
-                scheme = create_scheme_for_layer(quant_type, prefix, "attention")
-            elif self.is_c8_quant_layer(prefix):
+            cache_dtype = getattr(layer, "kv_cache_dtype", None)
+            full_attention = self._is_full_attention_layer(layer)
+            if (
+                full_attention
+                and (self.enable_c8_quant or self.enable_qfa_int8_quant or self.enable_mxfp_c8_quant)
+                and cache_dtype not in ("int8", "mxfp8")
+            ):
+                # vLLM has resolved both numeric and sliding_window skips. The
+                # loader must drop calibration tensors without a parameter.
+                if match := re.search(r"(?:^|\.)layers\.(\d+)\.", runtime_prefix):
+                    self._skipped_gqa_layers.add(int(match[1]))
+                return None
+            if cache_dtype == "int8" and full_attention and self.is_c8_quant_layer(prefix):
                 from ..methods.kv_cache.kv_c8 import AscendC8KVCacheAttentionMethod
 
                 scheme = AscendC8KVCacheAttentionMethod(self.quant_description, prefix)
-            elif self.enable_mxfp_c8_quant and self._is_full_attention_layer(layer):
+            elif cache_dtype == "mxfp8" and self.enable_mxfp_c8_quant and full_attention:
                 if self._has_mxfp_c8_recipe is False:
                     logger.warning_once(
                         "[quantization] --kv-cache-dtype mxfp8 is set but the checkpoint "
@@ -1009,12 +1018,21 @@ class AscendModelSlimConfig(QuantizationConfig):
                 from ..methods.kv_cache.mxfp_c8 import AscendC8MXFPKVCacheAttentionMethod
 
                 scheme = AscendC8MXFPKVCacheAttentionMethod(self.quant_description, prefix)
-            elif self.enable_qfa_int8_quant and self._is_full_attention_layer(layer):
+            elif cache_dtype == "int8" and self.enable_qfa_int8_quant and full_attention:
                 # QFA INT8 KV cache: no recipe gate (the mxfp8 precedent);
                 # the checkpoint's fa_v.scale (per-head FP32) maps onto
                 # layer.v_cache_scale, or stays ones without those keys
                 # (uncalibrated fallback).
                 scheme = create_scheme_for_layer(_QFA_INT8_LAYER_QUANT_TYPE, prefix, "attention")
+            elif self.is_fa_quant_layer(prefix):
+                fa_quant_type = self.quant_description["fa_quant_type"]
+                scheme = create_scheme_for_layer(fa_quant_type, prefix, "attention")
+            elif self.is_indexer_quant_layer(prefix):
+                # This is a support for revert quantization layers from int8 to float.
+                quant_type = self.quant_description.get(f"{prefix}.indexer.quant_type")
+                if quant_type is None:
+                    quant_type = self.quant_description["indexer_quant_type"]
+                scheme = create_scheme_for_layer(quant_type, prefix, "attention")
             elif self.is_hif8_quant_layer(runtime_prefix):
                 scheme = create_scheme_for_layer(_HIF8_C8_LAYER_QUANT_TYPE, prefix, "attention")
             else:
@@ -1079,6 +1097,42 @@ class AscendModelSlimConfig(QuantizationConfig):
                 return True
         return False
 
+    def get_kv_cache_dtype(self, prefix: str) -> str | None:
+        # Called only for auto. Explicit QFA and MXFP8 use vLLM's skip list.
+        return "int8" if self.is_c8_quant_layer(prefix) else None
+
+    def configure_gqa_kv_cache(self, cache_config, num_layers: int) -> None:
+        """Resolve ModelSlim recipes before vLLM constructs Attention layers."""
+        dtype = cache_config.cache_dtype
+        if dtype == "int8" and self.enable_c8_quant and self.c8_quant_layers:
+            if self.enable_qfa_int8_quant:
+                raise ValueError("Static C8 and QFA INT8 cannot share a single INT8 cache configuration.")
+            # Use the same per-layer resolver for both static C8 launch modes.
+            # The run dtype is part of vLLM's backend cache key.
+            cache_config.cache_dtype = "auto"
+            return
+        if dtype == "int8" and self.enable_qfa_int8_quant:
+            recipes = (_QFA_INT8_LAYER_QUANT_TYPE,)
+        elif dtype == "mxfp8" and self.quant_description.get("kv_cache_type") != _MXFP_C8_KV_CACHE_TYPE:
+            recipes = _MXFP_C8_LAYER_QUANT_TYPES
+        else:
+            return
+
+        quantized = {
+            int(match[1])
+            for key, value in self.quant_description.items()
+            if key.endswith(".self_attn.quant_type")
+            and value in recipes
+            and (match := re.search(r"(?:^|\.)layers\.(\d+)\.self_attn\.quant_type$", key))
+        }
+        # A model-wide recipe or an uncalibrated MXFP8 launch has no layer list.
+        if not quantized or not num_layers:
+            return
+        skipped = [str(i) for i in range(num_layers) if i not in quantized]
+        cache_config.kv_cache_dtype_skip_layers = list(
+            dict.fromkeys([*(cache_config.kv_cache_dtype_skip_layers or []), *skipped])
+        )
+
     def is_c8_quant_layer(self, prefix):
         if self.enable_c8_quant:
             layer_id_str = "".join(re.findall(r"\.(\d+)\.", prefix))
@@ -1121,10 +1175,7 @@ class AscendModelSlimConfig(QuantizationConfig):
         property intentionally has no global-config dependency so it works
         in any execution context (planning, worker, tests).
 
-        Computed once when quant_description is assigned (and refreshed on
-        every in-place extension) so hot-path readers -- the per-step
-        ``get_impl_cls`` resolution during graph replay -- pay an attribute
-        lookup instead of a full description scan.
+        Cached on assignment and refreshed on in-place updates.
         """
         return self._qfa_int8_quant
 

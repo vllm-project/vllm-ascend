@@ -6,7 +6,7 @@ from typing import Any
 
 import torch
 
-from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendC8AttentionBackend
 
 
 def prepare_draft_fia_lengths(
@@ -37,7 +37,7 @@ def update_draft_attn_metadata(speculator: Any, attn_metadata: dict[str, Any], n
             continue
         if getattr(metadata, "external_flashmla", None) is not None:
             continue
-        if speculator.attn_backends.get(layer_name) is AscendAttentionBackend:
+        if speculator.attn_backends.get(layer_name) in (AscendAttentionBackend, AscendC8AttentionBackend):
             # FIA keeps its query and KV rows on the outer metadata. Uniform Q
             # covers the padded tail, so discard the builder's extra KV row.
             metadata.seq_lens_list = metadata.seq_lens_list[:num_reqs_padded]

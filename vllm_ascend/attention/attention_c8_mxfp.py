@@ -16,13 +16,9 @@
 #
 """C8-MXFP (MXFP8) KV cache attention backend (QFA dual-operator interface).
 
-Installed per layer by the ModelSlim C8 quantization method
-(quantization/methods/kv_cache/mxfp_c8.py) instead of being resolved through
-the backend registry: create_weights assigns ``layer.attn_backend`` and swaps
-``layer.impl.__class__``, so importing this module is only required on the
-C8 path. Also carries the KV cache layout primitives (packet-packed page
-layout, scale-cache shapes, PA_NZ scatter/fill, strided view construction)
-shared by the backend and the model runner.
+Selected by the per-layer KV cache dtype. Also carries the KV cache layout
+primitives (packet-packed page layout, scale-cache shapes, PA_NZ scatter/fill,
+strided view construction) shared by the backend and the model runner.
 """
 
 import math
@@ -35,8 +31,8 @@ from vllm.v1.attention.backend import (  # type: ignore
     AttentionCGSupport,
     AttentionLayer,
 )
+from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
 from vllm.v1.kv_cache_interface import AttentionSpec
-from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
@@ -44,6 +40,7 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionMetadataBuilder,
     AscendMetadata,
 )
+from vllm_ascend.attention.context_parallel.common_cp import get_pcp_num_replicated_tokens
 from vllm_ascend.attention.kv_cache_interface import AscendPackedAttentionSpec
 from vllm_ascend.attention.mxfp_v_scale import MXFPVScale
 from vllm_ascend.attention.utils import (
@@ -398,8 +395,8 @@ class AscendC8MXFPAttentionBackend(AscendAttentionBackend):
     """
 
     @classmethod
-    def bind_kv_cache(cls, layer, page, spec):
-        MXFPVScale.bind(layer, cls.get_kv_cache_view(spec, page))
+    def bind_kv_cache(cls, layer, page, spec, config=None):
+        MXFPVScale.bind(layer, cls.get_kv_cache_view(spec, page, config=config))
 
     @classmethod
     def customize_spec(cls, spec: "AttentionSpec") -> "AttentionSpec":
@@ -541,9 +538,6 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
     metadata op takes no v_descale (removed from the delivered signature).
     """
 
-    # Installed via ``layer.impl.__class__`` assignment, which does not call
-    # this subclass's constructor. Class-level defaults are therefore
-    # required for objects that predate the class swap.
     enable_hamming_sparse: bool = False
 
     def _qfa_step_cache(self, attn_metadata: AscendMetadata) -> dict:

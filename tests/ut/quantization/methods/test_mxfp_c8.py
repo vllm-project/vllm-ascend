@@ -257,16 +257,12 @@ class TestMXFPKScaleSlotIndex(TestBase):
 
 
 class TestAscendC8MXFPKVCacheAttentionMethod(TestBase):
-    """Quant-method wiring: V scale loading and backend installation."""
+    """MXFP8 V scale loading for a preselected backend."""
 
-    def _make_layer(self, with_impl: bool = False):
-        from vllm_ascend.attention.attention_c8_mxfp import AscendC8MXFPAttentionBackendImpl
-
+    def _make_layer(self):
         layer = torch.nn.Module()
         layer.num_kv_heads = 2
         layer.head_size_v = 4
-        if with_impl:
-            layer.impl = object.__new__(AscendC8MXFPAttentionBackendImpl.__base__)
         return layer
 
     def test_missing_checkpoint_v_scale_defaults_to_neutral(self):
@@ -324,7 +320,7 @@ class TestAscendC8MXFPKVCacheAttentionMethod(TestBase):
             torch.equal(layer.v_cache_scale_float_reciprocal.data, torch.full((8,), 0.25, dtype=torch.bfloat16))
         )
 
-    def test_installs_c8_backend_with_512_token_blocks(self):
+    def test_preserves_c8_backend_with_512_token_blocks(self):
         from vllm_ascend.attention.attention_c8_mxfp import (
             AscendC8MXFPAttentionBackend,
             AscendC8MXFPAttentionBackendImpl,
@@ -332,7 +328,15 @@ class TestAscendC8MXFPKVCacheAttentionMethod(TestBase):
         from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 
         method = AscendC8MXFPKVCacheAttentionMethod({}, prefix="model.layers.3")
-        layer = self._make_layer(with_impl=True)
+        from vllm_ascend.attention.backend_selector import _select_gqa_quant_backend
+
+        self.assertEqual(
+            _select_gqa_quant_backend("mxfp8"),
+            f"{AscendC8MXFPAttentionBackend.__module__}.AscendC8MXFPAttentionBackend",
+        )
+        layer = self._make_layer()
+        layer.attn_backend = AscendC8MXFPAttentionBackend
+        layer.impl = object.__new__(AscendC8MXFPAttentionBackendImpl)
 
         method.create_weights(layer)
 

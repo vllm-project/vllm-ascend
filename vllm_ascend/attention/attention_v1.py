@@ -55,7 +55,6 @@ from vllm_ascend.attention.kv_cache_interface import (
 )
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
-    KVCacheRuntimeShapes,
     _select_seq_lens,
     is_pcp_enabled,
     needs_layer_aware_fia_graph_replay,
@@ -99,7 +98,7 @@ class AscendAttentionBackend(KVCacheViewMixin, AttentionBackend):
     @classmethod
     def get_dense_kv_cache_layout(cls, spec: AttentionSpec, layout: KVCacheLayout) -> Literal["planes", "page"] | None:
         """Describe how the kernel reads K/V within the span assigned by Core."""
-        if cls is not AscendAttentionBackend or not is_dense_kv_spec(spec):
+        if cls not in (AscendAttentionBackend, AscendC8AttentionBackend) or not is_dense_kv_spec(spec):
             return None
         if getattr(spec, "sliding_window", None) is None and not getattr(spec, "contiguous_cache_components", False):
             return "page"
@@ -118,7 +117,7 @@ class AscendAttentionBackend(KVCacheViewMixin, AttentionBackend):
             return super().get_kv_cache_view(
                 spec, page, layout=layout, config=config, size=size, transfer=transfer, name=name
             )
-        if cls is not AscendAttentionBackend:
+        if cls not in (AscendAttentionBackend, AscendC8AttentionBackend):
             raise NotImplementedError(f"{cls.__name__} does not implement unified runtime views.")
         del transfer
         layout, num_blocks, block_size, planes = cls._resolve_page_grid(
@@ -1508,14 +1507,31 @@ class AscendAttentionBackendImpl(AttentionImpl):
         return output
 
 
+class AscendC8AttentionBackend(AscendAttentionBackend):
+    """Static per-channel C8 uses the dense GQA cache layout."""
+
+    @staticmethod
+    def customize_spec(spec: AttentionSpec) -> AttentionSpec:
+        # Static scales are layer weights. Both BF16/FP16 producer pages and
+        # INT8 decode pages contain plain K/V without per-token metadata.
+        return AscendAttentionBackend.customize_spec(replace(spec, kv_quant_mode=KVQuantMode.NONE))
+
+    @staticmethod
+    def get_impl_cls() -> type["AscendC8AttentionBackendImpl"]:
+        return AscendC8AttentionBackendImpl
+
+
 class AscendC8AttentionBackendImpl(AscendAttentionBackendImpl):
     """Attention backend implementation for INT8 KV cache (C8/QuaRot) models.
 
     This subclass handles static per-channel INT8 KV cache quantization.
-    It is activated via class surgery in AscendC8KVCacheAttentionMethod.create_weights
-    (vllm_ascend/quantization/methods/kv_c8.py)
-    so that C8 attention layers automatically use this forward path.
     """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.is_kv_producer:
+            self.kv_cache_dtype = self.vllm_config.model_config.dtype
+            self.enable_c8_quant = False
 
     def forward(
         self,
