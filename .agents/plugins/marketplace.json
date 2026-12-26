@@ -1,0 +1,20 @@
+{
+  "name": "vllm-ascend",
+  "interface": {
+    "displayName": "vLLM Ascend"
+  },
+  "plugins": [
+    {
+      "name": "vllm-ascend",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}
