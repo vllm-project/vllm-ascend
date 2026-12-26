@@ -56,7 +56,7 @@ def make_builder(cls, ratio=0):
     builder.start_pos_prefill = torch.full((4,), -1, dtype=torch.int32)
     builder.qli_seqused_k = torch.full((4,), -1, dtype=torch.int32)
     builder.qli_cmp_residual_k = torch.full((4,), -1, dtype=torch.int32)
-    # QLI metadata resolves its quantization mode from the indexer cache spec.
+    # QLI metadata resolves its quantization mode from the model configuration's indexer dtype.
     builder.kv_cache_spec = SimpleNamespace(
         dtype=torch.float8_e4m3fn, scale_dtype=torch.float32, scale_dim=1, head_size=8
     )

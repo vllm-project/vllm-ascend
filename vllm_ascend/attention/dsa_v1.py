@@ -2080,8 +2080,7 @@ class AscendDSAIndexerMetadataBuilder(AscendDSAAttentionMetadataBuilder):
             qli_metadata = DeviceOperator.get_dsa_lightning_indexer_metadata(**qli_metadata_kwargs)
             metadata_cache[qli_cache_key] = qli_metadata
 
-        # Copy only the operator-reported metadata words into the pre-sized persistent buffer.
-        self.qli_metadata_buffer[: qli_metadata.numel()].copy_(qli_metadata)
+        self.qli_metadata_buffer.copy_(qli_metadata)
         if use_specialized_metadata:
             metadata_cache[qli_output_key] = (self.qli_metadata_buffer, qli_seqused_k, qli_cmp_residual_k)
         return self.qli_metadata_buffer
