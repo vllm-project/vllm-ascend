@@ -88,6 +88,14 @@ class NPUTieringOffloadingSpec(_NPUWorkerMixin, _TieringOffloadingSpec):
             kv_bytes_per_chunk=self.kv_bytes_per_chunk,
             cpu_page_size=self.cpu_page_size_per_worker,
         )
+        # #74138 parses cpu_memory_backend in the upstream CPU/tiering specs.
+        # This override replaces their SharedOffloadRegion construction, so
+        # forward the parsed flags explicitly. Use hasattr so older vLLM
+        # versions without the THP backend keep the original constructor kwargs.
+        if hasattr(self, "use_thp"):
+            region_kwargs["use_thp"] = self.use_thp
+        if hasattr(self, "use_thp_collapse"):
+            region_kwargs["use_thp_collapse"] = self.use_thp_collapse
         # The scheduler must use exactly the same backing files as workers.
         # v0.32 predates segmented mappings and sharded population.
         num_segments = getattr(cpu_spec, "REGION_SEGMENTS", getattr(cpu_spec, "_REGION_SEGMENTS", None))

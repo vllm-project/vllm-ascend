@@ -398,3 +398,63 @@ def test_split_attention_cache_is_zero_copy(
     assert all(ref.mapping is None for ref in canonical.group_data_refs[0])
     assert canonical.tensors[0].tensor.data_ptr() == key.data_ptr()
     assert canonical.tensors[1].tensor.data_ptr() == value.data_ptr()
+
+
+def test_tiering_spec_forwards_thp_backend(monkeypatch):
+    captured: dict = {}
+
+    class FakeRegion:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr(npu_mod, "SharedOffloadRegion", FakeRegion)
+    monkeypatch.setattr(npu_mod, "NPUOffloadingWorker", lambda **kwargs: object())
+    monkeypatch.setattr(npu_mod.cpu_spec, "_all_workers_barrier", lambda: None)
+
+    spec = npu_mod.NPUTieringOffloadingSpec.__new__(
+        npu_mod.NPUTieringOffloadingSpec
+    )
+    spec.config = SimpleNamespace(parallel=SimpleNamespace(rank=0, world_size=1))
+    spec._engine_id = "engine-thp"
+    spec.extra_config = {}
+    spec.replicated_layout = False
+    spec.cpu_page_size_per_worker = 64
+    spec.num_chunks = 10
+    spec.blocks_per_chunk = 2
+    spec.kv_bytes_per_chunk = 4096
+    spec.use_thp = True
+    spec.use_thp_collapse = True
+
+    spec.create_worker(object())
+
+    assert captured["use_thp"] is True
+    assert captured["use_thp_collapse"] is True
+
+
+def test_tiering_spec_omits_thp_kwargs_without_upstream_attrs(monkeypatch):
+    captured: dict = {}
+
+    class FakeRegion:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr(npu_mod, "SharedOffloadRegion", FakeRegion)
+    monkeypatch.setattr(npu_mod, "NPUOffloadingWorker", lambda **kwargs: object())
+    monkeypatch.setattr(npu_mod.cpu_spec, "_all_workers_barrier", lambda: None)
+
+    spec = npu_mod.NPUTieringOffloadingSpec.__new__(
+        npu_mod.NPUTieringOffloadingSpec
+    )
+    spec.config = SimpleNamespace(parallel=SimpleNamespace(rank=0, world_size=1))
+    spec._engine_id = "engine-default"
+    spec.extra_config = {}
+    spec.replicated_layout = False
+    spec.cpu_page_size_per_worker = 64
+    spec.num_chunks = 10
+    spec.blocks_per_chunk = 2
+    spec.kv_bytes_per_chunk = 4096
+
+    spec.create_worker(object())
+
+    assert "use_thp" not in captured
+    assert "use_thp_collapse" not in captured
