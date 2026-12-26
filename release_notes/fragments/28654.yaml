@@ -1,0 +1,4 @@
+pr: 28654
+entries:
+  - category: bugfix
+    text: On Ascend A2, speculative decoding avoids mixed FULL graph capture during draft prefill to prevent MoE dispatch capture failures. Non-sharded draft decoding retains FULL graph capture.
