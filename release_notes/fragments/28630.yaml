@@ -3,7 +3,8 @@ entries:
   - category: feature
     text: >-
       INT8 GQA on A2 and A3 now supports prefill context parallelism
-      (PCP) with tensor parallelism. Keep decode context parallelism at 1.
+      (PCP) with tensor parallelism. Each rank quantizes K/V before
+      exchanging the rows. Keep decode context parallelism at 1.
   - category: performance
     text: >-
       Eligible BF16 GDN prefills with PCP now

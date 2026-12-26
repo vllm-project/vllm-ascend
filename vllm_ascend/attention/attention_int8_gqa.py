@@ -23,15 +23,14 @@ per-head static V descale). One QFA call per step covers decode and
 prefill alike.
 """
 
-from copy import copy
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import torch
 import torch_npu
+from vllm.distributed import get_pcp_group
 from vllm.logger import logger
 from vllm.v1.attention.backend import AttentionType  # type: ignore[import-not-found]
-from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs
 
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackendImpl,
@@ -48,6 +47,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence im
     attention_transfer_window,
 )
 from vllm_ascend.ops.triton.qfa_kv_scatter import _is_pow2
+from vllm_ascend.ops.triton.qfa_pcp import quantize_pcp_kv, scatter_pcp_kv
 from vllm_ascend.worker.utils import make_page_strided_cache_view
 
 if TYPE_CHECKING:
@@ -178,6 +178,8 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
       quantization (``npu_dynamic_quant``), V static per-head
       (layer.v_cache_scale, the fa_v.scale calibration channel), scattered
       into the packet views by the triton kernels in ``qfa_kv_scatter``.
+      For PCP, quantize into a rank packet before one AllGather and
+      scatter the received packets directly into the same cache views.
     - Read path: one QFA call per step for the whole batch (decode and
       prefill alike).
 
@@ -345,28 +347,25 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
     # ------------------------------------------------------------------
     # write path
     # ------------------------------------------------------------------
-    def _pcp_cache_inputs(self, key: torch.Tensor, value: torch.Tensor, metadata: AscendMetadata):
-        """Gather only cache rows. Keep local Q offsets and lengths intact for attention."""
+    def _write_pcp_cache(self, key, value, kv_cache, metadata, v_scale) -> bool:
+        """Write exchanged rows. Fully replicated decode uses the local writer."""
         rows = metadata.pcp_local_num_input_tokens
         pcp_size = self.vllm_config.parallel_config.prefill_context_parallel_size
-        if rows is None or metadata.slot_mapping.numel() != pcp_size * rows:
+        slots = metadata.slot_mapping
+        if rows is None or slots is None or slots.ndim != 1 or slots.numel() != pcp_size * rows:
             raise ValueError("PCP QFA requires one expanded slot per padded row and rank")
         if key.shape[0] < rows or value.shape[0] < rows or not 0 <= metadata.num_actual_tokens <= rows:
             raise ValueError("PCP QFA requires padded K/V inputs on each rank")
-        replicated = get_pcp_num_replicated_tokens(metadata.num_decode_tokens, self.is_pcp_decode_sharded)
-        if replicated == rows:
-            return key, value, metadata
-
-        # A single collective keeps K and V in identical rank order. Upstream
-        # retains one copy of the replicated decode prefix in mixed batches.
-        packed = torch.cat((key[:rows], value[:rows]), dim=-1)
-        (gathered,), slots = _gather_prefill_cache_inputs((packed,), metadata.slot_mapping, replicated)
-        cache_key, cache_value = gathered.chunk(2, dim=-1)
-        cache_meta = copy(metadata)
-        cache_meta.num_actual_tokens = gathered.shape[0]
-        cache_meta.slot_mapping = slots
-        cache_meta.qfa_int8_step_cache = self._step_cache(metadata)
-        return cache_key.contiguous(), cache_value.contiguous(), cache_meta
+        prefix = get_pcp_num_replicated_tokens(metadata.num_decode_tokens, self.is_pcp_decode_sharded)
+        if prefix == rows:
+            return False
+        # Even an all-padding rank must enter the same collective. The local
+        # replicated prefix never goes on the wire or needs concatenation.
+        send, local = quantize_pcp_kv(key[:rows], value[:rows], v_scale, prefix)
+        received = get_pcp_group().all_gather(send, dim=0)
+        scatter_pcp_kv(received, local, slots, kv_cache, rows, prefix)
+        notify_kv_cache_written()
+        return True
 
     def reshape_and_cache(  # type: ignore[override]
         self,
@@ -469,21 +468,14 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             )
 
         write_cache = key is not None and value is not None and self.kv_sharing_target_layer_name is None
-        cache_meta = attn_metadata
-        if write_cache and getattr(attn_metadata, "pcp_partitioned", False):
-            # A rank with only padding still participates in the collective.
-            key, value, cache_meta = self._pcp_cache_inputs(key, value, attn_metadata)
-
         num_tokens = attn_metadata.num_actual_tokens
         if num_tokens <= 0:
             # The window contract holds on an idle step too: a layer that
             # returns without recording its load gate leaves the layerwise
             # pool waiting for it. attention_v1.forward_impl() enters the
             # window before its own zero-token return for the same reason.
-            if write_cache and cache_meta.num_actual_tokens > 0:
-                self.reshape_and_cache(
-                    query, key, value, kv_cache, cache_meta, output, v_scale=self._layer_v_scale(layer)
-                )
+            if write_cache and getattr(attn_metadata, "pcp_partitioned", False):
+                self._write_pcp_cache(key, value, kv_cache, attn_metadata, self._layer_v_scale(layer))
             with attention_transfer_window():
                 return output
 
@@ -498,8 +490,10 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
 
         # KV-sharing consumer layers reuse another layer's cache; writing
         # their (dummy) K/V would corrupt the shared slots.
+        if write_cache and getattr(attn_metadata, "pcp_partitioned", False):
+            write_cache = not self._write_pcp_cache(key, value, kv_cache, attn_metadata, v_scale)
         if write_cache:
-            self.reshape_and_cache(query, key, value, kv_cache, cache_meta, output, v_scale=v_scale)
+            self.reshape_and_cache(query, key, value, kv_cache, attn_metadata, output, v_scale=v_scale)
 
         # Attention on the quantized cache.
         import flashinfer
