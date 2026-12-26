@@ -571,29 +571,36 @@ def _export_verification_uniforms(out, seeds, pos, mapping, NUM_ROWS: tl.constex
 @torch.inference_mode()
 def test_entropy_verify_ragged_requests(has_draft_logits, temperature):
     logits = torch.tensor([-float("inf"), 0.0, -float("inf")], device="npu")
-    inputs = _build_rejection_sample_inputs(logits, logits, 3, temperature, 3)
+    inputs = _build_rejection_sample_inputs(logits, logits, 3, temperature, 4)
     if not has_draft_logits:
         inputs["draft_logits_cache"] = None
     else:
-        # The last request proposes token 1 although its draft probability is zero.
+        # Request 2 proposes token 1 with zero draft probability; request 3 gives token 2 uniform draft probability.
         inputs["draft_logits_cache"][1, :, :] = torch.tensor([0.0, -float("inf"), -float("inf")], device="npu")
-    # Requests: 3 drafts with an interior placeholder, bonus only, 1 draft.
-    lengths = [4, 1, 2]
-    inputs["cu_num_logits"] = torch.tensor([0, 4, 5, 7], dtype=torch.int32, device="npu")
-    inputs["idx_mapping"] = torch.tensor([2, 0, 1], dtype=torch.int32, device="npu")
-    inputs["expanded_idx_mapping"] = torch.tensor([2, 2, 2, 2, 0, 1, 1], dtype=torch.int32, device="npu")
-    inputs["expanded_local_pos"] = torch.tensor([0, 1, 2, 3, 0, 0, 1], dtype=torch.int32, device="npu")
+        inputs["draft_logits_cache"][3, :, :] = 0.0
+    # Requests: 3 drafts with an interior placeholder, bonus only, zero draft
+    # probability, and masked zero target probability (H = ln 2 so
+    # posterior_alpha=200.0 underflows exp(-200 * H) to 0.0 in FP32 without
+    # affecting the first three zero-entropy one-hot requests).
+    lengths = [4, 1, 2, 2]
+    inputs["cu_num_logits"] = torch.tensor([0, 4, 5, 7, 9], dtype=torch.int32, device="npu")
+    inputs["idx_mapping"] = torch.tensor([2, 0, 1, 3], dtype=torch.int32, device="npu")
+    inputs["expanded_idx_mapping"] = torch.tensor([2, 2, 2, 2, 0, 1, 1, 3, 3], dtype=torch.int32, device="npu")
+    inputs["expanded_local_pos"] = torch.tensor([0, 1, 2, 3, 0, 0, 1, 0, 1], dtype=torch.int32, device="npu")
     inputs["target_logits"] = inputs["target_logits"][: sum(lengths)]
+    inputs["target_logits"][-2:, 0] = 0.0
     inputs["pos"] = inputs["pos"][: sum(lengths)]
-    inputs["draft_sampled"] = torch.tensor([0, 1, -1, 1, 0, 0, 1], dtype=torch.int64, device="npu")
+    inputs["draft_sampled"] = torch.tensor([0, 1, -1, 1, 0, 0, 1, 0, 2], dtype=torch.int64, device="npu")
     sampled, counts = rejection_sample(
         **inputs,
         num_speculative_steps=3,
         use_entropy_verify=True,
+        posterior_alpha=200.0,
     )
-    assert counts.cpu().tolist() == [2, 1, 1 if has_draft_logits and temperature > 0 else 2]
-    valid = torch.arange(4, device="npu")[None, :] < counts[:, None]
-    assert (sampled[valid] == 1).all()
+    assert counts.cpu().tolist() == [2, 1, 1 if has_draft_logits and temperature > 0 else 2, 1]
+    valid = torch.arange(4, device="npu")[None, :] < counts[:3, None]
+    assert (sampled[:3][valid] == 1).all()
+    assert sampled[3, 0].item() in (0, 1)
 
 
 @pytest.mark.parametrize("has_draft_logits", [False, True])

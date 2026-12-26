@@ -113,5 +113,6 @@ def _entropy_verify(
     )
     target_prob = tl.exp(target_log_prob)
     draft_prob = tl.exp(draft_log_prob)
-    valid_prob = draft_prob > 0.0
+    # A zero-probability target token stays ineligible even if threshold * u underflows.
+    valid_prob = (target_prob > 0.0) & (draft_prob > 0.0)
     return valid_prob & (target_prob / tl.where(valid_prob, draft_prob, 1.0) >= threshold * u)
