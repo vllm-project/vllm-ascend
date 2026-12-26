@@ -8,7 +8,71 @@ when penalty-using requests are admitted. This implementation continues
 Commit `129aa539530513236225e6cc60f40077ae885304` migrates that operator source
 and its tests verbatim; the optimization is a separate signed commit.
 
-## Computation and ownership
+## Short histories
+
+In MRV2, `PenaltiesState.apply_staged_writes` calls `bincount` at admission
+or readmission for requests using penalties. The decode loop reuses the
+state. A reduction in initialization time need not change steady decode
+throughput. The public wrapper remains in `worker/v2/sample/penalties.py`.
+
+Let R be the number of mapping entries, L the host-provided maximum prefill
+length (prompt plus existing output), V the vocabulary size and W the
+packed width `ceil(V / 32)`. The short path requires all of the following.
+
+- The hardware profile supports `SHORT_HISTORY_BINCOUNT` (A2, A3 and A5).
+- `8 <= R <= 64`, `1 <= L <= 64` and at most `2**31` persistent count rows.
+  Valid slot IDs then fit in signed int32. Row offsets use int64 before
+  stride multiplication on both paths.
+
+An empty mapping returns immediately. For other ineligible calls, including
+long histories and other hardware profiles, use the general path below.
+Dispatch uses host metadata without reading device tensors.
+
+| Condition within the short path | Initialization and counting |
+| --- | --- |
+| L = 1 | Write both final rows directly, including zero entries. |
+| L > 16, R >= 24 and V < 65536 | Clear counts and dense scratch in balanced tiles, then use 64-token statistics and the general pack kernel. |
+| Otherwise, R <= 12 or (L <= 16 and R <= 16) | Clear and pack in one program per entry with a barrier before packing. |
+| Remaining batches | Distribute 4096-element count tiles across `min(R, vector cores)` programs, then count and pack using the grid below. |
+
+Only the direct counting step after a separate clear uses a profile-specific
+grid. A2 and A3 limit concurrent atomic writers to four programs for L <= 16
+and five otherwise. On A5 those limits increased latency when many tokens
+updated the same counter, so the grid uses `min(R, vector cores)` programs.
+All three profiles use the same kernels.
+
+The 64-entry and 64-token bounds keep slot and token comparisons within
+fixed tiles. The batch cutoffs balance the cost of launching a separate
+clear against parallelizing it. With many rows and a small vocabulary, a
+dense scan can cost less than comparing pairs of tokens in a 64-lane tile.
+
+The direct packer groups prompt IDs by word in a 16-, 32- or 64-lane block.
+The first valid lane for a word stores its bits after an OR reduction (16)
+or a sum of distinct bit values (32 and 64). For example, 7, 7 and 35
+set bit 7 of word 0 and bit 3 of word 1. The mask and count rows still
+need initialization. Only the dense path allocates the additional
+`R * W * 32` bytes of flags and scans them for packing.
+
+For repeated slots the first mapping entry owns the direct writes and
+weights each output occurrence by the number of copies. The dense path
+clears the counts once, keeps separate scratch per entry and counts each
+entry. Multi-token histories retain integer atomic adds for repeated output
+IDs. Output rows outside the mapping are untouched.
+
+The two extra launchers specialize on the scratch mode, token block
+(1, 16 or 64) and clear strategy. The mapping bound and clear tile are
+fixed. Lengths within a bucket do not create a new constexpr per length.
+Lazy compilation can still add first-request latency for unseen signatures.
+There is no extra persistent workspace or startup warmup registration.
+
+The existing `tests/e2e/pull_request/two_card/ops/triton/test_bincount.py`
+checks duplicate mappings, row reuse and chained penalty logits
+against the PyTorch reference. The hardware capability table is checked in
+`tests/ut/device/test_hardware_profile.py` and the launch grids and fallback in
+`tests/ut/worker/v2/test_penalties.py`. The historical measurements
+below refer to their stated revisions and predate this dispatch.
+
+## General path and ownership
 
 The public `bincount` signature and persistent int32 layouts are unchanged.
 Tokens are valid vocabulary IDs; prompt/output histories have
@@ -108,7 +172,7 @@ source reproduced the reported `NameError`; the corrected source passed all
 27 standalone cases on Triton-Ascend 3.6.0 and 3.2.2, including bit31, strides,
 int64 and all three 1M boundaries. Both runs used Ascend910_9362 (A3); they
 establish compiler compatibility and A3 correctness, not fresh A5 execution.
-The current source is SHA256
+The source at the time of that compatibility check had SHA256
 `f07e939bd612e813a2055736bd5c1c90eafbaafcb77d6447c27294391be7aca4`.
 Earlier performance/model tables retain their frozen pre-fix source identity.
 

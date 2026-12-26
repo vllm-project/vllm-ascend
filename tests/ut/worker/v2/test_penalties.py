@@ -17,10 +17,13 @@ which needs an NPU and so cannot live here.
 import ast
 import inspect
 from collections.abc import Callable
+from types import SimpleNamespace
 
 import pytest
 import torch
 
+from vllm_ascend.device import hardware_profile
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.worker.v2.sample import penalties
 from vllm_ascend.worker.v2.sample.penalties import VOCAB_BLOCK_SIZE, apply_penalties
 
@@ -92,6 +95,54 @@ def _set_cores(monkeypatch: pytest.MonkeyPatch, num_cores: int) -> None:
 # --------------------------------------------------------------------------
 # Grid
 # --------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "device_type,rows,length,programs",
+    [
+        (AscendDeviceType.A2, 64, 16, 4),
+        (AscendDeviceType.A3, 64, 17, 5),
+        (AscendDeviceType.A5, 64, 16, 56),
+        (AscendDeviceType.A5, 24, 64, 24),
+        (AscendDeviceType.A5, 24, 65, None),
+        (AscendDeviceType._310P, 64, 16, None),
+        (AscendDeviceType.A6, 64, 16, None),
+    ],
+)
+def test_bincount_dispatch(
+    monkeypatch: pytest.MonkeyPatch, device_type: AscendDeviceType, rows: int, length: int, programs: int | None
+) -> None:
+    """Check the split grid and fallback for long histories or unsupported profiles."""
+    # vLLM's CPU placeholder returns a plain int for tl.constexpr.
+    if isinstance(penalties.BITS_PER_WORD, int):
+        monkeypatch.setattr(penalties, "BITS_PER_WORD", SimpleNamespace(value=penalties.BITS_PER_WORD))
+    monkeypatch.setattr(
+        hardware_profile, "_CURRENT_HARDWARE_PROFILE", hardware_profile.get_hardware_profile(device_type)
+    )
+    monkeypatch.setattr(penalties, "init_device_properties_triton", lambda: None)
+    _set_cores(monkeypatch, 56)
+    clear, count, general, pack = _FakeKernel(), _FakeKernel(), _FakeKernel(), _FakeKernel()
+    monkeypatch.setattr(penalties, "_clear_bincount_kernel", clear)
+    monkeypatch.setattr(penalties, "_short_bincount_kernel", count)
+    monkeypatch.setattr(penalties, "_bincount_kernel", general)
+    monkeypatch.setattr(penalties, "_pack_prompt_bin_mask_kernel", pack)
+
+    # Only shapes and strides are needed to select the grid.
+    with torch.device("meta"):
+        mapping = torch.arange(rows, dtype=torch.int32)
+        tokens = torch.empty(rows, length, dtype=torch.int32)
+        lengths = torch.full((rows,), length, dtype=torch.int32)
+        mask = torch.empty(rows, 65536 // 32, dtype=torch.int32)
+        counts = torch.empty(rows, 65536, dtype=torch.int32)
+        penalties.bincount(mapping, tokens, lengths, lengths, mask, counts, length)
+
+    if programs is None:
+        assert not clear.calls and not count.calls
+        assert general.calls and pack.calls
+    else:
+        assert clear.grid == (min(rows, 56),)
+        assert count.grid == (programs,)
+        assert not general.calls and not pack.calls
+
+
 @pytest.mark.parametrize("num_cores", [1, 48, 64])
 @pytest.mark.parametrize("num_tokens", [1, 256])
 def test_grid_is_one_program_per_vector_core(

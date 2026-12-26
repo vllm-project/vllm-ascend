@@ -7,8 +7,8 @@ from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_
 from vllm_ascend.worker.v2.sample.penalties import WORDS_PER_BLOCK, apply_penalties, bincount
 
 pytestmark = pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
-    reason="Preserves A2/A3 test scope; A5 nightly validation is outside this PR's verified scope",
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2, A3 or A5",
 )
 
 MAX_NUM_REQS = 64
@@ -149,10 +149,10 @@ def torch_apply_penalties(
 
 
 @pytest.mark.parametrize("vocab_size", [5121, 151936])
-def test_bincount_then_apply_penalties(vocab_size):
+@pytest.mark.parametrize("requests,prompt_tokens,output_tokens", [(4, 512, 24), (8, 8, 4), (64, 8, 4), (64, 32, 32)])
+def test_bincount_then_apply_penalties(vocab_size, requests, prompt_tokens, output_tokens):
     """bincount feeds apply_penalties: check the chained result, not just bincount."""
-    idx_mapping = [63, 7, 31, 2]
-    prompt_tokens, output_tokens = 512, 24
+    idx_mapping = [63, 7, 31, 2] if requests == 4 else list(reversed(range(requests)))
     expanded_idx_mapping, all_token_ids, prompt_len, prefill_len, num_words = _make_inputs(
         idx_mapping, prompt_tokens, output_tokens, vocab_size, seed=7
     )
@@ -262,8 +262,21 @@ def test_bincount_ragged_strides(dtype, vocab_size):
 
 
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
-def test_bincount_duplicate_mapping(dtype):
-    _assert_bincount_case([3, 0, 3], [1025, 0, 31, 2049], [1058, 0, 1024, 2050], 4097, dtype)
+@pytest.mark.parametrize(
+    "mapping,prompts,prefills,vocab_size",
+    [
+        ([3, 0, 3], [1025, 0, 31, 2049], [1058, 0, 1024, 2050], 4097),
+        # Repeated slots across the single-token, inline, split and dense paths.
+        ([3, 0, 2, 3] * 2, [0, 0, 1, 0], [1] * 4, 33),
+        ([3, 0, 2, 3] * 2, [8] * 4, [12] * 4, 33),
+        ([3, 0, 2, 3] * 16, [8] * 4, [12] * 4, 151936),
+        ([3, 0, 2, 3] * 16, [32] * 4, [64] * 4, 151936),
+        ([3, 0, 2, 3] * 16, [33] * 4, [64] * 4, 151936),
+        ([3, 0, 2, 3] * 16, [32] * 4, [64] * 4, 4097),
+    ],
+)
+def test_bincount_duplicate_mapping(dtype, mapping, prompts, prefills, vocab_size):
+    _assert_bincount_case(mapping, prompts, prefills, vocab_size, dtype)
 
 
 @pytest.mark.parametrize("mapping", [[], [2, 0]])
@@ -335,6 +348,10 @@ def test_bincount_reuses_request_rows(dtype):
         # Row2 now has only bit31 and no output history. Row0 retains the
         # previous invocation's result despite containing stale nonzero data.
         ([2], [2048, 0, 1], [2050, 0, 1]),
+        # Rewrite previously used slots through the split, dense and single-token paths.
+        ([2, 0] * 12, [8, 0, 8], [12, 0, 12]),
+        ([2, 0] * 12, [33, 0, 32], [64, 0, 64]),
+        ([2] * 8, [33, 0, 1], [64, 0, 1]),
     ]
     for request_ids, prompts, prefills in scenarios:
         mapping = torch.tensor(request_ids, dtype=dtype)
