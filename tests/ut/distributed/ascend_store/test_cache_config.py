@@ -20,7 +20,6 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
-
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import cache_config
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
     PoolCachePolicy,
@@ -218,8 +217,9 @@ class TestCacheConfigHelpers(unittest.TestCase):
         spec_b = SimpleNamespace()
         group = _group([spec_a, spec_b])
         for version_check in (True, False):
-            with self.subTest(vllm_0_35=version_check), patch.object(
-                cache_config, "vllm_version_is", return_value=version_check
+            with (
+                self.subTest(vllm_0_35=version_check),
+                patch.object(cache_config, "vllm_version_is", return_value=version_check),
             ):
                 self.assertEqual(cache_config._get_group_spec_ratios(group), {2, None})
 
