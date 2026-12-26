@@ -986,6 +986,15 @@
 #       or falls back to an independent NPU tensor with explicit dirty-row
 #       copying. It exposes `.cpu` / `.np` / `.uva()` to mimic the upstream
 #       `UvaBuffer` interface.
+#       Real UVA is only attempted for buffers of at least
+#       `VLLM_ASCEND_UVA_MIN_BYTES` (default 256 MiB). Ascend kernels reach UVA
+#       host memory with block-wide accesses only: a scalar access or an atomic
+#       to host memory faults the AI core ("The scalar instruction accesses an
+#       invalid GM address or the cross-device memory access times out") and can
+#       hang the device. The sampler reads per-request state (temperature,
+#       top_k, seeds, prompt_len, prefill_len) one element at a time, so those
+#       buffers must stay device-resident; the large cold all-token-id table is
+#       touched only through masked block loads and is the one worth mapping.
 #    Future Plan:
 #       Remove this patch when NPU supports UVA natively.
 #

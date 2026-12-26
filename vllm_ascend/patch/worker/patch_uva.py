@@ -16,10 +16,11 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
+import math
 import os
 from collections.abc import Callable, Sequence
 from importlib.metadata import version
-from typing import cast
+from typing import Final, cast
 
 import numpy as np
 import torch
@@ -27,7 +28,12 @@ import vllm.v1.worker.gpu.buffer_utils
 from vllm.logger import logger
 from vllm.utils.torch_utils import async_tensor_h2d
 
+from vllm_ascend import envs
 from vllm_ascend.utils import vllm_version_is
+
+#: Default floor for routing a buffer through real NPU UVA. Anything smaller
+#: stays on the device, where kernels may use scalar accesses and atomics.
+_DEFAULT_UVA_MIN_BYTES: Final[int] = 256 << 20
 
 
 def check_triton_ascend_version_valid() -> bool:
@@ -57,6 +63,48 @@ def is_uva_available() -> bool:
         "pinned_mem_register:True" in os.environ.get("PYTORCH_NPU_ALLOC_CONF", {})
         and check_triton_ascend_version_valid()
     )
+
+
+def _real_uva_min_bytes() -> int:
+    """Smallest buffer routed through real NPU UVA.
+
+    Ascend kernels only reach UVA host memory with block-wide accesses: vector
+    loads/stores work, but a *scalar* access (or an atomic) to host memory
+    faults the AI core with "The scalar instruction accesses an invalid GM
+    address or the cross-device memory access times out" and can hang the
+    device. The sampler reads per-request state one element at a time
+    (temperature, top_k, seeds, prompt_len, prefill_len), so those tensors must
+    stay device-resident even when UVA is enabled.
+
+    Only the large, cold tables are worth mapping: the dense all-token-id table
+    (int32, max_num_reqs x max_model_len) is touched exclusively through masked
+    block loads and stores. A size floor keeps the two classes apart without
+    naming call sites.
+    """
+    raw = envs.VLLM_ASCEND_UVA_MIN_BYTES
+    if raw is None:
+        return _DEFAULT_UVA_MIN_BYTES
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        logger.warning(
+            "Invalid VLLM_ASCEND_UVA_MIN_BYTES=%r; using %d bytes.",
+            raw,
+            _DEFAULT_UVA_MIN_BYTES,
+        )
+        return _DEFAULT_UVA_MIN_BYTES
+
+
+def _map_real_uva(cpu: torch.Tensor) -> torch.Tensor | None:
+    """Return an NPU view of pinned host memory, or None when unsupported."""
+    import vllm_ascend.vllm_ascend_C  # type: ignore[import-untyped]  # noqa: F401
+
+    return torch.ops._C_ascend.get_npu_view_from_cpu_tensor(cpu)
+
+
+def _buffer_nbytes(size: int | Sequence[int], dtype: torch.dtype) -> int:
+    numel = size if isinstance(size, int) else math.prod(size)
+    return int(numel) * dtype.itemsize
 
 
 def get_row_indices_from_key(key: int | slice | tuple, dim_size: int) -> set[int]:
@@ -170,11 +218,11 @@ class UvaBufferWrapper:
         self._np: np.ndarray = self._cpu.numpy()
         self._modified_indices: set[int] = set()
         self._dirty_prefix_end = 0
-        requested_real_uva = is_uva_available()
-        if requested_real_uva:
-            import vllm_ascend.vllm_ascend_C  # type: ignore[import-untyped]  # noqa: F401
-
-        view = torch.ops._C_ascend.get_npu_view_from_cpu_tensor(self._cpu) if requested_real_uva else None
+        # Small, hot buffers (per-request sampler state and the staged-write
+        # pools) stay device-resident: kernels touch them with scalar accesses,
+        # which cannot read host memory. See _real_uva_min_bytes().
+        requested_real_uva = is_uva_available() and _buffer_nbytes(size, dtype) >= _real_uva_min_bytes()
+        view = _map_real_uva(self._cpu) if requested_real_uva else None
         self._use_real_uva = view is not None
         if requested_real_uva and not self._use_real_uva:
             logger.warning_once("Pinned CPU memory is not mapped for NPU UVA; using the async H2D fallback")
