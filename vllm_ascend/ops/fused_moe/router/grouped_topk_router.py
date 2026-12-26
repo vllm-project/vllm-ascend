@@ -72,7 +72,7 @@ class AscendGroupedTopKRouter(BaseRouter):
             .expand(num_token, num_expert_group, topk_weights.shape[-1] // num_expert_group)
             .reshape(num_token, -1)
         )
-        topk_weights = topk_weights.masked_fill(~topk_weight_mask.bool(), 0.0)
+        topk_weights = topk_weights.masked_fill(~topk_weight_mask.bool(), float("-inf"))
 
         return topk_weights
 
@@ -115,9 +115,12 @@ class AscendGroupedTopKRouter(BaseRouter):
             return topk_weights * self.routed_scaling_factor, topk_ids
 
         if self.e_score_correction_bias is not None:
-            topk_weights = topk_weights + self.e_score_correction_bias
-
-        topk_weights, topk_ids = topk_weights.topk(self.top_k, dim=-1)
+            original_weights = topk_weights
+            scores_for_choice = topk_weights + self.e_score_correction_bias.unsqueeze(0)
+            topk_ids = scores_for_choice.topk(self.top_k, dim=-1).indices
+            topk_weights = original_weights.gather(1, topk_ids)
+        else:
+            topk_weights, topk_ids = topk_weights.topk(self.top_k, dim=-1)
 
         # Required by npu_moe_init_routing
         topk_ids = topk_ids.to(torch.int32)
