@@ -480,6 +480,43 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
     def ep_rank(self) -> int:
         return self.moe_config.ep_rank
 
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> Iterable[str]:
+        redundant = self.moe_config.num_experts - self.moe_config.num_logical_experts
+        if redundant <= 0 or getattr(self, "_static_logical_to_local_slot", None) is not None:
+            return super().load_weights(weights)
+
+        # Fused checkpoints store one row per logical expert, while the layer
+        # allocates one slot per physical expert (EPLB). Gather the rows into
+        # slot order via the initial physical map, or the redundant slots stay
+        # uninitialized and every token routed to a duplicated logical expert
+        # produces garbage.
+        from vllm.distributed.eplb.eplb_state import EplbState
+
+        from vllm_ascend.distributed.eplb.eplb_state import EXPERT_MAPPING_EP_SIZE
+
+        token = EXPERT_MAPPING_EP_SIZE.set(self.moe_config.ep_size)
+        try:
+            physical_to_logical = EplbState.build_initial_global_physical_to_logical_map(
+                self.moe_config.num_logical_experts, redundant
+            )
+        finally:
+            EXPERT_MAPPING_EP_SIZE.reset(token)
+        slot_rows = torch.tensor(physical_to_logical)
+
+        def expand_fused(weight: tuple[str, torch.Tensor]) -> tuple[str, torch.Tensor]:
+            name, tensor = weight
+            # The delegated name may carry the layer prefix or not; the row
+            # index, when present, is the first component after "experts".
+            head = name.partition(".experts.")[-1] if ".experts." in name else name
+            row = head.partition(".")[0]
+            # 3D weights and 2D per-expert biases (has_bias models) both stack
+            # num_logical_experts rows in fused checkpoints.
+            if tensor.dim() in (2, 3) and tensor.shape[0] == self.moe_config.num_logical_experts and not row.isdigit():
+                tensor = tensor.index_select(0, slot_rows.to(tensor.device))
+            return name, tensor
+
+        return super().load_weights(expand_fused(weight) for weight in weights)
+
     def _map_global_expert_id_to_local_expert_id(self, expert_id: int) -> int:
         static_slots = getattr(self, "_static_logical_to_local_slot", None)
         if static_slots is not None:
