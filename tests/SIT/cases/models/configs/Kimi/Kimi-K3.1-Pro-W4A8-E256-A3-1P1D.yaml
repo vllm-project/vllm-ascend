@@ -190,7 +190,7 @@ templates:
   - '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":30100,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":4,"pp_size":2,"pcp_size":2,"dcp_size":1},"decode":{"dp_size":1,"tp_size":16,"pp_size":1,"pcp_size":1,"dcp_size":16}}}'
 
 # Orders 1 and 3 run only the formal benchmark during regular Nightly.
-# Cache snapshots for orders 2, 4 and 5 include any internal AISBench warmup.
+# Formal cache windows include any internal AISBench warmup.
 benchmarks:
   kimi31_prepare_datasets_and_cache:
     case_type: curl_cmd
@@ -198,6 +198,10 @@ benchmarks:
       - python3 -m tools.kimi31_nightly_helper prepare
 
   # Order 1: 16K_1_0prefix, cold cache.
+  kimi31_s1_r1_cache_before:
+    case_type: curl_cmd
+    cmds:
+      - 'python3 -m tools.kimi31_nightly_helper snapshot s1_r1 before'
   perf_kimi31_s1_r1_formal:
     <<: &kimi31_perf
       case_type: performance
@@ -215,6 +219,15 @@ benchmarks:
     max_out_len: 1
     input_throughput_baseline: 4469
     input_throughput_threshold: 0.95
+    prefix_cache_validation:
+      report: kimi31-cache/s1_r1.json
+      expect_cold: true
+      require_external_hits: true
+  kimi31_s1_r1_cache_after:
+    case_type: curl_cmd
+    cmds:
+      - 'python3 -m tools.kimi31_nightly_helper snapshot s1_r1 after'
+      - python3 -m tests.e2e.common.prefix_cache validate-report perf_kimi31_s1_r1_formal
 
   # Order 2: 128K_1_90prefix, shared 90% prefix warmed using distinct full prompts.
   perf_kimi31_s2_r1_warmup:
@@ -237,12 +250,21 @@ benchmarks:
     max_out_len: 1
     input_throughput_baseline: 46933
     input_throughput_threshold: 0.95
+    prefix_cache_validation:
+      report: kimi31-cache/s2_r1.json
+      min_cache_hit_ratio: 0.85
+      require_external_hits: true
   kimi31_s2_r1_cache_after:
     case_type: curl_cmd
     cmds:
       - 'python3 -m tools.kimi31_nightly_helper snapshot s2_r1 after'
+      - python3 -m tests.e2e.common.prefix_cache validate-report perf_kimi31_s2_r1_formal
 
   # Order 3: 128K_1_0prefix, cold cache on the shared-prefix dataset.
+  kimi31_s3_r1_cache_before:
+    case_type: curl_cmd
+    cmds:
+      - 'python3 -m tools.kimi31_nightly_helper snapshot s3_r1 before'
   perf_kimi31_s3_r1_formal:
     <<: *kimi31_perf
     request_conf: vllm_api_stream_chat_kimi31_cold
@@ -252,6 +274,15 @@ benchmarks:
     max_out_len: 1
     input_throughput_baseline: 5661
     input_throughput_threshold: 0.95
+    prefix_cache_validation:
+      report: kimi31-cache/s3_r1.json
+      expect_cold: true
+      require_external_hits: true
+  kimi31_s3_r1_cache_after:
+    case_type: curl_cmd
+    cmds:
+      - 'python3 -m tools.kimi31_nightly_helper snapshot s3_r1 after'
+      - python3 -m tests.e2e.common.prefix_cache validate-report perf_kimi31_s3_r1_formal
 
   # Order 4: 16K_1K_near100prefix, warmed with one distinct prompt.
   perf_kimi31_s4_r1_warmup:
@@ -265,6 +296,7 @@ benchmarks:
     case_type: curl_cmd
     cmds:
       - 'python3 -m tools.kimi31_nightly_helper snapshot s4_r1 before'
+      - python3 -m tests.e2e.common.prefix_cache spec-snapshot s4_r1
   perf_kimi31_s4_r1_formal:
     <<: *kimi31_perf
     request_conf: vllm_api_stream_chat_kimi31_s4_r1
@@ -273,10 +305,19 @@ benchmarks:
     batch_size: 12
     max_out_len: 1024
     tpot_threshold: 31
+    prefix_cache_validation:
+      report: kimi31-cache/s4_r1.json
+      min_cache_hit_ratio: 0.90
+      require_external_hits: true
+      check_spec_decode: true
+    # Minimum aggregate output throughput in tokens/s (baseline * threshold).
+    baseline: 330
+    threshold: 1.0
   kimi31_s4_r1_cache_after:
     case_type: curl_cmd
     cmds:
       - 'python3 -m tools.kimi31_nightly_helper snapshot s4_r1 after'
+      - python3 -m tests.e2e.common.prefix_cache validate-report perf_kimi31_s4_r1_formal
 
   # Order 5: 128K_1K_near100prefix, warmed with one distinct prompt.
   perf_kimi31_s5_r1_warmup:
@@ -290,6 +331,7 @@ benchmarks:
     case_type: curl_cmd
     cmds:
       - 'python3 -m tools.kimi31_nightly_helper snapshot s5_r1 before'
+      - python3 -m tests.e2e.common.prefix_cache spec-snapshot s5_r1
   perf_kimi31_s5_r1_formal:
     <<: *kimi31_perf
     request_conf: vllm_api_stream_chat_kimi31_s5_r1
@@ -298,10 +340,18 @@ benchmarks:
     batch_size: 6
     max_out_len: 1024
     tpot_threshold: 31
+    prefix_cache_validation:
+      report: kimi31-cache/s5_r1.json
+      min_cache_hit_ratio: 0.95
+      require_external_hits: true
+      check_spec_decode: true
+    baseline: 185
+    threshold: 1.0
   kimi31_s5_r1_cache_after:
     case_type: curl_cmd
     cmds:
       - 'python3 -m tools.kimi31_nightly_helper snapshot s5_r1 after'
+      - python3 -m tests.e2e.common.prefix_cache validate-report perf_kimi31_s5_r1_formal
   acc_gsm8k:
     case_type: accuracy
     dataset_path: /root/.cache/modelscope/hub/datasets/Ares8364/gsm8k
