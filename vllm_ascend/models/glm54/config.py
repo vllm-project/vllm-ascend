@@ -17,16 +17,6 @@ GLM54_MTP_TYPE = "glm_loop_mtp"
 
 
 def _validate_loop_config(config) -> Glm54Layout:
-    if getattr(config, "glm54_dummy", False) is True and not hasattr(config, "loop_prelude_layers"):
-        # Legacy dummy checkpoints encode the loop as an exclusive layer range.
-        start, end = config.loop_start_layer, config.loop_end_layer
-        if type(start) is not int or type(end) is not int:
-            raise ValueError("GLM-5.4 loop bounds must be integers")
-        config.loop_prelude_layers = start
-        config.loop_layers = end - start
-        config.loop_coda_layers = config.num_hidden_layers - end
-        config.loop_cycles = 2
-        config.loop_swa_window = config.loop_window_size
     layout = Glm54Layout.from_config(config)
     coda = getattr(config, "loop_coda_layers", None)
     if type(coda) is not int or layout.first_loop_end + coda != layout.physical_layers:
@@ -34,8 +24,6 @@ def _validate_loop_config(config) -> Glm54Layout:
     window = getattr(config, "loop_swa_window", None)
     if type(window) is not int or window <= 0:
         raise ValueError("GLM-5.4 requires a positive integer window size")
-    if getattr(config, "glm54_dummy", False) is True:
-        return layout
     if config.index_topk != GLM54_INDEX_TOPK:
         raise ValueError(f"GLM-5.4 requires index_topk={GLM54_INDEX_TOPK}")
     if config.n_group != 1 or config.topk_group != 1 or not config.norm_topk_prob:

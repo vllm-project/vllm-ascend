@@ -777,17 +777,3 @@ def test_decode_graph_preserves_python_loop_execution(monkeypatch):
     positions = torch.arange(6).repeat(3, 1)
     torch.testing.assert_close(model(None, positions, inputs_embeds=inputs), inputs)
     assert value.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
-
-
-def test_legacy_dummy_loop_bounds():
-    value = config()
-    value.model_config.hf_config = SimpleNamespace(
-        glm54_dummy=True,
-        loop_start_layer=2,
-        loop_end_layer=4,
-        loop_window_size=128,
-        num_hidden_layers=6,
-        num_attention_heads=16,
-    )
-    assert validate_glm54_config(value) == Glm54Layout(2, 2, 2, 6)
-    assert value.model_config.hf_config.loop_swa_window == 128

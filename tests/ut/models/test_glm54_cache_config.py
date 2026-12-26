@@ -551,10 +551,11 @@ def test_disabled_hybrid_management_is_rejected():
         make_groups(config, specs)
 
 
-def make_hisparse_config(specs):
+def make_hisparse_config(specs, model_type="glm_loop_text"):
+    architecture = "GlmLoopForCausalLM" if model_type == "glm_loop_text" else "GlmMoeDsaForCausalLM"
     return SimpleNamespace(
         model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(architectures=["Glm54DummyForCausalLM"], model_type="glm_moe_dsa"),
+            hf_config=SimpleNamespace(architectures=[architecture], model_type=model_type),
             max_model_len=1024,
         ),
         attention_config=SimpleNamespace(hisparse_config=None),
@@ -715,7 +716,7 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type)
                 block_stride_alignment=656,
                 cache_sparse_sfa_c8=True,
             )
-    config = make_hisparse_config(specs)
+    config = make_hisparse_config(specs, model_type)
     config.attention_config = SimpleNamespace(hisparse_config=HiSparseConfig())
     config.model_config.max_model_len = 33792
     config.parallel_config = SimpleNamespace(decode_context_parallel_size=1, prefill_context_parallel_size=1)

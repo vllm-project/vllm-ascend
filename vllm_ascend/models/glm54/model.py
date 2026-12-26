@@ -241,7 +241,3 @@ class Glm54ForCausalLM(AscendGlmMoeDsaForCausalLM, SupportsMRoPE):
         }
         if missing := required - loaded:
             raise ValueError(f"GLM-5.4 checkpoint is missing cycle gate tensors: {sorted(missing)}")
-
-
-Glm54DummyModel = Glm54Model
-Glm54DummyForCausalLM = Glm54ForCausalLM
