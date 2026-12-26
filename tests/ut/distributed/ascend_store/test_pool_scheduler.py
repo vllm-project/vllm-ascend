@@ -3757,6 +3757,7 @@ def test_hybrid_lookup_loads_only_reachable_prefixes(
         if hit:
             worker = KVPoolWorker.__new__(KVPoolWorker)
             worker.group_uses_align_state = [False, family == "mamba"]
+            worker.evidence_buffer = None
             worker.kv_recv_thread = MagicMock()
             worker.load_async = True
             worker.cache_transfer_granularity = 16
