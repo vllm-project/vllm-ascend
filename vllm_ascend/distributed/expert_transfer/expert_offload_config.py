@@ -85,10 +85,18 @@ def validate_expert_offload_config(
         draft_model_config = getattr(speculative_config, "draft_model_config", None)
         draft_hf_config = getattr(draft_model_config, "hf_config", None)
         speculative_method = getattr(speculative_config, "method", None)
-        is_dspark = (
-            speculative_method == "dspark"
-            and getattr(draft_hf_config, "model_type", None) == "deepseek_v4"
-            and getattr(draft_hf_config, "architectures", None) == ["DSparkDraftModel"]
+        # utils imports ascend_config, which owns this validator's caller.
+        from vllm_ascend.utils import is_deepseek_v41
+
+        draft_type = getattr(draft_hf_config, "model_type", None)
+        architectures = getattr(draft_hf_config, "architectures", None)
+        is_dspark = speculative_method == "dspark" and (
+            (draft_type == "deepseek_v4" and architectures == ["DSparkDraftModel"])
+            or (
+                draft_type == "deepseek_v41"
+                and architectures == ["DeepseekV41DSparkModel"]
+                and is_deepseek_v41(vllm_config.model_config.hf_text_config)
+            )
         )
         # vLLM normalizes the documented deepseek_mtp alias to mtp and
         # selects GLM's own MTP head from the checkpoint configuration.

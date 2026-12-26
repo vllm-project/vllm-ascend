@@ -31,11 +31,17 @@ _MAX_EAGER_GROUPS = 4
 MAX_LIST_EXPERTS = 128
 
 
-def plan_borrow(resident: tuple[int, ...], selected: set[int]) -> tuple[ResidentTransfer, tuple[tuple[int, int], ...]]:
+def plan_borrow(
+    resident: tuple[int, ...], selected: set[int], *, lrc: LRCExpertCachePolicy | None = None
+) -> tuple[ResidentTransfer, tuple[tuple[int, int], ...]]:
     """Keep hits, replace every unused slot, then fill the shared scratch prefix."""
     slots = list(resident)
     missing = sorted(selected.difference(resident))
     free = [i for i, expert in enumerate(resident) if expert not in selected]
+    if lrc is not None and 0 < len(free) < len(missing):
+        # Stable ties prefer lower IDs. Restore address order within each batch.
+        missing.sort(key=lambda expert: lrc.hotness(0, expert), reverse=True)
+        missing = sorted(missing[: len(free)]) + sorted(missing[len(free) :])
     fill = tuple(zip(missing[: len(free)], free, strict=True))
     for expert, slot in fill:
         slots[slot] = expert

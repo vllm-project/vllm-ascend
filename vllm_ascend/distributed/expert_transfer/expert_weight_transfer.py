@@ -55,7 +55,7 @@ class LocalExpertCopyPlan:
             if type(slot) is not int or not 0 <= slot < self.num_slots or slot in written:
                 raise ValueError("invalid or duplicate expert destination slot")
             written.add(slot)
-        records = []
+        records: list[tuple[int, int, int, int]] = []
         for _, _, _, size, destinations, sources in self.fields:
             previous = None
             prev_src = prev_dst = 0
