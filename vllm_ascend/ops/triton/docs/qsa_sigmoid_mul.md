@@ -2,8 +2,7 @@
 
 ## Description
 
-- **Function**: Apply the Qwen4Exp QSA attention output gate in place and clear
-  rows outside a caller-specified live prefix. This is a model-layer operator.
+- **Function**: Apply the Qwen4Exp QSA attention output gate in place (`qsa_sigmoid_mul_`), from a separate attention result buffer (`qsa_sigmoid_mul_out`), or with per-row visibility masking (`qsa_masked_sigmoid_mul_out`), clearing rows outside the caller-specified live prefix. This is a model-layer operator.
 - **Formula**, for row `r` and column `c`:
 
   ```text

@@ -10,6 +10,8 @@ from typing import Any
 
 import torch
 
+from vllm_ascend.ops.triton.qwen4_exp.broadcast_union_inputs import broadcast_union_inputs
+
 from .gbsa import resolve_qsa_kv_layout
 
 UNION_SIZE = 8
@@ -73,6 +75,7 @@ def _run_union_gbsa(
     *,
     max_query_length: int,
     prepared_metadata=None,
+    allow_separate_result: bool = False,
 ) -> torch.Tensor:
     """Use the same native attention contract for single and packed requests."""
     kv_heads, layout_kv = resolve_qsa_kv_layout(key_cache)
@@ -81,7 +84,7 @@ def _run_union_gbsa(
         raise ValueError("Union GBSA requires 1 to 16 Q heads per KV head and evenly sized head groups")
     if kv_heads > 1:
         # The QSA indexer selects the same blocks for all KV heads.
-        union_inputs = tuple(t.expand(kv_heads, *t.shape[1:]).contiguous() for t in union_inputs)
+        union_inputs = broadcast_union_inputs(union_inputs, kv_heads)
     union_idx, union_count, exact = union_inputs
     common = _build_union_gbsa_kwargs(cu_q, seq_lens, layout_kv)
     shape = [UNION_SIZE, BLOCK_Y]
@@ -118,6 +121,8 @@ def _run_union_gbsa(
         **common,
     )
     if result is not output:
+        if allow_separate_result:
+            return result
         output.copy_(result)
     return output
 
@@ -135,6 +140,7 @@ def qsa_union_gbsa_attention(
     *,
     request_index: int,
     prepared: Any,
+    allow_separate_result: bool = False,
 ) -> torch.Tensor:
     # Lazy import isolates the optional vendor package from model discovery and
     # from stock decode/graph capture. Missing support must fail visibly.
@@ -157,6 +163,7 @@ def qsa_union_gbsa_attention(
         output,
         max_query_length=max_query_length,
         prepared_metadata=prepared.gbsa_metadata,
+        allow_separate_result=allow_separate_result,
     )
 
 
@@ -174,6 +181,7 @@ def qsa_union_gbsa_attention_batch(
     query_starts: tuple[int, ...],
     request_indices: tuple[int, ...],
     prepared: Any,
+    allow_separate_result: bool = False,
 ) -> torch.Tensor:
     """Run adjacent packed Prefill requests in one union GBSA launch."""
     from vllm_ascend.ops import gbsa as union_ops
@@ -197,4 +205,5 @@ def qsa_union_gbsa_attention_batch(
         output,
         max_query_length=max_query_length,
         prepared_metadata=prepared.gbsa_metadata,
+        allow_separate_result=allow_separate_result,
     )

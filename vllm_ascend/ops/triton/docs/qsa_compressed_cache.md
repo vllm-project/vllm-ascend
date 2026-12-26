@@ -22,7 +22,7 @@
 | `token_to_req`, `query_start_loc`, `logical_positions`, `compressed_slots` | Input | Per-token request/slot metadata | INT32 / INT64 | Contiguous 1D |
 | `norm_weight` | Input | Indexer `k_layernorm` weight `[128]` | BF16 | Contiguous 1D |
 | `rotary_cache` | Input | Cosine/sine lookup table `[max_pos, 64]` | BF16 | Contiguous inner dim |
-| `compressed_cache` | Output (in-place slot write) | Paged compressed key cache `[blocks, page_size, 1, 128]` | BF16 or E4M3 | Contiguous inner dim |
+| `compressed_cache` | Output (in-place slot write) | Paged compressed key cache `[blocks, page_size, 1, 128]` (or `[blocks, page_size, 1, 132]` packed INT8 + FP16 scale) | BF16, E4M3, or INT8 | Contiguous inner dim |
 | `compressed_scale_cache` | Optional in-place output | Dequantization scale per slot `[blocks, page_size, 1]` | FP32 | Unit inner stride |
 | `norm_eps` | Attribute | RMSNorm epsilon | `float` | Scalar |
 

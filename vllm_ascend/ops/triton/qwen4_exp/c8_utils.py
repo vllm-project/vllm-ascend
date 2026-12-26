@@ -3,6 +3,17 @@
 
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+
+
+def get_qsa_vectorcore_num() -> int:
+    """Return the active NPU vector-core count, initializing Triton device properties on demand."""
+    try:
+        return get_vectorcore_num()
+    except AssertionError:
+        init_device_properties_triton()
+        return get_vectorcore_num()
+
 
 @triton.jit
 def round_c8_symmetric(x, scale):

@@ -10,6 +10,7 @@ from vllm.triton_utils import tl, triton
 
 from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardware_profile
 from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
+from vllm_ascend.ops.triton.qwen4_exp.c8_utils import get_qsa_vectorcore_num
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     GBSA_COMPRESS_RATIO,
     GBSA_PAGE_SIZE,
@@ -19,7 +20,6 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     MXFP4_VALUES_PER_BYTE,
     resolve_qsa_kv_layout,
 )
-from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 _RESTORE_INT8_ROWS = 64
 # Marking a bounded request table avoids scanning every selected group on large batches.
@@ -44,15 +44,7 @@ _CURRENT_KV_NDIM = 3
 
 def _union_grid(tasks: int) -> tuple[int]:
     # Large batches can exceed Ascend's 65,535-program launch limit.
-    return (min(tasks, _vector_core_count()),)
-
-
-def _vector_core_count() -> int:
-    try:
-        return get_vectorcore_num()
-    except AssertionError:
-        init_device_properties_triton()
-        return get_vectorcore_num()
+    return (min(tasks, get_qsa_vectorcore_num()),)
 
 
 def _pick_col_block(dim: int) -> int:
@@ -751,13 +743,10 @@ def materialize_int8_union_pages(cache, current_kv, pages, destinations, v_scale
     if v_scale.stride(-1) != 1 or v_scale.stride(0) != dim:
         v_scale = v_scale.contiguous()
 
-    if restore_indices is not None:
-        out_k, out_v = current_k.new_zeros(shape), current_v.new_zeros(shape)
-    else:
-        out_k, out_v = current_k.new_empty(shape), current_v.new_empty(shape)
+    out_k, out_v = current_k.new_empty(shape), current_v.new_empty(shape)
     rows = min(_RESTORE_INT8_ROWS, page_size)
     restore_count = num_pages if restore_indices is None else restore_indices.numel()
-    cores = _vector_core_count()
+    cores = get_qsa_vectorcore_num()
     col_block = _pick_col_block(dim)
     even_dim = dim % col_block == 0
     if restore_count:
