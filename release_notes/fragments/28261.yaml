@@ -1,0 +1,7 @@
+# Release note fragment for the Qwen3.5-35B-A3B tutorial PR
+# (pr number filled in after the PR is opened)
+pr: 28261
+entries:
+  - category: documentation
+    text: Added a deployment tutorial for Qwen3.5-35B-A3B on the Atlas 800I A3 Series, covering a single-card (two-die) TP=2 serving example with hybrid-attention cache options and Qwen3.5 MTP speculative decoding.
+    model: Qwen3.5-35B-A3B
