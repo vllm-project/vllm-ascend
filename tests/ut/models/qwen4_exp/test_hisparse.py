@@ -5,6 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
 
@@ -61,6 +62,127 @@ def test_triton_indexer_metadata_only_used_for_scoped_uniform_decode(monkeypatch
         assert positions.tolist() == [4, 5, 6, 7, -1, -1, -1, -1]
         assert torch.equal(visible, buffers[2]) and torch.equal(slots, buffers[3])
     assert qsa.qsa_indexer.build_qsa_metadata(common) is None
+
+
+def test_qsa_indexer_shares_contract_intermediates_only_within_scope(monkeypatch):
+    def build_torch(
+        common,
+        token_to_req_buffer,
+        logical_positions_buffer,
+        visible_blocks_buffer,
+        slot_mapping_buffer,
+        **kwargs,
+    ):
+        del kwargs
+        rows = common.num_actual_tokens
+        return (
+            token_to_req_buffer[:rows],
+            logical_positions_buffer[:rows],
+            visible_blocks_buffer[:rows],
+            slot_mapping_buffer[:rows],
+        )
+
+    monkeypatch.setattr(qsa.qsa_indexer, "_build_qsa_metadata_torch", build_torch)
+
+    query_start_loc = torch.arange(3, dtype=torch.int32)
+    query_start_loc_cpu = torch.arange(3, dtype=torch.int32)
+    is_prefilling = torch.zeros(2, dtype=torch.bool)
+    seq_lens = torch.tensor([5, 6], dtype=torch.int32)
+
+    def make_common(query_start_loc, seq_lens):
+        return SimpleNamespace(
+            num_reqs=2,
+            num_actual_tokens=2,
+            max_query_len=1,
+            query_start_loc=query_start_loc,
+            seq_lens=seq_lens,
+            query_start_loc_cpu=query_start_loc_cpu,
+            is_prefilling=is_prefilling,
+        )
+
+    def make_buffers():
+        return (
+            torch.empty(8, dtype=torch.int32),
+            torch.empty(8, dtype=torch.int64),
+            torch.empty(8, dtype=torch.int32),
+            torch.empty(8, dtype=torch.int64),
+        )
+
+    raw_buffers = make_buffers()
+    compressed_buffers = make_buffers()
+    with qsa.qsa_metadata_build_scope(full_graph=True, share_indexer_buffers=True):
+        raw = qsa.qsa_indexer.build_qsa_metadata(
+            make_common(query_start_loc, seq_lens),
+            *raw_buffers,
+            storage_block_size=0,
+            compress_ratio=1,
+            circular_buffer_size=4,
+        )
+        compressed = qsa.qsa_indexer.build_qsa_metadata(
+            make_common(query_start_loc, seq_lens),
+            *compressed_buffers,
+            storage_block_size=512,
+            compress_ratio=4,
+        )
+        assert raw[0].data_ptr() == compressed[0].data_ptr() == raw_buffers[0].data_ptr()
+        assert raw[1].data_ptr() == compressed[1].data_ptr() == raw_buffers[1].data_ptr()
+        # Slot mappings stay owned by each indexer cache.
+        assert compressed[2].data_ptr() == compressed_buffers[2].data_ptr()
+        assert compressed[3].data_ptr() == compressed_buffers[3].data_ptr()
+
+        # A different dynamic input contract must not reuse the shared buffers.
+        other_buffers = make_buffers()
+        other = qsa.qsa_indexer.build_qsa_metadata(
+            make_common(query_start_loc, torch.tensor([5, 6], dtype=torch.int32)),
+            *other_buffers,
+            storage_block_size=512,
+            compress_ratio=4,
+        )
+        assert other[0].data_ptr() == other_buffers[0].data_ptr()
+        assert other[1].data_ptr() == other_buffers[1].data_ptr()
+
+    after_buffers = make_buffers()
+    with qsa.qsa_metadata_build_scope(full_graph=True):
+        after = qsa.qsa_indexer.build_qsa_metadata(
+            make_common(query_start_loc, seq_lens),
+            *after_buffers,
+            storage_block_size=0,
+            compress_ratio=1,
+        )
+        assert after[0].data_ptr() == after_buffers[0].data_ptr()
+        assert after[1].data_ptr() == after_buffers[1].data_ptr()
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ({}, True),
+        ({"num_tokens_after_padding": 4, "num_reqs_after_padding": 4, "num_reqs": 2}, True),
+        ({"is_prefilling_np": torch.tensor([False, True])}, False),
+        ({"has_prefill": True}, False),
+        ({"is_dummy": True}, False),
+        ({"num_tokens_after_padding": 2, "num_reqs_after_padding": 1}, False),
+        ({"max_query_len": 2}, False),
+    ],
+)
+def test_no_spec_full_decode_fastpath_gating(overrides, expected):
+    state = AscendQwen4ExpModelState.__new__(AscendQwen4ExpModelState)
+    state._use_qsa_decode_fastpath = True
+    batch = SimpleNamespace(
+        is_dummy=False,
+        has_prefill=False,
+        is_prefilling_np=torch.zeros(2, dtype=torch.bool),
+        num_reqs=2,
+        num_tokens_after_padding=2,
+        num_reqs_after_padding=2,
+        max_query_len=1,
+    )
+    vars(batch).update(overrides)
+    assert state._should_use_qsa_decode_fastpath(batch, CUDAGraphMode.FULL, False) is expected
+    assert state._should_use_qsa_decode_fastpath(batch, CUDAGraphMode.NONE, False) is False
+    assert state._should_use_qsa_decode_fastpath(batch, CUDAGraphMode.FULL, True) is False
+    state._use_qsa_decode_fastpath = False
+    assert state._should_use_qsa_decode_fastpath(batch, CUDAGraphMode.FULL, False) is False
 
 
 @pytest.mark.parametrize(

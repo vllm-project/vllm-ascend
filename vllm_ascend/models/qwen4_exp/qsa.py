@@ -1445,6 +1445,9 @@ class AscendQSAImpl(AttentionImplBase[Any]):
 
 
 _qsa_metadata_options = ContextVar("qsa_metadata_options", default=(False, False))
+_qsa_indexer_buffer_cache: ContextVar[dict[tuple[object, ...], tuple[torch.Tensor, torch.Tensor]] | None] = ContextVar(
+    "qsa_indexer_buffer_cache", default=None
+)
 
 
 def _qsa_cp_layout(
@@ -1461,13 +1464,17 @@ def _qsa_cp_layout(
 
 
 @contextmanager
-def qsa_metadata_build_scope(*, full_graph: bool, use_triton_indexer: bool = False) -> Iterator[None]:
+def qsa_metadata_build_scope(
+    *, full_graph: bool, use_triton_indexer: bool = False, share_indexer_buffers: bool = False
+) -> Iterator[None]:
     """Expose the Qwen model state's replay mode and Indexer builder choice."""
     token = _qsa_metadata_options.set((full_graph, use_triton_indexer))
+    buffer_token = _qsa_indexer_buffer_cache.set({} if share_indexer_buffers else None)
     try:
         yield
     finally:
         _qsa_metadata_options.reset(token)
+        _qsa_indexer_buffer_cache.reset(buffer_token)
 
 
 def _resolve_union_config(
@@ -2157,9 +2164,55 @@ upstream_qsa.Qwen4ExpQSABackend = AscendQSABackend  # type: ignore[attr-defined]
 
 # The upstream builder resolves the metadata function from its module globals.
 # Scope the Triton path to the active model's attention preparation.
+def _qsa_indexer_contract(
+    common: CommonAttentionMetadata,
+    token_to_req_buffer: torch.Tensor,
+    logical_positions_buffer: torch.Tensor,
+) -> tuple[object, ...]:
+    def tensor_key(tensor: torch.Tensor | None) -> tuple[object, ...] | None:
+        if tensor is None:
+            return None
+        return (
+            tensor.untyped_storage().data_ptr(),
+            tensor.storage_offset(),
+            tuple(tensor.shape),
+            tuple(tensor.stride()),
+            tensor.dtype,
+            tensor.device,
+        )
+
+    return (
+        common.num_reqs,
+        common.num_actual_tokens,
+        common.max_query_len,
+        tensor_key(common.query_start_loc),
+        tensor_key(common.seq_lens),
+        tensor_key(common.query_start_loc_cpu),
+        tensor_key(common.is_prefilling),
+        tuple(token_to_req_buffer.shape),
+        token_to_req_buffer.dtype,
+        token_to_req_buffer.device,
+        tuple(logical_positions_buffer.shape),
+        logical_positions_buffer.dtype,
+        logical_positions_buffer.device,
+    )
+
+
 def _build_qsa_indexer_metadata(common_attn_metadata: CommonAttentionMetadata, *buffers, **kwargs):
     common = common_attn_metadata
     _, use_triton_indexer = _qsa_metadata_options.get()
+    buffer_cache = _qsa_indexer_buffer_cache.get()
+    if buffer_cache is not None and len(buffers) >= 2:
+        # Raw and compressed indexer caches derive identical token_to_req and
+        # logical_positions from the same decode contract. Keep the owning
+        # builder's persistent buffers so graph capture and replay observe the
+        # same addresses; only slot mappings and visible blocks stay per-cache.
+        contract = _qsa_indexer_contract(common, buffers[0], buffers[1])
+        shared = buffer_cache.get(contract)
+        if shared is None:
+            buffer_cache[contract] = (buffers[0], buffers[1])
+        else:
+            buffers = (*shared, *buffers[2:])
     if (
         use_triton_indexer
         and 0 < common.num_actual_tokens == common.num_reqs * common.max_query_len

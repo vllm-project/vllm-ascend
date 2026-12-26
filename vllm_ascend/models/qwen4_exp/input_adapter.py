@@ -242,6 +242,7 @@ class Qwen4ExpPreparedInputAdapter:
     ) -> None:
         """Attach QSA schedules to model metadata before graph replay."""
         prepared_this_step: dict[tuple[object, ...], Any] = {}
+        prepared_metadata: set[tuple[object, ...]] = set()
         for layer in self._layers:
             main = metadata.get(layer.layer_name)
             raw = metadata.get(layer.indexer.raw_key_cache.prefix)
@@ -251,6 +252,29 @@ class Qwen4ExpPreparedInputAdapter:
             if getattr(main, "qsa_dcp_batches", None) is not None:
                 # Each gathered view uses its own request boundaries and page table.
                 continue
+            # Layers in the same cache group share one metadata object. Prepare
+            # it once instead of recomputing per-step tensor signatures per layer.
+            metadata_spec = (
+                id(main),
+                id(raw),
+                id(compressed),
+                _layer_indexer_quant_mode(layer),
+                layer_kv_format(layer),
+                int(getattr(layer.indexer, "index_n_heads", 0)),
+                int(getattr(layer.indexer, "index_head_dim", 0)),
+                int(getattr(layer.indexer, "token_topk", 0)),
+                int(getattr(layer.indexer, "compress_ratio", 0)),
+                bool(getattr(layer.indexer, "use_qli_read64", False)),
+                bool(getattr(layer.indexer, "skip_topk", False)),
+                getattr(layer, "hisparse_cache", None) is None,
+                int(getattr(layer, "num_heads", 0)),
+                int(getattr(layer, "num_kv_heads", 0)),
+                int(getattr(layer, "head_dim", 0)),
+                bool(getattr(layer, "is_mtp_qsa", False)),
+            )
+            if metadata_spec in prepared_metadata:
+                continue
+            prepared_metadata.add(metadata_spec)
             if getattr(layer.indexer, "use_qli_read64", False):
                 compressed.qsa_qli_read_block_table = self._prepare_qli_read_table(
                     layer, main, compressed, prepared_this_step
