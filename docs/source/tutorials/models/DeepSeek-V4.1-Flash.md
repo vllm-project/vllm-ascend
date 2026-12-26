@@ -109,6 +109,51 @@ interfaces, and the service ports must not be blocked.
 Select the tab for the target hardware. A2, A3, and 950DT&950PR products use
 separate images.
 
+=== "A3 series"
+
+    An A3 server exposes 16 logical devices. Run this command on every A3
+    server.
+
+    ```shell
+    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a3
+    export MODEL_ROOT="/data/weights"
+
+    docker pull "$IMAGE"
+
+    docker run --rm -it \
+      -e ASCEND_VISIBLE_DEVICES=0-15 \
+      --name deepseek-v41 \
+      --net=host \
+      --ipc=host \
+      --device /dev/loop0 \
+      -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
+      -v /etc/hccn.conf:/etc/hccn.conf \
+      -v "$MODEL_ROOT:$MODEL_ROOT" \
+      "$IMAGE" bash
+    ```
+
+=== "A2 series"
+
+    An A2 server exposes 8 devices. Run this command on both A2 servers.
+
+    ```shell
+    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}
+    export MODEL_ROOT="/data/weights"
+
+    docker pull "$IMAGE"
+
+    docker run --rm -it \
+      -e ASCEND_VISIBLE_DEVICES=0-7 \
+      --name deepseek-v41 \
+      --net=host \
+      --ipc=host \
+      --shm-size=512g \
+      -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
+      -v /etc/hccn.conf:/etc/hccn.conf \
+      -v "$MODEL_ROOT:$MODEL_ROOT" \
+      "$IMAGE" bash
+    ```
+
 === "950PR&950DT Products"
 
     Prepare Ascend HDK `{{ release_hdk_version_a5 }}` on each host and verify
@@ -162,51 +207,6 @@ separate images.
 
     - `-v /lib/route.conf:/lib/route.conf:ro`
     - `--device=<DEDICATED_NVME_DEVICE>` (SSD tier only)
-
-=== "A3 series"
-
-    An A3 server exposes 16 logical devices. Run this command on every A3
-    server.
-
-    ```shell
-    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a3
-    export MODEL_ROOT="/data/weights"
-
-    docker pull "$IMAGE"
-
-    docker run --rm -it \
-      -e ASCEND_VISIBLE_DEVICES=0-15 \
-      --name deepseek-v41 \
-      --net=host \
-      --ipc=host \
-      --device /dev/loop0 \
-      -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
-      -v /etc/hccn.conf:/etc/hccn.conf \
-      -v "$MODEL_ROOT:$MODEL_ROOT" \
-      "$IMAGE" bash
-    ```
-
-=== "A2 series"
-
-    An A2 server exposes 8 devices. Run this command on both A2 servers.
-
-    ```shell
-    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}
-    export MODEL_ROOT="/data/weights"
-
-    docker pull "$IMAGE"
-
-    docker run --rm -it \
-      -e ASCEND_VISIBLE_DEVICES=0-7 \
-      --name deepseek-v41 \
-      --net=host \
-      --ipc=host \
-      --shm-size=512g \
-      -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
-      -v /etc/hccn.conf:/etc/hccn.conf \
-      -v "$MODEL_ROOT:$MODEL_ROOT" \
-      "$IMAGE" bash
-    ```
 
 Change `MODEL_ROOT` if the checkpoint is stored elsewhere. Keep the same
 absolute path inside and outside every container.
