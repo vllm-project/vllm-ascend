@@ -384,7 +384,7 @@ class MemcacheBackend(Backend):
         self.store: Any | None = None
         self._store_initialized = False
         self._store_init_lock = threading.Lock()
-        self._pending_buffers: tuple[list[int], list[int], bool] | None = None
+        self._pending_buffers: list[tuple[list[int], list[int], bool]] | None = None
         self._checked_buffer_sizes: dict[int, int] = {}
 
         if not self._lazy_init:
@@ -531,7 +531,11 @@ class MemcacheBackend(Backend):
 
     def register_buffer(self, buffers: list[BufferDescriptor]) -> None:
         ptrs, sizes = buffer_arrays(buffers)
-        self._pending_buffers = (ptrs, sizes, any(buffer.memory_location is MemoryLocation.HOST for buffer in buffers))
+        batch = (ptrs, sizes, any(buffer.memory_location is MemoryLocation.HOST for buffer in buffers))
+        if self._pending_buffers is None:
+            self._pending_buffers = [batch]
+        else:
+            self._pending_buffers.append(batch)
         self._register_buffers_if_needed()
 
     def unregister_buffer(self, ptrs: list[int], sizes: list[int]):
@@ -549,43 +553,44 @@ class MemcacheBackend(Backend):
         if self._pending_buffers is None or not self._store_initialized:
             return
         assert self.store is not None
-        ptrs, sizes, check_result = self._pending_buffers
-        if not check_result:
-            for ptr, size in zip(ptrs, sizes):
-                self.store.register_buffer(ptr, size)
-            self._pending_buffers = None
-            return
+        pending = self._pending_buffers
+        self._pending_buffers = None
+        for ptrs, sizes, check_result in pending:
+            if not check_result:
+                for ptr, size in zip(ptrs, sizes):
+                    self.store.register_buffer(ptr, size)
+                continue
 
-        # An SDK success can mean the same range was already registered. Keep
-        # earlier successful registrations out of this call's rollback set.
-        registered: dict[int, int] = {}
-        try:
-            for ptr, size in zip(ptrs, sizes, strict=True):
-                previous_size = registered.get(ptr, self._checked_buffer_sizes.get(ptr))
-                if previous_size == size:
-                    continue
-                if previous_size is not None:
-                    raise RuntimeError(
-                        f"HiSparse MemCache buffer registration failed: already registered with size={previous_size}, "
-                        f"requested size={size}."
-                    )
-                result = self.store.register_buffer(ptr, size)
-                if result != 0:
-                    raise RuntimeError(f"HiSparse MemCache buffer registration failed: size={size}, result={result}.")
-                registered[ptr] = size
-        except Exception:
-            for ptr, size in reversed(registered.items()):
-                try:
-                    result = self.store.unregister_buffer(ptr, size)
+            # An SDK success can mean the same range was already registered. Keep
+            # earlier successful registrations out of this call's rollback set.
+            registered: dict[int, int] = {}
+            try:
+                for ptr, size in zip(ptrs, sizes, strict=True):
+                    previous_size = registered.get(ptr, self._checked_buffer_sizes.get(ptr))
+                    if previous_size == size:
+                        continue
+                    if previous_size is not None:
+                        raise RuntimeError(
+                            f"HiSparse MemCache buffer registration failed: already registered with "
+                            f"size={previous_size}, requested size={size}."
+                        )
+                    result = self.store.register_buffer(ptr, size)
                     if result != 0:
-                        logger.error("HiSparse MemCache buffer rollback failed: size=%s, result=%s", size, result)
-                except Exception:
-                    logger.exception("HiSparse MemCache buffer rollback failed: size=%s", size)
-            raise
-        else:
-            self._checked_buffer_sizes.update(registered)
-        finally:
-            self._pending_buffers = None
+                        raise RuntimeError(
+                            f"HiSparse MemCache buffer registration failed: size={size}, result={result}."
+                        )
+                    registered[ptr] = size
+            except Exception:
+                for ptr, size in reversed(registered.items()):
+                    try:
+                        result = self.store.unregister_buffer(ptr, size)
+                        if result != 0:
+                            logger.error("HiSparse MemCache buffer rollback failed: size=%s, result=%s", size, result)
+                    except Exception:
+                        logger.exception("HiSparse MemCache buffer rollback failed: size=%s", size)
+                raise
+            else:
+                self._checked_buffer_sizes.update(registered)
 
     def exists(self, keys: list[str]) -> list[int]:
         if self._lazy_init and not self._store_initialized:
