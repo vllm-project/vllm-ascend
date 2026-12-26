@@ -205,6 +205,9 @@ class CustomReplicatedOp(CustomLinearOp):
 class KimiOProjMMReduceScatterOp(CustomRowParallelOp):
     """Return the token shard of Kimi's BF16 TP output projection."""
 
+    # Consumes the full padded token bucket and writes its token shard, so
+    # callers must not trim the projection input or destination.
+    TOKEN_SHARDED_O_OUTPUT = True
     SUPPORTED_TP_SIZES = (2, 4, 8, 16, 32, 64)
     MIN_K = 256
     MAX_K = 65535
