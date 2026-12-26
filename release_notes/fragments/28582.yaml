@@ -1,0 +1,7 @@
+pr: 28582
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a Mooncake pull issue that could cause multi-module MTP to draft
+      from a sampled replacement for the final prompt token. Eligible text-only
+      deployments now restore draft history on decode automatically.
