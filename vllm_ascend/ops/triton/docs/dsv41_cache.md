@@ -66,14 +66,19 @@ softmax-pool complete token pairs into BF16 output, then applies RMSNorm.
 - `kv` / `scores`: FP32 `[T,D]`; `out`: BF16 `[T,D]`, zeroed and written at
   completion-token rows. V4.1 uses `D=128` for the indexer and `D=512` for attention.
 - `state_cache`: FP32 `[B,32,2D]`, storing KV followed by gate scores.
+  Inter-block padding is allowed (`stride(0) >= 32 * 2D`) provided inner rows
+  are dense (`stride(1) == 2D`, `stride(2) == 1`).
   INT32 `metadata[5,R]` holds start positions, used lengths, reserved output
   bases, input row bases and ring block IDs; `R` counts local segments.
 - `prev_rows`: FP32 `[M,2D]`; `prev_row_indices`: INT64 `[R]`. Supply both or
   neither. Index `-1` reads the persistent ring; otherwise, read the gathered
   predecessor. Without gathered rows, pooling also updates ring tails.
 - `max_query_len` bounds segment length; `num_cores` bounds launch parallelism.
-  Inputs must be contiguous on the same NPU, with valid extents and
-  rejection-corrected start positions. Inactive segments use block zero.
+  All tensors must share the same NPU, with dense rows for `kv`/`scores`,
+  dense inner rows and non-overlapping block stride for `state_cache`, and
+  contiguous `metadata`/`out`/optional `prev_rows`/`prev_row_indices`, plus
+  valid extents and rejection-corrected start positions. Inactive segments use
+  block zero.
 
 ## PCP ring writes
 
@@ -84,8 +89,10 @@ INT32 `ring_metadata[5,R]` and INT64 `[W]` arrays `source_row_indices`,
 `request_indices` and request-relative `token_offsets`:
 `ring_state[block,(start+offset)%32] = gathered_kv_scores[source]`.
 
-Inputs must be contiguous on the same NPU, sources in bounds and active
-destinations unique. Invalid requests/blocks, zero used lengths and empty writes
-are skipped. Pooling must finish before ring writes; graph replay retains buffers
-and compatible launch extents. `num_writes` / `num_requests` use
-`do_not_specialize`; width, ring geometry and allocation bounds remain specialized.
+`ring_state` may have non-overlapping inter-block padding with dense inner
+rows; other inputs must be contiguous on the same NPU, sources in bounds and
+active destinations unique. Invalid requests/blocks, zero used lengths and empty
+writes are skipped. Pooling must finish before ring writes; graph replay retains
+buffers and compatible launch extents. `num_writes` / `num_requests` /
+`ring_block_stride` use `do_not_specialize`; width, ring geometry and allocation
+bounds remain specialized.

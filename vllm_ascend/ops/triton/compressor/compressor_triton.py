@@ -85,6 +85,31 @@ def _proj_kernel(
 # ============================================================================
 
 
+def _validate_ring_state_layout(
+    ring_state: torch.Tensor,
+    *,
+    rows: int | None = None,
+    row_width: int | None = None,
+) -> int:
+    """Validate [blocks, rows, row_width] ring state with dense rows and non-overlapping pages."""
+    if ring_state.ndim != 3:
+        raise ValueError(f"Expected 3D [blocks, rows, width] ring state, got {ring_state.ndim}D")
+    actual_rows, actual_width = ring_state.shape[1], ring_state.shape[2]
+    if actual_rows <= 0 or actual_width <= 0:
+        raise ValueError(f"Expected non-empty ring pages, got shape {tuple(ring_state.shape)}")
+    if rows is not None and actual_rows != rows:
+        raise ValueError(f"Expected {rows} rows per ring page, got {actual_rows}")
+    if row_width is not None and actual_width != row_width:
+        raise ValueError(f"Expected ring row width {row_width}, got {actual_width}")
+    block_stride, row_stride, elem_stride = ring_state.stride()
+    if elem_stride != 1 or row_stride != actual_width or block_stride < actual_rows * actual_width:
+        raise ValueError(
+            "Ring state pages must have dense rows and non-overlapping blocks "
+            f"(shape={tuple(ring_state.shape)}, strides={ring_state.stride()})"
+        )
+    return block_stride
+
+
 @triton.jit
 def _pooled_blocked(
     group_idx,
@@ -94,6 +119,7 @@ def _pooled_blocked(
     kv_ptr,
     score_ptr,
     cache_ptr,
+    cache_block_stride,
     prev_rows_ptr,
     prev_row_idx,
     offs_h,
@@ -118,7 +144,7 @@ def _pooled_blocked(
     # Keep masked history lanes inside the projection allocation. Ascend may
     # form a DMA address for a masked lane before applying the load mask.
     # The original masks and ring selection still supply all history values.
-    history_ptr = cache_ptr + cache_row * CACHE_SIZE * 2 * HEAD_DIM
+    history_ptr = cache_ptr + cache_row * cache_block_stride
     history_slot_stride = 2 * HEAD_DIM
     if HAS_PREV_ROWS:
         if prev_row_idx >= 0:
@@ -216,7 +242,15 @@ def _pooled_blocked(
     return pooled
 
 
-@triton.jit(do_not_specialize=["total_group_slots", "group_slots_per_batch", "num_batch", "num_cache_blocks"])
+@triton.jit(
+    do_not_specialize=[
+        "total_group_slots",
+        "group_slots_per_batch",
+        "num_batch",
+        "num_cache_blocks",
+        "cache_block_stride",
+    ]
+)
 def _pool_kernel(
     out_ptr,
     kv_ptr,
@@ -231,6 +265,7 @@ def _pool_kernel(
     group_slots_per_batch,  # Group slots per batch: ceil(max_used_len / RATIO)
     num_batch,
     num_cache_blocks,
+    cache_block_stride,
     CACHE_SIZE: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     RATIO: tl.constexpr,
@@ -254,7 +289,7 @@ def _pool_kernel(
         start_pos = tl.load(meta_ptr + batch)  # [0, num_batch)
         used_len = tl.load(meta_ptr + num_batch + batch)  # [num_batch, 2*num_batch)
         groups_in_batch = (start_pos + used_len) // RATIO - start_pos // RATIO
-        # A ring page is 32 * 2 * HEAD_DIM FP32 elements. At page 65536 the
+        # A ring page is at least 32 * 2 * HEAD_DIM FP32 elements. At page 65536 the
         # element offset exceeds INT32_MAX; widen before pointer arithmetic.
         cache_row = tl.load(block_table_ptr + batch).to(tl.int64)
         valid = local_group < groups_in_batch
@@ -281,6 +316,7 @@ def _pool_kernel(
                     kv_ptr,
                     score_ptr,
                     cache_ptr,
+                    cache_block_stride,
                     prev_rows_ptr,
                     prev_row_idx,
                     offs_h,
@@ -338,6 +374,7 @@ def _pool_kernel(
                         kv_ptr,
                         score_ptr,
                         cache_ptr,
+                        cache_block_stride,
                         prev_rows_ptr,
                         -1,
                         offs_h,
@@ -369,7 +406,15 @@ def _pool_kernel(
 # ============================================================================
 
 
-@triton.jit(do_not_specialize=["total_write_slots", "write_slots_per_batch", "num_batch", "num_cache_blocks"])
+@triton.jit(
+    do_not_specialize=[
+        "total_write_slots",
+        "write_slots_per_batch",
+        "num_batch",
+        "num_cache_blocks",
+        "cache_block_stride",
+    ]
+)
 def _cache_update_kernel(
     kv_ptr,
     score_ptr,
@@ -380,6 +425,7 @@ def _cache_update_kernel(
     write_slots_per_batch,  # Write slots per batch: min(max_used_len, CACHE_SIZE)
     num_batch,
     num_cache_blocks,
+    cache_block_stride,
     CACHE_SIZE: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     PROTECT_NULL: tl.constexpr = False,
@@ -406,8 +452,9 @@ def _cache_update_kernel(
             cache_row = tl.load(block_table_ptr + batch).to(tl.int64)
             kv_vals = tl.load(kv_ptr + proj_row * (KV_STRIDE or HEAD_DIM) + offs_h)
             score_vals = tl.load(score_ptr + proj_row * (SCORE_STRIDE or HEAD_DIM) + offs_h)
-            tl.store(cache_ptr + (cache_row * CACHE_SIZE + slot) * 2 * HEAD_DIM + offs_h, kv_vals)
-            tl.store(cache_ptr + (cache_row * CACHE_SIZE + slot) * 2 * HEAD_DIM + HEAD_DIM + offs_h, score_vals)
+            base = cache_ptr + cache_row * cache_block_stride + slot * 2 * HEAD_DIM
+            tl.store(base + offs_h, kv_vals)
+            tl.store(base + HEAD_DIM + offs_h, score_vals)
 
 
 # ============================================================================
@@ -505,6 +552,7 @@ def compressor(
     assert hidden_dim == 5120 and head_dim == 512, f"规格约束 hidden=5120/D=512, got {hidden_dim}/{head_dim}"
     ratio = int(cmp_ratio)
     assert 2 <= ratio <= 128
+    cache_block_stride = _validate_ring_state_layout(state_cache, row_width=2 * head_dim)
     # Normalize layouts to obtain the batch count and per-segment lengths.
     cu_list = _ints(cu_seqlens)
     if cu_list is not None:
@@ -590,6 +638,7 @@ def compressor(
             group_slots_per_batch,
             num_batch,
             num_cache_blocks=0,
+            cache_block_stride=cache_block_stride,
             CACHE_SIZE=cache_size,
             HEAD_DIM=head_dim,
             RATIO=ratio,
@@ -612,6 +661,7 @@ def compressor(
             write_slots_per_batch,
             num_batch,
             num_cache_blocks=0,
+            cache_block_stride=cache_block_stride,
             CACHE_SIZE=cache_size,
             HEAD_DIM=head_dim,
         )
@@ -701,7 +751,7 @@ def compressor_ref(
     return out_full
 
 
-@triton.jit(do_not_specialize=["num_writes", "num_requests"])
+@triton.jit(do_not_specialize=["num_writes", "num_requests", "ring_block_stride"])
 def _write_pcp_ring_rows_kernel(
     kv_score_rows_ptr,
     ring_state_ptr,
@@ -711,6 +761,7 @@ def _write_pcp_ring_rows_kernel(
     token_offsets_ptr,
     num_writes,
     num_requests,
+    ring_block_stride,
     NUM_BLOCKS: tl.constexpr,
     ROW_WIDTH: tl.constexpr,
     RING_ROWS: tl.constexpr,
@@ -727,13 +778,20 @@ def _write_pcp_ring_rows_kernel(
             token_offset = tl.load(token_offsets_ptr + write_idx)
             ring_slot = (start_pos + token_offset) % RING_ROWS
             kv_score_row = tl.load(kv_score_rows_ptr + source_row_idx * ROW_WIDTH + columns)
-            tl.store(ring_state_ptr + (block_idx * RING_ROWS + ring_slot) * ROW_WIDTH + columns, kv_score_row)
+            tl.store(ring_state_ptr + block_idx * ring_block_stride + ring_slot * ROW_WIDTH + columns, kv_score_row)
 
 
 def write_pcp_ring_rows(
     gathered_kv_scores, ring_state, ring_metadata, source_row_indices, request_indices, token_offsets
 ):
     """Write request-relative rows using rejection-corrected device ring starts."""
+    if gathered_kv_scores.ndim != 2:
+        raise ValueError(f"Expected 2D [rows, width] gathered_kv_scores, got {gathered_kv_scores.ndim}D")
+    ring_block_stride = _validate_ring_state_layout(
+        ring_state,
+        rows=STATE_RING_ROWS,
+        row_width=gathered_kv_scores.shape[-1],
+    )
     if source_row_indices.numel():
         _write_pcp_ring_rows_kernel[(source_row_indices.numel(),)](
             gathered_kv_scores,
@@ -744,6 +802,7 @@ def write_pcp_ring_rows(
             token_offsets,
             num_writes=source_row_indices.numel(),
             num_requests=ring_metadata.shape[1],
+            ring_block_stride=ring_block_stride,
             NUM_BLOCKS=ring_state.shape[0],
             ROW_WIDTH=ring_state.shape[-1],
             RING_ROWS=STATE_RING_ROWS,
@@ -771,6 +830,7 @@ def compressor_from_projected(
         raise ValueError("Compressor width must be a positive power of two")
     if state_cache.ndim != 3 or state_cache.shape[1:] != (STATE_RING_ROWS, 2 * width):
         raise ValueError(f"Expected [blocks, {STATE_RING_ROWS}, 2*width] ring state")
+    cache_block_stride = _validate_ring_state_layout(state_cache, rows=STATE_RING_ROWS, row_width=2 * width)
     if out.dtype != torch.bfloat16 or out.shape != kv.shape:
         raise ValueError("Expected token-aligned BF16 pooled output")
     if metadata.dtype != torch.int32 or metadata.ndim != 2 or metadata.shape[0] != 5:
@@ -784,10 +844,10 @@ def compressor_from_projected(
         if prev_row_indices.dtype != torch.int64 or prev_row_indices.shape != (metadata.shape[1],):
             raise ValueError("Expected one INT64 predecessor index per local chunk")
         tensors.extend((prev_rows, prev_row_indices))
-    if not all(t.is_contiguous() for t in tensors[2:]) or any(
+    if not all(t.is_contiguous() for t in tensors[3:]) or any(
         t.stride(-1) != 1 or t.stride(0) < width for t in (kv, scores)
     ):
-        raise ValueError("C2 projection rows must be dense and ring pages and controls must be contiguous")
+        raise ValueError("C2 projection rows must be dense and outputs and controls must be contiguous")
     if not all(t.device == kv.device for t in tensors):
         raise ValueError("Compressor tensors must share one device")
     if num_cores <= 0 or not 0 <= max_query_len <= tokens:
@@ -815,6 +875,7 @@ def compressor_from_projected(
         groups,
         batches,
         num_cache_blocks=state_cache.shape[0],
+        cache_block_stride=cache_block_stride,
         CACHE_SIZE=STATE_RING_ROWS,
         HEAD_DIM=width,
         KV_STRIDE=kv.stride(0),
@@ -840,6 +901,7 @@ def compressor_from_projected(
         writes,
         batches,
         num_cache_blocks=state_cache.shape[0],
+        cache_block_stride=cache_block_stride,
         CACHE_SIZE=STATE_RING_ROWS,
         HEAD_DIM=width,
         KV_STRIDE=kv.stride(0),

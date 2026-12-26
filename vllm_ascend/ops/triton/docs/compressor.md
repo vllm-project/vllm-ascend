@@ -18,12 +18,15 @@ The general entry permits page zero. See the wrapper docstrings for layouts.
 
 ## Runtime extents and specialization
 
-Request count, group/write slots per request, total slots and allocated cache
-page count are runtime scalars in pooling and state update. These scheduling
-extents vary with batching and cache allocation without changing tensor layout.
+Request count, group/write slots per request, total slots, allocated cache
+page count and state page stride (`cache_block_stride`) are runtime scalars in
+pooling and state update. These scheduling extents and inter-block strides vary
+with batching and cache allocation; state tensors may include inter-block
+padding as long as inner rows remain dense and pages do not overlap.
 `do_not_specialize` prevents scalar-value/alignment specialization from creating
-additional variants for those extents. Runtime masks still bound all accesses.
-Cache page arithmetic remains INT64 before multiplication for large allocations.
+additional variants for those extents and strides. Runtime masks still bound all
+accesses. Cache page arithmetic remains INT64 before multiplication for large
+allocations.
 
 Head width, compression ratio, ring size, chunk size, projection tiling, epsilon
 and layout/algorithm flags remain constexpr because they change generated math
