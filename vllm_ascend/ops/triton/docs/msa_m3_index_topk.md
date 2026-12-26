@@ -116,3 +116,18 @@ a CPU reference. TP4 covers a single token and batches of 7 and 12 requests
 at query length 8. TP2 covers partial tiles and overlapping forced pages
 at query length 1.
 `test_native_sharded_tp_graph_replay` covers HCCL and changed graph inputs.
+
+## Exchanging head-major candidates
+
+MiniMax M3 Indexer CP uses equal-split AllToAll when contiguous head-major
+packs divide evenly across TP ranks and avoid at least 288 KiB of receive
+storage per rank (`packed.nbytes * (world_size - 1)`). At TP4 this starts
+at a 96 KiB pack. Smaller or uneven packs retain AllGather.
+
+Both layouts keep peer order. AllGather retains every head per peer and
+starts merging at `rank * local_heads`. AllToAll receives only this rank's
+heads from each peer, so `local_only=True` starts at zero. Candidate words,
+page ordering and valid counts have the same meaning. The merge specializes
+on the number of received heads per peer. Run the index page exchange UT in
+`tests/ut/models/minimax_m3/test_msa_m3.py` and both receive layouts in
+`tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_msa_m3_index_postprocess.py`.

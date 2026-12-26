@@ -148,11 +148,13 @@ def test_merge_index_pages(world, lengths, query_len, init_blocks, local_blocks)
 
     gathered, lengths_npu = torch.cat(packed), seq_lens.npu()
     for rank, owned in enumerate(expected.chunk(world)):
-        indices, counts = merge_index_pages(
-            gathered, lengths_npu, tokens, query_len, rank, world, init_blocks, local_blocks
-        )
-        torch.testing.assert_close(indices.cpu(), owned, rtol=0, atol=0)
-        torch.testing.assert_close(counts.cpu(), (owned >= 0).sum(-1).int(), rtol=0, atol=0)
+        received = torch.cat([part.chunk(world)[rank] for part in packed])
+        for pairs, local_only in ((gathered, False), (received, True)):
+            indices, counts = merge_index_pages(
+                pairs, lengths_npu, tokens, query_len, rank, world, init_blocks, local_blocks, local_only=local_only
+            )
+            torch.testing.assert_close(indices.cpu(), owned, rtol=0, atol=0)
+            torch.testing.assert_close(counts.cpu(), (owned >= 0).sum(-1).int(), rtol=0, atol=0)
     torch.testing.assert_close(gathered, torch.cat(packed), rtol=0, atol=0)
     torch.testing.assert_close(lengths_npu.cpu(), seq_lens, rtol=0, atol=0)
 
