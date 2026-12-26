@@ -138,3 +138,7 @@ class AscendStep5MTP(Step5MTP):
         # inherit the target model's DP collectives.
         self.is_dense_mtp = True
         _set_step5_moe_protocol_metadata(self, None)
+
+    def set_embedding_num_tokens_padded(self, num_tokens_padded: int) -> None:
+        # Weight sharing can replace the predictor's original embedding.
+        self.model.embed_tokens.set_embedding_num_tokens_padded(num_tokens_padded)
