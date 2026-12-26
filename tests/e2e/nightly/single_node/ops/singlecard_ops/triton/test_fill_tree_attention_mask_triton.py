@@ -24,7 +24,9 @@ def test_mask_with_prefix_and_truncated_siblings(width, budget, causal, kv_len, 
     # Cross both a Q tile and a KV tile, with a different prefix per request.
     roots = torch.tensor([2, 127], dtype=torch.int32)
     mask = torch.empty((2, 1, width, kv_len), dtype=dtype, device="npu")
-    fill_tree_attention_mask_triton(mask, visibility.expand(2, -1, -1).contiguous().npu(), roots.npu(), causal=causal)
+    parents = torch.zeros((2, budget), dtype=torch.int32)
+    parents[:, 2:] = 1
+    fill_tree_attention_mask_triton(mask, parents.npu(), roots.npu(), causal=causal)
     expected = torch.ones_like(mask, device="cpu")
     for row, root in enumerate(roots.tolist()):
         if causal:

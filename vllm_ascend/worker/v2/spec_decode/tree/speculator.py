@@ -20,7 +20,7 @@ from vllm_ascend.attention.tree_attention.common_tree import TreeShape, get_tree
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
     AscendDFlashSpeculator,
 )
-from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeLayout
+from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeProposal
 
 if TYPE_CHECKING:
     from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
@@ -54,9 +54,9 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
         # the next graph replay, which overwrites that workspace.
         if self.draft_tokens.shape[1] != budget:
             self.draft_tokens = self.draft_tokens.new_zeros((self.max_num_reqs, budget))
-        self.tree = TreeLayout.for_tokens(self.draft_tokens)
-        self.request_tree = TreeLayout.for_tokens(request_draft_tokens)
-        self.spec_tree_parents = self.request_tree.parents
+        self.tree = TreeProposal.for_tokens(self.draft_tokens)
+        self.spec_tree_parents = torch.full_like(request_draft_tokens, -1, dtype=torch.int32)
+        self.spec_tree_num_nodes = request_draft_tokens.new_zeros((request_draft_tokens.shape[0],), dtype=torch.int32)
         logger.info(
             "MegaTree enabled: depth=%d candidates=%d budget=%d",
             self.tree_shape.draft_depth,
@@ -66,7 +66,8 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         super().add_request(req_index, new_req_data)
-        self.request_tree.reset(req_index)
+        self.spec_tree_parents[req_index].fill_(-1)
+        self.spec_tree_num_nodes[req_index] = 0
 
     def load_draft_model(
         self,
@@ -105,8 +106,14 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
             target_attn_groups,
             kernel_block_sizes=kernel_block_sizes,
         )
+        self._target_model_state = model_state
         # DFlash.propose builds the active graph's FA3 tiling once after context preparation.
         self.supports_decode_metadata_update = False
+
+    def commit_spec_tree(self, input_batch, num_sampled: torch.Tensor) -> None:
+        """Publish accepted target state before the next proposal reads it."""
+        if input_batch.spec_tree_path is not None:
+            self._target_model_state.commit_tree_step(input_batch, num_sampled)
 
     def propose(
         self,
@@ -156,7 +163,7 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
             # Upstream skips proposals when the remaining output budget needs
             # no drafts. Its context-only pass still updates the drafter KV.
             if not dummy_run:
-                self.request_tree.num_nodes[input_batch.idx_mapping] = 0
+                self.spec_tree_num_nodes[input_batch.idx_mapping] = 0
             return tokens
         # The draft graph replays forward + tree build as one graph; the
         # eager path builds inside _generate_draft. The tree rows are ready
@@ -166,7 +173,9 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
             if self._draft_graph_used:
                 self.tree_graph_stats.record_replay("draft")
             proposal = self.tree[: input_batch.num_reqs]
-            self.request_tree.publish(input_batch.idx_mapping, proposal)
+            # The base runner publishes the returned tokens through req_states.draft_tokens.
+            self.spec_tree_parents[input_batch.idx_mapping] = proposal.parents
+            self.spec_tree_num_nodes[input_batch.idx_mapping] = proposal.num_nodes
             return proposal.tokens
         return tokens
 
@@ -276,8 +285,8 @@ class DFlash2MegaTreeBuilder:
         unary_logits: torch.Tensor,
         draft_hidden: torch.Tensor,
         root_token_ids: torch.Tensor,
-        out: TreeLayout,
-    ) -> TreeLayout:
+        out: TreeProposal,
+    ) -> TreeProposal:
         from vllm_ascend.ops.triton.spec_decode.tree.mega_tree import build_dflash2_tree
 
         # Ascend's unquantized GEMM expects a matrix during graph capture.

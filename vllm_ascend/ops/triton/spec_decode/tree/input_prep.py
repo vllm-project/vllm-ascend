@@ -2,9 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
 
-"""Input preparation, attention masks and KV transfers for tree speculative decoding."""
-
-from dataclasses import dataclass
+"""Tree position correction and attention masks for speculative decoding."""
 
 import torch
 from vllm.model_executor.warmup.jit_warmup import kernel_launcher
@@ -15,308 +13,107 @@ from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 
 
 @triton.jit
-def _prepare_tree_decode_inputs_kernel(
-    # inputs (read-only)
-    idx_mapping_ptr,  # [num_reqs] int64: batch_idx -> req_state_idx
-    cu_num_logits_ptr,  # [num_reqs + 1] int32
-    query_start_loc_ptr,  # [num_reqs + 1] int32
-    num_computed_tokens_ptr,  # [num_req_states] req_states.num_computed_tokens.gpu
-    prefill_len_ptr,  # [num_req_states] req_states.prefill_len.gpu
-    last_sampled_tokens_ptr,  # [num_req_states] int32
-    draft_tokens_ptr,  # [num_req_states, S] int32
-    draft_tokens_stride,
-    tree_depths_ptr,  # [num_req_states, S] int32
-    tree_depths_stride,
-    # outputs
-    expanded_idx_mapping_ptr,  # [total_num_logits] int64
-    expanded_local_pos_ptr,  # [total_num_logits] int32
-    positions_ptr,  # [max_num_tokens] int64 (RoPE, depth-based)
-    kv_cache_positions_ptr,  # [max_num_tokens] int64 (unique KV token index)
-    seq_lens_ptr,  # [max_num_reqs] int32
-    input_ids_ptr,  # [max_num_tokens] int32
-    logits_indices_ptr,  # [total_num_logits] int64
-    max_num_reqs,
-    NUM_NEW_SAMPLED_TOKENS: tl.constexpr,
-    BLOCK_T: tl.constexpr,
+def _prepare_tree_spec_pos_seq_lens_kernel(
+    parents_by_req,
+    counts_by_req,
+    idx_mapping,
+    query_start_loc,
+    cu_num_logits,
+    positions,
+    parents,
+    num_nodes,
+    depths,
+    BUDGET: tl.constexpr,
+    BLOCK: tl.constexpr,
+    JUMPS: tl.constexpr,
 ):
-    req_id = tl.program_id(0)
-    num_reqs = tl.num_programs(0) - 1
-    if req_id == num_reqs:
-        # Pad unused seq_lens as 0 for full CUDA graphs (same as the
-        # standalone prepare kernels).
-        for i in tl.range(num_reqs, max_num_reqs, 1024):
-            block = i + tl.arange(0, 1024)
-            tl.store(seq_lens_ptr + block, 0, mask=block < max_num_reqs)
-        return
+    row = tl.program_id(0)
+    req = tl.load(idx_mapping + row)
+    begin = tl.load(query_start_loc + row)
+    end = tl.load(query_start_loc + row + 1)
+    logits = tl.load(cu_num_logits + row + 1) - tl.load(cu_num_logits + row)
+    # The root and drafts occupy the logit-producing tail of the query.
+    width = tl.minimum(end - begin, logits)
+    count = tl.minimum(tl.load(counts_by_req + req), tl.minimum(BUDGET, width - 1))
+    count = tl.maximum(count, 0)
+    tl.store(num_nodes + row, count)
 
-    req_state_idx = tl.load(idx_mapping_ptr + req_id)
-    start = tl.load(query_start_loc_ptr + req_id)
-    end = tl.load(query_start_loc_ptr + req_id + 1)
-    query_len = end - start
+    slot = tl.arange(0, BLOCK)
+    node = slot + 1
+    valid = slot < count
+    parent = tl.load(parents_by_req + req * BUDGET + slot, valid, other=-1)
+    # A missing proposal, padding or a non-preceding parent falls back to a chain.
+    parent = tl.where((parent >= 0) & (parent < node), parent, slot)
+    tl.store(parents + row * BUDGET + slot, parent, slot < BUDGET)
 
-    # ---- _prepare_tree_spec_pos_seq_lens_kernel body (decode branch) ----
-    num_computed_tokens = tl.load(num_computed_tokens_ptr + req_state_idx)
-    seq_len = num_computed_tokens + query_len
-    tl.store(seq_lens_ptr + req_id, seq_len)
+    # Each round doubles the distance covered towards the root. Root ID 0
+    # has no column in the parent table and contributes zero to the depth.
+    ancestor = parent
+    depth = tl.full((BLOCK,), 1, tl.int32)
+    for _ in tl.static_range(JUMPS):
+        idx = tl.maximum(ancestor - 1, 0)
+        depth += tl.where(ancestor > 0, tl.gather(depth, idx, 0), 0)
+        ancestor = tl.where(ancestor > 0, tl.gather(ancestor, idx, 0), 0)
+    tl.store(depths + row * BUDGET + slot, tl.where(valid, depth, node), slot < BUDGET)
 
-    # RoPE: root at num_computed; drafts use tree depth (siblings may share).
-    # KV slots: unique token index so reshape_and_cache does not collide.
-    tl.store(positions_ptr + start, num_computed_tokens)
-    tl.store(kv_cache_positions_ptr + start, num_computed_tokens)
-    for i in tl.range(1, query_len, BLOCK_T):
-        block = i + tl.arange(0, BLOCK_T)
-        mask = block < query_len
-        depth = tl.load(tree_depths_ptr + req_state_idx * tree_depths_stride + block - 1, mask=mask)
-        tl.store(positions_ptr + start + block, depth + num_computed_tokens, mask=mask)
-        tl.store(kv_cache_positions_ptr + start + block, num_computed_tokens + block, mask=mask)
-
-    # ---- _expand_idx_mapping_kernel body ----
-    logits_start = tl.load(cu_num_logits_ptr + req_id)
-    logits_end = tl.load(cu_num_logits_ptr + req_id + 1)
-    num_logits = logits_end - logits_start
-    for i in tl.range(0, num_logits, BLOCK_T):
-        block = i + tl.arange(0, BLOCK_T)
-        mask = block < num_logits
-        tl.store(expanded_idx_mapping_ptr + logits_start + block, req_state_idx, mask=mask)
-        tl.store(expanded_local_pos_ptr + logits_start + block, block, mask=mask)
-
-    # ---- _combine_sampled_and_draft_tokens_kernel body ----
-    # Logits indices: always written, even for prefill-like rows (the
-    # standalone kernel writes them before the prefill early-out).
-    prefill_len = tl.load(prefill_len_ptr + req_state_idx)
-    token_logits_start = end - num_logits
-    for i in tl.range(0, num_logits, BLOCK_T):
-        block = i + tl.arange(0, BLOCK_T)
-        mask = block < num_logits
-        tl.store(logits_indices_ptr + logits_start + block, token_logits_start + block, mask=mask)
-
-    if seq_len > prefill_len:
-        # Keep prompt-tail slots intact; only rewrite generated-token slots.
-        first_logit_seq_pos = seq_len - num_logits
-        if NUM_NEW_SAMPLED_TOKENS > 0 and first_logit_seq_pos >= prefill_len:
-            # Write the last sampled token ID to input_ids.
-            last_token_id = tl.load(last_sampled_tokens_ptr + req_state_idx)
-            tl.store(input_ids_ptr + token_logits_start, last_token_id)
-
-        num_draft_tokens = num_logits - NUM_NEW_SAMPLED_TOKENS
-        if num_draft_tokens > 0:
-            for i in tl.range(0, num_draft_tokens, BLOCK_T):
-                block = i + tl.arange(0, BLOCK_T)
-                mask = block < num_draft_tokens
-                draft_tokens = tl.load(draft_tokens_ptr + req_state_idx * draft_tokens_stride + block, mask=mask)
-                tl.store(input_ids_ptr + end - num_draft_tokens + block, draft_tokens, mask=mask)
+    pos = positions + end - width + node
+    linear = tl.load(pos, valid, other=0)
+    tl.store(pos, linear + depth - node, valid)
 
 
-class PrepareTreeDecodeInputsKernel(AscendTritonJitKernel["PrepareTreeDecodeInputsKernel.CompileKey"]):
-    kernel = _prepare_tree_decode_inputs_kernel
+class PrepareTreeSpecPositions(AscendTritonJitKernel[int]):
+    """Correct RoPE in place and emit the batch's rootless parent, count and depth tables."""
 
-    @dataclass(frozen=True)
-    class CompileKey:
-        draft_tokens_stride: int
-        tree_depths_stride: int
-        max_num_reqs: int
-        num_new_sampled_tokens: int
-        block_t: int
+    kernel = _prepare_tree_spec_pos_seq_lens_kernel
 
-    def get_warmup_keys(
-        self, draft_tokens_stride, tree_depths_stride, max_num_reqs, num_new_sampled_tokens, block_t
-    ) -> list[CompileKey]:
-        return [self.CompileKey(draft_tokens_stride, tree_depths_stride, max_num_reqs, num_new_sampled_tokens, block_t)]
+    def get_warmup_keys(self, budget: int) -> list[int]:
+        return [budget]
 
-    def warmup_inputs(self, compile_key: CompileKey) -> dict:
+    def warmup_inputs(self, compile_key: int) -> dict:
         i32 = TritonWarmupTensor(torch.int32)
         i64 = TritonWarmupTensor(torch.int64)
+        table = TritonWarmupTensor(torch.int32, shape=(1, compile_key))
         return dict(
-            idx_mapping_ptr=i64,
-            cu_num_logits_ptr=i32,
-            query_start_loc_ptr=i32,
-            num_computed_tokens_ptr=i32,
-            prefill_len_ptr=i32,
-            last_sampled_tokens_ptr=i32,
-            draft_tokens_ptr=i32,
-            draft_tokens_stride=compile_key.draft_tokens_stride,
-            tree_depths_ptr=i32,
-            tree_depths_stride=compile_key.tree_depths_stride,
-            expanded_idx_mapping_ptr=i64,
-            expanded_local_pos_ptr=i32,
-            positions_ptr=i64,
-            kv_cache_positions_ptr=i64,
-            seq_lens_ptr=i32,
-            input_ids_ptr=i32,
-            logits_indices_ptr=i64,
-            max_num_reqs=compile_key.max_num_reqs,
-            NUM_NEW_SAMPLED_TOKENS=compile_key.num_new_sampled_tokens,
-            BLOCK_T=compile_key.block_t,
+            parents_by_req=table,
+            counts_by_req=i32,
+            idx_mapping=i64,
+            query_start_loc=i32,
+            cu_num_logits=i32,
+            positions=i64,
+            parents=table,
+            num_nodes=i32,
+            depths=table,
         )
 
     @kernel_launcher
     def __call__(
         self,
-        idx_mapping_ptr,
-        cu_num_logits_ptr,
-        query_start_loc_ptr,
-        num_computed_tokens_ptr,
-        prefill_len_ptr,
-        last_sampled_tokens_ptr,
-        draft_tokens_ptr,
-        draft_tokens_stride: int,
-        tree_depths_ptr,
-        tree_depths_stride: int,
-        expanded_idx_mapping_ptr,
-        expanded_local_pos_ptr,
-        positions_ptr,
-        kv_cache_positions_ptr,
-        seq_lens_ptr,
-        input_ids_ptr,
-        logits_indices_ptr,
-        max_num_reqs: int,
-        NUM_NEW_SAMPLED_TOKENS: int,
-        BLOCK_T: int,
-    ) -> LaunchSpec:
-        return (idx_mapping_ptr.shape[0] + 1,), {}
-
-
-fused_tree_spec_prep = PrepareTreeDecodeInputsKernel()
-
-
-def prepare_tree_decode_inputs(
-    idx_mapping: torch.Tensor,
-    cu_num_logits: torch.Tensor,
-    query_start_loc: torch.Tensor,
-    num_computed_tokens: torch.Tensor,
-    prefill_len: torch.Tensor,
-    last_sampled_tokens: torch.Tensor,
-    draft_tokens: torch.Tensor,
-    tree_depths: torch.Tensor,
-    positions: torch.Tensor,
-    kv_cache_positions: torch.Tensor,
-    seq_lens: torch.Tensor,
-    input_ids: torch.Tensor,
-    total_num_logits: int,
-    num_new_sampled_tokens: int,
-    block_t: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Launch the fused prep kernel; return (expanded_idx_mapping,
-    expanded_local_pos, logits_indices) — the same fresh outputs the
-    standalone kernels would have produced."""
-    expanded_idx_mapping = idx_mapping.new_empty(total_num_logits)
-    expanded_local_pos = torch.empty(total_num_logits, dtype=torch.int32, device=idx_mapping.device)
-    logits_indices = torch.empty(total_num_logits, dtype=torch.int64, device=input_ids.device)
-    fused_tree_spec_prep(
+        parents_by_req,
+        counts_by_req,
         idx_mapping,
+        query_start_loc,
         cu_num_logits,
-        query_start_loc,
-        num_computed_tokens,
-        prefill_len,
-        last_sampled_tokens,
-        draft_tokens,
-        draft_tokens.stride(0),
-        tree_depths,
-        tree_depths.stride(0),
-        expanded_idx_mapping,
-        expanded_local_pos,
         positions,
-        kv_cache_positions,
-        seq_lens,
-        input_ids,
-        logits_indices,
-        seq_lens.shape[0],
-        NUM_NEW_SAMPLED_TOKENS=num_new_sampled_tokens,
-        BLOCK_T=block_t,
-    )
-    return expanded_idx_mapping, expanded_local_pos, logits_indices
+        parents,
+        num_nodes,
+        depths,
+    ) -> LaunchSpec:
+        budget = parents_by_req.shape[1]
+        return (idx_mapping.shape[0],), {
+            "BUDGET": budget,
+            "BLOCK": max(32, triton.next_power_of_2(budget)),
+            "JUMPS": (budget - 1).bit_length(),
+        }
 
 
-@triton.jit
-def _prepare_tree_spec_pos_seq_lens_kernel(
-    pos_ptr,
-    kv_cache_positions_ptr,
-    seq_lens_ptr,
-    idx_mapping_ptr,
-    query_start_loc_ptr,
-    is_prefilling_ptr,
-    num_computed_tokens_ptr,
-    tree_depths_ptr,
-    tree_depths_stride,
-    max_num_reqs,
-    BLOCK_SIZE: tl.constexpr,
-):
-    req_id = tl.program_id(0)
-    num_reqs = tl.num_programs(0) - 1
-    if req_id == num_reqs:
-        # Pad unused seq_lens as 0 for full CUDA graphs.
-        for i in tl.range(num_reqs, max_num_reqs, BLOCK_SIZE):
-            block = i + tl.arange(0, BLOCK_SIZE)
-            mask = block < max_num_reqs
-            tl.store(seq_lens_ptr + block, 0, mask=mask)
-        return
-
-    req_state_idx = tl.load(idx_mapping_ptr + req_id)
-    num_computed_tokens = tl.load(num_computed_tokens_ptr + req_state_idx)
-
-    start = tl.load(query_start_loc_ptr + req_id)
-    end = tl.load(query_start_loc_ptr + req_id + 1)
-    query_len = end - start
-
-    seq_len = num_computed_tokens + query_len
-    tl.store(seq_lens_ptr + req_id, seq_len)
-
-    is_prefill = tl.load(is_prefilling_ptr + req_id).to(tl.int32)
-    if is_prefill == 1:
-        for i in tl.range(0, query_len, BLOCK_SIZE):
-            block = i + tl.arange(0, BLOCK_SIZE)
-            mask = block < query_len
-            linear = num_computed_tokens + block
-            tl.store(pos_ptr + start + block, linear, mask=mask)
-            tl.store(kv_cache_positions_ptr + start + block, linear, mask=mask)
-        return
-
-    # RoPE: root at num_computed; drafts use tree depth (siblings may share).
-    # KV slots: unique token index so reshape_and_cache does not collide.
-    tl.store(pos_ptr + start, num_computed_tokens)
-    tl.store(kv_cache_positions_ptr + start, num_computed_tokens)
-    for i in tl.range(1, query_len, BLOCK_SIZE):
-        block = i + tl.arange(0, BLOCK_SIZE)
-        mask = block < query_len
-        depth = tl.load(tree_depths_ptr + req_state_idx * tree_depths_stride + block - 1, mask=mask)
-        rope_pos = depth + num_computed_tokens
-        kv_cache_positions = num_computed_tokens + block
-        tl.store(pos_ptr + start + block, rope_pos, mask=mask)
-        tl.store(kv_cache_positions_ptr + start + block, kv_cache_positions, mask=mask)
-
-
-def prepare_tree_spec_pos_seq_lens(
-    idx_mapping: torch.Tensor,
-    query_start_loc: torch.Tensor,
-    is_prefilling: torch.Tensor,
-    num_computed_tokens: torch.Tensor,
-    tree_depths: torch.Tensor,
-    pos: torch.Tensor,
-    kv_cache_positions: torch.Tensor,
-    seq_lens: torch.Tensor,
-) -> None:
-    """Fill RoPE ``pos`` and unique KV ``kv_cache_positions`` on device."""
-    num_reqs = idx_mapping.shape[0]
-    _prepare_tree_spec_pos_seq_lens_kernel[(num_reqs + 1,)](
-        pos,
-        kv_cache_positions,
-        seq_lens,
-        idx_mapping,
-        query_start_loc,
-        is_prefilling,
-        num_computed_tokens,
-        tree_depths,
-        tree_depths.stride(0),
-        seq_lens.shape[0],
-        BLOCK_SIZE=1024,
-    )
+prepare_tree_spec_pos_seq_lens = PrepareTreeSpecPositions()
 
 
 # Tree attention masks.
 @triton.jit(do_not_specialize=["num_tree_mask_reqs", "query_len", "kv_len", "max_nodes"])
 def tree_attention_mask_kernel(
     mask_ptr,  # [R, 1, Q, Kv] int8
-    visibility_ptr,  # [R, B, B] int8
+    parents_ptr,  # [R, B] int32
     root_kv_positions_ptr,  # [R] int32
     num_tree_mask_reqs,
     query_len,
@@ -325,20 +122,11 @@ def tree_attention_mask_kernel(
     stride_mask_r,
     stride_mask_q,
     stride_mask_k,
-    stride_vis_r,
-    stride_vis_i,
+    stride_parents_r,
     CAUSAL: tl.constexpr,
     BLOCK_Q: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
-    # 3D grid (q_block, k_block, req): each program fills one BLOCK_Q x BLOCK_K
-    # tile of the per-request [Q, Kv] mask. This replaces the scalar Q*Kv double
-    # loop (one int8 op per element, fully serial inside each program) with a
-    # handful of vectorized 2D load/where/store block ops, and exposes
-    # parallelism across the K-tile axis as well as the request axis instead of
-    # only grid-striding over requests. The produced mask values are bit-ident
-    # to the scalar reference (committed KV -> 0; draft k>prev visible iff
-    # visibility[req, q-1, k-prev-1] != 0), so acceptance length is unchanged.
     pid_q = tl.program_id(0)
     pid_k = tl.program_id(1)
     req = tl.program_id(2)
@@ -357,33 +145,18 @@ def tree_attention_mask_kernel(
         tl.store(mask_ptr + out_offs, blocked.to(tl.int8), mask=q_valid[:, None] & k_valid[None, :])
         return
 
-    # Default: masked out (1). Committed KV (k <= prev) is always visible (0).
-    result = tl.full([BLOCK_Q, BLOCK_K], 1, tl.int8)
-    result = tl.where(k_offs[None, :] <= prev, 0, result)
-
-    # Draft columns k > prev  ->  draft_col = k - prev - 1, valid in [0, max_nodes).
-    draft_col = k_offs - prev - 1
-    col_in_range = (draft_col >= 0) & (draft_col < max_nodes) & (draft_col < query_len - 1)
-    draft_col_safe = tl.where(col_in_range, draft_col, 0)
-
-    # visibility[req, q-1, draft_col] is read only for query rows q >= 1.
-    vis_q = q_offs - 1
-    q_can_draft = (vis_q >= 0) & (vis_q < max_nodes) & q_valid
-    vis_q_safe = tl.where(q_can_draft, vis_q, 0)
-
-    in_draft = q_can_draft[:, None] & col_in_range[None, :] & k_valid[None, :]
-
-    vis = tl.load(
-        visibility_ptr + req * stride_vis_r + vis_q_safe[:, None] * stride_vis_i + draft_col_safe[None, :],
-        mask=in_draft,
-        other=0,
-    )  # [BQ, BK] int8
-
-    # vis != 0 -> can attend -> 0 ; vis == 0 -> masked -> 1
-    result = tl.where(in_draft & (vis != 0), 0, result)
-    result = tl.where(in_draft & (vis == 0), 1, result)
-
-    tl.store(mask_ptr + out_offs, result, mask=q_valid[:, None] & k_valid[None, :])
+    # Only tiles overlapping the draft need the parent walk. Prefix tiles
+    # are visible to every query and the unused KV suffix stays masked.
+    columns = k_offs - prev
+    blocked = tl.full((BLOCK_Q, BLOCK_K), 1, tl.int8)
+    blocked = tl.where(columns[None, :] <= 0, 0, blocked).to(tl.int8)
+    if (pid_k * BLOCK_K <= prev + max_nodes) & ((pid_k + 1) * BLOCK_K > prev + 1):
+        node = tl.where(q_valid & (q_offs <= max_nodes), q_offs, 0)
+        while tl.max(node, 0) > 0:
+            blocked = tl.where(node[:, None] == columns[None, :], 0, blocked).to(tl.int8)
+            parent = tl.load(parents_ptr + req * stride_parents_r + node - 1, node > 0, other=0)
+            node = tl.where((parent >= 0) & (parent < node), parent, 0)
+    tl.store(mask_ptr + out_offs, blocked, mask=q_valid[:, None] & k_valid[None, :])
 
 
 def _cdiv(a: int, b: int) -> int:
@@ -392,7 +165,7 @@ def _cdiv(a: int, b: int) -> int:
 
 def fill_tree_attention_mask_triton(
     attn_mask,
-    tree_visibility,
+    tree_parents,
     root_kv_positions,
     *,
     causal: bool = False,
@@ -400,15 +173,14 @@ def fill_tree_attention_mask_triton(
     """Fill [R, 1, Q, KV] in place, blocking 1 for invisible keys.
 
     Root positions count cached prefix tokens. Causal rows in mixed batches
-    see that prefix and their query prefix, independent of the tree table.
+    see that prefix and their query prefix, independent of the tree table. Tree rows see their ancestors and themselves.
     """
     num_tree_mask_reqs = root_kv_positions.shape[0]
-    max_nodes = tree_visibility.shape[-1]
+    max_nodes = tree_parents.shape[-1]
     query_len = attn_mask.shape[2]
     kv_len = attn_mask.shape[3]
     # Bool view must share storage with attn_mask (in-place FIA mask).
     mask_i8 = attn_mask.view(torch.int8)
-    vis_i8 = tree_visibility.view(torch.int8)
     prev = root_kv_positions.to(torch.int32).contiguous()
 
     # Tile the (Q, Kv) plane. query_len is ~max_nodes+1 (typically 64-ish) so a
@@ -423,7 +195,7 @@ def fill_tree_attention_mask_triton(
     )
     tree_attention_mask_kernel[grid](
         mask_i8,
-        vis_i8,
+        tree_parents,
         prev,
         num_tree_mask_reqs,
         query_len,
@@ -432,8 +204,7 @@ def fill_tree_attention_mask_triton(
         mask_i8.stride(0),
         mask_i8.stride(2),
         mask_i8.stride(3),
-        vis_i8.stride(0),
-        vis_i8.stride(1),
+        tree_parents.stride(0),
         CAUSAL=causal,
         BLOCK_Q=BLOCK_Q,
         BLOCK_K=BLOCK_K,

@@ -6,29 +6,27 @@ from vllm.triton_utils import tl, triton
 
 @triton.jit(do_not_specialize=["num_reqs", "budget", "max_draft_depth"])
 def _verify_tree_greedy_kernel(
-    tokens_ptr,
-    first_child_ptr,
-    next_sibling_ptr,
+    input_ids_ptr,
+    parents_ptr,
+    query_start_loc_ptr,
     target_ids_ptr,
     logits_cu_ptr,
     num_verifiable_draft_nodes_ptr,
     sampled_ptr,
     path_ptr,
     num_sampled_ptr,
-    endpoint_ptr,
     active_ptr,
     num_reqs,
     budget,
     max_draft_depth,
-    stride_tokens_r,
-    stride_fc_r,
-    stride_ns_r,
+    stride_parents_r,
     stride_sampled_r,
     stride_path_r,
+    BLOCK_TREE: tl.constexpr,
     BLOCK_OUT: tl.constexpr,
 ):
-    # One request per program. Dynamic loops terminate as soon as a branch
-    # rejects or its sibling list ends; they do not unroll budget * depth.
+    # Read the packed drafts once. The root occupies the first logit row,
+    # even when the query also contains a prompt prefix.
     req = tl.program_id(0)
     if req >= num_reqs:
         return
@@ -36,7 +34,13 @@ def _verify_tree_greedy_kernel(
     tl.store(sampled_ptr + req * stride_sampled_r + columns, -1, columns <= max_draft_depth)
     tl.store(path_ptr + req * stride_path_r + columns, -1, columns < max_draft_depth)
     start = tl.load(logits_cu_ptr + req).to(tl.int64)
+    width = tl.load(logits_cu_ptr + req + 1) - start
+    root = tl.load(query_start_loc_ptr + req + 1) - width
     verified = tl.load(num_verifiable_draft_nodes_ptr + req)
+    nodes = tl.arange(0, BLOCK_TREE) + 1
+    valid = (nodes <= verified) & (nodes <= budget)
+    parents = tl.load(parents_ptr + req * stride_parents_r + nodes - 1, valid, other=-1)
+    tokens = tl.load(input_ids_ptr + root + nodes, valid, other=-1)
     alive = tl.load(active_ptr + req) != 0
     current = tl.full((), 0, tl.int64)
     accepted = tl.full((), 0, tl.int32)
@@ -45,15 +49,9 @@ def _verify_tree_greedy_kernel(
         target = tl.load(target_ids_ptr + start + current)
         tl.store(sampled_ptr + req * stride_sampled_r + accepted, target)
         sampled += 1
-        child = tl.load(first_child_ptr + req * stride_fc_r + current).to(tl.int64)
-        found = tl.full((), -1, tl.int64)
-        visited = tl.full((), 0, tl.int32)
-        while (child > 0) & (child <= budget) & (found < 0) & (visited < budget):
-            eligible = child <= verified
-            token = tl.load(tokens_ptr + req * stride_tokens_r + child - 1, mask=eligible, other=-1)
-            found = tl.where(eligible & (token == target), child, found)
-            child = tl.load(next_sibling_ptr + req * stride_ns_r + child).to(tl.int64)
-            visited += 1
+        # The former sibling lists visited the newest child first.
+        match = valid & (parents == current) & (tokens == target)
+        found = tl.max(tl.where(match, nodes, -1), 0).to(tl.int64)
         alive = found > 0
         if alive:
             tl.store(path_ptr + req * stride_path_r + accepted, found)
@@ -64,44 +62,41 @@ def _verify_tree_greedy_kernel(
         tl.store(sampled_ptr + req * stride_sampled_r + max_draft_depth, target)
         sampled += 1
     tl.store(num_sampled_ptr + req, sampled)
-    tl.store(endpoint_ptr + req, current)
 
 
 def verify_tree_greedy(
-    tokens,
-    first_child,
-    next_sibling,
+    input_ids,
+    parents,
+    query_start_loc,
     target_token_ids,
     cu_num_logits,
     num_verifiable_draft_nodes,
     sampled_token_ids,
     accepted_path_node_ids,
     num_sampled,
-    last_accepted_node_id,
     active,
 ) -> None:
-    num_reqs, budget = tokens.shape
+    """Follow target samples down batch-ordered parents and write accepted node IDs."""
+    num_reqs, budget = parents.shape
     max_draft_depth = accepted_path_node_ids.shape[1]
     _verify_tree_greedy_kernel[(max(num_reqs, 1),)](
-        tokens,
-        first_child,
-        next_sibling,
+        input_ids,
+        parents,
+        query_start_loc,
         target_token_ids,
         cu_num_logits,
         num_verifiable_draft_nodes,
         sampled_token_ids,
         accepted_path_node_ids,
         num_sampled,
-        last_accepted_node_id,
         active,
         num_reqs,
         budget,
         max_draft_depth,
-        tokens.stride(0),
-        first_child.stride(0),
-        next_sibling.stride(0),
+        parents.stride(0),
         sampled_token_ids.stride(0),
         accepted_path_node_ids.stride(0),
+        max(32, triton.next_power_of_2(budget)),
         triton.next_power_of_2(max_draft_depth + 1),
     )
 
@@ -134,10 +129,8 @@ def _fused_tree_commit_kernel(
     path_ptr,  # [R, K] int64: accepted node IDs, -1 padding
     path_stride_r,
     path_stride_c,
-    active_ptr,  # [R] bool
     num_sampled_ptr,  # [R] int32
-    num_rejected_ptr,  # [R] int32
-    last_accepted_ptr,  # [R] int64
+    cu_logits_ptr,  # [R+1] scheduled root and draft counts before rejection
     num_computed_ptr,  # [states] int32: pre-increment prefix lengths
     qsl_ptr,  # [R+1]: query row offsets of this step
     positions_ptr,  # [tokens] int64
@@ -197,7 +190,7 @@ def _fused_tree_commit_kernel(
         prefix = tl.load(num_computed_ptr + idx).to(tl.int64)
         offs = c * BLOCK + tl.arange(0, BLOCK)
         mask_off = offs < row_elems
-        active = tl.load(active_ptr + r).to(tl.int1)
+        active = tl.load(num_sampled_ptr + r) > 0
         # Gather every source row before the first destination store:
         # accepted nodes move onto overlapping slots.
         rows = ()
@@ -230,7 +223,7 @@ def _fused_tree_commit_kernel(
         row_elems = tl.load(q_row_elems_ptr + t).to(tl.int64)
         offs = c * BLOCK + tl.arange(0, BLOCK)
         mask_off = offs < row_elems
-        active = tl.load(active_ptr + r).to(tl.int1)
+        active = tl.load(num_sampled_ptr + r) > 0
         qsl_r = tl.load(qsl_ptr + r).to(tl.int64)
         end_r = tl.load(qsl_ptr + r + 1).to(tl.int64)
         base = tl.load(q_bases_ptr + t).to(tl.pointer_type(DTYPE))
@@ -262,16 +255,98 @@ def _fused_tree_commit_kernel(
         idx = tl.load(idx_mapping_ptr + r).to(tl.int64)
         if (idx < 0) | (idx >= num_states):
             return
-        cursor = (tl.load(last_accepted_ptr + r) + 1).to(tl.int32)
-        tl.store(num_accepted_ptr + idx, tl.maximum(cursor, 1))
         num_sampled = tl.load(num_sampled_ptr + r)
-        tree_row = (num_sampled + tl.load(num_rejected_ptr + r)) > 1
+        # The path excludes the root and the final bonus token.
+        last = tl.load(
+            path_ptr + r * path_stride_r + tl.maximum(0, num_sampled - 2) * path_stride_c,
+            mask=num_sampled > 1,
+            other=0,
+        )
+        tl.store(num_accepted_ptr + idx, (last + 1).to(tl.int32))
+        tree_row = tl.load(cu_logits_ptr + r + 1) - tl.load(cu_logits_ptr + r) > 1
         count = tl.where(tree_row, num_sampled, 0)
         tl.store(prev_sampled_ptr + idx, count)
         cols = tl.arange(0, W)
         col_mask = cols < K
         values = tl.load(path_ptr + r * path_stride_r + cols * path_stride_c, mask=col_mask, other=0).to(tl.int32)
         tl.store(prev_path_ptr + idx * prev_path_stride_r + cols, values, mask=col_mask)
+
+
+def fused_tree_commit(
+    idx_mapping,
+    path,
+    num_sampled,
+    cu_num_logits,
+    num_computed,
+    max_model_len,
+    kv,
+    query,
+    qsl,
+    positions,
+    last_row,
+    cursor,
+    prev_path,
+    prev_sampled,
+) -> None:
+    """Move accepted KV and FULL graph outputs and publish the next GDN cursors in place."""
+    num_reqs = path.shape[0]
+    if not num_reqs:
+        return
+    block = 256
+    if query is not None:
+        q_bases, q_strides, q_widths = query["bases"], query["strides"], query["widths"]
+        max_row = max(kv["max_row"], query["max_row"])
+    else:
+        # No query programs run for eager steps. Reuse same-typed arguments.
+        q_bases, q_strides, q_widths = kv["bases"][:0], kv["stride0"][:0], kv["widths"][:0]
+        max_row = kv["max_row"]
+    num_states = num_computed.shape[0]
+    num_tensors = q_bases.shape[0]
+    grid = (
+        num_reqs,
+        kv["layers"] + num_tensors + 1,
+        max(1, triton.cdiv(max_row, block)),
+    )
+    _fused_tree_commit_kernel[grid](
+        idx_mapping,
+        path,
+        path.stride(0),
+        path.stride(1),
+        num_sampled,
+        cu_num_logits,
+        num_computed,
+        qsl,
+        positions,
+        kv["bases"],
+        kv["stride0"],
+        kv["stride1"],
+        kv["widths"],
+        kv["capacity"],
+        kv["group"],
+        kv["bt_bases"],
+        kv["bt_strides"],
+        kv["bt_block_size"],
+        kv["bt_kernel_block_size"],
+        kv["bt_width"],
+        q_bases,
+        q_strides,
+        q_widths,
+        cursor,
+        prev_path,
+        prev_path.stride(0),
+        prev_sampled,
+        num_reqs,
+        num_states,
+        max_model_len - 1,
+        last_row,
+        int(query is not None),
+        K=path.shape[1],
+        W=triton.next_power_of_2(path.shape[1]),
+        L=kv["layers"],
+        T=num_tensors,
+        BLOCK=block,
+        DTYPE=kv["triton_dtype"],
+    )
 
 
 # Fixed-shape accepted-path bookkeeping for Qwen GDN tree state.

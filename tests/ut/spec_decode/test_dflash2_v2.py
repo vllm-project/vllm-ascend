@@ -42,7 +42,6 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.tree_attention.common_tree import ensure_tree_capture_sizes
 from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 from vllm_ascend.utils import vllm_version_is
-from vllm_ascend.worker.v2.input_batch import SpecTreeInputs
 from vllm_ascend.worker.v2.spec_decode import can_reuse_speculator, init_speculator, pcp_utils
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
     AscendDFlashSpeculator,
@@ -105,19 +104,17 @@ def test_tree_buffers_and_graphs_distinguish_draft_and_target_widths(budget):
     assert req_states.num_speculative_steps == speculator.num_speculative_steps == 15
     assert req_states.draft_tokens.shape == (2, budget)
     assert (req_states.draft_tokens is draft_tokens) == (budget == 15)
-    assert speculator.request_tree.tokens is req_states.draft_tokens
-    assert speculator.spec_tree_parents is speculator.request_tree.parents
+    assert speculator.spec_tree_parents.shape == (2, budget)
+    assert speculator.spec_tree_num_nodes.tolist() == [0, 0]
     assert speculator._draft_hidden_buf.shape == (2 * 16, 4)
     assert speculator.tree.tokens.shape == (2, budget)
-    assert speculator.tree.visibility.shape == (2, budget, budget)
-    assert speculator.tree.first_child.shape == speculator.tree.next_sibling.shape == (2, budget + 1)
+    assert speculator.tree.parents.data_ptr() != speculator.spec_tree_parents.data_ptr()
 
 
 def test_tree_proposal_survives_next_batch_reorder_and_slot_reuse():
     req_states = SimpleNamespace(max_num_reqs=2, draft_tokens=torch.zeros(2, 15, dtype=torch.int64))
     speculator = _init_tree(_tree_config(32), req_states)
     batch = SimpleNamespace(num_reqs=2, idx_mapping=torch.tensor([1, 0]))
-    inputs = SpecTreeInputs(speculator.request_tree, SimpleNamespace(kv_cache_positions=torch.empty(66)))
     tokens = torch.arange(64).view(2, 32)
     parents = torch.arange(32, dtype=torch.int32).expand(2, -1).clone()
     parents[1, 1:] = 0
@@ -140,21 +137,19 @@ def test_tree_proposal_survives_next_batch_reorder_and_slot_reuse():
         speculator.tree.tokens.zero_()
         speculator.tree.parents.fill_(-1)
         speculator.propose(batch, *([None] * 10), dummy_run=True)
-        next_batch = SimpleNamespace(idx_mapping=torch.tensor([0, 1]), num_tokens_after_padding=66)
-        inputs.populate_batch(next_batch, None)
-        torch.testing.assert_close(next_batch.tree_layout.tokens, tokens.flip(0))
-        torch.testing.assert_close(next_batch.tree_layout.parents, parents.flip(0))
-        assert next_batch.tree_layout.num_nodes.tolist() == [32, 32]
+        torch.testing.assert_close(req_states.draft_tokens, tokens.flip(0))
+        torch.testing.assert_close(speculator.spec_tree_parents, parents.flip(0))
+        assert speculator.spec_tree_num_nodes.tolist() == [32, 32]
 
         speculator.add_request(1, MagicMock())
         assert speculator.spec_tree_parents[1].eq(-1).all()
-        assert speculator.request_tree.num_nodes.tolist() == [32, 0]
+        assert speculator.spec_tree_num_nodes.tolist() == [32, 0]
         torch.testing.assert_close(speculator.spec_tree_parents[0], parents[1])
 
         speculator.propose(batch, *([None] * 10), num_speculative_tokens=0)
         handler.set_draft_tokens(batch, proposal[:, :0])
         assert publish.call_args.args[1].shape == (2, 0)
-        assert speculator.request_tree.num_nodes.tolist() == [0, 0]
+        assert speculator.spec_tree_num_nodes.tolist() == [0, 0]
 
 
 @pytest.mark.parametrize("block_size_kwargs", [{}, {"kernel_block_sizes": [128]}])

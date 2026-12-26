@@ -102,7 +102,7 @@ def test_tree_decoder_cannot_fall_back(resolve_backend, selection, fa3_mask_modu
         resolve_backend("vllm_ascend.attention.attention_v1.AscendAttentionBackend")
 
 
-def _fill_mask_cpu(block, visibility, roots, *, causal):
+def _fill_mask_cpu(block, parents, roots, *, causal):
     # Stand in for just the Triton launch. Check the builder's request slices,
     # prefix lengths and mask mode independently of the device implementation.
     root = int(roots[0])
@@ -113,7 +113,10 @@ def _fill_mask_cpu(block, visibility, roots, *, causal):
         if causal:
             rows[q, : root + q + 1] = 0
         else:
-            rows[q, root + 1 : root + len(rows)] = ~visibility[0, q - 1, : len(rows) - 1]
+            node = q
+            while node:
+                rows[q, root + node] = 0
+                node = int(parents[0, node - 1])
 
 
 @pytest.fixture
@@ -218,14 +221,14 @@ def _common(widths, verify=None):
         pcp_partitioned=False,
         for_cudagraph_capture=verify is None,
         tree_verify_mask_cpu=None if verify is None else torch.tensor(verify),
-        tree_visibility=None if verify is None else torch.eye(16, dtype=torch.bool).repeat(len(verify), 1, 1),
+        spec_tree_parents=None if verify is None else torch.zeros((len(verify), 16), dtype=torch.int32),
     )
     common.replace = lambda **kwargs: NS(**(vars(common) | kwargs))
     return common
 
 
 @pytest.mark.parametrize("width", [1, 3, 17, 65])
-def test_non_verification_stays_causal_even_with_visibility(tree_fa3, width):
+def test_non_verification_stays_causal_even_with_parents(tree_fa3, width):
     metadata = _builder(tree_fa3).build(0, _common([width], [False]))
     assert metadata.causal
     assert getattr(metadata, "fa3_tree_mask", None) is None
@@ -259,8 +262,8 @@ def test_target_graph_retains_mask_and_tiling_across_builds(tree_fa3):
     common.for_cudagraph_capture = False
     common.num_actual_tokens = 17
     common.tree_verify_mask_cpu = torch.tensor([True])
-    common.tree_visibility = torch.eye(16, dtype=torch.bool).unsqueeze(0)
-    common.tree_visibility[0, 1, 0] = True
+    common.spec_tree_parents = torch.zeros((1, 16), dtype=torch.int32)
+    common.spec_tree_parents[0, 1] = 1
     replay = first.build(0, common)
     assert replay.fa3_tree_mask.data_ptr() == address
     assert next(iter(replay.scheduler_metadata.values())).data_ptr() == tiling

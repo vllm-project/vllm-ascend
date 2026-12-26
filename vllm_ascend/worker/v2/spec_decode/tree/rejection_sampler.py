@@ -8,7 +8,6 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 
 from vllm_ascend.ops.triton.sample.categorical_sample import categorical_sample
 from vllm_ascend.ops.triton.spec_decode.tree.tree_commit import verify_tree_greedy
-from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeAcceptance
 
 if TYPE_CHECKING:
     from vllm_ascend.worker.v2.input_batch import AscendInputBatch
@@ -21,23 +20,16 @@ class TreeRejectionSampler(RejectionSampler):
         super().__init__(sampler, spec_config, device)
         self.device = device
         self.async_scheduling = async_scheduling
-        self._result_buf: TreeAcceptance | None = None
-        self._sampled_buf: torch.Tensor | None = None
         self._buf_cap_reqs = 0
 
     def _ensure_bufs(self, num_reqs: int) -> None:
-        if self._result_buf is not None and num_reqs <= self._buf_cap_reqs:
+        if num_reqs <= self._buf_cap_reqs:
             return
-        self._buf_cap_reqs = max(num_reqs, self._buf_cap_reqs)
-        num_reqs = self._buf_cap_reqs
-        device = self.device
-        self._result_buf = TreeAcceptance(
-            path_node_ids=torch.empty((num_reqs, self.num_speculative_steps), dtype=torch.long, device=device),
-            num_sampled=torch.empty(num_reqs, dtype=torch.int32, device=device),
-            last_accepted_node_id=torch.empty(num_reqs, dtype=torch.long, device=device),
-            active=torch.empty(num_reqs, dtype=torch.bool, device=device),
-        )
-        self._sampled_buf = torch.empty((num_reqs, self.num_speculative_steps + 1), dtype=torch.long, device=device)
+        depth = self.num_speculative_steps
+        self._path = torch.empty((num_reqs, depth), dtype=torch.long, device=self.device)
+        self._counts = torch.empty(num_reqs, dtype=torch.int32, device=self.device)
+        self._sampled_buf = torch.empty((num_reqs, depth + 1), dtype=torch.long, device=self.device)
+        self._buf_cap_reqs = num_reqs
 
     def __call__(
         self,
@@ -47,18 +39,12 @@ class TreeRejectionSampler(RejectionSampler):
         num_drafts: torch.Tensor | None = None,
     ) -> SamplerOutput:
         assert num_drafts is None, "MegaTree verification does not support draft early exit"
-        tree = input_batch.tree_layout
-        assert tree is not None
+        assert input_batch.spec_tree_parents is not None and input_batch.spec_tree_num_nodes is not None
         num_nans = get_num_nans(logits) if self.sampler.compute_nans else None
         num_reqs = input_batch.num_reqs
         self._ensure_bufs(num_reqs)
-        buf = self._result_buf
-        acceptance = TreeAcceptance(
-            path_node_ids=buf.path_node_ids[:num_reqs],
-            num_sampled=buf.num_sampled[:num_reqs],
-            last_accepted_node_id=buf.last_accepted_node_id[:num_reqs],
-            active=buf.active[:num_reqs],
-        )
+        path = self._path[:num_reqs]
+        num_sampled = self._counts[:num_reqs]
         cu = input_batch.cu_num_logits[: num_reqs + 1]
         num_logits = cu[1:] - cu[:-1]
         query_cu = input_batch.query_start_loc[: num_reqs + 1]
@@ -66,8 +52,7 @@ class TreeRejectionSampler(RejectionSampler):
             input_batch.seq_lens[:num_reqs]
             < self.sampler.req_states.prefill_len.gpu[input_batch.idx_mapping[:num_reqs]]
         )
-        acceptance.active.copy_(~is_chunked & (num_logits > 0) & (query_cu[1:] > query_cu[:-1]))
-        num_verifiable_draft_nodes = tree.verifiable_draft_node_counts(query_cu, cu)
+        active = ~is_chunked & (num_logits > 0) & (query_cu[1:] > query_cu[:-1])
         sampled = self._sampled_buf[:num_reqs]
         sampling_states = self.sampler.sampling_states
         temperatures = sampling_states.temperature.np[input_batch.idx_mapping_np]
@@ -88,23 +73,21 @@ class TreeRejectionSampler(RejectionSampler):
             target_token_ids = logits.argmax(dim=-1)
 
         verify_tree_greedy(
-            tree.tokens,
-            tree.first_child,
-            tree.next_sibling,
+            input_batch.input_ids,
+            input_batch.spec_tree_parents,
+            query_cu,
             target_token_ids,
             cu,
-            num_verifiable_draft_nodes,
+            input_batch.spec_tree_num_nodes,
             sampled,
-            acceptance.path_node_ids,
-            acceptance.num_sampled,
-            acceptance.last_accepted_node_id,
-            acceptance.active,
+            path,
+            num_sampled,
+            active,
         )
-        num_rejected = torch.where(acceptance.active, num_logits - acceptance.num_sampled, 0).to(torch.int32)
-        input_batch.tree_acceptance = acceptance
+        num_rejected = torch.where(active, num_logits - num_sampled, 0).to(torch.int32)
+        input_batch.spec_tree_path = path
         # AsyncOutput copies on a separate stream and can outlive this step.
         # The next verification may overwrite the scratch tensors.
-        num_sampled = acceptance.num_sampled
         if self.async_scheduling:
             sampled = sampled.clone()
             num_sampled = num_sampled.clone()

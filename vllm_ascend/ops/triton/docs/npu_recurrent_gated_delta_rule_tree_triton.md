@@ -9,7 +9,7 @@
 
 ## Parameters
 
-`R` rows contain `T` packed tokens. `HK` and `HV` count local heads, `K` and `V` are head widths and `P` is the number of physical pages. `M` counts metadata cells.
+`R` rows contain `T` packed tokens. `HK` and `HV` count local heads, `K` and `V` are head widths and `P` is the number of physical pages. `M` counts token metadata cells. `S` is the page capacity per request.
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
@@ -19,7 +19,8 @@
 | `beta` | Input | Update weights | BF16 | `[T,HV]` |
 | `scale` | Attribute | Query multiplier | float | Scalar |
 | `actual_seq_lengths` | Input | Base followed by individual row lengths | INT32 | `[R+1]` |
-| `ssm_state_indices`, `init_state_indices` | Input | Write and parent read pages, respectively | INT32 | Dense arrays of `M` entries |
+| `ssm_state_indices` | Input | Physical page IDs in request and node order | INT32 | `[R,S]` |
+| `init_state_columns` | Input | Previous accepted column for the root and parent column for each child | INT32 or INT64 | `[R,S]` |
 | `g` | Input | Optional log decay | FP32 or `None` | `[T,HV]` |
 | `token_indices`, `out_indices` | Input | Optional packed input and output row maps | INT32 or INT64 | Dense arrays of `M` entries |
 | `out` | Output | Returned output, caller-provided for indexed mode | BF16 | Contiguous `[output_rows,HV,V]` |
@@ -36,7 +37,7 @@
 ## Origin and Differences
 
 - **Origin**: Adapts the recurrent gated delta rule to GDN tree verification.
-- **Differences**: Each token has a parent read page and an independent write page. Index maps let padded metadata address packed input and output directly.
+- **Differences**: The kernel resolves both reads and writes against the full request page table. A truncated row can resume from any previously accepted column. Index maps let padded metadata address packed input and output directly.
 
 ## Test Cases
 

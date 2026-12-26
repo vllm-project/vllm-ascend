@@ -25,11 +25,9 @@ far; :func:`validate_tree_state_slots` rejects a draft tree on any other state
 backend (KDA, Mamba1/2, short-conv, pure linear attention) instead of silently
 serving stale states.
 
-The kernel side is tree-agnostic: :func:`compute_tree_init_state_indices` turns
-the ``[R, slots]`` page table plus the tree's parent ids into a per-token table
-of *page ids to load the initial state from*, which the recurrent op consumes
-through its ``init_state_indices`` input. Node ``t`` therefore loads
-its parent's page and writes its own, both indexed by the same slot table.
+The recurrent kernel resolves logical parent columns against the current
+request's page table. Root column zero is written only after reading the
+previous step's accepted state, even when it lies beyond today's query length.
 """
 
 import math
@@ -49,8 +47,6 @@ if not vllm_version_is("0.35.0"):
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.kv_cache_interface import MambaSpec
-
-    from vllm_ascend.ops.triton.spec_decode.tree.tree_conv import GDNTreePageBatch
 
 # Keep the existing graph layouts: direct verification for small trees and
 # fixed-width indexed verification for wider trees.
@@ -179,54 +175,17 @@ def widen_mamba_spec_for_tree(spec: "MambaSpec", vllm_config: "VllmConfig", slot
     return replace(expanded, page_size_padded=_align_tree_mamba_page_size(page_size, expanded, vllm_config))
 
 
-def compute_tree_init_state_indices(
-    state_indices: torch.Tensor,
+def compute_tree_init_state_columns(
     resume_state_cursor: torch.Tensor,
     tree_parents: torch.Tensor,
     tree_num_nodes: torch.Tensor,
 ) -> torch.Tensor:
-    """Per-token state page the recurrent kernel must load its initial state from.
-
-    Args:
-        state_indices: ``[R, slots]`` state pages written by this step, column
-            ``j`` holding tree node ``j``'s state (``j == 0`` is the root, whose
-            page carries the committed prefix state).
-        resume_state_cursor: ``[R]`` resume cursor of the *previous* step, i.e.
-            the accepted node ID plus one. ``slot = resume_state_cursor - 1``
-            selects the page holding the state the next token continues from.
-        tree_parents: ``[R, budget]`` parent node id of node ``slot + 1``
-            (``0`` = root), straight from the tree layout.
-        tree_num_nodes: ``[R]`` number of non-root nodes; ``0`` marks a row that
-            was folded in from a prompt chunk rather than built as a tree.
-
-    Returns:
-        ``[R, slots]`` int32 page ids, in the same request/column order as
-        ``state_indices``. The caller packs them token-major, because a row may
-        verify fewer than ``slots`` tokens: see
-        ``tree_attention.gdn_tree._pack_tree_rows_to_tokens``.
-
-    A row folded in from a prompt chunk is a linear sequence whose token ``t``
-    follows token ``t - 1``: pointing the table at that token's own page makes
-    the kernel's "parent page == previous token page" test hit and keeps its
-    in-register carry, i.e. the exact linear-chain behaviour.
-    """
-    rows, slots = state_indices.shape
-    if slots - 1 > tree_parents.shape[1]:
-        raise ValueError(
-            f"state table has {slots} slots but the tree layout only carries "
-            f"{tree_parents.shape[1]} parents; tree_spec_config.budget must "
-            "match the state slot count."
-        )
-    parents = tree_parents[:rows, : slots - 1].to(torch.long)
-    # Chain rows: node ``t`` (1-based) continues the token before it.
-    chain_parents = torch.arange(1, slots, device=state_indices.device, dtype=torch.long) - 1
-    parents = torch.where(tree_num_nodes[:rows, None] > 0, parents, chain_parents[None, :])
-    resume_state_cursor = resume_state_cursor[:rows].to(torch.long)
-    accepted_slot = (resume_state_cursor - 1).clamp(min=0).unsqueeze(1)
-    root_init = torch.gather(state_indices, 1, accepted_slot)
-    node_init = torch.gather(state_indices, 1, parents)
-    init_state_indices = torch.cat((root_init, node_init), dim=1)
-    return init_state_indices.to(torch.int32)
+    """Resolve the previous accepted root and the logical parent of each draft."""
+    budget = tree_parents.shape[1]
+    chain = torch.arange(budget, device=tree_parents.device)
+    parents = torch.where(chain < tree_num_nodes[:, None], tree_parents, chain)
+    root = (resume_state_cursor.to(torch.long) - 1).clamp(0, budget)
+    return torch.cat((root[:, None], parents), dim=1)
 
 
 def tree_node_parents_depths(
@@ -238,7 +197,7 @@ def tree_node_parents_depths(
 
     Args:
         tree_parents: ``[R, budget]`` parent node id of node ``t + 1``, straight
-            from the tree layout (see :func:`compute_tree_init_state_indices`).
+            from the tree layout (see :func:`compute_tree_init_state_columns`).
         tree_num_nodes: ``[R]`` number of non-root nodes; ``0`` marks a row that
             was folded in from a prompt chunk and is a linear sequence.
         slots: number of nodes per request, i.e. ``1 + budget``.
@@ -331,7 +290,7 @@ def compute_tree_conv_rows(
             ``max_model_len`` and the tree search can run out of candidates --
             and the layer reads the table by global token offset, so the rows
             are packed back to back.
-        tree_depths: optional rootless ``[R, budget]`` depths from TreeLayout.
+        tree_depths: optional rootless ``[R, budget]`` depths from the batch.
             Supplying them avoids reconstructing depths by walking every node.
 
     Returns:
@@ -365,7 +324,7 @@ def compute_tree_conv_rows(
         parents, depths = tree_node_parents_depths(tree_parents, tree_num_nodes, slots)
     else:
         if tree_depths.shape != tree_parents.shape:
-            raise ValueError("TreeLayout depths must match the rootless parent table shape.")
+            raise ValueError("Tree depths must match the rootless parent table shape.")
         parents = torch.full((rows, slots), -1, dtype=torch.long, device=device)
         parents[:, 1:] = tree_parents.to(torch.long)
         chain_parents = torch.arange(slots, dtype=torch.long, device=device) - 1
@@ -379,10 +338,10 @@ def compute_tree_conv_rows(
     # Walk-up ancestors: column ``k`` is the ``k + 1``-th ancestor. ``clamp``
     # keeps the gather in range where an ancestor is missing; those entries are
     # discarded by the depth test in _tree_conv_tap_rows.
-    chain = [parents]
+    ancestors = [parents]
     for _ in range(width - 2):
-        chain.append(torch.gather(parents, 1, chain[-1].clamp(min=0)))
-    chain = torch.stack(chain, dim=2)
+        ancestors.append(torch.gather(parents, 1, ancestors[-1].clamp(min=0)))
+    chain = torch.stack(ancestors, dim=2)
 
     # Token-major packing: token p of the step sits at the packed offset
     # of its request's cell range.
@@ -464,9 +423,8 @@ def compute_tree_prefix_source(
 class TreeVerifyPlan:
     """One indexed recurrent verify of a fixed-width [rows, slots] token grid.
 
-    The index tables are flat, but each row occupies ``slots`` cells. Active
-    cells map to packed tokens and physical state pages. Padding cells carry
-    invalid state page IDs and point past the real output into scratch space.
+    Token and output indices map between the fixed grid and packed operands.
+    Page tables and parent columns remain in request order for both paths.
     ``actual_seq_lengths`` stores a leading zero followed by one token count per
     row, so the kernel skips padding and zero-length graph rows.
     """
@@ -474,19 +432,12 @@ class TreeVerifyPlan:
     rows: int
     slots: int
     token_indices: torch.Tensor
-    state_indices: torch.Tensor
-    init_state_indices: torch.Tensor
     out_indices: torch.Tensor
     actual_seq_lengths: torch.Tensor
 
     def copy_into(self, destination: "TreeVerifyPlan") -> None:
         """Refresh the data that a full graph reads by address."""
         destination.token_indices.copy_(self.token_indices)
-        # Uniform BS1 graphs may already use the same group's state-page buffers.
-        if destination.state_indices.data_ptr() != self.state_indices.data_ptr():
-            destination.state_indices.copy_(self.state_indices)
-        if destination.init_state_indices.data_ptr() != self.init_state_indices.data_ptr():
-            destination.init_state_indices.copy_(self.init_state_indices)
         destination.out_indices.copy_(self.out_indices)
         destination.actual_seq_lengths.copy_(self.actual_seq_lengths)
 
@@ -496,8 +447,6 @@ class TreeVerifyPlanBuffers:
     """Graph-owned buffers sized to the builder's maximum row capacity."""
 
     token_indices: torch.Tensor
-    state_indices: torch.Tensor
-    init_state_indices: torch.Tensor
     out_indices: torch.Tensor
     actual_seq_lengths: torch.Tensor
 
@@ -507,8 +456,6 @@ class TreeVerifyPlanBuffers:
             rows=rows,
             slots=slots,
             token_indices=self.token_indices[:cells],
-            state_indices=self.state_indices[:cells],
-            init_state_indices=self.init_state_indices[:cells],
             out_indices=self.out_indices[:cells],
             actual_seq_lengths=self.actual_seq_lengths[: rows + 1],
         )
@@ -522,8 +469,6 @@ def allocate_tree_verify_plan_buffers(slots: int, rows: int, device: torch.devic
     cells = rows * slots
     return TreeVerifyPlanBuffers(
         token_indices=torch.empty(cells, dtype=torch.long, device=device),
-        state_indices=torch.empty(cells, dtype=torch.int32, device=device),
-        init_state_indices=torch.empty(cells, dtype=torch.int32, device=device),
         out_indices=torch.empty(cells, dtype=torch.long, device=device),
         actual_seq_lengths=torch.empty(rows + 1, dtype=torch.int32, device=device),
     )
@@ -531,30 +476,20 @@ def allocate_tree_verify_plan_buffers(slots: int, rows: int, device: torch.devic
 
 def compute_tree_verify_plan(
     row_widths: torch.Tensor,
-    state_indices: torch.Tensor,
-    init_state_indices: torch.Tensor,
+    slots: int,
     scratch_base: int,
 ) -> TreeVerifyPlan:
     """Map a ragged packed batch onto the indexed kernel's fixed-width grid.
 
     The builder validates each active row length on the host and supplies a
-    width of zero for graph padding. Both state tables are in packed token
-    order. The unused grid cells can point to token zero for input and unique
-    scratch indices for output because the kernel never visits them.
+    width of zero for graph padding. The kernel skips inactive cells.
     """
-    if state_indices.ndim != 2 or init_state_indices.shape != state_indices.shape:
-        raise ValueError(
-            f"the state tables must be a pair of [rows, slots] tensors, got "
-            f"{tuple(state_indices.shape)} and {tuple(init_state_indices.shape)}."
-        )
     if scratch_base < 0:
         raise ValueError(f"the output scratch base must be non-negative, got {scratch_base}.")
 
-    rows, slots = state_indices.shape
-    device = state_indices.device
-    widths = row_widths.to(device=device, dtype=torch.long).reshape(-1)
-    if widths.numel() != rows:
-        raise ValueError(f"got {widths.numel()} row widths for {rows} state rows.")
+    device = row_widths.device
+    widths = row_widths.to(dtype=torch.long).reshape(-1)
+    rows = widths.numel()
 
     token_starts = torch.cumsum(widths, dim=0) - widths
     columns = torch.arange(slots, device=device, dtype=torch.long)
@@ -568,8 +503,6 @@ def compute_tree_verify_plan(
         rows=rows,
         slots=slots,
         token_indices=token_indices,
-        state_indices=torch.where(active, state_indices.reshape(-1).index_select(0, token_indices), -1),
-        init_state_indices=torch.where(active, init_state_indices.reshape(-1).index_select(0, token_indices), -1),
         out_indices=torch.where(active, token_indices, scratch_indices),
         actual_seq_lengths=actual_seq_lengths,
     )
@@ -580,6 +513,7 @@ class GDNTreeStep:
     """Intermediate results shared only by GDN cache groups of one batch."""
 
     spec_setups: dict[int, dict] = field(default_factory=dict)
+    depths: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -596,7 +530,6 @@ class SharedGDNTreeMetadata:
     conv_window_rows: torch.Tensor
     conv_prefix_src: torch.Tensor
     request_id: str | tuple[str, ...] | None = None
-    page_batch: "GDNTreePageBatch | None" = field(default=None, repr=False, compare=False)
     step: GDNTreeStep = field(default_factory=GDNTreeStep, repr=False, compare=False)
     _written_graph_inputs: set[int] = field(default_factory=set, init=False, repr=False, compare=False)
 
@@ -613,13 +546,12 @@ class SharedGDNTreeMetadata:
         *,
         request_id: str | tuple[str, ...] | None = None,
         use_fused_topology: bool = False,
-        page_batch: "GDNTreePageBatch | None" = None,
     ) -> "SharedGDNTreeMetadata":
         if parents.ndim != 2 or not parents.shape[0] or not parents.shape[1]:
             raise ValueError("Shared GDN tree metadata requires rootless parents [rows, budget].")
         rows = parents.shape[0]
         if depths.shape != parents.shape:
-            raise ValueError("TreeLayout depths must have the same shape as parents.")
+            raise ValueError("Tree depths must have the same shape as parents.")
         if any(tensor.shape != (rows,) for tensor in (num_nodes, num_accepted_tokens, prev_num_sampled)):
             raise ValueError("Shared GDN tree counts must have shape [rows].")
         if prev_path_node_ids.ndim != 2 or prev_path_node_ids.shape[0] != rows:
@@ -652,15 +584,10 @@ class SharedGDNTreeMetadata:
                 conv_window_rows,
                 conv_prefix_source_rows,
                 request_id=request_id,
-                page_batch=page_batch,
             )
-        chain_parents = torch.arange(slots - 1, device=device, dtype=torch.long)
-        parent_columns = torch.where(num_nodes[:, None] > 0, parents.to(torch.long), chain_parents[None, :])
-        root_column = (num_accepted_tokens.to(torch.long) - 1).clamp(min=0).unsqueeze(1)
-        init_state_columns = torch.cat((root_column, parent_columns), dim=1)
+        init_state_columns = compute_tree_init_state_columns(num_accepted_tokens, parents, num_nodes)
         return cls(
             slots=slots,
-            page_batch=page_batch,
             conv_width=conv_width,
             request_id=request_id,
             init_state_columns=init_state_columns,
@@ -678,19 +605,6 @@ class SharedGDNTreeMetadata:
     def rows(self) -> int:
         return self.init_state_columns.shape[0]
 
-    def _check_state_table(self, state_indices: torch.Tensor) -> None:
-        if state_indices.shape != (self.rows, self.slots):
-            raise ValueError(
-                f"Expected a complete state table [{self.rows}, {self.slots}], got {tuple(state_indices.shape)}."
-            )
-        if state_indices.device != self.init_state_columns.device:
-            raise ValueError("Shared GDN topology and group state pages must be on the same device.")
-
-    def bind_init_state_indices(self, state_indices: torch.Tensor) -> torch.Tensor:
-        """Resolve shared logical parents against this group's physical pages."""
-        self._check_state_table(state_indices)
-        return state_indices.gather(1, self.init_state_columns).to(torch.int32)
-
     @cached_property
     def _verify_geometry(self) -> tuple[torch.Tensor, torch.Tensor]:
         device = self.init_state_columns.device
@@ -699,21 +613,13 @@ class SharedGDNTreeMetadata:
         actual_seq_lengths[1:].fill_(self.slots)
         return token_indices, actual_seq_lengths
 
-    def bind_plan(
-        self,
-        state_indices: torch.Tensor,
-        init_state_indices: torch.Tensor,
-    ) -> TreeVerifyPlan:
-        """Bind complete rows in token order to this group's physical pages."""
-        self._check_state_table(state_indices)
-        self._check_state_table(init_state_indices)
+    def bind_plan(self) -> TreeVerifyPlan:
+        """Reuse the same token geometry for all full-width cache groups."""
         token_indices, actual_seq_lengths = self._verify_geometry
         return TreeVerifyPlan(
             rows=self.rows,
             slots=self.slots,
             token_indices=token_indices,
-            state_indices=state_indices.reshape(-1),
-            init_state_indices=init_state_indices.reshape(-1),
             out_indices=token_indices,
             actual_seq_lengths=actual_seq_lengths,
         )

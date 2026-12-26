@@ -15,11 +15,10 @@ from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, LegacyMambaSpec
 from vllm_ascend.ops.gdn_tree_triton import npu_recurrent_gated_delta_rule_tree_triton
 from vllm_ascend.ops.triton.spec_decode.tree.tree_conv import tree_causal_conv1d_triton
 from vllm_ascend.worker.v2.model_states.tree_mamba_hybrid import AscendTreeMambaHybridModelState
-from vllm_ascend.worker.v2.spec_decode.tree.commit import TreeCommitCoordinator
-from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeAcceptance
+from vllm_ascend.worker.v2.spec_decode.tree.commit import AscendKeyValueCommit
+from vllm_ascend.worker.v2.spec_decode.tree.verify_state import AscendTreeState
 
 _DRAFT_DEPTH = 15
-_PATH_BUFFER_WIDTH = 16  # Power-of-two backing width for the fused commit kernel.
 _LIVE_ROWS = 2
 _GRAPH_ROWS = 3
 _TREE_WIDTH = 4  # Root and three sibling candidates.
@@ -51,7 +50,8 @@ def _padded_metadata(builder, state_pages, kv_slots, model_state, prefix):
         causal=True,
         is_prefilling=torch.zeros(_GRAPH_ROWS, dtype=torch.bool),
     )
-    prev_path, prev_sampled = model_state._tree_buffers(device)
+    mamba = model_state.tree_state.mamba
+    prev_path, prev_sampled = mamba.prev_path, mamba.prev_sampled
     metadata = builder.build(
         0,
         common,
@@ -132,14 +132,13 @@ def test_padded_full_decode_tree_commit_survives_cross_request_slot_reuse():
     # Provide the persistent buffers normally initialized by the full model runner.
     model_state = AscendTreeMambaHybridModelState.__new__(AscendTreeMambaHybridModelState)
     model_state.vllm_config = config
-    model_state._tree_slots = width
     model_state._align_mode = False
     model_state._use_replayssm_trackers = False
     model_state.recoverssm = None
     model_state.num_accepted_tokens_gpu = torch.ones(_GRAPH_ROWS, dtype=torch.int32, device=device)
-    prev_path = torch.zeros((_GRAPH_ROWS, _PATH_BUFFER_WIDTH), dtype=torch.int32, device=device)
-    prev_sampled = torch.zeros(_GRAPH_ROWS, dtype=torch.int32, device=device)
-    model_state._tree_buffers = lambda _: (prev_path, prev_sampled)
+    tree = model_state.tree_state = AscendTreeState(config, model_state.num_accepted_tokens_gpu)
+    tree.graph_mode = CUDAGraphMode.FULL
+    prev_path, prev_sampled = tree.mamba.prev_path, tree.mamba.prev_sampled
     computed = torch.zeros(_GRAPH_ROWS, dtype=torch.int32, device=device)
     block_table = torch.zeros((_GRAPH_ROWS, 2 + width), dtype=torch.int32, device=device)
     keys = torch.zeros((16, 1, _HEAD_DIM), dtype=dtype, device=device)
@@ -152,27 +151,20 @@ def test_padded_full_decode_tree_commit_survives_cross_request_slot_reuse():
     )
     # The fixture supplies graph-backed outputs and the persistent path buffers.
     positions = torch.zeros(tokens_per_replay, dtype=torch.int64, device=device)
-    runner = SimpleNamespace(
-        num_speculative_steps=_DRAFT_DEPTH,
-        max_model_len=block_table.shape[1],
-        kernel_block_sizes=[1],
-        compilation_config=config.compilation_config,
-        req_states=SimpleNamespace(num_computed_tokens=SimpleNamespace(gpu=computed)),
-        speculator=SimpleNamespace(draft_attn_layer_names=()),
-        kv_cache_config=SimpleNamespace(kv_cache_groups=[kv_cache_group]),
-        block_tables=SimpleNamespace(
-            block_tables=[SimpleNamespace(gpu=block_table)],
-            block_sizes=[1],
-        ),
-        cudagraph_manager=SimpleNamespace(hidden_states=None, aux_hidden_states=[]),
+    tree.kv = AscendKeyValueCommit(
+        SimpleNamespace(kv_cache_groups=[kv_cache_group]),
+        SimpleNamespace(block_tables=[SimpleNamespace(gpu=block_table)], block_sizes=[1]),
+        [1],
+        config.compilation_config.static_forward_context,
+        set(),
+        computed,
+        block_table.shape[1],
     )
     input_batch = SimpleNamespace(
-        tree_target_graph_desc=SimpleNamespace(cg_mode=CUDAGraphMode.FULL),
         query_start_loc=None,
         positions=positions,
         num_tokens=tokens_per_replay,
     )
-    committer = TreeCommitCoordinator(runner, model_state)
 
     conv_state = torch.zeros((16, *conv_shape), dtype=dtype, device=device)
     state = torch.zeros((16, 1, _HEAD_DIM, _HEAD_DIM), dtype=torch.float32, device=device)
@@ -207,8 +199,8 @@ def test_padded_full_decode_tree_commit_survives_cross_request_slot_reuse():
             beta=beta,
             scale=1.0,
             actual_seq_lengths=spec.actual_seq_lengths,
-            ssm_state_indices=conv.cache_indices.flatten(),
-            init_state_indices=spec.init_state_indices.flatten(),
+            ssm_state_indices=conv.cache_indices,
+            init_state_columns=spec.init_state_columns,
         )
 
     idx_mapping = torch.arange(_LIVE_ROWS, dtype=torch.int32, device=device)
@@ -253,7 +245,7 @@ def test_padded_full_decode_tree_commit_survives_cross_request_slot_reuse():
             for tensor in (
                 spec.spec_causal_conv1d.query_start_loc,
                 spec.spec_causal_conv1d.cache_indices,
-                spec.init_state_indices,
+                spec.init_state_columns,
                 spec.actual_seq_lengths,
                 spec.conv_window_rows,
                 spec.conv_prefix_src,
@@ -265,7 +257,6 @@ def test_padded_full_decode_tree_commit_survives_cross_request_slot_reuse():
             torch.npu.synchronize()
             with torch.npu.graph(graph):
                 output = verify(spec)
-            runner.cudagraph_manager.hidden_states = output.view(tokens_per_replay, _HEAD_DIM)
             conv_state.zero_()
             state.zero_()
             keys.zero_()
@@ -275,7 +266,7 @@ def test_padded_full_decode_tree_commit_survives_cross_request_slot_reuse():
         else:
             assert metadata_addresses == captured_metadata
             assert slot_table[1, accepted[1]].item() == state_pages[1, accepted[1]].item() == _REUSED_PAGE
-            assert spec.init_state_indices[:_LIVE_ROWS, 0].cpu().tolist() == [4, 6]
+            assert spec.init_state_columns[:_LIVE_ROWS, 0].cpu().tolist() == [3, 1]
 
         graph.replay()
         if step == 0:
@@ -288,12 +279,13 @@ def test_padded_full_decode_tree_commit_survives_cross_request_slot_reuse():
         path = torch.full((_LIVE_ROWS, _DRAFT_DEPTH), -1, dtype=torch.int64, device=device)
         path[:, 0] = last_node
         sampled = torch.full_like(last_node, 2, dtype=torch.int32)
-        acceptance = TreeAcceptance(path, sampled, last_node, torch.ones_like(last_node, dtype=torch.bool))
-        with model_state.tree_sampling(SimpleNamespace(input_batch=input_batch)):
-            input_batch.tree_acceptance = acceptance
-            committer.commit(idx_mapping, acceptance, num_rejected=width - sampled, input_batch=input_batch)
-            model_state.postprocess_state(idx_mapping, sampled)
-        assert input_batch.tree_acceptance is None
+        input_batch.idx_mapping = idx_mapping
+        input_batch.cu_num_logits = input_batch.query_start_loc
+        input_batch.spec_tree_path = path
+        input_batch.spec_tree_hidden_states = (output.view(tokens_per_replay, _HEAD_DIM),)
+        model_state.commit_tree_step(input_batch, sampled)
+        model_state.postprocess_state(idx_mapping, sampled)
+        assert input_batch.spec_tree_path is None
         cursor = model_state.num_accepted_tokens_gpu[:_LIVE_ROWS].cpu()
         assert cursor.tolist() == [node + 1 for node in accepted]
         assert prev_sampled.cpu().tolist() == [2, 2, 0]

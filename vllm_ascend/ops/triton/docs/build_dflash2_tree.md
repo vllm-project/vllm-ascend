@@ -9,7 +9,7 @@
 
 ## Parameters
 
-`R` counts requests and `B` is the per-request draft budget. The operator fills and returns the supplied [TreeLayout](../../../worker/v2/spec_decode/tree/layout.py). `D=15` and `C=64` denote levels and candidates per level.
+`R` counts requests and `B` is the per-request draft budget. The operator fills and returns the supplied [TreeProposal](../../../worker/v2/spec_decode/tree/layout.py). `D=15` and `C=64` denote levels and candidates per level.
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
@@ -18,15 +18,13 @@
 | `projected_hidden` | Input | Rank-256 projection at each level | BF16 | `[R,D,256]` |
 | `root_token_ids` | Input | Parent for the initial level | INT32 or INT64 | `[R]` |
 | `predecessor_codebook`, `successor_codebook` | Input | Learned transition factors | BF16 | `[vocab,256]` each |
-| `layout` | Output | Caller-owned proposal buffers returned in place | `TreeLayout` | The following fields share the request axis |
-| `layout.tokens`, `layout.depths`, `layout.parents` | Output | Selected IDs, depths and parent node IDs | INT32 | `[R,B]` each |
+| `layout` | Output | Caller-owned proposal buffers returned in place | `TreeProposal` | The following fields share the request axis |
+| `layout.tokens`, `layout.parents` | Output | Selected IDs and parent node IDs | INT32 | `[R,B]` each |
 | `layout.num_nodes` | Output | Number of selected draft nodes | INT32 | `[R]` |
-| `layout.visibility` | Output | Draft ancestor and self mask | BOOL | `[R,B,B]` |
-| `layout.first_child`, `layout.next_sibling` | Output | Node links including the root, with `-1` for absent links | INT32 | `[R,B+1]` each |
 
 ## Constraints
 
-- Use `1 <= B <= 128`. Node 0 is the root. Draft node `i` occupies column `i-1` in the draft-only tensors and column `i` in the link tables.
+- Use `1 <= B <= 128`. Node 0 is the root. Draft node `i` occupies column `i-1` in the token and parent tables.
 - Use contiguous inputs on one NPU. Each parent ID must address the predecessor codebook and each candidate must address the successor codebook. The caller projects hidden states before this call.
 - Reuse the captured layout for graph replay. The token output can have a padded leading stride. All other output fields must be dense.
 
@@ -37,7 +35,7 @@
 
 ## Test Cases
 
-For budgets 7 and 33, compare both requests with a CPU codebook gather, dot product, log-softmax and full-width heap search. All selected tokens, links, counts, depths and visibility bits must match exactly.
+For budgets 7 and 33, compare both requests with a CPU codebook gather, dot product, log-softmax and full-width heap search. All selected tokens, parents and counts must match exactly.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_build_dflash2_tree.py
@@ -45,4 +43,4 @@ pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_build_df
 
 ## Example
 
-With two requests and budget 33, the inputs contain `[2,15,64]` candidate IDs. The product yields `[2,15,64,64]` transition biases. Each request produces 33 draft IDs, a `[33,33]` visibility mask and 34 entries per link table.
+With two requests and budget 33, the inputs contain `[2,15,64]` candidate IDs. The product yields `[2,15,64,64]` transition biases. Each request produces 33 draft IDs, their parent IDs and a count of 33.

@@ -75,14 +75,35 @@ def test_gdn_verification_reads_each_nodes_parent_page(budget):
         g=gate.npu(),
         scale=scale,
         actual_seq_lengths=torch.tensor([0, slots], dtype=torch.int32, device="npu"),
-        ssm_state_indices=pages,
-        init_state_indices=pages.gather(0, init_columns.flatten()),
+        ssm_state_indices=pages[None, :],
+        init_state_columns=init_columns,
     )
 
     torch.testing.assert_close(out.cpu(), expected_out, rtol=0, atol=0)
     actual_states = state.cpu()
     torch.testing.assert_close(actual_states[1:].flip(0), expected_states, rtol=0, atol=0)
     torch.testing.assert_close(actual_states[0], torch.full_like(initial, -1), rtol=0, atol=0)
+
+    # The next query only has a root. Its starting page can still be the
+    # previous step's last column, well beyond the current query length.
+    root_inputs = [x[:1] for x in (query, key, value, gate, beta)]
+    next_out, next_states = _reference_recurrence(*root_inputs, expected_states[-1], [None], scale)
+    init_columns[0, 0] = budget
+    actual = npu_recurrent_gated_delta_rule_tree_triton(
+        query[:1].npu(),
+        key[:1].npu(),
+        value[:1].npu(),
+        state,
+        beta=beta[:1].npu(),
+        g=gate[:1].npu(),
+        scale=scale,
+        actual_seq_lengths=i32([0, 1]),
+        ssm_state_indices=pages[None, :],
+        init_state_columns=init_columns,
+    )
+    actual_states[slots] = next_states[0]
+    torch.testing.assert_close(actual.cpu(), next_out, rtol=0, atol=0)
+    torch.testing.assert_close(state.cpu(), actual_states, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("budget", [16, 32])
@@ -94,7 +115,7 @@ def test_indexed_gdn_verification_with_ragged_rows_and_padding(budget):
     inputs = _gdn_verification_inputs(tokens, value_heads, head_dim)
     scale = 0.5
     pages = torch.full((len(widths), slots), -1, dtype=torch.int32)
-    init_pages = torch.full_like(pages, -1)
+    columns = torch.full_like(pages, -1)
     state = torch.full((tokens + 1, value_heads, head_dim, head_dim), -1.0)
     expected_state = state.clone()
     outputs = []
@@ -105,21 +126,22 @@ def test_indexed_gdn_verification_with_ragged_rows_and_padding(budget):
         # With integer roots, every scaled projection is exact in BF16.
         parents = [None] + [(node - 1) // 4 for node in range(1, width)]
         row_pages = torch.arange(end, start, -1)
-        pages.flatten()[start:end] = row_pages
-        init_pages.flatten()[start:end] = row_pages[[0, *parents[1:]]]
-        initial = state[end].fill_(row + 1)
+        pages[row, :width] = row_pages
+        columns[row, :width] = torch.tensor([2, *parents[1:]])
+        initial = state[row_pages[2]].fill_(row + 1)
         out, states = _reference_recurrence(*(x[start:end] for x in inputs), initial, parents, scale)
         outputs.append(out)
         expected_state[row_pages] = states
         start = end
 
     pages = pages.npu()
-    plan = compute_tree_verify_plan(i32(widths), pages, init_pages.npu(), scratch_base=tokens)
+    plan = compute_tree_verify_plan(i32(widths), slots, scratch_base=tokens)
     device_state = state.npu()
     actual = _verify_gdn_tree_indexed(
         *(x.unsqueeze(0).npu() for x in inputs),
         ssm_state=device_state,
         state_indices=pages,
+        init_state_columns=columns.npu(),
         scale=scale,
         plan=plan,
         num_actual_tokens=tokens,
