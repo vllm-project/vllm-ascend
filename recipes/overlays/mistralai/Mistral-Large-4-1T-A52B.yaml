@@ -15,6 +15,16 @@ strategy_hardware:
 strategy_min_gpus:
   ascend_950dt: {multi_node_dep: 16, pd_cluster: 32}
 
+strategy_overrides:
+  multi_node_dep:
+    hardware_overrides:
+      ascend_950dt:
+        extra_args:
+          - --tensor-parallel-size
+          - '8'
+          - --data-parallel-size-local
+          - '1'
+
 features:
   spec_decoding:
     modes:
@@ -31,14 +41,14 @@ features:
 variants:
   ascend_w8a8c8_mxfp8:
     # Inherit mistralai/Mistral-Large-4-1T-A52B as the native FP8 source.
-    label: W8A8C8 MXFP8 (Ascend)
+    label: W8A8C8 MXFP8 (Ascend, manual quantization)
     precision: mxfp8
     # Estimated from a converted checkpoint of 1,092.3 GB with 20% headroom.
     vram_minimum_gb: 1311
     description: >-
-      Use msModelSlim to convert the native FP8 weights to W8A8C8 (MXFP8).
-      Both deployments load the converted checkpoint from a local directory
-      and use FP8 KV caches for attention and the indexer.
+      The linked checkpoint contains the original FP8 weights. Quantize them
+      with msModelSlim, then replace the model ID after vllm serve with the
+      local path to the W8A8C8 (MXFP8) checkpoint.
     supported_hardware: [ascend_950dt]
     supported_frontends: [python]
     supported_features: [tool_calling, reasoning, spec_decoding]
@@ -252,20 +262,29 @@ presets:
       ```
 
 notes:
-  - title: Prepare the W8A8C8 checkpoint from native FP8 weights
+  - title: Replace the FP8 model ID with your local MXFP8 path before serving
     when:
       hardware: [ascend_950dt]
       variants: [ascend_w8a8c8_mxfp8]
     body: |
-      Download the native FP8 weights from
-      [Hugging Face](https://huggingface.co/mistralai/Mistral-Large-4-1T-A52B) or
-      [ModelScope](https://modelscope.cn/models/mistralai/Mistral-Large-4-1T-A52B).
-      Use msModelSlim with the
-      [Mistral Large 4 W8A8C8 quantization configuration](https://raw.gitcode.com/Ascend/msmodelslim/raw/master/lab_practice/mistral_large_4/mistral_large_4_w8a8c8.yaml)
-      to convert the weights to MXFP8 before serving.
+      1. Download the native FP8 weights from [Hugging Face](https://huggingface.co/mistralai/Mistral-Large-4-1T-A52B) or [ModelScope](https://modelscope.cn/models/mistralai/Mistral-Large-4-1T-A52B).
+      2. Convert the weights to MXFP8 with msModelSlim using the [W8A8C8 quantization configuration](https://raw.gitcode.com/Ascend/msmodelslim/raw/master/lab_practice/mistral_large_4/mistral_large_4_w8a8c8.yaml).
+      3. Mount the converted directory on every node. In each generated `vllm serve` command, replace `mistralai/Mistral-Large-4-1T-A52B` with the directory's path inside the container.
 
       Follow the [container setup](https://github.com/vllm-project/vllm-ascend/blob/1ca39e291a76a31f5963fbba22234adb54d588e7/docs/source/tutorials/models/Mistral-Large-4.md#L36-L90)
       on every host. The generated Docker example uses `--privileged` and omits
       the mounts for the checkpoint, firmware, `/etc/hccn.conf` and NPU logs.
-      Replace `mistralai/Mistral-Large-4-1T-A52B` in each generated `vllm serve`
-      command with the path to the converted weights inside the container.
+
+guide_sections:
+  ascend: |
+    ## Mistral Large 4 weights on Ascend 950DT
+
+    Both Ascend presets use a locally quantized W8A8C8 (MXFP8) checkpoint
+    and FP8 KV caches for attention and the indexer. Run msModelSlim with the
+    [W8A8C8 configuration](https://raw.gitcode.com/Ascend/msmodelslim/raw/master/lab_practice/mistral_large_4/mistral_large_4_w8a8c8.yaml)
+    before starting vLLM. The `--quantization ascend` flag loads the prepared weights.
+
+    For example, if you mount the converted checkpoint at `/models/ml4-mxfp8`
+    inside each container, change the start of each generated command from
+    `vllm serve mistralai/Mistral-Large-4-1T-A52B` to `vllm serve /models/ml4-mxfp8`.
+    Keep `--served-model-name mistral-large-4` so clients can use the same model name.
