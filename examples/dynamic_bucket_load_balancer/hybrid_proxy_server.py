@@ -320,9 +320,13 @@ async def _select_instance(api: str, req_data: Any, request_length: int):
     # refer to vLLM sampling_params: max_token default value
     max_tokens = req_data.get("max_tokens", 16)
     ignore_eos = req_data.get("ignore_eos", False)
-    priority_score = 0.0
+    request_tokens = proxy_state.calculate_request_tokens(request_length)
     if global_args.enable_dynamic_bucket:
-        priority_score = proxy_state.calculate_request_tokens(request_length)
+        prompt = req_data.get("prompt")
+        # A flat token-ID prompt already supplies its length independently of JSON encoding.
+        if api == "/completions" and isinstance(prompt, list) and prompt and isinstance(prompt[0], int):
+            request_tokens = len(prompt)
+        priority_score = request_tokens
     else:
         priority_score = proxy_state.calculate_request_score(
             request_length, max_tokens=max_tokens, ignore_eos=ignore_eos
@@ -337,7 +341,6 @@ async def _select_instance(api: str, req_data: Any, request_length: int):
     )
     request_id = await proxy_state.next_req_id()
     # Select server based on priority score
-    request_tokens = proxy_state.calculate_request_tokens(request_length)
     group_idx, task = proxy_state.select_server_group(request_id, request_tokens, priority_score)
 
     try:

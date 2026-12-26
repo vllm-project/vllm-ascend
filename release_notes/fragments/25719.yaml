@@ -1,0 +1,8 @@
+pr: 25719
+entries:
+  - category: bugfix
+    text: >-
+      With `--enable-dynamic-bucket`, the example proxy now counts a single
+      token-ID prompt on `/v1/completions` by its number of IDs. JSON spacing and
+      the number of digits in the IDs no longer affect its initial backend group
+      or recorded load.
