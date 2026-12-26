@@ -225,11 +225,48 @@ CPU-offload configurations continue to use HostRegister UVA.
 | `store_url` | str | Required | `tcp://host:port` on a participating host. All workers must reach this single native ConfigStore port (in `[1, 65535]`). |
 | `world_size` | int | Required | Exact total number of model workers across all engines in this pool, including consumers. This is not an engine count or maximum capacity. |
 | `contribute` | bool | Required | `true`: this engine's workers allocate and load equal table shards. `false`: zero-capacity readers. At least one worker must contribute. |
-| `timeout_seconds` | int | `1800` | Native MemFabric membership and loading synchronization timeout, in seconds. |
+| `timeout_seconds` | int | `1800` | Membership and loading synchronization timeout, in seconds. |
+| `lookup` | str | `"auto"` | Keep the existing device path. On A5, `"fused_a5"` enables fused hash, lookup and dequantization. `"verify_a5"` runs both paths and checks exact per-layer BF16 values before TP gathering. |
+| `segment_rows` | int | `7000` | Target rows per URMA segment for fused A5 lookup, in [1, 8190]. Rounded down to a whole number of tokens, with a minimum of one token. |
 
 MemFabric automatically assigns pool ranks and discovers contributors through
 its native ConfigStore. One worker on the store host starts the store; it may
 be a consumer.
+
+**A5 fused lookup and validation**
+
+Use Model Runner V2 and a MemFabric wheel providing `prepare_engram_gather_a5` and
+`engram_entry_gather_a5` with the matching V4 AICPU kernel. Fused lookup requires
+256 INT8 codes and eight FP32 scales per row. Use `auto` for MXFP8 and BF16 tables.
+The checkpoint, owner ranges and per-layer row offsets remain identical in all three modes.
+
+For an offline correctness run, set `enforce_eager=True` on `LLM` and use this
+`additional_config` for a single worker:
+
+```json
+{
+  "engram_config": {
+    "cpu_offload": true,
+    "embedded_pool": {
+      "store_url": "tcp://127.0.0.1:18500",
+      "world_size": 1,
+      "contribute": true,
+      "lookup": "verify_a5",
+      "segment_rows": 7000
+    }
+  }
+}
+```
+
+A mismatch reports the rank and layer. For performance comparisons, run
+`auto` and `fused_a5` separately with identical inference and graph settings.
+The verification mode synchronizes the device and includes both lookups.
+
+All three A5 lookup modes use the same shared pool with `Scene.SHARED` and
+`Executor.AICPU`. MemFabric assigns ranks and returns the ordered list of
+contributors through `Offload.join()`. All workers, including read-only
+workers, call `Offload.synchronize()` after loading each table. Use the same
+`store_url` on all workers. Only the configured ConfigStore port is needed.
 
 Workers use distinct physical NPUs within a pool. On A2, every participating
 host/PID namespace needs at least two NPU workers for the local DRAM peer-endpoint

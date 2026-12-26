@@ -1687,6 +1687,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                     embed.bind_checkpoint(self.engram_weight_root, f"layers.{layer_id}.engram.embed.weight")
                     self.layers[layer_id].engram.embed_tokens = embed
             self.engram_hash = None
+            self._engram_fused_a5 = None
             self._engram_input_buffers = None
             # ExternalEvent pairs for FULL graph capture. V1 keys by the forward
             # context's batch descriptor; V2 preparation runs outside any forward
@@ -1724,6 +1725,17 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                     row_sharded=getattr(first_layer.engram.embed_tokens, "edp_row_sharded", False),
                     layer_first=len(local_layer_ids) == len(config.engram_layer_ids),
                 )
+                if offload_config is not None and offload_config.lookup != "auto":
+                    from .engram.offload_a5 import A5FusedLookup
+
+                    assert self.engram_offload_pool is not None
+                    self._engram_fused_a5 = A5FusedLookup(
+                        self.engram_offload_pool,
+                        self.engram_hash,
+                        [(i, self.layers[i].engram.embed_tokens) for i in local_layer_ids],
+                        config,
+                        self._engram_max_tokens * vllm_config.parallel_config.prefill_context_parallel_size,
+                    )
             self.register_buffer("engram_rotation", engram_rotation, persistent=False)
 
             self.decoder_replay_start = self.end_layer
@@ -1963,16 +1975,33 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 if token_indices is not None:
                     mask = mask.index_select(0, token_indices)
                 publish_mask()
-                hashes = hash_state(
-                    input_ids,
-                    positions,
-                    query_start_loc,
-                    dead,
-                    lookback_token_ids,
-                    engram_dead_mask(lookback_token_ids, image_token_id, image_pad_token_id),
-                    slot_mapping,
-                    block_table,
-                )
+                fused = getattr(self, "_engram_fused_a5", None)
+                if fused is None or fused.verify:
+                    hashes = hash_state(
+                        input_ids,
+                        positions,
+                        query_start_loc,
+                        dead,
+                        lookback_token_ids,
+                        engram_dead_mask(lookback_token_ids, image_token_id, image_pad_token_id),
+                        slot_mapping,
+                        block_table,
+                    )
+                if fused is not None:
+                    lookups = fused(
+                        input_ids,
+                        positions,
+                        query_start_loc,
+                        lookback_token_ids,
+                        valid_tokens=valid_token_count,
+                        token_indices=token_indices,
+                        output_buffers=output_buffers,
+                        output_tokens=output_tokens,
+                        ready_events=ready_events,
+                        reference_hashes=hashes,
+                    )
+                    return lookups, mask if mask_output_buffer is None else mask_output_buffer
+                assert hashes is not None
                 if token_indices is not None:
                     hashes = hashes.index_select(0, token_indices)
         elif participates:
@@ -2656,6 +2685,7 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
                 table._offload_pool = None
                 table.weight = None
                 table.weight_scale_inv = None
+            self.model._engram_fused_a5 = None
             self.model.engram_offload_pool = None
 
     def process_weights_after_loading(self) -> None:

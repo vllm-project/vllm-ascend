@@ -70,21 +70,32 @@ class EngramOffloadPool:
         self.weight_bytes = dim * dtype.itemsize
         scale_bytes = 0 if dtype == torch.bfloat16 else dim // _SCALE_GROUP * self.scale_dtype.itemsize
         self.row_bytes = self.weight_bytes + scale_bytes
+        device_type = get_ascend_device_type()
+        fused = config.lookup != "auto"
+        if fused and (device_type != AscendDeviceType.A5 or dtype != torch.int8 or dim != 256):
+            raise ValueError("Fused A5 Engram requires A5 with 256 INT8 codes and 8 FP32 scales per row")
         native = offload.OffloadConfig()
         native.device_id = device.index
         native.world_size = config.world_size
         native.store_url = config.store_url
         native.scene = offload.Scene.SHARED
-        if get_ascend_device_type() in (AscendDeviceType.A2, AscendDeviceType.A5):
+        if device_type in (AscendDeviceType.A2, AscendDeviceType.A5):
             native.executor = offload.Executor.AICPU
         self.pool = offload.Offload()
+        self.plans = []
         self.storage = None
         self.buffers = []
         self.mapped_bases = []
         self.lookup: Callable[[int, torch.Tensor, torch.Tensor, int, int, int, int], None] = self._lookup_native
         try:
+            if fused and not all(
+                callable(getattr(self.pool, name, None))
+                for name in ("prepare_engram_gather_a5", "engram_entry_gather_a5")
+            ):
+                raise RuntimeError("Install the MemFabric fused_a5 wheel and matching A5 kernel for fused lookup")
             rank, owners = self.pool.join(native, config.contribute, config.timeout_seconds)
             self.rank = rank
+            self.owner_ranks = tuple(owners)
             self.tables, self.rows_per_slot = make_offload_tables(rows, len(owners))
             if self.row_bytes > 65536 or config.world_size * self.rows_per_slot > 1 << 32:
                 raise ValueError("Engram pool exceeds entry_gather's row width or uint32 ID limit")
@@ -103,7 +114,7 @@ class EngramOffloadPool:
             self._check(self.pool.register_entry_table(self.row_bytes, self.rows_per_slot), "register_entry_table")
             self.owners = torch.tensor(owners, dtype=torch.int64, device=device)
             get_mapped_pool = (
-                getattr(self.pool, "get_mapped_pool", None) if get_ascend_device_type() == AscendDeviceType.A3 else None
+                getattr(self.pool, "get_mapped_pool", None) if device_type == AscendDeviceType.A3 else None
             )
             base, rank_stride = get_mapped_pool() if get_mapped_pool is not None else (0, 0)
             if base:
@@ -118,6 +129,7 @@ class EngramOffloadPool:
                 self.lookup = self._lookup_mapped
             else:
                 self.stream = torch.npu.Stream(device=device)
+            if not self.mapped_bases and config.lookup != "fused_a5":
                 for _ in rows:
                     ids = torch.empty(_MAX_GATHER_ROWS, dtype=torch.int64, device=device)
                     count = torch.zeros(1, dtype=torch.int32, device=device)
@@ -250,6 +262,7 @@ class EngramOffloadPool:
         self._check(self.pool.uninitialize(), "uninitialize")
         self.pool = None
         self.storage = None
+        self.plans.clear()
         self.buffers.clear()
         self.mapped_bases.clear()
         atexit.unregister(self.close)

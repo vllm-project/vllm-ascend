@@ -115,6 +115,8 @@ class EngramOffloadConfig:
     world_size: int
     contribute: bool
     timeout_seconds: int = 1800
+    lookup: Literal["auto", "fused_a5", "verify_a5"] = "auto"
+    segment_rows: int = Field(default=7000, ge=1, le=8190)
 
     @model_validator(mode="after")
     def validate_layout(self):
@@ -1067,6 +1069,11 @@ class AscendConfig:
             if vc.load_config.load_format == "dummy" or vc.model_config.enable_sleep_mode:
                 raise ValueError("Shared host Engram does not support dummy loading or sleep mode")
         if offload_config is not None:
+            if offload_config.lookup != "auto":
+                if not is_950() or not vc.use_v2_model_runner:
+                    raise ValueError("Fused Engram lookup requires Ascend A5 and Model Runner V2")
+                if offload_config.lookup == "verify_a5" and not vc.model_config.enforce_eager:
+                    raise ValueError("Engram verify_a5 requires enforce_eager=True for synchronous comparisons")
             if engram_config is None or not engram_config.cpu_offload:
                 raise ValueError("shared_engram requires Engram cpu_offload to be enabled")
             if vc.model_config.enable_sleep_mode:

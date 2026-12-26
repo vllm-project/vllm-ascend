@@ -50,6 +50,9 @@ def test_global_layout_independent_of_tp_and_zero_capacity_readers():
         {"local_world_size": 2},
         {"store_url": "tcp://127.0.0.1:65536"},
         {"store_url": "etcd://127.0.0.1:8500"},
+        {"lookup": "fused"},
+        {"segment_rows": 0},
+        {"segment_rows": 8191},
         {"unknown": True},
     ],
 )
@@ -399,7 +402,7 @@ def test_memfabric_validates_sleep_and_checkpoint_loading_before_allocation(
     namespace = dict(
         vc=vc,
         engram_config=SimpleNamespace(cpu_offload=True),
-        offload_config=SimpleNamespace(world_size=2),
+        offload_config=SimpleNamespace(world_size=2, lookup="auto"),
     )
     if sleep or (load_format != "dummy" and (load_format == "pt" or strategy == "eager")):
         with pytest.raises(ValueError, match="sleep mode" if sleep else "lazy safetensors"):
@@ -419,7 +422,7 @@ def test_memfabric_pool_counts_workers_once(offload_config_check, monkeypatch, b
         prefill_context_parallel_size=pcp_size,
         distributed_executor_backend=backend,
     )
-    pool = SimpleNamespace(world_size=8 * pcp_size)
+    pool = SimpleNamespace(world_size=8 * pcp_size, lookup="auto")
     namespace = dict(
         vc=SimpleNamespace(
             model_config=SimpleNamespace(enable_sleep_mode=False),
@@ -445,3 +448,183 @@ def test_loader_finalization_uses_ascend_storage_lifecycle_without_upstream_peer
     finalize_model_weights(table, torch.device("cpu"))
     assert torch.all(table.weight == 1)
     table._offload_pool.finish_load.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "a5, v2, mode, reason",
+    [
+        (False, True, "fused_a5", "Ascend A5"),
+        (True, False, "fused_a5", "Runner V2"),
+        (True, True, "verify_a5", "enforce_eager"),
+    ],
+)
+def test_fused_a5_requires_supported_execution(offload_config_check, a5, v2, mode, reason):
+    namespace = dict(
+        vc=SimpleNamespace(use_v2_model_runner=v2, model_config=SimpleNamespace(enforce_eager=False)),
+        is_950=lambda: a5,
+        offload_config=SimpleNamespace(lookup=mode),
+    )
+    with pytest.raises(ValueError, match=reason):
+        exec(offload_config_check, namespace)
+
+
+@pytest.mark.parametrize("mode", ["auto", "fused_a5", "verify_a5"])
+@pytest.mark.parametrize("world_size, rank, owners", [(1, 0, [0]), (4, 3, [1, 3]), (4, 0, [1, 3])])
+def test_a5_uses_native_pool_and_only_required_staging(monkeypatch, mode, world_size, rank, owners):
+    from vllm_ascend.models.deepseek_v41.engram import offload as implementation
+
+    native = Mock()
+    native.join.return_value = (rank, owners)
+    native.synchronize.return_value = 0
+    native.initialize.return_value = native.register_entry_table.return_value = native.register_memory.return_value = 0
+    native.uninitialize.return_value = 0
+    backing = (ctypes.c_uint8 * (288 * 20))()
+    native.malloc.return_value = ctypes.addressof(backing)
+    binding = SimpleNamespace(
+        OffloadConfig=SimpleNamespace,
+        Offload=lambda: native,
+        Scene=SimpleNamespace(SHARED=0),
+        Executor=SimpleNamespace(AICPU=1),
+    )
+    monkeypatch.setitem(sys.modules, "memfabric_hybrid", SimpleNamespace(offload=binding))
+    monkeypatch.setattr(implementation, "get_ascend_device_type", lambda: implementation.AscendDeviceType.A5)
+    monkeypatch.setattr(torch.npu, "Stream", lambda **kwargs: Mock())
+    monkeypatch.setattr(torch.npu, "synchronize", lambda *args: None)
+    config = EngramOffloadConfig(
+        store_url="tcp://127.0.0.1:65535", world_size=world_size, contribute=rank in owners, lookup=mode
+    )
+    pool = EngramOffloadPool(config, [19], 256, torch.int8, torch.device("cpu"))
+    try:
+        cfg = native.initialize.call_args.args[0]
+        native.join.assert_called_once_with(cfg, config.contribute, config.timeout_seconds)
+        assert (cfg.scene, cfg.executor) == (binding.Scene.SHARED, binding.Executor.AICPU)
+        assert cfg.store_url == config.store_url and not hasattr(cfg, "rank_id")
+        assert pool.rank == rank and pool.owner_ranks == tuple(owners)
+        assert cfg.alloc_size == (pool.slot_bytes if config.contribute else 0)
+        if not config.contribute:
+            native.malloc.assert_not_called()
+        native.register_entry_table.assert_called_once_with(288, 20 if world_size == 1 else 11)
+        assert len(pool.buffers) == (0 if mode == "fused_a5" else 1)
+        pool.finish_load(0, None)
+        native.synchronize.assert_called_once_with("table/0", "")
+    finally:
+        pool.close()
+
+
+@pytest.mark.parametrize("verify, tp", [(False, 1), (False, 2), (True, 2)])
+def test_a5_fused_model_routes_global_slots_before_tp_and_masks_padding(monkeypatch, verify, tp):
+    from vllm_ascend.models.deepseek_v41.engram import offload_a5
+    from vllm_ascend.models.deepseek_v41.model import DeepseekV41Model
+
+    caller, stream = Mock(), Mock()
+    monkeypatch.setattr(torch.npu, "current_stream", lambda *args: caller)
+    monkeypatch.setattr(torch.npu, "stream", lambda _: nullcontext())
+    monkeypatch.setattr(offload_a5, "tensor_model_parallel_all_gather", lambda x, dim: torch.cat((x + 10, x), dim))
+    native = Mock()
+    native.prepare_engram_gather_a5.side_effect = lambda **kw: SimpleNamespace(
+        tile_rows=kw["tile_tokens"] * kw["local_heads"], **kw
+    )
+    tables, _ = make_offload_tables([19, 23], 2)
+    pool = SimpleNamespace(
+        pool=native,
+        tables=tables,
+        owner_ranks=(2, 5),
+        rank=0,
+        device=torch.device("cpu"),
+        config=SimpleNamespace(lookup="verify_a5" if verify else "fused_a5", segment_rows=4000),
+        plans=[],
+        stream=stream,
+        _check=Mock(),
+    )
+    state = Mock(
+        use_slot_cache=False,
+        token_map=torch.arange(16, dtype=torch.int32),
+        pad_id=0,
+        multipliers=torch.tensor([[1, 3, 5], [7, 9, 11]]),
+        primes=torch.tensor([[[2, 3], [5, 7]], [[3, 5], [7, 7]]]),
+        offsets=torch.tensor([[0, 2, 5, 10], [0, 3, 8, 15]]),
+    )
+    state.ensure_cache.return_value = True
+    state.return_value = torch.arange(48, dtype=torch.int32).reshape(6, 2, 4)
+    config = SimpleNamespace(image_token_id=14, image_pad_token_id=15)
+    table = SimpleNamespace(
+        layer_hash_index=1,
+        head_start=2 if tp == 2 else 0,
+        part_n_hash_cols=4 // tp,
+        dim=256,
+        tp_size=tp,
+        vocab_start_idx=8 if tp == 2 else 0,
+        vocab_end_idx=22,
+    )
+    fused = offload_a5.A5FusedLookup(pool, state, [(14, table)], config, 8192)
+    plan = pool.plans[0]
+    assert plan.spans == [(0, 12, 2, 11), (12, 23, 5, 11)]
+    assert plan.head_start == table.head_start and plan.tile_rows == (8190 if tp == 2 else 8188)
+    assert torch.equal(plan.offsets, state.offsets[1])
+    assert torch.equal(plan.multipliers, state.multipliers[1])
+    model = SimpleNamespace(
+        config=config,
+        has_engram=True,
+        engram_hash=state,
+        local_engram_layer_ids=(14,),
+        _engram_edp_buffer=None,
+        _engram_use_packed_wkv=False,
+        engram_dp_shared_memory=True,
+        _engram_fused_a5=fused,
+    )
+    valid = torch.tensor([5], dtype=torch.int32)
+    out = torch.full((8, 1024), -1, dtype=torch.bfloat16)
+    ready = Mock()
+
+    def submit(ids, positions, starts, history, current, local, *, valid_tokens, segment_rows):
+        assert current is plan and valid_tokens is valid and segment_rows == 4000
+        assert history.shape == (2, 2) and history.is_contiguous()
+        assert ids.dtype == starts.dtype == torch.int32 and positions.dtype == torch.int64
+        local.copy_(torch.arange(6)[:, None, None])
+        if tp == 1:
+            assert local.data_ptr() == out.data_ptr()
+        local[valid_tokens.item() :].zero_()
+        return 0
+
+    def reference(slot, indices, target, *args):
+        assert slot == 1 and torch.equal(indices, state.return_value[:, 1])
+        target.copy_(torch.arange(6)[:, None, None])
+
+    pool.lookup = Mock(side_effect=reference)
+    native.engram_entry_gather_a5.side_effect = submit
+
+    def run():
+        return DeepseekV41Model.prepare_engram(
+            model,
+            torch.tensor([1, 14, 2, 15, 3, 0]),
+            torch.arange(6),
+            torch.full((8, 2), -1, dtype=torch.int32),
+            torch.tensor([0, 3, 5]),
+            valid_token_count=valid,
+            token_indices=torch.tensor([4, 1, 5]) if tp == 2 else None,
+            output_buffers={14: out},
+            output_tokens=8,
+            ready_events={14: ready},
+        )
+
+    values, mask = run()
+    assert state.call_count == pool.lookup.call_count == int(verify)
+    assert values[14] is out
+    if tp == 2:
+        assert mask.tolist() == [True, False, False]
+        assert out[:3, 0].tolist() == [14, 11, 10] and out[:3, 512].tolist() == [4, 1, 0]
+        assert not out[3:].any()
+    else:
+        assert mask.tolist() == [True, False, True, False, True, False]
+        assert out[:5, 0].tolist() == [0, 1, 2, 3, 4] and not out[5:].any()
+    ready.record.assert_called_once_with(caller)
+    caller.wait_stream.assert_called_once_with(stream)
+    stream.wait_stream.assert_called_once_with(caller)
+    if tp == 1:
+        valid.zero_()
+        _, mask = run()
+        assert not mask.any() and not out.any()
+    if verify:
+        pool.lookup.side_effect = lambda slot, ids, target, *args: target.zero_()
+        with pytest.raises(AssertionError, match="rank=0 layer=14"):
+            run()
