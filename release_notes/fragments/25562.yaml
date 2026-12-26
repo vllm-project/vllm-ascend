@@ -1,0 +1,10 @@
+pr: 25562
+entries:
+  - category: feature
+    text: >-
+      Added opt-in KV format conversion to MooncakeConnectorV2 push and pull:
+      `kv_connector_extra_config.kv_transform` selects `c8_to_tq4`,
+      `bf16_to_tq4` or `bf16_to_c8`. The mode is exchanged per layer, and the
+      conversion reuses the existing quantizers. Layers whose layout does not
+      match fail instead of falling back to a same-format copy. Indexer and
+      same-format layers keep their normal path.

@@ -83,6 +83,15 @@ Explicit `MooncakePushConnector` and `MooncakePullConnector` names remain
 supported and always select their respective modes. When using `MultiConnector`,
 set `use_layerwise` in the Mooncake child's `kv_connector_extra_config`.
 
+Set `kv_connector_extra_config.kv_transform` to `c8_to_tq4`, `bf16_to_tq4` or
+`bf16_to_c8` on both sides to convert SFA packed pages between the producer and
+decoder cache formats. It applies to both V2 modes: pull converts on the
+decoder and push converts on the producer. The selected mode is exchanged per
+layer; a layer whose layout does not match the selected mode fails instead of
+falling back to a same-format copy, and indexer or same-format layers keep
+their normal transfer path. With `MultiConnector`, set the key in the Mooncake
+child's `kv_connector_extra_config`; a value on the parent is ignored.
+
 Use
 `examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py`
 as the proxy. This experimental path supports PCP/TP routing and PP layer
