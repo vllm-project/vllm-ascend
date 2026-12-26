@@ -1055,10 +1055,6 @@ def test_hybrid_cache_exposes_attention_views_and_mamba_states(_mock_config):
 
 
 @patch(
-    "vllm_ascend.worker.v2.attn_utils._get_attention_kv_cache_dims",
-    return_value=(4, 4),
-)
-@patch(
     "vllm_ascend.worker.v2.attn_utils.get_layers_from_vllm_config",
     return_value={},
 )
@@ -1069,13 +1065,14 @@ def test_hybrid_cache_exposes_attention_views_and_mamba_states(_mock_config):
 def test_attention_cache_reshape_uses_virtual_kernel_block_count(
     _mock_config,
     _mock_layers,
-    _mock_cache_dims,
 ):
     spec = AscendMLAAttentionSpec(
         block_size=64,
         num_kv_heads=1,
         head_size=8,
         dtype=torch.float16,
+        kv_lora_rank=4,
+        qk_rope_head_dim=4,
     )
     assert spec.page_size_bytes == 1024
 

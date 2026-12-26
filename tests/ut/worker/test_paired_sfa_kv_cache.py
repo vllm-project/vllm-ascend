@@ -332,7 +332,6 @@ def test_draft_fia_reshape_uses_draft_cache_dtype_in_packed_target_group(monkeyp
         get_kv_cache_shape=Mock(side_effect=lambda blocks, block, heads, size, dtype: (blocks, block, heads, size))
     )
     monkeypatch.setattr(attn_utils, "_uses_single_raw_mla_cache", lambda *_args: False)
-    monkeypatch.setattr(attn_utils, "_get_attention_kv_cache_dims", lambda *_args: (512, 64))
 
     reshaped = attn_utils._reshape_kv_cache_v2(
         attn_groups=[AttentionGroup(backend, [name], spec, 0)],
@@ -404,9 +403,9 @@ def test_paired_indexer_and_mamba_writes_stay_in_their_pages(vllm_config, scale_
     torch.testing.assert_close(backing[end:], before[end:])
 
 
-@pytest.mark.parametrize("model_type", ["deepseek_v32", "glm_moe_dsa"])
+@pytest.mark.parametrize("model_type,rope_dim", [("deepseek_v32", 64), ("glm_moe_dsa", 64), ("glm_moe_dsa", 0)])
 @pytest.mark.parametrize("num_query_heads", [2, 64])
-def test_generic_sfa_mixed_group_keeps_private_caches(monkeypatch, vllm_config, model_type, num_query_heads):
+def test_generic_sfa_mixed_group_keeps_private_caches(monkeypatch, vllm_config, model_type, rope_dim, num_query_heads):
     """K3.1 paired dispatch must not consume generic SFA descriptor strides."""
     vllm_config.model_config.hf_config.model_type = model_type
     vllm_config.model_config.hf_text_config.model_type = model_type
@@ -414,8 +413,10 @@ def test_generic_sfa_mixed_group_keeps_private_caches(monkeypatch, vllm_config, 
         block_size=BLOCK_SIZE,
         num_query_heads=num_query_heads,
         num_kv_heads=1,
-        head_size=576,
+        head_size=512 + rope_dim,
         dtype=torch.bfloat16,
+        kv_lora_rank=512,
+        qk_rope_head_dim=rope_dim,
     )
     indexer_spec = AscendSFAIndexerCacheSpec(block_size=BLOCK_SIZE, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
     # DeepSeek constructs each indexer before its MLA attention layer.
@@ -456,10 +457,13 @@ def test_generic_sfa_mixed_group_keeps_private_caches(monkeypatch, vllm_config, 
         ],
     )
     monkeypatch.setattr(attn_utils, "_uses_single_raw_mla_cache", lambda *_args: False)
-    monkeypatch.setattr(attn_utils, "_get_attention_kv_cache_dims", lambda *_args: (512, 64))
 
     raw_caches = attn_utils._allocate_kv_cache(plan, shared_layers={}, device=torch.device("cpu"))
     for name, spec in specs.items():
+        if name in main_names and rope_dim == 0:
+            assert isinstance(raw_caches[name], torch.Tensor)
+            assert raw_caches[name].numel() == NUM_BLOCKS * spec.page_size_bytes
+            continue
         assert isinstance(raw_caches[name], tuple)
         assert sum(part.numel() for part in raw_caches[name]) == NUM_BLOCKS * spec.page_size_bytes
     backend = SimpleNamespace(get_kv_cache_shape=lambda blocks, block, heads, size, *args: (blocks, block, heads, size))
@@ -478,7 +482,7 @@ def test_generic_sfa_mixed_group_keeps_private_caches(monkeypatch, vllm_config, 
         assert caches[name][0].shape == (NUM_BLOCKS, BLOCK_SIZE, 1, 128)
     for name in main_names:
         assert caches[name][0].shape == (NUM_BLOCKS, BLOCK_SIZE, 1, 512)
-        assert caches[name][1].shape == (NUM_BLOCKS, BLOCK_SIZE, 1, 64)
+        assert caches[name][1].shape == (NUM_BLOCKS, BLOCK_SIZE, 1, rope_dim)
     for name, parts in caches.items():
         for part in parts:
             part.fill_(7)

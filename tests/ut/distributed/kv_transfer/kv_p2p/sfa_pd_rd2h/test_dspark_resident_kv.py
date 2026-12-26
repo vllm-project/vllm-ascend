@@ -34,6 +34,8 @@ def _mla_spec(*, host=True, non_causal=False, block_size=128):
         num_kv_heads=1,
         head_size=576,
         dtype=torch.bfloat16,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
         store_on_host=host,
         non_causal_multi_token_decode=non_causal,
     )
@@ -474,11 +476,11 @@ def test_resident_draft_is_counted_in_hbm_not_host_budget():
 @pytest.mark.parametrize("width", [1, 3, 7, 9])
 @pytest.mark.parametrize("fused,keep_device", [(False, False), (True, False), (True, True)])
 def test_hot_cache_rows_follow_request_slots_not_query_width(monkeypatch, width, fused, keep_device):
+    spec = replace(_mla_spec(), head_size=6, kv_lora_rank=4, qk_rope_head_dim=2)
     runtime = SimpleNamespace(
         speculative_config=SimpleNamespace(num_speculative_tokens=width - 1),
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=64),
         cache_config=SimpleNamespace(block_size=128),
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(kv_lora_rank=4, qk_rope_head_dim=2)),
     )
     config = SimpleNamespace(topk_buffer_size=256, use_fused_copy_sfa=fused, keep_device_kv_cache=keep_device)
     original_empty = torch.empty
@@ -488,7 +490,7 @@ def test_hot_cache_rows_follow_request_slots_not_query_width(monkeypatch, width,
         return original_empty(*args, **{**kwargs, "device": "cpu"})
 
     monkeypatch.setattr(torch, "empty", cpu_empty)
-    k, v = allocate_kv_offload_topk_buffer_pair(runtime, config)
+    k, v = allocate_kv_offload_topk_buffer_pair(runtime, config, spec)
     query_rows = min(64, 4 * width)
     request_rows = 2 * (4 + 2)
     # Mixed debug batches attend the retained device KV, so Copy-SFA hot
@@ -519,7 +521,6 @@ def test_real_allocator_separates_host_target_and_persistent_mla_draft(monkeypat
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
     monkeypatch.setattr(attn_utils, "enable_sfa", lambda _: True)
     monkeypatch.setattr(attn_utils, "enable_fa_quant", lambda _: False)
-    monkeypatch.setattr(attn_utils, "_get_attention_kv_cache_dims", lambda *_: (512, 64))
     monkeypatch.setattr(attn_utils, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(
         attn_utils,

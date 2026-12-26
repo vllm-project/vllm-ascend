@@ -178,13 +178,12 @@ class AscendMLABackend(AttentionBackend):
         del layout
         if spec.mla_cache_layout is None:
             raise ValueError("MLA runtime views require an explicit mla_cache_layout.")
-        if spec.kv_lora_rank is None or spec.qk_rope_head_dim is None:
-            raise ValueError("MLA runtime views require component dimensions in the cache spec.")
+        nope_dim, rope_dim = spec.split_dims
         # Keep the legacy 640-byte budget per token for 8-bit NoPE and 16-bit RoPE.
         # QuantFlashMLA stores both in FP8, so the block stride skips the unused bytes.
         # TODO(#23913): Once FIA and FlashMLA have separate backends, size each cache
         # for its storage format (576 bytes per token for QuantFlashMLA).
-        width = spec.kv_lora_rank + spec.qk_rope_head_dim
+        width = nope_dim + rope_dim
         if width > spec.head_size:
             raise ValueError("MLA component widths exceed the cache head size.")
         block_size = spec.block_size if kernel_block_size is None else kernel_block_size
@@ -196,7 +195,7 @@ class AscendMLABackend(AttentionBackend):
         prefix = (blocks, states, heads)
         if spec.mla_cache_layout == "token_interleaved":
             return ((*prefix, width),), (spec.dtype,)
-        shapes = ((*prefix, spec.kv_lora_rank), (*prefix, spec.qk_rope_head_dim))
+        shapes = ((*prefix, nope_dim), (*prefix, rope_dim))
         return shapes, (spec.dtype, spec.dtype)
 
     @staticmethod

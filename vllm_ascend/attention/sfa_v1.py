@@ -493,10 +493,7 @@ class AscendSFABackend(AttentionBackend):
         if spec.uses_packed_sfa_main_cache:
             widths: tuple[int, ...] = (spec.head_size,)
         else:
-            if spec.qk_rope_head_dim is None:
-                raise ValueError("Unpacked SFA runtime views require qk_rope_head_dim on AscendMLAAttentionSpec.")
-            rope_dim = spec.qk_rope_head_dim
-            nope_dim = spec.kv_lora_rank if spec.kv_lora_rank is not None else spec.head_size - rope_dim
+            nope_dim, rope_dim = spec.split_dims
             if nope_dim < 0 or nope_dim + rope_dim != spec.head_size:
                 raise ValueError(
                     f"Invalid split SFA cache widths: nope={nope_dim}, rope={rope_dim}, head_size={spec.head_size}."
