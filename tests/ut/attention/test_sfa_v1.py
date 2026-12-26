@@ -40,6 +40,7 @@ from vllm_ascend.device.device_op import BaseDeviceAdaptor, DeviceOperator
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.lora.utils import AscendLoRAValidation
+from vllm_ascend.ops.tilelang.qsfa import packed_fp8_attention as qsfa
 from vllm_ascend.quantization.methods import (
     AscendW8A8DynamicLinearMethod,
     AscendW8A8LinearMethod,
@@ -1135,6 +1136,69 @@ class TestAscendSFAImpl(TestBase):
         rebind_mla_projections(self.impl, {id(original_query): wrapper})
         self.assertIs(self.impl.q_proj, wrapper)
         self.assertIs(self.impl.o_proj, self.impl_kwargs["o_proj"])
+
+    @patch.object(torch.npu, "current_device", lambda: 0)
+    @patch.object(torch.npu, "is_current_stream_capturing", lambda: True)
+    @patch.object(DeviceOperator, "execute_sparse_flash_attention_process")
+    def test_tilelang_qsfa_dispatch(self, native_qsfa):
+        config = self.impl.vllm_config
+        config.cache_config.cache_dtype = "fp8"
+        config.model_config.dtype = torch.bfloat16
+        config.model_config.hf_text_config = SimpleNamespace(num_hidden_layers=45, index_kpool=4, index_topk=2048)
+        config.parallel_config.tensor_parallel_size = 1
+        config.parallel_config.data_parallel_size = 4
+        config.kernel_config = SimpleNamespace(enable_jit_warmup=True)
+        config.kv_transfer_config = SimpleNamespace(is_kv_consumer=True, is_kv_producer=False)
+        kwargs = dict(self.impl_kwargs, num_heads=64, num_kv_heads=1, qk_rope_head_dim=0, kv_lora_rank=512)
+        with patch.object(torch.npu, "get_device_properties", return_value=SimpleNamespace(cube_core_num=28)):
+            wrapper = qsfa.PackedQsfa(torch.device("cpu"), decode=True)
+        with (
+            patch("vllm_ascend.attention.sfa_v1.get_current_vllm_config", return_value=config),
+            patch("vllm_ascend.attention.sfa_v1.get_ascend_config", return_value=self.mock_ascend_config),
+            patch("vllm_ascend.attention.sfa_v1.get_tensor_model_parallel_world_size", return_value=1),
+            patch("vllm_ascend.attention.sfa_v1.kv_cache_dtype_str_to_dtype", return_value=torch.float8_e4m3fn),
+            patch("vllm_ascend.attention.sfa_v1.enable_sp", return_value=False),
+            patch.object(qsfa, "is_ascend_tilelang_available", return_value=True),
+            patch.object(qsfa, "_qsfa_for_device", return_value=wrapper),
+        ):
+            with patch.object(config.model_config.hf_config, "model_type", "kimi_k31"):
+                self.assertIsNone(AscendSFAImpl(**kwargs).tilelang_qsfa)
+            impl = AscendSFAImpl(**kwargs)
+
+        query = torch.ones(2, 64, 512, dtype=torch.bfloat16)
+        cache = torch.zeros(2, 128, 1, 528, dtype=torch.float8_e4m3fn)
+        indices = torch.zeros(2, 1, 2051, dtype=torch.int32)
+        ends = torch.tensor([1, 2], dtype=torch.int32)
+        lengths = torch.tensor([128, 128], dtype=torch.int32)
+        table = torch.tensor([[1], [0]], dtype=torch.int32)
+        metadata = SimpleNamespace(
+            block_size=128,
+            block_table=torch.zeros_like(table),
+            num_prefills=0,
+            num_decode_tokens=2,
+            pcp_partitioned=False,
+            num_actual_tokens=2,
+        )
+        run = impl._execute_sparse_flash_attention_process
+        args = query, None, (cache,), indices, metadata, ends, lengths, table
+        inputs = query, cache.view(torch.uint8), indices, ends, lengths, table, metadata.block_table
+        before = [x.clone() for x in inputs]
+        with patch.object(wrapper, "kernel", side_effect=AssertionError("cold capture loaded TileLang")):
+            self.assertIs(run(*args), native_qsfa.return_value)
+        self.assertIs(native_qsfa.call_args.kwargs["block_table"], table)
+        for x, original in zip(inputs, before):
+            self.assertTrue(torch.equal(x, original))
+
+        launch = MagicMock()
+        jit = MagicMock(_kernel_cache={(impl.scale, 16): launch}, return_value=launch)
+        jit.func.parse_args.side_effect = lambda *key: (key, {})
+        wrapper._jit_impl = jit
+        output = run(*args)
+        native_qsfa.assert_called_once()
+        launch.assert_called_once()
+        self.assertIs(launch.call_args.args[3], table)
+        self.assertIs(output, launch.call_args.args[-2])
+        jit.compile.assert_not_called()
 
     def test_custom_qsfa_dispatch_for_a3_glm_int8(self):
         config = self.impl.vllm_config

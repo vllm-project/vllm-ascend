@@ -79,6 +79,24 @@ def test_warmup_and_launch_share_compilation(npu_runtime):
     jit_impl.compile.return_value.assert_called_once()
 
 
+def test_jit_cache_lookup_preserves_tuning_arguments_and_skips_empty_entries(npu_runtime):
+    _, jit_impl = npu_runtime
+    kernel = CopyKernel()
+    args = tuple(kernel.warmup_inputs(128).values())
+    kwargs = {"scale": 2, "__tune_params": {"scale": 1}}
+    assert not kernel.is_jit_cached(jit_impl, args, kwargs)
+    jit_impl.func.parse_args.assert_not_called()
+
+    kernel.compile(128)
+    assert kernel.is_jit_cached(jit_impl, args, kwargs)
+    assert kwargs == {"scale": 2, "__tune_params": {"scale": 1}}
+    key = next(iter(jit_impl._kernel_cache))
+    jit_impl._kernel_cache[key] = None
+    assert not kernel.is_jit_cached(jit_impl, args, kwargs)
+    jit_impl.compile.assert_called_once()
+    jit_impl.assert_not_called()
+
+
 def test_capture_allows_cached_buckets_and_rejects_a_miss(npu_runtime):
     npu, jit_impl = npu_runtime
     kernel = CopyKernel()

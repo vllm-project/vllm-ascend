@@ -26,6 +26,21 @@ class AscendTileLangJitKernel(VllmTileLangJitKernel[CompileKeyT]):
         elif self._device_index != device_index:
             raise RuntimeError("Use a separate TileLang kernel wrapper for each NPU worker device.")
 
+    @staticmethod
+    def is_jit_cached(
+        jit_impl: Any,
+        args: tuple[Any, ...],
+        kwargs: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """Check TileLang's native specialization cache without compiling or launching."""
+        cache = jit_impl._kernel_cache
+        if not cache:
+            return False
+        call_kwargs = dict(kwargs or {})
+        call_kwargs.update(call_kwargs.pop("__tune_params", {}))
+        key, _ = jit_impl.func.parse_args(*args, **call_kwargs)
+        return cache.get(key) is not None
+
     def launch(
         self,
         jit_impl: Any,
@@ -33,13 +48,8 @@ class AscendTileLangJitKernel(VllmTileLangJitKernel[CompileKeyT]):
         kwargs: Mapping[str, Any] | None = None,
     ) -> Any:
         self._check_device()
-        if torch.npu.is_current_stream_capturing():
-            cached = False
-            if self._warming_key is None and jit_impl._kernel_cache:
-                call_kwargs = dict(kwargs or {})
-                call_kwargs.update(call_kwargs.pop("__tune_params", {}))
-                key, _ = jit_impl.func.parse_args(*args, **call_kwargs)
-                cached = jit_impl._kernel_cache.get(key) is not None
-            if not cached:
-                raise RuntimeError("TileLang specialization was not warmed before ACL Graph capture.")
+        if torch.npu.is_current_stream_capturing() and (
+            self._warming_key is not None or not self.is_jit_cached(jit_impl, args, kwargs)
+        ):
+            raise RuntimeError("TileLang specialization was not warmed before ACL Graph capture.")
         return super().launch(jit_impl, args, kwargs)
