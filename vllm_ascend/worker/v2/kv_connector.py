@@ -57,6 +57,7 @@ class MambaCopyKVConnector(KVConnector):
 
     def __init__(self, connector: KVConnector, copy_mamba_state: Callable[[], None]) -> None:
         self._connector = connector
+        self.requires_step_completion = getattr(connector, "requires_step_completion", False)
         self._copy_mamba_state = copy_mamba_state
 
     def pre_forward(self, scheduler_output: "SchedulerOutput", *args: Any, **kwargs: Any) -> None:
@@ -98,6 +99,7 @@ class C8VScaleKVConnector(KVConnector):
         static_forward_context: dict[str, Any],
     ) -> None:
         self._connector = connector
+        self.requires_step_completion = getattr(connector, "requires_step_completion", False)
         self._pages_by_group: dict[int, MXFPScalePages] = {}
         for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
             layers = (static_forward_context[name] for name in group.layer_names if name in static_forward_context)

@@ -6,7 +6,19 @@ from unittest.mock import Mock
 
 import pytest
 
-from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector
+from vllm_ascend.worker.v2.kv_connector import C8VScaleKVConnector, MambaCopyKVConnector
+
+
+@pytest.mark.parametrize("required", [True, False])
+def test_kv_wrappers_preserve_step_completion(required):
+    inner = SimpleNamespace(requires_step_completion=required)
+    mamba = MambaCopyKVConnector(inner, Mock())
+    assert mamba.requires_step_completion is required
+
+    config = SimpleNamespace(num_blocks=1, kv_cache_groups=[])
+    for connector in (inner, mamba):
+        wrapped = C8VScaleKVConnector(connector, config, {})
+        assert wrapped.requires_step_completion is required
 
 
 @pytest.mark.parametrize("sync_load", [True, False])
