@@ -15,14 +15,18 @@ from transformers import Qwen3MoeConfig
 from vllm import LLM, SamplingParams
 from vllm.config import VllmConfig, set_current_vllm_config
 
+from vllm_ascend.distributed.expert_transfer import expert_offload_method
 from vllm_ascend.distributed.expert_transfer.expert_offload_manager import (
     ExpertOffloadManager,
     HostExpertStore,
     LayerOffloadBinding,
     MXFPExpertAdapter,
 )
+from vllm_ascend.distributed.expert_transfer.expert_offload_method import ExpertOffloadMoEMethod
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import ExpertMapBuffer, get_manager
 from vllm_ascend.distributed.expert_transfer.lrc_policy import LRCExpertCachePolicy
+from vllm_ascend.distributed.expert_transfer.vmm_graph import VMMGraph
+from vllm_ascend.ops.fused_moe.moe_comm_method import FusedExpertsResult
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDSDynamicFusedMoEMethod,
     maybe_normalize_mxfp_scale_layout,
@@ -40,24 +44,25 @@ GROUP_SIZE = 32
 
 
 @pytest.fixture
-def expert_bundle(monkeypatch):
+def expert_bundle(monkeypatch, request):
+    num_experts = getattr(request, "param", NUM_EXPERTS)
     generator = torch.Generator().manual_seed(0)
     tensors = {
         "w13_weight": torch.randint(
-            256, (NUM_EXPERTS, 2 * INTERMEDIATE_SIZE, HIDDEN_SIZE // 2), dtype=torch.uint8, generator=generator
+            256, (num_experts, 2 * INTERMEDIATE_SIZE, HIDDEN_SIZE // 2), dtype=torch.uint8, generator=generator
         ),
         "w2_weight": torch.randint(
-            256, (NUM_EXPERTS, HIDDEN_SIZE, INTERMEDIATE_SIZE // 2), dtype=torch.uint8, generator=generator
+            256, (num_experts, HIDDEN_SIZE, INTERMEDIATE_SIZE // 2), dtype=torch.uint8, generator=generator
         ),
         "w13_weight_scale": torch.full(
-            (NUM_EXPERTS, 2 * INTERMEDIATE_SIZE, HIDDEN_SIZE // GROUP_SIZE), 127, dtype=torch.uint8
+            (num_experts, 2 * INTERMEDIATE_SIZE, HIDDEN_SIZE // GROUP_SIZE), 127, dtype=torch.uint8
         ).view(torch.float8_e8m0fnu),
         "w2_weight_scale": torch.full(
-            (NUM_EXPERTS, HIDDEN_SIZE, INTERMEDIATE_SIZE // GROUP_SIZE), 127, dtype=torch.uint8
+            (num_experts, HIDDEN_SIZE, INTERMEDIATE_SIZE // GROUP_SIZE), 127, dtype=torch.uint8
         ).view(torch.float8_e8m0fnu),
     }
     layer = SimpleNamespace(
-        local_num_experts=NUM_EXPERTS,
+        local_num_experts=num_experts,
         layer_name="test.experts",
         weight_loader=lambda *args, **kwargs: True,
         **{name: torch.nn.Parameter(tensor, requires_grad=False) for name, tensor in tensors.items()},
@@ -86,7 +91,7 @@ def _gemm(x, weight, scale, counts):
         per_token_scale_dtype=torch_npu.float8_e8m0fnu,
         split_item=2,
         group_type=0,
-        group_list=torch.tensor(counts, dtype=torch.int64, device=x.device),
+        group_list=torch.as_tensor(counts, dtype=torch.int64, device=x.device),
         group_list_type=0,
         x_dtype=torch.float8_e4m3fn,
         weight_dtype=torch_npu.float4_e2m1fn_x2,
@@ -95,39 +100,48 @@ def _gemm(x, weight, scale, counts):
 
 
 @torch.inference_mode()
-def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch):
+def _setup_binding(expert_bundle, slots, *, top_k=1, routes=2):
     adapter, store = expert_bundle
     device = torch.device("npu:0")
     torch.npu.set_device(device)
     manager = ExpertOffloadManager()
     manager.device = device
     manager.graph_load_stream = torch.npu.Stream(device=device)
-    resident = adapter.load_experts(store, [0, 1], device)
+    resident = adapter.load_experts(store, range(slots), device)
     binding = object.__new__(LayerOffloadBinding)
     binding.__dict__.update(
         manager=manager,
+        borrow_weights=None,
         adapter=adapter,
         host_store=store,
         resident=resident,
-        slot_to_expert=(0, 1),
-        num_experts=NUM_EXPERTS,
-        num_slots=2,
-        top_k=1,
+        slot_to_expert=tuple(range(slots)),
+        num_experts=store.num_experts,
+        num_slots=slots,
+        top_k=top_k,
         layer_name="test",
-        lrc=LRCExpertCachePolicy(num_layers=1, num_experts=NUM_EXPERTS, cache_size=2, topk=1),
-        topk_weights_cpu=torch.empty(2, dtype=torch.float32, device="cpu", pin_memory=True),
+        lrc=LRCExpertCachePolicy(num_layers=1, num_experts=store.num_experts, cache_size=slots, topk=top_k),
+        topk_weights_cpu=torch.empty(routes, dtype=torch.float32, device="cpu", pin_memory=True),
         observation_tokens_cpu=torch.empty(1, dtype=torch.int32, device="cpu", pin_memory=True),
         cache_stats_log_interval=0,
         device=device,
-        topk_ids_cpu=torch.empty(2, dtype=torch.int32, device="cpu", pin_memory=True),
-        mapping=ExpertMapBuffer(NUM_EXPERTS, device),
+        topk_ids_cpu=torch.empty(routes, dtype=torch.int32, device="cpu", pin_memory=True),
+        mapping=ExpertMapBuffer(store.num_experts, device),
     )
     manager.bindings["test"] = binding
     manager.observation_tokens = torch.zeros(1, dtype=torch.int32, device=device)
+    full = adapter.load_experts(store, range(store.num_experts), device)
+    store.convert_to_native_layout(adapter, device)
+
+    return binding, full
+
+
+@torch.inference_mode()
+def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch):
+    binding, full = _setup_binding(expert_bundle, 2)
+    adapter, manager, device, resident = binding.adapter, binding.manager, binding.device, binding.resident
     ids = torch.zeros((1, 1), dtype=torch.int32, device=device)
     x = torch.randn(1, HIDDEN_SIZE, generator=torch.Generator().manual_seed(7)).to(device, dtype=torch.bfloat16)
-    full = adapter.load_experts(store, range(NUM_EXPERTS), device)
-    store.convert_to_native_layout(adapter, device)
 
     def forbidden_conversion(*args):
         raise AssertionError("graph replay must not format-cast")
@@ -138,24 +152,6 @@ def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch):
     with torch.npu.stream(capture_stream):
         manager.capture_stream(None)
 
-    def forward(weights, scale, hidden, counts):
-        quantized, token_scale = torch_npu.npu_dynamic_mx_quant(hidden, dst_type=torch.float8_e4m3fn)
-        return torch_npu.npu_grouped_matmul(
-            x=[quantized],
-            weight=[weights],
-            scale=None,
-            antiquant_scale=[scale],
-            per_token_scale=[maybe_normalize_mxfp_scale_layout(token_scale)],
-            per_token_scale_dtype=torch_npu.float8_e8m0fnu,
-            split_item=2,
-            group_type=0,
-            group_list=counts,
-            group_list_type=0,
-            x_dtype=torch.float8_e4m3fn,
-            weight_dtype=torch_npu.float4_e2m1fn_x2,
-            output_dtype=torch.bfloat16,
-        )[0]
-
     try:
         # Initialize kernel/workspace paths before capture.
         _gemm(x, resident["w13_weight"], resident["w13_weight_scale"], [1, 1])
@@ -164,9 +160,9 @@ def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch):
         with torch.npu.graph(graph, stream=capture_stream):
             physical = binding.prepare_graph(ids, torch.ones_like(ids, dtype=torch.float32))
             counts = (torch.arange(2, device=device) >= physical.reshape(-1)[0]).to(torch.int64)
-            gate, up = forward(resident["w13_weight"], resident["w13_weight_scale"], x, counts).chunk(2, -1)
+            gate, up = _gemm(x, resident["w13_weight"], resident["w13_weight_scale"], counts).chunk(2, -1)
             hidden = torch.nn.functional.silu(gate) * up
-            output = forward(resident["w2_weight"], resident["w2_weight_scale"], hidden, counts)
+            output = _gemm(hidden, resident["w2_weight"], resident["w2_weight_scale"], counts)
         for expert_id in (5, 3, 1, 4, 5):
             manager.prepare_cache_observation(1, has_prefill=False)
             ids.fill_(expert_id)
@@ -182,6 +178,100 @@ def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch):
         assert binding.lrc.layer_step(0) == 5
     finally:
         manager.unsubscribe_graph_streams()
+
+
+@pytest.mark.parametrize("expert_bundle", [384], indirect=True)
+@torch.inference_mode()
+def test_vmm_replay_crosses_tensor_list_limit(expert_bundle):
+    """Replay one captured graph with both resident and overflow top-6 routes."""
+    binding, full = _setup_binding(expert_bundle, 48, top_k=6, routes=144)
+    manager, device = binding.manager, binding.device
+    # Two layers exercise a shared scratch mapping and a fixed final buffer.
+    layer = torch.nn.Module()
+    layer._expert_offload_binding = binding
+    for name, value in binding.resident.items():
+        layer.register_parameter(name, torch.nn.Parameter(value, requires_grad=False))
+    last = object.__new__(LayerOffloadBinding)
+    last.__dict__.update(binding.__dict__, layer_name="last")
+    last.resident = binding.adapter.allocate_weights(binding.host_store, 48, device)
+    manager.bindings["last"] = last
+    manager.vmm_graph = vmm = VMMGraph(manager, layer)
+    try:
+        manager.full_pool.allocate(manager.bindings.values(), prefill=vmm.prefill)
+        view = vmm.views[binding]
+        x = torch.randn(144, HIDDEN_SIZE, generator=torch.Generator().manual_seed(7)).to(device, dtype=torch.bfloat16)
+        ids = torch.arange(144, dtype=torch.int32, device=device).view(24, 6) % 48
+        scores = torch.ones_like(ids, dtype=torch.float32)
+        experts = torch.arange(384, dtype=torch.int32, device=device).view(-1, 1)
+
+        def apply(weights, indices):
+            indices = indices.flatten()
+            order = indices.argsort()
+            counts = (experts >= indices).sum(dim=1, dtype=torch.int64)
+            gate, up = _gemm(x[order], weights["w13_weight"], weights["w13_weight_scale"], counts).chunk(2, -1)
+            hidden = torch.nn.functional.silu(gate) * up
+            result = _gemm(hidden, weights["w2_weight"], weights["w2_weight_scale"], counts)
+            return result[order.argsort()]
+
+        stream = torch.npu.Stream(device=device)
+        with torch.npu.stream(stream):
+            manager.capture_stream(None)
+        apply(full, ids)
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph, stream=stream):
+            output = apply(view, binding.prepare_graph(ids, scores))
+        for count in (48, 129, 144, 32):
+            manager.prepare_cache_observation(24, has_prefill=False)
+            ids.copy_((torch.arange(144, device=device, dtype=torch.int32) % count).view(24, 6))
+            graph.replay()
+            torch.npu.synchronize()
+            torch.testing.assert_close(output, apply(full, ids), rtol=0, atol=0)
+        assert vmm.stats[24]["wide"] == 2
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.parametrize("groups", [2, 3])
+@torch.inference_mode()
+def test_eager_split_matches_full_experts(expert_bundle, monkeypatch, groups):
+    binding, full_weights = _setup_binding(expert_bundle, 1)
+    manager, device = binding.manager, binding.device
+    manager.prepare_cache_observation(groups, has_prefill=False)
+    monkeypatch.setattr(manager, "get_comm", lambda *_: None)
+    monkeypatch.setattr(expert_offload_method, "_EXTRA_CTX", SimpleNamespace(moe_comm_method=None))
+    layer = SimpleNamespace(
+        _expert_offload_binding=binding, moe_config=None, ascend_pertoken_scale=None, ascend_mc2_mask=None
+    )
+    x = torch.randn(groups, HIDDEN_SIZE, generator=torch.Generator().manual_seed(7)).to(device, dtype=torch.bfloat16)
+    weights = torch.ones((groups, 1), device=device, dtype=x.dtype)
+    ids = torch.arange(1, groups + 1, device=device, dtype=torch.int32).view(-1, 1)
+    loaded = []
+    load_resident = binding.load_resident
+
+    def record_loads(slots, loads):
+        loaded.append(loads)
+        load_resident(slots, loads)
+
+    monkeypatch.setattr(binding, "load_resident", record_loads)
+
+    def apply_mxfp(layer, x, topk_weights, topk_ids, **_kwargs):
+        # Each token has one route, in expert order for both the full reference
+        # and the single-slot resident groups.
+        experts = torch.arange(layer.w13_weight.shape[0], device=x.device).unsqueeze(1)
+        counts = (experts >= topk_ids.reshape(1, -1)).sum(dim=1)
+        gate, up = _gemm(x, layer.w13_weight, layer.w13_weight_scale, counts).chunk(2, -1)
+        hidden = torch.nn.functional.silu(gate) * up
+        output = _gemm(hidden, layer.w2_weight, layer.w2_weight_scale, counts)
+        return FusedExpertsResult(routed_out=output * topk_weights)
+
+    method = object.__new__(ExpertOffloadMoEMethod)
+    method.quant_method = SimpleNamespace(apply=apply_mxfp)
+    expected = apply_mxfp(SimpleNamespace(**full_weights), x, weights, ids).routed_out
+    actual = method.apply(layer, x, weights, ids).routed_out
+    assert loaded == [((expert, 0),) for expert in range(1, groups + 1)]
+    assert binding.lrc.layer_step(0) == groups
+    torch.testing.assert_close(actual, expected, rtol=1e-3, atol=1e-3)
 
 
 class _ExpertOffloadAudit(TypedDict):
@@ -200,6 +290,20 @@ class ExpertOffloadAuditWorker:
         runner = self.model_runner
         manager = get_manager(runner.model)
         assert manager is not None
+        if action == "count_borrows":
+            pool = manager.full_pool
+            borrow = pool.borrow
+            pool.test_borrows = 0
+
+            def observed_borrow(*args, **kwargs):
+                result = borrow(*args, **kwargs)
+                pool.test_borrows += 1
+                return result
+
+            pool.borrow = observed_borrow
+            return 0
+        if action == "borrows":
+            return manager.full_pool.test_borrows
         if action == "install":
             assert manager.bindings
             audit: _ExpertOffloadAudit = {"steps": [], "replays": 0, "prefetches": 0, "prefetch_after_replay": 0}
@@ -223,6 +327,7 @@ class ExpertOffloadAuditWorker:
                     {
                         "prefill": bool(batch_req_state.has_prefill),
                         "tokens": int(batch_desc.num_tokens),
+                        "real": int(batch_req_state.num_tokens),
                         "mode": batch_desc.cg_mode.name,
                     }
                 )
@@ -364,7 +469,7 @@ def test_checkpoint_prefill_graph_decode_capacity_fallback_and_cleanup(tiny_chec
         worker_extension_cls=f"{__name__}.ExpertOffloadAuditWorker",
         dtype="bfloat16",
         quantization="ascend",
-        async_scheduling=False,
+        async_scheduling=True,
         max_model_len=128,
         max_num_seqs=4,
         max_num_batched_tokens=128,
@@ -395,7 +500,8 @@ def test_checkpoint_prefill_graph_decode_capacity_fallback_and_cleanup(tiny_chec
         assert after["replays"] > 0
         assert all(step == 0 for step in before["policy_steps"].values())
         assert len(after["policy_steps"]) == len(before["layer_names"])
-        assert all(step > 0 for step in after["policy_steps"].values())
+        decode_tokens = sum(step["real"] for step in after["steps"] if not step["prefill"])
+        assert set(after["policy_steps"].values()) == {decode_tokens}
         assert any(step["prefill"] for step in after["steps"])
         assert any(not step["prefill"] and step["mode"] == "FULL" for step in after["steps"])
         assert any(not step["prefill"] and step["mode"] == "NONE" and step["tokens"] > 2 for step in after["steps"])
@@ -408,6 +514,25 @@ def test_checkpoint_prefill_graph_decode_capacity_fallback_and_cleanup(tiny_chec
         expected = _generate_batches(reference, batches)
     finally:
         _stop(reference)
+    _assert_generations_match(actual, expected)
+
+    # Two slots fit one token. A multi-request decode must exercise a borrowed
+    # expert list and the next prefill must safely reuse the same storage.
+    borrowed = LLM(
+        **common,
+        enforce_eager=True,
+        additional_config={"expert_offload_config": {"enabled": True, "num_device_experts": 2}},
+    )
+    try:
+        borrowed.collective_rpc("expert_offload_test_audit", args=("count_borrows",))
+        actual = _generate_batches(borrowed, batches)
+        assert borrowed.collective_rpc("expert_offload_test_audit", args=("borrows",))[0] > 0
+    finally:
+        _stop(borrowed)
+    _assert_generations_match(actual, expected)
+
+
+def _assert_generations_match(actual, expected):
     assert len(actual) == len(expected)
     for (actual_tokens, actual_logprobs), (expected_tokens, expected_logprobs) in zip(actual, expected):
         assert actual_tokens == expected_tokens

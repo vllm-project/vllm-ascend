@@ -207,3 +207,14 @@ def test_pool_validation_runs_during_config_derivation():
 def test_cache_tuning_is_not_public_config(field, value):
     with pytest.raises(ValueError, match=field):
         TypeAdapter(ExpertOffloadConfig).validate_python({field: value})
+
+
+def test_v41_dspark_requires_matching_target_and_draft():
+    config, vc, ac = make_pool_configs(protected=None, suffix=None)
+    draft = vc.speculative_config.draft_model_config.hf_config
+    draft.model_type = "deepseek_v41"
+    draft.architectures = ["DeepseekV41DSparkModel"]
+    with pytest.raises(ValueError, match="checkpoint-native"):
+        validate_expert_offload_config(config, vc, ac)
+    vc.model_config.hf_text_config.model_type = "deepseek_v41_text"
+    validate_expert_offload_config(config, vc, ac)
