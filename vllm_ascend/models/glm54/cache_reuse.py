@@ -6,13 +6,11 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     CacheReusePolicy,
     SpecReuseRules,
 )
-from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 
 GLM54_SPEC_REUSE_RULES: SpecReuseRules = MappingProxyType(
     {
         AscendMLAAttentionSpec: True,
         AscendSFAIndexerCacheSpec: True,
-        Glm54WindowCacheSpec: True,
     }
 )
 

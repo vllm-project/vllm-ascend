@@ -43,7 +43,7 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
         runner_only_attn_layers = runner_only_attn_layers or set()
         excluded_cache_components = set(excluded_cache_components or ())
         groups = list(attn_groups_iter)
-        from vllm_ascend.hisparse.binding import hisparse_indexer_zero_views
+        from vllm_ascend.hisparse.binding import hisparse_indexer_transfer_views
 
         manager_indexers: set[str] = set()
         layer_caches: dict[str, Any] = {}
@@ -54,7 +54,7 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
                 layer_obj = static_forward_context[layer_name]
                 cache = layer_obj.kv_cache
                 if getattr(layer_obj, "hisparse_manager_block_size", 0) > 128:
-                    cache = hisparse_indexer_zero_views(cache, layer_obj)
+                    cache = hisparse_indexer_transfer_views(cache, layer_obj)
                     manager_indexers.add(layer_name)
                 layer_caches[layer_name] = cache
                 excluded_cache_components.update(

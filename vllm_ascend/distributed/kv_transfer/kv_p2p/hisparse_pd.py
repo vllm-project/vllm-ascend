@@ -16,12 +16,18 @@ import torch
 from typing_extensions import override
 from vllm.config import ModelConfig, VllmConfig
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, MambaManager, SlidingWindowManager
 from vllm.v1.hisparse.binding import _largest_exact_kernel_block_size
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheSpec, MambaSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheConfig,
+    KVCacheGroup,
+    KVCacheSpec,
+    MambaSpec,
+    MLAAttentionSpec,
+)
 
-from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs, get_group_layout
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, AscendSlidingWindowMLASpec
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePullConnector, MooncakePushConnector
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
@@ -320,14 +326,13 @@ def _contiguous_page_ranges(
     return local[low], remote[low], (stops - starts).astype(np.uint64)
 
 
-def _is_packed_c8_window(spec) -> bool:
-    if isinstance(spec, UniformTypeKVCacheSpecs):
-        return all(_is_packed_c8_window(layer) for layer in spec.kv_cache_specs.values())
-    return (
-        isinstance(spec, AscendSlidingWindowMLASpec)
-        and getattr(spec, "uses_packed_sfa_main_cache", False)
+def _is_packed_c8_window(group: KVCacheGroup) -> bool:
+    return issubclass(group.manager_cls, SlidingWindowManager) and all(
+        isinstance(spec, AscendMLAAttentionSpec)
+        and spec.uses_packed_sfa_main_cache
         and spec.head_size == C8_ROW_BYTES
         and spec.dtype in (torch.int8, torch.float8_e4m3fn)
+        for spec in group.kv_cache_specs.values()
     )
 
 
@@ -826,7 +831,7 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
 
     def _bind_indexer_caches(self, caches, device_groups, context) -> None:
         for group in device_groups:
-            if group.role != "hisparse_indexer" and not _is_packed_c8_window(get_group_layout(group)):
+            if group.role != "hisparse_indexer" and not _is_packed_c8_window(group):
                 continue
             for name in group.layer_names:
                 stride = getattr(context[name], "hisparse_block_stride", 1)
@@ -1140,7 +1145,7 @@ def validate_hisparse_pd_config(transfer, kv_cache_config: KVCacheConfig, *, qsa
         _validate_qsa_state_transfer(kv_cache_config)
     else:
         for group in transferable[2:]:
-            if group.host_resident or not _is_packed_c8_window(get_group_layout(group)):
+            if group.host_resident or not _is_packed_c8_window(group):
                 raise ValueError("Mooncake memfabric supports only packed C8 window transfer groups after Indexer")
 
 

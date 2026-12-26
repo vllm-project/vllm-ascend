@@ -235,10 +235,11 @@ class LayerwiseCachePlanner:
                         resident_slots.append([entry_name])
             else:
                 names_by_view = defaultdict(list)
-                for name, view in native_cache_views.items():
-                    names_by_view[view].append(name)
-                for (tensor_index, _, _), names in names_by_view.items():
-                    block_stride = native_cache_tensors[tensor_index].block_stride
+                # Native overlays can use distinct descriptors into the same device pool.
+                for name, (tensor_index, start, end) in native_cache_views.items():
+                    stride = native_cache_tensors[tensor_index].block_stride
+                    names_by_view[start, end, stride].append(name)
+                for (_, _, block_stride), names in names_by_view.items():
                     if not reusable_entry_names.issuperset(names):
                         resident_slots_by_stride[block_stride].append(names)
                         continue
@@ -333,7 +334,12 @@ class LayerwiseCachePlanner:
         restore_entries = {}
         kv_cache_tensors: tuple[KVCacheTensor, ...] = ()
         if save_dependencies_by_layer:
-            if kv_dependencies := getattr(self.config, "kv_dependencies", None):
+            kv_dependencies = {
+                reader: (source,)
+                for group in self.config.kv_cache_groups
+                for reader, source in getattr(group, "source_layers", {}).items()
+            }
+            if kv_dependencies:
                 # restore_entries[layer]: source KV entry names to reload for this layer.
                 # wait_layers_before_overwrite[layer]: layer IDs to wait for before this layer overwrites the slot.
                 restore_entries, wait_layers_before_overwrite = self._plan_cross_layer_kv_dependencies(

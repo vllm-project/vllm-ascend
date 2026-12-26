@@ -95,7 +95,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     StoreLookupResult,
     block_hash_to_str,
 )
-from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 
 
 class TestSharedPoolConnector(unittest.TestCase):
@@ -691,10 +690,13 @@ class TestPCPPoolWorker(unittest.TestCase):
     def test_glm54_dcp_shards_main_but_replicates_window(self):
         common = dict(block_size=128, num_kv_heads=1, head_size=2, dtype=torch.bfloat16)
         main = AscendMLAAttentionSpec(**common, dcp_sharded=True)
-        window = Glm54WindowCacheSpec(
-            **common, kv_lora_rank=1, qk_rope_head_dim=1, sliding_window=128, dcp_sharded=False
-        )
-        groups = [KVCacheGroupSpec(["model.layers.0.attn"], main), KVCacheGroupSpec(["model.layers.1.window"], window)]
+        window = AscendMLAAttentionSpec(**common, kv_lora_rank=1, qk_rope_head_dim=1, dcp_sharded=False)
+        groups = [
+            KVCacheGroup.from_layers({"model.layers.0.attn": FullAttentionManager.layer_config(main)}),
+            KVCacheGroup.from_layers(
+                {"model.layers.1.window": SlidingWindowManager.layer_config(window, sliding_window=128)}
+            ),
+        ]
         worker = make_worker(
             self,
             use_layerwise=True,

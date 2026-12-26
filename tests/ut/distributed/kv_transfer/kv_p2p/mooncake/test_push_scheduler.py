@@ -40,7 +40,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import MooncakeMe
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     LAYERWISE_REUSE_BACKING_BYTES,
 )
-from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 
 
 def workers():
@@ -113,8 +112,6 @@ def metaserver(monkeypatch):
 @pytest.mark.parametrize("tp", [2, 4])
 @pytest.mark.parametrize("split", [False, True])
 def test_push_publishes_only_decode_logical_prompt_blocks(scheduler, tp, split):
-    import torch
-
     from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 
     block_size = 128 * tp
@@ -184,19 +181,11 @@ def window_scheduler(scheduler):
         scheduler.kv_cache_config = SimpleNamespace(
             cache_hit_alignment_tokens=alignment, prefix_cache_retention_interval=interval
         )
-        spec = Glm54WindowCacheSpec(
-            kv_lora_rank=8,
-            qk_rope_head_dim=8,
-            block_size=128,
-            num_kv_heads=1,
-            head_size=16,
-            dtype=torch.bfloat16,
-            sliding_window=128,
-            extra_retained_tokens=alignment + max(0, lookahead - 1),
-            dcp_sharded=False,
-        )
+        spec = make_attention_spec(128)
         scheduler.group_block_size = [alignment, 128]
-        policy = SlidingWindowManager.config(sliding_window=128, extra_retained_tokens=spec.extra_retained_tokens)
+        policy = SlidingWindowManager.config(
+            sliding_window=128, extra_retained_tokens=alignment + max(0, lookahead - 1)
+        )
         scheduler.kv_cache_groups = [make_group(make_attention_spec(alignment)), make_group(spec, policy)]
         scheduler._window_alignment, scheduler._retained_window_groups = scheduler._resolve_retained_window_groups()
         scheduler.metaserver_client = Mock()

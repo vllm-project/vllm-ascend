@@ -180,7 +180,7 @@ def resolve_ascend_hisparse_specs(
     configs: dict[str, Any],
 ) -> tuple[dict[str, KVCacheSpec], dict[str, Any]]:
     """Resolve HiSparse specs and apply Ascend indexer/packed-row alignment."""
-    layout = get_hisparse_layout(kv_cache_spec.values())
+    layout = get_hisparse_layout(kv_cache_spec.values(), configs)
     c8_sources = {name: spec for name, spec in kv_cache_spec.items() if is_hisparse_c8_source_spec(spec)}
     resolved_specs, resolved_configs = layout.resolve_specs(
         vllm_config, kv_cache_spec, attn_layers, configs, c8_sources
@@ -219,20 +219,14 @@ def _get_indexer_view_specs(kv_cache_config: KVCacheConfig) -> dict[str, KVCache
 
 
 def hisparse_indexer_transfer_views(caches: Sequence[torch.Tensor], layer: Any) -> tuple[torch.Tensor, ...]:
-    """Recover logical pages from the dense Indexer alias used by attention."""
+    """Expose one complete payload per manager block for transfer and zeroing."""
     stride = getattr(layer, "hisparse_block_stride", 1)
-    if stride > 1:
-        (dense_cache,) = caches
-        return (dense_cache[::stride],)
-    return tuple(caches)
-
-
-def hisparse_indexer_zero_views(caches: Sequence[torch.Tensor], layer: Any) -> tuple[torch.Tensor, ...]:
-    stride = layer.hisparse_block_stride
+    if stride == 1:
+        return tuple(caches)
     if len(caches) == 1:
-        return hisparse_indexer_transfer_views(caches, layer)
-    # Expanded C8 pages interleave K and scale per kernel page. Zero exactly
-    # the combined payload of each manager page, preserving neighboring layers.
+        return (caches[0][::stride],)
+    # Expanded C8 interleaves K and scale per kernel page. Expose the full
+    # manager payload without including gaps occupied by neighboring layers.
     key = caches[0].view(torch.uint8)
     pages_per_block = layer.hisparse_manager_block_size // key.shape[1]
     kernel_bytes = key.stride(0)
@@ -267,8 +261,11 @@ def _quantized_indexer_views(cache: torch.Tensor, spec: AscendSFAIndexerCacheSpe
     """Alias the current Core allocation; retain no additional storage owner."""
     from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend
 
-    (block,) = AscendHiSparseIndexerBackend.get_supported_kernel_block_sizes()
     pages, heads, manager_size, row_bytes = cache.shape
+    if is_pooled_hisparse_indexer(spec):
+        block = spec.num_states
+    else:
+        (block,) = AscendHiSparseIndexerBackend.get_supported_kernel_block_sizes()
     stride = cache.stride(0)
     width = spec.head_size
     key_bytes = block * heads * width
@@ -279,7 +276,7 @@ def _quantized_indexer_views(cache: torch.Tensor, spec: AscendSFAIndexerCacheSpe
     # kernels use a page with contiguous K followed by contiguous scales.
     if (
         cache.dtype != spec.dtype
-        or (heads, manager_size, row_bytes) != (1, spec.block_size, spec.state_content_size_bytes)
+        or (heads, manager_size, row_bytes) != (1, spec.num_states, spec.state_content_size_bytes)
         or manager_size % block
         or cache.stride()[2:] != (row_bytes, 1)
         or pages <= 0
