@@ -1,13 +1,23 @@
 # Overlay for Qwen/Qwen3-ASR-1.7B on Huawei Ascend.
-# Hardware-specific launch settings from the v0.23.0 Ascend tutorial.
+# Historical launch settings from the v0.23.0 Ascend tutorial.
 meta:
-  date_updated: 2026-11-27
+  date_updated: 2026-12-26
   supported_variants:
     ascend_910b: [ascend_a2]
     ascend_310p3: [ascend_fp16]
   hardware:
     ascend_910b: supported
     ascend_310p3: supported
+
+notes:
+  - title: Discontinued in vLLM Ascend v0.30.0
+    when:
+      hardware: [ascend_910b, ascend_310p3]
+    body: |
+      Qwen3-ASR-1.7B no longer receives support or fixes on Ascend.
+      Only the Atlas 300I DUO (310P3) configuration was tested end to end.
+      See the [historical v0.23.0 tutorial](https://docs.vllm.ai/projects/ascend/en/v0.23.0/tutorials/models/Qwen3-ASR-1.7B.html)
+      for deployment instructions.
 
 hardware_notes:
   ascend_910b:
@@ -93,6 +103,10 @@ dependencies:
 guide_sections:
   ascend: |
     ### Ascend speech recognition
+
+    > **Discontinued in vLLM Ascend v0.30.0.** Qwen3-ASR-1.7B no longer
+    > receives support or fixes on Ascend. The configurations below are
+    > from the [historical v0.23.0 tutorial](https://docs.vllm.ai/projects/ascend/en/v0.23.0/tutorials/models/Qwen3-ASR-1.7B.html).
 
     Select [Atlas 800I A2](?hardware=ascend_910b) for eager execution or
     [Atlas 300I DUO](?hardware=ascend_310p3) for FP16 decode graphs.

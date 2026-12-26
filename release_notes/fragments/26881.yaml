@@ -1,0 +1,8 @@
+pr: 26881
+entries:
+  - category: documentation
+    text: >-
+      The Qwen3-ASR-1.7B command builder now warns users on Atlas 800I A2 and
+      Atlas 300I DUO that vLLM Ascend discontinued support in v0.30.0. See the
+      v0.23.0 tutorial for historical deployment instructions. Only the Atlas
+      300I DUO (310P3) configuration was tested end to end.
