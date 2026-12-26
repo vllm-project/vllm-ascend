@@ -85,7 +85,6 @@ calls shared normalization, activation and attention-gate operators directly.
 | [mistral/mla_q.py](mistral/mla_q.py) | Mistral MLA query preparation; [operator document](docs/mistral_mla_q.md) |
 | [mistral/mla_k_rope.py](mistral/mla_k_rope.py) | Mistral MLA key RoPE; [operator document](docs/mistral_mla_k_rope.md) |
 | [mistral/indexer_q.py](mistral/indexer_q.py) | Mistral Indexer query/weight preparation; [operator document](docs/mistral_indexer_q.md) |
-| [hy_v4_flash/compact_draft_c8_rows.py](hy_v4_flash/compact_draft_c8_rows.py) | HY4 DFly; [operator contract](docs/hy4_compact_draft_c8_rows.md) |
 | [hy_v4_flash/build_dfly_reuse_indices.py](hy_v4_flash/build_dfly_reuse_indices.py) | HY4 DFly; [operator contract](docs/hy4_build_dfly_reuse_indices.md) |
 | [hy_v4_flash/gated_residual.py](hy_v4_flash/gated_residual.py) | HY4 DFly; [operator contract](docs/hy4_gated_residual.md) |
 | [activation/swiglu_quant.py](activation/swiglu_quant.py) | Activation/quantization |
@@ -147,7 +146,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [kda/recoverssm.py](kda/recoverssm.py) | KDA RecoverSSM operators and commit context; [operator documentation](docs/kda_recoverssm.md) |
 | [kda/solve_tril.py](kda/solve_tril.py) | KDA computation |
 | [kda/utils.py](kda/utils.py) | KDA computation |
-| [hisparse.py](hisparse.py) | HiSparse mapped-Host refill, Resident gather, KV packing and invalidation; see [operator documentation](docs/hisparse.md). |
+| [hisparse.py](hisparse.py) | HiSparse mapped-Host refill, URMA descriptor generation, Resident gather, KV packing and invalidation; see [operator documentation](docs/hisparse.md). |
 | [layernorm_gated.py](layernorm_gated.py) | Model/attention primitive or shared utility |
 | [linearnorm/fused_eh_norm.py](linearnorm/fused_eh_norm.py) | Normalization/rotary fusion |
 | [linearnorm/qsa_rmsnorm_mrope.py](linearnorm/qsa_rmsnorm_mrope.py) | Model/attention primitive or shared utility |

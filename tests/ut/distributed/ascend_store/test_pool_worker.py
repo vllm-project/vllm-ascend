@@ -38,6 +38,7 @@ from vllm.config.model import ModelConfig
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncCalculator
 from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
@@ -120,7 +121,8 @@ class TestSharedPoolConnector(unittest.TestCase):
                 assert not backend.leases
 
     def test_mla_registration_uses_existing_main_indexer_bundle(self):
-        from dataclasses import replace
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+        from vllm.v1.kv_cache_interface import KVCacheGroup
 
         from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import SharedPoolTransfer
@@ -134,13 +136,16 @@ class TestSharedPoolConnector(unittest.TestCase):
             block_size=4, num_kv_heads=1, head_size=7, dtype=torch.int8, scale_dim=1, scale_dtype=torch.float32
         )
         groups = [
-            KVCacheGroupSpec(layer_names=["draft.layers.0"], kv_cache_spec=replace(main, is_draft=True)),
-            KVCacheGroupSpec(layer_names=["model.layers.0.attn"], kv_cache_spec=main),
-            KVCacheGroupSpec(layer_names=["model.layers.0.indexer"], kv_cache_spec=indexer),
+            KVCacheGroup.from_layers({"draft.layers.0": FullAttentionManager.layer_config(main)}),
+            KVCacheGroup.from_layers({"model.layers.0.attn": FullAttentionManager.layer_config(main)}),
+            KVCacheGroup.from_layers({"model.layers.0.indexer": FullAttentionManager.layer_config(indexer)}),
         ]
         worker = SimpleNamespace(
             vllm_config=SimpleNamespace(
                 model_config=SimpleNamespace(enforce_eager=True),
+                compilation_config=SimpleNamespace(
+                    static_forward_context={"draft.layers.0": SimpleNamespace(is_draft_layer=True)}
+                ),
                 kv_transfer_config=SimpleNamespace(
                     kv_connector_extra_config={"store_tp_size": 4, "cache_prefix": "epoch", "use_layerwise": True}
                 ),
@@ -259,6 +264,7 @@ def make_worker(
     use_recoverssm=False,
     mamba_copy_funcs=None,
     enforce_eager=False,
+    hybrid_without_prefix=False,
 ):
     module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker"
     start_patch(test, f"{module}.get_tensor_model_parallel_rank", return_value=tp_rank)
@@ -321,6 +327,10 @@ def make_worker(
         config.attention_config.indexer_kv_dtype = "auto"
         config.speculative_config = None
     config.additional_config = {"enable_kvpp": use_kvpp}
+    if hybrid_without_prefix:
+        config.kv_transfer_config.kv_connector = "AscendStoreConnector"
+        config.model_config.is_hybrid = True
+        config.cache_config.enable_prefix_caching = False
     config.kv_transfer_config.kv_role = kv_role
     config.kv_transfer_config.kv_connector_extra_config = {
         "backend": "mooncake",
@@ -479,6 +489,77 @@ def test_sync_load_only_reads_pool_suffix_and_tracks_failed_block(hbm_hit_tokens
 
 
 class TestPCPPoolWorker(unittest.TestCase):
+    @patch(
+        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend."
+        "MooncakeBackend.create_scheduler_client"
+    )
+    def test_capacity_only_hybrid_decode(self, _client):
+        for block_size, hash_size in ((1792, 989184), (1536, 430080)):
+            with self.subTest(block_size=block_size):
+                attention = FullAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=4, dtype=torch.bfloat16)
+                state = LegacyMambaSpec(
+                    block_size=hash_size, shapes=((4,),), dtypes=(torch.float32,), mamba_cache_mode="none"
+                )
+                cache = SimpleNamespace(
+                    kv_cache_groups=[KVCacheGroupSpec(["layer.0"], attention), KVCacheGroupSpec(["layer.1"], state)],
+                    hash_block_size=hash_size,
+                    cache_hit_alignment_tokens=hash_size,
+                    prefix_cache_retention_interval=None,
+                )
+                worker = make_worker(
+                    self,
+                    kv_role="kv_consumer",
+                    hybrid_without_prefix=True,
+                    kv_cache_config=cache,
+                    cache_block_size=block_size,
+                    extra_config={"load_async": True},
+                )
+                scheduler = create_kv_pool_scheduler(worker.vllm_config, False, cache)
+                self.assertIsNone(worker.cache_coordinator)
+                self.assertIsNone(scheduler.cache_coordinator)
+                self.assertEqual(worker.hash_block_size, hash_size)
+                self.assertTrue(worker.load_async)
+                self.assertTrue(scheduler.load_async)
+                request = MagicMock(request_id="decode", block_hashes=[])
+                self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (0, False))
+                scheduler.update_state_after_alloc(request, MagicMock(), 0)
+                self.assertIn("decode", scheduler._unfinished_requests)
+                scheduled = SimpleNamespace(
+                    req_id="decode",
+                    num_computed_tokens=0,
+                    block_ids=([1], [2]),
+                    prompt_token_ids=[1],
+                    prefill_token_ids=None,
+                )
+                output = SimpleNamespace(
+                    preempted_req_ids={"old"},
+                    finished_req_ids=set(),
+                    scheduled_new_reqs=[scheduled],
+                    scheduled_cached_reqs=SimpleNamespace(req_ids=[]),
+                    num_scheduled_tokens={"decode": 1},
+                )
+                meta = scheduler.build_connector_meta(output)
+                self.assertEqual(meta.preempted_req_ids, {"old"})
+                self.assertFalse(meta.requests)
+                connector = AscendStoreConnector.__new__(AscendStoreConnector)
+                connector.connector_worker = worker
+                connector.use_layerwise = False
+                connector.bind_connector_metadata(meta)
+                connector.start_load_kv(SimpleNamespace())
+                self.assertEqual(connector.get_finished({"decode"}), (set(), set()))
+                output.finished_req_ids = {"decode"}
+                output.preempted_req_ids = set()
+                output.scheduled_new_reqs.clear()
+                output.num_scheduled_tokens.clear()
+                self.assertFalse(scheduler.build_connector_meta(output).requests)
+                self.assertNotIn("decode", scheduler._unfinished_requests)
+                self.assertNotIn("decode", scheduler._request_trackers)
+                worker.m_store.ensure_initialized.assert_called_once()
+                worker.m_store.get.assert_not_called()
+                worker.m_store.put.assert_not_called()
+                worker.shutdown()
+                worker.m_store.close.assert_called_once()
+
     def test_discard_partial_chunks_false_is_accepted_by_scheduler_and_worker(self):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
 
@@ -1511,7 +1592,7 @@ class TestKVPPPoolWorker(unittest.TestCase):
                     if (stage, rank) == (0, 1):
                         with patch.object(worker.layerwise_backend, "create_scheduler_client", return_value=store):
                             scheduler = create_kv_pool_scheduler(worker.vllm_config, True, worker.kv_cache_config)
-                        store.batch_is_readable.side_effect = lambda keys: [key in published for key in keys]
+                        store.exists.side_effect = lambda keys: [int(key in published) for key in keys]
                         hit_request = SimpleNamespace(
                             request_id="hit", prompt_token_ids=[1] * 17, num_tokens=17, block_hashes=[block_hash]
                         )
@@ -1531,7 +1612,7 @@ class TestKVPPPoolWorker(unittest.TestCase):
                         self.assertFalse(events[41].is_set())
                         self.assertEqual(store.store.batch_copy.call_count, 6)
                         self.assertEqual(scheduler.get_num_new_matched_tokens(hit_request, 0), (16, False))
-                        self.assertCountEqual(store.batch_is_readable.call_args.args[0], published)
+                        self.assertCountEqual(store.exists.call_args.args[0], published)
 
                     while worker.current_layer < num_layers:
                         worker.save_kv_layer(metadata)
@@ -2176,6 +2257,19 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         worker.register_kv_caches(kv_caches)
         self.assertEqual(len(worker.group_kv_caches_base_addr[0]), 2)
         worker.m_store.register_buffer.assert_called_once()
+
+    def test_registration_failure_does_not_start_transfers(self):
+        worker = make_worker(self, kv_role="kv_both")
+        worker.kv_cache_config.num_blocks = 100
+        cache = MagicMock()
+        cache.shape = [100, 16, 8, 64]
+        cache.element_size.return_value = 2
+        cache.data_ptr.return_value = 10000
+        worker.m_store.register_buffer.side_effect = RuntimeError("registration failed")
+        with patch.object(worker, "_start_kv_transfer_threads") as start:
+            with self.assertRaisesRegex(RuntimeError, "registration failed"):
+                worker.register_kv_caches({"layer.0": (cache, cache)})
+            start.assert_not_called()
 
     def test_register_nope_cache_skips_empty_rope_view(self):
         # A NoPE RoPE view is empty but retains its parent's backing storage.
@@ -5669,11 +5763,18 @@ class TestLazyInitGate(unittest.TestCase):
         role="kv_producer",
         a5=False,
         version="25.5.1",
+        kv_cache_config=None,
     ) -> MagicMock:
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
 
         worker = KVPoolWorker.__new__(KVPoolWorker)
         worker.backend = "mooncake"
+        worker.backend_name = worker.backend
+        worker.kv_cache_config = (
+            kv_cache_config
+            if kv_cache_config is not None
+            else KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[])
+        )
         worker.kv_role = role
         worker.use_compress = use_compress
         worker.use_sparse = use_sparse
@@ -5698,6 +5799,13 @@ class TestLazyInitGate(unittest.TestCase):
         else:
             driver.assert_called_once()
         return backend_cls
+
+    def test_hisparse_reuses_standard_mooncake_backend_arguments(self):
+        plain = self._run_init_backend(False, True, "fp8", a5=True)
+        self.assertNotIn("use_hisparse", plain.call_args.kwargs)
+        cache = SimpleNamespace(kv_cache_groups=[SimpleNamespace(role="hisparse_source")])
+        mixed = self._run_init_backend(False, True, "fp8", a5=True, kv_cache_config=cache)
+        self.assertEqual(mixed.call_args.kwargs, plain.call_args.kwargs)
 
     def test_old_hdk_rejects_decode_pool_even_for_dense_models(self):
         for version in ("26.0.rc2", "26.0.9", "26.1.rc1"):

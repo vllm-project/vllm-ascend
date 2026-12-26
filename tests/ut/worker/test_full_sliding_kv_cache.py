@@ -175,8 +175,10 @@ def test_memory_budget_sources_preserve_physical_capacity(monkeypatch, budget_so
         non_torch_increase=1,
         torch_peak_increase=1,
         weights_memory=1,
-        before_profile=SimpleNamespace(torch_peak=0),
-        after_profile=SimpleNamespace(free_memory=available),
+        total_consumed=2,
+        non_kv_cache_memory=3,
+        before_profile=SimpleNamespace(torch_peak=1),
+        after_profile=SimpleNamespace(free_memory=2 * available - 2, torch_allocated=1),
     )
 
     def apply_startup_plan(target):
@@ -188,7 +190,7 @@ def test_memory_budget_sources_preserve_physical_capacity(monkeypatch, budget_so
     monkeypatch.setattr(worker_module, "memory_profiling", memory_profiling)
     monkeypatch.setattr(worker_module, "set_current_vllm_config", lambda _: nullcontext())
     monkeypatch.setattr("vllm.envs.VLLM_RANDOMIZE_DP_DUMMY_INPUTS", False)
-    monkeypatch.setattr(worker_module.torch.npu, "memory_stats", lambda _: {"allocated_bytes.all.peak": 1})
+    monkeypatch.setattr(worker_module.torch.npu, "memory_stats", lambda _: {"allocated_bytes.all.peak": 2})
     monkeypatch.setattr(worker_module, "get_kv_cache_groups", lambda *_: cache.kv_cache_groups)
 
     result = worker.determine_available_memory()
@@ -223,7 +225,6 @@ def test_v2_shares_storage_and_keeps_distinct_blocks_isolated(monkeypatch, dtype
     kernel_sizes = [kernel_block_size] * len(groups)
     allocate = Mock(side_effect=lambda size: torch.zeros(size, dtype=torch.int8))
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
-    monkeypatch.setattr(attn_utils.KVPPConfig, "from_vllm_config", lambda _: SimpleNamespace(size=1))
     monkeypatch.setattr(attn_utils, "enable_sfa", lambda _: False)
     monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", lambda size, *_: allocate(size))
     raw = attn_utils._allocate_kv_cache(cache, {}, torch.device("cpu"))
