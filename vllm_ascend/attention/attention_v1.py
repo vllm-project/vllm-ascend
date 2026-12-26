@@ -104,7 +104,7 @@ class AscendAttentionBackend(KVCacheViewMixin, AttentionBackend):
             return None
         if not is_dense_kv_spec(spec):
             return None
-        if getattr(spec, "sliding_window", None) is None and not getattr(spec, "contiguous_cache_components", False):
+        if not getattr(spec, "contiguous_cache_components", False):
             return "page"
         if layout not in (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC):
             return None

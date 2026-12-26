@@ -30,14 +30,9 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
-from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
+from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config, make_sliding_group
 from tests.ut.distributed.kv_transfer.kv_connector_utils import create_model_runner_output, create_vllm_config
-from vllm_ascend.attention.kv_cache_compat import (
-    KVCacheGroupSpec,
-    LegacyMambaSpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
-)
+from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec, LegacyMambaSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
     record_attention_load_kv,
@@ -183,11 +178,14 @@ def test_raw_tokens_hybrid_roundtrip(memory_store, recurrent_type, wrapped):
             mamba_cache_mode="align",
         )
         if recurrent_type is not None
-        else SlidingWindowSpec(block_size=32, num_kv_heads=1, head_size=8, dtype=torch.float32, sliding_window=32)
+        else AttentionSpec(block_size=32, num_kv_heads=1, head_size=8, dtype=torch.float32)
     )
+    recurrent_names = ["model.layers.1.attn", "model.layers.3.attn"]
     groups = [
         KVCacheGroupSpec(["model.layers.0.attn", "model.layers.2.attn"], full),
-        KVCacheGroupSpec(["model.layers.1.attn", "model.layers.3.attn"], recurrent),
+        KVCacheGroupSpec(recurrent_names, recurrent)
+        if recurrent_type is not None
+        else make_sliding_group(recurrent_names, recurrent, window=32),
     ]
     plan = KVCacheConfig(
         num_blocks=128, kv_cache_tensors=[], kv_cache_groups=groups, prefix_cache_retention_interval=None
@@ -206,6 +204,8 @@ def test_raw_tokens_hybrid_roundtrip(memory_store, recurrent_type, wrapped):
                 if wrapped
                 else group.kv_cache_spec,
             )
+            if isinstance(group, KVCacheGroupSpec)
+            else group
             for group in groups
         ],
         prefix_cache_retention_interval=None,

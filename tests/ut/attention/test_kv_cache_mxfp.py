@@ -18,7 +18,6 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     mxfp_packet_size_bytes,
     mxfp_paged_cache_views,
 )
-from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec
 
 
 def _spec(ratio=1, heads=1, v_dim=256, padding=0):
@@ -82,13 +81,13 @@ def test_page_views_partition_payload_and_preserve_padding(ratio, heads, v_dim, 
 
 
 def test_spec_keeps_real_head_dimensions_and_metadata():
-    original = FullAttentionSpec(
-        block_size=512, num_kv_heads=1, head_size=256, head_size_v=128, dtype=torch.float16, non_causal=True
+    original = AttentionSpec(
+        block_size=512, num_kv_heads=1, head_size=256, head_size_v=128, dtype=torch.float16, dcp_sharded=False
     )
     spec = mxfp_cache_spec(original)
-    assert type(spec) is FullAttentionSpec
+    assert type(spec) is AttentionSpec
     assert (spec.head_size, spec.head_size_v) == (256, 128)
-    assert spec.non_causal is True
+    assert spec.dcp_sharded is False
     assert spec.state_content_bytes == 396
     assert spec.page_size_bytes == 512 * 396
     assert original.state_content_bytes is None

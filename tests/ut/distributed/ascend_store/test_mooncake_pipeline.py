@@ -14,18 +14,14 @@ import numpy as np
 from numpy.typing import NDArray
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
-from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
+from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config, make_sliding_group
 
 # isort: split
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 from tests.ut.distributed.ascend_store.test_mooncake_hybrid import MemoryRangeStore, cpu_cache
 from tests.ut.distributed.ascend_store.test_pool_worker import make_worker
-from vllm_ascend.attention.kv_cache_compat import (
-    KVCacheGroupSpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
-)
+from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import create_kv_pool_scheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_layerwise as protocol
@@ -75,16 +71,19 @@ class TestMooncakePipeline(unittest.TestCase):
                     + (["model.layers.6.c4_indexer"] if stage else []),
                     AttentionSpec(block_size=32, num_kv_heads=1, head_size=1, dtype="uint8"),
                 ),
-                KVCacheGroupSpec(
+                make_sliding_group(
                     [f"model.layers.{layer}.state" for layer in layers if layer in (0, 2, 3, 6, 7)],
-                    SlidingWindowSpec(block_size=16, sliding_window=16, num_kv_heads=1, head_size=1, dtype="uint8"),
+                    AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8"),
+                    window=16,
                 ),
             ]
         if empty_tail:
             # The final layer owns only unreachable SWA state in this step.
             groups[0].layer_names = ["model.layers.3.kv", "model.layers.5.kv"]
             groups[1].layer_names = ["model.layers.4.c4", "model.layers.5.c4"]
-            groups[2].layer_names = ["model.layers.6.state"]
+            groups[2] = make_sliding_group(
+                ["model.layers.6.state"], next(iter(groups[2].kv_cache_specs.values())), window=16
+            )
         config = SimpleNamespace(num_blocks=10, kv_cache_groups=groups)
         with patch.object(BaseKVPoolWorker, "_build_cache_coordinator", return_value=None):
             worker = make_worker(
@@ -433,6 +432,8 @@ class TestMooncakePipeline(unittest.TestCase):
                 KVCacheGroupSpec(
                     g.layer_names, UniformTypeKVCacheSpecs.from_specs({name: g.kv_cache_spec for name in g.layer_names})
                 )
+                if isinstance(g, KVCacheGroupSpec)
+                else g
                 for g in groups
             ]
         )

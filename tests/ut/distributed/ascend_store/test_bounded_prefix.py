@@ -11,11 +11,7 @@ from unittest.mock import MagicMock
 import torch
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 
-from vllm_ascend.attention.kv_cache_compat import (
-    KVCacheGroupSpec,
-    LegacyMambaSpec,
-    SlidingWindowSpec,
-)
+from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec, LegacyMambaSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import lookup_key
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVCacheStoreSendingThread
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
@@ -28,14 +24,14 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import SharedPoolLayout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database import ChunkedTokenDatabase
 
-from .cache_config_helpers import make_resolved_cache_config
+from .cache_config_helpers import make_resolved_cache_config, make_sliding_group
 from .test_pool_scheduler import get_backend_class, make_config
 from .test_shared_io import MemoryBackend
 from .test_shared_layout import copy_modes, get_conv_state_layout, state
 from .test_shared_transfer import step, transfer
 
 
-def _scheduler(monkeypatch, state_spec, *, shared=False):
+def _scheduler(monkeypatch, state_group, *, shared=False):
     backend = "memcache" if shared else "mooncake"
     extra = {"backend": backend, "store_tp_size": 2} if shared else {"backend": backend}
     config = make_config(extra_config=extra)
@@ -44,7 +40,7 @@ def _scheduler(monkeypatch, state_spec, *, shared=False):
     config.num_hash_lookahead_tokens = 0
     config.cache_config.prefix_cache_retention_interval = 0
     att = AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
-    groups = [KVCacheGroupSpec(["attention"], att), KVCacheGroupSpec(["state"], state_spec)]
+    groups = [KVCacheGroupSpec(["attention"], att), state_group]
     cache = KVCacheConfig(num_blocks=16, kv_cache_tensors=[], kv_cache_groups=groups)
     monkeypatch.setattr(get_backend_class(backend), "create_scheduler_client", MagicMock())
     if shared:
@@ -101,8 +97,8 @@ def _first_prefill(scheduler, request, hit, chunk, ids):
 
 
 def test_recomputed_swa_tail_is_published_without_rewriting_attention(monkeypatch):
-    swa = SlidingWindowSpec(block_size=16, sliding_window=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
-    scheduler = _scheduler(monkeypatch, swa)
+    swa = AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    scheduler = _scheduler(monkeypatch, make_sliding_group(["state"], swa, window=16))
     db = ChunkedTokenDatabase([KeyMetadata("model", 0, 0, 0)] * 2, [16, 16], None, 16)
     buffers = torch.zeros((2, 128), dtype=torch.uint8)
     db.set_group_buffers({i: [row.data_ptr()] for i, row in enumerate(buffers)}, {0: [16], 1: [16]})
@@ -150,7 +146,7 @@ def test_shared_stateful_restore_uses_the_scheduled_checkpoint(monkeypatch):
     scheduler_spec = LegacyMambaSpec(
         block_size=16, shapes=spec.shapes, dtypes=spec.dtypes, mamba_type=spec.mamba_type, mamba_cache_mode="align"
     )
-    scheduler = _scheduler(monkeypatch, scheduler_spec, shared=True)
+    scheduler = _scheduler(monkeypatch, KVCacheGroupSpec(["state"], scheduler_spec), shared=True)
     backend = MemoryBackend()
     pool, _ = transfer(backend, 1, 0, False, False, kv_role="kv_consumer")
     try:

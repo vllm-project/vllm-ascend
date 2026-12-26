@@ -9,11 +9,7 @@ import torch
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, KVCacheSpec, KVCacheTensor, MambaSpec, ManagerConfig
 
-from vllm_ascend.attention.kv_cache_compat import (
-    CircularBufferSpec,
-    LegacyMambaSpec,
-    SlidingWindowSpec,
-)
+from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec, LegacyMambaSpec
 from vllm_ascend.attention.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendSFAIndexerCacheSpec,
@@ -64,17 +60,6 @@ def make_full_spec(block_size: int = 16, num_kv_heads: int = 1) -> AttentionSpec
         head_size=8,
         head_size_v=8,
         dtype=torch.float16,
-    )
-
-
-def make_sliding_spec(block_size: int = 16) -> SlidingWindowSpec:
-    return SlidingWindowSpec(
-        block_size=block_size,
-        num_kv_heads=1,
-        head_size=8,
-        dtype=torch.float16,
-        sliding_window=64,
-        dcp_sharded=False,
     )
 
 

@@ -9,15 +9,11 @@ import pytest
 import torch
 from vllm.config import KVTransferConfig
 from vllm.v1 import kv_cache_interface as kvi
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from tests.ut.kvpp_utils import cache_block_bytes, make_layer_cache_configs, project_cache_groups
-from vllm_ascend.attention.kv_cache_compat import (
-    FullAttentionSpec,
-    LegacyMambaSpec,
-    SlidingWindowSpec,
-    bridge_attention_layout,
-)
+from vllm_ascend.attention.kv_cache_compat import LegacyMambaSpec
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.models import kv_cache_config_builder
 from vllm_ascend.models.kimi_k3.paired_sfa_cache import (
@@ -152,7 +148,7 @@ def test_gqa_dspark_keeps_native_pages_and_independent_window_groups():
             sliding_window=2048, num_speculative_tokens=3, num_lookahead_tokens=lookahead
         )
         layer = kvi.KVCacheLayerConfig(manager, layout, is_draft=True)
-        inputs[name] = replace(layer, spec=bridge_attention_layout(layer))
+        inputs[name] = layer
 
     builder = AscendKVCacheConfigBuilder()
     groups = builder.get_kv_cache_groups(config, inputs)
@@ -213,19 +209,22 @@ def test_dense_draft_retains_sharding_coverage_and_separate_storage(dcp_size, dc
     specs = make_specs()
     target_groups = paired_sfa_cache_groups(config, specs)
     name = "model.layers.93.attn"
-    draft = FullAttentionSpec(
+    draft = kvi.AttentionSpec(
         block_size=1536,
         num_kv_heads=2,
         head_size=64,
         dtype=torch.bfloat16,
-        is_draft=True,
         dcp_sharded=dcp_sharded,
     )
-    groups = paired_sfa_cache_groups(config, {**specs, name: draft})
+    inputs = {**specs, name: draft}
+    layers = make_layer_cache_configs(inputs, draft_names=[name])
+    groups = paired_sfa_cache_groups(config, inputs, layer_configs=layers)
     draft_group = next(group for group in groups if name in group.layer_names)
     assert draft_group.dcp_sharded == dcp_sharded
-    assert not draft_group.kv_cache_specs[name].non_causal_multi_token_decode
-    assert draft_group.max_num_blocks_per_req(config, 32768) == draft.max_num_blocks_per_req(config, 32768)
+    assert layers[name].is_draft
+    assert draft_group.kv_cache_specs[name] is draft
+    original = kvi.KVCacheGroup.from_layers({name: layers[name]})
+    assert draft_group.max_num_blocks_per_req(config, 32768) == original.max_num_blocks_per_req(config, 32768)
     assert (draft_group is groups[0]) == dcp_sharded
     assert groups[1:4] == target_groups[1:]
     assert cache_block_bytes(config, groups) == cache_block_bytes(config, target_groups) + draft.page_size_bytes
@@ -460,56 +459,45 @@ def _window_case(target_block=12288, *, dcp=1, **overrides):
         else replace(spec, block_size=target_block)
         for name, spec in make_specs().items()
     }
-    draft = SlidingWindowSpec(
-        **(
-            dict(
-                block_size=128,
-                num_kv_heads=16,
-                head_size=64,
-                dtype=torch.bfloat16,
-                sliding_window=2048,
-                extra_retained_tokens=3,
-                dcp_sharded=False,
-                is_draft=True,
-            )
-            | overrides
-        )
-    )
+    layout = dict(block_size=128, num_kv_heads=16, head_size=64, dtype=torch.bfloat16, dcp_sharded=False)
+    draft = kvi.AttentionSpec(**(layout | overrides))
     return config, target, draft
 
 
-def _window_groups(config, specs, *, native=False):
-    layer_configs = make_layer_cache_configs(specs) if native else None
-    if layer_configs is not None:
-        specs = {name: bridge_attention_layout(layer) for name, layer in layer_configs.items()}
-    return paired_sfa_cache_groups(config, specs, layer_configs=layer_configs), layer_configs
+def _window_groups(config, target, drafts, *, policy=None):
+    layers = make_layer_cache_configs(target)
+    manager = SlidingWindowManager.config(sliding_window=2048, extra_retained_tokens=3)
+    for name, spec in drafts.items():
+        layers[name] = kvi.KVCacheLayerConfig((policy or {}).get(name, manager), spec, is_draft=True)
+    return paired_sfa_cache_groups(config, target | drafts, layer_configs=layers), layers
 
 
 @pytest.mark.parametrize(
-    "target_block,overrides,expected_block",
+    "target_block,overrides",
     [
-        (1536, {}, 128),
-        (3072, {"dcp_sharded": True}, 384),
-        (12288, {}, 1536),
-        (12288, {"dtype": torch.float32, "dcp_sharded": True}, 768),
-        (12288, {"page_size_padded": 12288 * 656}, 1536),
-        (1536, {"num_kv_heads": 64}, 128),
-        (1536, {"block_size": 2048, "num_kv_heads": 1}, 2048),
+        (1536, {}),
+        (3072, {"dcp_sharded": True}),
+        (12288, {"block_size": 1536}),
+        (12288, {"dtype": torch.float32, "dcp_sharded": True}),
+        (12288, {"page_size_padded": 12288 * 656}),
+        (1536, {"num_kv_heads": 64}),
+        (1536, {"block_size": 2048, "num_kv_heads": 1}),
     ],
 )
-def test_window_page_sizing_preserves_ownership_and_policy(target_block, overrides, expected_block):
+def test_window_page_sizing_preserves_ownership_and_policy(target_block, overrides):
     config, target, original = _window_case(target_block, **overrides)
     before = replace(original)
     name = "model.layers.93.attn"
-    groups = paired_sfa_cache_groups(config, target | {name: original})
+    groups, layers = _window_groups(config, target, {name: original})
     assert groups[:-1] == paired_sfa_cache_groups(config, target)
     assert groups[-1].layer_names == [name]
-    assert groups[-1].kv_cache_specs[name] == replace(original, block_size=expected_block, page_size_padded=None)
+    assert groups[-1].kv_cache_specs[name] == replace(original, page_size_padded=None)
+    assert groups[-1].manager_config == layers[name].manager_config
     assert original == before
 
 
-@pytest.mark.parametrize("native,expected_blocks", [(False, [1536, 128]), (True, [128, 128])])
-def test_window_transfer_peers_keep_local_manager_blocks(native, expected_blocks):
+@pytest.mark.parametrize("expected_blocks", [[1536, 128], [128, 128]])
+def test_window_transfer_peers_keep_local_manager_blocks(expected_blocks):
     transfer = SimpleNamespace(
         kv_connector="MultiConnector",
         kv_connector_extra_config={
@@ -517,27 +505,26 @@ def test_window_transfer_peers_keep_local_manager_blocks(native, expected_blocks
         },
     )
     blocks = []
-    for target_block, dcp in [(12288, 8), (1536, 1)]:
-        config, target, draft = _window_case(target_block, dcp=dcp)
+    for (target_block, dcp), block in zip([(12288, 8), (1536, 1)], expected_blocks, strict=True):
+        config, target, draft = _window_case(target_block, dcp=dcp, block_size=block)
         config.kv_transfer_config = transfer
-        groups, _ = _window_groups(config, target | {"model.layers.93.attn": draft}, native=native)
+        groups, _ = _window_groups(config, target, {"model.layers.93.attn": draft})
         assert groups[-1].layer_names == ["model.layers.93.attn"]
         blocks.append(groups[-1].block_size)
     assert blocks == expected_blocks
 
 
-def test_window_layers_use_dense_regions_in_one_shared_pool():
-    config, target, original = _window_case(dcp=8)
+@pytest.mark.parametrize("block,expected_blocks", [(128, 19), (1536, 3)])
+def test_window_layers_use_dense_regions_in_one_shared_pool(block, expected_blocks):
+    config, target, original = _window_case(dcp=8, block_size=block)
     draft = {f"model.layers.{layer}.attn": original for layer in range(93, 98)}
     target_groups = paired_sfa_cache_groups(config, target)
-    groups = paired_sfa_cache_groups(config, target | draft)
+    groups, _ = _window_groups(config, target, draft)
     assert groups[:-1] == target_groups
     assert groups[-1].layer_names == list(draft)
     resized = groups[-1].kv_cache_specs
-    assert resized == {name: replace(original, block_size=1536) for name in draft}
-    assert original.max_memory_usage_bytes(config) // original.page_size_bytes == 19
-    aligned = resized[next(iter(draft))]
-    assert aligned.max_memory_usage_bytes(config) // aligned.page_size_bytes == 3
+    assert resized == draft
+    assert groups[-1].max_allocated_blocks_per_request(config) == expected_blocks
     assert cache_block_bytes(config, groups) == cache_block_bytes(config, target_groups) + sum(
         spec.page_size_bytes for spec in resized.values()
     )
@@ -561,13 +548,18 @@ def test_pp_prefill_gqa_preserves_other_roles_and_explicit_pool_sizes(role, over
     config.parallel_config.pipeline_parallel_size = 4
     config.kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role=role)
     config.cache_config.num_gpu_blocks_override = override
-    groups = paired_sfa_cache_groups(config, target | {"model.layers.93.attn": draft})
+    groups, _ = _window_groups(config, target, {"model.layers.93.attn": draft})
     assert groups[-1].block_size == draft.block_size
 
 
-@pytest.mark.parametrize("override", [None, 169])
-def test_mooncake_gqa_pool_capacity_for_128k_requests(record_property, override):
-    config, target, draft = _window_case()
+@pytest.mark.parametrize(
+    "block_size,override,expected_pool,expected_request",
+    [(1536, None, 151, 17), (128, None, 169, 33), (128, 169, 169, 33)],
+)
+def test_mooncake_gqa_pool_capacity_for_128k_requests(
+    record_property, block_size, override, expected_pool, expected_request
+):
+    config, target, draft = _window_case(block_size=block_size)
     config.cache_config.num_gpu_blocks_override = override
     config.model_config.max_model_len = 131072 + 1024
     config.cache_config.mamba_cache_mode = "none"
@@ -579,17 +571,18 @@ def test_mooncake_gqa_pool_capacity_for_128k_requests(record_property, override)
     }
     config.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2")
     drafts = {f"model.layers.{layer}.attn": draft for layer in range(93, 98)}
-    groups = paired_sfa_cache_groups(config, target | drafts)
+    groups, _ = _window_groups(config, target, drafts)
     budget = int(37.2 * (1 << 30))
     pool_blocks = budget // cache_block_bytes(config, groups)
     request_blocks = sum(group.max_allocated_blocks_per_request(config) for group in groups)
     record_property("pool_blocks", pool_blocks)
     record_property("blocks_per_128k_request", request_blocks)
     record_property("draft_manager_block_size", groups[-1].block_size)
-    if override is None:
+    assert groups[-1].block_size == block_size
+    assert (pool_blocks, request_blocks) == (expected_pool, expected_request)
+    if block_size == 1536:
         assert pool_blocks >= 8 * request_blocks
-    else:
-        assert groups[-1].block_size == draft.block_size == 128
+    if override is not None:
         plan = paired_sfa_cache_config(config, groups, num_blocks=override)
         assert max(t.size for t in plan.kv_cache_tensors) <= budget
 
@@ -598,31 +591,25 @@ def test_mooncake_gqa_pool_capacity_for_128k_requests(record_property, override)
 def test_window_api_page_policy(dcp, sharded, block_size):
     config, target, original = _window_case(1536, dcp=dcp, block_size=block_size, num_kv_heads=2, dcp_sharded=sharded)
     name = "draft_model.layers.0.attn"
-    groups, layer_configs = _window_groups(config, target | {name: original}, native=True)
+    groups, layer_configs = _window_groups(config, target, {name: original})
     actual = groups[-1].kv_cache_specs[name]
     assert groups[-1].layer_names == [name]
-    assert actual == (original if layer_configs is not None else replace(original, block_size=1536))
-    assert actual.is_draft
-    if layer_configs is not None:
-        assert layer_configs[name].spec is original
+    assert actual == original
+    assert layer_configs[name].is_draft
+    assert layer_configs[name].spec is original
 
 
-@pytest.mark.parametrize(
-    "policy,expected_block",
-    [
-        ({"num_kv_heads": 8}, 3072),
-        ({"sliding_window": 4096}, 1536),
-        ({"extra_retained_tokens": 7}, 1536),
-        ({"bounded_replay": True}, 1536),
-    ],
-)
-def test_window_policies_keep_separate_block_tables(policy, expected_block):
-    config, target, original = _window_case()
-    draft = {"model.layers.93.attn": original, "model.layers.94.attn": replace(original, **policy)}
-    groups = paired_sfa_cache_groups(config, target | draft)[4:]
+@pytest.mark.parametrize("policy", [{"sliding_window": 4096}, {"extra_retained_tokens": 7}, {"bounded_replay": True}])
+def test_window_policies_keep_separate_block_tables(policy):
+    config, target, original = _window_case(block_size=1536)
+    draft = {"model.layers.93.attn": original, "model.layers.94.attn": original}
+    params = {"sliding_window": 2048, "extra_retained_tokens": 3} | policy
+    groups, layer_configs = _window_groups(
+        config, target, draft, policy={"model.layers.94.attn": SlidingWindowManager.config(**params)}
+    )
+    groups = groups[4:]
     assert [group.layer_names for group in groups] == [[name] for name in draft]
-    assert [group.block_size for group in groups] == [1536, expected_block]
-    layer_configs = make_layer_cache_configs(draft)
+    assert [group.block_size for group in groups] == [1536, 1536]
     for group in groups:
         native = kvi.KVCacheGroup.from_layers(
             {name: replace(layer_configs[name], spec=spec) for name, spec in group.kv_cache_specs.items()}
@@ -645,10 +632,10 @@ def test_window_and_full_history_drafts_follow_their_own_ownership(dcp_sharded):
         dcp_sharded=dcp_sharded,
     )
     target_groups = paired_sfa_cache_groups(config, target)
-    groups = paired_sfa_cache_groups(config, target | {full_name: full, window_name: window})
+    groups, _ = _window_groups(config, target | {full_name: full}, {window_name: window})
     window_group = next(group for group in groups if window_name in group.layer_names)
     assert window_group.layer_names == [window_name]
-    assert window_group.block_size == 1536
+    assert window_group.block_size == window.block_size
     full_group = next(group for group in groups if full_name in group.layer_names)
     assert full_group.kv_cache_specs[full_name] is full
     assert full_group.kv_cache_specs[full_name].non_causal_multi_token_decode
@@ -679,6 +666,10 @@ def test_only_shared_drafts_require_matching_block_table_coverage(monkeypatch, d
     )
     specs = target | {name: draft}
     layer_configs = make_layer_cache_configs(specs)
+    if draft_kind == "window":
+        layer_configs[name] = replace(
+            SlidingWindowManager.layer_config(window, sliding_window=2048, extra_retained_tokens=3), is_draft=True
+        )
 
     def width(group, *args):
         return 999 if any("indexer" in key for key in group.layer_names) else 12

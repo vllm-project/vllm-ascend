@@ -23,7 +23,6 @@ from .helpers import (
     make_mamba_spec,
     make_request,
     make_sfa_indexer_spec,
-    make_sliding_spec,
 )
 
 
@@ -61,8 +60,9 @@ def test_base_scheduler_initializes_parallel_layout_and_control_port(
     sliding_window: bool,
 ) -> None:
     config = make_scheduler_config()
-    spec = make_sliding_spec() if sliding_window else make_full_spec()
-    group = KVCacheGroupSpec(layer_names=["layer.0"], kv_cache_spec=spec)
+    spec = make_attention_spec() if sliding_window else make_full_spec()
+    policy = SlidingWindowManager.config(sliding_window=64) if sliding_window else FullAttentionManager.config()
+    group = make_group(spec, policy)
     kv_cache_config = SimpleNamespace(kv_cache_groups=[group])
     ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
     init_ascend_config = MagicMock()

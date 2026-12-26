@@ -8,16 +8,14 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.config import AttentionConfig
-from vllm.v1.kv_cache_interface import KVCacheTensor, MambaSpec, MLAAttentionSpec
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheTensor, MambaSpec, MLAAttentionSpec
 from vllm.v1.worker.utils import AttentionGroup
 
 from tests.kv_cache_utils import create_kv_cache_runtime_views, get_kv_cache_layer_configs
 from tests.ut.kvpp_utils import cache_block_bytes, make_layer_cache_configs, project_cache_groups
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, AscendIndexerKPoolTailBackend
-from vllm_ascend.attention.kv_cache_compat import (
-    LegacyMambaSpec,
-    SlidingWindowSpec,
-)
+from vllm_ascend.attention.kv_cache_compat import LegacyMambaSpec
 from vllm_ascend.attention.kv_cache_interface import AscendIndexerKPoolTailSpec, AscendMLAAttentionSpec
 from vllm_ascend.models.glm5next.cache_config import (
     _get_glm5_next_cache_layout,
@@ -348,15 +346,17 @@ def test_sliding_window_draft_caches_use_independent_physical_tensors():
     for layer_idx in range(10, 14):
         name = f"model.layers.{layer_idx}.self_attn.attn"
         draft_names.append(name)
-        specs[name] = SlidingWindowSpec(
+        specs[name] = AttentionSpec(
             block_size=16,
             num_kv_heads=1,
             head_size=8,
             dtype=torch.bfloat16,
-            sliding_window=16,
         )
 
-    groups = get_glm5_next_kv_cache_groups(config, make_layer_cache_configs(specs))
+    layers = make_layer_cache_configs(specs)
+    for name in draft_names:
+        layers[name] = SlidingWindowManager.layer_config(specs[name], sliding_window=16)
+    groups = get_glm5_next_kv_cache_groups(config, layers)
     layout = _get_glm5_next_cache_layout(groups)
     assert layout is not None
     assert layout.draft_groups
@@ -414,19 +414,22 @@ def test_worker_and_planner_preserve_glm5_next_native_pages(monkeypatch, method,
     elif method == "dflash":
         config.parallel_config.prefill_context_parallel_size = 8
         # This draft page exceeds the target MLA page, verifying the collector does not pre-align pages.
-        draft_specs["draft.layers.4.attn"] = SlidingWindowSpec(
+        draft_specs["draft.layers.4.attn"] = AttentionSpec(
             block_size=128,
             num_kv_heads=16,
             head_size=128,
             dtype=torch.bfloat16,
-            sliding_window=2048,
         )
 
+    configs = make_layer_cache_configs(specs | draft_specs)
+    if method == "dflash":
+        name = "draft.layers.4.attn"
+        configs[name] = SlidingWindowManager.layer_config(draft_specs[name], sliding_window=2048)
     # The layer fixtures already publish the backend's cache geometry.
     layers = {
         name: SimpleNamespace(
             get_kv_cache_spec=lambda _config, spec=spec: spec,
-            get_kv_cache_config=lambda _config, spec=spec: make_layer_cache_configs({"layer": spec})["layer"],
+            get_kv_cache_config=lambda _config, name=name: configs[name],
             get_attn_backend=lambda: None,
             is_draft_layer=name in draft_specs,
         )
