@@ -92,6 +92,64 @@ def _make_int8_block_view(
     )
 
 
+def _coalesce_interleaved_split_cache(
+    parts: Sequence[torch.Tensor],
+    part_block_bytes: Sequence[int],
+    num_blocks: int,
+    unpadded_page_size_bytes: int,
+) -> torch.Tensor | None:
+    """Coalesce kernel-interleaved K/V views into one contiguous page view.
+
+    Hybrid attention caches can expose K and V as separate strided views that
+    alternate inside each physical page (K0, V0, K1, V1, ...). When the
+    components share one storage and tile every kernel slot without gaps, the
+    whole manager page is contiguous and can be offloaded as a single byte view.
+    """
+    if not parts or len(parts) != len(part_block_bytes):
+        return None
+    if num_blocks <= 0:
+        return None
+    if any(part.ndim < 1 for part in parts):
+        return None
+    first = parts[0]
+    storage_ptr = first.untyped_storage().data_ptr()
+    if any(part.device != first.device or part.untyped_storage().data_ptr() != storage_ptr for part in parts):
+        return None
+    slot_bytes = sum(part_block_bytes)
+    if slot_bytes <= 0 or unpadded_page_size_bytes % slot_bytes:
+        return None
+    kernel_blocks_per_page = unpadded_page_size_bytes // slot_bytes
+    if kernel_blocks_per_page < 1:
+        return None
+    for part in parts:
+        if part.stride(0) * part.element_size() != slot_bytes:
+            return None
+        if part.shape[0] < num_blocks * kernel_blocks_per_page:
+            return None
+        if not part[0].is_contiguous():
+            return None
+    base_ptr = min(part.data_ptr() for part in parts)
+    ranges = sorted((part.data_ptr() - base_ptr, part_bytes) for part, part_bytes in zip(parts, part_block_bytes))
+    cursor = 0
+    for offset, size in ranges:
+        if offset != cursor:
+            return None
+        cursor += size
+    if cursor != slot_bytes:
+        return None
+    storage = first.untyped_storage()
+    byte_offset = base_ptr - storage.data_ptr()
+    if byte_offset + num_blocks * unpadded_page_size_bytes > storage.nbytes():
+        return None
+    raw = torch.empty(0, dtype=torch.int8, device=first.device).set_(storage)
+    return torch.as_strided(
+        raw,
+        (num_blocks, unpadded_page_size_bytes),
+        (unpadded_page_size_bytes, 1),
+        byte_offset,
+    )
+
+
 def _canonicalize_split_cache(
     cache_parts: Sequence[torch.Tensor],
     num_blocks: int,
@@ -105,6 +163,10 @@ def _canonicalize_split_cache(
     part_block_bytes = tuple(math.prod(part.shape[1:]) * part.element_size() for part in parts)
     if any(size <= 0 for size in part_block_bytes):
         raise ValueError("Ascend KV cache components must be non-empty")
+
+    interleaved = _coalesce_interleaved_split_cache(parts, part_block_bytes, num_blocks, unpadded_page_size_bytes)
+    if interleaved is not None:
+        return ((interleaved, unpadded_page_size_bytes),)
 
     # Some backends expose component views and an overlapping full-page view.
     # Use the full view only if it really contains every component's first

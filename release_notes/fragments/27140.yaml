@@ -1,0 +1,7 @@
+pr: 27140
+entries:
+  - category: bugfix
+    text: Native CPU KV cache offloading no longer fails at startup with
+      "Cannot coalesce a non-contiguous Ascend KV cache layout" on hybrid
+      attention models whose K/V cache components are interleaved at
+      kernel-block granularity without per-slot padding or gaps.
