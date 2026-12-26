@@ -148,6 +148,7 @@ class TestH2DCompletionOwnership(unittest.TestCase):
         self.assertEqual(obj.freed, [obj.block_map])
         self.assertEqual(obj.remote_local_block_map, {})
         self.assertEqual(obj._h2d_remote_request_ids, {})
+        self.assertEqual(obj.proc_not_transfer_request, {})
         self.assertEqual(obj.request_queue.task_done.call_count, len(items))
         self.assertEqual(obj.invalid_block_ids, {7} if failure else set())
 
