@@ -212,7 +212,7 @@ def test_hixl_reads_registered_remote_expert(monkeypatch):
 
     assert engine.local_engine == "192.0.2.1:12345"
     assert engine.options == {"BufferPool": "0:0"}
-    assert engine.connected == [("192.0.2.2:12346", 300_000)]
+    assert engine.connected == [("192.0.2.2:12346", eplb_communicator._TRANSFER_TIMEOUT_SECONDS * 1000)]
     assert len(engine.registered) == 1
     assert (engine.registered[0].addr, engine.registered[0].len) == (0, 2_097_152)
     assert len(engine.transfers) == 1
@@ -657,7 +657,7 @@ def test_main_and_draft_share_registration_but_keep_transfer_metadata(monkeypatc
     assert len(engine.registered) == 1
     assert (engine.registered[0].addr, engine.registered[0].len) == (0, 2_097_152)
     assert len(session._storage_refs) == 6
-    assert engine.connected == [("192.0.2.2:12346", 300_000)]
+    assert engine.connected == [("192.0.2.2:12346", eplb_communicator._TRANSFER_TIMEOUT_SECONDS * 1000)]
 
     for model, layer, destination in (("draft", 0, 2100), ("main", 1, 2000), ("draft", 0, 2100)):
         communicator = models[model]
