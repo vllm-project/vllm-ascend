@@ -6,7 +6,8 @@
 - 计算公式：
     - SD 卷积：`state[dst, :W-bias, ...] = state[src, bias:, ...]`。
     - DS 卷积：`state[dst, row, :W-bias] = state[src, row, bias:]`。
-    - Temporal：`state[dst] = state[block_table[src_col+bias]]`。
+    - Temporal（`conv_width == 0`）：`state[dst] = state[block_table[src_col+bias]]`。
+    - Positional（`conv_width < 0`）：`state[dst] = state[block_table[src_col]]`（忽略 `token_bias`）。
 - 算法流程（逐请求、逐状态独立处理）：
   1. 从三维 grid 获取 `batch_idx`、`state_idx` 和 `tile_idx`。
   2. 可选地通过 `idx_mapping_ptr` 获取请求下标，并查询源、目标物理 block。
@@ -34,7 +35,7 @@
 | state_block_strides_ptr | 输入 | 状态 block 字节步长。 | INT64 | 1D |
 | state_elem_sizes_ptr | 输入 | 状态元素字节数。 | INT32 | 1D |
 | state_inner_sizes_ptr | 输入 | temporal block 元素数或卷积 inner size。 | INT64 | 1D |
-| state_conv_widths_ptr | 输入 | 卷积宽度；0 表示 temporal。 | INT32 | 1D |
+| state_conv_widths_ptr | 输入 | 卷积宽度；`0` 表示 temporal，`< 0` 表示 positional。 | INT32 | 1D |
 | state_group_indices_ptr | 输入 | state 到 block-table group 的映射。 | INT32 | 1D |
 | state_dim_row_count_ptr | 输入 | DS 卷积 dim row 数。 | INT32 | 1D |
 | state_dim_row_stride_ptr | 输入 | DS 卷积 dim row 字节步长。 | INT64 | 1D |
