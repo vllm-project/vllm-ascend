@@ -17,6 +17,7 @@
 # mypy: ignore-errors
 
 
+import logging
 import os
 from functools import wraps
 
@@ -132,6 +133,51 @@ def _uses_multimodal_rope(attention: Qwen3NextAttention) -> bool:
     return "qwen3_5" in attention.config.model_type and hasattr(attention.rotary_emb, "mrope_section")
 
 
+# q/k head-norm fast path via the CANN-native npu_rms_norm (RmsNorm)
+# kernel. Measured ~0.06 ms standalone at [8192, heads, 64] bf16 vs ~1.16 /
+# 0.58 ms for the in-graph GemmaRMSNorm lowering on the strided qkv.split
+# views. The CANN call is wrapped in a registered custom op with a fake impl
+# so it stays eager at runtime and is NOT inlined into the AOT/CANN graph
+# (direct inlining fails aclnnRmsNorm validation, err 561002). GemmaRMSNorm
+# math is rms(x) * (1 + w.float()) with the offset applied in fp32; the op
+# therefore takes the raw delta weight, computes w1 = 1.0 + w.float() in
+# fp32 and runs npu_rms_norm on an fp32 view (cast back to x.dtype), so
+# small bf16 deltas (e.g. 2**-8) are not rounded away in (1 + w). Falls
+# back to the original GemmaRMSNorm path when torch_npu / npu_rms_norm is
+# unavailable, and inside the op on any runtime failure.
+_rms_norm_logger = logging.getLogger(__name__)
+_fast_rms_norm = None
+try:
+    import torch_npu
+
+    @torch.library.custom_op("_vllm_ascend::rms_norm_fast", mutates_args=())
+    def _rms_norm_fast(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
+        try:
+            _D = x.shape[-1]
+            _x2 = x.reshape(-1, _D).contiguous()
+            # GemmaRMSNorm applies the learned offset in fp32: w1 = 1.0 + w.float().
+            # Run the norm in fp32 as well so w1 is not rounded back to bf16
+            # (e.g. a bf16 delta of 2**-8 rounds 1 + delta to 1.0 and would
+            # silently drop the offset).
+            _w1 = 1.0 + w.float()
+            _y = torch_npu.npu_rms_norm(_x2.float(), _w1, eps)[0]
+            return _y.to(x.dtype).view(x.shape)
+        except Exception:
+            _rms_norm_logger.debug("rms_norm_fast falling back to torch reference", exc_info=True)
+            _xf = x.float()
+            _var = _xf.pow(2).mean(-1, keepdim=True)
+            return (_xf * torch.rsqrt(_var + eps) * (1.0 + w.float())).to(x.dtype)
+
+    @torch.library.register_fake("_vllm_ascend::rms_norm_fast")
+    def _rms_norm_fast_fake(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
+        return torch.empty_like(x)
+
+    _fast_rms_norm = _rms_norm_fast
+    _rms_norm_logger.info("q/k head-norm fast path (npu_rms_norm) enabled")
+except Exception as _e_rms_norm:
+    _rms_norm_logger.info("q/k head-norm fast path disabled: %r", _e_rms_norm)
+
+
 class AscendQwen3NextAttention(Qwen3NextAttention):
     def forward(
         self, positions: torch.Tensor, hidden_states: torch.Tensor | QuantizedActivation, output: torch.Tensor = None
@@ -172,8 +218,23 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
             else:
                 q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
-            q = self.q_norm(q.view(-1, self.num_heads, self.head_dim)).view(-1, self.num_heads * self.head_dim)
-            k = self.k_norm(k.view(-1, self.num_kv_heads, self.head_dim)).view(-1, self.num_kv_heads * self.head_dim)
+            if _fast_rms_norm is not None:
+                _eps = self.config.rms_norm_eps
+                q = _fast_rms_norm(
+                    q.view(-1, self.num_heads, self.head_dim),
+                    self.q_norm.weight,
+                    _eps,
+                ).view(-1, self.num_heads * self.head_dim)
+                k = _fast_rms_norm(
+                    k.view(-1, self.num_kv_heads, self.head_dim),
+                    self.k_norm.weight,
+                    _eps,
+                ).view(-1, self.num_kv_heads * self.head_dim)
+            else:
+                q = self.q_norm(q.view(-1, self.num_heads, self.head_dim)).view(-1, self.num_heads * self.head_dim)
+                k = self.k_norm(k.view(-1, self.num_kv_heads, self.head_dim)).view(
+                    -1, self.num_kv_heads * self.head_dim
+                )
 
             q, k = self.rotary_emb(positions, q, k)
 
