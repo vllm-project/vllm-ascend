@@ -969,34 +969,33 @@ class TestAscendConfig(TestBase):
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_init_ascend_config_mooncake_c8_kv_cache_role_matrix(self, mock_fix_incompatible_config):
-        """Mooncake C8 KV cache: which connector/role/model combinations pass.
+        """Reject raw Mooncake transfers for GQA with C8, including MultiConnector children."""
 
-        Plain Mooncake V1 (directly or via MultiConnector) with a latent-MLA
-        model is rejected for every role; the layerwise connector and an MHA
-        model are allowed.
-        """
-        multi_connector_consumer = dict(
-            kv_connector="MultiConnector",
-            kv_role="kv_consumer",
-            kv_connector_extra_config={
-                "connectors": [
-                    {
-                        "kv_connector": "MooncakeConnectorV1",
-                        "kv_role": "kv_consumer",
-                    }
-                ]
-            },
-        )
+        def multi_connector_consumer(name):
+            return dict(
+                kv_connector="MultiConnector",
+                kv_role="kv_consumer",
+                kv_connector_extra_config={"connectors": [{"kv_connector": name, "kv_role": "kv_consumer"}]},
+            )
+
         cases = [
             ("mooncake_v1_consumer", dict(kv_connector="MooncakeConnectorV1", kv_role="kv_consumer"), None, True),
-            ("multi_connector_consumer", multi_connector_consumer, None, True),
+            ("multi_connector_consumer", multi_connector_consumer("MooncakeConnectorV1"), None, True),
             ("producer", dict(kv_connector="MooncakeConnectorV1", kv_role="kv_producer"), None, True),
             ("both_role", dict(kv_connector="MooncakeConnectorV1", kv_role="kv_both"), None, True),
+            ("push_consumer", dict(kv_connector="MooncakePushConnector", kv_role="kv_consumer"), None, True),
+            ("pull_producer", dict(kv_connector="MooncakePullConnector", kv_role="kv_producer"), None, True),
+            ("nested_push", multi_connector_consumer("MooncakePushConnector"), None, True),
+            ("nested_pull", multi_connector_consumer("MooncakePullConnector"), None, True),
             (
-                "layerwise_consumer_allowed",
-                dict(kv_connector="MooncakePushConnector", kv_role="kv_consumer"),
+                "v2_layerwise",
+                dict(
+                    kv_connector="MooncakeConnectorV2",
+                    kv_role="kv_consumer",
+                    kv_connector_extra_config={"use_layerwise": True},
+                ),
                 None,
-                False,
+                True,
             ),
             ("mha_consumer_allowed", dict(kv_connector="MooncakeConnectorV1", kv_role="kv_consumer"), (8, 8), False),
         ]

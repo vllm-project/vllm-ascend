@@ -496,10 +496,10 @@ presets:
       ## Deploy
 
       Point `HCCL_IF_IP`/`VLLM_HOST_IP` at each node's own address and give both
-      nodes the same management NIC in `HCCL_SOCKET_IFNAME`. The Mooncake hybrid
-      connector listens on 30000 (prefill) and 30100 (decode); open both ports
-      between the two nodes, start both pools, and check `/health` on every
-      endpoint before starting the Ascend proxy.
+      nodes the same management NIC in `HCCL_SOCKET_IFNAME`. `MooncakeConnectorV2`
+      listens on 30000 (prefill) and 30100 (decode). Open both ports between
+      the two nodes, start both pools, and check `/health` on every endpoint
+      before starting the Ascend proxy.
 
       ## Verify
 

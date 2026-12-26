@@ -1423,7 +1423,8 @@ class AscendConfig:
         if not is_gqa_backend(vllm_config):
             return
 
-        if not uses_mooncake_connector(kv_transfer_config):
+        # Explicit push and pull also transfer raw bytes without converting bf16 to int8.
+        if not uses_mooncake_connector(kv_transfer_config, include_explicit_modes=True):
             return
 
         raise ValueError(
