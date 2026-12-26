@@ -366,9 +366,63 @@ def next_req_id() -> str:
     return str(uuid.uuid4())
 
 
-def calculate_prefill_score(request_length: int) -> float:
-    length_score = request_length / 4.0
-    return length_score * 0.0345 + 120.0745
+PROMPT_TOKENS_HEADER = "X-Prompt-Tokens"
+
+
+def prompt_tokens_from_headers(headers) -> int | None:
+    """Read the optional prompt-token count forwarded by the gateway."""
+    if headers is None or not hasattr(headers, "get"):
+        return None
+    raw = headers.get(PROMPT_TOKENS_HEADER)
+    if not raw:
+        return None
+    try:
+        tokens = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return tokens if tokens > 0 else None
+
+
+def calculate_prefill_score(request_length: int, prompt_tokens: int | None = None) -> float:
+    """Estimate prefill work for least-loaded routing.
+
+    ``request_length`` is the raw body size; dividing it by four approximates the
+    token count for text but overestimates payloads that carry base64 images.
+    When the gateway forwards the real prompt token count the estimate is exact,
+    and a quadratic attention term keeps long prompts from ranking cheaper than
+    they are.
+    """
+    length_score = prompt_tokens if prompt_tokens is not None else request_length / 4.0
+    score = length_score * 0.0345 + 120.0745
+    if prompt_tokens is not None:
+        # Attention cost grows with the square of the sequence length (~2% of the
+        # linear term at 8k tokens, ~40% at 128k).
+        score += length_score * length_score * 1e-7
+    return score
+
+
+def forwarded_prompt_tokens(
+    prompt_tokens: int | None,
+    *,
+    stream: bool,
+    completion_tokens: int,
+    stream_usage_tokens: int | None,
+) -> int | None:
+    """Prompt length to charge a replacement prefiller during recompute.
+
+    A streaming frame does not always carry exactly one token: with
+    ``--stream-interval N`` one SSE frame can hold N generated tokens, so a frame
+    count undercharges. When the stream reports ``usage.completion_tokens`` that
+    value is authoritative; otherwise return ``None`` so the caller falls back to
+    the body-size estimate.
+    """
+    if prompt_tokens is None:
+        return None
+    if not stream:
+        return prompt_tokens + completion_tokens
+    if stream_usage_tokens is not None:
+        return prompt_tokens + stream_usage_tokens
+    return None
 
 
 def calculate_decode_score(request_length: int) -> float:
@@ -1106,10 +1160,11 @@ async def assign_instances(
     request_length: int,
     *,
     is_initial_request: bool,
+    prompt_tokens: int | None = None,
 ) -> InstanceInfo:
     runtime = get_runtime()
     args = get_global_args()
-    prefiller_score = calculate_prefill_score(request_length)
+    prefiller_score = calculate_prefill_score(request_length, prompt_tokens)
     decoder_score = calculate_decode_score(request_length)
     request_id = req_data.get("request_id") or next_req_id()
     pick_prefill = "begin_request" if is_initial_request else "reserve_prefill_kv"
@@ -1170,12 +1225,13 @@ async def reassign_instances(
     previous_instance: InstanceInfo,
     *,
     previous_prefiller_kv_released: bool,
+    prompt_tokens: int | None = None,
 ) -> InstanceInfo:
     runtime = get_runtime()
     if not previous_prefiller_kv_released:
         await runtime.schedule("release_prefill_kv", previous_instance.prefiller_key, previous_instance.prefiller_score)
     await _release_decoder_once(runtime, previous_instance)
-    return await assign_instances(api, req_data, request_length, is_initial_request=False)
+    return await assign_instances(api, req_data, request_length, is_initial_request=False, prompt_tokens=prompt_tokens)
 
 
 async def _replay_first_chunk(first_chunk: bytes, gen: Any):
@@ -1205,7 +1261,10 @@ async def handle_completions_impl(api: str, request: Request):
             req_data["request_id"] = request_id
         req_body = await request.body()
         request_length = len(req_body)
-        instance_info = await assign_instances(api, req_data, request_length, is_initial_request=True)
+        prompt_tokens = prompt_tokens_from_headers(request.headers)
+        instance_info = await assign_instances(
+            api, req_data, request_length, is_initial_request=True, prompt_tokens=prompt_tokens
+        )
         stream_flag = bool(req_data.get("stream", False))
         chat_flag = "messages" in req_data
         # A streaming frame may carry several tokens (--stream-interval > 1),
@@ -1277,6 +1336,7 @@ async def handle_completions_impl(api: str, request: Request):
             retry_count = 0
             retry = True
             completion_tokens = 0
+            stream_usage_tokens: int | None = None
             reported_prefiller_cached_tokens = instance_info.prefiller_cached_tokens
             # Non-streaming replies are assembled into one document instead of
             # one JSON object per frame, so the accumulated document and whether
@@ -1360,10 +1420,16 @@ async def handle_completions_impl(api: str, request: Request):
 
                             stop_reason = choice.get("stop_reason")
                             usage = chunk_json.get("usage", {})
+                            usage_completion_tokens = usage.get("completion_tokens")
+                            if stream_flag and usage_completion_tokens is not None:
+                                # Some backends only report usage on the final
+                                # frame; when present it is authoritative because
+                                # one SSE frame may carry several tokens.
+                                stream_usage_tokens = usage_completion_tokens
                             completion_tokens = (
                                 (completion_tokens + 1)
                                 if stream_flag
-                                else (completion_tokens + usage.get("completion_tokens", 0))
+                                else (completion_tokens + (usage_completion_tokens or 0))
                             )
                             if stop_reason == "recomputed":
                                 retry = True
@@ -1387,6 +1453,12 @@ async def handle_completions_impl(api: str, request: Request):
                                     tmp_request_length,
                                     instance_info,
                                     previous_prefiller_kv_released=released_kv,
+                                    prompt_tokens=forwarded_prompt_tokens(
+                                        prompt_tokens,
+                                        stream=stream_flag,
+                                        completion_tokens=completion_tokens,
+                                        stream_usage_tokens=stream_usage_tokens,
+                                    ),
                                 )
                                 released_kv = False
                                 logger.info(
