@@ -57,6 +57,25 @@ logger = init_logger_ascend(__name__)
 _SHUTDOWN_BUS_DRAIN_TIMEOUT_S = 10.0
 
 
+def _usable_dev(x: Any, need: int) -> Any:
+    """Keep device metadata only when it is long enough; else ``None``.
+
+    A truncated tensor (or a non-tensor without ``numel``) would make the
+    detector-side gather raise on a shape mismatch, and the failure would
+    only surface as a generic soft-fail log — treat it as unusable so the
+    skip is explainable. ``numel()`` reads shape metadata only: no host
+    sync is added on the verify path.
+    """
+    if x is None:
+        return None
+    try:
+        if x.numel() < need:
+            return None
+    except AttributeError:
+        return None
+    return x[:need]
+
+
 @dataclass
 class SamplePhaseResult:
     """Runner-side sample-phase outputs needed by post-sample runtime_guard hooks.
@@ -597,6 +616,74 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
                 self._handle_alert(alert, detector=self.detectors.get(alert.incident_type))
 
         self._soft_fail("check_before_sample", _run)
+
+    def check_before_verify_draft(self, *, draft_logits: Any, input_batch: Any) -> None:
+        """Verify-entry hook: launch the draft-row finite gate (spec decode).
+
+        Called from the rejection-sampling branch of the runner's sample
+        path. Extracts the per-request cache-row slots and draft-row
+        boundaries from ``input_batch``; without usable metadata the gate
+        is skipped (attribution never guesses).
+        """
+
+        def _run() -> None:
+            req_ids = [str(r) for r in (getattr(input_batch, "req_ids", None) or []) if r]
+            num_reqs = len(req_ids)
+            if num_reqs == 0:
+                return
+            # Cache mode: pass the device tensors the verifier itself reads
+            # (batch-position → cache-row slots, and cu_num_logits). Slicing
+            # on device is zero-copy — no H2D, no stream sync on this path.
+            # Truncated metadata counts as unusable (wenjinhust review on
+            # #24755): a short tensor would make the detector-side gather
+            # raise on a shape mismatch, and _soft_fail would only leave a
+            # generic soft-fail log. numel() reads shape metadata — no sync.
+            slots_dev = _usable_dev(getattr(input_batch, "idx_mapping", None), num_reqs)
+            cu_dev = _usable_dev(getattr(input_batch, "cu_num_logits", None), num_reqs + 1)
+            device_ok = slots_dev is not None and cu_dev is not None
+            # Flat (legacy tensor) mode: host cu boundaries, from the host np
+            # mirror that already exists on the batch — no new device sync.
+            # ``Any`` annotation: getattr with a None default yields
+            # ``Any | None`` under mypy, and indexing that union errors.
+            raw_cu: Any = getattr(input_batch, "cu_num_logits_np", None)
+            cu: list[int] | None = None
+            if raw_cu is not None:
+                try:
+                    cu = [int(x) for x in list(raw_cu[: num_reqs + 1])]
+                except Exception:
+                    cu = None
+            cu_ok = cu is not None and len(cu) == num_reqs + 1
+            if not device_ok and not cu_ok:
+                # Neither attribution source is usable — flat mode needs the
+                # host boundaries, cache mode needs the device tensors. Note
+                # cache mode does NOT depend on the host mirror (Major 4,
+                # #24755): when the device tensors exist but the host mirror
+                # is missing/unshaped, the cache path proceeds and only the
+                # flat path skips inside the detector.
+                logger.warning_once(
+                    "[runtime_guard] draft gate skipped: unusable slot/logits metadata (never guessed)",
+                )
+                return
+            # Host boundaries for the flat path (packed layout: per request
+            # one target row + ``draft_count`` draft rows).
+            cu_num_draft_tokens: list[int] | None = None
+            if cu is not None and len(cu) == num_reqs + 1:
+                draft_counts = [int(cu[i + 1]) - int(cu[i]) - 1 for i in range(num_reqs)]
+                cu_num_draft_tokens = []
+                total = 0
+                for count in draft_counts:
+                    total += max(0, count)
+                    cu_num_draft_tokens.append(total)
+
+            self.detectors.check_before_verify_draft(
+                draft_logits=draft_logits,
+                req_ids=req_ids,
+                cu_num_draft_tokens=cu_num_draft_tokens,
+                draft_row_slots=slots_dev,
+                cu_num_logits_dev=cu_dev,
+            )
+
+        self._soft_fail("check_before_verify_draft", _run)
 
     def check_after_sample(
         self,
