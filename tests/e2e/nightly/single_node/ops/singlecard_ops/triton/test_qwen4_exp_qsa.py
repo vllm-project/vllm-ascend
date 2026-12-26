@@ -2,7 +2,7 @@ import math
 from collections.abc import Callable
 from importlib import import_module
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -34,11 +34,7 @@ from vllm_ascend.models.qwen4_exp.lightning_indexer import (
     store_quantized_indexer_rows,
 )
 from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
-from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import (
-    _pack_dynamic_qk,
-    quantize_qsa_mxfp4,
-    store_qsa_mxfp4_kv,
-)
+from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4, store_qsa_mxfp4_kv
 from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     pack_qsa_group_indices_npu,
     qsa_compress_groups_with_ratio,
@@ -819,18 +815,19 @@ E8M0_BIAS = 127
 
 @requires_a5
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("tokens", [1, 1023, 1024, 1025])
+@pytest.mark.parametrize("tokens", [0, 1, 1023, 1024, 1025])
 def test_mxfp4_four_head_pack_matches_independent_heads(tokens, dtype):
     heads, dim = 4, 128
     x = torch.randn(tokens, heads, dim, dtype=dtype, generator=torch.Generator().manual_seed(293))
     x[:, 0].zero_()
     x[:, 1, 0] = torch.finfo(dtype).max
     x = x.npu()
-    # Keep the reference per-head and check that the actual launch packs a full token.
     expected, expected_scales = quantize_qsa_mxfp4(x.flatten(0, 1))
-    with patch.object(_pack_dynamic_qk, "run", wraps=_pack_dynamic_qk.run) as launch:
-        packed, scales = quantize_qsa_mxfp4(x)
-    assert launch.call_args.args[-2:] == (tokens, heads * dim)
+    packed, scales = quantize_qsa_mxfp4(x)
+    assert packed.dtype == torch.uint8
+    assert packed.shape == (tokens, heads, dim // 2)
+    assert scales.dtype == torch.float8_e8m0fnu
+    assert scales.shape == (tokens, heads, dim // MX_CHANNELS_PER_SCALE_PAIR, 2)
     assert torch.equal(packed.cpu(), expected.unflatten(0, (tokens, heads)).cpu())
     assert torch.equal(
         scales.view(torch.uint8).cpu(), expected_scales.view(torch.uint8).unflatten(0, (tokens, heads)).cpu()
@@ -842,12 +839,14 @@ def test_mxfp4_four_head_pack_matches_independent_heads(tokens, dtype):
 def test_mxfp4_qk_grid_boundary(rows):
     dtype = torch.float16 if rows == ASCEND_MAX_CORE_DIM else torch.bfloat16
     x = torch.ones((rows, 1, 192), dtype=dtype)
-    # A finite FP16 maximum overflows during FA3 normalization. Its scale must still be 2**14.
+    # The largest finite FP16 value needs a scale of 2**14.
     x[0].fill_(torch.finfo(torch.float16).max)
-    # With amax=1.875, FA3 selects scale 0.5. Halfway values round away from zero.
+    # CANN keeps scale 0.25 at 7 * 0.25 and switches to 0.5 above it. Ties round away from zero.
+    x[-2, 0, :2] = torch.tensor([1.75, 0.0625])
     x[-1, 0, :4] = torch.tensor([1.875, 0.125, -0.625, 1.25])
     packed, scales = quantize_qsa_mxfp4(x.npu())
     expected = torch.full(packed.shape, 0x66, dtype=torch.uint8)
+    expected[-2, 0, 0] = 0x17  # E2M1 codes for 6 (low nibble) and 0.5 (high nibble).
     expected[-1, 0, : MX_CHANNELS_PER_SCALE // 2] = 0x44
     expected[-1, 0, :2] = torch.tensor([0x16, 0x5B], dtype=torch.uint8)
     expected_scales = torch.full(scales.shape, E8M0_BIAS - 2, dtype=torch.uint8)

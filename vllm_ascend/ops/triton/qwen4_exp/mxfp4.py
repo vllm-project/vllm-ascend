@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""ModelSlim FA3 MXFP4 quantization for Qwen QSA."""
+"""MXFP4 query quantization and paged KV cache writes for Qwen QSA."""
 
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.models.qwen4_exp.mxfp4 import quantize_qwen_mxfp4
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 from .qsa_layout import (
@@ -16,9 +17,8 @@ from .qsa_layout import (
     MXFP4_VALUES_PER_BYTE,
 )
 
-# Each indexer head contains whole MX groups, so a token can share one packing tile.
-_INDEXER_FUSED_HEADS = 4
 _KV_HEAD_DIMS = (192, 256)
+_QUERY_HEAD_DIMS = (INDEXER_HEAD_DIM, *_KV_HEAD_DIMS)
 
 # Keep the kernel offsets in sync with the host-side cache layout.
 _CHANNELS_PER_SCALE = tl.constexpr(MX_GROUP_SIZE)
@@ -104,35 +104,12 @@ def _pack_qk_row(
     tl.store(scales_ptr + group * scale_stride, (exponent + EXPONENT_BIAS).to(tl.uint8), active)
 
 
-@triton.jit(do_not_specialize=("num_rows",))
-def _pack_dynamic_qk(input_ptr, packed_ptr, scales_ptr, num_rows, DIM: tl.constexpr):
-    GROUP_COUNT: tl.constexpr = DIM // _CHANNELS_PER_SCALE
-    for idx in range(tl.program_id(0), num_rows, tl.num_programs(0)):
-        row = tl.cast(idx, tl.int64)
-        _pack_qk_row(
-            input_ptr + row * DIM,
-            packed_ptr + row * (DIM // _VALUES_PER_BYTE),
-            scales_ptr + row * GROUP_COUNT,
-            1,
-            1,
-            1,
-            GROUP_COUNT,
-        )
-
-
 def quantize_qsa_mxfp4(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Pack Q/K rows as E2M1 bytes with two E8M0 scales per 64 elements."""
+    """Pack queries as E2M1 bytes with two E8M0 scales per 64 elements."""
     dim = x.shape[-1]
-    if dim not in (INDEXER_HEAD_DIM, *_KV_HEAD_DIMS):
-        raise ValueError("QSA MXFP4 Q/K requires head dimension 128, 192, or 256")
-    packed = torch.empty((*x.shape[:-1], dim // MXFP4_VALUES_PER_BYTE), dtype=torch.uint8, device=x.device)
-    scale_packs = dim // MX_GROUP_SIZE // MX_SCALE_PACK_SIZE
-    scales = torch.empty((*x.shape[:-1], scale_packs, MX_SCALE_PACK_SIZE), dtype=torch.uint8, device=x.device)
-    rows = x.numel() // dim
-    if rows:
-        if x.shape[1:] == (_INDEXER_FUSED_HEADS, INDEXER_HEAD_DIM):
-            rows, dim = x.shape[0], x.shape[1] * dim
-        _pack_dynamic_qk[_mxfp4_grid(rows)](x.contiguous(), packed, scales, rows, dim)
+    if dim not in _QUERY_HEAD_DIMS:
+        raise ValueError(f"QSA MXFP4 query head dimension must be one of {_QUERY_HEAD_DIMS}, got {dim}")
+    packed, scales = quantize_qwen_mxfp4(x)
     return packed, scales.view(torch.float8_e8m0fnu)
 
 

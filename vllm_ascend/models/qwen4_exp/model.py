@@ -80,7 +80,16 @@ from vllm.models.qwen4_exp.amd import model as upstream_model  # noqa: E402
 from vllm.models.qwen4_exp.amd import ple_layer as upstream_ple  # noqa: E402
 from vllm.models.qwen4_exp.amd.ple_layer import Qwen4ExpPLELayer  # noqa: E402
 
+from .modelslim_moe import with_qwen_moe_quantization  # noqa: E402
 from .qsa import AscendQwen4ExpQSAAttention  # noqa: E402
+
+
+class AscendQwen4ExpSparseMoeBlock(upstream_model.Qwen4ExpSparseMoeBlock):
+    def __init__(self, vllm_config: VllmConfig, prefix: str = "", reduce_results: bool = True) -> None:
+        super().__init__(
+            vllm_config=with_qwen_moe_quantization(vllm_config), prefix=prefix, reduce_results=reduce_results
+        )
+
 
 # vLLM owns Qwen4Exp PP, HC and SP control flow. Bind only the device-specific
 # collectives and operators used by that upstream implementation.
@@ -115,6 +124,8 @@ upstream_ple.sp_all_gather = sp_all_gather
 upstream_ple.sp_reduce_scatter = sp_reduce_scatter
 upstream_ple.sp_shard = sp_shard
 upstream_model.Qwen4ExpQSAAttention = AscendQwen4ExpQSAAttention
+# Both target and MTP decoders construct their sparse blocks through this global.
+upstream_model.Qwen4ExpSparseMoeBlock = AscendQwen4ExpSparseMoeBlock
 upstream_model.GatedResidual = AscendTextGatedResidual
 
 
