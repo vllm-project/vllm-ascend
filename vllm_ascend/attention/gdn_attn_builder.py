@@ -1289,6 +1289,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     # Do not round at a boundary without a reserved cache page.
                     checkpoint.checkpoint_offsets.masked_fill_(checkpoint.state_indices == NULL_BLOCK_ID, 0)
             if self._USE_COMMON_KERNEL_METADATA:
+                prefill_chunk: GDNChunkedPrefillMetadata
                 if (
                     isinstance(self, AscendGDNPCPMetadataBuilder)
                     and not num_decodes
@@ -1296,19 +1297,18 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     and spec_sequence_masks_cpu is None
                     and self._can_use_pcp_host_chunks(query_start_loc.device)
                 ):
-                    non_spec_chunked_prefill_metadata = self._pcp_host_chunks(
-                        prefill_query_start_loc_cpu, query_start_loc.device
-                    )
+                    prefill_chunk = self._pcp_host_chunks(prefill_query_start_loc_cpu, query_start_loc.device)
                 else:
-                    non_spec_chunked_prefill_metadata = _build_non_spec_chunked_prefill_metadata(
+                    prefill_chunk = _build_non_spec_chunked_prefill_metadata(
                         self,
                         prefill_query_start_loc_cpu,
                         query_start_loc.device,
                         build_device_metadata=self.build_device_chunk_metadata or self._ascend_gdn_checkpoints,
                     )
+                non_spec_chunked_prefill_metadata = prefill_chunk
                 # Common GDN/KDA callers also consume the upstream chunk fields.
-                chunk_indices = non_spec_chunked_prefill_metadata.chunk_indices_chunk64
-                chunk_offsets = non_spec_chunked_prefill_metadata.chunk_offsets_chunk64
+                chunk_indices = prefill_chunk.chunk_indices_chunk64
+                chunk_offsets = prefill_chunk.chunk_offsets_chunk64
 
         if num_prefills > 0:
             has_initial_state = self._build_prefill_has_initial_state(

@@ -556,6 +556,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             num_actual_tokens=num_actual_tokens,
             max_query_len=self.max_query_len,
             pcp_context=self.pcp_context,
+            recurrent_pcp_permutations=None,  # The unpadded batch has a different row layout.
             **({} if vllm_version_is("0.35.0") else {"pcp_partitioned": self._pcp_partitioned}),
             pcp_cache_group_idx=self.pcp_cache_group_idx,
             draft_index=self.draft_index,

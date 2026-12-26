@@ -391,7 +391,7 @@ def build_attn_metadata(
             formatted_slot_mappings = plan.format_dsa_slot_mapping(slot_mappings[:, :num_input_tokens], block_sizes)
     # Scheduler buffers can be overwritten in place between steps. Only share
     # permutations within this build, and keep graph buffers builder-local.
-    recurrent_pcp_permutations = (
+    recurrent_pcp_permutations: dict[tuple, tuple[torch.Tensor, ...]] | None = (
         {} if pcp_context is not None and not full_graph_mode and not for_cudagraph_capture else None
     )
     for i, kv_cache_spec in enumerate(kv_cache_groups):

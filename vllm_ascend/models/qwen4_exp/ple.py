@@ -385,24 +385,24 @@ class AscendPLELayer(Qwen4ExpPLELayer):
 
 
 class AscendPCPPLEMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendPLEMetadataBuilder):
-    def _attach_pcp(self, metadata, context):
+    def _attach_pcp(self, metadata, context, cache=None):
         # All ranks must take the same path when any rank has no work.
         segments = context.segments_by_rank if context is not None else None
         if not segments or not all(segments):
-            return super()._attach_pcp(metadata, context)
+            return super()._attach_pcp(metadata, context, cache)
 
         # Checkpoints can require interior rows that the exchanged tails omit.
         num_reqs = metadata.num_prefills
         prefill_only = num_reqs > 0 and metadata.num_decodes == 0 and metadata.spec_sequence_masks is None
         if not prefill_only or metadata.checkpoint is not None:
-            return super()._attach_pcp(metadata, context)
+            return super()._attach_pcp(metadata, context, cache)
 
         width = self.compilation_config.static_forward_context[self.layer_names[0]].conv_state_len
         # Count one final window per request and one initial window per local segment.
         # Use the largest rank so every peer makes the same collective choice.
         window_rows = (num_reqs + max(map(len, segments))) * width
         if window_rows >= context.global_batch.num_tokens:
-            return super()._attach_pcp(metadata, context)
+            return super()._attach_pcp(metadata, context, cache)
 
         # Rank 0 owns all its replicated rows. If it sends every row without
         # padding, the all-gather cannot shrink on any rank.
@@ -410,7 +410,7 @@ class AscendPCPPLEMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendPLEMet
         if first_rank[-1].rank_local_batch_slice.stop == context.local_num_tokens and all(
             s.num_tokens <= width for s in first_rank
         ):
-            return super()._attach_pcp(metadata, context)
+            return super()._attach_pcp(metadata, context, cache)
 
         # Only a segment's last W inputs can occur in a later window. Keep
         # the first copy of replicated tokens, just like hidden_restore_idx.
@@ -426,7 +426,7 @@ class AscendPCPPLEMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendPLEMet
 
         stride = max(map(len, send_rows))
         if not stride or stride >= context.local_num_tokens:
-            return super()._attach_pcp(metadata, context)
+            return super()._attach_pcp(metadata, context, cache)
 
         # Index [old request windows, rank-major gathered tails]. A window
         # can span several short chunks, but never crosses a request boundary.
