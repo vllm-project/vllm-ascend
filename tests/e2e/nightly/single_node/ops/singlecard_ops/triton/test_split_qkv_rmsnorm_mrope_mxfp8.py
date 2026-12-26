@@ -13,7 +13,10 @@ from vllm_ascend.attention.attention_c8_mxfp import (
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.linearnorm.split_qkv_rmsnorm_mrope import triton_split_qkv_rmsnorm_mrope
-from vllm_ascend.ops.triton.qwen_qfa import finish_qwen_qfa, prepare_qwen_qfa
+from vllm_ascend.ops.triton.linearnorm.split_qkv_rmsnorm_mrope_mxfp8 import (
+    triton_qfa_sigmoid_mul,
+    triton_split_qkv_rmsnorm_mrope_mxfp8,
+)
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
 
@@ -37,7 +40,7 @@ def test_packed_prefill(hq, hk, n, fragmented):
         x, qw, kw, cs, hq, hk, 256, 1e-6, sections, True, 64, has_gate=True, positions=pos
     )
     pages = (n + 511) // 512 + 1
-    pitch = mxfp_packet_size_bytes(hk, 512, 256, 256) + 256
+    pitch = mxfp_packet_size_bytes(hk, 512, 256, 256) + (256 if fragmented else 0)
     raw = torch.full((pages * pitch,), 13, dtype=torch.int8, device=x.device)
     views = mxfp_paged_cache_views(raw, pages, hk, 256, 256, 512, page_stride_bytes=pitch)
     sl = torch.randperm(n) + 7 if fragmented else torch.arange(n) + 128
@@ -50,17 +53,32 @@ def test_packed_prefill(hq, hk, n, fragmented):
     ref = raw.clone()
     raw.fill_(13)
 
-    def prepare(mapping):
-        return prepare_qwen_qfa(x, qw, kw, pos, cs, inv, mapping, views, hq=hq, hk=hk, eps=1e-6, sections=sections)
+    def prepare(mapping, out=None):
+        return triton_split_qkv_rmsnorm_mrope_mxfp8(
+            x, qw, kw, pos, cs, inv, mapping, views, hq=hq, hk=hk, eps=1e-6, sections=sections, out=out
+        )
 
     assert prepare(slots[:-1]) is None
     assert torch.all(raw == 13)
-    result = prepare(slots)
+    buffers = None
+    if fragmented:
+        buffers = (
+            torch.empty((n + 1, hq, 256), device=x.device, dtype=torch.float8_e4m3fn),
+            torch.empty((n + 1, hq, 4, 2), device=x.device, dtype=torch.uint8),
+            x.new_empty((n + 1, hq * 256)),
+        )
+        for buf in buffers:
+            buf.view(torch.uint8).fill_(13)
+    result = prepare(slots, out=buffers)
     assert result is not None
+    if buffers is not None:
+        for buf, live in zip(buffers, result, strict=True):
+            assert live.data_ptr() == buf.data_ptr()
+            assert torch.all(buf[n].view(torch.uint8) == 13)
     for expected, actual in zip((q8, qs, g, ref), (*result, raw)):
         assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
     attn = torch.randn(n, hq, 256, device=x.device, dtype=x.dtype)
     out = attn.new_full((n + 1, hq, 256), 17)
-    assert finish_qwen_qfa(attn, result[2], out) is out
+    assert triton_qfa_sigmoid_mul(attn, result[2], out) is out
     torch.testing.assert_close(out[:n], attn * g.view_as(attn).sigmoid(), rtol=0.008, atol=1e-5)
     assert torch.all(out[n] == 17)

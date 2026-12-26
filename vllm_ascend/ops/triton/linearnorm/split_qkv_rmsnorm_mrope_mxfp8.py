@@ -8,7 +8,7 @@ from vllm.triton_utils import tl, triton
 from vllm_ascend.ops.triton.triton_utils import extract_slice, get_vectorcore_num, insert_slice
 
 # Local (Q, KV) head counts with verified tiling. This is independent of PP size.
-_HEAD_LAYOUTS = {(4, 1), (8, 1), (8, 2), (16, 1)}
+_HEAD_LAYOUTS = frozenset({(4, 1), (8, 1), (8, 2), (16, 1)})
 
 
 @triton.jit
@@ -48,8 +48,8 @@ def _mx_groups(x):
     return data.to(tl.uint8, bitcast=True), tl.where(peak == 0, 0, exponent).to(tl.uint8)
 
 
-@triton.jit(do_not_specialize=["n", "pages", "stride", "limit"])
-def _qfa_prepare_packed_kernel(
+@triton.jit(do_not_specialize=["n", "pages", "stride", "limit", "pitch"])
+def _split_qkv_rmsnorm_mrope_mxfp8_kernel(
     X,
     QW,
     KW,
@@ -69,7 +69,7 @@ def _qfa_prepare_packed_kernel(
     KS,
     n,
     pages,
-    PITCH: tl.constexpr,
+    pitch,
     EPS: tl.constexpr,
     HQ: tl.constexpr,
     HK: tl.constexpr,
@@ -119,7 +119,7 @@ def _qfa_prepare_packed_kernel(
         first = tl.load(Slots + (j // HK) * T)
         contiguous = tl.sum((slot == first + tl.arange(0, T)).to(tl.int32), 0) == T
         if first >= 0 and first < pages * 512 and first % T == 0 and contiguous:
-            page_start = (first // 512).to(tl.int64) * PITCH
+            page_start = (first // 512).to(tl.int64) * pitch
             group_idx = tl.arange(0, 8)
             offsets = group_idx[:, None] * 16384 + tl.arange(0, T * 32)[None, :]
             head_start = page_start + h * 131072 + (first % 512) * 32
@@ -134,7 +134,7 @@ def _qfa_prepare_packed_kernel(
             page = tl.maximum(slot, 0) // 512
             pos = tl.maximum(slot, 0) % 512
             valid = (slot >= 0) & (page < pages)
-            base = page.to(tl.int64) * PITCH
+            base = page.to(tl.int64) * pitch
             dst = (base + pos * 32)[:, None] + ((h * 8 + d // 32) * (512 * 32) + d % 32)[None, :]
             tl.store(KC + dst, k8.reshape(T, D), valid[:, None])
             tl.store(VC + dst, v8, valid[:, None])
@@ -173,8 +173,52 @@ def _valid_packet(cache, hk):
     )
 
 
-def prepare_qwen_qfa(x, qw, kw, positions, table, inv, slots, cache, *, hq, hk, eps, sections):
-    """Return TND Q, scale bytes and gate, updating owned KV slots. Decline before writes."""
+def _valid_outputs(out, n, hq, inputs):
+    """Check all destinations before launching a kernel that also mutates the cache."""
+    if not isinstance(out, tuple) or len(out) != 3:
+        return False
+
+    specs = (((hq, 256), torch.float8_e4m3fn), ((hq, 4, 2), torch.uint8), ((hq * 256,), torch.bfloat16))
+    storage = {t.untyped_storage().data_ptr() for t in inputs}
+    for buf, (tail, dtype) in zip(out, specs, strict=True):
+        if (
+            not isinstance(buf, torch.Tensor)
+            or buf.device != inputs[0].device
+            or buf.dtype != dtype
+            or buf.shape[1:] != tail
+            or buf.shape[0] < n
+            or not buf.is_contiguous()
+        ):
+            return False
+        # A view into a live input or another destination would race the other programs.
+        ptr = buf.untyped_storage().data_ptr()
+        if ptr in storage:
+            return False
+        storage.add(ptr)
+    return True
+
+
+def triton_split_qkv_rmsnorm_mrope_mxfp8(
+    x,
+    qw,
+    kw,
+    positions,
+    table,
+    inv,
+    slots,
+    cache,
+    *,
+    hq,
+    hk,
+    eps,
+    sections,
+    out: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Prepare TND Q, scale bytes and gate and write owned KV slots.
+
+    Optional caller-owned buffers may have extra rows. Only the live prefix is
+    returned and written. Unsupported layouts decline before any mutation.
+    """
     if x.ndim != 2 or (hq, hk) not in _HEAD_LAYOUTS or not _valid_packet(cache, hk):
         return None
     n = x.shape[0]
@@ -202,10 +246,15 @@ def prepare_qwen_qfa(x, qw, kw, positions, table, inv, slots, cache, *, hq, hk, 
     ):
         return None
     kc, ks, vc, _ = cache
-    q = torch.empty((n, hq, 256), device=x.device, dtype=torch.float8_e4m3fn)
-    qs = torch.empty((n, hq, 4, 2), device=x.device, dtype=torch.uint8)
-    gate = x.new_empty((n, hq * 256))
-    _qfa_prepare_packed_kernel[(get_vectorcore_num(),)](
+    if out is None:
+        q = torch.empty((n, hq, 256), device=x.device, dtype=torch.float8_e4m3fn)
+        qs = torch.empty((n, hq, 4, 2), device=x.device, dtype=torch.uint8)
+        gate = x.new_empty((n, hq * 256))
+    else:
+        if not _valid_outputs(out, n, hq, (x, qw, kw, positions, table, inv, slots, *cache)):
+            return None
+        q, qs, gate = (buf[:n] if buf.shape[0] != n else buf for buf in out)
+    _split_qkv_rmsnorm_mrope_mxfp8_kernel[(get_vectorcore_num(),)](
         x,
         qw,
         kw,
@@ -237,7 +286,7 @@ def prepare_qwen_qfa(x, qw, kw, positions, table, inv, slots, cache, *, hq, hk, 
     return q, qs, gate
 
 
-def finish_qwen_qfa(x, gate, out):
+def triton_qfa_sigmoid_mul(x, gate, out):
     """Fuse BF16 sigmoid and multiply directly into the live output rows."""
     if not (
         x.ndim == 3

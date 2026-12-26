@@ -150,8 +150,8 @@ calls shared normalization, activation and attention-gate operators directly.
 | [layernorm_gated.py](layernorm_gated.py) | Model/attention primitive or shared utility |
 | [linearnorm/fused_eh_norm.py](linearnorm/fused_eh_norm.py) | Normalization/rotary fusion |
 | [linearnorm/qsa_rmsnorm_mrope.py](linearnorm/qsa_rmsnorm_mrope.py) | Model/attention primitive or shared utility |
-| [qwen_qfa.py](qwen_qfa.py) | Qwen3.5 packed QFA [prefill and gate](docs/qwen_qfa.md) |
 | [linearnorm/split_qkv_rmsnorm_mrope.py](linearnorm/split_qkv_rmsnorm_mrope.py) | Normalization/rotary fusion; [interface and modes](docs/split_qkv_rmsnorm_mrope.md) |
+| [linearnorm/split_qkv_rmsnorm_mrope_mxfp8.py](linearnorm/split_qkv_rmsnorm_mrope_mxfp8.py) | [Packed QKV split, RMSNorm, MRoPE, MXFP8 cache writes and QFA output gating](docs/split_qkv_rmsnorm_mrope_mxfp8.md) |
 | [linearnorm/split_qkv_rmsnorm_rope.py](linearnorm/split_qkv_rmsnorm_rope.py) | Normalization/rotary fusion |
 | [linearnorm/split_qkv_rmsnorm_rope_simt.py](linearnorm/split_qkv_rmsnorm_rope_simt.py) | Normalization/rotary fusion |
 | [linearnorm/split_qkv_rmsnorm_rope_vnorm.py](linearnorm/split_qkv_rmsnorm_rope_vnorm.py) | Normalization/rotary fusion |
