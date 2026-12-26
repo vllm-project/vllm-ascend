@@ -663,6 +663,8 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         num_reqs_padded: int,
         num_tokens_padded: int,
         is_draft_model_prefill: bool,
+        *,
+        num_speculative_steps: int | None = None,
     ):
         """Build draft_attn_metadatas for partial-merged draft graph."""
         attn_metadata = self.model_state.attn_metadata
@@ -676,7 +678,12 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         assert self.input_batch is not None
         num_reqs = active_draft_request_count(self)
 
-        draft_attn_metadatas = self._init_decode_draft_attn_metadatas(attn_metadata, num_reqs_padded)
+        spec_steps_kwargs = (
+            {"num_speculative_steps": num_speculative_steps} if num_speculative_steps is not None else {}
+        )
+        draft_attn_metadatas = self._init_decode_draft_attn_metadatas(
+            attn_metadata, num_reqs_padded, **spec_steps_kwargs
+        )
 
         for i, per_step_attn_metadata in enumerate(draft_attn_metadatas):
             step = i + 1
@@ -684,7 +691,13 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
 
         return draft_attn_metadatas
 
-    def _init_decode_draft_attn_metadatas(self, attn_metadata: dict[str, Any] | None, num_reqs_padded: int):
+    def _init_decode_draft_attn_metadatas(
+        self,
+        attn_metadata: dict[str, Any] | None,
+        num_reqs_padded: int,
+        *,
+        num_speculative_steps: int | None = None,
+    ):
         """Initialize per-step decode attention metadata for graph mode."""
         if attn_metadata is None:
             return
@@ -721,7 +734,10 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         draft_attn_metadatas = []
         # attn_metadata is build in vllm's super class.
         # We need to update attn_state for each layer's metadata.
-        for seq_lens_cpu in self.input_buffers.draft_seq_lens_cpus:
+        draft_seq_lens_cpus = getattr(self.input_buffers, "draft_seq_lens_cpus", [])
+        if num_speculative_steps is not None:
+            draft_seq_lens_cpus = draft_seq_lens_cpus[: max(num_speculative_steps - 1, 0)]
+        for seq_lens_cpu in draft_seq_lens_cpus:
             per_step_attn_metadata = {k: copy(v) for k, v in attn_metadata.items()}
 
             seq_lens_cpu = seq_lens_cpu[:num_reqs_padded]
@@ -788,11 +804,27 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         is_draft_model_prefill: bool,
         *,
         num_tokens: int | None = None,
+        num_speculative_steps: int | None = None,
     ) -> ContextSource | SharedSource:
         if self.use_dcp and self.attn_architecture == "MLA" and is_draft_model_prefill:
             return ContextSource(draft_attn_metadata)
+        if num_speculative_steps is None:
+            return SharedSource(
+                self.build_fia_params(
+                    num_reqs_padded,
+                    draft_attn_metadata,
+                    is_draft_model_prefill,
+                    num_tokens=num_tokens,
+                )
+            )
         return SharedSource(
-            self.build_fia_params(num_reqs_padded, draft_attn_metadata, is_draft_model_prefill, num_tokens=num_tokens)
+            self.build_fia_params(
+                num_reqs_padded,
+                draft_attn_metadata,
+                is_draft_model_prefill,
+                num_tokens=num_tokens,
+                num_speculative_steps=num_speculative_steps,
+            )
         )
 
     # TODO: Move build_fia_params and build_fia_params_dcp out of the
@@ -804,10 +836,18 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         is_draft_model_prefill: bool,
         *,
         num_tokens: int | None = None,
+        num_speculative_steps: int | None = None,
     ) -> list[dict[str, Any]]:
         """Build all draft steps' FIA parameters for a single graph update."""
         if self.use_dcp and self.attn_architecture == "MLA":
-            return self.build_fia_params_dcp(num_reqs_padded, draft_attn_metadata, is_draft_model_prefill)
+            if num_speculative_steps is None:
+                return self.build_fia_params_dcp(num_reqs_padded, draft_attn_metadata, is_draft_model_prefill)
+            return self.build_fia_params_dcp(
+                num_reqs_padded,
+                draft_attn_metadata,
+                is_draft_model_prefill,
+                num_speculative_steps=num_speculative_steps,
+            )
         if is_draft_model_prefill:
             prefill_fia_params: list[dict[str, Any]] = []
             for layer_name, metadata in draft_attn_metadata.items():
@@ -829,8 +869,9 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         assert self.input_batch is not None
         num_reqs = active_draft_request_count(self)
         query_start_loc = list(range(1, num_reqs_padded + 1))
+        num_steps = self.num_speculative_steps if num_speculative_steps is None else num_speculative_steps
         fia_params: list[dict[str, Any]] = []
-        for step in range(1, self.num_speculative_steps):
+        for step in range(1, num_steps):
             seq_lens = [
                 min(int(seq_len) + step, self.max_model_len) for seq_len in self.input_batch.seq_lens_np[:num_reqs]
             ]
@@ -853,6 +894,8 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         num_reqs_padded: int,
         draft_attn_metadata: dict[str, Any],
         is_draft_model_prefill: bool,
+        *,
+        num_speculative_steps: int | None = None,
     ) -> list[dict[str, Any]]:
         """Build MLA DCP draft decode attention parameters."""
         assert self.dcp_manager is not None
@@ -860,8 +903,9 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         assert self.input_batch is not None
         parallel_config = self.draft_vllm_config.parallel_config
         num_reqs = active_draft_request_count(self)
+        num_steps = self.num_speculative_steps if num_speculative_steps is None else num_speculative_steps
         fia_params: list[dict[str, Any]] = []
-        for step in range(1, self.num_speculative_steps):
+        for step in range(1, num_steps):
             seq_lens = [
                 min(int(seq_len) + step, self.max_model_len) for seq_len in self.input_batch.seq_lens_np[:num_reqs]
             ]

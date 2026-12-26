@@ -16,7 +16,10 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 )
 from vllm.v1.worker.gpu.input_batch import InputBuffers
 from vllm.v1.worker.gpu.model_states.interface import ModelState
-from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import SpeculatorCudaGraphManager
+from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import (
+    SpeculatorBatchDescriptor,
+    SpeculatorCudaGraphManager,
+)
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_forward_context import (
@@ -31,6 +34,11 @@ from vllm_ascend.worker.v2.aclgraph_utils import (
     model_capture_wrapper,
 )
 from vllm_ascend.worker.v2.utils import communicator_switch
+
+try:
+    from vllm.config.speculative import build_dynamic_sd_schedule_lookup
+except ImportError:
+    from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.pcp_manager import PCPManager
@@ -120,6 +128,71 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
                 desc for desc in candidates if desc.cg_mode != full_mode or desc.num_tokens not in rejected
             ]
 
+    def _should_specialize_spec_tokens(self) -> bool:
+        spec_cfg = getattr(self.speculator, "speculative_config", None)
+        if spec_cfg is None:
+            spec_cfg = getattr(getattr(self, "vllm_config", None), "speculative_config", None)
+        uses_dynamic = getattr(spec_cfg, "uses_dynamic_speculative_decoding", None)
+        return (uses_dynamic() is True) if callable(uses_dynamic) else False
+
+    def _prune_unreachable_dynamic_k_capture_descs(self, *, specialize_width: bool = True) -> None:
+        """Prune unreachable dynamic-K decode graph descriptors (vLLM #74881).
+
+        When ``specialize_width`` is True (merged multi-step UpdatableGraph
+        capture), expand each reachable ``FULL`` descriptor to only the
+        ``(desc, k)`` widths reachable under ``dense_schedule`` with ``k > 1``.
+        When False (310P per-step decode capture), keep only ``FULL``
+        descriptors reachable for at least one ``k > 1`` batch size.
+        """
+        speculative_config = getattr(self.speculator, "speculative_config", None)
+        if speculative_config is None:
+            speculative_config = self.vllm_config.speculative_config
+        assert speculative_config is not None
+        max_num_spec_tokens = getattr(
+            self.vllm_config,
+            "num_speculative_tokens",
+            getattr(speculative_config, "num_speculative_tokens", None),
+        )
+        assert max_num_spec_tokens is not None
+        dense_schedule = build_dynamic_sd_schedule_lookup(
+            speculative_config.num_speculative_tokens_per_batch_size,
+            vllm_max_batch_size=self.max_num_reqs,
+            vllm_num_speculative_tokens=max_num_spec_tokens,
+        )
+        # K follows the unpadded scheduled request count, so one padded graph
+        # size can need several widths while batches with k <= 1 need none.
+        reachable = {
+            (desc, k) for table in self._decode_descs.values() for desc, k in zip(table, dense_schedule) if k > 1
+        }
+        widths = sorted(set(dense_schedule), reverse=True)
+        reachable_descs = {desc for desc, _ in reachable}
+        base_capture_descs = getattr(self, "_base_capture_descs", None)
+        if base_capture_descs is None:
+            # Snapshot the original unspecialized descriptors so repeated
+            # capture passes (e.g. after release_graphs()) stay idempotent
+            # instead of matching SpeculatorBatchDescriptor against base
+            # BatchExecutionDescriptor entries in self._decode_descs.
+            base_capture_descs = {mode: list(descs) for mode, descs in self._capture_descs.items()}
+            self._base_capture_descs = base_capture_descs
+        pruned: dict[CUDAGraphMode, list[BatchExecutionDescriptor]] = {}
+        for mode, descs in base_capture_descs.items():
+            if mode != CUDAGraphMode.FULL:
+                pruned[mode] = list(descs)
+            elif specialize_width:
+                pruned[mode] = [
+                    SpeculatorBatchDescriptor(
+                        **{field: val for field, val in vars(desc).items() if field != "num_speculative_tokens"},
+                        num_speculative_tokens=k,
+                    )
+                    for desc in descs
+                    for k in widths
+                    if (desc, k) in reachable
+                ]
+            else:
+                pruned[mode] = [desc for desc in descs if desc in reachable_descs]
+        self._capture_descs.clear()
+        self._capture_descs.update(pruned)
+
     def capture(
         self,
         forward_fn: Callable,
@@ -153,6 +226,9 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
                 )
                 return
 
+            if not self.is_draft_model_prefill and self._should_specialize_spec_tokens():
+                self._prune_unreachable_dynamic_k_capture_descs(specialize_width=True)
+
             def create_forward_fn(desc: BatchExecutionDescriptor, warmup: bool = False):
                 num_tokens = desc.num_tokens
                 num_reqs = desc.num_reqs or min(num_tokens, self.max_num_reqs)
@@ -181,6 +257,11 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
                         num_reqs, num_tokens, attn_metadata, slot_mappings, num_tokens_across_dp, cg_mode
                     )
                 seq_lens_cpu_upper_bound = input_buffers.seq_lens_cpu[:num_reqs]
+                num_speculative_steps = (
+                    desc.num_speculative_tokens
+                    if isinstance(desc, SpeculatorBatchDescriptor)
+                    else self.speculator.num_speculative_steps
+                )
                 # The parent now passes FULL while recording a full graph.
                 # Record the draft steps directly; FULL on this descriptor
                 # would make _multi_step_decode replay the unfinished graph.
@@ -195,7 +276,7 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
                     num_tokens_across_dp,
                     seq_lens_cpu_upper_bound,
                     # vLLM #60335 added `num_speculative_steps` on main.
-                    *(self.speculator.num_speculative_steps,),
+                    *(num_speculative_steps,),
                 )
 
             CudaGraphManager.capture(self, create_forward_fn, progress_bar_desc=progress_bar_desc)
@@ -209,23 +290,35 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         if not self.is_draft_model_prefill and self.speculator.supports_decode_metadata_update:
             return super().run_fullgraph(desc)
         assert self.update_stream is not None
+        spec_steps_kwargs = (
+            {"num_speculative_steps": desc.num_speculative_tokens}
+            if isinstance(desc, SpeculatorBatchDescriptor)
+            else {}
+        )
         draft_attn_metadatas = self.speculator.build_draft_attn_metadatas(
             desc.num_reqs,
             desc.num_tokens,
             self.is_draft_model_prefill,
+            **spec_steps_kwargs,
         )
-        if not self.graphs[desc].tasks:
+        if not self.graphs[desc].tasks or not draft_attn_metadatas:
             return super().run_fullgraph(desc)
         return self._updatable_graph_replay(desc, draft_attn_metadatas)
 
     def _updatable_graph_replay(self, desc, draft_attn_metadatas):
         graph = self.graphs[desc]
         assert isinstance(graph, UpdatableGraph)
+        spec_steps_kwargs = (
+            {"num_speculative_steps": desc.num_speculative_tokens}
+            if isinstance(desc, SpeculatorBatchDescriptor)
+            else {}
+        )
         source = self.speculator.build_param_source(
             desc.num_reqs,
             draft_attn_metadatas[0],
             self.is_draft_model_prefill,
             num_tokens=desc.num_tokens,
+            **spec_steps_kwargs,
         )
         resolved_tasks = graph.resolve_tasks(source)
         self.update_stream.wait_stream(torch.npu.current_stream())

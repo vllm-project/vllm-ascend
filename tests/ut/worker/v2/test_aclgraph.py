@@ -22,6 +22,7 @@ from vllm_ascend.worker.v2 import aclgraph_utils
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph import (
     AutoRegressiveAclGraphManager,
     CudaGraphManager,
+    SpeculatorBatchDescriptor,
     SpeculatorCudaGraphManager,
 )
 
@@ -571,3 +572,168 @@ def test_multi_module_param_source_keeps_fia_parameters():
     assert isinstance(source, SharedSource)
     assert source.params is params
     speculator.build_fia_params.assert_called_once_with(2, metadata, False, num_tokens=4)
+
+
+def _make_decode_descs(sizes: list[int]):
+    descs = [
+        cudagraph_utils.BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.FULL,
+            num_tokens=s,
+            num_reqs=s,
+            uniform_token_count=1,
+        )
+        for s in sorted(sizes, reverse=True)
+    ]
+    table: list[Any] = []
+    for desc in sorted(descs, key=lambda d: d.num_tokens):
+        table.extend([desc] * (desc.num_reqs + 1 - len(table)))
+    return {CUDAGraphMode.FULL: descs}, {(1, 0, 1): table}
+
+
+def test_fallback_dynamic_k_prunes_unreachable_graphs_and_forwards_width():
+    """Fallback UpdatableGraph capture skips unreachable (desc, k) pairs (vLLM #74881)."""
+    manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
+    manager.is_draft_model_prefill = False
+    manager.max_num_reqs = 8
+    manager._capture_descs, manager._decode_descs = _make_decode_descs([1, 4, 8])
+    spec_cfg = SimpleNamespace(
+        num_speculative_tokens_per_batch_size=[(1, 2, 4), (3, 4, 2), (5, 6, 1), (7, 8, 0)],
+        num_speculative_tokens=4,
+        uses_dynamic_speculative_decoding=lambda: True,
+    )
+    manager.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(data_parallel_size=1),
+        speculative_config=spec_cfg,
+        num_speculative_tokens=4,
+    )
+    manager.speculator = SimpleNamespace(
+        num_speculative_steps=4,
+        supports_decode_metadata_update=False,
+        speculative_config=spec_cfg,
+    )
+    forward_fn = MagicMock()
+    input_buffers = SimpleNamespace(seq_lens_cpu=torch.arange(1, 9, dtype=torch.int32))
+    captured_pairs: list[tuple[int, int]] = []
+
+    def capture_side_effect(mgr, create_forward_fn, progress_bar_desc=None):
+        for desc in mgr._capture_descs[CUDAGraphMode.FULL]:
+            create_forward_fn(desc)(CUDAGraphMode.FULL)
+            captured_pairs.append((desc.num_tokens, forward_fn.call_args.args[5]))
+
+    with (
+        patch(
+            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.communicator_switch",
+            return_value=nullcontext(),
+        ),
+        patch(
+            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.model_capture_wrapper",
+            return_value=nullcontext(),
+        ),
+        patch(
+            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.prepare_inputs_to_capture",
+            return_value=(None, None),
+        ),
+        patch(
+            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.CudaGraphManager.capture",
+            side_effect=capture_side_effect,
+        ),
+    ):
+        manager.capture(forward_fn, object(), input_buffers, object(), [], object())
+
+    # Batch 2 pads to 4 (K=4 and K=2). Batches padding to 8 only use K<=1.
+    assert captured_pairs == [(4, 4), (4, 2), (1, 4)]
+
+
+def test_dynamic_k_pruning_respects_alltoall_truncation_and_keeps_piecewise():
+    """Reachable pruning composes with _exclude_alltoall_full_graphs and keeps PIECEWISE."""
+    manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
+    manager.is_draft_model_prefill = False
+    manager.max_num_reqs = 8
+    manager._capture_descs, manager._decode_descs = _make_decode_descs([1, 4, 8])
+    piecewise_desc = cudagraph_utils.BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.PIECEWISE,
+        num_tokens=16,
+        num_reqs=16,
+    )
+    manager._capture_descs[CUDAGraphMode.PIECEWISE] = [piecewise_desc]
+    manager._candidates = {}
+    spec_cfg = SimpleNamespace(
+        num_speculative_tokens_per_batch_size=[(1, 2, 4), (3, 4, 2), (5, 8, 2)],
+        num_speculative_tokens=4,
+        uses_dynamic_speculative_decoding=lambda: True,
+    )
+    manager.vllm_config = SimpleNamespace(speculative_config=spec_cfg, num_speculative_tokens=4)
+    manager.speculator = SimpleNamespace(speculative_config=spec_cfg)
+
+    with (
+        patch(
+            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.is_drafter_moe_model",
+            return_value=True,
+        ),
+        patch(
+            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.select_draft_moe_comm_routes",
+            side_effect=lambda num_tokens, _cfg: (
+                (afc.MoECommType.ALLTOALL, {}) if num_tokens >= 8 else (afc.MoECommType.ALLGATHER, {})
+            ),
+        ),
+    ):
+        manager._exclude_alltoall_full_graphs(manager.vllm_config)
+
+    manager._prune_unreachable_dynamic_k_capture_descs(specialize_width=True)
+    full_pairs = [(d.num_tokens, d.num_speculative_tokens) for d in manager._capture_descs[CUDAGraphMode.FULL]]
+    assert full_pairs == [(4, 4), (4, 2), (1, 4)]
+    assert manager._capture_descs[CUDAGraphMode.PIECEWISE] == [piecewise_desc]
+
+    # Second capture pass after release_graphs() must remain idempotent and keep
+    # the exact same 3 specialized descriptors rather than dropping to 0.
+    manager.graphs = {d: object() for d in manager._capture_descs[CUDAGraphMode.FULL]}
+    manager._graphs_captured = True
+    manager.breakable_cg_runner = None
+    manager.release_graphs()
+    manager._prune_unreachable_dynamic_k_capture_descs(specialize_width=True)
+    full_pairs_second = [(d.num_tokens, d.num_speculative_tokens) for d in manager._capture_descs[CUDAGraphMode.FULL]]
+    assert full_pairs_second == [(4, 4), (4, 2), (1, 4)]
+    assert manager._capture_descs[CUDAGraphMode.PIECEWISE] == [piecewise_desc]
+
+
+def test_updatable_graph_replay_forwards_specialized_spec_steps():
+    """Dynamic-K SpeculatorBatchDescriptor passes its K to metadata and param builders."""
+    manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
+    manager.update_stream = MagicMock()
+    manager.is_draft_model_prefill = False
+    desc = SpeculatorBatchDescriptor(
+        cg_mode=CUDAGraphMode.FULL,
+        num_tokens=4,
+        num_reqs=4,
+        uniform_token_count=1,
+        num_speculative_tokens=2,
+    )
+    graph = MagicMock(tasks=[object()])
+    resolved_tasks = object()
+    graph.resolve_tasks.return_value = resolved_tasks
+    manager.graphs = {desc: graph}
+    steps = [{"draft": object()}]
+    source = object()
+    manager.speculator = SimpleNamespace(
+        supports_decode_metadata_update=False,
+        build_draft_attn_metadatas=MagicMock(return_value=steps),
+        build_param_source=MagicMock(return_value=source),
+    )
+
+    with (
+        patch(
+            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.UpdatableGraph",
+            MagicMock,
+        ),
+        patch(
+            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.torch.npu.current_stream",
+            return_value=object(),
+        ),
+        patch.object(SpeculatorCudaGraphManager, "run_fullgraph", return_value="ok"),
+    ):
+        assert manager.run_fullgraph(desc) == "ok"
+
+    manager.speculator.build_draft_attn_metadatas.assert_called_once_with(4, 4, False, num_speculative_steps=2)
+    manager.speculator.build_param_source.assert_called_once_with(
+        4, steps[0], False, num_tokens=4, num_speculative_steps=2
+    )

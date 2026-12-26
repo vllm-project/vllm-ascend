@@ -863,6 +863,41 @@ def test_build_fia_params_mla_dcp_decode_uses_local_lengths():
         assert call.kwargs == {"dcp_size": 2, "dcp_rank": 1, "cp_kv_cache_interleave_size": 1}
 
 
+def test_build_fia_params_honors_dynamic_num_speculative_steps():
+    """Dynamic-K UpdatableGraph replay builds exactly (K - 1) step FIA entries."""
+    speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+    speculator.use_dcp = False
+    speculator.attn_architecture = "GQA"
+    metadata = SimpleNamespace(block_tables=torch.arange(12).reshape(4, 3))
+    speculator.draft_attn_layer_names = {"draft"}
+    speculator.input_batch = SimpleNamespace(num_reqs=2, seq_lens_np=np.array([10, 20]))
+    speculator.num_speculative_steps = 4
+    speculator.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=64))
+    speculator.input_buffers = SimpleNamespace(
+        draft_seq_lens_cpus=[torch.zeros(4, dtype=torch.int32) for _ in range(3)]
+    )
+
+    fia_params = speculator.build_fia_params(3, {"draft": metadata}, False, num_speculative_steps=2)
+    assert len(fia_params) == 1
+    assert fia_params[0]["actual_seq_lengths_kv"] == [11, 21, 0]
+
+    # MLA DCP path also respects dynamic num_speculative_steps.
+    speculator.use_dcp = True
+    speculator.attn_architecture = "MLA"
+    speculator.dcp_manager = SimpleNamespace(dcp_world_rank=0)
+    speculator.draft_vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(decode_context_parallel_size=2, cp_kv_cache_interleave_size=1)
+    )
+    mla_meta = SimpleNamespace(decode=object(), external_flashmla=None)
+    with patch(
+        "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator.get_dcp_local_seq_lens",
+        return_value=torch.tensor([5, 10, 0]),
+    ) as local_lengths:
+        dcp_params = speculator.build_fia_params(3, {"draft": mla_meta}, False, num_speculative_steps=2)
+    assert len(dcp_params) == 1
+    assert local_lengths.call_count == 1
+
+
 def test_set_attn_detects_architecture():
     """Test detection of the attention architecture."""
 

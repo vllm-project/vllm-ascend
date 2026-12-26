@@ -1,0 +1,8 @@
+pr: 27324
+entries:
+  - category: performance
+    text: >-
+      Pruned unreachable dynamic-K speculative decoding ACLGraph descriptors on
+      fallback and 310P draft decode capture paths, reducing graph capture time
+      and device memory overhead when batch sizes map to fewer draft steps.
+    hardware: [A2, A3, 310P]
