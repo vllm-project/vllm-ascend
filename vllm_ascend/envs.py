@@ -90,6 +90,14 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Mooncake transport: "ascend" (default) or "rdma". Not sensitive.
+    "VLLM_ASCEND_MOONCAKE_PROTOCOL": lambda: os.getenv("VLLM_ASCEND_MOONCAKE_PROTOCOL", "ascend"),
+    # Comma-separated RDMA NIC names. Defaults to the external Mooncake
+    # MC_TE_FILTERS or MLX_BONDS setting; must be nonempty for rdma.
+    # NPU indices passed by PP workers are kept separate. Not sensitive.
+    "VLLM_ASCEND_MOONCAKE_RDMA_DEVICES": lambda: (
+        os.getenv("VLLM_ASCEND_MOONCAKE_RDMA_DEVICES") or os.getenv("MC_TE_FILTERS") or os.getenv("MLX_BONDS", "")
+    ),
 }
 
 # end-env-vars-definition

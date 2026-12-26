@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import inspect
 import threading
 from collections.abc import Callable
@@ -8,11 +9,31 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 from vllm.logger import logger
+from vllm_ascend import envs
 
 from vllm_ascend.distributed.kv_transfer.utils.utils import validate_uint64_transfer_columns
 
 # Shared by V1/Hybrid receive executors during initialization and recovery.
 MOONCAKE_RECEIVE_MAX_WORKERS = 32
+
+
+def _get_transport_config(device_name: str | None) -> tuple[str, str]:
+    protocol = envs.VLLM_ASCEND_MOONCAKE_PROTOCOL
+    if protocol == "ascend":
+        return protocol, device_name or ""
+    if protocol != "rdma":
+        raise ValueError(f"Unsupported Mooncake protocol: {protocol!r}; expected 'ascend' or 'rdma'")
+
+    # Existing PP callers pass an NPU index as device_name. RDMA needs NIC
+    # names instead, so resolve them from a separate configuration source.
+    devices = list(
+        dict.fromkeys(item.strip() for item in envs.VLLM_ASCEND_MOONCAKE_RDMA_DEVICES.split(",") if item.strip())
+    )
+    if not devices or any(item.isdecimal() for item in devices):
+        raise ValueError(
+            "Mooncake RDMA requires NIC names in VLLM_ASCEND_MOONCAKE_RDMA_DEVICES, MC_TE_FILTERS or MLX_BONDS"
+        )
+    return protocol, ",".join(devices)
 
 
 def invalidate_cached_metadata(cache, key, snapshot, lock) -> None:
@@ -94,6 +115,10 @@ class GlobalTE:
                             "TransferEngine initialization previously failed. "
                             "Restart the process before retrying to avoid leaking native resources."
                         )
+                    protocol, transport_device = _get_transport_config(device_name)
+                    if protocol == "rdma":
+                        # Discovery and initialize() must select the same NICs.
+                        os.environ["MC_TE_FILTERS"] = transport_device
                     try:
                         from mooncake.engine import TransferEngine  # type: ignore
                     except ImportError as e:
@@ -111,7 +136,7 @@ class GlobalTE:
                     engine = TransferEngine()
                     initialization_args = (hostname, device_name)
                     device_name = device_name if device_name is not None else ""
-                    ret_value = engine.initialize(hostname, "P2PHANDSHAKE", "ascend", device_name)
+                    ret_value = engine.initialize(hostname, "P2PHANDSHAKE", protocol, transport_device)
                     if ret_value != 0:
                         raise RuntimeError(
                             f"TransferEngine initialization failed with ret_value: {ret_value}. "
