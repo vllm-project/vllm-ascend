@@ -626,8 +626,10 @@ class NPUWorker(GPUWorker):
 
         torch.npu.set_device(device)
 
-        # Register vendors after device selection and before CANN caches its search path.
-        # TODO: Move this into shared FlashInfer package initialization with MegaGDN prefill.
+        # Register FlashInfer vendors for the selected device before CANN caches the
+        # operator search path. Waiting until the first GDN forward can be too late.
+        # TODO: Remove this preload once FlashInfer registers vendors automatically
+        # before CANN caches the search path.
         if get_current_hardware_profile().supports(HardwareCapability.FLASHINFER_MEGA_GDN):
             from vllm_ascend.ops.mega_gdn_decode_aot import get_mega_gdn_decode
 
