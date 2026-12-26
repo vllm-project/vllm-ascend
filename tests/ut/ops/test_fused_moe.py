@@ -380,6 +380,39 @@ def test_fused_grouped_topk_checks_expert_groups(
         torch.testing.assert_close(actual_ids, expected_ids)
 
 
+@pytest.mark.parametrize(
+    ("scores", "bias", "expected_ids"),
+    [
+        # Only the top two corrected scores favor group 1 (0.98 vs 0.96).
+        pytest.param([0.90, 0.04, 0.05, 0.55, 0.01, 0.33], [0.01, 0, 0, 0.10, 0, 0], [3, 5], id="biased-top-two"),
+        # Both ranking rules keep group 0, where expert 1 has a corrected score of -0.10.
+        pytest.param([0.80, 0.10, 0.08, 0.06], [-0.20] * 4, [0, 1], id="negative-retained-score"),
+        pytest.param([0.90, 0.03, 0.55, 0.45], None, [0, 1], id="unbiased-max"),
+        pytest.param([0.10, 0.20, 0.90, 0.00], None, [2, 3], id="zero-retained-score"),
+        pytest.param([0.40, 0.50], [0.20, 0], [0], id="one-expert-per-group"),
+    ],
+)
+def test_grouped_topk_fallback_expert_selection(scores, bias, expected_ids):
+    probabilities = torch.tensor([scores], dtype=torch.float32)
+    router = AscendGroupedTopKRouter(
+        top_k=len(expected_ids),
+        global_num_experts=len(scores),
+        use_grouped_topk=True,
+        num_expert_group=2,
+        topk_group=1,
+        scoring_func="sigmoid",
+        e_score_correction_bias=torch.tensor(bias) if bias is not None else None,
+    )
+
+    weights, ids = router._compute_routing(torch.zeros(1, 16), probabilities.logit(), torch.int32)
+
+    # Top-k order is unspecified. Compare weights by ID using the original probabilities.
+    ids, order = ids.sort(dim=-1)
+    torch.testing.assert_close(ids, torch.tensor([expected_ids], dtype=torch.int32))
+    expected = probabilities[:, expected_ids]
+    torch.testing.assert_close(weights.gather(1, order), expected / expected.sum(dim=-1, keepdim=True))
+
+
 def test_prepared_linear_input_import_does_not_cycle_through_moe():
     """Both modules must use the leaf contract, even when imports are cached."""
     leaf_module = "vllm_ascend.quantization.prepared_linear_input"
