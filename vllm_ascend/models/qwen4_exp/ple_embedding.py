@@ -239,12 +239,13 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
         self._preparation_bound = False
         self._closing = False
         vllm_config = get_current_vllm_config()
-        self._shared = shared_ple_config(vllm_config)
+        self._encoder_only = getattr(vllm_config, "is_mm_encoder_only", False)
+        self._shared = None if self._encoder_only else shared_ple_config(vllm_config)
         if self._shared is not None and self._quantized:
             raise ValueError("Shared PLE requires BF16 weights")
-        self._tracked_host_owner = register_host_offload_owner(self)
+        self._tracked_host_owner = not self._encoder_only and register_host_offload_owner(self)
         config = vllm_config.engram_config
-        if self._shared is None and config is not None and config.dp_shared_memory:
+        if not self._encoder_only and self._shared is None and config is not None and config.dp_shared_memory:
             group = get_engram_dp_group()
             if group is not None and group.world_size > 1:
                 if not all(in_the_same_node_as(group.cpu_group)):
@@ -390,7 +391,8 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
         allowed = (self._weight_dtype, self._scale_dtype) if self._quantized else (torch.bfloat16,)
         if dtype not in allowed:
             raise ValueError(f"Unsupported PLE host storage dtype: {dtype}")
-        if self._shared is not None:
+        # The upstream encoder-only language tower is a meta-device placeholder.
+        if self._encoder_only or self._shared is not None:
             return torch.empty((num_embeddings, embedding_dim), dtype=dtype, device="meta")
         device = torch.device("npu", torch.npu.current_device())
         if dtype == self._scale_dtype:
