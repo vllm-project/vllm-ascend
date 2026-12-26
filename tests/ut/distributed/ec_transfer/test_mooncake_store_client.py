@@ -3,17 +3,22 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from threading import Event
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, call, patch
 
 import pytest
 import torch
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import EmbeddingStoreError
 
 from tests.ut.distributed.ec_transfer.test_mooncake_memory import _make_pool
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake import store_client as module
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.memory import SafeP2PDeliveryError
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_client import AscendMooncakeEmbeddingStoreClient
+from vllm_ascend.utils import vllm_version_is
+
+if TYPE_CHECKING or not vllm_version_is("0.35.0"):
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.store.store_client import EmbeddingStoreError
+else:
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import EmbeddingStoreError
 
 
 @pytest.fixture(autouse=True)

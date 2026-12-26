@@ -66,7 +66,8 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 #
 # ** File: platform/patch_example_connector.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.distributed.ec_transfer.ec_connector.example_connector.ECExampleConnector.start_load_caches`
+#   1. `vllm.distributed.ec_transfer.ec_connector.example.connector.ECExampleConnector.start_load_caches`
+#      (v0.35.0 uses `ec_connector.example_connector`.)
 #    Why:
 #       The upstream method only qualifies the safetensors load device with an
 #       index when `current_platform.is_cuda_alike()` returns True. Ascend NPU
