@@ -6,17 +6,19 @@ from unittest.mock import patch
 import pytest
 import torch
 import vllm.v1.worker.gpu.buffer_utils as buffer_utils
-from vllm.config import VllmConfig
+from vllm.config import SpeculativeConfig, VllmConfig
 from vllm.model_executor.models import ModelRegistry
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.outputs import DraftTokenIds
 from vllm.v1.request import RequestStatus, StreamingUpdate
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.worker.gpu.states import RequestState
 
 import vllm_ascend.core.dyntra_lb_scheduler as dyntra_lb_scheduler_module
 from tests.ut.distributed.kv_transfer.kv_connector_utils import (
+    _fake_opt_model_info,
     create_model_runner_output,
     create_request,
     create_vllm_config,
@@ -30,7 +32,7 @@ from vllm_ascend.core.dyntra_lb_scheduler import (
     get_dyntra_lb_request_block_num,
     print_scheduler_summary,
 )
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec
 from vllm_ascend.core.recompute_scheduler import (
     AsyncDyntraLBRecomputeScheduler,
     DyntraLBRecomputeScheduler,
@@ -86,6 +88,8 @@ def create_dyntra_lb_scheduler(
     vllm_config: VllmConfig,
     scheduler_cls: type[SchedulerT],
     num_blocks: int = 10000,
+    *,
+    extra_cache_groups: tuple[KVCacheGroupSpec, ...] = (),
 ) -> SchedulerT:
     """Create a scheduler subclass for DyntraLB unit tests."""
     block_size = vllm_config.cache_config.block_size
@@ -101,7 +105,8 @@ def create_dyntra_lb_scheduler(
                     head_size=1,
                     dtype=torch.float16,
                 ),
-            )
+            ),
+            *extra_cache_groups,
         ],
     )
     vllm_config.cache_config.num_gpu_blocks = num_blocks
@@ -2040,3 +2045,165 @@ def test_dyntra_lb_pause_hides_lb_paused_req_from_connectors(monkeypatch):
     assert long_req.request_id not in kv_meta_refs[-1]
     assert long_req.request_id not in ec_meta_refs[-1]
     assert long_req.request_id not in step2.ec_connector_metadata.preempted_req_ids
+
+
+def _create_spec_scheduler(
+    scheduler_cls: type[DyntraLBScheduler] = DyntraLBScheduler,
+    *,
+    method: str = "draft_model",
+    num_spec_tokens: int = 3,
+    budget: int = 32,
+    max_num_seqs: int = 16,
+    policy: str = "fcfs",
+    enable_chunked_prefill: bool = True,
+    with_kv_transfer: bool = False,
+    num_blocks: int = 10000,
+    extra_groups: tuple[KVCacheGroupSpec, ...] = (),
+) -> DyntraLBScheduler:
+    model_info = _fake_opt_model_info()
+
+    def finalize_config(**kwargs):
+        model_config, scheduler_config = kwargs["model_config"], kwargs["scheduler_config"]
+        scheduler_config.async_scheduling = issubclass(scheduler_cls, AsyncScheduler)
+        scheduler_config.policy = policy
+        scheduler_config.enable_chunked_prefill = enable_chunked_prefill
+        if not enable_chunked_prefill:
+            # The longest prompt and its drafting slot must fit in one step.
+            model_config.max_model_len = budget
+        if not with_kv_transfer:
+            kwargs["kv_transfer_config"] = None
+        if kwargs["speculative_config"] is None:
+            with patch.object(ModelRegistry, "inspect_model_cls", return_value=(model_info, model_info.architecture)):
+                kwargs["speculative_config"] = SpeculativeConfig(
+                    method=method,
+                    model=model_config.model,
+                    num_speculative_tokens=num_spec_tokens,
+                    target_model_config=model_config,
+                    target_parallel_config=kwargs["parallel_config"],
+                )
+        return VllmConfig(**kwargs)
+
+    with patch("tests.ut.distributed.kv_transfer.kv_connector_utils.VllmConfig", new=finalize_config):
+        config = create_vllm_config(
+            max_num_seqs=max_num_seqs,
+            max_num_batched_tokens=budget,
+            block_size=16,
+            speculative_method="mtp" if method == "mtp" else None,
+            num_speculative_tokens=num_spec_tokens,
+        )
+    assert config.speculative_config is not None
+    assert config.speculative_config.max_num_new_slots_for_drafting == int(method == "draft_model")
+    return create_dyntra_lb_scheduler(config, scheduler_cls, num_blocks=num_blocks, extra_cache_groups=extra_groups)
+
+
+@pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, AsyncDyntraLBScheduler])
+@pytest.mark.parametrize(("method", "expected_widths"), [("draft_model", [4] * 6 + [1]), ("mtp", [4] * 8)])
+def test_dyntra_lb_running_input_budget_accounts_for_draft_slots(scheduler_cls, method, expected_widths):
+    scheduler = _create_spec_scheduler(scheduler_cls, method=method)
+    reqs = [create_request(i, num_tokens=2, max_tokens=16) for i in range(1, 9)]
+    for req in reqs:
+        scheduler.add_request(req)
+
+    prefill = scheduler.schedule()
+    assert len(prefill.num_scheduled_tokens) == 8
+    if not issubclass(scheduler_cls, AsyncScheduler):
+        scheduler.update_from_output(prefill, create_model_runner_output(reqs))
+        scheduler.update_draft_token_ids(DraftTokenIds([r.request_id for r in reqs], [[1, 2, 3] for _ in reqs]))
+
+    decode = scheduler.schedule()
+    expected = {f"id-{i}": width for i, width in enumerate(expected_widths, 1)}
+    assert decode.num_scheduled_tokens == expected
+    assert decode.total_num_scheduled_tokens == sum(expected_widths)
+    drafts = {rid: len(ids) for rid, ids in decode.scheduled_spec_decode_tokens.items()}
+    assert drafts == {rid: width - 1 for rid, width in expected.items() if width > 1}
+
+
+def test_dyntra_lb_waiting_padded_pd_respects_input_budget(monkeypatch):
+    scheduler = _create_spec_scheduler(with_kv_transfer=True)
+    assert scheduler.connector is not None
+    monkeypatch.setattr(scheduler.connector, "get_num_new_matched_tokens", lambda req, local: (16, False))
+    for req_id in range(1, 9):
+        scheduler.add_request(create_request(req_id, num_tokens=17, max_tokens=16))
+
+    output = scheduler.schedule()
+    # 6 padded requests use 6 * (4 + 1) = 30 rows; the 7th needs 4 > (32 - 30 - 1) and waits.
+    assert output.num_scheduled_tokens == {f"id-{i}": 4 for i in range(1, 7)}
+    assert output.scheduled_spec_decode_tokens == {f"id-{i}": [-1, -1, -1] for i in range(1, 7)}
+    assert len(scheduler.waiting) == 2
+
+
+@pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, AsyncDyntraLBScheduler])
+@pytest.mark.parametrize(
+    ("budget", "local_tokens", "local_first", "width"),
+    [(4, 0, False, 1), (5, 0, False, 4), (32, 31, False, 4), (32, 31, True, 4)],
+)
+def test_dyntra_lb_decode_progress_after_async_kv_load(scheduler_cls, budget, local_tokens, local_first, width):
+    scheduler = _create_spec_scheduler(scheduler_cls, budget=budget, max_num_seqs=4, with_kv_transfer=True)
+    remote = create_request(1, num_tokens=17, do_remote_prefill=True, num_remote_blocks=2)
+    local = [create_request(2, num_tokens=local_tokens, max_tokens=1)] if local_tokens else []
+    for request in [*local, remote] if local_first else [remote, *local]:
+        scheduler.add_request(request)
+
+    load = scheduler.schedule()
+    assert remote.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert remote in scheduler.kv_holding_waiting
+    assert load.num_scheduled_tokens == {r.request_id: r.num_prompt_tokens for r in local}
+    scheduler.update_from_output(load, create_model_runner_output(local, finished_recving={remote.request_id}))
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {remote.request_id: width}
+    assert output.scheduled_spec_decode_tokens == ({remote.request_id: [-1, -1, -1]} if width == 4 else {})
+
+
+@pytest.mark.parametrize(("budget", "expected_widths"), [(16, [15, 1, 15, 1, 1]), (17, [16, 16, 1])])
+def test_dyntra_lb_mamba_prefill_progress_with_draft_slots(budget, expected_widths):
+    mamba = LegacyMambaSpec(block_size=16, shapes=((1,),), dtypes=(torch.float32,), mamba_cache_mode="align")
+    group = KVCacheGroupSpec(["state"], mamba)
+    scheduler = _create_spec_scheduler(budget=budget, with_kv_transfer=True, extra_groups=(group,))
+    request = create_request(1, num_tokens=33)
+    remote = create_request(2, num_tokens=17, do_remote_prefill=True, num_remote_blocks=2)
+    scheduler.add_request(request)
+    scheduler.add_request(remote)
+
+    for width in expected_widths:
+        output = scheduler.schedule()
+        assert output.num_scheduled_tokens == {request.request_id: width}
+        assert remote.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        if request.num_computed_tokens < request.num_prompt_tokens:
+            # Intermediate prefill chunks produce no sampled token.
+            feedback = create_model_runner_output([request])
+            feedback.sampled_token_ids = [[]]
+            scheduler.update_from_output(output, feedback)
+    assert request.num_computed_tokens == request.num_prompt_tokens
+
+
+@pytest.mark.parametrize(("chunked", "widths"), [(True, [10, 10, 9]), (False, [10, 10])])
+def test_dyntra_lb_waiting_prefill_respects_input_budget(chunked, widths):
+    scheduler = _create_spec_scheduler(enable_chunked_prefill=chunked)
+    for req_id in range(1, 5):
+        scheduler.add_request(create_request(req_id, num_tokens=10, max_tokens=16))
+
+    assert scheduler.schedule().num_scheduled_tokens == {f"id-{i}": w for i, w in enumerate(widths, 1)}
+
+
+def test_dyntra_lb_priority_preemption_restores_input_budget():
+    # 1 null block + 4 usable blocks (one per running request before high_1 grows).
+    scheduler = _create_spec_scheduler(num_spec_tokens=5, max_num_seqs=4, budget=14, policy="priority", num_blocks=5)
+    active: list[Any] = []
+    for batch in ([(2, 5)], [(6, 0)], [(2, 1), (2, 2)]):
+        for num_tokens, priority in batch:
+            req = create_request(len(active) + 1, num_tokens=num_tokens, max_tokens=16)
+            req.priority, req.arrival_time = priority, float(len(active) + 1)
+            scheduler.add_request(req)
+            active.append(req)
+        step = scheduler.schedule()
+        scheduler.update_from_output(step, create_model_runner_output(active))
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 0
+
+    # low (6+1=7) is scheduled first, then high_1 needs a 2nd KV block (7+6+5=18 > 16) and
+    # preempts low, refunding 6+1=7 so high_2 keeps full width 6 while high_3 breaks cleanly.
+    scheduler.update_draft_token_ids(DraftTokenIds([r.request_id for r in active], [[1, 2, 3, 4, 5] for _ in active]))
+    step4 = scheduler.schedule()
+    assert active[0].status == RequestStatus.PREEMPTED
+    assert active[0].request_id in step4.preempted_req_ids
+    assert step4.num_scheduled_tokens == {active[1].request_id: 6, active[2].request_id: 6}
