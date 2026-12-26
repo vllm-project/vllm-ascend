@@ -143,8 +143,20 @@ class TestAscendAttentionBackend(TestBase):
             self.assertEqual(dense.dtype, dtype)
             self.assertEqual(dense.real_page_size_bytes, 4 * 2 * 8 * 2 * dtype.itemsize)
             self.assertEqual(
-                AscendC8AttentionBackend.get_dense_kv_cache_layout(dense, attn_module.KVCacheLayout.LBNHC), "page"
+                AscendC8AttentionBackend.get_dense_kv_cache_layout(dense, attn_module.KVCacheLayout.LBNHC), "planes"
             )
+
+            from tests.kv_cache_utils import bind_cache
+
+            page = torch.zeros(3, 2, 4, 16, dtype=dtype)
+            key, value = bind_cache(AscendC8AttentionBackend, dense, page, layout=attn_module.KVCacheLayout.LBNHC)
+            self.assertTrue(key.is_contiguous() and value.is_contiguous())
+            self.assertEqual(value.data_ptr() - key.data_ptr(), key.numel() * dtype.itemsize)
+            key[1].fill_(3)
+            value[1].fill_(7)
+            planes = page.view(2, 3, -1)
+            self.assertTrue(planes[0, 1].eq(3).all() and planes[1, 1].eq(7).all())
+            self.assertFalse(planes[:, (0, 2)].any())
 
     def test_binding_plain_spec_requires_subclass_layout(self):
         class DerivedAttentionBackend(AscendAttentionBackend):
