@@ -70,6 +70,23 @@ _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
 _GDN_BA_STREAM: torch.npu.Stream | None = None
 
 
+def _gdn_norm_gate(z: torch.Tensor, num_actual_tokens: int) -> torch.Tensor:
+    gate = z[:num_actual_tokens]
+    threshold = get_current_hardware_profile().gdn_norm_gate_materialize_min_tokens
+    # The A5 crossover was measured for Qwen3.6-35B's BF16 gate sliced from
+    # a packed QKVZ row. Other layouts retain the normal strided path.
+    if (
+        threshold is not None
+        and num_actual_tokens >= threshold
+        and gate.dtype == torch.bfloat16
+        and gate.shape[1:] == (32, 128)
+        and gate.stride(0) == 12288
+        and not gate.is_contiguous()
+    ):
+        return gate.contiguous()
+    return gate
+
+
 def _gdn_ba_stream() -> torch.npu.Stream:
     """Share one persistent auxiliary projection stream across GDN layers."""
     global _GDN_BA_STREAM
@@ -1421,7 +1438,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             # while retaining the zero-filled padded tail.
             self.norm.forward_oot(
                 recurrent_out,
-                z[:num_actual_tokens],
+                _gdn_norm_gate(z, num_actual_tokens),
                 out=core_attn_out[:num_actual_tokens],
             )
         maybe_save_kv_layer_to_connector(self.prefix, [])

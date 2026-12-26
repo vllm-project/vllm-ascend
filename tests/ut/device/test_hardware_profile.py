@@ -308,6 +308,19 @@ def test_gdn_fixed_spec_recurrent_fallback_policy(device_type, expected_min_quer
 
 
 @pytest.mark.parametrize(
+    "device_type,expected_threshold",
+    [
+        (AscendDeviceType.A2, None),
+        (AscendDeviceType.A3, None),
+        (AscendDeviceType.A5, 4096),
+        (AscendDeviceType._310P, None),
+    ],
+)
+def test_gdn_norm_gate_materialization_policy(device_type, expected_threshold):
+    assert get_hardware_profile(device_type).gdn_norm_gate_materialize_min_tokens == expected_threshold
+
+
+@pytest.mark.parametrize(
     "device_type,expected_min_rows",
     [
         (AscendDeviceType.A2, 2048),

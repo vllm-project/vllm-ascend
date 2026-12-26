@@ -1,0 +1,6 @@
+pr: 26213
+entries:
+  - category: performance
+    text: Qwen3.6-35B BF16 GDN gated RMSNorm on Ascend A5 runs faster for long token batches by avoiding the slow strided-gate path; no configuration change is needed.
+    model: Qwen3.6-35B
+    hardware: [A5]
