@@ -1508,7 +1508,14 @@ Select the tab that matches the deployment hardware.
     ock.mmc.local_service.max.dram.size = 2048GB
     ```
 
-    Use `device_urma` for 950DT products Device UB; for UBOE, replace it with `device_uboe`. `world_size` is the maximum number of LocalServices supported by the pool, not the number of NPUs used by this example; changing it after LocalServices connect requires restarting MetaService. `max.dram.size` must be at least the largest `dram.size` contributed by any LocalService. Because this example uses the embedded LocalService mode, `dram.size` must be greater than `0GB`, and no standalone LocalService process is started.
+    Use `device_urma` for Device UB. For UBoE, check the
+    [MemFabric hardware support table](https://memfabric-hybrid.readthedocs.io/zh-cn/latest/wiki/user_guide/basic_configuration/hardware_support/#a5)
+    for your server model. On supported UBoE systems, use `device_uboe` with
+    MemFabric 1.3.x starting at 1.3.1. With MemFabric 1.5.0 or later, keep
+    `device_urma` and run `export MF_DEVICE_URMA_ENABLE_UBOE=1` before
+    starting vLLM on both Prefill and Decode nodes.
+
+    `world_size` is the maximum number of LocalServices supported by the pool, not the number of NPUs used by this example; changing it after LocalServices connect requires restarting MetaService. `max.dram.size` must be at least the largest `dram.size` contributed by any LocalService. Because this example uses the embedded LocalService mode, `dram.size` must be greater than `0GB`, and no standalone LocalService process is started.
 
     Start MetaService with `mmc-meta.conf`:
 
