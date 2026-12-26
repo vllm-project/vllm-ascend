@@ -3,12 +3,12 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 """HCCL transactions with a TP1 rollout server and a separate trainer NPU.
 
-Direct reload alternates two checkpoints and checks each round against cold loading.
+Target cases choose the sequence of payloads to compare against cold loading.
 Draft coverage updates D1 and restores the initial D0 weights.
 """
 
 import os
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from dataclasses import replace
 
 import pytest
@@ -28,15 +28,7 @@ from tests.e2e.common.rlhf.weight_transfer.draft import (
     WeightUpdateClient,
     run_draft_weight_transfer,
 )
-from tests.e2e.common.rlhf.weight_transfer.reference_check import (
-    UPDATE_ROUNDS,
-    WORKER_EXTENSION_ARGS,
-    _worker_results,
-    assert_graph_execution_reused,
-    generation_signature,
-    reference_signature,
-    weight_transfer_servers,
-)
+from tests.e2e.common.rlhf.weight_transfer.reference_check import WORKER_EXTENSION_ARGS, run_target_weight_transfer
 from tests.e2e.common.rlhf.weight_transfer.weight_source import (
     make_weight_source,
     packed_buffer_size_for,
@@ -57,6 +49,7 @@ def run_hccl_weight_transfer_transaction(
     packed: bool,
     *,
     reload_mode: str,
+    update_sequence: tuple[int, ...],
     check_graph_reuse: bool = False,
     snapshot_method: str | None = None,
 ):
@@ -68,82 +61,42 @@ def run_hccl_weight_transfer_transaction(
     env_dict = {
         "VLLM_SERVER_DEV_MODE": "1",
         "VLLM_RELOAD_MODE": reload_mode,
-        "VLLM_USE_V2_MODEL_RUNNER": "1",
         "ASCEND_RT_VISIBLE_DEVICES": server_visible_devices(INFERENCE_DEVICE_INDEX, INFERENCE_WORLD_SIZE),
     }
 
     if check_graph_reuse or snapshot_method is not None:
         case = replace(case, extra_server_args=(*case.extra_server_args, *WORKER_EXTENSION_ARGS))
 
-    seed_a = source.seed
-    seeds = (seed_a,) * UPDATE_ROUNDS
-    references = {}
-    if reload_mode == "direct":
-        seed_b = seed_a + 1
-        seeds = (seed_a, seed_b, seed_a)
-        source.seed = seed_b
-        references[seed_b] = reference_signature(
-            source,
-            case,
-            payload_seed=seed_b,
-            port=get_open_port(),
-            tensor_parallel_size=INFERENCE_WORLD_SIZE,
-            device_index=INFERENCE_DEVICE_INDEX,
-            gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
-            env_dict=env_dict,
+    @contextmanager
+    def transfer_context(server, _seeds):
+        engine = create_hccl_trainer(
+            HTTPVLLMWeightSyncClient(base_url=server.url_root, timeout=UPDATE_TIMEOUT), source, packed
         )
-        source.seed = seed_a
 
-    with weight_transfer_servers(
+        def send_update():
+            engine.send_weights()
+            post_control(server, "resume")
+
+        try:
+            yield send_update
+        finally:
+            engine.shutdown()
+
+    run_target_weight_transfer(
         source,
         case,
         backend="hccl",
+        packed=packed,
+        reload_mode=reload_mode,
+        update_sequence=update_sequence,
+        check_graph_reuse=check_graph_reuse,
+        snapshot_method=snapshot_method,
         tensor_parallel_size=INFERENCE_WORLD_SIZE,
         device_index=INFERENCE_DEVICE_INDEX,
         gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
         env_dict=env_dict,
-    ) as (server, reference, dummy_signature):
-        references[seed_a] = reference
-        assert dummy_signature != reference, f"{case.id}: dummy and cold A produced identical signatures"
-        if reload_mode == "direct":
-            assert reference != references[seed_b], f"{case.id}: cold A and B produced identical signatures"
-        client = server.get_client()
-
-        engine = create_hccl_trainer(
-            HTTPVLLMWeightSyncClient(base_url=server.url_root, timeout=UPDATE_TIMEOUT), source, packed
-        )
-        with ExitStack() as cleanup:
-            cleanup.callback(engine.shutdown)
-            if check_graph_reuse:
-                # The server has warmed up and captured graphs. Dummy scales are
-                # uninitialized, so the first generation must follow update A.
-                previous = _worker_results(server, "start_graph_execution_capture", INFERENCE_WORLD_SIZE)
-                cleanup.callback(_worker_results, server, "finish_graph_execution_capture", INFERENCE_WORLD_SIZE)
-            if snapshot_method is not None:
-                initial_snapshot = _worker_results(server, snapshot_method, INFERENCE_WORLD_SIZE)
-
-            for update_round, seed in enumerate(seeds, start=1):
-                source.seed = seed
-                print(f"[trainer] {case.id}: {reload_mode} update round={update_round} seed={seed}", flush=True)
-                post_control(server, "pause")
-                engine.send_weights()
-                post_control(server, "resume")
-                signature = generation_signature(
-                    client, case.model, prompts=case.prompts, image_prompt=case.image_prompt
-                )
-                assert signature == references[seed], (
-                    f"{case.id}: {reload_mode} round {update_round} differs from cold loading seed {seed}"
-                )
-                if check_graph_reuse:
-                    current = _worker_results(server, "snapshot_graph_execution", INFERENCE_WORLD_SIZE)
-                    assert_graph_execution_reused(
-                        previous, current, tensor_parallel_size=INFERENCE_WORLD_SIZE, roles=("target",)
-                    )
-                    previous = current
-                if snapshot_method is not None:
-                    assert _worker_results(server, snapshot_method, INFERENCE_WORLD_SIZE) == initial_snapshot, (
-                        f"{case.id}: {snapshot_method} changed at round {update_round}"
-                    )
+        transfer_context=transfer_context,
+    )
 
 
 def create_hccl_trainer(client, source, packed: bool):

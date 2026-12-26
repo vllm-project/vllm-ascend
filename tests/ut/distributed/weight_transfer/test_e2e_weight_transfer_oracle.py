@@ -24,6 +24,7 @@ silently turn the comparison into apples-to-oranges, so the parity and the
 caching contract are pinned here.
 """
 
+import json
 from fnmatch import fnmatch
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -33,14 +34,13 @@ import torch
 
 from tests.e2e.common.rlhf.weight_transfer import reference_check as utils
 from tests.e2e.common.rlhf.weight_transfer import weight_source
-from tests.e2e.common.rlhf.weight_transfer.case import DEEPSEEK_V4_VISION_CASE, MODEL_CASES, STEP5_CASE
+from tests.e2e.common.rlhf.weight_transfer.case import DEEPSEEK_V4_VISION_CASE, QWEN35_CASE, STEP5_CASE
 from tests.e2e.common.rlhf.weight_transfer.reference_check import (
     live_update_serve_args,
     reference_serve_args,
     reference_signature,
 )
 
-CASE = MODEL_CASES[0]
 PORT = 8123
 GPU_MEMORY_UTILIZATION = 0.75
 
@@ -61,60 +61,39 @@ def _flag_map(args: list[str]) -> dict[str, str | bool]:
     return flags
 
 
-def test_reference_and_lane_differ_only_in_the_load_path():
+@pytest.mark.parametrize(
+    ("backend", "tp", "memory"),
+    [("npu_ipc", 2, 0.45), ("hccl", 1, GPU_MEMORY_UTILIZATION)],
+)
+def test_reference_and_lane_differ_only_in_the_load_path(backend: str, tp: int, memory: float):
     lane = _flag_map(
         live_update_serve_args(
-            CASE,
-            backend="hccl",
-            port=PORT,
-            gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
+            QWEN35_CASE, backend=backend, port=PORT, gpu_memory_utilization=memory, tensor_parallel_size=tp
         )
     )
     reference = _flag_map(
-        reference_serve_args(
-            CASE,
-            port=PORT,
-            gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
-        )
+        reference_serve_args(QWEN35_CASE, port=PORT, gpu_memory_utilization=memory, tensor_parallel_size=tp)
     )
 
-    # The lane starts dummy and transfers live; the reference loads W at startup
-    # under the case's own model name and tokenizer.
     assert lane.pop("--load-format") == "dummy"
-    assert lane.pop("--weight-transfer-config") == '{"backend": "hccl"}'
-    assert lane.pop("--tokenizer") == reference.pop("--tokenizer") == CASE.model
-    assert lane.pop("--served-model-name") == reference.pop("--served-model-name") == CASE.model
+    assert json.loads(str(lane.pop("--weight-transfer-config"))) == {"backend": backend}
+    assert lane.pop("--tokenizer") == reference.pop("--tokenizer") == QWEN35_CASE.model
+    assert lane.pop("--served-model-name") == reference.pop("--served-model-name") == QWEN35_CASE.model
     assert "--load-format" not in reference
-
     assert lane == reference
 
-
-def test_reference_and_lane_share_the_measurement_conditions():
-    reference = _flag_map(reference_serve_args(CASE, port=PORT, gpu_memory_utilization=0.45))
-    lane = _flag_map(live_update_serve_args(CASE, backend="npu_ipc", port=PORT, gpu_memory_utilization=0.45))
-
-    # Everything that could move a logprob has to match, including the graph
-    # mode and the NZ layout, or the comparison proves nothing.
-    for flag in (
+    # Both servers could silently lose a required flag through their shared builder.
+    assert {
         "--dtype",
-        "--compilation-config",
         "--max-model-len",
-        "--gpu-memory-utilization",
-        "--tensor-parallel-size",
         "--additional-config",
         "--hf-overrides",
         "--distributed-executor-backend",
-    ):
-        assert lane[flag] == reference[flag], flag
-    compilation_config = lane["--compilation-config"]
-    assert isinstance(compilation_config, str)
-    assert compilation_config.startswith('{"cudagraph_mode": "FULL_DECODE_ONLY"')
-    # The one-card lane sleeps level 2 before every transfer, which only hands
-    # HBM back while the engine's weights and KV cache live in the CaMem pool.
-    # Both builders enable it so the reference is a startup load under the very
-    # same allocation pool instead of a differently-allocated one; the reference
-    # itself never sleeps.
-    assert lane["--enable-sleep-mode"] is reference["--enable-sleep-mode"] is True
+    } <= lane.keys()
+    assert lane["--tensor-parallel-size"] == str(tp)
+    assert lane["--gpu-memory-utilization"] == str(memory)
+    assert json.loads(str(lane["--compilation-config"]))["cudagraph_mode"] == "FULL_DECODE_ONLY"
+    assert lane["--enable-sleep-mode"] is True
 
 
 @pytest.fixture
@@ -144,58 +123,43 @@ class _FakeServer:
 
 
 def test_reference_signature_starts_one_server_per_measurement_conditions(reference_cache):
-    """Lanes that share model + memory budget + TP must reuse one startup.
-
-    The reference never depends on the transport or on the packed flag, so paying
-    for a fresh startup-load server per lane would double the suite's cost for no
-    extra coverage.
-    """
+    """Cache by payload and measurement conditions, independent of the port."""
     _FakeServer.instances.clear()
-    signature = [("text", (0.5,))]
 
+    def measure(port, seed, memory=GPU_MEMORY_UTILIZATION):
+        return reference_signature(
+            MagicMock(case_id=QWEN35_CASE.id, seed=seed),
+            QWEN35_CASE,
+            port=port,
+            gpu_memory_utilization=memory,
+            tensor_parallel_size=1,
+            device_index=0,
+        )
+
+    a, b, other_budget = [("A", (0.5,))], [("B", (0.25,))], [("A", (0.4,))]
     with (
         patch("tests.e2e.conftest.RemoteOpenAIServer", _FakeServer),
         patch.object(utils, "fixed_startup_checkpoint", MagicMock()),
         patch.object(utils, "wait_for_free_device_memory") as mock_wait,
-        patch.object(utils, "generation_signature", return_value=signature) as mock_generate,
+        patch.object(utils, "generation_signature", side_effect=[a, b, other_budget]),
     ):
-        first = reference_signature(
-            MagicMock(case_id=CASE.id),
-            CASE,
-            port=PORT,
-            gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
-            tensor_parallel_size=1,
-            device_index=0,
-        )
-        second = reference_signature(
-            MagicMock(case_id=CASE.id),
-            CASE,
-            port=PORT + 1,
-            gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
-            tensor_parallel_size=1,
-            device_index=0,
-        )
-        # A different memory budget is a different measurement condition.
-        third = reference_signature(
-            MagicMock(case_id=CASE.id),
-            CASE,
-            port=PORT + 2,
-            gpu_memory_utilization=0.45,
-            tensor_parallel_size=1,
-            device_index=0,
-        )
+        assert measure(PORT, seed=0) == a
+        assert measure(PORT + 1, seed=1) == b
+        assert measure(PORT + 2, seed=0) == a
+        assert measure(PORT + 3, seed=0, memory=0.45) == other_budget
 
-    assert first == second == signature
-    assert third == signature
-    assert len(_FakeServer.instances) == 2
-    assert mock_generate.call_count == 2
-    # One gate per startup, not per call: a cache hit must not stop the world.
-    assert mock_wait.call_count == 2
+    assert len(_FakeServer.instances) == 3
+    assert mock_wait.call_count == 3
 
 
-@pytest.mark.parametrize("prompts", [CASE.prompts, ((1000, 1001, 1002),)])
-@pytest.mark.parametrize("image_prompt", [False, True])
-def test_generation_signature_preserves_case_prompts_and_optional_image(prompts, image_prompt):
+@pytest.mark.parametrize(
+    ("prompts", "image_prompt", "expected_prompts"),
+    [
+        pytest.param(("hello", (1000, 1001, 1002)), False, ["hello", [1000, 1001, 1002]], id="mixed-prompts"),
+        pytest.param(QWEN35_CASE.prompts, True, list(QWEN35_CASE.prompts), id="text-and-image"),
+    ],
+)
+def test_generation_signature_preserves_case_prompts_and_optional_image(prompts, image_prompt, expected_prompts):
     client = MagicMock()
     text_choice = client.completions.create.return_value.choices[0]
     text_choice.text = "text"
@@ -204,19 +168,17 @@ def test_generation_signature_preserves_case_prompts_and_optional_image(prompts,
     image_choice.message.content = "image"
     image_choice.logprobs.content = [MagicMock(logprob=-0.25)]
 
-    signature = utils.generation_signature(client, CASE.model, prompts=prompts, image_prompt=image_prompt)
+    signature = utils.generation_signature(client, QWEN35_CASE.model, prompts=prompts, image_prompt=image_prompt)
 
     expected = [("text", (-0.5,))] * len(prompts)
     if image_prompt:
         expected.append(("image", (-0.25,)))
     assert signature == expected
-    assert [call.kwargs["prompt"] for call in client.completions.create.call_args_list] == [
-        list(prompt) if isinstance(prompt, tuple) else prompt for prompt in prompts
-    ]
+    assert [call.kwargs["prompt"] for call in client.completions.create.call_args_list] == expected_prompts
     if image_prompt:
         client.chat.completions.create.assert_called_once()
         request = client.chat.completions.create.call_args.kwargs
-        assert request["model"] == CASE.model
+        assert request["model"] == QWEN35_CASE.model
         assert request["messages"][0]["content"] == [
             {"type": "text", "text": utils.IMAGE_PROMPT},
             {"type": "image_url", "image_url": {"url": utils.IMAGE_DATA_URL}},
