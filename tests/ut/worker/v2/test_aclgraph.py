@@ -526,7 +526,7 @@ def test_updatable_graph_replay_uses_param_source(use_dcp, architecture, is_pref
     ):
         result = manager._updatable_graph_replay(desc, steps)
 
-    manager.speculator.build_param_source.assert_called_once_with(2, steps[0], is_prefill, num_tokens=desc.num_tokens)
+    manager.speculator.build_param_source.assert_called_once_with(2, steps, is_prefill, num_tokens=desc.num_tokens)
     assert result == "result"
     graph.resolve_tasks.assert_called_once_with(source)
     manager.update_stream.wait_stream.assert_called_once_with(current_stream)
@@ -539,7 +539,7 @@ def test_updatable_graph_replay_uses_param_source(use_dcp, architecture, is_pref
     [(True, "MLA", True), (True, "MLA", False), (True, "GQA", True), (False, "MLA", True)],
 )
 def test_target_dependent_param_source_selects_metadata_or_fia(use_dcp, architecture, is_prefill):
-    from vllm_ascend.compilation.updatable_graph import ContextSource, SharedSource
+    from vllm_ascend.compilation.updatable_graph import ContextSource, SharedSource, StepContextSource
     from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import AscendTargetDependentARSpeculator
 
     metadata = {"layer": object()}
@@ -547,11 +547,15 @@ def test_target_dependent_param_source_selects_metadata_or_fia(use_dcp, architec
     speculator = SimpleNamespace(
         use_dcp=use_dcp, attn_architecture=architecture, build_fia_params=MagicMock(return_value=params)
     )
-    source = AscendTargetDependentARSpeculator.build_param_source(speculator, 2, metadata, is_prefill, num_tokens=4)
+    source = AscendTargetDependentARSpeculator.build_param_source(speculator, 2, [metadata], is_prefill, num_tokens=4)
 
-    if use_dcp and architecture == "MLA" and is_prefill:
-        assert isinstance(source, ContextSource)
-        assert source.context is metadata
+    if use_dcp and architecture == "MLA":
+        if is_prefill:
+            assert isinstance(source, ContextSource)
+            assert source.context is metadata
+        else:
+            assert isinstance(source, StepContextSource)
+            assert source.contexts == [metadata]
         speculator.build_fia_params.assert_not_called()
     else:
         assert isinstance(source, SharedSource)
@@ -566,8 +570,8 @@ def test_multi_module_param_source_keeps_fia_parameters():
     metadata = {"layer": object()}
     params = [{"layer_name": "layer", "actual_seq_kvlen": [3]}]
     speculator = SimpleNamespace(build_fia_params=MagicMock(return_value=params))
-    source = AscendMultiModuleMTPSpeculator.build_param_source(speculator, 2, metadata, False, num_tokens=4)
+    source = AscendMultiModuleMTPSpeculator.build_param_source(speculator, 2, [metadata], False, num_tokens=4)
 
     assert isinstance(source, SharedSource)
     assert source.params is params
-    speculator.build_fia_params.assert_called_once_with(2, metadata, False, num_tokens=4)
+    speculator.build_fia_params.assert_called_once_with(2, [metadata], False, num_tokens=4)

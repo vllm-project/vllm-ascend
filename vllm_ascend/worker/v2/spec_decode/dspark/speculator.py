@@ -302,7 +302,6 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 num_tokens,
                 seq_lens_cpu=seq_lens_cpu,
                 attn_state=attn_state,
-                parallel_config=self.attn_vllm_config.parallel_config,
                 transform_model_metadata=transform_model_metadata,
             ),
         ):

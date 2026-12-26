@@ -77,7 +77,7 @@ def test_mla_dcp_passes_runner_v2_cp_compatibility(dcp_size) -> None:
 
 
 @pytest.mark.parametrize("num_decodes", [1, 2], ids=["v1-padding", "v2-empty-row"])
-def test_mla_dcp_consumes_local_lengths_and_only_partitions_history(num_decodes) -> None:
+def test_mla_dcp_partitions_full_and_history_together_before_padding(num_decodes) -> None:
     lengths = torch.tensor([20, 0][:num_decodes], dtype=torch.int32)
     decode = AscendMLADCPDecodeMetadata(
         input_positions=torch.arange(4 * num_decodes),
@@ -94,17 +94,15 @@ def test_mla_dcp_consumes_local_lengths_and_only_partitions_history(num_decodes)
     builder.cp_local_block_size = 4
     builder.seq_lens = lengths
     builder.query_lens = torch.tensor([4, 4], dtype=torch.int32)
-    # A sentinel distinct from recomputing total lengths proves producer ownership.
-    common = SimpleNamespace(dcp_local_seq_lens_cpu=torch.tensor([11, 0], dtype=torch.int32))
     with (
         patch.object(AscendMLAMetadataBuilder, "build_decode_metadata", return_value=decode),
         patch.object(mla_cp, "get_dcp_local_seq_lens", wraps=mla_cp.get_dcp_local_seq_lens) as partition,
     ):
-        result = builder.build_decode_metadata(0, common)
+        result = builder.build_decode_metadata(0, SimpleNamespace(causal=True, draft_index=0))
     partition.assert_called_once()
-    assert partition.call_args.args[0].tolist() == [16, 0][:num_decodes]
+    assert partition.call_args.args[0].tolist() == [[20, 0][:num_decodes], [16, 0][:num_decodes]]
     assert result is decode
-    assert result.cp_seq_len == [11, 0][:num_decodes]
+    assert result.cp_seq_len == [12, 0][:num_decodes]
     assert result.cp_history_seq_len == [8, 0]
     assert result.actual_seq_lengths_q == [4, 8]
     assert result.dcp_mtp_attn_mask is None
@@ -129,8 +127,8 @@ def test_mla_dcp_derives_host_local_lengths_without_common_cpu_lens(rank: int, l
     builder.seq_lens = lengths
     builder.query_lens = torch.tensor([4, 4], dtype=torch.int32)
     # Draft-speculator builds (draft DCP=1 reusing target-DCP builders) carry
-    # no device dcp_local_seq_lens, so the common CPU lens stay unset.
-    common = SimpleNamespace(dcp_local_seq_lens_cpu=None)
+    # no device dcp_local_seq_lens.
+    common = SimpleNamespace(dcp_local_seq_lens=None, causal=True, draft_index=0)
     with patch.object(AscendMLAMetadataBuilder, "build_decode_metadata", return_value=decode):
         result = builder.build_decode_metadata(0, common)
     # Both ranks own eight of the 16 history tokens. The empty row has no KV.
@@ -155,11 +153,9 @@ def test_mla_dcp_v2_mixed_batch_survives_base_decode_length_slice(num_prefills, 
     builder.attn_mask_builder = Mock()
     builder.nope_zero_rope_cache = None
     common = SimpleNamespace(
+        causal=True,
+        draft_index=0,
         num_reqs=1 + num_prefills,
-        dcp_local_seq_lens_cpu=torch.tensor(
-            [(length + dcp_size - 1) // dcp_size for length in [11] + [18] * num_prefills],
-            dtype=torch.int32,
-        ),
         query_start_loc_cpu=torch.cat([torch.zeros(1, dtype=torch.int32), builder.query_lens.cumsum(0)]),
         positions=torch.arange(builder.num_actual_tokens),
     )

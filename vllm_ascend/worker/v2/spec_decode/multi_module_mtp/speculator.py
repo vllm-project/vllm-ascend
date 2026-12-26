@@ -194,7 +194,7 @@ class AscendMultiModuleMTPSpeculator(MultiModuleMTPSpeculator):
     def build_param_source(
         self,
         num_reqs_padded: int,
-        draft_attn_metadata: dict,
+        draft_attn_metadata: list[dict],
         is_draft_model_prefill: bool,
         *,
         num_tokens: int | None = None,
@@ -270,7 +270,6 @@ class AscendMultiModuleMTPSpeculator(MultiModuleMTPSpeculator):
             is_prefilling,
             seq_lens_cpu=seq_lens_cpu,
             attn_state=attn_state,
-            parallel_config=self.vllm_config.parallel_config,
         ):
             attn_metadata = super()._build_attn_metadata(
                 num_reqs,

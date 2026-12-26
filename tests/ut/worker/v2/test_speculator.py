@@ -25,7 +25,6 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
 from vllm_ascend import ascend_forward_context as afc
 from vllm_ascend.ascend_forward_context import get_mrv2_draft_routing_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
-from vllm_ascend.attention.context_parallel.common_cp import CPKVScope
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
@@ -35,8 +34,8 @@ from vllm_ascend.ops.fused_moe import routed_experts as experts
 from vllm_ascend.quantization.methods.w8a8 import w8a8_mxfp8 as mxfp8
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import pad_num_tokens, vllm_version_is
+from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2.input_batch import AscendInputBuffers
-from vllm_ascend.worker.v2.spec_decode.draft_metadata import draft_metadata_request_count
 from vllm_ascend.worker.v2.spec_decode.mtp.speculator import AscendMTPSpeculator
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import (
     AscendTargetDependentARSpeculator,
@@ -694,6 +693,7 @@ def test_build_draft_attn_metadatas_decode_updates_each_step():
     speculator.input_batch = SimpleNamespace(num_reqs=2)
     first = {"draft": object()}
     second = {"draft": object()}
+    speculator.use_dcp = False
     speculator._init_decode_draft_attn_metadatas = MagicMock(return_value=[first, second])
     speculator._update_decode_attn_metadata = MagicMock()
     result = speculator.build_draft_attn_metadatas(4, 4, False)
@@ -827,40 +827,6 @@ def test_build_fia_params_decode_binds_per_layer_block_tables():
     assert len(result) == 4
     for entry in result:
         assert entry["block_table"] is draft_attn_metadata[entry["layer_name"]].block_tables
-
-
-def test_build_fia_params_mla_dcp_decode_uses_local_lengths():
-    speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
-    speculator.use_dcp = True
-    speculator.attn_architecture = "MLA"
-    speculator.dcp_manager = SimpleNamespace(dcp_world_rank=1)
-    speculator.draft_vllm_config = SimpleNamespace(
-        parallel_config=SimpleNamespace(decode_context_parallel_size=2, cp_kv_cache_interleave_size=1)
-    )
-    # Idle-DP dummy: the batch carries 5 rows, the draft prepared 2 in a 3-row graph.
-    speculator.input_batch = SimpleNamespace(num_reqs=5, seq_lens_np=np.array([10, 20, 30, 40, 50]))
-    speculator.num_speculative_steps = 3
-    speculator.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=32))
-    speculator.draft_attn_layer_names = {"draft"}
-    metadata = SimpleNamespace(decode=object(), external_flashmla=None)
-    with (
-        patch(
-            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator.get_dcp_local_seq_lens",
-            side_effect=[torch.tensor([5, 10, 0]), torch.tensor([6, 11, 0])],
-        ) as local_lengths,
-        draft_metadata_request_count(speculator, 2),
-    ):
-        result = speculator.build_fia_params(3, {"draft": metadata}, False)
-
-    assert result == [
-        {"layer_name": ("draft", CPKVScope.FULL), "actual_seq_kvlen": [5, 10, 0]},
-        {"layer_name": ("draft", CPKVScope.FULL), "actual_seq_kvlen": [6, 11, 0]},
-    ]
-    assert local_lengths.call_count == 2
-    assert local_lengths.call_args_list[0].args[0].tolist() == [11, 21, 0]
-    assert local_lengths.call_args_list[1].args[0].tolist() == [12, 22, 0]
-    for call in local_lengths.call_args_list:
-        assert call.kwargs == {"dcp_size": 2, "dcp_rank": 1, "cp_kv_cache_interleave_size": 1}
 
 
 def test_set_attn_detects_architecture():
@@ -1169,19 +1135,9 @@ def test_update_decode_attn_metadata_mla_with_dcp():
     speculator.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=32))
     speculator.use_dcp = True
 
-    local_seq_lens = torch.tensor([6, 11, 0], dtype=torch.int32)
-    dcp_manager = SimpleNamespace(
-        prepare_dcp_local_seq_lens_cpu=MagicMock(return_value=local_seq_lens),
-        dcp_world_rank=1,
-    )
+    config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=1))
+    dcp_manager = MagicMock(wraps=DCPManager(2, 1, config))
     speculator.dcp_manager = dcp_manager
-    speculator.draft_vllm_config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            decode_context_parallel_size=2,
-            cp_kv_cache_interleave_size=1,
-        )
-    )
-
     decode_metadata = MagicMock()
     metadata = SimpleNamespace(
         seq_lens_cpu=torch.zeros(3, dtype=torch.int32),
@@ -1190,8 +1146,11 @@ def test_update_decode_attn_metadata_mla_with_dcp():
     seq_lens_cpu = torch.tensor([10, 20, 30], dtype=torch.int32)
     speculator._get_seq_lens_cpu = MagicMock(return_value=seq_lens_cpu)
 
+    flash = SimpleNamespace(decode=object(), external_flashmla=object(), seq_lens_cpu=None)
+    speculator._update_decode_attn_metadata({"flash": flash}, step=1, num_reqs=2)
+    dcp_manager.prepare_dcp_local_seq_lens_cpu.assert_not_called()
     speculator._update_decode_attn_metadata(
-        {"draft": metadata},
+        {"flash": flash, "draft": metadata, "missing": object(), "empty": None},
         step=1,
         num_reqs=2,
     )
@@ -1201,21 +1160,9 @@ def test_update_decode_attn_metadata_mla_with_dcp():
     dcp_manager.prepare_dcp_local_seq_lens_cpu.assert_called_once()
     prepare_args = dcp_manager.prepare_dcp_local_seq_lens_cpu.call_args.args
     torch.testing.assert_close(prepare_args[0], expected)
-
     assert decode_metadata.seq_lens_list == [11, 21, 0]
     assert decode_metadata.actual_seq_lengths_q == [1, 2, 3]
-
-    decode_metadata.update_dcp_seq_lens_cpu.assert_called_once()
-    update_args = decode_metadata.update_dcp_seq_lens_cpu.call_args.args
-    update_kwargs = decode_metadata.update_dcp_seq_lens_cpu.call_args.kwargs
-
-    torch.testing.assert_close(update_args[0], expected)
-    torch.testing.assert_close(update_args[1], local_seq_lens)
-    torch.testing.assert_close(update_args[2], torch.ones_like(expected))
-    assert update_kwargs["dcp_size"] == 2
-    assert update_kwargs["dcp_rank"] == 1
-    assert update_kwargs["cp_kv_cache_interleave_size"] == 1
-
+    decode_metadata.update_dcp_seq_lens_cpu.assert_called_once_with([5, 10, 0])
     assert torch.equal(metadata.seq_lens_cpu, expected)
 
 

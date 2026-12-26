@@ -38,6 +38,16 @@ class ContextSource:
 
 
 @dataclass(frozen=True, slots=True)
+class StepContextSource:
+    """Resolve each captured provider in draft step order, matching provider_index."""
+
+    contexts: Sequence[dict[str, Any]]
+
+    def get(self, provider: ParamProvider) -> Sequence[Params]:
+        return [provider.resolve(context) for context in self.contexts]
+
+
+@dataclass(frozen=True, slots=True)
 class SharedSource:
     params: Sequence[Params]
 

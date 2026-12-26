@@ -3,20 +3,28 @@
 """CPU metadata contracts for MLA DCP producers and graph updates."""
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+import numpy as np
 import pytest
 import torch
+from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.spec_decode import speculator as upstream_speculator
 from vllm.v1.worker.utils import AttentionGroup
 
-from vllm_ascend.attention.context_parallel.mla_cp import AscendMLADCPDecodeMetadata
-from vllm_ascend.attention.mla_v1 import AscendMLABackend
+from vllm_ascend.attention.context_parallel import mla_cp
+from vllm_ascend.attention.context_parallel.mla_cp import AscendMLADCPDecodeMetadata, AscendMlaDCPMetadataBuilder
+from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAMetadata
+from vllm_ascend.compilation.updatable_graph import GraphUpdateTask, UpdatableGraph
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.worker import dcp_utils
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2 import attn_utils
 from vllm_ascend.worker.v2.input_batch import AscendInputBuffers
+from vllm_ascend.worker.v2.spec_decode.target_dependent_ar import aclgraph
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import AscendTargetDependentARSpeculator
 
 
@@ -47,28 +55,7 @@ def test_cpu_lengths_cover_all_ranks_and_preserve_global(size, interleave):
     assert torch.equal(torch.stack(rank_lengths).sum(0), lengths)
 
 
-@pytest.mark.parametrize("for_capture", [False, True])
-@pytest.mark.parametrize("use_dcp", [False, True])
-@pytest.mark.parametrize("config_source", ["argument", "builder", "context"])
-def test_v2_common_lengths_are_shared_by_groups(monkeypatch, for_capture, use_dcp, config_source):
-    config = SimpleNamespace(
-        parallel_config=SimpleNamespace(decode_context_parallel_size=8 if use_dcp else 1, cp_kv_cache_interleave_size=4)
-    )
-    monkeypatch.setattr(attn_utils, "get_dcp_group", lambda: SimpleNamespace(rank_in_group=1))
-    monkeypatch.setattr(
-        attn_utils, "get_current_vllm_config_or_none", lambda: config if config_source == "context" else None
-    )
-
-    class Builder:
-        def __init__(self):
-            self.vllm_config = config if config_source == "builder" else None
-
-        def build(self, common_prefix_len, common_attn_metadata):
-            return common_attn_metadata
-
-        def build_for_cudagraph_capture(self, common_attn_metadata):
-            return common_attn_metadata
-
+def _attention_groups(builders):
     spec = AscendMLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.bfloat16)
     cache = KVCacheConfig(
         num_blocks=8,
@@ -82,14 +69,17 @@ def test_v2_common_lengths_are_shared_by_groups(monkeypatch, for_capture, use_dc
                 layer_names=[name],
                 kv_cache_spec=spec,
                 kv_cache_group_id=group_id,
-                metadata_builders=[Builder()],
+                metadata_builders=[builders[group_id]],
             )
         ]
         for group_id, name in enumerate(("layer0", "layer1"))
     ]
-    lengths = torch.tensor([37, 128, 0, 0], dtype=torch.int32)
-    device_local = torch.tensor([5, 16, 0, 0], dtype=torch.int32) if use_dcp else None
-    result = attn_utils.build_attn_metadata(
+    return groups, cache
+
+
+def _build_groups(builders, lengths, device_local, for_capture, *, causal=True):
+    groups, cache = _attention_groups(builders)
+    return attn_utils.build_attn_metadata(
         attn_groups=groups,
         num_reqs=4,
         num_actual_reqs=2,
@@ -104,17 +94,96 @@ def test_v2_common_lengths_are_shared_by_groups(monkeypatch, for_capture, use_dc
         slot_mappings=torch.zeros((2, 4), dtype=torch.int64),
         kv_cache_config=cache,
         dcp_local_seq_lens=device_local,
-        parallel_config=config.parallel_config if config_source == "argument" else None,
+        is_prefilling=torch.zeros(4, dtype=torch.bool),
         for_cudagraph_capture=for_capture,
+        causal=causal,
     )
-    common0, common1 = result["layer0"], result["layer1"]
-    assert common0.dcp_local_seq_lens is device_local
-    assert common0.dcp_local_seq_lens_cpu is common1.dcp_local_seq_lens_cpu
-    if use_dcp:
-        assert common0.dcp_local_seq_lens_cpu.tolist() == [5, 16, 0, 0]
-    else:
-        assert common0.dcp_local_seq_lens_cpu is None
-    assert common0.seq_lens_cpu.tolist() == lengths.tolist()
+
+
+@pytest.mark.parametrize("for_capture", [False, True])
+def test_v2_common_metadata_only_forwards_device_lengths(for_capture):
+    class Builder:
+        def build(self, common_prefix_len, common_attn_metadata):
+            return common_attn_metadata
+
+        def build_for_cudagraph_capture(self, common_attn_metadata):
+            return common_attn_metadata
+
+    lengths = torch.tensor([37, 128, 0, 0], dtype=torch.int32)
+    device_local = torch.tensor([5, 16, 0, 0], dtype=torch.int32)
+    result = _build_groups([Builder(), Builder()], lengths, device_local, for_capture)
+    for common in result.values():
+        assert common.dcp_local_seq_lens is device_local
+        assert getattr(common, "dcp_local_seq_lens_cpu", None) is None
+        torch.testing.assert_close(common.seq_lens_cpu, lengths)
+        torch.testing.assert_close(common.unpadded(2, 2).dcp_local_seq_lens, device_local[:2])
+
+
+def _fia_builder(rank, interleave):
+    builder = object.__new__(AscendMlaDCPMetadataBuilder)
+    builder.use_dcp = True
+    builder.dcp_size = 8
+    builder.dcp_rank = rank
+    builder.cp_local_block_size = interleave
+    builder.flashmla_state = None
+    builder.use_pcp = builder.use_mla_rope = False
+    builder.nope_zero_rope_cache = None
+    builder.decode_threshold = builder.reorder_batch_threshold = 1
+    builder.attn_mask_builder = Mock()
+    builder.model_config = SimpleNamespace(get_head_size=lambda: 16)
+    builder.vllm_config = SimpleNamespace(kv_transfer_config=None)
+    builder.metadata_cls = AscendMLAMetadata
+    return builder
+
+
+@pytest.mark.parametrize("for_capture", [False, True])
+@pytest.mark.parametrize("use_dcp,flashmla_state", [(False, None), (True, object())], ids=["no-dcp", "flashmla"])
+def test_mla_groups_skip_unneeded_fia_cache(for_capture, use_dcp, flashmla_state):
+    fia = _fia_builder(1, 4)
+    other = _fia_builder(1, 4)
+    other.use_dcp = use_dcp
+    other.flashmla_state = flashmla_state
+    assert fia.needs_dcp_lens_cache
+    assert not other.needs_dcp_lens_cache
+    lengths = torch.tensor([37, 128, 0, 0], dtype=torch.int32)
+
+    # A preceding FIA group already populated the cache for this layout.
+    method = "build_for_cudagraph_capture" if for_capture else "build"
+    with patch.object(other, method) as build:
+        result = _build_groups([fia, other], lengths, None, for_capture)
+    assert result["layer0"].decode.cp_seq_len == _local_lengths(lengths.tolist(), 8, 1, 4)
+    assert "dcp_lens_cache" not in build.call_args.kwargs
+
+
+@pytest.mark.parametrize("for_capture", [False, True])
+@pytest.mark.parametrize("second_layout", [(1, 4), (0, 4), (1, 1)], ids=["shared", "other-rank", "other-interleave"])
+def test_fia_shares_local_lengths_only_within_batch_and_layout(for_capture, second_layout):
+    layouts = [(1, 4), second_layout]
+    builders = [_fia_builder(*layout) for layout in layouts]
+    lengths = torch.tensor([37, 128, 0, 0], dtype=torch.int32)
+    # Reuse the same input storage to catch stale results on the next step.
+    for first in (37, 38):
+        lengths[0] = first
+        # A replicated draft may not supply device lengths to its target DCP builders.
+        device_local = None
+        if layouts[0] == layouts[1]:
+            device_local = torch.tensor(_local_lengths(lengths.tolist(), 8, 1, 4), dtype=torch.int32)
+        with patch.object(mla_cp, "get_dcp_local_seq_lens", wraps=mla_cp.get_dcp_local_seq_lens) as partition:
+            result = _build_groups(builders, lengths, device_local, for_capture)
+        assert partition.call_count == len(set(layouts))
+        for i, (rank, interleave) in enumerate(layouts):
+            decode = result[f"layer{i}"].decode
+            assert decode.cp_seq_len == _local_lengths(lengths.tolist(), 8, rank, interleave)
+            assert decode.cp_history_seq_len == _local_lengths([first - 1, 127, 0, 0], 8, rank, interleave)
+
+
+def test_mixed_causality_keeps_history_for_target_verification():
+    lengths = torch.tensor([37, 128, 0, 0], dtype=torch.int32)
+    result = _build_groups([_fia_builder(1, 4), _fia_builder(1, 4)], lengths, None, False, causal={0: False, 1: True})
+    noncausal, target = result["layer0"].decode, result["layer1"].decode
+    assert noncausal.cp_seq_len == target.cp_seq_len == [5, 16, 0, 0]
+    assert noncausal.cp_history_seq_len is None
+    assert target.cp_history_seq_len == [4, 16, 0, 0]
 
 
 @pytest.mark.parametrize("size,rank,interleave", [(2, 0, 4), (2, 1, 4), (8, 7, 1)])
@@ -154,48 +223,112 @@ def test_full_draft_steps_refresh_local_lengths_without_aliasing(size, rank, int
         lengths = [7 + step, 128, 0, 0]
         assert metadata.seq_lens_cpu.tolist() == lengths
         assert metadata.decode.cp_seq_len == _local_lengths(lengths, size, rank, interleave)
-        assert metadata.decode.cp_history_seq_len == _local_lengths([6 + step, 127, 0, 0], size, rank, interleave)
+        assert metadata.decode.cp_history_seq_len is None
     torch.testing.assert_close(speculator.target_input_buffers.seq_lens_cpu[:4], target)
 
 
-def test_draft_factory_forwards_cpu_lengths_and_explicit_config(monkeypatch):
+@pytest.mark.parametrize("steps", [1, 3])
+def test_dcp_fullgraph_partitions_once_per_draft_step(monkeypatch, steps):
+    """Include the uniform builder, each step and graph parameter resolution."""
+    spec = object.__new__(AscendTargetDependentARSpeculator)
+    spec.attn_architecture = "MLA"
+    spec.use_dcp = True
+    spec.dcp_size = 8
+    spec.dcp_manager = _manager(8, 1, 4)
+    spec.supports_decode_metadata_update = False
+    spec.num_speculative_steps = steps + 1
+    spec.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=128))
+    spec.model_state = SimpleNamespace(attn_metadata={})
+    spec._sparse_kv_offload_metadata = SimpleNamespace(build_kwargs=lambda *args: None)
+    spec.draft_attn_layer_names = {"layer0", "layer1"}
+    spec.attn_groups, spec.kv_cache_config = _attention_groups([_fia_builder(1, 4), _fia_builder(1, 4)])
+    spec.target_input_buffers = AscendInputBuffers(4, 4, torch.device("cpu"))
+    target = spec.target_input_buffers.seq_lens_cpu[:4]
+    target.copy_(torch.tensor([35, 127, 99, 99]))
+    # Only two of the four target rows were prepared for this draft graph.
+    spec.input_batch = SimpleNamespace(
+        num_reqs=4,
+        is_prefilling_np=np.zeros(4, dtype=bool),
+        seq_lens_cpu_upper_bound=target,
+        seq_lens_np=target.numpy(),
+    )
+    spec.arange_np = np.arange(5, dtype=np.int32)
+    spec.draft_is_prefilling = torch.zeros(4, dtype=torch.bool)
+    spec.input_buffers = SimpleNamespace(
+        positions=torch.arange(4),
+        seq_lens=target.clone(),
+        dcp_local_seq_lens=torch.zeros_like(target),
+        query_start_loc=torch.tensor([0, 1, 2, 2, 2], dtype=torch.int32),
+        draft_seq_lens_cpus=[torch.zeros_like(target) for _ in range(steps)],
+    )
+    spec.block_tables = SimpleNamespace(
+        cp_size=8,
+        cp_rank=1,
+        cp_interleave=4,
+        input_block_tables=[torch.zeros(4, 4, dtype=torch.int32)] * 2,
+        slot_mappings=torch.zeros((2, 4), dtype=torch.long),
+    )
+    prepare = (
+        "maybe_prepare_dcp_local_seq_lens"
+        if hasattr(upstream_speculator, "maybe_prepare_dcp_local_seq_lens")
+        else "prepare_dcp_local_seq_lens"
+    )
+    monkeypatch.setattr(upstream_speculator, prepare, lambda out, *_: out)
+    desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=4, num_reqs=4)
+    manager = object.__new__(aclgraph.AutoRegressiveAclGraphManager)
+    manager.speculator = spec
+    manager.is_draft_model_prefill = False
+    spec.decode_cudagraph_manager = manager
+    manager.update_stream = Mock()
+    graph = Mock(spec=UpdatableGraph)
+    providers = [
+        mla_cp.MLADCPParamProvider(name, mla_cp.CPKVScope.FULL, 4) for name in sorted(spec.draft_attn_layer_names)
+    ]
+    graph.provider_sizes = dict.fromkeys(providers, steps)
+    graph.tasks = [
+        GraphUpdateTask(Mock(), {"actual_seq_kvlen": []}, provider, step, None, None)
+        for step in range(steps)
+        for provider in providers
+    ]
+    graph.resolve_tasks.side_effect = lambda source: UpdatableGraph.resolve_tasks(graph, source)
+    manager.graphs = {desc: graph}
+    partition = Mock(wraps=mla_cp.get_dcp_local_seq_lens)
+    monkeypatch.setattr(mla_cp, "get_dcp_local_seq_lens", partition)
+    monkeypatch.setattr(dcp_utils, "get_dcp_local_seq_lens", partition)
+    with (
+        attn_utils.build_attn_metadata_wrapper(),
+        patch.object(aclgraph.SpeculatorCudaGraphManager, "run_fullgraph"),
+        patch.object(torch.npu, "current_stream"),
+    ):
+        for first in (35, 36):
+            target[0] = first
+            partition.reset_mock()
+            spec._multi_step_decode(2, False, desc, None)
+            assert partition.call_count == steps
+            tasks = graph.update.call_args.args[1]
+            assert len(tasks) == steps * len(providers)
+            for i, call in enumerate(partition.call_args_list):
+                full = [first + i + 1, 128, 0, 0]
+                assert call.args[0].tolist() == full
+                expected = _local_lengths(full, 8, 1, 4)
+                for task in tasks[2 * i : 2 * i + 2]:
+                    assert task.kwargs["actual_seq_kvlen"] == expected
+            assert target.tolist() == [first, 127, 99, 99]
+
+
+def test_draft_factory_forwards_global_lengths_without_config(monkeypatch):
     module = SimpleNamespace(build_attn_metadata=lambda **kwargs: kwargs)
     original = module.build_attn_metadata
     monkeypatch.setattr(attn_utils, "_BUILD_ATTN_METADATA_MODULE", module)
     lengths = torch.tensor([32, 128, 0, 0], dtype=torch.int32)
-    config = SimpleNamespace(decode_context_parallel_size=8, cp_kv_cache_interleave_size=4)
     with attn_utils.build_attn_metadata_factory(
         torch.arange(8),
         4,
         torch.zeros(4, dtype=torch.bool),
         seq_lens_cpu=lengths,
-        parallel_config=config,
     ):
         forwarded = module.build_attn_metadata()
     assert module.build_attn_metadata is original
-    assert forwarded["parallel_config"] is config
+    assert "parallel_config" not in forwarded
     assert forwarded["seq_lens_np"].tolist() == [32, 128, 0, 0]
     assert forwarded["positions"].tolist() == [0, 1, 2, 3]
-
-
-@pytest.mark.parametrize("context_config", [None, SimpleNamespace(parallel_config=None)])
-def test_v2_dcp_metadata_requires_explicit_or_context_parallel_config(monkeypatch, context_config):
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config_or_none", lambda: context_config)
-    lengths = torch.tensor([1], dtype=torch.int32)
-    offsets = torch.tensor([0, 1], dtype=torch.int32)
-    with pytest.raises(AssertionError, match="DCP metadata requires"):
-        attn_utils.build_attn_metadata(
-            attn_groups=[],
-            num_reqs=1,
-            num_tokens=1,
-            query_start_loc_gpu=offsets,
-            query_start_loc_cpu=offsets,
-            max_query_len=1,
-            seq_lens=lengths,
-            seq_lens_np=lengths.numpy(),
-            max_seq_len=16,
-            block_tables=[],
-            slot_mappings=torch.zeros((0, 1), dtype=torch.int64),
-            kv_cache_config=KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[]),
-            dcp_local_seq_lens=lengths,
-        )

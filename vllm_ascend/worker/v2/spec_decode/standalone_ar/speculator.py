@@ -44,7 +44,6 @@ class AscendStandaloneARSpeculator(StandaloneARSpeculator):
                 num_tokens,
                 self.draft_is_prefilling[:num_reqs],
                 attn_state=attn_state,
-                parallel_config=self.vllm_config.parallel_config,
             ),
         ):
             return super()._build_attn_metadata(

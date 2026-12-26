@@ -1492,7 +1492,7 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
         self.assertEqual(metadata.attn_state, AscendAttentionState.ChunkedPrefill)
         self.assertEqual(builder.num_prefill_tokens, 1)
         self.assertEqual(prefill_metadata.pcp_local_num_input_tokens, 3)
-        build_decode.assert_called_once_with(0, common_attn_metadata)
+        build_decode.assert_called_once_with(0, common_attn_metadata, dcp_lens_cache=None)
         build_prefill.assert_called_once_with(0, common_attn_metadata)
 
     @patch("vllm_ascend.attention.mla_v1.get_cos_and_sin_mla")

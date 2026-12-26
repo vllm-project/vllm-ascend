@@ -511,6 +511,8 @@ class AscendMLAMetadata:
 
 
 M = TypeVar("M", bound=AscendMLAMetadata)
+# (DCP size, rank, interleave, decode rows, full only) -> unpadded lengths.
+MLADCPLensCache = dict[tuple[int, int, int, int, bool], tuple[list[int], list[int] | None]]
 
 
 class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
@@ -625,6 +627,11 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
                 adapter=adapter,
                 max_query_len=self.decode_threshold,
             )
+
+    @property
+    def needs_dcp_lens_cache(self) -> bool:
+        """Only DCP FIA decode needs host lengths shared across attention groups."""
+        return self.use_dcp and self.flashmla_state is None
 
     def _build_external_flashmla(self, common_prefix_len, common, *, retain_for_graph: bool = False):
         """Keep FIA prefill metadata, but build decode inputs from device state."""
@@ -794,6 +801,8 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         common_prefix_len: int,
         common_attn_metadata: AscendCommonAttentionMetadata,
         fast_build: bool = False,
+        *,
+        dcp_lens_cache: MLADCPLensCache | None = None,
     ) -> AscendMLAMetadata:
         if self.flashmla_state is not None:
             return self._build_external_flashmla(common_prefix_len, common_attn_metadata)
@@ -840,7 +849,9 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
 
         decode_metadata = None
         if self.num_decodes > 0:
-            decode_metadata = self.build_decode_metadata(common_prefix_len, common_attn_metadata)
+            decode_metadata = self.build_decode_metadata(
+                common_prefix_len, common_attn_metadata, dcp_lens_cache=dcp_lens_cache
+            )
         metadata = self.metadata_cls(  # type: ignore
             num_input_tokens=common_attn_metadata.num_input_tokens,
             num_actual_tokens=self.num_actual_tokens,
@@ -1053,6 +1064,8 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         self,
         common_prefix_len: int,
         common_attn_metadata: AscendCommonAttentionMetadata,
+        *,
+        dcp_lens_cache: MLADCPLensCache | None = None,
     ) -> AscendMLADecodeMetadata:
         num_reqs = common_attn_metadata.num_reqs
         query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu

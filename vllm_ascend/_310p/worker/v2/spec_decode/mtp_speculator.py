@@ -206,7 +206,6 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
             num_tokens_padded,
             is_prefilling,
             seq_lens_cpu=seq_lens_cpu,
-            parallel_config=self.draft_vllm_config.parallel_config,
         ):
             # The upstream builders now take a batch descriptor. Preserve the
             # 310P call sites while routing through the current Ascend hooks.

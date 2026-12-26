@@ -43,18 +43,6 @@ def _local(lengths, rank=1, size=8, interleave=4):
     )
 
 
-def _dcp_local_cpu(common):
-    """CPU DCP-local lengths under either the Ascend or upstream field name.
-
-    Ascend's ``AscendCommonAttentionMetadata`` keeps ``dcp_local_seq_lens_cpu``;
-    vLLM main (#56157) renamed the upstream field to
-    ``dcp_local_seq_lens_cpu_upper_bound``. Accept either spelling across upstream versions.
-    """
-    if hasattr(common, "dcp_local_seq_lens_cpu"):
-        return common.dcp_local_seq_lens_cpu
-    return getattr(common, "dcp_local_seq_lens_cpu_upper_bound", None)
-
-
 def _speculator(monkeypatch, kind, architecture, width, padded, step, use_dcp=True):
     config = SimpleNamespace(
         attention_config=AttentionConfig(),
@@ -189,7 +177,6 @@ def _speculator(monkeypatch, kind, architecture, width, padded, step, use_dcp=Tr
         else "prepare_dcp_local_seq_lens"
     )
     monkeypatch.setattr(upstream_speculator, prepare_name, prepare_device)
-    monkeypatch.setattr(attn_utils, "get_dcp_group", lambda: SimpleNamespace(rank_in_group=1))
     return spec, target.clone(), device_lengths.clone()
 
 
@@ -224,7 +211,6 @@ def test_dspark_common_dcp_preparation(monkeypatch, architecture, padded, width,
     expected = device_lengths[:2].tolist() + [0] * (padded - 2)
     assert common.seq_lens_cpu.tolist() == expected
     assert common.seq_lens_cpu.data_ptr() != spec.input_buffers.seq_lens.data_ptr()
-    assert torch.equal(common.dcp_local_seq_lens_cpu, _local(expected))
     assert common.is_prefilling.tolist() == [False] * padded
     assert torch.equal(common.dcp_local_seq_lens, _local(device_lengths[:padded].tolist()))
     assert common.causal is False
@@ -250,7 +236,6 @@ def test_mtp_common_dcp_preparation(monkeypatch, architecture, padded, step):
     common = result["draft.layer"].common
     expected = [35 + step, min(127 + step, 128)] + [0] * (padded - 2)
     assert common.seq_lens_cpu.tolist() == expected
-    assert torch.equal(common.dcp_local_seq_lens_cpu, _local(expected))
     assert common.dcp_local_seq_lens.data_ptr() == supplied_device_local.data_ptr()
     flags = [True, False] + [False] * (padded - 2) if step == 0 else [False] * padded
     assert common.is_prefilling.tolist() == flags
@@ -294,7 +279,6 @@ def test_non_dcp_uses_per_request_length_bounds(monkeypatch, kind, architecture,
                     step=width,
                 )
     common = result["draft.layer"].common
-    assert _dcp_local_cpu(common) is None
     assert common.dcp_local_seq_lens is None
     if kind == "dspark" and architecture == "MLA":
         # Non-causal MLA consumes the initialized draft KV lengths, not the
@@ -328,25 +312,24 @@ def test_sfa_consumer_uses_device_local_lengths_and_ignores_cpu(monkeypatch):
         num_input_tokens=4,
         seq_lens=torch.tensor([36, 126, 0, 0], dtype=torch.int32),
         dcp_local_seq_lens=torch.tensor([4, 16, 0, 0], dtype=torch.int32),
-        dcp_local_seq_lens_cpu=torch.full((4,), 999, dtype=torch.int32),
     )
     metadata = object.__new__(AscendSFADCPMetadata)
     metadata.seq_lens = common.seq_lens
     result = builder._build_with_metadata_view(common, lambda: metadata)
     assert result.dcp_context.seq_lens.tolist() == [4, 16, 0, 0]
-    assert common.dcp_local_seq_lens_cpu.tolist() == [999] * 4
 
 
 @pytest.mark.parametrize("architecture", ["MLA", "SFA"])
 @pytest.mark.parametrize("use_dcp", [False, True])
-def test_draft_decode_hooks_forward_parallel_config(monkeypatch, architecture, use_dcp):
+def test_draft_decode_hooks_forward_global_cpu_lengths(monkeypatch, architecture, use_dcp):
     """Both upstream draft hooks must receive the current DCP CPU view."""
     spec, _, _ = _speculator(monkeypatch, "mtp", architecture, 1, 2, 1, use_dcp=use_dcp)
     seen = []
 
     @contextmanager
     def factory(_positions, _num_tokens, is_prefilling, **kwargs):
-        seen.append((kwargs["parallel_config"], kwargs["seq_lens_cpu"], is_prefilling))
+        assert "parallel_config" not in kwargs
+        seen.append((kwargs["seq_lens_cpu"], is_prefilling))
         yield
 
     monkeypatch.setattr(
@@ -361,8 +344,7 @@ def test_draft_decode_hooks_forward_parallel_config(monkeypatch, architecture, u
     spec._build_attn_metadata(2, batch, np.array([0, 1, 2]), seq_lens, 1, dcp_local_seq_lens=dcp_local)
 
     assert len(seen) == 2
-    for parallel_config, seq_lens_cpu, is_prefilling in seen:
-        assert parallel_config is spec.draft_vllm_config.parallel_config
+    for seq_lens_cpu, is_prefilling in seen:
         # Draft decode steps pass no prefilling request, like upstream.
         assert is_prefilling.tolist() == [False, False]
         if use_dcp:
@@ -427,7 +409,6 @@ def test_draft_query_metadata_scope(monkeypatch, mode, kind, architecture, use_d
         expected = [38, 128] + [0] * (padded - 2)
     assert common.seq_lens_cpu.tolist() == expected
     if use_dcp:
-        torch.testing.assert_close(common.dcp_local_seq_lens_cpu, _local(expected))
         torch.testing.assert_close(common.dcp_local_seq_lens, _local(device_lengths[:padded].tolist()))
     # The draft query pass has no prefill requests, including sparse drafts.
     assert common.is_prefilling.tolist() == [False] * padded
