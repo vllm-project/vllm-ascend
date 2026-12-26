@@ -432,8 +432,12 @@ class BalanceScheduler(Scheduler):
                 scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
                 if iteration_details is not None:
                     num_scheduled_encoder_inputs += len(encoder_inputs_to_schedule)
-                # Keep refunds from requests preempted during KV allocation.
-                encoder_compute_budget -= encoder_compute_cost
+                if vllm_version_is("0.36.0"):
+                    # v0.36.0 assigns the planner's budget directly.
+                    encoder_compute_budget = new_encoder_compute_budget
+                else:
+                    # main refunds preemption during KV allocation (vLLM #73393).
+                    encoder_compute_budget -= encoder_compute_cost
             if encoder_inputs_to_schedule or external_load_encoder_input:
                 self._allocate_encoder_inputs(
                     request,
