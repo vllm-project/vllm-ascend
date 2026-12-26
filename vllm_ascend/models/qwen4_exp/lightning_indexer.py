@@ -287,7 +287,7 @@ def _select_paged_tokens_int8_per_row(
     )
     groups = groups.squeeze(1)
     pack_args = (groups, positions, lengths, token_to_req, compress_ratio, token_topk)
-    if union_only and groups.is_contiguous():
+    if union_only:
         return pack_qsa_group_indices_npu(*pack_args, out=None, mask_groups_inplace=True)
     pack_qsa_group_indices_npu(*pack_args, out[:rows, : block_topk + compress_ratio - 1])
     return out
@@ -536,7 +536,7 @@ def qsa_select_paged_tokens_lightning_v2(
         token_topk,
     )
     if main_key is None or not hotpath:
-        if union_only and groups.is_contiguous():
+        if union_only:
             return pack_qsa_group_indices_npu(*pack_args, out=None, mask_groups_inplace=True)
         pack_qsa_group_indices_npu(*pack_args, out[:rows, :packed_width])
     else:
