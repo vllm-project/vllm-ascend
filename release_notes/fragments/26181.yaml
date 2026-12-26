@@ -1,0 +1,11 @@
+pr: 26181
+entries:
+  - category: performance
+    text: >
+      On Ascend A2 and A3, quantized and unquantized MoE models using AllGather
+      with evenly sized, contiguous expert partitions can skip the expert-map
+      lookup for large batches of int32 routed IDs (at least 49,152 for quantized
+      layers or 98,304 for unquantized layers). On A2, this also covers unquantized
+      BF16 EP2 with FP32 router weights applied on output and 1–32,768 routed IDs. Set
+      `enable_moe_range_mask` to `true` in `--additional-config` to opt in.
+      The thresholds are provisional on A3. The default is `false`.

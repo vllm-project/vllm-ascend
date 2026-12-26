@@ -375,6 +375,26 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         self.num_experts_local = (
             num_experts_local.item() if torch.is_tensor(num_experts_local) else int(num_experts_local)
         )
+        self._range_mask_bounds: tuple[torch.device, int, torch.Tensor, torch.Tensor] | None = None
+
+    def _expert_range_mask(
+        self, topk_ids: torch.Tensor, first_expert_idx: int, global_num_experts: int | None = None
+    ) -> torch.Tensor:
+        bounds = self._range_mask_bounds
+        device = topk_ids.device
+        if bounds is None or bounds[0] != device or bounds[1] != first_expert_idx:
+            # Int32 tensor bounds avoid the scalar comparison's int64 casts on A2.
+            lower = topk_ids.new_full((), first_expert_idx)
+            upper = topk_ids.new_full((), first_expert_idx + self.num_experts_local)
+            bounds = self._range_mask_bounds = (device, first_expert_idx, lower, upper)
+        _, _, lower, upper = bounds
+        # Only omit the outer bound when the router guarantees IDs in [0, E).
+        if global_num_experts is not None:
+            if first_expert_idx == 0:
+                return topk_ids < upper
+            if first_expert_idx + self.num_experts_local == global_num_experts:
+                return topk_ids >= lower
+        return (topk_ids >= lower) & (topk_ids < upper)
 
     def token_dispatch(
         self,
@@ -439,10 +459,24 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
 
         if expert_map is not None:
             global_num_experts = len(expert_map) + global_redundant_expert_num
-            mask = expert_map[topk_ids] != -1
-            topk_weights = topk_weights * mask
-            first_expert_idx = get_ep_group().rank_in_group * self.num_experts_local
+            ep_group = get_ep_group()
+            first_expert_idx = ep_group.rank_in_group * self.num_experts_local
             last_expert_idx = first_expert_idx + self.num_experts_local
+            # With equal linear partitions, routed expert IDs are local exactly in [first, last).
+            if (
+                token_dispatch_input.routing.use_expert_range_mask
+                and topk_ids.dtype == torch.int32
+                and global_redundant_expert_num == 0
+                and global_num_experts == ep_group.world_size * self.num_experts_local
+            ):
+                mask = self._expert_range_mask(
+                    topk_ids,
+                    first_expert_idx,
+                    global_num_experts if token_dispatch_input.routing.router_ids_in_range else None,
+                )
+            else:
+                mask = expert_map[topk_ids] != -1
+            topk_weights = topk_weights * mask
         else:
             first_expert_idx = 0
             last_expert_idx = self.num_experts_local

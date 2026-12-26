@@ -25,11 +25,13 @@ import torch
 from tests.ut.base import TestBase
 from vllm_ascend import ascend_forward_context as afc
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.device.hardware_profile import MoERangeMaskThresholds, get_hardware_profile
+from vllm_ascend.ops.fused_moe.dataclass.fused_experts import build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.router_input import MoeRouterInput
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import (
     MoEMC2CombineMetadata,
     MoETokenDispatchInput,
+    build_token_dispatch_input,
 )
 
 from vllm_ascend.ops.fused_moe.token_dispatcher import (  # isort: skip
@@ -563,6 +565,139 @@ class TestTokenDispatcherWithMC2(TestBase):
                 kwargs = self.dispatcher.get_combine_mc_kwargs(hidden_states, metadata)
                 self.assertEqual(kwargs["comm_quant_mode"], expected)
                 self.assertIs(kwargs["expand_x"], hidden_states)
+
+
+@pytest.mark.parametrize("local", [3, 128, 192])
+@pytest.mark.parametrize("world_size", [2, 3, 8])
+def test_range_mask_partition_edges_and_interior(local, world_size):
+    dispatcher = TokenDispatcherWithAllGather(top_k=1, num_local_experts=local)
+    total = local * world_size
+    ids = torch.arange(total, dtype=torch.int32)
+    # Reuse the dispatcher to exercise bound invalidation across partitions.
+    for first in range(0, total, local):
+        expected = torch.zeros_like(ids, dtype=torch.bool)
+        expected[first : first + local] = True
+        assert torch.equal(dispatcher._expert_range_mask(ids, first, total), expected)
+        sentinels = torch.tensor([-1, total], dtype=torch.int32)
+        assert not dispatcher._expert_range_mask(sentinels, first).any()
+
+
+@pytest.mark.parametrize(
+    ("device", "ep", "rows", "topk", "expected"),
+    [
+        (AscendDeviceType.A2, 2, 5, 8, True),
+        (AscendDeviceType.A2, 2, 80, 6, True),
+        (AscendDeviceType.A2, 2, 4096, 8, True),
+        (AscendDeviceType.A2, 2, 4097, 8, False),
+        (AscendDeviceType.A2, 4, 5, 8, False),
+        (AscendDeviceType.A3, 2, 5, 8, False),
+    ],
+)
+def test_small_range_mask_rechecks_layout(device, ep, rows, topk, expected):
+    layer = SimpleNamespace(
+        moe_range_mask_thresholds=get_hardware_profile(device).moe_range_mask_thresholds,
+        expert_placement_strategy="linear",
+        moe_config=SimpleNamespace(ep_size=ep, moe_parallel_config=SimpleNamespace(enable_eplb=False)),
+        expert_map_manager=SimpleNamespace(num_fused_shared_experts=0),
+    )
+    kwargs = dict(
+        hidden_states=torch.empty(rows, 8, dtype=torch.bfloat16),
+        topk_ids=torch.empty(rows, topk, dtype=torch.int32),
+        topk_weights=torch.empty(rows, topk, dtype=torch.float32),
+        layer=layer,
+        expert_map=torch.arange(12),
+        quant_type=QuantType.NONE,
+    )
+    assert build_fused_experts_input(**kwargs).routing.use_expert_range_mask is expected
+    layer.expert_placement_strategy = "round_robin"
+    assert not build_fused_experts_input(**kwargs).routing.use_expert_range_mask
+
+
+@pytest.mark.parametrize(
+    ("rank", "expert_map", "dtype", "enabled", "redundant", "expect_range_mask"),
+    [
+        (0, [0, 1, -1, -1], torch.int32, True, 0, True),
+        (1, [-1, -1, 0, 1], torch.int32, True, 0, True),
+        (1, [-1, 0, -1, 1], torch.int32, False, 0, False),
+        (1, [-1, 0, 1], torch.int32, True, 0, False),
+        (1, [-1, -1, 0, 1], torch.int32, True, 1, False),
+        (1, [-1, -1, 0, 1], torch.int64, True, 0, False),
+    ],
+)
+@pytest.mark.parametrize("quant_type", [QuantType.W4A8, QuantType.W8A8, QuantType.NONE])
+def test_allgather_expert_range_mask(rank, expert_map, dtype, enabled, redundant, expect_range_mask, quant_type):
+    expert_map = torch.tensor(expert_map, dtype=torch.int32)
+    dispatcher = TokenDispatcherWithAllGather(top_k=expert_map.numel(), num_local_experts=2)
+    topk_ids = torch.arange(expert_map.numel(), dtype=dtype)
+    topk_ids = torch.stack((topk_ids, topk_ids.flip(0), torch.zeros_like(topk_ids)))
+    topk_weights = torch.tensor([[-1.0, -0.0, 0.5, 0.25]])[:, : expert_map.numel()].expand(3, -1)
+    layer = SimpleNamespace(
+        moe_range_mask_thresholds=MoERangeMaskThresholds(1, 1) if enabled else None,
+        expert_placement_strategy="linear",
+        moe_config=SimpleNamespace(moe_parallel_config=SimpleNamespace(enable_eplb=False)),
+        expert_map_manager=SimpleNamespace(num_fused_shared_experts=0),
+    )
+    fused = build_fused_experts_input(
+        hidden_states=torch.ones(3, 8, dtype=torch.bfloat16),
+        topk_ids=topk_ids,
+        topk_weights=topk_weights,
+        layer=layer,
+        expert_map=expert_map,
+        quant_type=quant_type,
+        global_redundant_expert_num=redundant,
+    )
+    token_input = build_token_dispatch_input(fused_experts_input=fused)
+    with (
+        patch(
+            "vllm_ascend.ops.fused_moe.token_dispatcher.get_ep_group",
+            return_value=SimpleNamespace(rank_in_group=rank, world_size=2),
+        ),
+        patch(
+            "vllm_ascend.ops.fused_moe.token_dispatcher.DeviceOperator.npu_moe_init_routing",
+            return_value=(torch.ones(2, 8), torch.arange(2), torch.ones(2), None),
+        ) as route,
+        patch.object(dispatcher, "_expert_range_mask", wraps=dispatcher._expert_range_mask) as range_mask,
+    ):
+        output = dispatcher.token_dispatch(token_input)
+    actual_weights = output.combine_metadata.topk_weights
+    expected_weights = topk_weights * (expert_map[topk_ids] != -1)
+    assert torch.equal(actual_weights.view(torch.int32), expected_weights.view(torch.int32))
+    assert range_mask.call_count == int(expect_range_mask)
+    assert route.call_args.kwargs["active_expert_range"] == [2 * rank, 2 * (rank + 1)]
+
+
+@pytest.mark.parametrize(
+    ("device", "quant_type", "rows", "placement", "eplb", "shared", "static_slots", "expected"),
+    [
+        (AscendDeviceType.A2, QuantType.W8A8, 8192, "linear", False, 0, None, True),
+        (AscendDeviceType.A3, QuantType.W8A8, 8192, "linear", False, 0, None, True),
+        (AscendDeviceType.A2, QuantType.NONE, 16383, "linear", False, 0, None, False),
+        (AscendDeviceType.A3, QuantType.NONE, 16384, "linear", False, 0, None, True),
+        (AscendDeviceType.A5, QuantType.W8A8, 8192, "linear", False, 0, None, False),
+        (AscendDeviceType.A2, QuantType.W8A8, 8191, "linear", False, 0, None, False),
+        (AscendDeviceType.A3, QuantType.W8A8, 8192, "round_robin", False, 0, None, False),
+        (AscendDeviceType.A3, QuantType.W8A8, 8192, "linear", True, 0, None, False),
+        (AscendDeviceType.A3, QuantType.W8A8, 8192, "linear", False, 1, None, False),
+        (AscendDeviceType.A3, QuantType.W8A8, 8192, "linear", False, 0, {3: 0}, False),
+    ],
+)
+def test_range_mask_layout_and_threshold(device, quant_type, rows, placement, eplb, shared, static_slots, expected):
+    layer = SimpleNamespace(
+        moe_range_mask_thresholds=get_hardware_profile(device).moe_range_mask_thresholds,
+        expert_placement_strategy=placement,
+        moe_config=SimpleNamespace(moe_parallel_config=SimpleNamespace(enable_eplb=eplb)),
+        expert_map_manager=SimpleNamespace(num_fused_shared_experts=shared),
+        _static_logical_to_local_slot=static_slots,
+    )
+    fused = build_fused_experts_input(
+        hidden_states=torch.empty(rows, 8),
+        topk_ids=torch.empty(rows, 6, dtype=torch.int32),
+        topk_weights=torch.empty(rows, 6),
+        layer=layer,
+        expert_map=torch.arange(8),
+        quant_type=quant_type,
+    )
+    assert fused.routing.use_expert_range_mask is expected
 
 
 @pytest.mark.parametrize("prequantized", [False, True])

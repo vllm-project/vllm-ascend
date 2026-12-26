@@ -340,6 +340,15 @@ class WeightLayoutPolicy(Enum):
 
 
 @dataclass(frozen=True, slots=True)
+class MoERangeMaskThresholds:
+    """Routed ID cutoffs for opt-in AllGather range masking."""
+
+    quantized: int
+    unquantized: int
+    small_bf16_ep2_max: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class HardwareProfile:
     """Immutable semantic contracts registered for one SoC family.
 
@@ -385,6 +394,7 @@ class HardwareProfile:
     # First row count where the integrated Qwen4Exp HC gate-mix wrapper is
     # faster than the one-row kernel on this hardware family.
     qwen4exp_hc_gate_mix_row_block_min_rows: int = 2048
+    moe_range_mask_thresholds: MoERangeMaskThresholds | None = None
 
     def supports(self, capability: HardwareCapability) -> bool:
         """Return whether the exact documented ``capability`` contract is available."""
@@ -469,6 +479,12 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
     {
         AscendDeviceType.A2: HardwareProfile(
             _device_type=AscendDeviceType.A2,
+            # 910B3 eager dispatch benefits at 8192 rows for INT8 activations
+            # and 16384 rows for BF16, both at top-k 6.
+            # 910B2 EP2 also benefits at decode and prefill sizes up to 4096 x top-k 8.
+            moe_range_mask_thresholds=MoERangeMaskThresholds(
+                quantized=49_152, unquantized=98_304, small_bf16_ep2_max=32_768
+            ),
             flash_attn_npu_3_models=frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN}),
             attention_backend_family=AttentionBackendFamily.STANDARD,
             cpu_binding_mode=CPUBindingMode.TOPO_AFFINITY,
@@ -503,6 +519,8 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
         ),
         AscendDeviceType.A3: HardwareProfile(
             _device_type=AscendDeviceType.A3,
+            # Reuse the A2 opt-in cutoffs pending an independent A3 sweep.
+            moe_range_mask_thresholds=MoERangeMaskThresholds(quantized=49_152, unquantized=98_304),
             flash_attn_npu_3_models=frozenset(
                 {FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN, FlashAttentionNpu3Model.QWEN3}
             ),
