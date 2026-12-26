@@ -21,6 +21,7 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch_npu
 from vllm import envs as vllm_envs
+from vllm.config import CUDAGraphMode
 from vllm.distributed.parallel_state import (
     get_dp_group,
     get_ep_group,
@@ -35,6 +36,7 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 # Registers torch.ops.vllm.ascend_sp_padding_mask_impl.
 import vllm_ascend.models.common.ops.sequence_parallel  # noqa: F401
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.lora.fused_moe import prepare_lora_indices
@@ -444,6 +446,39 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
     """
 
     flat_ep: bool = False
+    _dp_splits: list[int] | None = None
+
+    def _uneven_dp_splits(self) -> list[int] | None:
+        # With PCP=1 this path gathers activations before expert quantization.
+        # All layers sharing routing IDs must use the same DP row layout.
+        cfg = self.moe_config
+        if (
+            cfg.dp_size <= 1
+            or cfg.pcp_size != 1
+            or getattr(cfg, "ep_size", 1) <= 1
+            or self.lora_context is not None
+            or not is_forward_context_available()
+            or _EXTRA_CTX.in_profile_run
+            or _EXTRA_CTX.capturing
+            or _EXTRA_CTX.is_draft_model
+            or _EXTRA_CTX.draft_moe_comm_types
+        ):
+            return None
+        ctx = get_forward_context()
+        if ctx.cudagraph_runtime_mode != CUDAGraphMode.NONE or ctx.ubatch_slices or ctx.dp_metadata is None:
+            return None
+        if not getattr(cfg.dp_group.device_communicator, "supports_uneven_dp", False):
+            return None
+        # Forced routing caches a device tensor per row count. Keep padded shapes.
+        if get_ascend_config().enable_force_eplb or ctx.dp_metadata.local_sizes is None:
+            return None
+        splits = ctx.dp_metadata.get_chunk_sizes_across_dp_rank()
+        if splits is None or len(splits) != cfg.dp_size:
+            return None
+        smallest, largest = min(splits), max(splits)
+        if smallest <= 0 or smallest == largest or largest != _EXTRA_CTX.max_tokens_across_dp:
+            return None
+        return splits
 
     def can_use_flat_ep(self) -> bool:
         return (
@@ -462,6 +497,7 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         ids: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Quantize and gather owner-computed routes and hidden states."""
+        self._dp_splits = None
         self.flat_ep = True
         self.num_tokens = hidden_states.shape[0]
         pad_size = _EXTRA_CTX.max_tokens_across_dp - self.num_tokens
@@ -515,6 +551,7 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             MoEPrepareOutput with global tensors.
         """
         if self._use_ep_sequence_parallel():
+            self._dp_splits = None
             return self._prepare_with_ep_group(hidden_states, router_logits, quant_type)
 
         return self._prepare_with_dp_group(hidden_states, router_logits, replace_allreduce, quant_type)
@@ -577,7 +614,13 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         # LoRA owns metadata aligned with the hierarchical layout.
         # Preserve PCP pre-gather quantization for the existing 8-bit paths.
         self.flat_ep = self.can_use_flat_ep() and quant_type not in (QuantType.W8A8, QuantType.W8A8MXFP)
-        if self.moe_config.dp_size > 1:
+        self._dp_splits = self._uneven_dp_splits()
+        if self._dp_splits is not None:
+            self.num_tokens = hidden_states.shape[0]
+            hidden_states, router_logits = self.moe_config.dp_group.all_gatherv(
+                [hidden_states, router_logits], dim=0, sizes=self._dp_splits
+            )
+        elif self.moe_config.dp_size > 1:
             max_tokens_across_dp = _EXTRA_CTX.max_tokens_across_dp
 
             self.num_tokens = hidden_states.shape[0]
@@ -650,6 +693,10 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
 
             group = get_ep_group() if self.flat_ep else self.moe_config.dp_group
             input_ids = group.all_gather(input_ids, 0)
+            if self._dp_splits is not None:
+                # Keep integer IDs on the existing collective, aligned with the packed logits.
+                chunks = input_ids.split(max_tokens_across_dp)
+                return torch.cat([chunk[:n] for chunk, n in zip(chunks, self._dp_splits, strict=True)])
 
         if self.moe_config.pcp_size > 1 and not self.flat_ep:
             max_tokens_across_pcp = _EXTRA_CTX.max_tokens_across_pcp
@@ -709,6 +756,9 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         """
         if self.flat_ep:
             return get_ep_group().reduce_scatter(hidden_states, dim=0)[: self.num_tokens]
+
+        if self._dp_splits is not None:
+            return self.moe_config.dp_group.reduce_scatterv(hidden_states, dim=0, sizes=self._dp_splits)
 
         if self.moe_config.pcp_size > 1:
             hidden_states = get_pcp_group().reduce_scatter(hidden_states, dim=0)

@@ -7,11 +7,13 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from vllm.config import set_current_vllm_config
+from vllm.forward_context import DPMetadata
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 from vllm.model_executor.models.utils import sequence_parallel_chunk_impl
 
 from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.device.hardware_profile import HardwareCapability
+from vllm_ascend.ops.fused_moe import force_eplb
 from vllm_ascend.ops.fused_moe import prepare_finalize as pf
 from vllm_ascend.ops.fused_moe.prepare_finalize import (
     _MC2_RUNNER_PADDING_MASK_KEY,
@@ -19,7 +21,120 @@ from vllm_ascend.ops.fused_moe.prepare_finalize import (
     PrepareAndFinalizeWithAllGather,
     PrepareAndFinalizeWithMC2,
 )
+from vllm_ascend.ops.fused_moe.router import fused_topk_router as router_module
 from vllm_ascend.quantization.quant_type import QuantType
+
+
+@pytest.fixture
+def uneven_dp(monkeypatch):
+    monkeypatch.setattr(pf, "get_dynamic_mx_quant_scale_alg", lambda: 0)
+    group = MagicMock(rank_in_group=1)
+    group.device_communicator.supports_uneven_dp = True
+    config = SimpleNamespace(dp_size=4, ep_size=4, pcp_size=1, dp_group=group, is_sequence_parallel=False)
+    layer = PrepareAndFinalizeWithAllGather(config)
+    metadata = DPMetadata(num_tokens_across_dp_cpu=torch.tensor([7, 6, 7, 7]))
+    ctx = SimpleNamespace(cudagraph_runtime_mode=pf.CUDAGraphMode.NONE, ubatch_slices=None, dp_metadata=metadata)
+    extra = SimpleNamespace(
+        max_tokens_across_dp=7,
+        in_profile_run=False,
+        capturing=False,
+        is_draft_model=False,
+        draft_moe_comm_types=None,
+        moe_comm_type=MoECommType.ALLGATHER,
+        moe_comm_method=SimpleNamespace(prepare_finalize=layer, moe_config=config),
+    )
+    ascend = SimpleNamespace(enable_force_eplb=False)
+    monkeypatch.setattr(pf, "_EXTRA_CTX", extra)
+    monkeypatch.setattr(pf, "get_forward_context", lambda: ctx)
+    monkeypatch.setattr(pf, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(pf, "get_dp_group", lambda: group)
+    monkeypatch.setattr(pf, "get_ascend_config", lambda: ascend)
+    with metadata.sp_local_sizes(sequence_parallel_size=1, pcp_size=1, use_ep=True):
+        yield layer, group, metadata, extra, ascend
+
+
+def test_uneven_dp_routing_ids(uneven_dp, monkeypatch):
+    layer, group, metadata, extra, _ = uneven_dp
+    monkeypatch.setattr(router_module, "_EXTRA_CTX", extra)
+    splits = metadata.local_sizes
+    parts = [100 * rank + torch.arange(n) for rank, n in enumerate(splits)]
+    ids = parts[1]
+    expected = torch.cat(parts)
+
+    def gather(inputs, dim, sizes):
+        assert dim == 0 and sizes == splits
+        hidden, logits = inputs
+        peers = [p[:, None].float() for p in parts]
+        return [
+            torch.cat([peers[0] * 2, hidden, peers[2] * 2, peers[3] * 2]),
+            torch.cat([peers[0], logits, *peers[2:]]),
+        ]
+
+    def gather_ids(local, dim):
+        assert dim == 0 and torch.equal(local, torch.cat([ids, ids.new_zeros(1)]))
+        padded = [torch.nn.functional.pad(p, (0, 7 - len(p))) for p in parts]
+        padded[1] = local
+        return torch.cat(padded)
+
+    group.all_gatherv.side_effect = gather
+    group.all_gather.side_effect = gather_ids
+    buffer = torch.empty(28, dtype=ids.dtype)
+    for index, quant in enumerate((QuantType.W4A8, QuantType.W8A8)):
+        router = SimpleNamespace(routing_input_ids_buffer=buffer, is_routing_input_ids_producer=index == 0)
+        x = ids[:, None].float()
+        prepared = layer.prepare(x * 2, x, quant_type=quant)
+        actual = router_module.AscendFusedTopKRouter._prepare_routing_input_ids(router, ids, len(expected))
+        assert torch.equal(actual, expected)
+        assert torch.equal(actual, prepared.router_logits[:, 0])
+        assert torch.equal(actual * 2, prepared.hidden_states[:, 0])
+        layer.finalize(prepared.hidden_states, True)
+    group.all_gather.assert_called_once()
+    group.reduce_scatterv.assert_called_with(prepared.hidden_states, dim=0, sizes=splits)
+
+    # Reuse the same instance for a balanced batch.
+    metadata.local_sizes = [6] * 4
+    extra.max_tokens_across_dp = 6
+    group.all_gather.side_effect = lambda t, dim: t.repeat(4, 1)
+    prepared = layer.prepare(x, x)
+    assert prepared.hidden_states.shape == (24, 1)
+    layer.finalize(prepared.hidden_states, True)
+    group.reduce_scatter.assert_called_once()
+
+
+def test_uneven_dp_fallbacks(uneven_dp):
+    layer, group, metadata, extra, _ = uneven_dp
+    extra.capturing = True
+    assert layer._uneven_dp_splits() is None
+    extra.capturing = False
+    layer.moe_config.ep_size = 1
+    assert layer._uneven_dp_splits() is None
+    layer.moe_config.ep_size = 4
+    layer.moe_config.pcp_size = 2
+    assert layer._uneven_dp_splits() is None
+    layer.moe_config.pcp_size = 1
+    group.device_communicator.supports_uneven_dp = False
+    assert layer._uneven_dp_splits() is None
+    group.device_communicator.supports_uneven_dp = True
+    for sizes in (None, [7, 6, 0, 7], [6, 5, 6, 5], [7, 6]):
+        metadata.local_sizes = sizes
+        assert layer._uneven_dp_splits() is None
+
+
+def test_force_eplb_reuses_padded_routes(uneven_dp, monkeypatch):
+    layer, group, metadata, extra, ascend = uneven_dp
+    ascend.enable_force_eplb = True
+    monkeypatch.setattr(force_eplb, "_EXTRA_CTX", extra)
+    layer.moe_config.ep_rank = 0
+    group.all_gather.side_effect = lambda t, dim: t.repeat(4, 1)
+    tables = []
+    for count in (1, 2, 6, 1):
+        metadata.local_sizes = [7, count, 6, 6]
+        x = torch.arange(count)[:, None].float()
+        out = layer.prepare(x, x)
+        tables.append(force_eplb.get_force_eplb_topk(torch.empty(len(out.hidden_states), 2, dtype=torch.int32), 8))
+    group.all_gatherv.assert_not_called()
+    assert tables[0].shape == (28, 2)
+    assert all(table is tables[0] for table in tables)
 
 
 class TestPrepareAndFinalize(unittest.TestCase):
