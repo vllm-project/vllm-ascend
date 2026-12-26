@@ -121,6 +121,8 @@ def _run_prefill_graph(
 def try_mega_gdn_prefill(layer, hidden_states: torch.Tensor, output: torch.Tensor) -> bool:
     context = get_forward_context()
     meta = (context.attn_metadata or {}).get(layer.prefix)
+    if meta is None:
+        return False
     pages = getattr(meta, "mega_prefill_pages", None)
     if pages is None or torch.npu.is_current_stream_capturing():
         return False
