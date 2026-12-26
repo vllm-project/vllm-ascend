@@ -1,0 +1,8 @@
+pr: 28499
+entries:
+  - category: feature
+    text: >-
+      Qwen3.6-35B on Ascend A3 can use FlashInfer MegaGDN for pure speculative
+      decode at TP1. Install an A3 FlashInfer wheel with `flashinfer.qwen.mega_gdn_decode`,
+      use `--use-replayssm` with speculative decoding, and set `enable_mega_gdn_decode`
+      to `true` in `--additional-config`. This option defaults to `false`.
