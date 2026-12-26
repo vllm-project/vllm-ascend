@@ -2101,12 +2101,12 @@ class TestKVPoolSchedulerResetStore(unittest.TestCase):
     def test_reset_store_nack(self):
         scheduler = self._scheduler()
         scheduler.client.reset.return_value = False
-        self.assertFalse(scheduler.reset_store())
+        self.assertIs(scheduler.reset_store(), False)
 
     def test_reset_store_rpc_error(self):
         scheduler = self._scheduler()
         scheduler.client.reset.side_effect = RuntimeError("zmq")
-        self.assertFalse(scheduler.reset_store())
+        self.assertIs(scheduler.reset_store(), False)
 
     def test_reset_store_rejects_inflight_sends(self):
         scheduler = self._scheduler()
@@ -2114,7 +2114,7 @@ class TestKVPoolSchedulerResetStore(unittest.TestCase):
         event_id = uuid4().int
         tracker.sending_events = {event_id: 0}
         tracker.sending_blocks = {event_id: [10, 11]}
-        self.assertFalse(scheduler.reset_store())
+        self.assertIsNone(scheduler.reset_store())
         scheduler.client.reset.assert_not_called()
         self.assertEqual(tracker.sending_events, {event_id: 0})
         self.assertEqual(tracker.sending_blocks, {event_id: [10, 11]})
@@ -2123,7 +2123,7 @@ class TestKVPoolSchedulerResetStore(unittest.TestCase):
         scheduler = self._scheduler()
         scheduler._async_loading_req_ids = {"req"}
         self._bind_pool(scheduler, used=21)
-        self.assertFalse(scheduler.reset_store())
+        self.assertIsNone(scheduler.reset_store())
         scheduler.client.reset.assert_not_called()
         self.assertEqual(scheduler._async_loading_req_ids, {"req"})
 
@@ -2139,7 +2139,7 @@ class TestKVPoolSchedulerResetStore(unittest.TestCase):
         scheduler = self._scheduler()
         scheduler._async_loading_req_ids = {"req"}
         self.assertIsNone(scheduler._block_pool)
-        self.assertFalse(scheduler.reset_store())
+        self.assertIsNone(scheduler.reset_store())
         scheduler.client.reset.assert_not_called()
 
 

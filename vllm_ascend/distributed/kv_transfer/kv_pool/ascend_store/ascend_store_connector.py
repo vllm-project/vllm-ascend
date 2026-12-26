@@ -698,9 +698,15 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             logger.error("AscendStoreConnector reset_cache does not support Mooncake layerwise.")
             return False
         assert self.connector_scheduler is not None
+        result = self.connector_scheduler.reset_store()
+        if result is None:
+            # Local refusal leaves the pool intact. Other writers can still
+            # complete a partially reported block on the next scheduler step.
+            return False
+        # An attempted reset may have cleared the store even if its reply was lost.
         self.connector_scheduler.load_specs.clear()
         self._kv_cache_events = None
-        return self.connector_scheduler.reset_store()
+        return result
 
     def build_connector_worker_meta(self) -> AscendStoreKVConnectorWorkerMetadata | None:
         assert self.connector_worker is not None

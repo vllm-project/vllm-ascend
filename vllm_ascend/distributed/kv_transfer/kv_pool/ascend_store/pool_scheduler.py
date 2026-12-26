@@ -858,8 +858,8 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
     def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
         self._kv_cache_manager = kv_cache_manager
 
-    def reset_store(self) -> bool:
-        """Drain the send queue and ``remove_all`` when no in-flight blocks are held."""
+    def reset_store(self) -> bool | None:
+        """Return None on local refusal, otherwise report the reset RPC result."""
         stale_ids = bool(self._async_loading_req_ids)
         # True when any block besides the null block is still held.
         if self._block_pool is None:
@@ -872,7 +872,7 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
                 "AscendStore reset_store refused; blocks still referenced loading_req_ids=%s",
                 self._async_loading_req_ids,
             )
-            return False
+            return None
         if stale_ids:
             self._async_loading_req_ids.clear()
 
@@ -928,7 +928,7 @@ class KVPoolScheduler(BaseKVPoolScheduler):
     def has_pending_block_frees(self) -> bool:
         return self._block_pool is not None and self._in_flight_save_blocks.has_pending_block_frees(self._block_pool)
 
-    def reset_store(self) -> bool:
+    def reset_store(self) -> bool | None:
         tracker = self._in_flight_save_blocks
         if tracker.has_tracked_blocks():
             logger.error(
@@ -936,7 +936,7 @@ class KVPoolScheduler(BaseKVPoolScheduler):
                 list(tracker.sending_events),
                 list(tracker.sending_blocks),
             )
-            return False
+            return None
         return super().reset_store()
 
     def retain_blocks_for_save(self, req_meta: ReqMeta) -> None:

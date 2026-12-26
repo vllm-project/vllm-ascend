@@ -1,0 +1,8 @@
+pr: 28266
+entries:
+  - category: bugfix
+    text: >-
+      Fixed missing AscendStore KV cache events when a Mooncake cache reset
+      is refused because transfers are still in flight. Blocks reported by
+      multiple workers across the reset attempt are now published once all
+      writers finish.
