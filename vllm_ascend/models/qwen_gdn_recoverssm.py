@@ -62,17 +62,23 @@ def _uses_gdn_recoverssm(vllm_config: "VllmConfig") -> bool:
     return vllm_config.cache_config.use_replayssm and is_gdn_model(vllm_config) and (num_spec or 0) > 0
 
 
-def _validate_qwen4_memcache_pd(transfer: "KVTransferConfig") -> None:
-    """Check the state transfer contract. AscendStore owns the pooling policy."""
-    role = transfer.kv_role
-    if transfer.kv_connector_module_path or role not in ("kv_producer", "kv_consumer"):
-        raise ValueError("Qwen4 RecoverSSM MemCache PD requires a built-in MultiConnector with a P/D role")
+_GDN_PD_CONNECTORS = frozenset({"MooncakeConnectorV2", "MooncakePullConnector"})
+_GDN_POOL_CONNECTORS = frozenset({"AscendStoreConnector"})
 
-    children = (transfer.kv_connector_extra_config or {}).get("connectors")
-    remaining = {"MooncakeConnectorV2", "AscendStoreConnector"}
-    if not isinstance(children, list) or len(children) != len(remaining):
-        raise ValueError("Qwen4 RecoverSSM MemCache PD requires exactly MooncakeConnectorV2 and AscendStoreConnector")
 
+def _validate_gdn_multi_connector(transfer: "KVTransferConfig") -> None:
+    """Check the composite P/D state-transfer contract; children own their own options."""
+    role = getattr(transfer, "kv_role", None)
+    if getattr(transfer, "kv_connector_module_path", None) or role not in ("kv_producer", "kv_consumer"):
+        raise ValueError("Qwen GDN RecoverSSM MultiConnector requires a built-in connector with a P/D role")
+
+    extra = getattr(transfer, "kv_connector_extra_config", None)
+    children = extra.get("connectors") if isinstance(extra, dict) else None
+    if not isinstance(children, list) or not children:
+        raise ValueError("Qwen GDN RecoverSSM MultiConnector requires a non-empty connectors list")
+
+    seen_pd = False
+    seen_pool = False
     for index, child in enumerate(children):
         if not isinstance(child, dict):
             raise ValueError(f"connectors[{index}] must be a dictionary")
@@ -81,18 +87,15 @@ def _validate_qwen4_memcache_pd(transfer: "KVTransferConfig") -> None:
         if child.get("kv_connector_module_path"):
             raise ValueError(f"connectors[{index}].kv_connector_module_path must be unset for built-in connectors")
         name = child.get("kv_connector")
-        if not isinstance(name, str) or name not in remaining:
-            raise ValueError(f"Unexpected or duplicate Qwen4 RecoverSSM MemCache connector: {name!r}")
-        remaining.remove(name)
-        extra = child.get("kv_connector_extra_config", {})
-        if not isinstance(extra, dict):
-            raise ValueError(f"connectors[{index}].kv_connector_extra_config must be a dictionary")
-        if name == "AscendStoreConnector":
-            if str(extra.get("backend", "")).lower() != "memcache":
-                raise ValueError("Qwen4 RecoverSSM requires the MemCache backend for AscendStore")
-            # The shared layout expects two states and cannot exclude the local Replay tensor.
-            if "store_tp_size" in extra:
-                raise ValueError("Qwen4 RecoverSSM MemCache PD does not support store_tp_size")
+        if name in _GDN_PD_CONNECTORS and not seen_pd:
+            seen_pd = True
+        elif name in _GDN_POOL_CONNECTORS and not seen_pool:
+            seen_pool = True
+        else:
+            raise ValueError(f"Unexpected or duplicate Qwen GDN RecoverSSM connector: {name!r}")
+
+    if not seen_pd:
+        raise ValueError("Qwen GDN RecoverSSM MultiConnector P/D requires a Mooncake P/D child connector")
 
 
 def validate_qwen_gdn_recoverssm(config: "VllmConfig") -> None:
@@ -121,8 +124,8 @@ def validate_qwen_gdn_recoverssm(config: "VllmConfig") -> None:
         raise ValueError("Qwen GDN RecoverSSM requires PP=PCP=DCP=1")
     transfer = config.kv_transfer_config
     if transfer is not None and transfer.kv_connector == "MultiConnector" and is_qwen4_exp_gdn_model(config):
-        _validate_qwen4_memcache_pd(transfer)
-    elif transfer is not None and transfer.kv_connector not in ("MooncakeConnectorV2", "MooncakePullConnector"):
+        _validate_gdn_multi_connector(transfer)
+    elif transfer is not None and transfer.kv_connector not in _GDN_PD_CONNECTORS:
         raise ValueError("Qwen GDN RecoverSSM KV transfer requires MooncakeConnectorV2 or MooncakePullConnector")
     hf = config.model_config.hf_text_config
     if (
