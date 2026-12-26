@@ -136,6 +136,11 @@ class AscendPCPManager(PCPManager):
     # Draft input buffers and row count overwritten by staged rank-local
     # draft prefill inputs; the rows are stashed in the _draft_*_stash buffers.
     _staged_draft_inputs: tuple[InputBuffers, int] | None = None
+    # Valid for draft prefill only while it reuses this target partition.
+    target_uniform_token_count: int | None = None
+    # Capture only the model against already staged inputs. Runtime staging
+    # and the Python state used to restore global rows remain outside the graph.
+    draft_model_graph_inputs: tuple[InputBuffers, torch.Tensor] | None = None
     # Short prefills that PCP dispatches through the decode path. The runner
     # publishes this before graph dispatch; partition_batch later receives the
     # same mask on AscendInputBatch and keeps the original request phase intact.
@@ -435,6 +440,9 @@ class AscendPCPManager(PCPManager):
         # target ran, including Ascend FIA/graph padding, so the draft input
         # length equals the target metadata's last query offset.
         self._local_batch = local_batch
+        self.target_uniform_token_count = (
+            batch_desc.uniform_token_count if batch_desc.cg_mode == CUDAGraphMode.FULL else None
+        )
         self._sampling_global_batch = None
         return local_batch
 
@@ -672,6 +680,9 @@ class AscendPCPManager(PCPManager):
         global rows in ``restore_draft_prefill``: the speculator reads its
         global positions again after prefill.
         """
+        graph_inputs = self.draft_model_graph_inputs
+        if graph_inputs is not None:
+            return graph_inputs
         local_batch = self.draft_prefill_batch
         if local_batch is None:
             return super().get_draft_input_buffers(input_buffers, num_tokens)
@@ -685,11 +696,7 @@ class AscendPCPManager(PCPManager):
         input_buffers.is_padding[:num_staged_tokens].copy_(local_batch.is_padding[:num_staged_tokens])
         return input_buffers, local_batch.is_padding
 
-    def restore_draft_prefill(
-        self,
-        last_hidden_states: torch.Tensor,
-        hidden_states: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def _restore_draft_inputs(self) -> None:
         staged = self._staged_draft_inputs
         if staged is not None:
             self._staged_draft_inputs = None
@@ -697,6 +704,18 @@ class AscendPCPManager(PCPManager):
             input_buffers.input_ids[:num_tokens].copy_(self._draft_input_ids_stash[:num_tokens])
             input_buffers.positions[:num_tokens].copy_(self._draft_positions_stash[:num_tokens])
             input_buffers.is_padding[:num_tokens].copy_(self._draft_is_padding_stash[:num_tokens])
+
+    def abort_draft_prefill(self) -> None:
+        """Undo local input staging without entering the restore collective."""
+        self._restore_draft_inputs()
+        self.draft_prefill_batch = None
+
+    def restore_draft_prefill(
+        self,
+        last_hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self._restore_draft_inputs()
         return super().restore_draft_prefill(last_hidden_states, hidden_states)
 
     # TODO(vllm-project/vllm#65643): Once all supported vLLM versions mark

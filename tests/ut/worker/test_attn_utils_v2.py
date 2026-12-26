@@ -1027,7 +1027,9 @@ def test_null_block_and_recycled_blocks(monkeypatch, pages, shared):
     target = (key, value) if shared else (target_k, target_v)
     context = {
         "target": SimpleNamespace(kv_cache=target),
-        "draft": SimpleNamespace(kv_cache=(key, value, k_scale, v_scale), static_kv_cache_components=(3,)),
+        "draft": SimpleNamespace(
+            kv_cache=(key, value, k_scale, v_scale), kv_cache_dtype="mxfp8", static_kv_cache_components=(3,)
+        ),
     }
     kwargs = dict(block_size=4 * pages, num_kv_heads=1, head_size=4, dtype=backing.dtype)
     full = FullAttentionSpec(**kwargs)

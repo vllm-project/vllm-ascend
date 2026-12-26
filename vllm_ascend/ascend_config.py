@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 
 _KVPP_SUPPORTED_CONNECTORS = ("MooncakeConnectorV2", "MooncakePushConnector", "AscendStoreConnector")
 _MEGA_MOE_SUPPORTED = None
+_INDEXER_QUANT_SUFFIXES = (".indexer.quant_type", ".indexer.wq_b.weight")
 _DEFAULT_ASCEND_LOG_PATH = os.path.join(os.path.expanduser("~"), "ascend", "log", "vllm_ascend")
 
 
@@ -397,7 +398,9 @@ def validate_expert_placement_path(path: Any, field_name: str = "eplb_config.exp
 # Keys of additional_config.eplb_config (and of its stair_config) that the
 # Model Runner V2 EPLB supports. Any other key is warned about and left out of
 # the typed config.
-_V2_EPLB_CONFIG_FIELDS = frozenset({"load_collection_phase", "mode", "expert_placement_path", "stair_config"})
+_V2_EPLB_CONFIG_FIELDS = frozenset(
+    {"load_collection_phase", "mode", "expert_placement_path", "skip_first_loop_pass", "stair_config"}
+)
 _V2_STAIR_CONFIG_FIELDS = frozenset(StairConfig.__dataclass_fields__)
 
 
@@ -411,6 +414,10 @@ class EplbConfig:
     mode: Literal["dynamic", "static"] = "dynamic"
     stair_config: StairConfig = dataclasses.field(default_factory=StairConfig)
     expert_placement_path: str | None = None
+    # Excludes the loop block's first forward pass from the Ascend EPLB load
+    # window. Only load statistics change; model output is unaffected. Requires
+    # --enable-eplb and a model with a loop block (for example GLM-5.4).
+    skip_first_loop_pass: bool = False
 
     @classmethod
     def from_additional_config(cls, eplb_config: Any) -> EplbConfig:
@@ -424,6 +431,9 @@ class EplbConfig:
         """
         if not isinstance(eplb_config, dict):
             raise TypeError("additional_config.eplb_config must be a dictionary.")
+        validate_additional_config_bool(
+            eplb_config.get("skip_first_loop_pass", False), "additional_config.eplb_config.skip_first_loop_pass"
+        )
         unsupported_fields = sorted(set(eplb_config) - _V2_EPLB_CONFIG_FIELDS)
         stair_config = eplb_config.get("stair_config")
         unsupported_stair_fields = (
@@ -1296,23 +1306,15 @@ class AscendConfig:
         self.enable_sparse_li_c8 = indexer_kv_dtype in ("fp8", "int8") and use_sparse
         self.enable_sparse_li_c4 = indexer_kv_dtype == "mxfp4" and use_sparse
         quant_config = getattr(vc, "quant_config", None)
+        c8_types, c4_types = self._sparse_li_quant_types(indexer_kv_dtype)
         (
             self._sparse_li_c8_layer_ids,
             self._sparse_li_c8_layer_names,
-        ) = self._parse_sparse_li_layers_from_quant_config(
-            quant_config,
-            # Some ModelSlim checkpoints describe only the INT8 projection,
-            # not indexer.quant_type. Treat it as C8 only when explicitly
-            # requested; W8A8 projection alone does not imply a C8 cache.
-            ("INT8_DYNAMIC", "W8A8_MXFP8", "W8A8_DYNAMIC")
-            if get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
-            and indexer_kv_dtype == "int8"
-            else ("INT8_DYNAMIC", "W8A8_MXFP8"),
-        )
+        ) = self._parse_sparse_li_layers_from_quant_config(quant_config, c8_types)
         (
             self._sparse_li_c4_layer_ids,
             self._sparse_li_c4_layer_names,
-        ) = self._parse_sparse_li_layers_from_quant_config(quant_config, ("W8A8_MXFP8",))
+        ) = self._parse_sparse_li_layers_from_quant_config(quant_config, c4_types)
         self._sparse_li_layer_filter_enabled = self._has_sparse_li_layer_config(quant_config)
 
         self._validate_mc2_comm_alg(vc)
@@ -1372,6 +1374,8 @@ class AscendConfig:
             # collect EPLB load. Keep target validation strict.
             if self.eplb_config.mode == "static":
                 raise ValueError("additional_config.eplb_config.mode='static' requires --enable-eplb.")
+            if self.eplb_config.skip_first_loop_pass:
+                raise ValueError("additional_config.eplb_config.skip_first_loop_pass requires --enable-eplb.")
             if self.eplb_config.load_collection_phase != "all":
                 raise ValueError("additional_config.eplb_config.load_collection_phase requires --enable-eplb.")
             if self.eplb_config.expert_placement_path is not None:
@@ -1657,12 +1661,38 @@ class AscendConfig:
         return dump_config_path
 
     @staticmethod
+    def _sparse_li_quant_types(indexer_kv_dtype: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        c8_types: tuple[str, ...] = ("INT8_DYNAMIC", "W8A8_MXFP8")
+        # A W8A8 projection alone implies C8 only for an explicit native INT8 cache request.
+        if indexer_kv_dtype == "int8" and get_current_hardware_profile().supports(
+            HardwareCapability.NATIVE_INT8_SPARSE
+        ):
+            c8_types += ("W8A8_DYNAMIC",)
+        return c8_types, ("W8A8_MXFP8",)
+
+    @classmethod
+    def resolve_sparse_li_cache(cls, quant_config: Any, cache_name: str, indexer_kv_dtype: str) -> tuple[bool, bool]:
+        """Resolve C8 and C4 for an exact indexer name, without layer-ID fallback."""
+        description = getattr(quant_config, "quant_description", None)
+        if not isinstance(description, dict):
+            return False, False
+        layer = cache_name.removesuffix(".indexer.k_cache")
+        for suffix in _INDEXER_QUANT_SUFFIXES:
+            key = layer + suffix
+            if key in description:
+                c8_types, c4_types = cls._sparse_li_quant_types(indexer_kv_dtype)
+                return (
+                    indexer_kv_dtype in ("fp8", "int8") and description[key] in c8_types,
+                    indexer_kv_dtype == "mxfp4" and description[key] in c4_types,
+                )
+        return False, False
+
+    @staticmethod
     def _has_sparse_li_layer_config(quant_config: Any) -> bool:
         quant_description = getattr(quant_config, "quant_description", None)
         if not isinstance(quant_description, dict):
             return False
-        quant_suffixes = (".indexer.quant_type", ".indexer.wq_b.weight")
-        return any(isinstance(key, str) and key.endswith(quant_suffixes) for key in quant_description)
+        return any(isinstance(key, str) and key.endswith(_INDEXER_QUANT_SUFFIXES) for key in quant_description)
 
     @classmethod
     def _parse_sparse_li_layers_from_quant_config(
@@ -1673,8 +1703,6 @@ class AscendConfig:
         if not isinstance(quant_description, dict):
             return set(), set()
 
-        QUANT_SUFFIXES = (".indexer.quant_type", ".indexer.wq_b.weight")
-
         layer_ids: set[int] = set()
         layer_names: set[str] = set()
         from vllm.model_executor.models.utils import extract_layer_index
@@ -1682,7 +1710,7 @@ class AscendConfig:
         for key, value in quant_description.items():
             if not isinstance(key, str):
                 continue
-            matched_suffix = next((s for s in QUANT_SUFFIXES if key.endswith(s)), None)
+            matched_suffix = next((s for s in _INDEXER_QUANT_SUFFIXES if key.endswith(s)), None)
             if matched_suffix is None:
                 continue
             layer_name = key[: -len(matched_suffix)].rstrip(".")

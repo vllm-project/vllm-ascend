@@ -55,6 +55,8 @@ from vllm.utils.math_utils import cdiv
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
+from vllm_ascend.ops.fused_moe.routed_experts import EplbExpertTensorList
+from vllm_ascend.quantization.nz import mxfp8_nz
 from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
 from vllm_ascend.utils import FP8_METHOD, NATIVE_FP8_METHOD, dispose_tensor, maybe_trans_nz
 
@@ -474,6 +476,8 @@ class AscendFp8BlockFusedMoEMethod(_BlockWiseFp8MoEScheme):
     """
 
     quant_type: QuantType = QuantType.NONE
+    # The checkpoint is converted to MXFP8 before EPLB registers weight views.
+    supports_eplb = True
 
     def __init__(self, weight_block_size: tuple[int, int], moe_config):
         super().__init__(weight_block_size, moe_config)
@@ -499,7 +503,13 @@ class AscendFp8BlockFusedMoEMethod(_BlockWiseFp8MoEScheme):
         self.use_mxfp8 = all(
             _supports_mx_regroup(getattr(layer, name).shape[-1], self.mxfp8_method.group_size) for name in weight_names
         )
+        if self.use_mxfp8 and self.mxfp8_method.use_expert_weight_list:
+            # The runtime scale layout packs pairs of E8M0 groups per expert.
+            if any((getattr(layer, name).shape[-1] // self.mxfp8_method.group_size) % 2 for name in weight_names):
+                raise ValueError("Block-FP8 EPLB requires an even number of MX groups per expert reduction axis")
         if not self.use_mxfp8:
+            if self.mxfp8_method.use_expert_weight_list:
+                raise ValueError("Block-FP8 EPLB requires MXFP8-aligned expert weights. BF16 fallback is unsupported.")
             logger.warning_once(
                 "Expert reduction dims of %s are not all multiples of the MXFP8 group size %d; "
                 "serving this layer in %s instead of MXFP8.",
@@ -563,9 +573,19 @@ class AscendFp8BlockFusedMoEMethod(_BlockWiseFp8MoEScheme):
             )
         return mx_scale
 
-    def get_eplb_weight_views(self, layer: torch.nn.Module) -> list[torch.Tensor]:
-        active = self.mxfp8_method if self.use_mxfp8 else self.bf16_method
-        return active.get_eplb_weight_views(layer)
+    def get_eplb_weight_views(self, layer: torch.nn.Module) -> list:
+        if not self.use_mxfp8:
+            return self.bf16_method.get_eplb_weight_views(layer)
+
+        views = self.mxfp8_method.get_eplb_weight_views(layer)
+        if not isinstance(views[0], list):
+            return views
+
+        # Both MegaMoE and GMM pack per-expert weights with mxfp8_nz().
+        # Gloo needs the same cast to rebuild them from byte views. Scales stay ND.
+        w13, w2, *scales = views
+        spec = mxfp8_nz()
+        return [EplbExpertTensorList(w13, spec), EplbExpertTensorList(w2, spec), *scales]
 
     def apply(
         self,

@@ -27,6 +27,8 @@ from vllm.model_executor.utils import get_live_param, kernel_parameters
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import create_mock_vllm_config
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
+from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
+from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
 from vllm_ascend.quantization.methods.w8a8.fp8_block import (
     AscendFp8BlockFusedMoEMethod,
     AscendFp8BlockLinearMethod,
@@ -44,6 +46,7 @@ from vllm_ascend.weight_switch import (
 )
 
 MODULE = "vllm_ascend.quantization.methods.w8a8.fp8_block"
+MX_MODULE = "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8"
 
 # Elements per shared exponent produced by npu_dynamic_mx_quant.
 MX_GROUP_SIZE = 32
@@ -370,6 +373,7 @@ class TestAscendFp8BlockFusedMoEMethod(TestBase):
         ):
             mock_mxfp8.return_value.dynamic_mx_quant_scale_alg = 0
             mock_mxfp8.return_value.group_size = MX_GROUP_SIZE
+            mock_mxfp8.return_value.use_expert_weight_list = False
             scheme = AscendFp8BlockFusedMoEMethod(block_size, MagicMock())
         return scheme
 
@@ -405,6 +409,80 @@ class TestAscendFp8BlockFusedMoEMethod(TestBase):
             w2_scale.reshape(num_experts, -1, w2_scale.shape[1]), requires_grad=False
         )
         return layer
+
+    def test_eplb_rejects_unaligned_experts_before_converting_weights(self):
+        scheme = self.build_scheme()
+        scheme.mxfp8_method.use_expert_weight_list = True
+        for hidden, error in [(48, "BF16 fallback is unsupported"), (96, "even number of MX groups")]:
+            with self.subTest(hidden=hidden):
+                layer = self._make_moe_layer(intermediate=64, hidden=hidden)
+                with self.assertRaisesRegex(ValueError, error):
+                    scheme.process_weights_after_loading(layer)
+                self.assertEqual(layer.w13_weight.dtype, torch.float8_e4m3fn)
+                self.assertTrue(hasattr(layer, "w13_weight_scale_inv"))
+                self.assertTrue(hasattr(layer, "w2_weight_scale_inv"))
+
+    def test_eplb_migrates_the_mxfp8_weights_and_scales_used_by_forward(self):
+        for use_mega in (False, True):
+            with self.subTest(use_mega=use_mega):
+                self._check_eplb_expert_views(use_mega)
+
+    def _check_eplb_expert_views(self, use_mega):
+        config = create_mock_vllm_config(parallel_config=SimpleNamespace(enable_eplb=True))
+        layer = self._make_moe_layer(intermediate=64, hidden=64)
+        layer.local_num_experts = layer.w13_weight.shape[0]
+
+        def quantize(resolved, scale_alg):
+            rows, cols = resolved.shape
+            return resolved.to(torch.float8_e4m3fn), torch.ones(rows, cols // MX_GROUP_SIZE, dtype=torch.uint8)
+
+        with (
+            patch(f"{MODULE}.get_current_vllm_config", return_value=config),
+            patch(f"{MX_MODULE}.require_mx_weight_format"),
+            patch(f"{MX_MODULE}.get_current_vllm_config", return_value=config),
+            patch(f"{MX_MODULE}.use_cann_megamoe", return_value=use_mega),
+            patch(f"{MODULE}._mx_quantize", side_effect=quantize),
+        ):
+            scheme = AscendFp8BlockFusedMoEMethod((4, 32), MagicMock())
+            adapter = AscendFusedMoEMethod(scheme, scheme.moe_config)
+            layer.quant_method = adapter
+            self.assertIs(adapter.supports_eplb, True)  # Queried before loading the checkpoint.
+            adapter.process_weights_after_loading(layer)
+
+        self.assertIsNone(get_live_param(layer, "w13_weight_scale_inv"))
+        self.assertIsNone(get_live_param(layer, "w2_weight_scale_inv"))
+        registered = AscendRoutedExperts.get_expert_weights(layer)
+        self.assertEqual(len(registered), 4)
+        for group, weights in enumerate(registered):
+            self.assertEqual(len(weights), layer.local_num_experts)
+            byte_view = weights.view(torch.uint8)
+            # Upstream allocates Gloo receive buffers from the registered byte views.
+            spec = torch.empty_like(byte_view).nz_cast_spec
+            if group < 2:  # Both paths pack w13 and w2 in NZ. Scales stay ND.
+                self.assertIsNotNone(spec)
+                self.assertEqual(spec.cast_kwargs(), {"customize_dtype": torch.float8_e4m3fn})
+            else:
+                self.assertIsNone(spec)
+            for index, weight in enumerate(byte_view):
+                weight.fill_(10 * (group + 1) + index)
+
+        x = torch.ones(2, 64, dtype=torch.bfloat16)
+        topk_ids = torch.tensor([[1], [0]])
+        layer.ascend_expert_map = layer.ascend_mc2_mask = layer.ascend_pertoken_scale = None
+        layer.apply_router_weight_on_input = False
+        layer.global_redundant_expert_num = 0
+        layer.activation = "silu"
+        with patch(f"{MX_MODULE}._EXTRA_CTX") as context:
+            fused = context.moe_comm_method.fused_experts
+            self.assertIs(adapter.apply(layer, x, torch.ones(2, 1), topk_ids), fused.return_value)
+        fused.assert_called_once()
+        call = fused.call_args.kwargs
+        inputs = call["fused_experts_input"]
+        self.assertIs(inputs.topk_ids, topk_ids)
+        weights = call["quant_method"].get_fused_mc2_weights(inputs.layer)
+        for group, experts in enumerate((weights.w1, weights.w2, weights.w1_scale, weights.w2_scale)):
+            for index, weight in enumerate(experts):
+                self.assertTrue(torch.all(weight.view(torch.uint8) == 10 * (group + 1) + index))
 
     def test_resolves_every_expert_when_mx_unaligned(self):
         # The MXFP8 fallback that remains: an expert whose reduction dim is not

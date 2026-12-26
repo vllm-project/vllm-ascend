@@ -97,6 +97,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     reshape_kv_cache_tensors_for_sparse_kv_offload,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import align_memory
+from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheGroup
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
 from vllm_ascend.quantization.utils import enable_fa_quant
 from vllm_ascend.utils import (
@@ -1336,9 +1337,19 @@ def _has_contiguous_cache_in_cross_group_slot(
     group_by_layer = {
         name: group_id for group_id, group in enumerate(kv_cache_config.kv_cache_groups) for name in group.layer_names
     }
+    # The GLM loop planner verifies matching component layouts before assigning
+    # a window to its physical owner. Count that exact alias only once per slot.
+    loop_owners = {
+        window: owner
+        for group in kv_cache_config.kv_cache_groups
+        if isinstance(group, Glm54WindowCacheGroup)
+        for window, owner in group.backing_layers.items()
+    }
     layers_by_slot: dict[int, list[str]] = {}
     for d in kv_cache_config.kv_cache_tensors:
         for idx, name in enumerate(d.layers):
+            if idx and d.layer_stride == 0 and loop_owners.get(name) == d.layers[0]:
+                continue
             layers_by_slot.setdefault(d.offset + idx * d.layer_stride, []).append(name)
     shared_layers = {
         name
@@ -1578,6 +1589,7 @@ _UNIFIED_KV_CACHE_MODEL_TYPES = (
     "glm5_next",
     "glm5_next_mtp",
     "glm5_next_text",
+    "glm_loop_text",
     "glm_moe_dsa",
     "hy_v4_flash",
     "hy_v4_flash_vl",
