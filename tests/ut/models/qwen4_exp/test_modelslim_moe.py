@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, Mock, patch
 import torch
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import create_mock_vllm_config
@@ -46,8 +47,12 @@ class TestQwenModelSlimMoE(TestBase):
             ("mxfp4", 1, False, (2048, 512), True),
             ("mxfp4", 2, True, (2048, 512), True),
             ("mxfp4", 2, True, (2560, 640), True),
+            ("mxfp4", 4, False, (2560, 640), False),
+            ("mxfp4", 4, True, (2048, 512), False),
+            ("mxfp4", 1, True, (2048, 512), False),
             ("mxfp4", 2, False, (2048, 512), False),
             ("mxfp8", 1, False, (2048, 512), False),
+            ("mxfp8", 4, True, (2560, 640), False),
             ("bfloat16", 1, False, (2048, 512), True),
             ("auto", 1, False, (2048, 512), True),
             ("bf16", 1, False, (2048, 512), True),
@@ -81,20 +86,50 @@ class TestQwenModelSlimMoE(TestBase):
         ):
             self.config.model_config.hf_config.model_type = model_type
             self.config.cache_config.cache_dtype = cache
-            layer = RoutedExperts.__new__(RoutedExperts)
-            torch.nn.Module.__init__(layer)
-            layer.moe_config = MagicMock(tp_size=expert_tp)
-            layer.weight_loader = loader = Mock()
-            local = moe.with_qwen_moe_quantization(self.config)
-            module = "vllm_ascend.quantization.configs.modelslim_config"
+            self._check_expert_method(expert_tp, enabled=expert_tp == 1)
+
+    def test_next_uses_full_width_experts_across_ep_layouts(self):
+        self.config.model_config.hf_config.model_type = "qwen4_exp"
+        self.config.model_config.hf_text_config = SimpleNamespace(hidden_size=2560, moe_intermediate_size=640)
+        module = "vllm.model_executor.layers.fused_moe.config"
+        for tp, dp, pcp, ep, enabled in (
+            (1, 1, 1, False, True),
+            (2, 2, 1, True, True),
+            (4, 1, 1, True, True),
+            (1, 4, 2, True, True),
+            (1, 4, 2, False, False),
+        ):
             with (
-                patch(f"{module}.get_current_vllm_config", return_value=self.config),
-                patch(f"{module}.get_quant_type_for_layer", return_value="W4A4_MXFP4"),
+                self.subTest(tp=tp, dp=dp, pcp=pcp, ep=ep),
+                patch(f"{module}.get_tensor_model_parallel_rank", return_value=0),
+                patch(f"{module}.get_dp_group", return_value=SimpleNamespace(rank_in_group=0)),
+                patch(f"{module}.get_pcp_group", return_value=SimpleNamespace(rank_in_group=0)),
             ):
-                method = local.quant_config.get_quant_method(layer, "model.layers.0.mlp.experts")
-            self.assertEqual(isinstance(method.quant_method, moe.Qwen4ModelSlimMXFP4MoE), expert_tp == 1)
-            self.assertEqual(method.quant_method.supports_fused_activation(MoEActivation.SILU), expert_tp != 1)
-            self.assertIsNot(layer.weight_loader, loader)
+                parallel = MagicMock(
+                    tensor_parallel_size=tp,
+                    data_parallel_size=dp,
+                    prefill_context_parallel_size=pcp,
+                    enable_expert_parallel=ep,
+                )
+                self.config.parallel_config = parallel
+                experts = FusedMoEParallelConfig.make(tp, pcp, dp, sp_size_=1, vllm_parallel_config=parallel)
+                self._check_expert_method(experts.tp_size, enabled)
+
+    def _check_expert_method(self, expert_tp, enabled):
+        layer = RoutedExperts.__new__(RoutedExperts)
+        torch.nn.Module.__init__(layer)
+        layer.moe_config = MagicMock(tp_size=expert_tp)
+        layer.weight_loader = loader = Mock()
+        local = moe.with_qwen_moe_quantization(self.config)
+        module = "vllm_ascend.quantization.configs.modelslim_config"
+        with (
+            patch(f"{module}.get_current_vllm_config", return_value=self.config),
+            patch(f"{module}.get_quant_type_for_layer", return_value="W4A4_MXFP4"),
+        ):
+            method = local.quant_config.get_quant_method(layer, "model.layers.0.mlp.experts")
+        self.assertEqual(isinstance(method.quant_method, moe.Qwen4ModelSlimMXFP4MoE), enabled)
+        self.assertEqual(method.quant_method.supports_fused_activation(MoEActivation.SILU), not enabled)
+        self.assertIsNot(layer.weight_loader, loader)
 
     def test_allgather_quantization_does_not_switch_at_mode9_threshold(self):
         top_k, width = 8, 2048
@@ -140,3 +175,14 @@ class TestQwenModelSlimMoE(TestBase):
         quantize.assert_not_called()
         self.assertIs(dispatched, packed)
         self.assertIs(dispatch_scales, scales)
+
+    @patch("vllm_ascend.ops.qwen_mxfp4.torch_npu.npu_dynamic_mx_quant")
+    def test_next_reuses_packed_ep_input_and_flat_scales(self, quantize):
+        width = 2560
+        packed = torch.empty(1, width // MXFP4_VALUES_PER_BYTE, dtype=torch.uint8)
+        scales = torch.arange(width // MX_GROUP_SIZE, dtype=torch.uint8).unsqueeze(0)
+        x, scale = moe.Qwen4ModelSlimMXFP4MoE()._quant_hidden_states(packed, scales)
+        quantize.assert_not_called()
+        self.assertIs(x, packed)
+        self.assertEqual(scale.data_ptr(), scales.data_ptr())
+        torch.testing.assert_close(scale, scales.view(1, -1, MX_SCALE_PACK_SIZE))

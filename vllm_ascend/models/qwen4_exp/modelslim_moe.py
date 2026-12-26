@@ -35,18 +35,22 @@ def _supports_mxfp4_experts(config: VllmConfig) -> bool:
 
     dims = (getattr(text, "hidden_size", None), getattr(text, "moe_intermediate_size", None))
     parallel = config.parallel_config
-    single_device = parallel.tensor_parallel_size == 1 and not parallel.enable_expert_parallel
+    tp = parallel.tensor_parallel_size
+    ep = parallel.enable_expert_parallel
+    tp1_no_ep = tp == 1 and not ep
     cache_dtype = config.cache_config.cache_dtype
     if cache_dtype in ("auto", "bfloat16", "bf16"):
         # With BF16 compute, auto also selects BF16 KV.
-        return single_device and dims == _QWEN4_35B_MOE_DIMS
-    # Pure TP shards the Down input. EP keeps each expert's full width.
-    tp2_ep = parallel.tensor_parallel_size == 2 and parallel.enable_expert_parallel
-    return (
-        cache_dtype == "mxfp4"
-        and dims in (_QWEN4_35B_MOE_DIMS, _QWEN38_FLASH_NEXT_MOE_DIMS)
-        and (single_device or tp2_ep)
-    )
+        return dims == _QWEN4_35B_MOE_DIMS and tp1_no_ep
+    if cache_dtype != "mxfp4":
+        return False
+
+    if dims == _QWEN4_35B_MOE_DIMS:
+        return tp1_no_ep or (tp == 2 and ep)
+    if dims == _QWEN38_FLASH_NEXT_MOE_DIMS:
+        # EP can span TP, DP and PCP ranks. Check the actual expert TP in get_quant_method.
+        return tp == 1 or ep
+    return False
 
 
 class Qwen4ModelSlimConfig(AscendModelSlimConfig):
