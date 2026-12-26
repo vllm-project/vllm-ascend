@@ -88,12 +88,15 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64_kda(
         b_h4 = tl.zeros([BV, 64], dtype=tl.float32)
 
     # calculate offset
-    h += ((boh * H + i_h) * V * K).to(tl.int64)
-    v += ((bos * H + i_h) * V).to(tl.int64)
-    k += ((bos * Hg + i_h // (H // Hg)) * K).to(tl.int64)
-    w += ((bos * H + i_h) * K).to(tl.int64)
+    boh = boh.to(tl.int64)
+    bos = bos.to(tl.int64)
+    i_nh = i_nh.to(tl.int64)
+    h += (boh * H + i_h) * V * K
+    v += (bos * H + i_h) * V
+    k += (bos * Hg + i_h // (H // Hg)) * K
+    w += (bos * H + i_h) * K
     if SAVE_NEW_VALUE:
-        v_new += ((bos * H + i_h) * V).to(tl.int64)
+        v_new += (bos * H + i_h) * V
     stride_v = H * V
     stride_h = H * V * K
     stride_k = Hg * K
