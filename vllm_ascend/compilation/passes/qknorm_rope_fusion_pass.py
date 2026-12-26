@@ -62,7 +62,17 @@ class QKNormRopeFusionPattern(BasePattern):
             cos_sin_cache: torch.Tensor,
             positions: torch.Tensor,
         ):
-            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            # The structural match treats the split sizes as a wildcard, so a
+            # pattern registered for one attention shape is offered graphs of
+            # every other shape (e.g. the dflash draft model under speculative
+            # decoding). split raises ValueError when the sizes do not add up,
+            # but the matcher only treats RuntimeError as a mismatch — convert
+            # it so matching skips instead of crashing (same idiom as
+            # QKVNormRopeFusionPattern).
+            try:
+                q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            except ValueError as e:
+                raise RuntimeError from e
 
             q_by_head = q.view(*q.shape[:-1], q.shape[-1] // self.head_dim, self.head_dim)
             q_norm_out, _ = torch.ops.npu.npu_rms_norm(q_by_head, q_weight, self.eps)
@@ -141,7 +151,13 @@ class QKNormRopeFusionPatternWithBias(BasePattern):
             cos_sin_cache: torch.Tensor,
             positions: torch.Tensor,
         ):
-            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            # Same wildcard-match guard as QKNormRopeFusionPattern: the draft
+            # model's graph (different kv heads) must be rejected via
+            # RuntimeError, not crash on split's ValueError.
+            try:
+                q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            except ValueError as e:
+                raise RuntimeError from e
 
             q_by_head = q.view(*q.shape[:-1], q.shape[-1] // self.head_dim, self.head_dim)
             q_norm_out, _ = torch.ops.npu.npu_rms_norm(q_by_head, q_weight, self.eps)
