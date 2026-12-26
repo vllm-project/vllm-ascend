@@ -154,7 +154,7 @@ separate images.
       "$IMAGE" bash
     ```
 
-=== "950PR&950DT Products"
+=== "950DT&950PR products"
 
     Prepare Ascend HDK `{{ release_hdk_version_a5 }}` on each host and verify
     the driver and firmware with `npu-smi info`. See the
@@ -280,7 +280,7 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
 
 ### 5.2 Single-Node Colocated Deployment {: #52-single-node-colocated-deployment }
 
-=== "950PR&950DT Products"
+=== "950DT&950PR products"
 
     950PR and 950DT use the same configuration.
 
@@ -444,7 +444,7 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
 }
 </style>
 
-=== "950PR&950DT Products"
+=== "950DT&950PR products"
 
     #### DP8 Prefill and DP8 Decode {: #950dt-dp8-prefill-and-dp8-decode }
 
@@ -2147,7 +2147,7 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
 
 Select the tab for the target hardware.
 
-=== "950PR&950DT Products"
+=== "950DT&950PR products"
 
     #### 5.4.1 Memcache KV Cache Pool {: #541-memcache-kv-cache-pool }
 
