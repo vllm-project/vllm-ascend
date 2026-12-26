@@ -18,6 +18,7 @@ from vllm_ascend.hisparse.cache_ops import (
     scatter_packed_kv,
 )
 from vllm_ascend.hisparse.host_pool import allocate_mapped_host
+from vllm_ascend.ops.triton.hisparse import build_urma_descriptors
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
 requires_950 = pytest.mark.skipif(not is_950(), reason="requires Ascend 950 (A5)")
@@ -343,3 +344,48 @@ def test_recycled_groups(monkeypatch, hot, blocks, page_rows):
         rows = expected[:, state]
         rows.masked_fill_(torch.isin(rows // page_rows, torch.tensor(blocks)), -1)
     torch.testing.assert_close(torch.stack([t.cpu() for t in tables]), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("topk", [257, 2048])
+@pytest.mark.parametrize("case", ["shared", "different_host", "different_hot", "different_stride", "mixed"])
+@requires_950
+def test_urma_descriptors_match_compact_plan(topk, case):
+    """Compare active fields against a CPU reference, including a partial last tile."""
+    from vllm_ascend.hisparse.urma_copy import UrmaDescriptorFrame, allocate_descriptor_bank
+
+    width, page = 656, 128
+    # The kernel only forms addresses. Never submit these synthetic packets for transfer.
+    zero = 7 << 36
+    bindings = [(None, (i + 1) << 36, (i + 4) << 36, zero) for i in range(3)]
+    layouts = [
+        (
+            8 + (i if case in ("different_host", "mixed") else 0),
+            130 + (i if case in ("different_hot", "mixed") else 0),
+            width,
+            page,
+            page * width + (64 * i if case in ("different_stride", "mixed") else 0),
+        )
+        for i in range(3)
+    ]
+    counts = torch.tensor([topk + 1, -1, 0, 7], dtype=torch.int32)
+    src = torch.arange(4 * topk, dtype=torch.int32).reshape(4, topk) % 11
+    dst = torch.arange(4 * topk, dtype=torch.int32).reshape(4, topk) % 134
+    src[-1, 0], dst[-1, 1] = -1, -1
+    bank = allocate_descriptor_bank("npu", 8 * topk)
+    build_urma_descriptors(src.npu(), dst.npu(), counts.npu(), bank, bindings, layouts)
+
+    # Only the first row and seven entries of the last row survive count clamping.
+    s = torch.cat((src[0], src[-1, :7])).long()
+    d = torch.cat((dst[0], dst[-1, :7])).long()
+    used = s.numel()
+    for packet, (_, host, hot, _), layout in zip(bank.cpu(), bindings, layouts, strict=True):
+        host_rows, hot_rows, _, _, stride = layout
+        frame = UrmaDescriptorFrame(packet, src.numel())
+        sources, targets, lengths, batches = frame.columns(frame.npu)
+        valid = (s >= 0) & (d >= 0) & (d < hot_rows)
+        expected_src = torch.where(s < host_rows, host + s * width, zero)
+        expected_dst = hot + (d // page) * stride + (d % page) * width
+        assert batches.tolist() == [used]
+        assert torch.equal(lengths[:used], valid.int() * width)
+        assert torch.equal(sources[:used][valid], expected_src[valid])
+        assert torch.equal(targets[:used][valid], expected_dst[valid])

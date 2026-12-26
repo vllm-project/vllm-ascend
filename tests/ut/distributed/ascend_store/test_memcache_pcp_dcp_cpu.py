@@ -319,7 +319,7 @@ class TestMemcachePCPDCP(unittest.TestCase):
         for dcp in (1, 2, 4, 8):
             with self.subTest(dcp=dcp):
                 self.assertEqual(infer(16, groups, dcp_size=dcp), [16 * dcp, 32, 16, 32])
-        self.assertEqual(infer(16, None, dcp_size=8), [128])
+        self.assertEqual(infer(16, [], dcp_size=8), [128])
         self.assertEqual(infer(16, groups), [16, 32, 16, 32])
 
     def test_state_round_trip_restores_the_core_checkpoint_column(self):
@@ -367,7 +367,11 @@ class TestMemcachePCPDCP(unittest.TestCase):
     def test_single_group_without_projected_specs_requires_both_shards(self):
         config = self.config(pcp=2, dcp=2, pp=1)
         keys = self.production["MemcacheBackend"].bind_layerwise_keys(
-            vllm_config=config, kv_cache_config=None, model_name="model", use_hybrid=False, grouped_block_size=[32]
+            vllm_config=config,
+            kv_cache_config=SimpleNamespace(kv_cache_groups=[]),
+            model_name="model",
+            use_hybrid=False,
+            grouped_block_size=[32],
         )
         expected = [keys.make_full_key(0, "hash", 0, 0, rank, rank) for rank in range(2)]
         self.assertNotEqual(*expected)

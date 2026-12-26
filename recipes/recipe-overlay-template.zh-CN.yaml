@@ -1742,7 +1742,7 @@ guide_sections:
 # 在宿主机上设置 HOST_PD 和绝对路径 MEMCACHE_CONFIG_DIR。
 # 默认的 pool_mode=existing 会检查已有配置文件与服务端点。
 # 使用 pool_mode=new 时选择新目录，核实镜像内的模板和各角色传输参数。
-# 每份文件都指定了 memcache_template，Pool Config 可展示对应的 INI 覆盖项。
+# 每份文件都指定了 memcache_template，Pool Config 可展示对应的 INI 覆盖项（MemCache 1.5 已统一为 mmc.conf 模板）。
 # 提供完整 INI 时将 memcache_template 设为 false。
 # 本例使用 DRAM，保持 SSD 存储关闭。
 # 本地权重场景中，将 WEIGHTS_DIR 设为 example-checkpoint 目录的父目录。
@@ -1783,7 +1783,7 @@ guide_sections:
 #         - id: meta
 #           host: pd
 #           path: "$MEMCACHE_CONFIG_DIR/mmc-meta.conf"
-#           memcache_template: mmc-meta.conf
+#           memcache_template: mmc.conf
 #           text: |
 #             ock.mmc.meta_service_url = tcp://$HOST_PD:5000
 #             ock.mmc.meta_service.config_store_url = tcp://$HOST_PD:6000
@@ -1791,9 +1791,10 @@ guide_sections:
 #         - id: local-p
 #           roles: [prefill]
 #           path: "$MEMCACHE_CONFIG_DIR/p.conf"
-#           memcache_template: mmc-local.conf
+#           memcache_template: mmc.conf
 #           text: |
 #             ock.mmc.meta_service_url = tcp://$HOST_PD:5000
+#             ock.mmc.meta_service.config_store_url = tcp://$HOST_PD:6000
 #             ock.mmc.local_service.config_store_url = tcp://$HOST_PD:6000
 #             ock.mmc.local_service.hcom_url = tcp://$HOST_PD:27000
 #             ock.mmc.local_service.protocol = device_rdma
@@ -1802,9 +1803,10 @@ guide_sections:
 #         - id: local-d
 #           roles: [decode]
 #           path: "$MEMCACHE_CONFIG_DIR/d.conf"
-#           memcache_template: mmc-local.conf
+#           memcache_template: mmc.conf
 #           text: |
 #             ock.mmc.meta_service_url = tcp://$HOST_PD:5000
+#             ock.mmc.meta_service.config_store_url = tcp://$HOST_PD:6000
 #             ock.mmc.local_service.config_store_url = tcp://$HOST_PD:6000
 #             ock.mmc.local_service.hcom_url = tcp://$HOST_PD:28000
 #             ock.mmc.local_service.protocol = device_rdma
@@ -2175,9 +2177,10 @@ guide_sections:
 #       pool_config:
 #         - id: client
 #           path: "$MEMCACHE_CONFIG_DIR/client.conf"
-#           memcache_template: mmc-local.conf
+#           memcache_template: mmc.conf
 #           text: |
 #             ock.mmc.meta_service_url = tcp://$HOST_PD:5000
+#             ock.mmc.meta_service.config_store_url = tcp://$HOST_PD:6000
 #             ock.mmc.local_service.config_store_url = tcp://$HOST_PD:6000
 #             ock.mmc.local_service.protocol = device_sdma
 #             ock.mmc.local_service.dram.size = 0GB
@@ -2185,9 +2188,10 @@ guide_sections:
 #             ock.mmc.local_service.storage.enabled = false
 #         - id: provider
 #           path: "$MEMCACHE_CONFIG_DIR/provider.conf"
-#           memcache_template: mmc-local.conf
+#           memcache_template: mmc.conf
 #           text: |
 #             ock.mmc.meta_service_url = tcp://$HOST_PD:5000
+#             ock.mmc.meta_service.config_store_url = tcp://$HOST_PD:6000
 #             ock.mmc.local_service.config_store_url = tcp://$HOST_PD:6000
 #             ock.mmc.local_service.protocol = device_sdma
 #             ock.mmc.local_service.dram.size = 1GB

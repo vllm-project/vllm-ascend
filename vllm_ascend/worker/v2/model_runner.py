@@ -182,11 +182,6 @@ class NPUModelRunner(GPUModelRunner):
     # The base runner initializes this using self.pcp_manager_cls.
     pcp_manager: AscendPCPManager | None
 
-    # vLLM #51718 overlays hybrid Attention/Mamba groups in one standardized
-    # backing allocation. Ascend MRV2 preserves that allocation and exposes
-    # backend-specific views; MLA may use a page-strided fused/component view.
-    supports_standardized_shared_kv_backing = True
-
     execute_model_state: ExecuteModelState | None
     attn_groups: list[list["AttentionGroup"]]
     kv_block_zeroer: KVBlockZeroer | None
@@ -342,6 +337,13 @@ class NPUModelRunner(GPUModelRunner):
     @property
     def pcp_manager_cls(self) -> type[AscendPCPManager]:
         return AscendPCPManager
+
+    def load_lora_model(self, model: torch.nn.Module, vllm_config: VllmConfig, device: torch.device) -> torch.nn.Module:
+        from vllm_ascend.lora.utils import finalize_mla_lora
+
+        model = super().load_lora_model(model, vllm_config, device)
+        finalize_mla_lora(model, pp_group=get_pp_group() if self.use_pp else None)
+        return model
 
     def load_model(self, load_dummy_weights: bool = False, *args, **kwargs) -> None:
         expert_offload.validate_loading(self, load_dummy_weights)
