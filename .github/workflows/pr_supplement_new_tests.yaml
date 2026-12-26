@@ -38,6 +38,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ github.event.pull_request.base.ref }}
           fetch-depth: 0
 
@@ -147,6 +148,9 @@ jobs:
           # This job holds the OBS credentials and never pushes; do not leave
           # the GITHUB_TOKEN persisted in .git/config next to them.
           persist-credentials: false
+          sparse-checkout: |
+            .github/workflows/scripts/merge_extra_recommended_tests.py
+          sparse-checkout-cone-mode: false
 
       - name: Download collected tests artifact
         uses: actions/download-artifact@v8
