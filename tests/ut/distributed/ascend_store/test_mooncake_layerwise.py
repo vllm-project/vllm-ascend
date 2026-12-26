@@ -323,6 +323,7 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         worker.num_kv_cache_groups = 1
         worker.use_kvpp = False
         worker.has_shared_kv = False
+        worker.supports_attention_prefetch_gate = True
         worker._dflash_draft_start_layer = None
         worker.vllm_config = SimpleNamespace(model_config=SimpleNamespace(enforce_eager=False))
         worker._layer_load_aborted = threading.Event()

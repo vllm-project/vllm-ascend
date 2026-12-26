@@ -45,6 +45,7 @@ def make_pool(has_load):
         num_layers=4,
         pp_size=1,
         use_block_key_layerwise=False,
+        supports_attention_prefetch_gate=True,
         _enable_early_tail_save=False,
         use_kvpp=False,
         layer_load_finished_events=[Event(), Event(), Event(), tracked_event],

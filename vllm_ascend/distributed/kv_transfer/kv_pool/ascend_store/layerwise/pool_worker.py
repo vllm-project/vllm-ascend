@@ -30,6 +30,7 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     get_attention_load_gate,
     reset_attention_load_gate,
+    uses_attention_prefetch_gate,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     get_backend_class,
@@ -135,11 +136,14 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self.use_block_key_layerwise = self.layerwise_data_plane == "block_key"
         self.use_layerwise_transfer = self.layerwise_data_plane == "gva"
         self.has_shared_kv = has_shared_kv_sources(vllm_config)
-        # Limit early submission to eager forward with independent KV sources.
+        self.supports_attention_prefetch_gate = uses_attention_prefetch_gate(
+            vllm_config,
+            use_layerwise=use_layerwise,
+        )
+        # Limit early submission to eager MemCache forward when prefetch gating is active.
         self._enable_early_tail_save = (
-            use_layerwise
+            self.supports_attention_prefetch_gate
             and backend_name == "memcache"
-            and not self.has_shared_kv
             and vllm_config.model_config.enforce_eager
         )
         self._step_load_keys: set[str] = set()
@@ -692,7 +696,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._dflash_save_pending = False
         self.layerwise_retrievers: list[Any] = []
         self.next_layer_to_submit = 0
-        reset_attention_load_gate()
+        if self.supports_attention_prefetch_gate:
+            reset_attention_load_gate()
         if self.use_kvpp:
             assert self.layer_load_finished_events is not None
             for event in self.layer_load_finished_events:
@@ -1821,7 +1826,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             if (
                 self.layer_load_tasks[layer_id]
                 and layer_id != self.current_layer
-                and not getattr(self, "has_shared_kv", False)
+                and self.supports_attention_prefetch_gate
             ):
                 load_gate = get_attention_load_gate()
             recv_thread.add_request(
@@ -1933,7 +1938,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             return
         assert self.layer_load_finished_events is not None
         assert self.kv_recv_thread is not None
-        load_gate = reset_attention_load_gate()
+        load_gate = reset_attention_load_gate() if self.supports_attention_prefetch_gate else None
         try:
             self.kv_recv_thread.raise_if_failed()
             should_wait = (
@@ -1970,7 +1975,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             if hasattr(self, "_layer_load_aborted"):
                 self._layer_load_aborted.set()
             if getattr(self, "block_key_hybrid", False):
-                load_gate.cancel()
+                if load_gate is not None:
+                    load_gate.cancel()
                 # Range calls must finish before releasing their get sessions.
                 with suppress(Exception):
                     self._drain_attention_transfers(full=True)
@@ -1984,6 +1990,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             and self.current_layer not in self._recurrent_layers
             and self.layer_save_tasks[self.current_layer]
         ):
+            assert load_gate is not None
             layer_id = self.current_layer
             load_gate.on_attention_enter = lambda: self._submit_tail_save_at_attention(layer_id)
         # KVPP can observe completion after attention; reset at the next bind.
