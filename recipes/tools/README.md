@@ -126,14 +126,14 @@ precedence without depending on JSX text fingerprints. Missing shared APIs
 fail with an actionable compatibility diagnostic; integration tests cover
 the effective installation and command/assembly behavior against renderer main.
 
-Coverage is Huawei standalone recipes and overlays, baseline preset, features disabled, Python
-frontend requested, default PD connector/router, and minimum multi-node topology.
-Inherited environment is preserved: `VLLM_USE_RUST_FRONTEND=1` may still enable
-Rust despite the Python request. Reports disclose this limitation; frontend
-compatibility is not verified. Full recipes under `models/` and fragments under
-`overlays/` use the same checks on their assembled configuration. Tuned presets, feature
-combinations, other frontends, all PD pool modes and all topology sizes are
-outside this change. Multi-node/PD per-node capacity is not verified.
+The checker covers Huawei standalone recipes and overlays with the builder's
+default selections and each declared Ascend preset and point.
+An inherited `VLLM_USE_RUST_FRONTEND=1` may still enable Rust even when
+the recipe requests Python. The checker reports this limitation and does
+not verify runtime compatibility. Full recipes under `models/` and fragments under
+`overlays/` use the same checks on their assembled configuration. The checker
+does not enumerate every feature combination, frontend, PD pool mode or
+topology size. Multi-node/PD per-node capacity is not verified.
 
 Custom install scripts and GPU-only package detection are not fully interpreted.
 The checker does not establish registry availability, package ABI compatibility,
@@ -149,6 +149,7 @@ until the corresponding upstream split is completed.
 ```bash
 node --test recipes/tools/test-ascend-checks.mjs
 node recipes/tools/test-ascend-integration.mjs --renderer /tmp/recipes-renderer
+node recipes/tools/test-ascend-spec-decoding.mjs --renderer /tmp/recipes-renderer
 /tmp/recipes-renderer/node_modules/.bin/eslint \
   --no-config-lookup --config recipes/tools/eslint.config.mjs recipes/tools/*.mjs
 ```
@@ -157,6 +158,12 @@ Integration tests use self-contained local fixtures and the real official
 assembler/generator, without remote source fetches. `--override source=PATH`
 is available for local non-Ascend source checkouts; it cannot replace the
 candidate Ascend source and is not used in CI.
+
+The Qwen3.6-27B regression test renders the A2 W8A8 default (TP2+DP1) and
+high-throughput preset (TP2+DP4) with the official renderer and a minimal
+core fixture. Both use a 133120-token window and three-token `qwen3_5_mtp`
+by default. The test also checks that turning Spec Decoding off removes
+`--speculative-config` and turning it on restores exactly one configuration.
 
 JSON and Markdown reports contain renderer/source provenance, input hashes,
 generated worker argv/env, findings and skipped combinations. The Actions
