@@ -123,6 +123,7 @@ import ipaddress
 import json
 import logging
 import os
+import secrets
 import select
 import socket
 import sys
@@ -141,7 +142,7 @@ from typing import Any, NamedTuple, cast
 import httpx
 import regex as re
 import uvicorn
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from uvicorn.supervisors import Multiprocess
 
@@ -824,6 +825,11 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=9000)
     parser.add_argument("--host", type=str, default="localhost")
+    parser.add_argument(
+        "--require-api-key",
+        action="store_true",
+        help="Require clients to supply OPENAI_API_KEY as a bearer token on /v1/ routes.",
+    )
     parser.add_argument("--prefiller-hosts", type=str, nargs="+", default=["localhost"])
     parser.add_argument("--prefiller-ports", type=int, nargs="+", default=[8001])
     parser.add_argument("--decoder-hosts", type=str, nargs="+", default=["localhost"])
@@ -860,6 +866,12 @@ def parse_args() -> argparse.Namespace:
         help="Log level for the proxy server.",
     )
     args = parser.parse_args()
+    if args.require_api_key:
+        key = os.environ.get("OPENAI_API_KEY", "").strip()
+        if not key or not key.isascii() or not key.isprintable() or " " in key:
+            parser.error("--require-api-key requires a non-empty OPENAI_API_KEY with visible ASCII characters only")
+        # Use the same normalized key for client checks and HTTPX backend headers in every worker.
+        os.environ["OPENAI_API_KEY"] = key
     if len(args.prefiller_hosts) != len(args.prefiller_ports):
         raise ValueError("Number of prefiller hosts must match number of prefiller ports")
     if len(args.decoder_hosts) != len(args.decoder_ports):
@@ -935,7 +947,24 @@ async def lifespan(_app: FastAPI):
     runtime = None
 
 
-app = FastAPI(lifespan=lifespan)
+async def verify_api_key(request: Request) -> None:
+    """Authenticate OpenAI requests before selecting a backend or reading the body."""
+    if not request.url.path.startswith("/v1/") or not get_global_args().require_api_key:
+        return
+
+    values = request.headers.getlist("authorization")
+    parts = values[0].split(None, 1) if len(values) == 1 else []
+    scheme, token = parts if len(parts) == 2 else ("", "")
+    key = os.environ.get("OPENAI_API_KEY", "").strip()
+    if (
+        not key
+        or scheme.lower() != "bearer"
+        or not secrets.compare_digest(token.encode("latin-1"), key.encode("utf-8"))
+    ):
+        raise HTTPException(status_code=401, detail="Invalid API key", headers={"WWW-Authenticate": "Bearer"})
+
+
+app = FastAPI(lifespan=lifespan, dependencies=[Depends(verify_api_key)])
 
 
 def create_app():
