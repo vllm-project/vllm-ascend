@@ -1,0 +1,8 @@
+pr: 25043
+entries:
+  - category: performance
+    text: >-
+      Mooncake block-key layerwise AscendStoreConnector now deduplicates
+      shared-prefix KV loads within a batch by fetching each unique block once
+      from external storage and broadcasting duplicates via local HBM D2D copy
+      for contiguous cache layouts.
