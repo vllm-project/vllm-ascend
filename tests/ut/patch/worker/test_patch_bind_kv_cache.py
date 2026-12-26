@@ -127,3 +127,38 @@ def test_bind_kv_cache_to_layers_unpacks_hy4_attention() -> None:
 
 def test_patch_bind_kv_cache_does_not_expose_legacy_bind_kv_cache() -> None:
     assert not hasattr(patch_bind_kv_cache, "bind_kv_cache")
+
+
+def test_bind_kv_cache_dispatches_single_tensor_to_non_attention_hook() -> None:
+    tensor_binder = SimpleNamespace(bind_kv_cache=Mock())
+    tuple_binder = SimpleNamespace(bind_kv_cache=Mock())
+    tensor_cache = torch.tensor([1.0])
+    tuple_cache = (torch.empty(0), torch.empty(0))
+
+    patch_bind_kv_cache.bind_kv_cache_to_layers(
+        {"tensor": tensor_cache, "tuple": tuple_cache},
+        {"tensor": tensor_binder, "tuple": tuple_binder},
+    )
+
+    tensor_binder.bind_kv_cache.assert_called_once_with(tensor_cache)
+    tuple_binder.bind_kv_cache.assert_not_called()
+    assert tuple_binder.kv_cache is tuple_cache
+
+
+def test_bind_kv_cache_skips_upstream_attention_layer_base_hook_on_tensor() -> None:
+    layer = _TestMambaLayer()
+    raw_pages = torch.zeros(5, 1, 1, 32, dtype=torch.int8)
+
+    patch_bind_kv_cache.bind_kv_cache_to_layers({"linear": raw_pages}, {"linear": layer})
+
+    assert layer.kv_cache is raw_pages
+
+
+def test_kv_cache_adapter_takes_precedence_over_generic_tensor_hook() -> None:
+    layer = SimpleNamespace(bind_kv_cache=Mock(), kv_cache_adapter=Mock())
+    cache = torch.empty(4)
+
+    patch_bind_kv_cache.bind_kv_cache_to_layers({"attn": cache}, {"attn": layer})
+
+    layer.kv_cache_adapter.assert_called_once_with(layer, cache)
+    layer.bind_kv_cache.assert_not_called()
