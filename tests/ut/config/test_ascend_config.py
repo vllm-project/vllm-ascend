@@ -1958,6 +1958,15 @@ class TestSubconfigPydanticTypeValidation(TestBase):
         self.assertFalse(AscendFusionConfig(fusion_ops_gmmswigluquant="false").fusion_ops_gmmswigluquant)
         self.assertTrue(AscendFusionConfig(fusion_ops_gmmswigluquant="true").fusion_ops_gmmswigluquant)
 
+    def test_qwen_fusion_intervals_are_independent(self):
+        cfg = AscendFusionConfig(qwen_agmm_tokens=[4096, 8192], qwen_mmrs_tokens=[8193, 32768])
+        self.assertEqual(cfg.qwen_agmm_tokens, (4096, 8192))
+        self.assertEqual(cfg.qwen_mmrs_tokens, (8193, 32768))
+        with self.assertRaises(ValueError):
+            AscendFusionConfig(qwen_agmm_tokens=(0, 1024))
+        with self.assertRaises(ValueError):
+            AscendFusionConfig(qwen_mmrs_tokens=(2048, 1024))
+
     def test_ascend_fusion_config_forbids_unknown_key(self):
         with self.assertRaises(ValueError):
             AscendFusionConfig(unknown_key=1)

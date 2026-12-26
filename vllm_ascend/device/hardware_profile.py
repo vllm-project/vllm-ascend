@@ -207,6 +207,7 @@ class HardwareCapability(Enum):
     # Fuse an unquantized BF16 matmul with the TP ReduceScatter over AIV
     # communication, returning the SP token shard.
     MM_REDUCE_SCATTER_BF16 = auto()
+    ALL_GATHER_MATMUL_CCU = auto()
     NPUGRAPH_EX = auto()
     # Use ``torch_npu.npu_top_k_top_p`` for sampling instead of pytorch fallback.
     NPU_TOP_K_TOP_P = auto()
@@ -619,6 +620,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
                     HardwareCapability.MOE_DISPATCH_SHARED_EXPERT_ARGS,
                     HardwareCapability.MM_REDUCE_SCATTER_AI_CPU_INFERENCE,
+                    HardwareCapability.ALL_GATHER_MATMUL_CCU,
                     HardwareCapability.MM_REDUCE_SCATTER_BF16,
                     HardwareCapability.MOE_GATING_TOP_K_HASH_VISION,
                     HardwareCapability.NPUGRAPH_EX,

@@ -168,6 +168,13 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             return self._run_fallback(input_)
         return self._run_fused(input_)
 
+    def _is_pure_prefill(self, metadata) -> bool:
+        return (
+            metadata is not None
+            and getattr(metadata, "num_prefills", 0) > 0
+            and getattr(metadata, "num_decodes", None) == 0
+        )
+
     def _can_fuse(self, x: torch.Tensor) -> bool:
         if self._static_reason is not None or self._block_fused_kernel:
             return False
@@ -178,7 +185,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             metadata = metadata.get(self.attention_layer_name)
         # Missing metadata includes dummy/profile runs. Decode and mixed
         # batches stay on the existing path, including FULL_DECODE_ONLY capture.
-        if metadata is None or getattr(metadata, "num_prefills", 0) <= 0 or getattr(metadata, "num_decodes", None) != 0:
+        if not self._is_pure_prefill(metadata):
             return False
         if x.ndim != 2 or x.dtype != torch.bfloat16 or x.shape[0] == 0:
             return False

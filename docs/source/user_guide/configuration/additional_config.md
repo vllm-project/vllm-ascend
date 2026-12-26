@@ -589,6 +589,22 @@ Omitting `quant_dtype` selects MXFP8 on 950DT Products:
 }
 ```
 
+## Qwen3.5 sequence-parallel prefill fusion
+
+For eager TP8 on A5 with CCU, the GDN input projection (AllGather + MatMul)
+and attention output projection (MatMul + ReduceScatter) use separate inclusive
+token intervals. The defaults below come from BF16 measurements with a hidden
+size of 4096. Tune each interval independently for the deployment workload.
+
+```json
+{"ascend_fusion_config": {"qwen_agmm_tokens": [9216, 20480], "qwen_mmrs_tokens": [7169, 20480]}}
+```
+
+Each projection checks the current pure-prefill batch before SP padding.
+A chunked request can therefore use different paths for different chunks.
+Outside its interval, or when the projection is ineligible, the operator uses
+the unfused path. Use the same configuration on every TP rank.
+
 ## GDN internal prefill checkpoints
 
 Enable with `--additional-config '{"gdn_internal_prefill_checkpoints": true}'`.

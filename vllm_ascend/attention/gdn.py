@@ -577,12 +577,16 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         hidden_states: torch.Tensor,
         output: torch.Tensor = None,
     ):
-        """
-        Forward pass with three parts:
-        1. Input projection
-        2. Core attention (custom op)
-        3. Output projection
-        """
+        return AscendGatedDeltaNetAttention.forward_with_projection(self, hidden_states, output)
+
+    def forward_with_projection(
+        self,
+        hidden_states: torch.Tensor,
+        output: torch.Tensor = None,
+        *,
+        projected_qkvz: torch.Tensor | None = None,
+    ):
+        """Qwen GDN can reuse QKVZ from AGMM while BA still needs the gathered hidden states."""
         pcp_group = getattr(self.out_proj, "pcp_group", None)
         metadata = (get_forward_context().attn_metadata or {}).get(self.prefix)
         # Qwen4Exp sets reduce_results=False when the decoder expects HC sequence shards.
@@ -610,7 +614,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             a = a.contiguous()
         else:
             if not self.gqa_interleaved_layout and getattr(self, "use_packed_gdn", False):
-                if torch.compiler.is_compiling():
+                if projected_qkvz is not None:
+                    packed_qkvz = projected_qkvz
+                    packed_ba, _ = self.in_proj_ba(hidden_states)
+                elif torch.compiler.is_compiling():
                     # Stream/event lifetime operations are eager-only and cannot
                     # be represented in the FX graph used for ACLGraph capture.
                     packed_qkvz, _ = self.in_proj_qkvz(hidden_states)
@@ -629,7 +636,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     main_stream.wait_event(ba_ready)
                 num_tokens = packed_qkvz.size(0)
             elif not self.gqa_interleaved_layout:
-                mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
+                if projected_qkvz is None:
+                    mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
+                else:
+                    mixed_qkvz = projected_qkvz
                 num_tokens = mixed_qkvz.size(0)
                 qkv_size = (self.key_dim * 2 + self.value_dim) // self.tp_size
                 z_size = self.value_dim // self.tp_size

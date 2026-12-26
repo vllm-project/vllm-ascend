@@ -279,7 +279,7 @@ class AscendCompilationConfig:
 
 @config
 class AscendFusionConfig:
-    """Configuration for controlling whether to use a fused operator gmmswigluquant.
+    """Configuration for fused operator dispatch.
 
     Migrated to ``@config`` (pydantic dataclass): bool field gets lax coercion
     (``"false"``→False) and unknown keys are forbidden (``extra="forbid"``),
@@ -287,6 +287,17 @@ class AscendFusionConfig:
     """
 
     fusion_ops_gmmswigluquant: bool = True
+
+    # Inclusive pure-prefill intervals from the A5 TP8 BF16 sweep.
+    qwen_agmm_tokens: tuple[int, int] = (9216, 20480)
+    qwen_mmrs_tokens: tuple[int, int] = (7169, 20480)
+
+    @field_validator("qwen_agmm_tokens", "qwen_mmrs_tokens")
+    @classmethod
+    def validate_token_interval(cls, value: tuple[int, int]) -> tuple[int, int]:
+        if not 0 < value[0] <= value[1]:
+            raise ValueError("Expected a positive, ordered pair of token counts")
+        return value
 
 
 @config(config=ConfigDict(frozen=True))
