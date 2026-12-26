@@ -52,11 +52,15 @@ from vllm_ascend.models.config import (
 from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31Config
 from vllm_ascend.platform import (
     NPUPlatform,
+    _aclnn_cache_local_workers,
+    _compute_aclnn_cache_limit,
     _fix_upstream_eplb_config,
     _force_fx_aot_cache,
+    _get_host_memory_limit_bytes,
     _install_device_id_narrowing,
     _narrow_visible_devices_to_device_ids,
     _normalize_sleep_backend,
+    _set_aclnn_cache_limit_env,
     _setup_compile_backend,
 )
 from vllm_ascend.quantization.quant_type import QuantType
@@ -3455,6 +3459,370 @@ class TestNarrowVisibleDevices(TestBase):
             args = parser.parse_args(["--device-ids", "1", "--data-parallel-backend", "ray"])
             self.assertEqual(os.environ["ASCEND_RT_VISIBLE_DEVICES"], "4,5")
         self.assertEqual(args.device_ids, [1])
+
+
+class TestAclnnCacheLimit(TestBase):
+    def _config(
+        self,
+        role=None,
+        *,
+        layers=61,
+        draft_layers=3,
+        captures=(1, 2, 4, 8),
+        max_tokens=1024,
+        parallel_config=None,
+        kv_transfer_config=None,
+        is_multimodal=None,
+        vision_config=None,
+    ):
+        if kv_transfer_config is None and role is not None:
+            kv_transfer_config = SimpleNamespace(kv_role=role)
+        hf_config = SimpleNamespace(num_hidden_layers=layers)
+        if vision_config is not None:
+            hf_config.vision_config = vision_config
+        model_kwargs: dict[str, object] = {
+            "hf_text_config": SimpleNamespace(num_hidden_layers=layers),
+            "hf_config": hf_config,
+        }
+        if is_multimodal is not None:
+            model_kwargs["is_multimodal_model"] = is_multimodal
+        spec_config = (
+            SimpleNamespace(
+                draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(num_hidden_layers=draft_layers))
+            )
+            if draft_layers > 0
+            else None
+        )
+        return SimpleNamespace(
+            model_config=SimpleNamespace(**model_kwargs),
+            speculative_config=spec_config,
+            compilation_config=SimpleNamespace(cudagraph_capture_sizes=list(captures)),
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=max_tokens),
+            kv_transfer_config=kv_transfer_config,
+            parallel_config=parallel_config,
+        )
+
+    def test_role_and_multimodal_matrix(self):
+        # Single worker on 1 TiB host: (4 * 2 + 256) * (61 + 3) * 16 = 270,336.
+        expected_sized = 270_336
+        cases = (
+            ("decode", self._config("kv_consumer"), expected_sized),
+            ("kv_both", self._config("kv_both"), expected_sized),
+            ("mixed_no_kv_transfer", self._config(None), expected_sized),
+            ("prefill", self._config("kv_producer"), 10_000),
+            (
+                "multi_connector_homogeneous_producer",
+                self._config(
+                    kv_transfer_config=SimpleNamespace(
+                        kv_connector="MultiConnector",
+                        kv_role="kv_both",
+                        kv_connector_extra_config={
+                            "connectors": [{"kv_role": "kv_producer"}, {"kv_role": "kv_producer"}]
+                        },
+                    )
+                ),
+                10_000,
+            ),
+            (
+                "multi_connector_homogeneous_consumer",
+                self._config(
+                    kv_transfer_config=SimpleNamespace(
+                        kv_connector="MultiConnector",
+                        kv_role="kv_both",
+                        kv_connector_extra_config={
+                            "connectors": [{"kv_role": "kv_consumer"}, {"kv_role": "kv_consumer"}]
+                        },
+                    )
+                ),
+                expected_sized,
+            ),
+            (
+                "multi_connector_heterogeneous",
+                self._config(
+                    kv_transfer_config=SimpleNamespace(
+                        kv_connector="MultiConnector",
+                        kv_role="kv_both",
+                        kv_connector_extra_config={
+                            "connectors": [{"kv_role": "kv_producer"}, {"kv_role": "kv_consumer"}]
+                        },
+                    )
+                ),
+                expected_sized,
+            ),
+            ("multimodal_mixed", self._config(None, is_multimodal=True), 10_000),
+            ("multimodal_kv_both", self._config("kv_both", is_multimodal=True), 10_000),
+            ("multimodal_vision_config_stub", self._config(None, vision_config={"hidden_size": 1024}), 10_000),
+            ("multimodal_decode", self._config("kv_consumer", is_multimodal=True), expected_sized),
+        )
+        for name, config, expected in cases:
+            with self.subTest(case=name):
+                self.assertEqual(_compute_aclnn_cache_limit(config, host_ram_bytes=1 << 40), expected)
+
+    def test_local_worker_accounting(self):
+        """Verify local worker counts across DP, PP, external_launcher, and stub configs."""
+        cases = (
+            ("missing_parallel_config", None, 1),
+            (
+                "single_node_tp1_dp16",
+                SimpleNamespace(
+                    world_size=1,
+                    local_world_size=1,
+                    data_parallel_size=16,
+                    data_parallel_size_local=16,
+                    nnodes=1,
+                    distributed_executor_backend="mp",
+                ),
+                16,
+            ),
+            (
+                "single_node_tp2_dp8",
+                SimpleNamespace(
+                    world_size=2,
+                    local_world_size=2,
+                    data_parallel_size=8,
+                    data_parallel_size_local=8,
+                    nnodes=1,
+                    distributed_executor_backend="mp",
+                ),
+                16,
+            ),
+            (
+                "multi_node_pp4_tp8",
+                SimpleNamespace(
+                    world_size=32,
+                    local_world_size=8,
+                    pipeline_parallel_size=4,
+                    tensor_parallel_size=8,
+                    data_parallel_size=1,
+                    data_parallel_size_local=1,
+                    nnodes=4,
+                    distributed_executor_backend="mp",
+                ),
+                8,
+            ),
+            (
+                "multi_node_tp2_dp16_local8",
+                SimpleNamespace(
+                    world_size=2,
+                    local_world_size=2,
+                    data_parallel_size=16,
+                    data_parallel_size_local=8,
+                    nnodes=2,
+                    distributed_executor_backend="mp",
+                ),
+                16,
+            ),
+            (
+                "external_launcher_single_node_no_double_dp",
+                SimpleNamespace(
+                    world_size=16,
+                    local_world_size=16,
+                    tensor_parallel_size=2,
+                    data_parallel_size=8,
+                    data_parallel_size_local=8,
+                    nnodes=1,
+                    distributed_executor_backend="external_launcher",
+                ),
+                16,
+            ),
+            (
+                "external_launcher_multi_node",
+                SimpleNamespace(
+                    world_size=32,
+                    local_world_size=32,
+                    tensor_parallel_size=2,
+                    data_parallel_size=16,
+                    data_parallel_size_local=8,
+                    nnodes=2,
+                    distributed_executor_backend="external_launcher",
+                ),
+                16,
+            ),
+            (
+                "dp_local_zero_sentinel",
+                SimpleNamespace(
+                    world_size=1,
+                    local_world_size=1,
+                    data_parallel_size=16,
+                    data_parallel_size_local=0,
+                    nnodes=1,
+                    distributed_executor_backend="mp",
+                ),
+                16,
+            ),
+            (
+                "stub_tp_pp_pcp_dp",
+                SimpleNamespace(
+                    tensor_parallel_size=2,
+                    pipeline_parallel_size=2,
+                    prefill_context_parallel_size=2,
+                    data_parallel_size=2,
+                ),
+                16,
+            ),
+            (
+                "stub_world_size_and_dp",
+                SimpleNamespace(world_size=4, data_parallel_size=2),
+                8,
+            ),
+            (
+                "rejects_booleans",
+                SimpleNamespace(
+                    world_size=True,
+                    local_world_size=True,
+                    tensor_parallel_size=True,
+                    data_parallel_size=True,
+                    data_parallel_size_local=True,
+                ),
+                1,
+            ),
+        )
+        for name, parallel_config, expected in cases:
+            with self.subTest(case=name):
+                config = SimpleNamespace(parallel_config=parallel_config)
+                self.assertEqual(_aclnn_cache_local_workers(config), expected)
+
+    def test_pp_sharding_and_ram_bounds(self):
+        # PP=4 shards 61 target layers -> ceil(61/4) + 3 draft = 19 local layers.
+        # (4 * 2 + 256) * 19 * 16 = 80,256.
+        pp4 = self._config(
+            "kv_consumer",
+            parallel_config=SimpleNamespace(
+                pipeline_parallel_size=4,
+                tensor_parallel_size=1,
+                local_world_size=1,
+                data_parallel_size=1,
+                data_parallel_size_local=1,
+                nnodes=4,
+            ),
+        )
+        self.assertEqual(_compute_aclnn_cache_limit(pp4, host_ram_bytes=4 << 40), 80_256)
+
+        # Tight 64 GiB container with 8 local workers: budget 5,242 floors to 10,000.
+        eight_workers = SimpleNamespace(
+            world_size=8, local_world_size=8, data_parallel_size=1, data_parallel_size_local=1
+        )
+        self.assertEqual(
+            _compute_aclnn_cache_limit(self._config(None, parallel_config=eight_workers), host_ram_bytes=64 << 30),
+            10_000,
+        )
+
+        # 1 TiB host with 8 workers -> 83,886; with 16 workers (TP=1, DP=16) -> 41,943.
+        self.assertEqual(
+            _compute_aclnn_cache_limit(
+                self._config("kv_consumer", parallel_config=eight_workers), host_ram_bytes=1 << 40
+            ),
+            83_886,
+        )
+        sixteen_dp = SimpleNamespace(
+            world_size=1, local_world_size=1, data_parallel_size=16, data_parallel_size_local=16
+        )
+        self.assertEqual(
+            _compute_aclnn_cache_limit(self._config("kv_consumer", parallel_config=sixteen_dp), host_ram_bytes=1 << 40),
+            41_943,
+        )
+
+        # Lower floor, hard upper cap, and missing subconfigs.
+        tiny = self._config("kv_consumer", layers=2, draft_layers=0, captures=(), max_tokens=8)
+        self.assertEqual(_compute_aclnn_cache_limit(tiny, host_ram_bytes=1 << 40), 10_000)
+
+        huge = self._config("kv_consumer", layers=200, draft_layers=0, captures=range(64), max_tokens=4096)
+        self.assertEqual(_compute_aclnn_cache_limit(huge, host_ram_bytes=1 << 50), 500_000)
+
+        # Empty config falls back to 32 layers and 256 eager headroom: 256 * 32 * 16 = 131,072.
+        self.assertEqual(_compute_aclnn_cache_limit(SimpleNamespace(), host_ram_bytes=1 << 40), 131_072)
+
+    def test_host_memory_limit_prefers_finite_cgroup(self):
+        one_tib = 1 << 40
+        sixty_four_gib = 64 << 30
+        one_twenty_eight_gib = 128 << 30
+
+        def _fake_open(values):
+            def _opener(path, *args, **kwargs):
+                if path not in values:
+                    raise FileNotFoundError(path)
+                val = values[path]
+                return MagicMock(__enter__=lambda s: SimpleNamespace(read=lambda: val), __exit__=lambda *a: False)
+
+            return _opener
+
+        with (
+            patch("vllm_ascend.platform.psutil.virtual_memory", return_value=SimpleNamespace(total=one_tib)),
+            patch("builtins.open", side_effect=_fake_open({"/sys/fs/cgroup/memory.max": f"{sixty_four_gib}\n"})),
+        ):
+            self.assertEqual(_get_host_memory_limit_bytes(), sixty_four_gib)
+
+        # Cgroup v2 "max" falls through to cgroup v1 finite limit.
+        with (
+            patch("vllm_ascend.platform.psutil.virtual_memory", return_value=SimpleNamespace(total=one_tib)),
+            patch(
+                "builtins.open",
+                side_effect=_fake_open(
+                    {
+                        "/sys/fs/cgroup/memory.max": "max\n",
+                        "/sys/fs/cgroup/memory/memory.limit_in_bytes": f"{one_twenty_eight_gib}\n",
+                    }
+                ),
+            ),
+        ):
+            self.assertEqual(_get_host_memory_limit_bytes(), one_twenty_eight_gib)
+
+        # Cgroup v1 unlimited sentinel (>= host RAM) falls back to host RAM.
+        with (
+            patch("vllm_ascend.platform.psutil.virtual_memory", return_value=SimpleNamespace(total=one_tib)),
+            patch(
+                "builtins.open",
+                side_effect=_fake_open({"/sys/fs/cgroup/memory/memory.limit_in_bytes": "9223372036854771712\n"}),
+            ),
+        ):
+            self.assertEqual(_get_host_memory_limit_bytes(), one_tib)
+
+        # When psutil fails, an unlimited cgroup sentinel returns None.
+        with (
+            patch("vllm_ascend.platform.psutil.virtual_memory", side_effect=OSError("no /proc")),
+            patch(
+                "builtins.open",
+                side_effect=_fake_open({"/sys/fs/cgroup/memory/memory.limit_in_bytes": "9223372036854771712\n"}),
+            ),
+        ):
+            self.assertIsNone(_get_host_memory_limit_bytes())
+
+    def test_set_env_preserves_overrides_and_skips_default(self):
+        mixed = self._config(None)
+        with patch("vllm_ascend.platform._get_host_memory_limit_bytes", return_value=1 << 40):
+            for explicit in ("42000", "2048", "0"):
+                with (
+                    self.subTest(explicit=explicit),
+                    patch.dict(os.environ, {"ACLNN_CACHE_LIMIT": explicit}, clear=False),
+                ):
+                    _set_aclnn_cache_limit_env(mixed)
+                    self.assertEqual(os.environ["ACLNN_CACHE_LIMIT"], explicit)
+
+            with patch.dict(os.environ, {"ACLNN_CACHE_LIMIT": "   "}, clear=False):
+                _set_aclnn_cache_limit_env(mixed)
+                self.assertEqual(os.environ["ACLNN_CACHE_LIMIT"], "270336")
+
+            for name, config in (
+                ("prefill", self._config("kv_producer")),
+                ("tiny", self._config("kv_consumer", layers=2, draft_layers=0, captures=(), max_tokens=8)),
+                ("multimodal_mixed", self._config(None, is_multimodal=True)),
+            ):
+                with self.subTest(unset_case=name), patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("ACLNN_CACHE_LIMIT", None)
+                    _set_aclnn_cache_limit_env(config)
+                    self.assertNotIn("ACLNN_CACHE_LIMIT", os.environ)
+
+        # Tight 64 GiB container with 8 workers also leaves ACLNN_CACHE_LIMIT unset.
+        eight_workers = SimpleNamespace(
+            world_size=8, local_world_size=8, data_parallel_size=1, data_parallel_size_local=1
+        )
+        with (
+            patch("vllm_ascend.platform._get_host_memory_limit_bytes", return_value=64 << 30),
+            patch.dict(os.environ, {}, clear=False),
+        ):
+            os.environ.pop("ACLNN_CACHE_LIMIT", None)
+            _set_aclnn_cache_limit_env(self._config(None, parallel_config=eight_workers))
+            self.assertNotIn("ACLNN_CACHE_LIMIT", os.environ)
 
 
 # ---- mxfp8 block-size resolution (moved from test_utils.py: these drive
