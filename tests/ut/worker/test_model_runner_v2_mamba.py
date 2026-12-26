@@ -343,7 +343,11 @@ def test_do_mamba_copy_for_layer_launches_one_sliced_kernel(mock_precopy_kernel)
 
 
 @patch("vllm_ascend.worker.v2.model_states.mamba_hybrid.get_kv_transfer_group")
-def test_deferred_copy_missing_layer_raises(mock_get_group):
+@patch(
+    "vllm_ascend.worker.v2.model_states.mamba_hybrid.has_kv_transfer_group",
+    return_value=True,
+)
+def test_deferred_copy_missing_layer_raises(mock_has_group, mock_get_group):
     mock_get_group.return_value = SimpleNamespace(
         finish_mamba_state_copy=MagicMock(),
     )
@@ -359,6 +363,46 @@ def test_deferred_copy_missing_layer_raises(mock_get_group):
 
     with pytest.raises(RuntimeError, match="linear_attn"):
         state._finish_previous_layerwise_mamba_copy()
+    mock_get_group.return_value.finish_mamba_state_copy.assert_called_once()
+
+
+@pytest.mark.parametrize("failed", [True, False])
+@patch("vllm_ascend.worker.v2.model_states.mamba_hybrid.get_kv_transfer_group")
+@patch(
+    "vllm_ascend.worker.v2.model_states.mamba_hybrid.has_kv_transfer_group",
+    return_value=True,
+)
+def test_finish_execution_cleans_layerwise_mamba_copy_only_on_failure(
+    mock_has_group,
+    mock_get_group,
+    failed,
+):
+    connector = SimpleNamespace(finish_mamba_state_copy=MagicMock())
+    mock_get_group.return_value = connector
+    spec = _mamba_spec()
+    kv_cache_config = _kv_cache_config(spec)
+    state = _make_defer_state(kv_cache_config)
+    state._pending_bulk_copy = None
+    state.device_metadata = MagicMock()
+    pending = SimpleNamespace(
+        ctx=MagicMock(),
+        num_reqs=1,
+        idx_mapping=torch.arange(1, dtype=torch.int32),
+        pending_layers={"linear_attn"},
+    )
+    state._layerwise_mamba_copy = pending
+
+    state.finish_execution(failed=failed)
+
+    state.device_metadata.finish.assert_called_once_with()
+    if failed:
+        assert state._layerwise_mamba_copy is None
+        connector.finish_mamba_state_copy.assert_called_once_with()
+        # The next healthy step must not fail on the aborted step's pending layers.
+        state._finish_previous_layerwise_mamba_copy()
+    else:
+        assert state._layerwise_mamba_copy is pending
+        connector.finish_mamba_state_copy.assert_not_called()
 
 
 def test_prepare_inputs_propagates_padded_request_count():

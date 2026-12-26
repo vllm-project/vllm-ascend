@@ -1,0 +1,7 @@
+pr: 27243
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a state leak in Model Runner V2 hybrid Mamba models where a failed
+      execution step could leave deferred layerwise Mamba copy state attached
+      across subsequent batches.
