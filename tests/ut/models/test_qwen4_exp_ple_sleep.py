@@ -8,10 +8,11 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from vllm import envs
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.models.qwen4_exp.amd.model_state import Qwen4ExpModelState
 
-from vllm_ascend.models.qwen4_exp.hc_fused import AscendTextGatedResidual
+from vllm_ascend.models.qwen4_exp.hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
 from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
 
 
@@ -54,6 +55,7 @@ def _make_textgr_down_projection(use_combine):
 
 @pytest.mark.parametrize("use_combine", [True, False])
 def test_textgr_refills_derived_gamma_in_place_and_reads_live_params(monkeypatch, use_combine):
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
     seen: dict[str, Any] = {}
 
     def fake_op(hidden, w_down, w_up, *, w_gate, gamma, **_kwargs):
@@ -117,24 +119,43 @@ def test_textgr_refills_derived_gamma_in_place_and_reads_live_params(monkeypatch
         assert seen["w_gate"] is None and injection is None
 
 
-def test_textgr_disabled_preserves_nz_conversion():
+@pytest.mark.parametrize(("per_branch_norm", "batch_invariant"), [(False, False), (True, True)])
+def test_textgr_disabled_preserves_upstream_hc_and_nz_conversion(monkeypatch, per_branch_norm, batch_invariant):
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", batch_invariant)
     down = _make_textgr_down_projection(use_combine=True)
     up = torch.nn.Linear(4, 16, bias=False, dtype=torch.bfloat16)
 
     def fake_init(self, *_args, **_kwargs):
         torch.nn.Module.__init__(self)
-        self.config = SimpleNamespace(hc_per_branch_norm=False, hc_lowrank=4, rms_norm_eps=1e-6)
+        self.config = SimpleNamespace(hc_per_branch_norm=per_branch_norm, hc_lowrank=4, rms_norm_eps=1e-6)
         self.use_combine = True
         self.pad_size = 10
         self.input_mix_weight_down_block_inject = down
         self.input_mix_weight_up = up
 
-    with patch.object(AscendTextGatedResidual.__bases__[0], "__init__", fake_init):
+    base = AscendTextGatedResidual.__bases__[0]
+    with patch.object(base, "__init__", fake_init):
         module = AscendTextGatedResidual()
 
     assert module._textgr_enabled is False
     assert not hasattr(down, "skip_weight_nz_conversion")
     assert not hasattr(up, "skip_weight_nz_conversion")
+    prepare_model_textgr_weights(module)
+    assert module._textgr_gamma is None
+    assert module._textgr_nz_down is None and module._textgr_nz_up is None
+
+    hidden = torch.zeros((3, 16), dtype=torch.bfloat16)
+    output = torch.zeros((3, 8), dtype=torch.bfloat16)
+    logits = torch.full((3, 2), -1.0, dtype=torch.bfloat16)
+    with patch.object(base, "mix", return_value=(hidden, output, logits)) as mix:
+        assert module.mix(hidden)[2] is logits
+        mix.assert_called_once_with(hidden)
+    with patch.object(base, "combine_and_mix") as combine_and_mix:
+        assert module.combine_and_mix(hidden, output, logits) is combine_and_mix.return_value
+        combine_and_mix.assert_called_once_with(hidden, output, logits)
+    with patch.object(base, "combine") as combine:
+        assert module.combine(hidden, output, logits) is combine.return_value
+        combine.assert_called_once_with(hidden, output, logits)
 
 
 def test_textgr_nz_reload_preserves_addresses_without_buffer_backups(monkeypatch):
