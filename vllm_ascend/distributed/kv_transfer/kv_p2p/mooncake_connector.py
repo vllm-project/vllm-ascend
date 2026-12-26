@@ -103,6 +103,10 @@ if TYPE_CHECKING:
 
 GET_META_MSG = b"get_meta_msg"
 DONE_RECVING_MSG = b"done_recving_msg"
+# Bounded retries when delivering an ACK; a dead peer must not pin the thread.
+ACK_SEND_MAX_RETRIES = 300
+# Poll timeout (ms) so the idle send loop can notice a shutdown request.
+SEND_POLL_INTERVAL_MS = 100
 
 
 # A busy peer can otherwise keep a global executor worker forever when the
@@ -307,6 +311,7 @@ class KVCacheSendingThread(threading.Thread):
 
         self.task_tracker = KVCacheTaskTracker()
         self.recovery_lock = threading.Lock()
+        self._stop_event = threading.Event()
 
     def get_and_clear_finished_requests(self) -> set[str]:
         """
@@ -361,8 +366,10 @@ class KVCacheSendingThread(threading.Thread):
             logger.debug("Size of encoded MooncakeAgentMetadata: %s bytes", str(size_in_bytes))
 
         decoder: msgspec.msgpack.Decoder[tuple] = msgspec.msgpack.Decoder(type=tuple)
-        while True:
+        while not self._stop_event.is_set():
             try:
+                if not sock.poll(timeout=SEND_POLL_INTERVAL_MS):
+                    continue
                 frames = sock.recv_multipart()
                 if len(frames) < 2:
                     logger.error(
@@ -409,8 +416,9 @@ class KVCacheSendingThread(threading.Thread):
                                 del self.port_send_num[request_id]
                         else:
                             self.task_tracker.update_done_task_count(request_id)
-                    # Acknowledge the request completion.
-                    while True:
+                    # Acknowledge the request completion. Bound the retries so a
+                    # peer that stopped consuming cannot hold this thread forever.
+                    for _ in range(ACK_SEND_MAX_RETRIES):
                         try:
                             # Send ACK to the sender.
                             sock.send_multipart((identity, b"", b"ACK"), flags=zmq.NOBLOCK)  # type: ignore
@@ -419,6 +427,12 @@ class KVCacheSendingThread(threading.Thread):
                             # If the socket is not ready, retry sending.
                             logger.debug("Socket not ready, retrying to send ACK for request %s", msg[1])
                             time.sleep(0.01)
+                    else:
+                        logger.error(
+                            "Could not deliver ACK for request %s after %d retries; peer may be gone.",
+                            msg[1],
+                            ACK_SEND_MAX_RETRIES,
+                        )
                 else:
                     logger.error(
                         "Connection listener received unexpected message type. "
@@ -439,6 +453,15 @@ class KVCacheSendingThread(threading.Thread):
                     type(e).__name__,
                     e,
                 )
+
+    def shutdown(self, timeout: float = 5.0) -> None:
+        """Ask the receive loop to exit and release the handshake endpoint."""
+        if not self.is_alive():
+            return
+        self._stop_event.set()
+        self.join(timeout)
+        if self.is_alive():
+            logger.warning("KVCacheSendingThread did not stop within %.1fs", timeout)
 
 
 class KVCacheRecvingThread(threading.Thread):
@@ -508,6 +531,7 @@ class KVCacheRecvingThread(threading.Thread):
         self.pending_reformat_lock = threading.Lock()
 
         self.request_queue: queue.Queue[Any] = queue.Queue()
+        self._stopping = threading.Event()
         first_kv_cache = next(iter(self.kv_caches.values()))
         # NPU device selection is thread-local. Executor workers do not inherit
         # the device selected by the model worker thread and would otherwise
@@ -673,12 +697,30 @@ class KVCacheRecvingThread(threading.Thread):
             try:
                 request_data = self.request_queue.get()
                 if request_data is None:
-                    logger.warning("Received a None request. ")
+                    logger.info("Received shutdown sentinel; stopping KVCacheRecvingThread.")
                     self.request_queue.task_done()
-                    continue
+                    break
                 self._submit_request(request_data)
             except Exception as e:
                 logger.error("Error in KVCacheTransferThread. error=%s. ", e)
+                # _submit_request() has not handed this item to a handler.
+                self.request_queue.task_done()
+
+    def shutdown(self, timeout: float = 5.0) -> None:
+        """Stop accepting requests, finish accepted ones, then close the executor."""
+        if not self.is_alive():
+            return
+        # Peer handlers stop resubmitting themselves once stopping is set.
+        self._stopping.set()
+        self.request_queue.put(None)
+        self.join(timeout)
+        if self.is_alive():
+            logger.warning("KVCacheRecvingThread did not stop within %.1fs", timeout)
+            return
+        # Wait for in-flight handlers, then handle whatever is still queued so
+        # every accepted request reaches task_done() and sends its done signals.
+        self.executor.shutdown(wait=True)
+        self._drain_pending_requests()
 
     def _submit_request(self, request_data: dict[str, Any]) -> None:
         peer_key = (request_data["remote_host"], request_data["remote_handshake_port"])
@@ -690,8 +732,34 @@ class KVCacheRecvingThread(threading.Thread):
                 self.active_peer_request_handlers.add(peer_key)
                 should_start_worker = True
 
-        if should_start_worker:
+        if not should_start_worker:
+            return
+        try:
             self.executor.submit(self._handle_peer_requests, peer_key)
+        except Exception:
+            logger.exception("Failed to start KV cache transfer handler for peer %s:%d.", peer_key[0], peer_key[1])
+            # No handler will run for this item: unwind the peer bookkeeping so a
+            # later request can start a handler again, and finish this request
+            # through the same failure path _handle_request() uses.
+            with self.peer_request_queues_lock:
+                peer_queue = self.peer_request_queues.get(peer_key)
+                if peer_queue is not None:
+                    with contextlib.suppress(ValueError):
+                        peer_queue.remove(request_data)
+                    if not peer_queue:
+                        self.peer_request_queues.pop(peer_key, None)
+                self.active_peer_request_handlers.discard(peer_key)
+            self._mark_failed_recv_request(request_data["request_id"], request_data["local_block_ids"])
+            # _handle_request() acknowledges the queue item exactly once in its
+            # finally block; keep a later done-signal failure from escaping to
+            # run(), which would acknowledge the same item again.
+            try:
+                self._handle_request(request_data)
+            except Exception:
+                logger.exception(
+                    "Failed to complete KV cache transfer request %s after handler start failure.",
+                    request_data["request_id"],
+                )
 
     def _handle_peer_requests(self, peer_key: tuple[str, int]) -> None:
         requests_handled = 0
@@ -724,7 +792,48 @@ class KVCacheRecvingThread(threading.Thread):
                 self.active_peer_request_handlers.discard(peer_key)
 
         if should_resubmit:
-            self.executor.submit(self._handle_peer_requests, peer_key)
+            if self._stopping.is_set():
+                # shutdown() drains whatever is left once the executor is idle.
+                return
+            try:
+                self.executor.submit(self._handle_peer_requests, peer_key)
+            except Exception:
+                logger.exception(
+                    "Failed to resubmit KV cache transfer handler for peer %s:%d.",
+                    peer_key[0],
+                    peer_key[1],
+                )
+                # Leave queued requests in place so a later request for this peer
+                # (or shutdown) can drain them through a new handler.
+                with self.peer_request_queues_lock:
+                    self.active_peer_request_handlers.discard(peer_key)
+
+    def _drain_pending_requests(self) -> None:
+        """Finish requests accepted before shutdown.
+
+        Runs after the receive loop stopped and the executor drained, so no
+        handler can race this loop. ``_handle_request`` acknowledges the queue
+        item and sends the completion signals.
+        """
+        while True:
+            with self.peer_request_queues_lock:
+                if not self.peer_request_queues:
+                    self.active_peer_request_handlers.clear()
+                    return
+                peer_key = next(iter(self.peer_request_queues))
+                peer_queue = self.peer_request_queues[peer_key]
+                if not peer_queue:
+                    self.peer_request_queues.pop(peer_key, None)
+                    self.active_peer_request_handlers.discard(peer_key)
+                    continue
+                req_meta = peer_queue.popleft()
+            try:
+                self._handle_request(req_meta)
+            except Exception:
+                logger.exception(
+                    "Error draining KV cache transfer request %s during shutdown.",
+                    req_meta.get("request_id"),
+                )
 
     def _mark_request_task_submitted(self, req_meta: dict[str, Any]) -> None:
         request_id = req_meta["request_id"]
@@ -1669,6 +1778,15 @@ class MooncakeConnector(MooncakeKVCacheMixin, KVConnectorBase_V1, SupportsHMA):
             self.connector_scheduler = None
             self.connector_worker = MooncakeConnectorWorker(vllm_config, str(self.engine_id), kv_cache_config)
 
+    def shutdown(self) -> None:
+        for component in (self.connector_worker, self.connector_scheduler):
+            shutdown = getattr(component, "shutdown", None)
+            if callable(shutdown):
+                shutdown()
+
+    def close(self) -> None:
+        self.shutdown()
+
     def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
         # vLLM main's scheduler uses this for skip_zeroing_group_ids.
         # Mooncake restores the request's own transfer blocks.
@@ -2275,6 +2393,14 @@ class MooncakeConnectorWorker:
             self.tp_num_need_pulls = num_d_block_heads // num_p_block_heads
         self.local_remote_block_port_mapping: dict[str, list[list[int]] | None] = {}
         self.remote_port_send_num: dict[str, dict[int, RemotePortInfo]] = {}
+
+    def shutdown(self) -> None:
+        if self.kv_send_thread is not None:
+            self.kv_send_thread.shutdown()
+            self.kv_send_thread = None
+        if self.kv_recv_thread is not None:
+            self.kv_recv_thread.shutdown()
+            self.kv_recv_thread = None
 
     def _get_prefill_decode_size(self, vllm_config: VllmConfig):
         # get prefill tp and dp size from extra config

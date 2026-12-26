@@ -2,6 +2,7 @@ import ctypes
 import math
 import os
 import queue
+import socket
 import sys
 import threading
 import time
@@ -238,6 +239,43 @@ class TestKVCacheSendingThread(unittest.TestCase):
         self.assertEqual(thread.get_and_clear_finished_requests(), {req_id})
         self.assertEqual(thread.get_and_clear_finished_requests(), set())
         self.assertFalse(thread.is_alive())
+
+    def test_shutdown_stops_idle_sender_and_releases_port(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        ready = threading.Event()
+        sender = KVCacheSendingThread(
+            vllm_config=MockVllmConfig(),
+            tp_rank=0,
+            prefill_tp_size=1,
+            local_engine_id="prefill-engine",
+            side_channel_host="127.0.0.1",
+            side_channel_port=port,
+            metadata=make_agent_metadata(engine_id="prefill-engine"),
+            ready_event=ready,
+            kv_caches={},
+            pcp_rank=0,
+        )
+        sender.start()
+        self.assertTrue(ready.wait(timeout=5.0))
+        try:
+            sender.shutdown(timeout=5.0)
+            self.assertFalse(sender.is_alive())
+        finally:
+            if sender.is_alive():
+                sender._stop_event.set()
+                sender.join(timeout=5.0)
+        # A replacement producer must be able to bind the same handshake endpoint.
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                with zmq_ctx(zmq.ROUTER, f"tcp://127.0.0.1:{port}"):
+                    break
+            except zmq.ZMQError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
 
     def test_reformat_kv_cache_hybrid_linear_uses_cache_block_size(self):
         block_size = 4
@@ -945,6 +983,152 @@ class TestKVCacheRecvingThreadBasic(unittest.TestCase):
         )
         self.assertIn(peer_key, self.thread.active_peer_request_handlers)
         self.thread.executor.submit.assert_called_once_with(self.thread._handle_peer_requests, peer_key)
+
+    def test_shutdown_stops_idle_receiver(self):
+        self.thread.start()
+        self.assertTrue(self.ready_event.wait(timeout=5.0))
+        try:
+            self.thread.shutdown(timeout=5.0)
+            self.assertFalse(self.thread.is_alive())
+            self.assertEqual(self.thread.request_queue.unfinished_tasks, 0)
+        finally:
+            if self.thread.is_alive():
+                self.thread.request_queue.put(None)
+                self.thread.join(timeout=5.0)
+
+    def test_submit_failure_unwinds_peer_state_and_completes_request(self):
+        self.thread.executor.shutdown(wait=True)
+        self.thread.executor = MagicMock()
+        self.thread.executor.submit.side_effect = RuntimeError("executor is shut down")
+        request: dict[str, Any] = {
+            "request_id": "req-submit-fail",
+            "remote_request_id": "req-submit-fail",
+            "local_block_ids": [[1, 2]],
+            "remote_block_ids": [[3, 4]],
+            "group_pulls": [GroupPull(group_id=0, remote_tp_offset=0, num_group_pulls=1)],
+            "remote_engine_id": "remote_engine",
+            "remote_host": "host-a",
+            "remote_handshake_port": 6000,
+            "remote_port_send_num": {},
+            "num_computed_tokens": 0,
+            "all_task_done": True,
+            "shard_idx": 0,
+            "remote_block_size": None,
+            "awaiting_kvs": False,
+        }
+        self.thread.request_queue.put(request)
+        with patch.object(self.thread, "_send_done_recv_signal"):
+            self.thread._submit_request(request)
+
+            self.assertTrue(self.thread._is_failed_recv_request("req-submit-fail"))
+            self.assertNotIn(("host-a", 6000), self.thread.peer_request_queues)
+            self.assertNotIn(("host-a", 6000), self.thread.active_peer_request_handlers)
+            self.assertNotIn("req-submit-fail", self.thread.request_task_counts)
+            self.assertEqual(self.thread.request_queue.unfinished_tasks, 0)
+
+            # A later request to the same peer must be able to start a handler again.
+            submitted: list[tuple[Any, tuple[Any, ...]]] = []
+            self.thread.executor.submit.side_effect = lambda fn, *args: submitted.append((fn, args))
+            next_request = dict(request, request_id="req-after-fail", remote_request_id="req-after-fail")
+            self.thread.request_queue.put(next_request)
+            self.thread._submit_request(next_request)
+            self.assertEqual(len(submitted), 1)
+            self.assertIn(("host-a", 6000), self.thread.active_peer_request_handlers)
+            self.assertEqual(self.thread.peer_request_queues[("host-a", 6000)][-1], next_request)
+
+    def test_submit_failure_signal_exception_acknowledges_once(self):
+        self.thread.executor.shutdown(wait=True)
+        self.thread.executor = MagicMock()
+        self.thread.executor.submit.side_effect = RuntimeError("executor is shut down")
+        request: dict[str, Any] = {
+            "request_id": "req-submit-fail-signal",
+            "remote_request_id": "req-submit-fail-signal",
+            "local_block_ids": [[1, 2]],
+            "remote_block_ids": [[3, 4]],
+            "group_pulls": [GroupPull(group_id=0, remote_tp_offset=0, num_group_pulls=1)],
+            "remote_engine_id": "remote_engine",
+            "remote_host": "host-a",
+            "remote_handshake_port": 6000,
+            "remote_port_send_num": {},
+            "num_computed_tokens": 0,
+            "all_task_done": True,
+            "shard_idx": 0,
+            "remote_block_size": None,
+            "awaiting_kvs": False,
+        }
+        self.thread.request_queue.put(request)
+        # The done signal raises after _handle_request() already acknowledged the item.
+        with patch.object(self.thread, "_send_done_recv_signal", side_effect=zmq.ZMQError("boom")):
+            self.thread._submit_request(request)
+        self.assertEqual(self.thread.request_queue.unfinished_tasks, 0)
+        self.assertNotIn(("host-a", 6000), self.thread.peer_request_queues)
+        self.assertNotIn(("host-a", 6000), self.thread.active_peer_request_handlers)
+
+    def test_shutdown_drains_blocked_handler_and_queued_requests(self):
+        self.thread.start()
+        self.assertTrue(self.ready_event.wait(timeout=5.0))
+        total = MAX_REQUESTS_PER_PEER_HANDLER + 1
+        peer_key = ("host-a", 6000)
+        handled: list[str] = []
+        first_started = threading.Event()
+        release_first = threading.Event()
+
+        def handle_request(req_meta: dict[str, Any]):
+            handled.append(req_meta["request_id"])
+            try:
+                if req_meta["request_id"] == "req-0":
+                    first_started.set()
+                    release_first.wait(timeout=5.0)
+            finally:
+                self.thread.request_queue.task_done()
+
+        self.thread._handle_request = handle_request  # type: ignore[method-assign]
+        try:
+            for index in range(total):
+                self.thread.request_queue.put(
+                    {
+                        "request_id": f"req-{index}",
+                        "remote_host": peer_key[0],
+                        "remote_handshake_port": peer_key[1],
+                        "all_task_done": True,
+                    }
+                )
+            self.assertTrue(first_started.wait(timeout=5.0))
+            deadline = time.monotonic() + 5.0
+            while len(self.thread.peer_request_queues.get(peer_key, ())) != total - 1 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            shutdown_thread = threading.Thread(target=self.thread.shutdown, kwargs={"timeout": 5.0})
+            shutdown_thread.start()
+            while not self.thread._stopping.is_set() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(self.thread._stopping.is_set())
+            release_first.set()
+            shutdown_thread.join(timeout=10.0)
+            self.assertFalse(shutdown_thread.is_alive())
+            self.assertFalse(self.thread.is_alive())
+            self.assertEqual(handled, [f"req-{index}" for index in range(total)])
+            self.assertEqual(self.thread.request_queue.unfinished_tasks, 0)
+            self.assertFalse(self.thread.peer_request_queues)
+        finally:
+            release_first.set()
+            if self.thread.is_alive():
+                self.thread.shutdown(timeout=5.0)
+
+    def test_shutdown_entry_points_stop_receiver(self):
+        worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
+        worker.kv_recv_thread = MagicMock()
+        worker.kv_send_thread = MagicMock()
+        worker.shutdown()
+        worker.kv_recv_thread.shutdown.assert_called_once()
+        worker.kv_send_thread.shutdown.assert_called_once()
+        self.assertIsNone(worker.kv_recv_thread)
+        self.assertIsNone(worker.kv_send_thread)
+
+        connector = MooncakeConnector.__new__(MooncakeConnector)
+        connector.connector_scheduler = None
+        connector.connector_worker = MagicMock()
+        connector.shutdown()
+        connector.connector_worker.shutdown.assert_called_once()
 
 
 class TestSocketManagement(unittest.TestCase):
