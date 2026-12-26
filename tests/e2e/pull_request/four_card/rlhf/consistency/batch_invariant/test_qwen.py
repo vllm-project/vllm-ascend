@@ -28,7 +28,7 @@ QWEN35_MODEL = "Qwen/Qwen3.5-35B-A3B"
     feature="batch_invariant,logprobs",
     parallel="TP",
     deploy="pd_mix",
-    hardware="A3",
+    hardware="A3,A5",
     quantization="BF16",
     graph_mode="full_and_piecewise",
 )
@@ -44,7 +44,7 @@ def test_qwen3_moe_logprobs_bitwise_batch_invariance_bs1_vs_bsN(vllm_runner):
     feature="batch_invariant,logprobs",
     parallel="TP",
     deploy="pd_mix",
-    hardware="A3",
+    hardware="A3,A5",
     quantization="BF16",
     graph_mode="full_and_piecewise",
 )

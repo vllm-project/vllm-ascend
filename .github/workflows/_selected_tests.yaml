@@ -364,6 +364,48 @@ jobs:
             uv pip install -e . --no-build-isolation
           fi
 
+      - name: Install AscendC batch-invariant operators for selected tests
+        if: >-
+          ${{ (matrix.group.npu_type == 'a3' || matrix.group.npu_type == 'a5') &&
+              contains(matrix.group.tests, 'tests/e2e/pull_request/four_card/rlhf/consistency/batch_invariant/test_qwen.py') }}
+        env:
+          BATCH_INVARIANT_SOC: ${{ matrix.group.npu_type == 'a5' && 'ascend950dt_9582' || 'ascend910_93' }}
+        run: |
+          set -eo pipefail
+          . /usr/local/Ascend/ascend-toolkit/set_env.sh
+          # The extension is outside the csrc cache. A preinstalled wheel
+          # must not mask a failed download or build of the PR's package.
+          python -m pip uninstall -y batch_invariant_ops
+          # The installer logs failures and may still exit successfully.
+          # Check this run before probing libraries already present in the image.
+          install_log=$(mktemp)
+          trap 'rm -f "$install_log"' EXIT
+          bash csrc/build_batch_invariant_ops.sh "$BATCH_INVARIANT_SOC" | tee "$install_log"
+          for pkg in run whl; do
+            if ! grep -Fxq "[install_batch_invariant] batch_invariant $pkg package installed successfully" "$install_log"; then
+              echo "::error::Failed to install batch_invariant $pkg package for $BATCH_INVARIANT_SOC"
+              exit 1
+            fi
+          done
+
+          python - <<'PY'
+          import ctypes
+          import os
+          from pathlib import Path
+
+          import torch
+          import batch_invariant_ops
+          import batch_invariant_ops_lib
+
+          lib = Path(os.environ["ASCEND_OPP_PATH"]) / "vendors/batch_invariant/op_api/lib/libcust_opapi.so"
+          op_api = ctypes.CDLL(str(lib))
+          for symbol in ("aclnnReduceSumBatchInvariantGetWorkspaceSize", "aclnnReduceSumBatchInvariant"):
+              getattr(op_api, symbol)
+          print("AscendC operator library:", lib)
+          print("AscendC extension:", batch_invariant_ops_lib.__file__)
+          print("ReduceSum:", torch.ops.batch_invariant_ops.npu_reduce_sum_batch_invariant.default._schema)
+          PY
+
       - name: Install FLA NPU for selected tests
         if: ${{ matrix.group.npu_type == 'a2' || matrix.group.npu_type == 'a3' || matrix.group.npu_type == 'a5' }}
         env:
