@@ -703,6 +703,39 @@ class TestBatchJobAwareRequestQueue(TestBase):
         self.queue.add_request(req)
         self.assertTrue(self.queue)
 
+    def test_add_request_invalidates_stale_peeked_request(self):
+        # Add 4 requests to job_old and pop the first 3 so old_3 is a regular (non-cold-start) request.
+        for i in range(4):
+            r = self._make_request(f"old_{i}#job_name[job_old]#", num_prompt_tokens=50)
+            self.queue.add_request(r)
+        for _ in range(3):
+            self.queue.pop_request()
+        r_regular = self.queue.peek_request()
+        self.assertEqual(r_regular.request_id, "old_3#job_name[job_old]#")
+
+        # A higher-priority cold-start request arrives for a new job; peek must recompute.
+        r_cold = self._make_request("new_0#job_name[job_new]#", num_prompt_tokens=50)
+        self.queue.add_request(r_cold)
+        self.assertIs(self.queue.peek_request(), r_cold)
+        self.assertIs(self.queue.pop_request(), r_cold)
+
+    def test_prepend_request_does_not_double_count_cold_start_samples(self):
+        r0 = self._make_request("r0#job_name[job_requeue]#", num_prompt_tokens=50)
+        r1 = self._make_request("r1#job_name[job_requeue]#", num_prompt_tokens=50)
+        self.queue.add_request(r0)
+        self.queue.add_request(r1)
+
+        # Simulate r0 being popped and re-queued multiple times without emptying the job bucket.
+        for _ in range(3):
+            popped = self.queue.pop_request()
+            self.queue.prepend_request(popped)
+
+        # Only 2 distinct requests have arrived so far, so a 3rd distinct request is still cold-start.
+        r2 = self._make_request("r2#job_name[job_requeue]#", num_prompt_tokens=50)
+        self.queue.add_request(r2)
+        self.assertEqual(self.queue._job_req_count["job_requeue"], 3)
+        self.assertIn(r2.request_id, self.queue._cold_start_reqs["job_requeue"])
+
     def test_max_jobs_exceeded_raises_in_get_or_create(self):
         cfg = BatchJobSchedConfig(**{"max_jobs": 1})
         with patch(

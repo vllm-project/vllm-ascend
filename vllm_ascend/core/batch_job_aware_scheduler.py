@@ -413,14 +413,20 @@ class BatchJobAwareRequestQueue(RequestQueue):
         self._job_buckets: dict[str, RequestBucket] = {}
         self._cold_start_reqs: dict[str, set[str]] = {}
         self._job_req_count: dict[str, int] = {}
+        self._job_counted_reqs: dict[str, set[str]] = {}
         self._num_requests: int = 0
         self._peeked: Request | None = None
+
+    def clear_peeked(self) -> None:
+        """Clear any cached peeked request so the next peek recomputes priority."""
+        self._peeked = None
 
     def add_request(self, request: Request) -> None:
         """Add a request to the queue."""
         if request is None:
             return
 
+        self._peeked = None
         job_name = self._get_job_name(request)
         bucket = self._get_or_create_job_bucket(job_name)
         bucket.put(request)
@@ -457,6 +463,7 @@ class BatchJobAwareRequestQueue(RequestQueue):
             if bucket.is_empty():
                 del self._job_buckets[job_name]
                 self._job_req_count.pop(job_name, None)
+                self._job_counted_reqs.pop(job_name, None)
 
     def remove_requests(self, requests: Any) -> None:
         for request in requests:
@@ -485,6 +492,10 @@ class BatchJobAwareRequestQueue(RequestQueue):
     def _track_cold_start_req(self, request: Request) -> None:
         """Track a request as a cold-start request if applicable."""
         job_name = self._get_job_name(request)
+        counted = self._job_counted_reqs.setdefault(job_name, set())
+        if request.request_id in counted:
+            return
+        counted.add(request.request_id)
 
         if job_name not in self._job_req_count:
             self._job_req_count[job_name] = 0
@@ -653,6 +664,7 @@ class BatchJobAwareScheduler(Scheduler):
         redundant full scans.
         """
         self._block_reserver.invalidate_cache()
+        self.waiting.clear_peeked()
         return super().schedule(*args, **kwargs)
 
     def _free_request(self, request: Request, delay_free_blocks: bool = False) -> dict[str, Any] | None:
