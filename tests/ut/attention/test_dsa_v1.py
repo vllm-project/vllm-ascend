@@ -1252,45 +1252,6 @@ def test_forward_runs_mixed_prefill_and_decode_in_one_attention_call():
     assert call.kwargs == {"prepared_query": None}
 
 
-@pytest.mark.parametrize("num_reqs", [0, 1, 2, 4])
-def test_draft_prefill_swa_uses_only_real_pcp_requests(num_reqs):
-    builder = _make_builder(1, num_speculative_tokens=3)
-    builder.model_config.max_model_len = 4096
-    req = _make_req_metadata()
-    req.num_actual_reqs = num_reqs
-    req.max_seqlen_q = 4
-    req.query_start_loc = torch.arange(0, 17, 4, dtype=torch.int32)
-    req.seq_lens = torch.arange(8, 12, dtype=torch.int32)
-    req.block_table = torch.zeros((4, 1), dtype=torch.int32)
-    req.sas_metadata = torch.zeros_like(builder.sas_metadata_buffer)
-    local = AscendDSAMetadata(
-        num_actual_tokens=4 * num_reqs, num_decodes=4, num_decode_tokens=16, num_prefills=0, req_metadata=req
-    )
-    target = AscendDSAPCPMetadata.from_local_metadata(local, 16, torch.arange(16), local)
-    op = MagicMock(return_value=torch.ones_like(req.sas_metadata))
-    plan = _mock_dsa_kv_plan(get_dsa_sparse_attn_metadata_op=op, get_dsa_sparse_attn_metadata_kwargs={})
-    with (
-        patch("vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan", return_value=plan),
-        patch("vllm_ascend.attention.dsa_v1.get_tensor_model_parallel_world_size", return_value=2),
-    ):
-        draft = builder.draft_prefill_metadata(target)
-
-    if num_reqs in (0, 4):
-        assert draft is target
-        op.assert_not_called()
-        return
-    op.assert_called_once()
-    args = op.call_args.kwargs
-    assert args["batch_size"] == num_reqs
-    assert args["cu_seqlens_q"] is draft.req_metadata.query_start_loc
-    assert args["cu_seqlens_q"].tolist() == list(range(0, 4 * num_reqs + 1, 4))
-    assert args["seqused_kv"].shape[0] == draft.req_metadata.block_table.shape[0] == num_reqs
-    assert draft.req_metadata.sas_metadata.eq(1).all()
-    assert target.req_metadata is req and req.sas_metadata.eq(0).all()
-    assert req.query_start_loc.tolist() == [0, 4, 8, 12, 16]
-    assert draft.global_dsa_metadata is target.global_dsa_metadata
-
-
 @pytest.mark.parametrize(
     ("num_prefills", "num_decodes", "num_decode_tokens"),
     [

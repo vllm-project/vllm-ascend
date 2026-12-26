@@ -2,7 +2,7 @@
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, TypeAlias
 
 import torch
@@ -1076,32 +1076,6 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             req_metadata=req_metadata,
             hadamard=self.hadamard,
         )
-
-    def draft_prefill_metadata(self, metadata: AscendDSAMetadata) -> AscendDSAMetadata:
-        """Match eager SWA queries to the real requests without touching target graph buffers."""
-        req = metadata.req_metadata
-        if self.compressor_ratio > 1 or req is None or req.sas_metadata is None or req.dspark_swa_indices is not None:
-            return metadata
-        n = req.num_actual_reqs
-        if not n or n >= len(req.seq_lens):
-            return metadata
-
-        # PCP appends whole dummy requests. Slice all request-indexed SAS inputs
-        # together and leave the global cache update and padded O projection intact.
-        draft = replace(
-            req,
-            query_start_loc=req.query_start_loc[: n + 1],
-            seq_lens=req.seq_lens[:n],
-            block_table=req.block_table[:n],
-            sas_metadata=torch.empty_like(req.sas_metadata),
-            reuses_sas_output=False,
-        )
-        cache: dict = {}
-        cu_kv = DeviceOperator.get_dsa_decode_cu_seqlens_ori_kv(
-            cache, "cu_seqlens_ori_kv", draft.seq_lens, n, self._zero_i32, self.cu_seqlens_ori_kv
-        )
-        self._build_sas_metadata(cache, draft, draft.max_seqlen_q, self.model_config.max_model_len, cu_kv)
-        return replace(metadata, req_metadata=draft)
 
     def _build_sas_metadata(
         self,

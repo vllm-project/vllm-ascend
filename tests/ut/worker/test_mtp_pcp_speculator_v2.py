@@ -32,6 +32,8 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import speculator as tar
 
 from vllm_ascend._310p.worker.v2.spec_decode.mtp_speculator import AscendMTPSpeculator310
 from vllm_ascend.ascend_config import AscendConfig, EplbConfig, SparseKVOffloadConfig
+from vllm_ascend.attention.context_parallel.dsa_cp import AscendDSAPCPMetadata
+from vllm_ascend.attention.dsa_v1 import AscendDSAMetadata, AscendDSAReqMetadata
 from vllm_ascend.attention.mla_v1 import AscendMLADecodeMetadata, AscendMLAMetadata
 from vllm_ascend.patch.worker import patch_dspark
 from vllm_ascend.platform import _fix_upstream_eplb_config
@@ -464,15 +466,21 @@ def test_pcp_draft_mla_query_lengths_match_real_decode_rows(num_tokens, query_en
 )
 def test_draft_prefill_only_trims_padded_dsa_decode(mode, global_prefill, rows, trim):
     speculator = object.__new__(AscendMTPSpeculator)
-    speculator.draft_attn_layer_names = {"mtp"}
-    builder = MagicMock()
-    speculator._draft_dsa_builders = {"mtp": builder}
-    meta = MagicMock(spec=speculator_module.AscendDSAPCPMetadata)
-    meta.pcp_has_global_prefill = global_prefill
-    meta.num_prefills = 0
-    meta.num_actual_tokens = rows
-    meta.local_num_tokens_after_padding = 16
-    target = {"mtp": meta, "target": meta}
+    speculator.draft_attn_layer_names = {"mtp", "compressed"}
+    speculator._draft_swa_layers = {"mtp"}
+    req = AscendDSAReqMetadata(
+        block_table=torch.zeros((4, 1), dtype=torch.int32),
+        seq_lens=torch.tensor([451 if i * 4 < rows else 0 for i in range(4)], dtype=torch.int32),
+        slot_mapping=None,
+        storage_block_size=128,
+        query_start_loc=torch.arange(0, 17, 4, dtype=torch.int32),
+        sas_metadata=torch.ones(1024, dtype=torch.int32),
+    )
+    local = AscendDSAMetadata(
+        num_actual_tokens=rows, num_decodes=4, num_decode_tokens=16, num_prefills=0, req_metadata=req
+    )
+    meta = AscendDSAPCPMetadata.from_local_metadata(local, 16, torch.arange(16), local, global_prefill)
+    target = {"mtp": meta, "compressed": meta, "target": meta}
 
     with (
         patch.object(speculator, "_lmhead_pad_size_context", return_value=nullcontext()),
@@ -480,9 +488,20 @@ def test_draft_prefill_only_trims_padded_dsa_decode(mode, global_prefill, rows, 
     ):
         speculator._prefill(4, 16, target, None, None, mode)
 
-    assert parent.call_args.args[2] == {"mtp": builder.draft_prefill_metadata.return_value if trim else meta}
-    assert target == {"mtp": meta, "target": meta}
-    assert builder.draft_prefill_metadata.call_count == int(trim)
+    forwarded = parent.call_args.args[2]
+    assert set(forwarded) == {"mtp", "compressed"}
+    assert forwarded["compressed"] is meta
+    assert target["mtp"] is meta and meta.req_metadata is req
+    assert req.query_start_loc.tolist() == [0, 4, 8, 12, 16]
+    draft = forwarded["mtp"]
+    if not trim:
+        assert draft is meta
+        return
+    assert draft is not meta and draft.req_metadata is not req
+    assert draft.req_metadata.query_start_loc.tolist() == [min(i, rows) for i in range(0, 17, 4)]
+    assert draft.req_metadata.sas_metadata is req.sas_metadata
+    assert draft.req_metadata.seq_lens is req.seq_lens
+    assert draft.req_metadata.block_table is req.block_table
 
 
 def test_pcp_draft_metadata_preserves_other_attention_paths():
