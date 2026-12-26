@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from copy import copy
+
 import torch
 from torch import nn
 from vllm.compilation.decorators import ignore_torch_compile
@@ -81,6 +83,9 @@ class Glm54Model(DeepseekV2Model):
             device=self.device,
         )
         pattern = self.config.index_topk_pattern
+        # The decoder looks up indexer_types by logical slot. Keep checkpoint and MTP numbering physical.
+        decoder_config = copy(self.config)
+        decoder_config.indexer_types = ["full" if kind == "F" else "shared" for kind in pattern]
         # The first shared indexer in the loop can refer to a prelude layer.
         first_anchor = pattern.rfind("F", 0, layout.start + 1)
         if first_anchor < 0:
@@ -100,6 +105,7 @@ class Glm54Model(DeepseekV2Model):
                 current_buffer = torch.empty_like(buffer) if retained else buffer
             layer = DeepseekV2DecoderLayer(
                 vllm_config=vllm_config,
+                config=decoder_config,
                 prefix=prefix,
                 topk_indices_buffer=current_buffer,
                 index_group_builder=None,

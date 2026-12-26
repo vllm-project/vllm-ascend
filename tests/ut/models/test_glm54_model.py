@@ -41,9 +41,12 @@ from vllm_ascend.models.glm54.loop import (
 )
 from vllm_ascend.models.glm54.model import Glm54Model, expand_loop_moe_calls
 from vllm_ascend.ops import mla
+from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.ops.mla import mla_forward
+from vllm_ascend.patch.worker.patch_deepseek_v2 import _should_skip_indexer_init
 from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod, AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
+from vllm_ascend.utils import should_reuse_topk
 
 
 @pytest.fixture(autouse=True)
@@ -281,6 +284,28 @@ def loop_sfa():
 def projection(method_cls):
     method = method_cls.__new__(method_cls)
     return SimpleNamespace(quant_method=SimpleNamespace(quant_method=method))
+
+
+@pytest.mark.parametrize("excluded", [True, False])
+def test_mxfp8_kv_b_proj_is_dense_before_sfa_absorption(monkeypatch, excluded):
+    layer = nn.Module()
+    weight = torch.arange(-4, 4).repeat_interleave(32).reshape(4, 64).to(torch.float8_e4m3fn)
+    scale = torch.tensor([[125, 127], [128, 126], [129, 128], [126, 127]], dtype=torch.uint8)
+    dense = (weight.float() * scale.view(torch.float8_e8m0fnu).float().repeat_interleave(32, dim=1)).bfloat16()
+    layer.weight = nn.Parameter(dense.clone() if excluded else weight, requires_grad=False)
+    if excluded:
+        layer.quant_method = AscendUnquantizedLinearMethod()
+    else:
+        layer.quant_method = projection(AscendW8A8MXFP8DynamicLinearMethod).quant_method
+        layer.quant_method.quant_method.group_size = 32
+        layer.weight_scale = nn.Parameter(scale, requires_grad=False)
+    monkeypatch.setattr(sfa_v1.AscendSFAImpl, "__init__", lambda self: setattr(self, "kv_b_proj", layer))
+    impl = Glm54SFAImpl()
+    if excluded:
+        assert isinstance(layer.quant_method, AscendUnquantizedLinearMethod)
+    else:
+        layer.quant_method.process_weights_after_loading(layer)
+    torch.testing.assert_close(impl.kv_b_proj.weight, dense)
 
 
 @pytest.mark.parametrize("method_cls", [AscendW8A8MXFP8DynamicLinearMethod, AscendW8A8DynamicLinearMethod])
@@ -550,10 +575,15 @@ def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkey
     value.parallel_config.eplb_config = SimpleNamespace(num_redundant_experts=0)
     value.compilation_config.static_forward_context = {"unrelated.attn": object()}
     value.compilation_config.static_all_moe_layers = []
+    indexer_slots = []
 
     class PhysicalLayer(nn.Module):
-        def __init__(self, *, vllm_config, prefix, topk_indices_buffer, index_group_builder):
+        def __init__(self, *, vllm_config, prefix, topk_indices_buffer, index_group_builder, config=None):
             super().__init__()
+            config = config if config is not None else vllm_config.model_config.hf_config
+            slot = int(prefix.rsplit(".", 1)[-1])
+            if not _should_skip_indexer_init(config, f"{prefix}.self_attn", should_reuse_topk(config, slot)):
+                indexer_slots.append(slot)
             self.hidden_size, self.use_mha, self.use_sequence_parallel_moe = 4, False, False
             self.routed_scaling_factor = 1.0
             self.mlp = nn.Linear(4, 4, bias=False)
@@ -611,6 +641,8 @@ def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkey
         assert selected[0, :4].tolist() == [2, 1, -1, -1]
     torch.testing.assert_close(implementations[anchor].topk_indices_buffer[:1, :4], retained)
     coda = model.loop_layout.coda_start
+    assert indexer_slots == [0, anchor, coda]
+    assert len(text.indexer_types) == 6
     order = [0, 1] + [2, 3] * cycles + [coda, coda + 1]
     assert value.compilation_config.static_all_moe_layers == [f"model.layers.{index}.mlp.experts" for index in order]
 
