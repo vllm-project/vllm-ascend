@@ -86,7 +86,6 @@ PATH_FILTERS: dict[str, tuple[str, ...]] = {
         "tools/**",
         "!tools/tests/**",
         "CMakeLists.txt",
-        ".github/workflows/scripts/test_selector.py",
         "!**/*.md",
         "!vllm_ascend/patch/__init__.py",
         "!tools/collect_contributors.py",
@@ -110,7 +109,6 @@ PATH_FILTERS: dict[str, tuple[str, ...]] = {
         "!**/*.md",
         "!vllm_ascend/patch/__init__.py",
         "!tools/collect_contributors.py",
-        ".github/workflows/scripts/test_selector.py",
     ),
     "ci_pipeline_logic": (
         ".github/workflows/pr_test.yaml",
@@ -276,8 +274,26 @@ def evaluate_path_filters(changed_files: list[str]) -> dict[str, bool]:
     return results
 
 
+def _is_ascii_digits(part: str) -> bool:
+    """Match [0-9]+ with ASCII digits only (str.isdigit accepts Unicode digits)."""
+    return bool(part) and all(c in "0123456789" for c in part)
+
+
+def _is_patch_with_optional_rc(part: str) -> bool:
+    """Match [0-9]+ optionally followed by a PEP 440 rcN pre-release (0, 0rc0)."""
+    if _is_ascii_digits(part):
+        return True
+    base, sep, rc = part.partition("rc")
+    return bool(sep) and _is_ascii_digits(base) and _is_ascii_digits(rc)
+
+
 def is_valid_release_tag(value: str) -> bool:
-    """Match ^v[0-9]+\\.[0-9]+\\.[0-9]+([.-].*)?$ without third-party regex."""
+    r"""Accept the same grammar as ``resolve_vllm_refs.TAG_PATTERN``, stdlib only.
+
+    Matches ^v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?([.-].*)?$ without importing the
+    third-party ``regex`` module: prepare and the ci-gate evaluator run on a
+    bare runner that only guarantees the standard library.
+    """
     if not value.startswith("v"):
         return False
     rest = value[1:]
@@ -289,7 +305,7 @@ def is_valid_release_tag(value: str) -> bool:
     parts = rest[:sep_idx].split(".")
     if len(parts) < 3:
         return False
-    return all(part.isdigit() for part in parts[:3])
+    return _is_ascii_digits(parts[0]) and _is_ascii_digits(parts[1]) and _is_patch_with_optional_rc(parts[2])
 
 
 def is_valid_commit_sha(value: str) -> bool:
@@ -297,7 +313,8 @@ def is_valid_commit_sha(value: str) -> bool:
     return 7 <= len(value) <= 40 and all(c in "0123456789abcdef" for c in value)
 
 
-LINT_IMAGE_REPO = "swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci"
+LINT_IMAGE_REGISTRY = os.environ.get("CI_IMAGE_REGISTRY", "swr.ap-southeast-1.myhuaweicloud.com")
+LINT_IMAGE_REPO = f"{LINT_IMAGE_REGISTRY}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci"
 
 
 def resolve_lint_image(base_ref: str) -> str:
@@ -306,6 +323,14 @@ def resolve_lint_image(base_ref: str) -> str:
         tag = f"lint-{base_ref.replace('/', '-')}"
         return f"{LINT_IMAGE_REPO}:{tag}"
     return f"{LINT_IMAGE_REPO}:lint-main"
+
+
+def resolve_codeql_image(base_ref: str) -> str:
+    """Resolve the prebuilt CodeQL container image tag from the PR's base_ref."""
+    if base_ref.startswith("releases/"):
+        tag = f"codeql-{base_ref.replace('/', '-')}"
+        return f"{LINT_IMAGE_REPO}:{tag}"
+    return f"{LINT_IMAGE_REPO}:codeql-main"
 
 
 def resolve_vllm_refs(base_ref: str, has_main2main: bool, release_tag: str, main_commit: str) -> dict[str, str]:
@@ -347,6 +372,25 @@ def latest_suite_statuses(statuses: list[dict[str, Any]]) -> dict[str, tuple[str
     return latest
 
 
+def test_scope(*, has_ready_precise: bool, has_main2main: bool) -> str:
+    """Tests requested by the PR's labels, independent of merge requirements."""
+    if has_main2main:
+        return "main2main"
+    return "precise" if has_ready_precise else "basic"
+
+
+def scoped_test_result(scope: str, suite_states: dict[str, str]) -> str | None:
+    """A missing or pending suite cannot establish a pass. A known failure takes precedence."""
+    states = {suite_states.get("ci-basic")}
+    if scope == "main2main":
+        states.add(suite_states.get("ci-e2e-main2main"))
+    elif scope == "precise":
+        states.add(suite_states.get("ci-e2e"))
+    if states & {"failure", "error"}:
+        return "failed"
+    return "passed" if states == {"success"} else None
+
+
 def classify_e2e_guard(
     statuses: dict[str, tuple[str, str]],
     active_contexts: set[str],
@@ -357,28 +401,9 @@ def classify_e2e_guard(
     """Decide the /ci run duplicate guard state: busy | already_failed | idle | already_passed."""
     if active_contexts:
         return "busy"
-
-    required_contexts = ["ci-basic"]
-    if has_main2main:
-        required_contexts.append("ci-e2e-main2main")
-    elif has_ready_precise:
-        required_contexts.append("ci-e2e")
-
-    required_failed = False
-    required_missing = False
-    for ctx in required_contexts:
-        state = statuses.get(ctx, ("", ""))[0]
-        if state in ("failure", "error"):
-            required_failed = True
-        elif state != "success":
-            # Empty or stale pending (not in active_contexts) means new work.
-            required_missing = True
-
-    if required_failed:
-        return "already_failed"
-    if required_missing:
-        return "idle"
-    return "already_passed"
+    scope = test_scope(has_ready_precise=has_ready_precise, has_main2main=has_main2main)
+    result = scoped_test_result(scope, {ctx: state for ctx, (state, _) in statuses.items()})
+    return f"already_{result}" if result else "idle"
 
 
 def is_run_in_flight(repo: str, run_id: int | None, current_run_id: int, token: str) -> bool:
@@ -839,6 +864,7 @@ def cmd_context(output_path: str) -> int:
     outputs["has_codeql"] = str(bool(codeql_entries)).lower()
     outputs["codeql_matrix"] = json.dumps(codeql_entries, separators=(",", ":"))
     outputs["lint_image"] = resolve_lint_image(base_ref)
+    outputs["codeql_image"] = resolve_codeql_image(base_ref)
     outputs.update(refs)
     emit_outputs(outputs, output_path)
     return 0

@@ -8,7 +8,7 @@ from vllm.config.speculative import SpeculativeConfig
 from vllm.model_executor.models.config import Qwen4ExpForConditionalGenerationConfig
 from vllm.transformers_utils.configs.speculators import SpeculatorsConfig
 
-from vllm_ascend.utils import is_deepseek_v41
+from vllm_ascend.utils import is_deepseek_v41, vllm_version_is
 
 _orig_post_init = SpeculativeConfig.__post_init__
 _orig_hf_config_override = SpeculativeConfig.hf_config_override
@@ -273,4 +273,5 @@ def _install_qwen4_exp_speculative_patch() -> None:
     )
 
 
-_install_qwen4_exp_speculative_patch()
+if vllm_version_is("0.35.0"):
+    _install_qwen4_exp_speculative_patch()

@@ -2,6 +2,9 @@ pr: 19306
 entries:
   - category: bugfix
     text: >-
-      Model Runner V2 now preserves dense token history for custom speculative
-      decoders and the full lookahead buffer for multi-module MTP during
-      chunked prefill.
+      Fixed wrong draft inputs in multi-module MTP speculative decoding during
+      chunked prefill: the second draft module could receive zero placeholder
+      token IDs at chunk boundaries instead of the tokens read so far,
+      degrading draft quality. Custom speculative decoders now also keep the
+      dense token history their configuration requests. No configuration
+      change is required.

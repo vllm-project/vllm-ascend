@@ -241,29 +241,35 @@ class TestV41MQADecode(TestCase):
         self.assertIs(sparse.call_args.args[1], query)
         self.assertIs(sparse.call_args.args[5], scheduled)
 
-    def test_prefill_and_decode_select_shared_topk(self):
+    def test_prefill_mixed_and_decode_select_shared_topk(self):
+        for prefill_tokens, decode_tokens in ((0, 1), (1, 0), (8191, 1), (8186, 6)):
+            with self.subTest(prefill_tokens=prefill_tokens, decode_tokens=decode_tokens):
+                self._check_mqa_selection(prefill_tokens, decode_tokens)
+
+    def _check_mqa_selection(self, prefill_tokens, decode_tokens):
         prefix = "model.layers.0.self_attn.indexer.k_cache"
-        positions = torch.tensor([7])
-        shared = SimpleNamespace(topk_indices=torch.zeros(2, 512, dtype=torch.int32), topk_lengths=None)
+        positions = torch.cat((torch.arange(7, 7 + decode_tokens), torch.arange(prefill_tokens)))
+        tokens = positions.numel()
+        shared = SimpleNamespace(topk_indices=torch.empty(tokens, 512, dtype=torch.int32), topk_lengths=None)
         output = shared.topk_indices[: positions.numel()]
         attn = SimpleNamespace(shared_state=shared, indexer=SimpleNamespace(mqa_context=16384, select_projected=Mock()))
         swa = SimpleNamespace(
-            num_actual_reqs=1,
-            num_decodes=1,
-            num_prefills=0,
+            num_actual_reqs=int(decode_tokens > 0) + int(prefill_tokens > 0),
+            num_decodes=int(decode_tokens > 0),
+            num_prefills=int(prefill_tokens > 0),
             flat_slot_mapping=positions,
             flashmla_mqa_plans=None,
             causal=True,
-            num_actual_tokens=1,
+            num_actual_tokens=tokens,
         )
-        cache = SimpleNamespace(max_cache_seq_len=8, storage_block_size=64)
+        cache = SimpleNamespace(max_cache_seq_len=max(7 + decode_tokens, prefill_tokens), storage_block_size=64)
         metadata = SimpleNamespace(swa=swa, indexer=SimpleNamespace(cache=cache))
-        query = torch.zeros(1, 32, 64, dtype=torch.uint8)
+        query = torch.empty(tokens, 32, 64, dtype=torch.uint8)
         prepared = dsa_v41.DeepseekV41PreparedIndexer(
             query=query,
             quantized_query=query,
-            query_scale=torch.ones(1, 32, 4, dtype=torch.uint8),
-            weights=torch.ones(1, 32),
+            query_scale=torch.empty(tokens, 32, 4, dtype=torch.uint8),
+            weights=torch.empty(tokens, 32),
         )
         raw = torch.zeros(2, 64 * 68, dtype=torch.uint8)
         planes = raw[:, : 64 * 64].view(2, 64, 1, 64), raw[:, 64 * 64 :].view(2, 64, 1, 4)
@@ -275,10 +281,8 @@ class TestV41MQADecode(TestCase):
         impl.use_deepselect_indexer = True
         impl.index_k_source_prefix = prefix
         impl.topology = SimpleNamespace(candidate_block_size=8)
-        for ratio, prefills in ((1, 0), (2, 0), (1, 1), (2, 1)):
-            with self.subTest(ratio=ratio, prefills=prefills):
-                swa.num_prefills = prefills
-                swa.num_decodes = 1 - prefills
+        for ratio in (1, 2):
+            with self.subTest(ratio=ratio):
                 impl.role = SimpleNamespace(
                     has_long_context=True,
                     is_index_source=True,
@@ -298,16 +302,43 @@ class TestV41MQADecode(TestCase):
                 if ratio == 1:
                     c1.assert_called_once()
                     self.assertIs(c1.call_args.args[-1], shared)
-                    self.assertIs(c1.call_args.args[9], None if prefills else positions)
+                    self.assertIs(c1.call_args.args[9], None if prefill_tokens else positions)
                     c2.assert_not_called()
                 else:
                     c2.assert_called_once()
-                    self.assertIs(c2.call_args.args[5], None if prefills else positions)
+                    self.assertIs(c2.call_args.args[5], None if prefill_tokens else positions)
                     passed_output = c2.call_args.args[-2]
                     self.assertEqual(passed_output.shape, output.shape)
                     self.assertEqual(passed_output.data_ptr(), output.data_ptr())
                     c1.assert_not_called()
                 attn.indexer.select_projected.assert_not_called()
+
+    def test_mixed_mqa_requires_live_causal_eager_queries(self):
+        impl = dsa_v41.AscendDSAV41Impl.__new__(dsa_v41.AscendDSAV41Impl)
+        impl.use_deepselect_indexer = True
+        prepared = SimpleNamespace(quantized_query=torch.empty(8, 32, 64, dtype=torch.uint8))
+        swa = SimpleNamespace(
+            num_actual_reqs=2,
+            num_decodes=1,
+            num_prefills=1,
+            num_actual_tokens=8,
+            causal=True,
+        )
+        metadata = SimpleNamespace(swa=swa, indexer=SimpleNamespace(cache=SimpleNamespace(max_cache_seq_len=8)))
+        context = SimpleNamespace(cudagraph_runtime_mode=dsa_v41.CUDAGraphMode.NONE)
+        with (
+            patch.object(dsa_v41, "get_forward_context", return_value=context),
+            patch.object(dsa_v41, "uses_a5_packed_cache", return_value=True) as packed,
+        ):
+            self.assertTrue(impl._can_use_mqa(prepared, metadata))
+            with patch.object(swa, "causal", False):
+                self.assertFalse(impl._can_use_mqa(prepared, metadata))
+            with patch.object(prepared, "quantized_query", prepared.quantized_query[:-1]):
+                self.assertFalse(impl._can_use_mqa(prepared, metadata))
+            with patch.object(context, "cudagraph_runtime_mode", dsa_v41.CUDAGraphMode.FULL):
+                self.assertFalse(impl._can_use_mqa(prepared, metadata))
+            packed.return_value = False
+            self.assertFalse(impl._can_use_mqa(prepared, metadata))
 
     def test_graph_registers_indexer_task_once_without_context_parallelism(self):
         builder = dsa_v41.AscendDSAV41IndexerMetadataBuilder.__new__(dsa_v41.AscendDSAV41IndexerMetadataBuilder)

@@ -1,8 +1,8 @@
 # Selective test routing configuration.
 #
 # This file no longer maps source code paths to test modules. Test
-# recommendation is produced by the coverage/AST based precision testing
-# pipeline (``test_selector.py``) and consumed by ``select_tests.py`` through
+# recommendation is produced by the precision-test plugin and consumed by
+# ``select_tests.py`` through
 # ``--test-list-file``. Slash-command flows use ``--explicit-e2e-tests``,
 # full-suite runs use ``--all-tests``, and curated suites use ``--curated``.
 #
@@ -20,8 +20,12 @@
 # - ``runner_mapping:``  regex patterns mapping test paths to logical
 #                        partitions (patterns are evaluated longest first,
 #                        most specific wins). Each entry has a ``default``
-#                        partition and an optional ``310p`` override for
-#                        files whose name contains ``_310p``.
+#                        partition, an optional ``310p`` override for
+#                        files whose name contains ``_310p``, and an
+#                        optional ``also`` partition. ``also`` copies the
+#                        selected files onto a second partition after the
+#                        global dedup pass, so the same files can run on
+#                        two runners.
 # - ``partition:``       maps logical test buckets to exact labels from
 #                        runner_label.json and controls how many
 #                        load-balanced groups are created for each bucket.
@@ -37,6 +41,8 @@
 # split by estimated time.
 # ``select_tests.py`` keeps that partition on ``linux-aarch64-a3-2`` when a
 # full-suite or accuracy run remaps other A3 labels onto 800i.
+# The ``also: a5-1`` entry copies the same selected operator files onto
+# ``linux-a5-1`` so they run once on a single Ascend 950 card.
 
 # === Curated Test Suites ===
 # Named test lists selected via ``select_tests.py --curated <name>``.
@@ -57,20 +63,28 @@ curated_tests:
   # (select_tests.py --curated a5).
   a5:
     - tests/e2e/pull_request/one_card/aclgraph/test_qli_metadata_a5.py
+    - tests/e2e/pull_request/one_card/aclgraph/test_qsa_v_scale_reload_a5.py
     - tests/e2e/pull_request/one_card/test_tilelang_integration.py
     - tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_step5_ipc.py
+    - tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/target/mxfp/test_qwen_hccl_mxfp8.py
+    - tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/mxfp/test_qwen_ipc_mxfp8.py
     - tests/e2e/pull_request/one_card/test_expert_offload_a5.py
     - tests/e2e/pull_request/one_card/test_qwen4_resident_fp8_ple.py
     - tests/e2e/pull_request/four_card/test_data_parallel_tp2.py
     - tests/e2e/pull_request/four_card/test_engram_registration_performance.py
     - tests/e2e/pull_request/four_card/test_glm5_3_flash_hif8.py
     - tests/e2e/pull_request/four_card/test_glm5_3_flash_pd.py
+    - tests/e2e/pull_request/four_card/test_muse_glimmer.py
+    - tests/e2e/pull_request/one_card/test_mla_empty_context.py
     - tests/e2e/pull_request/one_card/test_mla_fp8_decode_layout_a5.py
     - tests/e2e/pull_request/one_card/test_flash_attn_precision.py
     - tests/e2e/pull_request/one_card/test_swiglu_mx_quant.py
     - tests/e2e/pull_request/one_card/test_hisparse_attention.py
     - tests/e2e/pull_request/one_card/test_hisparse_integration.py
     - tests/e2e/pull_request/one_card/test_hisparse_prefill_staging.py
+    - tests/e2e/pull_request/one_card/test_mistral_large4.py
+    - tests/e2e/pull_request/two_card/test_mistral_large4.py
+    - tests/e2e/pull_request/four_card_a5/pool/test_qwen38_27b_w8a8_mxfp8_pool.py
 
 # === Skipped Tests ===
 # Removed from any selection after directory scanning, so they are never
@@ -105,6 +119,7 @@ skip_tests:
 # of the accuracy-critical suite.
 accuracy_tests:
   - tests/e2e/pull_request/one_card/test_mla_prolog_head_padding.py
+  - tests/e2e/pull_request/two_card/test_dcp_q_replication.py
   - tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_8_lilicorr.py
   - tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_6_dflash.py
   - tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_6_dspark.py
@@ -135,34 +150,61 @@ accuracy_tests:
 # for files whose name contains ``_310p``.
 # Patterns are evaluated longest first (most specific wins).
 runner_mapping:
-  # Step5's IndexerRegionScore implementation requires Ascend 950.
-  # TP2 uses two devices on the smallest available A5 runner.
-  tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_step5_ipc\.py$:
+  # Qwen MXFP weight export and inference require Ascend 950.
+  tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/target/mxfp/test_qwen_hccl_mxfp8\.py$:
     default: a5-4
+  tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/mxfp/test_qwen_ipc_mxfp8\.py$:
+    default: a5-4
+  # Step5's IndexerRegionScore implementation requires Ascend 950.
+  # TP2 uses two A5 devices.
+  tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_step5_ipc\.py$:
+    default: a5-2
+  # BF16 DeepSeek-V4 Direct Reload is validated on the Ascend 950.
+  tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_deepseek_v4_ipc\.py$:
+    default: a5-2
   # The A5 AllGather EPLB regression in this file requires Ascend 950.
   tests/e2e/pull_request/four_card/test_data_parallel_tp2\.py$:
     default: a5-4
   # CANN V2 QLI selection and graph replay require A5.
   tests/e2e/pull_request/one_card/aclgraph/test_qli_metadata_a5\.py$:
-    default: a5-4
+    default: a5-1
+  # MXFP8 QSA cache writes require the A5 device adaptor.
+  tests/e2e/pull_request/one_card/aclgraph/test_qsa_v_scale_reload_a5\.py$:
+    default: a5-1
   tests/e2e/pull_request/one_card/test_tilelang_integration\.py$:
-    default: a5-4
+    default: a5-1
   # FP8 MLA decode layout operators require Ascend 950.
   tests/e2e/pull_request/one_card/test_mla_fp8_decode_layout_a5\.py$:
-    default: a5-4
+    default: a5-1
   tests/e2e/pull_request/one_card/test_expert_offload_a5\.py$:
-    default: a5-4
+    default: a5-1
   tests/e2e/pull_request/one_card/test_qwen4_resident_fp8_ple\.py$:
-    default: a5-4
+    default: a5-1
+  # Mistral Large 4 targets Ascend 950 for both single-device and TP2 inference.
+  tests/e2e/pull_request/one_card/test_mistral_large4\.py$:
+    default: a5-1
+  tests/e2e/pull_request/two_card/test_mistral_large4\.py$:
+    default: a5-2
   # Match the four-device Ascend 950 PD validation environment.
   tests/e2e/pull_request/four_card/test_glm5_3_flash_pd\.py$:
     default: a5-4
+  # Muse Glimmer BF16 text and multimodal inference is validated on four Ascend 950DT devices.
+  tests/e2e/pull_request/four_card/test_muse_glimmer\.py$:
+    default: a5-4
+  # XPress acceptance is calibrated on a single A3 device.
+  tests/e2e/pull_request/one_card/spec_decode/test_xpress\.py$:
+    default: a3-2
   # Sparse KV offload native ops require A3, even for the TP=1 runner test.
   tests/e2e/pull_request/one_card/test_sparse_kv_offload_lifecycle\.py$:
     default: a3-2
   # A2 mooncake KV-pool cases run on the shared a2-1 pool (NUMA-cpuset bound).
-  tests/e2e/pull_request/one_card/kv_pool/test_qwen38_mooncake_pool_ab_a2\.py$:
+  tests/e2e/pull_request/one_card/kv_pool/test_qwen38_mooncake_bulk_tier2_a2\.py$:
     default: a2-1
+  tests/e2e/pull_request/one_card/kv_pool/test_qwen38_mooncake_layerwise_tier3_a2\.py$:
+    default: a2-1
+  # Exercise the 12-head concatenated Q/K FIA path that leaves empty KV rows unwritten on A5.
+  tests/e2e/pull_request/one_card/test_mla_empty_context\.py$:
+    default: a5-1
   # Native padded-head Q_B packing regressed on A3; keep its numerical test there.
   tests/e2e/pull_request/one_card/test_mla_prolog_head_padding\.py$:
     default: a3-2
@@ -170,11 +212,11 @@ runner_mapping:
   tests/e2e/pull_request/one_card/test_kv_pool_accuracy\.py$:
     default: a3-2
   tests/e2e/pull_request/one_card/test_flash_attn_precision\.py$:
-    default: a5-4
+    default: a5-1
   tests/e2e/pull_request/one_card/test_swiglu_mx_quant\.py$:
-    default: a5-4
+    default: a5-1
   tests/e2e/pull_request/one_card/test_hisparse_(attention|integration|prefill_staging)\.py$:
-    default: a5-4
+    default: a5-1
   tests/e2e/pull_request/four_card/test_glm5_3_flash_hif8\.py$:
     default: a5-4
   tests/e2e/pull_request/one_card:
@@ -182,12 +224,19 @@ runner_mapping:
     310p: 310p-1
   # Single-card operator tests. Longer than the two_card pattern so it
   # wins, and pinned to the generic A3 2-card pool rather than 800i.
+  # ``also`` reruns the same selected files on the A5 single-card runner.
   tests/e2e/pull_request/two_card/ops:
     default: a3-2-ops
+    also: a5-1
   tests/e2e/pull_request/two_card:
     default: a3-2
     310p: 310p-2
   tests/e2e/pull_request/four_card/test_engram_registration_performance\.py$:
+    default: a5-4
+  # The A5 Qwen3.8 Mooncake pool test runs at TP1 despite its directory name.
+  tests/e2e/pull_request/four_card_a5/pool/test_qwen38_27b_w8a8_mxfp8_pool\.py$:
+    default: a5-1
+  tests/e2e/pull_request/four_card_a5:
     default: a5-4
   tests/e2e/pull_request/four_card:
     default: a3-4
@@ -197,10 +246,14 @@ runner_mapping:
 # Maps logical test buckets to exact labels from runner_label.json and controls
 # how many load-balanced groups are created for each bucket.
 partition:
+  a5-1:
+    runner_label: linux-a5-1
+    count: 1
+  a5-2:
+    runner_label: linux-a5-2
+    count: 1
   a5-4:
-    # The dedicated A5 pool (linux-aarch64-a5-4) was retired; route the logical
-    # a5-4 bucket to the 4-card a5-fed runner that now backs A5 testing.
-    runner_label: linux-aarch64-a5-fed-4
+    runner_label: linux-a5-4
     count: 1
   310p-1:
     runner_label: linux-aarch64-310p-1
@@ -212,7 +265,7 @@ partition:
     runner_label: linux-aarch64-310p-4
     count: 1
   a2-1:
-    runner_label: linux-aarch64-a2b1b3-1-hk-001
+    runner_label: linux-aarch64-a2-1
     count: 7
   a3-2:
     runner_label: linux-aarch64-a3-800i-2
@@ -225,5 +278,5 @@ partition:
     runner_label: linux-aarch64-a3-800i-4
     count: 5
   cpu-0:
-    runner_label: linux-amd64-cpu-8-hk
+    runner_label: linux-cpu-8
     count: 1

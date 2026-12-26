@@ -58,7 +58,7 @@ If you want to deploy a multi-node environment, you need to verify multi-node co
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
 
-Select an image based on your machine type and start the Docker image on your node, refer to [using docker](../../getting_started/installation.md#installation-prebuilt-image-selection).
+Select an image based on your machine type and start the Docker image on your node, refer to [using Docker](../../getting_started/installation.md#installation-prebuilt-image-selection).
 
 === "950DT products"
 
@@ -137,6 +137,8 @@ If you want to deploy a multi-node environment, you need to set up the environme
 ### 5.1 Multi-Node Online Deployment
 
 The quantized model `DeepSeek-V4-Pro-w4a8-mtp` requires at least 2 Atlas 800I A3 (128GB × 8) nodes or 4 Atlas 800I A2 (64GB × 8) nodes. The Ascend 950DT mixed-deployment example uses 2 nodes (96GB × 8) with the original Hugging Face weights. Run the following scripts on each node respectively.
+
+All three examples use internal DP load balancing. Send requests to Node0, which distributes them across all DP ranks. Keep `--headless` on all remote nodes. On Node0, omit `--data-parallel-start-rank` even for rank 0. Setting it explicitly can switch to hybrid or external load balancing, which is incompatible with `--headless` on the remote nodes.
 
 === "950DT products with DSpark"
 
@@ -1506,7 +1508,14 @@ Select the tab that matches the deployment hardware.
     ock.mmc.local_service.max.dram.size = 2048GB
     ```
 
-    Use `device_urma` for 950DT products Device UB; for UBOE, replace it with `device_uboe`. `world_size` is the maximum number of LocalServices supported by the pool, not the number of NPUs used by this example; changing it after LocalServices connect requires restarting MetaService. `max.dram.size` must be at least the largest `dram.size` contributed by any LocalService. Because this example uses the embedded LocalService mode, `dram.size` must be greater than `0GB`, and no standalone LocalService process is started.
+    Use `device_urma` for Device UB. For UBoE, check the
+    [MemFabric hardware support table](https://memfabric-hybrid.readthedocs.io/zh-cn/latest/wiki/user_guide/basic_configuration/hardware_support/#a5)
+    for your server model. On supported UBoE systems, use `device_uboe` with
+    MemFabric 1.3.x starting at 1.3.1. With MemFabric 1.5.0 or later, keep
+    `device_urma` and run `export MF_DEVICE_URMA_ENABLE_UBOE=1` before
+    starting vLLM on both Prefill and Decode nodes.
+
+    `world_size` is the maximum number of LocalServices supported by the pool, not the number of NPUs used by this example; changing it after LocalServices connect requires restarting MetaService. `max.dram.size` must be at least the largest `dram.size` contributed by any LocalService. Because this example uses the embedded LocalService mode, `dram.size` must be greater than `0GB`, and no standalone LocalService process is started.
 
     Start MetaService with `mmc-meta.conf`:
 
@@ -1515,7 +1524,7 @@ Select the tab that matches the deployment hardware.
     python -c "from memcache_hybrid import MetaService; MetaService.main()"
     ```
 
-    The startup scripts below export `PYTHONHASHSEED=0` and `MMC_LOCAL_CONFIG_PATH`. `PYTHONHASHSEED=0` must match across all engines. `MMC_LOCAL_CONFIG_PATH` points to the absolute path of `mmc-local.conf`, for example `/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-local.conf`; change it to the actual path in your environment.
+    The startup scripts below export `PYTHONHASHSEED=0` and `MMC_LOCAL_CONFIG_PATH`. `PYTHONHASHSEED=0` must match across all engines. `MMC_LOCAL_CONFIG_PATH` points to the absolute path of `mmc-local.conf` (or a unified `mmc.conf`), for example `<MEMCACHE_CONFIG_DIR>/mmc-local.conf`; change it to the actual path in your environment.
 
     ##### Prepare the Prefill Startup Scripts
 
@@ -1556,7 +1565,7 @@ Select the tab that matches the deployment hardware.
         # Parameters required by the Memcache KV Cache Pool. Change the config
         # path to the actual path of mmc-local.conf in your environment.
         export PYTHONHASHSEED=0
-        export MMC_LOCAL_CONFIG_PATH=/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-local.conf
+        export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
 
         vllm serve /root/.cache/DeepSeek-V4-Pro-0813 \
             --host 0.0.0.0 \
@@ -1656,7 +1665,7 @@ Select the tab that matches the deployment hardware.
     # Parameters required by the Memcache KV Cache Pool. Change the config
     # path to the actual path of mmc-local.conf in your environment.
     export PYTHONHASHSEED=0
-    export MMC_LOCAL_CONFIG_PATH=/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-local.conf
+    export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
 
     vllm serve /root/.cache/DeepSeek-V4-Pro-0813 \
         --host 0.0.0.0 \
@@ -1894,16 +1903,29 @@ Select the tab that matches the deployment hardware.
     Decode nodes:
 
     ```python
+    import sys
     import time
 
     from memcache_hybrid import DistributedObjectStore
 
+    _TAG = "MEMCACHE-STANDALONE"
+    _LINE = "=" * 78
 
+
+    def _banner(msg, *, error=False):
+        stream = sys.stderr if error else sys.stdout
+        print(f"\n{_LINE}\n[{_TAG}] {msg}\n{_LINE}", file=stream, flush=True)
+
+
+    _banner("Initializing Memcache; initialization logs follow ...")
     store = DistributedObjectStore()
     result = store.init(0)
     if result != 0:
-        raise RuntimeError(f"Failed to initialize Memcache: {result}")
-    print("Successfully initialized Memcache")
+        _banner("FAILED: Memcache initialization failed", error=True)
+        print(f"Failed to initialize Memcache: {result}", file=sys.stderr, flush=True)
+        raise SystemExit(1)
+
+    _banner("SUCCESS: Memcache initialized and ready")
 
     while True:
         time.sleep(1)
@@ -1911,8 +1933,8 @@ Select the tab that matches the deployment hardware.
 
     After MetaService logs `Meta Service launched successfully`, start the standalone
     Memcache process on all Prefill and Decode nodes. Wait until each process prints
-    `Successfully initialized Memcache` to confirm successful standalone
-    initialization:
+    `[MEMCACHE-STANDALONE] SUCCESS: Memcache initialized and ready` to confirm
+    successful standalone initialization:
 
     ```shell
     export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local-standalone.conf"
