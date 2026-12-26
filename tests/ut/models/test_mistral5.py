@@ -39,6 +39,23 @@ class TestMistral5Nano(unittest.TestCase):
         _, _, kv, index = page_maps(torch.tensor([[3, 1]]), torch.tensor([511, 135, -1]), 128)
         torch.testing.assert_close((kv, index), (torch.tensor([607, 167, -1]), torch.tensor([2559, 1159, -1])))
 
+    def test_sparse_page_maps_reuse_forward_metadata(self):
+        sparse = self._import_nano("sparse")
+        context = SimpleNamespace(additional_kwargs={})
+        table = torch.tensor([[3, 1]])
+        slots = torch.tensor([511, 135, -1])
+        meta = object()
+
+        with patch.object(sparse, "page_maps", wraps=sparse.page_maps) as build:
+            first = sparse._page_maps_for_forward(context, meta, table, slots, 128)
+            second = sparse._page_maps_for_forward(context, meta, table, slots, 128)
+            other = sparse._page_maps_for_forward(context, object(), table, slots, 128)
+
+        self.assertIs(first, second)
+        self.assertIsNot(first, other)
+        self.assertEqual(build.call_count, 2)
+        self.assertIs(context.additional_kwargs["mistral5_sparse_page_maps"][(id(meta), 128)][0], meta)
+
     def test_lightning_indexer_head_padding(self):
         sparse = self._import_nano("sparse")
         q = torch.zeros(1, 1, 256, dtype=torch.bfloat16)
