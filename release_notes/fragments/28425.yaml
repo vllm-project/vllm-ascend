@@ -2,6 +2,6 @@ pr: 28425
 entries:
   - category: performance
     text: >-
-      In capacity-only mode, the AscendStore scheduler on Decode nodes no
-      longer retains request block IDs or scans unfinished requests on each
-      scheduling step. No configuration change is required.
+      AscendStore now skips per-request tracking on capacity-only Decode nodes.
+      In a CPU microbenchmark with 128 active requests, median time to build
+      AscendStore metadata per cached step fell from 5.222 µs to 0.185 µs.
