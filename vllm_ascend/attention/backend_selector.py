@@ -28,17 +28,8 @@ _STEP3P5_ARCHITECTURES = frozenset(
     }
 )
 
-_QWEN_GQA_TARGETS = frozenset(
+_QWEN3_HYBRID_TARGETS = frozenset(
     {
-        "Qwen2ForCausalLM",
-        "Qwen2MoeForCausalLM",
-        "Qwen2VLForConditionalGeneration",
-        "Qwen2_5_VLForConditionalGeneration",
-        "Qwen3ForCausalLM",
-        "Qwen3MoeForCausalLM",
-        "Qwen3VLForConditionalGeneration",
-        "Qwen3VLMoeForConditionalGeneration",
-        "Qwen3OmniMoeThinkerForConditionalGeneration",
         "Qwen3NextForCausalLM",
         "Qwen3_5ForCausalLM",
         "Qwen3_5MoeForCausalLM",
@@ -46,6 +37,18 @@ _QWEN_GQA_TARGETS = frozenset(
         "Qwen3_5MoeForConditionalGeneration",
     }
 )
+QWEN_FA3_TARGETS = _QWEN3_HYBRID_TARGETS | {"Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration"}
+_QWEN_GQA_TARGETS = _QWEN3_HYBRID_TARGETS | {
+    "Qwen2ForCausalLM",
+    "Qwen2MoeForCausalLM",
+    "Qwen2VLForConditionalGeneration",
+    "Qwen2_5_VLForConditionalGeneration",
+    "Qwen3ForCausalLM",
+    "Qwen3MoeForCausalLM",
+    "Qwen3VLForConditionalGeneration",
+    "Qwen3VLMoeForConditionalGeneration",
+    "Qwen3OmniMoeThinkerForConditionalGeneration",
+}
 _QWEN_GQA_ROUTES = {
     "dflash": ("dflash_head", {"DFlashDraftModel", "DFlash2DraftModel"}),
     "dspark": ("dspark_head", {"Qwen3DSparkModel", "Qwen3OmniDSparkModel"}),
@@ -318,14 +321,17 @@ def _uses_qwen_fa3(config: VllmConfig, model_tag: str | None) -> bool:
 
     if FlashAttentionNpu3Model.QWEN not in models:
         return False
-    if {"Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration"}.intersection(architectures):
-        spec = config.speculative_config
-        return (
-            spec.method == "dflash"
-            and model_tag in ("backbone", "dflash_head")
-            and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
-        )
-    return is_qwen_gqa_spec(config, model_tag)
+    if is_qwen_gqa_spec(config, model_tag):
+        return True
+
+    # Preserve existing DFlash2 support independently of GQA head metadata.
+    spec = config.speculative_config
+    return (
+        not QWEN_FA3_TARGETS.isdisjoint(architectures)
+        and model_tag in ("backbone", "dflash_head")
+        and spec.method == "dflash"
+        and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
+    )
 
 
 def _validate_fa3_backend(key, _attn_selector_config):
