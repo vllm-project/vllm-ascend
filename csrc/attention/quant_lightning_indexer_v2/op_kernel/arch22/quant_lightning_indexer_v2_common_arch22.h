@@ -114,6 +114,7 @@ struct RunInfo {
     // v4: 本任务是否候选驱动任务（ProcessVec0 据此决定是否等待 W 槽回收令牌 WFREE）
     bool candTask = false;
     uint32_t saveWorkSpaceIdx = 0;
+    uint16_t activeSubMask = 0xFFFF;
 };
 
 struct ConstInfo {
@@ -132,6 +133,10 @@ struct ConstInfo {
     static constexpr uint32_t BUFFER_SIZE_BYTE_32K = 32768;
     // 无效索引
     static constexpr int INVALID_IDX = -1;
+    // mode=2 two-level bitmap (when candidateBlockLength == nullptr): 1024 tiles, 2 tiles/int32
+    static constexpr uint32_t MODE2_MAX_TILES = 1024;
+    static constexpr uint32_t MODE2_BITMAP_DATA_OFF = 8;
+    static constexpr uint32_t MODE2_BITMAP_STRIDE_I32 = 576;
 
     // CUBE和VEC的核间同步EventID
     uint32_t syncC1V1 = 0U;
