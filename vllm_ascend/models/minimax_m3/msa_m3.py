@@ -1652,11 +1652,16 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                     **int8_scales,
                 )
             else:
+                # Limit the compact reader to this batch's page count.
+                # The view preserves the runner's original row stride.
+                table = p.block_table
+                if fp4_scales is not None and self.num_kv_heads == 4:
+                    table = table[:, : p.max_kv_blocks]
                 result = minimax_m3_sparse_attn(
                     prefill_q,
                     cache,
                     prefill_topk,
-                    p.block_table,
+                    table,
                     p.cu_seqlens_q,
                     p.seq_lens,
                     p.context_lens,

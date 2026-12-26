@@ -69,8 +69,17 @@
   Larger batches share one IndexScore call and split at request boundaries.
   Each group reuses its own Union schedule across layers and releases its
   workspace before the next group. If a single request exceeds the page
-  limit or Union is unsupported, the streaming kernel processes selected
-  FP4 pages in 32-token tiles.
+  limit, the streaming kernel processes selected FP4 pages in 32-token tiles.
+- For non-Union prefill with four local KV heads, FP8 Q and head-major
+  A8C4 views, the reader expands each live logical page once per layer.
+  It reuses BF16 K/V for all queries with the same 32-token attention tiles
+  and masks. The temporary table preserves negative page IDs. Shared
+  prefixes can occupy a slot per request. The number of slots is the batch
+  size times the largest active page count per request. At 256 KiB per
+  K/V pair, 512 slots require 128 MiB. BF16 Q and the int32 table are
+  additional temporary tensors. If the slot count exceeds 512 or the
+  query row count, or the layout is unsupported, the reader streams FP4
+  tiles directly. Decode and the Mooncake export pool are unaffected.
 - Native FP8 fallback layers also use FP8 Union prefill on supported A5
   shapes. The decode cache and consumer are unchanged. If Union is
   unavailable, the non-Union path retains its own precision. When fused
@@ -108,6 +117,9 @@
   128 × 128 page per plane. Each program reads contiguous packed bytes and
   group scales using physical page strides, interleaves the two nibbles,
   and masks the final page using the request's KV length.
+  Non-Union expansion uses one launch per plane, four KV heads and
+  16 contiguous rows per program. Page strides and table width are runtime
+  arguments. Only the temporary table uses a dense page numbering scheme.
 
 ## Integration checks
 
@@ -117,6 +129,7 @@ Run the MiniMax sparse attention and fused preparation integration tests.
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q tests/ut/models/minimax_m3/test_msa_m3.py \
     tests/ut/models/minimax_m3/test_fused_sparse_prepare.py
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_union_prefill.py
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_m3_sparse_attn.py -k c4_prefill
 ```
 
 Check both FP8 Union accuracy and Decode compatibility before deployment.

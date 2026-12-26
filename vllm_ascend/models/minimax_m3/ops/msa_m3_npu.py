@@ -903,8 +903,8 @@ def minimax_m3_sparse_attn(
         key, value = _split_main_kv_cache(kv_cache)
         if key.dtype != torch.uint8:
             raise TypeError("Compact A8C4 prefill requires packed FP4 pages")
-        # CANN mode 8 only accepts maxQSeqLen <= 16. Stream selected FP4
-        # pages through BF16 tiles instead of keeping a dense cache mirror.
+        # CANN mode 8 only accepts maxQSeqLen <= 16. The Triton reader
+        # expands a bounded set of pages or streams selected FP4 tiles.
         from vllm_ascend.models.minimax_m3.ops.msa_m3_triton import (
             minimax_m3_sparse_attn as _compact_a8c4_sparse_prefill,
         )
