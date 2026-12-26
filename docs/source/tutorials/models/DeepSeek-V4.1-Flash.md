@@ -255,9 +255,8 @@ products in [Section 5.3](#53-1p1d-pd-disaggregated-deployment) and
 [Section 5.4.1](#541-memcache-kv-cache-pool). The core count refers to the
 number of Cube cores per NPU (`cube_core_num`).
 
-On systems with **28 Cube cores per NPU**, use the `v0.35.0rc1-a5` container
-and refer to the following 950DT DP8 launch configurations in the
-v0.34.0rc1 tutorial:
+For **28 Cube cores per NPU**, use the `v0.35.0rc1-a5` image with the
+v0.34.0rc1 950DT DP8 configuration:
 
 - [DP8 Prefill and DP8 Decode without a KV cache pool](https://github.com/vllm-project/vllm-ascend/blob/v0.34.0rc1/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#950dt-dp8-prefill-and-dp8-decode)
 - [DP8 Prefill and DP8 Decode with a Memcache KV cache pool](https://github.com/vllm-project/vllm-ascend/blob/v0.34.0rc1/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#531-memcache-kv-cache-pool)
