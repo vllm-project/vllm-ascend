@@ -108,13 +108,13 @@ def test_coordinator_uses_resolved_retention_interval(retention_interval):
 @pytest.mark.parametrize("dcp_world_size", [1, 4])
 def test_group_block_sizes_reflect_replicated_draft_geometry(dcp_world_size):
     target = replace(FA_SPEC, block_size=16, dcp_sharded=True)
-    draft = replace(target, is_draft=True, dcp_sharded=False)
+    draft = replace(target, dcp_sharded=False)
     config = KVCacheConfig(
         num_blocks=16,
         kv_cache_tensors=[],
         kv_cache_groups=[
             KVCacheGroup.from_layers({"target": FullAttentionManager.layer_config(target)}),
-            KVCacheGroup.from_layers({"draft": FullAttentionManager.layer_config(draft)}),
+            KVCacheGroup.from_layers({"draft": replace(FullAttentionManager.layer_config(draft), is_draft=True)}),
         ],
     )
     coordinator = AscendHybridKVCacheCoordinator(
@@ -410,7 +410,7 @@ def test_per_group_lookup_matches_scheduler_call_convention():
 def test_per_group_lookup_preserves_replicated_draft_positions():
     coordinator = _make_lookup_coordinator()
     coordinator.dcp_world_size = 2
-    draft_spec = replace(FA_SPEC, is_draft=True, dcp_sharded=False)
+    draft_spec = replace(FA_SPEC, dcp_sharded=False)
     target_manager, draft_manager = coordinator.single_type_managers
     target_manager.dcp_world_size = coordinator.dcp_world_size
     draft_manager.block_size = draft_spec.block_size

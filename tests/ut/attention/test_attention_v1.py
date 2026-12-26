@@ -947,6 +947,8 @@ class TestAscendAttentionBackendImpl(TestBase):
         metadata = self.attn_metadata
         metadata.attn_state = AscendAttentionState.DecodeOnly
 
+        self.impl_large_head.key_cache = torch.empty(2, 128, 1, query.shape[-1])
+        self.impl_large_head.value_cache = torch.empty_like(self.impl_large_head.key_cache)
         self.impl_large_head.forward_paged_attention = MagicMock(return_value=output)
         self.impl_large_head.forward_fused_infer_attention = MagicMock(return_value=output)
 
