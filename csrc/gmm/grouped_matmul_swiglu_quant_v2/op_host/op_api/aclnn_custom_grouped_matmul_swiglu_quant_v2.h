@@ -7,8 +7,8 @@
  * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
  * See LICENSE in the root of the software repository for the full text of the License.
  */
-#ifndef OP_HOST_OP_API_ACLNN_GROUPED_MATMUL_SWIGLU_QUANT_V2_H
-#define OP_HOST_OP_API_ACLNN_GROUPED_MATMUL_SWIGLU_QUANT_V2_H
+#ifndef OP_HOST_OP_API_ACLNN_CUSTOM_GROUPED_MATMUL_SWIGLU_QUANT_V2_H
+#define OP_HOST_OP_API_ACLNN_CUSTOM_GROUPED_MATMUL_SWIGLU_QUANT_V2_H
 #include "aclnn/aclnn_base.h"
 
 #ifdef __cplusplus
@@ -16,7 +16,7 @@ extern "C" {
 #endif
 
 /**
- * @brief aclnnGroupedMatmulSwigluQuantV2 的第一段接口，根据具体的计算流程，计算workspace大小。
+ * @brief aclnnCustomGroupedMatmulSwigluQuantV2 的第一段接口，根据具体的计算流程，计算workspace大小。
  * @domain aclnn_ops_infer
  *
  * @param [in] x: 表示公式中的x，数据类型支持INT8、FLOAT4_E2M1、FLOAT8_E4M3FN、FLOAT8_E5M2、HIFLOAT8数据类型，数据格式支持ND。
@@ -56,10 +56,10 @@ aclnnStatus aclnnCustomGroupedMatmulSwigluQuantV2GetWorkspaceSize(const aclTenso
         uint64_t *workspaceSize, aclOpExecutor **executor);
 
 /**
- * @brief aclnnGroupedMatmulSwigluQuantV2的第二段接口，用于执行计算。
+ * @brief aclnnCustomGroupedMatmulSwigluQuantV2的第二段接口，用于执行计算。
  * @param [in] workspace: 在npu device侧申请的workspace内存起址。
  * @param [in] workspaceSize: 在npu
- * device侧申请的workspace大小，由第一段接口aclnnGroupedMatmulSwigluQuantV2GetWorkspaceSize获取。
+ * device侧申请的workspace大小，由第一段接口aclnnCustomGroupedMatmulSwigluQuantV2GetWorkspaceSize获取。
  * @param [in] stream: acl stream流。
  * @param [in] executor: op执行器，包含了算子计算流程。
  * @return aclnnStatus: 返回状态码。

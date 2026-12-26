@@ -9,7 +9,7 @@
  */
 
 /*!
- * \file grouped_matmul_swiglu_quant_v2_def.cpp
+ * \file custom_grouped_matmul_swiglu_quant_v2_def.cpp
  * \brief
  */
 
