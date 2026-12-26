@@ -4244,3 +4244,21 @@ def test_runtime_reduction_recognizes_already_fused_shared_shards(monkeypatch, r
     before = states.clone()
     torch.testing.assert_close(graph(states), before * 2, rtol=0, atol=0)
     reducer.assert_called_once()
+
+
+def test_shared_experts_part2_skip_output_gate():
+    from vllm_ascend.ops.fused_moe.shared_experts import AscendSharedExperts
+
+    se = object.__new__(AscendSharedExperts)
+    raw = torch.full((4, 8), 2.0, dtype=torch.bfloat16)
+    gated = torch.full((4, 8), 1.0, dtype=torch.bfloat16)
+    se.layer = SimpleNamespace(down_proj=lambda x: (raw, None))
+    se._apply_output_gate = MagicMock(return_value=gated)
+
+    out_skip = se.part2(torch.zeros((4, 8)), torch.zeros((4, 8)), skip_output_gate=True)
+    assert out_skip is raw
+    se._apply_output_gate.assert_not_called()
+
+    out_normal = se.part2(torch.zeros((4, 8)), torch.zeros((4, 8)))
+    assert out_normal is gated
+    se._apply_output_gate.assert_called_once()

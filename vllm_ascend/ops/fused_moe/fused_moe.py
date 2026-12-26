@@ -31,7 +31,13 @@ from vllm.forward_context import ForwardContext
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoERouter
 from vllm.model_executor.layers.fused_moe.layer import MoERunner
 from vllm.model_executor.layers.fused_moe.router.zero_expert_router import ZeroExpertRouter
-from vllm.model_executor.layers.fused_moe.runner.moe_runner import _moe_forward_shared, _unpack, get_layer_from_name
+from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
+    _layer_name_type,
+    _moe_forward_shared,
+    _resolve_layer_name,
+    _unpack,
+    get_layer_from_name,
+)
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import direct_register_custom_op
 
@@ -91,6 +97,44 @@ def _ascend_moe_forward_shared_sp_fake(
 direct_register_custom_op(
     op_name="ascend_moe_forward_shared_sp",
     op_func=_moe_forward_shared,
+    fake_impl=_ascend_moe_forward_shared_sp_fake,
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
+class DeferredSharedMoEOutput(NamedTuple):
+    """Explicit MoE output carrying un-gated shared output for downstream HC fusion."""
+
+    routed_output: torch.Tensor
+    shared_output: torch.Tensor
+    gate_sigmoid: torch.Tensor
+
+
+def _ascend_moe_forward_deferred_shared(
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    shared_experts_input: torch.Tensor | None,
+    input_ids: torch.Tensor | None,
+    layer_name: _layer_name_type,
+    hidden_dim_unpadded: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del hidden_dim_unpadded
+    layer = get_layer_from_name(_resolve_layer_name(layer_name))
+    return cast(
+        tuple[torch.Tensor, torch.Tensor],
+        layer._forward_impl(
+            hidden_states,
+            router_logits,
+            shared_experts_input,
+            input_ids,
+            skip_shared_output_gate=True,
+        ),
+    )
+
+
+direct_register_custom_op(
+    op_name="ascend_moe_forward_deferred_shared",
+    op_func=_ascend_moe_forward_deferred_shared,
     fake_impl=_ascend_moe_forward_shared_sp_fake,
     tags=(torch.Tag.needs_fixed_stride_order,),
 )
@@ -272,6 +316,44 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         ):
             return None
         return backend.mx_activation_output(x)
+
+    def forward_deferred_shared(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        input_ids: torch.Tensor | None = None,
+        shared_experts_input: torch.Tensor | None = None,
+    ) -> DeferredSharedMoEOutput:
+        """Explicitly return (routed, un-gated shared, gate_sigmoid) for HC combine fusion.
+
+        Leaves ``forward()`` strictly returning ``torch.Tensor`` for all standard callers.
+        """
+        assert self.ascend_shared_experts is not None
+        if shared_experts_input is None:
+            hidden_states, shared_experts_input = self.apply_routed_input_transform(hidden_states)
+        hidden_states, og_hidden_dim_pre_xform, _ = self._maybe_pad_hidden_states(
+            shared_experts_input,
+            hidden_states,
+        )
+        result = torch.ops.vllm.ascend_moe_forward_deferred_shared(
+            hidden_states,
+            router_logits,
+            shared_experts_input,
+            input_ids,
+            self._encode_layer_name(),
+            self.moe_config.hidden_dim_unpadded if self._quant_method.has_unpadded_output else 0,
+        )
+        shared_output, fused_output = _unpack(result)
+        if og_hidden_dim_pre_xform is not None:
+            fused_output = fused_output[..., :og_hidden_dim_pre_xform]
+        gate_input = shared_experts_input if shared_experts_input is not None else hidden_states
+        gate_out, _ = self.ascend_shared_experts.layer.expert_gate(gate_input)  # type: ignore
+        gate_sig = torch.sigmoid(gate_out)
+        return DeferredSharedMoEOutput(
+            routed_output=fused_output,
+            shared_output=shared_output,
+            gate_sigmoid=gate_sig,
+        )
 
     def forward(
         self,
@@ -833,6 +915,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         *,
         prequantized_mx: tuple[torch.Tensor, ...] | None = None,
         image_token_mask: torch.Tensor | None = None,
+        skip_shared_output_gate: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         multistream_overlap = getattr(self.ascend_shared_experts, "multistream_overlap", False)
         # Runs inside the ``moe_forward`` / ``ascend_moe_forward_shared_sp``
@@ -905,7 +988,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             if prepared_shared_input.is_gathered:
                 milestones.routed_finalize_done = torch.npu.current_stream().record_event()
 
-            fuse_gate_add = self._shared_gate_add_enabled
+            fuse_gate_add = self._shared_gate_add_enabled and not skip_shared_output_gate
             if (
                 fuse_gate_add
                 and self.ascend_shared_experts.parallel_mode()
@@ -921,7 +1004,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 # reduced before adding complete replicated shared values.
                 routed_out = tensor_model_parallel_all_reduce(routed_out)
 
-            gate_add_kwargs = {}
+            gate_add_kwargs: dict[str, object] = {"skip_output_gate": True} if skip_shared_output_gate else {}
             if fuse_gate_add:
                 gate_add_kwargs["routed_output"] = routed_out
                 if (

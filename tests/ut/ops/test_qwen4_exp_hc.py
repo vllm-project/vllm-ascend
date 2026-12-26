@@ -270,3 +270,88 @@ def test_final_norm_validates_block_rows_before_launch(monkeypatch, wrapper, row
     combined, normalized = wrapper(residual, block, None, torch.ones(8), 1e-6, 4)
     assert combined.shape == normalized.shape == residual.shape
     assert len(kernel.launches) == int(rows > 0)
+
+
+def test_hc_combine_final_dispatches_4x_1d_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    fast_4x = _KernelRecorder()
+    fused_1d = _KernelRecorder()
+    legacy = _KernelRecorder()
+    monkeypatch.setattr(hc, "_hc_combine_final_fused_4x_kernel", fast_4x)
+    monkeypatch.setattr(hc, "_hc_combine_final_fused_1d_kernel", fused_1d)
+    monkeypatch.setattr(hc, "_hc_combine_final_kernel", legacy)
+    monkeypatch.setattr(hc, "_get_num_vector_cores", lambda: 48)
+    monkeypatch.setattr(hc, "_textgr_decomposed_nz_supported", lambda: False)
+
+    # 1) Fast 4x-DMA persistent path: hc_count=4, D=2048, bf16, contiguous
+    res_4x = torch.empty((128, 8192), dtype=torch.bfloat16)
+    blk_4x = torch.empty((128, 2048), dtype=torch.bfloat16)
+    inj_4x = torch.empty((128, 4), dtype=torch.bfloat16)
+    out_4x = hc._hc_combine_final(res_4x, blk_4x, inj_4x, 4)
+    assert out_4x.shape == res_4x.shape
+    assert len(fast_4x.launches) == 1
+    assert fast_4x.launches[0][0] == (48,)
+    assert fused_1d.launches == []
+    assert legacy.launches == []
+
+    # 2) Small M (< num_vector_cores) clamps persistent grid to M
+    out_small = hc._hc_combine_final(res_4x[:8], blk_4x[:8], inj_4x[:8], 4)
+    assert out_small.shape == (8, 8192)
+    assert fast_4x.launches[1][0] == (8,)
+
+    # 3) General 1D stream-fused path: hc_count<=8, group_dim<=4096 (non-4x2048)
+    res_1d = torch.empty((4, 256), dtype=torch.bfloat16)
+    blk_1d = torch.empty((4, 64), dtype=torch.bfloat16)
+    inj_1d = torch.empty((4, 4), dtype=torch.bfloat16)
+    hc._hc_combine_final(res_1d, blk_1d, inj_1d, 4)
+    assert len(fused_1d.launches) == 1
+    assert legacy.launches == []
+
+    # 4) Legacy fallback when group_dim > 4096
+    res_lg = torch.empty((2, 16384), dtype=torch.bfloat16)
+    blk_lg = torch.empty((2, 8192), dtype=torch.bfloat16)
+    inj_lg = torch.empty((2, 2), dtype=torch.bfloat16)
+    hc._hc_combine_final(res_lg, blk_lg, inj_lg, 2)
+    assert len(legacy.launches) == 1
+
+    # 5) Empty rows is a no-op
+    out_empty = hc._hc_combine_final(res_4x[:0], blk_4x[:0], inj_4x[:0], 4)
+    assert out_empty.shape == (0, 8192)
+    assert len(fast_4x.launches) == 2
+
+
+def test_hc_combine_final_shared_1d_cpu_fallback_matches_reference() -> None:
+    torch.manual_seed(0)
+    res = torch.randn((4, 32), dtype=torch.bfloat16)
+    routed = torch.randn((4, 8), dtype=torch.bfloat16)
+    shared = torch.randn((4, 8), dtype=torch.bfloat16)
+    gate_sig = torch.sigmoid(torch.randn((4, 1), dtype=torch.bfloat16))
+    inj = torch.randn((4, 4), dtype=torch.bfloat16)
+
+    got = hc.combine_final_shared_1d(res, routed, shared, gate_sig, inj, 4)
+    expected = hc.combine_final(res, routed + gate_sig * shared, inj, 4)
+    torch.testing.assert_close(got, expected)
+
+
+def test_ascend_text_gated_residual_handles_deferred_shared_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_ascend.models.qwen4_exp.hc_fused import AscendTextGatedResidual
+    from vllm_ascend.ops.fused_moe.fused_moe import DeferredSharedMoEOutput
+
+    gr = object.__new__(AscendTextGatedResidual)
+    gr._textgr_enabled = True
+    gr.hc_count = 4
+
+    calls = []
+    monkeypatch.setattr(
+        "vllm_ascend.models.qwen4_exp.hc_fused.combine_final_shared_1d",
+        lambda h, r, s, g, inj, hc_c: (calls.append((h.shape, r.shape, s.shape, g.shape, hc_c)) or h),
+    )
+    h = torch.zeros((4, 8192), dtype=torch.bfloat16)
+    deferred = DeferredSharedMoEOutput(
+        routed_output=torch.ones((4, 2048), dtype=torch.bfloat16),
+        shared_output=torch.ones((4, 2048), dtype=torch.bfloat16),
+        gate_sigmoid=torch.ones((4, 1), dtype=torch.bfloat16),
+    )
+    inj = torch.ones((4, 4), dtype=torch.bfloat16)
+    out = gr.combine(h, deferred, inj)
+    assert out is h
+    assert calls == [((4, 8192), (4, 2048), (4, 2048), (4, 1), 4)]
