@@ -53,8 +53,8 @@ def _validate_hisparse_decode_topology(config: "VllmConfig") -> None:
     children = transfer.kv_connector_extra_config["connectors"]
     if transfer.kv_connector_module_path or any(child.get("kv_connector_module_path") for child in children):
         raise ValueError("HiSparse Decode capacity requires built-in connectors")
-    if len(children) != 3 or not uses_memfabric_pd(transfer):
-        raise ValueError("HiSparse Decode requires one supported PD transport with transfer_backend=memfabric")
+    if not uses_memfabric_pd(transfer):
+        raise ValueError("HiSparse Decode requires a supported PD transport with transfer_backend=memfabric")
     # Core derives the parent role from all children, including HiSparse.
     if transfer.is_kv_producer:
         raise ValueError("HiSparse Decode capacity requires consumer-only children")

@@ -1029,15 +1029,27 @@ def test_decode_capacity_rejects_hisparse_producer_capability():
     init.assert_not_called()
 
 
-@pytest.mark.parametrize("invalid", ["duplicate", "custom"])
-def test_decode_capacity_rejects_invalid_topology_before_creating_children(invalid):
+def test_decode_capacity_accepts_another_consumer():
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+
     config = _decode_capacity_config()
     children = config.kv_transfer_config.kv_connector_extra_config["connectors"]
-    if invalid == "duplicate":
-        children.append(children[-1])
-    else:
-        children[2]["kv_connector_module_path"] = "custom"
-    with patch.object(MultiConnector, "__init__") as init, pytest.raises(ValueError, match="HiSparse Decode"):
+    children.append({"kv_connector": "ExampleConnector", "kv_role": "kv_consumer"})
+    factories = [MagicMock() for _ in children]
+    with (
+        patch.object(KVConnectorFactory, "get_connector_class", side_effect=factories),
+        patch.object(MultiConnector, "all_children_support_hma", return_value=True),
+    ):
+        connector = AscendMultiConnector(config, KVConnectorRole.SCHEDULER, None)
+    connector.shutdown()
+    factories[-1].return_value.shutdown.assert_called_once_with()
+
+
+def test_decode_capacity_rejects_custom_connector_before_creating_children():
+    config = _decode_capacity_config()
+    children = config.kv_transfer_config.kv_connector_extra_config["connectors"]
+    children[2]["kv_connector_module_path"] = "custom"
+    with patch.object(MultiConnector, "__init__") as init, pytest.raises(ValueError, match="built-in"):
         AscendMultiConnector(config, KVConnectorRole.WORKER, None)
     init.assert_not_called()
 

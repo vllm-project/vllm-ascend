@@ -428,8 +428,8 @@ For Qwen3.8-Flash-Next, match the speculative decoding method and
 `num_speculative_tokens` on both endpoints. A mismatch can cause missing
 draft layers or incompatible KV block sizes on the first request.
 
-In `--kv-transfer-config`, use `kv_consumer` for the parent and all three
-built-in connectors. Place `HiSparseConnector` before `MooncakeConnectorV2`.
+In `--kv-transfer-config`, use `kv_consumer` for the parent and each
+built-in connector. Place `HiSparseConnector` before `MooncakeConnectorV2`.
 `AscendStoreConnector` can appear anywhere. Choose the Host pool size for
 your workload.
 
