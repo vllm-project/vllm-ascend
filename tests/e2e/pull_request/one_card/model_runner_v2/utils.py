@@ -17,6 +17,9 @@
 
 from __future__ import annotations
 
+from tests.e2e.common.spec_decode import read_spec_decode_counts
+from tools.spec_decode_metrics import acceptance_rates_per_pos
+
 
 def calculate_acceptance_per_pos(
     metrics: list,
@@ -24,14 +27,5 @@ def calculate_acceptance_per_pos(
     counter_type: type,
     vector_type: type,
 ) -> list[float]:
-    num_drafts = 0
-    accepted_per_pos = [0] * num_speculative_tokens
-    for metric in metrics:
-        if metric.name == "vllm:spec_decode_num_drafts":
-            assert isinstance(metric, counter_type)
-            num_drafts += metric.value  # type: ignore[attr-defined]
-        elif metric.name == "vllm:spec_decode_num_accepted_tokens_per_pos":
-            assert isinstance(metric, vector_type)
-            for pos in range(len(metric.values)):  # type: ignore[attr-defined]
-                accepted_per_pos[pos] += metric.values[pos]  # type: ignore[attr-defined]
-    return [a / num_drafts for a in accepted_per_pos]
+    _, _, accepted, drafted = read_spec_decode_counts(metrics, num_speculative_tokens, counter_type, vector_type)
+    return acceptance_rates_per_pos(accepted, drafted)

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import pytest
 from transformers import AutoTokenizer
 from vllm import SamplingParams
@@ -112,4 +114,9 @@ def test_qwen_eagle3_acceptance(
     match = all(abs(a - b) < 0.08 for a, b in zip(active_acceptance_per_pos, golden, strict=True))
     assert match, f"acceptance_per_pos {acceptance_per_pos} does not match golden {golden}"
     if dynamic_num_speculative_tokens is not None:
-        assert all(rate == 0 for rate in acceptance_per_pos[dynamic_num_speculative_tokens:])
+        inactive_rates = acceptance_per_pos[dynamic_num_speculative_tokens:]
+        if any(metric.name == "vllm:spec_decode_num_draft_tokens_per_pos" for metric in metrics):
+            assert all(math.isnan(rate) for rate in inactive_rates)
+        else:
+            # Older vLLM releases divide by the number of draft rounds.
+            assert all(rate == 0 for rate in inactive_rates)

@@ -11,7 +11,9 @@ from vllm.outputs import RequestOutput
 from vllm.utils.network_utils import get_open_port
 from vllm.v1.metrics.reader import Counter, Vector
 
+from tests.e2e.common.spec_decode import read_spec_decode_counts
 from tests.e2e.conftest import DisaggPDProxy, RemotePDServer, VllmRunner, cleanup_dist_env_and_memory
+from tools.spec_decode_metrics import acceptance_rates_per_pos
 from vllm_ascend.device.device_config import is_950
 
 ACCEPTANCE_LENGTH_RTOL = 0.08
@@ -284,28 +286,15 @@ def _run_speculative_decoding(
         )
         metrics = vllm_model.model.get_metrics()
 
-    num_drafts = 0
-    num_accepted_tokens = 0
     num_speculative_tokens = speculative_config["num_speculative_tokens"]
     assert isinstance(num_speculative_tokens, int)
-    accepted_per_pos = [0] * num_speculative_tokens
-    for metric in metrics:
-        if metric.name == "vllm:spec_decode_num_drafts":
-            assert isinstance(metric, Counter)
-            num_drafts += metric.value
-        elif metric.name == "vllm:spec_decode_num_accepted_tokens":
-            assert isinstance(metric, Counter)
-            num_accepted_tokens += metric.value
-        elif metric.name == "vllm:spec_decode_num_accepted_tokens_per_pos":
-            assert isinstance(metric, Vector)
-            for pos, count in enumerate(metric.values):
-                accepted_per_pos[pos] += count
+    num_drafts, num_accepted_tokens, accepted_per_pos, drafted_per_pos = read_spec_decode_counts(
+        metrics, num_speculative_tokens, Counter, Vector
+    )
 
     acceptance_length = 1 + num_accepted_tokens / num_drafts if num_drafts > 0 else 1
     print(f"Model: {model_name}, Acceptance length: {acceptance_length:.3f}", flush=True)
-    acceptance_per_pos = (
-        [count / num_drafts for count in accepted_per_pos] if num_drafts else [0.0] * len(accepted_per_pos)
-    )
+    acceptance_per_pos = acceptance_rates_per_pos(accepted_per_pos, drafted_per_pos)
     print(f"Model: {model_name}, Acceptance rates per draft position: {acceptance_per_pos}", flush=True)
     assert num_drafts > 0
     assert sum(accepted_per_pos) == num_accepted_tokens

@@ -58,12 +58,15 @@ from vllm.outputs import RequestOutput
 from vllm.platforms import current_platform
 from vllm.transformers_utils.utils import maybe_model_redirect
 from vllm.utils.network_utils import get_open_port
+from vllm.v1.metrics.reader import Counter, Vector
 
 from tests.e2e.common.multi_node.internal_dp.multi_node_config import DisaggregatedPrefillCfg, NodeInfo
+from tests.e2e.common.spec_decode import read_spec_decode_counts
 from tests.e2e.coverage_taxonomy import (
     validate_coverage_marker,
 )
 from tests.e2e.model_utils import TokensTextLogprobs, TokensTextLogprobsPromptLogprobs
+from tools.spec_decode_metrics import acceptance_rates_per_pos
 from vllm_ascend.ascend_config import clear_ascend_config
 
 # TODO: remove this part after the patch merged into vllm, if
@@ -1178,17 +1181,11 @@ def _run_vllm_runner_dp_worker(
                     if getattr(metric, "value", None) is not None
                 }
             elif command == "get_acceptance":
-                # Vector metrics are not picklable either; reduce to the two
-                # scalars needed for per-position acceptance.
-                num_drafts = 0.0
-                accepted = [0.0] * request["num_speculative_tokens"]
-                for metric in llm.get_metrics():
-                    if metric.name == "vllm:spec_decode_num_drafts":
-                        num_drafts += float(metric.value)
-                    elif metric.name == "vllm:spec_decode_num_accepted_tokens_per_pos":
-                        for position, value in enumerate(metric.values):
-                            accepted[position] += float(value)
-                result = {"num_drafts": num_drafts, "accepted": accepted}
+                # Send raw counts so ranks are weighted by the drafts that reached each position.
+                _, _, accepted, drafted = read_spec_decode_counts(
+                    llm.get_metrics(), request["num_speculative_tokens"], Counter, Vector
+                )
+                result = {"accepted": accepted, "drafted": drafted}
             else:
                 raise ValueError(f"Unsupported data parallel command: {command}")
 
@@ -1757,8 +1754,8 @@ class DPVllmRunner(VllmRunner):
 
     def get_acceptance(self, num_speculative_tokens: int) -> list[float]:
         """Aggregate spec-decode acceptance per draft position across DP ranks."""
-        total_drafts = 0.0
-        accepted = [0.0] * num_speculative_tokens
+        drafted = [0] * num_speculative_tokens
+        accepted = [0] * num_speculative_tokens
         for rank, conn in enumerate(self._dp_parent_conns):
             conn.send({"command": "get_acceptance", "num_speculative_tokens": num_speculative_tokens})
             if not conn.poll(self._dp_request_timeout):
@@ -1769,12 +1766,10 @@ class DPVllmRunner(VllmRunner):
                     f"Data parallel worker {rank} failed during `get_acceptance`:\n"
                     f"{message.get('traceback', 'unknown error')}"
                 )
-            total_drafts += float(message["result"]["num_drafts"])
-            for position, value in enumerate(message["result"]["accepted"]):
-                accepted[position] += float(value)
-        if total_drafts <= 0:
-            return []
-        return [value / total_drafts for value in accepted]
+            for position in range(num_speculative_tokens):
+                accepted[position] += message["result"]["accepted"][position]
+                drafted[position] += message["result"]["drafted"][position]
+        return acceptance_rates_per_pos(accepted, drafted)
 
     def _start_data_parallel_workers(self, llm_kwargs: dict[str, Any]) -> None:
         ctx = multiprocessing.get_context("spawn")

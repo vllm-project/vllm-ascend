@@ -1,4 +1,4 @@
-"""Shared helpers for speculative-decoding acceptance sampling in nightly harnesses.
+"""Shared helpers for speculative-decoding acceptance sampling in nightly and PR tests.
 
 Single-node, internal-DP and external-DP harnesses all need to parse the
 speculative configuration from server commands, pick the accuracy benchmark
@@ -16,6 +16,40 @@ from typing import Any
 import requests
 
 SPECULATIVE_CONFIG_FLAGS = ("--speculative-config", "--speculative_config")
+
+
+def read_spec_decode_counts(
+    metrics: list,
+    num_speculative_tokens: int,
+    counter_type: type[Any],
+    vector_type: type[Any],
+) -> tuple[int, int, list[int], list[int]]:
+    """Sum rounds, accepted tokens, and the accepted and drafted vectors across engines."""
+    num_drafts = 0
+    num_accepted_tokens = 0
+    accepted_per_pos = [0] * num_speculative_tokens
+    drafted_per_pos = None
+    for metric in metrics:
+        if metric.name == "vllm:spec_decode_num_drafts":
+            assert isinstance(metric, counter_type)
+            num_drafts += metric.value
+        elif metric.name == "vllm:spec_decode_num_accepted_tokens":
+            assert isinstance(metric, counter_type)
+            num_accepted_tokens += metric.value
+        elif metric.name == "vllm:spec_decode_num_accepted_tokens_per_pos":
+            assert isinstance(metric, vector_type)
+            for pos, count in enumerate(metric.values):
+                accepted_per_pos[pos] += count
+        elif metric.name == "vllm:spec_decode_num_draft_tokens_per_pos":
+            assert isinstance(metric, vector_type)
+            if drafted_per_pos is None:
+                drafted_per_pos = [0] * num_speculative_tokens
+            for pos, count in enumerate(metric.values):
+                drafted_per_pos[pos] += count
+
+    if drafted_per_pos is None:
+        drafted_per_pos = [num_drafts] * num_speculative_tokens
+    return num_drafts, num_accepted_tokens, accepted_per_pos, drafted_per_pos
 
 
 def split_server_cmd(server_cmd: list[str] | str) -> list[str]:
