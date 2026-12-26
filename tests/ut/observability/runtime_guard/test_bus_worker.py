@@ -553,3 +553,49 @@ def test_tp0_drain_uses_pre_reload_hooks_for_soft_purge():
             worker.stop()
     finally:
         RequestGuardStore.reset_for_tests()
+
+
+def test_bus_worker_stop_unblocks_waiter_for_dropped_queued_slot():
+    worker = DueBitsBusWorker(name="ut-bus-stop-drop")
+    # Simulate an active worker whose queued request has not been dequeued yet.
+    worker._started = True
+    req = MergedBusRequest(
+        sync_group=MagicMock(),
+        config_due_local=False,
+        dump_due_local=False,
+        dump_jobs=[],
+        hot_reload_enabled=False,
+        is_first_rank=True,
+        wave_idx=7,
+    )
+    worker.submit(req)
+
+    results = []
+    waiter = threading.Thread(target=lambda: results.append(worker.wait_result(timeout=1.0)))
+    waiter.start()
+    time.sleep(0.02)
+    worker.stop(timeout=1.0)
+    waiter.join(timeout=1.0)
+
+    assert not waiter.is_alive()
+    assert len(results) == 1
+    assert results[0] is not None
+    assert isinstance(results[0].error, RuntimeError)
+
+
+def test_bus_worker_submit_rejects_full_queue_without_leaving_inflight():
+    worker = DueBitsBusWorker(name="ut-bus-full-queue")
+    worker._started = True
+    worker._queue.put_nowait(object())
+    req = MergedBusRequest(
+        sync_group=MagicMock(),
+        config_due_local=False,
+        dump_due_local=False,
+        dump_jobs=[],
+        hot_reload_enabled=False,
+        is_first_rank=True,
+        wave_idx=8,
+    )
+    with pytest.raises(RuntimeError, match="queue is full"):
+        worker.submit(req)
+    assert worker._inflight is None
