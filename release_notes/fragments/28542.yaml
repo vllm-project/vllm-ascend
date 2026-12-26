@@ -1,0 +1,9 @@
+pr: 28542
+entries:
+  - category: performance
+    text: >-
+      For large Qwen3.5 MoE prefills on Ascend 950 with PP4/TP2,
+      sequence-parallel MoE, replicated shared experts and shared-expert
+      multistream overlap enabled, the shared expert can now run alongside
+      local token combination and output ReduceScatter. This avoids launching
+      its Gate-Up projection during the routed expert matrix multiplications.
