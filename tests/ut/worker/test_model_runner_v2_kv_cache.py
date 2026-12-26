@@ -23,9 +23,8 @@ def test_initialize_kv_cache_preserves_target_mapping(mode):
     from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
     from vllm.v1.attention.backend import AttentionBackend, AttentionMetadataBuilder
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-    from vllm.v1.kv_cache_interface import KVCacheGroup
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 
-    from vllm.v1.kv_cache_interface import AttentionSpec
     from vllm_ascend.worker.v2.attn_metadata import build_attn_metadata
 
     if mode == "skip-verify" and vllm_version_is("0.35.0"):
@@ -120,9 +119,8 @@ def test_shared_mla_uses_final_spec_after_core_binding():
         layer.impl = SimpleNamespace(use_flashmla=False)
         layer.attn_backend = AscendMLABackend
         layers[name] = layer
-    state = SimpleNamespace(
-        vllm_config=SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=layers))
-    )
+    state = AscendModelState.__new__(AscendModelState)
+    state.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=layers))
     spec = AscendMLAAttentionSpec(
         block_size=256,
         num_kv_heads=1,
@@ -139,7 +137,7 @@ def test_shared_mla_uses_final_spec_after_core_binding():
     for tokens in (64, 128):
         page = torch.zeros(4, 1, tokens, 12, dtype=spec.dtype)
         bind_kv_cache_to_layers(dict.fromkeys(layers, page), layers)
-        AscendModelState.initialize_kv_cache(state, config, None)
+        state.initialize_kv_cache(config, None)
         for layer in layers.values():
             nope, rope = layer.kv_cache
             assert nope.data_ptr() == page.data_ptr()
@@ -186,8 +184,10 @@ def test_hisparse_maps_target_and_draft_once_and_preserves_indexer_tuple():
 
     assert owner.kv_cache is pages["indexer"]
     runner.vllm_config.compilation_config.static_forward_context = layers
-    runner.kv_cache_config.kv_cache_groups = [SimpleNamespace(kv_cache_specs={"indexer": indexer.kv_cache_spec})]
-    AscendModelState.initialize_kv_cache(runner, runner.kv_cache_config, runner.block_tables)
+    group = SimpleNamespace(kv_cache_specs={"indexer": indexer.kv_cache_spec})
+    state = AscendModelState.__new__(AscendModelState)
+    state.vllm_config = runner.vllm_config
+    state.initialize_kv_cache(SimpleNamespace(kv_cache_groups=[group], num_blocks=2), runner.block_tables)
     for name, group in (("target", target), ("draft", draft)):
         group.map_kv_cache_to_kernel_blocks.assert_called_once_with(pages[name])
         assert layers[name].kv_cache is group.map_kv_cache_to_kernel_blocks.return_value

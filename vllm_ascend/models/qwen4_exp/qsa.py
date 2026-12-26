@@ -59,7 +59,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, MLAAttentionS
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import get_sfa_pcp_global_metadata
-from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec
+from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec, bridge_attention_layout
 from vllm_ascend.attention.kv_cache_interface import KVCacheViewMixin, _resolve_page_layout
 from vllm_ascend.attention.mxfp_v_scale import QSAMXFPVScale
 from vllm_ascend.attention.utils import (
@@ -2121,6 +2121,12 @@ def _large_indexer_pages_allowed(vllm_config: VllmConfig | None) -> bool:
 class AscendQSARawKeyCache(QSARawKeyCache):
     bind_kv_cache = AttentionLayerBase.bind_kv_cache
 
+    def get_kv_cache_config(self, vllm_config):
+        config = super().get_kv_cache_config(vllm_config)
+        # The planner and kernel-size selector only see the spec. Preserve the
+        # ring identity carried by Core's CircularBufferManager on those paths.
+        return replace(config, spec=bridge_attention_layout(config))
+
     def get_attn_backend(self) -> type[AttentionBackend]:
         return AscendQSAIndexerBackend
 
@@ -2290,7 +2296,7 @@ class AscendPCPQSACompressedKeyBackend(AscendPCPQSAIndexerBackend):
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
-        return [QSA_INDEXER_KERNEL_BLOCK_SIZE]
+        return AscendQSACompressedKeyBackend.get_supported_kernel_block_sizes(kv_cache_spec)
 
 
 class AscendPCPQSACompressedKeyCache(AscendQSACompressedKeyCache):

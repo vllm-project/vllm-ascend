@@ -3175,11 +3175,10 @@ def test_quantized_backend_binds_padded_core_pages(mxfp):
         raw = page.view(spec.dtype)
         upstream_attn_utils.bind_kv_cache_to_layers(dict.fromkeys(layers, raw), layers)
         assert layers["owner"].kv_cache is raw
-        state = SimpleNamespace(
-            vllm_config=SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=layers))
-        )
+        state = AscendModelState.__new__(AscendModelState)
+        state.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=layers))
         group = SimpleNamespace(kv_cache_specs=dict.fromkeys(layers, spec))
-        AscendModelState.initialize_kv_cache(state, SimpleNamespace(kv_cache_groups=[group]), None)
+        state.initialize_kv_cache(SimpleNamespace(kv_cache_groups=[group]), None)
         views = layers["owner"].kv_cache
         assert layers["reader"].kv_cache[3].data_ptr() == views[3].data_ptr()
         assert not hasattr(layers["reader"], "mxfp_v_scale")

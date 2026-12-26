@@ -1117,6 +1117,19 @@ def test_qsa_hisparse_can_negotiate_source_pages_with_large_indexer_pages(manage
     assert select_common_block_size(manager_block_size, backends[1:]) == qsa.QSA_INDEXER_KERNEL_BLOCK_SIZE
 
 
+@pytest.mark.parametrize("manager_block_size", [512, 1024])
+def test_qsa_pcp_negotiates_shared_pages_and_keeps_large_indexer_pages(manager_block_size):
+    from vllm.v1.worker.utils import select_common_block_size
+
+    from vllm_ascend.models.qwen4_exp import qsa
+
+    main = qsa.AscendQSABackend
+    indexer = qsa.AscendPCPQSACompressedKeyBackend
+    # Core checks for a common size before the hook restores the manager size.
+    assert select_common_block_size(manager_block_size, [main, indexer]) == qsa.GBSA_PAGE_SIZE
+    assert select_common_block_size(manager_block_size, [indexer]) == qsa.QSA_INDEXER_KERNEL_BLOCK_SIZE
+
+
 def test_qsa_hisparse_dense_mtp_draft_preserves_blnhc_layout():
     from vllm.v1.attention.backends.utils import get_supported_kv_cache_layouts
 
@@ -1310,6 +1323,39 @@ def test_compressed_key_cache_follows_aligned_runtime_block_size(
     layer_cfg = cache.get_kv_cache_config(aligned_runtime_config)
     assert layer_cfg.spec.block_size == 2560
     assert cache.get_attn_backend() is getattr(qsa, aligned_backend)
+
+
+@pytest.mark.parametrize(("pcp", "draft_tokens", "capacity"), [(False, 0, 4), (True, 3, 8)])
+def test_qsa_raw_ring_keeps_native_capacity_through_grouping_and_kernel_selection(pcp, draft_tokens, capacity):
+    from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+    from vllm.v1.worker.utils import customize_layer_config, select_common_block_size
+
+    from vllm_ascend.models.qwen4_exp import qsa
+
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        num_speculative_tokens=draft_tokens,
+    )
+    name = "model.layers.11.self_attn.indexer.raw_key_cache"
+    cls = qsa.AscendPCPQSARawKeyCache if pcp else qsa.AscendQSARawKeyCache
+    cache = cls(
+        head_size=128,
+        cache_rope_positions=True,
+        dtype=torch.bfloat16,
+        prefix=name,
+        cache_config=SimpleNamespace(block_size=256),
+        compress_ratio=4,
+        vllm_config=config,
+    )
+    backend = cache.get_attn_backend()
+    layer = customize_layer_config(backend, cache.get_kv_cache_config(config), name)
+    specs = _ungrouped_qwen_specs()
+    specs[name] = layer.spec
+    owners = _prepare_qsa_composite_groups(specs)
+    assert owners is not None and name in owners[2]
+    assert layer.manager_cls is CircularBufferManager
+    assert select_common_block_size(layer.spec.block_size, [backend], [layer.spec]) == capacity
 
 
 def _allocate_qsa_composite_cache(monkeypatch, groups, runtime_config, compressed_cache_cls):

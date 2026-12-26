@@ -145,6 +145,9 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig, block_tables: BlockTables) -> None:
         super().initialize_kv_cache(kv_cache_config, block_tables)
+        # TODO: Remove this override when upstream MambaHybridModelState calls
+        # super() and reaches AscendKVCacheBindingMixin on every init path.
+        self._bind_ascend_kv_caches(kv_cache_config)
 
     def _get_aligned_state_index_views(self, indices: torch.Tensor) -> tuple[torch.Tensor, ...]:
         # The gather refreshes values in fixed storage. Reuse only row views;
