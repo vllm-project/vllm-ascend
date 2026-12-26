@@ -600,6 +600,27 @@ at::Tensor npu_recurrent_gated_delta_rule_310_meta(
     return output;
 }
 
+std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_gdn_fused_recurrent_quant_meta(
+    const at::Tensor& query,
+    const at::Tensor& key,
+    const at::Tensor& value,
+    const at::Tensor& beta,
+    at::Tensor& state,
+    at::Tensor& state_scale,
+    const at::Tensor& actual_seq_lengths,
+    const at::Tensor& ssm_state_indices,
+    const c10::optional<at::Tensor>& g,
+    const c10::optional<at::Tensor>& gk,
+    const c10::optional<at::Tensor>& num_accepted_tokens,
+    double scale_value)
+{
+    // out mirrors the value shape/dtype; the pools are alias outputs (the
+    // kernel mutates them in place), so the meta registration returns the
+    // input tensors unchanged.
+    at::Tensor output = at::empty_symint(value.sym_sizes(), value.options());
+    return std::make_tuple(output, state, state_scale);
+}
+
 std::tuple<at::Tensor, at::Tensor, at::Tensor> moe_gating_top_k_hash_meta(
     const at::Tensor& x,
     int64_t k,
@@ -1798,6 +1819,8 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("chunk_gated_delta_rule_fwd_h_vllm", &vllm_ascend::meta::chunk_gated_delta_rule_fwd_h_vllm_meta);
     // chunk_fwd_o_vllm
     ops.impl("chunk_fwd_o_vllm", &vllm_ascend::meta::chunk_fwd_o_vllm_meta);
+    // npu_gdn_fused_recurrent_quant (in-place int8 pools are alias outputs)
+    ops.impl("npu_gdn_fused_recurrent_quant", &vllm_ascend::meta::npu_gdn_fused_recurrent_quant_meta);
     // hisparse_resolve_residency mutates caller-owned buffers and returns no
     // values, so the meta registration is a no-op.
     ops.impl("hisparse_resolve_residency", &vllm_ascend::meta::hisparse_resolve_residency_meta);

@@ -282,6 +282,10 @@ TITLES = {
         "zh": "Mooncake V2 与 SFA KV 卸载",
     },
     "user_guide/feature_guide/kvpp.md": {"en": "KVPP", "zh": "KVPP"},
+    "user_guide/feature_guide/gdn_state_quant.md": {
+        "en": "GDN State Pool Quantization",
+        "zh": "GDN 状态池量化",
+    },
     "user_guide/feature_guide/large_scale_ep.md": {"en": "Large Scale EP", "zh": "大规模 EP"},
     "user_guide/feature_guide/lmcache_deployment.md": {
         "en": "LMCache Deployment",

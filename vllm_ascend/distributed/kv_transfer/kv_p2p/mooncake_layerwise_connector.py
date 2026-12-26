@@ -343,6 +343,14 @@ class KVCacheSendingLayerThread(threading.Thread):
         local_block_ids = req_meta.local_block_ids[layer_group_idx]
 
         if isinstance(layer_kv_cache_spec, MambaSpec):
+            # Quantized GDN state pools add a scale state whose bytes these
+            # address-level transfers cannot carry; refuse rather than hand
+            # the peer int8 rows with a stale (all-zero) scale pool.
+            if len(layer_kv_cache_spec.dtypes) > 2:
+                raise ValueError(
+                    "Mooncake layerwise transfer does not support quantized GDN "
+                    "state pools (VLLM_ASCEND_GDN_STATE_QUANT)"
+                )
             # only support one block transfer for mamba
             if self.mamba_cache_mode == "align":
                 local_transfer_idx = len(local_block_ids) - self.num_speculative_tokens - 1

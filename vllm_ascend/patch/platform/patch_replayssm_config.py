@@ -6,6 +6,7 @@ from functools import wraps
 
 from pydantic.dataclasses import rebuild_dataclass
 from vllm.config import VllmConfig
+from vllm.logger import logger
 
 from vllm_ascend.models.glm5next.recoverssm_config import is_glm_recoverssm_model, validate_glm_recoverssm
 from vllm_ascend.models.kimi_k3.recoverssm_config import (
@@ -21,11 +22,25 @@ _original_validate = VllmConfig.validate_mamba_cached_kernel
 def validate_mamba_cached_kernel(config):
     if config.cache_config.use_replayssm:
         if is_gdn_model(config):
-            validate_qwen_gdn_recoverssm(config)
-            # Upstream's historical name selects the generic RecoverSSMState
-            # lifecycle as well as single-slot metadata, not a particular kernel.
-            config.cache_config.use_kda_recoverssm = True
-            return config
+            from vllm_ascend.ops.gdn_state_quant import gdn_state_quant_enabled
+
+            if gdn_state_quant_enabled():
+                # Quantized GDN pools neither carry the RecoverSSM replay state nor
+                # support the RecoverSSM commit path. Run plain speculative decode
+                # (per-draft state slots + copy-spec slot shifting) instead; the
+                # recurrent entries dequantize on load and requantize on store.
+                logger.warning_once(
+                    "VLLM_ASCEND_GDN_STATE_QUANT is enabled: disabling ReplaySSM/"
+                    "RecoverSSM for this run and using the plain speculative state "
+                    "layout."
+                )
+                config.cache_config.use_replayssm = False
+            else:
+                validate_qwen_gdn_recoverssm(config)
+                # Upstream's historical name selects the generic RecoverSSMState
+                # lifecycle as well as single-slot metadata, not a particular kernel.
+                config.cache_config.use_kda_recoverssm = True
+                return config
         if is_glm_recoverssm_model(config):
             validate_glm_recoverssm(config)
             config.cache_config.use_kda_recoverssm = True
