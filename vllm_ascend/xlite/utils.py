@@ -389,6 +389,21 @@ class XModel(AttributeSetterMixin, Model):
 class XModelConfig(AttributeSetterMixin, ModelConfig):
     """:mod:`xlite._C.ModelConfig` subclass with safe attribute setting for better backwards compatibility."""
 
+    @property
+    def index_kpool(self) -> int:
+        descriptor = getattr(ModelConfig, "index_kpool", None)
+        if descriptor is None:
+            return self.__dict__.get("_index_kpool_val", 1)
+        return descriptor.__get__(self, type(self))
+
+    @index_kpool.setter
+    def index_kpool(self, value: int) -> None:
+        descriptor = getattr(ModelConfig, "index_kpool", None)
+        if descriptor is None:
+            self.__dict__["_index_kpool_val"] = value
+        else:
+            descriptor.__set__(self, value)
+
 
 def as_str_tuple(items: Sequence[str] | str) -> tuple[str, ...]:
     """Normalize a string or a sequence of strings to a tuple of strings."""
