@@ -492,6 +492,7 @@
 #       teardown. The subclass reimplements `__init__`, so it must keep the
 #       upstream CPU group timeout (`--cpu-distributed-timeout-seconds`): a long
 #       weight load synchronizes on that Gloo group.
+#       Final release tolerates groups already unregistered by PyTorch.
 #    Related PR (if no, explain why):
 #       No, HCCL process-group reuse is Ascend-specific.
 #    Future Plan:
