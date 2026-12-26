@@ -26,6 +26,7 @@ shared by the backend and the model runner.
 """
 
 import math
+from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -48,6 +49,7 @@ from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,
     is_dcp_enabled,
     is_pcp_enabled,
+    maybe_save_kv_layer_to_connector,
     notify_kv_cache_written,
     wait_for_kv_layer_from_connector,
 )
@@ -682,7 +684,6 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         mask_mode: int,
         layout_q_descale: str,
         num_tokens: int,
-        output: torch.Tensor,
     ) -> torch.Tensor:
         key, key_scale, value, value_scale = kv_cache
         # The K/V caches are already the packet-packed PA_NZ 5-D strided
@@ -734,9 +735,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         # return_softmax_lse=False yields an empty LSE tensor in the
         # cann_ops flavor; tolerate both tuple and single-tensor returns.
         attn_output = result[0] if isinstance(result, tuple) else result
-        attn_output = attn_output.view(num_tokens, self.num_heads, self.head_size)
-        output[:num_tokens] = attn_output
-        return output
+        return attn_output.view(num_tokens, self.num_heads, self.head_size)
 
     def _forward_mxfp8_attention(
         self,
@@ -773,6 +772,18 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         if num_tokens <= 0:
             return output
 
+        output[:num_tokens] = self.compute_mxfp8_attention(quant_query, query_scale, kv_cache, attn_metadata)
+        return output
+
+    def compute_mxfp8_attention(
+        self,
+        quant_query: torch.Tensor,
+        query_scale: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, ...],
+        attn_metadata: AscendMetadata,
+    ) -> torch.Tensor:
+        """Return native TND storage for a validated, non-empty batch."""
+        num_tokens = quant_query.shape[0]
         qsl_gpu = attn_metadata.query_start_loc_gpu
         seq_lens_gpu = attn_metadata.seq_lens_gpu
         if qsl_gpu is None or seq_lens_gpu is None:
@@ -817,8 +828,22 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             mask_mode=mask_mode,
             layout_q_descale=layout_q_descale,
             num_tokens=num_tokens,
-            output=output,
         )
+
+    def run_packed_mxfp8_prefill(
+        self,
+        layer_name: str,
+        kv_cache: tuple[torch.Tensor, ...],
+        attn_metadata: AscendMetadata,
+        prepare: Callable[[], tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run a validated plan. Propagate failures to avoid writing the same KV slots twice."""
+        wait_for_kv_layer_from_connector(layer_name)
+        query, scales, gate = prepare()
+        notify_kv_cache_written()
+        attention = self.compute_mxfp8_attention(query, scales, kv_cache, attn_metadata)
+        maybe_save_kv_layer_to_connector(layer_name, list(kv_cache))
+        return attention, gate
 
     # KV cache writes happen in reshape_and_cache(), invoked from forward()
     # when key/value are present. This hook is only reached when attention is

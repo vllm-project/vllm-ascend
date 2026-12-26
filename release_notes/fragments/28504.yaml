@@ -1,0 +1,7 @@
+pr: 28504
+entries:
+  - category: performance
+    text: >-
+      Qwen3.5 eager prefill on Ascend 950 now fuses input preparation and
+      output gating around quantized flash attention for supported MXFP8 KV
+      cache layouts, reducing kernel launches and intermediate copies.
