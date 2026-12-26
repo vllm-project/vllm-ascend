@@ -36,6 +36,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.heartbeat import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
+    mtp_handoff_rows,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     ensure_zmq_recv,
@@ -396,6 +397,8 @@ class MooncakeSchedulerRecvingThread(threading.Thread):
 class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
     """Scheduler-side Mooncake pull connector implementation."""
 
+    _mtp_rows = 0
+
     def __init__(
         self,
         vllm_config: "VllmConfig",
@@ -409,6 +412,12 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         # Producer requests whose blocks must remain allocated until read.
         self._reqs_need_send: dict[str, float] = {}
         self._reqs_in_batch: set[str] = set()
+        self._mtp_prefill_tail_tokens: dict[str, int] = {}
+        self._mtp_rows = mtp_handoff_rows(vllm_config) if self.need_truncate else 0
+        if self._mtp_rows:
+            self._mtp_free = list(range(vllm_config.scheduler_config.max_num_seqs))
+            self._mtp_slots: dict[str, int | None] = {}
+            self._mtp_history: dict[str, tuple[int, int, list[int]]] = {}
         # D request -> (P scheduler host, port, P request id).
         self._reqs_recv_info: dict[str, tuple[str, int, str]] = {}
         # Successful validations expire and have a bounded endpoint count.
@@ -447,7 +456,21 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
 
     def on_new_request(self, request: "Request") -> None:
         """Track remote KV leases from scheduler admission until receive completion."""
+        params = request.kv_transfer_params
+        mtp_tail_token = None
+        if (
+            params is not None
+            and params.get("do_remote_decode")
+            and self.need_truncate
+            and not params.get("_p_side_truncated")
+            and request.prompt_token_ids is not None
+            and request.num_prompt_tokens > 1
+            and self.vllm_config.num_prefill_lookahead_tokens > 1
+        ):
+            mtp_tail_token = request.prompt_token_ids[-1]
         super().on_new_request(request)
+        if mtp_tail_token is not None:
+            self._mtp_prefill_tail_tokens[request.request_id] = mtp_tail_token
         params = request.kv_transfer_params
         if (
             self._heartbeat_thread is not None
@@ -495,6 +518,10 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         self._reqs_need_recv.clear()
         self._reqs_need_send.clear()
         self._reqs_in_batch.clear()
+        self._mtp_prefill_tail_tokens.clear()
+        if self._mtp_rows:
+            self._mtp_slots.clear()
+            self._mtp_history.clear()
         self._reqs_recv_info.clear()
         self._validated_producer_leases.clear()
 
@@ -584,9 +611,30 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         # Only trigger one transfer for a request.
         params["do_remote_prefill"] = False
 
+    def _reserve_mtp_slot(self, req_id: str) -> int | None:
+        # Never start exporting midway through a chunked request.
+        if req_id not in self._mtp_slots:
+            self._mtp_slots[req_id] = self._mtp_free.pop() if self._mtp_free else None
+            if self._mtp_slots[req_id] is None:
+                logger.warning_once("MTP transfer slots exhausted, falling back to local history")
+        return self._mtp_slots[req_id]
+
+    def _release_mtp_slot(self, req_id: str) -> None:
+        if self._mtp_rows:
+            slot = self._mtp_slots.pop(req_id, None)
+            self._mtp_history.pop(req_id, None)
+            if slot is not None:
+                self._mtp_free.append(slot)
+
     def build_connector_meta(self, scheduler_output: SchedulerOutput) -> KVConnectorMetadata:
         meta = MooncakeConnectorMetadata()
-
+        for req_id in scheduler_output.num_scheduled_tokens:
+            if req_id in self._mtp_prefill_tail_tokens:
+                meta.mtp_prefill_tail_tokens[req_id] = self._mtp_prefill_tail_tokens[req_id]
+                if self._mtp_rows and (slot := self._reserve_mtp_slot(req_id)) is not None:
+                    meta.mtp_send_slots[req_id] = slot
+            if self._mtp_rows and req_id in self._mtp_history and req_id not in self._reqs_recv_info:
+                meta.mtp_history[req_id] = self._mtp_history.pop(req_id)
         for (
             req_id,
             (req, block_ids, full_block_ids, num_external_tokens),
@@ -600,6 +648,25 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
                 num_external_tokens=num_external_tokens,
                 kv_transfer_params=req.kv_transfer_params,
             )
+            if not self._mtp_rows:
+                continue
+            remote_slot = req.kv_transfer_params.get("mtp_hidden_slot")
+            length = req.num_prompt_tokens - 1
+            count = min(length, self._mtp_rows)
+            transfer = meta.requests[req_id]
+            # Only replay rows inside the newly received suffix. Never
+            # overwrite a local prefix block shared with another request.
+            if (
+                type(remote_slot) is int
+                and req.prompt_token_ids
+                and req_id in self._reqs_recv_info
+                and 0 < count <= num_external_tokens <= length
+                and transfer.num_computed_tokens + num_external_tokens == length
+                and transfer.remote_num_prompt_tokens == length
+                and (slot := self._reserve_mtp_slot(req_id)) is not None
+            ):
+                transfer.mtp_slots = (slot, remote_slot, count)
+                self._mtp_history[req_id] = (slot, length, req.prompt_token_ids[-count:])
 
         self._reqs_need_recv.clear()
         meta.reqs_in_batch = self._reqs_in_batch
@@ -612,6 +679,7 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         block_ids: BlockIds,
     ) -> tuple[bool, dict[str, Any] | None]:
         """Release unstarted consumer transfers or expose completed producer blocks."""
+        self._mtp_prefill_tail_tokens.pop(request.request_id, None)
         params = request.kv_transfer_params
         if params is not None and params.get("do_virtual", False) and self.kv_transfer_config.is_kv_consumer:
             # Health probes never own remote KV blocks or a producer lease.
@@ -656,6 +724,11 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             or not params.get("do_remote_decode")
             or request.status != RequestStatus.FINISHED_LENGTH_CAPPED
         ):
+            if self._mtp_rows and request.request_id in self._reqs_recv_info:
+                # Cancelled during a READ. Only its completion can release the slot.
+                self._mtp_history.pop(request.request_id, None)
+            elif self._mtp_rows and request.request_id not in self._reqs_need_send:
+                self._release_mtp_slot(request.request_id)
             return False, None
 
         prompt_token_ids = request.prompt_token_ids or []
@@ -675,7 +748,14 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
                 raise RuntimeError("Mooncake scheduler metadata has not been initialized")
             self._sending_thread.add_delayed_request(request.request_id)
 
+        extra = {}
+        if self._mtp_rows:
+            if not delay_free_blocks:
+                self._release_mtp_slot(request.request_id)
+            elif (slot := self._mtp_slots.get(request.request_id)) is not None:
+                extra["mtp_hidden_slot"] = slot
         return delay_free_blocks, {
+            **extra,
             "do_remote_prefill": True,
             "do_remote_decode": False,
             "remote_block_ids": computed_block_ids,
@@ -702,6 +782,8 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
                 if self._recving_thread is None:
                     raise RuntimeError("Producer Mooncake scheduler received a receive-completion event")
                 self._recving_thread.add_request(*remote)
+                if self._mtp_rows and (req_id in connector_output.failed_recving or req_id not in self._mtp_history):
+                    self._release_mtp_slot(req_id)
                 if req_id in connector_output.failed_recving:
                     logger.error(
                         "Mooncake D receive failed after worker aggregation: request_id=%s, "
@@ -722,6 +804,7 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         if finished_sending:
             for req_id in finished_sending:
                 self._reqs_need_send.pop(req_id, None)
+                self._release_mtp_slot(req_id)
             if connector_output.finished_sending is None:
                 connector_output.finished_sending = finished_sending
             else:

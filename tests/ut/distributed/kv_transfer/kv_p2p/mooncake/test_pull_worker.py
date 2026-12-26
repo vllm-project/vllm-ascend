@@ -26,6 +26,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker, pul
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
     MooncakeTransferMetadataGroups,
+    MTPBuffer,
     ReqMeta,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import (
@@ -3890,3 +3891,56 @@ def test_pull_unequal_tp_p_tp4_to_d_tp2_packed_components() -> None:
                 p1_raw[p_blk * p_stride + p_off : p_blk * p_stride + p_off + p_len]
             )
     torch.testing.assert_close(d_raw, expected, atol=0, rtol=0)
+
+
+def test_mtp_hidden_shares_kv_read():
+    thread = make_thread(engine=MagicMock())
+    thread.local_metadata = replace(thread.local_metadata, mtp_buffer=MTPBuffer(10000, 2, 4, 16, "bf16"))
+    remote = make_pp_metadata()
+    ranks = remote.metadata_by_pcp_rank[0].metadata_by_tp_rank
+    ranks[0] = replace(ranks[0], mtp_buffer=MTPBuffer(20000, 3, 4, 16, "bf16"))
+
+    def append(**kwargs):
+        for key, val in zip(("src_list", "dst_list", "length_list"), (1000, 2000, 128)):
+            kwargs[key].append(np.array([val], dtype=np.uint64))
+
+    thread._append_spec_transfer_addresses = MagicMock(side_effect=append)
+    thread.engine.batch_transfer_sync_read.return_value = 0
+    entries = {0: {(0, 0): [("req", [1], [2])]}}
+    thread._execute_tp_transfer_bucket(0, 0, 0, 1, 1, 1, remote, entries, mtp_slots=[(1, 2, 2)])
+    thread.engine.batch_transfer_sync_read.assert_called_once_with(
+        "10.0.0.1:9000", [1000, 10096], [2000, 20160], [128, 32]
+    )
+    with pytest.raises(ValueError, match="Invalid MTP"):
+        thread._execute_tp_transfer_bucket(0, 0, 0, 1, 1, 1, remote, entries, mtp_slots=[(1, 3, 2)])
+    ranks[0] = replace(ranks[0], mtp_buffer=MTPBuffer(20000, 3, 4, 16, "fp16"))
+    with pytest.raises(ValueError, match="Incompatible MTP"):
+        thread._execute_tp_transfer_bucket(0, 0, 0, 1, 1, 1, remote, entries, mtp_slots=[(1, 2, 2)])
+    assert thread.engine.batch_transfer_sync_read.call_count == 1
+
+
+@pytest.mark.parametrize("p_size,d_size,d_rank", [(1, 1, 0), (2, 1, 0), (1, 2, 1), (2, 2, 0), (3, 2, 1)])
+def test_mtp_hidden_once_across_split_tp_buckets(p_size, d_size, d_rank):
+    thread = make_thread(engine=MagicMock())
+    thread.pp_rank, thread.pp_size = d_rank, d_size
+    thread.remote_tp_rank_groups = {"p": {i: {} for i in range(p_size)}}
+    thread.remote_layer_index_pairs = {"p": {i: [] for i in range(p_size)}}
+    thread.executor = MagicMock()
+    thread._build_transfer_block_buckets = MagicMock(
+        return_value=({(0, 0): {}, (0, 1): {}}, {(0, 0): {"req"}, (0, 1): {"req"}})
+    )
+    remote = SimpleNamespace(
+        pp_size=p_size,
+        metadata_by_pp_rank={i: make_pp_metadata() for i in range(p_size)},
+        pcp_size=1,
+        dcp_size=1,
+        tp_size=2,
+    )
+    req = make_req_meta()
+    req.mtp_slots = (1, 2, 3)
+    _, error = thread._submit_transfer_group("p", remote, {"req": req})
+    assert error is None
+    calls = thread.executor.submit.call_args_list
+    assert len(calls) == 2 * p_size
+    transfers = [(c.args[1], c.kwargs["mtp_slots"]) for c in calls if "mtp_slots" in c.kwargs]
+    assert transfers == ([(p_size - 1, [(1, 2, 3)])] if d_rank == d_size - 1 else [])

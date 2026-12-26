@@ -67,6 +67,7 @@ class AscendMultiModuleMTPSpeculator(MultiModuleMTPSpeculator):
             device=device,
         )
         self.update_stream = None
+        self.prefill_tail_tokens: dict[str, int] = {}
 
     def _fixup_draft_model_config(self) -> None:
         # Transformers validates Step3.5 layer_types against num_hidden_layers
@@ -160,6 +161,90 @@ class AscendMultiModuleMTPSpeculator(MultiModuleMTPSpeculator):
             torch_gather_wrapper(),
         ):
             return super().propose(input_batch, *args, **kwargs)
+
+    def export_mtp_hidden(
+        self, batch: InputBatch, hidden: torch.Tensor, buffer: torch.Tensor, slots: dict[str, int]
+    ) -> None:
+        # Each TP replica publishes the intersection of this target chunk and
+        # the trailing replay window, before sampling can complete the request.
+        rows = buffer.shape[1]
+        for i, req_id in enumerate(batch.req_ids):
+            if req_id not in slots:
+                continue
+            remaining = int(batch.prefill_len_np[i]) - int(batch.num_computed_tokens_np[i])
+            start = max(0, remaining - rows)
+            stop = min(remaining, int(batch.num_scheduled_tokens[i]))
+            if start < stop:
+                offset = int(batch.query_start_loc_np[i])
+                buffer[slots[req_id], rows - remaining + start : rows - remaining + stop].copy_(
+                    hidden[offset + start : offset + stop]
+                )
+
+    def restore_mtp_history(
+        self, batch: InputBatch, buffer: torch.Tensor, history: dict[str, tuple[int, int, list[int]]]
+    ) -> None:
+        # add_request has reset the state slot. Seed it once before propose;
+        # upstream still chooses the actual replay length from num_rejected.
+        if self.cached_draft_input_embeds is not None:
+            raise ValueError("MTP history handoff requires text-only inputs")
+        if buffer.shape[1:] != self.cached_target_hidden_states.shape[1:]:
+            raise ValueError("MTP history shape does not match the drafter")
+        for i, req_id in enumerate(batch.req_ids):
+            if req_id not in history:
+                continue
+            source, length, ids = history[req_id]
+            if (
+                batch.num_computed_tokens_np[i] != length
+                or batch.num_scheduled_tokens[i] != self.num_speculative_steps + 1
+            ):
+                continue
+            slot = int(batch.idx_mapping_np[i])
+            n = len(ids)
+            self.cached_target_hidden_states[slot, -n:].copy_(buffer[source, -n:])
+            self.cached_draft_input_ids[slot, -n:] = torch.tensor(ids, device=buffer.device)
+            self.num_cached_tokens[slot] = n
+
+    def _prepare_inputs(
+        self,
+        target_hidden_states: torch.Tensor,
+        input_batch: InputBatch,
+        num_tokens: int,
+        max_query_len: int,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        last_sampled: torch.Tensor,
+        next_prefill_tokens: torch.Tensor,
+        mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+    ) -> None:
+        mtp_last_sampled = last_sampled
+        if self.prefill_tail_tokens:
+            for batch_idx, req_id in enumerate(input_batch.req_ids):
+                token_id = self.prefill_tail_tokens.get(req_id)
+                if token_id is None:
+                    continue
+                computed = input_batch.num_computed_tokens_np[batch_idx]
+                prefill_len = input_batch.prefill_len_np[batch_idx]
+                if computed < prefill_len <= computed + input_batch.num_scheduled_tokens[batch_idx]:
+                    # Only the terminal P chunk needs an override. Intermediate
+                    # chunks use upstream's known prefill lookahead tokens.
+                    # Terminal prefill samples once, so upstream seeds MTP from
+                    # last_sampled and uses drafts for deeper lookahead steps.
+                    # Keep the target's sampled token and request state intact.
+                    if mtp_last_sampled is last_sampled:
+                        mtp_last_sampled = last_sampled.clone()
+                    mtp_last_sampled[input_batch.idx_mapping_np[batch_idx]] = token_id
+
+        super()._prepare_inputs(
+            target_hidden_states,
+            input_batch,
+            num_tokens,
+            max_query_len,
+            num_sampled,
+            num_rejected,
+            mtp_last_sampled,
+            next_prefill_tokens,
+            mm_inputs,
+        )
 
     def build_draft_attn_metadatas(
         self,
