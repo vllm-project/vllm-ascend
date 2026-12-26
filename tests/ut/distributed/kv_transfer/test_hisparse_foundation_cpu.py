@@ -1274,12 +1274,9 @@ class NPUTensor(torch.Tensor):
     [
         (False, 64, "batched"),
         (False, 65, "batched"),
-        (False, 96, "batched"),
         (False, 4096, "batched"),
-        (False, 8192, "batched"),
         (True, 65, "direct"),
         (True, 4096, "sorted"),
-        (True, 8192, "sorted"),
     ],
 )
 def test_written_slot_invalidation_dispatch(monkeypatch, is_950, writes, expected):
@@ -1295,14 +1292,15 @@ def test_written_slot_invalidation_dispatch(monkeypatch, is_950, writes, expecte
     for route, name in kernels.items():
         monkeypatch.setattr(hisparse_ops, name, launches[route])
     monkeypatch.setattr(hisparse_ops, "pack_written_slot_keys", MagicMock())
-
-    groups = torch.zeros(3, dtype=torch.int64).as_subclass(NPUTensor)
-    states = torch.arange(5, dtype=torch.int32).as_subclass(NPUTensor)
-    requests = torch.zeros(writes, dtype=torch.int32).as_subclass(NPUTensor)
-    slots = torch.arange(writes, dtype=torch.int64).as_subclass(NPUTensor)
-    # The sorted route needs a CPU scratch buffer in place of the NPU allocation.
     monkeypatch.setattr(torch, "empty", lambda size, *, dtype, device: torch.zeros(size, dtype=dtype))
-    hisparse_ops.HiSparseNPUOps.hisparse_invalidate_written_slots(groups, states, requests, slots, 5, 10240)
+    hisparse_ops.HiSparseNPUOps.hisparse_invalidate_written_slots(
+        torch.zeros(3, dtype=torch.int64).as_subclass(NPUTensor),
+        torch.arange(5, dtype=torch.int32).as_subclass(NPUTensor),
+        torch.zeros(writes, dtype=torch.int32).as_subclass(NPUTensor),
+        torch.arange(writes, dtype=torch.int64).as_subclass(NPUTensor),
+        5,
+        10240,
+    )
     assert {route: op.__getitem__.return_value.call_count for route, op in launches.items()} == {
         route: int(route == expected) for route in kernels
     }

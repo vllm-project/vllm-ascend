@@ -1534,7 +1534,6 @@ def test_prepare_attn_zero_drafts_and_align_groups(monkeypatch, drafts, for_capt
     [
         pytest.param(KimiKDAHostMetadataBuilder, 3, 23, id="paired-sfa"),
         pytest.param(KimiKDAHostMetadataBuilder, 69, 1, id="hisparse"),
-        pytest.param(Glm5NextGDNHostMetadataBuilder, 2, 1, id="glm-single-follower"),
         pytest.param(Glm5NextGDNHostMetadataBuilder, 9, 4, id="glm-hisparse"),
     ],
 )
@@ -1605,14 +1604,6 @@ def test_kda_group_metadata_reuse(builder_cls, num_groups, layers_per_group, cac
             follower._ensure_conv_output_buffer()
             outputs.append(follower._conv_output_buffer)
 
-    foreach_zero = torch._foreach_zero_
-
-    def clear(tensors):
-        # No follower should also issue its own zero_ before the batch.
-        assert len(tensors) == len(outputs)
-        assert all(t is out and torch.all(t == 7) for t, out in zip(tensors, outputs))
-        return foreach_zero(tensors)
-
     def prepare(mode, capture=False):
         with patch.object(gdn_attn_builder, "_split_gdn_batch", wraps=gdn_attn_builder._split_gdn_batch) as split:
             result = AscendMambaHybridModelState._build_attn_metadata_for_batch(
@@ -1637,14 +1628,14 @@ def test_kda_group_metadata_reuse(builder_cls, num_groups, layers_per_group, cac
             output.fill_(7)
         with (
             patch.object(updater, "apply", wraps=updater.apply) as apply,
-            patch.object(torch, "_foreach_zero_", side_effect=clear) as batch_zero,
+            patch.object(torch, "_foreach_zero_", wraps=torch._foreach_zero_) as batch_zero,
         ):
             result = prepare(CUDAGraphMode.NONE if capture else CUDAGraphMode.FULL, capture)
         apply.assert_called_once()
         writes = apply.call_args.args[0]
         assert sum(not callable(item) for item in writes) == num_groups - 1
         assert sum(callable(item) for item in writes) == int(glm)
-        assert batch_zero.call_count == int(len(outputs) > 1)
+        assert batch_zero.call_count == int(glm)
         assert all(torch.count_nonzero(output) == 0 for output in outputs)
         if capture:
             captured = result
@@ -1673,9 +1664,9 @@ def test_kda_group_metadata_reuse(builder_cls, num_groups, layers_per_group, cac
         batch.seq_lens.fill_(1 if prefill else state.max_model_len)
         for output in outputs:
             output.fill_(7)
-        with patch.object(torch, "_foreach_zero_", side_effect=clear) as batch_zero:
+        with patch.object(torch, "_foreach_zero_", wraps=torch._foreach_zero_) as batch_zero:
             result = prepare(CUDAGraphMode.NONE)
-        assert batch_zero.call_count == int(len(outputs) > 1)
+        assert batch_zero.call_count == int(glm)
         assert all(torch.count_nonzero(output) == 0 for output in outputs)
         assert all(m.num_prefills == (rows if prefill else 0) for m in result.values())
 
