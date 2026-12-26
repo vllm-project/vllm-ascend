@@ -53,6 +53,7 @@ def _make_wrapper(
     wrapper._seq_start_locs = torch.tensor([0])
     wrapper._seq_lengths = torch.tensor([1])
     wrapper._lora_indices_per_batch = torch.tensor([0])
+    wrapper._force_lora_bmm_expand_slice = False
     wrapper._token_lora_indices = torch.tensor([0, 1, 2, 3])
     wrapper._sampler_indices = torch.tensor([1, 0, 1, 0])
     wrapper.indices_len = [2, 2, 2, 2]
@@ -661,3 +662,321 @@ def test_lora_linear_raises_runtime_error_for_stale_wrapper_id() -> None:
     b = [torch.zeros(1, 1, 4, 2, dtype=torch.bfloat16)]
     with pytest.raises(RuntimeError, match=rf"wrapper id {wrapper_id} is no longer registered"):
         lora_ops.lora_linear(wrapper_id, y, x, a, b, 1.0, [4], None, None, True)
+
+
+def test_bmm_expand_slice_fallback():
+    """rank > slice width routes to the matmul fallback and stays correct."""
+    wrapper = _make_wrapper()
+    wrapper._force_lora_bmm_expand_slice = True
+
+    wrapper._token_lora_indices = torch.zeros(8, dtype=torch.int64)
+
+    T, R, SLICE, Y = 8, 32, 24, 64
+    torch.manual_seed(0)
+    x = torch.randn(T, R, dtype=torch.bfloat16)
+    w = torch.randn(2, 1, SLICE, R, dtype=torch.bfloat16)
+    y = torch.randn(T, Y, dtype=torch.bfloat16)
+    y_ref = y.clone()
+
+    wrapper._bmm_expand_slice(y, x, w, 16, SLICE, add_inputs=True)
+
+    delta = (x.to(torch.float32).unsqueeze(1) * w[0, 0].to(torch.float32)).sum(-1)
+    y_ref[:, 16 : 16 + SLICE] += delta.to(torch.bfloat16)
+    diff = (y[:, 16 : 16 + SLICE].float() - y_ref[:, 16 : 16 + SLICE].float()).abs().max()
+    assert diff < 0.5
+
+    # inactive tokens (index -1) must not be written
+    wrapper._token_lora_indices = torch.tensor([0, 0, 0, -1, 0, 0, 0, 0])
+    y2 = torch.zeros(T, Y, dtype=torch.bfloat16)
+    wrapper._bmm_expand_slice(y2, x, w, 16, SLICE, add_inputs=True)
+    assert (y2[3] == 0).all()
+
+    # the guard is static shape arithmetic: forced, then unforced
+    assert wrapper._requires_bmm_expand_slice(torch.empty(1, 32), 24) is True
+    wrapper._force_lora_bmm_expand_slice = False
+    assert wrapper._requires_bmm_expand_slice(torch.empty(1, 16), 24) is False
+    # rank == slice width is the boundary the fused kernel accepts (9B TP1)
+    assert wrapper._requires_bmm_expand_slice(torch.empty(1, 32), 32) is False
+    wrapper._force_lora_bmm_expand_slice = True
+    assert wrapper._requires_bmm_expand_slice(torch.empty(1, 16), 24) is True
+
+
+def test_bmm_expand_slice_empty_rows_is_noop():
+    wrapper = _make_wrapper()
+    wrapper._token_lora_indices = torch.zeros(0, dtype=torch.int64)
+    x = torch.empty(0, 32, dtype=torch.bfloat16)
+    w = torch.randn(2, 1, 24, 32, dtype=torch.bfloat16)
+    y = torch.randn(0, 64, dtype=torch.bfloat16)
+    wrapper._bmm_expand_slice(y, x, w, 16, 24, add_inputs=True)
+    assert y.shape == (0, 64)
+
+
+def test_bmm_expand_slice_multi_adapter_selects_per_token_weights():
+    wrapper = _make_wrapper()
+    T, R, SLICE, Y = 8, 32, 24, 64
+    wrapper._token_lora_indices = torch.tensor([0, 1, 0, 1, -1, 1, 0, 1])
+    torch.manual_seed(1)
+    x = torch.randn(T, R, dtype=torch.bfloat16)
+    w = torch.randn(2, 1, SLICE, R, dtype=torch.bfloat16)
+    y = torch.zeros(T, Y, dtype=torch.bfloat16)
+
+    wrapper._bmm_expand_slice(y, x, w, 16, SLICE, add_inputs=True)
+
+    xf = x.to(torch.float32)
+    for row, idx in enumerate(wrapper._token_lora_indices.tolist()):
+        if idx < 0:
+            assert (y[row] == 0).all()
+            continue
+        delta = xf[row] @ w[idx, 0].to(torch.float32).t()
+        torch.testing.assert_close(y[row, 16 : 16 + SLICE], delta.to(torch.bfloat16), rtol=2e-2, atol=2e-2)
+        assert (y[row, :16] == 0).all() and (y[row, 16 + SLICE :] == 0).all()
+
+
+def test_bmm_expand_slice_rejects_inconsistent_shapes():
+    from vllm_ascend.lora.punica_npu import _lora_bmm_expand_slice_op
+
+    x = torch.randn(4, 32, dtype=torch.bfloat16)
+    w = torch.randn(2, 1, 24, 32, dtype=torch.bfloat16)
+    y = torch.zeros(4, 64, dtype=torch.bfloat16)
+    indices = torch.zeros(4, dtype=torch.int64)
+
+    with pytest.raises(AssertionError, match="indices has 3 rows"):
+        _lora_bmm_expand_slice_op(y, x, w, indices[:3], 16, 24, True)
+
+    with pytest.raises(AssertionError, match="does not match weight rank"):
+        _lora_bmm_expand_slice_op(y, torch.randn(4, 16, dtype=torch.bfloat16), w, indices, 16, 24, True)
+
+    with pytest.raises(AssertionError, match="single-layer weight view"):
+        _lora_bmm_expand_slice_op(y, x, torch.randn(2, 3, 24, 32, dtype=torch.bfloat16), indices, 16, 24, True)
+
+    with pytest.raises(AssertionError, match="y has 2 rows"):
+        _lora_bmm_expand_slice_op(torch.zeros(2, 64, dtype=torch.bfloat16), x, w, indices, 16, 24, True)
+
+
+def test_lora_linear_multi_lora_bad_shape_routes_to_kernel_guarded_fallback() -> None:
+    # max_loras > 1: no single-adapter mask exists, but rank > slice width
+    # must still avoid the fused expand kernels (they TORCH_CHECK and crash).
+    wrapper = _make_wrapper()
+    wrapper._single_lora_slot = False
+    wrapper._single_lora_mask = None
+    wrapper._force_lora_bmm_expand_slice = False
+    wrapper._lora_linear_kernel = Mock()
+    wrapper._lora_linear_matmul = Mock()
+    wrapper._wrapper_id = next(lora_ops._LORA_WRAPPER_IDS)
+    lora_ops._LORA_WRAPPERS[wrapper._wrapper_id] = wrapper
+
+    y = torch.zeros(2, 32, dtype=torch.bfloat16)
+    x = torch.ones(2, 8, dtype=torch.bfloat16)
+    a = [torch.zeros(2, 1, 32, 8, dtype=torch.bfloat16) for _ in range(2)]
+    b = [torch.zeros(2, 1, 16, 32, dtype=torch.bfloat16) for _ in range(2)]
+
+    lora_ops.lora_linear(wrapper._wrapper_id, y, x, a, b, 1.0, [16, 16], None, None, True)
+
+    wrapper._lora_linear_kernel.assert_called_once()
+    wrapper._lora_linear_matmul.assert_not_called()
+
+    # the kernel path then dispatches per slice through the guarded fallback:
+    # x here is the shrink buffer [tokens, rank=32], wider than the 16 slice
+    wrapper._token_lora_indices = torch.zeros(2, dtype=torch.int64)
+    wrapper._bmm_expand_slice = Mock()
+    shrink = torch.zeros(2, 32, dtype=torch.bfloat16)
+    wrapper._apply_expand(y, shrink, b[0], 0, 16, True)
+    wrapper._bmm_expand_slice.assert_called_once()
+    wrapper.bgmv_expand_slice.assert_not_called()
+    wrapper.sgmv_expand_slice.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Contract matrix: the matmul fallback must match the fused expand kernels for
+# every combination of adapter indices (incl. -1), add_inputs, and destination
+# initial values. The fused kernels `continue` on a negative index before any
+# destination write (csrc/kernels/bgmv_expand.cpp, csrc/kernels/sgmv_expand.cpp),
+# so inactive rows must stay bit-identical even on the overwrite path. A
+# regression here once cleared pre-existing outputs via masked_fill_ + copy_.
+# ---------------------------------------------------------------------------
+
+_INDEX_PATTERNS = {
+    "all_active": [0, 1, 0, 1, 1, 0],
+    "mixed": [0, -1, 1, -1, 0, 1],
+    "all_inactive": [-1, -1, -1, -1, -1, -1],
+    "single_active": [-1, -1, 1, -1, -1, -1],
+}
+
+
+def _expand_slice_fp32_reference(y, x, w, indices, y_offset, slice_size, add_inputs):
+    """Per-row reference: only active rows are written, in fp32, cast once."""
+    ref = y.clone()
+    for row, idx in enumerate(indices.tolist()):
+        if idx < 0:
+            continue
+        delta = x[row].to(torch.float32) @ w[idx, 0].to(torch.float32).t()
+        target = ref[row, y_offset : y_offset + slice_size]
+        if add_inputs:
+            target += delta.to(y.dtype)
+        else:
+            target.copy_(delta.to(y.dtype))
+    return ref
+
+
+@pytest.mark.parametrize("pattern", list(_INDEX_PATTERNS))
+@pytest.mark.parametrize("add_inputs", [True, False])
+@pytest.mark.parametrize("y_init", ["zeros", "random"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("shape_case", ["rank_gt_slice", "rank_eq_slice"])
+def test_bmm_expand_slice_semantics_matrix(pattern, add_inputs, y_init, dtype, shape_case):
+    from vllm_ascend.lora.punica_npu import _lora_bmm_expand_slice_op
+
+    indices_list = _INDEX_PATTERNS[pattern]
+    rows = len(indices_list)
+    rank = 32
+    slice_size = 24 if shape_case == "rank_gt_slice" else 32
+    y_offset, y_width = 16, 64
+    torch.manual_seed(7)
+    x = torch.randn(rows, rank, dtype=dtype)
+    w = torch.randn(2, 1, slice_size, rank, dtype=dtype)
+    y = torch.zeros(rows, y_width, dtype=dtype) if y_init == "zeros" else torch.randn(rows, y_width, dtype=dtype)
+    y_before = y.clone()
+    indices = torch.tensor(indices_list, dtype=torch.int64)
+
+    _lora_bmm_expand_slice_op(y, x, w, indices, y_offset, slice_size, add_inputs)
+
+    inactive = indices < 0
+    active = ~inactive
+    # Inactive rows and everything outside the slice: bit-identical, always.
+    assert torch.equal(y[inactive], y_before[inactive])
+    outside = torch.ones(y_width, dtype=torch.bool)
+    outside[y_offset : y_offset + slice_size] = False
+    assert torch.equal(y[:, outside], y_before[:, outside])
+    # Active rows: match the fp32 per-row reference within one rounding step.
+    if active.any():
+        ref = _expand_slice_fp32_reference(y_before, x, w, indices, y_offset, slice_size, add_inputs)
+        got = y[active][:, y_offset : y_offset + slice_size]
+        expected = ref[active][:, y_offset : y_offset + slice_size]
+        if dtype == torch.float32:
+            torch.testing.assert_close(got, expected, rtol=1e-4, atol=1e-4)
+        else:
+            torch.testing.assert_close(got, expected, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("add_inputs", [True, False])
+@pytest.mark.parametrize("edge", ["zero_rows", "zero_slice"])
+def test_bmm_expand_slice_degenerate_edges(add_inputs, edge):
+    from vllm_ascend.lora.punica_npu import _lora_bmm_expand_slice_op
+
+    rows = 0 if edge == "zero_rows" else 4
+    slice_size = 0 if edge == "zero_slice" else 24
+    torch.manual_seed(3)
+    x = torch.randn(rows, 32, dtype=torch.bfloat16)
+    w = torch.randn(2, 1, max(slice_size, 1), 32, dtype=torch.bfloat16)
+    y = torch.randn(rows, 64, dtype=torch.bfloat16)
+    y_before = y.clone()
+    indices = torch.full((rows,), -1, dtype=torch.int64)
+
+    _lora_bmm_expand_slice_op(y, x, w, indices, 16, slice_size, add_inputs)
+
+    assert torch.equal(y, y_before)
+
+
+@pytest.mark.parametrize("pattern", ["all_active", "mixed", "all_inactive"])
+@pytest.mark.parametrize("y_init", ["zeros", "random"])
+def test_bmm_expand_slice_matches_fused_kernel_on_npu(pattern, y_init):
+    """Direct comparison against the fused bgmv_expand on kernel-accepted
+    shapes (rank <= slice width). The binding ignores add_inputs and always
+    accumulates, so this pins the add_inputs=True semantics on real silicon.
+    CPU-only environments skip; run on an idle NPU card."""
+    if not (hasattr(torch, "npu") and torch.npu.is_available()):
+        pytest.skip("NPU not available")
+    try:
+        import vllm_ascend.vllm_ascend_C  # noqa: F401
+
+        torch.ops._C_ascend.bgmv_expand  # noqa: B018
+    except (ImportError, AttributeError):
+        pytest.skip("vllm_ascend C++ ops not registered")
+    from vllm_ascend.lora.punica_npu import _lora_bmm_expand_slice_op
+
+    indices_list = _INDEX_PATTERNS[pattern]
+    rows = len(indices_list)
+    rank = slice_size = 32
+    y_offset, y_width = 16, 64
+    torch.manual_seed(11)
+    # The fused kernel reads x as fp32 (X_T=float in csrc/kernels/bgmv_expand.cpp);
+    # the shrink buffer is fp32 in production, so feed fp32 x here.
+    x = torch.randn(rows, rank, dtype=torch.float32, device="npu")
+    w = torch.randn(2, 1, slice_size, rank, dtype=torch.bfloat16, device="npu")
+    if y_init == "zeros":
+        y = torch.zeros(rows, y_width, dtype=torch.bfloat16, device="npu")
+    else:
+        y = torch.randn(rows, y_width, dtype=torch.bfloat16, device="npu")
+    indices = torch.tensor(indices_list, dtype=torch.int64, device="npu")
+
+    y_kernel = y.clone()
+    torch.ops._C_ascend.bgmv_expand(x, w, indices, y_kernel, y_offset, slice_size)
+    y_fallback = y.clone()
+    _lora_bmm_expand_slice_op(y_fallback, x, w, indices, y_offset, slice_size, True)
+
+    inactive = (indices < 0).cpu()
+    y_cpu = y.cpu()
+    assert torch.equal(y_kernel.cpu()[inactive], y_cpu[inactive])
+    assert torch.equal(y_fallback.cpu()[inactive], y_cpu[inactive])
+    torch.testing.assert_close(y_fallback.cpu(), y_kernel.cpu(), rtol=2e-2, atol=2e-2)
+
+
+# ---------------------------------------------------------------------------
+# Dispatch routing: the semantics matrix above calls the fallback op directly,
+# so these tests pin the wrapper-level guard that routes rank > slice width to
+# it. Without them a broken guard (e.g. an inverted comparison) would leave the
+# matrix green while production crashes on the fused kernel's TORCH_CHECK.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("is_prefill", [False, True])
+@pytest.mark.parametrize("add_inputs", [True, False])
+def test_expand_slice_dispatch_routes_rank_gt_slice_to_fallback(is_prefill, add_inputs):
+    from vllm_ascend.lora import punica_npu
+
+    wrapper = _make_wrapper(is_prefill=is_prefill)
+    wrapper._token_lora_indices = torch.tensor([0, -1, 1, 0])
+    torch.manual_seed(3)
+    x = torch.randn(4, 32, dtype=torch.bfloat16)
+    w = torch.randn(2, 1, 24, 32, dtype=torch.bfloat16)
+    y = torch.randn(4, 64, dtype=torch.bfloat16)
+    y_before = y.clone()
+
+    with patch.object(punica_npu, "_lora_bmm_expand_slice_op", wraps=punica_npu._lora_bmm_expand_slice_op) as op:
+        wrapper._apply_expand(y, x, w, 16, 24, add_inputs)
+
+    op.assert_called_once()
+    wrapper.bgmv_expand_slice.assert_not_called()
+    wrapper.sgmv_expand_slice.assert_not_called()
+    # the real op ran: the inactive row is bit-identical on both write modes
+    assert torch.equal(y[1], y_before[1])
+
+
+@pytest.mark.parametrize(("rank", "slice_size"), [(32, 32), (16, 24)])
+def test_expand_slice_dispatch_keeps_fused_path_at_rank_le_slice(rank, slice_size):
+    wrapper = _make_wrapper()
+    x = torch.randn(4, rank, dtype=torch.bfloat16)
+    w = torch.randn(2, 1, slice_size, rank, dtype=torch.bfloat16)
+    y = torch.zeros(4, 64, dtype=torch.bfloat16)
+
+    with patch("vllm_ascend.lora.punica_npu._lora_bmm_expand_slice_op") as op:
+        wrapper._apply_expand(y, x, w, 16, slice_size, True)
+
+    op.assert_not_called()
+    wrapper.bgmv_expand_slice.assert_called_once()
+
+
+def test_expand_slice_dispatch_no_lora_prefill_short_circuits():
+    wrapper = _make_wrapper(is_prefill=True, no_lora=True)
+    torch.manual_seed(4)
+    x = torch.randn(4, 32, dtype=torch.bfloat16)
+    w = torch.randn(2, 1, 24, 32, dtype=torch.bfloat16)
+    y = torch.randn(4, 64, dtype=torch.bfloat16)
+    y_before = y.clone()
+
+    with patch("vllm_ascend.lora.punica_npu._lora_bmm_expand_slice_op") as op:
+        wrapper._apply_expand(y, x, w, 16, 24, False)
+
+    op.assert_not_called()
+    wrapper.sgmv_expand_slice.assert_not_called()
+    assert torch.equal(y, y_before)
