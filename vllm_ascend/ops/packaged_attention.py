@@ -18,6 +18,14 @@ from importlib import import_module
 
 import torch
 
+_CANN_MQSMLA_PACKED_QUANT_MODE = 4
+_DSV41_ROPE_HEAD_DIM = 64
+_CANN_MQSMLA_REQUIREMENT = (
+    "DeepSeek V4.1 packed mixed FP8/FP4 sparse MLA on Ascend A5 requires a CANN weekly "
+    "with the cann_ops_transformer mixed_quant_sparse_flash_mla quant_mode=4 route and "
+    "its metadata operator; please upgrade CANN."
+)
+
 
 @cache
 def _get_dsl_ops(name: str):
@@ -31,15 +39,21 @@ def _get_dsl_ops(name: str):
 @cache
 def _get_cann_mqsmla_op():
     """Load the CANN mixed FP8/FP4 dispatcher (its quant_mode=4 route)."""
-    import_module("cann_ops_transformer")
-    return torch.ops.cann_ops_transformer.mixed_quant_sparse_flash_mla.default
+    try:
+        import_module("cann_ops_transformer")
+        return torch.ops.cann_ops_transformer.mixed_quant_sparse_flash_mla.default
+    except (ImportError, AttributeError, RuntimeError) as exc:
+        raise RuntimeError(_CANN_MQSMLA_REQUIREMENT) from exc
 
 
 @cache
 def _get_cann_mqsmla_metadata_op():
     """Load the CANN metadata operator for the packaged task table."""
-    import_module("cann_ops_transformer")
-    return torch.ops.cann_ops_transformer.mixed_quant_sparse_flash_mla_metadata.default
+    try:
+        import_module("cann_ops_transformer")
+        return torch.ops.cann_ops_transformer.mixed_quant_sparse_flash_mla_metadata.default
+    except (ImportError, AttributeError, RuntimeError) as exc:
+        raise RuntimeError(_CANN_MQSMLA_REQUIREMENT) from exc
 
 
 @cache
@@ -614,29 +628,36 @@ def _mixed_quant_sparse_flash_mla_impl(
 ):
     """Run the mixed FP8/FP4 kernel through the CANN quant_mode=4 DSL route."""
     cann_attention = _get_cann_mqsmla_op()
-    return cann_attention(
-        q,
-        4,
-        ori_kv=ori_kv,
-        cmp_kv=cmp_kv,
-        ori_sparse_indices=ori_sparse_indices,
-        cmp_sparse_indices=cmp_sparse_indices,
-        ori_block_table=ori_block_table,
-        cmp_block_table=cmp_block_table,
-        cu_seqlens_q=cu_seqlens_q,
-        seqused_q=seqused_q,
-        seqused_ori_kv=seqused_ori_kv,
-        seqused_cmp_kv=seqused_cmp_kv,
-        ori_topk_length=ori_topk_length,
-        cmp_topk_length=cmp_topk_length,
-        sinks=sinks,
-        metadata=metadata,
-        rope_head_dim=64,
-        softmax_scale=softmax_scale,
-        layout_q=layout_q,
-        layout_kv=layout_kv,
-        return_softmax_lse=return_softmax_lse,
-    )
+    dispatcher_quant_mode = _CANN_MQSMLA_PACKED_QUANT_MODE if quant_mode == 1 else quant_mode
+    try:
+        return cann_attention(
+            q,
+            dispatcher_quant_mode,
+            ori_kv=ori_kv,
+            cmp_kv=cmp_kv,
+            ori_sparse_indices=ori_sparse_indices,
+            cmp_sparse_indices=cmp_sparse_indices,
+            ori_block_table=ori_block_table,
+            cmp_block_table=cmp_block_table,
+            cu_seqlens_q=cu_seqlens_q,
+            seqused_q=seqused_q,
+            seqused_ori_kv=seqused_ori_kv,
+            seqused_cmp_kv=seqused_cmp_kv,
+            ori_topk_length=ori_topk_length,
+            cmp_topk_length=cmp_topk_length,
+            sinks=sinks,
+            metadata=metadata,
+            rope_head_dim=_DSV41_ROPE_HEAD_DIM,
+            softmax_scale=softmax_scale,
+            layout_q=layout_q,
+            layout_kv=layout_kv,
+            return_softmax_lse=return_softmax_lse,
+        )
+    except RuntimeError as exc:
+        message = str(exc)
+        if "quant_mode" in message or "544" in message or "608" in message:
+            raise RuntimeError(_CANN_MQSMLA_REQUIREMENT) from exc
+        raise
 
 
 torch.library.impl("vllm_ascend::mixed_quant_sparse_flash_mla", "PrivateUse1", _mixed_quant_sparse_flash_mla_impl)
