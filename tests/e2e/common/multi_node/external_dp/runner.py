@@ -9,8 +9,6 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-import pytest
-
 from tests.e2e.common.multi_node.external_dp.external_dp_config import (
     ExternalDPConfig,
     ExternalDPConfigLoader,
@@ -331,8 +329,7 @@ def _run_benchmarks_with_acceptance_window_ext(
         raise errors[0]
 
 
-@pytest.mark.asyncio
-async def test_external_dp() -> None:
+async def run_external_dp() -> None:
     config = ExternalDPConfigLoader.from_yaml()
     _install_special_dependencies(config)
     ranks = RankResolver(config).resolve()

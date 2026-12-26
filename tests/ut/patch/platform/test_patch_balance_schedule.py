@@ -945,13 +945,12 @@ def test_balance_engine_core_hooks(monkeypatch):
     from vllm_ascend.patch.platform import patch_engine_core as pe
 
     orig = pe._engine_core_mod.DPEngineCoreProc
-    ascend_config = SimpleNamespace(scheduler_config=SimpleNamespace())
     try:
         with (
             patch.object(pe, "_OriginalRunEngineCore", return_value="ok") as mock_orig,
             patch.object(pe, "_balance_scheduling_enabled", return_value=True),
             patch.object(pe, "_get_dyntra_lb_config", return_value=SimpleNamespace(enabled=False)),
-            patch.object(pe, "init_ascend_config", return_value=ascend_config),
+            patch.object(pe, "init_ascend_config"),
         ):
             assert pe._run_engine_core_patch_func(vllm_config=object(), dp_rank=1) == "ok"
             assert pe._engine_core_mod.DPEngineCoreProc is BalanceDPEngineCoreProc
@@ -962,7 +961,7 @@ def test_balance_engine_core_hooks(monkeypatch):
             patch.object(pe, "_OriginalRunEngineCore", return_value="off"),
             patch.object(pe, "_balance_scheduling_enabled", return_value=False),
             patch.object(pe, "_get_dyntra_lb_config", return_value=SimpleNamespace(enabled=False)),
-            patch.object(pe, "init_ascend_config", return_value=ascend_config),
+            patch.object(pe, "init_ascend_config"),
         ):
             assert pe._run_engine_core_patch_func() == "off"
             assert pe._engine_core_mod.DPEngineCoreProc is orig

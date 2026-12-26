@@ -117,6 +117,8 @@ def cpu_streams(monkeypatch):
 @pytest.mark.parametrize("rank", [0, 1])
 def test_projection_uses_manager_views_excludes_scratch_and_uses_an_isolated_borrowed_registry(rank):
     manager, caches = make_manager(rank=rank)
+    # The host adapter only needs the group's logical block size and layer names.
+    manager.kv_cache_config.kv_cache_groups[1] = SimpleNamespace(layer_names=[MAIN], block_size=128)
     if rank:
         # MRV2's non-owner tuple has placeholders; the manager restores its views.
         caches[MAIN] = (*caches[MAIN][:2], torch.empty(0), torch.empty(0), *caches[MAIN][4:])
@@ -527,6 +529,8 @@ def test_real_bucket_direct_hbm_and_host_landing_share_completion(tokens, pipeli
     thread = MooncakeSFAPullRecvingThread.__new__(MooncakeSFAPullRecvingThread)
     thread.staging_reader, thread.engine, thread._sfa_host_kv = reader, engine, host
     thread._transfer_targets = [host.registry.create_transfer_targets([list(host.transfer_caches[MAIN])])[0]]
+    thread.kv_cache_config = manager.kv_cache_config
+    thread.group_indices = [1]
     thread.kv_cache_specs = [manager.kv_cache_config.kv_cache_groups[1].kv_cache_spec]
     thread.layer_names = [MAIN]
     thread.kv_caches_base_addr = [[t.data_ptr() for t in host.transfer_caches[MAIN]]]
