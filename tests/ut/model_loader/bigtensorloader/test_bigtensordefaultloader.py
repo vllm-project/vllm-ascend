@@ -12,9 +12,27 @@ from vllm_ascend.model_loader.bigtensorloader.bigtensordefaultloader import (
     BigTensorDefaultLoader,
     _copy_load_config,
 )
+from vllm_ascend.model_loader.bigtensorloader.bigtensorloader import BigTensorLoader
 
 
 class TestBigTensorDefaultLoader(unittest.TestCase):
+    def test_fast_restore_separates_parent_options(self):
+        extra = {"fast_restore": True, "checkpoint_path": "/snapshot", "num_threads": 8}
+        config = LoadConfig(load_format="bigtensorloader", model_loader_extra_config=extra.copy())
+        loader = BigTensorLoader(config)
+
+        self.assertTrue(loader._config.fast_restore)
+        self.assertEqual(loader._config.checkpoint_path, "/snapshot")
+        self.assertEqual(loader.load_config.model_loader_extra_config, {"num_threads": 8})
+        self.assertEqual(config.model_loader_extra_config, extra)
+        with patch.object(DefaultModelLoader, "_prepare_weights", return_value="ok"):
+            self.assertEqual(loader._prepare_weights(), "ok")
+
+    def test_unknown_options_still_rejected(self):
+        config = LoadConfig(load_format="bigtensorloader", model_loader_extra_config={"fast_restre": True})
+        with self.assertRaisesRegex(ValueError, "fast_restre"):
+            BigTensorLoader(config)
+
     def test_prepare_weights_masquerades_without_mutating_shared_config(self):
         config = LoadConfig(load_format="bigtensorloader")
         loader = BigTensorDefaultLoader(config)
