@@ -28,6 +28,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm_ascend.core.kv_cache_compat import (
     KVCacheGroupSpec,
     UniformTypeKVCacheSpecs,
+    ascend_kv_cache_config,
 )
 from vllm_ascend.core.kv_cache_compat import (
     create_legacy_cache_groups as create_kv_cache_group_specs,
@@ -524,7 +525,7 @@ def get_glm5_next_kv_cache_config(
     offset += layout.small_slot_count * small_slot_bytes
 
     assert offset == backing_size
-    return KVCacheConfig(
+    return ascend_kv_cache_config(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,
         kv_cache_groups=groups,

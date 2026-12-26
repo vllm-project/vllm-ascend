@@ -25,6 +25,7 @@ from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     KVCacheGroupSpec,
     UniformTypeKVCacheSpecs,
+    ascend_kv_cache_config,
 )
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
@@ -405,7 +406,7 @@ def place_deepseek_v41_cache(vllm_config: VllmConfig, groups, num_blocks: int) -
             if is_mla:
                 component_offset += spec.unpadded_page_size_bytes
         slot_offset += num_blocks * page_size
-    return KVCacheConfig(
+    return ascend_kv_cache_config(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,
         kv_cache_groups=groups,
