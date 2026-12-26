@@ -302,7 +302,11 @@ def test_apply_chat_template_rejects_invalid_inputs(tok_cls, template, kwargs, m
 
 @pytest.mark.parametrize(
     ("tool_ids", "expected"),
-    [(["b", "a"], ["img-a", "img-b"]), (["unknown", "a"], ["img-unknown", "img-a"])],
+    [
+        (["b", "a"], ["img-a", "img-b"]),
+        (["unknown", "a"], ["img-unknown", "img-a"]),
+        (["b", "a", "unknown"], ["img-b", "img-a", "img-unknown"]),
+    ],
 )
 def test_tool_result_reordering(tool_ids: list[str], expected: list[str]) -> None:
     messages = [
@@ -317,6 +321,29 @@ def test_tool_result_reordering(tool_ids: list[str], expected: list[str]) -> Non
         *[{"role": "tool", "tool_call_id": tid, "content": f"img-{tid}"} for tid in tool_ids],
     ]
     assert [m["content"] for m in _reorder_tool_results(messages)[1:]] == expected
+
+
+def test_tool_result_reordering_preserves_separate_runs() -> None:
+    assistant = {"role": "assistant", "tool_calls": [{"id": "a"}, {"id": "b"}]}
+    first = {"role": "tool", "tool_call_id": "a"}
+    second = {"role": "tool", "tool_call_id": "b"}
+    messages = [assistant, second, {"role": "user", "content": "next"}, first]
+    result = _reorder_tool_results(messages)
+    assert result == messages
+    assert result is not messages
+
+    # A later parallel call must still be reordered after isolated results.
+    assert _reorder_tool_results([*messages, assistant, second, first]) == [*messages, assistant, first, second]
+
+
+def test_tool_result_reordering_resets_index_on_assistant_turn() -> None:
+    assistant = {"role": "assistant", "tool_calls": [{"id": "a"}, {"id": "b"}]}
+    first = {"role": "tool", "tool_call_id": "a"}
+    second = {"role": "tool", "tool_call_id": "b"}
+    next_turn = {"role": "assistant", "content": "done"}
+    messages = [assistant, second, first, next_turn, second, first]
+    assert _reorder_tool_results(messages) == [assistant, first, second, next_turn, second, first]
+    assert messages[1] is second
 
 
 def test_sync_and_async_render_keep_native_tool_parts_and_coerce_bad_args() -> None:
