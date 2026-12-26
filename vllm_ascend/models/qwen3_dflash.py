@@ -11,7 +11,12 @@ from vllm_ascend.utils import get_rotation_path
 
 class AscendDFlashQwen3ForCausalLM(DFlashQwen3ForCausalLM):
     def post_process(self, vllm_config: VllmConfig) -> None:
-        """Align the auxiliary projection and rebuild any shared vocabulary layers."""
+        """Pass resolved masks to attention and align the auxiliary projection for QuaRot."""
+        for layer in getattr(self.model, "layers", ()):
+            attn = layer.self_attn
+            if hasattr(attn.attn.impl, "layer_causal"):
+                attn.attn.impl.layer_causal = attn.causal
+
         if get_rotation_path(vllm_config) is None:
             return
 

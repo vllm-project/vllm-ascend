@@ -185,14 +185,20 @@ def test_draft_loading_preserves_target_megamoe(monkeypatch, megamoe_target, met
     assert_target_active()
 
 
-def test_dflash_rejects_quantized_fc_only_with_quarot(monkeypatch):
+def test_dflash_post_process_preserves_masks_and_checks_fc_only_with_quarot(monkeypatch):
     cls = qwen3_dflash.AscendDFlashQwen3ForCausalLM
     draft = cls.__new__(cls)
     nn.Module.__init__(draft)
     draft.model = nn.Module()
+    draft.model.layers = [Mock(), Mock()]
+    for layer, causal in zip(draft.model.layers, (True, False)):
+        layer.self_attn.causal = causal
     monkeypatch.setattr(qwen3_dflash, "get_rotation_path", lambda config: config.rotation_path)
     align = Mock()
     monkeypatch.setattr(qwen3_dflash, "align_draft_weights", align)
+
+    draft.post_process(SimpleNamespace(rotation_path=None))
+    assert [layer.self_attn.attn.impl.layer_causal for layer in draft.model.layers] == [True, False]
 
     config = SimpleNamespace(rotation_path="rotation.safetensors")
     draft.post_process(config)  # No auxiliary FC.

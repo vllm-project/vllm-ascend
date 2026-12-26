@@ -19,7 +19,6 @@ from vllm_ascend.models.config import _MINIMAX_M3_ARCHITECTURES
 
 if TYPE_CHECKING:
     from vllm.config import SpeculativeConfig, VllmConfig
-    from vllm.v1.attention.selector import AttentionSelectorConfig
 
 _STEP3P5_ARCHITECTURES = frozenset(
     {
@@ -213,22 +212,6 @@ def is_dflash_fa3_enabled(config: VllmConfig | None = None) -> bool:
     )
 
 
-def _validate_dflash_fa3(config: VllmConfig, selector: AttentionSelectorConfig) -> bool:
-    from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
-
-    if selector.head_size != 128 or not _validate_fa3_common_constraints(config, selector):
-        return False
-    # The draft can have a different cache dtype from the target.
-    if kv_cache_dtype_str_to_dtype(selector.kv_cache_dtype or "auto", config.model_config) != selector.dtype:
-        return False
-    try:
-        from vllm_ascend.attention.flash_attention_v3 import AscendFlashAttentionBackend
-    except (ImportError, OSError) as exc:
-        logger.warning_once("DFlash FA3 unavailable, keeping the default backend: %s", exc)
-        return False
-    return AscendFlashAttentionBackend.supports_block_size(config.cache_config.block_size)
-
-
 def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     """Select the optional FA3 backend for compatible target and draft layers."""
     profile = get_current_hardware_profile()
@@ -248,7 +231,19 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
 
     model_tag = getattr(backends, "model_tag", None)
     if is_dflash_fa3_enabled(config):
-        return _validate_dflash_fa3(config, selector)
+        from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
+
+        if selector.head_size != 128 or not _validate_fa3_common_constraints(config, selector):
+            return False
+        if kv_cache_dtype_str_to_dtype(selector.kv_cache_dtype or "auto", config.model_config) != selector.dtype:
+            return False
+        try:
+            from vllm_ascend.attention.flash_attention_v3 import AscendFlashAttentionBackend
+        except (ImportError, OSError) as exc:
+            logger.warning_once("DFlash FA3 unavailable, keeping the default backend: %s", exc)
+            return False
+        return AscendFlashAttentionBackend.supports_block_size(config.cache_config.block_size)
+
     target_hf_config = getattr(getattr(spec, "target_model_config", None), "hf_config", None)
     if (
         model_tag == "dspark_head"
