@@ -15,8 +15,8 @@
 #include "gmm_dsq_base.h"
 #include "grouped_matmul_swiglu_quant_v2_utils.h"
 #include "grouped_matmul_swiglu_quant_v2.h"
-#include "aclnn_grouped_matmul_swiglu_quant_weight_nz_v2.h"
-#include "aclnn_grouped_matmul_swiglu_quant_v2.h"
+#include "aclnn_custom_grouped_matmul_swiglu_quant_weight_nz_v2.h"
+#include "aclnn_custom_grouped_matmul_swiglu_quant_v2.h"
 
 using namespace op;
 using namespace gmm_dsq;

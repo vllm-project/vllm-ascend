@@ -771,6 +771,16 @@ foreach (op_dir ${OP_DIR_LIST})
         DESTINATION ${IMPL_INSTALL_DIR}/ascendc/${_op_name}
         OPTIONAL
     )
+    if (_op_name STREQUAL "grouped_matmul_swiglu_quant_v2")
+        install(FILES ${SELECTED_FILES}
+            DESTINATION ${IMPL_INSTALL_DIR}/ascendc/custom_grouped_matmul_swiglu_quant_v2
+            OPTIONAL
+        )
+        install(DIRECTORY ${SELECTED_DIRS}
+            DESTINATION ${IMPL_INSTALL_DIR}/ascendc/custom_grouped_matmul_swiglu_quant_v2
+            OPTIONAL
+        )
+    endif()
 
     foreach (op_depend_dir ${${_op_name}_depends})
         set(CURRENT_KERNEL_DIR "${OPS_TRANSFORMER_DIR}/${op_depend_dir}/op_kernel")
