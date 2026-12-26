@@ -378,6 +378,14 @@ class WeightUpdateTestWorkerExtension:
         get_model: Callable[[], torch.nn.Module]
         get_draft_model: Callable[[], torch.nn.Module | None]
         model_runner: Any
+        weight_transfer_engine: Any
+
+    def check_weight_update_load_plan(self):
+        # Matching cold loading alone would also pass if HCCL ignored the opt-in.
+        plan = self.weight_transfer_engine._plan
+        assert plan is not None and any(plan.get_dest(name) for name in plan.entries), "No planned writes"
+        assert getattr(self, "_first_load_plan", plan) is plan, "HCCL rebuilt the load plan"
+        self._first_load_plan = plan
 
     def draft_model_architecture(self):
         return type(self.get_draft_model()).__name__

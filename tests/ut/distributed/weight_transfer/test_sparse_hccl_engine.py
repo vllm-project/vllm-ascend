@@ -33,13 +33,26 @@ def test_unsupported_configuration(target, field, value):
     engine.model = torch.nn.Module()
     setattr(getattr(engine, target), field, value)
     with (
-        patch(
-            "vllm_ascend.distributed.weight_transfer.sparse_hccl_engine.HCCLWeightTransferEngine.init_transfer_engine"
-        ) as initialize,
+        patch("vllm_ascend.distributed.weight_transfer.hccl_common.worker_init_process_group") as initialize,
         pytest.raises(NotImplementedError),
     ):
         engine.init_transfer_engine(MagicMock())
     initialize.assert_not_called()
+
+
+def test_sparse_worker_rejects_dense_plan_after_rendezvous():
+    engine = object.__new__(SparseHCCLWeightTransferEngine)
+    engine.model_update_group = None
+    engine.parallel_config = MagicMock()
+    engine.device = torch.device("cpu")
+    with (
+        patch.object(engine, "_validate_model_support"),
+        patch("vllm_ascend.distributed.weight_transfer.hccl_common.worker_init_process_group") as init,
+        pytest.raises(NotImplementedError, match="use_load_plan"),
+    ):
+        engine.init_transfer_engine(SimpleNamespace(use_load_plan=True))
+    init.return_value.close.assert_called_once_with()
+    assert engine.model_update_group is None
 
 
 @pytest.mark.parametrize("engine_class", [SparseHCCLWeightTransferEngine, SparseHCCLTrainerWeightTransferEngine])
