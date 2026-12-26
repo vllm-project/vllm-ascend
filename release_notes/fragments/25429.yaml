@@ -1,0 +1,4 @@
+pr: 25429
+entries:
+  - category: performance
+    text: The two-kernel categorical sampler on Ascend no longer allocates per-block token indices. Greedy rows find the first maximum in a single vocabulary block.

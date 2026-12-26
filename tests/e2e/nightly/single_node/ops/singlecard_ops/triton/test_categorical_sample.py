@@ -70,6 +70,32 @@ def _sample(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
     reason="Requires Ascend A2/A3/A5",
 )
+@torch.inference_mode()
+def test_winning_block_argmax_preserves_ties_and_tail():
+    # A 65th coarse block selects the two-kernel path on all supported devices.
+    vocab_size = 64 * 8192 + 7
+    logits = torch.full((5, vocab_size), -torch.inf)
+    logits[0, [17, 8193]] = 2.0  # equal maxima in different blocks
+    logits[1, [8194, 8210]] = -1.0  # equal maxima in the same block
+    logits[2, -1] = -5.0  # partial final block with only negative logits
+    logits[3, 1025] = 0.0  # interleaved random row with positive mass
+    # Row 4 is fully masked. The random sampler falls back to the first maximum.
+    seed, pos = _seed_and_pos(5, 5)
+    result = _sample(
+        logits.to(DEVICE),
+        torch.arange(5, dtype=torch.int32, device=DEVICE),
+        torch.tensor([0.0, 0.0, 0.0, 0.7, 0.7], device=DEVICE),
+        seed,
+        pos,
+        apply_temperature=True,
+    )
+    assert result.tolist() == [17, 8194, vocab_size - 1, 1025, 0]
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
 @pytest.mark.parametrize("num_tokens", [1, 64])
 @pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
 def test_categorical_sample_greedy(num_tokens, dtype):
