@@ -206,6 +206,39 @@ Engram validation. Only one shared pool may be configured per instance; model
 and backend requirements continue to use their existing validation. Other
 additional configuration keys are preserved.
 
+**Experimental Mooncake Host offload for DeepSeek V4.1**
+
+Set `mooncake_group` in `engram_config.embedded_pool` to share immutable
+Engram rows in CPU DRAM. Omit it to keep the native MemFabric worker pool.
+The following example joins eight workers. Use a reachable host address.
+
+```shell
+--additional-config '{"engram_config":{"cpu_offload":true,"embedded_pool":{"store_url":"tcp://host:18500","world_size":8,"contribute":true,"mooncake_group":"run-001"}}}'
+```
+
+Install the Host version of [Mooncake #6039](https://github.com/kvcache-ai/Mooncake/pull/6039)
+with its matching Python extension and Master. The SDK must support
+`backend="memfabric_gva"` and `backend_options`. The adapter passes
+`store_url` and `contribute` through those options. Set `MOONCAKE_MASTER` to
+the Master RPC endpoint. MemFabric SHARED uses the separate TCP address
+in `store_url`. Publication passes `table_owners=None` because Mooncake
+calculates row ownership. It returns optional device views for fused lookup.
+
+Use a fresh, nonempty group name and a dedicated store URL per launch.
+All workers must agree on both values, the immutable checkpoint, and
+`world_size` (total workers across engines, up to 64). At least one worker
+must contribute. Set `contribute=false` on a reader engine to join without
+loading table rows. All workers participate in publication and shutdown.
+
+Mooncake assigns contiguous row ranges independently of TP heads. Budget
+Host memory for local checkpoint staging alongside the shared pool during
+publication. Lookup uses a mapped gather and dequantization kernel when
+Mooncake provides device views. Otherwise it gathers selected byte rows
+into NPU buffers and decodes them locally.
+
+Use PP=1, lazy safetensors loading and uniform 256-wide BF16, INT8 or
+MXFP8 rows. Sleep mode, dummy loading and online updates are unsupported.
+
 **embedded_pool: MemFabric worker pools**
 
 Set `cpu_offload=true` and configure `embedded_pool` inside

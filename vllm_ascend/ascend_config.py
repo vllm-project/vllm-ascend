@@ -115,6 +115,7 @@ class EngramOffloadConfig:
     world_size: int
     contribute: bool
     timeout_seconds: int = 1800
+    mooncake_group: str | None = None
 
     @model_validator(mode="after")
     def validate_layout(self):
@@ -123,6 +124,11 @@ class EngramOffloadConfig:
             raise ValueError("shared_engram.store_url must be tcp://host:port, with port in [1, 65535]")
         if self.world_size <= 0 or self.timeout_seconds <= 0:
             raise ValueError("shared_engram world size and timeout must be positive")
+        if self.mooncake_group is not None:
+            if not self.mooncake_group.strip():
+                raise ValueError("Mooncake Host offload requires a nonempty mooncake_group")
+            if self.world_size > 64:
+                raise ValueError("Mooncake Host offload supports at most 64 workers")
         return self
 
 
@@ -1086,6 +1092,8 @@ class AscendConfig:
             )
             if workers > offload_config.world_size:
                 raise ValueError("shared_engram engine worker count exceeds the pool world size")
+            if offload_config.mooncake_group is not None and vc.load_config.load_format == "dummy":
+                raise ValueError("Mooncake Host offload requires real checkpoint weights")
         if (
             engram_config is not None
             and getattr(engram_config, "cpu_offload", False)
