@@ -56,6 +56,7 @@ from tests.e2e.common.rlhf.weight_transfer.case import WeightUpdateModelCase
 # reference startup server loads the same config, tokenizer and processor files.
 CHECKPOINT_ASSET_PATTERNS: tuple[str, ...] = (
     "config.json",
+    "configuration_kimi_k3.py",
     "*token*.json",
     "tiktoken.model",
     "*preprocessor*.json",
@@ -594,6 +595,11 @@ class MXFPWeightSource(WeightSource):
         target.mkdir(parents=True, exist_ok=True)
         asset_dir = _resolve_checkpoint_asset_dir(self._case.model)
         config = json.loads((asset_dir / "config.json").read_text(encoding="utf-8"))
+        if config.get("model_type") == "kimi_k31":
+            # Kimi's custom AutoConfig promotes the original text tower's MXFP4 recipe.
+            # Both temporary servers must resolve the generated MXFP8 config instead.
+            config["text_config"].pop("quantization_config", None)
+            shutil.copyfile(asset_dir / "configuration_kimi_k3.py", target / "configuration_kimi_k3.py")
         # The Ascend loader also needs explicit FLOAT entries for unquantized fused shards.
         config["quantization_config"] = {
             "quant_method": "ascend",
