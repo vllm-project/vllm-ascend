@@ -46,7 +46,11 @@ from vllm_ascend.core.dyntra_lb_scheduler import (
     DyntraLBPolicyMixin,
     print_scheduler_summary,
 )
-from vllm_ascend.core.scheduler_output import make_cached_request_data, take_step_cache_operations
+from vllm_ascend.core.scheduler_output import (
+    get_new_request_block_ids,
+    make_cached_request_data,
+    take_step_cache_operations,
+)
 from vllm_ascend.utils import get_ascend_config, vllm_version_is
 
 
@@ -1128,9 +1132,7 @@ class RecomputeScheduler(Scheduler):
         new_reqs_data = [
             NewRequestData.from_request(
                 req,
-                req_to_new_blocks[req.request_id].get_block_ids()
-                if vllm_version_is("0.35.0")
-                else req_to_new_blocks[req.request_id].get_block_ids(packed=True),
+                get_new_request_block_ids(req_to_new_blocks[req.request_id]),
                 req._all_token_ids,
                 **new_request_kwargs,
             )
