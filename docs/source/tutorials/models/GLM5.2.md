@@ -1248,7 +1248,7 @@ layerwise setting and topology.
               }' \
               --kv-cache-dtype fp8 \
               --attention_config.indexer_kv_dtype fp8 \
-              --additional-config '{"weight_nz_mode": 1, "enable_cpu_binding": true,"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false, "enable_super_kernel": false}, "scheduler_config": {"recompute_scheduler_enable": true}, "enable_fused_mc2": 0, "multistream_overlap_shared_expert": true,"finegrained_tp_config": {"lmhead_tensor_parallel_size":8}, "enable_mlapo": true}'
+              --additional-config '{"weight_nz_mode": 1, "enable_cpu_binding": true,"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false, "enable_super_kernel": false}, "scheduler_config": {"recompute_scheduler_enable": true}, "multistream_overlap_shared_expert": true,"finegrained_tp_config": {"lmhead_tensor_parallel_size":8}, "enable_mlapo": true}'
             ```
 
         4. Decode node 1
@@ -1349,7 +1349,7 @@ layerwise setting and topology.
               }' \
               --kv-cache-dtype fp8 \
               --attention_config.indexer_kv_dtype fp8 \
-              --additional-config '{"weight_nz_mode": 1, "enable_cpu_binding": true,"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false, "enable_super_kernel": false}, "scheduler_config": {"recompute_scheduler_enable": true}, "enable_fused_mc2": 0, "multistream_overlap_shared_expert": true,"finegrained_tp_config": {"lmhead_tensor_parallel_size":8}, "enable_mlapo": true}'
+              --additional-config '{"weight_nz_mode": 1, "enable_cpu_binding": true,"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false, "enable_super_kernel": false}, "scheduler_config": {"recompute_scheduler_enable": true}, "multistream_overlap_shared_expert": true,"finegrained_tp_config": {"lmhead_tensor_parallel_size":8}, "enable_mlapo": true}'
             ```
 
     ###### Start the Engines
@@ -1464,8 +1464,8 @@ layerwise setting and topology.
     - Both roles use `VLLM_KV_CACHE_LAYOUT=HND`. Prefill sets
       `HCCL_BUFFSIZE=1200` and Decode sets `HCCL_BUFFSIZE=1800`.
     - Prefill uses `enable_fused_mc2: 3` for MegaMoE with shared-expert
-      fusion. Install `cann_ops_transformer` on P0 and P1. Decode sets
-      `enable_fused_mc2: 0` and enables `multistream_overlap_shared_expert`.
+      fusion. Install `cann_ops_transformer` on P0 and P1. Decode keeps
+      fused MC2 off by default and enables `multistream_overlap_shared_expert`.
       MTP draft MoE layers with an unsupported quantization layout use
       the non-fused communication path. Keep the draft model's
       `enforce_eager: true`.
@@ -5341,7 +5341,6 @@ Select the tab that matches your deployment hardware.
                 "scheduler_config": {"recompute_scheduler_enable": true},
                 "multistream_overlap_shared_expert": true,
                 "enable_mlapo": true,
-                "enable_fused_mc2": 0,
                 "enable_shared_expert_dp": true
               }'
             ```
@@ -5467,7 +5466,6 @@ Select the tab that matches your deployment hardware.
                 "scheduler_config": {"recompute_scheduler_enable": true},
                 "multistream_overlap_shared_expert": true,
                 "enable_mlapo": true,
-                "enable_fused_mc2": 0,
                 "enable_shared_expert_dp": true
               }'
             ```
