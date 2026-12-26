@@ -34,7 +34,7 @@ def pack_int4(values):
     return ((values[..., ::2] & 15) | ((values[..., 1::2] & 15) << 4)).contiguous()
 
 
-def call_acl(x, weight, weight_scale, x_scale, groups, smooth, limit, key, width):
+def call_acl(x, weight, weight_scale, x_scale, groups, smooth, limit, key, width, group_list_type=1):
     # Use the operator's native NZ descriptor for INT8 and packed INT4, including the transposed layout.
     acl = ctypes.CDLL("libnnopbase.so")
     libs = (Path(p) / "op_api/lib/libcust_opapi.so" for p in os.environ["ASCEND_CUSTOM_OPP_PATH"].split(":"))
@@ -97,7 +97,7 @@ def call_acl(x, weight, weight_scale, x_scale, groups, smooth, limit, key, width
             0,
             0,
             0,
-            1,
+            group_list_type,
             None,
             limit,
             descriptor(codes, acl_int8),
@@ -188,3 +188,91 @@ def test_per_token_swiglu_quant(tokens, width, limit, smooth_rank, key):
     expected_codes = (expected / expected_scales[:, None]).round().to(torch.int8)
     torch.testing.assert_close(scales.cpu(), expected_scales, rtol=0.001, atol=1e-6)
     torch.testing.assert_close(codes.cpu(), expected_codes, rtol=0, atol=0)
+
+
+def _build_a4w4_expert_weights(expert_cols: torch.Tensor, hidden: int, key: int) -> torch.Tensor:
+    num_experts, width = expert_cols.shape
+    proj = torch.zeros(num_experts, width, hidden, dtype=torch.int8)
+    expert_idx = torch.arange(num_experts)[:, None]
+    col_idx = torch.arange(width)[None, :]
+    proj[expert_idx, col_idx, expert_cols] = 1
+    proj = proj.repeat(1, 2, 1)  # (E, 2 * width, hidden)
+    matrix = proj if key == 5 else proj.transpose(1, 2).contiguous()
+    k, n = matrix.shape[1], matrix.shape[2]
+    nz = matrix.reshape(num_experts, k // 16, 16, n // 64, 64).permute(0, 3, 1, 2, 4).contiguous()
+    return pack_int4(nz)
+
+
+@pytest.mark.parametrize(
+    "key,width,hidden,counts,group_list_type,smooth_rank",
+    [
+        (key, 256, 256, [0] + [1] * 10 + [0, 2, 0, 500], gl_type, smooth_rank)
+        for key in (4, 5)
+        for gl_type in (0, 1)
+        for smooth_rank in (0, 1, 2)
+    ]
+    + [
+        # N=8192 (width=4096) sets workspace mLimit=2048; M=2049 forces a real workspace split
+        # with the final expert spanning both splits and >8 expert cache replacements on AIV 0.
+        (4, 4096, 2048, [0, 1, 0] + [1] * 9 + [2039, 0], gl_type, 2)
+        for gl_type in (0, 1)
+    ],
+)
+@torch.inference_mode()
+def test_a4w4_multi_expert_smooth_cache_and_zero_row(key, width, hidden, counts, group_list_type, smooth_rank):
+    counts_t = torch.tensor(counts, dtype=torch.int64)
+    num_experts = len(counts)
+    tokens = int(counts_t.sum().item())
+    expert_ids = torch.repeat_interleave(torch.arange(num_experts), counts_t)
+    rows = torch.arange(tokens)
+
+    x = ((rows[:, None] + torch.arange(hidden)) % 5 - 2).to(torch.int8)
+    x[rows, (rows * 73 + 11) % hidden] = (rows % 5 + 3).to(torch.int8)
+    zero_row = 3
+    x[zero_row].zero_()
+
+    x_scale = torch.tensor([0.5, 1.0, 2.0], dtype=torch.float32)[rows % 3]
+    expert_cols = (torch.arange(width)[None, :] + 13 * torch.arange(num_experts)[:, None]) % hidden
+    projected = x.gather(1, expert_cols[expert_ids])
+
+    smooth = None
+    if smooth_rank == 1:
+        smooth = 0.5 + 0.25 * (torch.arange(num_experts) % 7).float()
+    elif smooth_rank == 2:
+        # Period-4 column pattern stays aligned across hidden=2048 wrapping while (e_amp, phase) pairs
+        # keep every expert's smooth-scale row distinct across all 14-15 experts.
+        col_table = torch.tensor([1.0, 1.25, 1.5, 1.875], dtype=torch.float32)
+        e_amp = (0.5 + 0.25 * (torch.arange(num_experts) % 7)).float()[:, None]
+        smooth = e_amp * col_table[(torch.arange(num_experts)[:, None] + torch.arange(width)[None, :]) % 4]
+
+    weight = _build_a4w4_expert_weights(expert_cols, hidden, key)
+    weight_scale = torch.ones(num_experts, 2 * width, dtype=torch.float32).view(torch.int32).long()
+    groups = counts_t.cumsum(0) if group_list_type == 0 else counts_t
+
+    codes, scales = call_acl(
+        pack_int4(x).npu(),
+        weight.npu(),
+        weight_scale.npu(),
+        x_scale.npu(),
+        groups.npu(),
+        smooth.npu() if smooth is not None else None,
+        0.0,
+        key,
+        width,
+        group_list_type=group_list_type,
+    )
+
+    expected = torch.nn.functional.silu(projected.float() * x_scale[:, None]) * (projected.float() * x_scale[:, None])
+    if smooth is not None:
+        expected = expected * (smooth[expert_ids, None] if smooth_rank == 1 else smooth[expert_ids])
+    expected_scales = expected.abs().amax(dim=1) / 127
+    nonzero = expected_scales > 0
+    expected_codes = torch.zeros_like(expected, dtype=torch.int8)
+    expected_codes[nonzero] = (expected[nonzero] / expected_scales[nonzero, None]).round().to(torch.int8)
+
+    scales_cpu = scales.cpu()
+    codes_cpu = codes.cpu()
+    assert scales_cpu[zero_row].item() == 0.0
+    assert (codes_cpu[zero_row] == 0).all()
+    torch.testing.assert_close(scales_cpu, expected_scales, rtol=0.001, atol=1e-6)
+    torch.testing.assert_close(codes_cpu, expected_codes, rtol=0, atol=1)
