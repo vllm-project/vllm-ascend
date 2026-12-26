@@ -1,0 +1,4 @@
+pr: 28662
+entries:
+  - category: bugfix
+    text: Fixed low draft token acceptance in DeepSeek V4 multi-token prediction when prefill context parallelism pads decode batches.

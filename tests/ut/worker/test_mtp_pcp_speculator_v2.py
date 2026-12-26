@@ -32,6 +32,8 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import speculator as tar
 
 from vllm_ascend._310p.worker.v2.spec_decode.mtp_speculator import AscendMTPSpeculator310
 from vllm_ascend.ascend_config import AscendConfig, EplbConfig, SparseKVOffloadConfig
+from vllm_ascend.attention.context_parallel.dsa_cp import AscendDSAPCPMetadata
+from vllm_ascend.attention.dsa_v1 import AscendDSAMetadata
 from vllm_ascend.attention.mla_v1 import AscendMLADecodeMetadata, AscendMLAMetadata
 from vllm_ascend.patch.worker import patch_dspark
 from vllm_ascend.platform import _fix_upstream_eplb_config
@@ -449,6 +451,44 @@ def test_pcp_draft_mla_query_lengths_match_real_decode_rows(num_tokens, query_en
         assert draft is not target and draft.decode is not target.decode
     else:
         assert draft is target
+
+
+@pytest.mark.parametrize(
+    "mode,global_prefill,rows,expected",
+    [
+        (CUDAGraphMode.NONE, False, 4, [0, 4, 4, 4, 4]),
+        (CUDAGraphMode.PIECEWISE, False, 8, [0, 4, 8, 8, 8]),
+        (CUDAGraphMode.NONE, False, 0, None),
+        (CUDAGraphMode.NONE, False, 16, None),
+        (CUDAGraphMode.NONE, True, 4, None),
+        (CUDAGraphMode.FULL, False, 4, None),
+    ],
+)
+def test_draft_prefill_only_trims_padded_dsa_decode(mode, global_prefill, rows, expected):
+    speculator = object.__new__(AscendMTPSpeculator)
+    speculator.draft_attn_layer_names = {"mtp", "compressed"}
+    speculator._draft_swa_layers = {"mtp"}
+    offsets = torch.arange(0, 17, 4, dtype=torch.int32)
+    req = MagicMock(query_start_loc=offsets, dspark_swa_indices=None)
+    local = AscendDSAMetadata(rows, 4, 16, 0, req_metadata=req)
+    meta = AscendDSAPCPMetadata.from_local_metadata(local, 16, torch.arange(16), local, global_prefill)
+    target = {"mtp": meta, "compressed": meta, "target": meta}
+
+    speculator._lmhead_pad_size_context = MagicMock(return_value=nullcontext())
+    with patch.object(speculator_module.TargetDependentARSpeculator, "_prefill") as parent:
+        speculator._prefill(4, 16, target, None, None, mode)
+
+    forwarded = parent.call_args.args[2]
+    assert "target" not in forwarded and forwarded["compressed"] is meta
+    assert target["mtp"] is meta and meta.req_metadata is req
+    assert req.query_start_loc.tolist() == [0, 4, 8, 12, 16]
+    draft = forwarded["mtp"]
+    if expected is None:
+        assert draft is meta
+    else:
+        assert draft.req_metadata.query_start_loc.tolist() == expected
+        for field in ("sas_metadata", "seq_lens", "block_table"):
+            assert getattr(draft.req_metadata, field) is getattr(req, field)
 
 
 def test_pcp_draft_metadata_preserves_other_attention_paths():

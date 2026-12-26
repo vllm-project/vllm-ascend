@@ -38,13 +38,14 @@ from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
 )
-from vllm.v1.worker.utils import AttentionGroup
+from vllm.v1.worker.utils import AttentionGroup, groups_with_metadata_builders
 
 from vllm_ascend.ascend_config import draft_config_context, get_ascend_config
 from vllm_ascend.ascend_forward_context import mrv2_draft_routing_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import CPKVScope
-from vllm_ascend.attention.dsa_v1 import AscendDSABackend
+from vllm_ascend.attention.context_parallel.dsa_cp import AscendDSAPCPMetadata
+from vllm_ascend.attention.dsa_v1 import AscendDSABackend, AscendDSAMetadataBuilder
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAMetadata
@@ -403,6 +404,14 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
 
         if issubclass(self.attn_backend, AscendDSABackend):
             self.attn_architecture = "DSA"
+            self._draft_swa_layers = {
+                name
+                for groups in self.attn_groups
+                for group in groups_with_metadata_builders(groups)
+                if isinstance(builder := group.get_metadata_builder(0), AscendDSAMetadataBuilder)
+                and builder.compressor_ratio <= 1
+                for name in group.layer_names
+            }
         elif issubclass(self.attn_backend, AscendMLABackend):
             self.attn_architecture = "MLA"
         elif issubclass(self.attn_backend, (AscendSFABackend, AscendSFAIndexerBackend)):
@@ -574,6 +583,26 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             attn_metadata = {
                 name: metadata for name, metadata in attn_metadata.items() if name in self.draft_attn_layer_names
             }
+
+            if cudagraph_runtime_mode != CUDAGraphMode.FULL:
+                for name, meta in attn_metadata.items():
+                    if (
+                        isinstance(meta, AscendDSAPCPMetadata)
+                        and name in self._draft_swa_layers
+                        and not meta.pcp_has_global_prefill
+                        and not meta.num_prefills
+                        and 0 < meta.num_actual_tokens < meta.local_num_tokens_after_padding
+                    ):
+                        req = meta.req_metadata
+                        if req is None or req.dspark_swa_indices is not None:
+                            continue
+                        # Padded requests already have zero KV length and no SAS work.
+                        # Keep the target batch and tiling, but prevent SWA from zeroing
+                        # output rows beyond the draft's real TND queries.
+                        draft = copy(meta)
+                        draft.req_metadata = copy(req)
+                        draft.req_metadata.query_start_loc = req.query_start_loc.clamp(max=meta.num_actual_tokens)
+                        attn_metadata[name] = draft
 
         # Runtime dummy sampling must fit the outer DP bound; keep the padded
         # forward token count and capture descriptor's request count unchanged.
