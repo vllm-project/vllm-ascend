@@ -159,6 +159,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.MOE_GATING_TOP_K_HASH_VISION,
             HardwareCapability.NPUGRAPH_EX,
             HardwareCapability.NPU_TOP_K_TOP_P,
+            HardwareCapability.QWEN4EXP_HC_COMBINE_DENSE,
             HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
             HardwareCapability.RUNTIME_CUSTOM_OPS,
             HardwareCapability.STANDARD_MAMBA_PATCH,
