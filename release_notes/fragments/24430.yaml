@@ -1,0 +1,10 @@
+pr: 24430
+entries:
+  - category: bugfix
+    text: >-
+      Fixed Ascend A5 MoE communication selection for models configuring
+      active experts via num_experts_per_token (such as Kimi K3), avoiding
+      unintended fallback to ALLTOALL above mc2_tokens_capacity and preventing
+      a TypeError when top-k config fields are explicitly set to null.
+    model: kimi-k3
+    hardware: [A5]
