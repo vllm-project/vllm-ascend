@@ -266,6 +266,63 @@ def hc_post_reference(x, residual, post, comb):
     return y.to(x.dtype)
 
 
+def make_engram_pp_config(monkeypatch, block, *, engram_layer, encoding, model_path):
+    """Run the middle PP stage with the Engram table on the specified layer."""
+    from vllm.config import CompilationMode
+
+    from vllm_ascend.ascend_config import AscendConfig, SparseKVOffloadConfig, normalize_engram_config
+    from vllm_ascend.models.deepseek_v41 import model
+
+    hf = SimpleNamespace(
+        num_hidden_layers=3,
+        num_attention_heads=1,
+        vocab_size=32,
+        hc_mult=1,
+        n_routed_experts=0,
+        index_topk=1,
+        compress_ratios=[0] * 3,
+        kv_source_layer_ids=[],
+        index_source_layer_ids=[],
+        candidate_source_layer_id=0,
+        candidate_topk_blocks=1,
+        candidate_block_size=1,
+        engram_layer_ids=[engram_layer],
+        engram_num_embeddings=[9],
+        engram_head_dim=256,
+        engram_vocab_size=3,
+        engram_max_ngram_size=2,
+        engram_n_heads=2,
+        engram_compressed_vocab_size=32,
+        engram_pad_token_id=0,
+    )
+    vc = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=hf, model=model_path, head_dtype=None),
+        additional_config={
+            "engram_config": {"cpu_offload": True, "dp_shared_memory": False, "host_encoding": encoding}
+        },
+        engram_config=None,
+        quant_config=None,
+        speculative_config=None,
+        cache_config=None,
+        parallel_config=SimpleNamespace(
+            use_sequence_parallel_moe=False, use_ubatching=False, tensor_parallel_size=1, pipeline_parallel_size=3
+        ),
+        compilation_config=SimpleNamespace(max_cudagraph_capture_size=0, mode=CompilationMode.NONE),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=6),
+        attention_config=SimpleNamespace(backend=None),
+    )
+    normalize_engram_config(vc)
+    config = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig(), **vc.additional_config)
+    monkeypatch.setattr(model, "get_ascend_config", lambda: config)
+
+    layers = torch.nn.ModuleList([model.PPMissingLayer(), block, model.PPMissingLayer()])
+    monkeypatch.setattr(model, "make_layers", lambda *args, **kwargs: (1, 2, layers))
+    monkeypatch.setattr(model, "select_moe_comm_method", lambda *args: model.MoECommType.MC2)
+    monkeypatch.setattr(model, "get_pp_group", lambda: SimpleNamespace(is_first_rank=False, is_last_rank=False))
+    monkeypatch.setattr(model, "make_pp_cache_transport", lambda *args: None)
+    return vc
+
+
 def make_cache_config(num_blocks, *, block_size=128, head_size=512, index_size=128, draft_layers=0):
     config = SimpleNamespace(
         num_hidden_layers=40,

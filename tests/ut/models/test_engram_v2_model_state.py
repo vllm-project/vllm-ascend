@@ -174,18 +174,29 @@ def test_engram_rejects_multiple_scaleup_domains_before_buffer_allocation(monkey
     allocator.assert_not_called()
 
 
-@pytest.mark.parametrize("is_checkpoint_format", [True, False])
-def test_hbm_engram_rejects_weight_reload_before_consuming_weights(is_checkpoint_format):
+@pytest.mark.parametrize("encoding,is_checkpoint_format", [("plain", True), ("plain", False), ("pair79", True)])
+def test_engram_rejects_unsafe_weight_reload_before_consuming_weights(monkeypatch, encoding, is_checkpoint_format):
     from vllm.model_executor.model_loader.reload.inplace import reload_weights
 
-    model = make_model()
-    model.validate_weight_reload()
-    model._engram_edp_buffer = object()
-    checkpoint = Mock()
-    reload_args = dict(weights_iterator=checkpoint, weights_path=None, is_checkpoint_format=is_checkpoint_format)
-    with pytest.raises(RuntimeError, match="Cross-DP Engram does not support weight reload"):
-        reload_weights(SimpleNamespace(), model, **reload_args)
-    assert not checkpoint.mock_calls
+    from tests.deepseek_v41_utils import make_engram_pp_config
+
+    # A PP stage with no local Engram rows must still reject a pair79 reload
+    # before it replaces dense weights while other stages keep the old table.
+    vc = make_engram_pp_config(
+        monkeypatch, torch.nn.Identity(), engram_layer=0, encoding=encoding, model_path="original"
+    )
+    monkeypatch.setattr(model_mod, "current_platform", SimpleNamespace(device_type="cpu"))
+    model = model_mod.DeepseekV41Model(vllm_config=vc)
+    if encoding == "plain":
+        model.validate_weight_reload()
+        model._engram_edp_buffer = object()
+    checkpoint = iter([("unused", torch.empty(0))])
+    reason = "pair79" if encoding == "pair79" else "Cross-DP Engram"
+    with pytest.raises(RuntimeError, match=f"{reason} does not support weight reload"):
+        reload_weights(
+            vc, model, weights_iterator=checkpoint, weights_path=None, is_checkpoint_format=is_checkpoint_format
+        )
+    assert next(checkpoint)[0] == "unused"
 
 
 @pytest.mark.parametrize("mode", [CUDAGraphMode.FULL, CUDAGraphMode.NONE])

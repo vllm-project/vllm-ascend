@@ -684,6 +684,9 @@ def has_deepseek_v41_engram(vllm_config: VllmConfig) -> bool:
     )
 
 
+EngramHostEncoding = Literal["plain", "pair79"]
+
+
 def normalize_engram_config(vllm_config: VllmConfig) -> None:
     """Resolve the unified input before upstream Engram validation and hashing."""
     additional = getattr(vllm_config, "additional_config", None)
@@ -693,6 +696,11 @@ def normalize_engram_config(vllm_config: VllmConfig) -> None:
     from vllm.config.engram import EngramConfig
 
     options = TypeAdapter(dict[str, Any]).validate_python(additional["engram_config"])
+    resolved = {name: value for name, value in additional.items() if name != "engram_config"}
+    if "host_encoding" in options:
+        encoding = TypeAdapter(EngramHostEncoding).validate_python(options.pop("host_encoding"))
+        if resolved.setdefault("engram_host_encoding", encoding) != encoding:
+            raise ValueError("Conflicting engram_host_encoding and engram_config.host_encoding")
     embedded = options.pop("embedded_pool", None)
     standalone = options.pop("standalone_pool", None)
     if sum(pool is not None for pool in (embedded, standalone, additional.get("shared_engram"))) > 1:
@@ -712,7 +720,6 @@ def normalize_engram_config(vllm_config: VllmConfig) -> None:
             raise ValueError("standalone_pool backend must match the detected device")
         pool = TypeAdapter(SharedEngramConfig).validate_python(owner)
 
-    resolved = {name: value for name, value in additional.items() if name != "engram_config"}
     if pool is not None:
         resolved["shared_engram"] = dataclasses.asdict(pool)
     vllm_config.engram_config = engram
@@ -899,6 +906,7 @@ class AscendConfig:
     # ---- user-input switches: bool/int/list/str, auto type validation ----
     enable_cpu_binding: bool = True
     shared_engram: SharedEngramConfig | EngramOffloadConfig | None = None
+    engram_host_encoding: EngramHostEncoding = "plain"
     multistream_dsv4_dsa_overlap: bool = True
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;
     # FULL graphs wait on descriptor-specific external events at consumers.
@@ -1055,6 +1063,25 @@ class AscendConfig:
         vc = vllm_config
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
+        if self.engram_host_encoding == "pair79":
+            if not get_current_hardware_profile().supports(
+                HardwareCapability.ENGRAM_PAIR79
+            ) or not has_deepseek_v41_engram(vc):
+                raise ValueError("pair79 requires DeepSeek V4.1 Engram on Atlas A2")
+            ec = vc.engram_config
+            if shared_config is not None or ec is None or not ec.cpu_offload or ec.dp_shared_memory:
+                raise ValueError("pair79 requires private Engram cpu_offload without a pool or dp_shared_memory")
+            if ec.peer_group_size:
+                raise ValueError("pair79 requires a private host table. Set peer_group_size to 0.")
+            if vc.model_config.enable_sleep_mode or vc.load_config.load_format not in ("auto", "safetensors"):
+                raise ValueError("pair79 requires indexed safetensors and does not support sleep mode")
+            if vc.load_config.safetensors_load_strategy == "eager":
+                raise ValueError(
+                    "pair79 cannot use eager safetensors loading because it reads the entire shard before packing. "
+                    "Use --safetensors-load-strategy lazy or leave it unset."
+                )
+            if vc.weight_transfer_config is not None:
+                raise ValueError("pair79 does not support online weight transfer")
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
         if isinstance(shared_config, SharedEngramConfig) and shared_config.backend in ("a2", "a5"):
             if getattr(vc, "shutdown_timeout", 0) <= 0:

@@ -113,6 +113,14 @@ set(
 )
 
 pybind11_add_module(vllm_ascend_C ${VLLM_ASCEND_SRC})
+if(SOC_VERSION MATCHES "ascend910b.*")
+  # Host packing only. The A2 device decoder is a Triton kernel.
+  target_sources(vllm_ascend_C PRIVATE csrc/engram_pair79/pack.cpp)
+  find_package(OpenMP QUIET)
+  if(OpenMP_CXX_FOUND)
+    target_link_libraries(vllm_ascend_C PRIVATE OpenMP::OpenMP_CXX)
+  endif()
+endif()
 if(SOC_VERSION MATCHES "ascend910_93.*")
   target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_ENABLE_SPARSE_KV_OFFLOAD)
   target_link_libraries(vllm_ascend_C PRIVATE OpenMP::OpenMP_CXX)

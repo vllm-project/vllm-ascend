@@ -113,6 +113,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [engram_gate.py](engram_gate.py) | Model/attention primitive or shared utility |
 | [engram_hash.py](engram_hash.py) | Model/attention primitive or shared utility |
 | [engram_lookup.py](engram_lookup.py) | Model/attention primitive or shared utility |
+| [engram_pair79.py](engram_pair79.py) | DeepSeek V4.1 [private pair79 Host/UVA lookup](docs/engram_pair79.md) |
 | [eplb.py](eplb.py) | Distributed [EPLB mapping and load recording](docs/eplb.md) |
 | [fla/chunk.py](fla/chunk.py) | Linear attention |
 | [fla/chunk_delta_h.py](fla/chunk_delta_h.py) | Linear attention |

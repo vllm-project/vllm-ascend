@@ -21,7 +21,9 @@ def embedding_runtime(monkeypatch):
             setattr(tensor, name, value)
 
     prefix = "vllm_ascend.models.deepseek_v41.engram"
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=object), raising=False)
     _stub(monkeypatch, "vllm", __path__=[])
+    _stub(monkeypatch, "vllm.compilation.breakable_cudagraph", eager_break_during_capture=lambda fn: fn)
     _stub(monkeypatch, "vllm.logger", logger=logging.getLogger("engram-local-load-test"))
     _stub(
         monkeypatch,
@@ -37,9 +39,18 @@ def embedding_runtime(monkeypatch):
         in_the_same_node_as=lambda group: [True, True],
     )
     _stub(monkeypatch, "vllm.model_executor.utils", set_weight_attrs=set_weight_attrs)
+    _stub(monkeypatch, "vllm.model_executor.model_loader.reload", weight_update_active=lambda: False)
+    _stub(
+        monkeypatch,
+        "vllm.model_executor.model_loader.weight_utils",
+        default_weight_loader=Mock(side_effect=AssertionError("startup must stream the bound checkpoint")),
+    )
     _stub(monkeypatch, "vllm.models.deepseek_v41.common.engram", ParallelEngramEmbedding=torch.nn.Module)
-    for name in ("vllm_ascend", "vllm_ascend.models", "vllm_ascend.models.deepseek_v41", prefix):
+    for name in ("vllm_ascend", "vllm_ascend.models", "vllm_ascend.models.deepseek_v41"):
         _stub(monkeypatch, name, __path__=[])
+    # Resolve CPU helpers even when no earlier test imported the Engram package.
+    engram_dir = RFORK_ROOT.parents[1] / "models/deepseek_v41/engram"
+    _stub(monkeypatch, prefix, __path__=[str(engram_dir)])
     _stub(
         monkeypatch,
         f"{prefix}.npu",
@@ -59,11 +70,7 @@ def embedding_runtime(monkeypatch):
         get_engram_dp_group=lambda: None,
         get_engram_dp_size=lambda: 1,
     )
-    module = _load_module(
-        monkeypatch,
-        f"{prefix}.embedding",
-        str(RFORK_ROOT.parents[1] / "models/deepseek_v41/engram/embedding.py"),
-    )
+    module = _load_module(monkeypatch, f"{prefix}.embedding", str(engram_dir / "embedding.py"))
 
     def allocate(table):
         weight = torch.zeros(table.part_num_embeddings, table.dim, dtype=table.storage_dtype)
