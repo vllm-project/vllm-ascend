@@ -904,6 +904,11 @@ class BaseDeviceAdaptor:
         return torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(**kwargs)
 
     @staticmethod
+    def get_dsa_lightning_indexer_metadata_buffer_size(device: torch.device) -> int:
+        """Return the persistent int32 buffer capacity for QLI metadata."""
+        return 1024
+
+    @staticmethod
     def get_dsa_indexer_quant_mode(dst_dtype: torch.dtype) -> int:
         """Return the QLI quant_mode for the indexer cache dtype."""
         return _INDEXER_QUANT_MODE_BY_DTYPE[dst_dtype]
@@ -1849,6 +1854,15 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         kwargs.pop("device", None)
         metadata_op, _ = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
         return metadata_op(**kwargs)
+
+    @staticmethod
+    def get_dsa_lightning_indexer_metadata_buffer_size(device: torch.device) -> int:
+        # Matches CANN quant_lightning_indexer_metadata._calculate_metadata_size:
+        # 8 int32 records per (AIC + AIV) core, rounded up to a 1024-int32 boundary.
+        properties = torch.npu.get_device_properties(device)
+        core_size = 8 * (properties.cube_core_num + properties.vector_core_num)
+        alignment = 1024
+        return max(alignment, ((core_size + alignment - 1) // alignment) * alignment)
 
     @staticmethod
     def indexer_quantize_query(q, dst_dtype: torch.dtype = torch.float8_e4m3fn):

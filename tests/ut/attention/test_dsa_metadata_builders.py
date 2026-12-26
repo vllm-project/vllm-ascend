@@ -142,6 +142,7 @@ class TestDSAMetadataBuilders(TestCase):
                     get_dsa_decode_cu_seqlens_ori_kv=lambda *args: None,
                     get_dsa_decode_cu_seqlens_cmp_kv=lambda *args: None,
                     get_dsa_indexer_quant_mode=BaseDeviceAdaptor.get_dsa_indexer_quant_mode,
+                    get_dsa_lightning_indexer_metadata_buffer_size=BaseDeviceAdaptor.get_dsa_lightning_indexer_metadata_buffer_size,
                     get_dsa_lightning_indexer_metadata=self.qli_op,
                 ),
             )

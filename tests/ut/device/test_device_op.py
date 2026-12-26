@@ -804,3 +804,19 @@ def test_get_dsa_indexer_quant_mode_follows_dtype():
     assert BaseDeviceAdaptor.get_dsa_indexer_quant_mode(torch.int8) == 2
     assert A5DeviceAdaptor.get_dsa_indexer_quant_mode(torch.float8_e4m3fn) == 1
     assert A5DeviceAdaptor.get_dsa_indexer_quant_mode(torch.uint8) == 5
+
+
+def test_dsa_lightning_indexer_metadata_buffer_size_follows_device_cores():
+    assert BaseDeviceAdaptor.get_dsa_lightning_indexer_metadata_buffer_size(torch.device("cpu")) == 1024
+    with mock.patch.object(
+        torch.npu,
+        "get_device_properties",
+        return_value=SimpleNamespace(cube_core_num=32, vector_core_num=64),
+    ):
+        assert A5DeviceAdaptor.get_dsa_lightning_indexer_metadata_buffer_size(torch.device("cpu")) == 1024
+    with mock.patch.object(
+        torch.npu,
+        "get_device_properties",
+        return_value=SimpleNamespace(cube_core_num=48, vector_core_num=96),
+    ):
+        assert A5DeviceAdaptor.get_dsa_lightning_indexer_metadata_buffer_size(torch.device("cpu")) == 2048
