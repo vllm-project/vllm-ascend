@@ -32,7 +32,6 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import qsa_compress_groups_with_ratio 
 from vllm_ascend.ops.triton.qwen4_exp.quantize_qsa_query import quantize_qsa_query  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_kv_rows import store_qsa_c8_kv_rows  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_rows import store_qsa_c8_rows  # noqa: E402
-from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages  # noqa: E402
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton  # noqa: E402
 from vllm_ascend.worker.v2.attn_utils import create_cache_component_views  # noqa: E402
 
@@ -131,7 +130,7 @@ def test_qwen4_exp_c8_end_to_end(layout: str) -> None:
     idx_codes, _ = qsa_int8_c8_indexer_cache_views(idx_cache)
     torch.testing.assert_close(idx_codes.cpu().view_as(idx_expected), idx_expected, rtol=0, atol=0)
 
-    # 3. End-to-end QLI top-k selection, INT8 GBSA attention, and Union BF16 page restore
+    # 3. End-to-end QLI top-k selection and INT8 GBSA attention
     meta = SimpleNamespace(
         num_actual_tokens=rows,
         num_prefills=0,
@@ -166,28 +165,18 @@ def test_qwen4_exp_c8_end_to_end(layout: str) -> None:
         out.float().cpu(), _dense_ref(query, kc_tok, vc_tok, ks, table, init_lens, v_scale), rtol=2e-2, atol=2e-2
     )
 
-    part_k, _ = materialize_prepared_pages(
-        (kc, vc, ks),
-        (k_in[:2], v_in[:2]),
-        torch.tensor([3, 1], device="npu"),
-        torch.tensor([128, -1], dtype=torch.int32, device="npu"),
-        v_scale=v_scale,
-    )
-    part_k_tok = part_k.transpose(1, 2) if hnd else part_k
-    exp_k0 = (kc_tok[3].float() * ks[3, :, :, 0].transpose(0, 1).unsqueeze(-1)).bfloat16()
-    torch.testing.assert_close(part_k_tok[0], exp_k0, rtol=0, atol=0)
-    torch.testing.assert_close(part_k_tok[1, 0], k_in[0], rtol=0, atol=0)
-
 
 @torch.inference_mode()
-@pytest.mark.parametrize("heads,dim", [(16, 256), (4, 128)])
-def test_c8_query_rounding_at_half_steps(heads: int, dim: int) -> None:
+@pytest.mark.parametrize(
+    "heads,dim,dtype", [(16, 256, torch.bfloat16), (16, 256, torch.float16), (4, 128, torch.bfloat16)]
+)
+def test_c8_query_rounding_at_half_steps(heads: int, dim: int, dtype: torch.dtype) -> None:
     init_device_properties_triton()
     peak = torch.arange(128, 256, dtype=torch.float32, device="cpu") / 128
-    # One extra token covers BF16 extremes, the scale floor and zero rows.
-    query = torch.zeros(128 // heads + 1, heads, dim, dtype=torch.bfloat16, device="cpu")
+    # One extra token covers finite extremes, the scale floor and zero rows.
+    query = torch.zeros(128 // heads + 1, heads, dim, dtype=dtype, device="cpu")
     query[:-1].view(128, dim)[:, :3] = torch.stack((peak, peak / 2, -peak / 2), dim=1)
-    limit = torch.finfo(torch.bfloat16).max
+    limit = torch.finfo(dtype).max
     query[-1, 0, :4] = torch.tensor([limit, -limit, limit / 2, -limit / 2], device="cpu")
     query[-1, 1, :4] = INT8_C8_SCALE_MIN * torch.tensor([0.5, -0.5, 1.5, -1.5], device="cpu")
 

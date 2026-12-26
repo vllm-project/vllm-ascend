@@ -488,7 +488,7 @@ def test_mx_v_scale_bind_reload_and_wake(monkeypatch, hnd, cache_dtype):
 
 @pytest.mark.parametrize("cache_dtype", ["mxfp4", "mxfp8"])
 @pytest.mark.parametrize("role", ["kv_producer", "kv_consumer", "kv_both", None])
-def test_mx_producer_uses_union_without_page_restore(monkeypatch, cache_dtype, role):
+def test_mx_prefill_uses_original_pages_on_producer(monkeypatch, cache_dtype, role):
     # The padded table exceeds the page budget, but its active columns fit.
     table = torch.zeros(20, 2048, dtype=torch.int32)
     lengths = torch.full((20,), 131072, dtype=torch.int32)
@@ -523,14 +523,13 @@ def test_mx_producer_uses_union_without_page_restore(monkeypatch, cache_dtype, r
         assert torch.equal(meta.qsa_request_cu_q, starts)
         return
     meta = builder.build(0, cast(Any, common))
-    assert meta.qsa_request_plan is not None
-    assert not getattr(meta, "qsa_step_union_active_cols", 0)
-    if cache_dtype == "mxfp8":
-        assert meta.qsa_native_c8_union
     assert meta.slot_mapping.numel() == 635
     common.num_actual_tokens = 641
     with pytest.raises(ValueError, match="slot mapping is shorter"):
         builder.build(0, cast(Any, common))
+    common.num_actual_tokens = 635
+    assert meta.qsa_packed_prefill
+    assert meta.qsa_request_plan is not None
 
 
 def test_idle_c8_attention_initializes_output_without_quantizing(monkeypatch):
@@ -561,7 +560,10 @@ def test_idle_c8_attention_initializes_output_without_quantizing(monkeypatch):
 
 
 @pytest.mark.parametrize("dim", [192, 256])
-def test_c4_union_reads_packed_pages(monkeypatch, dim):
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_c4_union_reads_packed_pages(monkeypatch, dim, dtype):
+    from vllm_ascend.ops.triton.qwen4_exp import mxfp4
+
     layer = SimpleNamespace(
         qsa_kv_format=QSAKVCacheFormat.MXFP4_C4,
         indexer=SimpleNamespace(token_topk=32, compress_ratio=4),
@@ -574,12 +576,14 @@ def test_c4_union_reads_packed_pages(monkeypatch, dim):
     k, v = torch.empty(2, 2, 128, 1, dim // 2, dtype=torch.uint8).unbind(1)
     ks = torch.empty(2, 128, 1, dim // 32, dtype=torch.uint8)
     vs = torch.empty(2, 2, 1, dim * 2, dtype=torch.uint8)
-    q = torch.zeros(2, 2, dim, dtype=torch.bfloat16)
+    q = torch.zeros(2, 2, dim, dtype=dtype)
     packed = torch.empty(2, 2, dim // 2, dtype=torch.uint8)
     scales = torch.empty(2, 2, dim // 64, 2, dtype=torch.uint8)
     quant = Mock(return_value=(packed, scales))
     monkeypatch.setattr(qsa.torch_npu, "npu_dynamic_mx_quant", quant)
     monkeypatch.setattr(qsa.torch_npu, "float4_e2m1fn_x2", object(), raising=False)
+    pack = Mock(return_value=(packed, scales.view(torch.float8_e8m0fnu)))
+    monkeypatch.setattr(mxfp4, "quantize_qsa_mxfp4", pack)
     dispatch = Mock()
     monkeypatch.setattr(qsa, "dispatch_qsa_attention", dispatch)
     rows = torch.zeros(2, dtype=torch.int32)
@@ -587,8 +591,14 @@ def test_c4_union_reads_packed_pages(monkeypatch, dim):
     params = dispatch.call_args.kwargs["scales"]
     packed_q, qs = params.prepare_query(q)
     assert packed_q.data_ptr() == packed.data_ptr()
-    quant.assert_called_once()
-    assert quant.call_args.kwargs["scale_alg"] == 2
+    if dtype == torch.bfloat16:
+        pack.assert_not_called()
+        quant.assert_called_once()
+        kwargs = quant.call_args.kwargs
+        assert (kwargs["scale_alg"], kwargs["block_size"], kwargs["dst_type_max"]) == (2, 32, 6.999)
+    else:
+        quant.assert_not_called()
+        pack.assert_called_once_with(q)
     args, kwargs = dispatch.call_args
     assert args[4] is table and args[-1] is plan
     for actual, expected in zip(args[:3], (q, k, v)):
@@ -600,7 +610,6 @@ def test_c4_union_reads_packed_pages(monkeypatch, dim):
 
 def test_mxfp4_writers_reject_missing_rows_before_launch():
     from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import store_mxfp4_indexer_keys, store_qsa_mxfp4_kv
-    from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages
 
     slots = torch.arange(2)
     keys = torch.empty(1, 32, 1, 64, dtype=torch.uint8)
@@ -613,8 +622,6 @@ def test_mxfp4_writers_reject_missing_rows_before_launch():
     ks = torch.empty(1, 128, 1, 8, dtype=torch.uint8)
     with pytest.raises(ValueError, match="K/V row for every slot"):
         store_qsa_mxfp4_kv(row, row, torch.ones(256), cache, cache, ks, slots, is_hnd=False)
-    with pytest.raises(ValueError, match="K/V row for every destination"):
-        materialize_prepared_pages((cache, cache, ks, ks), (row.expand(2, -1, -1), row), slots[:1], slots)
 
 
 def test_unified_fp8_indexer_binding_and_int8_c8_views(monkeypatch) -> None:

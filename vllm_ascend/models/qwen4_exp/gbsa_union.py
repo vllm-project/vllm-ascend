@@ -12,6 +12,7 @@ from typing import Any
 import torch
 
 from vllm_ascend.ops.gbsa import GBSAQuantMode
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import MXFP8_HEAD_DIM
 from vllm_ascend.ops.triton.qwen4_exp.quantize_qsa_query import quantize_qsa_query
 
 from .gbsa import resolve_qsa_kv_layout
@@ -41,6 +42,8 @@ class UnionScales:
         return GBSAQuantMode.MXFP8 if self.p is None else GBSAQuantMode.INT8_QK_DYNAMIC_V_STATIC
 
     def prepare_query(self, query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if query.dtype not in (torch.float16, torch.bfloat16):
+            raise ValueError("Quantized Union GBSA requires FP16/BF16 query")
         if self.p is not None:
             return quantize_qsa_query(query)
         if self.is_c4 and query.dtype != torch.bfloat16:
@@ -127,8 +130,9 @@ def _run_union_gbsa(
     """Use the same native attention contract for single and packed requests."""
     kv_heads, layout_kv = resolve_qsa_kv_layout(key_cache)
     q_heads = query.shape[1]
-    if kv_heads < 1 or q_heads < 1 or q_heads % kv_heads or q_heads // kv_heads > 16:
-        raise ValueError("Union GBSA requires 1 to 16 Q heads per KV head and evenly sized head groups")
+    max_group = 64 if scales is not None and scales.mode == GBSAQuantMode.MXFP8 else 16
+    if kv_heads < 1 or q_heads < 1 or q_heads % kv_heads or q_heads // kv_heads > max_group:
+        raise ValueError(f"Union GBSA requires evenly sized groups of 1 to {max_group} Q heads per KV head")
     if kv_heads > 1:
         # The QSA indexer selects the same blocks for all KV heads.
         union_inputs = tuple(t.expand(kv_heads, *t.shape[1:]).contiguous() for t in union_inputs)
@@ -144,6 +148,12 @@ def _run_union_gbsa(
             head_dim not in (192, 256) or query.shape[-1] * 2 != head_dim or query.dtype != torch.uint8
         ):
             raise ValueError("C4 Union GBSA requires packed MXFP4 queries with logical dimension 192 or 256")
+        if scales.mode == GBSAQuantMode.MXFP8 and head_dim != MXFP8_HEAD_DIM:
+            raise ValueError(f"QSA MXFP8 Union GBSA requires D{MXFP8_HEAD_DIM}")
+        if key_cache.dtype != query.dtype or value_cache.dtype != query.dtype:
+            raise ValueError("Quantized Union GBSA requires matching Q/K/V dtypes")
+        if output.shape != (*query.shape[:-1], head_dim) or output.dtype not in (torch.bfloat16, torch.float16):
+            raise ValueError("Quantized Union GBSA requires FP16/BF16 output with logical head dimension")
         common["quant_mode"] = scales.mode
         metadata = None
         quant_args = dict(
@@ -168,7 +178,8 @@ def _run_union_gbsa(
     # A native superset alone does not guarantee the Python wrapper accepts out.
     supports_out = "out" in (getattr(union_ops.generic_block_sparse_attention, "__kwdefaults__", None) or {})
     native_out = hasattr(torch.ops._C_ascend, "npu_generic_block_sparse_attention_out")
-    output_args = {"out": output} if scales is None and supports_out and native_out and output.is_contiguous() else {}
+    is_int8 = scales is not None and scales.p is not None
+    output_args = {"out": output} if not is_int8 and supports_out and native_out and output.is_contiguous() else {}
     result, _ = union_ops.generic_block_sparse_attention(
         query.contiguous(),
         key_cache,

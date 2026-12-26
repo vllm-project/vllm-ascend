@@ -468,7 +468,6 @@ def test_step_metadata_prepares_new_union_contract_with_shared_lengths(monkeypat
             compilation_config=SimpleNamespace(static_forward_context={"main": layer}),
             scheduler_config=SimpleNamespace(max_num_batched_tokens=8, max_num_seqs=4),
         ),
-        _prepare_request_layout=Mock(),
     )
     plan = build_qsa_request_plan(torch.tensor([0, 2]), 2, torch.tensor([True]))
     main = SimpleNamespace(qsa_request_plan=plan, block_table=torch.zeros(1, 2, dtype=torch.int32))
@@ -486,4 +485,3 @@ def test_step_metadata_prepares_new_union_contract_with_shared_lengths(monkeypat
     torch.testing.assert_close(compressed.qsa_compressed_lengths[:1], torch.tensor([2], dtype=torch.int32))
     torch.testing.assert_close(compressed.qsa_residual_lengths[:1], torch.tensor([1], dtype=torch.int32))
     assert id(main) in prepared_ids
-    builder._prepare_request_layout.assert_called_once()

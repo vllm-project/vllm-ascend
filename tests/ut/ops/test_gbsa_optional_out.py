@@ -134,7 +134,11 @@ def test_union_gbsa_optional_output_abi(python_out, native_out, monkeypatch):
 
 @pytest.mark.parametrize("mode", [4, 6, 7])
 @pytest.mark.parametrize("prefills", [1, 2])
-def test_native_union_mixed_batch(monkeypatch, mode, prefills):
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("out_dtype", [torch.float16, torch.bfloat16])
+def test_native_union_mixed_batch(monkeypatch, mode, prefills, dtype, out_dtype):
+    from vllm_ascend.ops.triton.qwen4_exp import mxfp4
+
     mx = mode != 7
     from vllm_ascend.models.qwen4_exp import attention_dispatch as dispatch
     from vllm_ascend.models.qwen4_exp import gbsa_union
@@ -142,7 +146,7 @@ def test_native_union_mixed_batch(monkeypatch, mode, prefills):
 
     # A decode row followed by one or two prefills. Physical pages are nonsequential.
     rows = 1 + 2 * prefills
-    query = torch.zeros(rows, 2, 256, dtype=torch.bfloat16)
+    query = torch.zeros(rows, 2, 256, dtype=dtype)
     payload = torch.float8_e4m3fn if mx else torch.int8
     if mode == 4:
         payload = torch.uint8
@@ -158,15 +162,20 @@ def test_native_union_mixed_batch(monkeypatch, mode, prefills):
     plan = dispatch.prepare_qsa_union_batches(plan, lengths, table, candidate_slots=1)
 
     def quantize(q, **kwargs):
-        assert q.dtype == torch.bfloat16
+        assert q.dtype == dtype
         if mode == 4:
-            assert kwargs["scale_alg"] == 2
+            if dtype == torch.bfloat16:
+                assert kwargs["scale_alg"] == 2
             q = q[..., ::2]
         else:
             assert kwargs == ({"dst_type": payload} if mx else {})
         shape = (*q.shape[:2], 4, 2) if mx else q.shape[:2]
-        return q.to(payload), torch.zeros(shape, dtype=torch.uint8 if mx else torch.float32)
+        scale = torch.zeros(shape, dtype=torch.uint8 if mx else torch.float32)
+        if mode == 4 and dtype == torch.float16:
+            scale = scale.view(torch.float8_e8m0fnu)
+        return q.to(payload), scale
 
+    monkeypatch.setattr(mxfp4, "quantize_qsa_mxfp4", quantize)
     monkeypatch.setattr(gbsa_union, "quantize_qsa_query", quantize)
     monkeypatch.setattr(
         gbsa_union, "torch_npu", SimpleNamespace(npu_dynamic_mx_quant=quantize, float4_e2m1fn_x2=object())
@@ -174,12 +183,12 @@ def test_native_union_mixed_batch(monkeypatch, mode, prefills):
     packed = tuple(torch.ones((1, prefills, 1), dtype=torch.int32) for _ in range(3))
     monkeypatch.setattr(gbsa_union, "_cann_union_inputs", lambda *_: packed)
     metadata = Mock(return_value=torch.empty(0))
-    attention = Mock(return_value=(torch.full_like(query[1:], 13), None))
+    attention = Mock(return_value=(torch.full_like(query[1:], 13, dtype=out_dtype), None))
     decode = Mock(side_effect=lambda *args, **kw: args[8].fill_(7))
     monkeypatch.setattr(ops, "generic_block_sparse_attention_metadata", metadata)
     monkeypatch.setattr(ops, "generic_block_sparse_attention", attention)
     monkeypatch.setattr(dispatch, "qsa_gbsa_attention", decode)
-    out = torch.empty_like(query)
+    out = torch.empty_like(query, dtype=out_dtype)
     dispatch.dispatch_qsa_attention(
         query,
         cache,
@@ -204,9 +213,36 @@ def test_native_union_mixed_batch(monkeypatch, mode, prefills):
     assert torch.equal(kw["block_table"], table[1:])
     assert kw["q_dequant_scale"].dtype == scale_type
     assert kw["k_dequant_scale"] is k and kw["v_dequant_scale"] is v and kw["p_quant_scale"] is scales.p
-    assert kw["attention_out_dtype"] == torch.bfloat16
+    assert kw["attention_out_dtype"] == out_dtype
     assert "out" not in kw
     decode.assert_called_once()
-    assert decode.call_args.args[0].dtype == (payload if mx else torch.bfloat16)
+    assert decode.call_args.args[0].dtype == (payload if mx else dtype)
     assert decode.call_args.kwargs["k_scale"] is k and ("q_scale" in decode.call_args.kwargs) == mx
     assert (out[0] == 7).all() and (out[1:] == 13).all()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("out_dtype", [torch.float16, torch.bfloat16])
+def test_int8_decode_query_and_output_dtypes(monkeypatch, dtype, out_dtype):
+    from vllm_ascend.models.qwen4_exp import gbsa
+
+    query = torch.ones(1, 2, 256, dtype=dtype)
+    cache = torch.zeros(1, 1, 128, 256, dtype=torch.int8)
+    output = torch.empty_like(query, dtype=out_dtype)
+    lengths = torch.ones(1, dtype=torch.int32)
+    table = torch.zeros(1, 1, dtype=torch.int32)
+    codes = query.to(torch.int8)
+    quant = Mock(return_value=(codes, torch.ones(1, 2)))
+    monkeypatch.setattr(gbsa, "quantize_qsa_query", quant)
+    monkeypatch.setattr(gbsa, "prepare_qsa_gbsa_inputs", Mock(return_value=(None, None, lengths, None, table)))
+    monkeypatch.setattr(gbsa, "generic_block_sparse_attention_metadata", Mock(return_value=torch.empty(0)))
+    attention = Mock(return_value=(torch.full_like(output, 7), None))
+    monkeypatch.setattr(gbsa, "generic_block_sparse_attention", attention)
+    gbsa.qsa_gbsa_attention(
+        query, cache, cache, torch.zeros(1, 4), table, lengths - 1, lengths - 1, lengths, output,
+        k_scale=torch.ones(1, 1, 128), v_scale=torch.ones(1, 256), p_scale=torch.ones(1),
+    )
+    assert (output == 7).all()
+    quant.assert_called_once_with(query)
+    assert attention.call_args.args[0] is codes
+    assert attention.call_args.kwargs["attention_out_dtype"] == out_dtype

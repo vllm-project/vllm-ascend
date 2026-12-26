@@ -361,11 +361,12 @@ def test_c4_union_uses_logical_dimension_and_actual_counts(dim):
     run.assert_called_once()
 
 
-@pytest.mark.parametrize("mx", [False, True], ids=["int8", "mxfp8"])
-@pytest.mark.parametrize("native", [False, True])
-def test_c8_prefill_selects_matching_physical_pages(monkeypatch, mx, native):
+@pytest.mark.parametrize("mx", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("out_dtype", [torch.float16, torch.bfloat16])
+def test_c8_prefill_selects_matching_physical_pages(monkeypatch, mx, dtype, out_dtype):
     fmt = qsa.QSAKVCacheFormat.MXFP8_C8 if mx else qsa.QSAKVCacheFormat.INT8_C8
-    q = torch.empty(2, 2, 256, dtype=torch.bfloat16)
+    q = torch.empty(2, 2, 256, dtype=dtype)
     kv = torch.empty(4, 1, 128, 256, dtype=torch.float8_e4m3fn if mx else torch.int8)
     scales = (
         (torch.zeros(4, 1, 128, 8, dtype=torch.uint8), torch.zeros(4, 1, 2, 512, dtype=torch.uint8))
@@ -382,19 +383,9 @@ def test_c8_prefill_selects_matching_physical_pages(monkeypatch, mx, native):
     rows = torch.arange(2)
     original = torch.tensor([[3]], dtype=torch.int32)
     plan = attention_dispatch.build_qsa_request_plan(torch.tensor([0, 2]), 2, torch.tensor([True]))
-    meta = SimpleNamespace(num_actual_tokens=2, qsa_request_plan=plan, block_table=original, qsa_native_c8_union=native)
-    layout = SimpleNamespace(
-        block_table=torch.zeros_like(original),
-        request_plan=plan,
-        pages=rows,
-        current_destinations=rows,
-        restore_indices=None,
-    )
-    rebuild = Mock(return_value=layout)
-    restore = Mock(return_value=(kv.bfloat16(), kv.bfloat16()))
-    dispatch = Mock(return_value=q)
-    monkeypatch.setattr(qsa, "_prepare_step_union_layout", rebuild)
-    monkeypatch.setattr(qsa, "materialize_prepared_pages", restore)
+    meta = SimpleNamespace(num_actual_tokens=2, qsa_request_plan=plan, block_table=original)
+    output = torch.empty_like(q, dtype=out_dtype)
+    dispatch = Mock(return_value=output)
     monkeypatch.setattr(qsa, "dispatch_qsa_attention", dispatch)
     qsa.AscendQSAImpl._dispatch_qsa(
         SimpleNamespace(head_size=256),
@@ -402,36 +393,28 @@ def test_c8_prefill_selects_matching_physical_pages(monkeypatch, mx, native):
         q,
         (kv, kv, *scales),
         meta,
-        q,
+        output,
         rows,
         rows,
         torch.tensor([2]),
-        current_kv=None if native else (q, q),
     )
     args, kw = dispatch.call_args
-    if native:
-        rebuild.assert_not_called()
-        restore.assert_not_called()
-        assert args[1].data_ptr() == kv.data_ptr() and args[4] is original
-        assert kw["scales"].k.data_ptr() == scales[0].data_ptr()
-        assert kw["scales"].k.shape == ((4, 1, 128, 4, 2) if mx else (4, 1, 128))
-        assert kw["scales"].v.data_ptr() == (scales[1] if mx else layer.fa_v.scale).data_ptr()
-        assert kw["scales"].p is (None if mx else layer.c8_p_scale)
-        with pytest.raises(ValueError, match="Union requires"):
-            qsa.AscendQSAImpl._dispatch_qsa(
-                SimpleNamespace(head_size=256), layer, q, (kv, kv, *scales[:-1]), meta, q, rows, rows, torch.tensor([2])
-            )
-        dispatch.assert_called_once()
-    else:
-        rebuild.assert_called_once()
-        restore.assert_called_once()
-        assert args[1] is restore.return_value[0] and args[4] is layout.block_table and kw["scales"] is None
+    assert args[8].dtype == out_dtype
+    assert args[1].data_ptr() == kv.data_ptr() and args[4] is original
+    assert kw["scales"].k.data_ptr() == scales[0].data_ptr()
+    assert kw["scales"].k.shape == ((4, 1, 128, 4, 2) if mx else (4, 1, 128))
+    assert kw["scales"].v.data_ptr() == (scales[1] if mx else layer.fa_v.scale).data_ptr()
+    assert kw["scales"].p is (None if mx else layer.c8_p_scale)
+    with pytest.raises(ValueError, match="Union requires"):
+        qsa.AscendQSAImpl._dispatch_qsa(
+            SimpleNamespace(head_size=256), layer, q, (kv, kv, *scales[:-1]), meta, q, rows, rows, torch.tensor([2])
+        )
+    dispatch.assert_called_once()
 
 
-@pytest.mark.parametrize("mx", [False, True], ids=["int8", "mxfp8"])
-def test_producer_plans_native_union_without_bf16_staging(monkeypatch, mx):
+def test_producer_plans_native_int8_union_without_bf16_staging(monkeypatch):
     builder = qsa.AscendQSAMetadataBuilder.__new__(qsa.AscendQSAMetadataBuilder)
-    builder.kv_cache_spec = Mock(spec=qsa.QSAMXFP8Spec if mx else qsa.QSAInt8C8Spec)
+    builder.kv_cache_spec = Mock(spec=qsa.QSAInt8C8Spec)
     builder.kv_cache_spec.head_size = 256
     builder.vllm_config = SimpleNamespace(
         kv_transfer_config=SimpleNamespace(is_kv_producer=True, is_kv_consumer=False),
@@ -452,6 +435,83 @@ def test_producer_plans_native_union_without_bf16_staging(monkeypatch, mx):
         num_actual_tokens=2,
     )
     metadata = builder.build(0, common)
-    assert metadata.qsa_native_c8_union and metadata.qsa_request_plan.union_batches
+    assert metadata.qsa_request_plan.union_batches
     assert metadata.block_table is source_table
-    assert getattr(metadata, "qsa_step_union_layouts", None) is None
+
+
+@pytest.mark.parametrize("dim, mode", [(192, 4), (256, 4), (256, 6)])
+def test_mx_union_preserves_page_strides_across_disjoint_prefills(monkeypatch, dim, mode):
+    from vllm_ascend.models.qwen4_exp import gbsa_union
+    from vllm_ascend.ops import gbsa
+
+    # Two adjacent prefills, a decode row and a final single prefill.
+    plan = attention_dispatch.build_qsa_request_plan(
+        torch.tensor([0, 2, 5, 6, 9]), 9, torch.tensor([True, True, False, True])
+    )
+    table = torch.tensor([[3], [0], [2], [1]], dtype=torch.int32)
+    lengths = torch.tensor([21, 23, 7, 14], dtype=torch.int32)
+    plan = attention_dispatch.prepare_qsa_union_batches(plan, lengths, table, candidate_slots=8)
+    meta = SimpleNamespace(num_actual_tokens=9, qsa_request_plan=plan, block_table=table)
+    layer = SimpleNamespace(
+        indexer=SimpleNamespace(token_topk=32, compress_ratio=4),
+        topk_indices_buffer=torch.zeros(9, 11, dtype=torch.int32),
+    )
+    dtype = torch.uint8 if mode == 4 else torch.float8_e4m3fn
+    width = dim // 2 if mode == 4 else dim
+    pages = torch.empty(4, 2, 2, 128, width, dtype=dtype)
+    k, v = pages.unbind(1)
+    ks = torch.empty(4, 2, 128, dim // 32, dtype=torch.uint8)
+    vs = torch.empty(4, 2, 2, dim * 2, dtype=torch.uint8)
+    query = torch.empty(9, 16, dim, dtype=torch.bfloat16)
+    output = torch.empty_like(query)
+    packed = torch.empty(9, 16, width, dtype=dtype)
+    qs = torch.empty(9, 16, dim // 64, 2, dtype=torch.uint8)
+    calls = []
+
+    def quantize(x, **kwargs):
+        start = (x.data_ptr() - query.data_ptr()) // (query.stride(0) * query.element_size())
+        end = start + x.shape[0]
+        return packed[start:end], qs[start:end]
+
+    def metadata(idx, count, h, n, d, shape, **kwargs):
+        assert (h, n, d, shape) == (16, 2, dim, [8, 4])
+        assert kwargs["mask_mode"] == 3 and kwargs["quant_mode"] == mode
+        assert kwargs["residual_block_mode"] == 0
+        return torch.empty(0)
+
+    def attention(q, key, value, *args, **kwargs):
+        start, end = (0, 5) if q.shape[0] == 5 else (6, 9)
+        calls.append((start, end))
+        assert q.data_ptr() == packed[start:].data_ptr()
+        assert key.data_ptr() == k.data_ptr() and value.data_ptr() == v.data_ptr()
+        assert key.stride() == k.stride() and value.stride() == v.stride()
+        assert kwargs["q_dequant_scale"].data_ptr() == qs[start:].data_ptr()
+        assert kwargs["k_dequant_scale"].data_ptr() == ks.data_ptr()
+        assert kwargs["v_dequant_scale"].data_ptr() == vs.data_ptr()
+        assert kwargs["attention_out_dtype"] == output.dtype
+        assert kwargs["layout_kv"] == "PA_BNBD"
+        assert kwargs["quant_mode"] == mode and kwargs["mask_mode"] == 3
+        assert kwargs["softmax_scale"] == dim**-0.5
+        assert kwargs["attn_mask"].dtype == torch.int32
+        assert torch.equal(kwargs["block_table"], table[:2] if start == 0 else table[3:])
+        return torch.ones_like(output[start:end]), None
+
+    def decode(q, key, value, *args, **kwargs):
+        calls.append("decode")
+        assert q.data_ptr() == packed[5:].data_ptr()
+        assert kwargs["q_scale"].data_ptr() == qs[5:].data_ptr()
+        assert kwargs["k_scale"].data_ptr() == ks.data_ptr()
+        assert kwargs["v_scale"].data_ptr() == vs.data_ptr()
+        return args[-1].fill_(2)
+
+    monkeypatch.setattr(qsa.torch_npu, "float4_e2m1fn_x2", object(), raising=False)
+    monkeypatch.setattr(qsa.torch_npu, "npu_dynamic_mx_quant", quantize)
+    monkeypatch.setattr(gbsa_union, "_cann_union_inputs", lambda *_: (torch.ones(1, 1, 1, dtype=torch.int32),) * 3)
+    monkeypatch.setattr(gbsa, "generic_block_sparse_attention_metadata", metadata)
+    monkeypatch.setattr(gbsa, "generic_block_sparse_attention", attention)
+    monkeypatch.setattr(attention_dispatch, "qsa_gbsa_attention", decode)
+    impl = qsa.AscendQSAImpl(16, dim, dim**-0.5, 2, "mxfp4" if mode == 4 else "mxfp8")
+    rows = torch.arange(9)
+    impl._dispatch_qsa(layer, query, (k, v, ks, vs), meta, output, rows, rows, lengths)
+    assert calls == [(0, 5), (6, 9), "decode"]
+    assert torch.equal(output[:, 0, 0], torch.tensor([1, 1, 1, 1, 1, 2, 1, 1, 1]))

@@ -5,9 +5,9 @@
 | Request | Attention path |
 | --- | --- |
 | BF16 prefill with a request plan | Union GBSA |
-| Dedicated producer, D256 C8 with BF16 input/output and no PCP | Union GBSA reads MXFP8 (mode 6) or INT8 (mode 7) pages and scales directly |
-| Other C8 producer requests with a Union plan | [Restore history and overlay current BF16 rows](union_cache.md), then run Union GBSA |
-| MXFP4 prefill on a dedicated KV producer on Ascend 950 | Read packed K/V and E8M0 scales directly with Union GBSA mode 4 |
+| INT8 C8 on a dedicated producer, D256 with FP16 or BF16 queries and outputs and no PCP | Read INT8 pages with Union GBSA mode 7 and static V and probability scales |
+| MXFP8 prefill on a dedicated KV producer with a request plan | Read the original MXFP8 pages with Union GBSA mode 6 |
+| MXFP4 prefill on a dedicated KV producer on Ascend 950 | Read the original packed MXFP4 pages with Union GBSA mode 4 |
 | MXFP4 or MXFP8 on a consumer, combined role or standalone engine | Read packed pages directly with GBSA mode 4 or 6 respectively, including prompt tails and local prefill |
 | Direct attention, including decode-only graph replay | Standard GBSA with BF16, [A5 MXFP8](qsa.md), or Ascend 950 MXFP4 inputs |
 
@@ -100,19 +100,23 @@ away from zero.
 `store_mxfp4_indexer_keys` uses the same Q/K rounding to write compressed D128 keys and four E8M0
 scales per row in one launch. It writes to the original pages even when the reader combines page pairs.
 
-Dedicated C4 producers require CANN Union GBSA with mode 4 support. They quantize BF16 queries
-with `npu_dynamic_mx_quant` and read the packed cache for both history and current rows.
-The per-layer schedule uses the actual Union counts and logical head dimension (192 or 256).
-The exact mask handles residual tokens with `residual_block_mode=0`.
+MXFP4 and MXFP8 Union prefill read both history and current tokens from the physical cache.
+Each Union batch quantizes its own Q rows. C4 uses CANN `npu_dynamic_mx_quant` for BF16
+queries and the Triton MXFP4 packer for FP16. K/V and their
+scales retain the original page strides and page IDs. Metadata and softmax scaling use the
+logical head dimension, twice the packed byte width for MXFP4. Union uses `mask_mode=3`,
+`block_shape=[8,4]` and `residual_block_mode=0` because the exact mask includes the tail.
+Decode spans use ordinary GBSA with `residual_block_mode=1`, including in mixed batches.
+Both GBSA and Metadata must support the selected Union quantization mode (4, 6 or 7).
+For a custom CANN package put its vendor directory first in `ASCEND_CUSTOM_OPP_PATH`
+and its `op_api/lib` first in `LD_LIBRARY_PATH` before launching the producer.
 
-Ordinary GBSA mode 4 uses `residual_block_mode=1` for metadata and execution, just like mode 6.
 The indexer budget of 2048 tokens covers 512 complete groups. GBSA adds the final
 one to three visible tokens without evicting a selected group, even at capacity.
 The compressed key writer requires one slot per row. For the main cache, the live
 slot map selects a prefix of possibly padded K/V projections. Neither writer may
 drop a live row because a source tensor or slot map is too short.
 On Ascend 950, `test_qwen4_exp_qsa.py` checks packed bytes and CANN mode 4 decode on dense and interleaved pages.
-`test_qwen4_exp_union_cache.py` checks selected-page restoration and current tokens at both head dimensions.
 
 ### MXFP4 decode reference
 
