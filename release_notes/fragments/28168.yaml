@@ -1,0 +1,16 @@
+pr: 28168
+entries:
+  - category: performance
+    hardware: [A2]
+    text: >-
+      Accelerated W8A8 Dynamic MoE SwiGLU activation and per-token INT8
+      quantization on Atlas A2 (Ascend 910B4), reducing operator latency by
+      1.07-1.88x across 22 tested prefill and decode shapes under NPUGraph
+      replay with zero regressions. No configuration change is required.
+  - category: bugfix
+    hardware: [A2]
+    text: >-
+      Fixed W8A8 MoE SwiGLU quantization failures on wide intermediate widths
+      (`N > 8192`, such as `12288`), NaN/undefined outputs on all-zero
+      activation rows, and unwritten output rows when expert group counts are
+      passed as a strided 1D tensor view.
