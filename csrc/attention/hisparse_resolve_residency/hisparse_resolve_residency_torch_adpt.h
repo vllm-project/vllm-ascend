@@ -125,8 +125,7 @@ inline void resolve_residency(
     }
     const bool may_alloc_coop_workspace =
         hot_block_size == 128 && source_block_size == 128 && resident_block_size == 128 &&
-        topk >= 512 && (topk % 512 == 0) &&
-        dgi.size(1) >= 512 && (dgi.size(1) % 512 == 0) &&
+        resolver_coop_topk(topk) && resolver_coop_hot(dgi.size(1)) &&
         source.has_value() && resident.has_value() &&
         attention.has_value() && swap_host.has_value() && !miss_mask.has_value() &&
         resident_null_block >= 0 && resident_null_block < 16777216;

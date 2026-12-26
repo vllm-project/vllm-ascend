@@ -6,6 +6,7 @@ import ctypes
 
 import numpy as np
 import pytest
+from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes import make_data_plane
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import LayerwiseKVPoolWorker
@@ -38,7 +39,7 @@ def _worker(layer_entries, offset=42, total_layers=78, dcp_size=1, dcp_rank=0, b
     worker.use_block_key_layerwise = block_key
     worker.kv_role = "kv_both"
     worker.backend_name = "mooncake" if block_key else "memcache"
-    worker.kv_cache_config = None
+    worker.kv_cache_config = KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[])
     worker.cacheable_group_ids = [0]
     worker.layerwise_data_plane = "block_key" if block_key else "gva"
     worker._data_plane = make_data_plane(worker)

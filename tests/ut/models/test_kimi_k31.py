@@ -22,12 +22,12 @@ from vllm_ascend.models.kimi_k3.config import (
     KIMI_MODEL_CONFIG_ARCHITECTURES,
     KIMI_TEXT_MODEL_CONFIG_ARCHITECTURES,
     AscendKimiModelConfig,
-    AscendKimiTextModelConfig,
     register_model_config_hooks,
 )
 from vllm_ascend.models.kimi_k3.kimi_k3 import AscendKimiMLAAttention
 from vllm_ascend.ops import rotary_embedding
 from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31Config
+from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.quantization.methods import AscendW8A8MXFP8DynamicLinearMethod
 
 
@@ -85,14 +85,11 @@ def test_nested_dsa_config_roundtrip_and_layer_numbering():
 
 
 def test_kimi_architectures_use_the_ascend_config_hook():
-    for architecture in KIMI_MODEL_CONFIG_ARCHITECTURES:
+    for architecture in (*KIMI_MODEL_CONFIG_ARCHITECTURES, *KIMI_TEXT_MODEL_CONFIG_ARCHITECTURES):
         assert MODELS_CONFIG_MAP[architecture] is AscendKimiModelConfig
-    for architecture in KIMI_TEXT_MODEL_CONFIG_ARCHITECTURES:
-        assert MODELS_CONFIG_MAP[architecture] is AscendKimiTextModelConfig
 
 
-@pytest.mark.parametrize("hook", [AscendKimiModelConfig, AscendKimiTextModelConfig])
-def test_kimi_k3_config_with_dsa_schema_is_not_marked_k31(hook):
+def test_kimi_k3_config_with_dsa_schema_is_not_marked_k31():
     values = text_config()
     values["dsa_config"]["dsa_layers"] = [0, 4]  # Invalid for K3.1, ignored for K3.
     config = KimiK3Config(text_config=values)
@@ -101,7 +98,7 @@ def test_kimi_k3_config_with_dsa_schema_is_not_marked_k31(hook):
         hf_text_config=config.text_config,
         model_arch_config=SimpleNamespace(),
     )
-    hook.verify_and_update_model_config(model)
+    AscendKimiModelConfig.verify_and_update_model_config(model)
     assert config.model_type == "kimi_k3"
     assert not getattr(config, "is_kimi_k31", False)
     assert not getattr(config.text_config, "is_kimi_k31", False)
@@ -157,14 +154,18 @@ def test_kimi_dsa_config_preserves_ascend_cache_and_draft_selection(method, targ
     assert spec.attention_backend is backend
 
 
-def test_kimi_dsa_config_retains_native_model_quantization_resolution():
+@pytest.mark.parametrize(
+    "arch", ["KimiK3ForConditionalGeneration", "KimiK3MTPModel", "KimiK31ForConditionalGeneration"]
+)
+def test_kimi_native_mxfp4_keeps_compressed_tensors(arch):
     configs = [
         SimpleNamespace(quantization_config={"quant_method": "compressed-tensors", "format": "mxfp4-pack-quantized"})
         for _ in range(3)
     ]
     model = SimpleNamespace(hf_config=configs[0], hf_text_config=configs[1], model_arch_config=configs[2])
-    AscendKimiModelConfig.verify_and_update_model_config(model)
-    assert all(config.quantization_config["quant_method"] == "mxfp4" for config in configs)
+    MODELS_CONFIG_MAP[arch].verify_and_update_model_config(model)
+    NPUPlatform.verify_quantization(model.model_arch_config.quantization_config["quant_method"])
+    assert all(config.quantization_config["quant_method"] == "compressed-tensors" for config in configs)
 
 
 @pytest.mark.parametrize("inner_kind", ["k31_nope", "k31_rope", "kimi_linear", "llama"])

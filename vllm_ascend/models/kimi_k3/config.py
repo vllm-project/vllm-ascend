@@ -2,6 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Kimi model-config hooks for Ascend.
 
+Keep the base verifier so native MXFP4 checkpoints remain on Ascend's
+compressed-tensors path and attention/cache selection stays with NPUPlatform.
+The hook only validates the K3.1 DSA schema and mirrors its index fields.
+
 This module imports vLLM's model-config registry, so it must be imported only
 after ``current_platform`` has been resolved. ``NPUPlatform.pre_register_and_update``
 imports it lazily for that reason.
@@ -12,23 +16,22 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from vllm.model_executor.models.config import (
-    KimiK3ForConditionalGenerationConfig,
     VerifyAndUpdateConfig,
     register_model_config,
 )
 
 if TYPE_CHECKING:
-    from vllm.config import ModelConfig, VllmConfig
+    from vllm.config import ModelConfig
 
 
-# Architectures whose config hook Ascend overrides.
+# Kimi generation architectures whose config hook Ascend overrides.
 KIMI_MODEL_CONFIG_ARCHITECTURES = (
     "KimiK3ForConditionalGeneration",
     "KimiK3MTPModel",
     "KimiK31ForConditionalGeneration",
 )
 
-# Text-only architectures that need K3.1 DSA validation but no Kimi model hook.
+# Text-only architectures registered by Ascend that may load a kimi_k31 config.
 KIMI_TEXT_MODEL_CONFIG_ARCHITECTURES = (
     "KimiLinearForCausalLM",
     "KimiK3ForCausalLM",
@@ -94,32 +97,14 @@ def _update_kimi_dsa_config(model_config: ModelConfig) -> None:
     hf_text_config.index_skip_topk_offset = index_skip_topk_offset
 
 
-class AscendKimiModelConfig(KimiK3ForConditionalGenerationConfig):
-    @staticmethod
-    def verify_and_update_model_config(model_config: ModelConfig) -> None:
-        # Keep upstream's native model-level quantization resolution, then
-        # validate the nested K3.1 DSA schema before attention layers read it.
-        KimiK3ForConditionalGenerationConfig.verify_and_update_model_config(model_config)
-        _update_kimi_dsa_config(model_config)
-
-    @classmethod
-    def verify_and_update_config(cls, vllm_config: VllmConfig) -> None:
-        # #66037's Kimi hook selects GPU sparse/dense MLA cache formats and
-        # defaults MLA drafts to FLASHINFER_MLA + fp8, including on A2/A3.
-        # Ascend owns backend/cache selection in NPUPlatform and its attention
-        # layers. Keep explicit settings and the inherited quantization hook.
-        VerifyAndUpdateConfig.verify_and_update_config(vllm_config)
-
-
-class AscendKimiTextModelConfig(VerifyAndUpdateConfig):
-    """Run only the K3.1 DSA checks for the text-only Kimi architectures.
-
-    These architectures have no upstream Kimi model hook, so keep their hook
-    limited to validating and mirroring the K3.1 DSA fields.
-    """
+class AscendKimiModelConfig(VerifyAndUpdateConfig):
+    """Keep the base verifier's defaults and validate the K3.1 DSA config."""
 
     @staticmethod
     def verify_and_update_model_config(model_config: ModelConfig) -> None:
+        # Do not call the Kimi upstream hook: it rewrites native MXFP4
+        # compressed-tensors checkpoints to the standalone mxfp4 method, which
+        # NPU quantization validation rejects.
         _update_kimi_dsa_config(model_config)
 
 
@@ -132,4 +117,4 @@ def register_model_config_hooks() -> None:
     for architecture in KIMI_MODEL_CONFIG_ARCHITECTURES:
         register_model_config(architecture, AscendKimiModelConfig)
     for architecture in KIMI_TEXT_MODEL_CONFIG_ARCHITECTURES:
-        register_model_config(architecture, AscendKimiTextModelConfig)
+        register_model_config(architecture, AscendKimiModelConfig)

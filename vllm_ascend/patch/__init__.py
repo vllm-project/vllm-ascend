@@ -1187,9 +1187,11 @@
 #       Register the K3.1 config subclass once. Native vLLM #66030 consumes
 #       the KimiLinearDSAConfig; DSA validation and the index fields used by
 #       the shared sparse path are applied by the model-config hook in
-#       `vllm_ascend/models/kimi_k3/config.py`.
+#       `vllm_ascend/models/kimi_k3/config.py`. That hook keeps the base
+#       verifier so native MXFP4 weights stay on the compressed-tensors path.
 #    Related PR:
 #       https://github.com/vllm-project/vllm/pull/66030
+#       https://github.com/vllm-project/vllm-ascend/pull/27563
 #    Future Plan:
 #       Remove this registration/subclass when native kimi_k31 registration
 #       provides the required Ascend capabilities.
