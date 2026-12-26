@@ -10,7 +10,11 @@ import torch
 
 import vllm_ascend.ops  # noqa: F401  # Register ops before importing attention/device modules.
 from vllm_ascend.attention import mla_v1
-from vllm_ascend.attention.flashmla import QuantFlashMLAConfig, QuantFlashMLAImpl
+from vllm_ascend.attention.flashmla import (
+    FLASHMLA_MASK_SIZE,
+    QuantFlashMLAConfig,
+    QuantFlashMLAImpl,
+)
 from vllm_ascend.attention.mla_v1 import AscendMLAImpl
 
 
@@ -299,3 +303,88 @@ def test_int8_decode_dispatches_before_the_nope_short_circuit(monkeypatch):
 
     impl._exec_quant_flashmla_int8_kv_writer.assert_called_once()
     impl._exec_kv_no_rope.assert_not_called()
+
+
+def _pack_pa_nz(rows: torch.Tensor, lanes: int, block_size: int, pages: int) -> torch.Tensor:
+    """Pack token-major rows into the PA_NZ plane arch22 addresses."""
+    count, dims = rows.shape
+    padded = torch.zeros((pages * block_size, dims), dtype=rows.dtype, device=rows.device)
+    padded[:count] = rows
+    return padded.view(pages, block_size, dims // lanes, lanes).permute(0, 2, 1, 3).unsqueeze(1).contiguous()
+
+
+def _int8_reference_case(mask_mode: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run arch22 over synthetic PA_NZ planes and build the float reference."""
+    torch.manual_seed(0)
+    heads, block_size, pages, seq_len = 8, 128, 2, 200
+    nope_dim = QuantFlashMLAConfig.INT8_HEAD_DIM_QK
+    rope_dim = QuantFlashMLAConfig.ROPE_DIM
+    k_descale, q_descale, scale = 0.37, 0.05, 0.125
+    device = "npu"
+
+    latent = torch.randn(seq_len, nope_dim, device=device)
+    rope = torch.randn(seq_len, rope_dim, device=device)
+    latent_int8 = torch.clamp(torch.round(latent / k_descale), -128, 127).to(torch.int8)
+    rope_grid = (rope / k_descale).to(torch.bfloat16)
+    k_cache = _pack_pa_nz(latent_int8, 32, block_size, pages)
+    k_rope = _pack_pa_nz(rope_grid, 16, block_size, pages)
+
+    query = torch.randn(1, heads, nope_dim, device=device)
+    query_rope = torch.randn(1, heads, rope_dim, device=device)
+    descale = torch.full((1, heads), q_descale, device=device)
+    q = torch.clamp(torch.round(query / descale.unsqueeze(-1)), -128, 127).to(torch.int8)
+    q_rope = (query_rope / descale.unsqueeze(-1)).to(torch.bfloat16)
+
+    config = QuantFlashMLAConfig(
+        heads,
+        scale,
+        mask_mode=mask_mode,
+        layout_kv=QuantFlashMLAConfig.INT8_KV_LAYOUT,
+        quant_mode=QuantFlashMLAConfig.INT8_QUANT_MODE,
+    )
+    impl = QuantFlashMLAImpl.load(config)
+    cache_seqlens = torch.tensor([seq_len], dtype=torch.int32, device=device)
+    cu_seqlens_q = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    block_table = torch.arange(pages, dtype=torch.int32, device=device).unsqueeze(0)
+    metadata = impl.build_metadata(cache_seqlens, cu_seqlens_q)
+    attn_mask = None
+    if mask_mode == QuantFlashMLAConfig.CAUSAL_MASK_MODE:
+        attn_mask = torch.triu(
+            torch.ones(FLASHMLA_MASK_SIZE, FLASHMLA_MASK_SIZE, dtype=torch.int8, device=device), diagonal=1
+        )
+
+    output, _ = impl.attention(
+        q,
+        k_cache,
+        q_descale=descale,
+        k_descale=torch.tensor([k_descale], device=device),
+        block_table=block_table,
+        cache_seqlens=cache_seqlens,
+        cu_seqlens_q=cu_seqlens_q,
+        metadata=metadata,
+        attn_mask=attn_mask,
+        q_rope=q_rope,
+        k_rope=k_rope,
+    )
+    torch.npu.synchronize()
+
+    # Reference over the same quantized values the kernel reads: the query and
+    # cache are descaled by the kernel, so both sides must use the grid values.
+    q_eff = q.float() * descale.unsqueeze(-1)
+    q_rope_eff = q_rope.float() * descale.unsqueeze(-1)
+    latent_eff = latent_int8.float() * k_descale
+    rope_eff = rope_grid.float() * k_descale
+    logits = (q_eff @ latent_eff.T + q_rope_eff @ rope_eff.T) * scale
+    expected = torch.softmax(logits, dim=-1) @ latent_eff
+    return output, expected
+
+
+@pytest.mark.skipif(not getattr(torch, "npu", None) or not torch.npu.is_available(), reason="needs an NPU")
+@pytest.mark.parametrize(
+    "mask_mode", [QuantFlashMLAConfig.NON_CAUSAL_MASK_MODE, QuantFlashMLAConfig.CAUSAL_MASK_MODE]
+)
+def test_int8_kernel_matches_the_float_reference(mask_mode):
+    """Synthetic PA_NZ planes plus a real arch22 call must reproduce softmax(QK)V."""
+    output, expected = _int8_reference_case(mask_mode)
+    assert torch.isfinite(output).all()
+    torch.testing.assert_close(output.squeeze(0).float(), expected.squeeze(0), atol=3e-2, rtol=3e-2)
