@@ -185,6 +185,25 @@ def test_compressed_prefix_cache_uses_logical_block_hash() -> None:
     assert hit_blocks == []
 
 
+@pytest.mark.parametrize("shared, expected", [(511, 0), (512, 512), (1632, 1536)])
+def test_c128_short_prompt_reuses_complete_pages(shared: int, expected: int) -> None:
+    spec, pool, manager = _make_full_manager(physical_block_size=4, compress_ratio=128)
+    tokens = list(range(1700))
+    first = _make_request("first", tokens, 4)
+    second = _make_request("second", tokens[:shared] + [9999] * (1700 - shared), 4)
+    manager.allocate_new_blocks(first.request_id, num_tokens=1700, num_tokens_main_model=1700)
+    manager.cache_blocks(first, num_tokens=1700, replay_boundaries=(512, 1024, 1536))
+    hits = FullAttentionManager.find_longest_cache_hit(
+        block_hashes=BlockHashListWithBlockSize(second.block_hashes, 4, spec.block_size),
+        max_length=1699,
+        kv_cache_group_ids=[0],
+        block_pool=pool,
+        **full_cache_lookup_kwargs(spec),
+        alignment_tokens=spec.block_size,
+    )
+    assert len(hits[0][0]) * spec.block_size == expected
+
+
 def test_compressed_prefix_cache_hits_identical_logical_block() -> None:
     physical_block_size = 128
     compress_ratio = 4

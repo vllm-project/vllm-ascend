@@ -66,6 +66,7 @@ from vllm_ascend.hisparse.dspark import select_hisparse_groups_for_dspark
 from vllm_ascend.hisparse.layout import get_hybrid_sfa_hisparse_groups
 from vllm_ascend.models.deepseek_v4.cache_config import (
     _get_kv_cache_groups_uniform_groups,
+    deepseek_v4_page_sizes,
     get_deepseek_v4_cache_layout,
     materialize_deepseek_v4_tensors,
 )
@@ -551,15 +552,14 @@ def _get_deepseek_v4_cache_layout(
 ) -> tuple[list[int], list[dict[int, list[str]]], list[str], int, int]:
     """Return the geometry shared by DSV4 planning and memory accounting.
 
-    Precondition: kv_cache_groups[0] is the full-MLA group; its page sizes
-    define the canonical bucket set. Non-full-MLA groups must have been
+    The first full-MLA group and C128 define the buckets. SWA groups must have been
     page_size-padded upstream so every layer's page_size matches one of the
     full-MLA bucket sizes.
 
     For each group, bucket its layers by page_size_bytes and place each layer
     at tuple_idx = position-within-bucket.
     """
-    page_sizes = sorted({spec.page_size_bytes for spec in get_group_layer_layouts(kv_cache_groups[0]).values()})
+    page_sizes = deepseek_v4_page_sizes(kv_cache_groups)
 
     # Pre-bucket each group's layers by page_size (registration order within
     # bucket). bucketed[g_idx][page_size] = [layer_name, ...].

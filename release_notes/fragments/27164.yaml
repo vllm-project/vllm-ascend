@@ -1,0 +1,7 @@
+pr: 27164
+entries:
+  - category: performance
+    text: >-
+      DeepSeek V4 on A5 can reuse shared prefixes in 512-token increments
+      instead of 4,096 with prefix caching enabled and `--block-size 32`.
+      The smaller C128 pages can reduce total KV cache capacity.

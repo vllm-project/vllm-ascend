@@ -386,8 +386,9 @@ class AscendDSAC128Backend(AscendDSABackend):
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
-        # Align with upstream's logical block-size contract: Ascend's physical
-        # 32/64/128-token C128 pages represent 4096/8192/16384 raw scheduler tokens.
+        # Only advertise the small logical page for the matching C128 spec.
+        if kv_cache_spec is not None and kv_cache_spec.block_size == 512:
+            return [512]
         return [4096, 8192, 16384]
 
 
