@@ -105,13 +105,23 @@ def dsa_v41_write_kv(
 ) -> None:
     """Write a V4.1 layer's KV caches without running attention or its MLP."""
     forward_context = get_forward_context()
+    if forward_context.attn_metadata is None:
+        return
     attn = forward_context.no_compile_layers[layer_name]
     metadata = attn.v41_impl._get_layer_metadata(forward_context.attn_metadata)
     wait_for_kv_layer_from_connector(layer_name)
     hidden_states = hidden_states[: metadata.swa.num_actual_tokens]
-    attn.v41_impl._update_caches(attn, hidden_states, metadata)
-    # The following cut-layer forward writes retained rows again. Its normal
-    # save hook records the final-write event without advancing twice here.
+    update_caches_with_metadata = getattr(attn.v41_impl, "_update_caches_with_metadata", None)
+    if update_caches_with_metadata is not None:
+        update_caches_with_metadata(attn, hidden_states, metadata, forward_context.attn_metadata)
+    else:
+        attn.v41_impl._update_caches(attn, hidden_states, metadata)
+    if getattr(attn, "_save_kv_on_write_kv", False):
+        # Layer-pruned global-KV prefill exits immediately after write_kv (no cut-layer
+        # forward follows), so record the save hook for layerwise connectors here.
+        maybe_save_kv_layer_to_connector(layer_name, attn.dsa_attn.swa_cache_layer.kv_cache)
+    # In decoder replay, the following cut-layer forward writes retained rows
+    # again and records the final-write event without advancing twice here.
 
 
 def build_replay_swa_visible_lens(
@@ -434,13 +444,23 @@ class AscendDSAV41Impl:
         return kv.squeeze(1)
 
     def _update_caches(self, attn, hidden_states, metadata):
-        if hidden_states.shape[0] == 0:
-            return
-        cos, sin = metadata.rope(attn.rotary_emb.layername, hidden_states.shape[0])
-        kv = self._project_kv(attn, hidden_states, cos, sin)
-        AscendDSAV41Impl._write_swa_cache(attn, metadata.swa, kv)
+        self._write_caches(attn, hidden_states, metadata, metadata)
+
+    def _update_caches_with_metadata(self, attn, hidden_states, metadata, metadata_by_prefix):
+        del metadata_by_prefix
+        self._update_caches(attn, hidden_states, metadata)
+
+    def _write_caches(self, attn, hidden_states, local_metadata, global_metadata):
+        if hidden_states.shape[0]:
+            cos, sin = local_metadata.rope(attn.rotary_emb.layername, hidden_states.shape[0])
+            kv = self._project_kv(attn, hidden_states, cos, sin)
+        else:
+            cos = sin = None
+            kv = hidden_states.new_empty((0, attn.head_dim))
+        # Empty PCP ranks still participate in the same replicated-cache gather.
+        self._write_swa_cache(attn, local_metadata.swa, kv)
         if self.role.is_kv_source:
-            self._compress_and_write_caches(attn, hidden_states, cos, sin, metadata, metadata)
+            self._compress_and_write_caches(attn, hidden_states, cos, sin, local_metadata, global_metadata)
 
     def _prepare_inputs_and_caches(self, attn, hidden_states, metadata, metadata_by_prefix):
         return self._preprocess(attn, hidden_states, metadata, metadata)

@@ -123,6 +123,26 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
                 stats.data[MooncakeConnectorV2.__name__] = hisparse_stats
         return stats
 
+    def validate_inbound_kv_transfer_request(self, request: Any) -> None:
+        """Recursively forward inbound KV transfer validation through nested composite connectors."""
+        visited: set[int] = {id(self)}
+        stack: list[Any] = list(reversed(self._connectors))
+        while stack:
+            connector = stack.pop()
+            if connector is None or id(connector) in visited:
+                continue
+            visited.add(id(connector))
+            if isinstance(connector, AscendMultiConnector):
+                stack.extend(reversed(connector._connectors))
+                continue
+            validate_inbound = getattr(connector, "validate_inbound_kv_transfer_request", None)
+            if callable(validate_inbound):
+                validate_inbound(request)
+                continue
+            children = getattr(connector, "_connectors", None)
+            if children:
+                stack.extend(reversed(children))
+
     def __init__(self, vllm_config: "VllmConfig", role: KVConnectorRole, kv_cache_config: "KVCacheConfig"):
         from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_scheduler import MooncakePushConnectorScheduler
         from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import MooncakePushConnectorWorker

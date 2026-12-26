@@ -696,6 +696,14 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
             source = forward_context.no_compile_layers[self.long_kv_source_prefix].kv_cache
             layout.gather(source, get_dcp_group())
 
+    def _update_caches_with_metadata(self, attn, hidden_states, metadata, metadata_by_prefix):
+        if not isinstance(metadata.swa, AscendDSAV41PCPMetadata):
+            return super()._update_caches_with_metadata(attn, hidden_states, metadata, metadata_by_prefix)
+        if metadata_by_prefix is None:
+            raise RuntimeError("V4.1 PCP cache updates require full attention metadata.")
+        global_metadata = self._global_layer_metadata(metadata_by_prefix)
+        self._write_caches(attn, hidden_states, metadata, global_metadata)
+
     def _prepare_inputs_and_caches(self, attn, hidden_states, metadata, metadata_by_prefix):
         swa = metadata.swa
         if not isinstance(swa, AscendDSAV41PCPMetadata):
@@ -760,10 +768,15 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
         c2_metadata = local_metadata.swa.c2_metadata
         assert c2_metadata is not None
         compressor = attn.compressor
-        hidden_states_fp32 = hidden_states.float()
-        kv, scores = compressor.wkv(hidden_states_fp32), compressor.wgate(hidden_states_fp32)
-        send_kv_scores = kv.new_zeros((c2_metadata.send_token_indices.numel(), 2 * compressor.width))
+        send_kv_scores = hidden_states.new_zeros(
+            (c2_metadata.send_token_indices.numel(), 2 * compressor.width),
+            dtype=torch.float32,
+        )
+        kv: torch.Tensor | None = None
+        scores: torch.Tensor | None = None
         if hidden_states.shape[0]:
+            hidden_states_fp32 = hidden_states.float()
+            kv, scores = compressor.wkv(hidden_states_fp32), compressor.wgate(hidden_states_fp32)
             send_kv_scores.copy_(
                 torch.cat((kv, scores), dim=-1).index_select(
                     0, c2_metadata.send_token_indices.clamp_max(hidden_states.shape[0] - 1)
@@ -773,7 +786,7 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
             send_kv_scores.masked_fill_(~valid_send_rows[:, None], 0)
         gathered_kv_scores = get_pcp_group().all_gather(send_kv_scores, dim=0)
         ring_state = compressor.state_cache.kv_cache.squeeze(-2)
-        if hidden_states.shape[0]:
+        if kv is not None and scores is not None:
             local_state_metadata = local_metadata.compressor.state
             if local_state_metadata.c2_metadata_group_id is not None:
                 wait_for_device_metadata(DeviceMetadataStage.COMPRESSOR, local_state_metadata.c2_metadata_group_id)

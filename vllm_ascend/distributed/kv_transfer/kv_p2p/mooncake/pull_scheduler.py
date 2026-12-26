@@ -18,12 +18,19 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorHandshakeMetadata,
     KVConnectorMetadata,
 )
+from vllm.exceptions import VLLMValidationError
 from vllm.logger import logger
+from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import make_zmq_path, make_zmq_socket
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
 
+from vllm_ascend.core.kv_cache_interface import (
+    get_group_prefix_replay_tokens,
+    is_bounded_replay_rebuild_group,
+    is_mamba_kv_group,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import (
     GET_META_MSG,
     MooncakeBaseConnectorScheduler,
@@ -36,6 +43,8 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.heartbeat import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
+    clear_partial_kv_handoff_params,
+    is_partial_kv_handoff_params,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     ensure_zmq_recv,
@@ -396,6 +405,8 @@ class MooncakeSchedulerRecvingThread(threading.Thread):
 class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
     """Scheduler-side Mooncake pull connector implementation."""
 
+    supports_kv_both: bool = True
+
     def __init__(
         self,
         vllm_config: "VllmConfig",
@@ -445,17 +456,444 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             self._heartbeat_thread = MooncakeHeartbeatThread(self._kv_lease_duration // 6)
             self._heartbeat_thread.start()
 
+    def _is_strict_partial_handoff(self) -> bool:
+        return self._partial_kv_handoff is not None and self._partial_kv_handoff.strict_outbound
+
+    def _is_kv_both_refiner(self) -> bool:
+        kv_transfer_config = getattr(self, "kv_transfer_config", None)
+        return bool(
+            kv_transfer_config is not None and kv_transfer_config.is_kv_consumer and kv_transfer_config.is_kv_producer
+        )
+
+    def _has_bounded_prefix_replay_groups(self) -> bool:
+        """Return whether rebuild groups declare a positive replay window with no Mamba groups."""
+        descriptor = self._partial_kv_handoff
+        if descriptor is None or not self.kv_cache_groups:
+            return False
+        if any(is_mamba_kv_group(group) for group in self.kv_cache_groups):
+            return False
+        if any(
+            gid >= len(self.kv_cache_groups) or not is_bounded_replay_rebuild_group(self.kv_cache_groups[gid])
+            for gid in descriptor.rebuild_group_ids
+        ):
+            return False
+        return any(
+            get_group_prefix_replay_tokens(self.kv_cache_groups[gid]) > 0 for gid in descriptor.rebuild_group_ids
+        )
+
+    def _can_accept_inbound_partial_handoff(self) -> bool:
+        if self._partial_kv_handoff is None or not self._has_bounded_prefix_replay_groups():
+            return False
+        if self._is_strict_partial_handoff():
+            return True
+        return self._is_kv_both_refiner() and bool(getattr(self.vllm_config.cache_config, "swa_bounded_replay", False))
+
+    @staticmethod
+    def _has_remote_blocks(params: Mapping[str, Any] | None) -> bool:
+        if params is None:
+            return False
+        blocks = params.get("remote_block_ids")
+        return isinstance(blocks, Sequence) and not isinstance(blocks, (str, bytes)) and any(blocks)
+
+    @staticmethod
+    def _has_required_remote_routing(params: Mapping[str, Any]) -> bool:
+        """Return whether all remote routing fields required to pull blocks are valid."""
+        remote_engine_id = params.get("remote_engine_id")
+        remote_host = params.get("remote_host")
+        remote_port = params.get("remote_port")
+        remote_request_id = params.get("remote_request_id")
+        return (
+            isinstance(remote_engine_id, str)
+            and bool(remote_engine_id)
+            and isinstance(remote_host, str)
+            and bool(remote_host)
+            and isinstance(remote_request_id, str)
+            and bool(remote_request_id)
+            and type(remote_port) is int
+            and remote_port > 0
+        )
+
+    def _release_remote_request(self, params: dict[str, Any]) -> None:
+        """Immediately release producer KV lease for a rejected inbound transfer."""
+        remote_host = params.get("remote_host")
+        remote_port = params.get("remote_port")
+        remote_request_id = params.get("remote_request_id")
+        if (
+            self._recving_thread is not None
+            and params.get("do_virtual") is not True
+            and self._has_remote_blocks(params)
+            and isinstance(remote_host, str)
+            and bool(remote_host)
+            and type(remote_port) is int
+            and remote_port > 0
+            and isinstance(remote_request_id, str)
+            and bool(remote_request_id)
+        ):
+            self._recving_thread.add_request(remote_host, remote_port, remote_request_id)
+        params["do_remote_prefill"] = False
+
+    @staticmethod
+    def _validate_transfer_mode_flags(params: Mapping[str, Any]) -> str | None:
+        """Require boolean values for any supplied Mooncake transfer-mode control flags."""
+        for flag in ("do_remote_prefill", "do_remote_decode", "do_virtual"):
+            if flag in params and not isinstance(params[flag], bool):
+                return f"Mooncake kv_transfer_params.{flag} must be a boolean, got {params[flag]!r}."
+        return None
+
+    def _validate_virtual_kv_params(self, prompt_len: int, params: Mapping[str, Any]) -> str | None:
+        """Validate minimum required fields for genuine virtual receives."""
+        remote_block_ids = params.get("remote_block_ids")
+        if not isinstance(remote_block_ids, Sequence) or isinstance(remote_block_ids, (str, bytes)):
+            return (
+                "Mooncake virtual remote prefill requires sequence remote_block_ids, "
+                f"got {type(remote_block_ids).__name__}."
+            )
+        need_truncate = bool(getattr(self, "need_truncate", False))
+        expected_tokens = prompt_len - 1 if need_truncate and prompt_len > 1 else prompt_len
+        if expected_tokens > 0 and not self._has_remote_blocks(params):
+            return "Mooncake virtual remote prefill requires non-empty remote_block_ids."
+        for field in ("remote_engine_id", "remote_host", "remote_request_id"):
+            if not isinstance(params.get(field), str):
+                return f"Mooncake virtual remote prefill requires string {field}."
+        remote_port = params.get("remote_port")
+        if type(remote_port) is not int or remote_port < 0:
+            return f"Mooncake virtual remote prefill requires non-negative integer remote_port, got {remote_port!r}."
+        remote_num_prompt_tokens = params.get("remote_num_prompt_tokens")
+        if type(remote_num_prompt_tokens) is not int or remote_num_prompt_tokens < 0:
+            return (
+                "Mooncake virtual remote prefill requires non-negative integer remote_num_prompt_tokens, "
+                f"got {remote_num_prompt_tokens!r}."
+            )
+        return None
+
+    def _validate_remote_lease_duration_error(self, remote_duration: Any, host: str, port: int) -> str | None:
+        """Return an error description if producer lease configuration is invalid or mismatched."""
+        if type(remote_duration) is not int or remote_duration < 6:
+            return (
+                "Mooncake producer must provide remote_kv_lease_duration as an integer of at least 6 seconds; "
+                f"got {remote_duration!r} from {host}:{port}. "
+                "Upgrade P before D and preserve kv_transfer_params through the proxy."
+            )
+        if remote_duration != self._kv_lease_duration:
+            return (
+                "Mooncake kv_lease_duration mismatch: "
+                f"P ({host}:{port})={remote_duration}s, "
+                f"D={self._kv_lease_duration}s. Configure the same kv_lease_duration on P and D."
+            )
+        return None
+
+    def _validate_full_kv_params(
+        self, prompt_len: int, params: Mapping[str, Any], *, require_full_metadata: bool
+    ) -> str | None:
+        """Validate non-partial full-KV handoff metadata and global-block coverage."""
+        if self._is_strict_partial_handoff():
+            return "Strict partial-KV consumer requires partial-KV handoff parameters."
+        if not require_full_metadata and "remote_block_ids" not in params:
+            return None
+
+        remote_block_ids = params.get("remote_block_ids")
+        if not isinstance(remote_block_ids, Sequence) or isinstance(remote_block_ids, (str, bytes)):
+            return f"Mooncake remote prefill requires sequence remote_block_ids, got {type(remote_block_ids).__name__}."
+
+        need_truncate = bool(getattr(self, "need_truncate", False))
+        expected_tokens = prompt_len - 1 if need_truncate and prompt_len > 1 else prompt_len
+        required_tokens = (
+            expected_tokens if need_truncate else (max(prompt_len - 1, 0) if prompt_len > 1 else prompt_len)
+        )
+        if not self._has_remote_blocks(params):
+            if expected_tokens > 0:
+                return "Mooncake remote prefill requires non-empty remote_block_ids when external tokens are expected."
+            return None
+
+        if not self._has_required_remote_routing(params):
+            return (
+                "Mooncake remote prefill with remote_block_ids requires valid "
+                "remote_engine_id, remote_host, remote_port, and remote_request_id."
+            )
+
+        remote_num_prompt_tokens = params.get("remote_num_prompt_tokens")
+        if type(remote_num_prompt_tokens) is not int or remote_num_prompt_tokens <= 0:
+            return (
+                "Mooncake remote prefill requires positive integer remote_num_prompt_tokens, "
+                f"got {remote_num_prompt_tokens!r}."
+            )
+        if remote_num_prompt_tokens < required_tokens:
+            return (
+                f"Mooncake remote prefill remote_num_prompt_tokens ({remote_num_prompt_tokens}) "
+                f"is shorter than required prompt tokens ({required_tokens})."
+            )
+
+        # Validate group-numbering-independent structure on the scheduler; producer
+        # group ordering, page geometry, and group-specific cardinality/coverage
+        # (global blocks, live SWA windows, circular state, Mamba) are enforced on
+        # the worker after negotiating remote_metadata.
+        for group_idx, group_blocks in enumerate(remote_block_ids):
+            if not isinstance(group_blocks, Sequence) or isinstance(group_blocks, (str, bytes)):
+                return (
+                    f"Mooncake remote prefill remote_block_ids[{group_idx}] must be a sequence, "
+                    f"got {type(group_blocks).__name__}."
+                )
+            for block_idx, block_id in enumerate(group_blocks):
+                if type(block_id) is not int or block_id < 0:
+                    return (
+                        f"Mooncake remote prefill remote_block_ids[{group_idx}][{block_idx}] "
+                        f"must be a non-negative integer, got {block_id!r}."
+                    )
+        return None
+
+    def _validate_partial_kv_params(self, prompt_len: int, params: Mapping[str, Any]) -> str | None:
+        """Validate partial-KV handoff prompt alignment, routing, and disjoint group tables."""
+        if not self._can_accept_inbound_partial_handoff():
+            return (
+                "Mooncake consumer is not configured to accept partial-KV handoff requests "
+                "(requires kv_both with bounded prefix replay or strict partial-KV consumer mode)."
+            )
+
+        descriptor = self._partial_kv_handoff
+        assert descriptor is not None
+        expected_prompt_len = prompt_len + (1 if params.get("_p_side_truncated") else 0)
+        remote_num_prompt_tokens = params.get("remote_num_prompt_tokens")
+        if type(remote_num_prompt_tokens) is not int or remote_num_prompt_tokens != expected_prompt_len:
+            return (
+                "Mooncake partial-KV handoff remote_num_prompt_tokens mismatch: "
+                f"expected {expected_prompt_len}, got {remote_num_prompt_tokens!r}."
+            )
+
+        remote_num_cached_tokens = params.get("remote_num_cached_tokens")
+        if (
+            type(remote_num_cached_tokens) is not int
+            or remote_num_cached_tokens < 0
+            or remote_num_cached_tokens > remote_num_prompt_tokens
+            or remote_num_cached_tokens % descriptor.block_size != 0
+        ):
+            return (
+                "Mooncake partial-KV handoff remote_num_cached_tokens must be a block-aligned integer in "
+                f"[0, {remote_num_prompt_tokens}] (block_size={descriptor.block_size}), "
+                f"got {remote_num_cached_tokens!r}."
+            )
+
+        remote_block_ids = params.get("remote_block_ids")
+        if not isinstance(remote_block_ids, Sequence) or isinstance(remote_block_ids, (str, bytes)):
+            return (
+                "Mooncake partial-KV handoff requires sequence remote_block_ids, "
+                f"got {type(remote_block_ids).__name__}."
+            )
+
+        if remote_num_cached_tokens > 0:
+            if not self._has_required_remote_routing(params):
+                return (
+                    "Mooncake partial-KV handoff requires valid remote_engine_id, "
+                    "remote_host, remote_port, and remote_request_id."
+                )
+            for gid in descriptor.transferable_group_ids:
+                required_blocks = cdiv(remote_num_cached_tokens, self.group_block_size[gid])
+                if (
+                    gid >= len(remote_block_ids)
+                    or not isinstance(remote_block_ids[gid], Sequence)
+                    or isinstance(remote_block_ids[gid], (str, bytes))
+                    or len(remote_block_ids[gid]) < required_blocks
+                ):
+                    return (
+                        f"Mooncake partial-KV handoff missing transferable group {gid} blocks "
+                        f"(need >= {required_blocks} for {remote_num_cached_tokens} cached tokens)."
+                    )
+                for block_idx, block_id in enumerate(remote_block_ids[gid][:required_blocks]):
+                    if type(block_id) is not int or block_id <= 0:
+                        return (
+                            f"Mooncake partial-KV handoff remote_block_ids[{gid}][{block_idx}] "
+                            f"must be a positive integer, got {block_id!r}."
+                        )
+            for gid in descriptor.rebuild_group_ids:
+                if gid < len(remote_block_ids) and remote_block_ids[gid]:
+                    return (
+                        f"Mooncake partial-KV handoff unexpectedly populated rebuild group {gid}; "
+                        "transferable and rebuild groups must stay disjoint."
+                    )
+        return None
+
+    def _validate_inbound_kv_params(
+        self,
+        prompt_len: int,
+        params: Mapping[str, Any],
+        *,
+        validate_lease: bool = True,
+        require_full_metadata: bool = False,
+    ) -> str | None:
+        """Validate inbound remote-prefill parameters without raising.
+
+        Returns an error description when the transfer parameters are invalid or
+        unsupported, or ``None`` when valid.
+        """
+        flag_error = self._validate_transfer_mode_flags(params)
+        if flag_error is not None:
+            return flag_error
+        if params.get("do_virtual") is True:
+            return self._validate_virtual_kv_params(prompt_len, params)
+        if is_partial_kv_handoff_params(params):
+            error = self._validate_partial_kv_params(prompt_len, params)
+        else:
+            error = self._validate_full_kv_params(prompt_len, params, require_full_metadata=require_full_metadata)
+        if error is not None:
+            return error
+        if (
+            validate_lease
+            and getattr(self, "_heartbeat_thread", None) is not None
+            and self._has_remote_blocks(params)
+            and self._has_required_remote_routing(params)
+        ):
+            return self._validate_remote_lease_duration_error(
+                params.get("remote_kv_lease_duration"),
+                params["remote_host"],
+                params["remote_port"],
+            )
+        return None
+
+    def validate_inbound_request(self, request: Any) -> None:
+        """Validate inbound transfer params during EngineCore request preprocessing.
+
+        Raises ``VLLMValidationError`` so ``EngineCoreProc`` rejects malformed
+        requests cleanly (HTTP 400) while releasing producer leases.
+        """
+        sampling_params = getattr(request, "sampling_params", None)
+        extra_args = getattr(sampling_params, "extra_args", None) if sampling_params is not None else None
+        params = (
+            extra_args.get("kv_transfer_params")
+            if isinstance(extra_args, Mapping)
+            else getattr(request, "kv_transfer_params", None)
+        )
+        if not isinstance(params, Mapping):
+            return
+        flag_error = self._validate_transfer_mode_flags(params)
+        if flag_error is not None:
+            if isinstance(params, dict):
+                self._release_remote_request(params)
+            raise VLLMValidationError(flag_error, parameter="kv_transfer_params")
+        kv_transfer_config = getattr(self, "kv_transfer_config", None)
+        if (
+            params.get("do_remote_decode") is True
+            and kv_transfer_config is not None
+            and not kv_transfer_config.is_kv_producer
+        ):
+            if isinstance(params, dict):
+                if params.get("do_remote_prefill") is True:
+                    self._release_remote_request(params)
+                params["do_remote_decode"] = False
+            raise VLLMValidationError(
+                "Mooncake kv_transfer_params.do_remote_decode=True is not supported on a kv_consumer-only node.",
+                parameter="kv_transfer_params",
+            )
+        if (
+            params.get("do_remote_prefill") is True
+            and kv_transfer_config is not None
+            and not kv_transfer_config.is_kv_consumer
+        ):
+            if isinstance(params, dict):
+                params["do_remote_prefill"] = False
+            raise VLLMValidationError(
+                "Mooncake kv_transfer_params.do_remote_prefill=True is not supported on a kv_producer-only node.",
+                parameter="kv_transfer_params",
+            )
+        if params.get("do_remote_prefill") is not True:
+            return
+        prompt_token_ids = getattr(request, "prompt_token_ids", None)
+        prompt_len = (
+            len(prompt_token_ids)
+            if prompt_token_ids is not None
+            else int(getattr(request, "num_prompt_tokens", 0) or 0)
+        )
+        if params.get("do_virtual") is True:
+            virtual_error = self._validate_virtual_kv_params(prompt_len, params)
+            if virtual_error is not None:
+                if isinstance(params, dict):
+                    params["do_remote_prefill"] = False
+                raise VLLMValidationError(virtual_error, parameter="kv_transfer_params")
+            return
+        error = self._validate_inbound_kv_params(
+            prompt_len,
+            params,
+            validate_lease=True,
+            require_full_metadata=True,
+        )
+        if error is not None:
+            if isinstance(params, dict):
+                self._release_remote_request(params)
+            raise VLLMValidationError(error, parameter="kv_transfer_params")
+
     def on_new_request(self, request: "Request") -> None:
         """Track remote KV leases from scheduler admission until receive completion."""
-        super().on_new_request(request)
         params = request.kv_transfer_params
+        if params is not None:
+            flag_error = self._validate_transfer_mode_flags(params)
+            if flag_error is not None:
+                logger.warning(
+                    "Rejecting inbound Mooncake request %s with malformed transfer flags: %s",
+                    request.request_id,
+                    flag_error,
+                )
+                self._release_remote_request(params)
+                return
+
+        is_virtual = bool(params is not None and params.get("do_virtual") is True)
+        is_inbound_nonvirtual = bool(params is not None and params.get("do_remote_prefill") is True and not is_virtual)
+        is_partial_inbound = is_inbound_nonvirtual and is_partial_kv_handoff_params(params)
+
+        if params is not None and params.get("do_remote_prefill") is True and is_virtual:
+            virtual_error = self._validate_virtual_kv_params(request.num_prompt_tokens, params)
+            if virtual_error is not None:
+                logger.warning(
+                    "Rejecting malformed virtual Mooncake remote prefill for request %s: %s",
+                    request.request_id,
+                    virtual_error,
+                )
+                params["do_remote_prefill"] = False
+                return
+
+        if is_inbound_nonvirtual:
+            assert params is not None
+            # EngineCore preprocessing (both direct and MultiConnector-composed)
+            # validates full and partial leases via validate_inbound_request().
+            # Direct scheduler callers retain the existing fail-fast ValueError
+            # contract for non-partial lease checks below, while partial handoffs
+            # fall back cleanly here.
+            error = self._validate_inbound_kv_params(
+                request.num_prompt_tokens,
+                params,
+                validate_lease=is_partial_inbound,
+            )
+            if error is not None:
+                logger.warning(
+                    "Rejecting inbound Mooncake remote prefill for request %s; "
+                    "releasing producer lease and falling back to local prefill: %s",
+                    request.request_id,
+                    error,
+                )
+                self._release_remote_request(params)
+                return
+            if (
+                is_partial_inbound
+                and self._is_kv_both_refiner()
+                and not params.get("do_remote_decode")
+                and getattr(request, "max_tokens", None) == 1
+            ):
+                # A 1-token kv_both refiner step receiving a valid partial-KV
+                # handoff from P1 (which emits do_remote_decode=False) promotes
+                # outbound handoff so proxies can forward P1's payload unchanged,
+                # while multi-token terminal RD requests decode locally.
+                params["do_remote_decode"] = True
+
+        if self._is_strict_partial_handoff() and params is not None and params.get("do_remote_decode"):
+            # Strict partial-KV producers run zero-output global-KV prefill across the full prompt
+            # without dropping the final prompt token for D-side decode replay.
+            params["cache_only"] = True
+        else:
+            super().on_new_request(request)
+
         if (
             self._heartbeat_thread is not None
+            and is_inbound_nonvirtual
             and params is not None
-            and params.get("do_remote_prefill")
-            and not params.get("do_virtual", False)
-            and any(params.get("remote_block_ids", ()))
-            and all(key in params for key in ("remote_host", "remote_port", "remote_request_id", "remote_engine_id"))
+            and self._has_remote_blocks(params)
+            and self._has_required_remote_routing(params)
         ):
             endpoint = (params["remote_host"], params["remote_port"])
             remote_duration = params.get("remote_kv_lease_duration")
@@ -470,20 +908,50 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
                 request.request_id, params["remote_host"], params["remote_port"], params["remote_request_id"]
             )
 
+    def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int | None, bool]:
+        """Return remote prompt tokens, aligning partial-KV hits to transferable blocks."""
+        params = request.kv_transfer_params
+        if params is None or params.get("do_remote_prefill") is not True:
+            return 0, False
+
+        error = self._validate_inbound_kv_params(
+            request.num_prompt_tokens,
+            params,
+            validate_lease=True,
+        )
+        if error is not None:
+            logger.warning(
+                "Skipping inbound Mooncake remote prefill for request %s; "
+                "releasing producer lease and recomputing locally: %s",
+                request.request_id,
+                error,
+            )
+            self._release_remote_request(params)
+            return 0, False
+
+        if is_partial_kv_handoff_params(params):
+            descriptor = self._partial_kv_handoff
+            if descriptor is None or not self._can_accept_inbound_partial_handoff():
+                self._release_remote_request(params)
+                return 0, False
+            remote_cached = params.get("remote_num_cached_tokens")
+            if type(remote_cached) is not int or remote_cached < 0:
+                self._release_remote_request(params)
+                return 0, False
+            available = descriptor.align_tokens(min(remote_cached, request.num_prompt_tokens))
+            params["num_computed_tokens"] = num_computed_tokens
+            count = max(available - num_computed_tokens, 0)
+            if count > 0:
+                return count, True
+            return 0, False
+
+        return super().get_num_new_matched_tokens(request, num_computed_tokens)
+
     def _validate_remote_lease_duration(self, remote_duration: Any, host: str, port: int) -> None:
         """Validate a new producer configuration before any heartbeat or READ."""
-        if type(remote_duration) is not int or remote_duration < 6:
-            raise ValueError(
-                "Mooncake producer must provide remote_kv_lease_duration as an integer of at least 6 seconds; "
-                f"got {remote_duration!r} from {host}:{port}. "
-                "Upgrade P before D and preserve kv_transfer_params through the proxy."
-            )
-        if remote_duration != self._kv_lease_duration:
-            raise ValueError(
-                "Mooncake kv_lease_duration mismatch: "
-                f"P ({host}:{port})={remote_duration}s, "
-                f"D={self._kv_lease_duration}s. Configure the same kv_lease_duration on P and D."
-            )
+        error = self._validate_remote_lease_duration_error(remote_duration, host, port)
+        if error is not None:
+            raise ValueError(error)
 
     def shutdown(self) -> None:
         if self._heartbeat_thread is not None:
@@ -548,14 +1016,15 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         if params is None or not params.get("do_remote_prefill"):
             return
 
-        if params.get("remote_block_ids"):
-            required_remote_fields = (
-                "remote_engine_id",
-                "remote_host",
-                "remote_port",
-                "remote_request_id",
+        if self._has_remote_blocks(params):
+            is_virtual = params.get("do_virtual") is True
+            required_fields = ("remote_engine_id", "remote_host", "remote_port", "remote_request_id")
+            has_routing = (
+                all(field in params for field in required_fields)
+                if is_virtual
+                else self._has_required_remote_routing(params)
             )
-            if all(field in params for field in required_remote_fields):
+            if has_routing:
                 remote = (
                     params["remote_host"],
                     params["remote_port"],
@@ -568,9 +1037,9 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
                         blocks.get_block_ids(),
                         num_external_tokens,
                     )
-                    if not params.get("do_virtual", False):
+                    if not is_virtual:
                         self._reqs_recv_info[request.request_id] = remote
-                elif not params.get("do_virtual", False):
+                elif not is_virtual:
                     if self._recving_thread is None:
                         raise RuntimeError("Producer Mooncake scheduler cannot acknowledge a receive request")
                     self._recving_thread.add_request(*remote)
@@ -606,6 +1075,66 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         self._reqs_in_batch = set()
         return meta
 
+    def _get_partial_transfer_block_ids(self, block_ids: BlockIds, cached_tokens: int) -> BlockIds:
+        """Return transferable-group-only block IDs clipped to ``cached_tokens``."""
+        descriptor = self._partial_kv_handoff
+        assert descriptor is not None
+        assert len(block_ids) == len(self.group_block_size), "Number of KV cache groups must match"
+        transferable = frozenset(descriptor.transferable_group_ids)
+        partial_blocks: list[list[int]] = []
+        for group_id, (blocks, block_size) in enumerate(zip(block_ids, self.group_block_size)):
+            if group_id not in transferable or cached_tokens <= 0:
+                partial_blocks.append([])
+                continue
+            num_blocks = cached_tokens // block_size
+            partial_blocks.append(list(blocks[: min(len(blocks), num_blocks)]))
+        return tuple(partial_blocks)
+
+    def _pin_producer_blocks(self, request_id: str, computed_block_ids: BlockIds) -> bool:
+        """Delay-free producer blocks and register the request with the sending thread."""
+        num_computed_blocks = sum(len(group_block_ids) for group_block_ids in computed_block_ids)
+        if num_computed_blocks <= 0:
+            return False
+        logger.info("Delaying free of %d blocks for request %s", num_computed_blocks, request_id)
+        self._reqs_need_send[request_id] = time.monotonic()
+        if self._sending_thread is None:
+            raise RuntimeError("Mooncake scheduler metadata has not been initialized")
+        self._sending_thread.add_delayed_request(request_id)
+        return True
+
+    def _finish_strict_partial_producer(
+        self,
+        request: "Request",
+        block_ids: BlockIds,
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Expose transferable global KV blocks for a 0-output global-KV prefill producer."""
+        prompt_len = len(request.prompt_token_ids or ())
+        if (
+            request.status != RequestStatus.FINISHED_STOPPED
+            or request.output_token_ids
+            or request.num_computed_tokens < prompt_len
+        ):
+            return False, None
+
+        descriptor = self._partial_kv_handoff
+        assert descriptor is not None
+        cached_tokens = descriptor.align_tokens(prompt_len)
+        computed_block_ids = self._get_partial_transfer_block_ids(block_ids, cached_tokens)
+        delay_free_blocks = self._pin_producer_blocks(request.request_id, computed_block_ids)
+        return delay_free_blocks, {
+            "do_remote_prefill": True,
+            "do_remote_decode": False,
+            "cache_only": True,
+            "remote_block_ids": computed_block_ids,
+            "remote_num_prompt_tokens": prompt_len,
+            "remote_num_cached_tokens": cached_tokens,
+            "remote_engine_id": self.engine_id,
+            "remote_request_id": request.request_id,
+            "remote_host": self.side_channel_host,
+            "remote_port": self.side_channel_port,
+            "remote_kv_lease_duration": self._kv_lease_duration,
+        }
+
     def request_finished(
         self,
         request: "Request",
@@ -613,7 +1142,7 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
     ) -> tuple[bool, dict[str, Any] | None]:
         """Release unstarted consumer transfers or expose completed producer blocks."""
         params = request.kv_transfer_params
-        if params is not None and params.get("do_virtual", False) and self.kv_transfer_config.is_kv_consumer:
+        if params is not None and params.get("do_virtual") is True and self.kv_transfer_config.is_kv_consumer:
             # Health probes never own remote KV blocks or a producer lease.
             self._reqs_need_recv.pop(request.request_id, None)
             self._reqs_recv_info.pop(request.request_id, None)
@@ -635,7 +1164,7 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             # Allocation clears this flag before starting a READ. A rejected
             # or cancelled request that still has it never started receiving,
             # so notify P directly instead of leaving its blocks pinned.
-            if params.get("remote_block_ids"):
+            if self._has_remote_blocks(params):
                 required_remote_fields = ("remote_host", "remote_port", "remote_request_id")
                 if all(field in params for field in required_remote_fields):
                     if self._recving_thread is None:
@@ -651,31 +1180,40 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             params["do_remote_prefill"] = False
             return False, None
 
+        kv_transfer_config = getattr(self, "kv_transfer_config", None)
         if (
             params is None
             or not params.get("do_remote_decode")
-            or request.status != RequestStatus.FINISHED_LENGTH_CAPPED
+            or (kv_transfer_config is not None and not kv_transfer_config.is_kv_producer)
+        ):
+            return False, None
+
+        if self._is_strict_partial_handoff():
+            return self._finish_strict_partial_producer(request, block_ids)
+
+        # On a kv_both refiner handling a 1-token intermediate prefill step from P1,
+        # upstream check_stop() checks EOS/stop tokens before max_tokens=1 and sets
+        # FINISHED_STOPPED; still publish the full-KV handoff for D to complete decoding.
+        allow_refiner_stopped = (
+            self._is_kv_both_refiner()
+            and is_partial_kv_handoff_params(params)
+            and request.status == RequestStatus.FINISHED_STOPPED
+            and len(request.output_token_ids) == 1
+            and getattr(request, "max_tokens", None) == 1
+        )
+        if (
+            (request.status != RequestStatus.FINISHED_LENGTH_CAPPED and not allow_refiner_stopped)
+            or not request.output_token_ids
+            or request.request_id in self._reqs_recv_info
         ):
             return False, None
 
         prompt_token_ids = request.prompt_token_ids or []
         prompt_len = len(prompt_token_ids)
         computed_block_ids = self._get_transfer_block_ids(block_ids, prompt_len)
-        num_computed_blocks = sum(len(group_block_ids) for group_block_ids in computed_block_ids)
-        delay_free_blocks = num_computed_blocks > 0
-        if delay_free_blocks:
-            logger.info(
-                "Delaying free of %d blocks for request %s",
-                num_computed_blocks,
-                request.request_id,
-            )
-            delay_start_time = time.monotonic()
-            self._reqs_need_send[request.request_id] = delay_start_time
-            if self._sending_thread is None:
-                raise RuntimeError("Mooncake scheduler metadata has not been initialized")
-            self._sending_thread.add_delayed_request(request.request_id)
+        delay_free_blocks = self._pin_producer_blocks(request.request_id, computed_block_ids)
 
-        return delay_free_blocks, {
+        handoff: dict[str, Any] = {
             "do_remote_prefill": True,
             "do_remote_decode": False,
             "remote_block_ids": computed_block_ids,
@@ -687,6 +1225,9 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             "remote_kv_lease_duration": self._kv_lease_duration,
             "last_token_id": request.output_token_ids[-1],
         }
+        if self._is_kv_both_refiner() or is_partial_kv_handoff_params(params):
+            clear_partial_kv_handoff_params(handoff, params)
+        return delay_free_blocks, handoff
 
     def update_connector_output(
         self,

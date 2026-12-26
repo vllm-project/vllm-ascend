@@ -66,6 +66,7 @@ class AscendDeepseekV41ForCausalLM(
     requires_raw_input_tokens = True
     packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
     language_model_cls = AscendDeepseekV41LLMForCausalLM
+    layer_pruned_kv_handoff_capability = AscendDeepseekV41LLMForCausalLM.layer_pruned_kv_handoff_capability
 
     def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
         # With the Ascend attention custom op enabled, forward_oot uses FIA

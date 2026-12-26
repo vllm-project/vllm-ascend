@@ -19,7 +19,7 @@
 
 import inspect
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
@@ -42,6 +42,7 @@ from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
@@ -64,7 +65,7 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import KVBlockZeroer, get_uniform_decode_token_count
 
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_config import get_ascend_config, is_layer_pruned_kv_prefill_producer
 from vllm_ascend.ascend_forward_context import (
     MoECommType,
     get_mc2_tokens_capacity,
@@ -176,6 +177,32 @@ def _should_skip_dp_metadata_sync(config: VllmConfig, collective_draft: bool) ->
     return not requires_lmhead_dp_sync(config)
 
 
+class _GlobalKVPrefillOutput(AsyncModelRunnerOutput):
+    """Zero-output async handle that synchronizes KV writes before exposing blocks."""
+
+    def __init__(
+        self,
+        model_runner_output: ModelRunnerOutput,
+        device: torch.device,
+        take_kv_transfer_results: Callable[[ModelRunnerOutput], None] | None = None,
+    ) -> None:
+        self.model_runner_output = model_runner_output
+        self.take_kv_transfer_results = take_kv_transfer_results
+        self.ready_event = torch.npu.Event(blocking=True)
+        self.ready_event.record(torch.npu.current_stream(device))
+
+    def get_output(self) -> ModelRunnerOutput:
+        try:
+            self.ready_event.synchronize()
+        finally:
+            if self.take_kv_transfer_results is not None:
+                self.take_kv_transfer_results(self.model_runner_output)
+        return self.model_runner_output
+
+    def get_kv_connector_output(self) -> Any:
+        return self.model_runner_output.kv_connector_output
+
+
 class NPUModelRunner(GPUModelRunner):
     """Model runner for Ascend NPUs."""
 
@@ -199,6 +226,7 @@ class NPUModelRunner(GPUModelRunner):
         self.ascend_config = get_ascend_config()
         state_cls = get_runner_model_state_cls(vllm_config)
         self.sparse_kv_offload_manager = None
+        self._global_kv_prefill = is_layer_pruned_kv_prefill_producer(vllm_config)
         self.kvpp = KVPPRuntime()
         self._cow_page_views: dict[int, tuple[tuple[int, ...], list[torch.Tensor]]] = {}
         # Adaptive verification uses this flag to apply FIA-specific query
@@ -287,6 +315,8 @@ class NPUModelRunner(GPUModelRunner):
                 self.speculator = init_speculator(self.vllm_config, self.device, self.req_states)
             # Share the update stream between the target and draft graph managers.
             self.speculator.update_stream = self.update_stream
+        if self._global_kv_prefill:
+            self._validate_global_kv_prefill_runner()
         # AscendInputBuffers has extra `seq_lens_cpu` attribute.
         # so reinitialize input_buffers here.
         self.input_buffers: AscendInputBuffers = AscendInputBuffers(
@@ -420,8 +450,81 @@ class NPUModelRunner(GPUModelRunner):
                 prepare_kda_verify(layers)
                 self.model_memory_usage += torch.npu.memory_allocated(self.device) - before_verify
 
+    def _validate_global_kv_prefill_runner(self) -> None:
+        """Fail fast if runtime runner settings conflict with layer-pruned global-KV prefill."""
+        if getattr(self, "check_ep_fault", False):
+            raise ValueError("Layer-pruned global-KV prefill does not support check_ep_fault.")
+        pcp_size = self.parallel_config.prefill_context_parallel_size
+        if (
+            self.use_pp
+            or pcp_size < 1
+            or (pcp_size > 1) != (self.pcp_manager is not None)
+            or self.dcp_size != 1
+            or self.speculative_config is not None
+            or self.speculator is not None
+            or self.scheduler_config.async_scheduling
+            or getattr(self.parallel_config, "use_ubatching", False)
+            or self.ascend_config.finegrained_tp_config.lmhead_tensor_parallel_size > 1
+            or not self.model_config.enforce_eager
+        ):
+            raise ValueError(
+                "Layer-pruned global-KV prefill requires PP=1, DCP=1, consistent PCP manager state, "
+                "eager execution, sync scheduling, no microbatching, no LM-head TP, and no speculator."
+            )
+
+    def _is_global_kv_prefill_pruned_model(self) -> bool:
+        model = getattr(self, "model", None)
+        language_model = getattr(model, "language_model", model)
+        inner = getattr(language_model, "model", language_model)
+        return getattr(inner, "_global_kv_prefill_pruned", False) is True
+
+    def _is_global_kv_prefill_enabled(self) -> bool:
+        return getattr(self, "_global_kv_prefill", False) is True or self._is_global_kv_prefill_pruned_model()
+
+    def _dummy_sampler_run(self, hidden_states: torch.Tensor) -> None:
+        if self._is_global_kv_prefill_enabled():
+            return
+        super()._dummy_sampler_run(hidden_states)
+
+    @step_eplb_after()
+    def _finish_global_kv_prefill(self) -> _GlobalKVPrefillOutput | None:
+        """Complete a 0-output global-KV prefill step without running lm_head or sampler."""
+        state = self.execute_model_state
+        self.execute_model_state = None
+        if state is None:
+            return None
+
+        input_batch = state.input_batch
+        pcp_manager = getattr(self, "pcp_manager", None)
+        if pcp_manager is not None:
+            input_batch = pcp_manager.global_batch
+        model_runner_output = ModelRunnerOutput(
+            req_ids=input_batch.req_ids,
+            sampled_token_ids=[[] for _ in input_batch.req_ids],
+            cudagraph_stats=state.cudagraph_stats,
+        )
+        take_kv_transfer_results = self.kv_connector.transfer_results_taker()
+        model_runner_output.kv_connector_output = self.kv_connector.post_forward(
+            state.finished_req_ids, defer_finalize=False
+        )
+        model_runner_output.ec_connector_output = state.ec_connector_output
+        self.postprocess_num_computed_tokens(input_batch)
+        self.model_state.postprocess_state(input_batch.idx_mapping, 0)
+        output = _GlobalKVPrefillOutput(
+            model_runner_output=model_runner_output,
+            device=self.device,
+            take_kv_transfer_results=take_kv_transfer_results,
+        )
+        d2h_record_source_ready(self)
+        self._finalize_dump_data()
+        if isinstance(mirror := getattr(self, "kv_connector", None), HostMirrorConnector):
+            mirror.join_pending()
+        return output
+
     @runtime_guard_sample_tokens
     def sample_tokens(self, grammar_output):
+        if self._is_global_kv_prefill_enabled():
+            return self._finish_global_kv_prefill()
         if (
             lmhead_tp_enable()
             and self.prompt_logprobs_worker is not None
@@ -661,6 +764,13 @@ class NPUModelRunner(GPUModelRunner):
         ):
             self.kv_connector = MambaCopyKVConnector(self.kv_connector, copy_mamba_state)
 
+        if getattr(self, "_global_kv_prefill", False) is True and (
+            not has_kv_transfer_group() or not getattr(get_kv_transfer_group(), "supports_partial_kv_handoff", False)
+        ):
+            raise ValueError(
+                "Layer-pruned global-KV prefill requires a KV connector with supports_partial_kv_handoff=True."
+            )
+
         self.initialize_spec_cpu_length_sync()
 
         # Only target-model layers determine whether FIA is in use. This flag
@@ -837,7 +947,9 @@ class NPUModelRunner(GPUModelRunner):
 
         # Preemption stores must complete before the parent updates states and
         # reuses or zeroes the preempted requests' physical KV cache blocks.
-        if has_kv_transfer_group():
+        # On DP>1 idle dummy runs, layer-pruned global-KV producers carry no
+        # kv_connector_metadata and do not preempt real requests.
+        if not (dummy_run and getattr(self, "_global_kv_prefill", False)) and has_kv_transfer_group():
             kv_connector_metadata = scheduler_output.kv_connector_metadata
             assert kv_connector_metadata is not None
             get_kv_transfer_group().handle_preemptions(kv_connector_metadata)
@@ -850,6 +962,10 @@ class NPUModelRunner(GPUModelRunner):
             self._start_dump_data(scheduled_tokens=scheduler_output.num_scheduled_tokens)
 
         self.model_state.kvpp_is_dummy_run = dummy_run or is_profile
+        is_global_kv_prefill = getattr(self, "_is_global_kv_prefill_enabled", None)
+        global_kv_prefill = bool(is_global_kv_prefill()) if callable(is_global_kv_prefill) else False
+        prev_global_kv_prefill = getattr(self.model_state, "global_kv_prefill", False)
+        self.model_state.global_kv_prefill = global_kv_prefill
         collective_draft = requires_collective_draft_step(self.vllm_config)
         skip_dp_metadata_sync = _should_skip_dp_metadata_sync(self.vllm_config, collective_draft)
         self.model_state.force_draft = collective_draft and skip_dp_metadata_sync and not is_profile
@@ -889,13 +1005,14 @@ class NPUModelRunner(GPUModelRunner):
             finally:
                 if dummy_buffers is not None:
                     dummy_buffers.dummy_batch_shape = previous_dummy_shape
+                self.model_state.global_kv_prefill = prev_global_kv_prefill
                 finish_execution = getattr(self.model_state, "finish_execution", None)
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)
         if not dummy_run and not is_profile:
             self._maybe_send_draft_kv(scheduler_output)
         self.model_state.kvpp_is_dummy_run = False
-        if dummy_run and lmhead_tp_enable() and not is_profile and self.is_last_pp_rank:
+        if dummy_run and lmhead_tp_enable() and not is_profile and self.is_last_pp_rank and not global_kv_prefill:
             # Idle ranks join the same LMHead collective size as active ranks.
             if self.execute_model_state is None:
                 raise RuntimeError(
