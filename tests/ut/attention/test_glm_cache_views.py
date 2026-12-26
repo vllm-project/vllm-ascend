@@ -10,9 +10,12 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     KVCacheConfig,
     KVCacheGroup,
+    KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
     compute_layout_strides,
@@ -26,12 +29,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, AscendIndexerKPoolTailBackend
-from vllm_ascend.attention.kv_cache_compat import (
-    FullAttentionSpec,
-    SlidingWindowSpec,
-    get_group_layer_layouts,
-    get_group_layout,
-)
+from vllm_ascend.attention.kv_cache_compat import get_group_layer_layouts, get_group_layout
 from vllm_ascend.attention.kv_cache_interface import (
     AscendGQASpec,
     AscendIndexerKPoolTailSpec,
@@ -105,12 +103,13 @@ def _make_glm_runtime(
 
 def _build_glm_plan(
     runtime,
-    specs: dict[str, AscendMLAAttentionSpec | AscendSFAIndexerCacheSpec | FullAttentionSpec | SlidingWindowSpec],
+    specs: dict[str, KVCacheSpec],
     *,
     num_blocks: int = 3,
+    draft_names: tuple[str, ...] = (),
 ) -> KVCacheConfig:
     builder = AscendKVCacheConfigBuilder()
-    builder_inputs = make_layer_cache_configs(specs)
+    builder_inputs = make_layer_cache_configs(specs, draft_names=draft_names)
     groups = builder.get_kv_cache_groups(runtime, builder_inputs)
     return builder.get_kv_cache_config_from_groups(runtime, groups, num_blocks=num_blocks)
 
@@ -139,7 +138,7 @@ def _allocate_unified(
                 backend = AscendIndexerKPoolBackend
             elif isinstance(spec, AscendMLAAttentionSpec):
                 backend = AscendSFABackend
-            elif isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)):
+            elif isinstance(spec, AttentionSpec):
                 backend = AscendAttentionBackend
             else:
                 backend = AscendSFABackend
@@ -441,20 +440,19 @@ def test_glm_with_full_attention_draft_uses_unified_pool(head_size_v, kernel_blo
         scale_dtype=torch.float16,
         cache_sparse_li_c8=True,
     )
-    draft = FullAttentionSpec(
+    draft = AttentionSpec(
         block_size=4,
         num_kv_heads=2,
         head_size=8,
         head_size_v=head_size_v,
         dtype=torch.float16,
-        is_draft=True,
     )
     specs = {
         "model.layers.0.self_attn.attn": main,
         "model.layers.0.self_attn.indexer.k_cache": indexer,
         "draft.layers.0.self_attn.attn": draft,
     }
-    config = _build_glm_plan(runtime, specs, num_blocks=3)
+    config = _build_glm_plan(runtime, specs, num_blocks=3, draft_names=("draft.layers.0.self_attn.attn",))
     raw, caches = _allocate_unified(config, runtime, kernel_block_sizes=[kernel_block_size])
 
     assert {part.untyped_storage().data_ptr() for components in caches.values() for part in components} == {
@@ -517,12 +515,11 @@ def test_glm_with_flash_attention_draft_uses_unified_pool(
         scale_dtype=torch.float32,
         cache_sparse_li_c8=True,
     )
-    draft = FullAttentionSpec(
+    draft = AttentionSpec(
         block_size=128,
         num_kv_heads=2,
         head_size=logical_head_size,
         dtype=torch.bfloat16,
-        is_draft=True,
     )
     if hasattr(DraftBackend, "customize_spec"):
         draft = DraftBackend.customize_spec(draft)
@@ -531,7 +528,7 @@ def test_glm_with_flash_attention_draft_uses_unified_pool(
         "model.layers.0.self_attn.indexer.k_cache": indexer,
         "draft.layers.0.self_attn.attn": draft,
     }
-    config = _build_glm_plan(runtime, specs, num_blocks=3)
+    config = _build_glm_plan(runtime, specs, num_blocks=3, draft_names=("draft.layers.0.self_attn.attn",))
     raw, caches = _allocate_unified(
         config,
         runtime,
@@ -554,7 +551,7 @@ def test_glm_with_flash_attention_draft_uses_unified_pool(
     _assert_write_isolation(raw, caches)
 
     if backend_kind == "fa3":
-        non_divisible = FullAttentionSpec(block_size=192, num_kv_heads=2, head_size=128, dtype=torch.bfloat16)
+        non_divisible = AttentionSpec(block_size=192, num_kv_heads=2, head_size=128, dtype=torch.bfloat16)
         bad_page = torch.empty(3, non_divisible.page_size_bytes, dtype=torch.int8)
         with pytest.raises(ValueError, match="must divide the manager block size"):
             AscendGQASpec.split_dense(non_divisible, bad_page, 128, KVCacheLayout.LBNHC, contiguous=False)
@@ -588,21 +585,20 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
         qk_rope_head_dim=4,
         store_on_host=(scenario == "store_on_host"),
     )
-    specs: dict[str, AscendMLAAttentionSpec | AscendSFAIndexerCacheSpec | FullAttentionSpec] = {
+    specs: dict[str, KVCacheSpec] = {
         "main.0": main,
         "main.1": main,
     }
     if scenario == "blnhc_full_attn_draft":
-        specs["draft.0"] = FullAttentionSpec(
+        specs["draft.0"] = AttentionSpec(
             block_size=4,
             num_kv_heads=2,
             head_size=16,
             dtype=torch.float16,
-            is_draft=True,
         )
     elif scenario == "multi_group_layerwise":
         specs["draft.0"] = replace(main, is_draft=True)
-    config = _build_glm_plan(runtime, specs, num_blocks=3)
+    config = _build_glm_plan(runtime, specs, num_blocks=3, draft_names=("draft.0",))
     if scenario == "multi_group_layerwise":
         config.kv_cache_groups = [
             _make_cache_group(["main.0", "main.1"], main),
@@ -932,7 +928,7 @@ def test_sfa_indexer_dsa_backends_accept_explicit_hnd_layout(monkeypatch):
     # sizes) narrows candidates to block-outermost layouts and must not fail.
     dcp_specs = {
         "model.layers.0.self_attn.attn": replace(main_spec, dcp_sharded=True),
-        "draft.layers.0.self_attn.attn": FullAttentionSpec(
+        "draft.layers.0.self_attn.attn": AttentionSpec(
             block_size=4,
             num_kv_heads=2,
             head_size=16,
@@ -1194,10 +1190,14 @@ def test_glm5_next_with_sliding_window_gqa_draft_allocates_unified_views(layout)
     """Supported layer-major layouts allocate unified views across GLM-Next and GQA draft groups."""
     runtime = _make_glm_runtime(model_type="glm5_next_text", layout=layout)
     specs = _glm5_next_specs(ring_capacity=3)
-    specs["draft.layers.0.self_attn.attn"] = SlidingWindowSpec(
-        block_size=8, num_kv_heads=2, head_size=16, dtype=torch.bfloat16, sliding_window=16, is_draft=True
+    layers = make_layer_cache_configs(specs)
+    draft = AttentionSpec(block_size=8, num_kv_heads=2, head_size=16, dtype=torch.bfloat16)
+    layers["draft.layers.0.self_attn.attn"] = replace(
+        SlidingWindowManager.layer_config(draft, sliding_window=16), is_draft=True
     )
-    config = _build_glm_plan(runtime, specs, num_blocks=3)
+    builder = AscendKVCacheConfigBuilder()
+    groups = builder.get_kv_cache_groups(runtime, layers)
+    config = builder.get_kv_cache_config_from_groups(runtime, groups, num_blocks=3)
     _, caches = _allocate_unified(config, runtime, kernel_block_sizes=[4, 2, 4, 8])
     assert caches["model.layers.1.self_attn.attn"][0].shape == (6, 4, 1, 16)
     key_view, scale_view = caches["model.layers.1.self_attn.indexer.k_cache"]

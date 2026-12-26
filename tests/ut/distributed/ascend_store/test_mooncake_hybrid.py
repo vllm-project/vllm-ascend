@@ -11,19 +11,14 @@ import numpy as np
 from numpy.typing import NDArray
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
-from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
+from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config, make_sliding_group
 
 # isort: split
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 
 from tests.ut.distributed.ascend_store import test_pool_scheduler as scheduler_tests
 from tests.ut.distributed.ascend_store.test_pool_worker import make_worker
-from vllm_ascend.attention.kv_cache_compat import (
-    KVCacheGroupSpec,
-    LegacyMambaSpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
-)
+from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec, LegacyMambaSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import create_kv_pool_scheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
@@ -139,20 +134,24 @@ class TestMooncakeHybrid(unittest.TestCase):
                 ["model.layers.1.c4", "model.layers.2.c4", "model.layers.3.c4"],
                 AttentionSpec(block_size=32, num_kv_heads=1, head_size=1, dtype="uint8"),
             ),
-            KVCacheGroupSpec(
+            make_sliding_group(
                 ["model.layers.0.state", "model.layers.3.state"],
-                SlidingWindowSpec(block_size=16, sliding_window=16, num_kv_heads=1, head_size=1, dtype="uint8"),
+                AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8"),
+                window=16,
             ),
         ]
         if extra_entry:
             groups[1].layer_names.append("model.layers.2.c4_indexer")
         if private_tail:
-            groups[2].kv_cache_spec = LegacyMambaSpec(
-                block_size=16,
-                shapes=((4,), (4,)),
-                dtypes=("uint8", "uint8"),
-                mamba_cache_mode="align",
-                num_speculative_blocks=3,
+            groups[2] = KVCacheGroupSpec(
+                groups[2].layer_names,
+                LegacyMambaSpec(
+                    block_size=16,
+                    shapes=((4,), (4,)),
+                    dtypes=("uint8", "uint8"),
+                    mamba_cache_mode="align",
+                    num_speculative_blocks=3,
+                ),
             )
 
             # A private ring's capacity is unrelated to token/hash pages.
@@ -770,15 +769,10 @@ class TestMooncakeHybrid(unittest.TestCase):
                     ["model.layers.0.kv"],
                     AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8"),
                 ),
-                KVCacheGroupSpec(
+                make_sliding_group(
                     ["model.layers.1.state"],
-                    SlidingWindowSpec(
-                        block_size=16,
-                        sliding_window=16,
-                        num_kv_heads=1,
-                        head_size=1,
-                        dtype="uint8",
-                    ),
+                    AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8"),
+                    window=16,
                 ),
             ]
         )

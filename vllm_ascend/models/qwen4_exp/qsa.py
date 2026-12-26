@@ -20,7 +20,7 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
-from dataclasses import replace
+from dataclasses import fields, replace
 from typing import TYPE_CHECKING, Any, NoReturn, Protocol, TypeAlias, cast
 
 import torch
@@ -59,7 +59,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, MLAAttentionS
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import get_sfa_pcp_global_metadata
-from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec, bridge_attention_layout
+from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec
 from vllm_ascend.attention.kv_cache_interface import (
     KVCacheViewMixin,
     _resolve_page_layout,
@@ -2048,7 +2048,8 @@ class AscendQSARawKeyCache(QSARawKeyCache):
         config = super().get_kv_cache_config(vllm_config)
         # The planner and kernel-size selector only see the spec. Preserve the
         # ring identity carried by Core's CircularBufferManager on those paths.
-        return replace(config, spec=bridge_attention_layout(config))
+        layout = {f.name: getattr(config.spec, f.name) for f in fields(AttentionSpec) if f.init}
+        return replace(config, spec=CircularBufferSpec(**layout))
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return AscendQSAIndexerBackend

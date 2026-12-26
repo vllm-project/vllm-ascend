@@ -9,6 +9,7 @@ from vllm.config import CUDAGraphMode
 from vllm.config.kv_transfer import KVTransferConfig
 from vllm.model_executor.models import ModelRegistry
 from vllm.v1.core import kv_cache_planning as planning
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     HiddenStateCacheSpec,
@@ -21,12 +22,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests import kv_cache_utils as cache_storage
 from tests.ut.kvpp_utils import cache_block_bytes, make_layer_cache_configs, native_cache_groups
-from vllm_ascend.attention.kv_cache_compat import (
-    CircularBufferSpec,
-    KVCacheGroupSpec,
-    LegacyMambaSpec,
-    SlidingWindowSpec,
-)
+from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec, KVCacheGroupSpec, LegacyMambaSpec
 from vllm_ascend.attention.kv_cache_interface import create_cache_component_views
 from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder, _annotate_dspark_groups
 from vllm_ascend.models.qwen4_exp.cache_config import (
@@ -1803,30 +1799,19 @@ def test_platform_builder_preserves_private_draft_pool_accounting(override) -> N
     assert any(tensor.layers == [layer] for tensor in result.kv_cache_tensors)
 
 
-def _draft_attention_group(specs):
-    layers = make_layer_cache_configs(specs, draft_names=specs.keys())
+def _draft_attention_group(specs, *, sliding=False):
+    manager = SlidingWindowManager.config(sliding_window=1024) if sliding else None
+    layers = make_layer_cache_configs(specs, draft_names=specs.keys(), manager_config=manager)
     return _annotate_dspark_groups([KVCacheGroup.from_layers(layers)], layers)[0]
-
-
-def _draft_attention_spec(base, sliding):
-    if not sliding:
-        return base
-    return SlidingWindowSpec(
-        block_size=base.block_size,
-        num_kv_heads=base.num_kv_heads,
-        head_size=base.head_size,
-        dtype=base.dtype,
-        sliding_window=1024,
-    )
 
 
 @pytest.mark.parametrize("sliding", [False, True])
 def test_external_draft_attention_has_private_descriptor_pages(sliding):
     groups = _groups()
-    draft_spec = _draft_attention_spec(groups[0].kv_cache_spec, sliding)
+    draft_spec = groups[0].kv_cache_spec
     name = "draft.model.layers.0.self_attn.attn"
     native = native_cache_groups(groups)
-    native.append(_draft_attention_group({name: draft_spec}))
+    native.append(_draft_attention_group({name: draft_spec}, sliding=sliding))
     config = SimpleNamespace(
         cache_config=SimpleNamespace(num_gpu_blocks_override=None, prefix_cache_retention_interval=None)
     )
@@ -1859,14 +1844,15 @@ def test_qwen_grouping_removes_draft_padding_without_mutating_input(sliding):
     fixtures = _groups()
     specs = {name: group.kv_cache_spec for group in fixtures for name in group.layer_names}
     name = "draft.model.layers.0.self_attn.attn"
-    draft_spec = _draft_attention_spec(fixtures[0].kv_cache_spec, sliding)
-    specs[name] = replace(draft_spec, page_size_padded=2**20)
+    specs[name] = replace(fixtures[0].kv_cache_spec, page_size_padded=2**20)
     config = SimpleNamespace(model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="qwen4_exp_text")))
 
     def group_layers(_, layers):
         return [KVCacheGroup.from_layers({owner: layer}) for owner, layer in layers.items()]
 
     layers = make_layer_cache_configs(specs, draft_names=[name])
+    if sliding:
+        layers[name] = replace(SlidingWindowManager.layer_config(specs[name], sliding_window=1024), is_draft=True)
     groups = get_qwen4_exp_kv_cache_groups(config, layers, group_layers)
     assert groups is not None
     draft = next(group for group in groups if name in group.layer_names)

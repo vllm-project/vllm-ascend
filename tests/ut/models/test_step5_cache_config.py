@@ -19,15 +19,12 @@ import torch
 from vllm.v1.core import kv_cache_planning as planning
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
+    SlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, KVCacheSpec
 
 from tests.ut.kvpp_utils import cache_block_bytes, make_layer_cache_configs
-from vllm_ascend.attention.kv_cache_compat import (
-    CircularBufferSpec,
-    KVCacheGroupSpec,
-    SlidingWindowSpec,
-)
+from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec, KVCacheGroupSpec
 from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.models.step5.cache_config import (
     get_step5_kv_cache_config_from_groups,
@@ -64,15 +61,11 @@ def _main_spec() -> AttentionSpec:
     )
 
 
-def _sw_spec() -> SlidingWindowSpec:
-    return SlidingWindowSpec(
-        block_size=BLOCK,
-        num_kv_heads=4,
-        head_size=48,
-        head_size_v=48,
-        dtype=torch.bfloat16,
-        sliding_window=4096,
-    )
+def _step5_layers(specs):
+    layers = make_layer_cache_configs(specs)
+    if L1 in specs:
+        layers[L1] = SlidingWindowManager.layer_config(specs[L1], sliding_window=4096)
+    return layers
 
 
 def _summary_spec() -> AttentionSpec:
@@ -100,7 +93,7 @@ def _step5_kv_cache_spec() -> dict[str, KVCacheSpec]:
     return {
         L0: _main_spec(),
         L2: _main_spec(),
-        L1: _sw_spec(),
+        L1: _main_spec(),
         SUMMARY0: _summary_spec(),
         SUMMARY2: _summary_spec(),
         RING: _ring_spec(),
@@ -113,7 +106,7 @@ def _fake_orig_get_kv_cache_groups(vllm_config, layers):
 
 
 def _planned_groups():
-    layers = make_layer_cache_configs(_step5_kv_cache_spec())
+    layers = _step5_layers(_step5_kv_cache_spec())
     return get_step5_kv_cache_groups(None, layers, _fake_orig_get_kv_cache_groups)
 
 
@@ -144,7 +137,7 @@ def test_is_step5_detection_matches_aux_suffixes() -> None:
     assert is_step5_kv_cache_spec(_step5_kv_cache_spec())
     assert is_step5_kv_cache_spec({RING: _ring_spec()})
     assert is_step5_kv_cache_spec({SUMMARY0: _summary_spec()})
-    assert not is_step5_kv_cache_spec({L0: _main_spec(), L1: _sw_spec()})
+    assert not is_step5_kv_cache_spec({L0: _main_spec(), L1: _main_spec()})
 
     assert is_step5_groups(_planned_groups())
     assert not is_step5_groups([KVCacheGroupSpec([L0], _main_spec())])
@@ -313,7 +306,7 @@ def test_builder_and_generic_planner_dispatch_step5_groups_to_step5_planner() ->
 
 
 def test_step5_groups_keep_native_pages_and_summary_cost():
-    layers = make_layer_cache_configs({L0: _main_spec(), L1: _sw_spec(), SUMMARY0: _summary_spec()})
+    layers = _step5_layers({L0: _main_spec(), L1: _main_spec(), SUMMARY0: _summary_spec()})
     groups = get_step5_kv_cache_groups(None, layers, _fake_orig_get_kv_cache_groups)
     assert cache_block_bytes(_planner_vllm_config(), groups) == MAIN_PAGE + SUMMARY_PAGE
 
@@ -326,11 +319,9 @@ def test_step5_builder_characterization() -> None:
     vllm_config.cache_config.get_resolved_kv_cache_layout = lambda: SimpleNamespace(
         is_layer_compact=True, is_block_compact=True, is_block_outermost=False
     )
-    from tests.ut.kvpp_utils import make_layer_cache_configs
-
     specs = _step5_kv_cache_spec()
     builder = AscendKVCacheConfigBuilder()
-    inputs = make_layer_cache_configs(specs)
+    inputs = _step5_layers(specs)
     groups = builder.get_kv_cache_groups(vllm_config, inputs)
     plan = builder.get_kv_cache_config_from_groups(vllm_config, groups, num_blocks=3)
 

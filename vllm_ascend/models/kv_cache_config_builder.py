@@ -183,16 +183,16 @@ def _plan_shared_backing(
     draft_layers = {name: replace(layer_configs[name], spec=windows[name]) for name in backing}
     if not can_share_block_table(target_layers) or not can_share_block_table(draft_layers):
         return None
-    logger.info_once(
-        "DSpark shares %d draft layers with target pages (window=%d, block=%d).",
-        len(windows),
-        draft.sliding_window,
-        span,
-    )
     groups = _annotate_dspark_groups(
         [KVCacheGroup.from_layers(target_layers), KVCacheGroup.from_layers(draft_layers)], layer_configs
     )
     groups[1].backing_layers = backing
+    logger.info_once(
+        "DSpark shares %d draft layers with target pages (window=%d, block=%d).",
+        len(windows),
+        groups[1].manager_config.params.sliding_window,
+        span,
+    )
     return groups
 
 

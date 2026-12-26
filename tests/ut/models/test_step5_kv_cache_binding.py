@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import torch
 from vllm.models.step5.common.csa_tail_ring import Step5CSATailRingBackend
 from vllm.v1.core import kv_cache_planning as planning
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.utils import AttentionGroup
@@ -15,10 +16,7 @@ import tests.kv_cache_utils as cache_storage
 from tests.kv_cache_utils import allocate_cache
 from tests.ut.kvpp_utils import cache_block_bytes, make_layer_cache_configs
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
-from vllm_ascend.attention.kv_cache_compat import (
-    CircularBufferSpec,
-    SlidingWindowSpec,
-)
+from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec
 from vllm_ascend.models.step5.cache_config import (
     get_step5_kv_cache_config_from_groups,
     get_step5_kv_cache_groups,
@@ -41,14 +39,6 @@ SUMMARY2 = f"{L2}.sparse_summary_cache"
 
 def _specs():
     main = AttentionSpec(block_size=BLOCK, num_kv_heads=4, head_size=48, head_size_v=48, dtype=torch.bfloat16)
-    sliding = SlidingWindowSpec(
-        block_size=BLOCK,
-        num_kv_heads=4,
-        head_size=48,
-        head_size_v=48,
-        dtype=torch.bfloat16,
-        sliding_window=4096,
-    )
     summary = AttentionSpec(
         block_size=BLOCK, num_kv_heads=1, head_size=256, head_size_v=0, tokens_per_state=8, dtype=torch.uint8
     )
@@ -63,7 +53,7 @@ def _specs():
     return {
         L0: main,
         L2: main,
-        L1: sliding,
+        L1: main,
         SUMMARY0: summary,
         SUMMARY2: summary,
         RING: ring,
@@ -92,7 +82,10 @@ def _plan(num_blocks: int = 3):
         additional_config={},
         kv_transfer_config=None,
     )
-    groups = get_step5_kv_cache_groups(vllm_config, make_layer_cache_configs(_specs()), _orig_groups)
+    specs = _specs()
+    layers = make_layer_cache_configs(specs)
+    layers[L1] = SlidingWindowManager.layer_config(specs[L1], sliding_window=4096)
+    groups = get_step5_kv_cache_groups(vllm_config, layers, _orig_groups)
     config = get_step5_kv_cache_config_from_groups(
         SimpleNamespace(
             cache_config=SimpleNamespace(

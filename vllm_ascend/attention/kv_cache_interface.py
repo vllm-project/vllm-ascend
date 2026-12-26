@@ -26,9 +26,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.kv_cache_compat import (
     CircularBufferSpec,
-    FullAttentionSpec,
     SlidingWindowMLASpec,
-    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
     legacy_allocation_blocks,
     legacy_block_table_width,
@@ -99,7 +97,7 @@ class AscendGQASpec(kvi.AttentionSpec, kvi.MultiComponentSpec):
 def is_dense_kv_spec(spec: KVCacheSpec) -> bool:
     """Dense GQA stores one uncompressed K vector and V vector per head and token."""
     return (
-        type(spec) in (kvi.AttentionSpec, AscendGQASpec, FullAttentionSpec, SlidingWindowSpec)
+        type(spec) in (kvi.AttentionSpec, AscendGQASpec)
         and spec.kv_quant_mode == kvi.KVQuantMode.NONE
         and spec.num_head_slots is None
         and spec.state_content_bytes is None
@@ -501,7 +499,7 @@ def bind_ascend_kv_caches(
                 continue
             if (
                 vllm_config is not None
-                and isinstance(spec, (AscendGQASpec, FullAttentionSpec))
+                and isinstance(spec, AscendGQASpec)
                 and not getattr(spec, "contiguous_cache_components", False)
             ):
                 from vllm_ascend.attention.utils import requires_contiguous_pa_kv_cache
@@ -600,10 +598,7 @@ class KVCacheViewMixin:
 
     @classmethod
     def bind_kv_cache(cls, layer, page, spec, config=None):
-        if not isinstance(spec, (AscendGQASpec, AscendCacheComponents, FullAttentionSpec)) and type(spec) not in (
-            kvi.AttentionSpec,
-            SlidingWindowSpec,
-        ):
+        if type(spec) is not kvi.AttentionSpec and not isinstance(spec, (AscendGQASpec, AscendCacheComponents)):
             return
         layout = _resolve_page_layout(page, config)
         dense = getattr(cls, "get_dense_kv_cache_layout", None)

@@ -261,7 +261,7 @@ def test_sliding_window_mla_merge_carries_the_retained_token_count():
     asked for, and the blocks of the extra trailing tokens would be dropped
     even though they are what the next request's hit resumes from."""
     if not declared_kwarg(AscendSlidingWindowMLASpec, "extra_retained_tokens", 8):
-        pytest.skip("extra_retained_tokens is absent from this baseline's SlidingWindowSpec.")
+        pytest.skip("extra_retained_tokens is absent from this baseline's sliding-window MLA layout.")
 
     merged = AscendSlidingWindowMLASpec.merge([_swa_spec(extra_retained_tokens=8), _swa_spec(extra_retained_tokens=8)])
 

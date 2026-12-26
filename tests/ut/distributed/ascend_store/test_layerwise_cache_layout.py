@@ -7,7 +7,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.config import KVTransferConfig
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    DFlashSlidingWindowManager,
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -18,7 +23,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
-from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     LayerwiseCachePlanner,
     get_cache_reuse_policy,
@@ -237,6 +242,17 @@ def test_no_reuse_preserves_native_descriptors(num_buffers, model_type):
     original_tensors = tuple(config.kv_cache_tensors)
     assert plan_layerwise_cache_reuse(config, _runtime(6, num_buffers, model_type)) is None
     assert tuple(config.kv_cache_tensors) == original_tensors
+
+
+def test_v4_swa_reuse_requires_an_explicit_layout_rule():
+    policy = get_cache_reuse_policy(_runtime(24, 3, model_type="deepseek_v4"))
+    assert policy is not None
+    swa = AscendSlidingWindowMLASpec(
+        block_size=128, num_kv_heads=1, head_size=512, dtype=torch.bfloat16, sliding_window=128
+    )
+    assert LayerwiseCachePlanner.can_reuse_spec(swa, policy.spec_reuse_rules, manager_cls=SlidingWindowManager)
+    for manager in (SlidingWindowManager, DFlashSlidingWindowManager):
+        assert not LayerwiseCachePlanner.can_reuse_spec(_attention_spec(), {AttentionSpec: True}, manager_cls=manager)
 
 
 def test_kimi_k3_reuse_policy():

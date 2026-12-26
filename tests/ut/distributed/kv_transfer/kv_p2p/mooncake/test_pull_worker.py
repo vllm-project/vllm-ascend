@@ -48,7 +48,6 @@ from .helpers import (
     make_metadata_groups,
     make_pp_metadata,
     make_sfa_indexer_spec,
-    make_sliding_spec,
     make_transfer_metadata,
     vllm_dcp_ranks_by_worker,
 )
@@ -2558,7 +2557,7 @@ def test_layer_remote_tp_rank_groups_apply_spec_specific_dcp_rules() -> None:
     )
     swa_remote = make_pp_metadata(dcp_sharded=[False], block_shapes=[[(1, 16, 4)]])
     assert swa_thread._get_layer_remote_tp_rank_groups(
-        0, 0, make_sliding_spec(), swa_remote, remote_pcp_size=1, remote_tp_size=4, remote_dcp_size=4
+        0, 0, make_attention_spec(), swa_remote, remote_pcp_size=1, remote_tp_size=4, remote_dcp_size=4
     ) == [[2]]
 
     circular_thread = make_thread(tp_size=4, tp_rank=2, pcp_size=2, dcp_size=4)

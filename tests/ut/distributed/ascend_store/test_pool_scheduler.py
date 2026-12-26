@@ -45,12 +45,11 @@ from zmq.error import Again, ZMQError
 from zmq.sugar.context import Context
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
-from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
+from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config, make_sliding_group
 from vllm_ascend.attention.kv_cache_compat import (
     KVCacheGroupSpec,
     LegacyMambaSpec,
     LegacyMLAAttentionSpec,
-    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import (
@@ -390,9 +389,7 @@ def make_config(kv_role="kv_producer", extra_config=None, block_size=16):
 def test_mooncake_layerwise_accepts_aligned_recurrent_state(num_speculative_blocks):
     config = make_config(extra_config={"backend": "mooncake"})
     groups = [
-        KVCacheGroupSpec(
-            ["layer.0"], AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
-        )
+        KVCacheGroupSpec(["layer.0"], AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32))
     ]
     if num_speculative_blocks is not None:
         groups.append(
@@ -638,9 +635,8 @@ class TestKVPoolScheduler(unittest.TestCase):
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_swa_save_retains_live_blocks_until_all_workers_finish(self, mock_client_cls):
         groups = [
-            KVCacheGroupSpec(
-                ["layer.0"],
-                SlidingWindowSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32, sliding_window=32),
+            make_sliding_group(
+                ["layer.0"], AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32), window=32
             )
         ]
         config = self._make_config(extra_config={"backend": "memcache"})
@@ -688,9 +684,8 @@ class TestKVPoolScheduler(unittest.TestCase):
             KVCacheGroupSpec(
                 ["layer.0"], AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
             ),
-            KVCacheGroupSpec(
-                ["layer.1"],
-                SlidingWindowSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32, sliding_window=32),
+            make_sliding_group(
+                ["layer.1"], AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32), window=32
             ),
         ]
         scheduler = KVPoolScheduler(
@@ -1097,9 +1092,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
 
     @staticmethod
     def _make_offload_scheduler(config):
-        spec = AttentionSpec(
-            block_size=config.cache_config.block_size, num_kv_heads=1, head_size=4, dtype=torch.int8
-        )
+        spec = AttentionSpec(block_size=config.cache_config.block_size, num_kv_heads=1, head_size=4, dtype=torch.int8)
         group = KVCacheGroupSpec(["model.layers.0.attn"], spec)
         cache_config = KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=[group])
         cache_config.kv_transfer_config = SimpleNamespace(
@@ -2670,11 +2663,10 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
                     ["layer.0"],
                     AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32),
                 ),
-                KVCacheGroupSpec(
+                make_sliding_group(
                     ["layer.1"],
-                    SlidingWindowSpec(
-                        block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32, sliding_window=16
-                    ),
+                    AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32),
+                    window=16,
                 ),
             ],
             scheduler_block_size=32,
@@ -3127,9 +3119,7 @@ def test_hash_hit_preserves_subpage_boundary_and_local_apc(local_start, pool_end
         extra_config["load_async"] = load_async
     config = make_config(block_size=640, extra_config=extra_config)
     config.cache_config.prefix_match_unit = 16
-    group = KVCacheGroupSpec(
-        ["attn"], AttentionSpec(block_size=640, num_kv_heads=1, head_size=1, dtype=torch.float32)
-    )
+    group = KVCacheGroupSpec(["attn"], AttentionSpec(block_size=640, num_kv_heads=1, head_size=1, dtype=torch.float32))
     geometry = SimpleNamespace(
         kv_cache_groups=[group], hash_block_size=32, cache_hit_alignment_tokens=32, prefix_cache_retention_interval=None
     )
@@ -3537,11 +3527,7 @@ def test_review_layer_reuse_rechecks_evicted_early_prefix(contiguous_review_sche
     scheduler = contiguous_review_scheduler
     scheduler.layerwise_offload = True
     scheduler.cache_coordinator = AscendStoreCoordinator(
-        [
-            KVCacheGroupSpec(
-                ["layer.0"], AttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float32)
-            )
-        ],
+        [KVCacheGroupSpec(["layer.0"], AttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float32))],
         scheduler_block_size=16,
         hash_block_size=16,
         group_block_sizes=[16],
@@ -3572,13 +3558,13 @@ def _make_hybrid_lookup_scheduler(mode, family, lookahead):
     state_spec = (
         LegacyMambaSpec(block_size=16, shapes=((4,),), dtypes=(torch.float32,), mamba_cache_mode="align")
         if family == "mamba"
-        else SlidingWindowSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32, sliding_window=16)
+        else AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
     )
     groups = [
-        KVCacheGroupSpec(
-            ["layer.0"], AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
-        ),
-        KVCacheGroupSpec(["layer.1"], state_spec),
+        KVCacheGroupSpec(["layer.0"], AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)),
+        KVCacheGroupSpec(["layer.1"], state_spec)
+        if family == "mamba"
+        else make_sliding_group(["layer.1"], state_spec, window=16),
     ]
     cache = KVCacheConfig(num_blocks=16, kv_cache_tensors=[], kv_cache_groups=groups)
     if mode == "memcache_offload":

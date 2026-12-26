@@ -43,19 +43,11 @@ class AttentionSpec(SimpleNamespace):
     pass
 
 
-class FullAttentionSpec(AttentionSpec):
+class MLAAttentionSpec(AttentionSpec):
     pass
 
 
-class MLAAttentionSpec(FullAttentionSpec):
-    pass
-
-
-class SlidingWindowSpec(AttentionSpec):
-    pass
-
-
-class SlidingWindowMLASpec(SlidingWindowSpec):
+class SlidingWindowMLASpec(AttentionSpec):
     pass
 
 
@@ -186,7 +178,7 @@ def worker():
     return worker
 
 
-@pytest.mark.parametrize("spec_type", [FullAttentionSpec, MLAAttentionSpec, SlidingWindowSpec, SlidingWindowMLASpec])
+@pytest.mark.parametrize("spec_type", [AttentionSpec, MLAAttentionSpec, SlidingWindowMLASpec])
 @pytest.mark.parametrize("heads", [1, 4])
 @pytest.mark.parametrize("local_sharded", [False, True])
 @pytest.mark.parametrize("remote_sharded", [False, True])
@@ -212,7 +204,7 @@ def test_layout_uses_independent_endpoint_flags(worker, spec_type, heads, local_
 def test_routing_and_block_mapping_follow_layout(
     worker, local_sharded, remote_sharded, local_heads, remote_heads, expected
 ):
-    spec = FullAttentionSpec(dcp_sharded=local_sharded)
+    spec = AttentionSpec(dcp_sharded=local_sharded)
     worker.block_shapes = [[(local_heads, 16, 4)]]
     remote = SimpleNamespace(layer_dcp_sizes=[2 if remote_sharded else 1], block_shapes=[[(remote_heads, 16, 4)]])
     remote.layer_names, remote.nhd_layers = ["attention"], ()

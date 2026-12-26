@@ -7,11 +7,10 @@ IDs from the same pool and may alias main-page physical slots. Token ownership
 never depends on the relative byte sizes of the two attention components.
 Full-attention DSpark shares block IDs when its sharding matches the target.
 Sliding-window drafts retain separate ownership and unpadded dense pages.
-PP prefill can trade larger draft pages for fewer shared block IDs.
+Their manager determines the block size on each transfer peer.
 """
 
 from dataclasses import replace
-from math import gcd
 
 from vllm.config import VllmConfig
 from vllm.model_executor.models.utils import extract_layer_index
@@ -31,7 +30,6 @@ from vllm_ascend.attention.kv_cache_compat import (
 )
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.models.kimi_k3.cache_config import make_kimi_cache_groups
-from vllm_ascend.utils import uses_mooncake_connector
 
 
 def _validate_paired_sfa_pages(specs) -> None:
@@ -49,21 +47,7 @@ def _validate_paired_sfa_pages(specs) -> None:
         raise ValueError("Paired SFA recurrent pages must match the main MLA page size.")
 
 
-def _window_layer(layer, target_page, target_alignment, resize):
-    spec = replace(layer.spec, page_size_padded=None)
-    # Only spec-only callers need to choose a manager block. Native configs
-    # already carry the backend-selected block size and allocation policy.
-    if resize:
-        max_ratio = min(target_page // spec.page_size_bytes, target_alignment // spec.block_size)
-        for ratio in range(max_ratio, 1, -1):
-            if target_alignment % (ratio * spec.block_size) == 0:
-                spec = replace(spec, block_size=ratio * spec.block_size)
-                break
-    return replace(layer, spec=spec)
-
-
 def paired_sfa_cache_groups(config, specs, *, layer_configs=None) -> list[KVCacheGroup]:
-    resize = layer_configs is None
     if layer_configs is None:
         layer_configs = {
             name: KVCacheLayerConfig(legacy_manager_config(spec), spec, is_draft=getattr(spec, "is_draft", False))
@@ -74,10 +58,6 @@ def paired_sfa_cache_groups(config, specs, *, layer_configs=None) -> list[KVCach
     if len(target) == len(specs):
         return groups
     full = groups[0]
-    target_page = next(iter(full.kv_cache_specs.values())).page_size_bytes
-    alignment = gcd(*(g.block_size for g in groups))
-    if resize and config.cache_config.num_gpu_blocks_override is not None:
-        resize = not uses_mooncake_connector(getattr(config, "kv_transfer_config", None))
     windows, separate, shared = {}, {}, {}
     draft_names = sorted((name for name in specs if name not in target), key=extract_layer_index)
     for name in draft_names:
@@ -91,7 +71,8 @@ def paired_sfa_cache_groups(config, specs, *, layer_configs=None) -> list[KVCach
         layer = replace(layer_configs[name], spec=spec)
         sliding = issubclass(layer.manager_cls, (SlidingWindowManager, DFlashSlidingWindowManager))
         if sliding and not isinstance(spec, SlidingWindowMLASpec) and spec.tokens_per_state == 1:
-            windows[name] = _window_layer(layer, target_page, alignment, resize)
+            # Preserve the manager's block size and policy, removing only target page padding.
+            windows[name] = replace(layer, spec=replace(spec, page_size_padded=None))
         elif sliding or spec.dcp_sharded != full.dcp_sharded:
             separate[name] = layer
         else:

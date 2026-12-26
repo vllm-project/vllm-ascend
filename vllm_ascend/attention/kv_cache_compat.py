@@ -7,7 +7,7 @@ Remove this bridge after Ascend's native manager-config migration lands.
 
 from collections import Counter
 from collections.abc import Collection
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, field, fields
 
 from vllm.v1 import kv_cache_interface as kvi
 
@@ -36,21 +36,13 @@ class LegacyMLAAttentionSpec(kvi.MLAAttentionSpec):
 
 
 @dataclass(frozen=True, kw_only=True)
-class FullAttentionSpec(kvi.AttentionSpec):
-    # PA reads whole K and V planes when the layer owns an unpadded span.
-    contiguous_cache_components: bool = False
-    sliding_window: int | None = None
-    attention_chunk_size: int | None = None
-    is_draft: bool = field(default=False, compare=False)
-    non_causal: bool = False
-    non_causal_multi_token_decode: bool = False
+class SlidingWindowMLASpec(kvi.AttentionSpec):
+    """Windowed MLA layout used by the DeepSeek cache layers."""
 
-    def max_num_blocks_per_req(self, vllm_config, max_len: int) -> int:
-        return legacy_block_table_width(self, vllm_config, max_len)
-
-
-@dataclass(frozen=True, kw_only=True)
-class SlidingWindowSpec(kvi.AttentionSpec):
+    head_size_v: int = 0
+    cache_dtype_str: str | None = None
+    alignment: int | None = None
+    model_version: str | None = None
     sliding_window: int
     extra_retained_tokens: int = 0
     bounded_replay: bool = False
@@ -65,14 +57,6 @@ class SlidingWindowSpec(kvi.AttentionSpec):
 
     def max_num_blocks_per_req(self, vllm_config, max_len: int) -> int:
         return legacy_block_table_width(self, vllm_config, max_len)
-
-
-@dataclass(frozen=True, kw_only=True)
-class SlidingWindowMLASpec(SlidingWindowSpec):
-    head_size_v: int = 0
-    cache_dtype_str: str | None = None
-    alignment: int | None = None
-    model_version: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -237,7 +221,7 @@ def legacy_manager_config(spec: kvi.KVCacheSpec) -> kvi.ManagerConfig:
         return AscendCircularBufferManager.config()
     if isinstance(spec, CircularBufferSpec):
         return CircularBufferManager.config()
-    if isinstance(spec, SlidingWindowSpec) or (
+    if isinstance(spec, SlidingWindowMLASpec) or (
         isinstance(spec, kvi.MLAAttentionSpec) and getattr(spec, "sliding_window", None) is not None
     ):
         return SlidingWindowManager.config(
@@ -284,43 +268,6 @@ def _legacy_group_spec(group: kvi.KVCacheGroup, spec: kvi.KVCacheSpec) -> kvi.KV
         num_prefill_checkpoint_blocks=params.num_prefill_checkpoint_blocks,
         prefill_checkpoint_alignment=params.prefill_checkpoint_alignment,
     )
-
-
-def bridge_attention_layout(
-    config: kvi.KVCacheLayerConfig, full_spec_cls: type[FullAttentionSpec] = FullAttentionSpec
-) -> kvi.KVCacheSpec:
-    """Retain the layout tags read by Ascend's pre-#61452 cache consumers."""
-    from vllm.v1.core.single_type_kv_cache_manager import (
-        CircularBufferManager,
-        FullAttentionManager,
-        SlidingWindowManager,
-    )
-
-    spec = config.spec
-    if type(spec) is full_spec_cls and full_spec_cls is not FullAttentionSpec:
-        # Core resolves draft ownership after backend customization. Keep the
-        # backend's physical spec unless the manager needs a window layout.
-        if config.manager_cls is FullAttentionManager:
-            return replace(spec, is_draft=True) if config.is_draft and not spec.is_draft else spec
-    elif type(spec) not in (kvi.AttentionSpec, SlidingWindowSpec) and not (
-        isinstance(spec, kvi.AttentionSpec) and isinstance(spec, kvi.MultiComponentSpec)
-    ):
-        return spec
-    params = config.manager_config.params
-    layout = {field.name: getattr(spec, field.name) for field in fields(kvi.AttentionSpec) if field.init}
-    if config.manager_cls is FullAttentionManager:
-        return full_spec_cls(**layout, is_draft=config.is_draft)
-    if isinstance(params, SlidingWindowManager.Params):
-        return SlidingWindowSpec(
-            **layout,
-            sliding_window=params.sliding_window,
-            extra_retained_tokens=params.extra_retained_tokens,
-            bounded_replay=params.bounded_replay,
-            is_draft=config.is_draft,
-        )
-    if config.manager_cls is CircularBufferManager:
-        return CircularBufferSpec(**layout)
-    return spec
 
 
 def _merge_legacy_layouts(layouts: list[kvi.KVCacheSpec]) -> kvi.KVCacheSpec:
