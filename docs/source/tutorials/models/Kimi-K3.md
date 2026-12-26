@@ -1554,7 +1554,7 @@ The vLLM Ascend image already includes `memcache_hybrid` and `memfabric_hybrid`.
 pip show memcache_hybrid
 ```
 
-The `memcache_hybrid/config` directory under the reported `Location` is represented below by `<MEMCACHE_CONFIG_DIR>`. It contains `mmc-meta.conf` and `mmc-local.conf`.
+The `memcache_hybrid/config` directory under the reported `Location` is represented below by `<MEMCACHE_CONFIG_DIR>`. MemCache 1.5 ships a unified `mmc.conf` template in that directory; custom separated `mmc-meta.conf` and `mmc-local.conf` files remain supported.
 
 To install another version, run:
 
@@ -1567,7 +1567,7 @@ If online installation is unavailable, download the packages from [PyPI · The P
 
 #### 5.4.2 Prepare the MemCache configuration files
 
-Select one node to run MetaService. On that node, replace the IP addresses in `<MEMCACHE_CONFIG_DIR>/mmc-meta.conf` with its service IP:
+Select one node to run MetaService. On that node, create `<MEMCACHE_CONFIG_DIR>/mmc-meta.conf` (or copy from `mmc.conf`) and set its service IP:
 
 ```ini
 ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
@@ -1575,10 +1575,11 @@ ock.mmc.meta_service.config_store_url = tcp://<META_SERVICE_IP>:6000
 ock.mmc.meta_service.metrics_url = http://<META_SERVICE_IP>:8000
 ```
 
-On every Prefill and Decode node, replace the IP addresses in `<MEMCACHE_CONFIG_DIR>/mmc-local.conf` with the same MetaService IP and confirm the following values:
+On every Prefill and Decode node, create `<MEMCACHE_CONFIG_DIR>/mmc-local.conf` (or copy from `mmc.conf`) with the same MetaService IP and confirm the following values (when copying from unified `mmc.conf` on MemCache 1.5+, keep `ock.mmc.meta_service.config_store_url` matching `ock.mmc.local_service.config_store_url`, because MemCache 1.5 gives Meta precedence):
 
 ```ini
 ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
+ock.mmc.meta_service.config_store_url = tcp://<META_SERVICE_IP>:6000
 ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:6000
 ock.mmc.local_service.world_size = 256
 ock.mmc.local_service.protocol = device_sdma
