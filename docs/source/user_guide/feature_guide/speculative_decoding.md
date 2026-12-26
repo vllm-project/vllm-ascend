@@ -961,6 +961,9 @@ vllm serve Qwen/Qwen3.6-35B-A3B \
     method and window, draft checkpoint if used, prefix-caching settings,
     state dtypes, and convolution layout.
 
+For GLM-5.3-Flash, see [Colocated PCP with RecoverSSM on A3](../../tutorials/models/GLM5.3-Flash.md#glm53-flash-colocated-pcp-recoverssm).
+With a KV connector, only Prefill producers can use PCP > 1 with GLM RecoverSSM.
+
 #### Dynamic Speculative Decoding
 
 Add `num_speculative_tokens_per_batch_size` to `speculative_config`.

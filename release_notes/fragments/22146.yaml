@@ -1,0 +1,7 @@
+pr: 22146
+entries:
+  - category: feature
+    text: >
+      GLM-5.3-Flash now supports KDA RecoverSSM with colocated prefill context
+      parallelism (PCP). Enable `--use-replayssm` with speculative decoding,
+      TP=1, PP=1, and DCP=1 and omit `--kv-transfer-config`.
