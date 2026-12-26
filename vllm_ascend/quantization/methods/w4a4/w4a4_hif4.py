@@ -34,7 +34,6 @@ from vllm_ascend.quantization.utils import (
 from vllm_ascend.utils import dispose_tensor
 
 from ..base import (
-    AscendLinearScheme,
     AscendMoEScheme,
     QuantType,
 )
@@ -59,109 +58,17 @@ HIFP4_TRANSFORMED_ATTR = "_hifp4_transformed"
 _HIF4_NO_CLAMP_LIMIT = 65504.0
 
 
-# HiFloat4 quantizes in a fixed 64-element block (swiglu_hi_f4_quant and
-# the HiF4 linear op). The checkpoint-wide "group_size" is not authoritative
-# for these layers: a checkpoint that mixes HiFloat4 with MXFP layers carries
-# the MXFP value there instead.
-HIF4_BLOCK_SIZE = 64
-
-
-@register_scheme("W4A4_HIF4", "linear")
-@register_scheme("W4A4_HIFP4", "linear")
-class AscendW4A4HiF4DynamicLinearMethod(AscendLinearScheme):
-    """Linear method for Ascend W4A4_HIF4 (HiFloat4) quantization.
-
-    Mirrors AscendW4A4MXFP4DynamicLinearMethod except for the scale: HiFloat4
-    uses a float32 scale tagged `hifloat4_scale` with a trailing dim of 1,
-    while MXFP4 uses float8_e8m0 stored as uint8 with an ALIGN dim of 2.
-    """
-
-    model_dtype = None
-
-    def __init__(self):
-        self.group_size = HIF4_BLOCK_SIZE
-
-    def get_weight(self, input_size: int, output_size: int, params_dtype: torch.dtype) -> dict[str, Any]:
-        params_dict = {"weight": torch.empty(output_size, input_size // 2, dtype=torch.uint8)}
-        return params_dict
-
-    def get_pergroup_param(
-        self, input_size: int, output_size: int, params_dtype: torch.dtype, layer_type: str | None = None
-    ) -> dict[str, Any]:
-        params_dict = {"weight_scale": torch.empty(output_size, input_size // self.group_size, dtype=torch.float32)}
-        return params_dict
-
-    def apply(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor,
-        bias: torch.Tensor | None = None,
-        tp_rank: int | None = 0,
-    ) -> torch.Tensor:
-        # Flatten leading dimensions before the per-token HiFloat4 quant.
-        original_shape = x.shape
-        if x.dim() > 2:
-            x = x.view(-1, x.shape[-1])
-        # Fixed 64-element block, matching the group_size weight scale; the
-        # trailing-1 (..., ceil(k / 64), 1) float32 scale feeds npu_quant_matmul
-        # directly (dedicated-op rationale at the top of this module).
-        quantized_x, pertoken_scale = hif4_dynamic_quant(x, axis=-1)
-        output_dtype = x.dtype
-        if bias is not None and bias.dtype != torch.float32:
-            bias = bias.to(torch.float32)
-
-        x2_dtype = get_hif4_x2_dtype()
-        scale_dtype = get_hif4_scale_dtype()
-        output = torch_npu.npu_quant_matmul(
-            quantized_x,
-            layer.weight,
-            layer.weight_scale,
-            scale_dtype=scale_dtype,
-            pertoken_scale=pertoken_scale,
-            pertoken_scale_dtype=scale_dtype,
-            bias=bias,
-            output_dtype=output_dtype,
-            x1_dtype=x2_dtype,
-            x2_dtype=x2_dtype,
-            group_sizes=[1, 1, self.group_size],
-        )
-        # Restore the leading dimensions of the input.
-        if len(original_shape) > 2:
-            output = output.view(*original_shape[:-1], -1)
-
-        return output
-
-    def process_weights_after_loading(self, layer):
-        """Process weights after loading for HiFloat4 inference.
-
-        This method transforms weights for NPU HiFloat4 computation:
-        - weight: (output_size, input_size // 2) -> (input_size // 2, output_size)
-        - weight_scale: (n_dim, k_blocks) -> (k_blocks, n_dim, 1)
-
-        Both results must stay transposed *views*. aclnnQuantMatmulV5 infers the
-        logical output n from x2's last dim only when x2 is transposed (a
-        contiguous x2 has its last dim read as packed bytes and doubled), and
-        the host-side stride check requires the weight scale to carry the same
-        transposed layout as x2. The HiFloat4 scale therefore keeps a trailing
-        dim of 1 (like the gmm scale) instead of MXFP4's ALIGN dim of 2.
-        """
-        if getattr(layer, HIFP4_TRANSFORMED_ATTR, False):
-            return
-
-        layer.weight.data = layer.weight.data.transpose(0, 1)
-        layer.weight_scale.data = layer.weight_scale.data.transpose(0, 1).unsqueeze(-1)
-        setattr(layer, HIFP4_TRANSFORMED_ATTR, True)
-
-
-def _single_hif4_weight(tensor_or_list: torch.Tensor | list[torch.Tensor], *, name: str) -> torch.Tensor:
+def _single_hif4_weight(
+    tensor_or_list: torch.Tensor | list[torch.Tensor] | tuple[torch.Tensor, ...], *, name: str
+) -> torch.Tensor:
     """Unwrap the single packed tensor the HiFloat4 grouped matmul consumes.
 
-    The MLP payload carries either the bare tensor or a single-element list
+    The MLP payload carries either the bare tensor or a single-element sequence
     (the expert-weight-list layout); the op rejects anything else.
     """
-    if isinstance(tensor_or_list, list):
+    if isinstance(tensor_or_list, (list, tuple)):
         if len(tensor_or_list) != 1:
-            raise ValueError(f"{name} must be a tensor or a single-element list, but got {len(tensor_or_list)}.")
+            raise ValueError(f"{name} must be a tensor or a single-element list/tuple, but got {len(tensor_or_list)}.")
         return tensor_or_list[0]
     return tensor_or_list
 
@@ -180,19 +87,17 @@ def _hif4_output_dtype(input_dtype: torch.dtype, quant: MoEQuantParams) -> torch
     return torch.bfloat16 if use_bf16 else torch.float16
 
 
-@register_scheme("W4A4_HIF4", "moe")
 @register_scheme("W4A4_HIFP4", "moe")
 class AscendW4A4HiF4DynamicFusedMoEMethod(AscendMoEScheme):
-    """FusedMoe method for Ascend W4A4_HIF4 (HiFloat4).
+    """FusedMoe method for Ascend W4A4 HIF4 (HiFloat4).
 
     HiFloat4 cannot use the fused npu_grouped_matmul_swiglu_quant_v2 (its
     dtype lists exclude hifloat4), so the MoE MLP runs as explicit steps —
     dynamic quant -> gmm1 -> swiglu_hi_f4_quant -> gmm2 — implemented by
     the gmm hooks below, which ``apply_moe_mlp`` drives.
 
-    Both scheme spellings are registered on purpose: modelslim quant
-    descriptions write "W4A4_HIFP4" while the framework-side convention is
-    "W4A4_HIF4".
+    Modelslim checkpoints spell this type ``W4A4_HIFP4``; scheme lookup uses
+    that raw quant-description string, so only this spelling is registered.
     """
 
     model_dtype = None
@@ -351,16 +256,15 @@ class AscendW4A4HiF4DynamicFusedMoEMethod(AscendMoEScheme):
         # one.
         # TODO(hif4): swiglu_mode=0 semantics (assumed silu) still need a
         # numeric comparison against the bf16 path.
+        swiglu_limit = mlp_compute_input.swiglu_limit or 0.0
         hidden_states, swiglu_out_scale = hif4_swiglu_quant(
             hidden_states,
             activate_dim=-1,
             activate_left=True,
             swiglu_mode=0,
-            clamp_limit=(
-                mlp_compute_input.swiglu_limit if mlp_compute_input.swiglu_limit > 0 else _HIF4_NO_CLAMP_LIMIT
-            ),
-            glu_alpha=1.702,
-            glu_bias=1.0,
+            clamp_limit=swiglu_limit if swiglu_limit > 0 else _HIF4_NO_CLAMP_LIMIT,
+            glu_alpha=mlp_compute_input.swiglu_alpha,
+            glu_bias=mlp_compute_input.swiglu_beta,
             axis=-1,
         )
         return hidden_states, swiglu_out_scale
@@ -373,7 +277,7 @@ class AscendW4A4HiF4DynamicFusedMoEMethod(AscendMoEScheme):
     ) -> torch.Tensor:
         """down projection (gmm2) over the requantized activations."""
         if act_out_scale is None:
-            raise ValueError("W4A4_HIF4 gmm2 requires the swiglu requant scale.")
+            raise ValueError("W4A4_HIFP4 gmm2 requires the swiglu requant scale.")
         weights = mlp_compute_input.weights
         w2 = _single_hif4_weight(weights.w2, name="w2")
         w2_scale = _single_hif4_weight(weights.w2_scale, name="w2_scale")

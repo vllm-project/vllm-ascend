@@ -88,8 +88,8 @@ def _get_inherited_quant_config(quant_config):
     quant_description = getattr(quant_config, "quant_description", None)
     if not isinstance(quant_description, dict) or "group_size" not in quant_description:
         return quant_config
-    # Modelslim spells the type W4A4_HIFP4 while the framework also registers
-    # W4A4_HIF4/W4A8_HIF4 aliases; accept both markers.
+    # Modelslim spells the HiF4 types with HIFP4 while the framework convention
+    # uses HIF4; accept both markers.
     model_quant_type = str(quant_description.get("model_quant_type", ""))
     if "HIF4" not in model_quant_type and "HIFP4" not in model_quant_type:
         return quant_config
