@@ -26,7 +26,10 @@ pytest.importorskip(
 from vllm.model_executor.model_loader import weight_utils
 from vllm.models.deepseek_v41.common import engram as upstream_engram
 
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.deepseek_v41.engram import embedding as embedding_mod
+from vllm_ascend.models.deepseek_v41.engram import layer as layer_mod
 from vllm_ascend.models.deepseek_v41.engram import npu
 from vllm_ascend.models.deepseek_v41.engram.common import engram_gate, load_engram_rotation_block
 from vllm_ascend.models.deepseek_v41.engram.hash_state import DEAD_ID, AscendNgramHashState
@@ -492,22 +495,55 @@ def test_loader_uses_identity_when_rotation_is_not_declared(tmp_path):
     torch.testing.assert_close(blocks, torch.eye(32))
 
 
-def test_gate_accepts_distinct_rotation_blocks():
-    first = torch.eye(32)
-    second = torch.flip(torch.eye(32), dims=(0,))
-    blocks = torch.stack((first, second))
-    hidden = torch.arange(2 * 3 * 64, dtype=torch.float32).reshape(2, 3, 64).bfloat16()
-    key = torch.linspace(-1.0, 1.0, 2 * 3 * 64).reshape(2, 3, 64).bfloat16()
-    value = torch.full((2, 64), 0.25, dtype=torch.bfloat16)
-    channel_weight = torch.linspace(0.5, 1.5, 3 * 64).reshape(3, 64)
+@pytest.mark.parametrize(
+    "hardware,dtype,per_block,channel_strided,expected_bf16",
+    [
+        ("A2", torch.bfloat16, False, False, True),
+        ("A3", torch.bfloat16, False, False, False),
+        ("A2", torch.float16, False, False, None),
+        ("A2", torch.bfloat16, False, True, None),
+        ("A2", torch.bfloat16, True, False, None),
+        ("A3", torch.bfloat16, True, False, None),
+    ],
+)
+def test_rotated_gate_dispatch(monkeypatch, hardware, dtype, per_block, channel_strided, expected_bf16):
+    class NpuTensor(torch.Tensor):
+        device = torch.device("npu")
+
+    profile = get_hardware_profile(AscendDeviceType[hardware])
+    monkeypatch.setattr(layer_mod, "get_current_hardware_profile", lambda: profile)
+    fused = Mock()
+    monkeypatch.setattr(layer_mod, "fused_engram_gate_a3", fused)
+
+    layer = object.__new__(layer_mod.AscendEngram)
+    torch.nn.Module.__init__(layer)
+    layer.wkv = torch.nn.Identity()
+    layer.hc_mult, layer.dim, layer.eps = 4, 64, 1e-6
+    gen = torch.Generator().manual_seed(17)
+    layer.q_weight = torch.randn(4, 64, generator=gen).bfloat16()
+    layer.k_weight = torch.randn(4, 64, generator=gen).bfloat16()
+    hidden = torch.randn(2, 4, 128 if channel_strided else 64, generator=gen).to(dtype)
+    if channel_strided:
+        hidden = hidden[..., ::2]
+    kv = torch.randn(2, 5 * 64, generator=gen).to(dtype)
     mask = torch.tensor([True, False])
+    blocks = torch.stack((torch.eye(32), torch.eye(32).roll(1, 0)))
+    rotation = blocks if per_block else blocks[1]
 
-    result = engram_gate(hidden, key, value, channel_weight, blocks, mask, 1e-6)
+    out = layer(hidden.as_subclass(NpuTensor), kv, mask, rotation)
+    if expected_bf16 is not None:
+        assert out is fused.return_value
+        assert fused.call_args.kwargs["bf16_rotation"] is expected_bf16
+        return
 
-    assert result.shape == hidden.shape
-    assert result.dtype == hidden.dtype
-    assert not torch.equal(result[0], hidden[0])
-    assert torch.equal(result[1], hidden[1])
+    fused.assert_not_called()
+    key, value = kv.split([4 * 64, 64], -1)
+    weight = layer.q_weight.float() * layer.k_weight.float()
+    dense = torch.block_diag(*blocks) if per_block else rotation
+    expected = engram_gate(hidden, key.view_as(hidden), value, weight, dense, mask, layer.eps)
+    torch.testing.assert_close(out.as_subclass(torch.Tensor), expected, rtol=0, atol=0)
+    assert not torch.equal(out[0], hidden[0])
+    assert torch.equal(out[1], hidden[1])
 
 
 def test_loader_applies_mxfp8_checkpoint_scales(tmp_path):

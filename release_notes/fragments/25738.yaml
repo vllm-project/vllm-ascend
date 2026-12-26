@@ -1,0 +1,10 @@
+pr: 25738
+entries:
+  - category: performance
+    text: >-
+      DeepSeek-V4.1-Flash on Ascend A2 now accelerates Engram gating for
+      checkpoints with a shared rotation block. On eight Ascend A2 cards with
+      W4A8, DP8/EP8 and concurrency 8, median time to first token decreased by
+      1.6% for 8K and 16K prompts in eager mode.
+    model: DeepSeek-V4.1-Flash
+    hardware: [A2]
