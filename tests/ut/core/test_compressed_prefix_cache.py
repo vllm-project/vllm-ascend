@@ -19,7 +19,7 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.request import Request
 
-from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec, is_kv_cache_spec_uniform
+from tests.ut.cache_fixtures import make_cache_group
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 
 pytestmark = pytest.mark.cpu_test
@@ -60,7 +60,7 @@ def _make_full_manager(
         enable_caching=True,
         hash_block_size=physical_block_size,
     )
-    layout = KVCacheGroupSpec(["layer"], spec)
+    layout = make_cache_group(["layer"], spec)
     manager = FullAttentionManager(
         layout,
         block_pool=block_pool,
@@ -83,12 +83,8 @@ def test_ascend_mla_spec_is_not_uniform_with_mamba() -> None:
         dtypes=(torch.float32,),
     )
 
-    assert not is_kv_cache_spec_uniform(
-        {
-            "mla": mla_spec,
-            "mamba": mamba_spec,
-        }
-    )
+    with pytest.raises(AssertionError):
+        AscendMLAAttentionSpec.merge([mla_spec, mamba_spec])
 
 
 @pytest.mark.parametrize("physical_block_size", [32, 64, 128])

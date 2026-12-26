@@ -16,7 +16,7 @@ import tests.kv_cache_utils as cache_storage
 from tests.kv_cache_utils import allocate_cache
 from tests.ut.kvpp_utils import cache_block_bytes, make_layer_cache_configs
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
-from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec
+from vllm_ascend.attention.kv_cache_interface import CircularBufferSpec
 from vllm_ascend.models.step5.cache_config import (
     get_step5_kv_cache_config_from_groups,
     get_step5_kv_cache_groups,

@@ -24,8 +24,7 @@ from vllm_ascend.attention.indexer import (
     QLIMetadataBuffers,
     QLIMetadataConfig,
 )
-from vllm_ascend.attention.kv_cache_compat import LegacyMLAAttentionSpec
-from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.device.device_op import A5DeviceAdaptor
 
@@ -935,7 +934,7 @@ def test_indexer_owner_reports_data_scale_and_replication(monkeypatch, c4, c8, r
     backend.enable_sparse_li_c4, backend.enable_sparse_li_c8 = c4, c8
     backend.c4_k_cache_dtype, backend.c4_k_scale_cache_dtype = torch.uint8, torch.float8_e8m0fnu
     backend.c8_k_cache_dtype, backend.c8_k_scale_cache_dtype = torch.int8, torch.float16
-    source = LegacyMLAAttentionSpec(
+    source = AscendMLAAttentionSpec(
         block_size=128,
         num_kv_heads=1,
         head_size=132,

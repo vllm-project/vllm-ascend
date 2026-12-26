@@ -13,9 +13,9 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheTensor, MambaSpec, 
 from vllm.v1.worker.utils import AttentionGroup
 
 from tests.kv_cache_utils import create_kv_cache_runtime_views, get_kv_cache_layer_configs
+from tests.ut.cache_fixtures import MambaLayout
 from tests.ut.kvpp_utils import cache_block_bytes, make_layer_cache_configs, project_cache_groups
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, AscendIndexerKPoolTailBackend
-from vllm_ascend.attention.kv_cache_compat import LegacyMambaSpec
 from vllm_ascend.attention.kv_cache_interface import AscendIndexerKPoolTailSpec, AscendMLAAttentionSpec
 from vllm_ascend.models.glm5next.cache_config import (
     _get_glm5_next_cache_layout,
@@ -38,7 +38,9 @@ def test_platform_builder_accounts_for_both_glm_page_classes(pool, speculative_b
     config = make_config()
     config.attention_config = SimpleNamespace(hisparse_config=None)
     specs = {
-        name: replace(spec, num_speculative_blocks=speculative_blocks) if isinstance(spec, MambaSpec) else spec
+        name: replace(spec, params=replace(spec.params, num_speculative_blocks=speculative_blocks))
+        if isinstance(spec, MambaSpec)
+        else spec
         for name, spec in make_specs(pool).items()
     }
     groups = get_glm5_next_kv_cache_groups(config, make_layer_cache_configs(specs))
@@ -133,7 +135,7 @@ def make_specs(pool: int = 16):
         ),
     }
     for layer_idx in range(3):
-        specs[f"model.layers.{layer_idx}.linear_attn"] = LegacyMambaSpec(
+        specs[f"model.layers.{layer_idx}.linear_attn"] = MambaLayout(
             block_size=512,
             shapes=((3, 16), (1, 16, 16)),
             dtypes=(torch.bfloat16, torch.float32),
@@ -607,7 +609,7 @@ def test_packed_c8_main_page_aligns_to_operator_token_stride_over_larger_kda_pag
         indexes_kv_by_block_stride=True,
     )
     # 294912 > 512 * 528 (270336), and (294912 // 4) % 528 != 0 without alignment.
-    specs["model.layers.0.linear_attn"] = LegacyMambaSpec(
+    specs["model.layers.0.linear_attn"] = MambaLayout(
         block_size=512,
         shapes=((8, 4096), (4, 128, 128)),
         dtypes=(torch.float8_e4m3fn, torch.float32),

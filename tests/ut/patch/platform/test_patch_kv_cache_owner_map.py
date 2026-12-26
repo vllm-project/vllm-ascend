@@ -71,16 +71,13 @@ class TestPatchKVCacheOwnerMap(unittest.TestCase):
                 head_size=1,
                 dtype="uint8",
             )
-            if hasattr(kvi, "KVCacheGroup"):
-                from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+            from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
-                group = kvi.KVCacheGroup(
-                    {name: spec for name in layer_names},
-                    FullAttentionManager.config(),
-                    spec.block_size,
-                )
-            else:
-                group = kvi.KVCacheGroupSpec(layer_names, spec)
+            group = kvi.KVCacheGroup(
+                {name: spec for name in layer_names},
+                FullAttentionManager.config(),
+                spec.block_size,
+            )
             return kvi.KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[group])
 
         configs = [make_config([]), make_config(["layer.0"])]

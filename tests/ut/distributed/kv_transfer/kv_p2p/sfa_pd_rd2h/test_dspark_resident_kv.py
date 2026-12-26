@@ -12,9 +12,9 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheTens
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 from tests.kv_cache_utils import bind_cache
+from tests.ut.cache_fixtures import make_cache_group
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention import sfa_v1
-from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import LayerwiseCachePlanner
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
@@ -417,7 +417,7 @@ def test_d_side_and_local_dspark_do_not_enable_p_prefill_generation(producer, co
 
 
 def _cache_config(specs, num_blocks=3):
-    groups = [KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec) for name, spec in specs.items()]
+    groups = [make_cache_group(layer_names=[name], kv_cache_spec=spec) for name, spec in specs.items()]
     return KVCacheConfig(num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=groups)
 
 
@@ -531,8 +531,8 @@ def test_layerwise_reuse_retains_independent_draft_descriptors():
     config = KVCacheConfig(
         num_blocks=3,
         kv_cache_groups=[
-            KVCacheGroupSpec(layer_names=target_names, kv_cache_spec=spec),
-            KVCacheGroupSpec(layer_names=draft_names, kv_cache_spec=draft_spec),
+            make_cache_group(layer_names=target_names, kv_cache_spec=spec),
+            make_cache_group(layer_names=draft_names, kv_cache_spec=draft_spec),
         ],
         kv_cache_tensors=[
             KVCacheTensor(

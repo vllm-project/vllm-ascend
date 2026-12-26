@@ -21,7 +21,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.request import Request
 
-from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec, LegacyMambaSpec
+from tests.ut.cache_fixtures import MambaLayout, make_cache_group
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     AscendHybridKVCacheCoordinator,
 )
@@ -302,7 +302,7 @@ def test_public_builder_mounts_kv_transfer_config_on_default_path(monkeypatch, k
         lambda self, vllm_config, groups, num_blocks: sentinel_config,
     )
     result = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(
-        vllm_config, [KVCacheGroupSpec(["fa-layer"], FA_SPEC, False)], 8
+        vllm_config, [make_cache_group(["fa-layer"], FA_SPEC, False)], 8
     )
     assert result is sentinel_config
     assert result.kv_transfer_config is kv_transfer_config
@@ -467,8 +467,8 @@ def test_hybrid_coordinator_rejects_partial_compressed_prefix_hit() -> None:
             num_blocks=16,
             kv_cache_tensors=[],
             kv_cache_groups=[
-                KVCacheGroupSpec(["compressed"], compressed_spec),
-                KVCacheGroupSpec(["full"], full_spec),
+                make_cache_group(["compressed"], compressed_spec),
+                make_cache_group(["full"], full_spec),
             ],
         ),
         max_model_len=logical_block_size,
@@ -519,7 +519,7 @@ def test_hybrid_coordinator_truncates_every_full_attention_group() -> None:
             num_blocks=32,
             kv_cache_tensors=[],
             kv_cache_groups=[
-                KVCacheGroupSpec(
+                make_cache_group(
                     ["full_a"],
                     AttentionSpec(
                         block_size=block_size,
@@ -528,7 +528,7 @@ def test_hybrid_coordinator_truncates_every_full_attention_group() -> None:
                         dtype=torch.float32,
                     ),
                 ),
-                KVCacheGroupSpec(
+                make_cache_group(
                     ["full_b"],
                     AttentionSpec(
                         block_size=2 * block_size,
@@ -537,13 +537,13 @@ def test_hybrid_coordinator_truncates_every_full_attention_group() -> None:
                         dtype=torch.float32,
                     ),
                 ),
-                KVCacheGroupSpec(
+                make_cache_group(
                     ["mamba"],
-                    LegacyMambaSpec(
+                    MambaLayout(
                         block_size=block_size,
                         shapes=((1,),),
                         dtypes=(torch.float32,),
-                        mamba_cache_mode="align",
+                        params=MambaManager.Params(enable_prefix_caching=True),
                     ),
                 ),
             ],

@@ -22,13 +22,10 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.attention.kv_cache_compat import (
-    CircularBufferSpec,
-    KVCacheBlockSpan,
-)
 from vllm_ascend.attention.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
+    CircularBufferSpec,
     declared_kwarg,
 )
 from vllm_ascend.device.hardware_profile import (
@@ -349,6 +346,8 @@ def _get_worker_layer_tuples(groups):
 
 class DeepseekV41KVCacheConfig(KVCacheConfig):
     def segments(self, layout):
+        from vllm.v1.kv_cache_interface import KVCacheBlockSpan
+
         # Each slot starts with its first component. Additional indexers live
         # inside that slot and SWA/state views can alias its start.
         segments = []

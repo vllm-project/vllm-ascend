@@ -15,7 +15,6 @@ from vllm.v1.worker import utils as worker_utils
 
 from tests import kv_cache_utils as cache_storage
 from tests.ut.kvpp_utils import cache_block_bytes
-from vllm_ascend.attention.kv_cache_compat import get_group_layer_layouts
 from vllm_ascend.attention.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
@@ -218,7 +217,7 @@ def test_minimax_dcp_physical_page_budget(tp, enabled, layout, monkeypatch):
     config.cache_config.get_resolved_kv_cache_layout = lambda: layout
     shards = tp if enabled else 1
     groups = _minimax_groups(config, tp)
-    layouts = {name: spec for group in groups for name, spec in get_group_layer_layouts(group).items()}
+    layouts = {name: spec for group in groups for name, spec in group.kv_cache_specs.items()}
     by_name = {name: group for group in groups for name in group.layer_names}
     page_bytes = 128 * 128 * torch.bfloat16.itemsize
     if not hybrid:

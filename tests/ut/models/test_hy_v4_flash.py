@@ -35,7 +35,7 @@ from vllm.v1.kv_cache_interface import KVCacheGroup
 from vllm.v1.request import Request
 
 from tests.kv_cache_utils import allocate_cache
-from vllm_ascend.attention.kv_cache_compat import SlidingWindowMLASpec
+from vllm_ascend.attention.kv_cache_interface import AscendSlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler import MooncakePullConnectorScheduler
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
@@ -984,7 +984,7 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
         layers[f"layer.{index}"] = layer
         configs[f"layer.{index}"] = layer.get_kv_cache_config(runtime)
     assert all(isinstance(config.spec, MLAAttentionSpec) and config.spec.dtype == dtype for config in configs.values())
-    assert all(not isinstance(config.spec, SlidingWindowMLASpec) for config in configs.values())
+    assert all(not isinstance(config.spec, AscendSlidingWindowMLASpec) for config in configs.values())
     full = configs["layer.0"].spec
     groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, configs, resolve_dcp_interleave=False)
     assert len(resolved) == 1 and len(groups) == 7

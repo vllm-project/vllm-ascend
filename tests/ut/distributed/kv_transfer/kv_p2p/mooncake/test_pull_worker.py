@@ -21,7 +21,7 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, MambaManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 
-from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
+from tests.ut.cache_fixtures import make_cache_group
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker, pull_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
@@ -981,7 +981,7 @@ def test_compute_sliding_window_tail_preserves_logical_positions(
 @pytest.mark.parametrize("spec", [make_circular_spec(), make_kpool_tail_spec()])
 def test_compute_circular_blocks_transfers_the_single_complete_page(spec: KVCacheSpec) -> None:
     thread = make_thread(num_speculative_tokens=3)
-    thread.kv_cache_config.kv_cache_groups = [KVCacheGroupSpec(["layer.0"], spec)]
+    thread.kv_cache_config.kv_cache_groups = [make_cache_group(["layer.0"], spec)]
 
     result = thread._compute_group_block_ids(
         "request",
@@ -2039,7 +2039,7 @@ def test_circular_address_generation_transfers_whole_page_with_independent_strid
         block_strides=[[256]],
         block_lens=[[128]],
     )
-    thread.kv_cache_config.kv_cache_groups = [KVCacheGroupSpec(["layer.0"], thread.kv_cache_specs[0])]
+    thread.kv_cache_config.kv_cache_groups = [make_cache_group(["layer.0"], thread.kv_cache_specs[0])]
     remote = make_pp_metadata(
         block_strides=[[512]],
         block_lens=[[128]],
@@ -2075,7 +2075,7 @@ def test_circular_transfer_rejects_equal_size_different_layout(local_shape, remo
         block_strides=[[9216]],
         block_lens=[[9216]],
     )
-    thread.kv_cache_config.kv_cache_groups = [KVCacheGroupSpec(["layer.0"], thread.kv_cache_specs[0])]
+    thread.kv_cache_config.kv_cache_groups = [make_cache_group(["layer.0"], thread.kv_cache_specs[0])]
     remote = make_pp_metadata(
         block_shapes=[[remote_shape]],
         block_strides=[[9216]],
@@ -2562,7 +2562,7 @@ def test_layer_remote_tp_rank_groups_apply_spec_specific_dcp_rules() -> None:
 
     circular_thread = make_thread(tp_size=4, tp_rank=2, pcp_size=2, dcp_size=4)
     for circular_spec in (make_circular_spec(), make_kpool_tail_spec()):
-        circular_thread.kv_cache_config.kv_cache_groups = [KVCacheGroupSpec(["layer.0"], circular_spec)]
+        circular_thread.kv_cache_config.kv_cache_groups = [make_cache_group(["layer.0"], circular_spec)]
         assert circular_thread._get_layer_remote_tp_rank_groups(
             0,
             0,

@@ -20,13 +20,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.v1.core import kv_cache_planning
-from vllm.v1.kv_cache_interface import KVCacheGroup
+from vllm.v1.kv_cache_interface import KVCacheGroup, MLAAttentionSpec
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
-from vllm_ascend.attention.kv_cache_compat import (
-    LegacyMLAAttentionSpec,
-    SlidingWindowMLASpec,
-)
+from vllm_ascend.attention.kv_cache_interface import AscendSlidingWindowMLASpec
 from vllm_ascend.models.deepseek_v4.cache_config import (
     deepseek_v4_cache_config,
     get_deepseek_v4_groups,
@@ -42,8 +39,8 @@ _DTYPE = torch.float16
 _ITEMSIZE = 2
 
 
-def _mla_spec(*, block_size: int, head_size: int, tokens_per_state: int = 1) -> LegacyMLAAttentionSpec:
-    return LegacyMLAAttentionSpec(
+def _mla_spec(*, block_size: int, head_size: int, tokens_per_state: int = 1) -> MLAAttentionSpec:
+    return MLAAttentionSpec(
         block_size=block_size,
         num_kv_heads=1,
         head_size=head_size,
@@ -53,8 +50,8 @@ def _mla_spec(*, block_size: int, head_size: int, tokens_per_state: int = 1) -> 
     )
 
 
-def _swa_spec(*, block_size: int, head_size: int, sliding_window: int) -> SlidingWindowMLASpec:
-    return SlidingWindowMLASpec(
+def _swa_spec(*, block_size: int, head_size: int, sliding_window: int) -> AscendSlidingWindowMLASpec:
+    return AscendSlidingWindowMLASpec(
         block_size=block_size,
         num_kv_heads=1,
         head_size=head_size,
@@ -412,7 +409,7 @@ def test_kimi_k3_like_groups_are_not_classified_as_deepseek_v4():
     """Kimi-K3's mixed-group cache never sets model_version="deepseek_v4";
     this module must not claim it, since Kimi-K3 plans its own geometry in
     ``vllm_ascend.models.kimi_k3``."""
-    spec = LegacyMLAAttentionSpec(
+    spec = MLAAttentionSpec(
         block_size=384,
         num_kv_heads=1,
         head_size=8,

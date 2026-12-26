@@ -9,7 +9,7 @@ import torch
 from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
 from vllm.v1.kv_cache_interface import AttentionSpec
 
-from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
+from tests.ut.cache_fixtures import make_cache_group
 from vllm_ascend.attention.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
@@ -46,8 +46,7 @@ def test_mla_indexer_groups_publish_tp_replicas(tp_size, main_layers, indexer_la
         **{f"main.{i}": main for i in range(main_layers)},
         **{f"indexer.{i}": indexer for i in range(indexer_layers)},
     }
-    wrapper = UniformTypeKVCacheSpecs(block_size=16, kv_cache_specs=specs)
-    groups = [KVCacheGroupSpec(list(specs), wrapper)]
+    groups = [make_cache_group(list(specs), specs)]
 
     assert kv_cache_groups_tp_replicas(groups, tp_size) == tp_size
     assert kv_cache_groups_tp_replicas(groups, tp_size, dcp_size=2) == 1
@@ -59,7 +58,7 @@ def test_mla_indexer_groups_publish_tp_replicas(tp_size, main_layers, indexer_la
         dtype=torch.bfloat16,
         max_tp_shards=tp_size,
     )
-    groups.append(KVCacheGroupSpec(["sharded"], sharded))
+    groups.append(make_cache_group(["sharded"], sharded))
     assert kv_cache_groups_tp_replicas(groups, tp_size) == 1
 
 
@@ -70,5 +69,5 @@ def test_mla_replication_metadata_survives_merge(spec_type):
     assert merged.max_tp_shards == 1
     unknown = replace(spec, max_tp_shards=None)
     assert spec_type.merge([unknown, unknown]).max_tp_shards is None
-    groups = [KVCacheGroupSpec(["unknown"], unknown)]
+    groups = [make_cache_group(["unknown"], unknown)]
     assert kv_cache_groups_tp_replicas(groups, 4) == 1

@@ -11,7 +11,7 @@ import torch
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.request import RequestStatus
 
-from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
+from tests.ut.cache_fixtures import first_layout, make_cache_group
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
@@ -84,8 +84,8 @@ def make_manager(*, rank=0, size=2, blocks=4, k_dim=4):
             for name, spec in [(INDEXER, indexer_spec), (MAIN, main_spec)]
         ],
         kv_cache_groups=[
-            KVCacheGroupSpec(layer_names=[INDEXER], kv_cache_spec=indexer_spec),
-            KVCacheGroupSpec(layer_names=[MAIN], kv_cache_spec=main_spec),
+            make_cache_group(layer_names=[INDEXER], kv_cache_spec=indexer_spec),
+            make_cache_group(layer_names=[MAIN], kv_cache_spec=main_spec),
         ],
     )
     manager: SimpleNamespace = SimpleNamespace(
@@ -230,7 +230,7 @@ def test_main_blocks_are_partitioned_once_while_indexer_stays_replicated(tp_size
             tp_rank=rank,
             tp_size=tp_size,
             layer_names=names,
-            kv_cache_specs=[group.kv_cache_spec for group in manager.kv_cache_config.kv_cache_groups],
+            kv_cache_specs=[first_layout(group) for group in manager.kv_cache_config.kv_cache_groups],
             kv_caches_base_addr=[[tensor.data_ptr() for tensor in pair] for pair in pairs],
             block_strides=block_lens,
             block_lens=block_lens,
@@ -531,7 +531,7 @@ def test_real_bucket_direct_hbm_and_host_landing_share_completion(tokens, pipeli
     thread._transfer_targets = [host.registry.create_transfer_targets([list(host.transfer_caches[MAIN])])[0]]
     thread.kv_cache_config = manager.kv_cache_config
     thread.group_indices = [1]
-    thread.kv_cache_specs = [manager.kv_cache_config.kv_cache_groups[1].kv_cache_spec]
+    thread.kv_cache_specs = [first_layout(manager.kv_cache_config.kv_cache_groups[1])]
     thread.layer_names = [MAIN]
     thread.kv_caches_base_addr = [[t.data_ptr() for t in host.transfer_caches[MAIN]]]
     thread.block_strides = thread.block_lens = [[1024, 512]]

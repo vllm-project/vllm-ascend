@@ -41,6 +41,7 @@ from tests.kv_cache_utils import (
     get_kv_cache_layer_configs,
     get_kv_cache_spec,
 )
+from tests.ut.cache_fixtures import make_cache_group
 from tests.ut.worker.mxfp_utils import make_mxfp_layer
 from vllm_ascend.attention import attention_v1, dsa_attn_kv_plan, dsa_v1
 from vllm_ascend.attention import utils as attention_utils
@@ -72,12 +73,12 @@ from vllm_ascend.attention.dsa_v1 import (
     AscendDSASWABackend,
 )
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
-from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec, KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.attention.kv_cache_interface import (
     AscendGQASpec,
     AscendMiniMaxM3Int8CacheSpec,
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
+    CircularBufferSpec,
     KVCacheViewMixin,
     SFACacheBackendMixin,
     create_cache_component_views,
@@ -339,7 +340,7 @@ def test_hybrid_allocator_keeps_shared_backing_with_pa_configured(monkeypatch, p
             for name, spec in ((attn_name, attn_spec), (mamba_name, mamba_spec))
         ],
         kv_cache_groups=[
-            KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)
+            make_cache_group(layer_names=[name], kv_cache_spec=spec)
             for name, spec in ((attn_name, attn_spec), (mamba_name, mamba_spec))
         ],
     )
@@ -379,7 +380,7 @@ def test_hybrid_attention_layout_preserves_padding(monkeypatch):
     config = KVCacheConfig(
         num_blocks=3,
         kv_cache_tensors=[_make_kv_cache_tensor(3 * spec.page_size_bytes, [name], spec.page_size_bytes)],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)],
+        kv_cache_groups=[make_cache_group(layer_names=[name], kv_cache_spec=spec)],
     )
     group = SimpleNamespace(
         kernel_block_size=None,
@@ -425,7 +426,7 @@ def test_padded_full_attention_allocation_preserves_backend_behavior(monkeypatch
                 offset=0,
             )
         ],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)],
+        kv_cache_groups=[make_cache_group(layer_names=[name], kv_cache_spec=spec)],
     )
     vllm_config = SimpleNamespace(
         additional_config={},
@@ -485,7 +486,7 @@ def test_runner_pages_and_layer_views_share_block_copies(monkeypatch, padding, p
     )
     if padding:
         spec = replace(spec, page_size_padded=spec.page_size_bytes + padding)
-    group = KVCacheGroupSpec(["target"], spec)
+    group = make_cache_group(["target"], spec)
     config = KVCacheConfig(num_blocks=3, kv_cache_tensors=[], kv_cache_groups=[group])
     runtime = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=None),
@@ -877,22 +878,16 @@ def test_main_dsv4_materializes_real_planner_geometry_once(monkeypatch):
         model_version="deepseek_v4",
         tokens_per_state=1,
     )
-    full_group_spec = UniformTypeKVCacheSpecs.from_specs(
-        {
-            small_name: small_spec,
-            large_name: large_spec,
-            mtp_name: large_spec,
-        }
-    )
-    alias_group_spec = UniformTypeKVCacheSpecs.from_specs({aliased_large_name: large_spec})
+    full_group_spec = {small_name: small_spec, large_name: large_spec, mtp_name: large_spec}
+    alias_group_spec = {aliased_large_name: large_spec}
     assert full_group_spec is not None
     assert alias_group_spec is not None
     groups = [
-        KVCacheGroupSpec(
+        make_cache_group(
             layer_names=[small_name, large_name, mtp_name],
             kv_cache_spec=full_group_spec,
         ),
-        KVCacheGroupSpec(
+        make_cache_group(
             layer_names=[aliased_large_name],
             kv_cache_spec=alias_group_spec,
         ),
@@ -1511,7 +1506,7 @@ def test_mrv2_initializes_dsv4_cache_only_layer(
             ),
         ],
         kv_cache_groups=[
-            KVCacheGroupSpec(
+            make_cache_group(
                 layer_names=[layer_name],
                 kv_cache_spec=spec,
             )
@@ -1602,7 +1597,7 @@ def _make_dsa_metadata_groups(builder_cls=_RecordingDSAMetadataBuilder):
         num_blocks=1,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
+            make_cache_group(
                 layer_names=[layer_name],
                 kv_cache_spec=spec,
             )
@@ -1870,7 +1865,9 @@ def test_tq_batched_slots_use_builder_config_without_global_context(monkeypatch,
     _, specs, calls, attn_groups, kv_cache_config = _make_dsa_metadata_groups()
     config = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="turboquant_4bit_nc"))
     for group, attn_group in zip(kv_cache_config.kv_cache_groups, attn_groups):
-        group.kv_cache_spec = replace(group.kv_cache_spec, cache_dtype_str="turboquant_4bit_nc")
+        group.kv_cache_specs = {
+            name: replace(spec, cache_dtype_str="turboquant_4bit_nc") for name, spec in group.kv_cache_specs.items()
+        }
         attn_group[0].get_metadata_builder(0).vllm_config = config
     plan = dsa_attn_kv_plan.get_dsa_attn_kv_plan(config, compress_ratio=4)
     get_plan = MagicMock(return_value=plan)
@@ -1963,7 +1960,7 @@ def test_prepare_kernel_block_sizes_uses_logical_size_for_dsv4():
         num_blocks=1,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
+            make_cache_group(
                 layer_names=["model.layers.0.self_attn"],
                 kv_cache_spec=spec,
             )
@@ -2001,7 +1998,7 @@ def test_prepare_kernel_block_sizes_splits_alias_layouts():
                     block_stride=block_stride,
                 )
             ],
-            kv_cache_groups=[KVCacheGroupSpec(layer_names=layer_names, kv_cache_spec=spec)],
+            kv_cache_groups=[make_cache_group(layer_names=layer_names, kv_cache_spec=spec)],
         )
         if with_alias:
             kv_cache_config.kv_cache_tensors.append(
@@ -2235,7 +2232,7 @@ def test_mrv2_allocates_and_reshapes_hidden_state_cache(monkeypatch):
         num_blocks=num_blocks,
         kv_cache_tensors=[_make_kv_cache_tensor(tensor_size, [layer_name], page_bytes)],
         kv_cache_groups=[
-            KVCacheGroupSpec(
+            make_cache_group(
                 layer_names=[layer_name],
                 kv_cache_spec=spec,
             )
@@ -2649,7 +2646,7 @@ def test_sfa_indexer_allocates_and_reshapes_scale_views(
                 spec.page_size_bytes,
             )
         ],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=[layer_name], kv_cache_spec=spec)],
+        kv_cache_groups=[make_cache_group(layer_names=[layer_name], kv_cache_spec=spec)],
     )
     vllm_config = SimpleNamespace(
         additional_config={},
@@ -2735,7 +2732,7 @@ def test_indexer_scale_alignment_preserves_logical_page_size(monkeypatch):
     config = KVCacheConfig(
         num_blocks=1,
         kv_cache_tensors=[_make_kv_cache_tensor(spec.page_size_bytes, ["indexer"], spec.page_size_bytes)],
-        kv_cache_groups=[KVCacheGroupSpec(["indexer"], spec)],
+        kv_cache_groups=[make_cache_group(["indexer"], spec)],
     )
     runtime = SimpleNamespace(kv_transfer_config=None, model_config=SimpleNamespace(hf_config=SimpleNamespace()))
     monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
@@ -2772,7 +2769,7 @@ def test_sfa_indexer_li_c4_allocates_and_reshapes_scale_views(monkeypatch):
                 spec.page_size_bytes,
             )
         ],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=[layer_name], kv_cache_spec=spec)],
+        kv_cache_groups=[make_cache_group(layer_names=[layer_name], kv_cache_spec=spec)],
     )
     vllm_config = SimpleNamespace(
         additional_config={},
@@ -2954,7 +2951,9 @@ def test_tq_groups_without_a_dsa_builder_skip_the_formatted_mapping(for_capture,
     # mapping, so nothing on the SFA path loses one.
     layer_names, specs, _, _, kv_cache_config = _make_dsa_metadata_groups()
     for group in kv_cache_config.kv_cache_groups:
-        group.kv_cache_spec = replace(group.kv_cache_spec, cache_dtype_str="turboquant_4bit_nc")
+        group.kv_cache_specs = {
+            name: replace(spec, cache_dtype_str="turboquant_4bit_nc") for name, spec in group.kv_cache_specs.items()
+        }
     builders = [MagicMock(tq_group_block_sizes=None) for _ in layer_names]
     attn_groups = [
         [
@@ -3424,7 +3423,7 @@ def test_core_pages_back_c8_mxfp_views(monkeypatch, head_size_v):
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[_make_kv_cache_tensor(raw.numel(), [layer_name], spec.page_size_bytes)],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=[layer_name], kv_cache_spec=spec)],
+        kv_cache_groups=[make_cache_group(layer_names=[layer_name], kv_cache_spec=spec)],
     )
     monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: _c8_mxfp_vllm_config())
 
@@ -3501,7 +3500,7 @@ def test_hybrid_mla_manager_pages_do_not_alias_other_mamba_blocks(
             for name in (mla_name, mamba_name)
         ],
         kv_cache_groups=[
-            KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)
+            make_cache_group(layer_names=[name], kv_cache_spec=spec)
             for name, spec in ((mla_name, mla_spec), (mamba_name, mamba_spec))
         ],
     )
@@ -3755,17 +3754,11 @@ def _step5_tensors_and_groups():
     """Place both main layers and the summary in one pool, overlaid by the ring."""
     pool_size = (2 * STEP5_MAIN_PAGE + STEP5_SUMMARY_PAGE) * STEP5_NUM_BLOCKS
     groups = [
-        KVCacheGroupSpec(
+        make_cache_group(
             [STEP5_L0, STEP5_L2, STEP5_SUMMARY],
-            UniformTypeKVCacheSpecs.from_specs(
-                {
-                    STEP5_L0: _step5_main_spec(),
-                    STEP5_L2: _step5_main_spec(),
-                    STEP5_SUMMARY: _step5_summary_spec(),
-                }
-            ),
+            {STEP5_L0: _step5_main_spec(), STEP5_L2: _step5_main_spec(), STEP5_SUMMARY: _step5_summary_spec()},
         ),
-        KVCacheGroupSpec([STEP5_RING], _step5_ring_spec()),
+        make_cache_group([STEP5_RING], _step5_ring_spec()),
     ]
     tensors = [
         KVCacheTensor(
@@ -3886,7 +3879,7 @@ def test_sfa_reshape_uses_each_layer_storage_format(monkeypatch, target_dtype, l
     cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[_make_kv_cache_tensor(raw.numel(), [layer_name], spec.page_size_bytes)],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=[layer_name], kv_cache_spec=spec)],
+        kv_cache_groups=[make_cache_group(layer_names=[layer_name], kv_cache_spec=spec)],
     )
     group = AttentionGroup(
         backend=AscendSFABackend,
@@ -3931,7 +3924,7 @@ def test_mla_cache_view_matches_group_kernel_pages(monkeypatch, manager_block_si
     config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[_make_kv_cache_tensor(num_blocks * spec.page_size_bytes, [name], spec.page_size_bytes)],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)],
+        kv_cache_groups=[make_cache_group(layer_names=[name], kv_cache_spec=spec)],
     )
     group = AttentionGroup(AscendMLABackend, [name], spec, 0)
     vllm_config = _c8_mxfp_vllm_config("auto")
@@ -3984,7 +3977,7 @@ def test_main_allocator_preserves_each_backend_kernel_size(monkeypatch):
                 offset=0,
             )
         ],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=names, kv_cache_spec=spec)],
+        kv_cache_groups=[make_cache_group(layer_names=names, kv_cache_spec=spec)],
     )
     vllm_config = _c8_mxfp_vllm_config("auto")
     monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: vllm_config)
@@ -4231,7 +4224,7 @@ def _build_runtime_view_fixture(layer_specs, *, num_blocks: int = 2):
     config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec) for name, spec, _ in layer_specs],
+        kv_cache_groups=[make_cache_group(layer_names=[name], kv_cache_spec=spec) for name, spec, _ in layer_specs],
     )
     backing = torch.zeros(total_bytes, dtype=torch.int8)
     return config, backing, groups, offsets
@@ -4250,7 +4243,7 @@ def _assert_runtime_views_isolated(backing: torch.Tensor, views) -> None:
 def test_packed_spec_binds_without_a_backend_layout_or_model_name(monkeypatch):
     spec = AscendMiniMaxM3Int8CacheSpec(block_size=256, num_kv_heads=2, head_size=64, dtype=torch.int8)
     config, _, groups, _ = _build_runtime_view_fixture([("packed", spec, KVCacheViewMixin)])
-    config.kv_cache_groups[0].layer_names.append("reader")
+    config.kv_cache_groups[0].kv_cache_specs["reader"] = next(iter(config.kv_cache_groups[0].kv_cache_specs.values()))
     groups[0].layer_names.append("reader")
     runtime = SimpleNamespace(model_config=SimpleNamespace(), kv_transfer_config=None)
     monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)

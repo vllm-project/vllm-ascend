@@ -9,11 +9,11 @@ import pytest
 import torch
 from vllm.config import KVTransferConfig
 from vllm.v1 import kv_cache_interface as kvi
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import MambaSpec
 
+from tests.ut.cache_fixtures import MambaLayout
 from tests.ut.kvpp_utils import cache_block_bytes, make_layer_cache_configs, project_cache_groups
-from vllm_ascend.attention.kv_cache_compat import LegacyMambaSpec
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.models import kv_cache_config_builder
 from vllm_ascend.models.kimi_k3.paired_sfa_cache import (
@@ -46,12 +46,12 @@ def make_specs():
                 cache_sparse_li_c8=True,
             )
         else:
-            specs[name + ".linear_attn"] = LegacyMambaSpec(
+            specs[name + ".linear_attn"] = MambaLayout(
                 block_size=1536,
                 shapes=((3, 4608), (12, 128, 128)),
                 dtypes=(torch.bfloat16, torch.float32),
-                mamba_cache_mode="align",
                 page_size_padded=1536 * 656,
+                params=MambaManager.Params(enable_prefix_caching=True),
             )
     return specs
 
@@ -74,7 +74,7 @@ def make_config():
 
 def test_token_blocks_unchanged_and_components_share_ids():
     specs, config = make_specs(), make_config()
-    groups = paired_sfa_cache_groups(config, specs)
+    groups = paired_sfa_cache_groups(config, make_layer_cache_configs(specs))
     assert len(groups) == 4
     assert [len(g.layer_names) for g in groups] == [48, 23, 23, 23]
     assert all(all(isinstance(s, MambaSpec) for s in g.kv_cache_specs.values()) for g in groups[1:])
@@ -109,7 +109,7 @@ def test_token_blocks_unchanged_and_components_share_ids():
 def test_paired_config_propagates_prefix_cache_retention_interval(interval):
     config = make_config()
     config.cache_config.prefix_cache_retention_interval = interval
-    groups = paired_sfa_cache_groups(config, make_specs())
+    groups = paired_sfa_cache_groups(config, make_layer_cache_configs(make_specs()))
     plan = paired_sfa_cache_config(config, groups, num_blocks=604)
     assert plan.prefix_cache_retention_interval == interval
 
@@ -170,7 +170,7 @@ def test_dspark_preserves_target_recurrent_budget_and_order():
     config.model_config.max_model_len = 8192
     config.parallel_config = SimpleNamespace(decode_context_parallel_size=1)
     target = make_specs()
-    target_groups = paired_sfa_cache_groups(config, target)
+    target_groups = paired_sfa_cache_groups(config, make_layer_cache_configs(target))
     # Enough draft layers to change recurrent grouping if they were counted
     # as target overlay slots. Supply drafts first and targets in reverse order.
     draft = {
@@ -185,7 +185,7 @@ def test_dspark_preserves_target_recurrent_budget_and_order():
         for layer in reversed(range(93, 108))
     }
     specs = {**draft, **dict(reversed(target.items()))}
-    groups = paired_sfa_cache_groups(config, specs)
+    groups = paired_sfa_cache_groups(config, make_layer_cache_configs(specs))
     draft_names = [f"model.layers.{layer}.attn" for layer in range(93, 108)]
     assert [len(g.layer_names) for g in groups] == [63, 23, 23, 23]
     assert groups[0].layer_names == target_groups[0].layer_names + draft_names
@@ -207,7 +207,7 @@ def test_dense_draft_retains_sharding_coverage_and_separate_storage(dcp_size, dc
     config.model_config.max_model_len = 32768
     config.parallel_config = SimpleNamespace(decode_context_parallel_size=dcp_size)
     specs = make_specs()
-    target_groups = paired_sfa_cache_groups(config, specs)
+    target_groups = paired_sfa_cache_groups(config, make_layer_cache_configs(specs))
     name = "model.layers.93.attn"
     draft = kvi.AttentionSpec(
         block_size=1536,
@@ -218,7 +218,7 @@ def test_dense_draft_retains_sharding_coverage_and_separate_storage(dcp_size, dc
     )
     inputs = {**specs, name: draft}
     layers = make_layer_cache_configs(inputs, draft_names=[name])
-    groups = paired_sfa_cache_groups(config, inputs, layer_configs=layers)
+    groups = paired_sfa_cache_groups(config, layers)
     draft_group = next(group for group in groups if name in group.layer_names)
     assert draft_group.dcp_sharded == dcp_sharded
     assert layers[name].is_draft
@@ -237,7 +237,7 @@ def test_dense_draft_retains_sharding_coverage_and_separate_storage(dcp_size, dc
 def test_target_only_without_recurrent_layers_keeps_one_full_history_group():
     config = make_config()
     specs = {name: spec for name, spec in make_specs().items() if not isinstance(spec, MambaSpec)}
-    groups = paired_sfa_cache_groups(make_config(), specs)
+    groups = paired_sfa_cache_groups(make_config(), make_layer_cache_configs(specs))
     assert [len(g.layer_names) for g in groups] == [48]
     assert groups[0].kv_cache_specs == {
         name: replace(spec, contiguous_cache_components=False) for name, spec in specs.items()
@@ -250,7 +250,7 @@ def test_mismatched_component_blocks_rejected():
     name = next(n for n in specs if n.endswith(".k_cache"))
     specs[name] = replace(specs[name], block_size=3072)
     with pytest.raises(ValueError, match="same local token block"):
-        paired_sfa_cache_groups(make_config(), specs)
+        paired_sfa_cache_groups(make_config(), make_layer_cache_configs(specs))
 
 
 @pytest.mark.parametrize("model_type", ["kimi_k31", "kimi_k3", "deepseek_v32", "glm_moe_dsa"])
@@ -272,7 +272,7 @@ def test_paired_planner_selection_uses_outer_model_type(monkeypatch, model_type)
     selected, other = (paired, upstream) if model_type == "kimi_k31" else (upstream, paired)
     if model_type == "kimi_k31":
         assert actual == selected.return_value
-        selected.assert_called_once_with(config, specs, layer_configs=inputs)
+        selected.assert_called_once_with(config, inputs)
     else:
         assert actual is selected.return_value
         selected.assert_called_once_with(config, inputs)
@@ -283,8 +283,8 @@ def test_grouping_preserves_platform_aligned_specs():
     config = make_config()
     specs = make_specs()
     original = specs.copy()
-    first = paired_sfa_cache_groups(config, specs)
-    second = paired_sfa_cache_groups(config, specs)
+    first = paired_sfa_cache_groups(config, make_layer_cache_configs(specs))
+    second = paired_sfa_cache_groups(config, make_layer_cache_configs(specs))
     assert specs == original
     assert cache_block_bytes(config, first) == cache_block_bytes(config, second) == 29048832
 
@@ -298,7 +298,7 @@ def test_generic_planner_reproduces_paired_sfa_pool_accounting():
     config.cache_config.block_size = specs["model.layers.3.attn"].block_size
     config.parallel_config = SimpleNamespace(decode_context_parallel_size=1)
     config.attention_config = SimpleNamespace(hisparse_config=None)
-    groups = paired_sfa_cache_groups(config, specs)
+    groups = paired_sfa_cache_groups(config, make_layer_cache_configs(specs))
 
     # Admission must derive from the same per-group page counts and the same
     # paired-SFA pool divisor the tensors are materialized with.
@@ -313,7 +313,7 @@ def test_grouping_rejects_obsolete_state_padding():
         n: replace(s, page_size_padded=66502656) if isinstance(s, MambaSpec) else s for n, s in make_specs().items()
     }
     with pytest.raises(ValueError, match="recurrent pages must match"):
-        paired_sfa_cache_groups(make_config(), specs)
+        paired_sfa_cache_groups(make_config(), make_layer_cache_configs(specs))
 
 
 def test_a3_int8_fp16_pages_preserve_tp16_recurrent_ownership():
@@ -325,7 +325,7 @@ def test_a3_int8_fp16_pages_preserve_tp16_recurrent_ownership():
             spec = replace(spec, scale_dtype=torch.float16)
         specs[name] = replace(spec, block_size=768)
     config = make_config()
-    groups = paired_sfa_cache_groups(config, specs)
+    groups = paired_sfa_cache_groups(config, make_layer_cache_configs(specs))
     # 24 packed-MLA pages (768*656 bytes) plus 24 INT8/FP16 indexer
     # pages (768*(128+2) bytes); recurrent checkpoints alias main slots.
     assert {spec.page_size_bytes for spec in specs.values()} == {503808, 99840}
@@ -346,7 +346,7 @@ def test_dspark_c8_draft_uses_dense_fp8_regions_without_changing_target_groups(l
     config = make_config()
     config.model_config.max_model_len = 8192
     config.parallel_config = SimpleNamespace(decode_context_parallel_size=1)
-    target_groups = paired_sfa_cache_groups(config, make_specs())
+    target_groups = paired_sfa_cache_groups(config, make_layer_cache_configs(make_specs()))
     draft = {
         f"model.layers.{layer}.attn": AscendMLAAttentionSpec(
             block_size=1536,
@@ -469,7 +469,7 @@ def _window_groups(config, target, drafts, *, policy=None):
     manager = SlidingWindowManager.config(sliding_window=2048, extra_retained_tokens=3)
     for name, spec in drafts.items():
         layers[name] = kvi.KVCacheLayerConfig((policy or {}).get(name, manager), spec, is_draft=True)
-    return paired_sfa_cache_groups(config, target | drafts, layer_configs=layers), layers
+    return paired_sfa_cache_groups(config, layers), layers
 
 
 @pytest.mark.parametrize(
@@ -489,7 +489,7 @@ def test_window_page_sizing_preserves_ownership_and_policy(target_block, overrid
     before = replace(original)
     name = "model.layers.93.attn"
     groups, layers = _window_groups(config, target, {name: original})
-    assert groups[:-1] == paired_sfa_cache_groups(config, target)
+    assert groups[:-1] == paired_sfa_cache_groups(config, make_layer_cache_configs(target))
     assert groups[-1].layer_names == [name]
     assert groups[-1].kv_cache_specs[name] == replace(original, page_size_padded=None)
     assert groups[-1].manager_config == layers[name].manager_config
@@ -518,7 +518,7 @@ def test_window_transfer_peers_keep_local_manager_blocks(expected_blocks):
 def test_window_layers_use_dense_regions_in_one_shared_pool(block, expected_blocks):
     config, target, original = _window_case(dcp=8, block_size=block)
     draft = {f"model.layers.{layer}.attn": original for layer in range(93, 98)}
-    target_groups = paired_sfa_cache_groups(config, target)
+    target_groups = paired_sfa_cache_groups(config, make_layer_cache_configs(target))
     groups, _ = _window_groups(config, target, draft)
     assert groups[:-1] == target_groups
     assert groups[-1].layer_names == list(draft)
@@ -566,7 +566,9 @@ def test_mooncake_gqa_pool_capacity_for_128k_requests(
     # Prefix caching is off in this deployment: recurrent groups retain one
     # live state, while their manager alignment follows the service's 140K cap.
     target = {
-        name: replace(spec, block_size=143360, mamba_cache_mode="none") if isinstance(spec, MambaSpec) else spec
+        name: replace(spec, block_size=143360, params=replace(spec.params, enable_prefix_caching=False))
+        if isinstance(spec, MambaSpec)
+        else spec
         for name, spec in target.items()
     }
     config.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2")
@@ -631,7 +633,7 @@ def test_window_and_full_history_drafts_follow_their_own_ownership(dcp_sharded):
         non_causal_multi_token_decode=True,
         dcp_sharded=dcp_sharded,
     )
-    target_groups = paired_sfa_cache_groups(config, target)
+    target_groups = paired_sfa_cache_groups(config, make_layer_cache_configs(target))
     groups, _ = _window_groups(config, target | {full_name: full}, {window_name: window})
     window_group = next(group for group in groups if window_name in group.layer_names)
     assert window_group.layer_names == [window_name]
@@ -649,7 +651,7 @@ def test_window_and_full_history_drafts_follow_their_own_ownership(dcp_sharded):
 @pytest.mark.parametrize("draft_kind", ["window", "separate_full", "shared_full"])
 def test_only_shared_drafts_require_matching_block_table_coverage(monkeypatch, draft_kind):
     config, target, window = _window_case()
-    target_groups = paired_sfa_cache_groups(config, target)
+    target_groups = paired_sfa_cache_groups(config, make_layer_cache_configs(target))
     name = "model.layers.93.attn"
     draft = (
         window
@@ -677,8 +679,8 @@ def test_only_shared_drafts_require_matching_block_table_coverage(monkeypatch, d
     monkeypatch.setattr(kvi.KVCacheGroup, "max_num_blocks_per_req", width)
     if draft_kind == "shared_full":
         with pytest.raises(ValueError, match="identical block-table coverage"):
-            paired_sfa_cache_groups(config, specs, layer_configs=layer_configs)
+            paired_sfa_cache_groups(config, layer_configs)
     else:
-        groups = paired_sfa_cache_groups(config, specs, layer_configs=layer_configs)
+        groups = paired_sfa_cache_groups(config, layer_configs)
         assert groups[:-1] == target_groups
         assert groups[-1].layer_names == [name]

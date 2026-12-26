@@ -13,9 +13,9 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.request import RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
+from tests.ut.cache_fixtures import make_cache_group
 from tests.ut.core.test_dyntra_lb_scheduler import create_dyntra_lb_scheduler, make_dyntra_test_config
 from tests.ut.distributed.kv_transfer.kv_connector_utils import create_request
-from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.core.dyntra_lb_scheduler import AsyncDyntraLBScheduler, DyntraLBScheduler
 from vllm_ascend.core.recompute_scheduler import (
     AsyncDyntraLBRecomputeScheduler,
@@ -156,7 +156,7 @@ def test_kv_zeroing_preserves_only_async_loaded_groups(scheduler_cls, loaded_gro
         num_blocks=num_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
+            make_cache_group(
                 [f"layer-{index}"],
                 AttentionSpec(block_size=block_size, num_kv_heads=1, head_size=1, dtype=dtype),
             )

@@ -9,8 +9,8 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
 from vllm.v1.worker.utils import AttentionGroup
 
 from tests.kv_cache_utils import create_kv_cache_runtime_views
+from tests.ut.cache_fixtures import make_cache_group
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend
-from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -30,7 +30,7 @@ def _view_kpool_indexer_cache(layer_name: str, spec: AscendMLAAttentionSpec, raw
                 block_stride=spec.page_size_bytes,
             )
         ],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=[layer_name], kv_cache_spec=spec)],
+        kv_cache_groups=[make_cache_group(layer_names=[layer_name], kv_cache_spec=spec)],
     )
     return create_kv_cache_runtime_views(
         config,

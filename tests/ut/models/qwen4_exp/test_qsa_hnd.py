@@ -9,7 +9,6 @@ from typing import Any
 import pytest
 import torch
 
-from tests.ut.kvpp_utils import native_cache_groups
 from vllm_ascend.models.qwen4_exp import gbsa, gbsa_union
 from vllm_ascend.ops.triton.qwen4_exp import qsa as triton_qsa
 
@@ -26,7 +25,7 @@ def test_unified_qsa_runtime_views_respect_kv_layout(layout_name: str, expected_
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
     from tests import kv_cache_utils as cache_storage
-    from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
+    from tests.ut.cache_fixtures import make_cache_group
     from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend
 
     dtype = torch.bfloat16
@@ -54,7 +53,7 @@ def test_unified_qsa_runtime_views_respect_kv_layout(layout_name: str, expected_
                 offset=0,
             )
         ],
-        kv_cache_groups=[KVCacheGroupSpec([layer_name], main_spec)],
+        kv_cache_groups=[make_cache_group([layer_name], main_spec)],
     )
     attn_groups = [
         SimpleNamespace(
@@ -205,8 +204,9 @@ def test_unified_allocate_kv_cache_uses_connector_resolved_hnd_without_env_overr
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
     from tests import kv_cache_utils as cache_storage
+    from tests.ut.cache_fixtures import make_cache_group
     from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
-    from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec, KVCacheGroupSpec
+    from vllm_ascend.attention.kv_cache_interface import CircularBufferSpec
     from vllm_ascend.models.qwen4_exp.cache_config import get_qwen4_exp_kv_cache_config
     from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend, AscendQSAIndexerBackend
 
@@ -244,10 +244,10 @@ def test_unified_allocate_kv_cache_uses_connector_resolved_hnd_without_env_overr
     compressed_layer = "language_model.model.layers.3.self_attn.indexer.compressed_key_cache"
     gdn_layer = "language_model.model.layers.0.linear_attn"
     kv_cache_groups = [
-        KVCacheGroupSpec([qsa_layer], main_spec),
-        KVCacheGroupSpec([raw_layer], raw_spec),
-        KVCacheGroupSpec([compressed_layer], compressed_spec),
-        KVCacheGroupSpec([gdn_layer], gdn_spec),
+        make_cache_group([qsa_layer], main_spec),
+        make_cache_group([raw_layer], raw_spec),
+        make_cache_group([compressed_layer], compressed_spec),
+        make_cache_group([gdn_layer], gdn_spec),
     ]
     vllm_config = SimpleNamespace(
         additional_config={},
@@ -258,7 +258,7 @@ def test_unified_allocate_kv_cache_uses_connector_resolved_hnd_without_env_overr
         ),
         kv_transfer_config=SimpleNamespace(kv_connector="MooncakeConnectorV2"),
     )
-    kv_cache_config = get_qwen4_exp_kv_cache_config(vllm_config, native_cache_groups(kv_cache_groups), num_blocks=3)
+    kv_cache_config = get_qwen4_exp_kv_cache_config(vllm_config, kv_cache_groups, num_blocks=3)
     assert kv_cache_config is not None
     # Simulate connector-selected HND resolved onto KVCacheConfig without env override.
     kv_cache_config.kv_cache_layout = KVCacheLayout.LBHNC

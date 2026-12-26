@@ -11,7 +11,7 @@ import pytest
 import torch
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
-from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
+from tests.ut.cache_fixtures import make_cache_group
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextDescriptor,
@@ -50,10 +50,10 @@ def _context_scheduler(draft_spec, *, method="dspark", wrapped=False):
     )
     scheduler.kv_cache_config = SimpleNamespace(
         kv_cache_groups=[
-            SimpleNamespace(kv_cache_spec=host_spec),
-            SimpleNamespace(kv_cache_spec=SimpleNamespace()),
+            SimpleNamespace(kv_cache_specs={"host": host_spec}),
+            SimpleNamespace(kv_cache_specs={}),
             SimpleNamespace(
-                kv_cache_spec=SimpleNamespace(kv_cache_specs={"draft": draft_spec}) if wrapped else draft_spec
+                kv_cache_specs={"indexer": SimpleNamespace(), "draft": draft_spec} if wrapped else {"draft": draft_spec}
             ),
         ]
     )
@@ -85,11 +85,11 @@ def test_scheduler_conversion_retains_resident_draft_in_shared_block_group():
         block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16, store_on_host=True
     )
     draft_spec = replace(host_spec, store_on_host=False, is_draft=True)
-    uniform = UniformTypeKVCacheSpecs(block_size=128, kv_cache_specs={"target": host_spec, "draft": draft_spec})
+    uniform = {"target": host_spec, "draft": draft_spec}
     config = KVCacheConfig(
         num_blocks=8,
         kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["target", "draft"], kv_cache_spec=uniform)],
+        kv_cache_groups=[make_cache_group(layer_names=["target", "draft"], kv_cache_spec=uniform)],
     )
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="kimi_k3")),
@@ -104,14 +104,14 @@ def test_scheduler_conversion_retains_resident_draft_in_shared_block_group():
     from tests.ut.kvpp_utils import make_layer_cache_configs
     from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
-    layers = make_layer_cache_configs(uniform.kv_cache_specs)
+    layers = make_layer_cache_configs(uniform)
     group = KVCacheGroup.from_layers(layers)
     builder = AscendKVCacheConfigBuilder()
     with patch.object(AscendKVCacheConfigBuilder, "_get_native_groups", return_value=[group]):
         groups = builder.get_kv_cache_groups(vllm_config, layers)
     with patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_config_from_groups", return_value=config):
         physical = builder.get_kv_cache_config_from_groups(vllm_config, groups, 8)
-    assert physical.kv_cache_groups[0].kv_cache_specs == uniform.kv_cache_specs
+    assert physical.kv_cache_groups[0].kv_cache_specs == uniform
     assert physical.dspark_context_group_ids == (0,)
     assert physical.dspark_draft_only_group_ids == ()
     if vllm_version_is("0.35.0"):
@@ -345,7 +345,7 @@ def test_cache_metadata_uses_registered_draft_layer_names():
     config = SimpleNamespace(
         num_blocks=3,
         dspark_draft_layer_names=("draft.self_attn",),
-        kv_cache_groups=[SimpleNamespace(layer_names=["draft.self_attn"], kv_cache_spec=SimpleNamespace(block_size=4))],
+        kv_cache_groups=[SimpleNamespace(layer_names=["draft.self_attn"], block_size=4)],
     )
     metadata = build_draft_kv_metadata(config, {"draft.self_attn": torch.empty((3, 4, 2), dtype=torch.bfloat16)})
     item = metadata["draft.self_attn"]

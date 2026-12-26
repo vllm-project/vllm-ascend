@@ -6,7 +6,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheTens
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker import utils as worker_utils
 
-from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
+from tests.ut.cache_fixtures import make_cache_group
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 
 
@@ -65,9 +65,9 @@ def test_real_allocator_aliases_only_planned_slots(monkeypatch, shared_slot, cac
             for index, name in enumerate(names)
         ],
         kv_cache_groups=[
-            KVCacheGroupSpec(
+            make_cache_group(
                 layer_names=names,
-                kv_cache_spec=UniformTypeKVCacheSpecs(block_size=2, kv_cache_specs=specs),
+                kv_cache_spec=specs,
             )
         ],
     )

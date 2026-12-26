@@ -18,12 +18,12 @@ from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncCalcu
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
 
+from tests.ut.cache_fixtures import first_layout
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
 from tests.ut.distributed.ascend_store.test_mooncake_hybrid import MemoryRangeStore
 from tests.ut.distributed.ascend_store.test_pool_worker import make_worker, start_patch
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from tests.ut.models.test_glm5next_cache_config import make_config, make_specs
-from vllm_ascend.attention.kv_cache_compat import UniformTypeKVCacheSpecs
 from vllm_ascend.attention.kv_cache_interface import AscendIndexerKPoolTailSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import create_kv_pool_scheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
@@ -78,12 +78,7 @@ def make_glm53_caches(plan):
             storage[name] = backing[start : start + slot_bytes]
     caches = {}
     for group in plan.kv_cache_groups:
-        specs = group.kv_cache_spec
-        specs = (
-            specs.kv_cache_specs
-            if isinstance(specs, UniformTypeKVCacheSpecs)
-            else dict.fromkeys(group.layer_names, specs)
-        )
+        specs = group.kv_cache_specs
         for name, spec in specs.items():
             raw = storage[name]
             if isinstance(spec, MambaSpec):
@@ -305,16 +300,14 @@ class TestGLM53Store(unittest.TestCase):
         # One persistent state, two states with extra records, and two states
         # whose verification records live outside the KV cache.
         for group, backend, components in zip(plan.kv_cache_groups[2:], (short_conv, gdn, gdn), (1, 5, 2)):
-            spec = group.kv_cache_spec
+            spec = first_layout(group)
             spec = replace(
                 spec,
                 mamba_type=backend,
                 shapes=(*spec.shapes, (1, 6))[:components],
                 dtypes=(*spec.dtypes, torch.float32)[:components],
             )
-            group.kv_cache_spec = UniformTypeKVCacheSpecs(
-                block_size=spec.block_size, kv_cache_specs=dict.fromkeys(group.layer_names, spec)
-            )
+            group.kv_cache_specs = dict.fromkeys(group.layer_names, spec)
         caches = make_glm53_caches(plan)
         worker = make_worker(
             self, kv_cache_config=plan, use_mla=True, num_layers=4, use_recoverssm=True, mamba_copy_funcs=copy_funcs

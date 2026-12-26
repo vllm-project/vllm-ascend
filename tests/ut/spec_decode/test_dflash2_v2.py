@@ -299,12 +299,12 @@ def test_v2_flash_attn_uses_exact_lengths_after_rejection_and_reordering(monkeyp
     from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
+    from tests.ut.cache_fixtures import make_cache_group
     from vllm_ascend.attention.fa_v1 import (
         AscendFlashAttentionBackend,
         AscendFlashAttentionImpl,
         AscendFlashAttentionMetadataBuilder,
     )
-    from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
 
     num_query = 6
     layer_names = ["draft.layers.0", "draft.layers.1"]
@@ -336,7 +336,7 @@ def test_v2_flash_attn_uses_exact_lengths_after_rejection_and_reordering(monkeyp
     speculator.kv_cache_config = KVCacheConfig(
         num_blocks=8,
         kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=layer_names, kv_cache_spec=kv_spec)],
+        kv_cache_groups=[make_cache_group(layer_names=layer_names, kv_cache_spec=kv_spec)],
     )
     speculator.block_tables = SimpleNamespace(
         input_block_tables=[torch.zeros(4, 8, dtype=torch.int32)],

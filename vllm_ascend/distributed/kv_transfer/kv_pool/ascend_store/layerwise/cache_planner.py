@@ -102,14 +102,14 @@ class LayerwiseCachePlanner:
         """Apply the rule for the concrete spec type, defaulting to false."""
         from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, SlidingWindowManager
 
-        from vllm_ascend.attention.kv_cache_compat import SlidingWindowMLASpec
+        from vllm_ascend.attention.kv_cache_interface import AscendSlidingWindowMLASpec
 
         # A plain AttentionSpec can also represent a window. Only a dedicated
         # window spec can opt in through its own rule (e.g. V4 SWA).
         if manager_cls is CircularBufferManager or (
             manager_cls is not None
             and issubclass(manager_cls, SlidingWindowManager)
-            and not isinstance(spec, SlidingWindowMLASpec)
+            and not isinstance(spec, AscendSlidingWindowMLASpec)
         ):
             return False
 

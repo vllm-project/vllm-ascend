@@ -16,8 +16,8 @@ import vllm_ascend.attention.context_parallel.sfa_cp as cp
 import vllm_ascend.attention.indexer_kpool as kpool
 import vllm_ascend.attention.sfa_v1 as sfa
 from tests.kv_cache_utils import create_kv_cache_runtime_views
+from tests.ut.cache_fixtures import make_cache_group
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, AscendIndexerKPoolMetadataBuilder
-from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.attention.kv_cache_interface import AscendIndexerKPoolSpec
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.utils import enable_sfa_dcp_replicated_indexer
@@ -103,7 +103,7 @@ def test_kpool_dcp_cache_pages_store_only_rank_local_history(dcp_size, block_siz
                 block_stride=spec.page_size_bytes,
             )
         ],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["indexer"], kv_cache_spec=spec)],
+        kv_cache_groups=[make_cache_group(layer_names=["indexer"], kv_cache_spec=spec)],
     )
     (cache,) = create_kv_cache_runtime_views(
         kv_config,

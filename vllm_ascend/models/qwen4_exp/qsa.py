@@ -59,8 +59,8 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, MLAAttentionS
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import get_sfa_pcp_global_metadata
-from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec
 from vllm_ascend.attention.kv_cache_interface import (
+    CircularBufferSpec,
     KVCacheViewMixin,
     _resolve_page_layout,
     can_use_component_planes,

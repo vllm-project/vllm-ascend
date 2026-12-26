@@ -19,9 +19,9 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheTensor
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, KVCacheTensor
 
-from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
+from tests.ut.cache_fixtures import make_cache_group
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker, pull_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import ReqMeta
@@ -78,7 +78,7 @@ def make_gqa_caches(owners: list[str], num_blocks: int, *, fill: bool) -> dict[s
 
 def make_kv_cache_config(
     num_blocks: int,
-    group_specs: list[KVCacheGroupSpec],
+    group_specs: list[KVCacheGroup],
     caches: Mapping[str, object],
     *,
     host_num_blocks: int | None = None,
@@ -145,7 +145,7 @@ def make_worker(
     worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
     worker.pcp_rank, worker.tp_rank, worker.tp_size = 0, 0, 1
     worker.dcp_size = 1
-    worker.kv_cache_config = make_kv_cache_config(num_blocks, [KVCacheGroupSpec(list(caches), spec)], caches)
+    worker.kv_cache_config = make_kv_cache_config(num_blocks, [make_cache_group(list(caches), spec)], caches)
     worker.engine_id, worker.te_rpc_port = engine_id, 9000
     worker.block_size, worker.side_channel_host, worker.handshake_port = BLOCK_SIZE, "127.0.0.1", 5000
     worker.xfer_handshake_metadata = None

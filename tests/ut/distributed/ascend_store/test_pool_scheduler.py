@@ -36,7 +36,8 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.output import KVConnectorBlockState, NewRequestData
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, MLAAttentionSpec
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.serial_utils import MsgpackEncoder
@@ -45,13 +46,8 @@ from zmq.error import Again, ZMQError
 from zmq.sugar.context import Context
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
+from tests.ut.cache_fixtures import MambaLayout, make_cache_group
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config, make_sliding_group
-from vllm_ascend.attention.kv_cache_compat import (
-    KVCacheGroupSpec,
-    LegacyMambaSpec,
-    LegacyMLAAttentionSpec,
-    UniformTypeKVCacheSpecs,
-)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import (
     AscendStoreConnector,
     create_kv_pool_scheduler,
@@ -270,7 +266,7 @@ def test_prefix_lookup_rechecks_after_save_and_eviction(mode):
 def test_joint_prefix_group_ownership_survives_scheduler_conversion_and_empty_pp_layer_names(
     draft_first, non_causal, empty_pp_layers
 ):
-    target = LegacyMLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    target = MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
     # Ownership comes from is_draft, independently of the attention mask.
     target = replace(target, non_causal_multi_token_decode=non_causal)
     draft = replace(target, is_draft=True)
@@ -389,18 +385,19 @@ def make_config(kv_role="kv_producer", extra_config=None, block_size=16):
 def test_mooncake_layerwise_accepts_aligned_recurrent_state(num_speculative_blocks):
     config = make_config(extra_config={"backend": "mooncake"})
     groups = [
-        KVCacheGroupSpec(["layer.0"], AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32))
+        make_cache_group(["layer.0"], AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32))
     ]
     if num_speculative_blocks is not None:
         groups.append(
-            KVCacheGroupSpec(
+            make_cache_group(
                 ["layer.1"],
-                LegacyMambaSpec(
+                MambaLayout(
                     shapes=((4,),),
                     dtypes=(torch.float32,),
                     block_size=16,
-                    mamba_cache_mode="align",
-                    num_speculative_blocks=num_speculative_blocks,
+                    params=MambaManager.Params(
+                        enable_prefix_caching=True, num_speculative_blocks=num_speculative_blocks
+                    ),
                 ),
             )
         )
@@ -467,8 +464,13 @@ class TestKVPoolScheduler(unittest.TestCase):
         return request
 
     def test_hybrid_pool_access_still_requires_prefix_caching(self):
-        state = LegacyMambaSpec(block_size=16, shapes=((4,),), dtypes=(torch.float32,), mamba_cache_mode="none")
-        cache = MagicMock(kv_cache_groups=[KVCacheGroupSpec(["layer.0"], state)])
+        state = MambaLayout(
+            block_size=16,
+            shapes=((4,),),
+            dtypes=(torch.float32,),
+            params=MambaManager.Params(enable_prefix_caching=False),
+        )
+        cache = MagicMock(kv_cache_groups=[make_cache_group(["layer.0"], state)])
         for role, extra in (
             ("kv_both", {}),
             ("kv_both", {"enable_lookup": False}),
@@ -585,26 +587,28 @@ class TestKVPoolScheduler(unittest.TestCase):
     def test_retain_mamba_blocks_for_save_excludes_speculative_tail(self, mock_client_cls):
         """Pin only explicit Mamba checkpoints, never positional scratch slots."""
         # Cover the UniformType wrapper path handled by _infer_mamba_groups.
-        wrapped_mamba_spec = UniformTypeKVCacheSpecs.from_specs(
-            {
-                "layer.1": LegacyMambaSpec(
+        wrapped_mamba_spec = {
+            "layer.1": MambaLayout(
+                shapes=((4,),),
+                dtypes=(torch.float32,),
+                block_size=16,
+                params=MambaManager.Params(enable_prefix_caching=True, num_speculative_blocks=3),
+            )
+        }
+        assert wrapped_mamba_spec is not None
+        hybrid_groups = [
+            make_cache_group(
+                ["layer.0"], AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
+            ),
+            make_cache_group(["layer.1"], wrapped_mamba_spec),
+            make_cache_group(
+                ["layer.2"],
+                MambaLayout(
                     shapes=((4,),),
                     dtypes=(torch.float32,),
                     block_size=16,
-                    mamba_cache_mode="align",
-                    num_speculative_blocks=3,
-                )
-            }
-        )
-        assert wrapped_mamba_spec is not None
-        hybrid_groups = [
-            KVCacheGroupSpec(
-                ["layer.0"], AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
-            ),
-            KVCacheGroupSpec(["layer.1"], wrapped_mamba_spec),
-            KVCacheGroupSpec(
-                ["layer.2"],
-                LegacyMambaSpec(shapes=((4,),), dtypes=(torch.float32,), block_size=16, mamba_cache_mode="align"),
+                    params=MambaManager.Params(enable_prefix_caching=True),
+                ),
             ),
         ]
         config = self._make_config(extra_config={"backend": "memcache"})
@@ -681,7 +685,7 @@ class TestKVPoolScheduler(unittest.TestCase):
     def test_noncacheable_swa_group_is_not_retained(self, mock_cacheable_groups, mock_client_cls):
         mock_cacheable_groups.return_value = [0]
         groups = [
-            KVCacheGroupSpec(
+            make_cache_group(
                 ["layer.0"], AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
             ),
             make_sliding_group(
@@ -1093,7 +1097,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
     @staticmethod
     def _make_offload_scheduler(config):
         spec = AttentionSpec(block_size=config.cache_config.block_size, num_kv_heads=1, head_size=4, dtype=torch.int8)
-        group = KVCacheGroupSpec(["model.layers.0.attn"], spec)
+        group = make_cache_group(["model.layers.0.attn"], spec)
         cache_config = KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=[group])
         cache_config.kv_transfer_config = SimpleNamespace(
             kv_connector_extra_config={LAYERWISE_REUSE_BACKING_BYTES: 4096}
@@ -2659,7 +2663,7 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
     def _make_coordinator(self):
         return AscendStoreCoordinator(
             [
-                KVCacheGroupSpec(
+                make_cache_group(
                     ["layer.0"],
                     AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32),
                 ),
@@ -3119,7 +3123,7 @@ def test_hash_hit_preserves_subpage_boundary_and_local_apc(local_start, pool_end
         extra_config["load_async"] = load_async
     config = make_config(block_size=640, extra_config=extra_config)
     config.cache_config.prefix_match_unit = 16
-    group = KVCacheGroupSpec(["attn"], AttentionSpec(block_size=640, num_kv_heads=1, head_size=1, dtype=torch.float32))
+    group = make_cache_group(["attn"], AttentionSpec(block_size=640, num_kv_heads=1, head_size=1, dtype=torch.float32))
     geometry = SimpleNamespace(
         kv_cache_groups=[group], hash_block_size=32, cache_hit_alignment_tokens=32, prefix_cache_retention_interval=None
     )
@@ -3193,9 +3197,14 @@ def test_bulk_lookup_passes_result_directly_to_load_spec(mock_client_cls, partia
     if partial:
         config.scheduler_config.disable_hybrid_kv_cache_manager = False
         cache.kv_cache_groups.append(
-            KVCacheGroupSpec(
+            make_cache_group(
                 ["model.layers.mamba"],
-                LegacyMambaSpec(shapes=((4,),), dtypes=(torch.float32,), block_size=16, mamba_cache_mode="align"),
+                MambaLayout(
+                    shapes=((4,),),
+                    dtypes=(torch.float32,),
+                    block_size=16,
+                    params=MambaManager.Params(enable_prefix_caching=True),
+                ),
             )
         )
         cache.hash_block_size = cache.cache_hit_alignment_tokens = 4
@@ -3226,8 +3235,14 @@ def test_shared_hybrid_lookup_keeps_worker_owned_keys(mtp):
         config.num_prefill_lookahead_tokens = 1
     cache = make_resolved_cache_config(config)
     cache.kv_cache_groups.append(
-        KVCacheGroupSpec(
-            ["state"], LegacyMambaSpec(shapes=((4,),), dtypes=(torch.float32,), block_size=16, mamba_cache_mode="align")
+        make_cache_group(
+            ["state"],
+            MambaLayout(
+                shapes=((4,),),
+                dtypes=(torch.float32,),
+                block_size=16,
+                params=MambaManager.Params(enable_prefix_caching=True),
+            ),
         )
     )
     groups = {"prefix_groups": [0, 1], "target_groups": [0, 1], "stateful": True}
@@ -3527,7 +3542,7 @@ def test_review_layer_reuse_rechecks_evicted_early_prefix(contiguous_review_sche
     scheduler = contiguous_review_scheduler
     scheduler.layerwise_offload = True
     scheduler.cache_coordinator = AscendStoreCoordinator(
-        [KVCacheGroupSpec(["layer.0"], AttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float32))],
+        [make_cache_group(["layer.0"], AttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float32))],
         scheduler_block_size=16,
         hash_block_size=16,
         group_block_sizes=[16],
@@ -3556,13 +3571,18 @@ def _make_hybrid_lookup_scheduler(mode, family, lookahead):
     config.scheduler_config.disable_hybrid_kv_cache_manager = False
     config.num_hash_lookahead_tokens = lookahead
     state_spec = (
-        LegacyMambaSpec(block_size=16, shapes=((4,),), dtypes=(torch.float32,), mamba_cache_mode="align")
+        MambaLayout(
+            block_size=16,
+            shapes=((4,),),
+            dtypes=(torch.float32,),
+            params=MambaManager.Params(enable_prefix_caching=True),
+        )
         if family == "mamba"
         else AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
     )
     groups = [
-        KVCacheGroupSpec(["layer.0"], AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)),
-        KVCacheGroupSpec(["layer.1"], state_spec)
+        make_cache_group(["layer.0"], AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)),
+        make_cache_group(["layer.1"], state_spec)
         if family == "mamba"
         else make_sliding_group(["layer.1"], state_spec, window=16),
     ]

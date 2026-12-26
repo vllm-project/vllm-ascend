@@ -16,7 +16,7 @@ from vllm.v1.core.kv_cache_utils import get_max_concurrency_for_kv_cache_config
 from vllm.v1.kv_cache_interface import KVCacheGroup, MLAAttentionSpec
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
-from vllm_ascend.attention.kv_cache_compat import SlidingWindowMLASpec
+from vllm_ascend.attention.kv_cache_interface import AscendSlidingWindowMLASpec
 from vllm_ascend.models.deepseek_v4.cache_config import get_deepseek_v4_groups
 from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache
@@ -71,7 +71,7 @@ def mixed_specs(tq, block_size=128):
         for i in range(20)
     }
     swa = {
-        f"swa.{i}": SlidingWindowMLASpec(
+        f"swa.{i}": AscendSlidingWindowMLASpec(
             block_size=block_size,
             num_kv_heads=1,
             head_size=512,
@@ -81,7 +81,7 @@ def mixed_specs(tq, block_size=128):
         for i in range(43)
     }
     state4 = {
-        f"state4.{i}": SlidingWindowMLASpec(
+        f"state4.{i}": AscendSlidingWindowMLASpec(
             block_size=block_size // 16,
             num_kv_heads=1,
             head_size=2048,
@@ -92,7 +92,7 @@ def mixed_specs(tq, block_size=128):
         for i in range(21)
     }
     index_state = {
-        f"index_state.{i}": SlidingWindowMLASpec(
+        f"index_state.{i}": AscendSlidingWindowMLASpec(
             block_size=block_size // 16,
             num_kv_heads=1,
             head_size=512,
@@ -103,7 +103,7 @@ def mixed_specs(tq, block_size=128):
         for i in range(21)
     }
     state128 = {
-        f"state128.{i}": SlidingWindowMLASpec(
+        f"state128.{i}": AscendSlidingWindowMLASpec(
             block_size=block_size // 4,
             num_kv_heads=1,
             head_size=1024,

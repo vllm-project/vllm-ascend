@@ -13,13 +13,13 @@ from vllm.config import KVTransferConfig
 from vllm.utils.math_utils import cdiv
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupRole, MLAAttentionSpec
 
+from tests.ut.cache_fixtures import make_cache_group
 from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.test_kv_sharing import (
     CopyingTransferEngine,
     make_kv_cache_config,
     run_pull_request,
     serve_producer_metadata,
 )
-from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import _HiSparsePDWorker, _HiSparsePullThread
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import pull_worker, transport
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import ReqMeta
@@ -183,8 +183,8 @@ class TestPrefillDCPToDecodeHiSparse:
 
         # P group order [Indexer, Main] intentionally differs from D [Main, Indexer].
         p_groups = [
-            KVCacheGroupSpec([cls.INDEXER_LAYER], replace(indexer_spec, sfa_dcp_replicated_indexer_size=2)),
-            KVCacheGroupSpec([cls.MAIN_LAYER], main_spec),
+            make_cache_group([cls.INDEXER_LAYER], replace(indexer_spec, sfa_dcp_replicated_indexer_size=2)),
+            make_cache_group([cls.MAIN_LAYER], main_spec),
         ]
         producers = []
         for rank, blocks in enumerate((list(cls.REMOTE_MAIN_BLOCKS), [cls.REMOTE_MAIN_BLOCKS[0]])):
@@ -218,8 +218,8 @@ class TestPrefillDCPToDecodeHiSparse:
         serve_producer_metadata(monkeypatch, *producers, dcp_size=2)
 
         d_groups = [
-            KVCacheGroupSpec([cls.MAIN_LAYER], main_spec, host_resident=True),
-            KVCacheGroupSpec([cls.INDEXER_LAYER], indexer_spec, role=KVCacheGroupRole.HISPARSE_INDEXER),
+            make_cache_group([cls.MAIN_LAYER], main_spec, host_resident=True),
+            make_cache_group([cls.INDEXER_LAYER], indexer_spec, role=KVCacheGroupRole.HISPARSE_INDEXER),
         ]
         destinations = {cls.MAIN_LAYER: [hisparse_host_source], cls.INDEXER_LAYER: [indexer]}
         model_config = SimpleNamespace(

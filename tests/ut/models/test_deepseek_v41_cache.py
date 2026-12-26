@@ -50,6 +50,7 @@ from tests.deepseek_v41_utils import (
     select_index_topk,
 )
 from tests.kv_cache_utils import allocate_cache, patch_cache_allocator
+from tests.ut.cache_fixtures import make_cache_group
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.attention.dsa_v41 import (
@@ -60,10 +61,10 @@ from vllm_ascend.attention.dsa_v41 import (
     pad_sparse_indices,
     scatter_cache_sk,
 )
-from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec, KVCacheGroupSpec
 from vllm_ascend.attention.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
+    CircularBufferSpec,
     declared_kwarg,
 )
 from vllm_ascend.models.deepseek_v41.cache_config import (
@@ -575,10 +576,7 @@ def test_request_accounting_counts_merged_full_context_once(runtime):
     runtime.model_config.max_model_len = 1024
     runtime.max_in_flight_tokens = 128
     groups = group_layer_configs(make_layer_cache_configs(collect_specs(runtime)))
-    bounded = sum(
-        max(s.max_memory_usage_bytes(runtime) // s.page_size_bytes for s in g.kv_cache_specs.values())
-        for g in groups[1:]
-    )
+    bounded = sum(g.max_allocated_blocks_per_request(runtime) for g in groups[1:])
     page = _pool_bytes_per_block(runtime, groups)
     required = _max_memory_usage_bytes_from_groups(runtime, groups)
     assert required // page == 1024 // 64 + bounded
@@ -643,8 +641,7 @@ def test_dspark_is_one_additional_group_in_existing_slots(runtime):
         _max_memory_usage_bytes_from_groups(runtime, groups)
         - _max_memory_usage_bytes_from_groups(runtime, target.kv_cache_groups)
     ) // _pool_bytes_per_block(runtime, groups)
-    spec = next(iter(groups[12].kv_cache_specs.values()))
-    assert added == (spec.max_memory_usage_bytes(runtime) + spec.page_size_bytes - 1) // spec.page_size_bytes
+    assert added == groups[12].max_allocated_blocks_per_request(runtime)
     padded = {n: s for g in groups for n, s in g.kv_cache_specs.items()}
     assert get_layer_tuples(padded) == get_layer_tuples(dict(reversed(list(padded.items()))))
     backings, views = allocate_cache_views(draft)
@@ -1478,15 +1475,16 @@ def test_ring_source_reuses_prepared_store_coordinates(monkeypatch, num_tokens, 
 
 
 def test_state_uses_one_ring_page_and_block_table_entry(config, runtime):
-    from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec
+    from vllm_ascend.attention.kv_cache_interface import CircularBufferSpec
 
     spec = collect_specs(runtime)["model.layers.2.self_attn.compressor.state_cache"]
     assert isinstance(spec, CircularBufferSpec)
     assert spec.tokens_per_state == 1 and not spec.prefix_cacheable
     assert spec.num_states == 32
     assert spec.page_size_bytes == 32 * 16 * 4
-    assert spec.max_num_blocks_per_req(runtime, 1024) == 1
-    assert spec.max_memory_usage_bytes(runtime) == spec.page_size_bytes
+    group = make_cache_group(["state_cache"], spec)
+    assert group.max_num_blocks_per_req(runtime, 1024) == 1
+    assert group.max_allocated_blocks_per_request(runtime) == 1
 
 
 @pytest.mark.parametrize("packed", [False, True])
@@ -1834,7 +1832,7 @@ def test_the_swa_cache_carries_the_replay_flag_into_its_spec(monkeypatch):
     properties the scheduler and the worker read. On a lane pinned before
     #56227 there is no field to carry, and then there is no flag either."""
     if not declared_kwarg(AscendSlidingWindowMLASpec, "bounded_replay", True):
-        pytest.skip("bounded_replay is absent from this baseline's SlidingWindowMLASpec.")
+        pytest.skip("bounded_replay is absent from this baseline's AscendSlidingWindowMLASpec.")
     monkeypatch.setattr("vllm_ascend.models.deepseek_v41.cache_config.uses_a5_packed_cache", lambda: False)
 
     cache = AscendDeepseekV41SWACache(
@@ -1994,7 +1992,7 @@ def test_c2_calibration_history_and_ring_pages(runtime, monkeypatch, mode, histo
     for i, (suffix, backend, builder_cls) in enumerate(roles):
         name = prefix + suffix
         spec = specs[name]
-        groups.append(KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec))
+        groups.append(make_cache_group(layer_names=[name], kv_cache_spec=spec))
         builder = builder_cls(spec, [name], runtime, torch.device("cpu"))
         attn_groups.append(
             [

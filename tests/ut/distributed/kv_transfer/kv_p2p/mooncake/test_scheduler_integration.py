@@ -28,16 +28,17 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
+from tests.ut.cache_fixtures import make_cache_group
 from tests.ut.distributed.kv_transfer.kv_connector_utils import (
     assert_scheduler_empty,
     create_model_runner_output,
     create_vllm_config,
 )
-from vllm_ascend.attention.kv_cache_compat import (
+from vllm_ascend.attention.kv_cache_interface import (
+    AscendMLAAttentionSpec,
+    AscendSlidingWindowMLASpec,
     CircularBufferSpec,
-    KVCacheGroupSpec,
 )
-from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
 
 # Factory registration names -> registered class, mirroring
 # vllm_ascend/distributed/kv_transfer/__init__.py: both load the same V2
@@ -96,9 +97,9 @@ def test_prefill_truncation_precedes_local_prefix_lookup(speculative_method, kv_
         num_blocks=128,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(["full"], full),
-            KVCacheGroupSpec(["state"], ring),
-            KVCacheGroupSpec(["swa"], swa, is_eagle_group=speculative_method is not None),
+            make_cache_group(["full"], full),
+            make_cache_group(["state"], ring),
+            make_cache_group(["swa"], swa),
         ],
     )
     plan.kv_transfer_config = config.kv_transfer_config

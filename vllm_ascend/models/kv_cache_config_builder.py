@@ -237,7 +237,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if is_step5_kv_cache_spec(specs):
             return get_step5_kv_cache_groups(vllm_config, configs, default_groups)
         if vllm_config.model_config.hf_config.model_type == "kimi_k31":
-            return paired_sfa_cache_groups(vllm_config, specs, layer_configs=configs)
+            return paired_sfa_cache_groups(vllm_config, configs)
         if any(is_glm5_next_cache_spec(spec) for spec in specs.values()):
             return get_glm5_next_kv_cache_groups(vllm_config, configs)
 

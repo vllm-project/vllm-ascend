@@ -23,8 +23,9 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, KVCacheSpec
 
+from tests.ut.cache_fixtures import make_cache_group
 from tests.ut.kvpp_utils import cache_block_bytes, make_layer_cache_configs
-from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec, KVCacheGroupSpec
+from vllm_ascend.attention.kv_cache_interface import CircularBufferSpec
 from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.models.step5.cache_config import (
     get_step5_kv_cache_config_from_groups,
@@ -140,7 +141,7 @@ def test_is_step5_detection_matches_aux_suffixes() -> None:
     assert not is_step5_kv_cache_spec({L0: _main_spec(), L1: _main_spec()})
 
     assert is_step5_groups(_planned_groups())
-    assert not is_step5_groups([KVCacheGroupSpec([L0], _main_spec())])
+    assert not is_step5_groups([make_cache_group([L0], _main_spec())])
 
 
 def test_grouping_merges_summary_into_parent_group_and_keeps_ring_separate() -> None:

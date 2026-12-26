@@ -22,12 +22,12 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
 from tests import kv_cache_utils as cache_storage
 from tests.kv_cache_utils import allocate_cache, get_kv_cache_layer_configs, get_kv_cache_spec
+from tests.ut.cache_fixtures import make_cache_group
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from tests.ut.ops.test_gdn_attn_builder import _make_vllm_config
 from vllm_ascend.attention import gdn_attn_builder
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder
-from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.attention.kv_cache_interface import AscendGQASpec, AscendMLAAttentionSpec
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -120,7 +120,7 @@ def _kv_cache_config(
             ),
         ],
         kv_cache_groups=[
-            KVCacheGroupSpec(
+            make_cache_group(
                 layer_names=["linear_attn"],
                 kv_cache_spec=spec,
             )
@@ -188,8 +188,9 @@ def _make_defer_state(kv_cache_config):
     state._layerwise_mamba_copy = None
     state._layer_state_ranges = None
     state._mamba_state_copy_funcs = {
-        group.kv_cache_spec.mamba_type: tuple(MagicMock() for _ in group.kv_cache_spec.shapes)
+        spec.mamba_type: tuple(MagicMock() for _ in spec.shapes)
         for group in kv_cache_config.kv_cache_groups
+        for spec in group.kv_cache_specs.values()
     }
     state._layer_state_ranges = state._get_layer_state_ranges(kv_cache_config)
     return state
@@ -205,11 +206,11 @@ def test_layerwise_copy_rows_follow_each_groups_state_types(ple_first):
         mamba_type=MambaAttentionBackendEnum.SHORT_CONV,
     )
     groups = [
-        KVCacheGroupSpec(
+        make_cache_group(
             layer_names=["layers.0.linear_attn", "layers.1.linear_attn"],
             kv_cache_spec=gdn,
         ),
-        KVCacheGroupSpec(layer_names=["layers.1.ple"], kv_cache_spec=ple),
+        make_cache_group(layer_names=["layers.1.ple"], kv_cache_spec=ple),
     ]
     if ple_first:
         groups.reverse()
@@ -994,11 +995,11 @@ def test_hybrid_cache_exposes_attention_views_and_mamba_states(_mock_config):
         num_blocks=2,
         kv_cache_tensors=kv_cache_tensors,
         kv_cache_groups=[
-            KVCacheGroupSpec(
+            make_cache_group(
                 layer_names=["full_attn", "mtp_attn"],
                 kv_cache_spec=attention_spec,
             ),
-            KVCacheGroupSpec(
+            make_cache_group(
                 layer_names=["linear_attn"],
                 kv_cache_spec=mamba_spec,
             ),
@@ -1105,7 +1106,7 @@ def test_attention_cache_reshape_uses_virtual_kernel_block_count(
         KVCacheConfig(
             num_blocks=num_blocks,
             kv_cache_tensors=[_make_kv_cache_tensor(raw_cache.numel(), ["mla_attn"], spec.page_size_bytes)],
-            kv_cache_groups=[KVCacheGroupSpec(layer_names=["mla_attn"], kv_cache_spec=spec)],
+            kv_cache_groups=[make_cache_group(layer_names=["mla_attn"], kv_cache_spec=spec)],
         ),
         torch.device("cpu"),
         KVCacheLayout.LBNHC,
@@ -1790,7 +1791,7 @@ def test_reshape_hybrid_dense_and_step5_summary_characterization(monkeypatch):
                 layer_stride=num_blocks * summary.page_size_bytes,
             ),
         ],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec) for name, spec in step_specs.items()],
+        kv_cache_groups=[make_cache_group(layer_names=[name], kv_cache_spec=spec) for name, spec in step_specs.items()],
     )
     step_groups = [
         cache_storage.AttentionGroup(

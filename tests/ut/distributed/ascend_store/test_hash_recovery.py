@@ -10,10 +10,11 @@ import pytest
 import torch
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import KVConnectorBlockState
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
-from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec, LegacyMambaSpec
+from tests.ut.cache_fixtures import MambaLayout, make_cache_group
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import coordinator, metadata
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import InFlightSaveBlockTracker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVCacheStoreSendingThread
@@ -30,9 +31,15 @@ else:
 
 def groups():
     return [
-        KVCacheGroupSpec(["attention"], AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)),
-        KVCacheGroupSpec(
-            ["mamba"], LegacyMambaSpec(block_size=16, shapes=((2,),), dtypes=(torch.float32,), mamba_cache_mode="align")
+        make_cache_group(["attention"], AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)),
+        make_cache_group(
+            ["mamba"],
+            MambaLayout(
+                block_size=16,
+                shapes=((2,),),
+                dtypes=(torch.float32,),
+                params=MambaManager.Params(enable_prefix_caching=True),
+            ),
         ),
     ]
 

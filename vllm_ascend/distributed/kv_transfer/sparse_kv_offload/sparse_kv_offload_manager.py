@@ -5,6 +5,7 @@ import numpy as np
 import numpy.typing as npt
 import torch
 import torch_npu
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
 with contextlib.suppress(Exception):
     # we should remove this after memfabric.offload is merged to master and available in ci machine.
@@ -27,10 +28,6 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.utils import CpuGpuBuffer
 
 from vllm_ascend.ascend_config import SparseKVOffloadConfig
-from vllm_ascend.attention.kv_cache_compat import (
-    UniformTypeKVCacheSpecs,
-    get_group_layout,
-)
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.copy_sfa_topk_slots import copy_sfa_pool_capacity
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.request_identity import RequestIdentityRegistry
 from vllm_ascend.utils import AscendDeviceType, enable_custom_op, get_ascend_device_type
@@ -270,11 +267,9 @@ def plan_sparse_kv_offload_memory(
     npu_page_size_bytes = total_page_size_bytes if keep_device_kv_cache else device_page_size_bytes
     npu_limit_blocks = max(available_device_memory_bytes, 0) // npu_page_size_bytes
 
+    policy = FullAttentionManager.config()
     max_blocks_per_request = max(
-        cdiv(
-            spec.max_memory_usage_bytes(vllm_config),
-            spec.page_size_bytes,
-        )
+        FullAttentionManager.max_allocated_blocks_per_request(policy, spec.block_size, spec.dcp_sharded, vllm_config)
         for spec in host_specs + device_specs
     )
     workload_limit_blocks = max_blocks_per_request * vllm_config.scheduler_config.max_num_seqs + _VLLM_NULL_BLOCK_COUNT
@@ -319,10 +314,7 @@ def get_sparse_kv_offload_cpu_pool_size_bytes(
     """Return a safe upper bound for aligned host KV allocations."""
     layer_specs: dict[str, KVCacheSpec] = {}
     for group in kv_cache_config.kv_cache_groups:
-        if isinstance(get_group_layout(group), UniformTypeKVCacheSpecs):
-            layer_specs.update(get_group_layout(group).kv_cache_specs)
-        else:
-            layer_specs.update((layer_name, get_group_layout(group)) for layer_name in group.layer_names)
+        layer_specs.update(group.kv_cache_specs)
     host_specs = [spec for spec in layer_specs.values() if getattr(spec, "store_on_host", False)]
     if not host_specs:
         raise ValueError("Sparse KV offload requires host-resident KV cache specs")
@@ -537,7 +529,7 @@ class SparseKVOffloadManager:
         self,
         kv_cache_config: KVCacheConfig,
     ) -> int:
-        block_sizes = {get_group_layout(group).block_size for group in kv_cache_config.kv_cache_groups}
+        block_sizes = {group.block_size for group in kv_cache_config.kv_cache_groups}
         if len(block_sizes) != 1:
             raise ValueError("Sparse KV offload requires one shared block size across target and draft groups.")
         return block_sizes.pop()
@@ -551,10 +543,7 @@ class SparseKVOffloadManager:
     def _register_offload_layers(self, kv_caches: dict[str, torch.Tensor]) -> None:
         host_layer_names = set()
         for group in self.kv_cache_config.kv_cache_groups:
-            for layer_name in group.layer_names:
-                spec = get_group_layout(group)
-                if isinstance(spec, UniformTypeKVCacheSpecs):
-                    spec = spec.kv_cache_specs[layer_name]
+            for layer_name, spec in group.kv_cache_specs.items():
                 if getattr(spec, "store_on_host", False):
                     host_layer_names.add(layer_name)
         self.offload_layer_names = [layer_name for layer_name in kv_caches if layer_name in host_layer_names]
@@ -1486,10 +1475,7 @@ class SparseKVOffloadManager:
     def _infer_host_kv_cache_group_id(kv_cache_config: KVCacheConfig) -> int:
         host_group_ids = []
         for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
-            group_spec = get_group_layout(group)
-            specs = (
-                group_spec.kv_cache_specs.values() if isinstance(group_spec, UniformTypeKVCacheSpecs) else (group_spec,)
-            )
+            specs = group.kv_cache_specs.values()
             if any(getattr(spec, "store_on_host", False) for spec in specs):
                 host_group_ids.append(group_id)
         if len(host_group_ids) != 1:

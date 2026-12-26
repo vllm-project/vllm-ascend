@@ -14,6 +14,7 @@ from vllm.config import ParallelConfig
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.worker.utils import select_common_block_size
 
+from tests.ut.cache_fixtures import fixture_policy, make_cache_group
 from vllm_ascend.attention.attention_v1 import AscendCommonAttentionMetadata
 from vllm_ascend.attention.indexer_kpool import (
     AscendIndexerKPoolBackend,
@@ -21,13 +22,11 @@ from vllm_ascend.attention.indexer_kpool import (
     AscendIndexerKPoolTailBackend,
     AscendIndexerKPoolTailMetadataBuilder,
 )
-from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec, legacy_manager_config
 from vllm_ascend.attention.kv_cache_interface import (
     AscendIndexerKPoolSpec,
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     get_kv_cache_compression_ratio,
-    is_prefix_cacheable,
 )
 from vllm_ascend.models.glm5next.kv_cache import (
     Glm5NextIndexerCache,
@@ -103,11 +102,10 @@ def test_tail_uses_one_full_precision_page(capacity):
         AscendIndexerKPoolTailSpec.merge([spec, larger_ring])
     with pytest.raises(AssertionError):
         AscendIndexerKPoolTailSpec.merge([object()])
-    assert legacy_manager_config(spec).manager_cls is KpoolTailManager
+    assert fixture_policy(spec).manager_cls is KpoolTailManager
     assert spec.max_admission_blocks_per_request(16, 1024) == 1
     assert spec.max_admission_blocks_per_request(8192, 131072) == 1
     assert not spec.prefix_cacheable
-    assert not is_prefix_cacheable(spec)
     assert spec.is_circular
     context_parallel_config = SimpleNamespace(
         model_config=SimpleNamespace(max_model_len=1024),
@@ -157,7 +155,7 @@ def test_tail_manager_retains_one_private_block_until_free():
         dtype=torch.float32,
     )
     pool = BlockPool(12, True, 4)
-    layout = KVCacheGroupSpec(["tail"], spec)
+    layout = make_cache_group(["tail"], spec)
     manager = KpoolTailManager(layout, pool, True, 1, scheduler_block_size=16)
     initially_free = pool.get_num_free_blocks()
     assert manager.get_num_blocks_to_allocate("a", 1000, [], 0, 0, 1000, prefill_end=1000) == 1
@@ -196,7 +194,7 @@ def test_tail_manager_prefix_hit_has_no_shared_blocks():
         dtype=torch.float32,
     )
     pool = BlockPool(8, True, 4)
-    layout = KVCacheGroupSpec(["tail"], spec)
+    layout = make_cache_group(["tail"], spec)
     manager = KpoolTailManager(layout, pool, True, 1, scheduler_block_size=16, needs_kv_cache_zeroing=True)
     blocks, hit = manager.find_longest_cache_hit(
         [],
