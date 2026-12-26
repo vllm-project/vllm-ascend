@@ -37,7 +37,9 @@ from vllm.v1.worker.utils import AttentionGroup
 
 import vllm_ascend.worker.v2.pcp_manager as pcp_module
 import vllm_ascend.worker.v2.spec_decode.dflash.speculator as dflash_module
+import vllm_ascend.worker.v2.spec_decode.dflash2.speculator as dflash2_spec_mod
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.ops.triton.spec_decode.dflash2_selector_walk import dflash2_fused_score_walk
 from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.spec_decode import init_speculator, pcp_utils
@@ -902,3 +904,108 @@ def test_dflash_context_only_prefill_does_not_read_mla_builders(monkeypatch, win
     assert not speculator.use_flashmla
     assert not speculator.use_a3_mla_sink
     assert speculator._windowed_flashmla_builders == ()
+
+
+@pytest.mark.parametrize(
+    ("probabilistic", "watermarked", "adaptive"),
+    [(False, False, False), (True, False, True), (True, True, False)],
+)
+def test_dflash2_generate_draft_routes_fused_score_walk_and_watermarker_fallback(
+    monkeypatch, probabilistic, watermarked, adaptive
+):
+    # Shape guard and empty-batch short-circuit on CPU.
+    empty = torch.empty((0, 2, 4), dtype=torch.int64)
+    assert (
+        dflash2_fused_score_walk(
+            torch.zeros((8, 4)),
+            torch.zeros((8, 4)),
+            empty,
+            torch.empty((0, 2, 4)),
+            torch.empty((0, 2, 4)),
+            torch.empty((0,), dtype=torch.int64),
+            torch.empty((0,), dtype=torch.int64),
+            torch.empty((0,), dtype=torch.int32),
+            torch.empty((1,)),
+            torch.empty((1,), dtype=torch.int64),
+            torch.empty((0, 2), dtype=torch.int64),
+            torch.empty((0, 2, 4)),
+            sample_probabilistic=False,
+        )
+        is empty
+    )
+    with pytest.raises(ValueError, match="Inconsistent DFlash2 selector inputs"):
+        dflash2_fused_score_walk(
+            torch.zeros((8, 4)),
+            torch.zeros((8, 4)),
+            torch.zeros((1, 2, 4), dtype=torch.int64),
+            torch.zeros((1, 2, 3)),
+            torch.zeros((1, 2, 4)),
+            torch.zeros((1,), dtype=torch.int64),
+            torch.zeros((2,), dtype=torch.int64),
+            torch.zeros((2,), dtype=torch.int32),
+            torch.zeros((1,)),
+            torch.zeros((1,), dtype=torch.int64),
+            torch.zeros((1, 2), dtype=torch.int64),
+            torch.zeros((1, 2, 4)),
+            sample_probabilistic=False,
+        )
+
+    speculator = AscendDFlash2Speculator.__new__(AscendDFlash2Speculator)
+    speculator.device = SimpleNamespace(type="npu")
+    speculator.num_speculative_steps = 2
+    speculator.num_query_per_req = 3
+    speculator.top_k = 4
+    speculator.use_fp64_gumbel = False
+    speculator.enable_adaptive_verification = adaptive
+    speculator.draft_logits = object() if probabilistic else None
+    speculator.draft_watermarker = object() if watermarked else None
+    speculator.sample_indices = torch.tensor([1, 2, 4, 5])
+    speculator.sample_pos = torch.arange(4)
+    speculator.sample_idx_mapping = torch.tensor([0, 0, 1, 1], dtype=torch.int32)
+    speculator.sample_col = torch.tensor([0, 1, 0, 1], dtype=torch.int32)
+    speculator.temperature = torch.tensor([0.7, 0.0])
+    speculator.seeds = torch.tensor([11, 22])
+    speculator.draft_tokens = torch.zeros((2, 2), dtype=torch.int64)
+    speculator.input_buffers = SimpleNamespace(input_ids=torch.tensor([10, 99, 99, 20, 99, 99]))
+    speculator._run_model = MagicMock(return_value=torch.ones((6, 8), dtype=torch.bfloat16))
+    speculator.to_head_dtype = lambda x: x.half()
+    speculator._maybe_predict_acceptance = MagicMock()
+
+    cand_ids = torch.arange(16, dtype=torch.int64).reshape(4, 4)
+    unary = torch.ones((4, 4), dtype=torch.float32)
+    selector = SimpleNamespace(
+        predecessor_codebook=torch.zeros((32, 6), dtype=torch.bfloat16),
+        successor_codebook=torch.zeros((32, 6), dtype=torch.bfloat16),
+        hidden_projection=lambda x: x[:, :6],
+    )
+    speculator.model = SimpleNamespace(
+        compute_candidates=MagicMock(return_value=(cand_ids, unary)),
+        model=SimpleNamespace(candidate_selector=selector),
+    )
+    speculator.candidate_sampler = SimpleNamespace(
+        scores=torch.zeros((2, 2, 4), dtype=torch.float32),
+        sample=MagicMock(),
+        _cache_draft_logits=MagicMock(),
+    )
+
+    fused_mock = MagicMock(side_effect=lambda **kw: kw["candidate_ids"])
+    monkeypatch.setattr(dflash2_spec_mod, "dflash2_fused_score_walk", fused_mock)
+    fallback_mock = MagicMock()
+    monkeypatch.setattr(dflash2_spec_mod.DFlash2Speculator, "_generate_draft", fallback_mock)
+
+    speculator._generate_draft(2, 6, None, None, None)
+
+    if watermarked:
+        fallback_mock.assert_called_once()
+        fused_mock.assert_not_called()
+        return
+
+    fallback_mock.assert_not_called()
+    fused_mock.assert_called_once()
+    assert speculator.model.compute_candidates.call_args.args[0].dtype == torch.float16
+    kwargs = fused_mock.call_args.kwargs
+    assert kwargs["anchor_token_ids"].tolist() == [10, 20]
+    assert kwargs["projected_hidden"].shape == (2, 2, 6)
+    assert kwargs["sample_probabilistic"] is probabilistic
+    assert speculator.candidate_sampler._cache_draft_logits.call_count == int(probabilistic)
+    assert speculator._maybe_predict_acceptance.call_count == int(adaptive)

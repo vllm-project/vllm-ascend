@@ -1,0 +1,8 @@
+pr: 28597
+entries:
+  - category: performance
+    text: >-
+      Fused DFlash2 candidate transition-edge scoring directly into the sequential selector walk
+      Triton kernel on Ascend NPUs, avoiding K x K transition-score materialization and reducing
+      selector scoring plus sampling latency from 292.9-301.5 us to 81.1-82.1 us across 1-32
+      requests (vocab_size=154880, rank=128, 7 steps, top_k=16) on Atlas A3.

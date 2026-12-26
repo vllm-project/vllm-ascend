@@ -15,10 +15,15 @@
 # This file is a part of the vllm-ascend project.
 #
 
+from typing import Any
+
+import torch
+from vllm.config.compilation import CUDAGraphMode
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.sample.gumbel import _DRAFT_NOISE_SALT, _log1p_neg_stable, spec_step_seed, tl_rand32
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
 
+from vllm_ascend.ops.triton.spec_decode.dflash2_selector_walk import dflash2_fused_score_walk
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
     AscendDFlashSpeculator,
 )
@@ -126,3 +131,77 @@ class AscendDFlash2Speculator(DFlash2Speculator, AscendDFlashSpeculator):
     # The model's compute_candidates aligns DP rows and exchanges TopK
     # candidates directly, without going through sample_draft.
     _lmhead_tp_sample_draft_supported = True
+
+    def _generate_draft(
+        self,
+        num_reqs: int,
+        num_tokens_padded: int,
+        attn_metadata: dict[str, Any] | None,
+        slot_mappings: dict[str, torch.Tensor] | None,
+        num_tokens_across_dp: torch.Tensor | None,
+        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+    ) -> None:
+        # Delegate to DFlash2Speculator when an instance overrides _score_candidates,
+        # runs on CPU in unit tests, or enables draft watermarking over full [B, L, K, K] scores.
+        if (
+            "_score_candidates" in self.__dict__
+            or self.device.type == "cpu"
+            or (self.draft_logits is not None and self.draft_watermarker is not None)
+        ):
+            super()._generate_draft(
+                num_reqs,
+                num_tokens_padded,
+                attn_metadata,
+                slot_mappings,
+                num_tokens_across_dp,
+                cudagraph_runtime_mode,
+            )
+            return
+
+        model_output = self._run_model(
+            num_tokens_padded,
+            attn_metadata,
+            slot_mappings,
+            num_tokens_across_dp,
+            cudagraph_runtime_mode,
+        )
+        num_steps = self.num_speculative_steps
+        num_sample = num_reqs * num_steps
+        hidden_states = model_output[self.sample_indices[:num_sample]].view(num_reqs, num_steps, -1)
+        candidate_ids, unary_logits = self.model.compute_candidates(self.to_head_dtype(hidden_states.flatten(0, 1)))
+        candidate_ids = candidate_ids.view(num_reqs, num_steps, self.top_k)
+        unary_logits = unary_logits.view_as(candidate_ids)
+
+        selector = self.model.model.candidate_selector
+        projected_hidden = selector.hidden_projection(hidden_states.flatten(0, 1)).view(num_reqs, num_steps, -1)
+        anchor_token_ids = self.input_buffers.input_ids[: num_reqs * self.num_query_per_req : self.num_query_per_req]
+        idx_mapping = self.sample_idx_mapping.contiguous()
+        cand_contig = dflash2_fused_score_walk(
+            predecessor_codebook=selector.predecessor_codebook,
+            successor_codebook=selector.successor_codebook,
+            candidate_ids=candidate_ids,
+            unary_logits=unary_logits,
+            projected_hidden=projected_hidden,
+            anchor_token_ids=anchor_token_ids,
+            sample_pos=self.sample_pos,
+            req_state_idx=idx_mapping,
+            temperature=self.temperature,
+            seeds=self.seeds,
+            draft_tokens=self.draft_tokens,
+            realized_scores=self.candidate_sampler.scores,
+            sample_probabilistic=self.draft_logits is not None,
+            use_fp64=self.use_fp64_gumbel,
+        )
+        if self.draft_logits is not None:
+            self.candidate_sampler._cache_draft_logits(
+                cand_contig,
+                num_sample,
+                idx_mapping,
+                self.draft_logits,
+            )
+        if self.enable_adaptive_verification:
+            self._maybe_predict_acceptance(
+                self.candidate_sampler.scores[:num_reqs].flatten(0, 1),
+                self.sample_idx_mapping[:num_sample],
+                self.sample_col[:num_sample],
+            )
