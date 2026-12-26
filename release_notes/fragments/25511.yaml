@@ -1,0 +1,10 @@
+pr: 25511
+entries:
+  - category: dependency
+    text: >-
+      DeepSeek V4.1 packed mixed FP8/FP4 sparse MLA attention on Ascend A5 now
+      requires a CANN weekly that includes the new mixed FP8/FP4 sparse MLA
+      operator support. Users on older CANN packages must upgrade CANN; the
+      previous DSL fallback path is no longer used for this operator.
+    model: deepseek-v4.1
+    hardware: [A5]
