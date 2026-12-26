@@ -943,7 +943,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> moe_gating_top_k_hash(
     const c10::optional<at::Tensor>& bias_vl_opt,
     int64_t image_sentinel_lo,
     int64_t image_sentinel_count,
-    const c10::optional<at::Tensor>& expert_replica_routing_table_opt)
+    const c10::optional<at::Tensor>& expert_replica_routing_table_opt,
+    const c10::optional<at::Tensor>& bias_alt_opt,
+    int64_t alt_token_id)
 {
 
     TORCH_CHECK(x.dim() == 2, "x must be 2D, but got dim=", x.dim());
@@ -967,8 +969,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> moe_gating_top_k_hash(
     if ((norm_type == 0 || norm_type == 1) && (renorm == 1 || has_routing_table)) {
         TORCH_CHECK((!input_ids_opt.has_value() || !input_ids_opt->defined()) &&
                         (!tid2eid_opt.has_value() || !tid2eid_opt->defined()) &&
-                        (!bias_vl_opt.has_value() || !bias_vl_opt->defined()),
-                    "Softmax/sigmoid renorm=1 or fused mapping does not support hash/vision inputs");
+                        (!bias_vl_opt.has_value() || !bias_vl_opt->defined()) &&
+                        (!bias_alt_opt.has_value() || !bias_alt_opt->defined()),
+                    "Softmax/sigmoid renorm=1 or fused mapping does not support hash/vision/alt inputs");
     }
 
     if (has_routing_table) {
@@ -1036,6 +1039,23 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> moe_gating_top_k_hash(
                     "image_sentinel_count must be > 0, but got ", image_sentinel_count);
     }
 
+    if (bias_alt_opt.has_value() && bias_alt_opt->defined()) {
+        const auto& bias_alt = *bias_alt_opt;
+        TORCH_CHECK(input_ids_opt.has_value() && input_ids_opt->defined(),
+                    "input_ids is required when bias_alt is present");
+        TORCH_CHECK(group_count == 1,
+                    "bias_alt routing requires group_count == 1, but got ", group_count);
+        TORCH_CHECK(alt_token_id >= 0,
+                    "alt_token_id must be >= 0 when bias_alt is present, but got ", alt_token_id);
+        TORCH_CHECK(bias_alt.dim() == 1, "bias_alt must be 1D, but got dim=", bias_alt.dim());
+        TORCH_CHECK(bias_alt.size(0) == expert_num,
+                    "bias_alt.size(0) must equal expert_num. bias_alt.size(0)=",
+                    bias_alt.size(0), ", expert_num=", expert_num);
+        TORCH_CHECK(bias_alt.scalar_type() == x.scalar_type(),
+                    "bias_alt dtype must equal x dtype. x=", x.scalar_type(),
+                    ", bias_alt=", bias_alt.scalar_type());
+    }
+
     const at::Tensor& bias = c10::value_or_else(bias_opt, [] { return at::Tensor(); });
     const at::Tensor& input_ids = c10::value_or_else(input_ids_opt, [] { return at::Tensor(); });
     const at::Tensor& tid2eid = c10::value_or_else(tid2eid_opt, [] { return at::Tensor(); });
@@ -1047,6 +1067,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> moe_gating_top_k_hash(
 
     const at::Tensor& routing_table = c10::value_or_else(
         expert_replica_routing_table_opt, [] { return at::Tensor(); });
+    const at::Tensor& bias_alt = c10::value_or_else(bias_alt_opt, [] { return at::Tensor(); });
 
     EXEC_NPU_CMD(aclnnMoeGatingTopKHash,
                  x,
@@ -1055,6 +1076,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> moe_gating_top_k_hash(
                  tid2eid,
                  bias_vl,
                  routing_table,
+                 bias_alt,
                  k,
                  k_group,
                  group_count,
@@ -1066,6 +1088,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> moe_gating_top_k_hash(
                  eps,
                  image_sentinel_lo,
                  image_sentinel_count,
+                 alt_token_id,
                  y,
                  expert_idx,
                  out);
@@ -3414,7 +3437,9 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "Tensor? bias_vl=None, "
         "int image_sentinel_lo=129257, "
         "int image_sentinel_count=5, "
-        "Tensor? expert_replica_routing_table=None"
+        "Tensor? expert_replica_routing_table=None, "
+        "Tensor? bias_alt=None, "
+        "int alt_token_id=-1"
         ") -> (Tensor y, Tensor expert_idx, Tensor out)"
         );
     ops.impl("moe_gating_top_k_hash", torch::kPrivateUse1,&vllm_ascend::moe_gating_top_k_hash);

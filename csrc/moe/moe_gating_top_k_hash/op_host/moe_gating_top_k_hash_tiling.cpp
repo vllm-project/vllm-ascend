@@ -39,6 +39,7 @@ const static int64_t INPUT_IDS_INPUT_INDEX = 2;
 const static int64_t TID_TO_EID_INPUT_INDEX = 3;
 const static int64_t BIAS_VL_INPUT_INDEX = 4;
 const static int64_t ROUTING_TABLE_INPUT_INDEX = 5;
+const static int64_t BIAS_ALT_INPUT_INDEX = 6;
 const static int64_t Y_OUTPUT_INDEX = 0;
 const static int64_t EXPERT_IDX_OUTPUT_INDEX = 1;
 const static int64_t OUT_OUTPUT_INDEX = 2;
@@ -53,6 +54,7 @@ const static int64_t ROUTED_SCALING_FACTOR_ATTR_INDEX = 7;
 const static int64_t EPS_ATTR_INDEX = 8;
 const static int64_t IMAGE_SENTINEL_LO_ATTR_INDEX = 9;
 const static int64_t IMAGE_SENTINEL_COUNT_ATTR_INDEX = 10;
+const static int64_t ALT_TOKEN_ID_ATTR_INDEX = 11;
 const static int64_t DEFAULT_WORKSPACE_SIZE = 16777216; // 预留16M空间
 const static uint32_t DATATYPESIZE_FLOAT = 4;
 const static bool IS_LARGEST = true;
@@ -129,6 +131,7 @@ private:
     const gert::Shape *inputIdsShape_ = nullptr;
     const gert::Shape *tid2eidShape_ = nullptr;
     const gert::Shape *biasVlShape_ = nullptr;
+    const gert::Shape *biasAltShape_ = nullptr;
     const gert::Shape *yShape_ = nullptr;
     const gert::Shape *expertIdxShape_ = nullptr;
     const gert::Shape *outShape_ = nullptr;
@@ -140,6 +143,7 @@ private:
     int64_t expertCount_ = 0;
     int64_t addBias_ = 0;
     int64_t addBiasVl_ = 0;
+    int64_t addBiasAlt_ = 0;
 
     int64_t k_ = 0;
     int64_t kGroup_ = 0;
@@ -152,6 +156,7 @@ private:
     int64_t hashFlag_ = 0;
     int64_t imageSentinelLo_ = 129257;
     int64_t imageSentinelCount_ = 5;
+    int64_t altTokenId_ = -1;
     float routedScalingFactor_ = 1.0;
     float eps_ = 1e-20f;
 
@@ -199,6 +204,19 @@ ge::graphStatus MoeGatingTopKHashTilingBase::CheckInputShape()
             return ge::GRAPH_FAILED);
     }
     moeGatingTopKTilingData_.set_addBiasVl(addBiasVl_);
+
+    if (biasAltShape_ != nullptr) {
+        addBiasAlt_ = 1;
+        size_t biasAltDimNum = biasAltShape_->GetDimNum();
+        OPS_ERR_IF(
+            biasAltDimNum != BIAS_INPUT_DIMS || biasAltShape_->GetDim(0) != expertCount_,
+            OPS_LOG_E(context_, "bias_alt must be a 1D tensor with expertCount elements."),
+            return ge::GRAPH_FAILED);
+        OPS_ERR_IF(inputIdsShape_ == nullptr,
+            OPS_LOG_E(context_, "input_ids is required when bias_alt is present."),
+            return ge::GRAPH_FAILED);
+    }
+    moeGatingTopKTilingData_.set_addBiasAlt(addBiasAlt_);
 
     if (tid2eidShape_ != nullptr) {
         OPS_ERR_IF(
@@ -252,6 +270,12 @@ ge::graphStatus MoeGatingTopKHashTilingBase::CheckAttr()
     OPS_ERR_IF(addBiasVl_ && imageSentinelCount_ <= 0,
                 OPS_LOG_E(context_, "image_sentinel_count must be positive when bias_vl is present."),
                 return ge::GRAPH_FAILED);
+    OPS_ERR_IF(addBiasAlt_ && groupCount_ != 1,
+                OPS_LOG_E(context_, "bias_alt routing currently requires groupCount=1, but got %ld.", groupCount_),
+                return ge::GRAPH_FAILED);
+    OPS_ERR_IF(addBiasAlt_ && altTokenId_ < 0,
+                OPS_LOG_E(context_, "alt_token_id must be non-negative when bias_alt is present, but got %ld.", altTokenId_),
+                return ge::GRAPH_FAILED);
 
     OPS_ERR_IF(groupSelectMode_ != GROUP_SELECT_MODE_SUM && groupSelectMode_ != GROUP_SELECT_MODE_MAX,
                 OPS_LOG_E(context_, "group select mode is: %ld, but currently only support %ld and %ld.", groupSelectMode_,
@@ -260,7 +284,7 @@ ge::graphStatus MoeGatingTopKHashTilingBase::CheckAttr()
 
     OPS_ERR_IF((normType_ == NORM_TYPE_SOFTMAX || normType_ == NORM_TYPE_SIGMOID) &&
                    (renorm_ == 1 || moeGatingTopKTilingData_.get_routingTableRows() > 0) &&
-                   (inputIdsShape_ != nullptr || tid2eidShape_ != nullptr || addBiasVl_),
+                   (inputIdsShape_ != nullptr || tid2eidShape_ != nullptr || addBiasVl_ || addBiasAlt_),
                OPS_LOG_E(context_, "Softmax/sigmoid renorm=1 or fused mapping does not support hash/vision inputs"),
                return ge::GRAPH_FAILED);
 
@@ -320,6 +344,9 @@ ge::graphStatus MoeGatingTopKHashTilingBase::GetShapeAttrsInfo()
     auto biasVlShapePtr = context_->GetOptionalInputShape(BIAS_VL_INPUT_INDEX);
     biasVlShape_ = biasVlShapePtr == nullptr ? nullptr : &biasVlShapePtr->GetStorageShape();
 
+    auto biasAltShapePtr = context_->GetOptionalInputShape(BIAS_ALT_INPUT_INDEX);
+    biasAltShape_ = biasAltShapePtr == nullptr ? nullptr : &biasAltShapePtr->GetStorageShape();
+
     auto routingShape = context_->GetOptionalInputShape(ROUTING_TABLE_INPUT_INDEX);
     moeGatingTopKTilingData_.set_routingTableRows(0);
     if (routingShape != nullptr) {
@@ -365,6 +392,14 @@ ge::graphStatus MoeGatingTopKHashTilingBase::GetShapeAttrsInfo()
         OPS_ERR_IF((biasVlDtype != xDtype),
                     OPS_LOG_E(context_, "bias_vl dtype %s not equal x dtype %s, please check.",
                          ge::TypeUtils::DataTypeToSerialString(biasVlDtype).c_str(),
+                         ge::TypeUtils::DataTypeToSerialString(xDtype).c_str()),
+                    return ge::GRAPH_FAILED);
+    }
+    if (biasAltShapePtr != nullptr) {
+        auto biasAltDtype = context_->GetOptionalInputDesc(BIAS_ALT_INPUT_INDEX)->GetDataType();
+        OPS_ERR_IF((biasAltDtype != xDtype),
+                    OPS_LOG_E(context_, "bias_alt dtype %s not equal x dtype %s, please check.",
+                         ge::TypeUtils::DataTypeToSerialString(biasAltDtype).c_str(),
                          ge::TypeUtils::DataTypeToSerialString(xDtype).c_str()),
                     return ge::GRAPH_FAILED);
     }
@@ -485,6 +520,12 @@ ge::graphStatus MoeGatingTopKHashTilingBase::GetShapeAttrsInfo()
         imageSentinelCount_ = *imageSentinelCountPtr;
     }
     moeGatingTopKTilingData_.set_imageSentinelCount(imageSentinelCount_);
+
+    const int64_t *altTokenIdPtr = attrs->GetAttrPointer<int64_t>(ALT_TOKEN_ID_ATTR_INDEX);
+    if (altTokenIdPtr != nullptr) {
+        altTokenId_ = *altTokenIdPtr;
+    }
+    moeGatingTopKTilingData_.set_altTokenId(altTokenId_);
 
     inputDtypeSize_ = static_cast<int64_t>(ge::GetSizeByDataType(context_->GetInputDesc(0)->GetDataType()));
     return ge::GRAPH_SUCCESS;

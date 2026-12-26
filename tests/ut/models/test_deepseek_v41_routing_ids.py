@@ -158,7 +158,7 @@ def _fake_hash(**kwargs):
 def _peer_gather(offset):
     def gather(tensor, dim=0):
         # Simulate a peer with different token IDs while retaining padding
-        # zeros and the -1 sentinel on both ranks.
+        # values (0 for hidden states, -1 for input_ids) on both ranks.
         peer = torch.where(tensor > 0, tensor + offset, tensor)
         return torch.cat((tensor, peer), dim=dim)
 
@@ -204,7 +204,10 @@ def test_hash_routing_reuses_dp_pcp_layout_and_refreshes_each_forward(monkeypatc
             monkeypatch.setattr(prepare, "all_gather_input_ids", gather)
             context.moe_comm_method = SimpleNamespace(prepare_finalize=prepare)
             prepared = prepare.prepare(local_hidden, local_logits)
-            expected_ids = prepared.hidden_states[:, 0].to(dtype)
+            raw_expected_ids = prepared.hidden_states[:, 0].to(dtype)
+            # Hidden states pad with 0 while input_ids pad with -1 so padded
+            # rows can never collide with bos_token_id=0.
+            expected_ids = torch.where(raw_expected_ids == 0, -1, raw_expected_ids)
             actual = router._compute_routing(
                 prepared.hidden_states, prepared.router_logits, torch.int32, input_ids=input_ids
             )

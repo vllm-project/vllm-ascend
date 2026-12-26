@@ -38,13 +38,14 @@ namespace MoeGatingTopKHashRegbaseNS
     {
     public:
         __aicore__ inline MoeGatingTopKHashRegbase(){};
-        __aicore__ inline void Init(GM_ADDR x, GM_ADDR bias, GM_ADDR inputIds, GM_ADDR tid2eid, GM_ADDR biasVl, GM_ADDR routingTable, GM_ADDR y, GM_ADDR expertIdx, GM_ADDR out, GM_ADDR workspace,
+        __aicore__ inline void Init(GM_ADDR x, GM_ADDR bias, GM_ADDR inputIds, GM_ADDR tid2eid, GM_ADDR biasVl, GM_ADDR routingTable, GM_ADDR biasAlt, GM_ADDR y, GM_ADDR expertIdx, GM_ADDR out, GM_ADDR workspace,
                                     const MoeGatingTopKHashRegbaseTilingData *tilingData, TPipe *tPipe);
         __aicore__ inline void Process();
 
     private:
         __aicore__ inline void CopyInBias();
         __aicore__ inline void CopyInVisionBias();
+        __aicore__ inline void CopyInAltBias();
         __aicore__ inline void CopyInX(int64_t progress);
         __aicore__ inline void ComputeX(int64_t row);
         __aicore__ inline void ComputeSoftmax();
@@ -54,7 +55,7 @@ namespace MoeGatingTopKHashRegbaseNS
         __aicore__ inline bool CanBatchSoftmax() const
         {
             return IsSameType<T, float>::value && tilingData_->normType == 0 && tilingData_->outFlag == 0 &&
-                groupCount_ == 1 && expertCount_ == expertCountAlign_ && !hasBias_ && !hasBiasVl_ && !hashFlag_ &&
+                groupCount_ == 1 && expertCount_ == expertCountAlign_ && !hasBias_ && !hasBiasVl_ && !hasBiasAlt_ && !hashFlag_ &&
                 tilingData_->renorm == 1 && eps_ >= 0 && eps_ <= 1e-20f && k_ <= VL_FLOAT_SIZE && expertCount_ <= 1024;
         }
         __aicore__ inline void ComputeOrdinarySoftmax(LocalTensor<float> dst, LocalTensor<float> src);
@@ -102,6 +103,7 @@ namespace MoeGatingTopKHashRegbaseNS
 
         TBuf<TPosition::VECCALC> biasBuf_;
         TBuf<TPosition::VECCALC> biasVlBuf_;
+        TBuf<TPosition::VECCALC> biasAltBuf_;
         TBuf<QuePosition::VECCALC> xBiasBuf_;
         TBuf<QuePosition::VECCALC> xSigmoidBuf_;
         TBuf<QuePosition::VECCALC> groupBuf_;
@@ -113,6 +115,7 @@ namespace MoeGatingTopKHashRegbaseNS
         GlobalTensor<T> xGm_;
         GlobalTensor<T> biasGm_;
         GlobalTensor<T> biasVlGm_;
+        GlobalTensor<T> biasAltGm_;
         GlobalTensor<T> yGm_;
         GlobalTensor<int32_t> expertIdxGm_;
         GlobalTensor<float> outGm_;
@@ -134,7 +137,9 @@ namespace MoeGatingTopKHashRegbaseNS
         float eps_;
         bool hasBias_ = false;
         bool hasBiasVl_ = false;
+        bool hasBiasAlt_ = false;
         bool visionRow_ = false;
+        bool altRow_ = false;
         bool hashFlag_ = false;
 
         int64_t perGroupExpertCount_;
@@ -183,6 +188,28 @@ namespace MoeGatingTopKHashRegbaseNS
         DataCopyPadExtParams dataCopyPadParams{false, 0, 0, static_cast<T>(0)};
 
         DataCopyPad(biasTensor, biasVlGm_, dataCopyParams, dataCopyPadParams);
+        event_t eventIdMte2ToV = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_V));
+        SetFlag<HardEvent::MTE2_V>(eventIdMte2ToV);
+        WaitFlag<HardEvent::MTE2_V>(eventIdMte2ToV);
+    }
+
+    template <typename T, typename  U1, typename U2>
+    __aicore__ inline void MoeGatingTopKHashRegbase<T, U1, U2>::CopyInAltBias()
+    {
+        if (!hasBiasAlt_)
+        {
+            return;
+        }
+        LocalTensor<T> biasTensor = biasAltBuf_.Get<T>();
+
+        DataCopyExtParams dataCopyParams;
+        dataCopyParams.blockCount = groupCount_;
+        dataCopyParams.blockLen = perGroupExpertCount_ * sizeof(T);
+        dataCopyParams.srcStride = 0;
+        dataCopyParams.dstStride = (perGroupExpertCountAlign_ - perGroupExpertCount_) * sizeof(T) / BLOCK_BYTES;
+        DataCopyPadExtParams dataCopyPadParams{false, 0, 0, static_cast<T>(0)};
+
+        DataCopyPad(biasTensor, biasAltGm_, dataCopyParams, dataCopyPadParams);
         event_t eventIdMte2ToV = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_V));
         SetFlag<HardEvent::MTE2_V>(eventIdMte2ToV);
         WaitFlag<HardEvent::MTE2_V>(eventIdMte2ToV);
@@ -327,9 +354,9 @@ namespace MoeGatingTopKHashRegbaseNS
         __local_mem__ float *softmaxOutAddr = (__local_mem__ float *)xSoftmaxTensor.GetPhyAddr();
         __local_mem__ int32_t *indexOutAddr = (__local_mem__ int32_t *)indexTensor.GetPhyAddr();
         __local_mem__ float *addBiasOutAddr = (__local_mem__ float *)xBiasTensor.GetPhyAddr();
-        if (hasBias_ || visionRow_)
+        if (hasBias_ || visionRow_ || altRow_)
         {
-            LocalTensor<T> biasTensor = visionRow_ ? biasVlBuf_.Get<T>() : biasBuf_.Get<T>();
+            LocalTensor<T> biasTensor = altRow_ ? biasAltBuf_.Get<T>() : (visionRow_ ? biasVlBuf_.Get<T>() : biasBuf_.Get<T>());
             __VEC_SCOPE__
             {
                 RegTensor<float> vregBiasFp32;
@@ -412,9 +439,9 @@ namespace MoeGatingTopKHashRegbaseNS
         uint32_t perGroupExpertCountAlign0 = perGroupExpertCountAlign_;
         uint16_t groupCount0 = groupCount_;
         LocalTensor<T> xInLocalTensor = xInQueue_.DeQue<T>();
-        if (hasBias_ || visionRow_)
+        if (hasBias_ || visionRow_ || altRow_)
         {
-            LocalTensor<T> biasTensor = visionRow_ ? biasVlBuf_.Get<T>() : biasBuf_.Get<T>();
+            LocalTensor<T> biasTensor = altRow_ ? biasAltBuf_.Get<T>() : (visionRow_ ? biasVlBuf_.Get<T>() : biasBuf_.Get<T>());
             __VEC_SCOPE__
             {
                 RegTensor<float> vregBiasFp32;
@@ -539,9 +566,9 @@ namespace MoeGatingTopKHashRegbaseNS
         uint32_t perGroupExpertCountAlign0 = perGroupExpertCountAlign_;
         uint16_t groupCount0 = groupCount_;
         LocalTensor<T> xInLocalTensor = xInQueue_.DeQue<T>();
-        if (hasBias_ || visionRow_)
+        if (hasBias_ || visionRow_ || altRow_)
         {
-            LocalTensor<T> biasTensor = visionRow_ ? biasVlBuf_.Get<T>() : biasBuf_.Get<T>();
+            LocalTensor<T> biasTensor = altRow_ ? biasAltBuf_.Get<T>() : (visionRow_ ? biasVlBuf_.Get<T>() : biasBuf_.Get<T>());
             __VEC_SCOPE__
             {
                 RegTensor<float> vregBiasFp32;
@@ -652,12 +679,16 @@ namespace MoeGatingTopKHashRegbaseNS
     __aicore__ inline void MoeGatingTopKHashRegbase<T, U1, U2>::ComputeX(int64_t row)
     {
         visionRow_ = false;
-        if (hasBiasVl_) {
-            int64_t tokenId = static_cast<int64_t>(inputIdsGm_.GetValue(row));
-            // Match token zero before classifying draft/padding IDs as vision.
-            tokenId = tokenId == -1 ? 0 : tokenId;
-            visionRow_ = tokenId >= tilingData_->imageSentinelLo &&
-                         tokenId - tilingData_->imageSentinelLo < tilingData_->imageSentinelCount;
+        altRow_ = false;
+        if (hasBiasVl_ || hasBiasAlt_) {
+            int64_t rawTokenId = static_cast<int64_t>(inputIdsGm_.GetValue(row));
+            // Check raw token ID before mapping draft/padding (-1) to 0 so padding never triggers alt_token_id=0.
+            altRow_ = hasBiasAlt_ && rawTokenId == tilingData_->altTokenId;
+            if (!altRow_ && hasBiasVl_) {
+                int64_t tokenId = rawTokenId == -1 ? 0 : rawTokenId;
+                visionRow_ = tokenId >= tilingData_->imageSentinelLo &&
+                             tokenId - tilingData_->imageSentinelLo < tilingData_->imageSentinelCount;
+            }
         }
         if (tilingData_->normType == 0)
         {
@@ -1590,7 +1621,7 @@ namespace MoeGatingTopKHashRegbaseNS
     }
 
     template <typename T, typename  U1, typename U2>
-    __aicore__ inline void MoeGatingTopKHashRegbase<T, U1, U2>::Init(GM_ADDR x, GM_ADDR bias, GM_ADDR inputIds, GM_ADDR tid2eid, GM_ADDR biasVl, GM_ADDR routingTable, GM_ADDR y, GM_ADDR expertIdx, GM_ADDR out,
+    __aicore__ inline void MoeGatingTopKHashRegbase<T, U1, U2>::Init(GM_ADDR x, GM_ADDR bias, GM_ADDR inputIds, GM_ADDR tid2eid, GM_ADDR biasVl, GM_ADDR routingTable, GM_ADDR biasAlt, GM_ADDR y, GM_ADDR expertIdx, GM_ADDR out,
                                                          GM_ADDR workspace,
                                                          const MoeGatingTopKHashRegbaseTilingData *tilingData, TPipe *tPipe)
     {
@@ -1617,6 +1648,7 @@ namespace MoeGatingTopKHashRegbaseNS
         eps_ = tilingData_->eps;
         hashFlag_ = tilingData_->hashFlag == 1;
         hasBiasVl_ = tilingData_->addBiasVl == 1;
+        hasBiasAlt_ = tilingData_->addBiasAlt == 1;
 
         // init input gm buf
         xGm_.SetGlobalBuffer((__gm__ T *)x + tilingData_->perCoreRowCount * expertCount_ * blockIdx_, expertCount_);
@@ -1627,6 +1659,9 @@ namespace MoeGatingTopKHashRegbaseNS
         }
         if (hasBiasVl_) {
             biasVlGm_.SetGlobalBuffer((__gm__ T *)biasVl, expertCount_);
+        }
+        if (hasBiasAlt_) {
+            biasAltGm_.SetGlobalBuffer((__gm__ T *)biasAlt, expertCount_);
         }
         yGm_.SetGlobalBuffer((__gm__ T *)y + tilingData_->perCoreRowCount * k_ * blockIdx_, k_);
         expertIdxGm_.SetGlobalBuffer((__gm__ int32_t *)expertIdx + tilingData_->perCoreRowCount * k_ * blockIdx_, k_);
@@ -1648,6 +1683,9 @@ namespace MoeGatingTopKHashRegbaseNS
         pipe_->InitBuffer(biasBuf_, expertGroupAlign * sizeof(T));
         if (hasBiasVl_) {
             pipe_->InitBuffer(biasVlBuf_, expertGroupAlign * sizeof(T));
+        }
+        if (hasBiasAlt_) {
+            pipe_->InitBuffer(biasAltBuf_, expertGroupAlign * sizeof(T));
         }
         pipe_->InitBuffer(xSigmoidBuf_, expertGroupAlign * sizeof(float));
         pipe_->InitBuffer(xBiasBuf_, expertGroupAlign * sizeof(float));
@@ -1700,6 +1738,7 @@ namespace MoeGatingTopKHashRegbaseNS
     {
         CopyInBias();
         CopyInVisionBias();
+        CopyInAltBias();
         if (CanBatchSoftmax()) {
             ProcessSoftmaxBatch();
             return;
@@ -1707,7 +1746,7 @@ namespace MoeGatingTopKHashRegbaseNS
         if (kGroup_ == groupCount_ || groupCount_ == expertCount_)
         {
             if constexpr (IsSameType<T, float>::value) {
-                if (tilingData_->normType == 1 && tilingData_->outFlag == 0 && !hashFlag_ && !hasBiasVl_ &&
+                if (tilingData_->normType == 1 && tilingData_->outFlag == 0 && !hashFlag_ && !hasBiasVl_ && !hasBiasAlt_ &&
                     groupCount_ == 1 && expertCount_ == expertCountAlign_) {
                     for (int64_t row = 0; row < curCoreRowCount_; ++row) {
                         CopyInX(row);
