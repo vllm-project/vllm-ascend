@@ -1213,9 +1213,18 @@ class AscendConfig:
                 "enable_fused_mc2=3 requires the cann_ops_transformer package; "
                 "MegaMoe (and its shared-expert fusion) will be disabled."
             )
-        if (
-            self.enable_fused_mc2 == 1 or is_deepgemm_mega_moe_requested(vc)
-        ) and self.multistream_overlap_shared_expert:
+        # Replicated weights keep TP collectives off the shared stream. The
+        # fused routed op has no internal milestones, so the existing shared
+        # expert path waits only for the router and rejoins at the output.
+        can_overlap_dispatch = (
+            self.enable_shared_expert_dp
+            and not self._megamoe_supported
+            and not self.megamoe_shared_expert_fusion
+            and get_current_hardware_profile().supports(HardwareCapability.FUSED_MC2_SHARED_EXPERT_OVERLAP)
+        )
+        if self.multistream_overlap_shared_expert and (
+            (self.enable_fused_mc2 == 1 and not can_overlap_dispatch) or is_deepgemm_mega_moe_requested(vc)
+        ):
             self.multistream_overlap_shared_expert = False
             logger.warning_once(
                 "Fused MoE is incompatible with multistream_overlap_shared_expert. "
