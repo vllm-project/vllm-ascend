@@ -33,11 +33,13 @@ from vllm.v1.worker.gpu.spec_decode.dspark.speculator import (
 )
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_layers_from_config
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextChunk,
     initialize_draft_context_chunk,
 )
+from vllm_ascend.ops.triton.sample.fused_add_argmax import TwoStageAddArgmax
 from vllm_ascend.utils import embedding_tp_enable, lmhead_tp_enable, lmhead_tp_max_num_logits
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2.attn_utils import (
@@ -61,8 +63,8 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     # DSpark samples via compute_draft_logits and never calls sample_draft, so
     # the mixin's speculator-level logits hook is not used; load_draft_model
     # wraps the draft model's compute_draft_logits to pad the LM-head input to
-    # the group-agreed capacity and trim the logits back (no _sample_sequential
-    # override, upstream sampling logic untouched).
+    # the group-agreed capacity and trim the logits back. The optional
+    # Markov-chain override below works on the logits prepared by Core.
     _lmhead_tp_sample_draft_supported = True
 
     def supports_batch_sharded_draft_logits(self) -> bool:
@@ -77,6 +79,77 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         self.use_flashmla: bool = False
         self.use_a3_mla_sink: bool = False
         self._init_dcp()
+
+        self._add_argmax_workspace: TwoStageAddArgmax | None = None
+        # Core allocates draft_logits only in load_model(); use the configured
+        # sampling method rather than the as-yet unallocated cache here.
+        if (
+            get_ascend_config().enable_dspark_fused_add_argmax
+            and not self.context_kv_only
+            and not self.use_draft_logits
+        ):
+            hf = self.draft_model_config.hf_config
+            max_vocab = max(
+                int(getattr(hf, "vocab_size", 0) or 0),
+                int(getattr(hf, "draft_vocab_size", 0) or 0),
+            )
+            if max_vocab > 0:
+                # Current release and main both use greedy_argmax (NaN -> -inf).
+                self._add_argmax_workspace = TwoStageAddArgmax(self.max_num_reqs, max_vocab, device)
+
+    def _sample_markov_chain(
+        self,
+        base_logits: torch.Tensor,
+        hidden: torch.Tensor,
+        prev: torch.Tensor,
+        idx_map: torch.Tensor,
+        sample_pos: torch.Tensor,
+        out_tokens: torch.Tensor,
+        *,
+        prev_indices: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        """Fuse supported greedy steps, leaving batch preparation to Core."""
+        ws = self._add_argmax_workspace
+        if (
+            ws is None
+            or self.draft_logits is not None
+            or self._draft_topk is not None
+            or self.acceptance_estimator is not None
+            or self._fuse_markov_bias
+            or hasattr(self.model, "apply_output_logit_transform")
+            or hasattr(self.model, "sample_sequential")
+            or hasattr(self.model, "sample_markov_chain")
+            or getattr(self.model, "has_recurrent_markov_head", False)
+        ):
+            return super()._sample_markov_chain(
+                base_logits, hidden, prev, idx_map, sample_pos, out_tokens, prev_indices=prev_indices
+            )
+        if out_tokens.shape[0] == 0:
+            return None
+        if prev_indices is not None:
+            prev = prev[prev_indices]
+        markov_embeds = []
+
+        for i in range(self.num_speculative_steps):
+            markov_embed = self.model.markov_embed(prev)
+            if self.use_confidence_head:
+                markov_embeds.append(markov_embed)
+            bias = self.model.markov_bias(markov_embed)
+            base_i = base_logits[:, i]
+            output_i = out_tokens[:, i]
+            if ws.try_run(base_i, bias, output_i):
+                # The next Markov step must consume mapped target IDs.
+                sampled = self.model.map_draft_to_target(output_i)
+                if sampled is not output_i:
+                    output_i.copy_(sampled)
+            else:
+                sampled = self._sample_logits(base_i + bias, idx_map[:, i], sample_pos[:, i], i)
+                output_i.copy_(sampled)
+            prev = sampled
+
+        if not self.use_confidence_head:
+            return None
+        return self._confidence(hidden, torch.stack(markov_embeds, dim=1), out_tokens.shape)
 
     def _init_dcp(self) -> None:
         self.use_dcp = self.attn_vllm_config.parallel_config.decode_context_parallel_size > 1
