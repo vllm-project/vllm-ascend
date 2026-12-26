@@ -64,31 +64,38 @@ GLM53_PERF_SEED_BLOCK_TOKENS = GLM53_LCM_BLOCK_SIZE
 # that needs HDK 26.1.0 or later on non-A5 devices (#25842), so the case runs
 # on the A3 nightly runners before that HDK.
 #
-# Pool payload of one 130K prompt per prefill rank. Each prefill rank
-# registers its whole unified KV cache with the pool: 67 layer regions at 528
-# bytes per token (the pool worker's startup log on this deployment), about
-# 35 KB per token, so one prompt holds up to 4.4 GiB per rank. That is the
-# default. An earlier planning estimate of 2.4 GB left room for only 1.6
-# prompts per segment: the nightly runs of 2026-12-23 filled the pool during
-# the pressure prompts, evicted most of the shared prefix, and answered
-# wrongly in R2. The default is an upper bound; the run prints the measured
-# payload on its "R1" storage-tier line, so lower the knob to that number if
-# the pool then stays short of the eviction watermark and the storage-tier
-# gate reports that nothing was offloaded. Sixteen prefill ranks mount the
-# segment, about 224 GiB of host memory with the default sizing. After the hit
-# phase the perf phase
-# writes further prompts and the pool evicts by least-recent use; the shared
-# prefix is touched by every wave, so what it evicts then are the old unique
-# tails (PR #24542 saw the same phase stay flat on the Qwen3.8 tier-3 case).
+# Pool payload of one 130K prompt per prefill rank. Two numbers must not be
+# confused: the registered cache layout (67 layer regions at 528 bytes per
+# token, ~4.4 GiB per rank in the pool worker's startup log) is the segment
+# capacity, while the payload a prompt actually pools is far smaller - the
+# nightly run of 2026-12-26 measured one 130K prompt at 1.4 GiB over the 16
+# mounted segments, ~91 MB per rank, ~1/48 of the registered layout. That
+# measured payload is the default, and it pairs with the smallest mountable
+# segment (whole GiB): 11 prompts (R1 plus the default pressure count below)
+# land at ~98% of a 1 GiB segment, past the 0.9 eviction watermark during the
+# last pressure prompt. The same run also showed mooncake writing the SSD
+# tier through (4.2 GiB on disk with evictions=+0), so the crossing buys the
+# read side: only the eviction forces the shared prefix's R2/R3 reload to
+# come from the storage tier. The run prints the measured payload again on
+# its "R1" storage-tier line; recalibrate the knob from that number if the
+# pool stays short of the watermark. Sixteen prefill ranks mount the
+# segment, 16 GiB of host memory with the default sizing. The perf phase
+# after the hit phase then runs on the crossed pool and churns through
+# evictions; the throughput gate keeps TIER3_THROUGHPUT_LIMIT, and the
+# KV_POOL_GLM53_PD_SSD_TPUT_LIMIT knob loosens it if the churn costs more.
 # The knobs are read, and the segment derived from them, when the case runs
 # (``_pd_ssd_sizing``), not at import: an invalid knob value then fails this case
 # with a message naming the knob instead of aborting the collection of the
 # whole module.
 PERCENT = 100
 MB_PER_UNIT = 1024
-PD_SSD_POOL_BYTES_PER_TOKEN = 67 * 528
-PD_SSD_PROMPT_MB_PER_RANK_DEFAULT = -(-GLM53_PROMPT_TOKENS * PD_SSD_POOL_BYTES_PER_TOKEN // (MB_PER_UNIT * MB_PER_UNIT))
-PD_SSD_PRESSURE_PROMPTS_DEFAULT = 2
+# Measured pool payload of one 130K prompt per prefill rank (1.4 GiB over
+# 16 mounted segments); see the payload note above.
+PD_SSD_PROMPT_MB_PER_RANK_DEFAULT = 91
+# R1 plus this many pressure prompts at the measured payload cross the 0.9
+# eviction watermark of the 1 GiB segment the sizing derives (11 x 91 MB
+# = ~98%).
+PD_SSD_PRESSURE_PROMPTS_DEFAULT = 10
 # Settle window after the pressure prompts: mooncake queues its SSD offload
 # writes off the put path, so the disk replica needs the window before R2
 # reads the prefix back (the A2 GLM tier-3 cases settle 30s).
