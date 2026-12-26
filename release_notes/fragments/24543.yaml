@@ -1,0 +1,4 @@
+pr: 24543
+entries:
+  - category: performance
+    text: Reduced repeated Host metadata preparation for Qwen3.8-Flash-Next by sharing compatible GDN layout validation across cache groups and reusing QSA draft query layouts during eager multistep decode.
