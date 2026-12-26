@@ -111,6 +111,7 @@ from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target
 from vllm_ascend.hisparse.pcp import adapt_pcp_hisparse_connector
 from vllm_ascend.model_executor.offloader import create_offloader
 from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
+from vllm_ascend.models.glm5next.recoverssm_config import is_glm_recoverssm_model
 from vllm_ascend.models.host_offload import track_host_offload_owners
 from vllm_ascend.observability.runtime_guard.hooks import (
     runtime_guard_sample_tokens,
@@ -161,6 +162,17 @@ from vllm_ascend.worker.v2.utils import (
 
 if TYPE_CHECKING:
     from vllm.v1.worker.utils import AttentionGroup
+
+
+def _get_kda_verify_backend(vllm_config: VllmConfig):
+    if is_glm_recoverssm_model(vllm_config):
+        from vllm_ascend.models.glm5next import kda
+
+        return kda
+
+    from vllm_ascend.ops.tilelang.kimi import kda_recoverssm
+
+    return kda_recoverssm
 
 
 def _should_skip_dp_metadata_sync(config: VllmConfig, collective_draft: bool) -> bool:
@@ -404,15 +416,13 @@ class NPUModelRunner(GPUModelRunner):
             layers = [
                 layer
                 for layer in getattr(self.compilation_config, "static_forward_context", {}).values()
-                if getattr(layer, "_requires_kda_state_copy", False)
+                if getattr(layer, "recoverssm_records", None) is not None
             ]
             if layers:
-                from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import prepare_kda_verify
-
                 # Parent loading has finished its model-memory measurement. Count
                 # newly reserved persistent storage before activation profiling.
                 before_verify = torch.npu.memory_allocated(self.device)
-                prepare_kda_verify(layers)
+                _get_kda_verify_backend(self.vllm_config).prepare_kda_verify(layers)
                 self.model_memory_usage += torch.npu.memory_allocated(self.device) - before_verify
 
     @runtime_guard_sample_tokens
@@ -641,12 +651,16 @@ class NPUModelRunner(GPUModelRunner):
             )
             layers = self.vllm_config.compilation_config.static_forward_context
             kernel_config = getattr(self.vllm_config, "kernel_config", None)
-            if HAS_TILELANG and any(getattr(layer, "_requires_kda_state_copy", False) for layer in layers.values()):
-                from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import register_kda_verify
-
-                register_kda_verify(
-                    layers, warmup=registry is not None and getattr(kernel_config, "enable_jit_warmup", True)
-                )
+            if any(getattr(layer, "recoverssm_records", None) is not None for layer in layers.values()):
+                if HAS_TILELANG:
+                    _get_kda_verify_backend(self.vllm_config).register_kda_verify(
+                        layers, warmup=registry is not None and getattr(kernel_config, "enable_jit_warmup", True)
+                    )
+                builders = (b for groups in metadata_groups for group in groups for b in group.metadata_builders)
+                for builder in builders:
+                    invalidate = getattr(builder, "invalidate_recoverssm_context", None)
+                    if invalidate is not None:
+                        invalidate()
 
         copy_mamba_state = getattr(self.model_state, "copy_state_after_kv_load", None)
         if (

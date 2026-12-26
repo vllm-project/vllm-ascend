@@ -86,6 +86,12 @@ An optional argument's default is part of its description.
 
 ### `KDARecoverSSMCommitContext.create`
 
+The [shared context](../../kda_recoverssm.py) binds caches, builds the plan and
+compacts convolution history once per commit. The Triton module re-exports the
+class for existing callers. On supported GLM layouts, [TileLang](../../tilelang/docs/glm_kda_recoverssm.md)
+handles ordinary state updates. Triton handles the remaining updates and
+boundary snapshots.
+
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
 | `layers` | Input | Nonempty sequence of layer objects exposing the fields below | Python sequence | N/A |

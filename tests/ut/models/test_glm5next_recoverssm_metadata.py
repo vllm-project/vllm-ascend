@@ -14,7 +14,7 @@ from vllm_ascend.models.glm5next.recoverssm_metadata import (
     AscendKDARecoverSSMMetadataBuilder,
     Glm5NextRecoverSSMMetadataBuilder,
 )
-from vllm_ascend.ops.triton.kda import recoverssm
+from vllm_ascend.ops import kda_recoverssm as recoverssm
 
 
 @pytest.mark.parametrize("graph_mode", [False, True])
@@ -97,13 +97,21 @@ def test_glm_commit_context_is_cached_per_builder(monkeypatch):
     assert builder.build(0, common, accepted, drafts).recoverssm_context is original
     forward_context.__getitem__.assert_not_called()
 
-    builder = _make_builder(device=device, num_heads=2, num_speculative_tokens=3, builder_cls=make_builder)
-    layer = make_layer(rows=16, verify_dtype=torch.float32)
-    forward_context.__getitem__.return_value = layer
+    layer = forward_context.__getitem__.return_value
+    replacement = make_layer(rows=16, verify_dtype=torch.float32)
+    layer.kv_cache = replacement.kv_cache
+    layer.recoverssm_records = replacement.recoverssm_records
+    layer.kda_verify = SimpleNamespace(commit=Mock())
+    builder.invalidate_recoverssm_context()
     fresh = builder.build(0, common, accepted, drafts).recoverssm_context
     assert fresh is not original
     assert fresh.state_base_addrs.tolist() == [layer.kv_cache[1].data_ptr()]
     assert fresh.correction_caches[0] is layer.recoverssm_records.correction
+    assert fresh.tilelang_commit is layer.kda_verify.commit
+
+    layer.kda_verify = None
+    builder.invalidate_recoverssm_context()
+    assert builder.build(0, common, accepted, drafts).recoverssm_context.tilelang_commit is None
 
 
 def test_graph_padding_is_excluded_from_sampler_commit_rows(monkeypatch):

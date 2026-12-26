@@ -451,8 +451,10 @@ def test_pcp_input_projection_restores_request_order(monkeypatch, parallel_group
         parallel_groups.all_gather.assert_called_once_with(local, dim=0)
 
 
-@pytest.mark.parametrize("indexed_norm", [False, True])
-def test_pcp_prefill_selects_rows_once_and_reduces_tp(monkeypatch, parallel_groups, indexed_norm):
+@pytest.mark.parametrize("norm_mode", ["plain", "indexed", "fused"])
+def test_pcp_output_selects_rows_once_and_reduces_tp(monkeypatch, parallel_groups, norm_mode):
+    fused = norm_mode == "fused"
+    indexed_norm = norm_mode == "indexed"
     monkeypatch.setattr(model_kda, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3))
     tp = SimpleNamespace(world_size=2, rank_in_group=1, all_reduce=lambda x: x * 2)
     monkeypatch.setattr(model_kda, "get_tp_group", lambda: tp)
@@ -460,12 +462,12 @@ def test_pcp_prefill_selects_rows_once_and_reduces_tp(monkeypatch, parallel_grou
     projection.weight.weight_loader(projection.weight, torch.arange(48, dtype=torch.float32).reshape(3, 16))
     mapping = torch.tensor([0, 6, 1, 5, 2, 4, 3, 0])
     context = SimpleNamespace(
-        padded_gather_idx=mapping, global_batch=SimpleNamespace(is_prefilling_np=torch.tensor([True]))
+        padded_gather_idx=mapping, global_batch=SimpleNamespace(is_prefilling_np=torch.tensor([not fused]))
     )
     x = torch.arange(14, dtype=torch.float32).view(1, 7, 1, 2)
     normalized = x[:, mapping] if indexed_norm else x
-    norm = Mock(supports_token_indices=indexed_norm, return_value=normalized)
-    layer = SimpleNamespace(pcp_size=4, is_pcp_decode_sharded=False, o_norm=norm, o_proj=projection)
+    norm = Mock(supports_token_indices=indexed_norm or fused, return_value=normalized)
+    layer = SimpleNamespace(pcp_size=4, is_pcp_decode_sharded=fused, o_norm=norm, o_proj=projection)
 
     group = parallel_groups
     group.reduce_scatter = Mock(
@@ -473,7 +475,12 @@ def test_pcp_prefill_selects_rows_once_and_reduces_tp(monkeypatch, parallel_grou
     )
     local_indices = mapping.chunk(group.world_size)[group.rank_in_group]
     expected = x[0, local_indices, 0] @ projection.weight.t() * (group.world_size * tp.world_size)
-    output = model_kda.Glm5NextLinearAttention._output_projection(layer, x, x, local_indices.numel(), None, context)
+    gate = None if fused else x
+    output = model_kda.Glm5NextLinearAttention._output_projection(layer, x, gate, local_indices.numel(), None, context)
     torch.testing.assert_close(output, expected)
-    assert norm.call_args.kwargs.get("token_indices") is (mapping if indexed_norm else None)
+    if fused:
+        norm.assert_not_called()
+    else:
+        norm.assert_called_once()
+        assert norm.call_args.kwargs.get("token_indices") is (mapping if indexed_norm else None)
     group.reduce_scatter.assert_called_once()

@@ -3,11 +3,12 @@
 """CPU contracts for request-indexed RecoverSSM records."""
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 import torch
 
+from vllm_ascend.ops import kda_recoverssm as plan_ops
 from vllm_ascend.ops.triton.kda import recoverssm
 
 
@@ -50,8 +51,8 @@ def device_helpers(monkeypatch):
         SimpleNamespace(next_power_of_2=lambda x: 1 << (x - 1).bit_length(), cdiv=lambda x, y: (x + y - 1) // y),
     )
     monkeypatch.setattr(recoverssm, "tl", SimpleNamespace(bfloat16=object(), float32=object()))
-    monkeypatch.setattr(recoverssm, "is_conv_state_dim_first", lambda: True)
-    monkeypatch.setattr(recoverssm, "init_device_properties_triton", lambda: None)
+    monkeypatch.setattr(plan_ops, "is_conv_state_dim_first", lambda: True)
+    monkeypatch.setattr(plan_ops, "init_device_properties_triton", lambda: None)
     monkeypatch.setattr(recoverssm, "is_950", lambda: False)
     monkeypatch.setattr(recoverssm, "get_ub_size_bytes", lambda: 192 * 1024)
     monkeypatch.setattr(recoverssm, "get_vectorcore_num", lambda: 8)
@@ -59,7 +60,7 @@ def device_helpers(monkeypatch):
 
 def test_context_binds_request_records_and_detects_rebinding():
     layers = [make_layer() for _ in range(2)]
-    context = recoverssm.KDARecoverSSMCommitContext.create(layers, spec_query_len=4, max_num_reqs=4)
+    context = plan_ops.KDARecoverSSMCommitContext.create(layers, spec_query_len=4, max_num_reqs=4)
     assert context.is_bound_to(layers)
     assert context.correction_caches[0] is layers[0].recoverssm_records.correction
     assert context.decay_base_addrs.tolist() == [layer.recoverssm_records.decay_cache.data_ptr() for layer in layers]
@@ -85,7 +86,7 @@ def test_context_binds_normalized_key_record(monkeypatch, key_gate_dtype):
         assert records.normalized_key_cache.shape == records.correction.shape
         assert records.normalized_key_cache.dtype == records.decay_cache.dtype == torch.bfloat16
         assert records.normalized_key_cache.data_ptr() != records.decay_cache.data_ptr()
-    context = recoverssm.KDARecoverSSMCommitContext.create(layers, spec_query_len=4, max_num_reqs=4)
+    context = plan_ops.KDARecoverSSMCommitContext.create(layers, spec_query_len=4, max_num_reqs=4)
     assert context.decay_base_addrs.tolist() == [layer.recoverssm_records.decay_cache.data_ptr() for layer in layers]
     assert context.normalized_key_base_addrs.tolist() == [
         layer.recoverssm_records.normalized_key_cache.data_ptr() for layer in layers
@@ -100,11 +101,11 @@ def test_context_rejects_mixed_layout_and_insufficient_scratch():
     layer = make_layer()
     layer.kv_cache = (*layer.kv_cache, torch.zeros(1))
     with pytest.raises(ValueError, match="convolution and checkpoint caches"):
-        recoverssm.KDARecoverSSMCommitContext.create([make_layer(), layer], spec_query_len=4, max_num_reqs=4)
+        plan_ops.KDARecoverSSMCommitContext.create([make_layer(), layer], spec_query_len=4, max_num_reqs=4)
     with pytest.raises(ValueError, match="record capacity"):
-        recoverssm.KDARecoverSSMCommitContext.create([make_layer(rows=2)], spec_query_len=4, max_num_reqs=4)
+        plan_ops.KDARecoverSSMCommitContext.create([make_layer(rows=2)], spec_query_len=4, max_num_reqs=4)
     with pytest.raises(ValueError, match="record buffers need contiguous"):
-        recoverssm.KDARecoverSSMCommitContext.create(
+        plan_ops.KDARecoverSSMCommitContext.create(
             [make_layer(), make_layer(verify_dtype=torch.float32)], spec_query_len=4, max_num_reqs=4
         )
 
@@ -152,11 +153,11 @@ def test_verify_accepts_raw_beta_and_request_records(monkeypatch, verify_dtype, 
 def test_commit_launches_for_request_records(monkeypatch, verify_dtype, is_a5, align):
     monkeypatch.setattr(recoverssm, "is_950", lambda: is_a5)
     layers = [make_layer(verify_dtype=verify_dtype)]
-    context = recoverssm.KDARecoverSSMCommitContext.create(layers, spec_query_len=4, max_num_reqs=4)
+    context = plan_ops.KDARecoverSSMCommitContext.create(layers, spec_query_len=4, max_num_reqs=4)
     plan, compact = Mock(), Mock()
     commit = RecordingKernel()
-    monkeypatch.setattr(recoverssm, "prepare_commit_plan", plan)
-    monkeypatch.setattr(recoverssm, "compact_conv_state", compact)
+    monkeypatch.setattr(plan_ops, "prepare_commit_plan", plan)
+    monkeypatch.setattr(plan_ops, "compact_conv_state", compact)
     monkeypatch.setattr(recoverssm, "_commit_kda_state_kernel", commit)
     align_metadata = {}
     if align:
@@ -183,3 +184,39 @@ def test_commit_launches_for_request_records(monkeypatch, verify_dtype, is_a5, a
             assert kwargs["batch"] == 2
         else:
             assert "batch" not in kwargs
+
+
+@pytest.mark.parametrize(
+    "window,align,launch", [(2, False, True), (5, True, False), (6, True, True), (8, False, False)]
+)
+def test_glm_tilelang_commit_only_handles_ordinary_rows(monkeypatch, window, align, launch):
+    monkeypatch.setattr(plan_ops, "prepare_commit_plan", Mock())
+    monkeypatch.setattr(plan_ops, "compact_conv_state", Mock())
+    fallback = Mock()
+    monkeypatch.setattr(recoverssm, "commit_kda_state", fallback)
+    layer = make_layer(dim=128, capacity=window, verify_dtype=torch.float32)
+    tilelang = Mock(return_value=launch)
+    context = plan_ops.KDARecoverSSMCommitContext.create(
+        [layer], spec_query_len=window, max_num_reqs=4, tilelang_commit=tilelang
+    )
+    assert context.is_bound_to([layer], tilelang_commit=tilelang)
+    pages = torch.tensor([7, 3], dtype=torch.int32)
+    starts = torch.tensor([0, window, window + 2], dtype=torch.int32)
+    accepted = torch.tensor([2, 1], dtype=torch.int32)
+    metadata = dict(block_table=pages[:, None], num_computed_tokens=pages, mamba_block_size=8) if align else {}
+    context.commit(accepted, pages, starts, **metadata)
+    lengths = context.state_commit_lens if align else context.commit_lens
+    tilelang.assert_called_once_with(context, pages, lengths)
+    assert plan_ops.prepare_commit_plan.call_args.kwargs["spec_query_len"] == window
+    plan_ops.compact_conv_state.assert_called_once()
+    expected = [] if launch else [call(context, pages, lengths, boundary=False)]
+    if align:
+        expected.append(call(context, pages, context.boundary_commit_lens, boundary=True))
+    assert fallback.call_args_list == expected
+
+    tilelang.side_effect = RuntimeError("launch failed")
+    with pytest.raises(RuntimeError, match="launch failed"):
+        context.commit(accepted, pages, starts, **metadata)
+    assert tilelang.call_count == 2
+    assert fallback.call_args_list == expected
+    assert not context.is_bound_to([layer])
