@@ -44,6 +44,10 @@ from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNFusedAttentionBackend, AscendGDNPCPBackend
 from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMAttentionBackend
+from vllm_ascend.attention.recoverssm_gdn import (
+    _get_ascendc_step_meta,
+    refresh_gdn_recoverssm_weights,
+)
 from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
@@ -54,7 +58,7 @@ from vllm_ascend.device.hardware_profile import (
     get_current_hardware_profile,
 )
 from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_gdn_checkpoint_prefill
-from vllm_ascend.ops.tilelang.gdn_recoverssm_adapter import gdn_recoverssm_verify, uses_tilelang_gdn_recovery
+from vllm_ascend.ops.tilelang.gdn_recoverssm_adapter import gdn_recoverssm_verify
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import fused_gdn_prepare as fla_fused_gdn_prepare
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import supports_gdn_prepare
@@ -137,6 +141,7 @@ def _refresh_recurrent_gate_bias(layer: nn.Module) -> None:
             bias = torch.empty_like(layer.dt_bias, dtype=torch.float32)
             layer._recurrent_dt_bias_fp32 = bias
         bias.copy_(layer.dt_bias)
+    refresh_gdn_recoverssm_weights(layer)
 
 
 def refresh_recurrent_gate_biases(model: nn.Module) -> None:
@@ -810,7 +815,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         # Select the input layout before splitting QKV. The original Triton
         # path keeps contiguous heads and a separate output buffer.
         use_recoverssm = has_spec_decode and getattr(self, "use_gdn_recoverssm", False)
-        use_tilelang = use_recoverssm and uses_tilelang_gdn_recovery(getattr(self, "vllm_config", None))
+        context = getattr(attn_metadata, "recoverssm_context", None) if use_recoverssm else None
+        recovery_ops = context.ascendc_ops if context is not None else None
+        use_tilelang = context is not None and context.commit_layout is not None
         use_upstream_recurrent = has_spec_decode and attn_metadata.spec_decode_metadata.use_upstream_recurrent
         recurrent_dt_bias = getattr(self, "_recurrent_dt_bias_fp32", self.dt_bias)
         fuse_recurrent = (
@@ -1010,7 +1017,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 self.value_dim // self.tp_size,
                 self.head_k_dim,
                 self.head_v_dim,
-                allow_strided=fuse_recurrent or use_tilelang,
+                allow_strided=fuse_recurrent or use_tilelang or recovery_ops is not None,
             )
         else:
             query_spec, key_spec, value_spec = None, None, None
@@ -1091,19 +1098,64 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         # 2.1: Process the multi-query part
         verify_out: torch.Tensor | None = None
+        norm_fused = False
         if has_spec_decode:
             if use_recoverssm:
                 assert a_spec is not None
                 assert b_spec is not None
                 assert value_spec is not None
-                # With gated normalization, the final buffer must not alias its input.
-                if use_tilelang and not is_mixed_batch and z is None:
-                    verify_out = core_attn_out[:num_actual_tokens].unsqueeze(0)
-                core_attn_out_spec = gdn_recoverssm_verify(
+                verify = gdn_recoverssm_verify
+                verify_kwargs = {}
+                dt_bias = self.dt_bias
+                if recovery_ops is not None:
+                    verify = recovery_ops.gdn_recoverssm_verify_bf16
+                    fuse_norm = (
+                        norm_scatter_out is None
+                        and z is not None
+                        and z.dtype == torch.bfloat16
+                        and getattr(self, "_recoverssm_fuse_norm", False)
+                    )
+                    # A separate gated normalization must not overwrite its input.
+                    if not is_mixed_batch and (z is None or fuse_norm):
+                        verify_out = core_attn_out[:num_actual_tokens].unsqueeze(0)
+                        if (
+                            verify_out.shape != value_spec.shape
+                            or verify_out.dtype != value_spec.dtype
+                            or not verify_out.is_contiguous()
+                        ):
+                            verify_out = None
+                    if recurrent_dt_bias is not None:
+                        dt_bias = recurrent_dt_bias
+                    verify_kwargs.update(
+                        out=verify_out,
+                        exp_a_log=getattr(self, "_recoverssm_exp_A_log_fp32", None),
+                        step_meta=_get_ascendc_step_meta(
+                            attn_metadata,
+                            recovery_ops,
+                            spec_causal_conv1d_meta.query_start_loc,
+                            spec_state_indices_tensor[:, 0],
+                            pages=ssm_state.shape[0],
+                            state_stride=ssm_state.stride(0),
+                            tokens=query_spec.shape[1],
+                        ),
+                    )
+                    if verify_out is not None and fuse_norm:
+                        norm_fused = True
+                        verify_kwargs.update(
+                            z=z[: query_spec.shape[1]].unsqueeze(0),
+                            norm_weight=self.norm.weight,
+                            norm_eps=self.norm.eps,
+                            norm_activation=self.norm.activation,
+                        )
+                else:
+                    if use_tilelang and not is_mixed_batch and z is None:
+                        verify_out = core_attn_out[:num_actual_tokens].unsqueeze(0)
+                    verify_kwargs.update(use_tilelang=use_tilelang, out=verify_out)
+                core_attn_out_spec = verify(
                     self.A_log,
                     a_spec,
                     b_spec,
-                    self.dt_bias,
+                    dt_bias,
                     query_spec,
                     key_spec,
                     value_spec,
@@ -1112,8 +1164,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     query_start_loc=spec_causal_conv1d_meta.query_start_loc,
                     state_indices=spec_state_indices_tensor[:, 0],
                     spec_query_len=self.num_spec + 1,
-                    use_tilelang=use_tilelang,
-                    out=verify_out,
+                    **verify_kwargs,
                 )
             else:
                 assert g_spec is not None
@@ -1399,6 +1450,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             recurrent_out = core_attn_out_spec.squeeze(0)
         else:
             recurrent_out = core_attn_out_non_spec.squeeze(0)
+        if norm_fused:
+            maybe_save_kv_layer_to_connector(self.prefix, [])
+            return
         if z is None:
             if verify_out is None or core_attn_out_spec is not verify_out:
                 core_attn_out[:num_actual_tokens] = recurrent_out

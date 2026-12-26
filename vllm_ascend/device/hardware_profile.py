@@ -229,6 +229,7 @@ class HardwareCapability(Enum):
     STANDARD_WORKER_PATCHES = auto()
     # Legacy implementation selector: install the standard Mamba platform patch.
     STANDARD_MAMBA_PATCH = auto()
+    ASCENDC_GDN_RECOVERSSM = auto()
     # Reserved contract for the A5 SwiGLU OAI MX-quant path; it currently has no consumer.
     SWIGLU_OAI_MX_QUANT = auto()
     # Hardware support for TileLang kernels. Check package availability separately.
@@ -448,6 +449,7 @@ _STANDARD_CAPABILITIES = frozenset(
     }
 )
 _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
+    HardwareCapability.ASCENDC_GDN_RECOVERSSM,
     HardwareCapability.GMM1_SITU_QUANT_MSD,
     HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
     HardwareCapability.KDA_INT8_QUANT_OVERLAP,
