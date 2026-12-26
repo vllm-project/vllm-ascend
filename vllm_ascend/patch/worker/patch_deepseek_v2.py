@@ -98,6 +98,12 @@ def _deepseek_v2_mla_attention_init(
     # outside the class and assigned to DeepseekV2MLAAttention.__init__.
     nn.Module.__init__(self)
 
+    if vllm_version_is("0.35.0"):
+        # 0.35.0's platform-specific DSA attention exposes use_shardq; the
+        # generic MLA attention never shards Q on Ascend, so pin the flag off
+        # to keep collective_rpc readers from AttributeError.
+        self.use_shardq = False
+
     self.hidden_size = hidden_size
     self.qk_nope_head_dim = qk_nope_head_dim
     self.qk_rope_head_dim = qk_rope_head_dim
@@ -316,6 +322,11 @@ def _patched_deepseek_v2_model_init(self, *args, **kwargs):
     if vllm_version_is("0.35.0"):
         # Only main tracks the sequence-parallel layout at the model level.
         self.use_sequence_parallel_moe = False
+        # 0.35.0's platform-specific DSA models also expose
+        # use_residual_sequence_parallel on the model; the generic model Ascend
+        # runs on has no residual sequence-parallel path, so pin the flag off
+        # to keep collective_rpc readers from AttributeError.
+        self.use_residual_sequence_parallel = False
     vllm_config = kwargs["vllm_config"]
     # GLM-5.x uses the generic DeepseekV2Model on Ascend. Provision the
     # last-stage embedding before the normal target checkpoint load, so

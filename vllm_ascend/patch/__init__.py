@@ -475,6 +475,25 @@
 #    Future Plan:
 #       Remove the replacement when native DeepseekV2Model inherits the mixin.
 #
+#   5. `vllm.model_executor.models.deepseek_v2.DeepseekV2Model`
+#      `vllm.model_executor.models.deepseek_v2.DeepseekV2MLAAttention`
+#    Why:
+#       0.35.0's platform-specific DSA models expose `use_residual_sequence_parallel`
+#       on the model and `use_shardq` on the attention. The generic implementations
+#       Ascend runs on define neither, so collective_rpc readers (upstream
+#       test_shardq_sequence_parallel.py) crash with AttributeError during
+#       EngineCore startup.
+#    How:
+#       Pin both flags to False in the existing constructor wrappers, gated on
+#       0.35.0. The generic forward has no residual sequence-parallel or ShardQ
+#       path, so False is the honest value.
+#    Related PR (if no, explain why):
+#       No upstream PR; the flags live in the platform-specific implementations
+#       that do not share code with the generic path.
+#    Future Plan:
+#       Remove once the generic models expose the flags themselves or Ascend
+#       implements the corresponding kernels.
+#
 # ** 3. File: worker/patch_distributed.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.distributed.parallel_state.GroupCoordinator`
