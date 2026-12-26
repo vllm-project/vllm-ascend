@@ -237,6 +237,8 @@ class HardwareCapability(Enum):
     TRITON_BATCH_MEMCPY = auto()
     # Native TurboQuant 4-bit non-causal MLA cache and SFA kernels.
     TURBOQUANT_4BIT_NC_CACHE = auto()
+    # Native D256 NOVA-KV K/V encoding and direct decode.
+    NOVA_KV_2BIT_CACHE = auto()
     # Honor MLAPO enablement on any pipeline role; other profiles limit it to decode consumers.
     UNRESTRICTED_MLAPO = auto()
     # The device OPP provides the A8W4 GroupedMatmulSituQuantMsd operator.
@@ -583,6 +585,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.SCATTER_ND_FP8_CACHE_STORE,
                     HardwareCapability.CANN_MEGAMOE,
                     HardwareCapability.CANN_MEGAMOE_MXFP,
+                    HardwareCapability.NOVA_KV_2BIT_CACHE,
                     HardwareCapability.DEEPGEMM_MEGA_MOE,
                     HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
                     HardwareCapability.DEVICE_LENGTH_FLASH_ATTN,
