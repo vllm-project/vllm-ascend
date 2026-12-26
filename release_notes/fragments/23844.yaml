@@ -1,0 +1,7 @@
+pr: 23844
+entries:
+  - category: performance
+    text: >-
+      Reduced rotary embedding kernel time for long single-head sparse-indexer
+      batches on Ascend 950 by processing multiple tokens per program.
+    hardware: [Ascend 950]
