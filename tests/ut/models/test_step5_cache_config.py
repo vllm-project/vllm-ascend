@@ -8,6 +8,7 @@ grouping, block-stride alignment, and descriptor materialization directly to
 upstream vLLM's block-outermost planner with no Step5-specific planner code.
 """
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -120,6 +121,10 @@ def test_dsa_backend_declares_blnhc_and_gbsa_block_stride_alignment() -> None:
     spec = _dsa_spec()
     assert spec.block_stride_alignment == GBSA_ALIGNMENT_BYTES
     assert spec.get_block_stride_alignment() == GBSA_ALIGNMENT_BYTES
+    aligned = AscendStep5DSABackend.customize_spec(replace(spec, block_stride_alignment=1024))
+    assert aligned.get_block_stride_alignment() == 3072
+    with pytest.raises(ValueError, match="ASCEND_STEP5_DSA"):
+        AscendStep5DSABackend.get_runtime_shapes_and_dtypes(spec, 3, layout=KVCacheLayout.LBNHC)
 
 
 @pytest.mark.parametrize(

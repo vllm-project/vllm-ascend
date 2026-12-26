@@ -81,10 +81,10 @@ Use the same image digest on all hosts of a distributed deployment. If your vLLM
 
 === "A3 series (W4A8)"
 
-    Set the model path to the W4A8 checkpoint on each A3 host. The nightly tag tracks the 0.35 release candidate branch.
+    Set the model path to the W4A8 checkpoint on each A3 host.
 
     ```bash
-    export IMAGE="quay.io/ascend/vllm-ascend:nightly-releases-v0.35.0rc-a3-openeuler"
+    export IMAGE="quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a3-openeuler"
     export CONTAINER_NAME=minimax_m31_flash
     export MODEL_DIR="<MINIMAX_M31_FLASH_W4A8_PATH>"
     export WORK_DIR="<DEPLOYMENT_DIRECTORY>"

@@ -163,11 +163,16 @@ Step-5-Preview selects the BLNHC KV cache layout automatically. Leave
 `VLLM_KV_CACHE_LAYOUT` unset on all nodes, or set it to `BLNHC` on both
 Prefill and Decode. An incompatible override prevents the engine from starting.
 
-On Ascend 950, compatible Step-5-Preview attention layers can use
-`flash_attn_npu_3` (FA3) with pipeline parallelism when MTP is enabled.
-For the TP4 × PP4 Prefill example, check the worker logs for
-`Using Ascend FA3 attention backend` and `Allocating unified KV cache`
-to confirm that the layers share KV storage.
+On Ascend 950, compatible Step-5-Preview sliding-window layers use
+`flash_attn_npu_3` (FA3) with or without MTP. The two-node TP4 × PP4
+prefill test on Ascend 950DT used MTP and layerwise AscendStore with
+MemCache. Check the worker logs for `Using Ascend FA3 attention backend`
+and `Allocating unified KV cache`.
+
+That test covered KV pool readback only. For direct prefill-to-decode
+transfer, MooncakeConnector requires one KV head per TP rank for NHD
+pages. For Step-5-Preview, the AscendStore `store_tp_size` option requires
+`HND` or `LBHNC`. Leave that option unset with `BLNHC`.
 
 ### 5.1 Multi-Node Co-located Deployment {: #51-multi-node-co-located-deployment }
 

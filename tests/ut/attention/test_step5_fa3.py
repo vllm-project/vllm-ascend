@@ -47,7 +47,7 @@ def test_step5_hardware_and_model_routing(selection, device, installed, arch, sp
     r.config.parallel_config.tensor_parallel_size = 4
     r.config.parallel_config.data_parallel_size = dp_size
     r.config.parallel_config.pipeline_parallel_size = pp_size
-    assert ("flash_attention_v3" in r.select()) == (device == "A5" and installed and spec_state == "mtp")
+    assert ("flash_attention_v3" in r.select()) == (device == "A5" and installed)
 
 
 @pytest.mark.parametrize(

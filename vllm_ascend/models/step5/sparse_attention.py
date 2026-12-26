@@ -28,6 +28,7 @@ or relies on cross-step event ordering.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, replace
 from typing import Any, ClassVar
 
@@ -53,10 +54,10 @@ from vllm.v1.attention.backend import (
     MultipleOf,
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
-from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, compute_layer_kv_cache_shape_bytes
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.attention.utils import KVCacheRuntimeShapes, get_blnhc_kv_cache_shapes
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.models.step5.ops.generic_block_sparse_attention import (
     GBSAPrefillMetadata,
@@ -75,23 +76,47 @@ from vllm_ascend.ops.triton.step5.summary_update import (
 )
 
 
-# Both auxiliary layers bind a single upstream page view, without a K/V split.
+def _auxiliary_cache_shapes(
+    spec: AttentionSpec,
+    num_blocks: int,
+    layout: KVCacheLayout = KVCacheLayout.BLNHC,
+    kernel_block_size: int | None = None,
+) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+    # Both auxiliary caches bind a single upstream [block, head, token, channel] view.
+    blocks, heads, tokens, width = compute_layer_kv_cache_shape_bytes(spec, num_blocks, kernel_block_size)
+    return ((blocks, heads, tokens, width // get_dtype_size(spec.dtype)),), (spec.dtype,)
+
+
 class AscendStep5CSATailRingBackend(Step5CSATailRingBackend):
-    uses_upstream_cache_view = True
+    get_runtime_shapes_and_dtypes = staticmethod(_auxiliary_cache_shapes)
 
 
 class AscendStep5CSATailRing(Step5CSATailRing):
+    binds_materialized_kv_cache = True
+
     def get_attn_backend(self) -> type[AscendStep5CSATailRingBackend]:
         return AscendStep5CSATailRingBackend
 
+    def bind_kv_cache(self, kv_cache: torch.Tensor | tuple[torch.Tensor]) -> None:
+        if isinstance(kv_cache, tuple):
+            (kv_cache,) = kv_cache
+        super().bind_kv_cache(kv_cache)
+
 
 class AscendStep5SparseSummaryBackend(Step5SparseSummaryBackend):
-    uses_upstream_cache_view = True
+    get_runtime_shapes_and_dtypes = staticmethod(_auxiliary_cache_shapes)
 
 
 class AscendStep5SparseSummaryCacheLayer(Step5SparseSummaryCacheLayer):
+    binds_materialized_kv_cache = True
+
     def get_attn_backend(self) -> type[AscendStep5SparseSummaryBackend]:
         return AscendStep5SparseSummaryBackend
+
+    def bind_kv_cache(self, kv_cache: torch.Tensor | tuple[torch.Tensor]) -> None:
+        if isinstance(kv_cache, tuple):
+            (kv_cache,) = kv_cache
+        super().bind_kv_cache(kv_cache)
 
 
 class AscendStep5DSABackend(AttentionBackend):
@@ -130,15 +155,24 @@ class AscendStep5DSABackend(AttentionBackend):
         # block, so the layer dim must sit inside the block dim.
         return (KVCacheLayout.BLNHC,)
 
-    # DSA, GQA and FA3 consume the same page-internal NHD K/V components.
-    get_runtime_shapes_and_dtypes = AscendAttentionBackend.get_runtime_shapes_and_dtypes
+    @classmethod
+    def get_runtime_shapes_and_dtypes(
+        cls,
+        spec: AttentionSpec,
+        num_blocks: int,
+        layout: KVCacheLayout = KVCacheLayout.BLNHC,
+        kernel_block_size: int | None = None,
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        if layout is not KVCacheLayout.BLNHC:
+            raise ValueError(f"{cls.get_name()} does not support KV cache layout {layout.name}.")
+        return get_blnhc_kv_cache_shapes(spec, num_blocks, kernel_block_size)
 
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
         # aclnnGenericBlockSparseAttention requires the dim0 block stride in
         # elements to be a multiple of num_kv_heads * head_size.
         alignment = spec.num_kv_heads * spec.head_size * get_dtype_size(spec.dtype)
-        return replace(spec, block_stride_alignment=alignment)
+        return replace(spec, block_stride_alignment=math.lcm(spec.get_block_stride_alignment(), alignment))
 
     @staticmethod
     def get_kv_cache_shape(

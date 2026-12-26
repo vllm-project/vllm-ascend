@@ -150,7 +150,7 @@ Select the hardware tab and follow the steps in order. Run the commands inside t
     ock.mmc.evict_threshold_low = 80
     ```
 
-    Use `device_urma` for device-side UB on 950DT. For a UBoE parameter network, use `device_uboe` instead. Use the same protocol for the provider and all workers.
+    Use `device_urma` for device-side UB on 950DT. For a UBoE parameter network, keep `device_urma` and set `MF_DEVICE_URMA_ENABLE_UBOE=1` as shown in the launch scripts below. Use the same protocol for the provider and all workers.
 
     **`mmc-provider.conf`**
 

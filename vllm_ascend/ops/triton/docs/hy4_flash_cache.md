@@ -63,14 +63,13 @@ mapped group dequantization retain separate eligibility gates.
 
 Mooncake transfers complete packed pages through its unchanged pull path.
 Sliding-window specs retain the token needed for the consumer's final
-prompt replay. The backend declares `supports_unified_kv_cache` when its
-runtime views preserve Core's descriptor offsets and group overlays. The
-common `can_use_unified_kv_cache()` checks this declaration for every cache
-owner and requires a layer-compact, block-compact resolved layout. Allocation
-and worker budget admission use the same check, without HY4 model-name gates.
-The allocator still checks descriptor bounds and dense component strides;
-the worker still requires runner support and excludes sparse/compressed
-execution. Backends without the declaration keep their existing paths.
+prompt replay. Unified single-backing routing is enabled for `hy_v4_flash` /
+`hy_v4_flash_vl` via `_UNIFIED_KV_CACHE_MODEL_TYPES` together with
+`FlashAttentionBackend.get_runtime_shapes_and_dtypes`, and requires a
+layer-compact, block-compact resolved layout (`_can_use_unified_kv_cache()`).
+Pool bytes-per-block accounting lives in
+`AscendKVCacheConfigBuilder._get_pool_bytes_per_block()`, while the allocator
+enforces descriptor bounds and dense component strides.
 
 ## Origin and differences
 

@@ -126,7 +126,7 @@ class AscendAttentionBackend(AttentionBackend):
             raise ValueError("Dense attention runtime views require one unpacked K/V row per token.")
         if layout is KVCacheLayout.LBHNC:
             prefix = (runtime_blocks, spec.num_kv_heads, block_size)
-        elif layout in (KVCacheLayout.LBNHC, KVCacheLayout.BLNHC):
+        elif layout is KVCacheLayout.LBNHC:
             prefix = (runtime_blocks, block_size, spec.num_kv_heads)
         else:
             raise ValueError(f"{cls.get_name()} does not support KV cache layout {layout.name}.")

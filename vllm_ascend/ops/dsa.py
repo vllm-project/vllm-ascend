@@ -33,6 +33,7 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.v1.attention.backend import AttentionMetadata
 
 from vllm_ascend.models.layer.attention.layer import DSAAttention
+from vllm_ascend.ops.rope_dsv4 import DSPARK_ROPE_DRAFT_INDEX, get_cos_and_sin_dsa
 
 
 @dataclass
@@ -113,6 +114,7 @@ class AscendDeepseekSparseAttention(MultiHeadLatentAttentionWrapper):
         self.compressor = dsa_modules.compressor
         self.indexer_rotary_emb = dsa_modules.indexer_rotary_emb
         self.prefix = prefix
+        self.rope_update_layer_names: list[str] | None = None
 
         self.swa_cache_layer = dsa_modules.swa_cache_layer
 
@@ -166,6 +168,13 @@ class AscendDeepseekSparseAttention(MultiHeadLatentAttentionWrapper):
 
         output = torch.empty(output_shape, dtype=hidden_states.dtype, device=hidden_states.device)
 
+        if self.rope_update_layer_names is not None:
+            get_cos_and_sin_dsa(
+                positions.long(),
+                use_cache=True,
+                draft_index=DSPARK_ROPE_DRAFT_INDEX,
+                layer_names=self.rope_update_layer_names,
+            )
         dsa_forward(hidden_states, output, self.prefix)
 
         output = output.view(-1, output_shape[-1])
