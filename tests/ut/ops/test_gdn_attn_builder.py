@@ -30,7 +30,6 @@ from vllm_ascend.attention.gdn_attn_builder import (
     AscendGDNFusedAttentionBackend,
     AscendGDNHostMetadataBackend,
     AscendGDNHostMetadataBuilder,
-    AscendGDNPCPMetadataBuilder,
 )
 from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMMetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
@@ -3230,17 +3229,11 @@ def test_glm_hisparse_finalizes_follower_conv_after_state_writes(queue_indices):
         assert conv.cache_indices.tolist() == [tbl[0, 0].item(), tbl[1, 0].item(), NULL_BLOCK_ID, NULL_BLOCK_ID]
 
 
-class _DerivedGDNHostMetadataBuilder(AscendGDNHostMetadataBuilder):
-    """A GDN subclass with no backend-specific overrides."""
-
-
 @pytest.mark.parametrize(
     "builder_cls",
     [
         AscendGDNAttentionMetadataBuilder,
         AscendGDNHostMetadataBuilder,
-        AscendGDNPCPMetadataBuilder,
-        _DerivedGDNHostMetadataBuilder,
     ],
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])

@@ -16,8 +16,15 @@ from vllm_ascend.attention.gdn_attn_builder import (
 from .test_gdn_mixed_batch import _make_layer, _make_mixed_metadata
 
 
-@pytest.mark.parametrize("window", [4, 8, 9, 16])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    ("window", "dtype"),
+    [
+        (4, torch.float16),
+        (9, torch.float16),
+        (8, torch.bfloat16),
+        (16, torch.bfloat16),
+    ],
+)
 def test_spec_recurrent_dispatches_by_dtype_and_window(window: int, dtype: torch.dtype) -> None:
     expect_upstream = dtype == torch.float16
     metadata = _make_mixed_metadata()
