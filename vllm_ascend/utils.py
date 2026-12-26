@@ -1820,6 +1820,14 @@ def has_layer_idx(model_instance: torch.nn.Module) -> bool:
     return hasattr(model_instance, "model") and hasattr(model_instance.model, "start_layer")
 
 
+C4_MXFP_KV_CACHE_DTYPE = "mxfp4"
+
+
+def is_c4_mxfp_kv_quant(vllm_config: VllmConfig) -> bool:
+    cache_config = getattr(vllm_config, "cache_config", None)
+    return getattr(cache_config, "cache_dtype", None) == C4_MXFP_KV_CACHE_DTYPE
+
+
 # Enabled with ``--kv-cache-dtype mxfp8``, like the other Ascend C8 KV cache
 # flavors. The ModelSlim checkpoint recipe (fa_v.scale weights) is loaded when
 # present; it is not the switch.
@@ -1891,7 +1899,7 @@ def refresh_block_size(vllm_config):
     if cache_config.block_size is None:
         cache_config.block_size = 128
 
-    if is_c8_mxfp_kv_quant(vllm_config):
+    if is_c8_mxfp_kv_quant(vllm_config) or is_c4_mxfp_kv_quant(vllm_config):
         # Preserve explicit sizes across the generic 128-token override below.
         # The loaded backends resolve the page size before cache planning.
         return

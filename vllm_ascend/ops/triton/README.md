@@ -172,6 +172,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [msa/remap_index_slots.py](msa/remap_index_slots.py) | [Owner-local Index K slots](docs/remap_index_slots.md) |
 | [mul_add.py](mul_add.py) | Model/attention primitive or shared utility |
 | [muls_add.py](muls_add.py) | Model/attention primitive or shared utility |
+| [mxfp4_cache.py](mxfp4_cache.py) | [MXFP4 cache and scale writes](docs/mxfp4_cache.md) |
 | [mxfp_k_scale.py](mxfp_k_scale.py) | Model/attention primitive or shared utility |
 | [packed_cache_slot_mapping.py](packed_cache_slot_mapping.py) | Model/attention primitive or shared utility |
 | [paged_mqa_rows.py](paged_mqa_rows.py) | DeepSeek V4.1 [paged MQA row preparation](docs/paged_mqa_rows.md) |

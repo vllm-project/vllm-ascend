@@ -638,12 +638,13 @@ class AscendAttentionBackendImpl(AttentionImpl):
         if self.kv_cache_dtype in [torch.float16, torch.bfloat16, torch.float32]:
             self.enable_c8_quant = False
         else:
-            from vllm_ascend.utils import is_c8_mxfp_kv_quant
+            from vllm_ascend.utils import is_c4_mxfp_kv_quant, is_c8_mxfp_kv_quant
 
-            # MXFP8 / QFA-INT8 are switched on by --kv-cache-dtype itself, so
+            # MXFP4, MXFP8, and QFA-INT8 are switched on by --kv-cache-dtype, so
             # they must not be gated by the recipe-derived C8 flag.
             if (
                 not self.enable_c8_quant
+                and not is_c4_mxfp_kv_quant(self.vllm_config)
                 and not is_c8_mxfp_kv_quant(self.vllm_config)
                 and not is_qfa_int8_kv_quant(self.vllm_config)
             ):
@@ -652,7 +653,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                     "KV quantization is configured via `--kv-cache-dtype` upon service startup, "
                     "and the corresponding quantized weights are required. Expected one of: "
                     "QK_INT8_DYNAMIC_V_INT8 (per-layer quant_type, QFA INT8) or C8 "
-                    "(kv_cache_type), or run with --kv-cache-dtype mxfp8."
+                    "(kv_cache_type), or run with --kv-cache-dtype mxfp4 or mxfp8."
                 )
         self._use_layer_aware_fia_graph_replay = needs_layer_aware_fia_graph_replay()
         self._use_max_workspace_for_fia_graph = self._use_layer_aware_fia_graph_replay

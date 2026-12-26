@@ -64,6 +64,7 @@ from vllm_ascend.utils import (
     FP8_METHOD,
     bootstrap_custom_op_env,
     bootstrap_flashinfer_op_env,
+    is_c4_mxfp_kv_quant,
     is_c8_mxfp_kv_quant,
     is_decoder_append_prefill_scheduler,
     is_moe_model,
@@ -600,7 +601,9 @@ class NPUPlatform(Platform):
         if _get_deepseek_v4_variant(model_config) == "V4.1":
             return
 
-        if getattr(cache_config, "user_specified_block_size", False) and is_c8_mxfp_kv_quant(vllm_config):
+        if getattr(cache_config, "user_specified_block_size", False) and (
+            is_c8_mxfp_kv_quant(vllm_config) or is_c4_mxfp_kv_quant(vllm_config)
+        ):
             _validate_explicit_mxfp_block_size(vllm_config)
 
         super().update_block_size_for_backend(vllm_config)
@@ -1254,7 +1257,7 @@ def _config_deprecated_logging():
 
 
 def _validate_explicit_mxfp_block_size(vllm_config: VllmConfig) -> None:
-    """MXFP8 layers can bind backends outside the attention selector. Validate
+    """MXFP layers can bind backends outside the attention selector. Validate
     explicit sizes here before upstream skips selection or aligns hybrid pages.
     """
     from vllm.config.vllm import get_layers_from_vllm_config, set_current_vllm_config

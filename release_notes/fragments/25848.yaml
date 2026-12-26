@@ -1,0 +1,14 @@
+pr: 25848
+entries:
+  - category: feature
+    text: >-
+      Qwen3.6 models with compatible ModelSlim checkpoints can use MXFP4 C4A4 grouped-query
+      attention on Ascend 950 with `--quantization ascend --kv-cache-dtype mxfp4`.
+      FlashInfer Ascend QFA and its metadata operator must support `quant_mode=14` for
+      static per-channel V scales. ModelSlim FA3 checkpoints can supply E8M0 scales via
+      `fa_v.scale`. Cross-layer KV sharing is unsupported.
+  - category: feature
+    text: >-
+      On Ascend 950, MXFP4 attention automatically uses TileLang when installed to fuse QKV
+      rotation, quantization and cache writes for eligible layers with head sizes 128 and 256.
+      The unfused path remains available when TileLang is unavailable or a layer lacks Q/K rotation.

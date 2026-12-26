@@ -3455,10 +3455,11 @@ class TestNarrowVisibleDevices(TestBase):
         self.assertEqual(args.device_ids, [1])
 
 
-# ---- mxfp8 block-size resolution (moved from test_utils.py: these drive
+# ---- MXFP block-size resolution (moved from test_utils.py: these drive
 # NPUPlatform.update_block_size_for_backend, so they live with the platform) ----
 
 _QFA = "vllm_ascend.attention.attention_c8_mxfp.AscendC8MXFPAttentionBackend"
+_QFA_C4 = "vllm_ascend.attention.attention_c4_mxfp.AscendC4MXFPAttentionBackend"
 _QSA = "vllm_ascend.models.qwen4_exp.qsa.AscendQSABackend"
 
 
@@ -3475,7 +3476,7 @@ def _resolve_mxfp_size(backends, size=None, *, hybrid=False):
         layer.get_attn_backend.return_value = resolve_obj_by_qualname(name)
         layers[name] = layer
     cache = CacheConfig(block_size=size)
-    cache.cache_dtype = "mxfp8"
+    cache.cache_dtype = "mxfp4" if _QFA_C4 in backends else "mxfp8"
     config = SimpleNamespace(
         compilation_config=SimpleNamespace(static_forward_context=layers),
         cache_config=cache,
@@ -3494,6 +3495,8 @@ def _resolve_mxfp_size(backends, size=None, *, hybrid=False):
     ("backends", "size", "expected"),
     [
         ((_QFA,), None, 512),
+        ((_QFA_C4,), None, 512),
+        ((_QFA_C4,), 4608, 4608),
         ((_QSA,), None, 128),
         ((_QSA, _QFA), None, 512),
         ((_QFA,), 3072, 3072),
@@ -3506,7 +3509,7 @@ def test_mxfp_block_size(backends, size, expected):
 
 @pytest.mark.parametrize(
     ("backends", "size", "unsupported"),
-    [((_QSA, _QFA), 1792, _QFA), ((_QSA,), 1793, _QSA)],
+    [((_QSA, _QFA), 1792, _QFA), ((_QSA,), 1793, _QSA), ((_QFA_C4,), 768, _QFA_C4)],
 )
 def test_mxfp_rejects_invalid_size_before_hybrid_alignment(backends, size, unsupported):
     with pytest.raises(ValueError, match=f"{unsupported.split('.')[-1]} does not support --block-size {size}"):
