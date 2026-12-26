@@ -440,11 +440,11 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         self, input_size: int, *, output_size: int, dtype: torch.dtype
     ) -> Callable[[torch.Tensor], torch.Tensor] | None:
         """Only the standard, replicated token-wise FC can run on local target rows."""
-        project = self.combine_hidden_states
         if (
-            not self.model.use_aux_hidden_state
-            or getattr(project, "__self__", None) is not self
-            or getattr(project, "__func__", None) is not DFlashQwen3ForCausalLM.combine_hidden_states
+            input_size <= 0
+            or not self.model.use_aux_hidden_state
+            or "combine_hidden_states" in self.__dict__
+            or type(self).combine_hidden_states is not DFlashQwen3ForCausalLM.combine_hidden_states
         ):
             return None
         fc = self.model.fc
@@ -459,7 +459,7 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
             or fc.output_size != output_size
         ):
             return None
-        return project
+        return self.combine_hidden_states
 
     def get_draft_kv_cache_layer_names(self) -> list[str]:
         names = []
