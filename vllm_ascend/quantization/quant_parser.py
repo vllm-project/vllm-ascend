@@ -1,5 +1,30 @@
+from collections.abc import Iterator, Mapping
+
 import torch
 import torch_npu
+
+from vllm_ascend.quantization.utils import get_hif4_scale_dtype, get_hif4_x2_dtype
+
+
+def _get_hif4_quant_config(quant_type: str) -> dict:
+    x2_dtype = get_hif4_x2_dtype()
+    scale_dtype = get_hif4_scale_dtype()
+    # Modelslim emits "W4A4_HIFP4"; keep "W4A4_HIF4" as a compatibility alias.
+    if quant_type in ("W4A4_HIF4", "W4A4_HIFP4"):
+        return {
+            "act_quant_type": x2_dtype,
+            "weight_quant_type": x2_dtype,
+            "scale_dtype": scale_dtype,
+            "per_token_scale_dtype": scale_dtype,
+        }
+    if quant_type == "W4A8_HIFP4_MXFP8":
+        return {
+            "act_quant_type": torch.float8_e4m3fn,
+            "weight_quant_type": x2_dtype,
+            "scale_dtype": scale_dtype,
+            "per_token_scale_dtype": torch_npu.float8_e8m0fnu,
+        }
+    raise KeyError(quant_type)
 
 
 class QuantTypeMapping:
@@ -32,7 +57,29 @@ class QuantTypeMapping:
 
     @staticmethod
     def get_quant_settings():
-        return QuantTypeMapping.quant_configs
+        # HiF4 dtypes are resolved only when a HiF4 entry is indexed, so
+        # importing or using the non-HiF4 mappings does not read them on A5.
+        return _LazyQuantTypeMapping()
+
+
+class _LazyQuantTypeMapping(Mapping[str, dict]):
+    _HIF4_QUANT_TYPES = ("W4A4_HIF4", "W4A4_HIFP4", "W4A8_HIFP4_MXFP8")
+
+    def __getitem__(self, quant_type: str) -> dict:
+        if quant_type in self._HIF4_QUANT_TYPES:
+            return _get_hif4_quant_config(quant_type)
+        return QuantTypeMapping.quant_configs[quant_type]
+
+    def __iter__(self) -> Iterator[str]:
+        yield from QuantTypeMapping.quant_configs
+        yield from self._HIF4_QUANT_TYPES
+
+    def __len__(self) -> int:
+        return len(QuantTypeMapping.quant_configs) + len(self._HIF4_QUANT_TYPES)
+
+    def __contains__(self, quant_type: object) -> bool:
+        # Membership checks must not resolve HiF4 dtypes by indexing.
+        return quant_type in self._HIF4_QUANT_TYPES or quant_type in QuantTypeMapping.quant_configs
 
 
 def get_rollback_quant_type(rollback_quant_config):

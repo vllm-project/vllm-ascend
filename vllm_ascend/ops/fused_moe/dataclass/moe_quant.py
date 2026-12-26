@@ -50,11 +50,22 @@ class MoEQuantParams:
 
     @property
     def is_mxfp(self) -> bool:
-        return self.quant_type in (QuantType.W8A8MXFP, QuantType.W4A4MXFP, QuantType.W4A8MXFP, QuantType.W4A16MXFP)
+        return self.quant_type in (
+            QuantType.W8A8MXFP,
+            QuantType.W4A4MXFP,
+            QuantType.W4A8MXFP,
+            QuantType.W4A16MXFP,
+            QuantType.W4A4HIF4,
+        )
 
     @property
     def is_w4a4_mxfp(self) -> bool:
         return self.quant_type == QuantType.W4A4MXFP
+
+    @property
+    def is_hif4(self) -> bool:
+        """Whether this layer uses HiFloat4 rather than an MXFP format."""
+        return self.quant_type == QuantType.W4A4HIF4
 
     @property
     def is_int_quant(self) -> bool:
@@ -83,6 +94,10 @@ class MoEQuantParams:
     def get_dst_type(self):
         if self.is_w4a4_mxfp:
             return torch_npu.float4_e2m1fn_x2
+        elif self.is_hif4:
+            from vllm_ascend.quantization.utils import get_hif4_x2_dtype
+
+            return get_hif4_x2_dtype()
         elif self.is_mxfp or self.is_fp8:
             return torch.float8_e4m3fn
         elif self.dispatch_with_quant:
@@ -92,7 +107,11 @@ class MoEQuantParams:
 
     @property
     def get_scale_type(self):
-        if self.is_mxfp:
+        if self.is_hif4:
+            from vllm_ascend.quantization.utils import get_hif4_scale_dtype
+
+            return get_hif4_scale_dtype()
+        elif self.is_mxfp:
             return torch.float8_e8m0fnu
         elif self.dispatch_with_quant:
             return torch.float32
@@ -109,7 +128,13 @@ def _build_mxfp_params(
     mxfp_per_token_scale_dtype: torch.dtype | None = None,
     mxfp_use_bf16: bool | None = None,
 ) -> MoEMxfpParams | None:
-    if quant_type not in [QuantType.W8A8MXFP, QuantType.W4A4MXFP, QuantType.W4A8MXFP, QuantType.W4A16MXFP]:
+    if quant_type not in [
+        QuantType.W8A8MXFP,
+        QuantType.W4A4MXFP,
+        QuantType.W4A8MXFP,
+        QuantType.W4A16MXFP,
+        QuantType.W4A4HIF4,
+    ]:
         return None
 
     has_explicit_mxfp_args = any(
