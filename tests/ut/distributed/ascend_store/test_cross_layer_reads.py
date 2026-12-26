@@ -83,7 +83,7 @@ def test_loop_packs_and_last_reader(fixed, packed, monkeypatch):
         assert plan.restore_entries[54] == (entry(26),)
         assert plan.restore_entries[56] == (entry(28),)
         assert {26, 52} <= set(plan.prefetch_layer_map[54])
-        assert 54 in plan.prefetch_layer_map[56]
+        assert plan.prefetch_layer_map[56] == (28, 54)
     native.kv_cache_tensors = list(plan.kv_cache_tensors)
     sfa, indexer = GlmLoopTextConfig.get_ascend_mla_backends()
     layers = {}
