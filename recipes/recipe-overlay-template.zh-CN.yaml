@@ -49,7 +49,9 @@
 # 已有 supported_hardware 白名单时才追加硬件。
 # 原变体未限定硬件时，删去这一行。
 # 若原 tp 是标量，请用 C02 的预设指定 TP，保留原字段类型。
-# default_variant 按硬件选择初始变体。
+# supported_variants 只限制列出的硬件，只有一个变体时自动选中该变体。
+# 新增变体时，同步更新对应硬件的列表并用 default_variant 指定默认变体。
+# 预设中的 variants 必须是该列表的子集。未列出的硬件沿用原有选择规则。
 # hardware_opt_in_features 列出的特性默认关闭，用户可手动开启。
 # 删去基础配方没有的特性。
 # 提示仅在三个条件同时满足时显示。
@@ -59,9 +61,9 @@ meta:
   hardware:
     ascend_910b: supported
     ascend_910c: supported
-  default_variant:
-    ascend_910b: default
-    ascend_910c: default
+  supported_variants:
+    ascend_910b: [default]
+    ascend_910c: [default]
 
 variants:
   default:

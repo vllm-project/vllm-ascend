@@ -14,6 +14,7 @@ update these cases explicitly.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from unittest.mock import Mock, call
 
 import ci_gate_status as cgs
@@ -155,13 +156,7 @@ class TestWaiverVerdicts:
     """skip_ci handling: verified waiver passes, ineligible label fails."""
 
     def waiver_gate(self, **kwargs) -> cgs.GateInput:
-        defaults = {
-            "labels": {"skip_ci"},
-            "suites": {},
-            "waiver_verified": True,
-        }
-        defaults.update(kwargs)
-        return cgs.GateInput(**defaults)
+        return replace(cgs.GateInput(labels={"skip_ci"}, suites={}, waiver_verified=True), **kwargs)
 
     def test_verified_waiver_passes_without_any_suite(self):
         verdict = cgs.build_verdict(self.waiver_gate())
@@ -206,6 +201,44 @@ class TestWaiverVerdicts:
         assert verdict.state == "failure"
         assert any("does not grant a waiver" in reason for reason in verdict.reasons)
         assert any("ci-basic has not run" in reason for reason in verdict.reasons)
+
+
+class TestTriageOutputs:
+    @pytest.mark.parametrize(
+        "labels,states,expected",
+        [
+            (set(), {"ci-basic": "success"}, ("basic", "passed")),
+            ({"ready-precise"}, {"ci-basic": "success", "ci-e2e": "success"}, ("precise", "passed")),
+            (
+                {"ready-precise", "main2main"},
+                {"ci-basic": "success", "ci-e2e": "failure", "ci-e2e-main2main": "success"},
+                ("main2main", "passed"),
+            ),
+            ({"ready-precise", "fast-track"}, {"ci-basic": "success", "ci-e2e": "failure"}, ("precise", "failed")),
+            ({"ready-precise", "fast-track"}, {"ci-basic": "error"}, ("precise", "failed")),
+            ({"ready-precise", "fast-track"}, {"ci-basic": "success", "ci-e2e": "pending"}, None),
+            ({"main2main"}, {"ci-basic": "success"}, None),
+            (set(), {"ci-basic": "failure"}, None),
+        ],
+    )
+    def test_label_scope_is_independent_of_merge_requirements(self, monkeypatch, tmp_path, labels, states, expected):
+        output = tmp_path / "output"
+        monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+        gate = cgs.GateInput(
+            labels=labels,
+            suites={ctx: suite(state) for ctx, state in states.items()},
+            context_facts=source_facts(),
+            codeowners_ok=False,
+            codeowners_reasons=["approval missing"],
+        )
+        verdict = cgs.build_verdict(gate)
+        assert verdict.state == "failure"
+        cgs.write_triage_outputs(gate, verdict)
+        if expected:
+            scope, result = expected
+            assert output.read_text() == f"test_scope={scope}\ntest_result={result}\n"
+        else:
+            assert not output.exists()
 
 
 class TestCodeownersVerdict:
@@ -653,21 +686,25 @@ class TestVllmMainLine:
         assert cgs.published_suite_result(suites) is published
 
     @pytest.mark.parametrize(
-        ("state", "base", "waived", "refresh", "expected_rc"),
+        ("run", "state", "base", "waived", "refresh", "triage", "expected_rc"),
         [
-            ("success", "main", False, True, 0),
-            ("failure", "main", False, True, 1),
-            ("pending", "main", False, True, 0),
-            ("success", "main", True, False, 0),
-            ("success", "releases/v1", False, False, 0),
+            ("basic", "success", "main", False, True, "passed", 0),
+            ("basic", "failure", "main", False, True, "failed", 1),
+            ("basic", "pending", "main", False, True, None, 0),
+            ("basic", "success", "main", True, False, None, 0),
+            ("basic", "success", "releases/v1", False, False, "passed", 0),
+            ("review", "success", "main", False, False, None, 0),
         ],
     )
-    def test_basic_result_can_refresh_while_e2e_is_pending_and_errors_do_not_affect_gate(
-        self, monkeypatch, tmp_path, pull, state, base, waived, refresh, expected_rc
+    def test_post_ci_updates_share_publication_but_do_not_block_each_other_or_the_gate(
+        self, monkeypatch, tmp_path, pull, run, state, base, waived, refresh, triage, expected_rc
     ):
         pull["base"]["ref"] = base
+        pull["labels"] = [{"name": "ready-precise"}, {"name": "fast-track"}]
+        output = tmp_path / "output"
+        monkeypatch.setenv("GITHUB_OUTPUT", str(output))
         path = tmp_path / "event.json"
-        path.write_text(json.dumps({"workflow_run": {"html_url": "basic"}}))
+        path.write_text(json.dumps({"workflow_run": {"html_url": run}}))
         monkeypatch.setenv("GITHUB_EVENT_PATH", str(path))
         suites = {"ci-basic": cgs.SuiteInput(state="success", target_url="basic"), "ci-e2e": suite(state)}
         monkeypatch.setattr(cgs, "current_pull", Mock(return_value=pull))
@@ -687,6 +724,10 @@ class TestVllmMainLine:
         rc = cgs.gather_and_evaluate("o/r", 42, pull["head"]["sha"], "https://example/run", "pat", check_token="gh")
         assert rc == expected_rc
         assert write.call_count == 1
+        if triage:
+            assert output.read_text() == f"test_scope=precise\ntest_result={triage}\n"
+        else:
+            assert not output.exists()
         if refresh:
             update.assert_called_once_with("o/r", pull, "gh")
         else:
