@@ -220,7 +220,7 @@ def layer_reason(decoder) -> str | None:
         return "forward_hooks"
     runner = getattr(mlp, "experts", None)
     routed = getattr(runner, "routed_experts", None)
-    if routed is None or routed.quant_type != QuantType.W4A8:
+    if runner is None or routed is None or routed.quant_type != QuantType.W4A8:
         return "quant_scheme"
     if getattr(decoder, "use_attn_reduce_scatter_for_moe", False) or mlp.is_sequence_parallel:
         return "sequence_parallel"
