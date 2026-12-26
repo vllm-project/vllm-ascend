@@ -1,0 +1,12 @@
+pr: 24045
+entries:
+  - category: feature
+    text: >-
+      Added MooncakeHeterogeneousConnector, which lets an Ascend NPU Prefill node
+      serve a Decode node running upstream vLLM on a GPU; only the prefill node
+      needs vLLM-Ascend. Configure it with kv_connector=MooncakeHeterogeneousConnector
+      and kv_role=kv_producer, passing rdma_host, advertise_host and device_name
+      (plus the optional port_offset and metadata_timeout_s) in
+      kv_connector_extra_config.
+    highlight: true
+    hardware: [A2, A3]
