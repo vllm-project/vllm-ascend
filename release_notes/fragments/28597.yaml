@@ -1,0 +1,8 @@
+pr: 28597
+entries:
+  - category: performance
+    text: >-
+      Reduced DFlash2 speculative draft proposal latency on Ascend NPUs by fusing candidate
+      transition scoring with sequential draft selection, cutting selector scoring and sampling
+      time from 292.9-301.5 us to 81.1-82.1 us across 1-32 requests (vocab_size=154880, rank=128,
+      7 steps, top_k=16) on Atlas A3.
