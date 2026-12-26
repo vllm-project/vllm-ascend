@@ -23,6 +23,7 @@ import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.models.qwen4_exp.amd.model_state import Qwen4ExpModelState
+from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
@@ -38,6 +39,37 @@ from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import (
     AscendMambaHybridModelState,
 )
+
+_HISTORY_BLOCK_SIZE = 64
+
+
+@triton.jit(do_not_specialize=["num_reqs", "rows", "token_stride", "request_stride", "eos"])
+def _ngram_history_kernel(
+    token_ids,
+    committed,
+    requests,
+    context,
+    num_reqs,
+    rows,
+    token_stride,
+    request_stride,
+    eos,
+    HISTORY: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offset = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    row = offset // HISTORY
+    active = row < num_reqs
+    safe_row = tl.where(active, row, 0)
+    slot = tl.load(requests + safe_row * request_stride, active, other=0).to(tl.int64)
+    start = tl.load(committed + slot, active, other=0).to(tl.int64)
+    position = start + offset % HISTORY - HISTORY
+    token = tl.load(
+        token_ids + slot * token_stride + tl.maximum(position, 0),
+        active & (position >= 0),
+        other=eos,
+    )
+    tl.store(context + offset, token, row < rows)
 
 
 class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
@@ -192,15 +224,83 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
     def _uses_global_mamba_pcp(self) -> bool:
         return True
 
+    def prepare_inputs_embeds(self, scheduled_encoder_inputs, input_batch, req_states):
+        # History depends on the previous step's committed tokens, never on
+        # the current embedding TP reduction. Keep the graph buffer address.
+        if (
+            self.uses_ngram_embedding
+            and not scheduled_encoder_inputs
+            and input_batch.pcp is None
+            and not getattr(input_batch, "is_dummy", False)
+            and not input_batch.has_prefill
+            and input_batch.num_reqs > 0
+            and not torch.npu.is_current_stream_capturing()
+        ):
+            assert getattr(self, "_pending_history", None) is None
+            stream = getattr(self, "_history_stream", None)
+            if stream is None:
+                stream = self._history_stream = torch.npu.Stream()
+            main = torch.npu.current_stream()
+            stream.wait_stream(main)
+            try:
+                with torch.npu.stream(stream):
+                    result = self._build_history(input_batch, req_states)
+                self._pending_history = (input_batch, req_states, result)
+                return super().prepare_inputs_embeds(scheduled_encoder_inputs, input_batch, req_states)
+            except BaseException:
+                main.wait_stream(stream)
+                self._pending_history = None
+                raise
+        return super().prepare_inputs_embeds(scheduled_encoder_inputs, input_batch, req_states)
+
     def _prepare_ngram_context(self, input_batch, req_states):
+        pending = getattr(self, "_pending_history", None)
+        if pending is not None:
+            self._pending_history = None
+            torch.npu.current_stream().wait_stream(self._history_stream)
+            if pending[0] is input_batch and pending[1] is req_states:
+                return pending[2]
+        return self._build_history(input_batch, req_states)
+
+    def finish_execution(self, *, failed: bool) -> None:
+        try:
+            if failed:
+                self._pending_history = None
+                stream = getattr(self, "_history_stream", None)
+                if stream is not None:
+                    # A failed step may reuse pinned token history on the CPU.
+                    stream.synchronize()
+        finally:
+            super().finish_execution(failed=failed)
+
+    def _build_history(self, input_batch, req_states):
         use_pcp = input_batch.pcp is not None and not getattr(input_batch, "is_dummy", False)
         num_reqs = input_batch.num_reqs
         context = self.ngram_context
         if use_pcp:
             context = context[: input_batch.num_reqs_after_padding]
-        context.fill_(self.ngram_eos_token_id)
         if num_reqs == 0:
+            context.fill_(self.ngram_eos_token_id)
             return context
+
+        if not use_pcp and context.device.type == "npu":
+            token_ids = req_states.all_token_ids.gpu
+            _ngram_history_kernel[(triton.cdiv(context.numel(), _HISTORY_BLOCK_SIZE),)](
+                token_ids,
+                req_states.num_computed_tokens.gpu,
+                input_batch.idx_mapping,
+                context,
+                num_reqs,
+                context.shape[0],
+                token_ids.stride(0),
+                input_batch.idx_mapping.stride(0),
+                self.ngram_eos_token_id,
+                context.shape[1],
+                _HISTORY_BLOCK_SIZE,
+            )
+            return context
+
+        context.fill_(self.ngram_eos_token_id)
 
         requests = input_batch.idx_mapping[:num_reqs].long()
         if use_pcp:
@@ -217,7 +317,8 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         # `ngram_context_offsets <= 0` keeps flattened indices within each row.
         flat_indices = requests.unsqueeze(1) * token_ids.shape[1] + indices.clamp_min(0)
         history = token_ids.view(-1).index_select(0, flat_indices.flatten()).view_as(indices)
-        context[:num_reqs].copy_(torch.where(indices >= 0, history, self.ngram_eos_token_id))
+        active_context = context[:num_reqs]
+        torch.where(indices >= 0, history, active_context, out=active_context)
         return context
 
     def initialize_spec_cpu_length_sync(self, runner: Any) -> None:
