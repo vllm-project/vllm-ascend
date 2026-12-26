@@ -1344,3 +1344,67 @@
 # upstreamed to vLLM and this patch removed.
 # Worker retry returns a structured result, consumed before the completion vote.
 # Recovery-result API demo (maintainer fork): https://github.com/fangyuchu/vllm/pull/323
+#
+# ** File: platform/patch_mistral4_config.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.transformers_utils.model_arch_config_convertor.ModelArchConfigConvertorBase.is_deepseek_mla`
+#   2. `vllm.config.model.ModelConfig._verify_quantization`
+#   3. `vllm_ascend.quantization.utils.maybe_auto_detect_quantization`
+#    Why:
+#       Upstream vLLM does not yet list `mistral4` in `is_deepseek_mla()`, causing
+#       `model_config.use_mla` to stay False and preventing absorbed MLA / PD
+#       disaggregation as well as generic MLA RoPE buffer allocation. Additionally,
+#       Mistral-Small-4 ships per-tensor FP8 weights whose format is unsupported on
+#       Ascend A2 and must be dequantized to BF16 at load time (while leaving
+#       explicit `--quantization ascend` W8A8 INT8 checkpoints untouched).
+#    How:
+#       Recognize `mistral4` in `is_deepseek_mla()` so `use_mla` is declared
+#       generically at config resolution time, intercept upstream per-tensor FP8
+#       validation, and prevent post-config auto-detection from re-enabling FP8.
+#    Related PR (if no, explain why):
+#       No upstream PR yet registers `mistral4` in vLLM.
+#    Future Plan:
+#       Remove this patch once upstream vLLM recognizes `mistral4` as MLA and
+#       Ascend natively supports Mistral per-tensor FP8 checkpoints.
+#
+# ** File: platform/patch_mistral4_mistral3.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.model_executor.models.mistral3.Mistral3ProcessingInfo.get_hf_processor`
+#   2. `vllm.model_executor.models.mistral3.Mistral3MultiModalProcessor._postprocess_prompt`
+#   3. `vllm.model_executor.models.mistral3.init_vllm_registered_model`
+#    Why:
+#       Upstream vLLM builds the nested text model from the wrapper architecture
+#       and expands image placeholders with the Tekken tokenizer, whose v15+
+#       control tokens live outside the BPE vocabulary.
+#    How:
+#       Resolve the nested text model as `Mistral4ForCausalLM`, build the HF
+#       processor on the checkpoint's tokenizer, and defensively restore raw image
+#       placeholders of Tekken v15+ prompts before prompt updates are applied.
+#    Related PR (if no, explain why):
+#       No upstream PR yet registers Mistral-Small-4 in vLLM.
+#    Future Plan:
+#       Contribute the Mistral 4 model and Mistral 3 wrapper adaptations to vLLM
+#       and remove this patch together with `patch_mistral4_config.py`.
+#
+# ** File: worker/patch_mistral4.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm_ascend.models.mistral4.Mistral4Model.__init__` / `.load_weights`
+#   2. `vllm.model_executor.layers.attention.MLAAttention.get_kv_cache_spec`
+#      (vLLM v0.34.0) or `.get_kv_cache_config` (vLLM main)
+#   3. `vllm.model_executor.models.mistral_large_3_eagle.EagleMistralLarge3ForCausalLM.__init__` / `.load_weights`
+#    Why:
+#       Native Mistral-Small-4 FP8 checkpoints store scalar dense scales and
+#       per-expert scales that must be dequantized to BF16 on NPU, while
+#       ModelSlim W8A8 INT8 checkpoints (`--quantization ascend`) carry their own
+#       INT8 `.weight_scale` tensors and must bypass FP8 dequantization.
+#       Furthermore, CANN FIA V4 requires 512-rank physical MLA KV caches rather
+#       than Mistral-Small-4's semantic 256-rank latents (for both target and
+#       EAGLE draft layers to enable absorbed MLA and PD disaggregation).
+#    How:
+#       Guard FP8 dequantization with `quant_config is None`, align 256-rank MLA
+#       layers on both Mistral4 target and EAGLE draft models to a 512-rank
+#       physical KV cache, and expose the multimodal text-embedding helpers.
+#    Related PR (if no, explain why):
+#       No upstream PR yet registers Mistral-Small-4 in vLLM.
+#    Future Plan:
+#       Remove once native FP8 and 256-rank MLA KV kernels are supported on NPU.

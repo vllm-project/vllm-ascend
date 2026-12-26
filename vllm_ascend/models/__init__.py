@@ -207,6 +207,13 @@ def register_model():
         "MistralLarge4DSparkModel",
         "vllm_ascend.models.mistral_large4:AscendMistralLarge4DSparkForCausalLM",
     )
+    # Mistral-Small-4: the Mistral 3 wrapper nests a text model that reuses
+    # the DeepSeek MLA implementation. The wrapper itself is adapted by
+    # vllm_ascend.patch.platform.patch_mistral4_mistral3.
+    ModelRegistry.register_model(
+        "Mistral4ForCausalLM",
+        "vllm_ascend.models.mistral4:Mistral4ForCausalLM",
+    )
     # Ascend Step5: MRV2 port reusing the vLLM 0.33 upstream skeleton (ring +
     # summary CSA state, MoE, weight loading) with the NPU compute kernels
     # proven in the MRV1 implementation; overwrites the upstream mappings.
