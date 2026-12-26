@@ -1,0 +1,4 @@
+pr: 25427
+entries:
+  - category: bugfix
+    text: Fixed KDA speculative decoding failures on Atlas A2 and A3 when large batches exceeded the launch grid limit during state updates.
