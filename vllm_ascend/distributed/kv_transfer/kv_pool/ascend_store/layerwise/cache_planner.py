@@ -326,8 +326,6 @@ def plan_layerwise_cache_reuse(
             raise NotImplementedError(f"Reusable cache {name} has unsupported state semantics: {type(spec).__name__}")
     if vllm_config.cache_config.num_gpu_blocks_override is not None:
         raise ValueError("Layerwise offload does not support num_gpu_blocks_override; use automatic block sizing.")
-    if any(tensor.host_resident for tensor in kv_cache_config.kv_cache_tensors) or any(
-        getattr(spec, "store_on_host", False) for spec in planner.spec_by_entry.values()
-    ):
+    if any(tensor.host_resident for tensor in kv_cache_config.kv_cache_tensors):
         raise ValueError("Layerwise offload requires device-resident cache tensors.")
     return layout

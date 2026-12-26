@@ -111,7 +111,7 @@ def test_qsa_hot_paths_do_not_add_host_tensor_syncs() -> None:
 def test_qsa_metadata_ignores_full_graph_dummy_request_boundaries() -> None:
     attn_utils = _source("vllm_ascend/worker/v2/attn_utils.py")
     branch_start = attn_utils.index("isinstance(attn_metadata_builder, QSAMetadataBuilder)")
-    branch_end = attn_utils.index("metadata_variants =", branch_start)
+    branch_end = attn_utils.index("if is_qsa_group:", branch_start)
     branch = attn_utils[branch_start:branch_end]
 
     assert "num_reqs > num_actual_reqs" in branch

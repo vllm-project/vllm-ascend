@@ -66,7 +66,6 @@ set `PP=1`, `PCP=1` and `DCP=1` there. Choose the **Prefill** settings below.
 #### Host memory and feature compatibility
 
 - Enable eager Host mirroring. With `PCP > 1`, each worker has a private Host pool.
-- Do not enable `additional_config.sparse_kv_offload_config.enabled` with HiSparse.
 
 Concurrent MemFabric Host pool initialization can exhaust contiguous physical
 pages even when the host has enough free memory. If `offload.initialize()`
@@ -367,7 +366,7 @@ before starting Decode.
     ```
 
 After both services are ready, route requests through the
-[D-first proxy](layerwise_and_sparse_kv_cache_offloading.md#4-start-the-pd-proxy).
+[D-first proxy](layerwise_kv_cache_offloading.md#3-start-the-pd-proxy).
 
 #### Reserve static huge pages on A5 (950PR and 950DT)
 

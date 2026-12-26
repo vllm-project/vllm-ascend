@@ -17,7 +17,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
-from collections.abc import Callable, Collection
+from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -28,7 +28,6 @@ import torch
 import torch.distributed as dist
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_dp_group
-from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
@@ -44,14 +43,6 @@ from vllm.v1.worker.utils import AttentionGroup
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
-from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h import get_prebound_copy_sfa_slots
-from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.copy_sfa_topk_slots import CopySfaRequestStates
-from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.request_identity import RequestIdentityRegistry
-from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
-    get_sparse_kv_offload_manager,
-    reset_sparse_kv_offload_request_owners,
-    update_sparse_kv_offload_metadata,
-)
 from vllm_ascend.utils import embedding_tp_enable, should_skip_allreduce_across_dp_group
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
@@ -119,9 +110,6 @@ class AscendModelState(DefaultModelState):
     block_tables: tuple[torch.Tensor, ...]
     slot_mappings: torch.Tensor
 
-    def runner_plan_launch_d2h(self, **kwargs) -> None:
-        """Runner-assigned hook: plan and launch the delayed D2H batch."""
-
     def finish_execution(self, *, failed: bool) -> None:
         """Join auxiliary metadata work even if input preparation failed."""
         if self.device_metadata is not None:
@@ -147,50 +135,6 @@ class AscendModelState(DefaultModelState):
 
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
-        self._offload_req_ids: CpuGpuBuffer | None = None
-        self._offload_token_to_req: CpuGpuBuffer | None = None
-        self._offload_pool_slots: CpuGpuBuffer | None = None
-        self._offload_pool_active: CpuGpuBuffer | None = None
-        self._offload_pool_generations: CpuGpuBuffer | None = None
-        self._offload_stable_prefixes: CpuGpuBuffer | None = None
-        self._offload_request_states: CopySfaRequestStates | None = None
-        self._offload_request_identity: RequestIdentityRegistry | None = None
-        self._offload_live_req_ids: Collection[str] = ()
-        self._offload_draft_attn_groups: list[list[AttentionGroup]] = []
-        self._offload_draft_layer_names: set[str] = set()
-        sparse_cfg = get_ascend_config().sparse_kv_offload_config
-        if sparse_cfg.enabled:
-            self._offload_request_identity = RequestIdentityRegistry(
-                on_wrap=lambda: reset_sparse_kv_offload_request_owners(self.vllm_config)
-            )
-            pin_memory = is_pin_memory_available()
-            self._offload_req_ids = CpuGpuBuffer(
-                vllm_config.scheduler_config.max_num_seqs,
-                dtype=torch.int64,
-                device=device,
-                pin_memory=pin_memory,
-            )
-            self._offload_token_to_req = CpuGpuBuffer(
-                vllm_config.scheduler_config.max_num_batched_tokens,
-                dtype=torch.int32,
-                device=device,
-                pin_memory=pin_memory,
-            )
-            if sparse_cfg.use_fused_copy_sfa:
-                pool_capacity = vllm_config.scheduler_config.max_num_seqs + 2
-                self._offload_pool_slots = CpuGpuBuffer(
-                    pool_capacity, dtype=torch.int32, device=device, pin_memory=pin_memory
-                )
-                self._offload_pool_active = CpuGpuBuffer(
-                    pool_capacity, dtype=torch.bool, device=device, pin_memory=pin_memory
-                )
-                self._offload_pool_generations = CpuGpuBuffer(
-                    pool_capacity, dtype=torch.int64, device=device, pin_memory=pin_memory
-                )
-                self._offload_stable_prefixes = CpuGpuBuffer(
-                    pool_capacity, dtype=torch.int32, device=device, pin_memory=pin_memory
-                )
-                self._offload_request_states = CopySfaRequestStates()
         self._initialize_decoder_replay()
 
     def _initialize_decoder_replay(self) -> None:
@@ -412,13 +356,6 @@ class AscendModelState(DefaultModelState):
             inner.moe_layer_index = outer.moe_layer_index
             yield
 
-    def remove_request(self, req_id: str) -> None:
-        super().remove_request(req_id)
-        if self._offload_request_identity is not None:
-            self._offload_request_identity.remove(req_id)
-        if self._offload_request_states is not None:
-            self._offload_request_states.remove_request(req_id)
-
     def _get_engram_device_inputs(self, input_batch: AscendInputBatch) -> dict[str, torch.Tensor]:
         """Device request coordinates for upstream NgramHashState."""
         layer_name = getattr(self.model, "engram_cache_layer_name", None)
@@ -578,11 +515,6 @@ class AscendModelState(DefaultModelState):
             expert_offload.prepare_capture(self.model, input_batch)
         # vLLM #50945 adds this contract; Ascend still disables DBO.
         assert ubatch_idx == 0, "DBO is not supported on Ascend"
-        # Legacy callers (and pre-D2H unit fixtures) build this state via
-        # __new__ without the delayed-D2H buffers; read them defensively and
-        # bind once for the whole method so every branch can use them.
-        pool_generations = getattr(self, "_offload_pool_generations", None)
-        stable_prefixes = getattr(self, "_offload_stable_prefixes", None)
         if cudagraph_mode == CUDAGraphMode.FULL:
             # Use padded sizes - padding is handled by model_runner.prepare_attn.
             num_reqs = input_batch.num_reqs_after_padding
@@ -623,100 +555,6 @@ class AscendModelState(DefaultModelState):
                 and bool(np.any(history_batch.num_computed_tokens_np[: history_batch.num_reqs] > 0))
             )
         query_start_loc_cpu = torch.from_numpy(input_batch.query_start_loc_np)
-        offload_req_ids = getattr(self, "_offload_req_ids", None)
-        offload_token_to_req = getattr(self, "_offload_token_to_req", None)
-        if offload_req_ids is not None:
-            assert offload_token_to_req is not None
-            assert self._offload_request_identity is not None
-            update_sparse_kv_offload_metadata(
-                input_batch.num_tokens,
-                input_batch.num_reqs,
-                num_input_tokens,
-                num_reqs,
-                input_batch.req_ids,
-                input_batch.query_start_loc_np,
-                offload_req_ids,
-                offload_token_to_req,
-                request_identity=self._offload_request_identity,
-                is_dummy=getattr(input_batch, "is_dummy", False),
-            )
-        pool_slots = getattr(self, "_offload_pool_slots", None)
-        pool_active = getattr(self, "_offload_pool_active", None)
-        request_states = getattr(self, "_offload_request_states", None)
-        restore_copy_sfa_tails = False
-        complete_copy_sfa_decode: Callable[[bool], None] | None = None
-        if request_states is not None:
-            assert pool_slots is not None and pool_active is not None
-            offload_dummy = getattr(input_batch, "is_dummy", False)
-            histories = [
-                history
-                for groups in [*attn_groups, *getattr(self, "_offload_draft_attn_groups", [])]
-                for group in groups
-                for builder in group.metadata_builders
-                if (history := getattr(builder, "lim_last_cache", None)) is not None
-            ]
-            restore_copy_sfa_tails, dense_fills, _ = request_states.prepare(
-                req_ids=input_batch.req_ids[: input_batch.num_reqs],
-                live_req_ids=self._offload_live_req_ids,
-                slots=pool_slots.np,
-                active=pool_active.np,
-                prebound_slots=get_prebound_copy_sfa_slots() if not offload_dummy else {},
-                computed_tokens=input_batch.num_computed_tokens_np if not offload_dummy else None,
-                padded_reqs=num_reqs,
-                block_size=self.vllm_config.cache_config.block_size,
-                hot_tokens=get_ascend_config().sparse_kv_offload_config.topk_buffer_size,
-                dummy=offload_dummy,
-                lim_cache_histories=histories,
-                generations=pool_generations.np if pool_generations is not None else None,
-            )
-            # Mooncake SFA may need extra hot-row/tail setup on first decode.
-            # Prepare before attention metadata; complete the handoff below only after
-            # metadata and required copy calls succeed, before delayed D2H.
-            if not offload_dummy and has_kv_transfer_group():
-                prepare = getattr(get_kv_transfer_group(), "prepare_copy_sfa_decode", None)
-                if prepare is not None:
-                    restore_copy_sfa_tails, dense_fills, complete_copy_sfa_decode = prepare(
-                        input_batch,
-                        pool_slots.np,
-                        block_tables,
-                        dense_fills,
-                        restore_tails=restore_copy_sfa_tails,
-                    )
-            if dense_fills:
-                get_sparse_kv_offload_manager().dense_fill_copy_sfa_rows(
-                    dense_fills,
-                    block_size=self.vllm_config.cache_config.block_size,
-                    block_table=block_tables[0],
-                )
-            manager = get_sparse_kv_offload_manager()
-            if manager is not None and pool_generations is not None and stable_prefixes is not None:
-                # Newly bound rows adopt the manager's D2H ledger at their
-                # aligned computed frontier; every row then publishes its
-                # stable prefix for the metadata builder.
-                assert pool_slots is not None
-                num_real_reqs = input_batch.num_reqs
-                if offload_dummy:
-                    stable_prefixes.np[:num_reqs] = 0
-                else:
-                    active_slots = pool_slots.np[:num_real_reqs].astype(np.int64, copy=False)
-                    active_generations = pool_generations.np[:num_real_reqs]
-                    owner_generations = manager.d2h_owner_generations_cpu[active_slots]
-                    newly_bound = owner_generations != active_generations
-                    if np.any(newly_bound):
-                        computed = input_batch.num_computed_tokens_np[:num_real_reqs]
-                        initial_prefixes = (
-                            computed[newly_bound]
-                            // self.vllm_config.cache_config.block_size
-                            * self.vllm_config.cache_config.block_size
-                        )
-                        manager.initialize_d2h_slots(
-                            active_slots[newly_bound],
-                            active_generations[newly_bound],
-                            initial_prefixes,
-                        )
-                    stable_prefixes.np[:num_real_reqs] = manager.d2h_stable_prefixes_cpu[active_slots]
-                pool_generations.copy_to_gpu(num_reqs)
-                stable_prefixes.copy_to_gpu(num_reqs)
         is_prefilling = torch.from_numpy(
             apply_prefill_as_decode_mask(input_batch.is_prefilling_np, input_batch.prefill_runs_as_decode_np)
         )
@@ -776,14 +614,6 @@ class AscendModelState(DefaultModelState):
             # Same wiring as model_runner_v1
             full_graph_mode=cudagraph_mode == CUDAGraphMode.FULL,
             model_specific_attn_metadata=self.with_idle_dp_attn_metadata(model_specific_attn_metadata),
-            req_ids_tensor=offload_req_ids.gpu[:num_reqs] if offload_req_ids is not None else None,
-            token_to_req=offload_token_to_req.gpu[:num_input_tokens] if offload_token_to_req is not None else None,
-            offload_dummy=getattr(input_batch, "is_dummy", False),
-            req_topk_buffer_slots=pool_slots.cpu[:num_reqs] if pool_slots is not None else None,
-            req_topk_buffer_active=pool_active.cpu[:num_reqs] if pool_active is not None else None,
-            req_topk_buffer_stable_prefixes=(stable_prefixes.gpu[:num_reqs] if stable_prefixes is not None else None),
-            copy_sfa_restore_tails=restore_copy_sfa_tails,
-            draft_layer_names=getattr(self, "_offload_draft_layer_names", None),
             common_metadata_callback=(
                 lambda group_id, common: self._decoder_replay_common_metadata.__setitem__(group_id, common)
             )
@@ -791,31 +621,4 @@ class AscendModelState(DefaultModelState):
             else None,
         )
         self._prepare_decoder_replay(input_batch, cudagraph_mode, attn_groups, kv_cache_config)
-        restored = False
-        if restore_copy_sfa_tails:
-            manager = get_sparse_kv_offload_manager()
-            for metadata in self.attn_metadata.values():
-                if getattr(metadata, "copy_sfa_copy_src_offsets", None) is not None:
-                    manager.restore_copy_sfa_tails(metadata)
-                    restored = True
-                    break
-        # Validate the first-decode PD handoff before D2H can consume its rows.
-        if complete_copy_sfa_decode is not None:
-            complete_copy_sfa_decode(restored)
-        # Delayed D2H planning and launching moved to the runner's step
-        # boundary (model_runner._sparse_kv_offload_d2h_plan_launch): the
-        # builder only settles offload state and consumes it here.
-        # Delayed D2H: plan and launch via the runner hook.
-        if request_states is not None and not getattr(input_batch, "is_dummy", False) and pool_generations is not None:
-            manager = get_sparse_kv_offload_manager()
-            assert pool_slots is not None
-            num_real_reqs = input_batch.num_reqs
-            self.runner_plan_launch_d2h(
-                computed_tokens=input_batch.num_computed_tokens_np[:num_real_reqs],
-                pool_slots=pool_slots.np[:num_real_reqs],
-                pool_generations=pool_generations.np[:num_real_reqs],
-                block_table=block_tables[manager.d2h_host_kv_cache_group_id][:num_real_reqs].cpu().numpy(),
-                num_real_reqs=num_real_reqs,
-            )
-
         return self.attn_metadata

@@ -239,15 +239,6 @@ def _validate_eplb_config(vllm_config: VllmConfig) -> None:
         raise ValueError("EPLB is not supported with elastic EP on Ascend.")
 
 
-def _validate_sparse_kv_offload_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
-    attention_config = getattr(vllm_config, "attention_config", None)
-    if (
-        getattr(attention_config, "hisparse_config", None) is not None
-        and ascend_config.sparse_kv_offload_config.enabled
-    ):
-        raise ValueError("Sparse KV offload cannot be combined with HiSparse")
-
-
 def _validate_finegrained_tp_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
     # Checked here, not in AscendConfig: MultiConnector children re-validate the config
     # with per-child copies that cannot see sibling connectors.
@@ -282,7 +273,6 @@ def validate_features(vllm_config: VllmConfig, ascend_config: AscendConfig) -> N
     _validate_direct_reload_config(vllm_config, ascend_config)
     _validate_kv_load_failure_policy(vllm_config)
     _validate_mooncake_connector_v1_role(vllm_config)
-    _validate_sparse_kv_offload_config(vllm_config, ascend_config)
     _validate_finegrained_tp_config(vllm_config, ascend_config)
 
     from vllm_ascend.quantization.methods.kv_cache.turboquant.config import validate_turboquant

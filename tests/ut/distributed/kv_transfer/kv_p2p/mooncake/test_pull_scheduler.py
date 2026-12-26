@@ -2112,7 +2112,6 @@ def test_consumer_always_starts_heartbeat_with_configured_interval(monkeypatch, 
     def init_base(self, vllm_config, engine_id, kv_cache_config):
         self.kv_transfer_config = config
         self.engine_id = engine_id
-        self.ascend_config = SimpleNamespace(sparse_kv_offload_config=None)
 
     monkeypatch.setattr(MooncakeBaseConnectorScheduler, "__init__", init_base)
     logger = MagicMock()

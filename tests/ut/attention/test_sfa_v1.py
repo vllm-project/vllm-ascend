@@ -19,10 +19,6 @@ if "torch_npu._inductor" not in sys.modules:
 
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.projection_binding import rebind_mla_projections
-from vllm_ascend.attention.sfa_kv_offload import (
-    AscendSFAKVOffloadImpl,
-    AscendSFAKVOffloadMetadataBuilder,
-)
 from vllm_ascend.attention.sfa_v1 import (
     TQ_QUANT_MODE,
     AscendSFABackend,
@@ -62,44 +58,23 @@ class TestAscendSFABackend(TestBase):
         self.utils_patcher = patch("vllm_ascend.attention.utils.get_current_vllm_config", return_value=self.mock_config)
         self.utils_patcher.start()
 
-        self.ascend_config_patcher = patch("vllm_ascend.attention.sfa_v1.get_ascend_config")
-        mock_ascend_config = self.ascend_config_patcher.start()
-        mock_ascend_config.return_value.sparse_kv_offload_config.enabled = False
-
     def tearDown(self):
-        self.ascend_config_patcher.stop()
         self.utils_patcher.stop()
         self.config_context.__exit__(None, None, None)
 
     def test_get_name(self):
         self.assertEqual(AscendSFABackend.get_name(), "ASCEND_SFA")
 
-    @patch("vllm_ascend.attention.sfa_v1.get_ascend_config")
-    def test_get_builder_cls(self, mock_get_ascend_config):
-        mock_get_ascend_config.return_value.sparse_kv_offload_config.enabled = False
+    def test_get_builder_cls(self):
         self.assertEqual(AscendSFABackend.get_builder_cls(), AscendSFAMetadataBuilder)
 
     def test_get_kv_cache_shape(self):
         result = AscendSFABackend.get_kv_cache_shape(2, 4, 8, 128)
         self.assertEqual(result, (2, 4, 8, 128))
 
-    @patch("vllm_ascend.attention.sfa_v1.get_ascend_config")
-    def test_get_impl_cls(self, mock_get_ascend_config):
-        mock_get_ascend_config.return_value.sparse_kv_offload_config.enabled = False
+    def test_get_impl_cls(self):
         result = AscendSFABackend.get_impl_cls()
         self.assertEqual(result, AscendSFAImpl)
-
-    @patch("vllm_ascend.attention.sfa_v1.get_ascend_config")
-    def test_get_builder_cls_with_sparse_kv_offload(self, mock_get_ascend_config):
-        mock_get_ascend_config.return_value.sparse_kv_offload_config.enabled = True
-        result = AscendSFABackend.get_builder_cls()
-        self.assertEqual(result, AscendSFAKVOffloadMetadataBuilder)
-
-    @patch("vllm_ascend.attention.sfa_v1.get_ascend_config")
-    def test_get_impl_cls_with_sparse_kv_offload(self, mock_get_ascend_config):
-        mock_get_ascend_config.return_value.sparse_kv_offload_config.enabled = True
-        result = AscendSFABackend.get_impl_cls()
-        self.assertEqual(result, AscendSFAKVOffloadImpl)
 
 
 class TestAscendSFADeviceOperator(TestBase):

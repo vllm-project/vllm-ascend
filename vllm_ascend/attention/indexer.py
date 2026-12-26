@@ -4,7 +4,6 @@ from dataclasses import dataclass, fields, replace
 from importlib.util import find_spec
 from typing import Any
 
-import numpy as np
 import scipy.linalg  # type: ignore
 import torch
 import torch.nn.functional as F
@@ -15,7 +14,6 @@ from vllm.distributed import get_dcp_group, get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.triton_utils import HAS_TRITON
-from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -27,7 +25,6 @@ from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: igno
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig, KVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
-from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.utils import select_common_block_size
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -227,11 +224,6 @@ class AscendSFAIndexerMetadata:
     num_decode_tokens: int = 0
     # Resolved by the builder; execution must not infer layout from tensor sizes.
     pcp_partitioned: bool = False
-    # Optional selection supplied by the owning attention implementation.
-    # Projection, rope and cache writes continue to use this backend.
-    # The selector receives ``(q_li, weights, indexer, metadata, q_li_scale)``;
-    # ``q_li_scale`` is set only when LI C8 has already quantized ``q_li``.
-    topk_selector: Any | None = None
     local_visible_lengths: torch.Tensor | None = None
     # Shared verbatim by the A5 metadata producer and QLI consumer.
     qli_dcp_args: dict[str, Any] | None = None
@@ -1225,9 +1217,6 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         if indexer_metadata.num_actual_tokens == 0:
             return None
 
-        topk_selector = getattr(indexer_metadata, "topk_selector", None)
-        if topk_selector is not None:
-            return topk_selector(q_li, weights, self, indexer_metadata, q_li_scale)
         if self._sharded_dcp and indexer_metadata.kv_gather_block_ids is None:
             from vllm_ascend.attention.context_parallel.sharded_indexer import distributed_topk
 
@@ -1405,7 +1394,6 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         self._dcp_slot_mapping_buffers: dict[object, torch.Tensor] = {}
         self._sharded_seq_buffers: dict[object, tuple[torch.Tensor, torch.Tensor]] = {}
         self._pcp_indexer_slot_mapping_buffers: dict[object, torch.Tensor] = {}
-        self._lim_token_masks: dict[object, CpuGpuBuffer] = {}
         self._cache_scatter_indices_buffers: dict[object, torch.Tensor] = {}
         self._device_metadata_enabled = False
         self._device_metadata_tasks: tuple[DeviceMetadataTask, ...] = ()
@@ -1777,26 +1765,6 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         # graph capture and runtime rebuild update the exact same storage.
         return ("slot_mapping", common_attn_metadata.slot_mapping.data_ptr())
 
-    def _mask_lim_slot_mapping(self, common_attn_metadata, slot_mapping, buffer_key) -> None:
-        active = getattr(common_attn_metadata, "req_topk_buffer_active", None)
-        if active is None or not get_ascend_config().sparse_kv_offload_config.use_fused_copy_sfa:
-            return
-        # Only request ownership and query layout are needed; exact device
-        # positions in this group's slot mapping must remain unchanged.
-        count = common_attn_metadata.num_reqs
-        ends = common_attn_metadata.query_start_loc_cpu[1 : count + 1].numpy()
-        positions = np.arange(slot_mapping.numel())
-        rows = np.searchsorted(ends, positions, side="right").clip(max=count - 1)
-        mask = self._lim_token_masks.get(buffer_key)
-        if mask is None:
-            mask = CpuGpuBuffer(
-                self._slot_capacity, dtype=torch.bool, device=slot_mapping.device, pin_memory=is_pin_memory_available()
-            )
-            self._lim_token_masks[buffer_key] = mask
-        size = slot_mapping.numel()
-        mask.np[:size] = (~active.numpy()[rows]) | (positions >= ends[-1])
-        slot_mapping.masked_fill_(mask.copy_to_gpu(size), -1)
-
     def _build_cache_scatter_indices(
         self,
         slot_mapping: torch.Tensor,
@@ -1863,7 +1831,6 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         else:
             slot_mapping = common_attn_metadata.slot_mapping[:num_input_tokens]
             block_table = common_attn_metadata.block_table_tensor[:num_reqs]
-        self._mask_lim_slot_mapping(common_attn_metadata, slot_mapping, buffer_key)
         input_positions = common_attn_metadata.positions[:num_input_tokens].long()
         block_size = self.kernel_block_size
 

@@ -65,11 +65,6 @@ from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCap
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
 )
-from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
-    OFFLOAD_K_CACHE_NPU_INDEX,
-    OFFLOAD_KV_CACHE_TUPLE_LEN,
-    OFFLOAD_V_CACHE_NPU_INDEX,
-)
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.linear import AscendRowParallelLinear
 from vllm_ascend.ops.linear_op import OProjRowParallelOp
@@ -521,10 +516,6 @@ class AscendSFABackend(AttentionBackend):
             from vllm_ascend.attention.sfa_hisparse import AscendHiSparseMetadataBuilder
 
             return AscendHiSparseMetadataBuilder
-        if get_ascend_config().sparse_kv_offload_config.enabled:
-            from vllm_ascend.attention.sfa_kv_offload import AscendSFAKVOffloadMetadataBuilder
-
-            return AscendSFAKVOffloadMetadataBuilder
         vllm_config = get_current_vllm_config()
         if enable_sfa_dcp(vllm_config):
             from vllm_ascend.attention.context_parallel.sfa_cp import (
@@ -553,10 +544,6 @@ class AscendSFABackend(AttentionBackend):
             from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
 
             return AscendHiSparseImpl
-        if get_ascend_config().sparse_kv_offload_config.enabled:
-            from vllm_ascend.attention.sfa_kv_offload import AscendSFAKVOffloadImpl
-
-            return AscendSFAKVOffloadImpl
         if enable_sfa_dcp(get_current_vllm_config()):
             from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPImpl
 
@@ -619,10 +606,6 @@ class AscendSFAMetadata:
     num_decode_tokens: int = 0
     num_prefills: int = 0
     block_size: int = 0
-    # Request identity for the Sparse KV offload resident LRU; only populated
-    # by AscendSFAKVOffloadMetadataBuilder.
-    req_ids_tensor: torch.Tensor | None = None
-    token_to_req: torch.Tensor | None = None
     positions: torch.Tensor | None = None
     query_start_loc: torch.Tensor | None = None
     max_query_len: int = 0
@@ -1007,7 +990,6 @@ class AscendSFAImpl(MLAAttentionImpl):
         # stays independent of KVPP scheduling and the concrete transport.
         self.layerwise_kv_cache_hook: Any = None
 
-        ascend_config = get_ascend_config()
         self.vllm_config = get_current_vllm_config()
         self.use_pcp = is_pcp_enabled(self.vllm_config)
         self.is_pcp_decode_sharded = self.vllm_config.parallel_config.pcp_shard_decode_requests
@@ -1075,7 +1057,6 @@ class AscendSFAImpl(MLAAttentionImpl):
         # The user-facing switches control these layouts independently. LI C8
         # applies only to layers that own an indexer cache.
         self._update_indexer_cache_enabled()
-        self.store_kv_cache_on_host = ascend_config.sparse_kv_offload_config.enabled
         # The draft cache dtype can differ from the target config.
         self.kv_cache_dtype = self.vllm_config.cache_config.cache_dtype
         self.enable_sparse_sfa_turboquant = self.kv_cache_dtype == TURBOQUANT_CACHE_DTYPE
@@ -1780,10 +1761,6 @@ class AscendSFAImpl(MLAAttentionImpl):
 
         return hidden_states, ql_nope, q_pe, q_c
 
-    def _prepare_indexer_metadata(self, indexer_metadata, attn_metadata) -> None:
-        """Allow an attention backend to supply indexer selection metadata."""
-        return
-
     def _get_indexcache_topk_indices(self, num_tokens: int) -> torch.Tensor:
         if self.topk_indices_buffer is None:
             raise RuntimeError("IndexCache requires topk_indices_buffer when skip_topk is enabled.")
@@ -2100,12 +2077,6 @@ class AscendSFAImpl(MLAAttentionImpl):
         if not self.runtime_has_indexer:
             return main_cache
 
-        # Sparse KV offload registers the main MLA cache as a 6-tuple
-        # (k_npu, v_npu, k_cpu, v_cpu, topk_buffer_k, topk_buffer_v); the
-        # attention kernels only consume the leading NPU pair.
-        if len(main_cache) == OFFLOAD_KV_CACHE_TUPLE_LEN:
-            main_cache = (main_cache[OFFLOAD_K_CACHE_NPU_INDEX], main_cache[OFFLOAD_V_CACHE_NPU_INDEX])
-
         indexer_cache = self.indexer.k_cache.kv_cache
         if indexer_cache is None:
             raise RuntimeError(f"SFA indexer cache is not initialized or bound. layer_name={self.layer_name}.")
@@ -2318,7 +2289,6 @@ class AscendSFAImpl(MLAAttentionImpl):
                 k_pe = k_nope = knope_scale = None
             else:
                 kv_args = (kv_no_split, cos, sin, kv_cache, slot_mapping_sfa, attn_metadata)
-                # Preserve immediate non-PCP writes, including offload subclass commits.
                 kv_outputs = (
                     self.exec_kv(*kv_args, defer_wait=True) if attn_metadata.pcp_partitioned else self.exec_kv(*kv_args)
                 )
@@ -2366,7 +2336,6 @@ class AscendSFAImpl(MLAAttentionImpl):
             # independently built metadata.
             assert k_hidden_states is not None
             assert indexer_attn_metadata is not None
-            self._prepare_indexer_metadata(indexer_attn_metadata, attn_metadata)
             self._before_indexer(attn_metadata)
             topk_indices = self.indexer(
                 hidden_states,

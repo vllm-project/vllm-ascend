@@ -28,7 +28,7 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 import torch
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
-from vllm_ascend.ascend_config import AscendConfig, SparseKVOffloadConfig
+from vllm_ascend.ascend_config import AscendConfig
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_backend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.session_tracker import (
     LayerwiseSessionTracker,
@@ -375,9 +375,7 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         )
         for merge_layers, prefetch_layers, num_keys, expected in cases:
             overrides = {} if merge_layers is None else {"kv_pool_get_merge_layers": merge_layers}
-            config = AscendConfig(
-                multistream_engram_overlap=False, sparse_kv_offload_config=SparseKVOffloadConfig(), **overrides
-            )
+            config = AscendConfig(multistream_engram_overlap=False, **overrides)
             with (
                 self.subTest(merge_layers=merge_layers, prefetch_layers=prefetch_layers, num_keys=num_keys),
                 patch.object(pool_worker, "get_ascend_config", return_value=config),
@@ -442,7 +440,7 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         worker.kv_recv_thread.add_request.side_effect = lambda task: order.append(task.layer_id)
         boundary = MagicMock()
         boundary.record.side_effect = lambda: order.append("record")
-        config = AscendConfig(multistream_engram_overlap=False, sparse_kv_offload_config=SparseKVOffloadConfig())
+        config = AscendConfig(multistream_engram_overlap=False)
         with (
             patch.object(pool_worker, "get_ascend_config", return_value=config),
             patch.object(pool_worker, "is_forward_context_available", return_value=True),

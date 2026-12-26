@@ -128,7 +128,6 @@ def test_nhd_tp1_preserves_context_parallel_rank_groups():
 
 def make_thread(*, thread_cls=MooncakePullRecvingThread, **overrides: object) -> MooncakePullRecvingThread:
     thread = thread_cls.__new__(thread_cls)
-    thread.staging_reader = None
     thread.remote_metadata_lock = threading.Lock()
     thread.vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16, enable_fault_tolerance=False)

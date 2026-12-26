@@ -381,7 +381,6 @@ def test_sparse_mla_full_forward_uses_real_rows_and_latent_values(graph_mode, em
         enable_sparse_sfa_c8=enable_c8,
         enable_sparse_sfa_turboquant=False,
         rl_config=SimpleNamespace(enabled=False),
-        sparse_kv_offload_config=SimpleNamespace(enabled=False),
     )
     kv_norm = SimpleNamespace(weight=torch.ones(latent_dim), variance_epsilon=1e-6) if enable_c8 else _rms_norm
     with (
@@ -645,7 +644,6 @@ def test_nope_pcp_forward_preserves_collective_rows_on_empty_and_uneven_ranks(
     impl.exec_kv = MagicMock(return_value=lambda: (None, torch.zeros(4, 2)))
     impl._q_proj_and_k_up_proj = MagicMock(return_value=(torch.zeros(4, 1, 2), None))
     impl._record_dcp_kv_gather_context = MagicMock()
-    impl._prepare_indexer_metadata = MagicMock()
     trace = []
     indices = torch.zeros(4, 1, 1, dtype=torch.int32)
 

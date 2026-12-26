@@ -12,10 +12,8 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from vllm_ascend.ascend_config import SparseKVOffloadConfig
 from vllm_ascend.distributed.kv_transfer.ascend_multi_connector import AscendMultiConnector
 from vllm_ascend.distributed.kv_transfer.kv_p2p import hisparse_pd
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.config import validate_mooncake_sfa_config
 from vllm_ascend.utils import vllm_version_is
 
 ROOT = Path(__file__).resolve().parents[5]
@@ -83,11 +81,8 @@ def test_registered_v2_selects_requested_protocol(connector_name, extra, expecte
     classes = facade()
     registry = registration()
     module, name = registry[connector_name]
-    assert module == "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.connector"
-    assert name == "MooncakeSFACompatibleConnector"
-    classes["SparseKVOffloadConfig"] = SparseKVOffloadConfig
-    classes["validate_mooncake_sfa_config"] = validate_mooncake_sfa_config
-    execute("kv_p2p/mooncake_sfa/connector.py", classes)
+    assert module == "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector"
+    assert name == connector_name
     assert "HiSparseMooncakePullConnector" not in registry
     assert "_HiSparseMooncakePullConnector" not in registry
     config = SimpleNamespace(

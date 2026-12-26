@@ -3403,7 +3403,6 @@ def test_mla_impl_init_disables_pcp_for_replicated_draft_tags(
         multistream_overlap_shared_expert=False,
         mla_config=SimpleNamespace(enable_shared_expert_dp=False),
         finegrained_tp_config=SimpleNamespace(oproj_tensor_parallel_size=0),
-        sparse_kv_offload_config=SimpleNamespace(enabled=False),
         recompute_scheduler_enable=False,
         enable_prefetch_mlp_weight=False,
         prolog_config=None,

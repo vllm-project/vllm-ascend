@@ -81,31 +81,12 @@ from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
-from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
-    bind_dspark_context_receiver,
-    configure_dspark_kv_transfer,
-    find_dspark_context_connector,
-    find_dspark_prefix_connector,
-    get_pd_dspark_aux_layer_ids,
-    send_dspark_prefill_kv,
-)
-from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_kv import (
-    apply_dspark_resident_kv_specs,
-    get_resident_dspark_layer_names,
-)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import (
     aligned_hisparse_allocation_config,
     is_hisparse_ascendstore_enabled,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     get_layerwise_reuse_layout,
-)
-from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
-    allocate_kv_offload_topk_profile_buffers,
-    d2h_record_source_ready,
-    d2h_retire,
-    init_sparse_kv_offload_manager,
-    make_d2h_plan_launch_hook,
 )
 from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target_host_mirror
 from vllm_ascend.hisparse.pcp import adapt_pcp_hisparse_connector
@@ -193,7 +174,6 @@ class NPUModelRunner(GPUModelRunner):
         # Ascend-specific configurations
         self.ascend_config = get_ascend_config()
         state_cls = get_runner_model_state_cls(vllm_config)
-        self.sparse_kv_offload_manager = None
         self.kvpp = KVPPRuntime()
         self._cow_page_views: dict[int, tuple[tuple[int, ...], list[torch.Tensor]]] = {}
         # Adaptive verification uses this flag to apply FIA-specific query
@@ -270,9 +250,6 @@ class NPUModelRunner(GPUModelRunner):
             self.update_stream = torch.npu.Stream()
 
         del self.input_buffers
-
-        self.pd_dspark_aux_layer_ids: tuple[int, ...] = ()
-        self._dspark_prefill_progress: dict[str, tuple[str, int]] = {}
 
         self.speculator: Any
         if self.speculator is not None:
@@ -356,7 +333,6 @@ class NPUModelRunner(GPUModelRunner):
         # through here.
         start_nz_warm_thread("thread")
         try:
-            aux_layers = get_pd_dspark_aux_layer_ids(self.vllm_config)
             with track_host_offload_owners() as owners:
                 try:
                     super().load_model(load_dummy_weights, *args, **kwargs)
@@ -372,7 +348,6 @@ class NPUModelRunner(GPUModelRunner):
                             logger.exception("Failed to release host offload after model loading failed")
                     self._shared_engram_shutdown_pending = pending
                     raise
-            self.pd_dspark_aux_layer_ids = aux_layers
         finally:
             # Join even when weight loading fails: these threads touch the NPU
             # device and must not outlive this call. Joining here is also before
@@ -436,7 +411,6 @@ class NPUModelRunner(GPUModelRunner):
         state = self.execute_model_state
         self._lmhead_pad_size = self._get_lmhead_pad_size(state) if state is not None and lmhead_tp_enable() else None
         output = super().sample_tokens(grammar_output)
-        d2h_record_source_ready(self)
         self._lmhead_pad_size = None
         # Close the per-step msprobe dump cycle on the normal last-PP-rank
         # path (v1 parity: v1 finalizes at the end of sample_tokens).
@@ -462,15 +436,7 @@ class NPUModelRunner(GPUModelRunner):
             for name in configs.keys() & draft_names:
                 config = configs[name]
                 configs[name] = replace(config, spec=replace(config.spec, dcp_sharded=False))
-        specs = apply_dspark_resident_kv_specs(
-            {name: config.spec for name, config in configs.items()},
-            self.vllm_config,
-            self.speculator,
-            sparse_offload_enabled=self.ascend_config.sparse_kv_offload_config.enabled,
-            is_last_pp_rank=self.is_last_pp_rank,
-            shared_kv_cache_layers=getattr(self, "shared_kv_cache_layers", None),
-        )
-        return {name: replace(configs[name], spec=spec) for name, spec in specs.items()}
+        return configs
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         return {name: config.spec for name, config in self.get_kv_cache_layer_configs().items()}
@@ -482,10 +448,6 @@ class NPUModelRunner(GPUModelRunner):
 
     def _init_kv_zero_meta(self) -> None:
         """Use a tuple-aware zeroer for Ascend V1-compatible cache protocols."""
-        offload_manager = getattr(self, "sparse_kv_offload_manager", None)
-        excluded_cache_components = (
-            offload_manager.get_topk_cache_components() if offload_manager is not None else set()
-        )
         all_groups = (*self.attn_groups, *(getattr(self.speculator, "attn_groups", None) or ()))
         layers = self.compilation_config.static_forward_context
         num_blocks = self.kv_cache_config.num_blocks
@@ -495,7 +457,6 @@ class NPUModelRunner(GPUModelRunner):
             kernel_block_sizes=self.kernel_block_sizes,
             static_forward_context=layers,
             num_blocks=num_blocks,
-            excluded_cache_components=excluded_cache_components,
         )
         scale_pages = MXFPScalePages(layers.values(), num_blocks)
         self.kv_block_zeroer = MXFPVScaleBlockZeroer(zeroer, scale_pages) if scale_pages.layouts else zeroer
@@ -540,36 +501,13 @@ class NPUModelRunner(GPUModelRunner):
         # Match V1's physical buffer plan without mutating the scheduler's
         # logical cache configuration. Allocation must honor zero-stride aliases.
         kv_cache_config = deepcopy(kv_cache_config)
-        sparse_cfg = self.ascend_config.sparse_kv_offload_config
-        configure_dspark_kv_transfer(
-            self.vllm_config, self.speculator, kv_cache_config, is_last_pp_rank=self.is_last_pp_rank
-        )
-        resident_draft_names = get_resident_dspark_layer_names(
-            self.vllm_config,
-            self.speculator,
-            sparse_offload_enabled=sparse_cfg.enabled,
-            is_last_pp_rank=self.is_last_pp_rank,
-            shared_kv_cache_layers=getattr(self, "shared_kv_cache_layers", None),
-        )
         reuse_layout = get_layerwise_reuse_layout(kv_cache_config)
         if reuse_layout is not None:
-            persistent_draft_names = resident_draft_names.union(
-                getattr(kv_cache_config, "dspark_draft_layer_names", ()),
-                getattr(kv_cache_config, "dflash_draft_layer_names", ()),
+            persistent_draft_names = set(getattr(kv_cache_config, "dspark_draft_layer_names", ())).union(
+                getattr(kv_cache_config, "dflash_draft_layer_names", ())
             )
             if not reuse_layout.reused_cache_names.isdisjoint(persistent_draft_names):
                 raise ValueError("Persistent draft caches cannot rotate through target layerwise slots.")
-        if sparse_cfg.enabled:
-            self.sparse_kv_offload_manager = init_sparse_kv_offload_manager(
-                self.vllm_config, kv_cache_config, sparse_cfg
-            )
-            self.model_state.runner_plan_launch_d2h = make_d2h_plan_launch_hook(self)
-            self.model_state._offload_live_req_ids = self.req_states.req_id_to_index
-            self.model_state._offload_draft_layer_names = (
-                getattr(self.speculator, "draft_attn_layer_names", set[str]()) - resident_draft_names
-                if sparse_cfg.use_fused_copy_sfa
-                else set()
-            )
         allocation_config = kv_cache_config
         if is_hisparse_ascendstore_enabled(self.vllm_config, kv_cache_config):
             allocation_config = aligned_hisparse_allocation_config(kv_cache_config)
@@ -593,17 +531,6 @@ class NPUModelRunner(GPUModelRunner):
                 if isinstance(self.speculator, DraftModelSpeculator):
                     self.pcp_manager.set_speculator(self.speculator)
                 self.model_state.pcp_manager = self.pcp_manager
-        bind_dspark_context_receiver(
-            self.vllm_config,
-            sparse_offload_enabled=sparse_cfg.enabled,
-            is_last_pp_rank=self.is_last_pp_rank,
-            max_requests=self.max_num_reqs,
-        )
-        if sparse_cfg.enabled and self.speculator is not None:
-            # Resident MLA DSpark has no host-pool LRU or LIM tail state.
-            self.model_state._offload_draft_attn_groups = (
-                [] if resident_draft_names else getattr(self.speculator, "attn_groups", [])
-            )
         shared_layers = get_shared_kv_cache_layers(self.vllm_config)
         layer_specs = _get_layer_kv_cache_specs(self.kv_cache_config, shared_layers)
         if any(is_circular_kv_cache_spec(spec) for spec in layer_specs.values()):
@@ -737,36 +664,6 @@ class NPUModelRunner(GPUModelRunner):
             if errors:
                 raise EngramSharedReleaseError("; ".join(errors))
 
-    def _register_sparse_kv_caches(self, kv_caches: dict[str, Any]) -> None:
-        """Bind host pools before the V2 KV connector registers its destinations."""
-        manager = self.sparse_kv_offload_manager
-        if manager is None:
-            return
-        manager.register_kv_caches(kv_caches)
-        if not self.ascend_config.sparse_kv_offload_config.use_fused_copy_sfa:
-            return
-
-        from vllm_ascend.attention.sfa_kv_offload import AscendSFAKVOffloadImpl
-
-        owners: dict[int, AscendSFAKVOffloadImpl] = {}
-        for layer in self.compilation_config.static_forward_context.values():
-            impl = getattr(layer, "impl", None)
-            if not isinstance(impl, AscendSFAKVOffloadImpl):
-                continue
-            shared = impl.topk_indices_buffer
-            if shared is None:
-                continue
-            key = shared.data_ptr()
-            if impl.skip_topk:
-                if key not in owners:
-                    raise RuntimeError("fused_copy_sfa shared attention precedes its indexer owner")
-                impl.lim_indexer_owner = owners[key]
-            else:
-                owners[key] = impl
-        for layer_name in manager.offload_layer_names:
-            layer = self.compilation_config.static_forward_context[layer_name]
-            layer.impl.bind_copy_sfa_kv_cache(manager, layer_name)
-
     def profile_adaptive_verification(self) -> None:
         # Scope writable state to Core's timing loop, after graph capture.
         from vllm_ascend.models.deepseek_v41.calibration import C2Calibration
@@ -856,7 +753,6 @@ class NPUModelRunner(GPUModelRunner):
             profile_kwargs["num_dummy_reqs"] = num_dummy_reqs
         forward_failed = True
         with dp_coordination_context:
-            d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
             buffers = getattr(self, "input_buffers", None)
             dummy_buffers = buffers if dummy_run and hasattr(buffers, "dummy_batch_shape") else None
             previous_dummy_shape = dummy_buffers.dummy_batch_shape if dummy_buffers is not None else None
@@ -887,8 +783,6 @@ class NPUModelRunner(GPUModelRunner):
                 finish_execution = getattr(self.model_state, "finish_execution", None)
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)
-        if not dummy_run and not is_profile:
-            self._maybe_send_draft_kv(scheduler_output)
         self.model_state.kvpp_is_dummy_run = False
         if dummy_run and lmhead_tp_enable() and not is_profile and self.is_last_pp_rank:
             # Idle ranks join the same LMHead collective size as active ranks.
@@ -914,34 +808,6 @@ class NPUModelRunner(GPUModelRunner):
 
         return output
 
-    def _maybe_send_draft_kv(self, scheduler_output: SchedulerOutput) -> None:
-        """Write draft KV on P, then let D pull the exact allocated cache pages."""
-        if not getattr(self, "pd_dspark_aux_layer_ids", ()) or not self.is_last_pp_rank:
-            return
-        connector, metadata = find_dspark_context_connector(
-            get_kv_transfer_group(), scheduler_output.kv_connector_metadata
-        )
-        requests = getattr(metadata, "requests", {})
-        if not any(getattr(req_meta, "dspark_context_generation", None) for req_meta in requests.values()):
-            return
-        state = self.execute_model_state
-        if state is None or state.aux_hidden_states is None:
-            if scheduler_output.total_num_scheduled_tokens:
-                raise RuntimeError("P produced no target auxiliary states for an active remote DSpark request")
-            return
-        prefix_store = find_dspark_prefix_connector(get_kv_transfer_group(), scheduler_output.kv_connector_metadata)
-        send_dspark_prefill_kv(
-            self.speculator,
-            state.input_batch,
-            state.aux_hidden_states,
-            requests,
-            connector,
-            self._dspark_prefill_progress,
-            getattr(scheduler_output, "finished_req_ids", ()) or (),
-            prefix_connector=prefix_store[0] if prefix_store is not None else None,
-            prefix_metadata=prefix_store[1] if prefix_store is not None else None,
-        )
-
     @torch.inference_mode()
     def profile_run(self, randomize_inputs: bool = False) -> None:
         """Override GPUModelRunner.profile_run for Ascend NPUs.
@@ -949,9 +815,6 @@ class NPUModelRunner(GPUModelRunner):
         necessary HCCL buffer for the MC2 operator before standard `profile_run`. Additionally, we set
         override_mrv2_in_profile_run to True to force moe load to be balanced when executing `profile_run`
         """
-        sparse_cfg = self.ascend_config.sparse_kv_offload_config
-        if sparse_cfg.enabled:
-            allocate_kv_offload_topk_profile_buffers(self.get_kv_cache_spec(), self.vllm_config, sparse_cfg)
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         mc2_tokens_capacity = get_mc2_tokens_capacity()
         global_tokens = self.max_num_tokens
@@ -1628,7 +1491,7 @@ class NPUModelRunner(GPUModelRunner):
         # rules for hardware, Q dtype and KV dtype. Before set_attn, keep syncing.
         draft_backends = getattr(self.speculator, "attn_backends", {})
         parallel_config = self.parallel_config
-        # Keep unverified parallel, offload and adaptive paths on host counts.
+        # Keep unverified parallel and adaptive paths on host counts.
         return (
             bool(draft_backends)
             and (
@@ -1638,7 +1501,6 @@ class NPUModelRunner(GPUModelRunner):
             and parallel_config.pipeline_parallel_size == 1
             and parallel_config.prefill_context_parallel_size == 1
             and (parallel_config.decode_context_parallel_size == 1 or kimi_k31_device_lengths)
-            and not self.ascend_config.sparse_kv_offload_config.enabled
             and not spec.enable_adaptive_verification
         )
 

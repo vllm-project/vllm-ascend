@@ -33,7 +33,6 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
         static_forward_context: dict[str, Any],
         num_blocks: int,
         runner_only_attn_layers: set[str] | None = None,
-        excluded_cache_components: set[tuple[str, int]] | None = None,
     ) -> None:
         # The upstream constructor changed between v0.28 and main. Set the two
         # fields consumed by this subclass directly, then delegate each logical
@@ -41,7 +40,7 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
         self.device = device
         self._meta = None
         runner_only_attn_layers = runner_only_attn_layers or set()
-        excluded_cache_components = set(excluded_cache_components or ())
+        excluded_cache_components: set[tuple[str, int]] = set()
         groups = list(attn_groups_iter)
         layer_caches: dict[str, Any] = {}
         for group in groups:
@@ -67,7 +66,7 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
                 for layer_name in group.layer_names:
                     if layer_name in runner_only_attn_layers:
                         continue
-                    # Preserve static layer data and offload scratch views at their original indices.
+                    # Preserve static layer components at their original indices.
                     if (layer_name, component_id) in excluded_cache_components:
                         continue
                     kv_cache = layer_caches[layer_name]
