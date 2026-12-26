@@ -1306,6 +1306,24 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
         )
         return sched_output
 
+    def test_layerwise_hit_skipped_while_another_connector_loads(self):
+        config = make_config(kv_role="kv_consumer", extra_config={"backend": "memcache", "enable_lookup": True})
+        scheduler = create_kv_pool_scheduler(
+            config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=True
+        )
+        scheduler._get_layerwise_hit_tokens = MagicMock(return_value=32)
+        request = SimpleNamespace(
+            request_id="r1", prompt_token_ids=list(range(64)), num_tokens=64, block_hashes=[b"h"] * 4
+        )
+        self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (32, False))
+
+        # MultiConnector chose Mooncake. Store sees the blocks but owns none of the remote tokens.
+        blocks = SimpleNamespace(get_block_ids=lambda: ([1, 2, 3, 4],))
+        scheduler.update_state_after_alloc(request, blocks, 0)
+        meta = scheduler.build_connector_meta(self._make_async_load_output())
+        self.assertFalse(meta.requests)
+        self.assertNotIn(request.request_id, scheduler.load_specs)
+
     def _make_async_load_scheduler(self, can_load):
         config = self._make_config(kv_role="kv_consumer")
         scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
