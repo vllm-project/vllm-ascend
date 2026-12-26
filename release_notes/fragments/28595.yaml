@@ -1,0 +1,9 @@
+pr: 28595
+entries:
+  - category: feature
+    text: >-
+      HiSparse Decode can now overlap eager Host KV writeback with speculative
+      drafting for receive-only Mooncake layerwise Push. To opt in, set
+      `enable_hisparse_push_mirror_overlap` to `true` in `--additional-config`
+      with HiSparse first and Mooncake second as the only two connectors.
+      The option defaults to `false`.
