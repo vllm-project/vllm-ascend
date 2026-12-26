@@ -201,7 +201,7 @@ if vllm_version_is("0.36.0"):
             captured_aux = block_input if return_aux_hidden_state else None
             if self.use_hc_sequence_parallel:
                 # Positions retain the full token axis for both text and MRoPE inputs.
-                block_input = sp_all_gather(block_input)[: positions.shape[-1]]
+                block_input = upstream_model.sp_all_gather(block_input)[: positions.shape[-1]]
             if self.layer_type == "linear_attention":
                 attn_out = self.linear_attn(hidden_states=block_input)
             elif self.layer_type == "indexed_attention":
@@ -214,20 +214,23 @@ if vllm_version_is("0.36.0"):
 
             mlp_hc = self.mlp_hyper_connection
             if self.use_hc_sequence_parallel:
-                attn_out = sp_reduce_scatter(attn_out)
+                attn_out = upstream_model.sp_reduce_scatter(attn_out)
             hidden_states, block_input, injection = mlp_hc.combine_and_mix(hidden_states, attn_out, injection)
             if self.use_sequence_parallel:
                 # MoE consumes local tokens and returns complete local outputs.
                 mlp_out = self.mlp(block_input, already_sequence_parallel=True)
             else:
                 if self.use_hc_sequence_parallel:
-                    block_input = sp_all_gather(block_input)[: positions.shape[-1]]
+                    block_input = upstream_model.sp_all_gather(block_input)[: positions.shape[-1]]
                 mlp_out = self.mlp(block_input)
                 if self.use_hc_sequence_parallel:
                     assert isinstance(self.mlp, upstream_model.Qwen4ExpSparseMoeBlock)
                     reduce_output = self.mlp.experts.moe_config.skip_final_all_reduce
                     # Only sum partial outputs. Reduced outputs already include all ranks.
-                    mlp_out = sp_reduce_scatter(mlp_out) if reduce_output else sp_shard(mlp_out)
+                    if reduce_output:
+                        mlp_out = upstream_model.sp_reduce_scatter(mlp_out)
+                    else:
+                        mlp_out = upstream_model.sp_shard(mlp_out)
             if captured_aux is not None:
                 return hidden_states, mlp_out, injection, captured_aux
             return hidden_states, mlp_out, injection
