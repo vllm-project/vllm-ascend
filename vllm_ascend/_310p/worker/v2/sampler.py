@@ -15,6 +15,7 @@ from typing import Any
 
 import numpy as np
 import torch
+from vllm.config.model import PROCESSED_LOGPROBS_MODES, LogprobsMode
 from vllm.sampling_params import _MAX_TEMP, SamplingParams
 from vllm.v1.worker.gpu.sample.gumbel import apply_temperature
 from vllm.v1.worker.gpu.sample.min_p import apply_min_p
@@ -56,12 +57,15 @@ class Ascend310PSampler:
         vocab_size: int | None = None,
         req_states: Any | None = None,
         draft_temperature_scale: float | None = None,
+        logprobs_mode: LogprobsMode = "raw_logprobs",
     ) -> None:
         register_sampling_kernel_overrides()
         # Keep attribute for upstream post_update compatibility (no persistent bins).
         self.penalties_state = SimpleNamespace(output_bin_counts=None)
         self.req_states = req_states
         self.max_num_reqs = max_num_reqs
+        self.logprobs_mode = logprobs_mode
+        self.use_processed_logits = logprobs_mode in PROCESSED_LOGPROBS_MODES
         self.vocab_size = int(vocab_size) if vocab_size is not None else 0
         if device is None:
             device = torch.device("cpu")
@@ -399,6 +403,12 @@ class Ascend310PSampler:
             expanded_local_pos=expanded_local_pos,
         )
 
+    def compute_logprob_scores(self, logits: torch.Tensor) -> torch.Tensor:
+        """Format the selected distribution for both regular and rejection sampling."""
+        if self.logprobs_mode in ("raw_logits", "processed_logits"):
+            return logits.float()
+        return torch.log_softmax(logits, dim=-1, dtype=torch.float32)
+
     def _build_row_generators(
         self,
         expanded_idx_mapping_np: np.ndarray,
@@ -424,18 +434,15 @@ class Ascend310PSampler:
         input_ids = getattr(input_batch, "input_ids", None)
         expanded_local_pos = getattr(input_batch, "expanded_local_pos", None)
         max_num_logprobs = self._batch_max_num_logprobs(idx_mapping_np)
-        # Gather logprobs from raw logits before any post-process masking.
-        raw_logprobs = None
-        if max_num_logprobs is not None:
-            raw_logprobs = torch.log_softmax(logits, dim=-1, dtype=torch.float32)
 
         # Fast path: all greedy and no logits processors → argmax.
         if not self._any_random(idx_mapping_np) and not self._batch_needs_logits_processing(idx_mapping_np):
             sampled = logits.argmax(dim=-1).to(torch.int32)
             num_sampled = input_batch.seq_lens.new_ones(num_reqs)
             logprobs_tensors = None
-            if raw_logprobs is not None:
-                logprobs_tensors = gather_logprobs(raw_logprobs, max_num_logprobs, sampled)
+            if max_num_logprobs is not None:
+                scores = self.compute_logprob_scores(logits)
+                logprobs_tensors = gather_logprobs(scores, max_num_logprobs, sampled)
             return SamplerOutput(
                 sampled_token_ids=sampled.view(-1, 1),
                 logprobs_tensors=logprobs_tensors,
@@ -469,8 +476,9 @@ class Ascend310PSampler:
             sampled = torch.where(is_random, random_sampled, greedy).to(torch.int32)
 
         logprobs_tensors = None
-        if raw_logprobs is not None:
-            logprobs_tensors = gather_logprobs(raw_logprobs, max_num_logprobs, sampled)
+        if max_num_logprobs is not None:
+            scores = self.compute_logprob_scores(processed if self.use_processed_logits else logits)
+            logprobs_tensors = gather_logprobs(scores, max_num_logprobs, sampled)
 
         num_sampled = input_batch.seq_lens.new_ones(num_reqs)
         sampled_2d = sampled.view(-1, 1)

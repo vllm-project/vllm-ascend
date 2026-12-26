@@ -97,7 +97,7 @@ class RejectionSampler310V2(RejectionSampler):
         cu_num_logits_np: np.ndarray,
         idx_mapping_np: np.ndarray,
     ):
-        """Raw logprobs for emitted tokens (aligned with ``cu_num_logits`` rows).
+        """Configured scores for emitted tokens (aligned with ``cu_num_logits`` rows).
 
         Triton-free stand-in for upstream ``RejectionSampler._get_logprobs_tensors``.
         Emitted token ``j`` of request ``r`` uses logits row ``cu[r] + j``.
@@ -125,8 +125,8 @@ class RejectionSampler310V2(RejectionSampler):
             return None
         rows = torch.tensor(row_indices, device=logits.device, dtype=torch.int64)
         tokens = torch.tensor(token_ids, device=logits.device, dtype=torch.int32)
-        raw = torch.log_softmax(logits.index_select(0, rows), dim=-1, dtype=torch.float32)
-        return gather_logprobs(raw, max_num_logprobs, tokens)._replace(
+        scores = self.sampler.compute_logprob_scores(logits.index_select(0, rows))
+        return gather_logprobs(scores, max_num_logprobs, tokens)._replace(
             cu_num_generated_tokens=cu_num_generated_tokens,
         )
 
@@ -155,6 +155,7 @@ class RejectionSampler310V2(RejectionSampler):
             expanded_local_pos=getattr(input_batch, "expanded_local_pos", None),
         )
 
+        score_logits = processed if getattr(self.sampler, "use_processed_logits", False) else logits
         temperature_np = getattr(self.sampler, "_temperature_np", None)
         if temperature_np is None:
             temperature_np = np.zeros(int(idx_mapping_np.max(initial=0)) + 1, dtype=np.float32)
@@ -192,7 +193,7 @@ class RejectionSampler310V2(RejectionSampler):
             self.num_rejected_cpu[:num_reqs].copy_(num_rejected_cpu)
             self._copy_pending = False
             logprobs_tensors = self._build_logprobs_tensors(
-                logits=logits,
+                logits=score_logits,
                 sampled=sampled,
                 num_sampled=num_sampled,
                 cu_num_logits_np=cu_num_logits_np,
@@ -270,7 +271,7 @@ class RejectionSampler310V2(RejectionSampler):
         )
 
         logprobs_tensors = self._build_logprobs_tensors(
-            logits=logits,
+            logits=score_logits,
             sampled=sampled,
             num_sampled=num_sampled,
             cu_num_logits_np=cu_num_logits_np[: num_reqs + 1],
