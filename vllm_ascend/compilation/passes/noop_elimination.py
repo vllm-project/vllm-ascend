@@ -15,7 +15,7 @@ class NoOpEliminationPass(VllmInductorPass):
         fx_graph = graph.graph if hasattr(graph, "graph") else graph
         removed = 0
         for node in list(fx_graph.nodes):
-            if not self._is_view_like(node):
+            if not self._is_view_like(node) or not node.args:
                 continue
 
             input_node = node.args[0]
@@ -31,6 +31,15 @@ class NoOpEliminationPass(VllmInductorPass):
             output_shape = getattr(output_meta, "shape", None)
             if input_shape is None or output_shape is None:
                 continue
+
+            if getattr(input_meta, "dtype", None) != getattr(output_meta, "dtype", None):
+                continue
+
+            input_stride = getattr(input_meta, "stride", None)
+            output_stride = getattr(output_meta, "stride", None)
+            if callable(input_stride) and callable(output_stride):
+                if not self._all_dims_equivalent(input_stride(), output_stride()):
+                    continue
 
             if self._all_dims_equivalent(input_shape, output_shape):
                 node.replace_all_uses_with(input_node)
