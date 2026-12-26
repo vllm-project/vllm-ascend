@@ -8,7 +8,6 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 import torch
 
-from vllm_ascend.core import kv_cache_dtype_handlers  # noqa: F401
 from vllm_ascend.device.device_op import A5DeviceAdaptor, DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability
 from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata
@@ -612,3 +611,14 @@ class TestGetIndexerKDtype:
             pytest.raises(ValueError, match="is not supported by the DeepSeek V4"),
         ):
             get_indexer_k_dtype(vllm_config)
+
+    def test_mapping_does_not_depend_on_kv_cache_handler_registration_order(self):
+        vllm_config = _make_vllm_config_for_k_dtype("fp8")
+        with (
+            patch(
+                "vllm_ascend.models.deepseek_v4.indexer.get_current_hardware_profile",
+                return_value=SimpleNamespace(supports=lambda capability: capability in _A5_INDEXER_CAPABILITIES),
+            ),
+            patch("vllm.utils.torch_utils.kv_cache_dtype_str_to_dtype", return_value=torch.uint8),
+        ):
+            assert get_indexer_k_dtype(vllm_config) == torch.float8_e4m3fn

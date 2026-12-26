@@ -81,6 +81,10 @@ class TestDSAMetadataBuilders(TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
+        self.indexer_k_dtype = torch.float8_e4m3fn
+        stack.enter_context(
+            patch.object(dsa_v1, "get_indexer_k_dtype", side_effect=lambda _config: self.indexer_k_dtype)
+        )
         stack.enter_context(
             patch.object(
                 dsa_v1.AscendDSAMetadataBuilder,
@@ -324,7 +328,10 @@ class TestDSAMetadataBuilders(TestCase):
 
     def test_mxfp4_indexer_uses_the_packaged_metadata_operator(self):
         builder = make_builder(dsa_v1.AscendDSAIndexerMetadataBuilder, ratio=4)
-        builder.kv_cache_spec = SimpleNamespace(dtype=torch.uint8, scale_dtype=torch.uint8, scale_dim=4, head_size=64)
+        self.indexer_k_dtype = torch.uint8
+        builder.kv_cache_spec = SimpleNamespace(
+            dtype=torch.bfloat16, scale_dtype=torch.bfloat16, scale_dim=1, head_size=8
+        )
         builder.qli_metadata_buffer = torch.zeros(dsa_v1.QLI_METADATA_BUFFER_SIZE, dtype=torch.int32)
         packaged_op = Mock(return_value=torch.zeros(dsa_v1.QLI_METADATA_BUFFER_SIZE, dtype=torch.int32))
 
@@ -333,6 +340,7 @@ class TestDSAMetadataBuilders(TestCase):
             "DeviceOperator",
             SimpleNamespace(
                 get_dsa_indexer_quant_mode=BaseDeviceAdaptor.get_dsa_indexer_quant_mode,
+                get_dsa_lightning_indexer_metadata_buffer_size=BaseDeviceAdaptor.get_dsa_lightning_indexer_metadata_buffer_size,
                 get_dsa_lightning_indexer_metadata=packaged_op,
             ),
         ):
@@ -582,6 +590,62 @@ class TestDSAMetadataBuilders(TestCase):
                 self.assertIsNotNone(req.qli_metadata)
                 self.assertIsNotNone(req.start_pos)
                 self.assertIs(req.vision_swa_indices, indices)
+
+    def test_vision_fallback_uses_indexer_config_quant_mode_for_shared_qli_cache(self):
+        attention_builder = make_builder(dsa_v1.AscendDSAAttentionMetadataBuilder, ratio=4)
+        indexer_builder = make_builder(dsa_v1.AscendDSAIndexerMetadataBuilder, ratio=4)
+        for builder in (attention_builder, indexer_builder):
+            builder.model_config.hf_config.vision_n_layers = 1
+            builder.model_config.hf_config.vision_max_n_token = 8
+        # Main attention cache is bfloat16; indexer cache is MXFP4.
+        attention_builder.kv_cache_spec = SimpleNamespace(
+            dtype=torch.bfloat16, scale_dtype=torch.bfloat16, scale_dim=1, head_size=8
+        )
+        self.indexer_k_dtype = torch.uint8
+        shared: dict[Any, Any] = {}
+        indices = torch.ones((2, 1, 8), dtype=torch.int32)
+        common = self.common.replace(causal=True, mm_req_doc_ranges={0: [(0, 1)]})
+        with (
+            patch.object(dsa_v1, "split_decodes_and_prefills", return_value=(0, 1, 0, 2)),
+            patch.object(dsa_v1, "build_vision_bidirectional_swa_indices", return_value=(indices, None)),
+        ):
+            attention_req = attention_builder.build(
+                0, common, common_ratio_to_sas_metadata=shared, build_query=True, update_cache=False
+            ).req_metadata
+            indexer_req = indexer_builder.build(
+                0, common, common_ratio_to_sas_metadata=shared, build_query=True, update_cache=False
+            ).req_metadata
+
+        self.qli_op.assert_called_once()
+        self.assertEqual(self.qli_op.call_args.kwargs["quant_mode"], 5)
+        self.assertIn(("qli", 5), shared)
+        self.assertNotIn("qli", shared)
+        self.assertIsNot(attention_req.qli_metadata, indexer_req.qli_metadata)
+        torch.testing.assert_close(attention_req.qli_metadata, self.qli_op.return_value)
+        torch.testing.assert_close(indexer_req.qli_metadata, self.qli_op.return_value)
+
+    def test_device_metadata_fallback_uses_indexer_config_quant_mode(self):
+        builder = make_builder(dsa_v1.AscendDSAAttentionMetadataBuilder, ratio=4)
+        builder.kv_cache_spec = SimpleNamespace(
+            dtype=torch.bfloat16, scale_dtype=torch.bfloat16, scale_dim=1, head_size=8
+        )
+        builder._device_metadata_enabled = True
+        builder.compressor_metadata_buffers = tuple(torch.zeros(4) for _ in range(3))
+        self.indexer_k_dtype = torch.uint8
+        shared: dict[Any, Any] = {}
+        req = builder.build(
+            0, self.common, common_ratio_to_sas_metadata=shared, build_query=True, update_cache=False
+        ).req_metadata
+        indexer_tasks = [
+            task for task in builder.take_device_metadata_tasks() if task.stage is DeviceMetadataStage.INDEXER
+        ]
+        self.assertEqual(len(indexer_tasks), 1)
+        indexer_tasks[0].run()
+
+        self.qli_op.assert_called_once()
+        self.assertEqual(self.qli_op.call_args.kwargs["quant_mode"], 5)
+        self.assertIn(("qli", 5), shared)
+        torch.testing.assert_close(req.qli_metadata, self.qli_op.return_value)
 
     def test_pcp_role_outputs_and_sharing_across_real_builders(self):
         for role, ratio in (("State", 4), ("SWA", 0), ("Attention", 4), ("Attention", 128), ("Indexer", 4)):

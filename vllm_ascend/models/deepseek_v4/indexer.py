@@ -39,7 +39,6 @@ from vllm.logger import logger
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.models.deepseek_v4.attention import DeepseekV4IndexerCache
-from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
@@ -61,6 +60,11 @@ INDEX_HEAD_DIM = 128
 # mxfp4 packs two E2M1 values per byte and stores four E8M0 scale bytes per row.
 MXFP4_INDEX_HEAD_DIM = INDEX_HEAD_DIM // 2  # 64
 MXFP4_SCALE_DIM = INDEX_HEAD_DIM // 32  # 4
+_INDEXER_KV_DTYPE_BY_CONFIG = {
+    "fp8": torch.float8_e4m3fn,
+    "mxfp4": torch.uint8,
+    "int8": torch.int8,
+}
 
 
 def hadamard_linear(x: torch.Tensor, hadamard: torch.Tensor) -> tuple[torch.Tensor, tuple[int, ...], int]:
@@ -111,9 +115,10 @@ def get_indexer_k_dtype(vllm_config: VllmConfig) -> torch.dtype:
     elsewhere). ``mxfp4`` is the opt-in A5 format and requires the compressed
     cache flow.
 
-    The returned dtype is the cache storage dtype resolved through vLLM's
-    registered KV-cache dtype handlers; ``mxfp4`` stores its packed E2M1 data
-    in ``torch.uint8`` payload bytes.
+    The dtype is mapped directly from the validated config string: ``fp8`` →
+    ``torch.float8_e4m3fn``, ``mxfp4`` → ``torch.uint8`` (packed E2M1 payload
+    bytes), ``int8`` → ``torch.int8``. This does not depend on global KV-cache
+    handler registration order.
     """
     profile = get_current_hardware_profile()
     supported: tuple[str, ...]
@@ -129,7 +134,7 @@ def get_indexer_k_dtype(vllm_config: VllmConfig) -> torch.dtype:
             f"indexer_kv_dtype={indexer_kv_dtype!r} is not supported by the DeepSeek V4 "
             f"indexer on this platform (expected one of {supported})."
         )
-    return kv_cache_dtype_str_to_dtype(indexer_kv_dtype, vllm_config.model_config)
+    return _INDEXER_KV_DTYPE_BY_CONFIG[indexer_kv_dtype]
 
 
 class AscendDeepseekV4IndexerCache(DeepseekV4IndexerCache):
