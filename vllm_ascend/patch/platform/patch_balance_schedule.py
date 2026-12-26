@@ -355,6 +355,8 @@ class BalanceScheduler(Scheduler):
                     # Check before removing the victim from the running queue.
                     if not self._request_blocks_can_be_freed(preempted_req):
                         break
+                    if not vllm_version_is("0.35.0") and not self._connector_allows_preemption(preempted_req):
+                        break
 
                     if self.policy == SchedulingPolicy.PRIORITY:
                         # Remove the victim by index so the loop cursor can be
@@ -1004,11 +1006,19 @@ class BalanceScheduler(Scheduler):
             # new blocks. Resolve its current table only when the connector reads it.
             block_state_req_ids = set(num_scheduled_tokens)
             block_state_req_ids.update(req_id for req_id in boundary_state_offloads if req_id in self.requests)
-            kv_connector_block_state = KVConnectorBlockState(
-                req_ids=block_state_req_ids,
-                resolve_block_ids=self.kv_cache_manager.get_block_ids,
-                boundary_state_offloads=boundary_state_offloads,
-            )
+            if vllm_version_is("0.35.0"):
+                kv_connector_block_state = KVConnectorBlockState(
+                    req_ids=block_state_req_ids,
+                    resolve_block_ids=self.kv_cache_manager.get_block_ids,
+                    boundary_state_offloads=boundary_state_offloads,
+                )
+            else:
+                kv_connector_block_state = KVConnectorBlockState(
+                    req_ids=block_state_req_ids,
+                    resolve_block_ids=self.kv_cache_manager.get_block_ids,
+                    boundary_state_offloads=boundary_state_offloads,
+                    has_inflight_sync_kv_loads=bool(self._sync_kv_load_blocks),
+                )
 
         new_block_ids_to_zero = (
             (self.kv_cache_manager.take_new_block_ids() or None) if self.needs_kv_cache_zeroing else None
@@ -1128,8 +1138,8 @@ class BalanceDPEngineCoreProc(DPEngineCoreProc):
 # The scheduler is constructed as ``Scheduler(...)`` from
 # ``vllm.v1.core.sched.scheduler``. This takes effect when scheduler_cls is
 # unset, covering ordinary synchronous, PD-prefill, and PD-mixed paths.
-# vLLM-Ascend's recompute, dynamic-batch, and profiling schedulers set
-# scheduler_cls and correctly bypass this name.
+# Explicit scheduler_cls selections, such as recompute scheduling, bypass
+# this module-level replacement.
 _sched_mod.Scheduler = BalanceScheduler
 
 # The patch for engine core has been moved to patch_engine_core.py

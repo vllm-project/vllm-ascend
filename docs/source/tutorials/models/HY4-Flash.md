@@ -6,7 +6,7 @@
 
     The "PD Separation Deployment" mentioned in this document is provided only as an example/reference design to demonstrate the basic process of deploying Prefill and Decode in separated mode. It is not recommended for use in the production environment.
 
-    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM-Ascend is recommended.**
+    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM Ascend is recommended.**
 
 This release has been validated only on 950DT products. A2 and A3 have not yet been validated; support is planned for future releases.
 
@@ -49,7 +49,7 @@ Download the complete checkpoint to a local directory on each deployment host. I
 
 The validation reported here covers the FP8 checkpoint on the dedicated `hy4-flash-a5-openeuler` image. Use the images in [Section 4.1](#41-docker-image-installation) for the FP8 examples.
 
-The [quantized Hy4 Flash recipe](https://github.com/vllm-project/vllm-ascend/blob/f5fed6b293ca7dc8a61757d1165f67f4152228fa/recipes/overlays/tencent/Hy4-flash.yaml) uses `nightly-main-a5` for single-host W4A8 (DP8) or two-host W4A4 Prefill and W4A8 Decode (P4D8). This tutorial does not validate that image or those checkpoints on TP8 or single-host P4D4.
+The [quantized Hy4-Flash recipe](https://github.com/vllm-project/vllm-ascend/blob/f5fed6b293ca7dc8a61757d1165f67f4152228fa/recipes/overlays/tencent/Hy4-flash.yaml) uses `nightly-main-a5` for single-host W4A8 (DP8) or two-host W4A4 Prefill and W4A8 Decode (P4D8). This tutorial does not validate that image or those checkpoints on TP8 or single-host P4D4.
 
 ### 3.2 Verify Multi-node Communication
 
@@ -185,7 +185,7 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
 
     Set `MODEL_PATH`, `VLLM_PATH`, and `VLLM_ASCEND_PATH` for the serving environment.
 
-    The following configuration uses eight NPUs on one host. Prefill and Decode each run four DP ranks with TP1, so both roles expose one API endpoint per rank. Prefill runs in eager mode; Decode uses shared Engram tables, FULL decode graphs, and five-token DFly. KV cache is transferred from Prefill to Decode through `MooncakeConnectorV2`, and the MindIE Motor coordinator serves the OpenAI-compatible endpoint on port `8000`. HIXL 9.1.0 or later discovers the UB endpoints automatically; `ASCEND_LOCAL_COMM_RES` in both scripts selects this mode.
+    The following configuration uses eight NPUs on one host. Prefill and Decode each run four DP ranks with TP1, so both roles expose one API endpoint per rank. Prefill runs in eager mode; Decode uses shared Engram tables, FULL decode graphs, and five-token DFly. KV cache is transferred from Prefill to Decode through `MooncakeConnectorV2`, and the MindIE Motor Coordinator serves the OpenAI-compatible endpoint on port `8000`. HIXL 9.1.0 or later discovers the UB endpoints automatically; `ASCEND_LOCAL_COMM_RES` in both scripts selects this mode.
 
     Both roles use the same FP8 checkpoint, which vLLM detects from `config.json`. To try Ascend-quantized weights, mount the W4A4 Prefill and W4A8 Decode checkpoints at separate paths, set each script's `MODEL_PATH` to its own checkpoint and add `--quantization ascend` to both commands. Verify image compatibility, memory capacity and KV transfer on the target host before serving traffic.
 
@@ -423,7 +423,7 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
 
     **Coordinator**
 
-    PD disaggregation uses the MindIE Motor coordinator to route requests across the Prefill and Decode DP groups. The `mindie-motor-coord` package, which provides `python3 -m coord`, is installed as a vllm-ascend dependency; verify it with `python3 -m coord --help`. See [Deploy vLLM Ascend with MindIE Motor](../../user_guide/deployment_guide/using_mindie_motor.md) for the deployment overview. Save the following as `run_coordinator.sh`:
+    PD disaggregation uses the MindIE Motor Coordinator to route requests across the Prefill and Decode DP groups. The `mindie-motor-coord` package, which provides `python3 -m coord`, is installed as a vllm-ascend dependency; verify it with `python3 -m coord --help`. See [Deploy vLLM Ascend with MindIE Motor](../../user_guide/deployment_guide/using_mindie_motor.md) for the deployment overview. Save the following as `run_coordinator.sh`:
 
     ```bash
     #!/usr/bin/env bash
@@ -436,7 +436,7 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
         --decode 127.0.0.1:8200,8201,8202,8203
     ```
 
-    Start the coordinator after all eight engine endpoints report `Application startup complete`:
+    Start the Coordinator after all eight engine endpoints report `Application startup complete`:
 
     ```bash
     bash run_coordinator.sh
@@ -444,7 +444,7 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
 
     If MindIE Motor is installed as a package, `python3 -m motor.coord` is equivalent to `python3 -m coord`.
 
-    Send requests to the coordinator on port `8000`.
+    Send requests to the Coordinator on port `8000`.
 
     Check readiness:
 
@@ -461,7 +461,7 @@ All three commands explicitly enable hybrid KV cache management with `--no-disab
 
 The serving commands enable the `hy_v4` reasoning and tool call parsers and automatic tool choice.
 
-Send requests to port `8000` for either the single-node service or the PD coordinator:
+Send requests to port `8000` for either the single-node service or the PD Coordinator:
 
 ```bash
 curl http://127.0.0.1:8000/v1/chat/completions \
@@ -636,7 +636,7 @@ vllm bench serve \
 | DFly speculative tokens | 5 | Disabled | 5 |
 | Engram CPU offload | Enabled | Enabled | Enabled |
 
-In the PD configuration, the MindIE Motor coordinator listens on port `8000` and routes requests to the four Prefill endpoints (`8100`–`8103`) and four Decode endpoints (`8200`–`8203`).
+In the PD configuration, the MindIE Motor Coordinator listens on port `8000` and routes requests to the four Prefill endpoints (`8100`–`8103`) and four Decode endpoints (`8200`–`8203`).
 
 ### 9.2 Tuning Guidelines
 
@@ -654,6 +654,6 @@ For common environment and installation issues, refer to the [Public FAQs](../..
 
 ### 10.2 Model Loading Is Still in Progress or Startup Fails
 
-Follow the Prefill and Decode launcher output while weights load and Decode graphs are captured. Start the coordinator after all eight engine endpoints report `Application startup complete` and their `/health` endpoints return `200`.
+Follow the Prefill and Decode launcher output while weights load and Decode graphs are captured. Start the Coordinator after all eight engine endpoints report `Application startup complete` and their `/health` endpoints return `200`.
 
 If a service exits, inspect its first error and check the model/source paths, visible NPUs, Engram configuration, and the HIXL settings in the corresponding role script. Automatic endpoint discovery requires HIXL 9.1.0 or later and `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'`; `ascend_local_comm_res_path` applies only when you use manual endpoint files.
