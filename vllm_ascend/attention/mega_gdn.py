@@ -10,10 +10,13 @@ import torch_npu
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8DynamicTokenSym
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, _get_packed_conv_weights
 from vllm_ascend.attention.utils import maybe_save_kv_layer_to_connector, wait_for_kv_layer_from_connector
+from vllm_ascend.models.common.ops.fused_norm_quant import get_ascend_input_quant_key
 
 _ND = 2
 
@@ -34,6 +37,23 @@ def load_mega_gdn():
     return mega_gdn_decode
 
 
+def _supports_projection(proj, out_dim: int) -> bool:
+    # Binding precedes weight postprocessing. INT8 matrices are transposed later,
+    # and static W8A8 has the same tensor shapes but requires different math.
+    weight = getattr(proj, "weight", None)
+    if weight is None or getattr(proj, "bias", None) is not None:
+        return False
+    if weight.dtype == torch.bfloat16:
+        return isinstance(getattr(proj, "quant_method", None), UnquantizedLinearMethod)
+    scale = getattr(proj, "weight_scale", None)
+    return (
+        weight.dtype == torch.int8
+        and get_ascend_input_quant_key(proj) == kInt8DynamicTokenSym
+        and scale is not None
+        and scale.numel() == out_dim
+    )
+
+
 def supports_mega_gdn(layer) -> bool:
     # The kernel consumes a flat QKVZ projection and fixed head geometry.
     return (
@@ -46,6 +66,9 @@ def supports_mega_gdn(layer) -> bool:
         and hasattr(layer, "in_proj_qkvz")
         and not hasattr(layer, "in_proj_qkv")
         and getattr(layer.out_proj, "pcp_group", None) is None
+        and _supports_projection(layer.in_proj_qkvz, 2 * (layer.key_dim + layer.value_dim))
+        and _supports_projection(layer.in_proj_ba, 2 * layer.num_v_heads)
+        and _supports_projection(layer.out_proj, layer.hidden_size)
     )
 
 
@@ -54,6 +77,8 @@ def _nd(x):
 
 
 def _pack_linear(proj, in_dim, out_dim):
+    if not _supports_projection(proj, out_dim):
+        raise ValueError("MegaGDN requires bias-free BF16 or dynamic per-token INT8 with per-channel weight scales")
     w = _nd(proj.weight)
     if w.dtype == torch.int8 and w.shape == (in_dim, out_dim):
         # Dynamic INT8 uses 16 input lanes by 32 output lanes per tile.

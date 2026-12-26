@@ -8,6 +8,8 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8DynamicTokenSym, kInt8StaticTensorSym
 
 from vllm_ascend.attention import mega_gdn as gdn
 
@@ -103,6 +105,55 @@ def test_piecewise_writes_only_active_output(batch, monkeypatch):
     assert not output[5].any()
 
 
+def _int8_projection(weight, scale, key=kInt8DynamicTokenSym):
+    scheme = NS(input_quant_key=lambda: key)
+    return NS(weight=weight, weight_scale=scale, quant_method=NS(quant_method=scheme))
+
+
+@pytest.mark.parametrize("name", ["in_proj_qkvz", "in_proj_ba", "out_proj"])
+def test_projection_selection_before_weight_loading(name):
+    with torch.device("meta"):
+        layer = NS(
+            tp_size=1,
+            hidden_size=2048,
+            num_k_heads=16,
+            num_v_heads=32,
+            head_k_dim=128,
+            head_v_dim=128,
+            key_dim=2048,
+            value_dim=4096,
+            conv_kernel_size=4,
+            gqa_interleaved_layout=False,
+        )
+        for attr, rows, cols in (("in_proj_qkvz", 12288, 2048), ("in_proj_ba", 64, 2048), ("out_proj", 2048, 4096)):
+            proj = NS(weight=torch.empty(rows, cols, dtype=torch.bfloat16), quant_method=UnquantizedLinearMethod())
+            setattr(layer, attr, proj)
+        assert gdn.supports_mega_gdn(layer)
+
+        # Both schemes start in [out, in] layout with unflattened scales.
+        weight = torch.empty_like(getattr(layer, name).weight, dtype=torch.int8)
+        scale = torch.empty(weight.size(0), 1)
+        setattr(layer, name, _int8_projection(weight, scale))
+        assert gdn.supports_mega_gdn(layer)
+        for key in (kInt8StaticTensorSym, None):
+            setattr(layer, name, _int8_projection(weight, scale, key))
+            assert not gdn.supports_mega_gdn(layer)
+
+
+@pytest.mark.parametrize("invalid", ["static", "bias", "missing_scale", "group_scale"])
+def test_reject_incompatible_projection_at_pack(invalid):
+    key = kInt8StaticTensorSym if invalid == "static" else kInt8DynamicTokenSym
+    proj = _int8_projection(torch.empty(32, 64, dtype=torch.int8), torch.ones(64), key)
+    if invalid == "bias":
+        proj.bias = torch.ones(64)
+    elif invalid == "missing_scale":
+        del proj.weight_scale
+    elif invalid == "group_scale":
+        proj.weight_scale = torch.ones(64, 2)
+    with pytest.raises(ValueError, match="MegaGDN requires"):
+        gdn._pack_linear(proj, 32, 64)
+
+
 def test_weight_reload_preserves_storage(monkeypatch):
     monkeypatch.setattr(gdn, "_nd", lambda x: x)
     monkeypatch.setattr(gdn, "_get_packed_conv_weights", lambda layer: layer.conv)
@@ -111,9 +162,9 @@ def test_weight_reload_preserves_storage(monkeypatch):
         key_dim=16,
         value_dim=16,
         num_v_heads=16,
-        in_proj_qkvz=NS(weight=torch.zeros(32, 64, dtype=torch.int8), weight_scale=torch.ones(64)),
-        in_proj_ba=NS(weight=torch.zeros(32, 32, dtype=torch.int8), weight_scale=torch.ones(32)),
-        out_proj=NS(weight=torch.randn(16, 32, dtype=torch.bfloat16)),
+        in_proj_qkvz=_int8_projection(torch.zeros(32, 64, dtype=torch.int8), torch.ones(64)),
+        in_proj_ba=_int8_projection(torch.zeros(32, 32, dtype=torch.int8), torch.ones(32)),
+        out_proj=NS(weight=torch.randn(16, 32, dtype=torch.bfloat16), quant_method=UnquantizedLinearMethod()),
         conv=torch.randn(4, 48),
         A_log=torch.rand(16),
         dt_bias=torch.rand(16),
