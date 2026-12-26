@@ -314,17 +314,6 @@ def _qwen3_5_decoder_layer_init_with_dense_sp(
     prefix: str = "",
 ) -> None:
     _QWEN3_5_LAYER_ORIGINAL_INIT(self, vllm_config, layer_type, prefix=prefix)
-    # Select packed GDN by projection layout before the sequence-parallel early return.
-    if (
-        layer_type == "linear_attention"
-        and not self.linear_attn.gqa_interleaved_layout
-        and getattr(self.linear_attn.out_proj, "pcp_group", None) is None
-        and not (getattr(self.linear_attn, "disable_tp_for_ba_proj", False) and self.linear_attn.tp_size > 1)
-        and not hasattr(self.linear_attn, "in_proj_qkv")
-        and getattr(self.linear_attn, "in_proj_qkvz", None) is not None
-        and getattr(self.linear_attn, "in_proj_ba", None) is not None
-    ):
-        self.linear_attn.use_packed_gdn = True
     if not enable_dense_sp(vllm_config) or self.use_attn_reduce_scatter_for_moe:
         return
     # Dense FlashComm SP reuses the upstream SP-MoE layer contract: the flag
@@ -463,6 +452,10 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
     @wraps(_GDN_ORIGINAL_INIT)
     def _gdn_init_with_packed_weight(self, *args, **kwargs):
         _GDN_ORIGINAL_INIT(self, *args, **kwargs)
+        if not hasattr(self, "use_packed_gdn"):
+            self.use_packed_gdn = getattr(self.out_proj, "pcp_group", None) is None and not (
+                getattr(self, "disable_tp_for_ba_proj", False) and self.tp_size > 1
+            )
         self.use_gdn_recoverssm = _uses_gdn_recoverssm(self.vllm_config)
         if self.use_gdn_recoverssm:
             self.use_replayssm = False

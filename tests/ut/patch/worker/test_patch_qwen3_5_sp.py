@@ -107,7 +107,7 @@ def _make_layer(layer_type: str = "full_attention", mlp=None, upstream_sp: bool 
     layer.layer_type = layer_type
     layer.use_attn_reduce_scatter_for_moe = upstream_sp
     if layer_type == "linear_attention":
-        layer.linear_attn = SimpleNamespace(gqa_interleaved_layout=False, out_proj=SimpleNamespace(reduce_results=True))
+        layer.linear_attn = SimpleNamespace(out_proj=SimpleNamespace(reduce_results=True))
     else:
         layer.self_attn = SimpleNamespace(o_proj=SimpleNamespace(reduce_results=True))
     layer.mlp = mlp if mlp is not None else SimpleNamespace(down_proj=SimpleNamespace(reduce_results=True))
@@ -123,34 +123,6 @@ def _run_layer_init(layer, vllm_config, layer_type, dense_sp: bool):
         patch.object(patch_qwen3_5, "enable_dense_sp", return_value=dense_sp),
     ):
         patch_qwen3_5._qwen3_5_decoder_layer_init_with_dense_sp(layer, vllm_config, layer_type)
-
-
-@pytest.mark.parametrize(
-    "model_type,upstream_sp,dense_sp",
-    [("qwen3_5_text", False, False), ("qwen3_5_text", False, True), ("qwen3_5_moe_text", True, False)],
-)
-@pytest.mark.parametrize(
-    "overrides,expected",
-    [
-        ({}, True),
-        ({"gqa_interleaved_layout": True}, False),
-        ({"in_proj_qkv": object()}, False),
-        ({"in_proj_qkvz": None}, False),
-        ({"in_proj_ba": None}, False),
-        ({"disable_tp_for_ba_proj": True}, False),
-        ({"out_proj": SimpleNamespace(pcp_group=object())}, False),
-    ],
-)
-def test_packed_gdn_layout(model_type, upstream_sp, dense_sp, overrides, expected):
-    layer = _make_layer("linear_attention", upstream_sp=upstream_sp)
-    attn = layer.linear_attn
-    attn.in_proj_qkvz = object()
-    attn.in_proj_ba = object()
-    attn.tp_size = 2
-    vars(attn).update(overrides)
-    config = _make_vllm_config(model_type=model_type)
-    _run_layer_init(layer, config, "linear_attention", dense_sp=dense_sp)
-    assert getattr(attn, "use_packed_gdn", False) is expected
 
 
 class TestDenseSpLayerInit:
