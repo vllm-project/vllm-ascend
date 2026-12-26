@@ -1,0 +1,9 @@
+pr: 25819
+entries:
+  - category: bugfix
+    text: >-
+      Fixed empty-batch and zero-rank divide-by-zero crashes in direct
+      `bgmv_expand` and `sgmv_expand` LoRA kernels, resolved a multi-token
+      synchronization race on Atlas 310P, and reduced Atlas A2 and A3 Cold-L2
+      kernel latency by 10.9%-13.8%.
+    hardware: [A2, A3, 310P]
