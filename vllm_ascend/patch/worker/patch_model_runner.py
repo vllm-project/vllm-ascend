@@ -118,6 +118,9 @@ def initialize_kv_cache(
         # split whenever the adaptive budget binds.
         copy_admitted_drafts_to_host=self.batch_sharder is not None,
     )
+    draft_early_exit = getattr(self, "draft_early_exit", None)
+    if self.adaptive_verification is not None and draft_early_exit is not None:
+        self.adaptive_verification.enable_draft_early_exit(draft_early_exit)
 
     # V2 block tables now hold manager blocks. AttentionGroup maps each
     # backend's block table to the corresponding Ascend allocation view.

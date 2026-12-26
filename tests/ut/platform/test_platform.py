@@ -524,6 +524,78 @@ def test_validate_draft_early_exit_rejects_enabled():
         _validate_draft_early_exit_config(config)
 
 
+def _early_exit_config(
+    *,
+    draft_early_exit=True,
+    enable_adaptive_verification=True,
+    num_speculative_tokens=4,
+    max_num_seqs=256,
+    **parallel_sizes,
+):
+    parallel = SimpleNamespace(
+        tensor_parallel_size=1,
+        data_parallel_size=1,
+        pipeline_parallel_size=1,
+        prefill_context_parallel_size=1,
+        decode_context_parallel_size=1,
+    )
+    for name, value in parallel_sizes.items():
+        setattr(parallel, name, value)
+    return SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            draft_early_exit=draft_early_exit,
+            enable_adaptive_verification=enable_adaptive_verification,
+            num_speculative_tokens=num_speculative_tokens,
+        ),
+        parallel_config=parallel,
+        scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
+    )
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Draft early exit was introduced in vLLM #63030")
+def test_validate_draft_early_exit_accepts_supported_single_device(monkeypatch):
+    monkeypatch.setattr("vllm_ascend.feature_validation.has_aclgraph_if_node_binding", lambda: True)
+    _validate_draft_early_exit_config(_early_exit_config())
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Draft early exit was introduced in vLLM #63030")
+def test_validate_draft_early_exit_requires_conditional_support(monkeypatch):
+    monkeypatch.setattr("vllm_ascend.feature_validation.has_aclgraph_if_node_binding", lambda: False)
+    with pytest.raises(ValueError, match="torch_npu ACL Graph if-node bindings"):
+        _validate_draft_early_exit_config(_early_exit_config())
+
+
+@pytest.mark.parametrize(
+    "parallel_size",
+    [
+        {"tensor_parallel_size": 2},
+        {"data_parallel_size": 2},
+        {"pipeline_parallel_size": 2},
+        {"prefill_context_parallel_size": 2},
+        {"decode_context_parallel_size": 2},
+    ],
+)
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Draft early exit was introduced in vLLM #63030")
+def test_validate_draft_early_exit_rejects_multi_device(monkeypatch, parallel_size):
+    monkeypatch.setattr("vllm_ascend.feature_validation.has_aclgraph_if_node_binding", lambda: True)
+    with pytest.raises(ValueError, match="single-device"):
+        _validate_draft_early_exit_config(_early_exit_config(**parallel_size))
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Draft early exit was introduced in vLLM #63030")
+def test_validate_draft_early_exit_rejects_batch_beyond_capacity(monkeypatch):
+    monkeypatch.setattr("vllm_ascend.feature_validation.has_aclgraph_if_node_binding", lambda: True)
+    with pytest.raises(ValueError, match="captured batch sizes"):
+        _validate_draft_early_exit_config(_early_exit_config(max_num_seqs=1024))
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Draft early exit was introduced in vLLM #63030")
+def test_validate_draft_early_exit_rejects_k_beyond_capacity(monkeypatch):
+    monkeypatch.setattr("vllm_ascend.feature_validation.has_aclgraph_if_node_binding", lambda: True)
+    with pytest.raises(ValueError, match="num_speculative_tokens"):
+        _validate_draft_early_exit_config(_early_exit_config(num_speculative_tokens=17))
+
+
 @pytest.mark.parametrize("pcp_size,dcp_size", [(2, 1), (1, 2)])
 def test_validate_adaptive_rejects_cp(pcp_size, dcp_size):
     config = SimpleNamespace(

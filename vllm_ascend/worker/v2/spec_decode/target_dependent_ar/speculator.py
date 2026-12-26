@@ -16,6 +16,7 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
+import functools
 import logging
 from collections.abc import Mapping
 from contextlib import contextmanager
@@ -31,6 +32,7 @@ from vllm.distributed import get_dcp_group
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
@@ -51,7 +53,7 @@ from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.compilation.updatable_graph import ContextSource, SharedSource
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
-from vllm_ascend.utils import model_supports_dcp, vllm_version_is
+from vllm_ascend.utils import model_supports_dcp, supports_aclgraph_if_node, vllm_version_is
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
 from vllm_ascend.worker.v2.attn_utils import (
@@ -95,6 +97,12 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         AscendInputBuffers after super().__init__.
         """
         super().__init__(vllm_config, device)
+        if getattr(self.speculative_config, "draft_early_exit", False):
+            from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.draft_early_exit import (
+                AscendDraftEarlyExit,
+            )
+
+            self.early_exit = AscendDraftEarlyExit(self.max_num_reqs, self.num_speculative_steps, device)
         self._lmhead_tp_validate_draft_sampling()
 
         self.attn_architecture: str | None = None
@@ -228,8 +236,16 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         if self.speculative_config.enforce_eager:
             cudagraph_mode = CUDAGraphMode.NONE
-        with mrv2_draft_routing_context(self.draft_vllm_config):
-            super().init_cudagraph_manager(cudagraph_mode)
+        early_exit = getattr(self, "early_exit", None)
+        # Upstream validates the CUDA WHILE-node implementation here.  Hide the
+        # Ascend state from that check and validate the IF-node-chain
+        # implementation after the graph managers exist.
+        self.early_exit = None
+        try:
+            with mrv2_draft_routing_context(self.draft_vllm_config):
+                super().init_cudagraph_manager(cudagraph_mode)
+        finally:
+            self.early_exit = early_exit
         assert self.prefill_cudagraph_manager is not None
         assert self.decode_cudagraph_manager is not None
         # The Ascend graph managers are patched onto the upstream module and
@@ -239,6 +255,26 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         self.decode_cudagraph_manager.speculator = self
         self.prefill_cudagraph_manager.update_stream = self.update_stream
         self.decode_cudagraph_manager.update_stream = self.update_stream
+        if early_exit is not None:
+            if not supports_aclgraph_if_node():
+                raise ValueError(
+                    "draft_early_exit on Ascend requires runtime ACL Graph if-node support; "
+                    "this torch_npu/driver combination does not provide it."
+                )
+            parallel = self.vllm_config.parallel_config
+            early_exit.validate(
+                supports_decode_metadata_update=self.supports_decode_metadata_update,
+                full_decode_graphs=self.decode_cudagraph_manager.needs_capture(),
+                has_acceptance_estimator=self.acceptance_estimator is not None,
+                advances_draft_positions=self.advance_draft_positions,
+                single_device=(
+                    getattr(parallel, "tensor_parallel_size", 1) == 1
+                    and getattr(parallel, "data_parallel_size", 1) == 1
+                    and getattr(parallel, "pipeline_parallel_size", 1) == 1
+                    and getattr(parallel, "prefill_context_parallel_size", 1) == 1
+                    and getattr(parallel, "decode_context_parallel_size", 1) == 1
+                ),
+            )
 
     def set_eplb_state(self, eplb_state: Any) -> None:
         super().set_eplb_state(eplb_state)
@@ -547,6 +583,31 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             with draft_metadata_request_count(self, num_reqs, reset_fia_lengths=False):
                 self.decode_cudagraph_manager.run_fullgraph(batch_desc)
             return
+        early_exit = getattr(self, "early_exit", None)
+        if (
+            early_exit is not None
+            and batch_desc.cg_mode == CUDAGraphMode.NONE
+            and torch.npu.is_current_stream_capturing()
+        ):
+            num_steps = num_speculative_steps or self.num_speculative_steps
+            logger.info_once("Capturing draft early exit with an IF-node chain for %d draft steps.", num_steps)
+            early_exit.capture_loop(
+                functools.partial(
+                    self._early_exit_draft_step,
+                    num_reqs=num_reqs,
+                    skip_attn=skip_attn,
+                    batch_desc=batch_desc,
+                    num_tokens_across_dp=num_tokens_across_dp,
+                    seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
+                    num_speculative_steps=num_steps,
+                ),
+                confidences=self.draft_token_confidence_probs,
+                draft_tokens=self.draft_tokens,
+                idx_mapping=self.idx_mapping,
+                num_reqs=num_reqs,
+                num_speculative_steps=num_steps,
+            )
+            return
         # vLLM #60335 added `num_speculative_steps` on main.
         super()._multi_step_decode(
             num_reqs,
@@ -554,6 +615,51 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             batch_desc,
             num_tokens_across_dp,
             seq_lens_cpu_upper_bound,
+            num_speculative_steps,
+        )
+
+    def _early_exit_draft_step(
+        self,
+        step: int,
+        *,
+        num_reqs: int,
+        skip_attn: bool,
+        batch_desc: BatchExecutionDescriptor,
+        num_tokens_across_dp: torch.Tensor | None,
+        seq_lens_cpu_upper_bound: torch.Tensor | None,
+        num_speculative_steps: int,
+    ) -> None:
+        """Capture one fixed draft step inside an early-exit IF node."""
+        positions = self.input_buffers.positions[:num_reqs]
+        query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
+        idx_mapping = self.idx_mapping[:num_reqs]
+
+        attn_metadata = None
+        slot_mappings_by_layer = None
+        if not skip_attn and (self.advance_draft_positions or step == 1):
+            slot_mappings = self.block_tables.compute_slot_mappings(
+                idx_mapping,
+                query_start_loc,
+                positions,
+                batch_desc.num_tokens,
+            )
+            slot_mappings_by_layer = build_slot_mappings_by_layer(slot_mappings, self.kv_cache_config)
+            attn_metadata = self._build_uniform_attn_metadata(
+                num_reqs=num_reqs,
+                batch_desc=batch_desc,
+                num_query_per_req=1,
+                seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
+                step=step,
+            )
+
+        self.current_draft_step.fill_(step)
+        self._decode(
+            num_reqs,
+            batch_desc.num_tokens,
+            attn_metadata,
+            slot_mappings_by_layer,
+            num_tokens_across_dp,
+            batch_desc.cg_mode,
             num_speculative_steps,
         )
 

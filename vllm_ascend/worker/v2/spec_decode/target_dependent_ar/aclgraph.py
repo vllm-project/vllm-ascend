@@ -229,6 +229,13 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         )
         resolved_tasks = graph.resolve_tasks(source)
         self.update_stream.wait_stream(torch.npu.current_stream())
+        early_exit = getattr(self.speculator, "early_exit", None)
+        if early_exit is not None and not self.is_draft_model_prefill:
+            # With IF-node chains, a branch skipped in the previous replay can
+            # leave its graph-task event pending.  Updating parameters before
+            # replay keeps resumed branches on the current step's metadata.
+            graph.update(self.update_stream, resolved_tasks)
+            return super().run_fullgraph(desc)
         ret = super().run_fullgraph(desc)
         graph.update(self.update_stream, resolved_tasks)
         return ret

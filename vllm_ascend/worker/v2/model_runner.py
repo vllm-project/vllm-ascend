@@ -287,6 +287,9 @@ class NPUModelRunner(GPUModelRunner):
                 self.speculator = init_speculator(self.vllm_config, self.device, self.req_states)
             # Share the update stream between the target and draft graph managers.
             self.speculator.update_stream = self.update_stream
+        # Rebinding can replace the speculator after upstream captured its
+        # early-exit state, so track the active speculator's state here.
+        self.draft_early_exit = getattr(self.speculator, "early_exit", None)
         # AscendInputBuffers has extra `seq_lens_cpu` attribute.
         # so reinitialize input_buffers here.
         self.input_buffers: AscendInputBuffers = AscendInputBuffers(
@@ -1428,13 +1431,17 @@ class NPUModelRunner(GPUModelRunner):
             # Rejection sampling for spec decoding.
             assert self.rejection_sampler is not None
             assert self.speculator is not None
+            early_exit = getattr(self, "draft_early_exit", None)
             sampler_output = self.rejection_sampler(
                 logits,
                 input_batch,
                 # Draft logits are needed for probabilistic rejection sampling.
                 self.speculator.draft_logits,
-                # Ascend rejects draft early exit during config validation.
-                **({} if vllm_version_is("0.35.0") else {"num_drafts": None}),
+                **(
+                    {}
+                    if vllm_version_is("0.35.0")
+                    else {"num_drafts": (early_exit.num_drafted_per_req if early_exit is not None else None)}
+                ),
             )
 
         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected

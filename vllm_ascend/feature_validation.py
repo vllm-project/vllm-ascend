@@ -14,6 +14,7 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.utils import (
     enable_sfa_dcp,
     enable_sp,
+    has_aclgraph_if_node_binding,
     is_moe_model,
     model_supports_dcp,
     vllm_version_is,
@@ -172,13 +173,58 @@ def _validate_speculative_watermarking(vllm_config: VllmConfig) -> None:
         )
 
 
+_EARLY_EXIT_MAX_CAPTURE_BATCH = 512
+_EARLY_EXIT_MAX_SPEC_TOKENS = 16
+
+
+def _next_power_of_two(value: int) -> int:
+    return 1 << max(value - 1, 0).bit_length()
+
+
 def _validate_draft_early_exit_config(vllm_config: VllmConfig) -> None:
     spec = vllm_config.speculative_config
     if spec is None or vllm_version_is("0.35.0"):
         return
+    if not getattr(spec, "draft_early_exit", False):
+        return
+    if not getattr(spec, "enable_adaptive_verification", False):
+        raise ValueError("draft_early_exit on Ascend requires enable_adaptive_verification.")
+    if not has_aclgraph_if_node_binding():
+        raise ValueError(
+            "draft_early_exit on Ascend requires torch_npu ACL Graph if-node bindings "
+            "(begin_capture_to_if_node); this torch_npu does not provide them."
+        )
 
-    if spec.draft_early_exit:
-        raise ValueError("draft_early_exit requires CUDA graph WHILE nodes and is not supported on Ascend.")
+    parallel = getattr(vllm_config, "parallel_config", None)
+    if parallel is not None:
+        parallel_sizes = {
+            "TP": getattr(parallel, "tensor_parallel_size", 1),
+            "DP": getattr(parallel, "data_parallel_size", 1),
+            "PP": getattr(parallel, "pipeline_parallel_size", 1),
+            "PCP": getattr(parallel, "prefill_context_parallel_size", 1),
+            "DCP": getattr(parallel, "decode_context_parallel_size", 1),
+        }
+        unsupported = {name: size for name, size in parallel_sizes.items() if size > 1}
+        if unsupported:
+            raise ValueError(
+                "draft_early_exit on Ascend currently supports single-device runs only "
+                "(TP=DP=PP=PCP=DCP=1); got " + ", ".join(f"{name}={size}" for name, size in unsupported.items())
+            )
+
+    scheduler = getattr(vllm_config, "scheduler_config", None)
+    max_num_reqs = getattr(scheduler, "max_num_seqs", None)
+    if max_num_reqs is not None and _next_power_of_two(max_num_reqs) > _EARLY_EXIT_MAX_CAPTURE_BATCH:
+        raise ValueError(
+            "draft_early_exit on Ascend supports captured batch sizes up to "
+            f"{_EARLY_EXIT_MAX_CAPTURE_BATCH} requests (next power of two); "
+            f"max_num_seqs={max_num_reqs} exceeds the verified capacity."
+        )
+    num_spec_tokens = getattr(spec, "num_speculative_tokens", None)
+    if num_spec_tokens is not None and _next_power_of_two(num_spec_tokens) > _EARLY_EXIT_MAX_SPEC_TOKENS:
+        raise ValueError(
+            "draft_early_exit on Ascend supports num_speculative_tokens up to "
+            f"{_EARLY_EXIT_MAX_SPEC_TOKENS} (next power of two); got {num_spec_tokens}."
+        )
 
 
 def _validate_adaptive_verification_config(vllm_config: VllmConfig) -> None:

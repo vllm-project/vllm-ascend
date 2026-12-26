@@ -1043,6 +1043,44 @@ def vllm_version_is(target_vllm_version: str):
         )
 
 
+def has_aclgraph_if_node_binding() -> bool:
+    """Whether torch_npu exposes the ACL Graph if-node Python bindings."""
+    npu = getattr(torch, "npu", None)
+    graph_cls = getattr(npu, "NPUGraph", None) if npu is not None else None
+    return graph_cls is not None and (
+        hasattr(graph_cls, "begin_capture_to_if_node") and hasattr(graph_cls, "end_capture_to_conditional_node")
+    )
+
+
+@functools.cache
+def supports_aclgraph_if_node() -> bool:
+    """Probe whether the runtime can capture device-predicate if nodes.
+
+    The torch_npu Python binding may be present while the driver/firmware lacks
+    the conditional ModelRI RTS interfaces, so mirror torch_npu's own test
+    probe: capture one minimal if node in a temporary graph and reset it.
+    Call this only in a process that may initialize the NPU (e.g. a worker).
+    """
+    npu = getattr(torch, "npu", None)
+    if npu is None or not npu.is_available() or not has_aclgraph_if_node_binding():
+        return False
+    graph_cls = npu.NPUGraph
+    probe = graph_cls()
+    try:
+        pred = torch.zeros((), dtype=torch.bool, device="npu")
+        scalar = torch.zeros((), device="npu")
+        with npu.graph(probe):
+            probe.begin_capture_to_if_node(pred)
+            scalar.add_(1.0)
+            probe.end_capture_to_conditional_node()
+        npu.synchronize()
+        return True
+    except RuntimeError:
+        return False
+    finally:
+        probe.reset()
+
+
 def speculator_uses_target_hidden_states(config: SpeculativeConfig) -> bool:
     return config.uses_target_hidden_states
 
