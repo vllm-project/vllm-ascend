@@ -16,6 +16,9 @@
 #include "moe_gating_top_k_hash_e_k_fullload.h"
 #include "moe_gating_top_k_hash_without_group.h"
 #include "moe_gating_top_k_hash_generalized.h"
+#if defined(MOE_GATING_TOP_K_HASH_A3_EPLB) && defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
+  #include "moe_gating_top_k_hash_a3_eplb.h"
+#endif
 #if defined(__DAV_C310__)
   #include "moe_gating_top_k_hash_regbase.h"
   using namespace MoeGatingTopKHashRegbaseNS;
@@ -27,6 +30,12 @@
 #define TILING_KEY_WITHOUT_GROUP_2 4
 #define TILING_KEY_WITHOUT_GROUP_3 5
 #define TILING_KEY_WITHOUT_GROUP_4 6
+#define TILING_KEY_A3_EPLB_32 7
+#define TILING_KEY_A3_EPLB_64 8
+#define TILING_KEY_A3_EPLB_128 9
+#define TILING_KEY_A3_EPLB_256 10
+#define TILING_KEY_A3_EPLB_512 11
+#define TILING_KEY_A3_EPLB_GROUPED 12
 #define TILING_KEY_REGBASE 10000
 #define TILING_KEY_REGBASE_1 10001
 #define TILING_KEY_REGBASE_2 10002
@@ -35,6 +44,11 @@
 
 using namespace AscendC;
 using namespace MoeGatingTopKHash;
+#if defined(MOE_GATING_TOP_K_HASH_A3_EPLB) && defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
+__aicore__ static inline bool process_a3_eplb(GM_ADDR x, GM_ADDR bias, GM_ADDR routingTable, GM_ADDR y,
+                                              GM_ADDR expertIdx, GM_ADDR tiling);
+#endif
+
 extern "C" __global__ __aicore__ void moe_gating_top_k_hash(GM_ADDR x, GM_ADDR bias, GM_ADDR inputIds,
                                                             GM_ADDR tid2eid, GM_ADDR biasVl, GM_ADDR routingTable, GM_ADDR y,
                                                             GM_ADDR expertIdx, GM_ADDR out, GM_ADDR workspace,
@@ -53,6 +67,12 @@ extern "C" __global__ __aicore__ void moe_gating_top_k_hash(GM_ADDR x, GM_ADDR b
     if (userWS == nullptr) {
         return;
     }
+
+#if defined(MOE_GATING_TOP_K_HASH_A3_EPLB) && defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
+    if (process_a3_eplb(x, bias, routingTable, y, expertIdx, tiling)) {
+      return;
+    }
+#endif
 
     TPipe tPipe;
     if (TILING_KEY_IS(TILING_KEY_PER_GROUP_COUNT_32)) {
@@ -132,3 +152,39 @@ extern "C" __global__ __aicore__ void moe_gating_top_k_hash(GM_ADDR x, GM_ADDR b
       }
     #endif
 }
+
+#if defined(MOE_GATING_TOP_K_HASH_A3_EPLB) && defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
+// CANN 9.2 emits entry points in first-use order. Keep the existing
+// tiling keys ahead of the A3 keys to preserve their instruction addresses.
+__aicore__ static inline bool process_a3_eplb(GM_ADDR x, GM_ADDR bias, GM_ADDR routingTable, GM_ADDR y,
+                                              GM_ADDR expertIdx, GM_ADDR tiling) {
+  if constexpr (IsSameType<DTYPE_X, float>::value) {
+    if (TILING_KEY_IS(TILING_KEY_A3_EPLB_32)) {
+      A3Eplb::Route<32, 8>::process(x, routingTable, y, expertIdx, tiling);
+      return true;
+    }
+    if (TILING_KEY_IS(TILING_KEY_A3_EPLB_64)) {
+      A3Eplb::Route<64, 8>::process(x, routingTable, y, expertIdx, tiling);
+      return true;
+    }
+    if (TILING_KEY_IS(TILING_KEY_A3_EPLB_128)) {
+      A3Eplb::Route<128, 8>::process(x, routingTable, y, expertIdx, tiling);
+      return true;
+    }
+    if (TILING_KEY_IS(TILING_KEY_A3_EPLB_256)) {
+      A3Eplb::Route<256, 8>::process(x, routingTable, y, expertIdx, tiling);
+      return true;
+    }
+    if (TILING_KEY_IS(TILING_KEY_A3_EPLB_512)) {
+      A3Eplb::Route<512, 10>::process(x, routingTable, y, expertIdx, tiling);
+      return true;
+    }
+  } else if constexpr (IsSameType<DTYPE_X, bfloat16_t>::value) {
+    if (TILING_KEY_IS(TILING_KEY_A3_EPLB_GROUPED)) {
+      A3Eplb::Route<256, 8, true>::process(x, routingTable, y, expertIdx, tiling, bias);
+      return true;
+    }
+  }
+  return false;
+}
+#endif
