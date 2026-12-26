@@ -50,6 +50,30 @@ def test_global_draft_batch_negotiates_its_own_capacity(monkeypatch, pcp_enabled
     assert received == [None if pcp_enabled else sync]
 
 
+def test_lookup_skips_sampling_batches_even_with_greedy_drafter(monkeypatch):
+    spec = object.__new__(spec_module.AscendDFlashSpeculator)
+    spec._lookup_offsets = torch.arange(32)
+    spec.pcp_manager = None
+    batch = SimpleNamespace(num_reqs=1, idx_mapping=torch.tensor([1]), idx_mapping_np=[1])
+    states = SimpleNamespace(
+        all_token_ids=SimpleNamespace(gpu=torch.full((2, 32), 7, dtype=torch.int32)),
+        total_len=SimpleNamespace(gpu=torch.tensor([0, 24])),
+        vocab_size=32,
+    )
+    temperatures = torch.zeros(2).numpy()
+    sampler = SimpleNamespace(
+        sampling_states=SimpleNamespace(temperature=SimpleNamespace(np=temperatures)), req_states=states
+    )
+    monkeypatch.setattr(DFlashSpeculator, "prepare_propose", lambda *a: None)
+    monkeypatch.setattr(DFlashSpeculator, "propose", lambda *a, **kw: torch.tensor([[5, 6]]))
+    sampled, rejected = torch.tensor([1]), torch.tensor([0])
+    for temperature, expected in [(0.0, [7, 7]), (0.7, [5, 6])]:
+        temperatures[1] = temperature
+        spec.prepare_propose(batch, sampled, rejected, sampler)
+        result = spec.propose(batch, None, None, None, None, sampled, rejected, None, None, None, None)
+        assert result.tolist() == [expected]
+
+
 @pytest.mark.parametrize("pcp_size,tp_size", [(1, 1), (1, 2), (2, 1), (2, 2), (8, 1)])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
 @pytest.mark.parametrize("vocab_range", ["small", "fp32_boundary", "above_fp32_boundary"])

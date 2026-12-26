@@ -83,3 +83,24 @@ def test_dflash_spec_decoding(
     golden = [0.51, 0.16, 0.07, 0.07, 0.01, 0.01, 0.0]
     match = all(abs(a - b) < 0.1 for a, b in zip(acceptance_per_pos, golden))
     assert match, f"acceptance_per_pos {acceptance_per_pos} does not match golden {golden}"
+
+
+def test_dflash_prompt_lookup_greedy_parity():
+    """Repetition should change proposal opportunities, never target decisions."""
+    prompts = [
+        "Continue the sequence: " + "one two three four five six seven eight nine ten " * 6,
+        "The capital of France is",
+    ]
+    params = SamplingParams(temperature=0.0, max_tokens=32)
+    results = []
+    for enabled in (False, True):
+        with VllmRunner(
+            DFLASH_MAIN_MODEL[0],
+            max_model_len=1024,
+            async_scheduling=True,
+            additional_config={"enable_dflash_prompt_lookup": enabled},
+            speculative_config={"method": "dflash", "model": DFLASH_MODELS[0], "num_speculative_tokens": 7},
+        ) as runner:
+            outputs = runner.model.generate(prompts, params)
+            results.append([list(output.outputs[0].token_ids) for output in outputs])
+    assert results[0] == results[1]
