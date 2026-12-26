@@ -5,7 +5,6 @@
 from types import MethodType
 
 import torch
-import torch_npu
 from vllm.distributed import get_tp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
@@ -15,6 +14,7 @@ from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention
 from vllm_ascend.attention.utils import is_dcp_enabled, is_pcp_enabled
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.models.common.ops.sequence_parallel import sp_reduce_scatter
+from vllm_ascend.ops import agmm
 
 # Small prefills keep the ordinary gather. This is a token threshold, independent of hidden width.
 _MIN_PREFILL_TOKENS = 4096
@@ -34,7 +34,7 @@ def install_gdn_agmm(decoder, config) -> None:
         or is_pcp_enabled(config)
         or is_dcp_enabled(config)
         or not is_950()
-        or not callable(getattr(torch_npu, "npu_all_gather_quant_mm", None))
+        or not agmm.supports_agmm_with_input(getattr(layer, "tp_size", 0))
         or "sole{" in envs.HCCL_ALGO.lower()
     ):
         return
@@ -54,11 +54,8 @@ def install_gdn_agmm(decoder, config) -> None:
 
 def _can_fuse(layer, shard: torch.Tensor, rows: int, group) -> bool:
     size = group.world_size
-    # The torch_npu operator accepts power-of-two communication groups up to 64.
     if (
-        not 2 <= size <= 64
-        or size & (size - 1)
-        or size != layer.tp_size
+        size != layer.tp_size
         or rows < _MIN_PREFILL_TOKENS
         or shard.ndim != 2
         or shard.shape[0] * size != rows
@@ -70,7 +67,11 @@ def _can_fuse(layer, shard: torch.Tensor, rows: int, group) -> bool:
         return False
     metadata = get_forward_context().attn_metadata
     meta = metadata.get(layer.prefix) if isinstance(metadata, dict) else None
-    if not getattr(meta, "num_prefills", 0) or getattr(meta, "num_decodes", 0) or getattr(meta, "num_spec_decodes", 0):
+    if (
+        getattr(meta, "num_prefills", 0) <= 0
+        or getattr(meta, "num_decodes", 0) > 0
+        or getattr(meta, "num_spec_decodes", 0) > 0
+    ):
         return False
 
     # Weight loading, quantization and user hooks can change after construction.
@@ -111,19 +112,10 @@ class _ProjectedGDN:
 
 
 def _project_and_attend(layer, shard: torch.Tensor, group) -> torch.Tensor:
-    backend = group.device_group._get_backend(shard.device)
-    hcom = backend.get_hccl_comm_name(group.rank_in_group)
-    qkvz, gathered, _ = torch_npu.npu_all_gather_quant_mm(
-        shard.contiguous(),
-        layer.in_proj_qkvz.weight.t(),
-        hcom,
-        group.world_size,
-        gather_output=True,
-        comm_mode="ai_cpu",
-    )
-    # BA consumes the gathered rows. The view supplies QKVZ without caching
-    # activations on the module or replacing any projection during a forward.
-    return AscendGatedDeltaNetAttention.forward(_ProjectedGDN(layer, qkvz), gathered)
+    qkvz, gathered = agmm.all_gather_matmul_with_input(shard, layer.in_proj_qkvz.weight.t(), group)
+    # The installer verifies the native forward. Bind its implementation to
+    # a per-call view so BA sees full rows without replacing the real projection.
+    return layer.forward.__func__(_ProjectedGDN(layer, qkvz), gathered)
 
 
 def _forward_sp_gdn(self, hidden_states, residual, positions=None, **kwargs):

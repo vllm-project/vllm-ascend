@@ -8,7 +8,8 @@ from unittest.mock import Mock, patch
 import torch
 
 from vllm_ascend.attention import gdn
-from vllm_ascend.attention import gdn_agmm as agmm
+from vllm_ascend.ops import agmm
+from vllm_ascend.patch.worker import gdn_agmm as adapter
 
 
 class _Attention(torch.nn.Module):
@@ -23,7 +24,7 @@ class _Attention(torch.nn.Module):
         self.gqa_interleaved_layout = False
         self.out_proj = Mock(reduce_results=False, return_value=(torch.ones(4, 3), None))
         self.in_proj_qkvz = Mock(
-            quant_method=Mock(spec=agmm.UnquantizedLinearMethod),
+            quant_method=Mock(spec=adapter.UnquantizedLinearMethod),
             bias=None,
             tp_size=size,
             tp_rank=0,
@@ -67,16 +68,16 @@ class TestGdnAgmm(unittest.TestCase):
         self.meta = NS(num_prefills=1, num_decodes=0, num_spec_decodes=0)
         context = NS(attn_metadata={"gdn": self.meta})
         self.group = Mock(world_size=2, rank_in_group=0)
-        self.group.device_group._get_backend.return_value.get_hccl_comm_name.return_value = "tp"
         self.op = Mock()
         for cm in (
-            patch.object(agmm, "is_950", return_value=True),
-            patch.object(agmm, "get_tp_group", return_value=self.group),
-            patch.object(agmm, "is_forward_context_available", return_value=True),
-            patch.object(agmm, "get_forward_context", return_value=context),
+            patch.object(adapter, "is_950", return_value=True),
+            patch.object(adapter, "get_tp_group", return_value=self.group),
+            patch.object(adapter, "is_forward_context_available", return_value=True),
+            patch.object(adapter, "get_forward_context", return_value=context),
             patch.object(gdn, "get_forward_context", return_value=context),
-            patch.object(agmm.envs, "HCCL_ALGO", ""),
-            patch.object(agmm.torch_npu, "npu_all_gather_quant_mm", self.op, create=True),
+            patch.object(adapter.envs, "HCCL_ALGO", ""),
+            patch.object(agmm, "supports_agmm_with_input", return_value=True),
+            patch.object(agmm, "all_gather_matmul_with_input", self.op),
         ):
             cm.start()
             self.addCleanup(cm.stop)
@@ -93,18 +94,26 @@ class TestGdnAgmm(unittest.TestCase):
                     dtype=shard.dtype, device=device, shape=(4, width), is_contiguous=Mock(return_value=True)
                 )
                 rows = 2048 * size
-                self.assertTrue(agmm._can_fuse(layer, shard, rows, self.group))
+                self.assertTrue(adapter._can_fuse(layer, shard, rows, self.group))
                 for attr in ("num_decodes", "num_spec_decodes"):
                     with patch.object(self.meta, attr, 1):
-                        self.assertFalse(agmm._can_fuse(layer, shard, rows, self.group))
+                        self.assertFalse(adapter._can_fuse(layer, shard, rows, self.group))
                 with patch.object(self.group, "rank_in_group", 1):
-                    self.assertFalse(agmm._can_fuse(layer, shard, rows, self.group))
+                    self.assertFalse(adapter._can_fuse(layer, shard, rows, self.group))
                 with patch.object(layer.in_proj_qkvz, "quant_method", object()):
-                    self.assertFalse(agmm._can_fuse(layer, shard, rows, self.group))
+                    self.assertFalse(adapter._can_fuse(layer, shard, rows, self.group))
                 with layer.register_forward_hook(lambda *args: None):
-                    self.assertFalse(agmm._can_fuse(layer, shard, rows, self.group))
+                    self.assertFalse(adapter._can_fuse(layer, shard, rows, self.group))
                 for count in (1, rows - 1, rows + 1):
-                    self.assertFalse(agmm._can_fuse(layer, shard, count, self.group))
+                    self.assertFalse(adapter._can_fuse(layer, shard, count, self.group))
+
+    def test_missing_collective_keeps_the_native_decoder(self):
+        decoder = _Decoder(4)
+        with patch.object(agmm, "supports_agmm_with_input", return_value=False) as supported:
+            adapter.install_gdn_agmm(decoder, self.config)
+        supported.assert_called_once_with(4)
+        self.assertNotIn("forward", vars(decoder))
+        self.op.assert_not_called()
 
     def test_ineligible_layouts_preserve_original_dispatch(self):
         decoder = _Decoder(2)
@@ -114,14 +123,14 @@ class TestGdnAgmm(unittest.TestCase):
             (decoder, "use_attn_reduce_scatter_for_moe", False),
             (self.config.model_config, "enforce_eager", False),
             (self.config, "lora_config", object()),
-            (agmm.envs, "HCCL_ALGO", "sole{example}"),
+            (adapter.envs, "HCCL_ALGO", "sole{example}"),
             (decoder.linear_attn, "gqa_interleaved_layout", True),
             (decoder.linear_attn.out_proj, "reduce_results", True),
         ):
             with self.subTest(field=field), patch.object(obj, field, value):
-                agmm.install_gdn_agmm(decoder, self.config)
+                adapter.install_gdn_agmm(decoder, self.config)
                 self.assertEqual(decoder.forward, original)
-        agmm.install_gdn_agmm(decoder, self.config)
+        adapter.install_gdn_agmm(decoder, self.config)
         x = torch.ones(2, 3)
         self.assertIs(decoder(x, None, torch.arange(3))[0], x)
         self.op.assert_not_called()
@@ -130,14 +139,14 @@ class TestGdnAgmm(unittest.TestCase):
         decoder = _Decoder(2)
         layer = decoder.linear_attn
         original = layer.forward
-        agmm.install_gdn_agmm(decoder, self.config)
+        adapter.install_gdn_agmm(decoder, self.config)
         x = torch.arange(6).reshape(2, 3).float()
         full = torch.cat((x + 1, x + 10))
         projected = full @ layer.in_proj_qkvz.weight.t()
-        self.op.return_value = (projected, full, None)
+        self.op.return_value = (projected, full)
         with (
-            patch.object(agmm, "_can_fuse", return_value=True),
-            patch.object(agmm, "sp_reduce_scatter", side_effect=lambda y: y[:2]) as scatter,
+            patch.object(adapter, "_can_fuse", return_value=True),
+            patch.object(adapter, "sp_reduce_scatter", side_effect=lambda y: y[:2]) as scatter,
             patch.object(gdn, "supports_gdn_prepare", return_value=False),
             patch.object(torch.ops.vllm, "qwen_gdn_attention_core_norm_with_output", create=True) as core,
         ):
@@ -146,8 +155,8 @@ class TestGdnAgmm(unittest.TestCase):
         torch.testing.assert_close(residual, x)
         self.op.assert_called_once()
         torch.testing.assert_close(self.op.call_args.args[0], x + 1)
-        self.assertEqual(self.op.call_args.args[2:], ("tp", 2))
-        self.assertTrue(self.op.call_args.kwargs["gather_output"])
+        torch.testing.assert_close(self.op.call_args.args[1], layer.in_proj_qkvz.weight.t())
+        self.assertIs(self.op.call_args.args[2], self.group)
         layer.in_proj_qkvz.assert_not_called()
         layer.in_proj_ba.assert_called_once()
         torch.testing.assert_close(layer.in_proj_ba.call_args.args[0], full)
