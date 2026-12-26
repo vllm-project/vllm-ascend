@@ -391,6 +391,10 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
         self.capture_sizes.add(common_attn_metadata.num_input_tokens)
         return self.build(0, common_attn_metadata)
 
+    def reset_graph_buffers(self) -> None:
+        """Release graph-pinned scheduler tiling buffers after ACLGraph teardown."""
+        self.scheduler_buffers.clear()
+
 
 class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
     supports_pcp: ClassVar[bool] = True
