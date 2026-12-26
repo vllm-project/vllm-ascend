@@ -228,11 +228,29 @@ std::tuple<at::Tensor, at::Tensor> grouped_matmul_swiglu_quant_weight_nz_v2_cann
                 weight_scale[0].dim());
     TORCH_CHECK(weight_assist_matrix.has_value() && weight_assist_matrix.value().size() == 1,
                 "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta requires non-empty length-1 weight_assist_matrix for A8W4 MSD");
-    TORCH_CHECK(weight_assist_matrix.value()[0].defined() && weight_assist_matrix.value()[0].dim() == 2,
-                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects defined 2D weight_assist_matrix[0] [E, N]");
+    const at::Tensor &assist = weight_assist_matrix.value()[0];
+    TORCH_CHECK(assist.defined(),
+                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects defined weight_assist_matrix[0]");
+    TORCH_CHECK(assist.scalar_type() == at::kFloat,
+                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects FP32 weight_assist_matrix[0], got ",
+                assist.scalar_type());
+    TORCH_CHECK(assist.dim() == 2,
+                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects 2D weight_assist_matrix[0] [E, N], got dim=",
+                assist.dim());
 
     auto m = x.sym_size(0);
+    auto e = group_list.sym_size(0);
     auto n = weight_scale[0].sym_size(1);
+
+    // Run all symbolic shape checks unconditionally (including when M == 0).
+    TORCH_CHECK(x_scale.sym_size(0) == m,
+                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects x_scale.size(0) == x.size(0)");
+    TORCH_CHECK(weight_scale[0].sym_size(0) == e,
+                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects weight_scale[0].size(0) == group_list.size(0)");
+    TORCH_CHECK(weight[0].sym_size(0) == e,
+                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects weight[0].size(0) == group_list.size(0)");
+    TORCH_CHECK(assist.sym_size(0) == e && assist.sym_size(1) == n,
+                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects weight_assist_matrix[0] shape [E, N]");
 
     c10::SymDimVector output_shape = {m, n / c10::SymInt(2)};
     c10::SymDimVector scale_shape = {m};
