@@ -321,18 +321,6 @@ def bridge_attention_layout(
     return spec
 
 
-def create_legacy_cache_groups(
-    specs: dict[str, kvi.KVCacheSpec],
-    grouped_layer_names: list[list[str]],
-) -> list[KVCacheGroupSpec]:
-    """Keep the Ascend-only grouping helper after vLLM removes the old one."""
-    groups = []
-    for names in grouped_layer_names:
-        layouts = [specs[name] for name in names]
-        groups.append(KVCacheGroupSpec(names, _merge_legacy_layouts(layouts)))
-    return groups
-
-
 def _merge_legacy_layouts(layouts: list[kvi.KVCacheSpec]) -> kvi.KVCacheSpec:
     from vllm_ascend.attention.kv_cache_interface import (
         AscendIndexerKPoolTailSpec,
@@ -390,17 +378,4 @@ def get_group_layout(group) -> kvi.KVCacheSpec:
         return _legacy_group_spec(group, distinct[0])
     return UniformTypeKVCacheSpecs(
         block_size=group.block_size, dcp_sharded=group.dcp_sharded, kv_cache_specs=get_group_layer_layouts(group)
-    )
-
-
-def legacy_group_view(group) -> KVCacheGroupSpec:
-    """Keep the native group intact while an Ascend layout planner reads it."""
-    if not isinstance(group, kvi.KVCacheGroup):
-        return group
-    return KVCacheGroupSpec(
-        layer_names=group.layer_names,
-        kv_cache_spec=get_group_layout(group),
-        host_resident=group.host_resident,
-        enable_kv_transfer=group.enable_kv_transfer,
-        role=group.role,
     )
