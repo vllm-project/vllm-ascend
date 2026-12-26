@@ -160,3 +160,35 @@ _DECODE_ROTARY_MAX_HEADS = 128
 
 
 _DECODE_ROTARY_HEAD_BLOCK = 32
+
+
+@triton.jit
+def _pack_prolog_qk(q, kv, out, key, Q_ROW: tl.constexpr, Q_HEAD: tl.constexpr, K_ROW: tl.constexpr):
+    row = tl.program_id(0)
+    block = tl.program_id(1)
+    head = block * 8 + tl.arange(0, 8)
+    col = tl.arange(0, 512)
+    lane = tl.arange(0, 64)
+    # Interleave the two halves without changing the latent channels.
+    src = (lane % 2) * 32 + lane // 2
+    base = q + row * Q_ROW + head[:, None] * Q_HEAD
+    dest = out + (row * 64 + head[:, None]) * 576
+    tl.store(dest + col[None, :], tl.load(base + col[None, :]))
+    tl.store(dest + 512 + lane[None, :], tl.load(base + 512 + src[None, :]))
+    if block == 0:
+        tl.store(key + row * 64 + lane, tl.load(kv + row * K_ROW + 512 + src))
+
+
+def pack_prolog_qk(q, kv):
+    """Restore adjacent rotary pairs in fresh BF16 Q and K buffers for HY4 SWA.
+
+    Prolog stores all even channels before all odd channels. Keep the absorbed
+    query prefix in the same launch so attention can consume Q directly.
+    """
+    n = q.shape[0]
+    assert q.shape == (n, 64, 576) and kv.shape == (n, 576)
+    assert q.stride(-1) == kv.stride(-1) == 1
+    query = q.new_empty(q.shape)
+    key = kv.new_empty((n, 64))
+    _pack_prolog_qk[(n, 8)](q, kv, query, key, *q.stride()[:2], kv.stride(0))
+    return query, key
