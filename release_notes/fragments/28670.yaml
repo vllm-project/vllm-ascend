@@ -1,0 +1,8 @@
+pr: 28670
+entries:
+  - category: performance
+    text: >-
+      LayerwisePoolConnector can distribute replicated MLA writes across prefill
+      ranks with `balance_replica_writes` and prefer the writer's local MemCache
+      service with `prefer_local_allocation`. Both options default to false
+      in `kv_connector_extra_config`.
