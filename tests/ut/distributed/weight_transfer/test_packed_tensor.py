@@ -1517,3 +1517,262 @@ def test_overlapping_hccl_transfer_is_rejected_and_guard_recovers(producer):
     group.broadcast.assert_not_called()
     transfer()
     group.broadcast.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# packed_broadcast_consumer — views=True opt-in and chunk-pinning regression
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("buffer_size", [32, 128])
+def test_packed_broadcast_consumer_views_mixed_dtypes_roundtrip(buffer_size):
+    """Verify views=True delivers aligned zero-copy views for non-empty tensors."""
+    tensors = [
+        ("bf16", torch.tensor([1, 2, 3], dtype=torch.bfloat16)),
+        ("i64", torch.tensor([7], dtype=torch.int64)),
+        ("f32", torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32)),
+        ("f16", torch.tensor([1.5, -0.5, 2.25], dtype=torch.float16)),
+        ("u8", torch.tensor([7], dtype=torch.uint8)),
+        ("scalar", torch.tensor(2.5)),
+        ("empty", torch.empty(0, 3, dtype=torch.float16)),
+    ]
+    expected_map = dict(tensors)
+    sent: list[torch.Tensor] = []
+    seen_names: list[str] = []
+
+    packed_broadcast_producer(
+        iter(tensors),
+        types.SimpleNamespace(broadcast=lambda tensor, **kwargs: sent.append(tensor.clone())),
+        0,
+        lambda item: item[1],
+        buffer_size,
+    )
+    payloads = iter(sent)
+
+    def receive(packed, **kwargs):
+        packed.copy_(next(payloads))
+
+    def load(weights):
+        for name, actual in weights:
+            expected = expected_map[name]
+            assert actual.shape == expected.shape
+            assert actual.dtype == expected.dtype
+            assert actual.is_contiguous()
+            assert torch.equal(actual, expected)
+            if expected.numel() > 0:
+                assert actual._base is not None
+            else:
+                assert actual._base is None
+            seen_names.append(name)
+
+    packed_broadcast_consumer(
+        iter((name, (list(tensor.shape), tensor.dtype)) for name, tensor in tensors),
+        types.SimpleNamespace(broadcast=receive),
+        0,
+        load,
+        buffer_size,
+        views=True,
+    )
+    assert seen_names == [name for name, _ in tensors]
+
+
+def test_packed_broadcast_consumer_views_split_tensor_and_complete_neighbors():
+    """Verify split tensors own reassembled storage while neighbors stay views."""
+    tensors = [
+        ("before", torch.tensor([1.0, 2.0], dtype=torch.float32)),
+        ("large", torch.arange(48, dtype=torch.float32).reshape(6, 8)),
+        ("after", torch.tensor([3, 4, 5], dtype=torch.bfloat16)),
+    ]
+    expected_map = dict(tensors)
+    buffer_size = 32
+    sent: list[torch.Tensor] = []
+    seen_names: list[str] = []
+
+    packed_broadcast_producer(
+        iter(tensors),
+        types.SimpleNamespace(broadcast=lambda tensor, **kwargs: sent.append(tensor.clone())),
+        0,
+        lambda item: item[1],
+        buffer_size,
+        2,
+    )
+    payloads = iter(sent)
+
+    def receive(packed, **kwargs):
+        packed.copy_(next(payloads))
+
+    def load(weights):
+        for name, actual in weights:
+            expected = expected_map[name]
+            assert actual.shape == expected.shape
+            assert actual.dtype == expected.dtype
+            assert actual.is_contiguous()
+            assert torch.equal(actual, expected)
+            if name == "large":
+                assert actual._base is None
+            else:
+                assert actual._base is not None
+            seen_names.append(name)
+
+    packed_broadcast_consumer(
+        iter((name, (list(tensor.shape), tensor.dtype)) for name, tensor in tensors),
+        types.SimpleNamespace(broadcast=receive),
+        0,
+        load,
+        buffer_size,
+        2,
+        views=True,
+    )
+    assert seen_names == ["before", "large", "after"]
+    assert len(sent) >= 6
+
+
+@pytest.mark.parametrize("views", [False, True], ids=["owning", "views"])
+def test_packed_broadcast_consumer_owning_does_not_pin_chunks_while_views_share_buffer(views):
+    """Retaining small biases must not pin 1 MiB chunk buffers under owning default."""
+    chunk_bytes = 1024 * 1024
+    num_chunks = 8
+    biases = [torch.full((8,), float(i + 1), dtype=torch.bfloat16) for i in range(num_chunks)]
+    metadata: list[tuple[str, tuple[list[int], torch.dtype]]] = []
+    for i in range(num_chunks):
+        metadata.append((f"bias_{i}", ([8], torch.bfloat16)))
+        metadata.append((f"fill_{i}", ([chunk_bytes // 4 - 4], torch.float32)))
+    receive_idx = 0
+    buffers: list[torch.Tensor] = []
+    retained: list[torch.Tensor] = []
+
+    def receive(packed, **kwargs):
+        nonlocal receive_idx
+        packed[:16].copy_(biases[receive_idx].view(torch.uint8))
+        buffers.append(packed)
+        receive_idx += 1
+
+    def load(weights):
+        for name, tensor in weights:
+            if name.startswith("bias_"):
+                retained.append(tensor)
+
+    packed_broadcast_consumer(
+        iter(metadata),
+        types.SimpleNamespace(broadcast=receive),
+        0,
+        load,
+        buffer_size_bytes=chunk_bytes,
+        num_buffers=2,
+        views=views,
+    )
+    assert receive_idx == num_chunks
+    assert len(retained) == num_chunks
+    storages = {t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for t in retained}
+    retained_bytes = sum(storages.values())
+    if views:
+        assert retained_bytes == num_chunks * chunk_bytes
+        assert all(t._base is not None for t in retained)
+    else:
+        assert retained_bytes == num_chunks * 16
+        assert all(t._base is None for t in retained)
+        for buffer in buffers:
+            buffer.zero_()
+        for actual, expected in zip(retained, biases):
+            assert torch.equal(actual, expected)
+
+
+def test_packed_hccl_consumer_views_rejects_negative_shape_before_broadcast():
+    group = _make_group_mock()
+    with pytest.raises(ValueError, match="negative shape"):
+        packed_broadcast_consumer(
+            iter([("w", ([-1], torch.float32))]), group, 0, MagicMock(), _ALIGNED_CAPACITY, views=True
+        )
+    group.broadcast.assert_not_called()
+
+
+@pytest.mark.parametrize("buffer_size", [32, 48], ids=["full-chunk", "final-chunk"])
+def test_packed_consumer_views_does_not_retry_receive_when_loader_raises_stop_iteration(buffer_size):
+    failure = StopIteration("loader failed")
+    loaded = []
+
+    def load(weights):
+        loaded.append([name for name, _ in weights])
+        raise failure
+
+    group = MagicMock()
+    with pytest.raises(RuntimeError, match="post_unpack_func raised StopIteration") as error:
+        packed_broadcast_consumer(
+            iter([("a", ([1], torch.float32)), ("b", ([1], torch.float32))]),
+            group,
+            0,
+            load,
+            buffer_size,
+            2,
+            views=True,
+        )
+    assert error.value.__cause__ is failure
+    assert loaded == [["a", "b"]]
+    assert group.broadcast.call_count == 1
+
+
+@pytest.mark.parametrize("num_buffers", [1, 3])
+def test_packed_consumer_views_normal_path_drains_every_slot_stream(num_buffers):
+    stream_count = _hccl_stream_count(False, num_buffers)
+    streams = [_FakeNpuStream() for _ in range(stream_count)]
+    before_drain: list[int] = []
+
+    def last_work(*args, **kwargs):
+        before_drain[:] = [stream.sync_calls for stream in streams]
+
+    with patch.object(torch.npu, "Stream", side_effect=streams):
+        packed_broadcast_consumer(
+            iter([("w", ([1], torch.float32))]),
+            _make_group_mock(),
+            0,
+            last_work,
+            _ALIGNED_CAPACITY,
+            num_buffers,
+            views=True,
+        )
+    assert len(before_drain) == stream_count
+    assert all(stream.sync_calls > count for stream, count in zip(streams, before_drain))
+
+
+def test_packed_consumer_views_drains_storage_before_propagating_error():
+    import vllm_ascend.distributed.weight_transfer.packed_tensor as packed_module
+
+    events: list[str] = []
+    pinned: list[torch.Tensor] = []
+
+    class TrackingStream(_FakeNpuStream):
+        buffer = None
+        pending = None
+
+        def synchronize(self):
+            if self.pending is not None:
+                events.append("drain")
+                self.pending = None
+
+    stream = TrackingStream()
+
+    def broadcast(packed, **kwargs):
+        stream.buffer = weakref.ref(packed)
+
+    def reject_load(weights):
+        stream.pending = stream.buffer
+        events.append("error")
+        raise ValueError("transfer rejected")
+
+    group = types.SimpleNamespace(broadcast=broadcast)
+    with (
+        patch.object(torch.npu, "Stream", return_value=stream),
+        patch.object(packed_module, "_UNSYNCHRONIZED_BUFFERS", pinned),
+        pytest.raises(ValueError, match="transfer rejected"),
+    ):
+        packed_broadcast_consumer(
+            iter([("w", ([1], torch.float32))]),
+            group,
+            0,
+            reject_load,
+            _ALIGNED_CAPACITY,
+            1,
+            views=True,
+        )
+    assert events == ["error", "drain"]
+    assert pinned == []

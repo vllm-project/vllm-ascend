@@ -202,12 +202,26 @@ def packed_broadcast_consumer(
     post_unpack_func: Callable[[list[tuple[str, torch.Tensor]]], None],
     buffer_size_bytes: int = DEFAULT_PACKED_BUFFER_SIZE_BYTES,
     num_buffers: int = DEFAULT_PACKED_NUM_BUFFERS,
+    views: bool = False,
 ) -> None:
     """Consume packed tensors and unpack them into a list of tensors.
 
-    Unpacking clones one actual chunk's payload in addition to the receive
-    buffer and loader copies. A HCCL chunk may exceed buffer_size_bytes; peak
-    memory also depends on in-flight slots and tensors retained by the loader.
+    Delegates packing layout, stream rotation, and cross-stream lifecycle
+    synchronization to upstream ``packed_nccl_broadcast_consumer``.
+
+    When ``views=False`` (default), complete packed-buffer views are cloned into
+    tightly-sized standalone tensors before calling ``post_unpack_func``. This
+    adds one chunk's payload copy, but ensures callers that retain tensors across
+    callbacks (such as layerwise reload) never pin entire receive buffers.
+    Cross-chunk split tensors and zero-element tensors already own standalone
+    storage and are passed through without an extra clone.
+
+    When ``views=True``, complete tensors are delivered directly as zero-copy
+    views into the packed receive buffer (cross-chunk split tensors are still
+    reassembled into standalone storage by upstream). Callers using
+    ``views=True`` must consume tensors inside ``post_unpack_func`` (for example
+    via ``copy_()``) without retaining references after it returns; retaining a
+    view pins the entire packed chunk buffer storage.
 
     Transfers must be serialized per device on every rank.
     Additional reader streams must arrange their own readiness and storage tracking.
@@ -217,12 +231,17 @@ def packed_broadcast_consumer(
         group: Process group (PyHcclCommunicator)
         src: Source rank (0 in current implementation)
         post_unpack_func: Function to apply to each list of (name, tensor) after
-                         unpacking. Tensors own independent storage and may be
-                         retained or modified without aliasing the packed buffer.
+                         unpacking. With ``views=False``, tensors own independent
+                         storage and may be retained or modified without aliasing
+                         or pinning the packed buffer. With ``views=True``,
+                         complete tensors alias the packed receive buffer and
+                         must not be retained past callback return.
         buffer_size_bytes: Size in bytes for each packed tensor buffer.
                           Both producer and consumer must use the same value.
         num_buffers: Number of buffers for double/triple buffering.
                     Both producer and consumer must use the same value.
+        views: If ``True``, deliver zero-copy views into the packed receive
+               buffer instead of cloning them into standalone storage.
     """
     if buffer_size_bytes <= 0 or num_buffers <= 0:
         raise ValueError(
@@ -230,42 +249,32 @@ def packed_broadcast_consumer(
             f"buffer_size_bytes={buffer_size_bytes}, num_buffers={num_buffers}"
         )
 
-    # Byte metadata avoids upstream dtype views at unaligned offsets.
-    # Clone each byte slice before restoring its dtype and shape.
-    expected: list[tuple[list[int], torch.dtype]] = []
-    previous_load: Any = None
-
-    def owning(tensors: list[tuple[str, torch.Tensor]]) -> None:
-        """Restore aligned, independent storage and order cross-slot loader reads."""
-        nonlocal previous_load
-        stream = torch.npu.current_stream()
-        # Upstream's wait_event covers receives, but our async clones run later.
-        # Chain callback completion to order cross-slot reads of those clones.
-        if previous_load is not None:
-            stream.wait_event(previous_load)
-        restored = []
-        for (name, raw), (shape, dtype) in zip(tensors, expected):
-            tensor = raw.clone().view(dtype).reshape(shape)
-            # Retained clones may be read on later slot or caller streams.
-            for reader in reader_streams:
-                tensor.record_stream(reader)
-            restored.append((name, tensor))
-        del expected[: len(tensors)]
+    def invoke_post_unpack(tensors: list[tuple[str, torch.Tensor]]) -> None:
         try:
-            post_unpack_func(restored)
+            post_unpack_func(tensors)
         except StopIteration as exc:
             # Do not let upstream treat loader failure as metadata exhaustion.
             raise RuntimeError("post_unpack_func raised StopIteration") from exc
-        previous_load = torch.npu.Event()
-        previous_load.record(stream)
 
-    def metadata():
+    def owning(tensors: list[tuple[str, torch.Tensor]]) -> None:
+        """Copy packed-buffer views into standalone tensors so retention does not pin chunks."""
+        owned = []
+        for name, tensor in tensors:
+            if tensor._base is not None:
+                tensor = tensor.clone()
+                # Retained clones may be read on later slot or caller streams.
+                for reader in reader_streams:
+                    tensor.record_stream(reader)
+            owned.append((name, tensor))
+        invoke_post_unpack(owned)
+
+    def metadata() -> Iterator[tuple[str, tuple[list[int], torch.dtype]]]:
         for name, (shape, dtype) in iterator:
             if any(dimension < 0 for dimension in shape):
                 raise ValueError(f"tensor {name!r} has a negative shape: {shape}")
-            expected.append((shape, dtype))
-            yield name, ([math.prod(shape) * dtype.itemsize], torch.uint8)
+            yield name, (shape, dtype)
 
+    callback = invoke_post_unpack if views else owning
     stream_count = num_buffers + 1
     with _hccl_group(group, stream_count) as transport:
         reader_streams = [*transport.streams, torch.npu.current_stream()]
@@ -273,7 +282,7 @@ def packed_broadcast_consumer(
             metadata(),
             transport,
             src,
-            owning,
+            callback,
             buffer_size_bytes,
             num_buffers,
             device=f"npu:{torch.npu.current_device()}",
