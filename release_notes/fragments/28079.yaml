@@ -1,0 +1,8 @@
+pr: 28079
+entries:
+  - category: config
+    text: >-
+      Added `hif4` as a value of `attention_config.indexer_kv_dtype` to store
+      the DeepSeek-V4 indexer K cache as packed HiFloat4 with a float32 scale
+      per 64 values instead of FP8. It requires HiFloat4 support in the
+      CANN/torch_npu stack.

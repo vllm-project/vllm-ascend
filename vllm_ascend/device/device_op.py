@@ -852,7 +852,7 @@ class BaseDeviceAdaptor:
     # ===== Indexer Quant + Scatter =====
 
     @staticmethod
-    def indexer_quantize_query(q):
+    def indexer_quantize_query(q, vllm_config=None):
         """Quantize indexer query for lightning_indexer.
         Non-A5: int8 quant with float16 scale."""
         q_quant, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=torch.int8)
@@ -860,7 +860,9 @@ class BaseDeviceAdaptor:
         return q_quant, q_scale
 
     @staticmethod
-    def indexer_quant_scatter(q, kv, indexer_k_cache, indexer_scale_cache, indexer_full_cache, slot_mapping):
+    def indexer_quant_scatter(
+        q, kv, indexer_k_cache, indexer_scale_cache, indexer_full_cache, slot_mapping, vllm_config=None
+    ):
         """Quantize q and scatter kv into indexer cache.
         Non-A5: int8 quant + 2x scatter_nd_update_sk for k_cache and scale_cache."""
         q, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=torch.int8)
@@ -879,7 +881,7 @@ class BaseDeviceAdaptor:
         return q, q_scale, kv_out, kv_scale_out
 
     @staticmethod
-    def indexer_quant_scatter_part1(kv, indexer_k_cache, indexer_full_cache, slot_mapping):
+    def indexer_quant_scatter_part1(kv, indexer_k_cache, indexer_full_cache, slot_mapping, vllm_config=None):
         """Part1 of multi-stream indexer scatter.
         Non-A5: quantize kv + scatter k_cache.
         Returns (kv_quant, kv_scale) for use in Part3, or (None, None) if kv is None."""
@@ -891,7 +893,7 @@ class BaseDeviceAdaptor:
         return kv_out, kv_scale
 
     @staticmethod
-    def dsa_indexer_scatter_scale_part3(kv_scale, indexer_scale_cache, slot_mapping):
+    def dsa_indexer_scatter_scale_part3(kv_scale, indexer_scale_cache, slot_mapping, vllm_config=None):
         """Part3 of multi-stream indexer scatter.
         Non-A5: scatter scale_cache (float16 conversion + scatter)."""
         kv_scale = kv_scale.to(torch.float16)
@@ -900,7 +902,7 @@ class BaseDeviceAdaptor:
         torch.ops._C_ascend.npu_scatter_nd_update_sk(indexer_scale_cache, slot_mapping, kv_scale)
 
     @staticmethod
-    def warmup_indexer_quant_scatter(hidden_states, slot_mapping):
+    def warmup_indexer_quant_scatter(hidden_states, slot_mapping, vllm_config=None):
         """Warmup profiling for indexer quant+scatter.
         Non-A5: int8 quant + 2x scatter with dummy cache tensors."""
         kv_dummy, kv_scale_dummy = torch_npu.npu_dynamic_quant(hidden_states, dst_type=torch.int8)
@@ -916,7 +918,7 @@ class BaseDeviceAdaptor:
     # ===== Lightning Indexer Dtype Prep =====
 
     @staticmethod
-    def get_dsa_indexer_quant_mode() -> int:
+    def get_dsa_indexer_quant_mode(vllm_config=None) -> int:
         """Non-A5: q/k are int8 with fp16 scales, so lightning indexer runs
         in INT8 quant mode (QUANT_MODE_INT8 = 2 in
         csrc/attention/quant_lightning_indexer_v2)."""
@@ -928,12 +930,12 @@ class BaseDeviceAdaptor:
         return weights.to(torch.float16)
 
     @staticmethod
-    def prepare_dsa_indexer_query_scale(q_scale):
+    def prepare_dsa_indexer_query_scale(q_scale, vllm_config=None):
         """Non-A5: q_scale already float16, pass through."""
         return q_scale
 
     @staticmethod
-    def prepare_dsa_indexer_key_scale(indexer_scale_cache):
+    def prepare_dsa_indexer_key_scale(indexer_scale_cache, vllm_config=None):
         """Non-A5: cast key dequant scale to float16."""
         return indexer_scale_cache.squeeze(-2).to(torch.float16)
 
@@ -1780,17 +1782,36 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     # ===== Indexer Quant + Scatter =====
 
     @staticmethod
-    def indexer_quantize_query(q):
-        """Quantize indexer query. A5: fp8 quant, no extra scale conversion."""
+    def indexer_quantize_query(q, vllm_config=None):
+        """Quantize indexer query. A5: fp8 quant, no extra scale conversion.
+        With the C4 cache the query is FP4 plus its block scales instead."""
+        from vllm_ascend.device import indexer_c4
+
+        if indexer_c4.enabled(vllm_config):
+            return indexer_c4.quantize(q, vllm_config)
         q_quant, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=torch.float8_e4m3fn)
         return q_quant, q_scale
 
     @staticmethod
-    def indexer_quant_scatter(q, kv, indexer_k_cache, indexer_scale_cache, indexer_full_cache, slot_mapping):
+    def indexer_quant_scatter(
+        q, kv, indexer_k_cache, indexer_scale_cache, indexer_full_cache, slot_mapping, vllm_config=None
+    ):
         """Quantize q (fp8) and scatter kv via fused indexer_compress_epilog_v2.
         On A5, the fused op handles kv quantization, k_cache scatter, and
         scale_cache scatter internally. q is quantized separately for use
-        by lightning_indexer."""
+        by lightning_indexer. The C4 cache stores packed FP4 values and
+        in-place scales."""
+        from vllm_ascend.device import indexer_c4
+
+        if indexer_c4.enabled(vllm_config):
+            q_quant, q_scale = indexer_c4.quantize(q, vllm_config)
+            kv_out = None
+            kv_scale_out = None
+            if kv is not None:
+                kv_out, kv_scale_out = indexer_c4.quantize(kv, vllm_config)
+                indexer_c4.scatter_rows(indexer_k_cache, indexer_scale_cache, slot_mapping, kv_out, kv_scale_out)
+            return q_quant, q_scale, kv_out, kv_scale_out
+
         q, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=torch.float8_e4m3fn)
 
         kv_out = kv
@@ -1806,10 +1827,19 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         return q, q_scale, kv_out, kv_scale_out
 
     @staticmethod
-    def indexer_quant_scatter_part1(kv, indexer_k_cache, indexer_full_cache, slot_mapping):
+    def indexer_quant_scatter_part1(kv, indexer_k_cache, indexer_full_cache, slot_mapping, vllm_config=None):
         """Part1 of multi-stream indexer scatter.
         A5: fused indexer_compress_epilog_v2 handles both k_cache and scale_cache.
-        Returns (kv, None) to signal Part3 is a no-op."""
+        Returns (kv, None) to signal Part3 is a no-op. With C4 Part1 writes only
+        the packed values; the scales land in Part3."""
+        from vllm_ascend.device import indexer_c4
+
+        if indexer_c4.enabled(vllm_config):
+            if kv is None:
+                return None, None
+            kv_out, kv_scale = indexer_c4.quantize(kv, vllm_config)
+            indexer_c4.scatter_rows(indexer_k_cache, None, slot_mapping, kv_out, None)
+            return kv_out, kv_scale
         if kv is None:
             return None, None
         torch.ops._C_ascend.indexer_compress_epilog_v2(
@@ -1821,15 +1851,26 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         return kv, None
 
     @staticmethod
-    def dsa_indexer_scatter_scale_part3(kv_scale, indexer_scale_cache, slot_mapping):
+    def dsa_indexer_scatter_scale_part3(kv_scale, indexer_scale_cache, slot_mapping, vllm_config=None):
         """Part3 of multi-stream indexer scatter.
         A5: no-op — fused op in Part1 already handled scale_cache."""
+        from vllm_ascend.device import indexer_c4
+
+        if indexer_c4.enabled(vllm_config):
+            if kv_scale is not None:
+                indexer_c4.scatter_scales(indexer_scale_cache, slot_mapping, kv_scale)
+            return
         pass
 
     @staticmethod
-    def warmup_indexer_quant_scatter(hidden_states, slot_mapping):
+    def warmup_indexer_quant_scatter(hidden_states, slot_mapping, vllm_config=None):
         """Warmup profiling for indexer quant+scatter.
         A5: fused indexer_compress_epilog_v2 with dummy cache tensor."""
+        from vllm_ascend.device import indexer_c4
+
+        if indexer_c4.enabled(vllm_config):
+            indexer_c4.quantize(hidden_states, vllm_config)
+            return
         dummy_cache_shape = (1, 1, 1, hidden_states.shape[-1])
         indexer_full_cache_dummy = torch.zeros(dummy_cache_shape, dtype=torch.uint8, device=hidden_states.device)
         torch.ops._C_ascend.indexer_compress_epilog_v2(
@@ -1842,10 +1883,19 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     # ===== Lightning Indexer Dtype Prep =====
 
     @staticmethod
-    def get_dsa_indexer_quant_mode() -> int:
+    def get_dsa_indexer_quant_mode(vllm_config=None) -> int:
         """A5: q/k are fp8_e4m3fn with fp32 scales, so lightning indexer runs
         in FP8 quant mode (QUANT_MODE_FP8 = 1 in
-        csrc/attention/quant_lightning_indexer_v2)."""
+        csrc/attention/quant_lightning_indexer_v2). With the C4 cache the
+        operands are FP4, i.e. quant mode 5 (MXFP4) or 6 (HiFloat4).
+
+        Callers that run outside an active forward context (for example the
+        MRv2 metadata builder) must pass the explicit VllmConfig so the mode
+        matches the cache spec instead of falling back to FP8 mode 1."""
+        from vllm_ascend.device import indexer_c4
+
+        if indexer_c4.enabled(vllm_config):
+            return indexer_c4.quant_mode(vllm_config)
         return 1
 
     @staticmethod
@@ -1854,13 +1904,26 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         return weights.float()
 
     @staticmethod
-    def prepare_dsa_indexer_query_scale(q_scale):
+    def prepare_dsa_indexer_query_scale(q_scale, vllm_config=None):
         """A5: cast query dequant scale to float32."""
+        from vllm_ascend.device import indexer_c4
+
+        if indexer_c4.enabled(vllm_config):
+            if indexer_c4.cache_format(vllm_config) == "hif4":
+                # HiFloat4 dequant scales are float32 block scales already.
+                return q_scale if q_scale.dtype == torch.float32 else q_scale.float()
+            # The MX C4 query scale is the E8M0 pair axis the operator reads, not a float.
+            return q_scale
         return q_scale.float()
 
     @staticmethod
-    def prepare_dsa_indexer_key_scale(indexer_scale_cache):
+    def prepare_dsa_indexer_key_scale(indexer_scale_cache, vllm_config=None):
         """A5: cast key dequant scale to float32."""
+        from vllm_ascend.device import indexer_c4
+
+        if indexer_c4.enabled(vllm_config):
+            # (block, slot, head, d/32) E8M0 -> the (d/64, 2) pair axis the operator expects.
+            return indexer_c4.scale_view_for_op(indexer_scale_cache, vllm_config)
         return indexer_scale_cache.squeeze(-2).float()
 
     # ===== Q RMS Norm =====
@@ -2095,18 +2158,20 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         indexer_scale_cache_idx = indexer_scale_cache_idx
 
         if enable_sparse_li_c4:
+            from vllm_ascend.device import indexer_c4
+
             assert len(kv_cache) == 2
             assert q_li_shape_ori is not None
             assert q_li_scale is not None
 
             # C4 uses cann_ops_transformer.quant_lightning_indexer (V2 API)
-            # with quant_mode=5: q/k=float4_e2m1, scale=float8_e8m0, w=float32.
+            # with quant mode 6 (HiFloat4, float32 block scales) or 5
+            # (MXFP4, E8M0 scales); weights are float32 in both modes.
             # V2 API uses: topk (not sparse_count), mask_mode (not sparse_mode),
             # cu_seqlens_q/seqused_k (not actual_seq_lengths_*),
             # and requires metadata from quant_lightning_indexer_metadata.
-            # k_descale (PA_BBND, quant_mode=5): (block_num, block_size, k_n, d/64, 2)
+            quant_mode = indexer_c4.quant_mode()
             key_dequant_scale = kv_cache[indexer_scale_cache_idx]
-            # quant_mode=5 requires weights to be float32.
             weights_c4 = weights.to(torch.float32)
 
             from vllm_ascend.attention.indexer import QLIMetadataConfig, get_qli_metadata
@@ -2114,7 +2179,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             metadata_op, quant_li_op = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
             inputs = get_qli_metadata(
                 getattr(attn_metadata, "qli_inputs", None),
-                QLIMetadataConfig(q_li_shape_ori[1], q_li_shape_ori[-1], 5, topk=topk),
+                QLIMetadataConfig(q_li_shape_ori[1], q_li_shape_ori[-1], quant_mode, topk=topk),
                 actual_seq_lengths_query,
                 actual_seq_lengths_key,
                 metadata_op,
@@ -2131,7 +2196,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
                 q_li_scale,
                 key_dequant_scale,
                 topk=inputs.config.topk,
-                quant_mode=5,
+                quant_mode=quant_mode,
                 cu_seqlens_q=inputs.query_start_loc,
                 seqused_k=inputs.seq_lens,
                 block_table=attn_metadata.block_table,
