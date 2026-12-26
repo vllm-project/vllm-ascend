@@ -1706,6 +1706,10 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         self._conv_output_buffer: torch.Tensor | None = None
         self._fused_layout_cpu: torch.Tensor | None = None
         self._fused_layout: torch.Tensor | None = None
+        if getattr(vllm_config.model_config, "architecture", None) == "Qwen4ExpForConditionalGeneration":
+            from vllm_ascend.models.qwen4_exp.decode_workspace import DecodeViews
+
+            self._decode_views = DecodeViews()
 
     def _ensure_conv_output_buffer(self) -> None:
         if self._conv_output_buffer is not None:
@@ -1801,18 +1805,36 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         def buffer_view(buffer: torch.Tensor, rows: int) -> torch.Tensor:
             return buffer[:rows] if rows <= buffer.shape[0] else buffer.new_empty((rows, *buffer.shape[1:]))
 
-        spec_states = buffer_view(self.spec_state_indices_tensor, spec_rows)
-        non_spec_states = buffer_view(self.non_spec_state_indices_tensor, non_spec_rows)
-        spec_query = buffer_view(self.spec_query_start_loc, spec_rows + 1)
-        non_spec_query = buffer_view(self.non_spec_query_start_loc, non_spec_rows + 1)
-        assert self.spec_actual_seq_lengths is not None and self.non_spec_actual_seq_lengths is not None
-        spec_lengths = self.spec_actual_seq_lengths[: spec_rows + 1]
-        non_spec_lengths = self.non_spec_actual_seq_lengths[: non_spec_rows + 1]
-        accepted = buffer_view(self.num_accepted_tokens, spec_rows)
-        has_initial_state = m.seq_lens.new_empty(non_spec_rows, dtype=torch.bool) if num_prefills else None
-        prefill_query = non_spec_query.new_empty(non_spec_rows - num_decodes + 1) if num_prefills else None
-        spec_tokens = buffer_view(self.spec_token_indx, num_spec_tokens)
-        non_spec_tokens = self.non_spec_token_indx[:0]
+        views = None
+        cache = getattr(self, "_decode_views", None)
+        if cache is not None and num_spec_decodes == m.num_reqs and not num_prefills and num_spec_decodes:
+            views = cache.get(self, spec_rows, num_spec_tokens)
+        if views is not None:
+            (
+                spec_states,
+                non_spec_states,
+                spec_query,
+                non_spec_query,
+                spec_lengths,
+                non_spec_lengths,
+                accepted,
+                spec_tokens,
+                non_spec_tokens,
+            ) = views
+            has_initial_state = prefill_query = None
+        else:
+            spec_states = buffer_view(self.spec_state_indices_tensor, spec_rows)
+            non_spec_states = buffer_view(self.non_spec_state_indices_tensor, non_spec_rows)
+            spec_query = buffer_view(self.spec_query_start_loc, spec_rows + 1)
+            non_spec_query = buffer_view(self.non_spec_query_start_loc, non_spec_rows + 1)
+            assert self.spec_actual_seq_lengths is not None and self.non_spec_actual_seq_lengths is not None
+            spec_lengths = self.spec_actual_seq_lengths[: spec_rows + 1]
+            non_spec_lengths = self.non_spec_actual_seq_lengths[: non_spec_rows + 1]
+            accepted = buffer_view(self.num_accepted_tokens, spec_rows)
+            has_initial_state = m.seq_lens.new_empty(non_spec_rows, dtype=torch.bool) if num_prefills else None
+            prefill_query = non_spec_query.new_empty(non_spec_rows - num_decodes + 1) if num_prefills else None
+            spec_tokens = buffer_view(self.spec_token_indx, num_spec_tokens)
+            non_spec_tokens = self.non_spec_token_indx[:0]
         layout = None
         if mixed_spec:
             # One compact transfer replaces the mask and two sequence-index copies.

@@ -3104,3 +3104,33 @@ def test_spec_padding_keeps_existing_token_limit() -> None:
     builder.decode_cudagraph_max_bs = 4
     assert builder._can_pad_spec_decode(4, 4)
     assert not builder._can_pad_spec_decode(4, 16)
+
+
+def test_decode_views_follow_current_storage_and_capacity():
+    from types import SimpleNamespace
+
+    from vllm_ascend.models.qwen4_exp.decode_workspace import DecodeViews
+
+    names = (
+        "spec_state_indices_tensor",
+        "non_spec_state_indices_tensor",
+        "spec_query_start_loc",
+        "non_spec_query_start_loc",
+        "spec_actual_seq_lengths",
+        "non_spec_actual_seq_lengths",
+        "num_accepted_tokens",
+        "spec_token_indx",
+        "non_spec_token_indx",
+    )
+    builder = SimpleNamespace(**{name: torch.zeros(8) for name in names})
+    cache = DecodeViews()
+    views = cache.get(builder, 2, 6)
+    assert [v.numel() for v in views] == [2, 0, 3, 1, 3, 1, 2, 6, 0]
+    builder.spec_state_indices_tensor.fill_(5)
+    assert cache.get(builder, 2, 6) is views
+    assert views[0].tolist() == [5, 5]
+    builder.spec_state_indices_tensor = torch.ones(8)
+    assert cache.get(builder, 2, 6)[0].tolist() == [1, 1]
+    assert cache.get(builder, 2, 7)[7].numel() == 7
+    assert cache.get(builder, 2, 9) is None
+    assert cache.get(builder, 8, 8) is None
