@@ -25,16 +25,11 @@ from tests.e2e.conftest import VllmRunner
 
 MODEL_NAME = "Qwen/Qwen3-0.6B"
 PROMPT = "Hello, my name is"
-TRACE_TOKEN_IDS = [444, 2210, 13, 358, 2776, 264, 220, 17]
+TRACE_SUFFIX = [13, 358, 2776, 264, 220, 17]
 
 
 def test_trace_replay_outputs_requested_tokens_and_scores() -> None:
-    """Replay a fixed response and return scores from the real logits."""
-    sampling_params = SamplingParams(
-        trace_decode_token_ids=TRACE_TOKEN_IDS,
-        logprobs=5,
-    )
-
+    """Forcing a non-greedy token must preserve its score under the original distribution."""
     with VllmRunner(
         MODEL_NAME,
         max_model_len=512,
@@ -42,15 +37,26 @@ def test_trace_replay_outputs_requested_tokens_and_scores() -> None:
         gpu_memory_utilization=0.7,
         enforce_eager=True,
         enable_trace_replay=True,
+        enable_prefix_caching=False,
     ) as runner:
+        greedy_ids, _, reference = runner.generate_greedy_logprobs([PROMPT], max_tokens=2, num_logprobs=5)[0]
+        assert reference is not None
+        # Keep the same first token so both runs score the second token in the same decode context.
+        candidates = reference[1]
+        forced = min(candidates, key=lambda token: candidates[token].logprob)
+        assert forced != greedy_ids[1]
+        trace = [greedy_ids[0], forced, *TRACE_SUFFIX]
+        sampling_params = SamplingParams(temperature=0, trace_decode_token_ids=trace, logprobs=1)
         outputs = runner.generate_w_logprobs([PROMPT], sampling_params)
 
     output_ids, _, output_logprobs = outputs[0]
-    assert output_ids == TRACE_TOKEN_IDS
+    assert output_ids == trace
     assert output_logprobs is not None
-    assert len(output_logprobs) == len(TRACE_TOKEN_IDS)
+    assert len(output_logprobs) == len(trace)
 
-    for token_id, step_logprobs in zip(TRACE_TOKEN_IDS, output_logprobs):
+    assert math.isclose(output_logprobs[1][forced].logprob, candidates[forced].logprob, abs_tol=1e-6)
+
+    for token_id, step_logprobs in zip(trace, output_logprobs):
         assert step_logprobs is not None
         assert token_id in step_logprobs
         token_logprob = step_logprobs[token_id]
