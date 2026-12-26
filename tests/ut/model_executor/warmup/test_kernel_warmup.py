@@ -17,7 +17,7 @@ from tests.ut.model_executor.warmup.helpers import (
 )
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
-from vllm_ascend.ops.triton import rms_norm
+from vllm_ascend.ops.triton import flash_attention_output as gate_ops
 from vllm_ascend.ops.triton.dcp import dcp_a2a, dcp_warmup
 from vllm_ascend.ops.triton.dcp.dcp_jit import DcpJitKernel
 
@@ -90,11 +90,9 @@ def test_indexer_cache_registration_precedes_compilation(enabled):
 @patch.object(kw, "HAS_TRITON", True)
 def test_prunes_non_ascend_registrations_and_warms():
     worker, registry = _make_worker()
-    # One real Ascend registration...
     with registry.activate():
-        rms_norm._TRITON_Q_RMS_KERNEL.register_warmup(worker.vllm_config)
-    # ...and one foreign registration, as the upstream base RejectionSampler
-    # leaves behind on NPU.
+        gate_ops.register_flash_attention_gate_warmup(torch.bfloat16, 1536)
+    # The upstream RejectionSampler also leaves a foreign registration on NPU.
     registry._registrations[object()] = [((), {})]
     assert len(registry) == 2
 
@@ -102,7 +100,7 @@ def test_prunes_non_ascend_registrations_and_warms():
     kw.kernel_warmup(worker)
 
     assert len(registry) == 1
-    assert rms_norm._TRITON_Q_RMS_KERNEL in registry._registrations
+    assert gate_ops._FLASH_ATTENTION_GATE_KERNEL in registry._registrations
     registry.warmup.assert_called_once()
 
 
@@ -322,8 +320,8 @@ def test_v2_initialize_kv_cache_upstream_holds_registry_window():
     runner.jit_warmup_registry = registry
 
     with patch.object(V2BaseRunner, "initialize_kv_cache") as super_init:
-        # init_attn_backend constructs the DSA builder, which registers here.
-        super_init.side_effect = lambda *a, **k: rms_norm._TRITON_Q_RMS_KERNEL.register_warmup(config)
+        # Simulate a builder registering a kernel inside the runner's window.
+        super_init.side_effect = lambda *a, **k: gate_ops.register_flash_attention_gate_warmup(torch.bfloat16, 1536)
         runner._initialize_kv_cache_upstream(MagicMock(), None)
     super_init.assert_called_once()
     assert len(registry) == 1

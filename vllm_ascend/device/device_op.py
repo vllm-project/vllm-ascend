@@ -23,7 +23,6 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.nn.functional as F
 import torch_npu
-from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device import utils as device_utils
 from vllm_ascend.device.hardware_profile import (
@@ -47,12 +46,6 @@ ACL_HOST_REG_PINNED = 0x10000000
 INT64_MAX = torch.iinfo(torch.int64).max
 _SFA_MAX_GENERIC_QUERY_GROUP_SIZE = 64
 _SFA_PADDED_QUERY_GROUP_SIZE = 128
-
-
-if HAS_TRITON:
-    from vllm_ascend.ops.triton.rms_norm import triton_q_rms  # noqa: F811
-else:
-    triton_q_rms = None  # type: ignore
 
 
 # Per-step log positions and per-head SSMax slope and bias.
@@ -941,19 +934,13 @@ class BaseDeviceAdaptor:
 
     @staticmethod
     def apply_dsa_q_rms(q, eps, q_norm_without_weight=None):
-        """Apply Q RMS norm. Non-A5: triton_q_rms.
-        A5: uses q_norm_without_weight callable when provided."""
+        """Use the model's Q norm when supplied, otherwise normalize in FP32."""
         if q_norm_without_weight is not None:
             return q_norm_without_weight(q)
 
-        if triton_q_rms is not None:
-            return triton_q_rms(q, eps)
-        else:
-            dtype = q.dtype
-            q = q.float()
-            variance = q.square().mean(-1, keepdim=True)
-            q = q * torch.rsqrt(variance + eps)
-            return q.to(dtype)
+        x = q.float()
+        variance = x.square().mean(dim=-1, keepdim=True)
+        return (x * torch.rsqrt(variance + eps)).to(q.dtype)
 
     # ===== KV Cache Helpers =====
 
@@ -1862,23 +1849,6 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     def prepare_dsa_indexer_key_scale(indexer_scale_cache):
         """A5: cast key dequant scale to float32."""
         return indexer_scale_cache.squeeze(-2).float()
-
-    # ===== Q RMS Norm =====
-
-    @staticmethod
-    def apply_dsa_q_rms(q, eps, q_norm_without_weight=None):
-        """Apply Q RMS norm. A5: uses q_norm_without_weight callable."""
-        if q_norm_without_weight is not None:
-            return q_norm_without_weight(q)
-
-        if triton_q_rms is not None:
-            return triton_q_rms(q, eps)
-        else:
-            dtype = q.dtype
-            q = q.float()
-            variance = q.square().mean(-1, keepdim=True)
-            q = q * torch.rsqrt(variance + eps)
-            return q.to(dtype)
 
     # ===== KV Cache Helpers =====
 
