@@ -71,6 +71,7 @@ def verify_and_update_config(cls, vllm_config) -> None:
     )
     logger.debug("Using kv store: %s", using_kv_store_with_hybrid)
     explicit_mamba_block_size = vllm_config.cache_config.mamba_block_size
+    entry_block_size = vllm_config.cache_config.block_size
     MambaModelConfig.verify_and_update_config(vllm_config)
 
     cache_config = vllm_config.cache_config
@@ -153,8 +154,39 @@ def verify_and_update_config(cls, vllm_config) -> None:
                 "Padding mamba page size by %.2f%% to align the sparse indexer and recurrent-state cache pages.",
                 mamba_padding_pct,
             )
-    if cache_config.enable_prefix_caching and explicit_mamba_block_size is None:
-        cache_config.mamba_block_size = cache_config.block_size
+    # Align the derived mamba_block_size with the final prefix-caching mode.
+    # The upstream MambaModelConfig hook fills it once (None -> block_size or
+    # max_model_len), but a reused or re-validated VllmConfig can reach this
+    # patch with a stale value from a differently-configured pass (e.g. PD
+    # decode nodes that disable prefix caching after a producer template had
+    # it enabled). try_verify_and_update_config also skips re-entry once
+    # model_config.config_updated is set, so the stale value is never
+    # re-derived, and VllmConfig.validate_mamba_block_size then rejects it
+    # ("--mamba-block-size can only be set with --enable-prefix-caching",
+    # #28144). Re-align unconditionally for non-explicit values so the config
+    # stays consistent with the unit-test contract:
+    # expected_mamba_block_size = block_size if prefix_caching else max_model_len.
+    if cache_config.enable_prefix_caching:
+        if explicit_mamba_block_size is None:
+            cache_config.mamba_block_size = cache_config.block_size
+    else:
+        # Prefix caching is off: the upstream validator requires
+        # mamba_block_size to equal max_model_len (or stay None). Re-derive the
+        # value when it is missing or holds a derived block-size value left by
+        # an earlier pass that had prefix caching enabled (e.g. a reused PD
+        # config object whose decode side disables prefix caching after the
+        # producer template enabled it, or a re-validated VllmConfig where
+        # try_verify_and_update_config's config_updated guard skipped
+        # re-derivation, #28144). An explicit user value that differs from
+        # both max_model_len and block_size is left untouched so the upstream
+        # validator still reports the user-facing configuration error.
+        derived_size = cache_config.mamba_block_size
+        if (
+            derived_size is None
+            or derived_size == entry_block_size
+            or derived_size == cache_config.block_size
+        ):
+            cache_config.mamba_block_size = model_config.max_model_len
 
 
 vllm.model_executor.models.config.HybridAttentionMambaModelConfig.verify_and_update_config = verify_and_update_config
