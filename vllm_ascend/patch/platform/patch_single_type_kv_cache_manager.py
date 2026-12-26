@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from functools import wraps
 
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
@@ -65,17 +66,6 @@ class _FineGrainedDFlashManager(DFlashSlidingWindowManager):
         return tables, min(limit, first * block_size + hit)
 
 
-def configure_dflash_prefix_hits(vllm_config, groups):
-    # An inferred GCD can equal an explicit unit. Select the manager per engine before validation.
-    cache_config = getattr(vllm_config, "cache_config", None)
-    unit = getattr(cache_config, "prefix_match_unit", None)
-    if unit is None or DFlashSlidingWindowManager.supports_fine_grained_hash_lookup:
-        return
-    for group in groups:
-        if group.manager_cls is DFlashSlidingWindowManager:
-            group.manager_config = replace(group.manager_config, manager_cls=_FineGrainedDFlashManager)
-
-
 def _get_computed_blocks_for_connector(self, request, max_cache_hit_length=None):
     """Backport vLLM #66132 for fine-grained DFlash hits on v0.35.0 and v0.36.0."""
     coordinator = self.coordinator
@@ -97,8 +87,24 @@ def _get_computed_blocks_for_connector(self, request, max_cache_hit_length=None)
     return self.create_kv_cache_blocks(blocks), local, 0, min(hits) < local
 
 
-if not DFlashSlidingWindowManager.supports_fine_grained_hash_lookup and (
-    vllm_version_is("0.35.0") or vllm_version_is("0.36.0")
-):
-    _native_connector_lookup = KVCacheManager.get_computed_blocks_for_connector
-    KVCacheManager.get_computed_blocks_for_connector = _get_computed_blocks_for_connector
+if not DFlashSlidingWindowManager.supports_fine_grained_hash_lookup:
+    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+
+    _native_get_groups = AscendKVCacheConfigBuilder.get_kv_cache_groups
+
+    @wraps(_native_get_groups)
+    def _get_kv_cache_groups(self, vllm_config, *args, **kwargs):
+        groups = _native_get_groups(self, vllm_config, *args, **kwargs)
+        # An inferred GCD can equal an explicit unit. Only opt in for this engine's explicit setting.
+        cache_config = getattr(vllm_config, "cache_config", None)
+        if getattr(cache_config, "prefix_match_unit", None) is not None:
+            for group in groups:
+                if group.manager_cls is DFlashSlidingWindowManager:
+                    group.manager_config = replace(group.manager_config, manager_cls=_FineGrainedDFlashManager)
+        return groups
+
+    AscendKVCacheConfigBuilder.get_kv_cache_groups = _get_kv_cache_groups
+
+    if vllm_version_is("0.35.0") or vllm_version_is("0.36.0"):
+        _native_connector_lookup = KVCacheManager.get_computed_blocks_for_connector
+        KVCacheManager.get_computed_blocks_for_connector = _get_computed_blocks_for_connector

@@ -3,6 +3,7 @@
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest import TestCase
+from unittest.mock import patch
 
 import torch
 from vllm.v1.core.kv_cache_manager import KVCacheManager
@@ -10,8 +11,9 @@ from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, MambaSpec
 
+import vllm_ascend.patch.platform.patch_single_type_kv_cache_manager  # noqa: F401
 from tests.ut.distributed.kv_transfer.kv_connector_utils import create_request
-from vllm_ascend.patch.platform.patch_single_type_kv_cache_manager import configure_dflash_prefix_hits
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
 DRAFT = 1
 
@@ -31,7 +33,9 @@ class TestDFlashPrefixCache(TestCase):
             KVCacheGroup.from_layers({"draft": replace(draft, is_draft=True)}),
             KVCacheGroup.from_layers({"gdn": MambaManager.layer_config(state, enable_prefix_caching=True)}),
         ]
-        configure_dflash_prefix_hits(config, groups)
+        builder = AscendKVCacheConfigBuilder()
+        with patch.object(builder, "_get_native_groups", return_value=groups):
+            groups = builder.get_kv_cache_groups(config, {}, resolve_dcp_interleave=False)
         cache = KVCacheConfig(
             num_blocks=64, kv_cache_tensors=[], kv_cache_groups=groups, prefix_cache_retention_interval=0
         )
