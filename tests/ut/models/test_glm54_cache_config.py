@@ -225,6 +225,31 @@ def test_full_checkpoint_uses_two_retention_groups_with_native_page_sizes():
     assert sum(len(tensor.layers) == 2 for tensor in plan.kv_cache_tensors) == 28
 
 
+def test_projected_groups_reuse_the_selected_layout_policy(monkeypatch):
+    config = make_config()
+    specs = make_specs()
+    groups = make_groups(config, specs)
+    # Keep one owner and its window. Core projects the specs onto the worker
+    # while the group's backing map still describes the global model.
+    owner = "model.layers.2.attn"
+    window = "model.layers.2.loop_kv"
+    groups = [
+        replace(
+            group, kv_cache_specs={name: spec for name, spec in group.kv_cache_specs.items() if name in (owner, window)}
+        )
+        for group in groups
+    ]
+
+    # A fresh builder must use the grouped plan without reselecting from specs.
+    monkeypatch.delattr(Glm54WindowCacheSpec, "ascend_layout_policy")
+    cost = _pool_bytes_per_block_from_builder(make_builder(config), config, groups)
+    plan = make_builder(config).get_kv_cache_config_from_groups(config, groups, 8)
+    assert cost == specs[owner].page_size_bytes
+    (tensor,) = plan.kv_cache_tensors
+    assert tensor.layers == [owner, window]
+    assert tensor.size == 8 * cost
+
+
 def test_later_cycles_in_one_group_do_not_share_an_allocation():
     specs = make_specs(layers=3, loop_layers=(2,))
     window_spec = specs.pop("model.layers.2.loop_kv")
