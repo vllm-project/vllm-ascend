@@ -3593,7 +3593,7 @@ def test_forward_impl_keeps_full_width_input_for_shared_experts(monkeypatch):
 def test_maybe_fused_muls_add_dispatch(monkeypatch):
     expected = torch.empty((2, 4), dtype=torch.bfloat16)
     fused_op = MagicMock(return_value=expected)
-    monkeypatch.setattr(torch.ops.vllm, "muls_add", fused_op, raising=False)
+    monkeypatch.setattr(torch.ops.vllm, "scale_and_add", fused_op, raising=False)
     routed = torch.ones((2, 4), dtype=torch.bfloat16)
     shared = torch.ones_like(routed)
     runner = SimpleNamespace(
@@ -3610,7 +3610,7 @@ def test_maybe_fused_muls_add_dispatch(monkeypatch):
 
 def test_maybe_fused_muls_add_skips_megamoe(monkeypatch):
     fused_op = MagicMock()
-    monkeypatch.setattr(torch.ops.vllm, "muls_add", fused_op, raising=False)
+    monkeypatch.setattr(torch.ops.vllm, "scale_and_add", fused_op, raising=False)
     routed = torch.ones((2, 4), dtype=torch.bfloat16)
     runner = SimpleNamespace(
         _explicit_muls_add=True,

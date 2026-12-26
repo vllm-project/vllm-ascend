@@ -261,7 +261,6 @@ estimated_times:
   tests/e2e/pull_request/two_card/ops/triton/test_mamba_state_index.py: 40
   tests/e2e/pull_request/two_card/ops/triton/test_min_p.py: 30
   tests/e2e/pull_request/two_card/ops/triton/test_mrope_vit_setup.py: 40
-  tests/e2e/pull_request/two_card/ops/triton/test_muls_add.py: 30
   tests/e2e/pull_request/two_card/ops/triton/test_mxfp_k_scale_scatter.py: 30
   tests/e2e/pull_request/two_card/ops/triton/test_penality.py: 80
   tests/e2e/pull_request/two_card/ops/triton/test_qsa_rmsnorm_mrope.py: 40
@@ -269,6 +268,7 @@ estimated_times:
   tests/e2e/pull_request/two_card/ops/triton/test_rejection_sample_v2.py: 260
   tests/e2e/pull_request/two_card/ops/triton/test_resample.py: 150
   tests/e2e/pull_request/two_card/ops/triton/test_rms_norm.py: 40
+  tests/e2e/pull_request/two_card/ops/triton/test_scale_and_add.py: 30
   tests/e2e/pull_request/two_card/ops/triton/test_temperature.py: 30
   tests/e2e/pull_request/one_card/test_mistral_large4.py: 360
   tests/e2e/pull_request/two_card/test_mistral_large4.py: 360

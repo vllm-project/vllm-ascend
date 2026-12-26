@@ -429,7 +429,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 and shared_output is not None
                 and fused_output.dtype in (torch.bfloat16, torch.float32)
             ):
-                return torch.ops.vllm.muls_add(fused_output, shared_output, self.routed_scaling_factor)
+                return torch.ops.vllm.scale_and_add(fused_output, shared_output, self.routed_scaling_factor)
 
             shared_output, fused_output = self._maybe_apply_routed_scale_to_output(shared_output, fused_output)
 
