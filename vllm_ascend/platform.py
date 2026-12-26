@@ -995,6 +995,11 @@ def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
             )
             vllm_config.scheduler_config.max_num_partial_prefills = 1
 
+        # Multimodal prefix-LM models require atomic per-image prefill so early
+        # chunks do not commit KV without bidirectional visibility into later
+        # image tokens (matching upstream CudaPlatform and RocmPlatform).
+        # TODO: Move this platform-agnostic check into upstream VllmConfig /
+        # SchedulerConfig initialization and remove the per-platform override.
         if (
             model_config is not None
             and getattr(model_config, "is_mm_prefix_lm", False) is True
