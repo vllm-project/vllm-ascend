@@ -192,6 +192,7 @@ def test_mtp_load_records_expert_layouts(monkeypatch, tmp_path, mixed, resolve_l
         tensor_parallel_size=1,
         world_size_across_dp=8,
         pipeline_parallel_size=1,
+        distributed_executor_backend=None,
     )
     model = SimpleNamespace(runner_type="generate", hf_text_config=SimpleNamespace(num_experts_per_tok=4))
     draft = SimpleNamespace(dtype=torch.bfloat16, hf_config=SimpleNamespace(), hf_text_config=model.hf_text_config)
