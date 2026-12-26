@@ -7,10 +7,8 @@ The upstream DSA-PCP acceptance case in
 rebuilds both legs itself with TP2 x PCP2 + EP, so the control leg is our own
 bare engine instead of the online test.
 
-Acceptance is recorded, not gated: the upstream floors were calibrated at
-``max_num_seqs=4``, while the perf segment now runs 128 requests at concurrency
-16 and times only the last 80. Output prefixes, exact hit tokens, R4 and the
-A/B throughput gate remain.
+The accuracy check enforces per-position acceptance floors on both legs
+and compares pool acceptance against the no-pool baseline.
 """
 
 import os
@@ -46,10 +44,9 @@ PREFILL_CONTEXT_PARALLEL_SIZE = 2
 NUM_SPECULATIVE_TOKENS = 3
 MAX_NUM_SEQS = 32
 ACCURACY_MAX_TOKENS = 1024
-# Crash guards only, not regression detectors: the 2026-12-10 A3 runs measure
-# pos0 0.72-0.78, pos1 0.43-0.55, pos2 0.217-0.249, so every floor sits 28-45%
-# below the observed minimum and has never fired.
-MIN_ACCEPTANCE_RATES = [0.52, 0.26, 0.12]
+# Both legs dropped to about 0.53 at position 0 in #27646, so the A/B
+# ratio alone missed the regression. Keep more headroom at later positions.
+MIN_ACCEPTANCE_RATES = [0.58, 0.26, 0.12]
 # The pool leg must stay within 35% of the no-pool leg at every position. The
 # ratio moves on noise alone at the deeper positions: on A3 the pos1 ratio was
 # 1.12 / 1.11 / 0.92 / 0.79 across four runs of this case, so a 20% bound
