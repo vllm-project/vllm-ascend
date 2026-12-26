@@ -16,6 +16,7 @@
 from copy import copy
 from dataclasses import dataclass, replace
 from functools import partial
+from typing import Any
 
 import torch
 from vllm.config import VllmConfig, get_current_vllm_config_or_none
@@ -408,6 +409,7 @@ def _split_gdn_batch(
 class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
     build_device_chunk_metadata = True
+    _ASYNC_H2D_RING_SIZE: int = 16
 
     def _supports_block_table_update(self) -> bool:
         # Derived builders can own additional per-group state (e.g. RecoverSSM).
@@ -483,28 +485,38 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             pin_memory=device.type != "cpu",
         )
 
-        self.spec_sequence_indices_cpu: torch.Tensor = torch.empty(
-            (sequence_index_capacity,),
+        # Rotate across a ring buffer so step T+1 does not overwrite step T's
+        # non_blocking=True H2D staging before DMA completes under async scheduling.
+        pin = device.type != "cpu"
+        self._seq_idx_ring_pos: int = 0
+        self._seq_idx_ring_events: list[Any] = [None] * self._ASYNC_H2D_RING_SIZE
+        self._seq_idx_ring_pending: list[bool] = [False] * self._ASYNC_H2D_RING_SIZE
+        self._spec_sequence_indices_cpu_ring: torch.Tensor = torch.empty(
+            (self._ASYNC_H2D_RING_SIZE, sequence_index_capacity),
             dtype=torch.int64,
             device="cpu",
-            pin_memory=device.type != "cpu",
+            pin_memory=pin,
         )
-        self.non_spec_sequence_indices_cpu: torch.Tensor = torch.empty(
-            (sequence_index_capacity,),
+        self._non_spec_sequence_indices_cpu_ring: torch.Tensor = torch.empty(
+            (self._ASYNC_H2D_RING_SIZE, sequence_index_capacity),
             dtype=torch.int64,
             device="cpu",
-            pin_memory=device.type != "cpu",
+            pin_memory=pin,
         )
-        self.spec_sequence_indices: torch.Tensor = torch.empty(
-            (sequence_index_capacity,),
+        self._spec_sequence_indices_ring: torch.Tensor = torch.empty(
+            (self._ASYNC_H2D_RING_SIZE, sequence_index_capacity),
             dtype=torch.int64,
             device=device,
         )
-        self.non_spec_sequence_indices: torch.Tensor = torch.empty(
-            (sequence_index_capacity,),
+        self._non_spec_sequence_indices_ring: torch.Tensor = torch.empty(
+            (self._ASYNC_H2D_RING_SIZE, sequence_index_capacity),
             dtype=torch.int64,
             device=device,
         )
+        self.spec_sequence_indices_cpu: torch.Tensor = self._spec_sequence_indices_cpu_ring[0]
+        self.non_spec_sequence_indices_cpu: torch.Tensor = self._non_spec_sequence_indices_cpu_ring[0]
+        self.spec_sequence_indices: torch.Tensor = self._spec_sequence_indices_ring[0]
+        self.non_spec_sequence_indices: torch.Tensor = self._non_spec_sequence_indices_ring[0]
         self.spec_actual_seq_lengths: torch.Tensor | None = None
         self.non_spec_actual_seq_lengths: torch.Tensor | None = None
         if self._USE_COMMON_KERNEL_METADATA:
@@ -584,6 +596,60 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     num_spec = self.vllm_config.num_spec_tokens_for_verification
                 self.reorder_batch_threshold = 1 + num_spec
 
+    @staticmethod
+    def _create_async_h2d_event(device: torch.device) -> Any:
+        if device.type == "npu" and hasattr(torch, "npu"):
+            return torch.npu.Event()
+        if device.type == "cuda" and torch.cuda.is_available():
+            return torch.cuda.Event()
+        return None
+
+    @staticmethod
+    def _current_device_stream(device: torch.device) -> Any:
+        if device.type == "npu" and hasattr(torch, "npu"):
+            return torch.npu.current_stream(device)
+        if device.type == "cuda" and torch.cuda.is_available():
+            return torch.cuda.current_stream(device)
+        return None
+
+    @staticmethod
+    def _is_device_stream_capturing(device: torch.device) -> bool:
+        if device.type == "npu" and hasattr(torch, "npu"):
+            fn = getattr(torch.npu, "is_current_stream_capturing", None)
+            return bool(fn()) if fn is not None else False
+        if device.type == "cuda" and torch.cuda.is_available():
+            return bool(torch.cuda.is_current_stream_capturing())
+        return False
+
+    def _wait_ring_slot(self, events: list[Any], pending: list[bool], slot: int, device: torch.device) -> None:
+        """Guarantee prior async H2D DMA from this pinned host slot finished before overwrite.
+
+        Device-side slot reuse is ordered in FIFO stream order (or guarded by
+        DeviceMetadataExecutor._buffer_reusable across metadata submissions).
+        """
+        if not pending[slot]:
+            return
+        event = events[slot]
+        if event is not None and not self._is_device_stream_capturing(device):
+            event.synchronize()
+            pending[slot] = False
+
+    def _record_ring_slot(self, events: list[Any], pending: list[bool], slot: int, device: torch.device) -> None:
+        if self._is_device_stream_capturing(device):
+            return
+        event = events[slot]
+        if event is None:
+            event = self._create_async_h2d_event(device)
+            if event is None:
+                return
+            events[slot] = event
+        stream = self._current_device_stream(device)
+        if stream is not None:
+            event.record(stream)
+        else:
+            event.record()
+        pending[slot] = True
+
     def _copy_sequence_indices_to_device(
         self,
         spec_sequence_masks_cpu: torch.Tensor,
@@ -591,20 +657,25 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         num_reqs = spec_sequence_masks_cpu.numel()
         num_non_spec_decodes = num_reqs - num_spec_decodes
+        slot = self._seq_idx_ring_pos
+        self._seq_idx_ring_pos = (slot + 1) % self._ASYNC_H2D_RING_SIZE
+        device = self._spec_sequence_indices_ring.device
+        self._wait_ring_slot(self._seq_idx_ring_events, self._seq_idx_ring_pending, slot, device)
 
-        spec_indices_cpu = self.spec_sequence_indices_cpu[:num_spec_decodes]
+        spec_indices_cpu = self._spec_sequence_indices_cpu_ring[slot, :num_spec_decodes]
         spec_indices_cpu.copy_(
             torch.nonzero(spec_sequence_masks_cpu, as_tuple=True)[0],
         )
-        spec_indices = self.spec_sequence_indices[:num_spec_decodes]
+        spec_indices = self._spec_sequence_indices_ring[slot, :num_spec_decodes]
         spec_indices.copy_(spec_indices_cpu, non_blocking=True)
 
-        non_spec_indices_cpu = self.non_spec_sequence_indices_cpu[:num_non_spec_decodes]
+        non_spec_indices_cpu = self._non_spec_sequence_indices_cpu_ring[slot, :num_non_spec_decodes]
         non_spec_indices_cpu.copy_(
             torch.nonzero(~spec_sequence_masks_cpu, as_tuple=True)[0],
         )
-        non_spec_indices = self.non_spec_sequence_indices[:num_non_spec_decodes]
+        non_spec_indices = self._non_spec_sequence_indices_ring[slot, :num_non_spec_decodes]
         non_spec_indices.copy_(non_spec_indices_cpu, non_blocking=True)
+        self._record_ring_slot(self._seq_idx_ring_events, self._seq_idx_ring_pending, slot, device)
 
         return spec_indices, non_spec_indices
 
@@ -1704,6 +1775,11 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         self._conv_layer_name = layer_names[0] if layer_names else None
         self._non_spec_conv_indices: torch.Tensor | None = None
         self._conv_output_buffer: torch.Tensor | None = None
+        self._fused_layout_ring_pos: int = 0
+        self._fused_layout_ring_events: list[Any] = [None] * self._ASYNC_H2D_RING_SIZE
+        self._fused_layout_ring_pending: list[bool] = [False] * self._ASYNC_H2D_RING_SIZE
+        self._fused_layout_cpu_ring: torch.Tensor | None = None
+        self._fused_layout_ring: torch.Tensor | None = None
         self._fused_layout_cpu: torch.Tensor | None = None
         self._fused_layout: torch.Tensor | None = None
 
@@ -1817,16 +1893,27 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         if mixed_spec:
             # One compact transfer replaces the mask and two sequence-index copies.
             # The kernel uses this stable CPU partition for both requests and tokens.
-            if self._fused_layout_cpu is None:
-                self._fused_layout_cpu = torch.empty(
-                    (self.spec_sequence_masks.numel(), 2),
+            if getattr(self, "_fused_layout_cpu_ring", None) is None:
+                self._fused_layout_ring_pos = 0
+                self._fused_layout_ring_events = [None] * self._ASYNC_H2D_RING_SIZE
+                self._fused_layout_ring_pending = [False] * self._ASYNC_H2D_RING_SIZE
+                self._fused_layout_cpu_ring = torch.empty(
+                    (self._ASYNC_H2D_RING_SIZE, self.spec_sequence_masks.numel(), 2),
                     dtype=torch.int32,
                     device="cpu",
                     pin_memory=m.seq_lens.device.type != "cpu",
                 )
-                self._fused_layout = torch.empty_like(self._fused_layout_cpu, device=m.seq_lens.device)
-            assert self._fused_layout is not None and spec_sequence_masks_cpu is not None
-            plan = self._fused_layout_cpu[: m.num_reqs]
+                self._fused_layout_ring = torch.empty_like(self._fused_layout_cpu_ring, device=m.seq_lens.device)
+                self._fused_layout_cpu = self._fused_layout_cpu_ring[0]
+                self._fused_layout = self._fused_layout_ring[0]
+            assert self._fused_layout_cpu_ring is not None
+            assert self._fused_layout_ring is not None and spec_sequence_masks_cpu is not None
+            slot = self._fused_layout_ring_pos
+            self._fused_layout_ring_pos = (slot + 1) % self._ASYNC_H2D_RING_SIZE
+            self._wait_ring_slot(
+                self._fused_layout_ring_events, self._fused_layout_ring_pending, slot, m.seq_lens.device
+            )
+            plan = self._fused_layout_cpu_ring[slot, : m.num_reqs]
             mask = spec_sequence_masks_cpu
             assert non_spec_query_cpu is not None
             query_lens_cpu = torch.diff(m.query_start_loc_cpu)
@@ -1835,8 +1922,11 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             spec_query_cpu = torch.cat((query_lens_cpu.new_zeros(1), query_lens_cpu[mask].cumsum(0)))
             plan[mask, 1] = spec_query_cpu[:-1].to(torch.int32)
             plan[~mask, 1] = non_spec_query_cpu[:-1].to(torch.int32)
-            layout = self._fused_layout[: m.num_reqs]
+            layout = self._fused_layout_ring[slot, : m.num_reqs]
             layout.copy_(plan, non_blocking=True)
+            self._record_ring_slot(
+                self._fused_layout_ring_events, self._fused_layout_ring_pending, slot, m.seq_lens.device
+            )
             # Match the generic stable partition's token-index dtype.
             spec_tokens = m.seq_lens.new_empty(num_spec_tokens, dtype=torch.int64)
             non_spec_tokens = m.seq_lens.new_empty(num_prefill_tokens, dtype=torch.int64)
