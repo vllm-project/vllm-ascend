@@ -770,4 +770,113 @@ typedef void (*ReleaseHugeMem)(void *, bool);
     }                                                                         \
   } while (false)
 
+#define EXEC_NPU_CMD_WITH_API(api_name_str, get_ws_func_addr,                 \
+                              op_api_func_addr, prepare_fn, ...)              \
+  do {                                                                        \
+    const char *_api_name = (api_name_str);                                   \
+    void *_get_ws_func_addr = reinterpret_cast<void *>(get_ws_func_addr);     \
+    void *_op_api_func_addr = reinterpret_cast<void *>(op_api_func_addr);     \
+    static const auto initMemAddr =                                           \
+        GetOpApiFuncAddr("InitHugeMemThreadLocal");                           \
+    static const auto unInitMemAddr =                                         \
+        GetOpApiFuncAddr("UnInitHugeMemThreadLocal");                         \
+    static const auto releaseMemAddr = GetOpApiFuncAddr("ReleaseHugeMem");    \
+    TORCH_CHECK(                                                              \
+        _get_ws_func_addr != nullptr && _op_api_func_addr != nullptr,         \
+        _api_name, " or ", _api_name, "GetWorkspaceSize is null.");           \
+    auto acl_stream = c10_npu::getCurrentNPUStream().stream(false);           \
+    uint64_t workspace_size = 0;                                              \
+    uint64_t *workspace_size_addr = &workspace_size;                          \
+    aclOpExecutor *executor = nullptr;                                        \
+    aclOpExecutor **executor_addr = &executor;                                \
+    InitHugeMemThreadLocal initMemFunc =                                      \
+        reinterpret_cast<InitHugeMemThreadLocal>(initMemAddr);                \
+    UnInitHugeMemThreadLocal unInitMemFunc =                                  \
+        reinterpret_cast<UnInitHugeMemThreadLocal>(unInitMemAddr);            \
+    if (initMemFunc) {                                                        \
+      initMemFunc(nullptr, false);                                            \
+    }                                                                         \
+    auto converted_params = [&]() {                                           \
+      try {                                                                   \
+        return ConvertTypes(__VA_ARGS__, workspace_size_addr, executor_addr); \
+      } catch (...) {                                                         \
+        if (unInitMemFunc) {                                                  \
+          unInitMemFunc(nullptr, false);                                      \
+        }                                                                     \
+        throw;                                                                \
+      }                                                                       \
+    }();                                                                      \
+    void *workspace_addr = nullptr;                                           \
+    /* Keep workspace alive until OpCommand::Run() completes. */              \
+    at::Tensor workspace_tensor;                                              \
+    try {                                                                     \
+      (prepare_fn)(converted_params);                                         \
+      auto getWorkspaceSizeFunc =                                             \
+          ConvertToOpApiFunc(converted_params, _get_ws_func_addr);            \
+      auto workspace_status = call(getWorkspaceSizeFunc, converted_params);   \
+      TORCH_CHECK(workspace_status == 0, "call ", _api_name,                  \
+                  " failed, detail:", aclGetRecentErrMsg());                  \
+      if (workspace_size != 0) {                                              \
+        at::TensorOptions options =                                           \
+            at::TensorOptions(torch_npu::utils::get_npu_device_type());       \
+        workspace_tensor = at::empty(                                         \
+            {static_cast<int64_t>(workspace_size)}, options.dtype(kByte));    \
+        workspace_addr =                                                      \
+            const_cast<void *>(workspace_tensor.storage().data());            \
+      }                                                                       \
+    } catch (...) {                                                           \
+      ReleaseConvertTypes(converted_params);                                  \
+      ReleaseHugeMem releaseMemFunc =                                         \
+          reinterpret_cast<ReleaseHugeMem>(releaseMemAddr);                   \
+      if (releaseMemFunc) {                                                   \
+        releaseMemFunc(nullptr, false);                                       \
+      }                                                                       \
+      if (unInitMemFunc) {                                                    \
+        unInitMemFunc(nullptr, false);                                        \
+      }                                                                       \
+      throw;                                                                  \
+    }                                                                         \
+    auto acl_call = [converted_params, workspace_addr, workspace_size,        \
+                     acl_stream, executor, _op_api_func_addr,                 \
+                     _api_name]() -> int {                                    \
+      typedef int (*OpApiFunc)(void *, uint64_t, aclOpExecutor *,             \
+                               const aclrtStream);                            \
+      OpApiFunc opApiFunc = reinterpret_cast<OpApiFunc>(_op_api_func_addr);   \
+      auto api_ret =                                                          \
+          opApiFunc(workspace_addr, workspace_size, executor, acl_stream);    \
+      if (api_ret != 0) {                                                     \
+        const char *recent_err = aclGetRecentErrMsg();                        \
+        std::string err_msg = recent_err ? recent_err : "";                   \
+        ReleaseConvertTypes(converted_params);                                \
+        ReleaseHugeMem releaseMemFunc =                                       \
+            reinterpret_cast<ReleaseHugeMem>(releaseMemAddr);                 \
+        if (releaseMemFunc) {                                                 \
+          releaseMemFunc(nullptr, false);                                     \
+        }                                                                     \
+        TORCH_CHECK(false, "call ", _api_name, " failed, detail:", err_msg);  \
+      }                                                                       \
+      ReleaseConvertTypes(converted_params);                                  \
+      ReleaseHugeMem releaseMemFunc =                                         \
+          reinterpret_cast<ReleaseHugeMem>(releaseMemAddr);                   \
+      if (releaseMemFunc) {                                                   \
+        releaseMemFunc(nullptr, false);                                       \
+      }                                                                       \
+      return api_ret;                                                         \
+    };                                                                        \
+    try {                                                                     \
+      at_npu::native::OpCommand cmd;                                          \
+      cmd.Name(_api_name);                                                    \
+      cmd.SetCustomHandler(acl_call);                                         \
+      cmd.Run();                                                              \
+    } catch (...) {                                                           \
+      if (unInitMemFunc) {                                                    \
+        unInitMemFunc(nullptr, false);                                        \
+      }                                                                       \
+      throw;                                                                  \
+    }                                                                         \
+    if (unInitMemFunc) {                                                      \
+      unInitMemFunc(nullptr, false);                                          \
+    }                                                                         \
+  } while (false)
+
 #endif

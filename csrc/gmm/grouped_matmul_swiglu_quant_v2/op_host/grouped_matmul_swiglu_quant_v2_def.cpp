@@ -16,9 +16,9 @@
 #include "register/op_def_registry.h"
 
 namespace ops {
-class GroupedMatmulSwigluQuantV2 : public OpDef {
+class CustomGroupedMatmulSwigluQuantV2 : public OpDef {
 public:
-    explicit GroupedMatmulSwigluQuantV2(const char *name) : OpDef(name)
+    explicit CustomGroupedMatmulSwigluQuantV2(const char *name) : OpDef(name)
     {
         this->Input("x")
             .ParamType(REQUIRED)
@@ -252,10 +252,10 @@ public:
             .ExtendCfgInfo("prebuildPattern.value", "Opaque")
             .ExtendCfgInfo("coreType.value", "AiCore")
             .ExtendCfgInfo("aclnnSupport.value", "support_aclnn")
-            .ExtendCfgInfo("opFile.value","grouped_matmul_swiglu_quant_v2_apt");
+            .ExtendCfgInfo("opFile.value", "custom_grouped_matmul_swiglu_quant_v2_apt");
         this->AICore().AddConfig("ascend950", config950);
     }
 };
 
-OP_ADD(GroupedMatmulSwigluQuantV2);
+OP_ADD(CustomGroupedMatmulSwigluQuantV2);
 } // namespace ops

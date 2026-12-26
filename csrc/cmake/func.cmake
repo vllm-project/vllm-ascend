@@ -508,6 +508,14 @@ function(add_bin_compile_target)
                 set(vllm_ascend_quant_lightning_indexer_v2_depends ${quant_lightning_indexer_v2_depends})
             endif()
         endif()
+        # The custom 18-param GMM1 GE type (CustomGroupedMatmulSwigluQuantV2)
+        # uses distinct generated file names so it never shadows CANN's
+        # official 17-param GroupedMatmulSwigluQuantV2, while retaining the
+        # existing source directory and ASCEND_OP_NAME selection.
+        if (_op_name STREQUAL "grouped_matmul_swiglu_quant_v2")
+            set(custom_grouped_matmul_swiglu_quant_v2_dir ${_op_info})
+            set(custom_grouped_matmul_swiglu_quant_v2_apt_dir ${_op_info})
+        endif()
     endforeach()
 
     set(_ops_target_list)
@@ -612,6 +620,8 @@ function(add_bin_compile_target)
         set(_selected_op_name ${op_file})
         if (op_file STREQUAL "vllm_ascend_quant_lightning_indexer_v2")
             set(_selected_op_name quant_lightning_indexer_v2)
+        elseif (op_file STREQUAL "custom_grouped_matmul_swiglu_quant_v2" OR op_file STREQUAL "custom_grouped_matmul_swiglu_quant_v2_apt")
+            set(_selected_op_name grouped_matmul_swiglu_quant_v2)
         endif()
         if (DEFINED ASCEND_OP_NAME AND NOT "${ASCEND_OP_NAME}" STREQUAL "")
             if (NOT "${ASCEND_OP_NAME}" STREQUAL "all" AND NOT "${ASCEND_OP_NAME}" STREQUAL "ALL")

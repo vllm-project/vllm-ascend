@@ -14,7 +14,7 @@
 
 namespace l0op {
 
-const std::tuple<aclTensor *, aclTensor *> GroupedMatmulSwigluQuantV2(const aclTensor *x, const aclTensorList *weight,
+const std::tuple<aclTensor *, aclTensor *> CustomGroupedMatmulSwigluQuantV2(const aclTensor *x, const aclTensorList *weight,
                          const aclTensorList *weightScale,
                          const aclTensor *xScale, const aclTensorList *weightAssistanceMatrix,
                          const aclTensor *bias, const aclTensor *smoothScale,

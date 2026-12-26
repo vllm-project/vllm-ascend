@@ -90,11 +90,11 @@ TILING_DATA_FIELD_DEF_STRUCT(GMMSwigluQuantParams, gmmSwigluQuantParams);
 TILING_DATA_FIELD_DEF_STRUCT(TCubeTiling, mmTilingData);
 END_TILING_DATA_DEF;
 
-REGISTER_TILING_DATA_CLASS(GroupedMatmulSwigluQuantV2_0, GMMSwigluQuantTilingDataParams)
-REGISTER_TILING_DATA_CLASS(GroupedMatmulSwigluQuantV2_1, GMMSwigluQuantTilingDataParams)
+REGISTER_TILING_DATA_CLASS(CustomGroupedMatmulSwigluQuantV2_0, GMMSwigluQuantTilingDataParams)
+REGISTER_TILING_DATA_CLASS(CustomGroupedMatmulSwigluQuantV2_1, GMMSwigluQuantTilingDataParams)
 
-REGISTER_TILING_DATA_CLASS(GroupedMatmulSwigluQuantV2, GMMSwigluQuantV2TilingData)
-REGISTER_TILING_DATA_CLASS(GroupedMatmulSwigluQuantV2_3, GMMSwigluQuantV2TilingFusionData)
+REGISTER_TILING_DATA_CLASS(CustomGroupedMatmulSwigluQuantV2, GMMSwigluQuantV2TilingData)
+REGISTER_TILING_DATA_CLASS(CustomGroupedMatmulSwigluQuantV2_3, GMMSwigluQuantV2TilingFusionData)
 
 struct GMMSwigluV2CompileInfo {
     uint64_t ubSize_ = 0;
