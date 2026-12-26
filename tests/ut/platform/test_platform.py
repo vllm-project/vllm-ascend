@@ -1931,6 +1931,68 @@ class TestNPUPlatform(TestBase):
     def test_get_device_capability(self):
         self.assertIsNone(self.platform.get_device_capability(device_id=0))
 
+    def test_supported_dtypes_by_device_type(self):
+        cases = [
+            (AscendDeviceType.A2, [torch.bfloat16, torch.float16, torch.float32]),
+            (AscendDeviceType.A3, [torch.bfloat16, torch.float16, torch.float32]),
+            (AscendDeviceType.A5, [torch.bfloat16, torch.float16, torch.float32]),
+            (AscendDeviceType.A6, [torch.bfloat16, torch.float16, torch.float32]),
+            (AscendDeviceType._310P, [torch.float16, torch.float32]),
+        ]
+        for device_type, expected_dtypes in cases:
+            with (
+                self.subTest(device_type=device_type),
+                patch(
+                    "vllm_ascend.platform.get_current_hardware_profile",
+                    return_value=get_hardware_profile(device_type),
+                ),
+            ):
+                self.assertEqual(self.platform.supported_dtypes, expected_dtypes)
+
+    def test_resolve_auto_dtype_on_310p_falls_back_without_npu_init(self):
+        from vllm.config.model import _resolve_auto_dtype
+
+        cases = [
+            (AscendDeviceType._310P, "qwen3", torch.bfloat16, torch.float16),
+            (AscendDeviceType._310P, "qwen3", torch.float32, torch.float16),
+            (AscendDeviceType._310P, "qwen3", torch.float16, torch.float16),
+            (AscendDeviceType._310P, "gemma2", torch.bfloat16, torch.float32),
+            (AscendDeviceType.A2, "qwen3", torch.bfloat16, torch.bfloat16),
+            (AscendDeviceType.A2, "qwen3", torch.float32, torch.bfloat16),
+        ]
+        for device_type, model_type, config_dtype, expected_dtype in cases:
+            mock_npu = MagicMock()
+            mock_npu.is_initialized.return_value = False
+            with (
+                self.subTest(device_type=device_type, model_type=model_type, config_dtype=config_dtype),
+                patch.object(torch, "npu", mock_npu, create=True),
+                patch("vllm.config.model.current_platform", self.platform),
+                patch(
+                    "vllm_ascend.platform.get_current_hardware_profile",
+                    return_value=get_hardware_profile(device_type),
+                ),
+            ):
+                resolved = _resolve_auto_dtype(model_type, config_dtype, is_pooling_model=False)
+                self.assertEqual(resolved, expected_dtype)
+                mock_npu.get_device_name.assert_not_called()
+
+    def test_get_device_name_respects_npu_init_state(self):
+        for initialized, expected_name in ((False, "npu"), (True, "Ascend310P3")):
+            mock_npu = MagicMock()
+            mock_npu.is_initialized.return_value = initialized
+            mock_npu.get_device_name.return_value = "Ascend310P3"
+            with (
+                self.subTest(initialized=initialized),
+                patch.object(torch, "npu", mock_npu, create=True),
+            ):
+                name = self.platform.get_device_name(device_id=1)
+            self.assertEqual(name, expected_name)
+            mock_npu.is_initialized.assert_called_once_with()
+            if initialized:
+                mock_npu.get_device_name.assert_called_once_with(1)
+            else:
+                mock_npu.get_device_name.assert_not_called()
+
     def test_get_device_total_memory_before_npu_init(self):
         mock_npu = MagicMock()
         mock_npu.is_initialized.return_value = False

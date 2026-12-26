@@ -42,6 +42,7 @@ from vllm_ascend.device.hardware_profile import (
     DeviceAdaptorFamily,
     HardwareCapability,
     QuantizationBackendFamily,
+    WeightFormat,
     get_current_hardware_profile,
 )
 from vllm_ascend.feature_validation import (
@@ -259,12 +260,22 @@ class NPUPlatform(Platform):
     def use_custom_op_collectives(cls) -> bool:
         return True
 
+    @property
+    def supported_dtypes(self) -> list[torch.dtype]:
+        if get_current_hardware_profile().supports_weight_format(WeightFormat.BF16):
+            return [torch.bfloat16, torch.float16, torch.float32]
+        return [torch.float16, torch.float32]
+
     @classmethod
     def get_device_capability(cls, device_id: int = 0):
         return None
 
     @classmethod
     def get_device_name(cls, device_id: int = 0) -> str:
+        # vLLM may query the device name while resolving auto dtype defaults
+        # before workers are spawned/forked; avoid initializing torch_npu early.
+        if not hasattr(torch, "npu") or not torch.npu.is_initialized():
+            return cls.device_name
         return torch.npu.get_device_name(device_id)
 
     @classmethod

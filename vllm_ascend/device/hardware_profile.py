@@ -259,10 +259,11 @@ class WeightFormat(Enum):
     (int4 weights, int8 activations) and ``W4A4`` (int4 weights and activations)
     build on; it is not interchangeable with the block-scaled ``MXFP4``.
 
-    Format support is a property of the silicon, not of the checkpoint: A5 adds
-    FP8 and the block-scaled MX variants on top of the formats every generation
-    has, so business logic that picks an execution path must ask for the format
-    instead of inferring it from the device identity.
+    Format support is a property of the silicon, not of the checkpoint: each
+    hardware generation supports a different set of native formats (for example,
+    310P excludes BF16 and INT4 while A5 adds FP8 and the block-scaled MX
+    variants), so business logic that picks an execution path must ask for the
+    format instead of inferring it from the device identity.
     """
 
     BF16 = auto()
@@ -397,13 +398,14 @@ class HardwareProfile:
         return weight_format in self.native_weight_formats
 
 
-_STANDARD_WEIGHT_FORMATS = frozenset(
+# 310P does not support native BF16 matmul and only ships FP16 and INT8 kernels.
+_COMPATIBILITY_WEIGHT_FORMATS = frozenset(
     {
-        WeightFormat.BF16,
         WeightFormat.FP16,
         WeightFormat.INT8,
     }
 )
+_STANDARD_WEIGHT_FORMATS = _COMPATIBILITY_WEIGHT_FORMATS | {WeightFormat.BF16}
 # A2/A3/A5 run int4 weights through the W4A8 quantized matmul; 310P only ships
 # INT8 quantized kernels.
 _INT4_WEIGHT_FORMATS = _STANDARD_WEIGHT_FORMATS | {WeightFormat.INT4}
@@ -540,7 +542,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             weight_layout_policy=WeightLayoutPolicy.FORCE_NZ,
             moe_comm_policy=MoECommPolicy.ALLGATHER,
             quantization_backend_family=QuantizationBackendFamily.COMPATIBILITY,
-            native_weight_formats=_STANDARD_WEIGHT_FORMATS,
+            native_weight_formats=_COMPATIBILITY_WEIGHT_FORMATS,
             capabilities=frozenset(
                 {
                     HardwareCapability.COMPATIBILITY_OP_IMPLEMENTATIONS,
