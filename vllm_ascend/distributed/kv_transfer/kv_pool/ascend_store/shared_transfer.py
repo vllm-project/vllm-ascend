@@ -352,9 +352,16 @@ class SharedPoolTransfer:
         extra = worker.vllm_config.kv_transfer_config.kv_connector_extra_config
         self.layerwise = shared_pool_uses_layerwise(worker.vllm_config)
         self.io = MemcacheStoreLayoutIO(worker.m_store, int(extra.get("store_lease_ttl_ms", 600000)))
-        producer = self.layerwise and getattr(worker.vllm_config.kv_transfer_config, "kv_role", None) == "kv_producer"
-        self._coalesce_layer_writes = producer and extra.get("coalesce_layer_writes") is True
-        self._coalesce_prefix_reads = producer and extra.get("coalesce_prefix_reads", False)
+        self._coalesce_prefix_reads = (
+            extra.get("coalesce_prefix_reads", False)
+            and self.layerwise
+            and worker.vllm_config.kv_transfer_config.kv_role == "kv_producer"
+        )
+        self._coalesce_layer_writes = (
+            extra.get("coalesce_layer_writes") is True
+            and self.layerwise
+            and worker.vllm_config.kv_transfer_config.kv_role == "kv_producer"
+        )
         self.layouts = {}
         self.draft_layouts = {}
         self.request_states = {}
