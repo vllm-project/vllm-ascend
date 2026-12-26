@@ -2997,6 +2997,9 @@ class TestNPUPlatform(TestBase):
             ("deepseek_v41", 384, "V4.1", 8),
         )
         for model_type, num_experts, variant, max_tp_size in cases:
+            # V4.1 TP>1 additionally depends on the hardware capability; only
+            # the max-TP limit itself is hardware-independent for every variant.
+            passing_tp_sizes = (1,) if variant == "V4.1" else (1, 2, max_tp_size)
             for device_type in AscendDeviceType:
                 with self.subTest(
                     model_type=model_type,
@@ -3013,7 +3016,7 @@ class TestNPUPlatform(TestBase):
                         "vllm_ascend.models.config.get_current_hardware_profile",
                         return_value=get_hardware_profile(device_type),
                     ) as mock_get_hardware_profile:
-                        for tp_size in (1, 2, max_tp_size):
+                        for tp_size in passing_tp_sizes:
                             vllm_config.parallel_config.tensor_parallel_size = tp_size
                             _validate_deepseek_v4_tp_config(vllm_config)
 
@@ -3022,6 +3025,49 @@ class TestNPUPlatform(TestBase):
                             _validate_deepseek_v4_tp_config(vllm_config)
 
                     mock_get_hardware_profile.assert_not_called()
+
+    def test_validate_deepseek_v41_tp_config_rejects_tp_without_sharded_query_heads(self):
+        for model_type in ("deepseek_v4.1", "deepseek_v41"):
+            for device_type in (AscendDeviceType.A5, AscendDeviceType._310P):
+                for tp_size in (2, 4, 8):
+                    with self.subTest(model_type=model_type, device_type=device_type, tp_size=tp_size):
+                        vllm_config = self.mock_vllm_config()
+                        vllm_config.model_config.hf_config = SimpleNamespace(
+                            model_type=model_type,
+                            n_routed_experts=384,
+                        )
+                        vllm_config.model_config.hf_text_config = None
+                        vllm_config.parallel_config.tensor_parallel_size = tp_size
+
+                        with (
+                            patch(
+                                "vllm_ascend.models.config.get_current_hardware_profile",
+                                return_value=get_hardware_profile(device_type),
+                            ),
+                            pytest.raises(
+                                ValueError,
+                                match=rf"V4\.1 does not support tensor_parallel_size={tp_size}",
+                            ),
+                        ):
+                            _validate_deepseek_v4_tp_config(vllm_config)
+
+    def test_validate_deepseek_v41_tp_config_accepts_tp_with_sharded_query_heads(self):
+        for device_type in (AscendDeviceType.A2, AscendDeviceType.A3):
+            for tp_size in (2, 8):
+                with self.subTest(device_type=device_type, tp_size=tp_size):
+                    vllm_config = self.mock_vllm_config()
+                    vllm_config.model_config.hf_config = SimpleNamespace(
+                        model_type="deepseek_v4.1",
+                        n_routed_experts=384,
+                    )
+                    vllm_config.model_config.hf_text_config = None
+                    vllm_config.parallel_config.tensor_parallel_size = tp_size
+
+                    with patch(
+                        "vllm_ascend.models.config.get_current_hardware_profile",
+                        return_value=get_hardware_profile(device_type),
+                    ):
+                        _validate_deepseek_v4_tp_config(vllm_config)
 
     def test_validate_deepseek_v41_tp_config_reads_text_config(self):
         cases = (

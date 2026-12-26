@@ -203,6 +203,18 @@ def _validate_deepseek_v4_tp_config(vllm_config: VllmConfig) -> None:
     if tp_size > max_tp_size:
         raise ValueError(f"DeepSeek {variant} supports at most TP{max_tp_size}. Got tp_size={tp_size}.")
 
+    if (
+        variant == "V4.1"
+        and tp_size > 1
+        and not get_current_hardware_profile().supports(HardwareCapability.DSV41_TP_SHARDED_QUERY_HEADS)
+    ):
+        raise ValueError(
+            f"DeepSeek {variant} does not support tensor_parallel_size={tp_size} on this hardware: "
+            "the packaged sparse-attention operator requires the full 64-head query tensor. "
+            "Set --tensor-parallel-size 1 and scale with data parallelism, expert parallelism, "
+            "or --prefill-context-parallel-size instead."
+        )
+
 
 def _validate_indexer_pp_config(vllm_config: VllmConfig) -> None:
     pp_size = vllm_config.parallel_config.pipeline_parallel_size
