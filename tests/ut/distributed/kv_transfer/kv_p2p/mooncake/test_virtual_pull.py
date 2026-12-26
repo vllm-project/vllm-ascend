@@ -46,6 +46,7 @@ def scheduler():
     s._reqs_need_recv = {}
     s._reqs_recv_info = {}
     s._reqs_in_batch = set()
+    s._mtp_prefill_tail_tokens = {}
     s._log_mamba_request_allocation = MagicMock()
     s._validated_producer_leases = {}
     s._kv_lease_duration = 60

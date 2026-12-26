@@ -33,6 +33,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.heartbeat import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeTransferMetadataGroups,
+    mtp_handoff_rows,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler import (
     ACK_MSG,
@@ -116,6 +117,7 @@ def make_pull_scheduler(*, scheduler_cls=MooncakePullConnectorScheduler) -> Moon
     scheduler._reqs_need_recv = {}
     scheduler._reqs_need_send = {}
     scheduler._reqs_in_batch = set()
+    scheduler._mtp_prefill_tail_tokens = {}
     scheduler._reqs_recv_info = {}
     scheduler._validated_producer_leases = TTLCache(
         maxsize=pull_scheduler.PRODUCER_LEASE_CACHE_MAX_SIZE,
@@ -1085,8 +1087,13 @@ def prefix_connector():
     result.connector_scheduler = MooncakePullConnectorScheduler.__new__(MooncakePullConnectorScheduler)
     result.connector_scheduler.need_truncate = True
     result.connector_scheduler.kv_cache_config = SimpleNamespace(hash_block_size=128)
-    result.connector_scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=0)
+    result.connector_scheduler.vllm_config = SimpleNamespace(
+        num_hash_lookahead_tokens=0, num_prefill_lookahead_tokens=0
+    )
     result.connector_scheduler._heartbeat_thread = None
+    result.connector_scheduler._mtp_prefill_tail_tokens = {}
+    result.connector_scheduler._reqs_need_recv = {}
+    result.connector_scheduler._reqs_in_batch = set()
     return result
 
 
@@ -1101,6 +1108,32 @@ def make_prefix_request(num_tokens, params, use_embeds=False, block_hasher=None)
     )
     request.kv_transfer_params = params
     return request
+
+
+@pytest.mark.parametrize(
+    "lookahead,num_tokens,use_embeds,expected",
+    [(3, 4, False, {"prefill": 3}), (0, 4, False, {}), (3, 1, False, {}), (3, 4, True, {})],
+)
+def test_mtp_truncation_preserves_real_tail(prefix_connector, lookahead, num_tokens, use_embeds, expected):
+    scheduler = prefix_connector.connector_scheduler
+    scheduler.vllm_config.num_prefill_lookahead_tokens = lookahead
+    request = make_prefix_request(num_tokens, {"do_remote_decode": True}, use_embeds=use_embeds)
+    prefix_connector.on_new_request(request)
+    prefix_connector.on_new_request(request)
+    assert request.num_prompt_tokens == max(1, num_tokens - 1)
+    assert scheduler._mtp_prefill_tail_tokens == expected
+
+    # Chunking must not consume the saved tail before the terminal P chunk.
+    for _ in range(2):
+        output = SimpleNamespace(num_scheduled_tokens={"prefill": 1}, skip_drafts=True)
+        metadata = scheduler.build_connector_meta(output)
+        assert metadata.mtp_prefill_tail_tokens == expected
+        assert output.skip_drafts is True
+    assert scheduler.build_connector_meta(SimpleNamespace(num_scheduled_tokens={})).mtp_prefill_tail_tokens == {}
+
+    request.kv_transfer_params = None
+    scheduler.request_finished(request, ([],))
+    assert scheduler._mtp_prefill_tail_tokens == {}
 
 
 @pytest.mark.parametrize("num_tokens", [512, 513, 514])
@@ -2170,3 +2203,122 @@ def test_default_producer_lease_lasts_120_seconds_and_renews_for_80(monkeypatch)
     assert thread.get_and_clear_finished_requests() == set()
     clock.return_value = 140.0
     assert thread.get_and_clear_finished_requests() == {"renewed"}
+
+
+@pytest.mark.parametrize("outcome", ["ok", "cancel", "fail"])
+def test_mtp_slot_lifetime(outcome):
+    producer, consumer = make_pull_scheduler(), make_pull_scheduler()
+    consumer.kv_transfer_config = SimpleNamespace(kv_load_failure_policy="fail")
+    for scheduler in (producer, consumer):
+        scheduler._mtp_rows = 4
+        scheduler._mtp_slots = {}
+        scheduler._mtp_free = [0]
+        scheduler._mtp_history = {}
+    producer._mtp_prefill_tail_tokens["p"] = 0
+    producer._sending_thread = MagicMock()
+    assert producer.build_connector_meta(SimpleNamespace(num_scheduled_tokens={"p": 3})).mtp_send_slots == {"p": 0}
+    req = SimpleNamespace(
+        request_id="p",
+        kv_transfer_params={"do_remote_decode": True},
+        status=RequestStatus.FINISHED_LENGTH_CAPPED,
+        prompt_token_ids=[1, 2, 3],
+        output_token_ids=[9],
+    )
+    _, params = producer.request_finished(req, ([5],))
+    assert not producer._mtp_free
+    req = SimpleNamespace(request_id="d", kv_transfer_params=params, prompt_token_ids=[1, 2, 3, 0], num_prompt_tokens=4)
+    params["do_remote_prefill"] = False
+    consumer._reqs_recv_info["d"] = ("host", 6000, "p")
+    consumer._reqs_need_recv["d"] = (req, ([2],), ([2],), 3)
+    consumer._recving_thread = MagicMock()
+    meta = consumer.build_connector_meta(SimpleNamespace(num_scheduled_tokens={}))
+    assert meta.requests["d"].mtp_slots == (0, 0, 3)
+    req.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    if outcome == "cancel":
+        consumer.request_finished(req, ([2],))
+        assert not consumer._mtp_free
+    consumer.update_connector_output(
+        SimpleNamespace(finished_recving={"d"}, failed_recving={"d"} if outcome == "fail" else set())
+    )
+    if outcome != "ok":
+        assert consumer._mtp_free == [0] and not consumer._mtp_history
+        return
+    step = SimpleNamespace(num_scheduled_tokens={"d": 6})
+    assert consumer.build_connector_meta(step).mtp_history == {"d": (0, 3, [2, 3, 0])}
+    assert not consumer.build_connector_meta(step).mtp_history
+    producer._sending_thread.get_and_clear_finished_requests.return_value = {"p"}
+    producer.update_connector_output(SimpleNamespace(finished_recving=None, finished_sending=None))
+    assert producer._mtp_free == [0]
+    consumer.request_finished(req, ([2],))
+    assert consumer._mtp_free == [0]
+
+
+@pytest.mark.parametrize("length,external,valid", [(146, 18, True), (130, 2, True), (129, 1, False), (146, 17, False)])
+def test_mtp_prefix_hit(length, external, valid):
+    scheduler = make_pull_scheduler()
+    scheduler._mtp_rows = 2
+    scheduler._mtp_free = [0]
+    scheduler._mtp_slots = {}
+    scheduler._mtp_history = {}
+    params = dict(
+        remote_block_ids=([5],),
+        remote_host="host",
+        remote_port=6000,
+        remote_engine_id="engine-p",
+        remote_request_id="p",
+        remote_num_prompt_tokens=length,
+        num_computed_tokens=128,
+        mtp_hidden_slot=1,
+    )
+    req = SimpleNamespace(
+        kv_transfer_params=params, prompt_token_ids=list(range(length + 1)), num_prompt_tokens=length + 1
+    )
+    scheduler._reqs_recv_info["d"] = ("host", 6000, "p")
+    scheduler._reqs_need_recv["d"] = (req, ([2],), ([2],), external)
+    meta = scheduler.build_connector_meta(SimpleNamespace(num_scheduled_tokens={}))
+    assert meta.requests["d"].mtp_slots == ((0, 1, 2) if valid else None)
+    assert scheduler._mtp_history == ({"d": (0, length, [length - 1, length])} if valid else {})
+    assert scheduler._mtp_free == ([] if valid else [0])
+
+
+def test_mtp_slot_exhaustion_skips_all_chunks_until_request_finishes():
+    scheduler = make_pull_scheduler()
+    scheduler._mtp_rows = 2
+    scheduler._mtp_slots = {}
+    scheduler._mtp_history = {}
+    scheduler._mtp_free = [0]
+    assert scheduler._reserve_mtp_slot("first") == 0
+    assert scheduler._reserve_mtp_slot("chunked") is None
+    scheduler._release_mtp_slot("first")
+    # The earlier chunk may have contained part of the replay window.
+    assert scheduler._reserve_mtp_slot("chunked") is None
+    assert scheduler._reserve_mtp_slot("next") == 0
+    scheduler._release_mtp_slot("chunked")
+    assert not scheduler._mtp_free
+    assert "chunked" not in scheduler._mtp_slots
+
+
+def test_mtp_handoff_auto_selection():
+    cfg = SimpleNamespace(
+        speculative_config=SimpleNamespace(method="mtp", use_multi_module_mtp=lambda: True, num_speculative_tokens=3),
+        kv_transfer_config=SimpleNamespace(kv_connector="MooncakeConnectorV2"),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1, decode_context_parallel_size=1, pipeline_parallel_size=2
+        ),
+        model_config=SimpleNamespace(supports_multimodal_inputs=False),
+        cache_config=SimpleNamespace(enable_prefix_caching=True),
+        num_reprefillable_tokens=2,
+        num_hash_lookahead_tokens=3,
+    )
+    assert mtp_handoff_rows(cfg) == 2
+    cfg.num_hash_lookahead_tokens = 1
+    assert mtp_handoff_rows(cfg) == 0
+    cfg.cache_config.enable_prefix_caching = False
+    assert mtp_handoff_rows(cfg) == 2
+    cfg.parallel_config.decode_context_parallel_size = 2
+    assert mtp_handoff_rows(cfg) == 0
+    cfg.parallel_config.decode_context_parallel_size = 1
+    cfg.speculative_config.use_multi_module_mtp = lambda: False
+    assert mtp_handoff_rows(cfg) == 0
+    cfg.speculative_config = None
+    assert mtp_handoff_rows(cfg) == 0

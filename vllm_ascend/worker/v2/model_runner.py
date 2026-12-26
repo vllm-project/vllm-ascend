@@ -62,6 +62,7 @@ from vllm.v1.worker.gpu.model_runner import (
 )
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+from vllm.v1.worker.gpu.spec_decode.utils import get_drafter_hidden_states
 from vllm.v1.worker.utils import KVBlockZeroer, get_uniform_decode_token_count
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -151,6 +152,7 @@ from vllm_ascend.worker.v2.model_states import get_runner_model_state_cls
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 from vllm_ascend.worker.v2.spec_decode import can_reuse_speculator, init_speculator
+from vllm_ascend.worker.v2.spec_decode.multi_module_mtp.speculator import AscendMultiModuleMTPSpeculator
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
     MXFPVScaleBlockZeroer,
@@ -835,6 +837,12 @@ class NPUModelRunner(GPUModelRunner):
         if isinstance(mirror := getattr(self, "kv_connector", None), HostMirrorConnector):
             mirror.begin_execution(not dummy_run and not is_profile)
 
+        if isinstance(self.speculator, AscendMultiModuleMTPSpeculator):
+            metadata = scheduler_output.kv_connector_metadata
+            self.speculator.prefill_tail_tokens = (
+                getattr(metadata, "mtp_prefill_tail_tokens", {}) if not dummy_run and not is_profile else {}
+            )
+
         # Preemption stores must complete before the parent updates states and
         # reuses or zeroes the preempted requests' physical KV cache blocks.
         if has_kv_transfer_group():
@@ -894,6 +902,19 @@ class NPUModelRunner(GPUModelRunner):
                     finish_execution(failed=forward_failed)
         if not dummy_run and not is_profile:
             self._maybe_send_draft_kv(scheduler_output)
+            metadata = getattr(scheduler_output, "kv_connector_metadata", None)
+            send = getattr(metadata, "mtp_send_slots", None)
+            history = getattr(metadata, "mtp_history", None)
+            if (send or history) and self.is_last_pp_rank:
+                state = self.execute_model_state
+                if state is None or not isinstance(self.speculator, AscendMultiModuleMTPSpeculator):
+                    raise RuntimeError("MTP handoff requires a V2 multi-module MTP forward")
+                buffer = get_kv_transfer_group().connector_worker.mtp_hidden
+                if send:
+                    hidden = get_drafter_hidden_states(self.model, state.hidden_states)
+                    self.speculator.export_mtp_hidden(state.input_batch, hidden, buffer, send)
+                if history:
+                    self.speculator.restore_mtp_history(state.input_batch, buffer, history)
         self.model_state.kvpp_is_dummy_run = False
         if dummy_run and lmhead_tp_enable() and not is_profile and self.is_last_pp_rank:
             # Idle ranks join the same LMHead collective size as active ranks.

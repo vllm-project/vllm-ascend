@@ -41,6 +41,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
     MooncakePPTransferMetadata,
     MooncakeTransferMetadata,
+    MTPBuffer,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import (
     MooncakeKVConnectorStats,
@@ -627,6 +628,8 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             ):
                 raise ValueError(f"KV sharing layer {layer_name!r} must bind to the same cache as {target_name!r}.")
 
+    mtp_hidden: torch.Tensor | None = None
+
     def register_kv_caches(
         self,
         kv_caches: dict[str, torch.Tensor | list[torch.Tensor]],
@@ -774,6 +777,14 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 )
 
         register_regions = collect_configured_register_regions(self.kv_cache_config, kv_caches)
+        mtp_buffer = None
+        if self.mtp_hidden is not None:
+            buf = self.mtp_hidden
+            register_regions.ptrs.append(buf.data_ptr())
+            register_regions.lengths.append(buf.nbytes)
+            mtp_buffer = MTPBuffer(
+                buf.data_ptr(), buf.shape[0], buf.shape[1], buf.stride(1) * buf.element_size(), str(buf.dtype)
+            )
         validate_register_region_count(register_regions)
         self._register_transfer_buffers(register_regions.ptrs, register_regions.lengths)
 
@@ -797,6 +808,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             local_ip=self.side_channel_host,
             handshake_port=self.handshake_port,
             nhd_layers=tuple(nhd_layers),
+            mtp_buffer=mtp_buffer,
         )
         self.kv_cache_specs = transfer_specs
         self.transfer_metadata = transfer_metadata

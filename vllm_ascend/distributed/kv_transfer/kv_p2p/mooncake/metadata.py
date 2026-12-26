@@ -5,7 +5,7 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import cached_property
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -13,10 +13,47 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
 )
 
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+
+
+def mtp_handoff_rows(config: "VllmConfig") -> int:
+    """Only direct pull connectors expose their registered buffer to the runner."""
+    spec = getattr(config, "speculative_config", None)
+    if spec is None or spec.method != "mtp" or not spec.use_multi_module_mtp():
+        return 0
+    parallel = config.parallel_config
+    rows = config.num_reprefillable_tokens
+    if (
+        config.kv_transfer_config.kv_connector not in ("MooncakeConnectorV2", "MooncakePullConnector")
+        or parallel.prefill_context_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
+        or config.model_config.supports_multimodal_inputs
+        or rows != spec.num_speculative_tokens - 1
+        or (config.cache_config.enable_prefix_caching and config.num_hash_lookahead_tokens < rows + 1)
+    ):
+        return 0
+    return rows
+
 
 def _validate_layer_dcp_sizes(layer_names: list[str], layer_dcp_sizes: list[int]) -> None:
     if len(layer_dcp_sizes) != len(layer_names) or any(type(size) is not int or size < 1 for size in layer_dcp_sizes):
         raise ValueError("Mooncake layer_dcp_sizes must contain one positive integer per layer.")
+
+
+@dataclass(frozen=True)
+class MTPBuffer:
+    address: int
+    capacity: int
+    rows: int
+    row_bytes: int
+    dtype: str
+
+    def span(self, slot: int, count: int) -> tuple[int, int]:
+        if not 0 <= slot < self.capacity or not 0 < count <= self.rows:
+            raise ValueError("Invalid MTP transfer range")
+        # Short prompts occupy only the right-aligned, valid suffix.
+        return self.address + ((slot + 1) * self.rows - count) * self.row_bytes, count * self.row_bytes
 
 
 @dataclass(frozen=True)
@@ -52,6 +89,7 @@ class MooncakeTransferMetadata(KVConnectorHandshakeMetadata):
     hisparse_host_layers: tuple[str, ...] = ()
     hisparse_shared_host: bool = False
     nhd_layers: tuple[str, ...] = ()
+    mtp_buffer: MTPBuffer | None = None
 
     def __post_init__(self) -> None:
         _validate_layer_dcp_sizes(self.layer_names, self.layer_dcp_sizes)
@@ -107,6 +145,7 @@ class MooncakeTPTransferMetadata:
     kv_caches_base_addr: list[list[int]]
     local_ip: str
     handshake_port: int
+    mtp_buffer: MTPBuffer | None = None
 
 
 @dataclass(frozen=True)
@@ -178,6 +217,7 @@ class ReqMeta:
     remote_num_prompt_tokens: int
     local_full_block_ids: BlockIds
     do_virtual: bool = False
+    mtp_slots: tuple[int, int, int] | None = None  # local slot, remote slot, valid rows
 
 
 @dataclass(frozen=True)
@@ -229,6 +269,10 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         self.push_failed_requests: dict[str, bool] = {}
         self.requests_to_send: dict[str, float] = {}
         self.reqs_in_batch: set[str] = set()
+        # P request ID -> original final prompt token removed by N-1 truncation.
+        self.mtp_prefill_tail_tokens: dict[str, int] = {}
+        self.mtp_send_slots: dict[str, int] = {}
+        self.mtp_history: dict[str, tuple[int, int, list[int]]] = {}
 
     def add_new_req(
         self,

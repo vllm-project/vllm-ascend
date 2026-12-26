@@ -30,6 +30,69 @@ def _make_speculator(**attrs):
     return speculator
 
 
+@pytest.mark.parametrize("tail_token", [0, 128798])
+@pytest.mark.parametrize(
+    "computed,scheduled,replace_tail",
+    [(142, 1, False), (145, 1, True), (145, 4, True), (146, 4, False)],
+)
+def test_pd_prefill_uses_original_tail_without_changing_target_sampling(computed, scheduled, replace_tail, tail_token):
+    # Request order differs from state-slot order; another request is decoding.
+    speculator = _make_speculator(prefill_tail_tokens={"p": tail_token})
+    batch = SimpleNamespace(
+        req_ids=["decode", "p"],
+        idx_mapping_np=np.array([0, 2]),
+        num_computed_tokens_np=np.array([20, computed]),
+        num_scheduled_tokens=np.array([4, scheduled]),
+        prefill_len_np=np.array([10, 146]),
+    )
+    num_sampled = torch.tensor([1, int(computed + scheduled >= 146)])
+    num_rejected = torch.tensor([3, max(scheduled - 1, 0)])
+    last_sampled = torch.tensor([99, 0, 2581])
+    next_prefill_tokens = torch.tensor([[7, 8, 145], [9, 10, 0], [11, 12, 0]])
+    original_last_sampled = last_sampled.clone()
+    num_tokens = int(batch.num_scheduled_tokens.sum())
+
+    with patch.object(MultiModuleMTPSpeculator, "_prepare_inputs") as prepare:
+        speculator._prepare_inputs(
+            torch.zeros(num_tokens, 2),
+            batch,
+            num_tokens,
+            4,
+            num_sampled,
+            num_rejected,
+            last_sampled,
+            next_prefill_tokens,
+        )
+
+    args = prepare.call_args.args
+    expected_last_sampled = original_last_sampled.clone()
+    if replace_tail:
+        expected_last_sampled[2] = tail_token
+        assert args[6] is not last_sampled
+    else:
+        assert args[6] is last_sampled
+    torch.testing.assert_close(args[6], expected_last_sampled)
+    assert args[4] is num_sampled
+    assert args[5] is num_rejected
+    assert args[7] is next_prefill_tokens
+    torch.testing.assert_close(last_sampled, original_last_sampled)
+
+    # No tail metadata means mixed serving and D keep their original inputs.
+    speculator.prefill_tail_tokens = {}
+    with patch.object(MultiModuleMTPSpeculator, "_prepare_inputs") as prepare:
+        speculator._prepare_inputs(
+            torch.zeros(num_tokens, 2),
+            batch,
+            num_tokens,
+            4,
+            num_sampled,
+            num_rejected,
+            last_sampled,
+            next_prefill_tokens,
+        )
+    assert prepare.call_args.args[6] is last_sampled
+
+
 @pytest.mark.parametrize(
     "mode,expected_mode",
     [
@@ -170,3 +233,45 @@ def test_build_attn_metadata_selects_state_by_prefill(any_prefilling, expected_s
     mock_parent.assert_called_once_with(
         2, batch_desc, query_start_loc_np, seq_lens_cpu_upper_bound, 0, True, None, None
     )
+
+
+@pytest.mark.parametrize("k,length", [(2, 6), (3, 6), (5, 6), (5, 2)])
+def test_mtp_hidden_handoff(k, length):
+    rows = k - 1
+    spec = _make_speculator(
+        num_speculative_steps=k,
+        cached_target_hidden_states=torch.zeros(3, rows, 4, dtype=torch.bfloat16),
+        cached_draft_input_ids=torch.zeros(3, rows, dtype=torch.long),
+        cached_draft_input_embeds=None,
+        num_cached_tokens=torch.zeros(3, dtype=torch.int32),
+    )
+    hidden = torch.arange(4 * length).reshape(length, 4).bfloat16()
+    buf = torch.full((2, rows, 4), -1, dtype=torch.bfloat16)
+    # Last chunk is one real token followed by speculative padding.
+    for computed, stop in [(0, length - 1), (length - 1, length)]:
+        batch = SimpleNamespace(
+            req_ids=["p"],
+            prefill_len_np=[length],
+            query_start_loc_np=[1],
+            num_computed_tokens_np=[computed],
+            num_scheduled_tokens=[stop - computed if not computed else k + 1],
+        )
+        spec.export_mtp_hidden(
+            batch,
+            torch.cat([torch.zeros_like(hidden[:1]), hidden[computed:stop], torch.zeros_like(hidden)]),
+            buf,
+            {"p": 1},
+        )
+    n = min(length, rows)
+    ids = list(range(length - n + 1, length + 1))
+    batch = SimpleNamespace(
+        req_ids=["d"], idx_mapping_np=[2], num_computed_tokens_np=[length], num_scheduled_tokens=[k + 1]
+    )
+    spec.restore_mtp_history(batch, buf, {"d": (1, length, ids)})
+    torch.testing.assert_close(spec.cached_target_hidden_states[2, -n:], hidden[-n:])
+    assert spec.cached_draft_input_ids[2, -n:].tolist() == ids
+    assert spec.num_cached_tokens.tolist() == [0, 0, n]
+    batch.idx_mapping_np = [1]
+    batch.num_scheduled_tokens = [1]
+    spec.restore_mtp_history(batch, buf, {"d": (1, length, ids)})
+    assert spec.num_cached_tokens.tolist() == [0, 0, n]

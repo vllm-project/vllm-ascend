@@ -53,6 +53,7 @@ from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.spec_decode import pcp_utils as draft_pcp_utils
 from vllm_ascend.worker.v2.spec_decode.dflash import speculator as ascend_dflash
 from vllm_ascend.worker.v2.spec_decode.dspark import speculator as ascend_dspark
+from vllm_ascend.worker.v2.spec_decode.multi_module_mtp.speculator import AscendMultiModuleMTPSpeculator
 
 
 def _make_runner(*args, **kwargs):
@@ -838,6 +839,26 @@ def test_execute_model_opens_dump_window_for_real_step(stub_dp_skip_gate):
     debugger.start.assert_called_once_with(runner.model, scheduled_tokens={0: 4})
     # Last-PP-rank path: the cycle is closed later in sample_tokens().
     debugger.step.assert_not_called()
+
+
+@pytest.mark.parametrize("dummy_run,is_profile", [(False, False), (True, False), (False, True)])
+def test_execute_model_refreshes_mtp_tail_metadata(stub_dp_skip_gate, dummy_run, is_profile):
+    runner = _make_dump_runner()
+    runner.speculator = AscendMultiModuleMTPSpeculator.__new__(AscendMultiModuleMTPSpeculator)
+    runner.speculator.prefill_tail_tokens = {"previous": 17}
+    tails = {"p": 128798}
+    output = SimpleNamespace(
+        disable_profiling_timing=False,
+        total_num_scheduled_tokens=1,
+        num_scheduled_tokens={"p": 1},
+        kv_connector_metadata=SimpleNamespace(mtp_prefill_tail_tokens=tails),
+    )
+    with patch.object(GPUModelRunner, "execute_model", return_value=None):
+        runner.execute_model(output, dummy_run=dummy_run, is_profile=is_profile)
+        assert runner.speculator.prefill_tail_tokens == ({} if dummy_run or is_profile else tails)
+        output.kv_connector_metadata = None
+        runner.execute_model(output)
+        assert runner.speculator.prefill_tail_tokens == {}
 
 
 def test_execute_model_skips_dump_when_no_tokens_scheduled(stub_dp_skip_gate):

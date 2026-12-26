@@ -322,6 +322,7 @@ class MooncakeMetadataThread(threading.Thread):
                         kv_caches_base_addr=aligned_base_addrs,
                         local_ip=worker_metadata.local_ip,
                         handshake_port=worker_metadata.handshake_port,
+                        mtp_buffer=worker_metadata.mtp_buffer,
                     )
                 metadata_by_pcp_rank[pcp_rank] = MooncakePCPTransferMetadata(metadata_by_tp_rank=metadata_by_tp_rank)
 

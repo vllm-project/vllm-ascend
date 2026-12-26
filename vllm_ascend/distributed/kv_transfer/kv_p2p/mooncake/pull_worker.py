@@ -47,6 +47,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeTransferMetadata,
     MooncakeTransferMetadataGroups,
     ReqMeta,
+    mtp_handoff_rows,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transport import _MemFabricTransport
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
@@ -729,6 +730,13 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         try:
             tp_rank_groups_by_pp_rank = self.remote_tp_rank_groups[remote_engine_id]
             layer_pairs_by_pp_rank = self.remote_layer_index_pairs[remote_engine_id]
+            # TP replicas have the same target hidden states. Attach each request
+            # to just one of its existing READs, even for split KV heads.
+            pending = {
+                rid: req.mtp_slots
+                for rid, req in requests.items()
+                if req.mtp_slots is not None and self.pp_rank == self.pp_size - 1
+            }
             for remote_pp_rank, layer_pairs in layer_pairs_by_pp_rank.items():
                 pp_metadata = remote_metadata.metadata_by_pp_rank[remote_pp_rank]
                 transfer_block_buckets, request_ids_by_remote_rank = self._build_transfer_block_buckets(
@@ -743,6 +751,11 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 )
                 for (remote_pcp_rank, remote_tp_rank), transfer_entries_by_spec in transfer_block_buckets.items():
                     request_ids = request_ids_by_remote_rank[(remote_pcp_rank, remote_tp_rank)]
+                    # Only the producer's final stage owns target hidden states.
+                    # P and D may have different pipeline depths.
+                    slots = []
+                    if pending and remote_pp_rank == remote_metadata.pp_size - 1:
+                        slots = [pending.pop(rid) for rid in request_ids if rid in pending]
                     future = self.executor.submit(
                         self._execute_tp_transfer_bucket,
                         remote_pp_rank,
@@ -754,6 +767,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                         pp_metadata,
                         transfer_entries_by_spec,
                         metadata_snapshot=remote_metadata,
+                        **({"mtp_slots": slots} if slots else {}),
                     )
                     future_to_task[future] = (
                         remote_pp_rank,
@@ -761,6 +775,8 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                         remote_tp_rank,
                         request_ids,
                     )
+            if pending:
+                raise ValueError("MTP history has no associated KV transfer")
         except Exception as exc:
             submission_error = exc
 
@@ -1476,6 +1492,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             dict[tuple[int, int], list[tuple[str, list[int], list[int]]]],
         ],
         metadata_snapshot: MooncakeTransferMetadataGroups | None = None,
+        mtp_slots: list[tuple[int, int, int]] | None = None,
     ) -> None:
         """Calculate addresses and execute one remote PP/PCP/TP transfer bucket.
 
@@ -1510,12 +1527,29 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 if post_read_action is not None:
                     post_read_actions.append(post_read_action)
 
+        tp_metadata = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
+        if mtp_slots:
+            local, remote = self.local_metadata.mtp_buffer, tp_metadata.mtp_buffer
+            if (
+                local is None
+                or remote is None
+                or local.rows != remote.rows
+                or local.row_bytes != remote.row_bytes
+                or local.dtype != remote.dtype
+            ):
+                raise ValueError("Incompatible MTP hidden buffers")
+            for dst_slot, src_slot, count in mtp_slots:
+                # Mooncake READ takes local addresses first.
+                local_addr, size = local.span(dst_slot, count)
+                remote_addr, _ = remote.span(src_slot, count)
+                src_chunks.append(np.array([local_addr], dtype=np.uint64))
+                dst_chunks.append(np.array([remote_addr], dtype=np.uint64))
+                length_chunks.append(np.array([size], dtype=np.uint64))
         src_addrs = concat_uint64_chunks(src_chunks)
         if not src_addrs.size:
             return
         dst_addrs = concat_uint64_chunks(dst_chunks)
         lengths = concat_uint64_chunks(length_chunks)
-        tp_metadata = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
         session_id = f"{tp_metadata.local_ip}:{tp_metadata.te_rpc_port}"
         request_ids = sorted(
             {
@@ -1673,6 +1707,7 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
     """Worker-side framework for Mooncake pull transfers."""
 
     receiving_thread_cls: type[MooncakePullRecvingThread] | None = None
+    _mtp_rows = 0
 
     def __init__(
         self,
@@ -1682,6 +1717,7 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
     ) -> None:
         super().__init__(vllm_config, engine_id, kv_cache_config)
         self._recving_thread: MooncakePullRecvingThread | None = None
+        self._mtp_rows = mtp_handoff_rows(vllm_config)
 
     def _build_recving_thread(
         self, thread_cls: type[_ReceivingThreadT], ready_event: threading.Event, **kwargs: Any
@@ -1721,6 +1757,13 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
         kv_caches: dict[str, torch.Tensor | list[torch.Tensor]],
     ) -> None:
         """Register caches and start the D-side pull execution thread."""
+        if self._mtp_rows and self.pp_rank == self.pp_size - 1:
+            config = self.vllm_config
+            self.mtp_hidden = torch.empty(
+                (config.scheduler_config.max_num_seqs, self._mtp_rows, config.model_config.get_hidden_size()),
+                dtype=config.model_config.dtype,
+                device="npu",
+            )
         super().register_kv_caches(kv_caches)
         if self.kv_transfer_config.is_kv_consumer:
             ready_event = threading.Event()
