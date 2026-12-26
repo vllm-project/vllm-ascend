@@ -80,5 +80,5 @@ test_cases:
       - spec_decode_acceptance
     acceptance_rate:
       benchmark: acc_aime2026
-      baseline: [0.8859, 0.7282, 0.5773]
+      baseline: [0.89, 0.73, 0.58]
       tolerance: 0.05
