@@ -41,7 +41,7 @@ hardware_notes:
     body: >-
       Use W8A8C8 MXFP8 across two nodes. The single-node W4A4C8 MXFP4
       example has a documented accuracy loss. Both use FP8 KV caches.
-      For MXFP8 PD, use six hosts for 2P1D or four for 1M or MemCache.
+      For MXFP8 PD, use two Prefill hosts and two Decode hosts (1P1D).
       The legacy 135K preset runs DP2 × PCP8 Prefill on two of four hosts.
       Prepare /etc/hccl_rootinfo.json and /etc/hixlep on each host.
       The Recipes UB profile also mounts /lib/route.conf.
@@ -751,11 +751,11 @@ presets:
     variants: [ascend_w8a8c8_mxfp8]
     default: true
     description: >-
-      For 135K, set engine_id to "0" on P0 and P2 and "1" on P1 and P3.
+      For 135K, use engine_id "0" on P0 and "1" on P1.
       For 1M, keep the generated IDs.
     router_port: 8000
     source:
-      href: https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.2.md#L892-L1717
+      href: https://github.com/vllm-project/vllm-ascend/blob/ec1460c5de148a79e4e26e14e1ad020446a5ba22/docs/source/tutorials/models/GLM5.2.md#L868-L1462
     select: *pd_select
     args: &a5_pd_args [--host, 0.0.0.0, --gpu-memory-utilization, '0.95', --async-scheduling]
     env:
@@ -785,7 +785,7 @@ presets:
         tp: 1
         pp: 2
         pcp: 8
-        instances: [{engine_id: '0'}, {engine_id: '1'}]
+        instances: [{engine_id: '0'}]
         args: [--port, '8000', --master-port, '7060', --max-num-seqs, '500', --enforce-eager]
         env:
           VLLM_HOST_IP: $PREFILL_NODE_1
@@ -831,8 +831,15 @@ presets:
             kv_connector_extra_config: *a5_transfer
     points:
       standard:
-        label: 135K on six hosts (2P1D)
+        label: 135K on four hosts (1P1D)
         default: true
+        roles:
+          prefill:
+            json_args:
+              --additional-config: {enable_fused_mc2: 3}
+          decode:
+            json_args:
+              --additional-config: {enable_fused_mc2: 3, multistream_overlap_shared_expert: false}
       long_context:
         label: 1M on four hosts (1P1D)
         args: [--max-model-len, '1048576']
@@ -865,14 +872,16 @@ presets:
                 kv_load_failure_policy: fail
                 kv_connector_extra_config: {use_layerwise: false}
     runbook: |
-      At 135K, P0/P1 and P2/P3 are separate PP2 engines. Only P0 and P2 serve HTTP.
-      The generated commands share an `engine_id` within each pair. Save the P1 and P2
-      commands as `p1.sh` and `p2.sh`. Apply these edits to `--kv-transfer-config`
-      and launch the resulting scripts on their respective hosts.
+      At 135K, one PP2 Prefill instance spans P0/P1. Install
+      `cann_ops_transformer` on all four hosts for fused MC2 mode 3 on both roles.
+      Register only P0 on port 8000 for Prefill. P1 runs headless.
+      Decode uses eight DP ranks on each of D0 and D1.
+
+      The generated Prefill commands share an `engine_id`. Keep "0" on P0.
+      Save the P1 command as `p1.sh` and set its ID to "1" before launch.
 
       ```sh
       sed 's/"engine_id":"0"/"engine_id":"1"/' p1.sh > p1-ready.sh
-      sed 's/"engine_id":"1"/"engine_id":"0"/' p2.sh > p2-ready.sh
       ```
 
       At [1M](https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.2.md#L4532-L5105),
@@ -1857,7 +1866,7 @@ guide_sections:
     | A2, direct or with MemCache | PCP8 × PP4 on four hosts | DP16 × TP2 on four hosts | 200,000 |
     | A2, direct | PCP8 × PP4 with DCP8 on four hosts | DP8 × TP4 with DCP4 on four hosts | 1,048,576 |
     | A3 | PCP16 × PP2 on two hosts | DP16 × TP2 on two hosts | 135,000 |
-    | 950DT | Two independent PCP8 × PP2 pairs on four hosts | DP16 × TP1 on two hosts | 135,000 |
+    | 950DT | PCP8 × PP2 on two hosts | DP16 × TP1 on two hosts | 135,000 |
     | 950DT with MemCache | PCP8 × PP2 on two hosts | DP16 × TP1 on two hosts | 135,000 |
     | A3 | TP16 × PP2 with DCP16 on two hosts | DP4 × TP8 with DCP8 on two hosts | 1,048,576 |
     | 950DT | PCP8 × PP2 with KVPP on two hosts | DP2 × TP8 with DCP8 on two hosts | 1,048,576 |
