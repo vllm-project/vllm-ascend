@@ -472,7 +472,8 @@ class RemoteOpenAIServer:
             # No need for a port if using unix sockets
             if "--uds" not in vllm_serve_args:
                 # Don't mutate the input args
-                vllm_serve_args = vllm_serve_args + ["--port", str(get_open_port())]
+                server_port = get_open_port()
+                vllm_serve_args = vllm_serve_args + ["--port", str(server_port)]
         if seed is not None:
             if "--seed" in vllm_serve_args:
                 raise ValueError(f"You have manually specified the seed when `seed={seed}`.")
