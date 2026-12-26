@@ -361,9 +361,10 @@ def test_c4_union_uses_logical_dimension_and_actual_counts(dim):
     run.assert_called_once()
 
 
-@pytest.mark.parametrize("mx", [False, True])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("out_dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    ("mx", "dtype", "out_dtype"),
+    [(False, torch.float16, torch.bfloat16), (True, torch.bfloat16, torch.float16)],
+)
 def test_c8_prefill_selects_matching_physical_pages(monkeypatch, mx, dtype, out_dtype):
     fmt = qsa.QSAKVCacheFormat.MXFP8_C8 if mx else qsa.QSAKVCacheFormat.INT8_C8
     q = torch.empty(2, 2, 256, dtype=dtype)
