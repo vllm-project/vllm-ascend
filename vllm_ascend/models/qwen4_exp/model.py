@@ -118,6 +118,128 @@ upstream_model.Qwen4ExpQSAAttention = AscendQwen4ExpQSAAttention
 upstream_model.GatedResidual = AscendTextGatedResidual
 
 
+if vllm_version_is("0.36.0"):
+    _AUX_HIDDEN_STATE_SOURCES = ("hc_mean", "hc_mix")
+
+    def _resolve_aux_hidden_state_source(spec_config: object | None) -> str:
+        """Validate the DFlash2/DSpark aux tap source on the v0.36.0 lane.
+
+        v0.36.0 predates the aux hidden-state tap, so the draft config check
+        that main performs in the hyperconnection helpers lives here.
+        """
+        method = getattr(spec_config, "method", None)
+        if method not in ("dflash", "dspark", "extract_hidden_states"):
+            return "hc_mean"
+        draft_model_config = getattr(spec_config, "draft_model_config", None)
+        draft_hf_cfg = getattr(draft_model_config, "hf_config", None)
+        aux_source = getattr(draft_hf_cfg, "aux_hidden_state", None)
+        if aux_source is None or aux_source == "":
+            if method == "extract_hidden_states":
+                raise ValueError(
+                    "Qwen4Exp extraction requires draft_model_config.hf_config."
+                    "aux_hidden_state to be set to 'hc_mean' or 'hc_mix'."
+                )
+            raise ValueError(
+                "Qwen4Exp speculative decoding with DFlash/DSpark requires the "
+                "draft config to set `aux_hidden_state` ('hc_mean' or 'hc_mix')."
+            )
+        if aux_source not in _AUX_HIDDEN_STATE_SOURCES:
+            raise ValueError(
+                f"Unsupported Qwen4Exp aux_hidden_state source: {aux_source!r}. Expected 'hc_mean' or 'hc_mix'."
+            )
+        return str(aux_source)
+
+    class AscendQwen4ExpDecoderLayer(upstream_model.Qwen4ExpDecoderLayer):
+        """v0.36.0 decoder layer carrying the main-lane aux hidden-state tap.
+
+        The release layer exposes no tap, so the DFlash2/DSpark speculator
+        cannot read the post-mix HC input there. Mirror main's
+        ``return_aux_hidden_state`` contract on top of the v0.36.0 body.
+        """
+
+        def forward(
+            self,
+            hidden_states: torch.Tensor,
+            prev_block_output: torch.Tensor | None,
+            prev_injection: torch.Tensor | None,
+            positions: torch.Tensor,
+            *,
+            input_ids: torch.Tensor | None,
+            query_start_loc: torch.Tensor | None,
+            ngram_context: torch.Tensor | None,
+            return_aux_hidden_state: bool = False,
+        ) -> (
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+            | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+        ):
+            attn_hc = self.attn_hyper_connection
+            if self.ple is not None:
+                # PLE adds directly to the multi-stream state, so pending HC
+                # state must be materialized before the addition.
+                if prev_block_output is not None and prev_injection is not None:
+                    hidden_states = attn_hc.combine(hidden_states, prev_block_output, prev_injection)
+                    prev_block_output = prev_injection = None
+
+                if input_ids is None or query_start_loc is None or ngram_context is None:
+                    raise RuntimeError("PLE inputs were not prepared")
+                hidden_states = self.ple(
+                    hidden_states,
+                    input_ids,
+                    query_start_loc,
+                    ngram_context,
+                )
+
+            # Fuse a pending combine with this HC module's mix when possible.
+            if prev_block_output is not None and prev_injection is not None:
+                hidden_states, block_input, injection = attn_hc.combine_and_mix(
+                    hidden_states, prev_block_output, prev_injection
+                )
+            else:
+                hidden_states, block_input, injection = attn_hc.mix(hidden_states)
+
+            # Capture before the SP gather: the tap is the local HC-mixed input.
+            captured_aux = block_input if return_aux_hidden_state else None
+            if self.use_hc_sequence_parallel:
+                # Positions retain the full token axis for both text and MRoPE inputs.
+                block_input = sp_all_gather(block_input)[: positions.shape[-1]]
+            if self.layer_type == "linear_attention":
+                attn_out = self.linear_attn(hidden_states=block_input)
+            elif self.layer_type == "indexed_attention":
+                attn_out = self.self_attn(
+                    hidden_states=block_input,
+                    positions=positions,
+                )
+            else:
+                raise ValueError("Invalid layer_type")
+
+            mlp_hc = self.mlp_hyper_connection
+            if self.use_hc_sequence_parallel:
+                attn_out = sp_reduce_scatter(attn_out)
+            hidden_states, block_input, injection = mlp_hc.combine_and_mix(hidden_states, attn_out, injection)
+            if self.use_sequence_parallel:
+                # MoE consumes local tokens and returns complete local outputs.
+                mlp_out = self.mlp(block_input, already_sequence_parallel=True)
+            else:
+                if self.use_hc_sequence_parallel:
+                    block_input = sp_all_gather(block_input)[: positions.shape[-1]]
+                mlp_out = self.mlp(block_input)
+                if self.use_hc_sequence_parallel:
+                    assert isinstance(self.mlp, upstream_model.Qwen4ExpSparseMoeBlock)
+                    reduce_output = self.mlp.experts.moe_config.skip_final_all_reduce
+                    # Only sum partial outputs. Reduced outputs already include all ranks.
+                    mlp_out = sp_reduce_scatter(mlp_out) if reduce_output else sp_shard(mlp_out)
+            if captured_aux is not None:
+                return hidden_states, mlp_out, injection, captured_aux
+            return hidden_states, mlp_out, injection
+
+    upstream_model.Qwen4ExpDecoderLayer = AscendQwen4ExpDecoderLayer
+
+
+def _reduce_hc_aux_hidden(model, hidden_states: torch.Tensor) -> torch.Tensor:
+    """Mean over the HC streams, matching main's aux tap reduction."""
+    return hidden_states.unflatten(-1, (model.config.hc_count, model.config.hidden_size)).mean(dim=-2)
+
+
 # TODO(qwen4_exp): Remove this wrapper and the upstream_model.VocabParallelEmbedding
 # binding once all supported vLLM versions pass the embed_tokens prefix in Qwen4Exp.
 def _build_token_embedding(*args, **kwargs) -> VocabParallelEmbedding:
@@ -162,6 +284,8 @@ def filter_skipped_qsa_scales(
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
     """Qwen4Exp backbone with Ascend graph and DFlash2 auxiliary outputs."""
 
+    _aux_hidden_state_source: str = "hc_mean"
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         parallel = vllm_config.parallel_config
         use_pcp = parallel.prefill_context_parallel_size > 1
@@ -186,6 +310,10 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         with share_target_topk_buffers(self._share_qsa_topk_buffers):
             super().__init__(vllm_config=vllm_config, prefix=prefix)
         self._head_parallel_group = head_parallel_group
+        if vllm_version_is("0.36.0"):
+            # v0.36.0 has no aux tap API; resolve the DFlash2/DSpark source so
+            # the local forward can capture the requested HC state.
+            self._aux_hidden_state_source = _resolve_aux_hidden_state_source(vllm_config.speculative_config)
         model_layers = self.layers[self.start_layer : self.end_layer]
         # The host metadata builder can prepare the first block-table column
         # once per step.  Opt every Qwen4Exp GDN layer into that shared vector
@@ -244,6 +372,13 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             return converted[key]
 
         return super()._apply(convert, recurse=recurse)
+
+    def mono_forward(self, *args, **kwargs):
+        if vllm_version_is("0.36.0") and self.aux_hidden_state_layers:
+            # The monokernel step skips the stock forward, which carries the
+            # v0.36.0 aux taps, so fall back to it whenever they are requested.
+            return None
+        return super().mono_forward(*args, **kwargs)
 
     def forward(
         self,
@@ -313,13 +448,18 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             hidden_states = intermediate_tensors["hidden_states"]
 
         full_num_tokens = positions.shape[-1]
+        use_hc_mix = self._aux_hidden_state_source == "hc_mix"
+        aux_hidden_states: list[torch.Tensor] = []
+        if not use_hc_mix and 0 in self.aux_hidden_state_layers:
+            # The pre-layer state is the layer-0 tap.
+            aux_hidden_states.append(_reduce_hc_aux_hidden(self, hidden_states))
         block_output = None
         injection = None
         last_layer = None
-        aux_hidden_states: list[torch.Tensor] = []
         for layer_idx, layer in islice(enumerate(self.layers), self.start_layer, self.end_layer):
             last_layer = layer
-            hidden_states, block_output, injection = layer(
+            capture_here = use_hc_mix and layer_idx in self.aux_hidden_state_layers
+            layer_out = layer(
                 hidden_states=hidden_states,
                 prev_block_output=block_output,
                 prev_injection=injection,
@@ -327,20 +467,17 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                 input_ids=input_ids,
                 query_start_loc=query_start_loc,
                 ngram_context=ngram_context,
+                return_aux_hidden_state=capture_here,
             )
-            if layer_idx + 1 in self.aux_hidden_state_layers:
-                # This DFlash2 checkpoint consumes the mean of the completed
-                # layer's HC streams. Reuse the materialized BF16 state in the
-                # backbone instead of combining the same pending output again.
-                combined = layer.mlp_hyper_connection.combine(hidden_states, block_output, injection)
-                aux_hidden_states.append(combined.view(-1, self.config.hc_count, self.config.hidden_size).mean(dim=-2))
-                hidden_states = combined
-                block_output = None
-                injection = None
+            if capture_here:
+                hidden_states, block_output, injection, aux_state = layer_out
+                aux_hidden_states.append(aux_state)
+            else:
+                hidden_states, block_output, injection = layer_out
             if deepstack_input_embeds is not None and layer_idx < len(deepstack_input_embeds):
                 deepstack_embed = deepstack_input_embeds[f"deepstack_input_embeds_{layer_idx}"]
                 if self.use_hc_sequence_parallel:
-                    deepstack_embed = upstream_model.sp_shard(deepstack_embed)
+                    deepstack_embed = sp_shard(deepstack_embed)
                 deepstack_embed = (
                     deepstack_embed.unsqueeze(-2)
                     .expand(
@@ -350,11 +487,18 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                     )
                     .flatten(-2)
                 )
-                if block_output is not None:
+                # Deepstack is added to the materialized multi-stream state and
+                # therefore terminates the delayed combine.
+                hidden_states = layer.mlp_hyper_connection.combine(hidden_states, block_output, injection)
+                block_output = None
+                injection = None
+                hidden_states = hidden_states + deepstack_embed
+            if not use_hc_mix and (layer_idx + 1) in self.aux_hidden_state_layers:
+                if block_output is not None and injection is not None:
                     hidden_states = layer.mlp_hyper_connection.combine(hidden_states, block_output, injection)
                     block_output = None
                     injection = None
-                hidden_states = hidden_states + deepstack_embed
+                aux_hidden_states.append(_reduce_hc_aux_hidden(self, hidden_states))
 
         if not get_pp_group().is_last_rank:
             if last_layer is not None and block_output is not None:
@@ -365,10 +509,14 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         assert final_mixer is not None
         # An aux tap can complete the final layer, leaving no pending HC output.
         # Then mix() consumes the completed state directly instead of combining None.
-        if block_output is None:
-            multi_hidden, sample_hidden_states, _ = final_mixer.mix(hidden_states)
-        else:
+        if block_output is not None and injection is not None:
             multi_hidden, sample_hidden_states, _ = final_mixer.combine_and_mix(hidden_states, block_output, injection)
+        else:
+            multi_hidden, sample_hidden_states, _ = final_mixer.mix(hidden_states)
+        if use_hc_mix and self.config.num_hidden_layers in self.aux_hidden_state_layers:
+            # The post-backbone layer has no decoder block: its tap is the
+            # sampled single-stream state.
+            aux_hidden_states.append(sample_hidden_states)
         if self.use_hc_sequence_parallel:
             # All sequence-parallel outputs are still token-sharded here. Pack
             # the sample head, the MTP buffer state and the DFlash2 aux taps so
@@ -381,7 +529,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             parts.extend(aux_hidden_states)
             split_sizes.extend([self.config.hidden_size] * len(aux_hidden_states))
             if len(parts) > 1:
-                packed = upstream_model.sp_all_gather(torch.cat(parts, dim=-1))[:full_num_tokens]
+                packed = sp_all_gather(torch.cat(parts, dim=-1))[:full_num_tokens]
                 gathered = packed.split(split_sizes, dim=-1)
                 sample_hidden_states = gathered[0]
                 offset = 1
@@ -390,7 +538,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                     offset = 2
                 aux_hidden_states = list(gathered[offset:])
             else:
-                sample_hidden_states = upstream_model.sp_all_gather(sample_hidden_states)[:full_num_tokens]
+                sample_hidden_states = sp_all_gather(sample_hidden_states)[:full_num_tokens]
             sample_hidden_states = sample_hidden_states.contiguous()
         if self._mtp_hidden_buffer is not None:
             num_tokens = multi_hidden.shape[0]
