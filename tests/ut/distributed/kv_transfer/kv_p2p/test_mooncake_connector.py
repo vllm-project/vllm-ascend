@@ -1333,18 +1333,40 @@ class TestCoreFunctionality(unittest.TestCase):
             [view.stride(0) * view.element_size() for view in remote_views]
         ]
         self.thread.block_size_scale = [[1, 1]]
-        req = dict(self.test_req, local_block_ids=[[1, 2, 4]], remote_block_ids=[[2, 3, 5]])
+        req = dict(self.test_req, local_block_ids=[[1, 2, 4]], remote_block_ids=[[2, 3, 4]])
         self.thread._transfer_kv_cache_all_groups(req)
 
         _, local_addrs, remote_addrs, lengths = self.engine.batch_transfer_sync_read.call_args.args
-        self.assertEqual(local_addrs, [local[kv, block].data_ptr() for kv in range(2) for block in (1, 2, 4)])
-        self.assertEqual(remote_addrs, [remote[kv, block].data_ptr() for kv in range(2) for block in (2, 3, 5)])
-        self.assertEqual(lengths, [16] * 6)
+        # K and V form a 32-byte page. Only the first two pages are adjacent on both peers.
+        self.assertEqual(local_addrs, [local[0, block].data_ptr() for block in (1, 4)])
+        self.assertEqual(remote_addrs, [remote[0, block].data_ptr() for block in (2, 4)])
+        self.assertEqual(lengths, [64, 32])
         # Replay the actual transfer descriptors against CPU memory.
         for local_addr, remote_addr, length in zip(local_addrs, remote_addrs, lengths):
             ctypes.memmove(local_addr, remote_addr, length)
-        torch.testing.assert_close(local[:, [1, 2, 4]], remote[:, [2, 3, 5]])
+        torch.testing.assert_close(local[:, [1, 2, 4]], remote[:, [2, 3, 4]])
         self.assertTrue(torch.all(local[:, [0, 3]] == -1))
+
+    def test_transfer_packed_kv_respects_page_strides_and_head_slices(self):
+        self.thread.kv_caches_base_addr["local_engine"][5555] = [[0x1000, 0x1010]]
+        self.thread.block_len_per_addr = [[16, 16]]
+        self.thread.block_stride_per_addr = [[32, 32]]
+        self.thread.block_size_scale = [[1, 1]]
+        for pulls, remote_v, stride, lengths in (
+            (1, 0x3010, 32, [64]),  # Two packed pages.
+            (1, 0x3100, 16, [16] * 4),  # Planar source.
+            (1, 0x3010, 48, [32, 32]),  # Merge within each page but skip the source padding.
+            (2, 0x3008, 16, [8] * 4),  # Only half the local heads.
+        ):
+            with self.subTest(pulls=pulls, remote_v=remote_v, stride=stride):
+                self.thread.kv_caches_base_addr["remote_engine"][6666] = [[0x3000, remote_v]]
+                self.thread.remote_block_stride_per_addr["remote_engine"][6666] = [[stride, stride]]
+                pull = GroupPull(group_id=0, remote_tp_offset=pulls - 1, num_group_pulls=pulls)
+                self.thread._transfer_kv_cache_all_groups(dict(self.test_req, group_pulls=[pull]))
+                _, local_addrs, remote_addrs, actual = self.engine.batch_transfer_sync_read.call_args.args
+                self.assertEqual(actual, lengths)
+                self.assertEqual(local_addrs[0], 0x1000 + 32 + (pulls - 1) * 8)
+                self.assertEqual(remote_addrs[0], 0x3000 + 3 * stride)
 
     @patch.object(KVCacheRecvingThread, "_get_remote_metadata")
     def test_transfer_replicated_indexer_when_regular_kv_shard_is_empty(self, mock_get_meta):
