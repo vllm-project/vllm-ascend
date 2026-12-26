@@ -18,6 +18,7 @@ import zmq
 from cachetools import LRUCache
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
+from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import make_zmq_path
@@ -48,6 +49,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeTransferMetadataGroups,
     ReqMeta,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKVConnectorStats
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transport import _MemFabricTransport
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     REMOTE_ENGINE_CACHE_MAX_SIZE,
@@ -150,6 +152,9 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             initargs=(self.device,),
         )
         self.can_report_invalid_block_ids = len(kv_cache_config.kv_cache_groups) == 1
+        # Records one sample per completed remote READ bucket; drained by the
+        # worker through ``get_kv_connector_stats``.
+        self.xfer_stats = MooncakeKVConnectorStats()
         self.encoder = msgspec.msgpack.Encoder()
         self.decoder: msgspec.msgpack.Decoder[MooncakeTransferMetadataGroups] = msgspec.msgpack.Decoder(
             MooncakeTransferMetadataGroups
@@ -1528,6 +1533,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         transfer_start_time = time.perf_counter()
         ret = batch_transfer_sync_read(self.engine, session_id, src_addrs, dst_addrs, lengths)
         if ret < 0:
+            self.xfer_stats.record_failed_transfer()
             if self.vllm_config.parallel_config.enable_fault_tolerance and metadata_snapshot is not None:
                 invalidate_cached_metadata(
                     self.remote_metadata,
@@ -1541,14 +1547,16 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             )
         for action in post_read_actions:
             action()
-        transfer_elapsed_ms = (time.perf_counter() - transfer_start_time) * 1000
+        transfer_elapsed_seconds = time.perf_counter() - transfer_start_time
+        transfer_bytes = int(lengths.sum())
+        self.xfer_stats.record_transfer(transfer_elapsed_seconds, transfer_bytes)
         logger.info(
             "KV cache transfer for requests %s took %.2f ms (%d ranges, %d bytes). "
             "local_ip %s local_device_id %s remote_session_id %s",
             request_ids,
-            transfer_elapsed_ms,
+            transfer_elapsed_seconds * 1000,
             int(lengths.size),
-            int(lengths.sum()),
+            transfer_bytes,
             self.local_metadata.local_ip,
             self.tp_rank,
             session_id,
@@ -1715,6 +1723,21 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
     def _create_recving_thread(self, ready_event: threading.Event) -> MooncakePullRecvingThread:
         thread_cls = self.receiving_thread_cls or MooncakePullRecvingThread
         return self._build_recving_thread(thread_cls, ready_event)
+
+    def get_kv_connector_stats(self) -> KVConnectorStats | None:
+        """Return the transfer samples collected by the pull thread.
+
+        The decoder-side READs run on the receiving thread, so its samples are
+        drained here instead of the worker-local statistics that nothing records
+        into for the pull path. Both sources are merged so a future push-side
+        sample stays visible if this worker is reused for it.
+        """
+        thread = self._recving_thread
+        if thread is not None:
+            thread_stats = thread.xfer_stats.clone_and_reset()
+            if not thread_stats.is_empty():
+                self.xfer_stats.aggregate(thread_stats)
+        return super().get_kv_connector_stats()
 
     def register_kv_caches(
         self,
