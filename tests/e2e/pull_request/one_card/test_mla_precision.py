@@ -1,5 +1,6 @@
 import math
 from functools import partial
+from importlib import import_module
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -19,6 +20,9 @@ from tests.e2e.pull_request.one_card.attention_utils import (
 )
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.utils import bootstrap_custom_op_env
 
 
 @pytest.fixture(autouse=True)
@@ -40,6 +44,60 @@ def default_vllm_config():
 
     with set_current_vllm_config(mock_config):
         yield mock_config
+
+
+def test_sparse_flash_mla_first_plan_after_level_change():
+    bootstrap_custom_op_env()
+    if get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3):
+        pytest.skip("Sparse Flash MLA schedule regression requires the A2/A3 custom operator")
+    import_module("vllm_ascend.vllm_ascend_C")
+    _check_first_sparse_flash_mla_plan()
+
+
+def _check_first_sparse_flash_mla_plan():
+    inputs = dict(
+        cu_seqlens_q=torch.tensor([0, 1], dtype=torch.int32, device="npu"),
+        seqused_ori_kv=torch.tensor([4096], dtype=torch.int32, device="npu"),
+        seqused_cmp_kv=torch.tensor([1024], dtype=torch.int32, device="npu"),
+        cmp_residual_kv=torch.tensor([0], dtype=torch.int32, device="npu"),
+        batch_size=1,
+        max_seqlen_q=1,
+        max_seqlen_ori_kv=4096,
+        max_seqlen_cmp_kv=1024,
+        cmp_topk=1024,
+        cmp_ratio=4,
+        ori_mask_mode=4,
+        cmp_mask_mode=3,
+        ori_win_left=127,
+        ori_win_right=0,
+        layout_q="TND",
+        layout_kv="PA_BBND",
+        has_ori_kv=True,
+        has_cmp_kv=True,
+    )
+    metadata = torch.ops._C_ascend.npu_sparse_flash_mla_metadata
+    original_level = torch.npu._get_deterministic_level()
+
+    def warmed_plan(level):
+        torch.npu.set_deterministic_level(level)
+        torch.ones(1, device="npu")
+        torch.npu.synchronize()
+        return metadata(16, 1, 512, **inputs)
+
+    try:
+        zero = warmed_plan(0)
+        torch.npu.synchronize()
+        torch.npu.set_deterministic_level(3)
+        first = metadata(16, 1, 512, **inputs)
+        torch.npu.synchronize()
+        warm = warmed_plan(3)
+        zero_flags, first_flags, warm_flags = [plan.cpu()[:27:9] for plan in (zero, first, warm)]
+        assert not torch.equal(zero_flags, warm_flags), "The input must distinguish level 0 and level 3 schedules"
+        torch.testing.assert_close(first_flags, warm_flags)
+    finally:
+        torch.npu.set_deterministic_level(original_level)
+        torch.ones(1, device="npu")
+        torch.npu.synchronize()
 
 
 BATCH_SPECS = {
