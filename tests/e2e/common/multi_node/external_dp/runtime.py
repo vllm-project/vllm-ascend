@@ -45,7 +45,8 @@ logger = logging.getLogger(__name__)
 SERVER_READY_TIMEOUT_SECONDS = 3600
 KV_POOL_READY_TIMEOUT_SECONDS = 300
 # Opt-in startup diagnostics: merged tails of the per-rank log files.
-RANK_LOG_TAIL_LINES = int(os.environ.get("KV_POOL_PD_RANK_LOG_TAIL_LINES", "8"))
+# Keep enough lines to show the encoder profiling trace checkpoints.
+RANK_LOG_TAIL_LINES = int(os.environ.get("KV_POOL_PD_RANK_LOG_TAIL_LINES", "24"))
 RANK_LOG_ERROR_TAIL_LINES = int(os.environ.get("KV_POOL_PD_RANK_LOG_ERROR_TAIL_LINES", "200"))
 PROGRESS_LOG_INTERVAL_SECONDS = int(os.environ.get("KV_POOL_PD_PROGRESS_LOG_INTERVAL_S", "30"))
 MOONCAKE_EVICTION_HIGH_WATERMARK_RATIO = 0.9
