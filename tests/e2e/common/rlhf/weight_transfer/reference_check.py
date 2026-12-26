@@ -7,7 +7,7 @@ import base64
 import hashlib
 import json
 from collections.abc import Callable
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, ExitStack
 from copy import copy
 from io import BytesIO
 from pathlib import Path
@@ -21,6 +21,7 @@ from tests.e2e.common.rlhf.common import post_control, rlhf_server, wait_for_fre
 from tests.e2e.common.rlhf.weight_transfer.case import WeightUpdateModelCase
 from tests.e2e.common.rlhf.weight_transfer.weight_source import (
     SyntheticWeightSource,
+    dummy_startup_config,
     fixed_startup_checkpoint,
 )
 
@@ -31,6 +32,12 @@ GenerationSignature: TypeAlias = list[tuple[str, tuple[float, ...]]]
 TargetTransferContext: TypeAlias = Callable[
     ["RemoteOpenAIServer", tuple[int, ...]], AbstractContextManager[Callable[[], None]]
 ]
+
+WORKER_EXTENSION_ARGS = (
+    "--worker-extension-cls",
+    "tests.e2e.common.rlhf.weight_transfer.reference_check.WeightUpdateTestWorkerExtension",
+)
+
 
 FULL_DECODE_ONLY_CONFIG = '{"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1]}'
 
@@ -89,6 +96,10 @@ def live_update_serve_args(
 ) -> list[str]:
     """A lane that starts from dummy weights and receives W over ``backend``."""
     return [
+        "--tokenizer",
+        case.model,
+        "--served-model-name",
+        case.model,
         "--load-format",
         "dummy",
         "--weight-transfer-config",
@@ -129,9 +140,11 @@ def reference_serve_args(
     ]
 
 
-# Reuse a startup reference only for the same case, seed, memory, TP, logical device
+# Reuse a startup reference only for the same case, quantization, seed, memory, TP, logical device
 # and effective child-server environment. Transport and packing do not affect it.
-_REFERENCE_SIGNATURES: dict[tuple[str, int, float, int, int, tuple[tuple[str, str], ...]], GenerationSignature] = {}
+_REFERENCE_SIGNATURES: dict[
+    tuple[str, tuple[str, ...], int, float, int, int, tuple[tuple[str, str], ...]], GenerationSignature
+] = {}
 
 
 def reference_signature(
@@ -155,6 +168,7 @@ def reference_signature(
     """
     cache_key = (
         case.id,
+        case.quantized_modules,
         source.seed,
         gpu_memory_utilization,
         tensor_parallel_size,
@@ -266,19 +280,21 @@ def run_target_weight_transfer(
     *,
     backend: str,
     packed: bool,
-    reload_mode: str | None,
+    reload_mode: str,
     update_sequence: tuple[int, ...],
     tensor_parallel_size: int,
     device_index: int,
     gpu_memory_utilization: float,
     env_dict: dict[str, str],
     transfer_context: TargetTransferContext,
+    check_graph_reuse: bool = False,
+    snapshot_method: str | None = None,
 ) -> None:
     """Use seed offsets to select each update and its independent cold-load reference."""
     if not update_sequence:
         raise ValueError("A target transaction requires at least one update")
     seeds = tuple(source.seed + offset for offset in update_sequence)
-    lane = f"{case.id}: {backend} packed={packed} reload={reload_mode or 'default'}"
+    lane = f"{case.id}: {backend} packed={packed} reload={reload_mode}"
 
     # Load B before A as in the original two-payload lanes. A/B/A reuses the first A reference.
     references: dict[int, GenerationSignature] = {}
@@ -301,27 +317,38 @@ def run_target_weight_transfer(
     for rank in range(tensor_parallel_size):
         wait_for_free_device_memory(device_index + rank, gpu_memory_utilization)
     port = get_open_port()
-    with rlhf_server(
-        case.model,
-        vllm_serve_args=live_update_serve_args(
-            case,
-            backend=backend,
-            port=port,
-            gpu_memory_utilization=gpu_memory_utilization,
-            tensor_parallel_size=tensor_parallel_size,
-        ),
-        server_host="127.0.0.1",
-        server_port=port,
-        env_dict=env_dict,
-    ) as server:
+    with (
+        dummy_startup_config(source) as config_dir,
+        rlhf_server(
+            config_dir or case.model,
+            vllm_serve_args=live_update_serve_args(
+                case,
+                backend=backend,
+                port=port,
+                gpu_memory_utilization=gpu_memory_utilization,
+                tensor_parallel_size=tensor_parallel_size,
+            ),
+            server_host="127.0.0.1",
+            server_port=port,
+            env_dict=env_dict,
+        ) as server,
+    ):
         client = server.get_client()
 
         def observe() -> GenerationSignature:
             return generation_signature(client, case.model, prompts=case.prompts, image_prompt=case.image_prompt)
 
-        dummy = observe()
-        assert dummy != references[seeds[0]], f"{lane}: dummy matches cold seed {seeds[0]}"
-        with transfer_context(server, seeds) as send_update:
+        # Quantized scales are uninitialized until the first transfer.
+        if config_dir is None:
+            dummy = observe()
+            assert dummy != references[seeds[0]], f"{lane}: dummy matches cold seed {seeds[0]}"
+        with transfer_context(server, seeds) as send_update, ExitStack() as cleanup:
+            if check_graph_reuse:
+                previous = _worker_results(server, "start_graph_execution_capture", tensor_parallel_size)
+                cleanup.callback(_worker_results, server, "finish_graph_execution_capture", tensor_parallel_size)
+            if snapshot_method is not None:
+                initial_snapshot = _worker_results(server, snapshot_method, tensor_parallel_size)
+
             for update_round, seed in enumerate(seeds, start=1):
                 source.seed = seed
                 context = f"{lane} round={update_round} seed={seed}"
@@ -330,6 +357,35 @@ def run_target_weight_transfer(
                 send_update()
                 actual = observe()
                 assert actual == references[seed], f"{context}: live inference differs from cold loading"
+                if check_graph_reuse:
+                    current = _worker_results(server, "snapshot_graph_execution", tensor_parallel_size)
+                    assert_graph_execution_reused(
+                        previous, current, tensor_parallel_size=tensor_parallel_size, roles=("target",)
+                    )
+                    previous = current
+                if snapshot_method is not None:
+                    assert _worker_results(server, snapshot_method, tensor_parallel_size) == initial_snapshot, (
+                        f"{case.id}: {snapshot_method} changed at round {update_round}"
+                    )
+
+
+def _worker_results(server, method: str, tensor_parallel_size: int) -> list[Any]:
+    results = post_control(server, "collective_rpc", json={"method": method}).json()["results"]
+    assert len(results) == tensor_parallel_size, f"{method}: expected {tensor_parallel_size} worker results"
+    return results
+
+
+def assert_graph_execution_reused(
+    before, after, *, tensor_parallel_size: int = 1, roles: tuple[str, ...] = ("target", "draft")
+) -> None:
+    assert len(before) == len(after) == tensor_parallel_size, "Missing worker graph execution records"
+    for rank, (previous, current) in enumerate(zip(before, after)):
+        assert current["graphs"] == previous["graphs"], f"Worker {rank}: captured graphs or managers changed"
+        assert current["captures"] == previous["captures"], f"Worker {rank}: unexpected graph recapture"
+        for role in roles:
+            previous_replays = sum(n for name, n in previous["replays"].items() if name.startswith(f"{role}."))
+            current_replays = sum(n for name, n in current["replays"].items() if name.startswith(f"{role}."))
+            assert current_replays > previous_replays, f"Worker {rank}: {role} executed no full graph replay"
 
 
 class WeightUpdateTestWorkerExtension:
@@ -347,7 +403,10 @@ class WeightUpdateTestWorkerExtension:
     def _weight_update_graph_managers(self):
         managers = {}
         seen = set()
-        for role, owner in (("target", self.model_runner), ("draft", self.model_runner.speculator)):
+        speculator = getattr(self.model_runner, "speculator", None)
+        for role, owner in (("target", self.model_runner), ("draft", speculator)):
+            if owner is None:
+                continue
             for name, manager in vars(owner).items():
                 if name.endswith("cudagraph_manager") and manager is not None and id(manager) not in seen:
                     managers[f"{role}.{name}"] = manager
@@ -396,6 +455,13 @@ class WeightUpdateTestWorkerExtension:
         for manager, run, capture in self._graph_methods:
             manager.run_fullgraph, manager.capture = run, capture
         self._graph_methods.clear()
+
+    def snapshot_mxfp8_projection(self):
+        """Watch one live MXFP8 linear without copying or hashing the model."""
+        for name, layer in self.get_model().named_modules():
+            if hasattr(layer, "_mxfp8_weight_buf"):
+                return {"name": name, "weight": layer.weight.data_ptr(), "scale": layer.weight_scale.data_ptr()}
+        raise AssertionError("No MXFP8 target projection found")
 
     def start_draft_output_capture(self):
         speculator = self.model_runner.speculator
@@ -535,8 +601,7 @@ def draft_serve_args(
                 "draft_sample_method": speculative_case.draft_sample_method,
             }
         ),
-        "--worker-extension-cls",
-        "tests.e2e.common.rlhf.weight_transfer.reference_check.WeightUpdateTestWorkerExtension",
+        *WORKER_EXTENSION_ARGS,
         "--compilation-config",
         '{"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4, 8]}',
     ]

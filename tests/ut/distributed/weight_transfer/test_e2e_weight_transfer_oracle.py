@@ -77,8 +77,8 @@ def test_reference_and_lane_differ_only_in_the_load_path(backend: str, tp: int, 
 
     assert lane.pop("--load-format") == "dummy"
     assert json.loads(str(lane.pop("--weight-transfer-config"))) == {"backend": backend}
-    assert reference.pop("--tokenizer") == QWEN35_CASE.model
-    assert reference.pop("--served-model-name") == QWEN35_CASE.model
+    assert lane.pop("--tokenizer") == reference.pop("--tokenizer") == QWEN35_CASE.model
+    assert lane.pop("--served-model-name") == reference.pop("--served-model-name") == QWEN35_CASE.model
     assert "--load-format" not in reference
     assert lane == reference
 

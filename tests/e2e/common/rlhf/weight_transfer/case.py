@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from functools import partial
 from itertools import product
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from vllm import envs
 
@@ -75,6 +75,10 @@ class WeightUpdateModelCase:
 
     # Enumerate checkpoint shapes without importing training kernels.
     checkpoint_shape_builder: Callable[[Any], Iterable[tuple[str, tuple[int, ...]]]] | None = None
+
+    # Module globs in the expanded checkpoint namespace, without the .weight suffix.
+    # Model owners select the projections offline. Unlisted modules keep their original dtype.
+    quantized_modules: tuple[str, ...] = ()
 
     def server_args(self) -> list[str]:
         # Run the worker out-of-process. With a single-process executor the
@@ -219,6 +223,39 @@ QWEN38_CASE = WeightUpdateModelCase(
         str(4 * 2**30),
     ),
 )
+
+
+def _mxfp8_weight_source(case: WeightUpdateModelCase, device: torch.device) -> SyntheticWeightSource:
+    from tests.e2e.common.rlhf.weight_transfer.weight_source import MXFPWeightSource
+
+    return MXFPWeightSource(case, device)
+
+
+QWEN35_W8A8_MXFP_CASE = replace(
+    QWEN35_CASE,
+    id="qwen35-quant-mxfp8",
+    weight_source_factory=_mxfp8_weight_source,
+    extra_server_args=("--quantization", "ascend"),
+    # Select all shards of each fused projection using checkpoint names.
+    quantized_modules=(
+        "model.language_model.layers.*.linear_attn.in_proj_qkv",
+        "model.language_model.layers.*.linear_attn.in_proj_z",
+        "model.language_model.layers.*.linear_attn.in_proj_b",
+        "model.language_model.layers.*.linear_attn.in_proj_a",
+        "model.language_model.layers.*.linear_attn.out_proj",
+        "model.language_model.layers.*.self_attn.q_proj",
+        "model.language_model.layers.*.self_attn.k_proj",
+        "model.language_model.layers.*.self_attn.v_proj",
+        "model.language_model.layers.*.self_attn.o_proj",
+        "model.language_model.layers.*.mlp.shared_expert.gate_proj",
+        "model.language_model.layers.*.mlp.shared_expert.up_proj",
+        "model.language_model.layers.*.mlp.shared_expert.down_proj",
+        "model.language_model.layers.*.mlp.experts.*.gate_proj",
+        "model.language_model.layers.*.mlp.experts.*.up_proj",
+        "model.language_model.layers.*.mlp.experts.*.down_proj",
+    ),
+)
+
 
 DEEPSEEK_V4_CASE = WeightUpdateModelCase(
     id="deepseek-v4-flash-bf16",
@@ -669,7 +706,7 @@ def pytest_model_cases(
     backend: str,
     model_cases: tuple[WeightUpdateModelCase, ...],
     packed_modes: tuple[bool, ...],
-    reload_modes: tuple[str | None, ...],
+    reload_modes: tuple[Literal["auto", "layerwise", "direct"], ...],
     update_sequence: tuple[int, ...],
 ) -> list[Any]:
     """Expand one target group, keeping all update rounds within each test.
@@ -680,8 +717,6 @@ def pytest_model_cases(
 
     if backend not in ("npu_ipc", "hccl"):
         raise ValueError(f"Unsupported weight transfer backend: {backend}")
-    if backend == "hccl" and None in reload_modes:
-        raise ValueError("HCCL requires an explicit reload mode")
 
     parameters = []
     for packed, case, mode in product(packed_modes, model_cases, reload_modes):
@@ -689,9 +724,7 @@ def pytest_model_cases(
         reason = case.skip_reason or (PACKED_LANE_SKIP_REASON if packed else None)
         if reason:
             marks.append(pytest.mark.skip(reason=f"{case.id}: {reason}"))
-        case_id = f"{'packed' if packed else 'unpacked'}-{case.id}"
-        if mode is not None:
-            case_id += f"-{mode}"
+        case_id = f"{'packed' if packed else 'unpacked'}-{case.id}-{mode}"
         parameters.append(pytest.param(case, packed, mode, update_sequence, id=case_id, marks=marks))
     return parameters
 
