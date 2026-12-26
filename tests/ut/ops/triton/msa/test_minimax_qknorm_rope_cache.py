@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
+from unittest.mock import patch
+
 import pytest
 import torch
 
+from vllm_ascend.ops.triton.msa import minimax_qknorm_rope_cache as op
 from vllm_ascend.ops.triton.msa.minimax_qknorm_rope_cache import minimax_qknorm_rope_cache
+from vllm_ascend.ops.triton.msa.msa_m3_compact_a8c4_cache import compact_a8c4_cache_views
 
 
 @pytest.mark.parametrize("query_fp8", [False, True])
@@ -67,3 +71,51 @@ def test_fp8_query_rejects_bf16_main_cache():
             1e-6,
             query_fp8=True,
         )
+
+
+@pytest.mark.parametrize("heads,prefill", [(2, True), (4, False)])
+@pytest.mark.parametrize("head_major", [False, True])
+def test_tiled_mxfp4_uses_compact_page_order(heads, prefill, head_major):
+    # The allocator shape is identical for both layouts. Only the views distinguish them.
+    key, value = torch.empty(2, 2, 128, heads, 80, dtype=torch.float8_e4m3fn)
+    (pk, sk), (pv, sv) = compact_a8c4_cache_views((key, value))
+    order = (heads, 128) if head_major else (128, heads)
+    planes = tuple(t.view(2, *order, t.shape[-1]) for t in (pk, pv, sk, sv))
+    q_heads = 16 * heads
+    packed = torch.empty(3, (q_heads + 3 * heads + 1) * 128, dtype=torch.bfloat16)
+    weights = [packed.new_zeros(128) for _ in range(4)]
+    positions = torch.arange(3)
+    slots = torch.tensor([127, 128])
+    index = torch.empty(2, 128, 64, dtype=torch.uint8)
+    scales = (index.new_empty(3, heads, 4), index.new_empty(2, 128, 2, 2))
+    with (
+        patch.object(op, "init_device_properties_triton"),
+        patch.object(op, "get_vectorcore_num", return_value=56),
+        patch.object(op, "_minimax_qknorm_rope_cache_tiled_kernel") as tiled,
+    ):
+        q, iq = minimax_qknorm_rope_cache(
+            packed,
+            packed.new_empty(3, 64),
+            positions,
+            *weights,
+            key,
+            value,
+            index,
+            slots,
+            slots,
+            2,
+            q_heads,
+            heads,
+            heads,
+            1e-6,
+            query_fp8=not prefill,
+            has_prefill=prefill,
+            compact_a8c4=True,
+            a8c4_cache=planes,
+            mxfp4_scales=scales,
+        )
+    assert q.shape == (3, q_heads * 128) and q.dtype == (torch.bfloat16 if prefill else torch.float8_e4m3fn)
+    assert iq.shape == (3, heads * 64) and iq.dtype == torch.uint8
+    launch = tiled.__getitem__.return_value
+    launch.assert_called_once()
+    assert launch.call_args.args[-1] is head_major  # HEAD_MAJOR controls both code and scale offsets.
