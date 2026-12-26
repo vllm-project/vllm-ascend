@@ -1,0 +1,9 @@
+pr: 23790
+entries:
+  - category: performance
+    text: >-
+      GDN models whose linear attention head dim is not 128 (for example
+      Dk=Dv=32) no longer build the prefill chunk-index metadata that only the
+      D=128 AscendC prefill path consumes, saving about 2.2 ms per prefill
+      step (measured on Ascend 910B4, 9-layer Dk=Dv=32 GDN model) of index
+      construction and device-to-host syncs; D=128 models are unaffected.
