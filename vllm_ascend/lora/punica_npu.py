@@ -8,6 +8,7 @@ from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
 
 from vllm_ascend.ascend_forward_context import get_mrv2_in_profile_run
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.lora import use_batch_invariant_lora
 from vllm_ascend.lora.lora_ops import _LORA_WRAPPER_IDS, _LORA_WRAPPERS, _lora_is_capturing, lora_linear
 from vllm_ascend.lora.utils import refresh_all_lora_classes
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
@@ -230,6 +231,8 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         if not self.is_prefill:
             return False
         if self._use_triton_lora:
+            if use_batch_invariant_lora():
+                return False
             # Standalone TP projections and embeddings may be traced before
             # capture. A fixed segment count can miss new segments on replay.
             return not (torch.compiler.is_compiling() or _lora_is_capturing())

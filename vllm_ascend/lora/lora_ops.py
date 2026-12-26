@@ -23,6 +23,7 @@ from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import direct_register_custom_op, eager_bypass_custom_op
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.lora import use_batch_invariant_lora
 
 try:
     import triton  # type: ignore[import-untyped]
@@ -514,6 +515,7 @@ def _lora_linear_impl(
         use_kernel = not (
             HAS_TRITON
             and wrapper._single_lora_slot
+            and not use_batch_invariant_lora()
             and packed
             and kernel_shape_supported
             and x.dtype == lora_a_stacked[0].dtype == lora_b_stacked[0].dtype == y.dtype

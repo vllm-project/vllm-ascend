@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from vllm import envs
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -242,3 +243,28 @@ def test_logits_warmup_covers_small_decode(rank, rows):
             triton_ops.bgmv_shrink(x[:rows], a, z[:rows], ids)
             triton_ops.bgmv_expand(z[:rows], b, logits[:rows], ids)
     torch.testing.assert_close(logits[:rows], torch.full_like(logits[:rows], x.size(1) * rank + 5), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("rank", [8, 16, 32, 64])
+@patch.object(envs, "VLLM_BATCH_INVARIANT", True)
+def test_lora_expand_batch_invariance(rank):
+    if get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5):
+        pytest.skip("Only A3 and A5 select the Triton backend")
+    # Isolate the B projection. An FP32 output exposes reduction differences
+    # that a final BF16 cast can hide.
+    gen = torch.Generator().manual_seed(24520)
+    z = torch.randn(1, rank, generator=gen).npu()
+    b = torch.randn(2, 257, rank, generator=gen).bfloat16().npu()
+    ids = torch.zeros(64, device="npu", dtype=torch.long)
+    single = torch.zeros(1, 259, device="npu")
+    expand = triton_ops.lora_expand.try_lora_expand
+    assert expand(z, b, single, ids[:1], 1, 257, False)
+    assert single.cpu().abs().max() > 0
+
+    # Rank 8 switches to segmented dot above 256 rows. Higher ranks can
+    # switch to dot at 64 rows even in a pure decode batch.
+    for rows, lengths in ((257, torch.full_like(ids[:1], 257)), (64, None)):
+        out = torch.zeros(rows, 259, device="npu")
+        slots = ids[:1] if lengths is not None else ids
+        assert expand(z.repeat(rows, 1), b, out, slots, 1, 257, False, lengths, rows)
+        torch.testing.assert_close(out.cpu(), single.cpu().expand(rows, -1), rtol=0, atol=0)

@@ -26,11 +26,24 @@ The Python entry point is [try_lora_shrink](../lora_shrink.py). It returns wheth
 
 - All tensors reside on one NPU. Output must not alias any input. H exceeds R. Supported R values are 1, 2, 4, 8, 16, 32 and 64, including TP-local ranks. Empty input is a no-op.
 - The caller supplies slots below S, with negative IDs for disabled rows. Nonnegative active lengths sum to T. Shapes and addresses stay fixed during replay. IDs and lengths may change in place. The dot kernel loops over additional tiles when a segment grows beyond the hint.
-- Punica uses SGMV for Eager prefill. At capture it uses the per-token BGMV route so that merging many short segments into a single long segment cannot serialize the work. Padding and retired rows have slot -1. Direct SGMV replay requires fixed metadata capacity. During direct graph capture, or when the caller omits starts, each multi-segment projection computes one exclusive prefix sum on device. Replay can update lengths without refreshing starts. Each tile loads its segment start, clips work at T and skips stale segments.
+- Punica normally uses SGMV for Eager prefill. At capture it uses the per-token BGMV route so that merging many short segments into a single long segment cannot serialize the work. Padding and retired rows have slot -1. Direct SGMV replay requires fixed metadata capacity. During direct graph capture, or when the caller omits starts, each multi-segment projection computes one exclusive prefix sum on device. Replay can update lengths without refreshing starts. Each tile loads its segment start, clips work at T and skips stale segments.
 - Launch dimensions are capped at 65535 programs. Vector BGMV uses a grid-stride loop. Unsupported layouts or grid sizes return false before launch and use the bounded Torch fallback. No host read of device routing data is required.
 - Hidden size, rank and tile dimensions determine the reduction layout. The BGMV dot kernel also specializes the slot count to unroll the per-slot loop. Tensor types select the load and store instructions. Changing adapter IDs in place requires no new specialization.
 
 ## Eager dispatch
+
+With `VLLM_BATCH_INVARIANT=1`, A3/A5 Punica uses per-token slot IDs for
+both prefill and decode. Direct segmented calls derive the row IDs from
+the device metadata. The reduction depends on the local weight shape.
+For ranks 1, 2 and 4, a vector kernel reduces one output at a time with
+a tile set by the hidden size. For ranks 8, 16, 32 and 64, each program
+reduces eight rank rows with a fixed hidden-dimension tile of 1024.
+Neither schedule switches to a dot product as the batch grows.
+
+For example, a fully sharded column-parallel layer with rank 8 and TP4
+uses the rank-2 vector reduction on each device. AllGather assembles
+the FP32 results before [Expand](lora_expand.md#small-eager-batches).
+Warmup covers per-token projections beyond the maximum sequence count.
 
 During the model runner's startup profile, A3/A5 exercise representative
 decode and prefill tile sizes once per observed linear layout. Inactive
@@ -49,7 +62,8 @@ options. A launcher cache miss can reuse an existing Triton binary.
 
 For logits, `warmup_logits` probes 1, 4, 16, 32, 33, 64, 129 and 256 rows
 below the profiled batch size. The profile itself covers the actual batch.
-At rank 8, one and two rows use the same vector kernel with 8 and 16 jobs.
+With batch invariance disabled, one and two rank-8 rows use the same
+vector kernel with 8 and 16 jobs.
 Four rows switch to the row-block kernel. Segmented kernels exclude row and
 tile counts from specialization. New dtypes, alignments, shapes or tile
 choices outside the profiled window can still trigger compilation.
@@ -65,10 +79,13 @@ Run the single-card replay tests on A3 or A5. The reference selects each
 adapter independently and computes the scaled FP32 matrix product. Every
 element must pass `atol=1e-5` and `rtol=1e-5`, with exact preservation of
 disabled rows. The matrix includes TP-local ranks 1, 2 and 4 and changes
-the segment boundaries after capture. The [operator accuracy criteria](../../../../docs/source/developer_guide/contribution/operator_quality_bar.md#reference-accuracy-criteria)
+the segment boundaries after capture. A separate batch-invariance test
+requires exact FP32 agreement across single-row, 32-row decode and
+segmented calls at every supported rank. The [operator accuracy criteria](../../../../docs/source/developer_guide/contribution/operator_quality_bar.md#reference-accuracy-criteria)
 also bound the maximum FP32 absolute error at 0.01.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_lora_shrink.py
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_lora_linear.py::test_lora_linear_batch_invariance
 pytest -q tests/ut/lora/test_punica_npu.py
 ```

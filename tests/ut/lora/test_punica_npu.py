@@ -20,6 +20,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from vllm import envs
 from vllm.lora.ops import torch_ops
 
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -205,26 +206,82 @@ def test_single_slot_linear_mixed_input_or_padding(input_dtype, padding):
         torch.testing.assert_close(y, expected, atol=0, rtol=0)
 
 
-def test_linear_warmup_skips_repeated_layer_shapes():
+@pytest.mark.parametrize("bi,rank", [(False, 8), (False, 16), (True, 1), (True, 8), (True, 16), (True, 128)])
+@pytest.mark.parametrize("path", ["linear", "single_slot", "buffer"])
+def test_batch_invariant_linear_prefill_dispatch(bi, rank, path):
+    slots = 1 if path == "single_slot" else 2
+    config = SimpleNamespace(max_lora_rank=rank, max_loras=slots, fully_sharded_loras=False, lora_dtype=torch.float16)
+    x = torch.ones(5, 32, dtype=torch.float16)
+    a = x.new_ones(slots, 1, rank, 32)
+    b = x.new_ones(slots, 1, 16, rank)
+    y = x.new_ones(5, 16)
+    buffer = (torch.empty(5, rank),) if path == "buffer" else None
+    with (
+        patch.object(envs, "VLLM_BATCH_INVARIANT", bi),
+        patch("vllm_ascend.lora.punica_npu.get_ascend_device_type", return_value=AscendDeviceType.A3),
+        patch("vllm_ascend.lora.punica_npu.refresh_all_lora_classes"),
+        patch("vllm_ascend.lora.punica_npu._lora_is_capturing", return_value=False),
+        patch("vllm.lora.punica_wrapper.utils.async_tensor_h2d", side_effect=torch.tensor),
+        patch.object(lora_ops, "HAS_TRITON", True),
+        patch.object(lora_ops, "_try_lora_linear_triton", return_value=False),
+        patch.object(triton_ops, "HAS_TRITON", True),
+        patch.object(triton_ops, "lora_expand", create=True) as expand,
+        patch.object(triton_ops, "_torch_project", wraps=triton_ops._torch_project) as project,
+    ):
+        # Decline the single-segment shortcut so the CPU reference sees both projections.
+        expand.try_sgmv_linear.return_value = False
+        wrapper = PunicaWrapperNPU(5, 3, torch.device("cpu"), lora_config=config)
+        mapping = SimpleNamespace(is_prefill=True, index_mapping=[1, 1, 0, 1, 1], prompt_mapping=[1, 0, 1])
+        wrapper.update_metadata(mapping, list(range(1, slots + 1)), slots + 1, 10)
+        wrapper.add_lora_linear(y, x, (a,), (b,), 1.0, (16,), buffer=buffer)
+
+    expected = torch.full_like(y, 1 + 32 * rank)
+    expected[2] = 1
+    torch.testing.assert_close(y, expected, atol=0, rtol=0)
+    assert expand.try_sgmv_linear.called == (path == "linear" and rank == 8 and not bi)
+    if path == "single_slot" and not bi:
+        project.assert_not_called()  # Packed matmul.
+    else:
+        assert project.call_count == 2
+        for call in project.call_args_list:
+            ids, lengths = call.args[3:5]
+            assert ids.tolist() == ([0, 0, -1, 0, 0] if bi else [0, -1, 0])
+            assert (lengths is None) == bi
+
+
+@pytest.mark.parametrize("bi,rank", [(False, 8), (False, 16), (True, 8), (True, 16)])
+def test_linear_warmup_skips_repeated_layer_shapes(bi, rank):
     seen: set[tuple] = set()
     x = torch.empty(16, 128, dtype=torch.bfloat16)
     y = x.new_empty(16, 256)
     expand, shrink = Mock(), Mock()
-    expand.try_bgmv_linear.return_value = True
+    expand.try_bgmv_linear.return_value = rank == 8
 
     def warm_layer():
-        a = x.new_empty(2, 1, 8, 128)
-        b = x.new_empty(2, 1, 256, 8)
-        triton_ops.warmup_linear(seen, x, y, (a,), (b,), (256,), 1.0, True, 16)
+        a = x.new_empty(2, 1, rank, 128)
+        b = x.new_empty(2, 1, 256, rank)
+        triton_ops.warmup_linear(seen, x, y, (a,), (b,), (256,), 1.0, True, 4)
 
     with (
+        patch.object(envs, "VLLM_BATCH_INVARIANT", bi),
         patch.object(triton_ops, "lora_expand", expand, create=True),
         patch.object(triton_ops, "lora_shrink", shrink, create=True),
     ):
         warm_layer()
         launches = (expand.try_bgmv_linear, shrink.try_lora_shrink, expand.try_lora_expand)
         counts = [op.call_count for op in launches]
-        assert all(counts)
+        assert counts[1] and counts[2]
+        if bi:
+            expand.try_bgmv_linear.assert_not_called()
+            for op in launches[1:]:
+                # Prefill can exceed max_seqs. Every warmed row must be inactive.
+                assert any(call.args[0].size(0) > 4 for call in op.call_args_list)
+                for call in op.call_args_list:
+                    assert call.args[3].tolist() == [-1] * call.args[0].size(0)
+        else:
+            assert any(call.args[3].numel() < call.args[0].size(0) for call in shrink.try_lora_shrink.call_args_list)
+            if rank == 8:
+                expand.try_bgmv_linear.assert_called_once()
         warm_layer()
         assert [op.call_count for op in launches] == counts
 
