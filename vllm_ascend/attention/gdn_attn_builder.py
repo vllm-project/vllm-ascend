@@ -495,6 +495,18 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             device="cpu",
             pin_memory=device.type != "cpu",
         )
+        self.spec_query_start_loc_cpu: torch.Tensor = torch.zeros(
+            (sequence_index_capacity + 1,),
+            dtype=torch.int32,
+            device="cpu",
+            pin_memory=device.type != "cpu",
+        )
+        self.non_spec_query_start_loc_cpu: torch.Tensor = torch.zeros(
+            (sequence_index_capacity + 1,),
+            dtype=torch.int32,
+            device="cpu",
+            pin_memory=device.type != "cpu",
+        )
         self.spec_sequence_indices: torch.Tensor = torch.empty(
             (sequence_index_capacity,),
             dtype=torch.int64,
@@ -607,6 +619,31 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         non_spec_indices.copy_(non_spec_indices_cpu, non_blocking=True)
 
         return spec_indices, non_spec_indices
+
+    def _stage_mixed_query_start_locs(
+        self,
+        query_start_loc_cpu: torch.Tensor,
+        spec_sequence_masks_cpu: torch.Tensor,
+        num_spec_decodes: int,
+        non_spec_query_start_loc_cpu: torch.Tensor,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        query_lens_cpu = query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]
+        spec_loc_cpu = self.spec_query_start_loc_cpu[: num_spec_decodes + 1]
+        torch.cumsum(
+            query_lens_cpu[spec_sequence_masks_cpu],
+            dim=0,
+            dtype=torch.int32,
+            out=spec_loc_cpu[1:],
+        )
+        non_spec_loc_cpu = self.non_spec_query_start_loc_cpu[: non_spec_query_start_loc_cpu.numel()]
+        non_spec_loc_cpu.copy_(non_spec_query_start_loc_cpu)
+        staged: list[torch.Tensor] = []
+        for buf in (spec_loc_cpu, non_spec_loc_cpu):
+            dst = torch.empty(buf.numel(), dtype=torch.int32, device=device)
+            dst.copy_(buf, non_blocking=True)
+            staged.append(dst)
+        return staged[0], staged[1]
 
     def _reset_spec_decode_graph_inputs(self, graph_batch_size: int) -> None:
         """Make a captured speculative branch a no-op for this replay."""
@@ -1056,6 +1093,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 num_decode_draft_tokens_cpu = num_decode_draft_tokens_cpu[:num_actual_reqs]
         m = _treat_single_token_prefills_with_state_as_decodes(m)
 
+        adaptive = False
         spec_sequence_masks_cpu: torch.Tensor | None = None
         spec_sequence_indices: torch.Tensor | None = None
         non_spec_sequence_indices: torch.Tensor | None = None
@@ -1198,37 +1236,47 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     non_spec_sequence_indices,
                 )
                 non_spec_conv1d_cache_indices = non_spec_state_indices_tensor
-                spec_query_lens = torch.index_select(
-                    query_lens,
-                    0,
-                    spec_sequence_indices,
-                )
-                non_spec_query_lens = torch.index_select(
-                    query_lens,
-                    0,
-                    non_spec_sequence_indices,
-                )
+                if not adaptive and query_start_loc_cpu.size(0) <= self.spec_query_start_loc_cpu.size(0):
+                    assert non_spec_query_start_loc_cpu is not None
+                    spec_query_start_loc, non_spec_query_start_loc = self._stage_mixed_query_start_locs(
+                        query_start_loc_cpu,
+                        spec_sequence_masks_cpu,
+                        num_spec_decodes,
+                        non_spec_query_start_loc_cpu,
+                        query_start_loc.device,
+                    )
+                else:
+                    spec_query_lens = torch.index_select(
+                        query_lens,
+                        0,
+                        spec_sequence_indices,
+                    )
+                    non_spec_query_lens = torch.index_select(
+                        query_lens,
+                        0,
+                        non_spec_sequence_indices,
+                    )
 
-                spec_query_start_loc = torch.zeros(
-                    num_spec_decodes + 1,
-                    dtype=torch.int32,
-                    device=query_start_loc.device,
-                )
-                torch.cumsum(
-                    spec_query_lens,
-                    dim=0,
-                    out=spec_query_start_loc[1:],
-                )
-                non_spec_query_start_loc = torch.zeros(
-                    query_lens.size(0) - num_spec_decodes + 1,
-                    dtype=torch.int32,
-                    device=query_start_loc.device,
-                )
-                torch.cumsum(
-                    non_spec_query_lens,
-                    dim=0,
-                    out=non_spec_query_start_loc[1:],
-                )
+                    spec_query_start_loc = torch.zeros(
+                        num_spec_decodes + 1,
+                        dtype=torch.int32,
+                        device=query_start_loc.device,
+                    )
+                    torch.cumsum(
+                        spec_query_lens,
+                        dim=0,
+                        out=spec_query_start_loc[1:],
+                    )
+                    non_spec_query_start_loc = torch.zeros(
+                        query_lens.size(0) - num_spec_decodes + 1,
+                        dtype=torch.int32,
+                        device=query_start_loc.device,
+                    )
+                    torch.cumsum(
+                        non_spec_query_lens,
+                        dim=0,
+                        out=non_spec_query_start_loc[1:],
+                    )
 
             assert num_accepted_tokens is not None
             if num_prefills == 0 and num_decodes == 0:
