@@ -354,3 +354,61 @@ def test_replay_selects_capture_axis_graph(axis_keys):
     update.assert_called_once_with(mgr.update_stream, 128, path="default", axis_keys=axis_keys)
     assert call_order == [("wait_stream", current_stream), ("replay", None)]
     assert result is graph_meta.output_buffer
+
+
+def test_maybe_compute_actual_seq_lengths_rejects_non_positive_query_tokens():
+    cu_seqlens = torch.tensor([0, 4], dtype=torch.int32)
+    with pytest.raises(ValueError, match="num_kv_tokens"):
+        encoder_acl_graph.maybe_compute_actual_seq_lengths(
+            cu_seqlens,
+            num_query_tokens=0,
+            num_kv_tokens=4,
+            cudagraph_mm_encoder=True,
+        )
+
+
+def test_update_encoder_graph_params_always_ends_task_update_on_error():
+    set_encoder_graph_params({"default": [16]})
+    params = get_encoder_graph_params()
+    assert params is not None
+    key = ("default", 16)
+    event = MagicMock()
+    params.handles[key] = [object()]
+    params.events[key] = [event]
+    params.attn_params[key] = [
+        (
+            torch.zeros(4, 1, 8),
+            torch.zeros(4, 1, 8),
+            torch.zeros(4, 1, 8),
+            None,
+            None,
+            16,
+            1,
+            1,
+            1.0,
+            torch.zeros(4, 1, 8),
+            torch.zeros(4, 1),
+        )
+    ]
+
+    update_stream = MagicMock(name="update_stream")
+    with (
+        patch("vllm_ascend.worker.encoder_acl_graph.torch.npu.stream"),
+        patch("vllm_ascend.worker.encoder_acl_graph.torch.npu.graph_task_update_begin") as begin_mock,
+        patch("vllm_ascend.worker.encoder_acl_graph.torch.npu.graph_task_update_end") as end_mock,
+        patch(
+            "vllm_ascend.worker.encoder_acl_graph.torch_npu.npu_fused_infer_attention_score.out",
+            side_effect=RuntimeError("fia failed"),
+        ),
+        encoder_acl_graph.set_encoder_forward_context(
+            16,
+            False,
+            cu_seqlens_cpu=torch.tensor([0, 4], dtype=torch.int32),
+        ),
+        pytest.raises(RuntimeError, match="fia failed"),
+    ):
+        encoder_acl_graph.update_encoder_graph_params(update_stream, 16)
+
+    begin_mock.assert_called_once()
+    end_mock.assert_called_once_with(update_stream)
+    event.record.assert_not_called()
