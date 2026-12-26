@@ -29,7 +29,9 @@ from vllm_ascend.attention.gdn_attn_builder import (
     AscendGDNFusedAttentionBackend,
     AscendGDNHostMetadataBackend,
     AscendGDNHostMetadataBuilder,
+    AscendGDNPCPMetadataBuilder,
 )
+from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMMetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -2958,15 +2960,28 @@ def test_310p_never_selects_common_strided_recurrent_workaround(monkeypatch, ada
     assert not spec.use_native_2d_state_indices
 
 
-def test_adaptive_fused_descriptors_keep_prepared_conv_indices():
-    """The target branch's fused builder must select the migrated kernels too."""
-    builder = SimpleNamespace(
-        _USE_COMMON_KERNEL_METADATA=True,
-        speculative_config=SimpleNamespace(enable_adaptive_verification=True),
-        num_spec=8,
-        use_full_cuda_graph=True,
-        spec_actual_seq_lengths=torch.empty(3, dtype=torch.int32),
+@pytest.mark.parametrize(
+    "builder_cls,adaptive",
+    [
+        (AscendGDNAttentionMetadataBuilder, True),
+        (AscendGDNHostMetadataBuilder, False),
+        (KimiKDAHostMetadataBuilder, False),
+        (KimiKDAHostMetadataBuilder, True),
+        (Glm5NextGDNHostMetadataBuilder, False),
+        (AscendGDNRecoverSSMMetadataBuilder, False),
+    ],
+)
+def test_fp16_fused_descriptors_keep_builder_route(builder_cls, adaptive):
+    """FP16 keeps the builder's adaptive route and prepared lengths."""
+    builder = _make_builder(
+        device=torch.device("cpu"),
+        num_heads=32,
+        num_speculative_tokens=8,
+        enable_adaptive_verification=adaptive,
+        builder_cls=builder_cls,
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
     )
+    builder.vllm_config.model_config.dtype = torch.float16
     metadata = SimpleNamespace(
         spec_sequence_masks=torch.tensor([True, False]),
         spec_query_start_loc=torch.tensor([0, 9, 9], dtype=torch.int32),
@@ -2979,13 +2994,19 @@ def test_adaptive_fused_descriptors_keep_prepared_conv_indices():
     prepared_conv_indices = torch.tensor([1, 0], dtype=torch.int32)
     native_lengths = torch.tensor([0, 9, 0], dtype=torch.int32)
 
-    AscendGDNAttentionMetadataBuilder._attach_spec_decode_metadata(
-        builder, metadata, native_lengths, prepared_conv_indices
-    )
+    profile = replace(get_hardware_profile(AscendDeviceType.A3), gdn_fixed_spec_recurrent_fallback_min_query_len=None)
+    with patch.object(ascend_gdn_attn_builder, "get_current_hardware_profile", return_value=profile):
+        builder._attach_spec_decode_metadata(metadata, native_lengths, prepared_conv_indices)
 
     spec = metadata.spec_decode_metadata
-    assert spec.use_upstream_conv and spec.use_upstream_recurrent
-    assert spec.actual_seq_lengths is None
+    assert spec.use_upstream_conv is adaptive
+    assert spec.use_upstream_recurrent is adaptive
+    assert spec.use_native_2d_state_indices is not adaptive
+    if adaptive:
+        assert spec.actual_seq_lengths is None
+    else:
+        assert spec.actual_seq_lengths.data_ptr() == native_lengths.data_ptr()
+        assert spec.actual_seq_lengths.tolist() == [0, 9, 0]
     assert spec.spec_causal_conv1d.cache_indices.data_ptr() == prepared_conv_indices.data_ptr()
     assert spec.spec_causal_conv1d.query_start_loc is metadata.spec_query_start_loc
     assert spec.spec_causal_conv1d.num_accepted_tokens.tolist() == [9, 1]
@@ -3104,3 +3125,47 @@ def test_spec_padding_keeps_existing_token_limit() -> None:
     builder.decode_cudagraph_max_bs = 4
     assert builder._can_pad_spec_decode(4, 4)
     assert not builder._can_pad_spec_decode(4, 16)
+
+
+class _DerivedGDNHostMetadataBuilder(AscendGDNHostMetadataBuilder):
+    """A GDN subclass with no backend-specific overrides."""
+
+
+@pytest.mark.parametrize(
+    "builder_cls",
+    [
+        AscendGDNAttentionMetadataBuilder,
+        AscendGDNHostMetadataBuilder,
+        AscendGDNPCPMetadataBuilder,
+        _DerivedGDNHostMetadataBuilder,
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+def test_fixed_window_recurrent_lengths_ignore_model_dtype(builder_cls, dtype):
+    builder = _make_builder(
+        device=torch.device("cpu"),
+        num_heads=32,
+        num_speculative_tokens=3,
+        builder_cls=builder_cls,
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+    )
+    builder.vllm_config.model_config.dtype = dtype
+    common = create_common_attn_metadata(BatchSpec([64, 64], [4, 4]), 16, torch.device("cpu"))
+    common.block_table_tensor = torch.arange(1, 13, dtype=torch.int32).view(2, 6)
+    profile = replace(get_hardware_profile(AscendDeviceType.A3), gdn_fixed_spec_recurrent_fallback_min_query_len=None)
+    with (
+        patch.object(ascend_gdn_attn_builder, "get_current_hardware_profile", return_value=profile),
+        patch.object(
+            ascend_gdn_attn_builder,
+            "_build_actual_seq_lengths",
+            wraps=ascend_gdn_attn_builder._build_actual_seq_lengths,
+        ) as build_lengths,
+    ):
+        meta = builder.build_for_cudagraph_capture(common)
+    spec = meta.spec_decode_metadata
+    assert spec.spec_causal_conv1d.query_start_loc.tolist() == [0, 4, 8]
+    assert not spec.use_upstream_conv
+    torch.testing.assert_close(meta.spec_state_indices_tensor, common.block_table_tensor[:, :4])
+    build_lengths.assert_called_once()
+    assert not spec.use_upstream_recurrent and spec.use_native_2d_state_indices
+    assert spec.actual_seq_lengths.tolist() == [0, 4, 4]
