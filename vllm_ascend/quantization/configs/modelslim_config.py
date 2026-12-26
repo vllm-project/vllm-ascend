@@ -165,6 +165,9 @@ def _make_modelslim_moe_weight_loader(
     modelslim_moe_weight_loader.__annotations__ = getattr(unbound_loader, "__annotations__", {})
     modelslim_moe_weight_loader.__dict__.update(getattr(unbound_loader, "__dict__", {}))
 
+    # Let weight iterators inspect the same aliases as the loader without
+    # retaining the layer or guessing the checkpoint's quantization format.
+    modelslim_moe_weight_loader.__dict__["moe_loader_mapping"] = (unbound_loader, _map_modelslim_moe_weight_name)
     return MethodType(modelslim_moe_weight_loader, owner)
 
 
@@ -620,7 +623,8 @@ class AscendModelSlimConfig(QuantizationConfig):
             hf_to_vllm_mapper: The WeightsMapper instance provided by vLLM
                 that contains model-specific prefix mappings (HF to vLLM).
         """
-        if self._mapper_applied and self.hf_to_vllm_mapper is hf_to_vllm_mapper:
+        # get_rename_mapper() returns a fresh dataclass on each call.
+        if self._mapper_applied and self.hf_to_vllm_mapper == hf_to_vllm_mapper:
             return
 
         self.hf_to_vllm_mapper = hf_to_vllm_mapper

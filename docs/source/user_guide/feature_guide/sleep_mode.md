@@ -86,6 +86,112 @@ cycles; they are released when the allocation is discarded or freed. In
 colocated RL deployments this increases host memory usage during active
 inference.
 
+## Release NPU worker contexts during sleep
+
+Use the experimental `NPUCheckpointExecutor` when a colocated trainer needs
+the HBM held by worker contexts. The API server and EngineCore stay up.
+Level 1 and Level 2 stop all workers that hold NPU contexts. A full wake
+initializes fresh NPU contexts, rebuilds communication groups, warms up
+the model and recaptures enabled graphs.
+Allow for this extra latency. This mode requires no driver checkpoint API.
+Omit the executor option to keep the default sleep behavior.
+
+```bash
+VLLM_SERVER_DEV_MODE=1 vllm serve /path/to/model --host 127.0.0.1 \
+    --tensor-parallel-size 4 --enable-sleep-mode \
+    --distributed-executor-backend vllm_ascend.device_allocator.checkpoint_executor.NPUCheckpointExecutor \
+    --additional-config '{"rl_config":{"enabled":true,"sleep_mode_extra_cleanup":true}}'
+```
+
+Keep the development endpoints on a trusted, isolated host. For two local
+replicas on eight NPUs, add `--data-parallel-size 2 --api-server-count 1`
+and use the built-in load balancer. For MoE models with DP, also add
+`--enable-expert-parallel`. Send one request per transition for all replicas.
+
+```bash
+curl -f -X POST 'http://127.0.0.1:8000/sleep?level=1'
+curl -f -X POST 'http://127.0.0.1:8000/wake_up'
+```
+
+- Level 1 preserves live, post-processed weights, including in-place updates.
+  Provision host RAM and `/dev/shm` for the physical weight storage of **all**
+  ranks plus the normal vLLM queues. Each replica reserves a private
+  `vllm-sleep-*` directory before copying. On wake, workers construct the
+  model with the dummy loader and verify the storage layout before restoring
+  weights. Replacing tensor objects or changing their layout is unsupported.
+  Backups are removed after restoration or orderly shutdown. If the server
+  may stop while asleep, allow time for cleanup with `--shutdown-timeout 60`
+  or a longer timeout. A zero timeout can kill EngineCore immediately and
+  leave the full snapshot in `/dev/shm`.
+- On A3 and A5, Level 1 starts CPU imports and ModelSlim weight name mapping
+  during the snapshot copy for TP. With DP, preparation starts after the
+  copy to avoid competing with weight transfers for host bandwidth.
+  Level 2 starts CPU preparation after the old workers exit when the load
+  format is `auto` or `safetensors`. Workers read model files only on wake.
+  This requires the default Ascend worker, `spawn`, no NUMA binding and
+  `trust_remote_code=False`.
+  Budget extra host RAM for one waiting process per rank. These processes
+  wait for wake before initializing the NPU. An immediate wake also waits
+  for any remaining CPU preparation. For packed ModelSlim W4A8 experts,
+  workers allocate the final NZ layout directly and restore it from the snapshot.
+- Level 2 skips the backup. The default Level 2 path expects the caller to
+  refresh discarded parameters. With this executor, waking `weights` **loads
+  the original checkpoint automatically**. Keep the checkpoint accessible.
+  Live edits are lost and preserving selected parameters is unsupported.
+- Both levels discard KV contents and recreate worker-local state, including
+  random number generators. Level 0 only pauses scheduling. A KV-only discard
+  after a Level 0 pause keeps the workers and allows a KV-only wake.
+- If a checkpoint collective, worker restart or warm-up fails, restart the
+  engine. The executor stops the affected group and notifies EngineCore.
+  Missing DCMI telemetry alone does not prevent recovery.
+
+For a staged wake after Level 1 or Level 2, restore `weights` first. The
+fresh workers need a loaded model to profile memory and build the KV cache.
+A KV-first request is rejected. Scheduling stays paused until both tags are
+awake. A repeated sleep while fully asleep leaves the original backup intact.
+Finish a partial wake before sleeping again. Only request tags still asleep,
+or omit tags to restore everything remaining.
+
+```bash
+curl -f -X POST 'http://127.0.0.1:8000/sleep?level=2'
+curl -f -X POST 'http://127.0.0.1:8000/wake_up?tags=weights'
+# Apply any in-place weight updates here.
+curl -f -X POST 'http://127.0.0.1:8000/wake_up?tags=kv_cache'
+```
+
+Use single-node text generation with the `camem` backend, TP and optional
+local multiprocessing DP. Pipeline and context parallelism, external or
+hybrid load balancing, elastic EP, expert load balancing, fault tolerance,
+speculative decoding, LoRA, external transfer engines and extensible KV
+cache are unsupported.
+
+If Gloo warns that it cannot resolve the hostname, rebuilding process
+groups can delay each wake. Check hostname resolution or set
+`GLOO_SOCKET_IFNAME` to a reachable interface before starting the server.
+Use `lo` only when all ranks share the same network namespace.
+
+Start on idle devices. On A3, after unmapping the model and KV cache,
+each exiting worker briefly requests and frees 512 MiB of normal HBM pages
+to encourage device-side reclamation. This step is skipped if it would
+leave less than 1 GiB of free normal pages. It is best effort and does
+not affect native sleep.
+
+When DCMI is available, each engine sums positive changes from the fixed
+pre-worker baseline per card. The target is 5 MiB per monitored chip on
+A3 (10 MiB for both chips of a card) and 10 MiB per logical device on A5
+with DCMI v2. The engine checks for two consecutive readings within target.
+An empty process list alone is insufficient because driver teardown can
+still cause large HBM spikes.
+
+If all monitored chips are within 16 MiB of baseline and vary by at most
+2 MiB over five samples spaced 500 ms apart, the engine can end the wait
+early when DCMI also confirms there are no device processes. It logs a
+warning if the target was missed. Otherwise it keeps the 30-second timeout
+for ongoing reclamation. Missing telemetry or timeout also produces a
+warning and leaves workers asleep. Driver allocations and other processes
+can affect device totals. Verify worker exit and compare against idle HBM
+with `npu-smi info` before relying on a fixed memory budget.
+
 ## Prepare model weights
 
 Use the `Qwen2.5-0.5B-Instruct` model weights. With `VLLM_USE_MODELSCOPE=True`, the model will be downloaded automatically from ModelScope.
