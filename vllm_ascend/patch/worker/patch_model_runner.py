@@ -10,7 +10,7 @@ from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp as _dispatch_cg_
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
-from vllm_ascend.utils import pad_num_tokens, vllm_version_is
+from vllm_ascend.utils import pad_num_tokens
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
 
 
@@ -234,21 +234,12 @@ def initialize_kv_cache(
         # Mirror upstream core: consumers (e.g. xlite) need layer names to filter caches by spec.
         self.kv_caches_by_layer = kv_caches_dict
     self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
-    if vllm_version_is("0.35.0"):
-        # The candidate keeps trackers separate. Main includes them in the
-        # Mamba cache views already held by self.kv_caches (vLLM #65510).
-        self.replayssm_block_copy_tensors = upstream.get_replayssm_block_copy_tensors(
-            self.compilation_config.static_forward_context
-        )
     if is_profiling:
         self.kv_connector = upstream.NO_OP_KV_CONNECTOR
     else:
-        if vllm_version_is("0.35.0"):
-            self.kv_connector = upstream.get_kv_connector(self.vllm_config, kv_caches_dict)
-        else:
-            self.kv_connector = upstream.get_kv_connector(
-                self.vllm_config, self.kv_cache_config, kv_caches_dict, self.output_copy_stream
-            )
+        self.kv_connector = upstream.get_kv_connector(
+            self.vllm_config, self.kv_cache_config, kv_caches_dict, self.output_copy_stream
+        )
         # vLLM main carries routed-experts output through the AuxOutput
         # connector, which the V2 NPUModelRunner relies on via super().
         if self.vllm_config.aux_output_config.enabled:
