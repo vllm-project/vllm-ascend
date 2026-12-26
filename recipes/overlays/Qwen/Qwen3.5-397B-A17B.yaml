@@ -6,6 +6,10 @@ meta:
     ascend_910b: ascend_w8a8_mtp
     ascend_910c: ascend_w8a8_mtp
     ascend_950dt: ascend_w4a4_mxfp4
+  supported_variants:
+    ascend_910b: [ascend_w8a8_mtp, ascend_w4a8_mtp, ascend_w4a8c8, default]
+    ascend_910c: [ascend_w8a8_mtp, ascend_w4a8_mtp, ascend_w4a8c8, default]
+    ascend_950dt: [ascend_w4a4_mxfp4, ascend_w8a8_mtp, ascend_w8a8_mxfp8, ascend_w4a8c8_mxfp, default, fp8]
   hardware:
     ascend_910b: verified
     ascend_910c: supported
@@ -64,36 +68,6 @@ variants:
             vllm_version: 0.34.0
             note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
   fp8:
-    hardware_overrides:
-      ascend_910b:
-        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1
-        docker_serve_command: vllm serve
-        docker_shm_size: 64g
-        install:
-          pip: false
-          docker:
-            vllm_version: 0.34.0
-            note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
-      ascend_910c:
-        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
-        docker_serve_command: vllm serve
-        docker_shm_size: 64g
-        install:
-          pip: false
-          docker:
-            vllm_version: 0.34.0
-            note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
-      ascend_950dt:
-        docker_ub: true
-        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
-        docker_serve_command: vllm serve
-        docker_shm_size: 64g
-        install:
-          pip: false
-          docker:
-            vllm_version: 0.34.0
-            note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
-  gptq_int4:
     hardware_overrides:
       ascend_910b:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1
@@ -362,7 +336,7 @@ variants:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.5-397B-A17B-w4a8-mtp
     precision: int4
-    label: W4A8 MTP (A2 and A3 PD)
+    label: W4A8 MTP (Ascend)
     vram_minimum_gb: 238
     supported_hardware:
     - ascend_910b
@@ -417,7 +391,7 @@ variants:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.5-397B-A17B-w4a8c8
     precision: int4
-    label: W4A8C8 (A3 PD)
+    label: W4A8C8 (Ascend)
     vram_minimum_gb: 239
     supported_hardware:
     - ascend_910c
@@ -2163,8 +2137,9 @@ guide_sections:
 
     ## Ascend deployment
 
-    The container also applies to explicit core checkpoint
-    links. Only the listed ModelScope examples have tutorial launch settings.
+    The Ascend container also applies to BF16 on all three profiles and
+    to FP8 on 950DT. Only the listed ModelScope examples have tutorial
+    launch settings.
 
     Use the [v0.34.0rc tutorial](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.5-397B-A17B.html)
     for host preparation. Add `--ulimit memlock=-1` to the Docker options
@@ -2212,6 +2187,8 @@ hardware_notes:
   ascend_910b:
     title: W4A8C8 prefill/decode disaggregation on Ascend 910B
     body: |-
+      Select the A2 W4A8C8 PD preset for the measured configuration below.
+      Verify that your checkpoint includes INT8 KV cache scales before serving.
       Pin quay.io/ascend/vllm-ascend:v0.34.0rc1 - the NVIDIA pip wheel cannot run on Ascend NPU.
       Validated on 2 nodes x 8 NPU (8x Ascend 910B, 64 GB HBM each; one Prefill host + one Decode host).
       PD roles = prefill + decode; TP/DP per role: prefill dp=1/tp=8, decode dp=4/tp=2; total NPUs = 16.
@@ -2220,6 +2197,9 @@ hardware_notes:
       Before declaring PD ready: every backend process healthy, requests via the router/proxy succeed, KV transfer completes.
       stop/cleanup: stop prefill/decode processes and the proxy on every node before restart.
       Set HCCL_BUFFSIZE=1024 before launch.
+    link:
+      label: Open the measured A2 W4A8C8 PD preset
+      href: '?hardware=ascend_910b&variant=ascend_w4a8c8&strategy=pd_cluster&preset=ascend_a2_w4a8c8_pd'
 strategy_min_gpus:
   ascend_910b:
     pd_cluster: 16
