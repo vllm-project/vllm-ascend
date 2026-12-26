@@ -87,7 +87,7 @@ class TestFlaGdnPrefillAdaptor(TestCase):
 
         def fused_fwd(q_in, k_in, v_in, g_in, beta_in, **kwargs):
             calls.append({"q": q_in, "k": k_in, "v": v_in, "g": g_in, "beta": beta_in, **kwargs})
-            return torch.zeros_like(q_in), torch.zeros_like(state)
+            return torch.zeros_like(v), torch.zeros_like(state)
 
         BaseDeviceAdaptor.fla_gdn_prefill(q, k, v, g, beta, state, 0.125, make_meta(), fused_fwd)
         call = calls[0]
@@ -124,7 +124,7 @@ class TestFlaGdnPrefillAdaptor(TestCase):
             calls.append(kwargs)
             for actual in (q_in, k_in, v_in):
                 self.assertTrue(actual.is_contiguous())
-            return torch.zeros_like(q_in), torch.zeros_like(v_in)
+            return torch.zeros_like(v), kwargs["initial_state"].clone()
 
         gate = torch.randn(BATCH, tokens, HV, HEAD_DIM, dtype=torch.bfloat16)
         raw_beta = torch.randn(BATCH, tokens, HV, dtype=torch.bfloat16)
@@ -148,7 +148,7 @@ class TestFlaGdnPrefillAdaptor(TestCase):
             calls.append(kwargs)
             for actual in (q_in, k_in, v_in):
                 self.assertTrue(actual.is_contiguous())
-            return torch.zeros_like(q_in), torch.zeros_like(v_in)
+            return torch.zeros_like(v), kwargs["initial_state"].clone()
 
         gate = torch.randn(BATCH, tokens, HV, HEAD_DIM, dtype=torch.bfloat16)
         raw_beta = torch.randn(BATCH, tokens, HV, dtype=torch.bfloat16)
@@ -171,7 +171,7 @@ class TestFlaGdnPrefillAdaptor(TestCase):
         def fused_fwd(q_in, k_in, v_in, g_in, beta_in, **kwargs):
             calls.append(kwargs)
             self.assertEqual(kwargs["initial_state"].data_ptr(), original_ptr)
-            return torch.zeros_like(q_in), kwargs["initial_state"].clone()
+            return torch.zeros_like(v), kwargs["initial_state"].clone()
 
         q, k, v, g, beta = make_inputs()
         output, final = BaseDeviceAdaptor.fla_gdn_prefill(q, k, v, g, beta, state, 0.125, make_meta(), fused_fwd)
@@ -206,7 +206,7 @@ class TestFlaGdnPrefillAdaptor(TestCase):
             self.assertEqual(kwargs["cu_seqlens"], (0, 33, 98))
             self.assertEqual(kwargs["initial_state"].shape[0], 2)
             torch.testing.assert_close(kwargs["initial_state"], original_state[[1, 3]])
-            return torch.zeros_like(q_in), kernel_final
+            return torch.zeros_like(v), kernel_final
 
         output, final = BaseDeviceAdaptor.fla_gdn_prefill(q, k, v, gate, raw_beta, state, 0.125, meta, fused_fwd)
 
@@ -233,7 +233,7 @@ class TestFlaGdnPrefillAdaptor(TestCase):
 
                     def fused_fwd(q_in, k_in, v_in, g_in, beta_in, _calls=calls, **kwargs):
                         _calls.append({"g": g_in, "beta": beta_in})
-                        return torch.zeros_like(q_in), torch.zeros_like(v_in)
+                        return torch.zeros_like(v_in), kwargs["initial_state"].clone()
 
                     BaseDeviceAdaptor.fla_gdn_prefill(q, k, v, g, beta, make_state(), 0.125, make_meta(), fused_fwd)
 

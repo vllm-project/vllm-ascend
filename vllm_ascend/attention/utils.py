@@ -543,7 +543,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
         def _slice_reqs(x):
             return x[:num_actual_reqs] if x is not None else None
 
-        return AscendCommonAttentionMetadata(
+        unpadded = AscendCommonAttentionMetadata(
             query_start_loc=self.query_start_loc[: num_actual_reqs + 1],
             query_start_loc_cpu=self.query_start_loc_cpu[: num_actual_reqs + 1],
             seq_lens=self.seq_lens[:num_actual_reqs],
@@ -599,6 +599,14 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             req_ids_tensor=_slice_reqs(self.req_ids_tensor),
             token_to_req=(self.token_to_req[:num_actual_tokens] if self.token_to_req is not None else None),
         )
+        # Preserve the scheduler's physical checkpoint pages for live rows.
+        # Older vLLM versions derive the pages from the device block table.
+        checkpoints = getattr(self, "mamba_prefill_checkpoints", None)
+        if checkpoints:
+            unpadded.mamba_prefill_checkpoints = {
+                row: target for row, target in checkpoints.items() if row < num_actual_reqs
+            } or None
+        return unpadded
 
 
 def filter_chunked_req_indices(
