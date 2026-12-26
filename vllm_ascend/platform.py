@@ -995,6 +995,22 @@ def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
             )
             vllm_config.scheduler_config.max_num_partial_prefills = 1
 
+        # Multimodal prefix-LM models require atomic per-image prefill so early
+        # chunks do not commit KV without bidirectional visibility into later
+        # image tokens (matching upstream CudaPlatform and RocmPlatform).
+        # TODO: Move this platform-agnostic check into upstream VllmConfig /
+        # SchedulerConfig initialization and remove the per-platform override.
+        if (
+            model_config is not None
+            and getattr(model_config, "is_mm_prefix_lm", False) is True
+            and getattr(vllm_config.scheduler_config, "is_multimodal_model", False) is True
+            and not getattr(vllm_config.scheduler_config, "disable_chunked_mm_input", False)
+        ):
+            logger.warning_once(
+                "Forcing --disable-chunked-mm-input for models with multimodal-bidirectional attention."
+            )
+            vllm_config.scheduler_config.disable_chunked_mm_input = True
+
     # ==================== 6. Speculative Config ====================
     if vllm_config.speculative_config:
         # Ascend automatically inherits main model quantization

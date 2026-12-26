@@ -141,6 +141,17 @@ class AscendDeepseekV4SWACache(VllmDeepseekV4SWACache):
 
         self.block_size = DSV4_BLOCK_SIZES[cache_config.block_size][0][1]
 
+    def _kv_retention_window(self, vllm_config: VllmConfig) -> int:
+        # Vision bidirectional SWA widens query lookback across an entire image
+        # span (up to vision_max_n_token) while compute window stays window_size.
+        # Keep SlidingWindowManager retention aligned with the widest valid span
+        # so an interior prefix-cache hit never turns earlier image blocks into
+        # null blocks.
+        model_config = vllm_config.model_config
+        if not model_config.is_mm_prefix_lm:
+            return self.window_size
+        return max(self.window_size, int(getattr(model_config.hf_config, "vision_max_n_token", 0) or 0))
+
     def get_kv_cache_config(self, vllm_config: VllmConfig):
         spec = self.get_kv_cache_spec(vllm_config)
         return SlidingWindowManager.layer_config(spec, sliding_window=spec.sliding_window)
@@ -154,7 +165,7 @@ class AscendDeepseekV4SWACache(VllmDeepseekV4SWACache):
             num_kv_heads=1,
             head_size=cached_head_size,
             dtype=self.dtype,
-            sliding_window=self.window_size,
+            sliding_window=self._kv_retention_window(vllm_config),
             cache_dtype_str=self.cache_config.cache_dtype,
             model_version="deepseek_v4",
             alignment=None,

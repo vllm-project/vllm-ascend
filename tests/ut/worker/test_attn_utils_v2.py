@@ -11,6 +11,7 @@ from vllm.config import set_current_vllm_config
 from vllm.config.attention import AttentionConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention import MLAAttention
+from vllm.multimodal.inputs import PlaceholderRange
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups, get_kv_cache_groups
@@ -30,6 +31,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu import attn_utils as upstream_attn_utils
 from vllm.v1.worker.gpu import model_runner as upstream_model_runner
+from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.utils import AttentionGroup
 
 from tests.ut.worker.mxfp_utils import make_mxfp_layer
@@ -83,6 +85,7 @@ from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
 from vllm_ascend.worker.v2 import attn_utils
 from vllm_ascend.worker.v2 import model_runner as v2_model_runner
 from vllm_ascend.worker.v2 import utils as v2_utils
+from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.v2.model_states import default as model_state_module
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
@@ -4851,3 +4854,90 @@ def test_create_kv_cache_runtime_views_padded_hybrid_strided_and_contiguous_erro
             [128],
             {},
         )
+
+
+@pytest.mark.parametrize("has_encoder_cache", [True, False], ids=["first-pp-rank", "later-pp-rank"])
+def test_ascend_model_state_forwards_mm_prefix_ranges_across_pp_stages(monkeypatch, has_encoder_cache):
+    """Regression for vLLM #65996: every PP stage must forward mm_req_doc_ranges."""
+    ascend_cfg = SimpleNamespace(
+        sparse_kv_offload_config=SimpleNamespace(enabled=False),
+        xlite_graph_config=SimpleNamespace(enabled=False),
+    )
+    monkeypatch.setattr(model_state_module, "get_ascend_config", lambda: ascend_cfg)
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            get_inputs_embeds_size=lambda: 8,
+            dtype=torch.float16,
+            enforce_eager=True,
+            max_model_len=64,
+            enable_prompt_embeds=False,
+            uses_mrope=False,
+            supports_multimodal_inputs=True,
+            is_mm_prefix_lm=True,
+            hf_text_config=SimpleNamespace(),
+            get_sliding_window=lambda: None,
+            multimodal_config=None,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=32),
+        compilation_config=SimpleNamespace(cudagraph_mm_encoder=False, static_forward_context={}),
+        observability_config=SimpleNamespace(enable_mm_processor_stats=False),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+    )
+    state = AscendModelState(
+        vllm_config, torch.nn.Linear(8, 8), EncoderCache() if has_encoder_cache else None, torch.device("cpu")
+    )
+    image = SimpleNamespace(modality="image", mm_position=PlaceholderRange(offset=4, length=6))
+    state.add_request(0, SimpleNamespace(req_id="text-req", mm_features=[]))
+    state.add_request(1, SimpleNamespace(req_id="img-req", mm_features=[image]))
+
+    buffers = AscendInputBuffers(4, 32, torch.device("cpu"))
+    builder = _CaptureStateBuilder()
+    attn_groups = [[_metadata_test_group(["layer.0"], builder)]]
+    kv_cache_config = _empty_kv_cache_config()
+
+    def run(
+        req_ids: list[str],
+        computed: list[int],
+        *,
+        num_actual_reqs: int | None = None,
+        for_capture: bool = False,
+        is_dummy: bool = False,
+    ):
+        n = len(req_ids)
+        actual = n if num_actual_reqs is None else num_actual_reqs
+        base = AscendInputBatch.make_dummy(n, n * 8, buffers)
+        computed_np = np.array(computed, dtype=np.int32)
+        seq_lens_np = computed_np + base.num_scheduled_tokens
+        batch = replace(
+            base,
+            req_ids=req_ids,
+            num_reqs=actual,
+            num_computed_tokens_np=computed_np,
+            seq_lens=torch.from_numpy(seq_lens_np),
+            seq_lens_np=seq_lens_np,
+            is_dummy=is_dummy,
+        )
+        cg_mode = CUDAGraphMode.FULL if (for_capture or actual < n) else CUDAGraphMode.NONE
+        state.prepare_attn(
+            batch,
+            cg_mode,
+            (torch.zeros((n, 1), dtype=torch.int32),),
+            torch.zeros((1, n * 8), dtype=torch.int32),
+            attn_groups,
+            kv_cache_config,
+            for_capture=for_capture,
+        )
+        common = builder.common_attn_metadata
+        assert common is not None
+        return common.mm_req_doc_ranges, common.num_computed_tokens_cpu
+
+    for ids, counts in ((["text-req", "img-req"], [3, 7]), (["text-req", "img-req", "pad-req"], [3, 7, 99])):
+        ranges, computed_cpu = run(ids, counts, num_actual_reqs=2)
+        assert ranges == {1: [(4, 9)]}
+        assert computed_cpu is not None and torch.equal(computed_cpu, torch.tensor([3, 7], dtype=torch.int32))
+    assert run(["text-req", "img-req"], [3, 7], num_actual_reqs=1) == (None, None)
+    assert run(["text-req"], [5]) == (None, None)
+    assert run(["text-req", "img-req"], [3, 7], for_capture=True) == (None, None)
+    assert run(["text-req", "img-req"], [3, 7], is_dummy=True) == (None, None)
+    state.remove_request("img-req")
+    assert run(["img-req"], [7]) == (None, None)

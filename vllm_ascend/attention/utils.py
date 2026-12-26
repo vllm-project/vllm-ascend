@@ -586,6 +586,12 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             dcp_local_seq_lens=_slice_reqs(self.dcp_local_seq_lens),
             dcp_local_seq_lens_cpu=_slice_reqs(self.dcp_local_seq_lens_cpu),
             is_prefilling=_slice_reqs(self.is_prefilling),
+            mm_req_doc_ranges=(
+                {req_idx: ranges for req_idx, ranges in self.mm_req_doc_ranges.items() if req_idx < num_actual_reqs}
+                or None
+                if self.mm_req_doc_ranges is not None
+                else None
+            ),
             encoder_seq_lens=_slice_reqs(self.encoder_seq_lens),
             encoder_seq_lens_cpu=_slice_reqs(self.encoder_seq_lens_cpu),
             logits_indices_padded=self.logits_indices_padded,

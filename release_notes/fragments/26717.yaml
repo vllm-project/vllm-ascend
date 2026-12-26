@@ -1,0 +1,24 @@
+pr: 26717
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a Model Runner V2 issue that could cause incorrect responses to
+      image prompts on DeepSeek-V4 Vision, including under pipeline parallelism
+      and prefix caching.
+  - category: config
+    text: >-
+      DeepSeek-V4 Vision deployments now widen sliding-window KV-cache retention
+      (from 128 to 384 tokens in the reference configuration) for all requests,
+      including text-only requests, while keeping the 128-token attention
+      compute window unchanged. This retains up to two additional sliding-window
+      KV blocks per request at `--block-size 128`; no configuration change is
+      required.
+  - category: breaking
+    text: >-
+      `--disable-chunked-mm-input` is now enforced automatically for multimodal
+      prefix-LM models (such as DeepSeek-V4 Vision), overriding explicit
+      configurations that previously allowed chunked multimodal inputs.
+      Deployments where a single multimodal item exceeds
+      `--max-num-batched-tokens` now fail at startup with a `ValueError`;
+      increase `--max-num-batched-tokens` to at least the per-item token count
+      reported in the error.

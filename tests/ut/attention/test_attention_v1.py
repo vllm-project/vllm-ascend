@@ -240,6 +240,7 @@ class TestAscendAttentionMetadataBuilder(TestBase):
             block_table_tensor=torch.zeros((3, 1), dtype=torch.int32),
             slot_mapping=torch.arange(9, dtype=torch.int32),
             causal=True,
+            mm_req_doc_ranges={0: [(1, 3)], 2: [(4, 6)]},
             actual_seq_lengths_q=[2, 3, 4],
             positions=torch.arange(9),
             attn_state=AscendAttentionState.ChunkedPrefill,
@@ -253,6 +254,7 @@ class TestAscendAttentionMetadataBuilder(TestBase):
         self.assertIs(unpadded_metadata.pcp_context, common_attn_metadata.pcp_context)
         self.assertEqual(unpadded_metadata.pcp_cache_group_idx, 3)
         self.assertTrue(unpadded_metadata.pcp_partitioned)
+        self.assertEqual(unpadded_metadata.mm_req_doc_ranges, {0: [(1, 3)]})
         if not vllm_version_is("0.35.0"):
             draft = common_attn_metadata.replace(pcp_context=None)
             self.assertFalse(draft.pcp_partitioned)

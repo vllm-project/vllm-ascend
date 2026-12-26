@@ -112,6 +112,7 @@ class AscendModelState(DefaultModelState):
     # non-zero calibration state pages and excludes oversized calibration batches.
     c2_calibration: "C2Calibration | None" = None
     device_metadata: "TargetDeviceMetadata | None" = None
+    mm_prefix_ranges: dict[str, list[tuple[int, int]]] | None = None
     _slot_mapping_rows: dict[int, tuple[torch.Tensor, tuple[torch.Tensor, ...]]] | None = None
     # Annotated locally because mypy (``--follow-imports skip``) may analyze
     # earlier methods before prepare_attn() or skip upstream DefaultModelState.
@@ -720,6 +721,15 @@ class AscendModelState(DefaultModelState):
         is_prefilling = torch.from_numpy(
             apply_prefill_as_decode_mask(input_batch.is_prefilling_np, input_batch.prefill_runs_as_decode_np)
         )
+        req_doc_ranges: dict[int, list[tuple[int, int]]] | None = None
+        if self.mm_prefix_ranges is not None and not for_capture and not getattr(input_batch, "is_dummy", False):
+            # Only keep requests with image/video spans so text-only batches
+            # stay falsy and skip vision SWA index builds.
+            req_doc_ranges = {
+                i: ranges
+                for i, req_id in enumerate(input_batch.req_ids[:num_actual_reqs])
+                if (ranges := self.mm_prefix_ranges.get(req_id))
+            } or None
         # Varlen graphs capture one-token dummy requests but may replay wider
         # verification rows. Preserve the descriptor's promised bound for C2
         # compressor launch grids and attention/indexer tiling.
@@ -748,6 +758,11 @@ class AscendModelState(DefaultModelState):
             and isinstance(slot_mappings, torch.Tensor)
             else None
         )
+        num_computed_tokens_cpu = None
+        if req_doc_ranges:
+            num_computed_tokens_np = getattr(input_batch, "num_computed_tokens_np", None)
+            if num_computed_tokens_np is not None:
+                num_computed_tokens_cpu = torch.from_numpy(num_computed_tokens_np[:num_actual_reqs])
         self.attn_metadata = build_metadata(
             attn_groups=attn_groups,
             num_reqs=num_reqs,
@@ -756,6 +771,7 @@ class AscendModelState(DefaultModelState):
             num_actual_tokens=num_actual_tokens,
             num_input_tokens=num_input_tokens,
             is_prefilling=is_prefilling,
+            mm_req_doc_ranges=req_doc_ranges,
             query_start_loc_gpu=input_batch.query_start_loc,
             query_start_loc_cpu=query_start_loc_cpu,
             max_query_len=max_query_len,
@@ -769,6 +785,7 @@ class AscendModelState(DefaultModelState):
             parallel_config=self.vllm_config.parallel_config,
             # extra attributes for ascend npus.
             seq_lens_np=input_batch.seq_lens_np,
+            num_computed_tokens_cpu=num_computed_tokens_cpu,
             positions=input_batch.positions,
             attn_state=input_batch.attn_state,
             pcp_context=pcp_context,

@@ -8,6 +8,7 @@ the Ascend language-backbone integration and weight-loading boundary.
 """
 
 from collections.abc import Iterable, Iterator
+from functools import cache
 
 import torch
 from torch import nn
@@ -20,6 +21,7 @@ from vllm.model_executor.models.interfaces import (
 )
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.models.deepseek_v4.common.mm_preprocess import (
+    COMPRESS_PAD_TO,
     IMAGE_PLACEHOLDER,
     IMAGE_SENTINEL_BASE_ID,
     DeepseekV4VLDummyInputsBuilder,
@@ -34,6 +36,19 @@ from vllm_ascend.models.deepseek_v4.vision import (
     DeepseekV4Aligner,
     DeepseekV4ViT,
 )
+from vllm_ascend.utils import vllm_version_is
+
+
+@cache
+def _get_ascend_deepseek_v4_vl_model_state_cls() -> type:
+    from vllm.models.deepseek_v4.common.vl_model import DeepseekV4VLModelState
+
+    from vllm_ascend.worker.v2.model_states.default import AscendModelState
+
+    class AscendDeepseekV4VLModelState(DeepseekV4VLModelState, AscendModelState):
+        """Combine upstream DeepSeek-V4 image span shifting with AscendModelState."""
+
+    return AscendDeepseekV4VLModelState
 
 
 def _vision_parameter_name(name: str) -> str | None:
@@ -59,6 +74,18 @@ class AscendDeepseekV4ForConditionalGeneration(
     """DeepSeek-V4 vision entry point using the Ascend text backbone."""
 
     requires_raw_input_tokens = True
+    # TODO(vllm-project/vllm#77074): vLLM 0.35.0 still reads these
+    # model attributes. Remove both attributes and the version guard
+    # once all supported versions use the ModelState hook, keeping
+    # get_model_state_cls() for Ascend attention metadata.
+    mm_prefix_clamp_sliding_window = True
+    mm_prefix_span_leading_pad_modulus = COMPRESS_PAD_TO
+
+    if not vllm_version_is("0.35.0"):
+
+        @staticmethod
+        def get_model_state_cls() -> type:
+            return _get_ascend_deepseek_v4_vl_model_state_cls()
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
@@ -71,9 +98,6 @@ class AscendDeepseekV4ForConditionalGeneration(
         super().__init__()
         model_config = vllm_config.model_config
         config = model_config.hf_config
-        if getattr(config, "vision_n_layers", 0) > 0:
-            config.mm_prefix_clamp_sliding_window = True
-            config.mm_prefix_span_leading_pad_modulus = 4
         self.config = config
         self.multimodal_config = model_config.multimodal_config
         assert self.multimodal_config is not None

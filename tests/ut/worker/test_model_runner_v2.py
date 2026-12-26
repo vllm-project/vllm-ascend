@@ -35,6 +35,8 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     mxfp_v_scale_cache_shape,
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.attention.dsa_v1 import AscendDSASWABackend
+from vllm_ascend.attention.dsa_v41 import DeepseekV41SWABackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
 from vllm_ascend.attention.mxfp_v_scale import (
@@ -91,6 +93,7 @@ def _make_runner():
     runner._debugger_started = False
     runner.attn_groups = []
     runner._target_uses_flashmla = False
+    runner._target_uses_vision_dsa = False
     runner.adaptive_verification = None
     runner.input_buffers = SimpleNamespace(dummy_num_tokens=None)  # type: ignore[assignment]
     runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE)
@@ -3683,3 +3686,48 @@ def test_supports_v2_triton_warmup():
             assert runner.supports_v2_triton_warmup() is expected, (
                 f"lmhead_tp={lmhead_tp} finegrained_graph={finegrained_graph}"
             )
+
+
+@pytest.mark.parametrize(
+    ("backend", "mm_prefix", "computed", "scheduled", "prefill_lens", "eligible", "decode_mask"),
+    [
+        pytest.param(AscendDSASWABackend, True, [384], [1], [385], False, [False], id="in-image-1tok-apc"),
+        pytest.param(AscendDSASWABackend, True, [384, 128], [1, 1], [385, 129], False, [False, True], id="mixed-1tok"),
+        pytest.param(AscendDSASWABackend, True, [384, 0], [1, 4], [385, 4], False, [False, False], id="mixed-prefill"),
+        pytest.param(AscendDSASWABackend, True, [385], [1], [386], True, [True], id="post-image-1tok-text-ext"),
+        pytest.param(AscendDSASWABackend, True, [385], [1], [385], True, None, id="post-image-decode"),
+        pytest.param(AscendAttentionBackend, True, [384], [1], [385], True, [True], id="non-dsa-mm-prefix-unchanged"),
+        pytest.param(DeepseekV41SWABackend, True, [384], [1], [385], True, [True], id="dsv41-vision-unchanged"),
+        pytest.param(AscendDSASWABackend, False, [384], [1], [385], True, [True], id="mm-prefix-disabled-dsa"),
+    ],
+)
+def test_gather_batch_disables_decode_graph_for_active_mm_prefix_span(
+    backend, mm_prefix, computed, scheduled, prefill_lens, eligible, decode_mask
+):
+    runner = _make_runner()
+    runner.model_config.is_mm_prefix_lm = mm_prefix
+    runner.model_config.hf_config = SimpleNamespace(vision_max_n_token=384)
+    runner.attn_groups = [[SimpleNamespace(backend=backend, layer_names=("target.0",))]]
+    runner._target_uses_vision_dsa = runner._has_target_vision_dsa_attention()
+    runner.model_state = SimpleNamespace(mm_prefix_ranges={"req-0": [(39, 384)]})
+    batch_state = _make_batch_state(computed, scheduled, prefill_lens)
+    if not batch_state.has_prefill:
+        batch_state = batch_state._replace(prefill_runs_as_decode_np=None)
+    original_mask = batch_state.prefill_runs_as_decode_np
+    if original_mask is not None:
+        original_mask = original_mask.copy()
+    upstream_uniform = 1 if batch_state.decode_graph_eligible else None
+    with patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(batch_state, upstream_uniform)):
+        gathered, uniform = runner.gather_batch_req_state(SimpleNamespace(), False)
+
+    assert gathered.decode_graph_eligible is eligible
+    assert uniform == (1 if eligible else None)
+    if decode_mask is None:
+        assert gathered.prefill_runs_as_decode_np is None
+        assert gathered is batch_state
+    else:
+        assert original_mask is not None
+        np.testing.assert_array_equal(gathered.prefill_runs_as_decode_np, decode_mask)
+        np.testing.assert_array_equal(batch_state.prefill_runs_as_decode_np, original_mask)
+        if eligible == batch_state.decode_graph_eligible and np.array_equal(decode_mask, original_mask):
+            assert gathered is batch_state

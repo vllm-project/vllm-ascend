@@ -52,6 +52,7 @@ from vllm_ascend.models.config import (
 from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31Config
 from vllm_ascend.platform import (
     NPUPlatform,
+    _fix_incompatible_config,
     _fix_upstream_eplb_config,
     _force_fx_aot_cache,
     _install_device_id_narrowing,
@@ -3551,3 +3552,39 @@ def test_stale_value_surviving_the_override_warns(_mega_aot_env, monkeypatch):
     _force_fx_aot_cache()
 
     assert warned and MEGA_AOT_ENV in warned[0]
+
+
+@pytest.mark.parametrize(
+    ("is_mm_prefix_lm", "is_multimodal_model", "initial", "expected", "warns"),
+    [
+        (True, True, False, True, True),
+        (True, True, True, True, False),
+        (False, True, False, False, False),
+        (True, False, False, False, False),
+    ],
+)
+def test_fix_incompatible_config_mm_prefix_lm_disables_chunked_mm_input(
+    monkeypatch, is_mm_prefix_lm, is_multimodal_model, initial, expected, warns
+):
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(is_mm_prefix_lm=is_mm_prefix_lm, multimodal_config=None),
+        cache_config=None,
+        observability_config=None,
+        scheduler_config=SimpleNamespace(
+            is_multimodal_model=is_multimodal_model,
+            disable_chunked_mm_input=initial,
+        ),
+        speculative_config=None,
+        kv_transfer_config=None,
+        attention_config=None,
+        parallel_config=SimpleNamespace(enable_eplb=False),
+        compilation_config=None,
+    )
+    warned: list[str] = []
+    monkeypatch.setattr(platform.logger, "warning_once", warned.append)
+    monkeypatch.setattr(platform, "_force_fx_aot_cache", lambda: None)
+
+    _fix_incompatible_config(vllm_config)
+
+    assert vllm_config.scheduler_config.disable_chunked_mm_input is expected
+    assert bool(warned) is warns

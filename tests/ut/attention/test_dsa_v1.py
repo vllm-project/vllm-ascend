@@ -1253,18 +1253,20 @@ def test_forward_runs_mixed_prefill_and_decode_in_one_attention_call():
 
 
 @pytest.mark.parametrize(
-    ("num_prefills", "num_decodes", "num_decode_tokens"),
+    ("num_prefills", "num_decodes", "num_decode_tokens", "has_vision_indices"),
     [
-        (0, 2, 3),
-        (2, 0, 0),
-        (1, 1, 1),
+        (0, 2, 3, False),
+        (0, 2, 3, True),
+        (2, 0, 0, False),
+        (1, 1, 1, False),
     ],
-    ids=["decode_only", "prefill_only", "mixed"],
+    ids=["decode_only", "decode_with_vision_indices", "prefill_only", "mixed"],
 )
 def test_forward_attention_routes_unified_req_metadata(
     num_prefills: int,
     num_decodes: int,
     num_decode_tokens: int,
+    has_vision_indices: bool,
 ):
     impl = _make_impl()
     impl.multistream_dsv4_dsa_overlap = True
@@ -1275,6 +1277,7 @@ def test_forward_attention_routes_unified_req_metadata(
     sin = torch.zeros((5, 1, 1, 2))
     slot_mapping = torch.arange(6, dtype=torch.int32).reshape(3, 2)
     sas_metadata = torch.arange(SAS_METADATA_BUFFER_SIZE, dtype=torch.int32)
+    vision_swa_indices = torch.zeros((3, 1, 128), dtype=torch.int32) if has_vision_indices else None
     req_metadata = AscendDSAReqMetadata(
         block_table=torch.tensor([[1], [2]], dtype=torch.int32),
         seq_lens=torch.tensor([8, 6], dtype=torch.int32),
@@ -1286,6 +1289,7 @@ def test_forward_attention_routes_unified_req_metadata(
         sas_metadata=sas_metadata,
         ori_win_left=7,
         ori_win_right=0,
+        vision_swa_indices=vision_swa_indices,
     )
     metadata = AscendDSAMetadata(
         num_actual_tokens=3,
@@ -1367,10 +1371,14 @@ def test_forward_attention_routes_unified_req_metadata(
     assert sparse_call.kwargs["cu_seqlens_q"] is req_metadata.query_start_loc
     assert sparse_call.kwargs["seqused_kv"] is req_metadata.seq_lens
     assert sparse_call.kwargs["metadata"] is sas_metadata
-    if num_prefills:
+    if num_prefills or has_vision_indices:
         assert sparse_call.kwargs["cu_seqlens_ori_kv"] is req_metadata.query_start_loc
     else:
         assert "cu_seqlens_ori_kv" not in sparse_call.kwargs
+    if has_vision_indices:
+        assert sparse_call.kwargs["ori_sparse_indices"] is vision_swa_indices
+    else:
+        assert "ori_sparse_indices" not in sparse_call.kwargs
 
 
 class TestAscendDSAComponentMetadata:

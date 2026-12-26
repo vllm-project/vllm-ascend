@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -5,10 +7,13 @@ import torch
 from torch import nn
 from vllm.model_executor.models.interfaces import supports_eagle3
 from vllm.models.deepseek_v4.common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
+from vllm.multimodal.inputs import PlaceholderRange
+from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 from vllm_ascend.models.deepseek_v4.vl_model import (
     AscendDeepseekV4ForConditionalGeneration,
 )
+from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 
 def test_vision_wrapper_exposes_dspark_aux_hidden_state_interface():
@@ -96,3 +101,23 @@ def test_embed_input_ids_without_image_params_is_passthrough(vision_wrapper):
     out = vision_wrapper.embed_input_ids(ids)
     base = vision_wrapper.language_model.embed_input_ids.return_value
     assert torch.equal(out, base)
+
+
+def test_vision_wrapper_exposes_mm_prefix_attributes_for_mrv2():
+    model = AscendDeepseekV4ForConditionalGeneration.__new__(AscendDeepseekV4ForConditionalGeneration)
+    if hasattr(model, "get_model_state_cls"):
+        state_cls = model.get_model_state_cls()
+        assert issubclass(state_cls, AscendModelState)
+    else:
+        state_cls = DefaultModelState
+    state: Any = object.__new__(state_cls)
+    state.model = model
+    state.model_config = SimpleNamespace(hf_text_config=SimpleNamespace(), get_sliding_window=lambda: 2)
+    state.mm_prefix_ranges = {}
+    state.rope_state = state.prompt_embeds_state = None
+    req = SimpleNamespace(
+        req_id="req-1",
+        mm_features=[SimpleNamespace(modality="image", mm_position=PlaceholderRange(offset=5, length=6))],
+    )
+    state.add_request(0, req)
+    assert state.mm_prefix_ranges == {"req-1": [(7, 10)]}
