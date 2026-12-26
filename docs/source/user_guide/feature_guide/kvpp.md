@@ -13,7 +13,7 @@ feature combinations it supports.
 
 KVPP (KV pipeline parallelism) distributes historical KV caches that would otherwise be replicated across TP ranks by layer for non-hybrid MLA/SFA models. This reduces persistent cache storage per rank, allowing the same HBM capacity to accommodate more context tokens or concurrent requests.
 
-KVPP can be combined with TP, EP, PP, and PCP.
+KVPP can be combined with TP, EP, PP, and PCP. KVPP broadcasts each layer as a contiguous buffer. If you set `VLLM_KV_CACHE_LAYOUT`, use `LBNHC` or `LBHNC`. Disable KVPP if your model requires a block-outermost layout.
 
 The pipeline parallelism in KVPP refers to KV cache storage and communication, while model computation keeps the parallel configuration described above. For the underlying layerwise KV storage concept, see **LayerSplit** in Z.ai's [Scaling Pain of Coding Agent Serving: Lessons from Debugging GLM-5 at Scale](https://z.ai/blog/scaling-pain).
 

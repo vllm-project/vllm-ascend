@@ -3,10 +3,13 @@ from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest import TestCase
+from unittest.mock import patch
 
 import torch
+import vllm.envs as vllm_envs
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.kvpp_utils import (
     indexer_name,
@@ -19,9 +22,42 @@ from tests.ut.kvpp_utils import (
 )
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.core import kv_cache_placement as placement
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
 
 class TestKVPPLayout(TestCase):
+    @patch.object(vllm_envs, "VLLM_KV_CACHE_LAYOUT", None)
+    def test_kvpp_filters_block_outermost_layouts_only_when_active(self):
+        builder = AscendKVCacheConfigBuilder()
+        block_first = [KVCacheLayout.BLHNC, KVCacheLayout.BLNHC, KVCacheLayout.BHLNC]
+        layer_first = [KVCacheLayout.LBHNC, KVCacheLayout.LBNHC]
+        candidates = block_first + layer_first
+        config = make_kvpp_config()
+        self.assertEqual(builder.filter_kv_cache_layouts(config, candidates, ()), layer_first)
+        with self.assertRaisesRegex(ValueError, "KVPP requires a layer-outermost"):
+            builder.filter_kv_cache_layouts(config, block_first, ())
+
+        config.additional_config["enable_kvpp"] = False
+        self.assertEqual(builder.filter_kv_cache_layouts(config, candidates, ()), candidates)
+        self.assertEqual(builder.filter_kv_cache_layouts(make_kvpp_config(tp=1), candidates, ()), candidates)
+
+    def test_kvpp_rejects_requested_and_preselected_block_outermost_layouts(self):
+        config = make_kvpp_config()
+        specs = make_kvpp_specs()
+        plan = placement.create_kvpp_cache_allocation_plan(config, make_layer_cache_configs(specs), 0)
+        cache = make_cache_config(specs)
+        for layout in (KVCacheLayout.BLHNC, KVCacheLayout.BLNHC, KVCacheLayout.BHLNC):
+            with self.subTest(layout=layout):
+                error = f"KVPP does not support block-outermost KV cache layout {layout.name}"
+                with (
+                    patch.object(vllm_envs, "VLLM_KV_CACHE_LAYOUT", layout.name),
+                    self.assertRaisesRegex(ValueError, error),
+                ):
+                    AscendKVCacheConfigBuilder().filter_kv_cache_layouts(config, [layout, KVCacheLayout.LBNHC], ())
+                cache.kv_cache_layout = layout.name
+                with self.assertRaisesRegex(ValueError, error):
+                    placement.apply_kvpp_kv_cache_plan(cache, plan)
+
     def test_owner_order_is_stable_across_ranks_and_registration_order(self):
         for tp, pcp, owners in (
             (3, 1, [0, 0, 0, 1, 1, 1, 2, 2]),

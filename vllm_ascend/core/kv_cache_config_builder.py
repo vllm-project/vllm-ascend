@@ -10,10 +10,12 @@ no longer needs a monkey patch for these decisions.
 """
 
 from collections import defaultdict
+from collections.abc import Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, fields, replace
 from typing import cast
 
+import vllm.envs as vllm_envs
 from vllm.config import VllmConfig
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder, can_share_block_table
@@ -33,6 +35,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.attention.context_parallel.generic_dcp import adjust_dcp_kv_cache_interleave_size
@@ -51,6 +54,7 @@ from vllm_ascend.core.kv_cache_interface import (
     get_shared_backing_layers,
     may_override_num_blocks,
 )
+from vllm_ascend.core.kv_cache_placement import validate_kvpp_layout
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     get_cache_reuse_policy,
@@ -245,6 +249,25 @@ _PER_LAYER_MULTI_GROUP_MODEL_TYPES = (
 
 class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     """Build Ascend cache layouts with vLLM's cross-worker planning flow."""
+
+    def filter_kv_cache_layouts(
+        self,
+        vllm_config: VllmConfig,
+        candidates: Sequence[KVCacheLayout],
+        layer_configs: Sequence[KVCacheLayerConfig],
+    ) -> list[KVCacheLayout]:
+        layouts = super().filter_kv_cache_layouts(vllm_config, candidates, layer_configs)
+        if not getattr(vllm_config, "additional_config", None) or KVPPConfig.from_vllm_config(vllm_config).size <= 1:
+            return layouts
+
+        # Give explicit overrides a KVPP-specific error before vLLM checks membership.
+        validate_kvpp_layout(vllm_envs.VLLM_KV_CACHE_LAYOUT)
+        compatible = [layout for layout in layouts if not layout.is_block_outermost]
+        if not compatible:
+            raise ValueError(
+                "KVPP requires a layer-outermost KV cache layout. Disable KVPP for block-outermost layouts."
+            )
+        return compatible
 
     def get_kv_cache_groups(
         self,
