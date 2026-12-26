@@ -491,7 +491,7 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
 
     ##### Prepare the DP Launcher {: #prepare-the-950dt-dp-launcher }
 
-    ??? dsv41-setup "Set up the DP launcher on both nodes"
+    ??? dsv41-setup "Script and arguments"
 
         On both nodes, create a working directory inside the container:
 
@@ -652,7 +652,6 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
         arguments, including omitted PCP/PP defaults. Direct shell-template calls
         must also supply all nine arguments.
 
-    Choose the same operator configuration on both nodes.
     Prefill and Decode can start concurrently in separate terminals. Each
     launcher runs in the foreground; keep its terminal open.
 
@@ -2197,7 +2196,7 @@ Select the tab for the target hardware.
     **Reusing a running pool:** Keep the existing MetaService and approved
     configuration files on both hosts. Before starting workers, verify that
     the embedded LocalServices will not reinitialize any SSDs. Skip the rest
-    of this subsection and continue with Section 5.4.1.2 in the selected tab.
+    of this subsection and continue with Section 5.4.1.2.
 
     For a new pool, create `meta.conf` on the MetaService node:
 
