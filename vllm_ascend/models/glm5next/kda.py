@@ -562,6 +562,20 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         self._conv_state_dim_first = is_conv_state_dim_first()
         # Only piecewise capture needs a stable output address across the eager break.
         self._needs_output_buffer = compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
+        raw_prefill_backend = (vllm_config.additional_config or {}).get("kda_prefill_backend", "auto")
+        self.kda_prefill_backend = (
+            "flashinfer" if str(raw_prefill_backend).strip().lower() == "flashinfer" else "triton"
+        )
+        if (
+            self.kda_prefill_backend == "flashinfer"
+            and not self._needs_output_buffer
+            and compilation_config.cudagraph_mode.has_full_cudagraphs()
+        ):
+            raise ValueError(
+                "FlashInfer KDA prefill is not graph-capturable in full cudagraph mode; "
+                "use PIECEWISE cudagraphs or the triton KDA prefill backend."
+            )
+        logger.info_once("GLM5Next KDA prefill backend: %s", self.kda_prefill_backend)
 
     @torch.inference_mode()
     def process_weights_after_loading(self, act_dtype: torch.dtype | None = None) -> None:
@@ -1010,6 +1024,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 self.A_log,
                 self.dt_bias,
                 lower_bound,
+                backend=self.kda_prefill_backend,
             )
             output = prefill_output if output is None else torch.cat((output, prefill_output), dim=1)
         assert output is not None

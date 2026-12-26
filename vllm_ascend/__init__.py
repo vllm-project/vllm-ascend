@@ -51,6 +51,16 @@ if _triton_available:
 
 _GLOBAL_PATCH_APPLIED = False
 
+# FlashInfer publishes its bundled AOT vendor paths to ASCEND_CUSTOM_OPP_PATH
+# when imported. The CANN runtime reads that variable only when the NPU device
+# context is created, so import FlashInfer before any vllm-ascend submodule can
+# initialize the device (or import fla_npu first and normalize the same env).
+try:
+    import flashinfer  # noqa: F401
+except ImportError:
+    # FlashInfer is an optional dependency for non-KDA and CPU-only paths.
+    pass
+
 
 def _ensure_global_patch():
     """Apply process-wide vLLM patches before engine-core initialization.
