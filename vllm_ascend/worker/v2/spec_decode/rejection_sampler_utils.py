@@ -75,10 +75,11 @@ def _probabilistic_rejection_kernel(
     target_local_sumexp_stride,
     # [num_logits]
     draft_sampled_ptr,
-    # [max_num_reqs, num_speculative_steps, V]
+    # [max_num_reqs, num_speculative_steps, draft_vocab_size]
     draft_logits_ptr,
     draft_logits_stride_0,
     draft_logits_stride_1,
+    draft_vocab_size,
     # [num_logits, num_blocks]
     draft_local_max_ptr,
     draft_local_max_stride,
@@ -260,11 +261,14 @@ def _probabilistic_rejection_kernel(
                 u = tl.max(tl.rand(u_seed, tl.arange(0, 1)).to(tl.float32), axis=0)
                 u = tl.maximum(u, _TL_RAND_MIN)
                 if HAS_DRAFT_LOGITS:
+                    # Tokens outside the draft vocabulary have zero draft probability.
                     draft_logit = tl.load(
                         draft_logits_ptr
                         + req_state_idx * draft_logits_stride_0
                         + i * draft_logits_stride_1
-                        + draft_sampled
+                        + draft_sampled,
+                        mask=is_valid_draft & (draft_sampled < draft_vocab_size),
+                        other=float("-inf"),
                     ).to(tl.float32)
                     # Match the temperature-scaled block statistics.
                     draft_temp = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
@@ -613,6 +617,7 @@ def rejection_sample(
         draft_logits,
         draft_logits.stride(0),
         draft_logits.stride(1),
+        draft_vocab_size,
         draft_local_max,
         draft_local_max.stride(0),
         draft_local_sumexp,
