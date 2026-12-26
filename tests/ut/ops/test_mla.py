@@ -28,7 +28,7 @@ from vllm_ascend.lora.utils import (
     finalize_mla_lora,
     refresh_all_lora_classes,
 )
-from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention, IndexerWrapper
+from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention, IndexerWrapper, mla_forward
 
 
 class TestAscendSFAIndexerBackend(TestBase):
@@ -497,6 +497,28 @@ class TestAscendMultiHeadLatentAttention(TestBase):
 
                 self.assertEqual(fused_qkv_a_proj._fused_preprocess_managed, should_mark)
                 self.assertEqual(q_proj._fused_preprocess_managed, should_mark)
+
+    def test_mla_forward_selects_outer_eager_break_by_compile_switch(self):
+        hidden_states = torch.zeros(3, self.hidden_size)
+        output = torch.empty_like(hidden_states)
+        log_positions = torch.arange(3)
+        for compile_output_gate in (False, True):
+            with self.subTest(compile_output_gate=compile_output_gate):
+                layer = SimpleNamespace(
+                    mla_attn=SimpleNamespace(impl=SimpleNamespace(enable_mla_output_gate_compile=compile_output_gate))
+                )
+                context = SimpleNamespace(no_compile_layers={"layer": layer})
+                with (
+                    patch("vllm_ascend.ops.mla.get_forward_context", return_value=context),
+                    patch("vllm_ascend.ops.mla._mla_forward") as compiled_boundary,
+                    patch("vllm_ascend.ops.mla._mla_forward_with_eager_break") as eager_boundary,
+                ):
+                    mla_forward(hidden_states, output, "layer", log_positions)
+
+                selected = compiled_boundary if compile_output_gate else eager_boundary
+                skipped = eager_boundary if compile_output_gate else compiled_boundary
+                selected.assert_called_once_with(hidden_states, output, "layer", log_positions)
+                skipped.assert_not_called()
 
     @patch("vllm_ascend.ops.mla.IndexerWrapper")
     @patch("vllm_ascend.ops.mla.torch.ops.vllm.mla_forward")

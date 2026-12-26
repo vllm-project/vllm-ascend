@@ -1,5 +1,6 @@
 from copy import copy
 from dataclasses import dataclass, fields, replace
+from functools import cache as _cache
 from typing import Any, ClassVar, NamedTuple, TypeVar
 
 import numpy as np
@@ -7,8 +8,10 @@ import torch
 import torch.nn.functional as F
 import torch_npu
 from vllm.compilation import backends
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
 from vllm.lora.layers import BaseLayerWithLoRA
 from vllm.model_executor.layers.attention.mla_attention import (
@@ -18,7 +21,7 @@ from vllm.model_executor.layers.attention.mla_attention import (
 )
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.offloader.base import NoopOffloader, get_offloader
-from vllm.model_executor.utils import replace_parameter
+from vllm.model_executor.utils import maybe_disable_graph_partition, replace_parameter
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backend import (
@@ -118,6 +121,21 @@ TRANSPOSE_BMM_MAX_SUPPORTED_DIM = 65536
 
 PROLOG_V3_SUPPORTED_INPUT_SIZES = (1024, 2048, 3072, 4096, 5120, 6144, 7168, 7680, 8192)
 PROLOG_V3_MAX_BLOCK_SIZE = 1024
+
+
+def _mla_output_gate(projected: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    projected.mul_(torch.sigmoid(gate.float()).to(gate.dtype))
+    return projected
+
+
+@_cache
+def _get_compiled_mla_output_gate():
+    """Cache one compiled callable per worker process for all MLA layers."""
+    options: dict[str, Any] = maybe_disable_graph_partition("inductor")
+    options["npu_backend"] = "triton_experimental"
+    # Preserve the output dtype's intermediate sigmoid rounding after fusion.
+    options["emulate_precision_casts"] = True
+    return torch.compile(_mla_output_gate, dynamic=True, backend="inductor", options=options)
 
 
 def _quantize_flashmla_query(q_nope, q_rope, kv_descale):
@@ -1190,6 +1208,33 @@ class PrefillMLAPreprocessResult(NamedTuple):
     value: torch.Tensor | None = None
 
 
+def _update_mla_replay_metadata(attn_metadata: AscendMLAMetadata, layer_name: str) -> None:
+    if not is_forward_context_available():
+        return
+    runtime_metadata: Any = get_forward_context().attn_metadata
+    if isinstance(runtime_metadata, dict):
+        runtime_metadata = runtime_metadata.get(layer_name)
+    if runtime_metadata is None or runtime_metadata is attn_metadata:
+        return
+    if attn_metadata.prefill is not None and runtime_metadata.prefill is not None:
+        attn_metadata.prefill = runtime_metadata.prefill
+    if attn_metadata.decode is None or runtime_metadata.decode is None:
+        return
+
+    current_rows = runtime_metadata.block_tables.shape[0]
+    current_seq_lens = runtime_metadata.seq_lens[:current_rows].tolist()
+    captured_seq_lens = attn_metadata.decode.seq_lens_list
+    attn_metadata.decode.seq_lens_list = current_seq_lens + [0] * (len(captured_seq_lens) - len(current_seq_lens))
+    attn_metadata.decode.seq_lens = runtime_metadata.seq_lens[:current_rows]
+
+    captured_block_table = attn_metadata.decode.block_table
+    # The runner has already updated a shared static table at the same address.
+    if captured_block_table.data_ptr() != runtime_metadata.block_tables.data_ptr():
+        captured_block_table[:current_rows].copy_(runtime_metadata.block_tables)
+        if current_rows < captured_block_table.shape[0]:
+            captured_block_table[current_rows:].zero_()
+
+
 @dataclass(frozen=True, slots=True)
 class MLAParamProvider:
     layer_name: str
@@ -1321,6 +1366,9 @@ class AscendMLAImpl(MLAAttentionImpl):
 
         ascend_config = get_ascend_config()
         self.enable_kv_nz = ascend_config.enable_kv_nz
+        self.enable_mla_output_gate_compile = (
+            self.use_output_gate and ascend_config.ascend_compilation_config.enable_mla_output_gate_compile
+        )
 
         self.ring_mla_mask_size = 512
 
@@ -4208,42 +4256,52 @@ class AscendMLAImpl(MLAAttentionImpl):
         # result unless preprocessing produced a fused output gate.
         if preprocess_gate is not None:
             gate = preprocess_gate
-        if decode_preprocess_res is not None:
-            # MLA Preprocess for decoding
-            if attn_metadata.external_flashmla is not None:
-                output_decode = self._forward_external_flashmla(
-                    decode_preprocess_res, external_flash_cache, attn_metadata
+
+        def run_attention(o_proj_input: torch.Tensor) -> None:
+            _update_mla_replay_metadata(attn_metadata, layer_name)
+            if decode_preprocess_res is not None:
+                # MLA Preprocess for decoding
+                if attn_metadata.external_flashmla is not None:
+                    output_decode = self._forward_external_flashmla(
+                        decode_preprocess_res, external_flash_cache, attn_metadata
+                    )
+                else:
+                    output_decode = self._forward_decode(decode_preprocess_res, kv_cache[0].shape[1], attn_metadata)
+
+                o_proj_input[:num_decode_tokens] = output_decode
+
+            if prefill_preprocess_res is not None:
+                # FIX: aicore move should be also placed on the comm stream in dbo,
+                # otherwise it may affect the accuracy
+                # TODO: use an elegant way to overlap
+                output_prefill = self._forward_prefill(
+                    prefill_preprocess_res.q_nope,
+                    prefill_preprocess_res.q_pe,
+                    prefill_preprocess_res.k_nope,
+                    prefill_preprocess_res.k_pe,
+                    prefill_preprocess_res.value,
+                    kv_cache,
+                    attn_metadata,
                 )
-            else:
-                output_decode = self._forward_decode(decode_preprocess_res, kv_cache[0].shape[1], attn_metadata)
 
-            o_proj_input[:num_decode_tokens] = output_decode
+                o_proj_input[num_decode_tokens:num_actual_tokens] = output_prefill
 
-        if prefill_preprocess_res is not None:
-            # FIX: aicore move should be also placed on the comm stream in dbo,
-            # otherwise it may affect the accuracy
-            # TODO: use an elegant way to overlap
-            output_prefill = self._forward_prefill(
-                prefill_preprocess_res.q_nope,
-                prefill_preprocess_res.q_pe,
-                prefill_preprocess_res.k_nope,
-                prefill_preprocess_res.k_pe,
-                prefill_preprocess_res.value,
-                kv_cache,
-                attn_metadata,
-            )
+            elif idle_prefill:
+                # Match the query owners' history gathers after decode, without
+                # projecting queries or running attention on padding.
+                assert attn_metadata.prefill is not None
+                chunks = attn_metadata.prefill.chunked_context
+                if chunks is not None:
+                    for i in range(len(chunks.seq_tot)):
+                        self._load_context_chunk(kv_cache, attn_metadata, i, self.qk_rope_head_dim, torch.bfloat16)
 
-            o_proj_input[num_decode_tokens:num_actual_tokens] = output_prefill
-        elif idle_prefill:
-            # Match the query owners' history gathers after decode, without
-            # projecting queries or running attention on padding.
-            assert attn_metadata.prefill is not None
-            chunks = attn_metadata.prefill.chunked_context
-            if chunks is not None:
-                for i in range(len(chunks.seq_tot)):
-                    self._load_context_chunk(kv_cache, attn_metadata, i, self.qk_rope_head_dim, torch.bfloat16)
+        # With the outer break disabled, only attention stays eager; the gate and o_proj are captured.
+        eager_break_during_capture(run_attention)(o_proj_input)
         if gate is not None:
-            flash_attention_gate(o_proj_input, gate)
+            if getattr(self, "enable_mla_output_gate_compile", False):
+                _get_compiled_mla_output_gate()(o_proj_input, gate)
+            else:
+                flash_attention_gate(o_proj_input, gate)
         # O proj
         output[...] = self.o_proj(o_proj_input)[0]
 

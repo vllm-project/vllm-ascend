@@ -359,8 +359,19 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
         return output
 
 
-@eager_break_during_capture
 def mla_forward(
+    hidden_states: torch.Tensor,
+    output: torch.Tensor,
+    layer_name: str,
+    log_positions: torch.Tensor | None = None,
+) -> None:
+    layer = get_forward_context().no_compile_layers[layer_name]
+    if getattr(layer.mla_attn.impl, "enable_mla_output_gate_compile", False):
+        return _mla_forward(hidden_states, output, layer_name, log_positions)
+    return _mla_forward_with_eager_break(hidden_states, output, layer_name, log_positions)
+
+
+def _mla_forward(
     hidden_states: torch.Tensor,
     output: torch.Tensor,
     layer_name: str,
@@ -390,6 +401,9 @@ def mla_forward(
     kv_cache = self.mla_attn.kv_cache
     self.mla_attn.impl.forward(self.mla_attn.layer_name, hidden_states, kv_cache, attn_metadata, output)
     return
+
+
+_mla_forward_with_eager_break = eager_break_during_capture(_mla_forward)
 
 
 def mla_forward_fake(
