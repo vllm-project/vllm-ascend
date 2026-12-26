@@ -68,6 +68,7 @@ from vllm_ascend.utils import (
     is_decoder_append_prefill_scheduler,
     is_moe_model,
     model_uses_kpool_indexer,
+    packed_fp4_page_sized_by_mamba_patch,
     pad_num_tokens,
     refresh_block_size,
     update_cudagraph_capture_sizes,
@@ -526,14 +527,16 @@ class NPUPlatform(Platform):
 
     @classmethod
     def _align_hybrid_block_size(cls, vllm_config: VllmConfig, backend_cls) -> None:
+        cache_dtype = vllm_config.cache_config.cache_dtype
+        packed_fp4_on_patch = cache_dtype == "fp4" and packed_fp4_page_sized_by_mamba_patch()
         if (
             vllm_config.model_config.use_mla
-            and vllm_config.cache_config.cache_dtype in ("int8", "fp8")
+            and (cache_dtype in ("int8", "fp8") or packed_fp4_on_patch)
             and model_uses_kpool_indexer(vllm_config.model_config)
         ):
             from vllm.model_executor.models.config import HybridAttentionMambaModelConfig
 
-            # Reuse Ascend's packed C8 geometry, including scale bytes and
+            # Reuse Ascend's packed C8/FP4 geometry, including scale bytes and
             # compressed indexer alignment, after the backend selects its block size.
             HybridAttentionMambaModelConfig.verify_and_update_config(vllm_config)
             return

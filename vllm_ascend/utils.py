@@ -1043,6 +1043,14 @@ def vllm_version_is(target_vllm_version: str):
         )
 
 
+def packed_fp4_page_sized_by_mamba_patch() -> bool:
+    """Whether the packed FP4 MLA page is sized by the Ascend mamba patch.
+
+    v0.35.0 has no backend row-width hook (vLLM #70960); drop with v0.35.0.
+    """
+    return vllm_version_is("0.35.0")
+
+
 def speculator_uses_target_hidden_states(config: SpeculativeConfig) -> bool:
     return config.uses_target_hidden_states
 

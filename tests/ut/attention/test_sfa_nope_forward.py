@@ -109,6 +109,7 @@ def test_nope_exec_kv_preserves_padding_and_special_values(block_size, dtype, sl
         kv_a_layernorm=lambda x: x,
         enable_sparse_sfa_c8=False,
         enable_sparse_sfa_hif8=False,
+        enable_sparse_sfa_fp4=False,
     )
     impl._exec_kv_local = AscendSFAImpl._exec_kv_local.__get__(impl)
     native = sparse_mla.torch_npu.npu_scatter_nd_update_
@@ -136,6 +137,7 @@ def test_nope_exec_kv_trims_unused_slots_and_converts_values():
         kv_a_layernorm=lambda x: x,
         enable_sparse_sfa_c8=False,
         enable_sparse_sfa_hif8=False,
+        enable_sparse_sfa_fp4=False,
     )
     impl._exec_kv_local = AscendSFAImpl._exec_kv_local.__get__(impl)
     AscendSFAImpl.exec_kv(impl, values, None, None, (cache,), slots, SimpleNamespace(pcp_partitioned=False))
@@ -158,6 +160,7 @@ def test_nope_exec_kv_uses_write_dsa_cache_for_strided_pages():
         kv_a_layernorm=lambda x: x,
         enable_sparse_sfa_c8=False,
         enable_sparse_sfa_hif8=False,
+        enable_sparse_sfa_fp4=False,
     )
     impl._exec_kv_local = AscendSFAImpl._exec_kv_local.__get__(impl)
     with (

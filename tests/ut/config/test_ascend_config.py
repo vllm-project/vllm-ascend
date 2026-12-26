@@ -2435,6 +2435,69 @@ class TestUpstreamConfigCompatibility(TestBase):
         self.assertEqual(config.get_mc2_comm_alg(), "fullmesh_v1")
 
 
+class TestSparseSfaFp4HardwareValidation(TestBase):
+    def _config(self, enabled: bool):
+        return AscendConfig(
+            sparse_kv_offload_config=SimpleNamespace(enabled=False),
+            enable_sparse_sfa_fp4=enabled,
+        )
+
+    @staticmethod
+    def _vllm_config(kv_lora_rank=512, qk_rope_head_dim=0, dcp=1, cache_dtype="fp4"):
+        hf_text_config = SimpleNamespace(kv_lora_rank=kv_lora_rank, qk_rope_head_dim=qk_rope_head_dim)
+        return SimpleNamespace(
+            model_config=SimpleNamespace(hf_text_config=hf_text_config),
+            parallel_config=SimpleNamespace(decode_context_parallel_size=dcp),
+            cache_config=SimpleNamespace(cache_dtype=cache_dtype),
+        )
+
+    def test_non_fp4_cache_dtype_accepts_any_hardware(self):
+        with patch(
+            "vllm_ascend.ascend_config.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A3),
+        ):
+            self._config(False)._validate_sparse_sfa_fp4_cache(self._vllm_config(cache_dtype="auto"))
+        self._config(False)._validate_sparse_sfa_fp4_cache(self._vllm_config(576, 64, dcp=2, cache_dtype="auto"))
+
+    def test_fp4_without_sparse_sfa_model_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "requires a sparse-attention MLA model"):
+            self._config(False)._validate_sparse_sfa_fp4_cache(self._vllm_config())
+
+    @patch("vllm_ascend.ascend_config.importlib.util.find_spec", return_value=object())
+    @patch(
+        "vllm_ascend.ascend_config.get_current_hardware_profile",
+        return_value=get_hardware_profile(AscendDeviceType.A5),
+    )
+    def test_a5_accepts_packed_fp4(self, _mock_profile, _mock_find_spec):
+        self._config(True)._validate_sparse_sfa_fp4_cache(self._vllm_config())
+
+        for kwargs, err in (
+            ({"kv_lora_rank": 576}, r"requires kv_lora_rank=512, but got 576"),
+            ({"kv_lora_rank": None}, r"requires kv_lora_rank=512, but got None"),
+            ({"qk_rope_head_dim": 64}, r"requires NoPE \(qk_rope_head_dim=0\), but got 64"),
+            ({"qk_rope_head_dim": None}, r"requires NoPE \(qk_rope_head_dim=0\), but got None"),
+            ({"dcp": 2}, "does not support decode context parallelism"),
+        ):
+            with self.subTest(**kwargs), self.assertRaisesRegex(ValueError, err):
+                self._config(True)._validate_sparse_sfa_fp4_cache(self._vllm_config(**kwargs))
+
+    def test_non_a5_hardware_rejects_packed_fp4(self):
+        for device in (
+            AscendDeviceType.A2,
+            AscendDeviceType.A3,
+            AscendDeviceType._310P,
+        ):
+            with (
+                self.subTest(device=device),
+                patch(
+                    "vllm_ascend.ascend_config.get_current_hardware_profile",
+                    return_value=get_hardware_profile(device),
+                ),
+                self.assertRaisesRegex(NotImplementedError, "not supported by the current hardware profile"),
+            ):
+                self._config(True)._validate_sparse_sfa_fp4_cache(self._vllm_config())
+
+
 class TestTopLevelSwitchTypeValidation(TestBase):
     """Verify @config migration gives top-level AscendConfig switches type validation.
 
@@ -3006,6 +3069,27 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         config = init_ascend_config(vc)
 
         self.assertTrue(config.enable_sparse_sfa_c8)
+
+    @_clean_up
+    @patch(
+        "vllm_ascend.ascend_config.importlib.util.find_spec",
+        side_effect=lambda name, *args: object() if name == "cann_ops_transformer" else real_find_spec(name, *args),
+    )
+    @patch(
+        "vllm_ascend.ascend_config.get_current_hardware_profile",
+        return_value=get_hardware_profile(AscendDeviceType.A5),
+    )
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_sparse_sfa_fp4_is_derived_on_factory_path(self, mock_fix, mock_profile, mock_find_spec):
+        vc = VllmConfig()
+        vc.cache_config.cache_dtype = "fp4"
+        vc.model_config.use_mla = True
+        vc.model_config.hf_text_config = SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=0, index_kpool=2)
+
+        config = init_ascend_config(vc)
+
+        self.assertTrue(config.enable_sparse_sfa_fp4)
+        self.assertTrue(config.uses_packed_sfa_main_cache)
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")

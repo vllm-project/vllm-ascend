@@ -997,6 +997,7 @@ class AscendConfig:
     enable_sp_by_pass: bool = False
     enable_sparse_sfa_turboquant: bool = False
     enable_sparse_sfa_c8: bool = False
+    enable_sparse_sfa_fp4: bool = False
     enable_sparse_li_c8: bool = False
     enable_sparse_li_c4: bool = False
     pd_tp_ratio: int = 1
@@ -1292,6 +1293,7 @@ class AscendConfig:
         cache_dtype = getattr(cache_config, "cache_dtype", None)
         self.enable_sparse_sfa_turboquant = cache_dtype == "turboquant_4bit_nc" and use_sparse_sfa
         self.enable_sparse_sfa_c8 = vllm_config.cache_config.cache_dtype in ["fp8", "int8"] and use_sparse_sfa
+        self.enable_sparse_sfa_fp4 = cache_dtype == "fp4" and use_sparse_sfa
         indexer_kv_dtype = vc.attention_config.indexer_kv_dtype
         self.enable_sparse_li_c8 = indexer_kv_dtype in ("fp8", "int8") and use_sparse
         self.enable_sparse_li_c4 = indexer_kv_dtype == "mxfp4" and use_sparse
@@ -1341,8 +1343,9 @@ class AscendConfig:
         # mix_placement mutex
         self._check_mix_placement()
 
-        # sparse KV offload vs packed SFA main cache mutex
+        # packed SFA main cache: offload mutex plus FP4 hardware and layout support
         self._validate_sparse_packed_kv_offload_compatibility(is_hif8_c8_kv_quant(vllm_config))
+        self._validate_sparse_sfa_fp4_cache(vllm_config)
         if fallback_for_swiglu_limits or fallback_for_unsupported_megamoe:
             # Keep the derived flags until the mode-3 hardware and model checks have run.
             self._megamoe_supported = False
@@ -1398,7 +1401,9 @@ class AscendConfig:
     def uses_packed_sfa_main_cache(self) -> bool:
         """Whether SFA stores its main KV cache in one packed tensor."""
         return bool(
-            getattr(self, "enable_sparse_sfa_c8", False) or getattr(self, "enable_sparse_sfa_turboquant", False)
+            getattr(self, "enable_sparse_sfa_c8", False)
+            or getattr(self, "enable_sparse_sfa_turboquant", False)
+            or getattr(self, "enable_sparse_sfa_fp4", False)
         )
 
     def _validate_mc2_comm_alg(self, vllm_config: VllmConfig) -> None:
@@ -1464,9 +1469,37 @@ class AscendConfig:
     def _validate_sparse_packed_kv_offload_compatibility(self, is_hif8_c8_kv_quant) -> None:
         if self.sparse_kv_offload_config.enabled and (self.uses_packed_sfa_main_cache or is_hif8_c8_kv_quant):
             raise NotImplementedError(
-                "Sparse KV offload does not support SFA main-cache quantization (C8, TQ4 or HIF8). "
+                "Sparse KV offload does not support SFA main-cache quantization (C8, TQ4, FP4 or HIF8). "
                 "Sparse LI C8 is supported because the indexer cache remains device-resident."
             )
+
+    def _validate_sparse_sfa_fp4_cache(self, vllm_config: VllmConfig) -> None:
+        cache_config = getattr(vllm_config, "cache_config", None)
+        if getattr(cache_config, "cache_dtype", None) != "fp4":
+            return
+        if not self.enable_sparse_sfa_fp4:
+            raise ValueError("--kv-cache-dtype fp4 requires a sparse-attention MLA model with an SFA or kpool indexer.")
+        if not get_current_hardware_profile().supports(HardwareCapability.PACKED_FP4_SFA_CACHE):
+            raise NotImplementedError(
+                "--kv-cache-dtype fp4 requires the packed FP4 SFA operator, which is not supported by "
+                "the current hardware profile."
+            )
+        if importlib.util.find_spec("cann_ops_transformer") is None:
+            raise RuntimeError(
+                "--kv-cache-dtype fp4 requires the cann_ops_transformer package "
+                "(packed FP4 sparse MLA and kv_compress_epilog); install the "
+                "ops-transformer build matching the worker's CANN and torch_npu."
+            )
+
+        hf_text_config = vllm_config.model_config.hf_text_config
+        kv_lora_rank = getattr(hf_text_config, "kv_lora_rank", None)
+        if kv_lora_rank != 512:
+            raise ValueError(f"--kv-cache-dtype fp4 requires kv_lora_rank=512, but got {kv_lora_rank}")
+        rope_head_dim = getattr(hf_text_config, "qk_rope_head_dim", None)
+        if rope_head_dim != 0:
+            raise ValueError(f"--kv-cache-dtype fp4 requires NoPE (qk_rope_head_dim=0), but got {rope_head_dim}")
+        if vllm_config.parallel_config.decode_context_parallel_size > 1:
+            raise ValueError("--kv-cache-dtype fp4 does not support decode context parallelism (DCP).")
 
     @classmethod
     def _check_mooncake_c8_kv_cache_quant(cls, vllm_config: VllmConfig) -> None:
@@ -2439,6 +2472,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         # and the model's sparse-attention support,not additional config.
         "enable_sparse_li_c4",
         "enable_sparse_sfa_turboquant",
+        "enable_sparse_sfa_fp4",
         "pd_tp_ratio",
         "pd_head_ratio",
         "num_head_replica",

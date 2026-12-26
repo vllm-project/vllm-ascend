@@ -243,6 +243,9 @@ class HardwareCapability(Enum):
     GMM1_SITU_QUANT_MSD = auto()
     # Enable the custom QSFA route for GLM DSA packed INT8 attention.
     GLM_DSA_PACKED_INT8_QSFA = auto()
+    # Packed FP4 SFA main-cache kernels (kv_compress_epilog and the mixed-quant
+    # sparse MLA quant_mode=4 path).
+    PACKED_FP4_SFA_CACHE = auto()
 
 
 class WeightFormat(Enum):
@@ -631,6 +634,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.TRITON_BATCH_MEMCPY,
                     HardwareCapability.UNRESTRICTED_MLAPO,
                     HardwareCapability.NPU_TOP_K_TOP_P,
+                    HardwareCapability.PACKED_FP4_SFA_CACHE,
                 }
             ),
         ),

@@ -242,6 +242,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
         super().__init__(*args, **kwargs)
         if self.enable_sparse_sfa_turboquant:
             raise ValueError("Ascend HiSparse does not support TurboQuant")
+        if self.enable_sparse_sfa_fp4:
+            raise ValueError("Ascend HiSparse does not support the packed FP4 main KV cache")
         if self.enable_sparse_sfa_c8:
             if (
                 self.c8_cache_dtype not in (torch.int8, torch.float8_e4m3fn)

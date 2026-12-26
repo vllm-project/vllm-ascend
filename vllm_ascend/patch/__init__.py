@@ -286,12 +286,21 @@
 #   1. `vllm.model_executor.models.config.HybridAttentionMambaModelConfig.verify_and_update_config`
 #    Why:
 #       block size is set to 16 in vLLM which is not supported by Ascend.
+#       Hybrid sparse-MLA models also need the packed SFA C8/FP4 main cache
+#       page aligned to the mamba state page and the compressed indexer.
 #    How：
-#       Set block size to 128 on npu.
+#       Set block size to 128 on npu. For kpool-indexer MLA models, size the
+#       attention page from the packed C8/FP4 row width (including scale bytes)
+#       and pad the mamba page to cover it; on v0.35.0 only, the packed FP4
+#       geometry is computed here because that release's MLA page does not
+#       query the backend for a row width. Newer vLLM reads the width from
+#       AscendSFABackend.customize_spec (forwarded by
+#       AscendIndexerKPoolBackend.customize_spec).
 #    Related PR (if no, explain why):
 #       we'll fix this in vLLM soon.
 #    Future Plan:
-#       Remove this patch when vLLM merges the PR.
+#       Remove this patch when vLLM merges the PR. The v0.35.0-only packed
+#       FP4 sizing can be dropped once v0.35.0 is no longer supported.
 #
 # ** 12. File: platform/patch_mamba_config_310.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

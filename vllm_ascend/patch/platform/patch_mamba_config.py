@@ -9,6 +9,8 @@ from vllm.model_executor.models.config import MambaModelConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, get_dtype_size
 
+from vllm_ascend.utils import packed_fp4_page_sized_by_mamba_patch
+
 
 def _get_sparse_index_kpool(model_config) -> int | None:
     """Return the active sparse index-kpool ratio, if configured."""
@@ -37,6 +39,15 @@ def _using_sparse_sfa_c8(vllm_config, model_config) -> bool:
     from vllm_ascend.utils import model_uses_kpool_indexer, model_uses_sfa_sparse
 
     return model_uses_sfa_sparse(model_config) or model_uses_kpool_indexer(model_config)
+
+
+def _using_sparse_sfa_fp4(vllm_config, model_config) -> bool:
+    """Mirror AscendConfig.enable_sparse_sfa_fp4 gating at config time."""
+    if getattr(vllm_config.cache_config, "cache_dtype", None) != "fp4":
+        return False
+    from vllm_ascend.utils import model_uses_kpool_indexer
+
+    return model_uses_kpool_indexer(model_config)
 
 
 def _using_kv_store(vllm_config) -> bool:
@@ -71,12 +82,18 @@ def verify_and_update_config(cls, vllm_config) -> None:
     )
     logger.debug("Using kv store: %s", using_kv_store_with_hybrid)
     explicit_mamba_block_size = vllm_config.cache_config.mamba_block_size
+
     MambaModelConfig.verify_and_update_config(vllm_config)
 
     cache_config = vllm_config.cache_config
     model_config = vllm_config.model_config
     index_kpool = _get_sparse_index_kpool(model_config)
-    if index_kpool is not None:
+    # Packed FP4 is sized by this patch only on v0.35.0 (vLLM #70960); newer
+    # vLLM reads the width from AscendSFABackend.customize_spec.
+    skip_fp4_geometry = not packed_fp4_page_sized_by_mamba_patch() and _using_sparse_sfa_fp4(
+        vllm_config, model_config
+    )
+    if index_kpool is not None and not skip_fp4_geometry:
         parallel_config = vllm_config.parallel_config
         if cache_config.cache_dtype == "auto":
             kv_cache_dtype = model_config.dtype
@@ -105,6 +122,14 @@ def verify_and_update_config(cls, vllm_config) -> None:
             attn_head_size = model_config.get_head_size()
             attn_token_page_size = 2 * attn_head_size * attn_num_kv_heads * get_dtype_size(kv_cache_dtype)
 
+        sfa_fp4_packed = model_config.use_mla and _using_sparse_sfa_fp4(vllm_config, model_config)
+        if sfa_fp4_packed:
+            from vllm_ascend.attention.utils import get_sfa_fp4_packed_head_dim
+
+            attn_token_page_size = get_sfa_fp4_packed_head_dim(
+                model_config.hf_text_config.kv_lora_rank,
+            )
+
         sfa_c8_packed = model_config.use_mla and _using_sparse_sfa_c8(vllm_config, model_config)
         if sfa_c8_packed:
             # A C8-packed SFA page holds one token in kv_lora_rank int8 bytes
@@ -125,7 +150,7 @@ def verify_and_update_config(cls, vllm_config) -> None:
         min_block_size = cdiv(mamba_raw_page_size, attn_token_page_size)
         requested_block_size = cache_config.block_size or kernel_block_size
         attn_block_size = alignment_tokens * cdiv(max(requested_block_size, min_block_size), alignment_tokens)
-        if sfa_c8_packed:
+        if sfa_c8_packed or sfa_fp4_packed:
             # The packed C8 page must cover the mamba state page, otherwise
             # the page-strided KV view gains a per-block hole and the CANN
             # operator's AutoContiguous copies the whole KV pool once per
@@ -133,8 +158,8 @@ def verify_and_update_config(cls, vllm_config) -> None:
             # formula derives from min_block_size alone (544 -> 640 for
             # GLM-5.3-Flash); cap larger requests at it, since they only
             # coarsen scheduling granularity without adding coverage.
-            c8_block_size = alignment_tokens * cdiv(min_block_size, alignment_tokens)
-            attn_block_size = min(attn_block_size, c8_block_size)
+            packed_block_size = alignment_tokens * cdiv(min_block_size, alignment_tokens)
+            attn_block_size = min(attn_block_size, packed_block_size)
         if cache_config.block_size != attn_block_size:
             cache_config.block_size = attn_block_size
             logger.info(

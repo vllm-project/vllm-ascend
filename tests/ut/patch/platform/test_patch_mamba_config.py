@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -25,16 +26,19 @@ from vllm.model_executor.models.config import (
     MambaModelConfig,
 )
 from vllm.platforms.interface import Platform
+from vllm.utils.torch_utils import get_dtype_size
 
+from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
-from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim
+from vllm_ascend.attention.utils import get_sfa_fp4_packed_head_dim, get_sfa_qsfa_packed_head_dim
+from vllm_ascend.core import kv_cache_dtype_handlers  # noqa: F401
 from vllm_ascend.models.kimi_k3.kimi_k3 import AscendKimiK3ForConditionalGeneration
 from vllm_ascend.patch.platform.patch_mamba_config import (
     _get_sparse_index_kpool,
     _using_kv_store,
 )
 from vllm_ascend.platform import NPUPlatform
-from vllm_ascend.utils import get_mamba_cache_mode
+from vllm_ascend.utils import get_mamba_cache_mode, packed_fp4_page_sized_by_mamba_patch
 
 
 def _model_config(**text_config):
@@ -219,6 +223,75 @@ def test_backend_alignment_preserves_kpool_c8_page_geometry(cache_dtype, prefix_
             NPUPlatform._align_hybrid_block_size(config, backend)
             assert config.cache_config.block_size == runner_block_size
             assert config.cache_config.mamba_page_size_padded == runner_block_size * 528
+            assert config.cache_config.block_size // 4 % 16 == 0
+            expected_mamba_block_size = runner_block_size if prefix_caching else config.model_config.max_model_len
+            assert config.cache_config.mamba_block_size == expected_mamba_block_size
+
+
+@pytest.mark.parametrize("prefix_caching", [False, True])
+def test_backend_alignment_preserves_kpool_fp4_page_geometry(prefix_caching):
+    """A packed FP4 latent row must keep the runner's block size."""
+    config = _config(prefix_caching=prefix_caching)
+    config.parallel_config = SimpleNamespace(tensor_parallel_size=1)
+    config.cache_config.cache_dtype = "fp4"
+    config.cache_config.user_specified_block_size = False
+    config.cache_config.user_specified_mamba_block_size = False
+    config.cache_config.kv_cache_dtype_skip_layers = []
+    config.cache_config.mamba_page_size_padded = None
+    config.model_config = SimpleNamespace(
+        architecture="DummyHybridModel",
+        is_hybrid=True,
+        use_mla=True,
+        dtype=torch.bfloat16,
+        max_model_len=133120,
+        hf_text_config=SimpleNamespace(index_topk=2048, index_kpool=4, kv_lora_rank=512, qk_rope_head_dim=0),
+        hf_config=SimpleNamespace(model_type="glm5_next"),
+        get_num_kv_heads=lambda _parallel_config: 1,
+        get_head_size=lambda: 512,
+    )
+    # One packed FP4 row is 256 payload bytes plus 32 bf16 group scales.
+    fp4_row_bytes = get_sfa_fp4_packed_head_dim(512)
+    assert fp4_row_bytes == 320
+    if not packed_fp4_page_sized_by_mamba_patch():
+        from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+        forwarded = AscendIndexerKPoolBackend.customize_spec(
+            MLAAttentionSpec(block_size=1, num_kv_heads=1, head_size=512, dtype=torch.uint8, cache_dtype_str="fp4")
+        )
+        assert forwarded.state_content_bytes == fp4_row_bytes
+    mamba_shapes = ((8, 24576), (64, 128, 128))
+    mamba_dtypes = (torch.bfloat16, torch.float32)
+    model_cls = SimpleNamespace(
+        get_mamba_state_shape_from_config=lambda _config: mamba_shapes,
+        get_mamba_state_dtype_from_config=lambda _config: mamba_dtypes,
+    )
+    backend = SimpleNamespace(
+        get_preferred_block_size=lambda _default: 128,
+        get_supported_kernel_block_sizes=lambda: [128],
+        customize_spec=AscendIndexerKPoolBackend.customize_spec,
+    )
+    config.compilation_config = SimpleNamespace(static_forward_context={})
+
+    with (
+        patch.object(MambaModelConfig, "verify_and_update_config", wraps=MambaModelConfig.verify_and_update_config),
+        patch("vllm.model_executor.models.ModelRegistry.resolve_model_cls", return_value=(model_cls, None)),
+        patch("vllm.config.vllm.set_current_vllm_config", return_value=nullcontext()),
+    ):
+        HybridAttentionMambaModelConfig.verify_and_update_config(config)
+        mamba_raw_page_size = sum(
+            math.prod(shape) * get_dtype_size(dtype)
+            for shape, dtype in zip(mamba_shapes, mamba_dtypes, strict=True)
+        )
+        runner_block_size = 14336
+        if packed_fp4_page_sized_by_mamba_patch():
+            assert config.cache_config.block_size == runner_block_size
+            assert config.cache_config.block_size * fp4_row_bytes == mamba_raw_page_size
+
+        for _ in range(2):
+            config.cache_config.block_size = backend.get_preferred_block_size(128)
+            NPUPlatform._align_hybrid_block_size(config, backend)
+            assert config.cache_config.block_size == runner_block_size
+            assert config.cache_config.block_size * fp4_row_bytes == mamba_raw_page_size
             assert config.cache_config.block_size // 4 % 16 == 0
             expected_mamba_block_size = runner_block_size if prefix_caching else config.model_config.max_model_len
             assert config.cache_config.mamba_block_size == expected_mamba_block_size

@@ -167,6 +167,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.SUPPORT_TILELANG,
             HardwareCapability.TRITON_BATCH_MEMCPY,
             HardwareCapability.UNRESTRICTED_MLAPO,
+            HardwareCapability.PACKED_FP4_SFA_CACHE,
         }
     ),
 }
