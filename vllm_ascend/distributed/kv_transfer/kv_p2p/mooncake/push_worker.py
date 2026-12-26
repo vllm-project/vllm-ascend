@@ -1428,15 +1428,37 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
 
     def shutdown(self) -> None:
         self._stop_event.set()
+        first_error: BaseException | None = None
         for thread in (self._decode_listener_thread,):
             if thread is not None:
-                thread.shutdown()
+                try:
+                    thread.shutdown()
+                except BaseException as exc:
+                    if first_error is None:
+                        first_error = exc
         if self._sender_executor is not None:
-            self._sender_executor.shutdown(wait=True)
+            sender_executor = self._sender_executor
             self._sender_executor = None
-        for pool in self._done_executors.values():
-            pool.executor.shutdown(wait=True, cancel_futures=True)
+            try:
+                sender_executor.shutdown(wait=True)
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+        done_executors = list(self._done_executors.values())
         self._done_executors.clear()
+        for pool in done_executors:
+            try:
+                pool.executor.shutdown(wait=True, cancel_futures=True)
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
         if self._zmq_context is not None:
-            self._zmq_context.destroy(linger=0)
+            zmq_context = self._zmq_context
             self._zmq_context = None
+            try:
+                zmq_context.destroy(linger=0)
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
