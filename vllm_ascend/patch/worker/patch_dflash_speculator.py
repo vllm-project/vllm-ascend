@@ -16,16 +16,16 @@
 # This file is a part of the vllm-ascend project.
 #
 from contextvars import ContextVar
-from functools import WRAPPER_ASSIGNMENTS, wraps
+from functools import WRAPPER_ASSIGNMENTS, cache, wraps
 from typing import Any
 
 import vllm.v1.attention.selector as selector_module
 import vllm.v1.worker.gpu.spec_decode.dflash.cudagraph as cudagraph_module
 import vllm.v1.worker.gpu.spec_decode.dflash.speculator as speculator_module
 import vllm.v1.worker.gpu.spec_decode.dflash2.speculator as speculator2_module
+from vllm.compilation import backends
 from vllm.config import ParallelConfig
 
-from vllm_ascend.attention.backend_selector import is_dflash_fa3_enabled
 from vllm_ascend.attention.utils import is_replicated_draft_model_tag
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
@@ -75,18 +75,21 @@ speculator_module.replace = _preserve_pcp_replace
 
 # Remove once upstream clears use_pcp for replicated drafts (#65643)
 # and includes the model role in its attention backend cache key.
-_original_cached_get_attn_backend = selector_module._cached_get_attn_backend
+_get_attn_backend = selector_module._cached_get_attn_backend.__wrapped__
 
 
-@wraps(_original_cached_get_attn_backend, assigned=(*WRAPPER_ASSIGNMENTS, "cache_clear", "cache_info"))
+@cache
+@wraps(_get_attn_backend)
+def _cached_backend_by_tag(_model_tag, *args, **kwargs):
+    # The platform reads the live tag, but identical target and draft shapes share vLLM's cache key.
+    return _get_attn_backend(*args, **kwargs)
+
+
+@wraps(_cached_backend_by_tag, assigned=(*WRAPPER_ASSIGNMENTS, "cache_clear", "cache_info"))
 def _cached_get_attn_backend(backend, attn_selector_config, *args, **kwargs):
     if attn_selector_config.use_pcp and is_replicated_draft_model_tag():
         attn_selector_config = attn_selector_config._replace(use_pcp=False)
-    if is_dflash_fa3_enabled():
-        # An all-causal draft can have the exact same key as its target.
-        # Run vLLM's lookup without reading or replacing the target's entry.
-        return _original_cached_get_attn_backend.__wrapped__(backend, attn_selector_config, *args, **kwargs)
-    return _original_cached_get_attn_backend(backend, attn_selector_config, *args, **kwargs)
+    return _cached_backend_by_tag(backends.model_tag, backend, attn_selector_config, *args, **kwargs)
 
 
 selector_module._cached_get_attn_backend = _cached_get_attn_backend

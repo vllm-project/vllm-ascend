@@ -152,7 +152,6 @@ def selection(monkeypatch, profiles):
         path,
         {
             "_validate_flash_attn_npu_3",
-            "is_dflash_fa3_enabled",
             "_validate_fa3_common_constraints",
             "_validate_fa3_global_constraints",
             "_uses_minimax_fa3",
@@ -987,6 +986,7 @@ def test_dflash_fa3_selection(selection, arch, enabled, expected):
     r.config.cache_config.cache_dtype = "int8"
     r.config.speculative_config.method = "dflash"
     r.config.speculative_config.draft_model_config.architectures = [arch]
+    assert "flash_attention_v3" not in r.select()
     sys.modules["vllm.compilation"].backends.model_tag = "dflash_head"
     assert ("flash_attention_v3" in r.select()) is expected
 

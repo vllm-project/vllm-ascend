@@ -173,8 +173,9 @@ def test_preserve_pcp_replace_keeps_other_validation_and_thread_isolation():
 # upstream selects use_pcp before the cache lookup.
 def test_selector_cache_isolates_backbone_and_replicated_draft(monkeypatch):
     def get_attn_backend_cls(backend, *, attn_selector_config, num_heads):
-        return "pcp" if attn_selector_config.use_pcp else "local"
+        return "pcp" if attn_selector_config.use_pcp else backends.model_tag
 
+    monkeypatch.setattr(backends, "model_tag", "backbone")
     monkeypatch.setattr("vllm.platforms.current_platform", SimpleNamespace(get_attn_backend_cls=get_attn_backend_cls))
     monkeypatch.setattr(selector_module, "resolve_obj_by_qualname", lambda path: path)
     selector_cfg = AttentionSelectorConfig(
@@ -184,20 +185,13 @@ def test_selector_cache_isolates_backbone_and_replicated_draft(monkeypatch):
     select.cache_clear()
     try:
         assert select(None, selector_cfg, num_heads=8) == "pcp"
+        local = selector_cfg._replace(use_pcp=False)
+        assert select(None, local, num_heads=8) == "backbone"
         for tag in ("dspark_head", "dflash_head"):
             with set_model_tag(tag):
-                assert select(None, selector_cfg, num_heads=8) == "local"
-        assert select.cache_info().currsize == 2
-        assert select.cache_info().hits == 1
-
-        # A causal DFlash draft can share the exact selector key of a local target.
-        local = selector_cfg._replace(use_pcp=False)
-        monkeypatch.setattr(
-            patch_dflash_speculator, "is_dflash_fa3_enabled", lambda: backends.model_tag == "dflash_head"
-        )
-        monkeypatch.setattr("vllm.platforms.current_platform.get_attn_backend_cls", lambda *args, **kwargs: "fa3")
-        with set_model_tag("dflash_head"):
-            assert select(None, local, num_heads=8) == "fa3"
-        assert select(None, local, num_heads=8) == "local"
+                assert select(None, selector_cfg, num_heads=8) == tag
+                assert select(None, local, num_heads=8) == tag
+        assert select(None, local, num_heads=8) == "backbone"
+        assert select.cache_info().hits == 3
     finally:
         select.cache_clear()

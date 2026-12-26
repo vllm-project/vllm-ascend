@@ -192,24 +192,6 @@ def _validate_fa3_global_constraints(config, *, allow_local_draft: bool) -> bool
     )
 
 
-def is_dflash_fa3_enabled(config: VllmConfig | None = None) -> bool:
-    """Match the DFlash draft role for backend selection and cache isolation."""
-    from vllm.compilation import backends
-    from vllm.config import get_current_vllm_config_or_none
-
-    if getattr(backends, "model_tag", None) != "dflash_head":
-        return False
-    config = config or get_current_vllm_config_or_none()
-    spec = config.speculative_config if config else None
-    return (
-        spec is not None
-        and spec.draft_model_config is not None
-        and "DFlashDraftModel" in (spec.draft_model_config.architectures or ())
-        and FlashAttentionNpu3Model.DFLASH in get_current_hardware_profile().flash_attn_npu_3_models
-        and get_ascend_config().enable_dflash_fa3
-    )
-
-
 def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     """Select the optional FA3 backend for compatible target and draft layers."""
     profile = get_current_hardware_profile()
@@ -228,7 +210,12 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     from vllm.compilation import backends
 
     model_tag = getattr(backends, "model_tag", None)
-    if is_dflash_fa3_enabled(config):
+    if (
+        model_tag == "dflash_head"
+        and FlashAttentionNpu3Model.DFLASH in profile.flash_attn_npu_3_models
+        and "DFlashDraftModel" in (spec.draft_model_config.architectures or ())
+        and get_ascend_config().enable_dflash_fa3
+    ):
         return _validate_fa3_common_constraints(config, selector)
 
     target_hf_config = getattr(getattr(spec, "target_model_config", None), "hf_config", None)

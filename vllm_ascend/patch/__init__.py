@@ -917,8 +917,8 @@
 #       Preserve physical `prefill_context_parallel_size` during
 #       `DFlashSpeculator.__init__`, and clear `use_pcp=False` before backend
 #       cache lookup when `model_tag in ("dflash_head", "dspark_head")`.
-#       Eligible DFlash FA3 loads call the uncached vLLM selector, preserving
-#       cached target choices even when the two roles have identical shapes.
+#       Include the live model tag in the backend cache key so each role
+#       reuses its own selection even when the selector inputs match.
 #    Related PR:
 #       https://github.com/vllm-project/vllm/pull/65643
 #    Future Plan:
@@ -926,7 +926,7 @@
 #       vLLM merges #65643 and all supported vLLM versions preserve physical
 #       `prefill_context_parallel_size` in `DFlashSpeculator.__init__` and
 #       clear `use_pcp` for `dflash_head`/`dspark_head` in `selector.py`.
-#       Remove the DFlash FA3 bypass once the upstream backend cache key
+#       Remove the extra key once the upstream backend cache key
 #       distinguishes the draft role from the target.
 #
 # ** 25. File: worker/patch_eagle_speculator.py**
