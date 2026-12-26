@@ -33,9 +33,10 @@ def runtime(monkeypatch):
 def test_fixed_slot_ignores_rank_local_metadata(runtime):
     _, _, context = runtime
     # These are the unsynchronized metadata vectors seen by two DP ranks.
+    # The slot is the chunk budget, above every local count here.
     for local_count in (0, 1, 42, 48, 96):
         context.dp_metadata.num_tokens_across_dp_cpu.fill_(local_count)
-        assert parallel.engram_gathered_num_tokens() == 96
+        assert parallel.engram_gathered_num_tokens() == 1024
 
 
 @pytest.mark.parametrize("mode", ["prefill", "recompute_off", "profile", "uniform_warmup"])
@@ -55,31 +56,80 @@ def test_synchronized_paths_keep_metadata_slot(runtime, mode):
 
 
 @pytest.mark.parametrize(
-    "max_batched,max_seqs,spec,potential,expected",
+    "max_batched,potential,expected",
     [
-        (2048, 128, 5, 512, 768),
-        (640, 128, 5, 512, 640),
-        (1024, 16, None, 32, 32),
+        (2048, 512, 2048),
+        (640, 512, 640),
+        (1024, 32, 1024),
+        # Graph padding above the chunk budget still sizes the slot.
+        (256, 512, 512),
+        # Decode node from #21159: 32 seqs x 6 tokens bound a decode batch at
+        # 192, while a recompute chunk may hold up to max_num_batched_tokens.
+        (400, 192, 400),
     ],
 )
-def test_fixed_slot_covers_eager_decode_and_graph_padding(
-    runtime, monkeypatch, max_batched, max_seqs, spec, potential, expected
-):
+def test_fixed_slot_covers_recompute_chunks_and_graph_padding(runtime, monkeypatch, max_batched, potential, expected):
     config, _, _ = runtime
     config.scheduler_config.max_num_batched_tokens = max_batched
-    config.scheduler_config.max_num_seqs = max_seqs
-    config.speculative_config = None if spec is None else SimpleNamespace(num_speculative_tokens=spec)
     monkeypatch.setattr(parallel, "get_potential_max_tokens", lambda: potential)
     assert parallel.engram_gathered_num_tokens() == expected
 
 
 def test_overflow_fails_before_collective_and_bypasses_do_not_need_metadata(runtime, monkeypatch):
+    config, _, _ = runtime
+    # Keep the slot at the decode bound so 97 rows overflow it.
+    config.scheduler_config.max_num_batched_tokens = 96
     hashes = torch.empty((97, 2, 24), dtype=torch.int32)
     with pytest.raises(ValueError, match="exceeds the DP token slot"):
         parallel.gather_engram_hashes(hashes)
     assert parallel.gather_engram_hashes(hashes, dp_shared_memory=True) is hashes
     monkeypatch.setattr(parallel, "get_engram_dp_group", lambda: None)
     assert parallel.gather_engram_hashes(hashes) is hashes
+
+
+def _use_21159_decode_config(runtime, monkeypatch):
+    # Decode node from #21159: 32 seqs x 6 tokens bound a decode batch at 192,
+    # while a recompute chunk may hold up to max_num_batched_tokens (400).
+    config, _, _ = runtime
+    config.scheduler_config.max_num_batched_tokens = 400
+    config.scheduler_config.max_num_seqs = 32
+    monkeypatch.setattr(parallel, "get_potential_max_tokens", lambda: 192)
+
+
+@pytest.mark.parametrize("chunk", [193, 396, 400])
+def test_recompute_chunk_fits_fixed_slot(runtime, monkeypatch, chunk):
+    _use_21159_decode_config(runtime, monkeypatch)
+    hashes = torch.arange(chunk * 2 * 24, dtype=torch.int32).view(chunk, 2, 24)
+    gathered_locals = []
+
+    def all_gather(local, dim):
+        assert dim == 0
+        gathered_locals.append(local.clone())
+        return local.repeat(2, 1, 1)
+
+    group = SimpleNamespace(world_size=2, rank_in_group=0, all_gather=all_gather)
+    monkeypatch.setattr(parallel, "get_engram_dp_group", lambda: group)
+
+    gathered = parallel.gather_engram_hashes(hashes)
+
+    # Every rank pads to the 400-token slot before the collective.
+    assert gathered_locals[0].shape == (400, 2, 24)
+    torch.testing.assert_close(gathered_locals[0][:chunk], hashes)
+    assert (gathered_locals[0][chunk:] == parallel.DEAD_ID).all()
+    assert gathered.shape == (800, 2, 24)
+
+
+def test_recompute_chunk_above_budget_fails_before_collective(runtime, monkeypatch):
+    _use_21159_decode_config(runtime, monkeypatch)
+    hashes = torch.empty((401, 2, 24), dtype=torch.int32)
+
+    def all_gather(local, dim):
+        raise AssertionError("the collective must not run")
+
+    group = SimpleNamespace(world_size=2, rank_in_group=0, all_gather=all_gather)
+    monkeypatch.setattr(parallel, "get_engram_dp_group", lambda: group)
+    with pytest.raises(ValueError, match="exceeds the DP token slot"):
+        parallel.gather_engram_hashes(hashes)
 
 
 @pytest.mark.parametrize("counts", [(3, 0, 1, 0), (6, 6, 6, 6)])
