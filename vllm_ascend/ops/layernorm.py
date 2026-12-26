@@ -120,6 +120,40 @@ class AscendRMSNorm(RMSNorm):
 
 
 class AscendGemmaRMSNorm(GemmaRMSNorm):
+    _folded_weight: torch.Tensor | None
+
+    def __init__(
+        self,
+        hidden_size: int,
+        eps: float = 1e-6,
+    ) -> None:
+        super().__init__(hidden_size, eps)
+        self.register_buffer("_folded_weight", None, persistent=False)
+
+    @torch.no_grad()
+    def _refresh_folded_weight(self) -> None:
+        if self.weight.is_meta:
+            return
+        folded = (self.weight.float() + 1.0).to(dtype=self.weight.dtype)
+        if (
+            self._folded_weight is None
+            or self._folded_weight.is_meta
+            or self._folded_weight.device != self.weight.device
+            or self._folded_weight.shape != self.weight.shape
+            or self._folded_weight.dtype != self.weight.dtype
+        ):
+            self._folded_weight = torch.empty_like(self.weight)
+        self._folded_weight.copy_(folded)
+
+    def process_weights_after_loading(self) -> None:
+        self._refresh_folded_weight()
+
+    @property
+    def effective_weight(self) -> torch.Tensor:
+        if self._folded_weight is not None and not self._folded_weight.is_meta:
+            return self._folded_weight
+        return (self.weight.float() + 1.0).to(dtype=self.weight.dtype)
+
     def forward_oot(
         self,
         x: torch.Tensor,
@@ -128,7 +162,7 @@ class AscendGemmaRMSNorm(GemmaRMSNorm):
         import torch_npu
 
         if residual is not None:
-            x, _, residual = torch_npu.npu_add_rms_norm(x, residual, 1.0 + self.weight, self.variance_epsilon)
+            x, _, residual = torch_npu.npu_add_rms_norm(x, residual, self.effective_weight, self.variance_epsilon)
             return x, residual
 
         x = DeviceOperator.npu_gemma_rms_norm(x, self.weight, self.variance_epsilon)

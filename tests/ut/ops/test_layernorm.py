@@ -4,11 +4,14 @@ import pytest
 import torch
 from vllm.config import set_current_vllm_config
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
+from vllm.model_executor.model_loader import weight_utils
 from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
 
+from vllm_ascend._310p.ops.layernorm import AscendGemmaRMSNorm310
 from vllm_ascend.ops import layernorm as ascend_layernorm
 from vllm_ascend.ops.layernorm import (
     AscendFusedRMSNormGated,
+    AscendGemmaRMSNorm,
     AscendRMSNorm,
     AscendRMSNormGated,
     LayerNormFn,
@@ -385,3 +388,53 @@ def test_ascend_rms_norm_residual_uses_fused_op_when_custom_ops_enabled(
     mock_native.assert_not_called()
     assert torch.allclose(out_x, 2 * x)
     assert torch.allclose(out_residual, 2 * residual)
+
+
+@patch("torch_npu.npu_rms_norm", side_effect=lambda x, weight, eps: (x + 1, None), create=True)
+@patch("torch_npu.npu_add_rms_norm", side_effect=mock_add_rms_norm, create=True)
+@patch("vllm_ascend.ops.layernorm.DeviceOperator.npu_gemma_rms_norm")
+def test_ascend_gemma_rms_norm_prefolds_weight_and_preserves_buffer_ptr(
+    mock_gemma_op, mock_add_norm, mock_rms, default_vllm_config
+):
+    default_vllm_config.quant_config = None
+    layer = AscendGemmaRMSNorm(hidden_size=4, eps=1e-6)
+    with torch.no_grad():
+        # 0.002 in bfloat16 distinguishes FP32 (weight.float() + 1.0) from BF16 (1.0 + weight).
+        layer.weight = torch.nn.Parameter(
+            torch.tensor([0.002, -0.25, 0.5, 0.125], dtype=torch.bfloat16),
+            requires_grad=False,
+        )
+
+    assert layer._folded_weight is None
+    assert "_folded_weight" not in layer.state_dict()
+    expected_folded = (layer.weight.float() + 1.0).to(torch.bfloat16)
+    torch.testing.assert_close(layer.effective_weight, expected_folded, rtol=0, atol=0)
+
+    layer.process_weights_after_loading()
+    assert layer._folded_weight is not None
+    assert layer.effective_weight is layer._folded_weight
+    torch.testing.assert_close(layer._folded_weight, expected_folded, rtol=0, atol=0)
+
+    x = torch.randn(2, 4, dtype=torch.bfloat16)
+    residual = torch.randn(2, 4, dtype=torch.bfloat16)
+    layer.forward_oot(x, residual)
+    assert mock_add_norm.call_args.args[2] is layer._folded_weight
+
+    mock_gemma_op.return_value = x
+    layer.forward_oot(x, None)
+    mock_gemma_op.assert_called_once_with(x, layer.weight, layer.variance_epsilon)
+
+    saved_ptr = layer._folded_weight.data_ptr()
+    with torch.no_grad():
+        layer.weight.fill_(0.75)
+    weight_utils.finalize_model_weights(torch.nn.Sequential(layer))
+    assert layer._folded_weight.data_ptr() == saved_ptr
+    torch.testing.assert_close(layer._folded_weight, torch.full((4,), 1.75, dtype=torch.bfloat16), rtol=0, atol=0)
+
+    layer310 = AscendGemmaRMSNorm310(hidden_size=4, eps=1e-6)
+    with torch.no_grad():
+        layer310.weight.copy_(torch.tensor([0.25, -0.5, 0.0, 1.0]))
+    layer310.process_weights_after_loading()
+    layer310.forward_oot(x.float(), residual.float())
+    layer310.forward_oot(x.float(), None)
+    assert all(call.args[1] is layer310._folded_weight for call in mock_rms.call_args_list)
