@@ -34,6 +34,7 @@ try:
     from vllm_ascend.vllm_ascend_C import (  # type: ignore # noqa: F401
         init_module,
         python_create_and_map,
+        python_is_mapped,
         python_unmap_and_release,
     )
 
@@ -43,8 +44,13 @@ except ImportError as e:
     logger.warning("Failed to import vllm_ascend_C:%s. Sleep mode will be disabled. ", e)
     init_module = None
     python_create_and_map = None
+    python_is_mapped = None
     python_unmap_and_release = None
     lib_name = None
+
+
+def is_mapped(allocation_handle: HandleType) -> bool:
+    return python_is_mapped(allocation_handle[3])
 
 
 def create_and_map(allocation_handle: HandleType) -> None:
@@ -169,6 +175,28 @@ class CaMemAllocator(CuMemAllocator):
                 torch.ops._C_ascend.unregister_pinned_host_mmap(backup)
             except Exception as exc:
                 logger.warning_once("aclrtHostUnregister failed for a CaMem CPU backup: %s", str(exc))
+
+    def _python_malloc_callback(self, allocation_handle: HandleType) -> None:
+        try:
+            super()._python_malloc_callback(allocation_handle)
+        except BaseException:
+            # Native rollback releases the address when callback registration fails.
+            self.pointer_to_data.pop(allocation_handle[2], None)
+            raise
+
+    def _put_to_sleep(self, ptr: int, data: AllocationData, offload: bool) -> None:
+        # After unmap, only physical release can be retried. Keep the original
+        # backup even if the retry requests a discard, as the VA is unreadable.
+        if is_mapped(data.handle):
+            if offload:
+                if data.cpu_backup_tensor is None:
+                    data.cpu_backup_tensor = self._create_cpu_backup(data.handle[1])
+                self._copy(ptr, data.cpu_backup_tensor.data_ptr(), data.handle[1])
+            elif data.cpu_backup_tensor is not None:
+                self._release_cpu_backup(data.cpu_backup_tensor)
+                data.cpu_backup_tensor = None
+        self._unmap_and_release(data.handle)
+        data.is_asleep = True
 
     def sleep(
         self,
