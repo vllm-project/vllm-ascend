@@ -629,9 +629,9 @@ class NPUWorker(GPUWorker):
         # Register vendors after device selection and before CANN caches its search path.
         # TODO: Move this into shared FlashInfer package initialization with MegaGDN prefill.
         if get_current_hardware_profile().supports(HardwareCapability.FLASHINFER_MEGA_GDN):
-            from vllm_ascend.ops.mega_gdn_decode_aot import preload_mega_gdn_decode_package
+            from vllm_ascend.ops.mega_gdn_decode_aot import get_mega_gdn_decode
 
-            self._mega_gdn_decode_ready = preload_mega_gdn_decode_package(self.vllm_config)
+            self._mega_gdn_decode_ready = get_mega_gdn_decode(self.vllm_config, preload=True) is not None
 
         # TODO: remove once the Step-3.7-Flash performance regression caused by
         # the torch/torch_npu upgrade is fixed upstream. It only reproduces on
