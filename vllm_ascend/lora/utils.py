@@ -13,6 +13,7 @@ from vllm.lora.layers import (
     RowParallelLinearWithLoRA,
 )
 from vllm.lora.layers.base_linear import BaseLinearLayerWithLoRA
+from vllm.lora.layers.column_parallel_linear import MergedColumnParallelLinearVariableSliceWithLoRA
 from vllm.lora.layers.utils import _not_fully_sharded_can_replace
 from vllm.model_executor.custom_op import maybe_get_oot_by_class
 from vllm.model_executor.layers.linear import (
@@ -290,8 +291,68 @@ class AscendColumnParallelLinearWithLoRA(_SingleLinearLoRAWrapper, ColumnParalle
     base_layer_cls = ColumnParallelLinear
 
 
+class AscendVariableSliceWithLoRA(MergedColumnParallelLinearVariableSliceWithLoRA):
+    """Select upstream variable-slice LoRA for KDA's ordinary TP projections."""
+
+    @classmethod
+    @_not_fully_sharded_can_replace
+    def can_replace_layer(
+        cls,
+        source_layer: nn.Module,
+        lora_config: LoRAConfig,
+        packed_modules_list: list,
+        model_config: PretrainedConfig | None = None,
+    ) -> bool:
+        # KDA's loader-only subclass derives from the core linear class, so
+        # upstream's OOT class check misses it. Its inherited forward can reuse
+        # the upstream TP wrapper; custom context-parallel forwards cannot.
+        return (
+            isinstance(source_layer, MergedColumnParallelLinear)
+            and getattr(source_layer, "replicated_shard_ids", None) is not None
+            and len(packed_modules_list) > 2
+            and len(packed_modules_list) == len(source_layer.output_sizes)
+            and type(source_layer).forward is MergedColumnParallelLinear.forward
+        )
+
+
+class AscendUnshardedMergedSubclassWithLoRA(MergedColumnParallelLinearWithLoRA):
+    """Select upstream LoRA for the unsharded fused MLA A projection."""
+
+    @classmethod
+    def can_replace_layer(
+        cls,
+        source_layer: nn.Module,
+        lora_config: LoRAConfig,
+        packed_modules_list: list,
+        model_config: PretrainedConfig | None = None,
+    ) -> bool:
+        if MergedColumnParallelLinearWithLoRA.can_replace_layer(
+            source_layer=source_layer,
+            lora_config=lora_config,
+            packed_modules_list=packed_modules_list,
+            model_config=model_config,
+        ):
+            return False
+        # MLA fused-A subclasses inherit the core class rather than its OOT
+        # replacement. Only unsharded layers can reuse the upstream execution,
+        # including when fully-sharded LoRA is enabled: their TP size is one.
+        # Other merged subclasses may need specialized handling for tuple outputs.
+
+        # TODO: Once our vLLM version includes the fix for https://github.com/vllm-project/vllm/issues/76798,
+        # retest --lora-target-modules with #24520 and an adapter containing both weights.
+        # Targeting either child should update only its slice. Targeting fused_qkv_a_proj should update both.
+        return (
+            isinstance(source_layer, MergedColumnParallelLinear)
+            and type(source_layer).__name__ == "DeepSeekV2FusedQkvAProjLinear"
+            and packed_modules_list == ["q_a_proj", "kv_a_proj_with_mqa"]
+            and source_layer.tp_size == 1
+        )
+
+
 def refresh_all_lora_classes():
     register_lora_wrappers(
+        AscendVariableSliceWithLoRA,
+        AscendUnshardedMergedSubclassWithLoRA,
         AscendRowParallelLinearWithLoRA,
         AscendColumnParallelLinearWithLoRA,
         AscendMergedColumnParallelLinearWithLoRA,
