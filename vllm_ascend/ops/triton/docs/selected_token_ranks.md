@@ -59,7 +59,7 @@ All eight kernel arguments are required. Grid size and `multibuffer` below are f
 
 ## Test Cases
 
-The unified regression file is `tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_compute_topk_scores.py`. Its five rank cases cover:
+The unified regression file is `tests/e2e/pull_request/ops/singlecard_ops/triton/test_compute_topk_scores.py`. Its five rank cases cover:
 
 - Four wrapper cases use `(batch_size, vocab_size, num_logprobs)` of `(48, 1024, 5)`, `(96, 1024, 0)`, `(24, 1519, 1)`, and `(1, 320, 10)`. They compare token IDs, logprobs, and ranks against PyTorch. The batch of 96 also exercises the multi-row assignment on the validated A3's 48 Vector Cores.
 - The one-based/tie case uses three rows and a vocabulary of 128, asserting ranks 1, 2, and 2 directly.
@@ -71,5 +71,5 @@ Ranks are integer counts: require exact equality (`rtol=0, atol=0`) against `(lo
 The file-level hardware guard skips unsupported products, including 310P. The unified file contains 27 cases covering five rank checks, eight custom-score combinations, one duplicate-candidate check, one check of all three caller bindings, and 12 large-candidate checks.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_compute_topk_scores.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_compute_topk_scores.py
 ```

@@ -138,5 +138,5 @@ offset must fail loudly, and zero-token inputs return an empty output
 without launching a kernel.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_step5_gated_scale.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_step5_gated_scale.py
 ```

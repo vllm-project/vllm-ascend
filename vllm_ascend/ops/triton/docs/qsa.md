@@ -107,7 +107,7 @@ two commands require Ascend 950 and check FP8 rounding, paged writes and graph r
 ```bash
 pytest -q tests/ut/models/qwen4_exp/test_unified_c8_framework.py
 pytest -q tests/ut/models/qwen4_exp/test_gbsa_adapter.py
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py -k "indexer_fp8_rounding or mxfp8_store"
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py -k "indexer_fp8_rounding or mxfp8_store"
 pytest -q tests/e2e/pull_request/one_card/aclgraph/test_qsa_v_scale_reload_a5.py
 ```
 

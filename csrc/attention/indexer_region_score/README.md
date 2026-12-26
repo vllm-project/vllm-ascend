@@ -124,11 +124,11 @@ and are historical reference data. A performance comparison for this migration
 must measure both implementations with logical-ID ordering, the same inputs,
 and the complete score-and-selection kernel sequence.
 
-The [single-operator tests](../../../tests/e2e/nightly/single_node/ops/singlecard_ops/test_indexer_region_score.py)
+The [single-operator tests](../../../tests/e2e/pull_request/ops/singlecard_ops/test_indexer_region_score.py)
 call `.ids_out` with preallocated INT32 IDs buffers and compare the resulting
 IDs exactly against a CPU mathematical golden reference. After building and
 loading the operator environment, run from the repository root on Ascend A5 (950):
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/test_indexer_region_score.py
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/test_indexer_region_score.py
 ```

@@ -75,12 +75,16 @@ for p in ut_files:
     else:
         cpu_ut_files.add(p)
 
-# Operator files share one scheduling group on a single runner, so
-# per-file time estimates are optional.
-_OPS_ET_PREFIX = "tests/e2e/pull_request/two_card/ops/"
+# Tests under two_card/ops/ stay together in each runner partition.
+# Tests under ops/ are not scheduled by PR CI.
+# Neither directory requires per-file time estimates.
+_OPS_ET_PREFIX = (
+    "tests/e2e/pull_request/two_card/ops/",
+    "tests/e2e/pull_request/ops/",
+)
 ops_files = {p for p in e2e_files if p.replace("\\", "/").startswith(_OPS_ET_PREFIX)}
 
-# Need estimated_times: E2E + NPU UT (file-level), except the packed operator set.
+# Require time estimates for E2E and NPU UT files except exempt operator tests.
 need_et_files = (e2e_files | npu_ut_files) - ops_files
 existing_et_keys = set(_et.keys())
 missing_et = sorted(need_et_files - existing_et_keys)
@@ -202,7 +206,7 @@ print("\n[2] estimated_times coverage (file-level):")
 e2e_need = e2e_files - ops_files
 print(f"    E2E: {len([p for p in e2e_need if p in existing_et_keys])}/{len(e2e_need)} covered")
 print(f"    NPU UT: {len([p for p in npu_ut_files if p in existing_et_keys])}/{len(npu_ut_files)} covered")
-print(f"    Operator tests (one runner): {len(ops_files)} exempt from the estimate requirement")
+print(f"    Operator tests: {len(ops_files)} exempt from the estimate requirement")
 print(f"    CPU UT (should be 0): {len(cpu_ut_leaked)} leaked")
 if missing_et:
     for p in missing_et:

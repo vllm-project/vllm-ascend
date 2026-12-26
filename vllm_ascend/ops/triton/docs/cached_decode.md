@@ -47,7 +47,7 @@
 ## Test Cases
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_mamba_cached_decode.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_mamba_cached_decode.py
 ```
 
 The test compares every output with a torch golden using exact equality; it covers equal and smaller live batches, empty token sets, nonzero query offsets, width `1`, and rows beyond the 32-element tile boundary.

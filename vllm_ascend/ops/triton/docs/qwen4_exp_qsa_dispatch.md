@@ -180,7 +180,7 @@ pytest -q tests/ut/models/qwen4_exp/test_attention_dispatch.py tests/ut/models/q
 Run the native kernel and integration tests on A2, A3 or A5 with:
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py
 ```
 
 The file includes independent PyTorch expectations for packing and GBSA preparation, covering residual boundaries, invalid holes, ragged requests, and a non-contiguous block table. Sorting regressions cover shuffled selections at widths 31/128/511/512, both ordering modes, strided columns, and exact INT32/INT64 group IDs above `2^24`; these tests apply to A2, A3 and A5. Incomplete KV-store and ragged-table tests marked `Requires Ascend A2/A3` skip on A5. Integer indices, counts, and effective visible lengths require exact equality. Local A3 evidence does not establish A5 execution coverage.
@@ -188,7 +188,7 @@ The file includes independent PyTorch expectations for packing and GBSA preparat
 Run the saved-tail MTP regression separately with:
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py::test_qsa_gbsa_preparation_reuses_saved_mtp_tail
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py::test_qsa_gbsa_preparation_reuses_saved_mtp_tail
 ```
 
 The test checks that complete-group indices, sparse counts, and effective visible lengths follow the saved compact selection during MTP reuse.
@@ -199,15 +199,15 @@ integer reference above.
 
 ```bash
 pytest -q tests/ut/models/qwen4_exp/test_gbsa_adapter.py -k mxfp8_packed_query_length_dispatch
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py -k packed_used_q_replay_with_padding
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py -k packed_used_q_replay_with_padding
 ```
 
 The production QSA-to-CANN GBSA integration path is covered by:
 
 ```bash
 pytest -q \
-  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py::test_qwen4_exp_gbsa_matches_dense_reference \
-  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py::test_qwen4_exp_gbsa_npugraph_replays_updated_input
+  tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py::test_qwen4_exp_gbsa_matches_dense_reference \
+  tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py::test_qwen4_exp_gbsa_npugraph_replays_updated_input
 ```
 
 These tests pass compact LI-v2 indices through

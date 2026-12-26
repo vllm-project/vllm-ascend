@@ -240,7 +240,7 @@ ModelState owns their preallocated buffers and fixed metadata layouts; the
 wrapper does not recheck those setup invariants on every decode step.
 
 CPU regression lives in the existing `test_hy_v4_flash.py` file. Single-card tests live in
-`tests/e2e/nightly/single_node/ops/singlecard_ops/triton/`, with one file per
+`tests/e2e/pull_request/ops/singlecard_ops/triton/`, with one file per
 operation. The existing A5 `singlecard-ops-a5` nightly entry collects this
 directory recursively. Device marks use `get_ascend_device_type()` and
 `AscendDeviceType.A5`, matching other operator tests.
@@ -271,7 +271,7 @@ and CPU fallback behavior remain covered by the CPU suite.
 Run on real A5 hardware:
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_*.py
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_hy4_*.py
 ```
 
 The reorganized selection at `0815cd598599bca954e4cf0ef695e633ac360fd2`

@@ -35,13 +35,13 @@ or model configuration is introduced.
 
 ## Validation
 
-The independent PyTorch reference and the nightly operator suite cover padded
+The independent PyTorch reference and the operator test suite cover padded
 and packed requests, ratios 2/3/8/9/16/128, projected widths 128/512, ring and
 gathered predecessors, odd starts, changing graph inputs, empty ranks, invalid
 pages and large page indices. Run on an Ascend device:
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_compressor_triton.py
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_compressor_triton.py
 ```
 
 Reference comparisons check both output and mutated state. Recompilation

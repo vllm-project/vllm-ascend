@@ -73,7 +73,7 @@ chunk boundaries, non-owned and negative IDs, empty IDs, non-contiguous ID
 views, and NPU graph replay.
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_ple_host_lookup.py
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_ple_host_lookup.py
 ```
 
 Model-level dataset accuracy and latency/throughput must be reported separately

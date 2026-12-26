@@ -128,5 +128,5 @@ The cache tests cover both main layouts and compare complete fused and
 standalone indexer pages byte for byte.
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_c8.py
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_c8.py
 ```

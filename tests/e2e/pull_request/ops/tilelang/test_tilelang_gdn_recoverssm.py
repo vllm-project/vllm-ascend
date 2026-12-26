@@ -17,7 +17,7 @@ pytestmark = pytest.mark.skipif(
 def test_verify_padded_requests():
     pytest.importorskip("torch_npu")
     pytest.importorskip("tilelang.ascend.language")
-    from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.gdn_recoverssm_test_utils import (
+    from tests.e2e.pull_request.ops.singlecard_ops.triton.gdn_recoverssm_test_utils import (
         cpu_reference,
         model_inputs,
         npu_device,
@@ -68,7 +68,7 @@ def test_verify_padded_requests():
 def test_gate_parameter_conversion_in_kernel():
     pytest.importorskip("torch_npu")
     pytest.importorskip("tilelang.ascend.language")
-    from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.gdn_recoverssm_test_utils import (
+    from tests.e2e.pull_request.ops.singlecard_ops.triton.gdn_recoverssm_test_utils import (
         model_inputs,
         npu_device,
     )
@@ -100,7 +100,7 @@ def test_gate_parameter_conversion_in_kernel():
 def test_strided_qkv_and_tail_blocks(window):
     pytest.importorskip("torch_npu")
     pytest.importorskip("tilelang.ascend.language")
-    from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.gdn_recoverssm_test_utils import (
+    from tests.e2e.pull_request.ops.singlecard_ops.triton.gdn_recoverssm_test_utils import (
         cpu_reference,
         npu_device,
     )

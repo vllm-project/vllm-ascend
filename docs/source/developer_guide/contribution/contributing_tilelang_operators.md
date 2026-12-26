@@ -20,7 +20,7 @@ everything the PR description must state — is in the
     [What your PR must include](operator_quality_bar.md#what-your-pr-must-include).
 - [ ] Kernel source and a public Python wrapper under `vllm_ascend/ops/tilelang/`. Update the [operator inventory](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/ops/tilelang/README.md) with the production caller and operator document.
 - [ ] Operator document: add or update `vllm_ascend/ops/tilelang/docs/<operator>.md` in the same PR, following the [operator documentation template](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/ops/tilelang/docs/tilelang_description_specification.md) to describe the algorithm, interface, constraints, origin, and tests.
-- [ ] Single-card NPU accuracy tests under `tests/e2e/nightly/single_node/ops/tilelang/`. See [Testing](#testing) for placement, collection and guards.
+- [ ] Single-card NPU accuracy tests under `tests/e2e/pull_request/ops/tilelang/`. See [Testing](#testing) for placement, collection and guards.
 - [ ] CPU tests for operator logic under `tests/ut/ops/tilelang/` and for shared warmup behavior under `tests/ut/model_executor/warmup/`, as applicable. Cover dispatch at the model or attention entry point that selects the implementation.
 - [ ] Repository-wide deliverables: see the [contribution guide](index.md) and [release note guide](https://github.com/vllm-project/vllm-ascend/blob/main/release_notes/README.md).
 
@@ -178,9 +178,9 @@ pytest -q tests/e2e/pull_request/one_card/test_tilelang_integration.py
 
 These tests cover compilation, cache reuse, device ownership, stream and graph execution, workspace reuse, and FakeTensor integration. The smoke test in the PR suite uses example kernels to exercise the infrastructure. Validate each production operator with its own single-card accuracy tests and the model coverage described above.
 
-For new single-card accuracy tests, use `tests/e2e/nightly/single_node/ops/tilelang/test_<operator>.py`. Extend an existing operator test in place. Use a module-level `pytestmark = pytest.mark.skipif(not (HAS_TILELANG and is_950()), reason="requires TileLang on Ascend 950")`, check any additional dependencies, and defer compiler imports until the test or fixture runs.
+For new single-card accuracy tests, use `tests/e2e/pull_request/ops/tilelang/test_<operator>.py`. Extend an existing operator test in place. Use a module-level `pytestmark = pytest.mark.skipif(not (HAS_TILELANG and is_950()), reason="requires TileLang on Ascend 950")`, check any additional dependencies, and defer compiler imports until the test or fixture runs.
 
-Before claiming scheduled coverage, check [nightly test selection](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/configs/nightly_config.yaml) and the test's skip guards. A job selecting `singlecard_ops/` does not collect tests in its sibling `tilelang/` directory. Report which tests actually ran.
+Neither PR CI nor nightly CI currently schedules the tests under `tests/e2e/pull_request/ops/tilelang/`. Run them manually on the required hardware. Check the test's skip guards and report which tests actually ran.
 
 In addition, verify the following behaviors:
 

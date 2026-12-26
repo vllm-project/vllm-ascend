@@ -191,5 +191,5 @@ apply_grammar_bitmask_npu(
 
 ```bash
 pytest -sv --noconftest \
-  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_apply_grammar_bitmask_triton.py
+  tests/e2e/pull_request/ops/singlecard_ops/triton/test_apply_grammar_bitmask_triton.py
 ```

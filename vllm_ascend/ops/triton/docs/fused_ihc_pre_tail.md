@@ -46,10 +46,10 @@ All seven arguments are required. The outputs are returned in the order shown.
 
 ## Test Cases
 
-The [NPU tests](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_native_ihc.py) compare both outputs with a CPU reference for `T = 1, 48, 96, 192` and check graph replay with changed inputs.
+The [NPU tests](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_hy4_native_ihc.py) compare both outputs with a CPU reference for `T = 1, 48, 96, 192` and check graph replay with changed inputs.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_native_ihc.py -k ihc
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_hy4_native_ihc.py -k ihc
 ```
 
 ## Example

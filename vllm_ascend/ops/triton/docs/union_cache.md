@@ -121,8 +121,8 @@ comparison also requires the Ascend custom operators.
 
 ```bash
 pytest -q tests/ut/models/qwen4_exp/test_unified_c8_framework.py
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_union_cache.py
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_c8.py
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_union_cache.py
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_c8.py
 ```
 
 The reference constructs the expected BF16 pages directly and overlays

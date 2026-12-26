@@ -21,7 +21,7 @@ requirements, including everything the PR description must state — is in the
     directory are outside the site's `docs_dir` (`mkdocs.yml` builds
     `docs/source` only), so they are read on GitHub, not on the
     documentation site.
-- [ ] Test files: `tests/e2e/nightly/single_node/ops/singlecard_ops/triton/`;
+- [ ] Test files: `tests/e2e/pull_request/ops/singlecard_ops/triton/`;
     warmup unit tests, when applicable: `tests/ut/model_executor/warmup/`.
 - [ ] Repository-wide deliverables: see the [contribution guide](index.md)
     and [release note guide](https://github.com/vllm-project/vllm-ascend/blob/main/release_notes/README.md).
@@ -124,6 +124,6 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/test_triton_kernel_overrides
 The override table must import without initializing the NPU.
 `tests/e2e/pull_request/one_card/test_kernel_override_table_import.py`
 enforces this in CI on a card. Single-card accuracy tests live under
-`tests/e2e/nightly/single_node/ops/singlecard_ops/triton/`, run with the
+`tests/e2e/pull_request/ops/singlecard_ops/triton/`, run with the
 command given in the operator document. For Ascend warmup registration and
 validation, see [Triton JIT warmup on Ascend](../Design_Documents/triton_jit_warmup.md).

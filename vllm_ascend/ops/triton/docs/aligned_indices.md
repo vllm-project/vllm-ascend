@@ -56,7 +56,7 @@ are still required before claiming performance parity with the upstream kernel.
 
 ```bash
 pytest -q tests/ut/ops/test_gdn_aligned_indices.py
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_mamba_aligned_indices.py
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_mamba_aligned_indices.py
 pytest -q tests/e2e/pull_request/one_card/test_gdn_metadata_reuse_v2.py -k aligned_state_indices
 ```
 

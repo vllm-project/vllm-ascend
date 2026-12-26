@@ -89,10 +89,10 @@ Source: `vllm_ascend/ops/triton/qwen4_exp/hc.py` (public wrapper:
   and stride metadata.
 - NPUGraph capture and replay keep tensor addresses, shape, strides, and launch
   arguments fixed. Refreshing input values before replay is supported and is
-  covered by the nightly test.
+  covered by the NPU test.
 - `rows`, `GROUP_DIM`, `HC_COUNT`, `ROWS_PER_BLOCK`, `BLOCK_SIZE`, and
   `WIDE_OFFSETS` are the main JIT keys.
-  `rows` is marked `do_not_specialize` and the nightly compile-reuse test
+  `rows` is marked `do_not_specialize` and the compile-reuse test
   records compile events to verify that row count changes reuse one variant.
   A forced wide-offset case covers that separate constexpr branch.
 - No dedicated warmup registration is added. This existing model-specific path
@@ -150,17 +150,17 @@ the legacy kernel and therefore does not compile the row-block kernel.
 
 ## Test Cases
 
-The reference implementation is `_reference_gate_mix` in the nightly test:
+The reference implementation is `_reference_gate_mix` in the NPU test:
 it evaluates the same grouping, sigmoid, multiply, and mean operations in
 PyTorch FP32 before casting to BF16. The legacy Triton kernel is a separate
 bitwise-parity oracle.
 
-The single-operator NPU suite is located under the nightly single-card Triton
+The single-operator NPU suite is located under the single-card Triton
 directory:
 
 ```bash
 pytest -q \
-  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_hc.py
+  tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_hc.py
 ```
 
 Production binding and shared-wrapper coverage is provided by the supplemental
@@ -168,7 +168,7 @@ suite:
 
 ```bash
 pytest -q \
-  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_hc_core.py
+  tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_hc_core.py
 ```
 
 It checks registration and full-graph capture for grouped Gemma RMSNorm, SiLU,

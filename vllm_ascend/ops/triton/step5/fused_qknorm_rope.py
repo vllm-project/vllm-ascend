@@ -11,7 +11,7 @@ tree reduction for RMSNorm). RoPE rotation angles are read from the
 caller-provided cos/sin cache (per-layer rope_theta / rope_scaling are baked
 into that cache by the caller). It is NOT bit-identical to the CUDA per-lane
 FMA/XOR-tree reference; it matches it within RMSNorm/RoPE tolerance (see
-tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_step5_fused_qknorm_rope.py).
+tests/e2e/pull_request/ops/singlecard_ops/triton/test_step5_fused_qknorm_rope.py).
 
 Interface (same as the original):
     q, k, v = fused_qknorm_rope(qkv, q_weight, k_weight, cos, sin, positions,

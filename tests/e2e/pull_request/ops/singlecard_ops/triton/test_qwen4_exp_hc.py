@@ -5,7 +5,7 @@ import pytest
 import torch
 from vllm.triton_utils import HAS_TRITON, triton
 
-from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.dcp_test_utils import assert_dcp_close
+from tests.e2e.pull_request.ops.singlecard_ops.triton.dcp_test_utils import assert_dcp_close
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.qwen4_exp import hc as hc_module
 from vllm_ascend.ops.triton.qwen4_exp.hc import (

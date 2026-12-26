@@ -64,7 +64,7 @@ rows, and reuse of output buffers. It also checks empty input, non-contiguous
 visible counts, negative and oversized counts, and a non-power-of-two window.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_build_window_indices.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_build_window_indices.py
 ```
 
 ## Example

@@ -31,5 +31,5 @@ Replaces `F.pad(x, (0, 0, 0, num_pad_rows))` before reduce-scatter in
 Tests cover bit-exact copying, graph replay, layouts, dtypes and empty outputs.
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_pad_rows.py
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_pad_rows.py
 ```

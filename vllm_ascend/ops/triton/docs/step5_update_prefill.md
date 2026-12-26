@@ -110,5 +110,5 @@ launch order. Ring stores bit-exact; FP8 summaries with the FP8 tolerance
 untouched summaries and ring rows must stay untouched.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_step5_summary_update.py -k prefill
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_step5_summary_update.py -k prefill
 ```

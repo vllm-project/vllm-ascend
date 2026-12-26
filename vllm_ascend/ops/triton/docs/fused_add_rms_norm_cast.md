@@ -64,7 +64,7 @@ BF16 output elements must satisfy the mixed tolerance with
 `rtol = atol = 2^-6`, and the maximum absolute error must be at most 1.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_step5_fused_add_rms_norm.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_step5_fused_add_rms_norm.py
 ```
 
 The single-card performance test compares the fused kernel with
@@ -93,5 +93,5 @@ strides and rounded-mode changes require a new compiled artifact. Runtime and
 graph capture use the same public wrapper.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_dfly_rounded_add_rms_norm.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_hy4_dfly_rounded_add_rms_norm.py
 ```

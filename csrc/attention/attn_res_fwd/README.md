@@ -129,7 +129,7 @@ Torch、ACLNN 和 Tiling 检查 BF16 dtype、形状、stride、epsilon、整数�
 空 token 同样先校验元数据与 dtype。Torch 拒绝写回 bank 与只读输入共享存储。
 原生 ACLNN 调用方也须保证可写 bank 不与其他输入重叠。
 
-- NPU：`tests/e2e/nightly/single_node/ops/singlecard_ops/test_attn_res_fwd.py`
+- NPU：`tests/e2e/pull_request/ops/singlecard_ops/test_attn_res_fwd.py`
   和同目录 `test_attn_res_fwd_cooperative.py`。
 - 上述 `41e163a30` 版本在 A2/A5 各通过153条 NPU 用例；含四条大 H、完整驻留尾块边界、
   可选加法/归一化/materialized、带 stride 的 bank、写回和非法 FP16/FP32/INT32 拒绝。

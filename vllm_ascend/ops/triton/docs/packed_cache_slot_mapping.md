@@ -33,7 +33,7 @@ Non-contiguous outputs also take this ordered path.
 
 ## Validation
 
-The [A5 nightly tests](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_packed_cache_slot_mapping.py)
+The [A5 operator tests](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_packed_cache_slot_mapping.py)
 compare the batched outputs with the single-group mapper and a PyTorch
 reference. They also cover mixed slot dtypes, persistent buffers and fully and partially
 overlapping outputs.
