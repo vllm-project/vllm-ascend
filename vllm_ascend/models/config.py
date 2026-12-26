@@ -9,6 +9,7 @@ from vllm.logger import logger
 from vllm_ascend.attention.context_parallel.generic_dcp import is_pooled_pcp_producer
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.models.mistral5 import NANO_ARCHITECTURES
 from vllm_ascend.utils import dsv4_skips_indexer_topk, get_dsv4_compress_ratio
 
 if TYPE_CHECKING:
@@ -85,8 +86,6 @@ def _validate_model_config(model_config: ModelConfig) -> None:
     config = model_config.hf_text_config
     if getattr(config, "model_type", None) != "mistral5":
         return
-
-    from vllm_ascend.models.mistral5.config import NANO_ARCHITECTURES
 
     if model_config.architecture not in NANO_ARCHITECTURES:
         return

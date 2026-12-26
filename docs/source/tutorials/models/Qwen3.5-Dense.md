@@ -161,6 +161,10 @@ Single-node deployment completes both Prefill and Decode within the same node. `
 
 > **Parallelism note**: These platforms currently support the **TP** scenario. Choose **TP=1** or **TP=2** according to the available devices. On Atlas 200I Pro with a single visible NPU, use **TP=1**.
 
+!!! warning "310P (Atlas 300I Duo / Atlas 200I Pro) only"
+
+    The startup commands in this section use 310P FP16 settings; on Atlas 800I A2/A3, use `--dtype bfloat16` and `--mamba-ssm-cache-dtype bfloat16` instead.
+
 The following examples use FP16 weights from ModelScope. Replace `MODEL_PATH` with your local directory if needed.
 
 === "Qwen3.5-2B"
@@ -262,8 +266,8 @@ Key Parameter Descriptions:
 - `--max-model-len` represents the context length (input plus output for a single request). On Atlas 300I Duo and Atlas 200I Pro, configure this value according to the actual device memory; setting it too high may cause OOM.
 - `--max-num-seqs` indicates the maximum number of requests that can be processed concurrently. On Atlas 300I Duo and Atlas 200I Pro, configure this value according to the actual device memory; setting it too high may cause OOM.
 - `--gpu-memory-utilization` represents the proportion of HBM that vLLM will use for actual inference. On Atlas 300I Duo and Atlas 200I Pro, configure this value according to the actual device memory; setting it too high may cause OOM. The default value is `0.9`.
-- `--dtype float16` must be set on Atlas 300I Duo and Atlas 200I Pro. These devices only support the FP16 data type.
-- `--mamba-ssm-cache-dtype` sets the data type of the Mamba SSM cache. On Atlas 300I Duo and Atlas 200I Pro, only `float16` is supported.
+- `--dtype` sets the model data type: use `float16` on 310P (Atlas 300I Duo / Atlas 200I Pro) and `bfloat16` on Atlas 800I A2/A3.
+- `--mamba-ssm-cache-dtype` sets the Mamba SSM cache dtype: use `float16` on 310P (Atlas 300I Duo / Atlas 200I Pro) and `bfloat16` on Atlas 800I A2/A3.
 - `--speculative-config` uses `qwen3_5_mtp` for Qwen3.5 Dense models that include an MTP head. It is recommended to set `num_speculative_tokens` to `1`.
 - `--enable-auto-tool-choice` and `--tool-call-parser qwen3_coder` enable automatic tool selection and parse Qwen tool calls into OpenAI-compatible `tool_calls` responses.
 - `--compilation-config` contains configurations related to the aclgraph graph mode:

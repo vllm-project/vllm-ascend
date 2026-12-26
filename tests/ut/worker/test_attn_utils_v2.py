@@ -1401,6 +1401,34 @@ def test_kimi_uses_unified_cache_only_for_supported_placements():
     plan.kv_cache_groups = [replace(group, kv_cache_spec=replace(spec, store_on_host=True))]
     assert not attn_utils._can_use_unified_kv_cache(config, plan, KVCacheLayout.LBNHC, attn_groups)
 
+    # Multi-component contiguous caches cannot overlay across groups, whereas
+    # single-component contiguous caches stay block-local at i * block_stride.
+    other = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
+    for mla_layout, expected in (("component_major", False), ("token_interleaved", True)):
+        contig_spec = replace(spec, mla_cache_layout=mla_layout, contiguous_cache_components=True)
+        overlaid = KVCacheConfig(
+            num_blocks=2,
+            kv_cache_tensors=[
+                KVCacheTensor(
+                    size=2 * contig_spec.page_size_bytes,
+                    layers=[name],
+                    offset=0,
+                    layer_stride=0,
+                    block_stride=contig_spec.page_size_bytes,
+                )
+                for name in ("layer", "other")
+            ],
+            kv_cache_groups=[
+                KVCacheGroupSpec(layer_names=["layer"], kv_cache_spec=contig_spec),
+                KVCacheGroupSpec(layer_names=["other"], kv_cache_spec=other),
+            ],
+        )
+        overlaid_groups = [
+            AttentionGroup(AscendMLABackend, ["layer"], contig_spec, 0),
+            AttentionGroup(AscendAttentionBackend, ["other"], other, 1),
+        ]
+        assert attn_utils._can_use_unified_kv_cache(config, overlaid, KVCacheLayout.LBNHC, overlaid_groups) is expected
+
 
 @pytest.mark.parametrize(
     ("model_type", "expected_num_query_heads"),
@@ -2732,7 +2760,13 @@ def test_build_attn_metadata_propagates_prefill_and_pcp_context(for_cudagraph_ca
 def test_main_entry_allocates_and_reshapes_kvpp_views(monkeypatch, packed, mla_cache_layout):
     from vllm.v1.worker.gpu import model_runner as upstream_model_runner
 
-    from tests.ut.kvpp_utils import indexer_name, layer_name, make_attention_cache_case, make_cache_config
+    from tests.ut.kvpp_utils import (
+        indexer_name,
+        layer_name,
+        make_attention_cache_case,
+        make_cache_config,
+        make_layer_cache_configs,
+    )
     from vllm_ascend.core import kv_cache_placement
     from vllm_ascend.patch.worker import patch_attn_utils
 
@@ -2747,7 +2781,7 @@ def test_main_entry_allocates_and_reshapes_kvpp_views(monkeypatch, packed, mla_c
         "_allocate_kv_cache",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("KVPP must use unified allocator")),
     )
-    plan = kv_cache_placement.create_kvpp_cache_allocation_plan(config, specs, kvpp_rank=1)
+    plan = kv_cache_placement.create_kvpp_cache_allocation_plan(config, make_layer_cache_configs(specs), kvpp_rank=1)
     worker_config = kv_cache_placement.apply_kvpp_kv_cache_plan(make_cache_config(specs), plan)
     config.attention_config = SimpleNamespace(hisparse_config=None)
     config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.LBNHC

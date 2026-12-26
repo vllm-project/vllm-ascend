@@ -140,7 +140,7 @@ class TestCacheLayoutHelpers(unittest.TestCase):
             "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata.get_current_vllm_config_or_none",
             return_value=None,
         ):
-            self.assertIs(get_engine_transfer_config(config, None), child)
+            self.assertIs(get_engine_transfer_config(config, SimpleNamespace()), child)
 
     @staticmethod
     def _attn_group(name: str, block_size: int, *, dcp_sharded: bool = True) -> KVCacheGroup:
@@ -178,7 +178,7 @@ class TestCacheLayoutHelpers(unittest.TestCase):
                 ],
             )
         )
-        self.assertFalse(uses_hybrid_kv_cache(scheduler_config, None))
+        self.assertFalse(uses_hybrid_kv_cache(scheduler_config, []))
 
     def test_uses_hybrid_kv_cache_disabled(self):
         groups = [self._attn_group("layer.0", 16), self._attn_group("layer.1", 32)]
@@ -188,7 +188,7 @@ class TestCacheLayoutHelpers(unittest.TestCase):
     def test_infer_group_block_sizes(self):
         groups = [self._attn_group("layer.0", 16), self._attn_group("layer.1", 32)]
         self.assertEqual(infer_group_block_sizes(8, groups), [16, 32])
-        self.assertEqual(infer_group_block_sizes(8, None), [8])
+        self.assertEqual(infer_group_block_sizes(8, []), [8])
 
     def test_get_group_cache_family(self):
         self.assertEqual(get_group_cache_family(["c1", "c2"], 1), "c2")

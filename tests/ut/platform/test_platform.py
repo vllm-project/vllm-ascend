@@ -137,13 +137,10 @@ def test_dcp_kv_transfer_resolves_default_interleave_before_cache_initialization
     ]
     groups = layouts
     local_groups = [groups[1]]
-    with (
-        patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_groups", side_effect=[groups, local_groups]),
-        patch.object(worker_module, "get_kv_cache_config_builder", return_value=builder),
-    ):
+    with patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_groups", side_effect=[groups, local_groups]):
         assert builder.get_kv_cache_groups(config, {}) is groups
         # A single rank can see a different block size from EngineCore.
-        assert worker_module.get_kv_cache_groups(worker.vllm_config, {}) is local_groups
+        assert builder.get_kv_cache_groups(worker.vllm_config, {}, resolve_dcp_interleave=False) is local_groups
         assert worker.vllm_config.parallel_config.cp_kv_cache_interleave_size == 1
 
     VllmConfig.adjust_dcp_kv_cache_interleave_size(config, groups)
@@ -684,6 +681,7 @@ def test_v41_producer_dcp_pool_identity_survives_worker_load(monkeypatch, dspark
     from transformers import PretrainedConfig
     from vllm.config import ModelConfig, SpeculativeConfig
     from vllm.config.utils import hash_config
+    from vllm.v1.kv_cache_interface import KVCacheConfig
 
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import (
         layerwise_cp_layout_digest,
@@ -718,15 +716,16 @@ def test_v41_producer_dcp_pool_identity_survives_worker_load(monkeypatch, dspark
     # Quantization is auto-detected after DCP validation.
     model.quantization = "ascend"
     identity = hash_config(model)
-    scheduler_digest = layerwise_cp_layout_digest(config, None, [256])
+    kv_cache = KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[])
+    scheduler_digest = layerwise_cp_layout_digest(config, kv_cache, [256])
     if dspark:
         other = deepcopy(config)
         other.speculative_config.draft_model_config.hf_text_config.n_routed_experts = 128
         cache_config.prepare_pool_model_identity(other)
-        assert layerwise_cp_layout_digest(other, None, [256]) != scheduler_digest
+        assert layerwise_cp_layout_digest(other, kv_cache, [256]) != scheduler_digest
 
     cache_config.prepare_pool_model_identity(config)
-    assert layerwise_cp_layout_digest(config, None, [256]) == scheduler_digest
+    assert layerwise_cp_layout_digest(config, kv_cache, [256]) == scheduler_digest
 
     worker = ForkingPickler.loads(ForkingPickler.dumps(config))
     worker.model_config.hf_config.worker_metadata = True
@@ -736,9 +735,9 @@ def test_v41_producer_dcp_pool_identity_survives_worker_load(monkeypatch, dspark
         normalize_deepseek_v41_config(draft.hf_text_config)
         assert hash_config(worker.speculative_config) != hash_config(config.speculative_config)
     cache_config.prepare_pool_model_identity(worker)
-    assert layerwise_cp_layout_digest(worker, None, [256]) == scheduler_digest
+    assert layerwise_cp_layout_digest(worker, kv_cache, [256]) == scheduler_digest
     worker.model_config.code_revision = "another-revision"
-    assert layerwise_cp_layout_digest(worker, None, [256]) != scheduler_digest
+    assert layerwise_cp_layout_digest(worker, kv_cache, [256]) != scheduler_digest
 
 
 def test_v41_producer_dcp_requires_packed_cache(monkeypatch):

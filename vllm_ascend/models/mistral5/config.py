@@ -3,7 +3,7 @@ import torch
 from vllm.config import CompilationMode, CUDAGraphMode
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
-NANO_ARCHITECTURES = tuple(f"Mistral5For{task}" for task in ("CausalLM", "ConditionalGeneration"))
+from . import NANO_ARCHITECTURES
 
 
 class Mistral5NanoConfig(VerifyAndUpdateConfig):
@@ -46,8 +46,18 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
     def verify_and_update_config(vllm_config):
         cache = vllm_config.cache_config
         parallel = vllm_config.parallel_config
-        if cache.enable_prefix_caching or vllm_config.speculative_config:
-            raise ValueError("Mistral 5 requires --no-enable-prefix-caching and speculation disabled")
+        if cache.enable_prefix_caching:
+            raise ValueError("Mistral 5 requires --no-enable-prefix-caching")
+        spec = vllm_config.speculative_config
+        if spec is not None:
+            if vllm_config.model_config.hf_text_config.hidden_size != 3072:
+                raise ValueError("Mistral 5 Flash requires speculation disabled")
+            if spec.method != "mtp" or not 1 <= spec.num_speculative_tokens <= 3:
+                raise ValueError("Nano supports native MTP with one to three draft tokens")
+            draft = getattr(spec, "draft_model_config", None)
+            text_config = getattr(draft, "hf_text_config", None)
+            if getattr(text_config, "model_type", None) != "mistral5_mtp":
+                raise ValueError("Nano requires its checkpoint's MTP head")
         if (
             cache.cache_dtype not in ("auto", "bfloat16")
             or cache.mamba_cache_dtype not in ("auto", "bfloat16")
@@ -64,7 +74,7 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
             or parallel.prefill_context_parallel_size != 1
         ):
             raise ValueError("Mistral 5 supports tensor parallelism only")
-        # vLLM resolves --enforce-eager after this hook. Keep decode graphs opt-in.
+        # vLLM resolves --enforce-eager after this hook. Keep graph capture opt-in.
         if not vllm_config.model_config.enforce_eager:
             compilation = vllm_config.compilation_config
             if compilation.mode:
@@ -72,8 +82,20 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
             compilation.mode = CompilationMode.NONE
             if not compilation.cudagraph_mode:
                 compilation.cudagraph_mode = CUDAGraphMode.NONE
-            if compilation.cudagraph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY):
-                raise ValueError("Mistral 5 supports eager execution or FULL_DECODE_ONLY ACLGraph")
+            mode = compilation.cudagraph_mode
+            if mode in (CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL_AND_PIECEWISE):
+                if spec is not None:
+                    raise ValueError("Mistral 5 piecewise graphs require speculation disabled")
+                from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
+
+                if not is_breakable_cudagraph_enabled(compilation):
+                    raise ValueError(
+                        "Mistral 5 requires breakable graphs for piecewise capture. Set VLLM_USE_BREAKABLE_CUDAGRAPH=1."
+                    )
+            elif mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY):
+                raise ValueError(
+                    "Mistral 5 cannot capture full prefill. Use FULL_DECODE_ONLY or breakable piecewise graphs."
+                )
         cache.mamba_ssm_cache_dtype = "float32"
         # vLLM runs the shared hybrid cache hook after this model-specific hook.
 
@@ -81,5 +103,5 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
 def register_mistral5_config():
     from vllm.model_executor.models.config import register_model_config
 
-    for architecture in NANO_ARCHITECTURES:
+    for architecture in (*NANO_ARCHITECTURES, "Mistral5MTP"):
         register_model_config(architecture, Mistral5NanoConfig)
