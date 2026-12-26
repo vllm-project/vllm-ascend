@@ -668,6 +668,7 @@
 #   1. `vllm.model_executor.models.qwen3_dflash.DFlashQwen3Model.precompute_and_store_context_kv`
 #   2. `vllm.model_executor.models.lilicorr.DFlash2Qwen3DecoderLayer`
 #   3. `vllm.model_executor.models.qwen3_dflash.DFlashQwen3ForCausalLM._read_mask_embedding`
+#   4. `vllm.model_executor.models.lilicorr.LiLiCorrHead`
 #    Why:
 #       The function directly calls the ops.rms_norm and ops.rotary_imbedding operators,
 #       but NPU does not have a corresponding implementation.
@@ -677,6 +678,7 @@
 #       import, so a subclass factory alone cannot select the Ascend layer.
 #       ModelScope raises NotExistError when optional mask_embedding.pt is absent,
 #       instead of returning None as the upstream helper expects.
+#       Ascend SDPA can specialize a batch dimension marked dynamic by LiLiCorrHead.
 #    How：
 #       Replace ops.* with the internal implementation of vllm-ascend.
 #       Consume returned RoPE keys for both in-place and out-of-place NPU backends,
@@ -687,12 +689,14 @@
 #       it adds no tensor operations or synchronization to inference.
 #       Treat only ModelScope's missing mask_embedding.pt error as an absent
 #       override; preserve errors for malformed data and other missing files.
+#       Skip Dynamo compilation for LiLiCorrHead so ACL Graph captures its original ops.
 #    Related PR:
 #       https://github.com/vllm-project/vllm/pull/57934
 #    Future Plan:
 #       Remove this patch when vllm-ascend supports pattern matching for ops.*.
 #       Remove the LiLiCorr binding when upstream exposes a platform decoder factory.
 #       Remove the mask file wrapper when vLLM handles ModelScope's absence error.
+#       Remove the compile bypass when Ascend SDPA supports the head's dynamic batch.
 #
 # ** 16. File: worker/patch_spec_decode_310.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

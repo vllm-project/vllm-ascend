@@ -1,4 +1,5 @@
 import torch
+from vllm.compilation.decorators import ignore_torch_compile
 from vllm.model_executor.models.qwen3_dflash import DFlashQwen3ForCausalLM, DFlashQwen3Model
 
 from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3DecoderLayer
@@ -19,6 +20,11 @@ if lilicorr_module is not None:
     # head/loader without duplicating its constructor. This has no hot-path cost.
     # Remove when upstream exposes a platform-selectable convolution factory.
     lilicorr_module.DFlash2Qwen3DecoderLayer = DFlash2Qwen3DecoderLayer
+
+    # Ascend SDPA can specialize the batch dimension during Dynamo tracing,
+    # conflicting with the head's strict dynamic input marks. ACL Graph can
+    # capture the original head ops directly for each request bucket.
+    ignore_torch_compile(lilicorr_module.LiLiCorrHead)
 
 
 def _normalize_context_states(self, context_states: torch.Tensor) -> torch.Tensor:

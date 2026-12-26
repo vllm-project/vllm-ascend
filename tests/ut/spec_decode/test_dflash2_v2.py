@@ -29,6 +29,7 @@ import pytest
 import torch
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.forward_context import is_forward_context_available, override_forward_context
+from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBuffers
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
@@ -548,7 +549,7 @@ def test_lilicorr_uses_ascend_dflash_runtime_hooks():
     assert issubclass(AscendLiLiCorrSpeculator, AscendDFlash2Speculator)
     assert AscendLiLiCorrSpeculator._build_attn_metadata is AscendDFlashSpeculator._build_attn_metadata
     assert AscendLiLiCorrSpeculator.propose is AscendDFlashSpeculator.propose
-    assert "init_cudagraph_manager" in AscendLiLiCorrSpeculator.__dict__
+    assert AscendLiLiCorrSpeculator.init_cudagraph_manager is AscendDFlashSpeculator.init_cudagraph_manager
     assert AscendLiLiCorrSpeculator._generate_draft is LiLiCorrSpeculator._generate_draft
     assert AscendLiLiCorrSpeculator._score_candidates is LiLiCorrSpeculator._score_candidates
 
@@ -632,19 +633,98 @@ def test_lilicorr_validates_selected_vocabulary_layouts(monkeypatch, embedding_m
         assert speculator.target_embeddings is embedding
 
 
-@pytest.mark.parametrize("context_only,enforce_eager", [(False, True), (True, False), (False, False)])
-def test_lilicorr_requires_enforce_eager(context_only, enforce_eager):
+@pytest.mark.parametrize(
+    "context_only,enforce_eager,support,expected",
+    [
+        (False, False, AttentionCGSupport.UNIFORM_BATCH, CUDAGraphMode.FULL_DECODE_ONLY),
+        (False, None, AttentionCGSupport.ALWAYS, CUDAGraphMode.FULL_DECODE_ONLY),
+        (False, True, AttentionCGSupport.ALWAYS, CUDAGraphMode.NONE),
+        (True, False, AttentionCGSupport.ALWAYS, CUDAGraphMode.NONE),
+        (False, False, AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE, CUDAGraphMode.NONE),
+    ],
+)
+def test_lilicorr_graph_dispatch(context_only, enforce_eager, support, expected):
     speculator = AscendLiLiCorrSpeculator.__new__(AscendLiLiCorrSpeculator)
     speculator.context_kv_only = context_only
+    speculator._replicated_pcp_draft = False
     speculator.speculative_config = SimpleNamespace(enforce_eager=enforce_eager)
-    with patch.object(AscendDFlashSpeculator, "init_cudagraph_manager") as init:
-        if context_only or enforce_eager:
-            speculator.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
-            init.assert_called_once_with(CUDAGraphMode.NONE)
-        else:
-            with pytest.raises(NotImplementedError, match="graph mode"):
-                speculator.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
-            init.assert_not_called()
+    speculator.attn_cg_support = SimpleNamespace(min_cg_support=support, min_cg_attn_backend="test")
+    speculator.vllm_config = object()
+    speculator.device = torch.device("cpu")
+    speculator.num_query_per_req = 8
+    speculator.max_num_reqs = 4
+    speculator.update_stream = object()
+    with patch.object(dflash_module.dflash_speculator, "DFlashCudaGraphManager") as manager:
+        speculator.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
+    assert manager.call_args.args[2] == expected
+    assert manager.call_args.kwargs["decode_query_lens"] == {8: 4}
+    assert speculator.query_cudagraph_manager.speculator is speculator
+    assert speculator.query_cudagraph_manager.update_stream is speculator.update_stream
+
+
+@pytest.mark.parametrize("use_aux", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_lilicorr_graph_refreshes_anchor_after_rejection_and_slot_reuse(monkeypatch, use_aux, dtype):
+    """Execute the real upstream graph staging and anchor hooks on CPU."""
+    speculator = AscendLiLiCorrSpeculator.__new__(AscendLiLiCorrSpeculator)
+    speculator.num_speculative_steps = 2
+    speculator.max_num_tokens = 12
+    speculator.dtype = dtype
+    speculator.hidden_states = torch.zeros(12, 4, dtype=dtype)
+    speculator._aux_staging = torch.zeros(9, 4, dtype=dtype) if use_aux else None
+    speculator._num_rejected = torch.zeros(3, dtype=torch.int32)
+    speculator.sample_idx_mapping = torch.full((6,), -1, dtype=torch.int64)
+    speculator.anchor_hidden = torch.full((4, 4), 23.0, dtype=dtype)
+    speculator.anchor_valid = torch.ones(4, dtype=torch.bool)
+    speculator._context_slot_mappings = torch.zeros(1, 12, dtype=torch.int32)
+    boundaries = torch.zeros(4, dtype=torch.int32)
+    speculator.target_input_buffers = SimpleNamespace(query_start_loc=boundaries)
+    speculator.model = SimpleNamespace(
+        model=SimpleNamespace(hidden_norm=lambda value: value * 2),
+        combine_hidden_states=lambda value: value + 1,
+    )
+    speculator._precompute_context_kv = MagicMock()
+    fixed = [speculator.hidden_states, speculator._num_rejected, speculator.anchor_hidden, speculator.anchor_valid]
+    if use_aux:
+        fixed.append(speculator._aux_staging)
+    addresses = [tensor.data_ptr() for tensor in fixed]
+    # Shrink and reuse request slots while the graph still executes three rows.
+    for step, (starts, rejected) in enumerate(
+        [([0, 3, 6, 9], [1, 2]), ([0, 3, 6, 9], [0]), ([0, 6, 12, 12], [2, 1]), ([0, 3, 6, 9], [3, 2])]
+    ):
+        num_reqs = len(rejected)
+        num_tokens = starts[num_reqs]
+        boundaries.copy_(torch.tensor(starts, dtype=torch.int32))
+        speculator.sample_idx_mapping.fill_(-1)
+        speculator.sample_idx_mapping[: num_reqs * 2] = 0
+        hidden = (torch.arange(num_tokens * 4).view(num_tokens, 4) + step * 100).to(dtype)
+        aux = list(hidden.split(2, dim=-1)) if use_aux else None
+        rejected_tensor = torch.tensor(rejected, dtype=torch.int32)
+        batch = SimpleNamespace(num_reqs=num_reqs, num_tokens=num_tokens)
+
+        def forbid_host_read(*args, **kwargs):
+            raise AssertionError("LiLiCorr graph preparation must not read device tensors on the host")
+
+        with monkeypatch.context() as no_host:
+            for operation in ("item", "cpu", "tolist"):
+                no_host.setattr(torch.Tensor, operation, forbid_host_read)
+            speculator._prepare_graph_replay(batch, 3, hidden, aux, rejected_tensor, dummy_run=False)
+            speculator._prepare_graph_forward(3, None)
+        ends = torch.tensor(starts[1 : num_reqs + 1]) - rejected_tensor
+        valid = ends > torch.tensor(starts[:num_reqs])
+        indices = (ends - 1).clamp_min(0)
+        expected = (hidden[indices] + (1 if use_aux else 0)) * 2 * valid[:, None]
+        torch.testing.assert_close(speculator.anchor_hidden[:num_reqs], expected, rtol=0, atol=0)
+        torch.testing.assert_close(speculator.anchor_valid[:num_reqs], valid)
+        assert not speculator.anchor_valid[num_reqs:3].any()
+        assert not speculator.anchor_hidden[num_reqs:3].any()
+        assert speculator.anchor_valid[3]
+        assert (speculator.anchor_hidden[3] == 23.0).all()
+        assert (speculator._context_slot_mappings[:, num_tokens:9] == -1).all()
+        assert [tensor.data_ptr() for tensor in fixed] == addresses
+        speculator._precompute_context_kv.assert_called_with(0, 9)
+        if num_tokens > 9:
+            assert speculator._precompute_context_kv.call_args_list[-2].args == (9, num_tokens)
 
 
 def test_selector_scores_without_forward_context():

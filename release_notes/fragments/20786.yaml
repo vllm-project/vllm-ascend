@@ -1,0 +1,4 @@
+pr: 20786
+entries:
+  - category: feature
+    text: LiLiCorr now supports full decode ACL graphs on Ascend. Enable full decode graphs on the target and set `speculative_config.enforce_eager=false` to use them with a compatible draft attention backend.
