@@ -108,6 +108,17 @@ class Glm54SFABackend(AscendSFABackend):
 class Glm54SFAImpl(AscendSFAImpl):
     """The first pass owns the projections and the Top-K reused by later passes."""
 
+    def retain_loop_topk(self) -> None:
+        """Save this anchor's selection for the later passes sharing its buffer."""
+        self.use_index_cache = True
+
+    def get_loop_topk(self, positions: torch.Tensor) -> torch.Tensor:
+        """Read the retained selection without modifying the shared buffer."""
+        selected = self._get_indexcache_topk_indices(positions.shape[0]).squeeze(1)
+        selected = selected.masked_fill((selected < 0) | (selected > positions[:, None]), -1)
+        # SFA stops at the first -1. Only saved Top-K can contain holes.
+        return compact_c8_indices(selected.to(torch.int32))
+
     def _preprocess_window(
         self, hidden_states: torch.Tensor, cache: tuple[torch.Tensor, ...], metadata: AscendSFAMetadata
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -153,10 +164,7 @@ class Glm54SFAImpl(AscendSFAImpl):
         self._prefetch_o_proj_in_preprocess()
         assert window_metadata.positions is not None
         positions = window_metadata.positions[:count].to(torch.int32)
-        selected = self._get_indexcache_topk_indices(count).squeeze(1)
-        selected = selected.masked_fill((selected < 0) | (selected > positions[:, None]), -1)
-        # SFA stops at the first -1. Only saved Top-K can contain holes.
-        selected = compact_c8_indices(selected.to(torch.int32))
+        selected = self.get_loop_topk(positions)
         start = (positions + 1 - window_size).clamp_min(0)
         local = start[:, None] + torch.arange(window_size, device=positions.device, dtype=torch.int32)
         local = local.masked_fill(local > positions[:, None], -1)
@@ -193,7 +201,6 @@ class LoopAttentionImpl:
             raise ValueError("GLM-5.4 requires the Ascend SFA loop implementation")
         self.source = source
         self.window = window
-        source.impl.use_index_cache = True
 
     def forward(
         self,

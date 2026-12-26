@@ -68,7 +68,7 @@ def register_mrope(module, config, device):
 
 
 @contextmanager
-def use_model_rope(positions, frequency, axes, dtype):
+def use_model_rope(positions, frequency, axes, dtype, layer_names: tuple[str, ...]):
     if frequency is None or not is_forward_context_available():
         yield
         return
@@ -84,7 +84,8 @@ def use_model_rope(positions, frequency, axes, dtype):
     # Preserve that sharing without modifying the runner's graph buffers.
     by_group = {}
     step = original.copy()
-    for name, metadata in original.items():
+    for name in layer_names:
+        metadata = original.get(name)
         if not isinstance(metadata, (AscendSFAMetadata, AscendSFAIndexerMetadata)):
             continue
         key = id(metadata)
@@ -138,6 +139,7 @@ class LoopKVCache(nn.Module, AttentionLayerBase):
             sliding_window=self.impl.window,
             uses_packed_sfa_main_cache=spec.uses_packed_sfa_main_cache,
             dcp_sharded=False,
+            source_layer_name=source.layer_name,
             source_layer_index=extract_layer_index(source.layer_name),
         )
 

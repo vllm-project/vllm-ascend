@@ -93,8 +93,9 @@ class Glm54Model(DeepseekV2Model):
             physical = layout.physical_layer(slot)
             if layout.first_loop_end <= slot < layout.coda_start:
                 return Glm54LaterCycleLayer(sources[physical], prefix, self.config.loop_swa_window, vllm_config)
-            if pattern[slot] == "F":
-                retained = first_anchor <= slot < layout.first_loop_end
+            is_anchor = pattern[slot] == "F"
+            retained = is_anchor and first_anchor <= slot < layout.first_loop_end
+            if is_anchor:
                 current_buffer = torch.empty_like(buffer) if retained else buffer
             layer = DeepseekV2DecoderLayer(
                 vllm_config=vllm_config,
@@ -102,13 +103,19 @@ class Glm54Model(DeepseekV2Model):
                 topk_indices_buffer=current_buffer,
                 index_group_builder=None,
             )
+            if retained:
+                layer.self_attn.mla_attn.impl.retain_loop_topk()
             sources[physical] = layer
             return layer
 
         first_moe_entry = len(vllm_config.compilation_config.static_all_moe_layers)
+        context = self.compilation_config.static_forward_context
+        previous_layers = set(context)
         self.start_layer, self.end_layer, self.layers = deepseek_v2.make_layers(
             layout.effective_layers, build_slot, prefix=f"{prefix}.layers"
         )
+        # Other models may register SFA metadata in the same forward context.
+        self.rope_layer_names = tuple(name for name in context if name not in previous_layers)
         self.fused_shared_expert_layers = deepseek_v2.get_fused_shared_expert_layers(
             self, DeepseekV2MoE, enable_eplb=vllm_config.parallel_config.enable_eplb
         )
@@ -147,7 +154,7 @@ class Glm54Model(DeepseekV2Model):
         hidden_states = self.embed_input_ids(input_ids) if inputs_embeds is None else inputs_embeds
         layout = self.loop_layout
         start, end = layout.start, layout.first_loop_end
-        with use_model_rope(positions, self.rope_frequency, self.rope_axes, hidden_states.dtype):
+        with use_model_rope(positions, self.rope_frequency, self.rope_axes, hidden_states.dtype, self.rope_layer_names):
             positions = positions[0] if positions.ndim == 2 else positions
             num_tokens = positions.shape[0]
             hidden_states, residual = self._run_layers(positions, hidden_states, None, 0, start)
