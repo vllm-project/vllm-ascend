@@ -26,6 +26,7 @@ from vllm_ascend.attention.gdn_attn_builder import (
 )
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.ops import gdn_recoverssm_ascendc as ascendc
 from vllm_ascend.ops.triton.mamba import causal_conv1d
 
 
@@ -470,6 +471,14 @@ def test_mixed_non_spec_splits_conv_per_slice(initial_state) -> None:
     )
 
 
+@pytest.mark.parametrize("cores,expected", [(20, 20), (24, 24), (32, 24), (None, 24), (0, 24)])
+def test_recoverssm_verify_blocks(monkeypatch, cores, expected):
+    device = Mock(type="npu")
+    props = SimpleNamespace(cube_core_num=cores)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(get_device_properties=lambda _: props), raising=False)
+    assert ascendc._verify_blocks(device) == expected
+
+
 @pytest.mark.parametrize("extension", [True, False])
 @pytest.mark.parametrize("hk,hv,window", [(8, 32, 6), (4, 16, 8), (3, 9, 4)])
 def test_recoverssm_verify_preserves_packed_qkv_on_a3(monkeypatch, extension, hk, hv, window):
@@ -505,7 +514,9 @@ def test_recoverssm_verify_preserves_packed_qkv_on_a3(monkeypatch, extension, hk
     gate = torch.zeros(tokens, hv, dtype=packed.dtype)
     output = torch.empty(tokens, hv, 128, dtype=packed.dtype)
 
-    def native(q, k, v, a, b, logs, bias, state, indices, starts, out, replay, scratch):
+    def native(q, k, v, a, b, logs, bias, state, indices, starts, out, replay, blocks, scratch):
+        assert blocks == 24
+        assert scratch.numel() == blocks * 4 * ascendc._PROJECTION
         assert all(x.stride(1) == stride for x in (q, k, v))
         out.copy_(v)
 

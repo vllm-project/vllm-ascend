@@ -12,7 +12,7 @@ WINDOWS = range(2, 9)
 _MAX_INT = 2**31 - 1
 _MAX_ROW_STRIDE = 65536
 _MAX_HEADS = _MAX_ROW_STRIDE // 128
-_CUBE_CORES = 24
+_MAX_VERIFY_BLOCKS = 24
 # Four projection slots per Cube. BF16 uses two additional conversion slots.
 _PROJECTION = 16 * 128 + 16 * 16 + 4 * 16 * 128
 _STATE_GROUP = 4 * 128 * 128
@@ -24,8 +24,18 @@ def _stream_workspace(device: torch.device, stream: int, elements: int) -> torch
     return torch.empty(elements, device=device, dtype=torch.float32)
 
 
-def _workspace(state: torch.Tensor) -> torch.Tensor:
-    elements = _CUBE_CORES * (4 * _PROJECTION + (2 * _STATE_GROUP if state.dtype == torch.bfloat16 else 0))
+@lru_cache(maxsize=8)
+def _verify_blocks(device: torch.device) -> int:
+    """Avoid a second, partially occupied wave on A3 devices with fewer Cube cores."""
+    if device.type != "npu":
+        return _MAX_VERIFY_BLOCKS
+    props = torch.npu.get_device_properties(device)
+    cores = getattr(props, "cube_core_num", None)
+    return cores if cores and 0 < cores < _MAX_VERIFY_BLOCKS else _MAX_VERIFY_BLOCKS
+
+
+def _workspace(state: torch.Tensor, blocks: int) -> torch.Tensor:
+    elements = blocks * (4 * _PROJECTION + (2 * _STATE_GROUP if state.dtype == torch.bfloat16 else 0))
     # Let the graph pool own capture addresses. An eager cache eviction must
     # never invalidate a graph, and replay can run on a different stream.
     if state.device.type == "npu":
@@ -62,7 +72,7 @@ def supports_packed_verify(window: int, rows: int, state: torch.Tensor, replay: 
     return (
         rows > 0
         and _supports_cache(state, replay, window)
-        and rows * state.size(1) <= _MAX_INT - _CUBE_CORES
+        and rows * state.size(1) <= _MAX_INT - _MAX_VERIFY_BLOCKS
         and hasattr(torch.ops._C_ascend, "gdn_recoverssm_verify")
     )
 
@@ -138,6 +148,7 @@ def try_verify(
         out = torch.empty_like(v, memory_format=torch.contiguous_format)
     elif not _valid_view(out, tokens, hv):
         return None
+    blocks = _verify_blocks(checkpoint_state.device)
     torch.ops._C_ascend.gdn_recoverssm_verify(
         q,
         k,
@@ -151,7 +162,8 @@ def try_verify(
         query_start_loc,
         out,
         replay_cache,
-        _workspace(checkpoint_state),
+        blocks,
+        _workspace(checkpoint_state, blocks),
     )
     return out
 

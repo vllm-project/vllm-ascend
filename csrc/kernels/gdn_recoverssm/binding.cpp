@@ -41,7 +41,7 @@ void check_cache(const Tensor& state, const Tensor& replay) {
 
 void verify(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& a, const Tensor& b, const Tensor& logs,
             const Tensor& bias, const Tensor& state, const Tensor& pages, const Tensor& starts, const Tensor& out,
-            const Tensor& replay, const Tensor& scratch) {
+            const Tensor& replay, int64_t blocks, const Tensor& scratch) {
   check_cache(state, replay);
   const c10::DeviceGuard guard(state.device());
   const auto rows = pages.numel();
@@ -49,9 +49,11 @@ void verify(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& a, 
                   starts.dim() == 1 && starts.is_contiguous() && starts.numel() == rows + 1 &&
                   pages.scalar_type() == at::kInt && starts.scalar_type() == at::kInt && q.dim() == 4,
               "Invalid GDN request metadata");
+  constexpr int max_blocks = 24;
+  TORCH_CHECK(blocks > 0 && blocks <= max_blocks, "Invalid GDN Verify block count");
   const auto tokens = q.size(1);
   const auto hk = q.size(2), hv = state.size(1), window = replay.size(2);
-  TORCH_CHECK(hk > 0 && hk <= hv && hv % hk == 0 && rows * hv <= INT32_MAX - 24 && tokens > 0 &&
+  TORCH_CHECK(hk > 0 && hk <= hv && hv % hk == 0 && rows * hv <= INT32_MAX - blocks && tokens > 0 &&
                   tokens <= rows * window && tokens <= INT32_MAX / 65536,
               "Invalid GDN head or token count");
   for (auto x : {&q, &k, &v, &a, &b, &logs, &bias, &pages, &starts, &out}) {
@@ -76,7 +78,6 @@ void verify(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& a, 
         "Invalid GDN log or bias");
   }
   // Four projection slots and (only for BF16) two conversion slots per Cube.
-  constexpr int blocks = 24;
   constexpr int slot = 16 * 128 + 16 * 16 + 4 * 16 * 128;
   const bool bf16 = state.scalar_type() == at::kBFloat16;
   const int elements = blocks * (4 * slot + (bf16 ? 2 * 4 * 128 * 128 : 0));
@@ -120,7 +121,7 @@ void commit(const Tensor& state, const Tensor& replay, const Tensor& table, cons
 }
 // Only preallocated buffers are mutated, so Meta needs no output allocation.
 void verify_meta(const Tensor&, const Tensor&, const Tensor&, const Tensor&, const Tensor&, const Tensor&,
-                 const Tensor&, const Tensor&, const Tensor&, const Tensor&, const Tensor&, const Tensor&,
+                 const Tensor&, const Tensor&, const Tensor&, const Tensor&, const Tensor&, const Tensor&, int64_t,
                  const Tensor&) {}
 void commit_meta(const Tensor&, const Tensor&, const Tensor&, const Tensor&, const Tensor&, const Tensor&,
                  const Tensor&, const Tensor&) {}
@@ -128,7 +129,8 @@ void commit_meta(const Tensor&, const Tensor&, const Tensor&, const Tensor&, con
 TORCH_LIBRARY_FRAGMENT(_C_ascend, m) {
   m.def(
       "gdn_recoverssm_verify(Tensor q, Tensor k, Tensor v, Tensor a, Tensor b, Tensor logs, Tensor bias, "
-      "Tensor state, Tensor pages, Tensor starts, Tensor(a!) out, Tensor(b!) replay, Tensor(c!) scratch) -> ()");
+      "Tensor state, Tensor pages, Tensor starts, Tensor(a!) out, Tensor(b!) replay, int blocks, Tensor(c!) scratch) "
+      "-> ()");
   m.impl("gdn_recoverssm_verify", c10::DispatchKey::PrivateUse1, &verify);
   m.impl("gdn_recoverssm_verify", c10::DispatchKey::Meta, &verify_meta);
   m.def(
