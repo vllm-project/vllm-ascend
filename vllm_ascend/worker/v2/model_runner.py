@@ -855,7 +855,7 @@ class NPUModelRunner(GPUModelRunner):
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs: dict[str, Any] = {"randomize_inputs": randomize_inputs}
         # v0.36.0's execute_model has no `num_dummy_reqs` parameter.
-        if not vllm_version_is("0.36.0") and num_dummy_reqs is not None:
+        if not vllm_version_is("0.36.0"):
             profile_kwargs["num_dummy_reqs"] = num_dummy_reqs
         forward_failed = True
         with dp_coordination_context:
