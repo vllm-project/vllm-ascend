@@ -384,6 +384,7 @@ also remove both forms of the option, since the default is `false`.
 | `short_request_first_config` | dict | `{}` | Configuration options for ShortRequestFirst prefill scheduling on FCFS synchronous or asynchronous, PD-prefill (P), or PD-mixed nodes. |
 | `batch_job_sched_config` | dict | `{}` | Configuration options for the batch-job-aware scheduler. See [Batch-Job-Aware Scheduler](../feature_guide/batch_job_aware_scheduler.md) for details. |
 | `dyntra_lb_config` | dict | `{}` | Configuration options for DyntraLB load balancing on PD-disaggregated decode nodes. |
+| `prefill_packing_config` | dict | `{}` | Configuration options for opt-in whole-request prefill packing, bounded lookahead with aging, and balanced chunk splitting on FCFS prefill or PD-mixed nodes. |
 
 **scheduler_config.dyntra_lb_config**
 
@@ -404,6 +405,20 @@ For deployment requirements, tuning, and diagnostics, see the
 | `long_req_block_threshold` | int | `700` | In dynamic mode, a newly added request above this block count activates balancing. The default threshold corresponds to approximately 89,600 tokens when `block_size=128`. |
 | `dynamic_max_step` | int | `256` | Stop dynamic balancing after this many active steps without another newly added long request. |
 | `enable_diagnostics` | bool | `False` | Enable verbose logs for feature validation and debugging only. It is disabled by default and should remain disabled in production. |
+
+**scheduler_config.prefill_packing_config**
+
+Whole-request prefill packing and balanced chunk splitting reduce ragged small tail
+chunks on FCFS prefill (`kv_role="kv_producer"`) or PD-mixed nodes by selecting
+`PrefillPackingScheduler` / `PrefillPackingAsyncScheduler`.
+
+| Name | Type | Default | Description |
+| ---- | ---- | ------- | ----------- |
+| `enabled` | bool | `False` | Enable prefill packing and auto-select `PrefillPackingScheduler` or `PrefillPackingAsyncScheduler` matching `async_scheduling`. |
+| `whole_request_packing` | bool | `True` | Avoid splitting a waiting prefill request across steps solely to fill leftover tail budget once another request is already scheduled (decode-only steps still admit `> max_num_batched_tokens` prompts to prevent starvation). |
+| `lookahead_window` | int | `0` | Maximum number of waiting requests to scan past a non-fitting head request to pack a smaller whole prefill in the remaining budget (`0` disables lookahead). |
+| `max_skips` | int | `2` | Maximum number of times a waiting request may be skipped by lookahead packing before aging prevents further skips. |
+| `balanced_chunk_min_budget` | int | `0` | Minimum step token budget required to split a `> budget` prefill evenly into `ceil(N / budget)` chunks in `[budget / 2, budget]` instead of leaving a tiny final tail chunk (`0` disables balanced splitting). |
 
 **rejection_sampler_config**
 

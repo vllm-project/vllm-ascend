@@ -866,6 +866,13 @@ class AscendConfig:
                     "long_req_block_threshold": 700,
                     "dynamic_max_step": 256
                 },
+                "prefill_packing_config": {
+                    "enabled": false,
+                    "whole_request_packing": true,
+                    "lookahead_window": 0,
+                    "max_skips": 2,
+                    "balanced_chunk_min_budget": 0
+                },
                 "decoder_append_prefill_enable": false
             },
             "sparse_kv_offload_config": {
@@ -2108,6 +2115,29 @@ class DyntraLBConfig:
 
 
 @config
+class PrefillPackingConfig:
+    """Configuration object for ``additional_config["scheduler_config"]["prefill_packing_config"]``."""
+
+    enabled: bool = False
+    whole_request_packing: bool = True
+    lookahead_window: int = 0
+    max_skips: int = 2
+    balanced_chunk_min_budget: int = 0
+
+    @model_validator(mode="after")
+    def _validate_config(self) -> PrefillPackingConfig:
+        if self.lookahead_window < 0:
+            raise ValueError(f"prefill_packing_config.lookahead_window must be >= 0, got {self.lookahead_window}.")
+        if self.max_skips < 0:
+            raise ValueError(f"prefill_packing_config.max_skips must be >= 0, got {self.max_skips}.")
+        if self.balanced_chunk_min_budget < 0:
+            raise ValueError(
+                f"prefill_packing_config.balanced_chunk_min_budget must be >= 0, got {self.balanced_chunk_min_budget}."
+            )
+        return self
+
+
+@config
 class SchedulerConfig:
     """Configuration object for ``additional_config["scheduler_config"]``.
 
@@ -2125,6 +2155,7 @@ class SchedulerConfig:
     short_request_first_config: ShortRequestFirstConfig = dataclasses.field(default_factory=ShortRequestFirstConfig)
     batch_job_sched_config: BatchJobSchedConfig = dataclasses.field(default_factory=BatchJobSchedConfig)
     dyntra_lb_config: DyntraLBConfig = dataclasses.field(default_factory=DyntraLBConfig)
+    prefill_packing_config: PrefillPackingConfig = dataclasses.field(default_factory=PrefillPackingConfig)
 
     @classmethod
     def from_additional_config(cls, additional_config: dict[str, Any]) -> SchedulerConfig:
@@ -2165,6 +2196,7 @@ class SchedulerConfig:
             "short_request_first_config": _resolve("short_request_first_config", {}),
             "batch_job_sched_config": _resolve("batch_job_sched_config", {}),
             "dyntra_lb_config": scheduler_config.get("dyntra_lb_config", {}),
+            "prefill_packing_config": scheduler_config.get("prefill_packing_config", {}),
         }
         # Forward nested unknown keys to pydantic so extra="forbid" reports
         # typos instead of the resolver silently dropping them.
