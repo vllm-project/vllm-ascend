@@ -179,7 +179,6 @@ tests require A5. CPU mocks alone do not establish that contract or a speedup.
 ```bash
 pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_minimax_union_prefill.py
 pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_minimax_qknorm_rope_cache_fp8.py
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_union_mixed_fp8.py
 ```
 
 The same FP8-query tests are exposed to A5 PR CI through

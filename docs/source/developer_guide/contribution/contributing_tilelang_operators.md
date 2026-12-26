@@ -180,7 +180,7 @@ These tests cover compilation, cache reuse, device ownership, stream and graph e
 
 For new single-card accuracy tests, use `tests/e2e/pull_request/ops/tilelang/test_<operator>.py`. Extend an existing operator test in place. Use a module-level `pytestmark = pytest.mark.skipif(not (HAS_TILELANG and is_950()), reason="requires TileLang on Ascend 950")`, check any additional dependencies, and defer compiler imports until the test or fixture runs.
 
-Before claiming scheduled coverage, check [nightly test selection](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/configs/nightly_config.yaml) and the test's skip guards. A job selecting `singlecard_ops/` does not collect tests in its sibling `tilelang/` directory. Report which tests actually ran.
+Neither PR CI nor nightly CI currently schedules the tests under `tests/e2e/pull_request/ops/tilelang/`. Run them manually on the required hardware. Check the test's skip guards and report which tests actually ran.
 
 In addition, verify the following behaviors:
 

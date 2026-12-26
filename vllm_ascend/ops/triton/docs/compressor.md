@@ -35,7 +35,7 @@ or model configuration is introduced.
 
 ## Validation
 
-The independent PyTorch reference and the nightly operator suite cover padded
+The independent PyTorch reference and the operator test suite cover padded
 and packed requests, ratios 2/3/8/9/16/128, projected widths 128/512, ring and
 gathered predecessors, odd starts, changing graph inputs, empty ranks, invalid
 pages and large page indices. Run on an Ascend device:
