@@ -239,3 +239,37 @@ def test_mrope_target_preserves_mrope_on_mtp_draft(monkeypatch) -> None:
         "mrope_section": [24, 20, 20],
         "mrope_interleaved": True,
     }
+
+
+def test_draft_config_reattaches_shared_cache_config_under_replayssm(monkeypatch) -> None:
+    for use_replayssm, use_kda_recoverssm in ((True, False), (False, True)):
+        target_cache_config = SimpleNamespace(
+            use_replayssm=use_replayssm,
+            use_kda_recoverssm=use_kda_recoverssm,
+            block_size=64,
+        )
+        target_config = SimpleNamespace(
+            cache_config=target_cache_config,
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(mtp_num_hidden_layers=1),
+            ),
+            speculative_config=None,
+        )
+        seen_validation_flags: list[tuple[bool, bool]] = []
+
+        def fake_upstream(cfg, _start, _num_mtp_layers=None, _seen=seen_validation_flags):
+            _seen.append((cfg.cache_config.use_replayssm, cfg.cache_config.use_kda_recoverssm))
+            return SimpleNamespace(cache_config=cfg.cache_config, quant_config=None)
+
+        monkeypatch.setattr(mtp, "_upstream_make_draft_vllm_config", fake_upstream)
+
+        draft_config = mtp._make_draft_vllm_config(target_config, mtp_start_layer_idx=40, num_mtp_layers=1)
+
+        assert seen_validation_flags == [(False, False)]
+        assert target_cache_config.use_replayssm is use_replayssm
+        assert target_cache_config.use_kda_recoverssm is use_kda_recoverssm
+        assert draft_config.cache_config is target_cache_config
+
+        # Simulate update_hybrid_kv_cache_config() resizing block_size after model construction.
+        target_cache_config.block_size = 640
+        assert draft_config.cache_config.block_size == 640
