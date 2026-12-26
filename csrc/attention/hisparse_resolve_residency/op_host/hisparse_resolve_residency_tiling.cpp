@@ -27,6 +27,8 @@ constexpr size_t kSwapHostOutput = 7;
 constexpr size_t kSwapDeviceOutput = 8;
 constexpr size_t kSwapCountsOutput = 9;
 constexpr size_t kMissMaskOutput = 10;
+constexpr size_t kAgesOutput = 12;
+constexpr size_t kPendingAgeOutput = 13;
 
 constexpr size_t kHostRowsAttr = 0;
 constexpr size_t kHotBlockSizeAttr = 1;
@@ -43,6 +45,7 @@ constexpr size_t kHotTableStrideAttr = 11;
 constexpr size_t kAttentionStrideAttr = 12;
 constexpr size_t kCountsStrideAttr = 13;
 constexpr size_t kByteMissMaskAttr = 14;
+constexpr size_t kProbationAgeAttr = 15;
 
 ge::graphStatus TileResolve(gert::TilingContext* context,
                             HisparseResolveResidencyTilingData& tiling) {
@@ -86,8 +89,9 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     const auto* attentionBlockStride = attrs->GetInt(kAttentionBlockStrideAttr);
     const auto* unionRows = attrs->GetInt(kMaxUnionRowsAttr);
     const auto* attentionCapacity = attrs->GetInt(kAttentionCapacityAttr);
+    const auto* probationAge = attrs->GetInt(kProbationAgeAttr);
     OP_CHECK_IF(hostRows == nullptr || hotBlockSize == nullptr || attentionBlockStride == nullptr ||
-                    unionRows == nullptr || attentionCapacity == nullptr,
+                    unionRows == nullptr || attentionCapacity == nullptr || probationAge == nullptr,
                 OP_LOGE(context->GetNodeName(), "required attributes are missing."),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(*unionRows <= 0 || *unionRows > hot,
@@ -112,12 +116,28 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     const auto socVersion = ascendcPlatform.GetSocVersion();
     const bool arch22 = socVersion == platform_ascendc::SocVersion::ASCEND910B ||
                         socVersion == platform_ascendc::SocVersion::ASCEND910_93;
+    const auto* age = context->GetOutputShape(kAgesOutput);
+    const auto* pending = context->GetOutputShape(kPendingAgeOutput);
+    const bool withAge = age != nullptr && age->GetOriginShape().GetDimNum() != 0;
+    const bool withPending = pending != nullptr && pending->GetOriginShape().GetDimNum() != 0;
+    OP_CHECK_IF(!valid_age_options(withAge, withPending, *probationAge),
+                OP_LOGE(context->GetNodeName(), "HiSparse requires paired age state and a valid probation age."),
+                return ge::GRAPH_FAILED);
+    if (withAge) {
+        const auto& ageShape = age->GetOriginShape();
+        const auto& pendingShape = pending->GetOriginShape();
+        OP_CHECK_IF(ageShape.GetDimNum() != 2 || pendingShape.GetDimNum() != 2 ||
+                        !valid_age_shapes(tagShape.GetDim(0), ageShape.GetDim(0), ageShape.GetDim(1),
+                                          pendingShape.GetDim(0), pendingShape.GetDim(1)),
+                    OP_LOGE(context->GetNodeName(), "invalid HiSparse age or pending counter shape."),
+                    return ge::GRAPH_FAILED);
+    }
     const uint64_t ubBudget = arch22 ? resolver_arch22_ub_budget(platformUbBytes)
                                      : resolver_simt_ub_budget(platformUbBytes);
     OP_CHECK_IF(ubBudget == 0,
                 OP_LOGE(context->GetNodeName(), "platform UB does not cover the resolver reserve."),
                 return ge::GRAPH_FAILED);
-    OP_CHECK_IF(arch22 ? resolver_arch22_scratch_bytes(hot, *unionRows + 1) > ubBudget
+    OP_CHECK_IF(arch22 ? resolver_arch22_scratch_bytes(hot, *unionRows + 1, withAge) > ubBudget
                        : resolver_scratch_bytes(hot, *unionRows + 1) > ubBudget,
                 OP_LOGE(context->GetNodeName(),
                         "HiSparse scratch requirement exceeds the platform UB budget; "
@@ -221,9 +241,9 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
                 OP_LOGE(context->GetNodeName(), "failed to query tiling or workspace."),
                 return ge::GRAPH_FAILED);
 
-    const uint64_t hashSize = arch22 ? resolver_arch22_hash_capacity(hot, *unionRows, ubBudget)
+    const uint64_t hashSize = arch22 ? resolver_arch22_hash_capacity(hot, *unionRows, ubBudget, withAge)
                                      : resolver_hash_capacity(hot, *unionRows, ubBudget);
-    const uint32_t ubBytes = static_cast<uint32_t>(arch22 ? resolver_arch22_scratch_bytes(hot, hashSize)
+    const uint32_t ubBytes = static_cast<uint32_t>(arch22 ? resolver_arch22_scratch_bytes(hot, hashSize, withAge)
                                                           : resolver_scratch_bytes(hot, hashSize));
     if (!arch22) {
         // Only the SIMT kernel declares dynamic local memory; the arch22
@@ -244,6 +264,7 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     tiling.set_residentColumns(resident ? resident->GetOriginShape().GetDim(1) : 0);
     tiling.set_hashSize(hashSize);
     tiling.set_ubBytes(ubBytes);
+    tiling.set_probationAge(*probationAge);
 
     tiling.set_hostRows(*hostRows);
     tiling.set_hotBlockSize(*hotBlockSize);
@@ -279,7 +300,7 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     const int64_t p1ColsAligned = (srcCols + 7) & ~7LL;
     const int64_t resNullBlk = *attrs->GetInt(kResidentNullBlockAttr);
     const uint64_t valsBytes = resolver_arch22_values_bytes(static_cast<uint64_t>(hot), hashSize);
-    const uint64_t legacyOrdW = resolver_arch22_order_words(static_cast<uint64_t>(hot));
+    const uint64_t legacyOrdW = resolver_arch22_order_words(static_cast<uint64_t>(hot), withAge);
     constexpr uint64_t kCoopMinOrderWords = 9ULL * 1024ULL;  // 9216 int32s: covers Step 1A/1B/2/3/4
     const uint64_t coopOrdW = std::max<uint64_t>(legacyOrdW, kCoopMinOrderWords);
     const uint64_t coopUsedB = resolver_arch22_align(hashSize * sizeof(int32_t)) + valsBytes +
@@ -295,6 +316,8 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     const bool coopEligible = arch22 && aivNum >= 2 &&
                               rows <= 2 * static_cast<int64_t>(kResolverArch22Tile) &&
                               resolver_coop_topk(topk) && resolver_coop_hot(hot) &&
+                              // RPLRU stores the entire Hot partition in hash-sized scratch.
+                              (!withAge || static_cast<uint64_t>(hot) <= hashSize) &&
                               *hostRows <= (1LL << 24) &&
                               hashSize >= 8192 && hashSize <= 32768 &&
                               source != nullptr && resident != nullptr &&
@@ -309,6 +332,10 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
                               *attentionBlockStride >= 128 && *attentionBlockStride <= (1LL << 24) &&
                               (!compactMode || (*attentionCapacity > 0 && *attentionCapacity <= (1LL << 30))) &&
                               coopExW >= minCoopExW;
+    // The legacy kernel does not maintain age boundaries.
+    OP_CHECK_IF(withAge && !coopEligible,
+                OP_LOGE(context->GetNodeName(), "HiSparse RPLRU requires cooperative tiling."),
+                return ge::GRAPH_FAILED);
     uint32_t coopEnabled = 0;
     uint64_t coopGroupStrideBytes = 0;
     if (coopEligible) {

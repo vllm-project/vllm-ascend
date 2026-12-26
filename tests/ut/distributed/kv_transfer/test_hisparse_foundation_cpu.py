@@ -605,6 +605,22 @@ def test_resolver_scratch_follows_group_geometry_and_is_not_shared_across_groups
     assert torch.count_nonzero(second_workspace.first_refs) == 0
 
 
+def test_rplru_workspace_allocates_compact_state_only_when_enabled(monkeypatch):
+    validated = []
+    monkeypatch.setattr(
+        hisparse_ops,
+        "_load_resolver",
+        lambda: NS(hisparse_resolver_validate_scratch=lambda *args: validated.append(args)),
+    )
+    device = torch.device("cpu")
+    lru = hisparse_ops.ResolverWorkspace(2, 129, 64, device)
+    assert lru.ages is None and lru.pending_age is None
+    workspace = hisparse_ops.ResolverWorkspace(2, 10240, 8192, device, age_state_rows=2)
+    assert validated == [(129, 64), (10240, 8192, True)]
+    torch.testing.assert_close(workspace.ages, torch.zeros((2, 16), dtype=torch.int16))
+    torch.testing.assert_close(workspace.pending_age, torch.zeros((2, 8), dtype=torch.int32))
+
+
 @pytest.mark.parametrize("topk", [0, 17])
 def test_resolver_scratch_rejects_topk_outside_hot_capacity(topk):
     with pytest.raises(ValueError, match="TopK capacity"):
