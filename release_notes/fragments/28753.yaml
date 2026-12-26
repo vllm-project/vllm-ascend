@@ -1,0 +1,4 @@
+pr: 28753
+entries:
+  - category: bugfix
+    text: Fixed Ascend FULL_AND_PIECEWISE prefill divergence caused by unquantized_gemm shape non-invariance in the K>=4096, 8<M<=64 window (e.g. 60->64 capture-bucket padding) for measured Qwen4-Exp shapes.
