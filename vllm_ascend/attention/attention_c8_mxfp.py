@@ -745,49 +745,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         attn_metadata: AscendMetadata,
         output: torch.Tensor,
     ) -> torch.Tensor:
-        """Write the live rows into the caller's buffer, preserving any padding."""
-        if not attn_metadata.causal:
-            raise NotImplementedError("C8_MXFP attention does not support non-causal attention yet.")
-        if self.sliding_window is not None:
-            raise NotImplementedError("C8_MXFP attention does not support sliding window attention yet.")
-
-        num_tokens = quant_query.shape[0]
-        if num_tokens <= 0:
-            return output
-
-        output[:num_tokens] = self.compute_mxfp8_attention(quant_query, query_scale, kv_cache, attn_metadata)
-        return output
-
-    def run_packed_mxfp8_prefill(
-        self,
-        layer_name: str,
-        kv_cache: tuple[torch.Tensor, ...],
-        attn_metadata: AscendMetadata,
-        prepare: Callable[[], tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run a validated KV-writing plan and return native TND attention and its gate.
-
-        Preparation writes the owned cache slots. Propagate failures from this
-        point onward so the caller cannot retry the same writes via fallback.
-        """
-        wait_for_kv_layer_from_connector(layer_name)
-        query, scales, gate = prepare()
-        notify_kv_cache_written()
-        attention = self.compute_mxfp8_attention(query, scales, kv_cache, attn_metadata)
-        maybe_save_kv_layer_to_connector(layer_name, list(kv_cache))
-        return attention, gate
-
-    def compute_mxfp8_attention(
-        self,
-        quant_query: torch.Tensor,
-        query_scale: torch.Tensor,
-        kv_cache: tuple[torch.Tensor, ...],
-        attn_metadata: AscendMetadata,
-    ) -> torch.Tensor:
         """One QFA call per step for the whole batch (decode + prefill alike).
-
-        Return the native TND view for a non-empty causal batch without a
-        sliding window. Callers that consume it directly avoid a buffer copy.
 
         The causal mask covers decode rows as well, so the per-subset split of
         the FIA-based design is unnecessary. PrefillNoCache is included:
@@ -798,6 +756,11 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         are derived on device from the runner's persistent buffers, so every
         replay re-executes the derivation and sees the current step's lengths.
         """
+        if not attn_metadata.causal:
+            raise NotImplementedError("C8_MXFP attention does not support non-causal attention yet.")
+        if self.sliding_window is not None:
+            raise NotImplementedError("C8_MXFP attention does not support sliding window attention yet.")
+
         # T as QFA sees it: the query rows actually fed to the operator
         # (forward slices query[:num_actual_tokens] before quantizing), so
         # the TND constraint cu_seqlens_q[-1] == T, the view/output row
@@ -805,6 +768,21 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         # At graph capture this is the bucket size; eagerly it is the real
         # token count -- both stay clean where actual_seq_lengths_q[-1]
         # may carry stale tail entries (padded batches).
+        num_tokens = quant_query.shape[0]
+        if num_tokens <= 0:
+            return output
+
+        output[:num_tokens] = self.compute_mxfp8_attention(quant_query, query_scale, kv_cache, attn_metadata)
+        return output
+
+    def compute_mxfp8_attention(
+        self,
+        quant_query: torch.Tensor,
+        query_scale: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, ...],
+        attn_metadata: AscendMetadata,
+    ) -> torch.Tensor:
+        """Return native TND storage for a validated, non-empty batch."""
         num_tokens = quant_query.shape[0]
         qsl_gpu = attn_metadata.query_start_loc_gpu
         seq_lens_gpu = attn_metadata.seq_lens_gpu
@@ -851,6 +829,21 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             layout_q_descale=layout_q_descale,
             num_tokens=num_tokens,
         )
+
+    def run_packed_mxfp8_prefill(
+        self,
+        layer_name: str,
+        kv_cache: tuple[torch.Tensor, ...],
+        attn_metadata: AscendMetadata,
+        prepare: Callable[[], tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run a validated plan. Propagate failures to avoid writing the same KV slots twice."""
+        wait_for_kv_layer_from_connector(layer_name)
+        query, scales, gate = prepare()
+        notify_kv_cache_written()
+        attention = self.compute_mxfp8_attention(query, scales, kv_cache, attn_metadata)
+        maybe_save_kv_layer_to_connector(layer_name, list(kv_cache))
+        return attention, gate
 
     # KV cache writes happen in reshape_and_cache(), invoked from forward()
     # when key/value are present. This hook is only reached when attention is

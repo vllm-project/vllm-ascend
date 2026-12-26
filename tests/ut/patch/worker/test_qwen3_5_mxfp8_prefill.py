@@ -80,7 +80,21 @@ def prefill(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "case", ["short", "decode", "mtp", "shared", "graph", "connector", "metadata", "packet", "compiled"]
+    "case",
+    [
+        "short",
+        "decode",
+        "n2tgd",
+        "noncausal",
+        "sliding",
+        "mtp",
+        "shared",
+        "graph",
+        "connector",
+        "metadata",
+        "packet",
+        "compiled",
+    ],
 )
 def test_decline_before_transfer(prefill, monkeypatch, case):
     p = prefill
@@ -88,6 +102,13 @@ def test_decline_before_transfer(prefill, monkeypatch, case):
         p.meta.num_actual_tokens = 1023
     elif case == "decode":
         p.meta.num_prefills = 0
+    elif case == "n2tgd":
+        # A large batch of short queries can still select the decode layout.
+        p.meta.max_query_len = c8.QFA_QSCALE_N2TGD_MAX_G_TIMES_QS // p.attention.num_heads
+    elif case == "noncausal":
+        p.meta.causal = False
+    elif case == "sliding":
+        p.impl.sliding_window = 128
     elif case == "mtp":
         p.layer.layer_name = "model.mtp.layers.0.attn"
         p.context.no_compile_layers = {p.layer.layer_name: p.layer}
