@@ -221,7 +221,8 @@ def test_warmed_multilayer_graph_replay(window, heads, second_batch, record_dtyp
     owner = cases[0].owner
     assert owner.kernel is cases[1].owner.kernel
     key = kda_verify.VerifyCompileKey(True, window, heads * HEAD_DIM, True, record_dtype)
-    assert len(owner.kernel._compiled_cache) == 2
+    # Layers that can defer also warm fused-replay keys; the stock set stays two.
+    assert sum(not compiled.replay for compiled in owner.kernel._compiled_cache) == 2
     executor = Mock(wraps=owner.kernel.executor)
     unexpected = Mock(side_effect=AssertionError("Capture must reuse startup executors"))
     monkeypatch.setattr(owner.kernel, "executor", executor)

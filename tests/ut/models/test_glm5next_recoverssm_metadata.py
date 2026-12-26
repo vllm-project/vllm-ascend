@@ -43,7 +43,7 @@ def test_align_indices_follow_sequence_position_and_refresh_each_step(monkeypatc
     def parent_build(self, prefix, common, accepted, draft_counts, fast_build):
         assert not self.use_full_cuda_graph
         torch.testing.assert_close(self.mamba_aligned_state_indices, expected, atol=0, rtol=0)
-        return SimpleNamespace(num_spec_decodes=0, num_prefills=0, num_decodes=0)
+        return SimpleNamespace(num_spec_decodes=0, num_prefills=0, num_decodes=0, recoverssm_commit=None)
 
     monkeypatch.setattr(KimiK3KDAMetadataBuilder, "build", parent_build)
     for lengths, blocks in [
@@ -125,7 +125,7 @@ def test_graph_padding_is_excluded_from_sampler_commit_rows(monkeypatch):
         assert common.query_start_loc.tolist() == [0, 6, 8, 8, 8]
         assert common.num_actual_tokens == 8
         assert draft_counts.tolist() == [5, 5, -1, -1]
-        return SimpleNamespace(num_spec_decodes=0, num_prefills=0, num_decodes=0)
+        return SimpleNamespace(num_spec_decodes=0, num_prefills=0, num_decodes=0, recoverssm_commit=None)
 
     monkeypatch.setattr(KimiK3KDAMetadataBuilder, "build", parent_build)
     builder.build(0, m, num_decode_draft_tokens_cpu=drafts, num_actual_reqs=2)
@@ -244,7 +244,7 @@ def test_padding_offsets_stay_on_device_without_host_copy(monkeypatch, actual_re
         torch.testing.assert_close(common.query_start_loc, expected, rtol=0, atol=0)
         torch.testing.assert_close(common.query_start_loc_cpu, expected, rtol=0, atol=0)
         assert common.num_actual_tokens == int(original[actual_reqs])
-        return SimpleNamespace(num_spec_decodes=0, num_prefills=0, num_decodes=0)
+        return SimpleNamespace(num_spec_decodes=0, num_prefills=0, num_decodes=0, recoverssm_commit=None)
 
     monkeypatch.setattr(KimiK3KDAMetadataBuilder, "build", parent_build)
     monkeypatch.setattr(torch.Tensor, "to", forbidden_host_copy)

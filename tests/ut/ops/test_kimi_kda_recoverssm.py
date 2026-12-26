@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm_ascend.ops.tilelang.kimi import kda_recoverssm as tilelang_verify
 from vllm_ascend.ops.triton.kda import recoverssm
 
 
@@ -72,6 +73,30 @@ def test_context_binds_request_records_and_detects_rebinding():
     layers[0].kv_cache = old
     layers[0].recoverssm_records.key_gate = layers[0].recoverssm_records.key_gate.clone()
     assert not context.is_bound_to(layers)
+
+
+def test_deferred_replay_ready_needs_a_bound_kernel_on_every_layer(monkeypatch):
+    layers = [make_layer() for _ in range(2)]
+    monkeypatch.setattr(recoverssm, "HAS_TILELANG", True)
+    monkeypatch.setattr(tilelang_verify, "HAS_TILELANG", True)
+    monkeypatch.setattr(tilelang_verify, "is_950", lambda: False)
+    context = recoverssm.KDARecoverSSMCommitContext.create(layers, spec_query_len=4, max_num_reqs=4)
+    plan = context.deferred_replay
+    assert plan is not None
+    assert not plan.ready
+
+    monkeypatch.setattr(tilelang_verify, "is_950", lambda: True)
+    assert not plan.ready
+
+    for correction in context.correction_caches:
+        setattr(correction, tilelang_verify.VERIFY_OWNER_ATTRIBUTE, SimpleNamespace(kernel=None))
+    assert not plan.ready
+
+    # One unbound layer keeps the whole step on the stock pipeline.
+    setattr(context.correction_caches[0], tilelang_verify.VERIFY_OWNER_ATTRIBUTE, SimpleNamespace(kernel=object()))
+    assert not plan.ready
+    setattr(context.correction_caches[1], tilelang_verify.VERIFY_OWNER_ATTRIBUTE, SimpleNamespace(kernel=object()))
+    assert plan.ready
 
 
 @pytest.mark.parametrize("key_gate_dtype", [torch.float16, torch.bfloat16])
