@@ -681,3 +681,25 @@ def test_loads_jsonc_escaped_quote_in_string():
 
     raw = r'{ "msg": "say \"hi\"", }'
     assert loads_jsonc(raw) == {"msg": 'say "hi"'}
+
+
+def test_ascend_log_level_unset_follows_vllm_logging_level(tmp_path: Path, monkeypatch):
+    cfg_path = tmp_path / "runtime_config.json"
+    _write(cfg_path, {})
+    cfg = RuntimeConfig(
+        config_path=cfg_path,
+        report_dir=tmp_path / "report",
+        ensure_file=True,
+        hot_reload=True,
+    )
+    monkeypatch.delenv("VLLM_LOGGING_LEVEL", raising=False)
+    assert cfg.ascend_log_level() == "INFO"
+    monkeypatch.setenv("VLLM_LOGGING_LEVEL", "DEBUG")
+    # Read on every apply, so a hot-reload picks up the process's current setting.
+    assert cfg.ascend_log_level() == "DEBUG"
+
+    _write(cfg_path, {"ascend_log": {"level": "ERROR"}})
+    time.sleep(0.01)
+    assert cfg.reload(force=True) is True
+    # An explicit level always wins.
+    assert cfg.ascend_log_level() == "ERROR"

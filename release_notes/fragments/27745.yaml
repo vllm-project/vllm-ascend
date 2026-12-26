@@ -1,0 +1,25 @@
+pr: 27745
+entries:
+  - category: bugfix
+    text: >-
+      Loading a runtime config (`additional_config.runtime_config_path`) no longer resets
+      the root and `vllm` loggers to INFO, so `VLLM_LOGGING_LEVEL=DEBUG` (or `WARNING`)
+      now takes effect on Ascend.
+  - category: config
+    text: >-
+      `ascend_log.level` left unset (or `null`) now follows `VLLM_LOGGING_LEVEL` instead of
+      defaulting to INFO. Set `ascend_log.level` explicitly to pin a level for the
+      `vllm_ascend` loggers.
+  - category: bugfix
+    text: >-
+      A custom `additional_config.ascend_log_path` no longer splits one process's log across
+      two files, and an unwritable log directory no longer fails engine startup: file logging
+      is skipped with an `[ascend_log] file logging disabled` warning and console logging
+      continues.
+  - category: other
+    text: >-
+      Ascend console and file log lines now start with the vLLM process name and pid, for
+      example `[EngineCore pid=123]`, and loggers created with `init_logger_ascend` are
+      tagged with their dotted module path (`[vllm-ascend] [observability.runtime_guard]`
+      instead of `[vllm-ascend] [observability]`). Scripts that parse the
+      `[vllm-ascend] [module]` prefix may need updating.
