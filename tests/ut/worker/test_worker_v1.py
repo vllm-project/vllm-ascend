@@ -2151,7 +2151,7 @@ class TestKVPPWorkerBudget(TestBase):
                 for enabled in (False, True):
                     with self.subTest(rank=rank, block_size=block_size, enabled=enabled):
                         config, specs, drafts = make_dspark_kvpp_case()
-                        full = create_kvpp_cache_allocation_plan(config, specs, rank)
+                        full = create_kvpp_cache_allocation_plan(config, make_layer_cache_configs(specs, drafts), rank)
                         config.additional_config["enable_kvpp"] = enabled
                         for name in drafts:
                             specs[name] = SlidingWindowSpec(

@@ -1,4 +1,4 @@
-name: Merge Conflict Labeler
+name: PR Labeler
 on:
   push:
     branches: ['**']
@@ -35,3 +35,28 @@ jobs:
             "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.github/workflows/scripts/merge_conflict_label.py" \
             -o "$RUNNER_TEMP/merge_conflict_label.py"
           python3 -u "$RUNNER_TEMP/merge_conflict_label.py"
+
+      - name: Fetch path label rules from the PR base branch
+        id: labeler_config
+        if: github.event_name == 'pull_request_target'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          curl -fsSL --retry 3 --retry-connrefused --connect-timeout 10 --max-time 30 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github.raw+json" \
+            --get --data-urlencode "ref=$BASE_REF" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.github/labeler.yml" \
+            -o "$RUNNER_TEMP/labeler.yml"
+
+      - name: Sync PR path labels
+        # Avoid the action's default-branch fallback if the base rules could not be fetched.
+        if: steps.labeler_config.outcome == 'success'
+        continue-on-error: true
+        uses: actions/labeler@v7
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          configuration-path: ${{ runner.temp }}/labeler.yml
+          sync-labels: true

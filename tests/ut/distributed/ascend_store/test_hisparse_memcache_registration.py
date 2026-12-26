@@ -71,10 +71,11 @@ def test_hisparse_pool_keys_track_checkpoint_identity():
 
     original = key()
     assert original.startswith("hisparse-ascendstore-v1:")
+    plain_cache = KVCacheConfig(2, [], [])
     for model, revision in [("team-b/glm", "v1"), ("team-a/glm", "v2")]:
         config.model_config = _checkpoint(model, revision)
         assert key() != original
-        assert build_pool_key_namespace(config, None, 1, 128) == "glm"
+        assert build_pool_key_namespace(config, plain_cache, 1, 128) == "glm"
 
     # Object-store staging directories and public serving aliases can change on each rank or restart.
     config.model_config = _checkpoint("/tmp/worker-1", "v1", model_weights="s3://weights/glm")
@@ -185,7 +186,7 @@ def test_hisparse_pool_keys_track_effective_model_config(model_role, config_attr
     config_values[field] = override
 
     assert build_pool_key_namespace(config, cache, 1, 128) != before
-    assert build_pool_key_namespace(config, None, 1, 128) == "glm"
+    assert build_pool_key_namespace(config, KVCacheConfig(2, [], []), 1, 128) == "glm"
 
 
 def test_hisparse_pool_keys_ignore_hf_config_metadata_and_field_order():

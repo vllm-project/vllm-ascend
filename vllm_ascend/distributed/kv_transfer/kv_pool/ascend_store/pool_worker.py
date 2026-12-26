@@ -30,6 +30,7 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    KVCacheGroup,
     KVCacheGroupRole,
     MambaSpec,
 )
@@ -126,7 +127,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         self,
         vllm_config: VllmConfig,
         use_layerwise: bool,
-        kv_cache_config: KVCacheConfig | None = None,
+        kv_cache_config: KVCacheConfig,
     ):
         model_config = vllm_config.model_config
         parallel_config = vllm_config.parallel_config
@@ -234,7 +235,9 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
             self.total_layers = None
         self.num_layers = model_config.get_num_layers(parallel_config)
 
-    def _init_kv_transfer_config(self, vllm_config, extra_config, use_layerwise, kv_cache_config) -> None:
+    def _init_kv_transfer_config(
+        self, vllm_config: VllmConfig, extra_config, use_layerwise: bool, kv_cache_config: KVCacheConfig
+    ) -> None:
         self._extra_config = extra_config
         self._init_transfer_policy(vllm_config, use_layerwise)
         self._save_disabled = threading.Event()
@@ -245,7 +248,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         self._retired_store_req_ids: set[str] = set()
         self.backend = extra_config.get("backend", "mooncake")
         self.backend_name = self.backend.lower()
-        kv_cache_groups = kv_cache_config.kv_cache_groups if kv_cache_config is not None else None
+        kv_cache_groups = kv_cache_config.kv_cache_groups
         self.use_hybrid = self._compute_use_hybrid(vllm_config, kv_cache_groups)
         self._attention_saved_layers: set[int] = set()
         self.use_mamba = self._uses_mamba_kv_cache(self.use_hybrid, kv_cache_config)
@@ -272,7 +275,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
 
     def _collect_group_pp_ranks(self) -> tuple[tuple[int, ...], ...] | None:
         """Collect the PP ranks that own each projected global cache group."""
-        if self.kv_cache_config is None or self.pp_size <= 1 or self.use_layerwise:
+        if self.pp_size <= 1 or self.use_layerwise:
             return None
         local_groups = tuple(bool(group.layer_names) for group in self.kv_cache_config.kv_cache_groups)
         gathered: list[tuple[bool, ...]] = [()] * self.pp_size
@@ -284,7 +287,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         assert all(owners), "Each global cache group must have at least one PP owner"
         return owners
 
-    def _compute_use_hybrid(self, vllm_config, kv_cache_groups) -> bool:
+    def _compute_use_hybrid(self, vllm_config: VllmConfig, kv_cache_groups: Sequence[KVCacheGroup]) -> bool:
         return uses_hybrid_kv_cache(vllm_config.scheduler_config, kv_cache_groups)
 
     def _init_key_head_config(self, model_config) -> None:
@@ -362,7 +365,6 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
     def _hisparse_pcp_group_sharding(self) -> tuple[tuple[int, int], ...]:
         if self.pcp_size == 1 or not has_hisparse_cache_layout(self.kv_cache_config):
             return ()
-        assert self.kv_cache_config is not None
         groups = []
         for group_id in self.cacheable_group_ids:
             group = self.kv_cache_config.kv_cache_groups[group_id]
@@ -488,7 +490,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         self._closed = True
 
     def _build_cache_coordinator(self) -> AscendStoreCoordinator | None:
-        if self.kv_cache_config is None or not self.use_hybrid:
+        if not self.use_hybrid:
             return None
         retention_interval = self.kv_cache_config.prefix_cache_retention_interval
         return AscendStoreCoordinator(
@@ -504,13 +506,11 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         )
 
     def _infer_group_uses_align_state(self) -> list[bool]:
-        if self.kv_cache_config is None:
-            return [False]
         return [is_mamba_prefix_caching_group(group) for group in self.kv_cache_config.kv_cache_groups]
 
     @staticmethod
-    def _uses_mamba_kv_cache(use_hybrid: bool, kv_cache_config: KVCacheConfig | None):
-        if not use_hybrid or kv_cache_config is None:
+    def _uses_mamba_kv_cache(use_hybrid: bool, kv_cache_config: KVCacheConfig) -> bool:
+        if not use_hybrid:
             return False
         return any(is_mamba_group(group) for group in kv_cache_config.kv_cache_groups)
 
@@ -721,8 +721,6 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
 
     def _recoverssm_store_caches(self, kv_caches):
         """Export the model's copyable state prefix, leaving verification records local."""
-        if self.kv_cache_config is None:
-            raise ValueError("RecoverSSM pooling requires KV cache specs")
         result = dict(kv_caches)
         copy_funcs = None
         for group in self.kv_cache_config.kv_cache_groups:
@@ -766,7 +764,6 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
                 # PD owns the request buffers. The Store backend manages the capacity separately.
                 logger.info("Skipping HiSparse buffer registration for capacity-only AscendStoreConnector.")
                 return
-            assert self.kv_cache_config is not None
             self._transfer_layout, kv_caches, excluded_layer_names = plan_hisparse_store_views(
                 self.kv_cache_config,
                 kv_caches,
@@ -774,15 +771,8 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
                 self._as_cache_tuple,
                 self._get_storage_key,
             )
-        self._set_num_blocks(kv_caches)
+        self.num_blocks = self.kv_cache_config.num_blocks
         self._register_kv_caches(kv_caches, excluded_layer_names=excluded_layer_names)
-
-    def _set_num_blocks(self, kv_caches: dict[str, torch.Tensor]) -> None:
-        if self.kv_cache_config is not None:
-            self.num_blocks = self.kv_cache_config.num_blocks
-        else:
-            first_cache = self._as_cache_tuple(next(iter(kv_caches.values())))[0]
-            self.num_blocks = first_cache.shape[0]
 
     def _register_kv_caches(
         self,
@@ -845,7 +835,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
 
         self._align_kv_ptrs(registered_regions)
 
-        if self.kv_cache_config is not None and self.use_hybrid:
+        if self.use_hybrid:
             for group_id, group_spec in enumerate(self.kv_cache_config.kv_cache_groups):
                 layer_names = [name for name in group_spec.layer_names if name not in (excluded_layer_names or ())]
                 if self.use_kvpp:
@@ -1547,7 +1537,7 @@ class KVPoolWorker(BaseKVPoolWorker):
         self,
         vllm_config: VllmConfig,
         use_layerwise: bool,
-        kv_cache_config: KVCacheConfig | None = None,
+        kv_cache_config: KVCacheConfig,
     ) -> None:
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
         self._init_cache_layout()
@@ -1556,8 +1546,6 @@ class KVPoolWorker(BaseKVPoolWorker):
         return False
 
     def _init_cache_layout(self) -> None:
-        if self.kv_cache_config is None:
-            return
         physical_layers = {
             self._extract_physical_layer_index(layer_name)
             for group in self.kv_cache_config.kv_cache_groups
