@@ -85,6 +85,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     ReqMeta,
     StoreLookupResult,
     TailKeyBoundary,
+    session_ids_for_write,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metrics import (
     AscendStoreKVConnectorStats,
@@ -459,7 +460,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
                 self.use_compress or packed_c8_path or "Qwen4ExpForConditionalGeneration" in architectures
             )
         # The connector's extra_config (with MultiConnector the child's own
-        # config, not the top-level one) carries the QoS the backends inject.
+        # config) carries backend-specific settings such as QoS and placement.
         backend_kwargs["extra_config"] = extra_config
         self.m_store = real_backend(  # type: ignore[misc]
             parallel_config,
@@ -2025,7 +2026,7 @@ class KVPoolWorker(BaseKVPoolWorker):
             missing_keys[:3],
         )
         put_result = self.m_store.put(
-            missing_keys, missing_addrs, missing_sizes, [req_meta.affinity_session_id] * len(missing_keys)
+            missing_keys, missing_addrs, missing_sizes, session_ids_for_write(self.m_store, req_meta, len(missing_keys))
         )
         if isinstance(put_result, list):
             if len(put_result) != len(missing_keys):

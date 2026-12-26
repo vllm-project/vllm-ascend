@@ -1664,6 +1664,7 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 | `lookup_rpc_port` | str | No default | Yes | Distinct service identifier (e.g., "0", "1") | Local IPC identifier between pooling scheduler and worker processes. DP replicas within a service are isolated automatically; independently launched services sharing the RPC base directory need unique values. The legacy name `mooncake_rpc_port` is deprecated; use `lookup_rpc_port`. |
 | `load_async` | bool | false | No | true / false | Whether to enable asynchronous loading. |
 | `backend` | str | mooncake | No | mooncake / memcache / yuanrong | KV Pool storage backend. |
+| `session_affinity` | str | `"off"` | No | `"off"` / `"request"` / `"session"` | MemCache write placement. See [MemCache session affinity](#memcache-session-affinity). |
 | `save_decode_cache` | bool | false | No | true / false | Save complete Decode KV blocks on a consumer. Prefill writes are skipped until Decode saving starts, when missing Prefill ancestors can be filled. Supports blockwise and layerwise transfer. |
 | `enable_lookup` | bool | true on `kv_producer` and `kv_both`; false on `kv_consumer` | No | true / false | Whether this node queries KV Pool for reusable KV. |
 | `use_layerwise` | bool | false | No | true / false | Layer-by-layer KV save/load, supported by both Mooncake and Memcache backends. Decode saving requires `save_decode_cache=true`. |
@@ -1677,6 +1678,24 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 Existing configurations must replace `consumer_is_to_load` with `enable_lookup` and `consumer_is_to_put` with `save_decode_cache`. The latter saves complete Decode KV blocks and fills missing Prefill ancestors when Decode saving starts; it does not save transferred Prefill KV during Prefill. The old options raise an error at startup.
 
 **NOTE:** When using `AscendStoreConnector` together with `MooncakeConnector` (V1) or `MooncakeConnectorV2`, the current TCP port allocations may still overlap ports reserved by other workers or components. This includes V1 worker handshake ports and V2 scheduler control ports. Distinct DP indices do not guarantee disjoint TCP port ranges; check these allocations against worker and component port reservations before deployment. `lookup_rpc_port` only identifies the local IPC endpoint and does not resolve these TCP port conflicts.
+
+### MemCache session affinity
+
+Set `session_affinity` in the AscendStore connector's `kv_connector_extra_config`.
+For `MultiConnector`, set it on the AscendStore child.
+
+- `"off"` (default) leaves placement to MemCache, even if the SDK supports session IDs.
+- `"request"` groups new writes by request ID, including requests that carry a session ID.
+- `"session"` groups new writes by the vLLM session ID and falls back to the request ID when it is missing or empty. Set this mode to retain the previous automatic behavior.
+
+Use an SDK that supports `ReplicateConfig.sessionIds` and configure a stable
+`ock.mmc.local_service.backend_id` on each storage node. Older SDKs fall back
+to default placement. Reads, existing keys and other backends are unchanged.
+
+MemCache chooses storage independently of the proxy's prefill routing. A shared
+session ID does not guarantee that both choose the same node. Keep placement
+off unless you have verified prefix reuse and latency with your topology,
+including after a node failure.
 
 ### ASCEND_GLOBAL_RESOURCE_CONFIG
 

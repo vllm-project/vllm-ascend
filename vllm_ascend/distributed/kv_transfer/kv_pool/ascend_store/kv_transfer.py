@@ -21,7 +21,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
     require_aligned_batch_results,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import MemoryLocation
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import ReqMeta
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import ReqMeta, session_ids_for_write
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     block_hash_to_str,
     get_block_hashes,
@@ -944,7 +944,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         sizes = [boundary_values[key][1] for key in keys]
         # Boundary keys belong to the same conversation as normal saves,
         # so keep session affinity for their placement as well.
-        session_ids = [req_meta.affinity_session_id] * len(keys)
+        session_ids = session_ids_for_write(self.m_store, req_meta, len(keys))
         result = self.m_store.put(keys, adds, sizes, session_ids)
         if isinstance(result, list):
             if len(result) != len(keys) or not all(result):
@@ -1255,12 +1255,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                 current_event.synchronize()
                 # This request's readiness event covers all subsequent group PUTs.
                 current_event = None
-            # Session-affinity placement: all keys in this batch belong to the
-            # same request/conversation. Prefer the vLLM session id so different
-            # turns of one conversation co-locate; fall back to req_id for
-            # legacy callers that do not provide a session.
-            affinity_id = req_meta.affinity_session_id
-            session_ids = [affinity_id] * len(keys)
+            session_ids = session_ids_for_write(self.m_store, req_meta, len(keys))
             put_result: bool | list[bool] | None
             if self.host_memory_group_ids:
                 memory_location = (

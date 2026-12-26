@@ -153,6 +153,16 @@ class LoadSpec:
         return max(start_block, self.store_skip_tokens // block_size)
 
 
+def session_ids_for_write(backend: Any, request: ReqMeta, count: int) -> list[str] | None:
+    """Resolve placement once per batch, after filtering keys that need a write."""
+    mode = getattr(backend, "session_affinity", "off")
+    if mode == "request":
+        return [request.req_id] * count
+    if mode == "session":
+        return [affinity_session_id_of(request)] * count
+    return None
+
+
 def affinity_session_id_of(request: Any) -> str:
     """Return the placement identity of ``request``.
 

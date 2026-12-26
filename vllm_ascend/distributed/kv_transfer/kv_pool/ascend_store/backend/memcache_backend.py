@@ -4,7 +4,7 @@ import threading
 import time
 from collections.abc import Callable
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 import regex as re
 import torch
@@ -302,10 +302,9 @@ def _disable_session_placement(reason: BaseException) -> None:
 def _call_with_session_placement(session_ids: list[str], func: Callable[..., Any], *args: Any) -> Any:
     """Call ``func(*args, replicate_config)`` when the SDK supports session placement.
 
-    Every store path passes ``session_ids`` for writes, so an older ``memcache_hybrid``
-    that neither accepts the extra ``ReplicateConfig`` argument nor exposes
-    ``sessionIds`` must not break the backend: the call is retried once without the
-    config and later calls go straight to the legacy shape (without affinity).
+    Use the legacy call on older SDKs without ``sessionIds``. If the SDK
+    rejects the extra argument, retry once without it and keep using the
+    legacy shape on subsequent writes.
     """
     if not _probe_session_placement():
         return func(*args)
@@ -375,6 +374,16 @@ class MemcacheBackend(Backend):
         lazy_init: bool = False,
         extra_config: dict[str, Any] | None = None,
     ):
+        # SDK support alone does not mean MemCache and the router select the
+        # same node. Each connector must explicitly opt in to placement.
+        if extra_config is not None and not isinstance(extra_config, dict):
+            raise ValueError("kv_connector_extra_config must be a dictionary")
+        mode = (extra_config or {}).get("session_affinity", "off")
+        if mode not in ("off", "request", "session"):
+            raise ValueError(
+                f"Invalid session_affinity {mode!r} in kv_connector_extra_config: expected off, request or session"
+            )
+        self.session_affinity: Literal["off", "request", "session"] = mode
         _inject_device_ub_qos(extra_config)
         _validate_device_ub_qos()
         self.device_id = torch.npu.current_device() if device_id is None else device_id
@@ -688,16 +697,15 @@ class MemcacheBackend(Backend):
     ) -> list[int]:
         """Return GVAs, 0 for allocation failures, and UINT64_MAX for SSD hits.
 
-        ``session_ids`` carries one session id per key so MemCache places the
-        allocated objects of the same request on the same node; it must match
-        ``keys`` in length when provided. ``replicaNum`` stays 1, which is the
-        only value the session-affinity allocation contract allows.
+        With affinity enabled, MemCache uses one placement ID per key and
+        a single replica. When provided, ``session_ids`` must match ``keys``
+        in length even if placement is disabled.
         """
         if session_ids is not None and len(session_ids) != len(keys):
             raise ValueError(f"session_ids must have the same length as keys: {len(session_ids)} != {len(keys)}")
         self.ensure_initialized()
         assert self.store is not None
-        if session_ids is not None:
+        if session_ids is not None and self.session_affinity != "off":
             return _call_with_session_placement(session_ids, self.store.batch_alloc, keys, sizes, 1, lease_ttl_ms)
         return self.store.batch_alloc(keys, sizes, 1, lease_ttl_ms)
 
@@ -780,9 +788,8 @@ class MemcacheBackend(Backend):
     ) -> list[bool] | bool:
         """Store a batch, optionally co-locating keys of the same request.
 
-        ``session_ids`` carries one session id per key. When provided, MemCache places keys sharing a session id on the
-        same node so a request's KV cache is read back from one machine. It
-        must be ``None`` or match ``key`` in length; reads never need it.
+        With affinity enabled, MemCache places keys sharing a session ID on the
+        same node. ``session_ids`` must be ``None`` or match ``key`` in length.
         """
         if session_ids is not None and len(session_ids) != len(key):
             raise ValueError(f"session_ids must have the same length as keys: {len(session_ids)} != {len(key)}")
@@ -793,7 +800,7 @@ class MemcacheBackend(Backend):
         assert self.store is not None
         try:
             direction = MmcDirect.COPY_H2G if memory_location is MemoryLocation.HOST else MmcDirect.COPY_L2G
-            if session_ids is not None:
+            if session_ids is not None and self.session_affinity != "off":
                 res = _call_with_session_placement(
                     session_ids, self.store.batch_put_from_layers, key, addr, size, direction.value
                 )
@@ -836,7 +843,7 @@ class MemcacheBackend(Backend):
         direction: int = MmcDirect.COPY_L2G.value,
         session_id: str | None = None,
     ) -> int | None:
-        """Store one object, optionally with a session-affinity placement.
+        """Store one object, honoring the placement ID only when affinity is enabled.
 
         ``session_id`` is the single session id for this single-key write
         per the MemCache API contract; an empty string keeps the original
@@ -847,7 +854,7 @@ class MemcacheBackend(Backend):
         self.ensure_initialized()
         assert self.store is not None
         try:
-            if session_id is not None:
+            if session_id is not None and self.session_affinity != "off":
                 res = _call_with_session_placement([session_id], self.store.put_from, key, addr, size, direction)
             else:
                 res = self.store.put_from(key, addr, size, direction)

@@ -3190,6 +3190,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                         worker.configure_dspark_prefix_cache(DSparkPrefixKeys("checkpoint", pp_size=1, tp_size=1))
                     expected_groups = [0, 2] if paired else [0, 1, 2]
                     expected_keys = [f"llama-7b@{group}@h0@0" for group in expected_groups]
+                    worker.m_store.session_affinity = "session"
                     worker.m_store.batch_alloc.side_effect = lambda keys, sizes, ttl, session_ids=None: [101] * len(
                         keys
                     )
@@ -4697,12 +4698,14 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         )
 
         worker = self._make_gva_worker()
+        worker.m_store.session_affinity = "session"
         fresh_key = worker._make_layerwise_full_key(0, "h0")
         committed_key = worker._make_layerwise_full_key(0, "h1")
         worker.m_store.batch_is_exist.side_effect = lambda keys: [0 if key == fresh_key else 1 for key in keys]
         worker.m_store.batch_alloc.return_value = [202]
         request = ReqMeta(
             req_id="r1",
+            session_id="chat",
             token_len_chunk=32,
             save_start_token=0,
             save_end_token=32,
@@ -4720,7 +4723,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
 
         # The committed block is skipped regardless of medium; only the
         # missing block is allocated fresh within this step and transferred.
-        worker.m_store.batch_alloc.assert_called_once_with([fresh_key], [64], LAYERWISE_READ_LEASE_TTL_MS, ["r1"])
+        worker.m_store.batch_alloc.assert_called_once_with([fresh_key], [64], LAYERWISE_READ_LEASE_TTL_MS, ["chat"])
         self.assertEqual(request.transfer.save_keys, [fresh_key])
         self.assertNotIn(committed_key, request.transfer.save_keys)
         self.assertEqual(request.transfer.block_gvas_by_group_np[0].tolist(), [202, 0])
@@ -4759,6 +4762,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         )
 
         worker = self._make_gva_worker()
+        worker.m_store.session_affinity = "session"
         key0 = worker._make_layerwise_full_key(0, "h0")
         key1 = worker._make_layerwise_full_key(0, "h1")
         worker.m_store.batch_is_exist.side_effect = RuntimeError("store unreachable")
@@ -5138,9 +5142,11 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
                         )
                         worker.kv_send_thread = send_thread
                         worker.m_store = MagicMock()
+                        worker.m_store.session_affinity = "request"
                         worker.m_store.put.side_effect = lambda keys, addrs, sizes, session_ids=None: [True] * len(keys)
                         req = ReqMeta(
                             req_id="r1",
+                            session_id="chat",
                             token_len_chunk=8,
                             block_ids=[10, 11],
                             block_hashes=[b"h0", b"h1"],

@@ -41,10 +41,22 @@ Decode scheduling remains load based with either policy.
 
 When affinity is enabled, the proxy identifies the conversation in this order:
 
-1. The `X-Session-Id` HTTP header, if nonempty. It overrides the forwarded
-   request body's `user` field.
-2. A nonempty string in the OpenAI-compatible `user` field.
-3. The first `user` message and any preceding `system` or `developer` messages.
+1. A nonempty `session_id` in the request body.
+2. A nonempty `X-Session-Id` HTTP header.
+3. A nonempty string in `vllm_xargs.session_id`.
+4. A nonempty string in the OpenAI-compatible `user` field.
+5. The first `user` message and any preceding `system` or `developer` messages.
+
+The first three sources follow vLLM's session precedence. If the request body's
+`session_id` is missing or empty, the proxy copies `X-Session-Id` into that
+field for both prefill and decode, even with load-based routing. The header
+overrides the forwarded `user` field only with `--enable-prefill-affinity`.
+The last two sources affect routing only.
+
+MemCache placement is configured separately with
+`kv_connector_extra_config.session_affinity` on `AscendStoreConnector`.
+It defaults to `"off"`. Even when both use the same session ID, the proxy
+and MemCache choose endpoints independently.
 
 The model name is included in every identity. The fallback uses canonical JSON,
 including structured message content; later messages and sampling parameters

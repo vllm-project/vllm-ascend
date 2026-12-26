@@ -73,6 +73,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import
 
 
 class FakeStore:
+    session_affinity = "off"
+
     def __init__(self, exists_result=None):
         self.requires_exists_before_put = True
         self.exists_result = exists_result or []
@@ -1051,6 +1053,7 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
 
     def test_handle_request_puts_all_keys_without_exists_check(self):
         t, store = self._make_thread([1, 1])
+        store.session_affinity = "session"
         store.requires_exists_before_put = False
         store.exists = MagicMock(side_effect=AssertionError("exists should not be called"))
         req = ReqMeta(
@@ -1070,24 +1073,26 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
         self.assertEqual(store.put_session_ids[0], ["r1", "r1"])
         store.exists.assert_not_called()
 
-    def test_handle_request_uses_session_id_for_affinity(self):
-        t, store = self._make_thread([1, 1])
-        store.requires_exists_before_put = False
-        store.exists = MagicMock(side_effect=AssertionError("exists should not be called"))
-        req = ReqMeta(
-            req_id="turn-2",
-            session_id="conversation-A",
-            token_len_chunk=32,
-            block_ids=[1, 2],
-            block_hashes=[b"h0", b"h1"],  # type: ignore[arg-type]
-            current_event=None,
-        )
-        t.add_stored_request(req)
-        t.request_queue.put(req)
+    def test_handle_request_uses_configured_placement_identity(self):
+        for mode, expected in (("off", None), ("request", ["turn-2"] * 2), ("session", ["conversation-A"] * 2)):
+            with self.subTest(mode=mode):
+                t, store = self._make_thread([1, 1])
+                store.session_affinity = mode
+                store.requires_exists_before_put = False
+                req = ReqMeta(
+                    req_id="turn-2",
+                    session_id="conversation-A",
+                    token_len_chunk=32,
+                    block_ids=[1, 2],
+                    block_hashes=[b"h0", b"h1"],  # type: ignore[arg-type]
+                    current_event=None,
+                )
+                t.add_stored_request(req)
+                t.request_queue.put(req)
 
-        t._handle_request(req)
+                t._handle_request(req)
 
-        self.assertEqual(store.put_session_ids[0], ["conversation-A", "conversation-A"])
+                self.assertEqual(store.put_session_ids, [expected])
 
     def test_handle_request_keeps_exists_check_for_kv_events(self):
         t, store = self._make_thread([1, 0], enable_kv_event=True)

@@ -2094,19 +2094,9 @@ class TestLayerwiseKeyFormats(unittest.TestCase):
 # MemcacheBackend (mocked store)
 # =========================================================================
 class TestMemcacheBackendMethods(unittest.TestCase):
-    def _make_backend(self):
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import MemcacheBackend
-
-        with patch.object(MemcacheBackend, "__init__", lambda self, pc: None):
-            backend = MemcacheBackend.__new__(MemcacheBackend)
-            backend.store = MagicMock()
-            backend.device_id = 0
-            # Set internal state to avoid lazy init logic during tests
-            backend._lazy_init = False
-            backend._store_initialized = True
-            backend._pending_buffers = None
-            backend._checked_buffer_sizes = {}
-            return backend
+    def _make_backend(self, extra_config=None):
+        with patch.object(MemcacheBackend, "_setup_store"):
+            return MemcacheBackend(MagicMock(), device_id=0, extra_config=extra_config)
 
     def test_load_uses_only_sdk_key_info(self):
         b = self._make_backend()
@@ -2411,8 +2401,43 @@ class TestMemcacheBackendMethods(unittest.TestCase):
         self.assertIn("RuntimeError", error_log)
         self.assertIn("backend fail", error_log)
 
+    def test_session_placement_is_opt_in_even_with_a_capable_sdk(self):
+        for config in (None, {}, {"session_affinity": "off"}):
+            with (
+                self.subTest(config=config),
+                patch.object(memcache_module, "_probe_session_placement", return_value=True) as probe,
+            ):
+                b = self._make_backend(config)
+                b.store.batch_put_from_layers.return_value = [0]
+                b.store.batch_alloc.return_value = [4096]
+                b.store.put_from.return_value = 0
+
+                self.assertEqual(b.put(["k1"], [[100]], [[10]], ["chat"]), [True])
+                self.assertEqual(b.batch_alloc(["k1"], [64], 500, ["chat"]), [4096])
+                self.assertEqual(b.put_from("k1", 100, 10, session_id="chat"), 0)
+
+                probe.assert_not_called()
+                b.store.batch_put_from_layers.assert_called_once_with(["k1"], [[100]], [[10]], MmcDirect.COPY_L2G.value)
+                b.store.batch_alloc.assert_called_once_with(["k1"], [64], 1, 500)
+                b.store.put_from.assert_called_once_with("k1", 100, 10, MmcDirect.COPY_L2G.value)
+
+    def test_invalid_connector_config_fails_before_reading_affinity(self):
+        invalid_configs: tuple[Any, ...] = ([], "session")
+        with patch.object(MemcacheBackend, "_setup_store") as setup:
+            for invalid in invalid_configs:
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "kv_connector_extra_config"):
+                    MemcacheBackend(MagicMock(), device_id=0, extra_config=invalid)
+            setup.assert_not_called()
+
+    def test_invalid_session_affinity_fails_before_store_setup(self):
+        with patch.object(MemcacheBackend, "_setup_store") as setup:
+            for invalid in (True, None, "unknown"):
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "session_affinity"):
+                    MemcacheBackend(MagicMock(), device_id=0, extra_config={"session_affinity": invalid})
+            setup.assert_not_called()
+
     def test_put_with_session_ids_builds_replicate_config(self):
-        b = self._make_backend()
+        b = self._make_backend({"session_affinity": "request"})
         b.store.batch_put_from_layers.return_value = [0, 0]
 
         self.assertEqual(b.put(["k1", "k2"], [[100], [200]], [[10], [20]], ["req-1", "req-1"]), [True, True])
@@ -2475,7 +2500,7 @@ class TestMemcacheBackendMethods(unittest.TestCase):
         self.assertIn("backend fail", error_log)
 
     def test_batch_alloc_with_session_ids_builds_replicate_config(self):
-        b = self._make_backend()
+        b = self._make_backend({"session_affinity": "session"})
         b.store.batch_alloc.return_value = [4096, 8192]
 
         self.assertEqual(b.batch_alloc(["k1", "k2"], [64, 64], 500, ["req-1", "req-1"]), [4096, 8192])
@@ -2504,7 +2529,7 @@ class TestMemcacheBackendMethods(unittest.TestCase):
         b.store.batch_alloc.assert_not_called()
 
     def test_put_from_with_session_id_builds_replicate_config(self):
-        b = self._make_backend()
+        b = self._make_backend({"session_affinity": "session"})
         b.store.put_from.return_value = 0
 
         self.assertEqual(b.put_from("k1", 100, 10, session_id="req-1"), 0)
@@ -2514,7 +2539,7 @@ class TestMemcacheBackendMethods(unittest.TestCase):
         self.assertEqual(args[4].sessionIds, ["req-1"])
 
     def test_session_ids_fall_back_to_legacy_call_shape_on_legacy_sdk(self):
-        b = self._make_backend()
+        b = self._make_backend({"session_affinity": "session"})
         b.store.batch_put_from_layers.return_value = [0]
         b.store.batch_alloc.return_value = [4096]
         b.store.put_from.return_value = 0
@@ -2543,7 +2568,7 @@ class TestMemcacheBackendMethods(unittest.TestCase):
             patch.object(memcache_module, "_session_placement_supported", None),
         ):
             self.assertFalse(memcache_module._probe_session_placement())
-            b = self._make_backend()
+            b = self._make_backend({"session_affinity": "session"})
             b.store.batch_put_from_layers.return_value = [0]
 
             self.assertEqual(b.put(["k1"], [[100]], [[10]], ["req-1"]), [True])
@@ -2551,7 +2576,7 @@ class TestMemcacheBackendMethods(unittest.TestCase):
             self.assertEqual(len(b.store.batch_put_from_layers.call_args.args), 4)
 
     def test_put_retries_without_config_when_sdk_rejects_replicate_config(self):
-        b = self._make_backend()
+        b = self._make_backend({"session_affinity": "session"})
 
         def legacy_only(*args):
             if len(args) == 5:

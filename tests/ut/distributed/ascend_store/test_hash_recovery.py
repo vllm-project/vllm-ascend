@@ -532,6 +532,7 @@ def test_boundary_put_reuses_backend_exists_policy_and_deduplicates(requires_exi
     send = object.__new__(KVCacheStoreSendingThread)
     send.token_database = SimpleNamespace(hash_block_size=4, _get_key_prefix=lambda group: f"g{group}-")
     send.m_store = SimpleNamespace(
+        session_affinity="session",
         requires_exists_before_put=requires_exists,
         exists=Mock(return_value=exists),
         put=Mock(return_value=True),
@@ -560,7 +561,9 @@ def test_boundary_put_reuses_backend_exists_policy_and_deduplicates(requires_exi
 def test_boundary_put_keeps_session_affinity():
     send = object.__new__(KVCacheStoreSendingThread)
     send.token_database = SimpleNamespace(hash_block_size=4, _get_key_prefix=lambda group: f"g{group}-")
-    send.m_store = SimpleNamespace(requires_exists_before_put=False, put=Mock(return_value=True))
+    send.m_store = SimpleNamespace(
+        session_affinity="session", requires_exists_before_put=False, put=Mock(return_value=True)
+    )
     send._get_block_size = Mock(return_value=16)
     send._prepare_value = Mock(side_effect=lambda *args, block_id, **kwargs: ([block_id * 100], [16], block_id))
     req = metadata.ReqMeta(
