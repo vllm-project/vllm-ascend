@@ -47,6 +47,8 @@ class Glm54WindowCacheSpec(AscendSlidingWindowMLASpec):
     contiguous_cache_components: bool = True
     max_tp_shards: int | None = 1
     uses_packed_sfa_main_cache: bool = False
+    # The entry read by a window is independent of its storage layout.
+    source_layer_name: str | None = field(default=None, compare=False)
     source_layer_index: int | None = field(default=None, compare=False)
 
     def can_share_with(self, source: AscendMLAAttentionSpec) -> bool:
@@ -68,6 +70,7 @@ class Glm54CacheGroup(KVCacheGroup):
 
 @dataclass
 class Glm54WindowCacheGroup(Glm54CacheGroup):
+    source_layers: dict[str, str] = field(default_factory=dict, compare=False)
     backing_layers: dict[str, str] = field(default_factory=dict, compare=False)
 
 
@@ -95,27 +98,31 @@ def get_glm54_kv_cache_groups(
     for name in indexers:
         if extract_layer_index(name) not in owners:
             raise ValueError(f"Indexer has no physical attention owner: {name}")
-    windows = defaultdict(list)
+    windows: dict[int, dict[str, str]] = defaultdict(dict)
     for name in window:
-        windows[specs[name].sliding_window].append(name)
+        spec = specs[name]
+        owner = spec.source_layer_name
+        if owner is None:
+            # Some callers construct specs directly with only a layer index.
+            index = spec.source_layer_index if spec.source_layer_index is not None else extract_layer_index(name)
+            owner = owners.get(index)
+        if owner is None or not isinstance(specs.get(owner), AscendMLAAttentionSpec):
+            raise ValueError(f"Loop cache has no physical attention owner: {name}")
+        if not spec.can_share_with(specs[owner]):
+            raise ValueError("GLM-5.4 shared cache layers require matching component layouts")
+        windows[spec.sliding_window][name] = owner
 
     def members(names):
         return {name: replace(layer_configs[name], spec=specs[name]) for name in names}
 
     groups: list[KVCacheGroup] = [Glm54CacheGroup.from_layers(members(main + indexers))]
     for size in sorted(windows):
-        group = Glm54WindowCacheGroup.from_layers(members(windows[size]))
+        sources = windows[size]
+        group = Glm54WindowCacheGroup.from_layers(members(sources), source_layers=sources)
         # Layers in one group use the same block IDs. Only the first window
         # for each owner may reuse its storage within this group.
         claimed = set()
-        for name in group.layer_names:
-            spec = specs[name]
-            index = spec.source_layer_index if spec.source_layer_index is not None else extract_layer_index(name)
-            if index not in owners:
-                raise ValueError(f"Loop cache has no physical attention owner: {name}")
-            owner = owners[index]
-            if not spec.can_share_with(specs[owner]):
-                raise ValueError("GLM-5.4 shared cache layers require matching component layouts")
+        for name, owner in sources.items():
             if owner not in claimed:
                 group.backing_layers[name] = owner
                 claimed.add(owner)
