@@ -7,8 +7,10 @@ import pytest
 import torch
 
 from tests.ut.models.qwen4_exp.test_gbsa_preparation import load_cpu_preparation
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.models.qwen4_exp import gbsa
-from vllm_ascend.models.qwen4_exp.cache_config import make_qsa_kernel_page_cache
+from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend
+from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
 
 @pytest.fixture
@@ -21,6 +23,39 @@ def gbsa_ops(monkeypatch):
     monkeypatch.setattr(gbsa, "generic_block_sparse_attention_metadata", metadata)
     monkeypatch.setattr(gbsa, "generic_block_sparse_attention", attention)
     return metadata, attention
+
+
+def _make_qsa_kernel_page_cache(
+    backing: torch.Tensor,
+    *,
+    dtype: torch.dtype,
+    num_blocks: int,
+    manager_block_size: int,
+    kernel_block_size: int,
+    num_kv_heads: int,
+    head_size: int,
+    head_size_v: int,
+    storage_offset: int,
+    block_stride: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build interleaved [K, V] kernel-page views via production AscendQSABackend helpers."""
+    spec = FullAttentionSpec(
+        block_size=manager_block_size,
+        num_kv_heads=num_kv_heads,
+        head_size=head_size,
+        head_size_v=head_size_v,
+        dtype=dtype,
+    )
+    shapes, dtypes = AscendQSABackend.get_runtime_shapes_and_dtypes(
+        spec,
+        num_blocks,
+        kernel_block_size=kernel_block_size,
+    )
+    kernel_pages = manager_block_size // kernel_block_size
+    assert block_stride % kernel_pages == 0
+    raw = backing[storage_offset : storage_offset + num_blocks * block_stride]
+    key, value = create_cache_component_views(raw, shapes, dtypes, block_stride // kernel_pages)
+    return key, value
 
 
 @pytest.mark.parametrize(("heads", "hnd"), [(1, False), (1, True), (2, False), (2, True)])
@@ -49,6 +84,55 @@ def test_mxfp8_operator_attributes(gbsa_ops, heads, hnd):
         assert op.call_args.kwargs["layout_kv"] == ("PA_BNBD" if hnd else "PA_BBND")
         assert op.call_args.kwargs["quant_mode"] == 6
         assert op.call_args.kwargs["mask_mode"] == 1
+
+
+@pytest.mark.parametrize("hnd", [False, True])
+def test_mxfp8_accepts_non_contiguous_aligned_scales_and_rejects_unaligned(gbsa_ops, hnd):
+    query = torch.empty(1, 12, 256, dtype=torch.float8_e4m3fn)
+    axes = (1, 128) if hnd else (128, 1)
+    groups = (1, 2) if hnd else (2, 1)
+    scale = torch.float8_e8m0fnu
+    stride_ok = 67584  # 132 * 512 bytes (MXFP8 block-packed kernel page stride)
+    backing = torch.empty(2 * stride_ok, dtype=torch.uint8)
+    keys = backing.view(torch.float8_e4m3fn).as_strided((2, *axes, 256), (stride_ok, 256, 256, 1))
+    k_scale = backing.view(scale).as_strided((2, *axes, 4, 2), (stride_ok, 8, 8, 2, 1), storage_offset=65536)
+    v_scale = backing.view(scale).as_strided((2, *groups, 256, 2), (stride_ok, 512, 512, 2, 1), storage_offset=66560)
+    assert not k_scale.is_contiguous() and not v_scale.is_contiguous()
+    gbsa.qsa_gbsa_attention(
+        query,
+        keys,
+        keys,
+        torch.tensor([[0, -1, -1, -1]], dtype=torch.int32),
+        torch.tensor([[0, 1]], dtype=torch.int32),
+        torch.tensor([0], dtype=torch.int32),
+        torch.tensor([3], dtype=torch.int32),
+        torch.tensor([4], dtype=torch.int32),
+        torch.empty_like(query, dtype=torch.bfloat16),
+        q_scale=torch.empty(1, 12, 4, 2, dtype=scale),
+        k_scale=k_scale,
+        v_scale=v_scale,
+    )
+    gbsa_ops[0].assert_called_once()
+
+    # CANN GBSA requires vDequantScale stride(0) aligned to 512 bytes (EZ0028).
+    stride_bad = 65792  # +256B unaligned
+    bad_backing = torch.empty(2 * stride_bad, dtype=torch.uint8)
+    bad_v_scale = bad_backing.view(scale).as_strided((2, *groups, 256, 2), (stride_bad, 512, 512, 2, 1))
+    with pytest.raises(ValueError, match="512 bytes"):
+        gbsa.qsa_gbsa_attention(
+            query,
+            keys,
+            keys,
+            torch.tensor([[0, -1, -1, -1]], dtype=torch.int32),
+            torch.tensor([[0, 1]], dtype=torch.int32),
+            torch.tensor([0], dtype=torch.int32),
+            torch.tensor([3], dtype=torch.int32),
+            torch.tensor([4], dtype=torch.int32),
+            torch.empty_like(query, dtype=torch.bfloat16),
+            q_scale=torch.empty(1, 12, 4, 2, dtype=scale),
+            k_scale=k_scale,
+            v_scale=bad_v_scale,
+        )
 
 
 @pytest.mark.parametrize("group_ids", [(0, 1), (31, 32), (95, 96)])
@@ -108,7 +192,7 @@ def test_qsa_gbsa_uses_kernel_paged_cache(gbsa_ops, dtype, tail_tokens, storage_
     page_bytes = 128 * 2 * 128 * dtype_size
     block_stride = subpages
     backing = torch.zeros(3 * block_stride * 2 * page_bytes, dtype=torch.int8)
-    input_keys, input_values = make_qsa_kernel_page_cache(
+    input_keys, input_values = _make_qsa_kernel_page_cache(
         backing,
         dtype=dtype,
         num_blocks=3,
@@ -238,7 +322,7 @@ def test_kernel_page_views_preserve_packed_addresses(manager_block_size, head_si
     manager_bytes = manager_block_size * heads * head_size * 2
     block_stride = 2 * manager_bytes
     backing = torch.zeros(num_blocks * block_stride + 32, dtype=torch.int8)
-    cache = make_qsa_kernel_page_cache(
+    cache = _make_qsa_kernel_page_cache(
         backing,
         dtype=torch.float16,
         num_blocks=num_blocks,
@@ -306,7 +390,7 @@ def test_whole_page_kernel_pairs_reuse_mrv2_ids(num_kv_heads):
     page_bytes = kernel_size * num_kv_heads * head_size * 2
     manager_bytes = 7 * 2 * page_bytes
     backing = torch.zeros(num_blocks * manager_bytes, dtype=torch.int8)
-    keys, values = make_qsa_kernel_page_cache(
+    keys, values = _make_qsa_kernel_page_cache(
         backing,
         dtype=torch.bfloat16,
         num_blocks=num_blocks,
