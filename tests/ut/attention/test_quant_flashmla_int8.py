@@ -148,9 +148,10 @@ def test_int8_forward_scales_query_rope_onto_the_descale_grid():
     assert kwargs["q_descale"].shape == (2, 8)
 
 
-def _int8_writer_impl(capacity=257):
+def _int8_writer_impl(capacity=257, use_mla_rope=True):
     impl = SimpleNamespace(
         use_quant_flashmla_int8=True,
+        use_mla_rope=use_mla_rope,
         _quant_flashmla_int8_writer_buffers=None,
         fak_descale_float=torch.tensor([0.5]),
         fak_descale_reciprocal=torch.tensor([2.0]),
@@ -237,3 +238,64 @@ def test_int8_writer_stages_dense_pages_then_scatters_pa_nz_planes(monkeypatch):
     # (0x4080), i.e. the little-endian byte view starts with [0x80, 0x40].
     assert rope_call[0].view(torch.bfloat16)[0, 0, 0].item() == 4.0
     assert rope_call[0][0, 0, :2].view(torch.uint8).tolist() == [128, 64]
+
+
+def test_int8_writer_scatters_nope_kv_without_rope_tables(monkeypatch):
+    """Kimi-K3 is NoPE MLA: cos/sin are None, so the fused stage cannot run."""
+    from vllm_ascend.ops.triton import qfa_kv_scatter
+
+    impl = _int8_writer_impl(use_mla_rope=False)
+    impl.kv_a_layernorm = lambda rows: rows + 1
+    nope_plane = torch.zeros(2, 1, 16, 128, 32, dtype=torch.int8)
+    rope_plane = torch.zeros(2, 1, 4, 128, 16, dtype=torch.bfloat16)
+    tokens = 3
+    kv = torch.zeros(tokens, 1, 1, 576, dtype=torch.bfloat16)
+    stage = MagicMock()
+    scatters = []
+
+    def quantize(value, scale, offset, dtype, axis, div_mode):
+        return torch.full(value.shape, 3, dtype=torch.int8)
+
+    monkeypatch.setattr(mla_v1.torch_npu, "npu_kv_rmsnorm_rope_cache", stage)
+    monkeypatch.setattr(mla_v1.torch_npu, "npu_quantize", quantize)
+    monkeypatch.setattr(
+        qfa_kv_scatter,
+        "scatter_kv_payload",
+        lambda payload, cache, slot_index: scatters.append((payload, cache, slot_index)),
+    )
+
+    current_rope, current_nope = AscendMLAImpl._exec_quant_flashmla_int8_kv_writer(
+        impl, kv, None, None, (nope_plane, rope_plane), torch.tensor([5, 300, -1])
+    )
+
+    stage.assert_not_called()
+    assert current_nope.shape == (tokens, 1, 512)
+    assert current_rope.shape == (tokens, 1, 64)
+    assert torch.all(current_nope == 1)
+    assert len(scatters) == 2
+    nope_call, rope_call = scatters
+    assert nope_call[1] is nope_plane and rope_call[1] is rope_plane
+    assert nope_call[0].dtype == rope_call[0].dtype == torch.int8
+    pages, positions = nope_call[2]
+    assert pages.tolist() == [0, 2, 0]
+    assert positions.tolist() == [5, 44, 0]
+
+
+def test_int8_decode_dispatches_before_the_nope_short_circuit(monkeypatch):
+    """The INT8 writer must win over `use_mla_rope=False`, which K3 sets."""
+    cache = (MagicMock(), MagicMock())
+    impl = SimpleNamespace(
+        use_quant_flashmla_int8=True,
+        use_mla_rope=False,
+        _exec_quant_flashmla_int8_kv_writer=MagicMock(return_value=("pe", "nope")),
+        _exec_kv_no_rope=MagicMock(return_value=("bad_pe", "bad_nope")),
+    )
+    monkeypatch.setattr(AscendMLAImpl, "_should_use_strided_kv_writer", lambda *args, **kwargs: False)
+
+    assert AscendMLAImpl.exec_kv_decode(impl, torch.empty(1), None, None, cache, torch.empty(1)) == (
+        cache[1],
+        cache[0],
+    )
+
+    impl._exec_quant_flashmla_int8_kv_writer.assert_called_once()
+    impl._exec_kv_no_rope.assert_not_called()

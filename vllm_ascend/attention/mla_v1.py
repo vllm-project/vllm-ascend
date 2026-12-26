@@ -2462,6 +2462,15 @@ class AscendMLAImpl(MLAAttentionImpl):
             if return_current_kv:
                 return kv_cache[1], kv_cache[0], current_k_pe, current_k_nope
             return kv_cache[1], kv_cache[0]
+        if getattr(self, "use_quant_flashmla_int8", False):
+            # arch22 reads the PA_NZ planes directly, so decode must always
+            # scatter through the INT8 writer, with or without RoPE.
+            current_k_pe, current_k_nope = self._exec_quant_flashmla_int8_kv_writer(
+                kv_no_split, cos, sin, kv_cache, slots
+            )
+            if return_current_kv:
+                return kv_cache[1], kv_cache[0], current_k_pe, current_k_nope
+            return kv_cache[1], kv_cache[0]
         if not self.use_mla_rope:
             current_k_pe, current_k_nope = self._exec_kv_no_rope(
                 kv_no_split,
@@ -2472,13 +2481,6 @@ class AscendMLAImpl(MLAAttentionImpl):
             if return_current_kv:
                 return kv_cache[1], kv_cache[0], current_k_pe, current_k_nope
             return kv_cache[1], kv_cache[0]
-        if getattr(self, "use_quant_flashmla_int8", False):
-            current_k_pe, current_k_nope = self._exec_quant_flashmla_int8_kv_writer(
-                kv_no_split, cos, sin, kv_cache, slots
-            )
-            if return_current_kv:
-                return current_k_pe, current_k_nope, current_k_pe, current_k_nope
-            return current_k_pe, current_k_nope
         if (
             self.use_quant_flashmla
             and not getattr(self, "use_quant_flashmla_int8", False)
@@ -2535,33 +2537,43 @@ class AscendMLAImpl(MLAAttentionImpl):
         PA_NZ branch assumes one payload section, so it cannot address both.
         The RoPE plane is scattered through an int8 byte view so both planes
         keep the same one-byte lane geometry.
+
+        NoPE MLA (Kimi-K3) has no RoPE tables, so the fused normalize/rotate/
+        stage operator cannot run. That path normalizes the raw latent slice
+        directly and keeps the positional slice unrotated.
         """
-        buffers = getattr(self, "_quant_flashmla_int8_writer_buffers", None)
-        if buffers is None:
-            raise RuntimeError("QuantFlashMLA INT8 KV writer workspace was not prepared during weight loading")
-        nope, rope, indices = buffers
         num_tokens = kv_no_split.shape[0]
-        if num_tokens > indices.numel():
-            raise RuntimeError("QuantFlashMLA INT8 KV input exceeds the profiled writer capacity")
         if num_tokens == 0:
-            return rope.flatten(0, 1)[:0], nope.flatten(0, 1)[:0]
+            return (
+                kv_no_split.new_empty(0, self.num_kv_heads, self.qk_rope_head_dim),
+                kv_no_split.new_empty(0, self.num_kv_heads, self.kv_lora_rank),
+            )
         self._validate_mla_cache_layout(kv_cache)
         assert self.kv_a_layernorm is not None
-        blocks = cdiv(num_tokens, nope.shape[1])
-        torch_npu.npu_kv_rmsnorm_rope_cache(
-            kv_no_split.view(num_tokens, self.num_kv_heads, 1, self.kv_lora_rank + self.qk_rope_head_dim),
-            self.kv_a_layernorm.weight,
-            cos,
-            sin,
-            indices[:num_tokens],
-            rope[:blocks],
-            nope[:blocks],
-            epsilon=self.kv_a_layernorm.variance_epsilon,
-            cache_mode="PA",
-            is_output_kv=False,
-        )
-        current_rope = rope.flatten(0, 1)[:num_tokens]
-        current_nope = nope.flatten(0, 1)[:num_tokens]
+        if self.use_mla_rope:
+            buffers = getattr(self, "_quant_flashmla_int8_writer_buffers", None)
+            if buffers is None:
+                raise RuntimeError("QuantFlashMLA INT8 KV writer workspace was not prepared during weight loading")
+            nope, rope, indices = buffers
+            if num_tokens > indices.numel():
+                raise RuntimeError("QuantFlashMLA INT8 KV input exceeds the profiled writer capacity")
+            blocks = cdiv(num_tokens, nope.shape[1])
+            torch_npu.npu_kv_rmsnorm_rope_cache(
+                kv_no_split.view(num_tokens, self.num_kv_heads, 1, self.kv_lora_rank + self.qk_rope_head_dim),
+                self.kv_a_layernorm.weight,
+                cos,
+                sin,
+                indices[:num_tokens],
+                rope[:blocks],
+                nope[:blocks],
+                epsilon=self.kv_a_layernorm.variance_epsilon,
+                cache_mode="PA",
+                is_output_kv=False,
+            )
+            current_rope = rope.flatten(0, 1)[:num_tokens]
+            current_nope = nope.flatten(0, 1)[:num_tokens]
+        else:
+            current_nope, current_rope = self._int8_nope_kv_slices(kv_no_split)
         # arch22 multiplies the whole 576-wide QK dot by q_descale * k_descale,
         # so both the INT8 NoPE plane and the BF16 RoPE plane must be stored on
         # the same descale grid (see the ops-transformer int8 golden). The
@@ -2575,14 +2587,29 @@ class AscendMLAImpl(MLAAttentionImpl):
         rope_on_grid = (current_rope.float() / self.fak_descale_float).to(torch.bfloat16)
         from vllm_ascend.ops.triton.qfa_kv_scatter import scatter_kv_payload
 
-        block_size = nope.shape[1]
+        # The plane's token axis is the kernel block size; slots are global
+        # token indices, so this division addresses the plane's block axis.
+        block_size = kv_cache[0].shape[3]
         # Padding rows carry -1; the null block (0) is never handed to a
         # request, matching the QFA scatter contract.
-        safe_slots = slots.to(torch.int64).clamp_min(0)
+        safe_slots = slots[:num_tokens].to(torch.int64).clamp_min(0)
         slot_index = (safe_slots // block_size, safe_slots % block_size)
         scatter_kv_payload(latent_int8, kv_cache[0], slot_index)
         scatter_kv_payload(rope_on_grid.view(torch.int8), kv_cache[1].view(torch.int8), slot_index)
         return current_rope, current_nope
+
+    def _int8_nope_kv_slices(self, kv_no_split):
+        """Split and normalize one NoPE KV-A row without the fused RoPE stage."""
+        num_tokens = kv_no_split.shape[0]
+        kv_c, k_pe = kv_no_split.view(
+            num_tokens, self.num_kv_heads, self.kv_lora_rank + self.qk_rope_head_dim
+        ).split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+        assert self.kv_a_layernorm is not None
+        current_nope = self.kv_a_layernorm(kv_c.contiguous()).view(
+            num_tokens, self.num_kv_heads, self.kv_lora_rank
+        )
+        current_rope = k_pe.contiguous().view(num_tokens, self.num_kv_heads, self.qk_rope_head_dim)
+        return current_nope, current_rope
 
     @staticmethod
     def _get_context_prolog_quant_method(layer: torch.nn.Module | None):
