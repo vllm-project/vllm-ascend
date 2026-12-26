@@ -74,18 +74,6 @@ class AscendC8MXFPKVCacheAttentionMethod(AscendAttentionScheme):
 
     def create_weights(self, layer: torch.nn.Module) -> None:
         layer.kv_cache_torch_dtype = torch.float8_e4m3fn
-        if hasattr(layer, "impl"):
-            from vllm_ascend.attention.attention_c8_mxfp import (
-                AscendC8MXFPAttentionBackend,
-                AscendC8MXFPAttentionBackendImpl,
-            )
-
-            layer.attn_backend = AscendC8MXFPAttentionBackend
-            layer.impl.__class__ = AscendC8MXFPAttentionBackendImpl
-            # Changing __class__ does not invoke the new class's __init__, so
-            # initialize the state the impl relies on here.
-            layer.impl.enable_hamming_sparse = False
-
         hidden_size = layer.num_kv_heads * layer.head_size_v
         weight_param = torch.nn.Parameter(
             torch.full((hidden_size,), 127, dtype=torch.uint8),

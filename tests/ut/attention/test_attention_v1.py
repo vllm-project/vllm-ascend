@@ -13,6 +13,7 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackendImpl,
     AscendAttentionMetadataBuilder,
     AscendAttentionState,
+    AscendC8AttentionBackend,
     AscendC8AttentionBackendImpl,
     AscendMetadata,
 )
@@ -130,6 +131,20 @@ class TestAscendAttentionBackend(TestBase):
                 return AscendC8AttentionBackendImpl
 
         self.assertFalse(OtherAttentionBackend.supports_pcp())
+
+    def test_static_c8_preserves_dense_producer_and_decode_layout(self):
+        self.assertIs(AscendC8AttentionBackend.get_impl_cls(), AscendC8AttentionBackendImpl)
+        for dtype in (torch.bfloat16, torch.int8):
+            spec = AttentionSpec(
+                block_size=4, num_kv_heads=2, head_size=8, dtype=dtype, kv_quant_mode=attn_module.KVQuantMode.CUSTOM
+            )
+            dense = AscendC8AttentionBackend.customize_spec(spec)
+            self.assertEqual(dense.kv_quant_mode, attn_module.KVQuantMode.NONE)
+            self.assertEqual(dense.dtype, dtype)
+            self.assertEqual(dense.real_page_size_bytes, 4 * 2 * 8 * 2 * dtype.itemsize)
+            self.assertEqual(
+                AscendC8AttentionBackend.get_dense_kv_cache_layout(dense, attn_module.KVCacheLayout.LBNHC), "page"
+            )
 
     def test_get_kv_cache_view_rejects_subclasses(self):
         class DerivedAttentionBackend(AscendAttentionBackend):

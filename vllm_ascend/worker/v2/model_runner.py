@@ -73,7 +73,7 @@ from vllm_ascend.ascend_forward_context import (
     set_mc2_mask,
     set_mc2_tokens_capacity,
 )
-from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendC8AttentionBackend
 from vllm_ascend.attention.backend_selector import QWEN_FA3_TARGETS
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
@@ -694,7 +694,7 @@ class NPUModelRunner(GPUModelRunner):
         if draft_layer_names:
             self.attn_groups = target_attn_groups_without_draft_flashmla(self.attn_groups, draft_layer_names)
         self.use_fia = any(
-            (group.backend is AscendAttentionBackend or group.backend is AscendMLABackend)
+            group.backend in (AscendAttentionBackend, AscendC8AttentionBackend, AscendMLABackend)
             and any(layer_name not in draft_layer_names for layer_name in group.layer_names)
             for groups in self.attn_groups
             for group in groups
@@ -765,9 +765,7 @@ class NPUModelRunner(GPUModelRunner):
     def _register_sparse_kv_caches_from_context(self) -> None:
         context = self.compilation_config.static_forward_context
         kv_caches = {
-            name: page
-            for name, layer in context.items()
-            if (page := getattr(layer, "kv_cache", None)) is not None
+            name: page for name, layer in context.items() if (page := getattr(layer, "kv_cache", None)) is not None
         }
         self.model_state._on_kv_cache_bound = None
         self._register_sparse_kv_caches(kv_caches)

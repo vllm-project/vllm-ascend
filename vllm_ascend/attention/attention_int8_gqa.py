@@ -240,12 +240,6 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
                 "packed write path scatters only the local rank's K/V, while the "
                 "regular GQA path gathers the other ranks' K/V first."
             )
-        if self.vllm_config.cache_config.kv_cache_dtype_skip_layers:
-            raise NotImplementedError(
-                "A3 QFA INT8 does not support --kv-cache-dtype-skip-layers: cache "
-                "planning, backend selection, and scale loading all follow the "
-                "global scheme, so a skipped layer would still be rewritten as INT8."
-            )
         if not get_current_hardware_profile().supports(HardwareCapability.QFA_INT8_PAGED_ATTENTION):
             raise NotImplementedError(
                 "A3 QFA INT8 requires A2/A3 hardware: the quant_flash_attn INT8 "

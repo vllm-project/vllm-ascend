@@ -10,7 +10,6 @@ from unittest.mock import MagicMock, patch
 import torch
 from safetensors.torch import save_file
 from vllm.model_executor.layers.attention import Attention
-from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.model_loader.reload import layerwise
@@ -376,7 +375,8 @@ class TestAscendModelSlimConfig(TestBase):
                 "model.layers.0.k_proj.kv_cache_scale": "C8",
             }
         )
-        attention_layer = MagicMock(spec=AttentionLayerBase)
+        attention_layer = MagicMock(spec=Attention)
+        attention_layer.kv_cache_dtype = "int8"
         mock_vllm_config = MagicMock()
         mock_vllm_config.model_config.hf_config.model_type = None
 
@@ -734,6 +734,79 @@ class TestGetCacheScaleMapper(TestBase):
                 if enabled:
                     self.assertIsNone(mapper._map_name(prefix + "fa_k.scale"))
                     self.assertIsNone(mapper._map_name(prefix + "fa_v.offset"))
+
+    def test_static_c8_uses_auto_run_dtype_and_per_layer_int8(self):
+        config = AscendModelSlimConfig(
+            {
+                "kv_cache_type": "C8",
+                "model.layers.1.self_attn.k_proj.kv_cache_scale": "C8",
+            }
+        )
+        for dtype in ("auto", "int8"):
+            cache = SimpleNamespace(cache_dtype=dtype, kv_cache_dtype_skip_layers=["3"])
+            config.configure_gqa_kv_cache(cache, 4)
+            self.assertEqual(cache.cache_dtype, "auto")
+            self.assertEqual(cache.kv_cache_dtype_skip_layers, ["3"])
+            self.assertEqual(config.get_kv_cache_dtype("model.layers.1.self_attn.attn"), "int8")
+            self.assertIsNone(config.get_kv_cache_dtype("model.layers.0.self_attn.attn"))
+
+    def test_rejects_ambiguous_int8_recipes(self):
+        config = AscendModelSlimConfig(
+            {
+                "kv_cache_type": "C8",
+                "model.layers.1.self_attn.k_proj.kv_cache_scale": "C8",
+                "model.layers.2.self_attn.quant_type": "QK_INT8_DYNAMIC_V_INT8",
+            }
+        )
+        with self.assertRaisesRegex(ValueError, "Static C8 and QFA"):
+            config.configure_gqa_kv_cache(SimpleNamespace(cache_dtype="int8"), 4)
+
+    def test_gqa_layer_recipes_merge_user_skips(self):
+        for dtype, recipe in (
+            ("int8", "QK_INT8_DYNAMIC_V_INT8"),
+            ("mxfp8", "QK_MXFP8_DYNAMIC_V_MXFP8_PER_CHANNEL"),
+        ):
+            config = AscendModelSlimConfig(
+                {
+                    "model.layers.0.self_attn.quant_type": recipe,
+                    "model.layers.2.self_attn.quant_type": recipe,
+                }
+            )
+            cache = SimpleNamespace(cache_dtype=dtype, kv_cache_dtype_skip_layers=["2", "sliding_window"])
+            config.configure_gqa_kv_cache(cache, 4)
+            config.configure_gqa_kv_cache(cache, 4)
+            self.assertEqual(cache.cache_dtype, dtype)
+            self.assertEqual(cache.kv_cache_dtype_skip_layers, ["2", "sliding_window", "1", "3"])
+
+    def test_mxfp8_no_layer_recipe_preserves_global_mode(self):
+        for description in ({}, {"kv_cache_type": "K_DYNAMIC_V_STATIC_MXFP8_PER_CHANNEL"}):
+            config = AscendModelSlimConfig(description)
+            cache = SimpleNamespace(cache_dtype="mxfp8", kv_cache_dtype_skip_layers=["1"])
+            config.configure_gqa_kv_cache(cache, 4)
+            self.assertEqual(cache.kv_cache_dtype_skip_layers, ["1"])
+
+    def test_skipped_gqa_drops_only_its_own_scale(self):
+        for dtype, recipe in (
+            ("int8", "QK_INT8_DYNAMIC_V_INT8"),
+            ("mxfp8", "QK_MXFP8_DYNAMIC_V_MXFP8_PER_CHANNEL"),
+        ):
+            config = AscendModelSlimConfig({"model.layers.1.self_attn.quant_type": recipe})
+            layer = MagicMock(spec=Attention)
+            layer.kv_cache_dtype = "auto"
+            current = MagicMock()
+            current.model_config.hf_config.model_type = None
+            with (
+                self._cache_dtype(dtype),
+                patch(
+                    "vllm_ascend.quantization.configs.modelslim_config.get_current_vllm_config", return_value=current
+                ),
+            ):
+                self.assertIsNone(config.get_quant_method(layer, "model.layers.1.self_attn.attn"))
+                mapper = config.get_cache_scale_mapper()
+            self.assertIsNone(mapper._map_name("model.layers.1.self_attn.fa_v.scale"))
+            self.assertEqual(
+                mapper._map_name("model.layers.11.self_attn.fa_v.scale"), "model.layers.11.self_attn.attn.v_cache_scale"
+            )
 
     def test_qfa_int8_quant_flag_detected_from_per_layer_quant_type(self):
         config = AscendModelSlimConfig(
