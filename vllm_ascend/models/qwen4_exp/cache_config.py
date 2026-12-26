@@ -481,6 +481,65 @@ def get_qwen4_exp_pool_bytes_per_block(
     return sum(round_up(page_size, _CACHE_BANK_ALIGNMENT) for page_size, _ in slots) or None
 
 
+def _group_prefix_cacheable(group: KVCacheGroupSpec) -> bool:
+    """Whether a group's layers participate in hash-addressed offloading."""
+    if hasattr(group, "prefix_cacheable"):
+        return bool(group.prefix_cacheable)
+    return all(spec.prefix_cacheable for spec in get_group_layer_layouts(group).values())
+
+
+def _qwen4_offload_bytes_per_block(
+    kv_cache_groups: list[KVCacheGroupSpec],
+    kv_cache_tensors: list[KVCacheTensor],
+) -> int:
+    """Bytes per block the Ascend offloading connector registers in the CPU tier.
+
+    Mirrors ``AscendOffloadingConnectorWorker.register_kv_caches``: only
+    transferable prefix-cacheable groups are registered, and canonical tensors
+    are keyed by their storage offset, block stride and page width so shared
+    QSA/GDN slots and reused state slots are charged once.
+    """
+    placements = {
+        layer_name: (tensor.offset, tensor.block_stride) for tensor in kv_cache_tensors for layer_name in tensor.layers
+    }
+    widths: dict[tuple[object, ...], int] = {}
+    seen_layers: set[str] = set()
+    for group in kv_cache_groups:
+        if not (group.enable_kv_transfer and _group_prefix_cacheable(group)):
+            continue
+        for layer_name, spec in get_group_layer_layouts(group).items():
+            if layer_name in seen_layers:
+                continue
+            seen_layers.add(layer_name)
+            offset, block_stride = placements[layer_name]
+            if isinstance(spec, MambaSpec):
+                states = tuple(
+                    math.prod(shape) * get_dtype_size(dtype)
+                    for shape, dtype in zip(spec.shapes, spec.dtypes, strict=True)
+                )
+                if (
+                    spec.page_size_padded is not None
+                    and len(states) == 2
+                    and block_stride == spec.page_size_bytes
+                    and sum(states) <= spec.page_size_bytes
+                ):
+                    # Both states share one padded physical page; the connector
+                    # registers the whole page as a single byte view.
+                    width = spec.page_size_bytes
+                    widths.setdefault(("slab", offset, block_stride, width), width)
+                    continue
+                state_offset = offset
+                for state_bytes in states:
+                    widths.setdefault(("slab", state_offset, block_stride, state_bytes), state_bytes)
+                    state_offset += state_bytes
+            elif isinstance(spec, AttentionSpec):
+                width = spec.unpadded_page_size_bytes
+                widths.setdefault(("slab", offset, block_stride, width), width)
+            else:
+                raise NotImplementedError(f"Unsupported KV cache spec: {type(spec).__name__}")
+    return sum(widths.values())
+
+
 def get_qwen4_exp_kv_cache_groups(
     vllm_config: VllmConfig,
     kv_cache_spec: dict[str, KVCacheSpec],
@@ -597,9 +656,17 @@ def get_qwen4_exp_kv_cache_config(
         )
         offset += num_blocks * round_up(page_size, _CACHE_BANK_ALIGNMENT)
 
-    return KVCacheConfig(
+    offload_bytes_per_block: int | None = _qwen4_offload_bytes_per_block(kv_cache_groups, tensors)
+    if getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None:
+        # HiSparse offloads a dedicated host-block pool with its own geometry.
+        offload_bytes_per_block = None
+    config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,
         kv_cache_groups=kv_cache_groups,
         prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
     )
+    # Declared by vllm#71334; older vLLM pins predate the field, where the
+    # value stays informational and does not alter runtime sizing.
+    config.offload_bytes_per_block = offload_bytes_per_block
+    return config

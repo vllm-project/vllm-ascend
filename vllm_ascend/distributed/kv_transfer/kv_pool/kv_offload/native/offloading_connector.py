@@ -37,7 +37,6 @@ from vllm.v1.kv_offload.base import (
 )
 
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
-from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 
 def _make_int8_block_view(
@@ -92,6 +91,111 @@ def _make_int8_block_view(
     )
 
 
+def _attention_block_view(
+    layer_cache: torch.Tensor,
+    num_blocks: int,
+    unpadded_page_size_bytes: int,
+) -> torch.Tensor:
+    """Zero-copy ``[num_blocks, unpadded_page]`` view over one attention cache tensor.
+
+    Dim 0 may count *kernel* pages rather than manager blocks (Qwen4 QSA):
+    ``kernel_pages = shape[0] // num_blocks`` adjacent kernel pages make one
+    manager block, so the real manager-block stride is
+    ``stride(0) * element_size * kernel_pages``. The row width is the unpadded
+    page payload; a padded hybrid page only widens the stride between blocks.
+    """
+    if layer_cache.ndim < 1 or num_blocks <= 0:
+        raise ValueError(
+            "Ascend KV cache shape does not tile manager blocks: "
+            f"shape={tuple(layer_cache.shape)}, num_blocks={num_blocks}"
+        )
+    if layer_cache.shape[0] < num_blocks or layer_cache.shape[0] % num_blocks:
+        raise ValueError(
+            "Ascend KV cache block dimension does not tile manager blocks: "
+            f"shape={tuple(layer_cache.shape)}, num_blocks={num_blocks}"
+        )
+    expected_stride = 1
+    for size, stride in zip(reversed(layer_cache.shape[1:]), reversed(layer_cache.stride()[1:])):
+        if size > 1 and stride != expected_stride:
+            raise ValueError(
+                "Cannot offload an Ascend KV cache whose block payload is "
+                f"non-contiguous: shape={tuple(layer_cache.shape)}, "
+                f"stride={layer_cache.stride()}"
+            )
+        expected_stride *= size
+    element_size = layer_cache.element_size()
+    kernel_pages = layer_cache.shape[0] // num_blocks
+    if kernel_pages > 1 and layer_cache.stride(0) != expected_stride:
+        raise ValueError(
+            "Cannot offload an Ascend KV cache whose packed kernel pages are "
+            f"non-contiguous: shape={tuple(layer_cache.shape)}, "
+            f"stride={layer_cache.stride()}"
+        )
+    manager_stride_bytes = layer_cache.stride(0) * element_size * kernel_pages
+    if manager_stride_bytes < unpadded_page_size_bytes:
+        raise ValueError(
+            "Ascend KV cache manager blocks overlap in storage: "
+            f"stride_bytes={manager_stride_bytes}, "
+            f"unpadded_page_size_bytes={unpadded_page_size_bytes}"
+        )
+    byte_offset = layer_cache.storage_offset() * element_size
+    if byte_offset + (num_blocks - 1) * manager_stride_bytes + unpadded_page_size_bytes > (
+        layer_cache.untyped_storage().nbytes()
+    ):
+        raise ValueError(
+            "Ascend KV cache view exceeds its backing storage: "
+            f"byte_offset={byte_offset}, stride_bytes={manager_stride_bytes}, "
+            f"num_blocks={num_blocks}, page_bytes={unpadded_page_size_bytes}, "
+            f"storage_bytes={layer_cache.untyped_storage().nbytes()}"
+        )
+    raw = torch.empty(0, dtype=torch.int8, device=layer_cache.device).set_(layer_cache.untyped_storage())
+    return torch.as_strided(
+        raw,
+        (num_blocks, unpadded_page_size_bytes),
+        (manager_stride_bytes, 1),
+        byte_offset,
+    )
+
+
+def _padded_state_page_bounds(states: Sequence[torch.Tensor], num_blocks: int, page_size_bytes: int) -> int | None:
+    """Return a shared padded page's storage range when states fit exactly."""
+    if num_blocks <= 0 or len(states) != 2 or any(state.ndim < 1 or state.shape[0] < num_blocks for state in states):
+        return None
+    first = states[0]
+    element_size = first.element_size()
+    if first.stride(0) * element_size != page_size_bytes:
+        return None
+    storage = first.untyped_storage()
+    base = first.data_ptr()
+    page_start = first.storage_offset() * element_size
+    ranges = []
+    for state in states:
+        if state.untyped_storage().data_ptr() != storage.data_ptr():
+            return None
+        offset = state.data_ptr() - base
+        size = math.prod(state.shape[1:]) * state.element_size()
+        if offset < 0 or offset + size > page_size_bytes:
+            return None
+        if state.stride(0) * state.element_size() != page_size_bytes:
+            return None
+        expected_stride = 1
+        for dim_size, dim_stride in zip(reversed(state.shape[1:]), reversed(state.stride()[1:])):
+            if dim_size > 1 and dim_stride != expected_stride:
+                return None
+            expected_stride *= dim_size
+        ranges.append((offset, offset + size))
+    ranges.sort()
+    # Adjacent states only: there is one contiguous payload to copy. A gap
+    # between states must use the split per-state views or it would shift the
+    # second state's bytes. Trailing padding after the last state is fine.
+    if ranges[0][1] != ranges[1][0]:
+        return None
+    page_end = page_start + (num_blocks - 1) * page_size_bytes + page_size_bytes
+    if page_start < 0 or page_end > storage.nbytes():
+        return None
+    return page_start
+
+
 def _canonicalize_split_cache(
     cache_parts: Sequence[torch.Tensor],
     num_blocks: int,
@@ -105,6 +209,51 @@ def _canonicalize_split_cache(
     part_block_bytes = tuple(math.prod(part.shape[1:]) * part.element_size() for part in parts)
     if any(size <= 0 for size in part_block_bytes):
         raise ValueError("Ascend KV cache components must be non-empty")
+
+    if len(parts) == 2:
+        first, second = parts
+        first_bytes, second_bytes = part_block_bytes
+        pair_bytes = first_bytes + second_bytes
+        physical_stride_bytes = first.stride(0) * first.element_size()
+        if (
+            first_bytes == second_bytes
+            and first.shape == second.shape
+            and first.stride() == second.stride()
+            and first.element_size() == second.element_size()
+            and first.untyped_storage().data_ptr() == second.untyped_storage().data_ptr()
+            and first.data_ptr() + first_bytes == second.data_ptr()
+            and physical_stride_bytes == pair_bytes
+            and unpadded_page_size_bytes % pair_bytes == 0
+        ):
+            # Qwen4 QSA interleaves equally sized K/V kernel pages. The spec's
+            # unpadded manager page contains K+V, not K alone.
+            for part in parts:
+                expected_stride = 1
+                for size, stride in zip(reversed(part.shape[1:]), reversed(part.stride()[1:])):
+                    if size > 1 and stride != expected_stride:
+                        raise ValueError(
+                            "Cannot offload an Ascend KV cache whose block payload is "
+                            f"non-contiguous: shape={tuple(part.shape)}, "
+                            f"stride={part.stride()}"
+                        )
+                    expected_stride *= size
+            factor = unpadded_page_size_bytes // pair_bytes
+            if first.shape[0] < num_blocks * factor:
+                raise ValueError("QSA K/V pair view has too few physical pages")
+            byte_offset = first.storage_offset() * first.element_size()
+            manager_stride = physical_stride_bytes * factor
+            if byte_offset + (num_blocks - 1) * manager_stride + unpadded_page_size_bytes > (
+                first.untyped_storage().nbytes()
+            ):
+                raise ValueError("QSA K/V pair view exceeds its backing storage")
+            raw = torch.empty(0, dtype=torch.int8, device=first.device).set_(first.untyped_storage())
+            view = torch.as_strided(
+                raw,
+                (num_blocks, unpadded_page_size_bytes),
+                (manager_stride, 1),
+                byte_offset,
+            )
+            return ((view, unpadded_page_size_bytes),)
 
     # Some backends expose component views and an overlapping full-page view.
     # Use the full view only if it really contains every component's first
@@ -172,14 +321,19 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
         selected_groups = tuple(
             kv_cache_config.kv_cache_groups[group_id] for group_id in get_offloading_group_ids(kv_cache_config)
         )
+        num_blocks = kv_cache_config.num_blocks
 
         requires_layout_adaptation = False
         for group in selected_groups:
             for layer_name, layer_spec in group.kv_cache_specs.items():
                 layer_cache = kv_caches[layer_name]
-                if (isinstance(layer_spec, AttentionSpec) and not isinstance(layer_cache, torch.Tensor)) or (
-                    isinstance(layer_spec, MambaSpec) and isinstance(layer_cache, tuple)
-                ):
+                if (
+                    isinstance(layer_spec, AttentionSpec)
+                    and (
+                        not isinstance(layer_cache, torch.Tensor)
+                        or (layer_cache.ndim >= 1 and layer_cache.shape[0] > num_blocks)
+                    )
+                ) or (isinstance(layer_spec, MambaSpec) and isinstance(layer_cache, (tuple, list))):
                     requires_layout_adaptation = True
                     break
             if requires_layout_adaptation:
@@ -189,17 +343,11 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
             super().register_kv_caches(kv_caches)  # type: ignore[arg-type]
             return
 
-        num_blocks = kv_cache_config.num_blocks
         mappings = derive_canonical_mappings(
             self.vllm_config,
             kv_cache_config,
             kv_caches,  # type: ignore[arg-type]
         )
-        layer_is_packed = {
-            layer_name: bool(kv_tensor.block_stride)
-            for kv_tensor in kv_cache_config.kv_cache_tensors
-            for layer_name in get_kv_cache_tensor_layers(kv_tensor)
-        }
 
         canonical_tensors: list[CanonicalKVCacheTensor] = []
         tensor_indices: dict[tuple[int, int, int], int] = {}
@@ -240,26 +388,16 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
 
                 if isinstance(layer_spec, AttentionSpec):
                     if isinstance(layer_cache, torch.Tensor):
-                        page_size_bytes = layer_spec.page_size_bytes
-                        element_size = layer_cache.element_size()
-                        block_stride_bytes = (
-                            layer_cache.stride(0) * element_size
-                            if layer_is_packed.get(layer_name, False)
-                            else page_size_bytes
-                        )
-                        raw = torch.empty(0, dtype=torch.int8, device=layer_cache.device).set_(
-                            layer_cache.untyped_storage()
-                        )
-                        view = torch.as_strided(
-                            raw,
-                            (num_blocks, page_size_bytes),
-                            (block_stride_bytes, 1),
-                            layer_cache.storage_offset() * element_size,
+                        page_size_bytes = layer_spec.unpadded_page_size_bytes
+                        view = _attention_block_view(
+                            layer_cache,
+                            num_blocks,
+                            page_size_bytes,
                         )
                         add_view(
                             layer_name,
                             view,
-                            layer_spec.unpadded_page_size_bytes,
+                            page_size_bytes,
                             mappings.get(layer_name),
                         )
                     elif isinstance(layer_cache, (tuple, list)):
@@ -290,8 +428,8 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
                     else:
                         raise TypeError(f"Unsupported KV cache type for {layer_name}: {type(layer_cache).__name__}")
                 elif isinstance(layer_spec, MambaSpec):
-                    if not isinstance(layer_cache, tuple) or not layer_cache:
-                        raise TypeError(f"Mamba KV cache for {layer_name} must be a non-empty tuple")
+                    if not isinstance(layer_cache, (tuple, list)) or not layer_cache:
+                        raise TypeError(f"Mamba KV cache for {layer_name} must be a non-empty tuple or list")
                     unpadded_page_size_bytes = sum(
                         math.prod(state.shape[1:]) * state.element_size() for state in layer_cache
                     )
@@ -302,6 +440,19 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
                             f"tensors={unpadded_page_size_bytes}, "
                             f"spec={expected_page_size_bytes}"
                         )
+                    if layer_spec.page_size_padded is not None:
+                        page_start = _padded_state_page_bounds(layer_cache, num_blocks, layer_spec.page_size_bytes)
+                        if page_start is not None:
+                            first = layer_cache[0]
+                            raw = torch.empty(0, dtype=torch.int8, device=first.device).set_(first.untyped_storage())
+                            view = torch.as_strided(
+                                raw,
+                                (num_blocks, layer_spec.page_size_bytes),
+                                (layer_spec.page_size_bytes, 1),
+                                page_start,
+                            )
+                            add_view(layer_name, view, unpadded_page_size_bytes)
+                            continue
                     for view, copy_size_bytes in _canonicalize_split_cache(
                         layer_cache,
                         num_blocks,
