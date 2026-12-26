@@ -98,11 +98,13 @@ env_variables: dict[str, Callable[[], Any]] = {
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
     # Routed W4A8 GMM1 selection at weight load (non-sensitive). Default "auto"
-    # prefers CANN for eligible Qwen layers. "cann17" requires it and
-    # "custom18" preserves the existing dispatch for comparison.
+    # prefers CANN for eligible Qwen layers. "cann17" requires it for
+    # any model with routed W4A8_DYNAMIC experts, subject to the same operator
+    # and routing constraints. "custom18" retains the existing dispatch.
     "VLLM_ASCEND_GMM1_BACKEND": _gmm1_backend,
-    # Optional shared library path for the C++ CANN 17-argument resolver
-    # (non-sensitive). Unset by default to use the installed CANN library.
+    # Optional absolute path to a trusted 17-argument CANN library (non-sensitive).
+    # Unset by default to use the installed CANN library. Never point this
+    # at a legacy 18-argument library with the same symbol names.
     "VLLM_ASCEND_WEIGHT_NZ_V2_LIB": lambda: os.getenv("VLLM_ASCEND_WEIGHT_NZ_V2_LIB"),
 }
 

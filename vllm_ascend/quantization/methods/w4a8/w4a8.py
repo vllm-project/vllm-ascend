@@ -28,6 +28,7 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.utils import replace_parameter
 
 from vllm_ascend import envs
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, draft_megamoe_requires_mxfp, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
@@ -437,9 +438,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         backend = envs.VLLM_ASCEND_GMM1_BACKEND
         if backend == "custom18":
             return None
-        if not _is_cann17_gmm1_model(model_config):
-            if backend == "cann17":
-                raise ValueError("VLLM_ASCEND_GMM1_BACKEND=cann17 requires Qwen4 MoE 35B or Qwen3.8 Flash-Next")
+        if backend == "auto" and not _is_cann17_gmm1_model(model_config):
             return None
 
         try:
@@ -448,6 +447,12 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
                 raise ValueError("requires MoE TP=1 and fusion_ops_gmmswigluquant enabled")
             if self.use_expert_weight_list:
                 raise ValueError("EPLB weight lists are unsupported")
+            # Active LoRA batches return from apply_moe_mlp before the fused activation branch.
+            if getattr(layer.moe_config, "is_lora_enabled", False):
+                raise ValueError("standalone GMM1 requires MoE LoRA disabled")
+            # Fused MC2 can bypass apply_moe_mlp altogether, depending on the batch.
+            if getattr(layer.moe_config, "ep_size", 1) > 1 and get_ascend_config().enable_fused_mc2:
+                raise ValueError("multi-rank EP requires enable_fused_mc2=0 for standalone GMM1")
             if layer.activation not in (MoEActivation.SILU, "silu") or (layer.moe_config.swiglu_limit or 0.0) != 0:
                 raise ValueError("requires SiLU with swiglu_limit=0")
             _check_cann17_w13(layer)
@@ -621,8 +626,10 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         if not super().supports_fused_activation(activation):
             return False
         activation = MoEActivation(activation)
-        if activation == MoEActivation.SILU and (getattr(self, "tp_size", 1) > 1 or not enable_fusion_gmmswigluquant()):
-            return False
+        if activation == MoEActivation.SILU:
+            if self._cann17_gmm1 is not None:
+                return True
+            return getattr(self, "tp_size", 1) <= 1 and enable_fusion_gmmswigluquant()
         if activation == MoEActivation.SITU:
             return get_current_hardware_profile().supports(HardwareCapability.GMM1_SITU_QUANT_MSD)
         return True
