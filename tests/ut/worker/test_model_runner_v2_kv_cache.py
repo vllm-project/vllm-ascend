@@ -581,3 +581,62 @@ def test_ascend_kv_cache_init_preserves_runner_tensors_and_exposes_split_views_t
     sync_contiguous_plane_copy_views(runner)
     assert runner.kv_caches == list(split_views)
     assert fake_runner_mod.init_kv_cache is _fake_init_kv_cache
+
+
+@pytest.mark.parametrize(
+    "layout_name,expected_shape",
+    [
+        ("LBHNC", (3, 8, 128, 64)),
+        ("BLHNC", (3, 8, 128, 64)),
+        ("LBNHC", (3, 128, 8, 64)),
+        ("BLNHC", (3, 128, 8, 64)),
+    ],
+)
+def test_ascend_gqa_bind_kv_cache_preserves_head_major_layouts(layout_name, expected_shape):
+    from types import SimpleNamespace
+
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
+    from vllm_ascend.attention.kv_cache_interface import AscendGQASpec, KVCacheViewMixin
+
+    layout = KVCacheLayout[layout_name]
+
+    spec = AscendGQASpec(block_size=128, num_kv_heads=8, head_size=64, head_size_v=64, dtype=torch.bfloat16)
+    page_bytes = spec.page_size_bytes
+    raw = torch.empty(3 * page_bytes, dtype=torch.uint8)
+    if layout in (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC):
+        page = raw.view(torch.bfloat16).view(3, 16, 128, 64)
+    else:
+        page = raw.view(torch.bfloat16).view(3, 128, 16, 64)
+    layer = SimpleNamespace(layer_name="layer.0", kv_cache=page)
+    cfg = SimpleNamespace(num_blocks=3, kv_cache_groups=[], kv_cache_layout=layout)
+    KVCacheViewMixin.bind_kv_cache(layer, page, spec, config=cfg)
+    key, value = layer.kv_cache
+    assert tuple(key.shape) == expected_shape
+    assert tuple(value.shape) == expected_shape
+
+
+def test_ascend_cache_components_split_strided_2d_pages_with_offset():
+    from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
+
+    spec = AscendMLAAttentionSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.bfloat16,
+        kv_lora_rank=4,
+        qk_rope_head_dim=4,
+        mla_cache_layout="component_major",
+        contiguous_cache_components=False,
+    )
+    page_bytes = spec.page_size_bytes
+    offset = 64
+    pitch = 2 * page_bytes
+    backing = torch.arange(offset + 3 * pitch, dtype=torch.uint8).view(torch.int8)
+    pages = backing.as_strided((3, page_bytes), (pitch, 1), storage_offset=offset)
+    nope, rope = spec.split(pages, 16, page_stride=pitch, contiguous=False, min_blocks=3)
+    assert nope.shape == (3, 16, 1, 4)
+    assert rope.shape == (3, 16, 1, 4)
+    assert nope.storage_offset() == offset // torch.bfloat16.itemsize
+    assert nope.stride(0) * nope.element_size() == pitch
+    assert rope.stride(0) * rope.element_size() == pitch
