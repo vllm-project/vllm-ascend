@@ -593,12 +593,14 @@ def test_glm54_push_expands_window_retention_without_changing_page_layout(is_con
         ),
     }
     expanded = FullAttentionSpec(block_size=1792, num_kv_heads=1, head_size=16, dtype=torch.bfloat16)
+    from vllm_ascend.hisparse.layout import Glm54HiSparseLayout, get_hisparse_layout
+
+    planner = get_hisparse_layout(specs.values())
+    assert isinstance(planner, Glm54HiSparseLayout)
     role = KVCacheGroupRole.HISPARSE_INDEXER
     if legacy:
-        from vllm_ascend.hisparse.binding import adapt_hisparse_window_retention
-
         groups = [KVCacheGroupSpec(["indexer"], expanded, role=role), KVCacheGroupSpec(["window"], specs["window"])]
-        _, window = adapt_hisparse_window_retention(runtime, groups, window_group_ids=[1])
+        _, window = planner.adapt_window_retention(runtime, groups, window_group_ids=[1])
     else:
         from vllm.v1.kv_cache_interface import KVCacheGroup
 
@@ -609,7 +611,9 @@ def test_glm54_push_expands_window_retention_without_changing_page_layout(is_con
             KVCacheGroup.from_layers(make_layer_cache_configs({"indexer": expanded}), role=role),
             KVCacheGroup.from_layers(make_layer_cache_configs(windows)),
         ]
-        adapted = builder_module._adapt_hisparse_groups(runtime, groups, {"indexer": specs["indexer"], **windows})
+        adapted = planner.adapt_groups(
+            runtime, groups, make_layer_cache_configs({"indexer": specs["indexer"], **windows})
+        )
         window = adapted[1]
         if is_consumer:
             assert adapted[0] is groups[0]
@@ -636,10 +640,8 @@ def test_glm54_push_expands_window_retention_without_changing_page_layout(is_con
             )
             assert mask == [False] * 13 + [True]
     if is_consumer:
-        from vllm_ascend.hisparse.binding import get_hisparse_push_window_alignment
-
         runtime.kv_transfer_config.kv_connector_extra_config = {"transfer_backend": "memfabric", "use_layerwise": True}
-        assert get_hisparse_push_window_alignment(runtime, groups) == 1792
+        assert planner.get_push_window_alignment(runtime, groups) == 1792
 
 
 @pytest.mark.parametrize(

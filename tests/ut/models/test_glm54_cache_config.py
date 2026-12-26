@@ -33,7 +33,8 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
 )
-from vllm_ascend.hisparse.binding import align_hisparse_indexer_specs, use_expanded_hisparse_indexer
+from vllm_ascend.hisparse.binding import align_hisparse_indexer_specs
+from vllm_ascend.hisparse.layout import get_hisparse_layout, use_expanded_hisparse_indexer
 from vllm_ascend.models.glm54.attention import Glm54SFAImpl
 from vllm_ascend.models.glm54.cache_config import Glm54WindowLayerConfig
 from vllm_ascend.models.glm54.config import GlmLoopTextConfig
@@ -193,6 +194,7 @@ def test_replicated_draft_keeps_default_layout_restrictions():
         ("glm_loop_text", torch.float8_e4m3fn, torch.float32, False),
         ("glm_moe_dsa", torch.float8_e4m3fn, torch.float32, False),
         ("glm_moe_dsa", torch.float8_e4m3fn, torch.float32, True),
+        ("glm_moe_dsa", torch.int8, torch.float16, True),
         ("glm_loop_text", torch.float8_e4m3fn, torch.float32, True),
         ("glm_loop_text", torch.int8, torch.float16, True),
     ],
@@ -276,7 +278,13 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type,
     builder = AscendKVCacheConfigBuilder()
     expanded = use_expanded_hisparse_indexer(config)
     assert expanded == expand
-    inputs = builder_inputs(align_hisparse_indexer_specs(specs, packed_row_bytes=656, expand_indexer_pages=expanded))
+    aligned = align_hisparse_indexer_specs(specs, packed_row_bytes=656)
+    layout = get_hisparse_layout(specs.values())
+    final = layout.finalize_specs(config, aligned)
+    for name, spec in aligned.items():
+        if not (expand and isinstance(spec, Glm54WindowCacheSpec)):
+            assert final[name] == spec
+    inputs = builder_inputs(final)
     expected_manager_size = specs["model.layers.0.indexer"].block_size
     if expand:
         core_groups = DefaultKVCacheConfigBuilder().get_kv_cache_groups(config, inputs.copy())
@@ -297,6 +305,11 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type,
     spec = specs["model.layers.0.indexer"]
     assert stride % spec.head_size == 0
     assert stride % 656 == 0
+    if model_type == "glm_moe_dsa" and expand:
+        # Push must not impose whole C8 pages on models without a packed window.
+        native = builder_inputs(align_hisparse_indexer_specs(specs, packed_row_bytes=656))
+        native_groups = builder.get_kv_cache_groups(config, native)
+        assert stride == _pool_bytes_per_block_from_builder(builder, config, native_groups)
     if manager_size > spec.block_size:
         assert stride % spec.page_size_bytes == 0
     placement = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=32)

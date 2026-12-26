@@ -27,7 +27,6 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, Mamb
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
-    KVCacheGroupRole,
     KVCacheLayerConfig,
     KVCacheSpec,
     KVCacheTensor,
@@ -62,9 +61,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     LAYERWISE_REUSE_BACKING_BYTES,
     get_layerwise_reuse_backing_bytes,
 )
-from vllm_ascend.hisparse.c8 import restore_c8_indexer_pages
 from vllm_ascend.hisparse.dspark import select_hisparse_groups_for_dspark
-from vllm_ascend.hisparse.layout import get_hybrid_sfa_hisparse_groups
+from vllm_ascend.hisparse.layout import get_hisparse_layout, get_hybrid_sfa_hisparse_groups
 from vllm_ascend.models.deepseek_v4.cache_config import (
     _get_kv_cache_groups_uniform_groups,
     get_deepseek_v4_cache_layout,
@@ -294,14 +292,9 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if _is_hisparse_enabled(vllm_config):
             hisparse_groups = get_hybrid_sfa_hisparse_groups(vllm_config, configs)
             if hisparse_groups is None:
-                from vllm_ascend.hisparse.binding import use_expanded_hisparse_indexer
-
                 hisparse_groups = super().get_kv_cache_groups(vllm_config, configs)
-                if not use_expanded_hisparse_indexer(vllm_config):
-                    hisparse_groups = restore_c8_indexer_pages(hisparse_groups, configs)
-                specs = {name: config.spec for name, config in configs.items()}
-                if _has_glm54_windows(specs):
-                    hisparse_groups = _adapt_hisparse_groups(vllm_config, hisparse_groups, specs)
+                layout = get_hisparse_layout([config.spec for config in configs.values()])
+                hisparse_groups = layout.adapt_groups(vllm_config, hisparse_groups, configs)
                 speculative = getattr(vllm_config, "speculative_config", None)
                 if speculative is not None and speculative.method == "dspark":
                     hisparse_groups = select_hisparse_groups_for_dspark(
@@ -485,47 +478,6 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                     spec.page_size_bytes for group in device_groups for spec in get_group_layer_layouts(group).values()
                 )
         return super()._get_pool_bytes_per_block(vllm_config, native_groups)
-
-
-def _has_glm54_windows(specs):
-    return any(isinstance(spec, Glm54WindowCacheSpec) for spec in specs.values())
-
-
-def _adapt_hisparse_groups(vllm_config, groups, specs):
-    from vllm_ascend.hisparse.binding import adapt_hisparse_window_retention, use_expanded_hisparse_indexer
-
-    expand_indexer = use_expanded_hisparse_indexer(vllm_config)
-    for i, group in enumerate(groups):
-        if expand_indexer or group.role is not KVCacheGroupRole.HISPARSE_INDEXER:
-            continue
-        layers = {name: specs[name] for name in group.layer_names}
-        block_size = next(iter(layers.values())).block_size
-        if legacy_group_view(group).kv_cache_spec.block_size > block_size:
-            groups[i] = replace(group, kv_cache_specs=layers, block_size=block_size)
-    if not is_glm54_model(vllm_config):
-        return groups
-
-    def is_window(group):
-        return all(isinstance(spec, Glm54WindowCacheSpec) for spec in get_group_layer_layouts(group).values())
-
-    device_bytes = max(
-        sum(spec.page_size_bytes for spec in get_group_layer_layouts(group).values())
-        for group in groups
-        if not group.host_resident and not is_window(group)
-    )
-    result = []
-    window_group_ids = []
-    for group in groups:
-        if not is_window(group):
-            result.append(group)
-            continue
-        layouts = get_group_layer_layouts(group)
-        size = max(device_bytes // next(iter(layouts.values())).page_size_bytes, 1)
-        for start in range(0, len(group.layer_names), size):
-            names = group.layer_names[start : start + size]
-            window_group_ids.append(len(result))
-            result.append(replace(group, kv_cache_specs={name: group.kv_cache_specs[name] for name in names}))
-    return adapt_hisparse_window_retention(vllm_config, result, window_group_ids)
 
 
 def _apply_hisparse_ascendstore_admission(vllm_config, groups):

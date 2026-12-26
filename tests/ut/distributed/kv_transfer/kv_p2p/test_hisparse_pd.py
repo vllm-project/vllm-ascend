@@ -316,7 +316,7 @@ def pull_layout(cls=_HiSparsePullThread):
     thread.tp_size = 2
     thread.pcp_size = 1
     thread.group_indices = [0]
-    thread.kv_cache_config = NS(kv_cache_groups=[NS(host_resident=True)])
+    thread.kv_cache_config = NS(kv_cache_groups=[NS(host_resident=True, manager_cls=FullAttentionManager)])
     thread.kv_cache_specs = [NS(block_size=2, num_kv_heads=1)]
     thread.kv_caches_base_addr = [[100]]
     thread.block_lens = [[6]]

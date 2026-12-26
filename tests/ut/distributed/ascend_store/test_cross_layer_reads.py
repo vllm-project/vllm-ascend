@@ -76,6 +76,9 @@ def test_loop_packs_and_last_reader(fixed, packed, monkeypatch):
     assert set(slot) == set(specs)
     for i in range(26, 54):
         assert slot[entry(i)] is slot[entry(i + 28)]
+    # Rotating slots can hold several owner/window pairs. The owner of
+    # layer 55 shares its slot but is not the first layer in that descriptor.
+    assert entry(27) in slot[entry(55)].layers[1:]
     if 54 in fixed:
         assert set(slot[entry(54)].layers) == {entry(26), entry(54)}
         assert 54 not in plan.restore_entries
