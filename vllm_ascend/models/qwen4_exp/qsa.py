@@ -124,7 +124,7 @@ from .c8_formats import (
     uses_qsa_int8_c8_target_layers,
     validate_qsa_format_hardware_support,
 )
-from .cache_config import is_qsa_hisparse_enabled
+from .cache_config import is_qsa_hisparse_enabled, use_qsa_group_alignment
 from .capabilities import use_qsa_hotpath
 from .gbsa import (
     C8_PROBABILITY_QUANT_SCALE,
@@ -2086,16 +2086,24 @@ class AscendQSACompressedKeyBackend(AscendQSAIndexerBackend):
         return [QSA_INDEXER_KERNEL_BLOCK_SIZE, GBSA_PAGE_SIZE]
 
 
-def _large_indexer_pages_allowed(vllm_config: VllmConfig | None) -> bool:
-    """Whether the 512-token LightningIndexerV2 page may be selected.
+class AscendQSAInt8Page128Backend(AscendQSACompressedKeyBackend):
+    """Require 512 logical tokens per page for 128 compressed INT8 keys."""
 
-    Each role settles its manager block size from its own mamba page geometry,
-    so prefill and decode can end up with different blocks (e.g. 512 on
-    prefill and 896 on decode). Mooncake requires every transferred layer to
-    report the same kernel block size on both sides, so the enlarged indexer
-    page is only safe without KV transfer, or when the user explicitly opted
-    in with ``--block-size`` on every role and picked a multiple of the
-    512-token compressed-key page.
+    @staticmethod
+    def get_name() -> str:
+        return "QWEN4_EXP_QSA_INT8_PAGE128_ASCEND"
+
+    @staticmethod
+    def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
+        return [QSA_INDEXER_KERNEL_BLOCK_SIZE]
+
+
+def _large_indexer_pages_allowed(vllm_config: VllmConfig | None) -> bool:
+    """Allow optional large pages when the manager block is already aligned.
+
+    Without a shared alignment requirement, prefill and decode can choose
+    different manager blocks. KV transfer then requires an explicit block
+    size on both roles to opt into the larger page.
     """
     if vllm_config is None or getattr(vllm_config, "kv_transfer_config", None) is None:
         return True
@@ -2134,6 +2142,12 @@ def _align_compressed_key_kv_cache_config(layer: Any, config: Any, vllm_config: 
 class AscendQSACompressedKeyCache(_QSAIndexerCacheBinding, qsa_indexer.QSACompressedKeyCache):
     def __init__(self, *, vllm_config: VllmConfig, **kwargs) -> None:
         self.large_indexer_pages = _large_indexer_pages_allowed(vllm_config)
+        parallel = getattr(vllm_config, "parallel_config", None)
+        self.auto_page128 = (
+            not getattr(vllm_config.cache_config, "user_specified_block_size", False)
+            and getattr(parallel, "decode_context_parallel_size", 1) == 1
+        )
+        self.align_qsa_group = use_qsa_group_alignment(vllm_config)
         self._aligned_block_size: int | None = None
         super().__init__(vllm_config=vllm_config, **kwargs)
 
@@ -2141,6 +2155,12 @@ class AscendQSACompressedKeyCache(_QSAIndexerCacheBinding, qsa_indexer.QSACompre
         return _align_compressed_key_kv_cache_config(self, super().get_kv_cache_config(vllm_config), vllm_config)
 
     def get_attn_backend(self) -> type[AttentionBackend]:
+        # The indexer sets its final dtype after cache construction. With
+        # prefix caching, defer alignment until after GDN block negotiation.
+        if self.auto_page128 and self.dtype == torch.int8 and self.compress_ratio == GBSA_COMPRESS_RATIO:
+            if self.align_qsa_group:
+                return AscendQSACompressedKeyBackend
+            return AscendQSAInt8Page128Backend
         block_size = self._aligned_block_size or self.cache_config.block_size
         if block_size and block_size % QSA_INDEXER_KERNEL_BLOCK_SIZE == 0 and self.large_indexer_pages:
             return AscendQSACompressedKeyBackend
