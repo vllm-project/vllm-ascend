@@ -1,0 +1,7 @@
+pr: 28623
+entries:
+  - category: performance
+    text: >-
+      HY4 Flash users on A5 can set `VLLM_ASCEND_HY4_REUSE_WINDOW_QUERY=1` to avoid
+      rebuilding the full query tensor during eligible eager sliding-window prefill
+      with MXFP8 projections and TP=1. The option defaults to off.
