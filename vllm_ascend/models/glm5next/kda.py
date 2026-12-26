@@ -674,8 +674,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         )
 
         # Beta stays raw (bf16) here: the recurrent kernel sigmoids it in fp32
-        # at load (SIGMOID_BETA), and only the chunked prefill path needs the
-        # pre-computed fp32 sigmoid — computed lazily in _forward_core. Pure decode
+        # at load (SIGMOID_BETA), and the A5 chunk32 kernel applies the sigmoid
+        # internally. The remaining chunked prefill paths need the pre-computed
+        # fp32 sigmoid — computed in the chunk prefill operator. Pure decode
         # / spec-verify steps then skip the separate sigmoid and its fp32
         # intermediate entirely.
         beta = beta_raw.unsqueeze(0)

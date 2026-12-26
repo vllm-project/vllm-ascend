@@ -135,41 +135,95 @@ def test_upstream_recurrent_preserves_previous_checkpoint_for_shorter_verificati
     assert args["compute_gate"] and args["sigmoid_beta"] and args["lower_bound"] == -4.0
 
 
+# Sequence lengths that straddle the 32-token chunk boundary, so the chunk32
+# and the chunk64 partition are genuinely different:
+#   chunk64 -> (0, 0), (1, 0)
+#   chunk32 -> (0, 0), (0, 1), (1, 0)
+# A shorter input (e.g. 3 tokens) produces one chunk under both chunk sizes,
+# so it cannot tell the two descriptors apart.
+_CHUNK_TEST_CU_SEQLENS = (0, 40, 48)
+_CHUNK_TEST_CU_SEQLENS_COMPACT = (0, 40)
+_CHUNK_TEST_TOKENS = 48
+
+
+def _canonical_chunk_indices(cu_seqlens, chunk_size):
+    """Mirror the canonical chunk descriptor the FLA-NPU wrapper expects.
+
+    The upstream chunk32 path rebuilds this sequence-major (seq, local chunk)
+    list on every call and rejects a caller-supplied descriptor that differs
+    from it, so the vllm-ascend side has to hand over exactly this form.
+    """
+    indices = []
+    for seq in range(len(cu_seqlens) - 1):
+        length = cu_seqlens[seq + 1] - cu_seqlens[seq]
+        for local in range((length + chunk_size - 1) // chunk_size):
+            indices.extend((seq, local))
+    return tuple(indices)
+
+
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("compact", [False, True])
-def test_chunk_uses_host_descriptors_and_preserves_vk_cache(monkeypatch, state_dtype, compact):
-    q = torch.ones(1, 3, 1, 128, dtype=torch.bfloat16)
+@pytest.mark.parametrize("chunk32", [False, True])
+def test_chunk_dispatch_and_preserves_vk_cache(monkeypatch, state_dtype, compact, chunk32):
+    q = torch.ones(1, _CHUNK_TEST_TOKENS, 1, 128, dtype=torch.bfloat16)
+    raw_beta = torch.zeros(1, _CHUNK_TEST_TOKENS, 1, dtype=torch.bfloat16)
     state = torch.arange(4 * 128 * 128, dtype=torch.float32).reshape(4, 1, 128, 128).to(state_dtype)
     saved = state.clone()
     indices = torch.tensor([3, 1], dtype=torch.int32)
     has_initial = torch.tensor([True, False])
     keep = torch.tensor([0]) if compact else None
+    cu_seqlens = _CHUNK_TEST_CU_SEQLENS_COMPACT if compact else _CHUNK_TEST_CU_SEQLENS
+    chunk64_indices = _canonical_chunk_indices(cu_seqlens, 64)
+    chunk32_indices = _canonical_chunk_indices(cu_seqlens, 32)
+    # Two identical tuple literals are interned by CPython, so an identity
+    # assertion over them would hold even when the wrong descriptor is
+    # selected. Guard the guard: the two descriptors must differ in value and
+    # in object identity.
+    assert chunk64_indices != chunk32_indices
     metadata = SimpleNamespace(
         keep_meta=keep,
-        cu_seqlens_host=(0, 3) if compact else (0, 1, 3),
+        cu_seqlens_host=cu_seqlens,
         cu_seqlens_kern=None,
-        chunk_indices_chunk64_host=(0, 0) if compact else (0, 0, 1, 0),
+        chunk_indices_chunk64_host=chunk64_indices,
+        chunk_indices_chunk32_host=chunk32_indices,
     )
+    assert metadata.chunk_indices_chunk64_host is not metadata.chunk_indices_chunk32_host
+    profile = MagicMock()
+    profile.supports.return_value = chunk32
+    monkeypatch.setattr(kda, "get_current_hardware_profile", MagicMock(return_value=profile))
 
     def chunk(q_arg, k_arg, v, g, beta, scale, chunk_size, **kwargs):
+        assert chunk_size == (32 if chunk32 else 64)
         assert kwargs["state_v_first"] and kwargs["use_gate_in_kernel"] and kwargs["safe_gate"]
         assert kwargs["cu_seqlens"] is metadata.cu_seqlens_host
-        assert kwargs["chunk_indices"] is metadata.chunk_indices_chunk64_host
+        expected_indices = metadata.chunk_indices_chunk32_host if chunk32 else metadata.chunk_indices_chunk64_host
+        assert kwargs["chunk_indices"] is expected_indices
+        assert kwargs["chunk_indices"] == expected_indices
+        # The upstream chunk32 wrapper regenerates the canonical descriptor and
+        # rejects anything else, so the descriptor handed over has to be the
+        # canonical one for the chunk size in use.
+        assert kwargs["chunk_indices"] == _canonical_chunk_indices(metadata.cu_seqlens_host, chunk_size)
         assert kwargs["initial_state"].dtype == torch.float32
         assert kwargs["use_qk_l2norm_in_kernel"] is True
+        assert kwargs["use_beta_sigmoid_in_kernel"] is chunk32
+        assert kwargs["allow_neg_eigval"] is False
+        assert kwargs["use_exp2"] is True
         assert l2norm.call_count == 0
         torch.testing.assert_close(kwargs["initial_state"][0], saved[3].float())
         if not compact:
             assert torch.count_nonzero(kwargs["initial_state"][1]) == 0
-        torch.testing.assert_close(beta, torch.full_like(beta, 0.5))
+        expected_beta = raw_beta if chunk32 else raw_beta.float().sigmoid()
+        torch.testing.assert_close(beta, expected_beta)
+        assert beta.dtype == expected_beta.dtype
         return v, torch.full_like(kwargs["initial_state"], 17)
 
     monkeypatch.setattr(kda_ops, "chunk_kda_fwd", chunk)
     l2norm = MagicMock(side_effect=lambda x: x)
     monkeypatch.setattr("vllm.third_party.flash_linear_attention.ops.l2norm.l2norm_fwd", l2norm)
     out = kda.chunk_kda(
-        q, q, q, q, torch.zeros(1, 3, 1), state, indices, has_initial, metadata, torch.zeros(1), torch.zeros(128), -4
+        q, q, q, q, raw_beta, state, indices, has_initial, metadata, torch.zeros(1), torch.zeros(128), -4
     )
+    profile.supports.assert_called_once_with(kda.HardwareCapability.FLA_KDA_PREFILL_CHUNK32)
     for call in l2norm.call_args_list:
         assert call.args[0].is_contiguous()
         torch.testing.assert_close(call.args[0], q)
