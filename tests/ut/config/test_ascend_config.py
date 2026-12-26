@@ -53,6 +53,7 @@ from vllm_ascend.ascend_config import (
     SharedEngramConfig,
     ShortRequestFirstConfig,
     SparseKVOffloadConfig,
+    _is_routed_expert_param,
     clear_ascend_config,
     draft_config_context,
     get_ascend_config,
@@ -2809,6 +2810,193 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         )
         # Plain MegaMoe (=2) is not the shared-expert fusion and stays allowed on A3.
         config._validate_megamoe_shared_expert_fusion(vllm_config)
+
+    @_clean_up
+    def test_is_routed_expert_param(self):
+        cases = [
+            # Routed experts, whatever the model calls the FusedMoE container.
+            ("model.layers.0.mlp.experts.w13_weight", True),
+            ("model.layers.0.mlp.experts.3.gate_proj.weight", True),
+            ("model.layers.0.block_sparse_moe.experts.0.w1.weight", True),
+            # ModelSlim Step5/Step5-VL fuse routed experts under "moe.{...}_proj".
+            ("model.layers.2.moe.gate_proj.weight", True),
+            ("model.layers.2.moe.up_proj.weight_scale", True),
+            ("model.layers.2.moe.down_proj.input_scale", True),
+            # Shared experts are dense MLPs, not routed experts.
+            ("model.layers.0.mlp.shared_experts.gate_proj.weight", False),
+            ("model.layers.0.moe.share_expert.gate_proj.weight", False),
+            # Attention and dense MLP projections are unrelated to the MoE kernel.
+            ("model.layers.0.self_attn.o_proj.weight", False),
+            ("model.layers.0.mlp.gate_proj.weight", False),
+        ]
+        for name, expected in cases:
+            with self.subTest(name=name):
+                self.assertIs(_is_routed_expert_param(name), expected)
+
+    @_clean_up
+    def test_fused_mc2_w4a8_guard(self):
+        cases = [
+            # (label, profile, enable_fused_mc2, quant_description, quantization, megamoe_supported, raises)
+            (
+                "reject_routed_experts_w4a8_on_a2",
+                AscendDeviceType.A2,
+                1,
+                {"model.layers.0.mlp.experts.w13_weight": "W4A8_DYNAMIC"},
+                "ascend",
+                False,
+                True,
+            ),
+            (
+                "allow_routed_experts_w4a8_on_a3",
+                AscendDeviceType.A3,
+                1,
+                {"model.layers.0.mlp.experts.w13_weight": "W4A8_DYNAMIC"},
+                "ascend",
+                False,
+                False,
+            ),
+            (
+                "allow_attn_w4a8_with_w8a8_experts_on_a2",
+                AscendDeviceType.A2,
+                1,
+                {
+                    "model.layers.0.self_attn.o_proj.weight": "W4A8_DYNAMIC",
+                    "model.layers.0.mlp.experts.w13_weight": "W8A8_DYNAMIC",
+                    "model.layers.0.mlp.experts.w2_weight": "W8A8_DYNAMIC",
+                },
+                "ascend",
+                False,
+                False,
+            ),
+            (
+                "allow_shared_expert_w4a8_with_w8a8_experts_on_a2",
+                AscendDeviceType.A2,
+                1,
+                {
+                    "model.layers.0.mlp.shared_experts.gate_proj.weight": "W4A8_DYNAMIC",
+                    "model.layers.0.mlp.experts.w13_weight": "W8A8_DYNAMIC",
+                },
+                "ascend",
+                False,
+                False,
+            ),
+            (
+                "reject_routed_w4a8_with_attn_w8a8_on_a2",
+                AscendDeviceType.A2,
+                1,
+                {
+                    "model.layers.0.self_attn.o_proj.weight": "W8A8_DYNAMIC",
+                    "model.layers.0.mlp.experts.w13_weight": "W4A8_DYNAMIC",
+                },
+                "ascend",
+                False,
+                True,
+            ),
+            (
+                "reject_step5_fused_routed_w4a8_on_a2",
+                AscendDeviceType.A2,
+                1,
+                {"model.layers.2.moe.gate_proj.weight": "W4A8_DYNAMIC"},
+                "ascend",
+                False,
+                True,
+            ),
+            (
+                "reject_whole_model_w4a8_without_description_on_a2",
+                AscendDeviceType.A2,
+                1,
+                None,
+                "W4A8",
+                False,
+                True,
+            ),
+            (
+                # Per-layer description is authoritative: W8A8 experts win over
+                # a global W4A8 method name, so the guard is bypassed.
+                "allow_description_authoritative_over_method_name_on_a2",
+                AscendDeviceType.A2,
+                1,
+                {"model.layers.0.mlp.experts.w13_weight": "W8A8_DYNAMIC"},
+                "W4A8",
+                False,
+                False,
+            ),
+            (
+                # MegaMoe support short-circuits the W4A8 guard even in mode 1.
+                "allow_megamoe_supported_short_circuit_on_a2",
+                AscendDeviceType.A2,
+                1,
+                {"model.layers.0.mlp.experts.w13_weight": "W4A8_DYNAMIC"},
+                "ascend",
+                True,
+                False,
+            ),
+            (
+                # An empty description is falsy, so the method name decides.
+                "reject_empty_description_falls_back_to_method_on_a2",
+                AscendDeviceType.A2,
+                1,
+                {},
+                "W4A8",
+                False,
+                True,
+            ),
+            (
+                # Non-string keys and values are skipped, never treated as W4A8.
+                "allow_non_string_values_are_skipped_on_a2",
+                AscendDeviceType.A2,
+                1,
+                {"model.layers.0.mlp.experts.w13_weight": None, "_meta": {"x": 1}},
+                "ascend",
+                False,
+                False,
+            ),
+        ]
+        for label, profile, mode, description, quantization, megamoe, raises in cases:
+            with self.subTest(label):
+                config = AscendConfig(
+                    sparse_kv_offload_config=SimpleNamespace(enabled=False),
+                    enable_fused_mc2=mode,
+                )
+                # Pin the MegaMoe-support short-circuit so the case is
+                # deterministic on a CPU host without cann_ops_transformer.
+                config._megamoe_supported = megamoe
+                quant_config = (
+                    SimpleNamespace() if description is None else SimpleNamespace(quant_description=description)
+                )
+                vllm_config = SimpleNamespace(
+                    quant_config=quant_config,
+                    model_config=SimpleNamespace(quantization=quantization),
+                )
+                with patch(
+                    "vllm_ascend.ascend_config.get_current_hardware_profile",
+                    return_value=get_hardware_profile(profile),
+                ):
+                    if raises:
+                        with self.assertRaisesRegex(NotImplementedError, "DispatchFFNCombineW4A8"):
+                            config._validate_fused_mc2_w4a8(vllm_config)
+                    else:
+                        config._validate_fused_mc2_w4a8(vllm_config)
+
+    @_clean_up
+    def test_fused_mc2_w4a8_guard_quant_config_type_name(self):
+        class W4A8QuantConfig:
+            quant_description = None
+
+        config = AscendConfig(
+            sparse_kv_offload_config=SimpleNamespace(enabled=False),
+            enable_fused_mc2=1,
+        )
+        vllm_config = SimpleNamespace(
+            quant_config=W4A8QuantConfig(),
+            model_config=SimpleNamespace(quantization="ascend"),
+        )
+        with patch(
+            "vllm_ascend.ascend_config.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A2),
+        ):
+            with self.assertRaisesRegex(NotImplementedError, "DispatchFFNCombineW4A8"):
+                config._validate_fused_mc2_w4a8(vllm_config)
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
