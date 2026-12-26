@@ -796,10 +796,7 @@ class AscendMLAAttentionSpec(MLAAttentionSpec, AscendCacheComponents):
 
     @property
     def state_content_size_bytes(self) -> int:
-        # An explicit Core row width already includes the scale payload
-        # (e.g. GLM pooled HiSparse). Only add scales to inferred widths.
-        if self.state_content_bytes is not None:
-            return self.state_content_bytes
+        # Core uses this width for both page allocation and kernel-page splits.
         return super().state_content_size_bytes + (
             self.scale_dim * get_dtype_size(self.scale_dtype) if self.scale_dim > 0 else 0
         )
@@ -864,6 +861,14 @@ class AscendMLAAttentionSpec(MLAAttentionSpec, AscendCacheComponents):
 @dataclass(frozen=True, kw_only=True)
 class AscendIndexerKPoolSpec(AscendMLAAttentionSpec):
     """Compressed indexer history with the same DCP token owners as MLA."""
+
+    @property
+    def state_content_size_bytes(self) -> int:
+        # GLM pooled HiSparse declares the combined K + scale width.
+        # Ordinary MLA can instead attach scales to an explicit latent width.
+        if self.state_content_bytes is not None:
+            return self.state_content_bytes
+        return super().state_content_size_bytes
 
 
 def create_cache_component_views(
