@@ -56,6 +56,58 @@ def is_gdn_model(config: "VllmConfig") -> bool:
     )
 
 
+def replay_length(config: "VllmConfig") -> int:
+    return (getattr(config, "additional_config", None) or {}).get("gdn_replay_length", 0)
+
+
+def validate_replay(config: "VllmConfig") -> None:
+    length = replay_length(config)
+    backend = config.additional_config.get("gdn_replay_backend", "ascendc")
+    if backend not in ("ascendc", "triton"):
+        raise ValueError("gdn_replay_backend must be ascendc or triton")
+    if type(length) is not int or length not in (4, 8, 16, 32):
+        raise ValueError("gdn_replay_length must be 4, 8, 16 or 32")
+    if not is_qwen4_exp_gdn_model(config) or config.model_config.dtype != torch.bfloat16:
+        raise ValueError("GDN replay requires BF16 Qwen4")
+    hf = config.model_config.hf_text_config
+    parallel = config.parallel_config
+    compact = config.additional_config.get("gdn_replay_compact_k", False)
+    if type(compact) is not bool or (
+        compact
+        and (
+            length not in (4, 16)
+            or backend != "ascendc"
+            or hf.linear_num_value_heads != 8 * parallel.tensor_parallel_size
+        )
+    ):
+        raise ValueError("gdn_replay_compact_k requires Ascend C L4 or L16 with 8 local value heads")
+    if (
+        hf.linear_key_head_dim != 128
+        or hf.linear_value_head_dim != 128
+        or hf.linear_num_key_heads % parallel.tensor_parallel_size
+        or hf.linear_num_value_heads % hf.linear_num_key_heads
+        or parallel.prefill_context_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
+        or parallel.pipeline_parallel_size != 1
+    ):
+        raise ValueError("GDN replay requires 128-wide heads, integral GQA and TP-only sharding")
+    profile = get_current_hardware_profile()
+    cache = config.cache_config
+    if (
+        config.speculative_config is not None
+        or cache.use_replayssm
+        or cache.mamba_ssm_cache_dtype not in ("auto", "float32", "bfloat16")
+        or cache.enable_prefix_caching
+        or config.kv_transfer_config is not None
+        or config.mamba_config.enable_stochastic_rounding
+        or profile.supports(HardwareCapability.GDN_COMPATIBILITY)
+    ):
+        raise ValueError("GDN replay requires standard local decode without prefix caching on supported devices")
+    # CMake builds the replay binding under VLLM_ENABLE_ATB_AND_DIRECT_KERNELS.
+    if backend == "ascendc" and not profile.supports(HardwareCapability.ATB_EXTENSIONS):
+        raise ValueError("The Ascend C GDN replay kernel is unavailable on this device")
+
+
 def _uses_gdn_recoverssm(vllm_config: "VllmConfig") -> bool:
     spec = vllm_config.speculative_config
     num_spec = spec.num_speculative_tokens if spec is not None else 0
@@ -148,7 +200,7 @@ def gdn_mamba_state_dtype_from_config(vllm_config: "VllmConfig") -> tuple[torch.
         vllm_config.cache_config.mamba_cache_dtype,
         vllm_config.cache_config.mamba_ssm_cache_dtype,
     )
-    return (*dtypes, torch.float32) if _uses_gdn_recoverssm(vllm_config) else dtypes
+    return (*dtypes, torch.float32) if _uses_gdn_recoverssm(vllm_config) or replay_length(vllm_config) else dtypes
 
 
 def gdn_mamba_state_shape_from_config(vllm_config: "VllmConfig") -> tuple[tuple[int, ...], ...]:
@@ -172,5 +224,13 @@ def gdn_mamba_state_shape_from_config(vllm_config: "VllmConfig") -> tuple[tuple[
         shapes = (
             *shapes,
             (hf.linear_num_value_heads // tp_size, num_spec + 1, hf.linear_value_head_dim + hf.linear_key_head_dim + 1),
+        )
+    if length := replay_length(vllm_config):
+        return (
+            *shapes,
+            (
+                hf.linear_num_value_heads // tp_size,
+                40 + (192 if vllm_config.additional_config.get("gdn_replay_compact_k") else 256) * length,
+            ),
         )
     return shapes

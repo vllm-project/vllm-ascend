@@ -428,9 +428,10 @@ class AscendQwen4ExpForCausalLM(ExternalPLEWeightsMixin, upstream_model.Qwen4Exp
         from vllm_ascend.models.qwen_gdn_recoverssm import (
             _uses_gdn_recoverssm,
             gdn_mamba_state_shape_from_config,
+            replay_length,
         )
 
-        if _uses_gdn_recoverssm(vllm_config):
+        if _uses_gdn_recoverssm(vllm_config) or replay_length(vllm_config):
             return gdn_mamba_state_shape_from_config(vllm_config)
         upstream_shape = super().get_gdn_mamba_state_shape_from_config
         if vllm_config.parallel_config.prefill_context_parallel_size == 1:
@@ -441,9 +442,13 @@ class AscendQwen4ExpForCausalLM(ExternalPLEWeightsMixin, upstream_model.Qwen4Exp
 
     @classmethod
     def get_gdn_mamba_state_dtype_from_config(cls, vllm_config: VllmConfig):
-        from vllm_ascend.models.qwen_gdn_recoverssm import _uses_gdn_recoverssm, gdn_mamba_state_dtype_from_config
+        from vllm_ascend.models.qwen_gdn_recoverssm import (
+            _uses_gdn_recoverssm,
+            gdn_mamba_state_dtype_from_config,
+            replay_length,
+        )
 
-        if _uses_gdn_recoverssm(vllm_config):
+        if _uses_gdn_recoverssm(vllm_config) or replay_length(vllm_config):
             return gdn_mamba_state_dtype_from_config(vllm_config)
         return super().get_gdn_mamba_state_dtype_from_config(vllm_config)
 

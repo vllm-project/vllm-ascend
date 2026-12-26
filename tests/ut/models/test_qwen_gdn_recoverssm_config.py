@@ -435,3 +435,62 @@ def test_internal_qwen4_mtp_config_has_private_non_recovery_cache(monkeypatch):
     assert draft_cfg.cache_config is not cache
     assert not draft_cfg.cache_config.use_replayssm and not draft_cfg.cache_config.use_kda_recoverssm
     assert target_cfg.cache_config is cache and cache.use_replayssm and cache.use_kda_recoverssm
+
+
+def make_standard_replay_config():
+    config = make_config()
+    config.model_config.architecture = "Qwen4MoeForConditionalGeneration"
+    config.model_config.hf_text_config.model_type = "qwen4_moe_text"
+    config.speculative_config = None
+    config.cache_config.use_replayssm = False
+    config.parallel_config.tensor_parallel_size = 4
+    return config
+
+
+@pytest.mark.parametrize("length", ["0", False, 0.0])
+def test_standard_replay_rejects_non_integer_lengths(length):
+    from vllm_ascend.ascend_config import AscendConfig
+
+    with pytest.raises(ValueError, match="gdn_replay_length"):
+        AscendConfig(sparse_kv_offload_config=NS(enabled=False), gdn_replay_length=length)
+
+
+def test_standard_replay_on_a5_requires_triton(monkeypatch):
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
+    from vllm_ascend.models import qwen_gdn_recoverssm
+
+    profile = get_hardware_profile(AscendDeviceType.A5)
+    monkeypatch.setattr(qwen_gdn_recoverssm, "get_current_hardware_profile", lambda: profile)
+    config = make_standard_replay_config()
+    config.additional_config = {"gdn_replay_length": 4}
+    with pytest.raises(ValueError, match="Ascend C"):
+        qwen_gdn_recoverssm.validate_replay(config)
+    config.additional_config["gdn_replay_backend"] = "triton"
+    qwen_gdn_recoverssm.validate_replay(config)
+
+
+def test_standard_replay_is_opt_in_and_uses_paged_history():
+    config = make_standard_replay_config()
+    original = base_shapes(config)
+    assert helpers["gdn_mamba_state_shape_from_config"](config) == original
+    config.additional_config = {"gdn_replay_length": 16}
+    helpers["validate_replay"](config)
+    assert helpers["gdn_mamba_state_shape_from_config"](config) == (*original, (8, 4136))
+    assert helpers["gdn_mamba_state_dtype_from_config"](config)[2] == torch.float32
+    config.cache_config.enable_prefix_caching = True
+    with pytest.raises(ValueError, match="prefix caching"):
+        helpers["validate_replay"](config)
+    config.cache_config.enable_prefix_caching = False
+    config.additional_config.update(gdn_replay_compact_k=True, gdn_replay_length=4)
+    helpers["validate_replay"](config)
+    assert helpers["gdn_mamba_state_shape_from_config"](config) == (*original, (8, 808))
+    config.additional_config["gdn_replay_length"] = 16
+    helpers["validate_replay"](config)
+    assert helpers["gdn_mamba_state_shape_from_config"](config) == (*original, (8, 3112))
+    config.additional_config["gdn_replay_backend"] = "triton"
+    with pytest.raises(ValueError, match="compact_k"):
+        helpers["validate_replay"](config)
+    config.additional_config["gdn_replay_length"] = 5
+    with pytest.raises(ValueError, match="gdn_replay_length"):
+        helpers["validate_replay"](config)
