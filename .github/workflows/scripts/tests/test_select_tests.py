@@ -2,7 +2,7 @@
 # Copyright (c) 2026 vLLM Ascend contributors.
 # Licensed under the Apache License, Version 2.0.
 #
-"""Unit tests for the output-safety guard in select_tests.py."""
+"""Tests for runner selection and output safety in select_tests.py."""
 
 import json
 import os
@@ -19,6 +19,28 @@ def _quiet_summary(monkeypatch):
     # The guard under test runs inside _write_output, before the human
     # summary; stub the summary so tests exercise only the guard + emit.
     monkeypatch.setattr(select_tests, "_print_summary", lambda *a, **k: None)
+
+
+def test_a5_suite_uses_smallest_registered_runners(tmp_path, monkeypatch):
+    output = tmp_path / "github_output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setattr(sys, "argv", ["select_tests.py", "--curated", "a5"])
+    monkeypatch.chdir(select_tests._CONFIG_PATH.parents[3])
+    select_tests.main()
+
+    written = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    routes = {
+        path: (group["runner"], group["npu_type"], group["num_npus"])
+        for group in json.loads(written["test_groups"])
+        for path in group["tests"].split()
+    }
+    assert "tests/e2e/pull_request/one_card/aclgraph/test_qsa_v_scale_reload_a5.py" in routes
+    pool = "tests/e2e/pull_request/four_card_a5/pool/test_qwen38_27b_w8a8_mxfp8_pool.py"
+    assert routes.pop(pool) == ("linux-a5-1", "a5", 1)
+    cards = {"one_card": 1, "two_card": 2, "four_card": 4, "four_card_a5": 4}
+    for path, runner in routes.items():
+        count = cards[path.removeprefix("tests/e2e/pull_request/").split("/", 1)[0]]
+        assert runner == (f"linux-a5-{count}", "a5", count), path
 
 
 class TestAssertOutputSafe:
