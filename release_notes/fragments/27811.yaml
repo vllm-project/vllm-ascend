@@ -1,0 +1,9 @@
+pr: 27811
+entries:
+  - category: performance
+    text: >-
+      Greedy target top-token selection for standard TP>1 vocabulary-parallel
+      heads on Ascend now packs each rank's local argmax into an int32 pair and
+      reduces only those pairs across TP ranks instead of gathering full
+      vocabulary logits. The override can be disabled with
+      `VLLM_ASCEND_DISABLE_TARGET_TOP_TOKENS_PAIR=1`.

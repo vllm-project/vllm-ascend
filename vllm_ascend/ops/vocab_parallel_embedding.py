@@ -29,6 +29,7 @@ from vllm.config import get_current_vllm_config
 from vllm.distributed import divide
 from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
 from vllm.forward_context import is_forward_context_available
+from vllm.logger import logger
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import (
@@ -45,6 +46,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.utils import set_weight_attrs
 
+from vllm_ascend import envs
 from vllm_ascend.distributed.parallel_state import (
     GroupCoordinator,
     get_embed_tp_group,
@@ -659,6 +661,60 @@ class AscendLogitsProcessor(LogitsProcessor):
             if logits is not None:
                 return logits
         return super()._apply_head(lm_head, hidden_states, embedding_bias)
+
+    def get_top_tokens(
+        self,
+        lm_head: AscendParallelLMHead,
+        hidden_states: torch.Tensor,
+        embedding_bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Greedy argmax without gathering full-vocab logits.
+
+        For standard vocabulary-parallel heads (the target verification path
+        with TP>1) this reuses the packed int32 (logit-key, token-id) pair
+        kernels instead of the generic torch max/stack/float/gather chain.
+        Any layout or option outside that fast path falls back to upstream.
+        """
+        shard_indices = getattr(lm_head, "shard_indices", None)
+        tp_size = int(getattr(lm_head, "tp_size", 1) or 1)
+        if (
+            envs.VLLM_ASCEND_DISABLE_TARGET_TOP_TOKENS_PAIR
+            or embedding_bias is not None
+            or tp_size <= 1
+            or getattr(lm_head, "parallel_mode", None) is not VocabParallelMode.STANDARD
+            or shard_indices is None
+            or getattr(shard_indices, "org_vocab_start_index", None) is None
+            or (self.scale <= 0.0 and self.scale != 1.0)
+        ):
+            return super().get_top_tokens(lm_head, hidden_states, embedding_bias)
+
+        rows = hidden_states.shape[0]
+        if rows == 0:
+            return torch.empty((0,), dtype=torch.int64, device=hidden_states.device)
+        logits = self._apply_head(lm_head, hidden_states, embedding_bias)
+        if self.soft_cap is not None:
+            logits.div_(self.soft_cap).tanh_().mul_(self.soft_cap)
+        if self.scale != 1.0:
+            logits *= self.scale
+        self._mask_outside_vocab(logits, lm_head)
+
+        # ArgMaxV2 on AIV gives the deterministic lowest-index tie-break.
+        local_max_indices = torch.argmax(logits, dim=-1).to(torch.int64)
+        vocab_start = int(shard_indices.org_vocab_start_index)
+
+        from vllm_ascend.ops.triton.qwen4_exp.mtp_sampling import (
+            pack_local_argmax_pair,
+            reduce_tp_argmax_pairs,
+        )
+
+        local_pair = pack_local_argmax_pair(logits, local_max_indices, vocab_start)
+        gathered = get_tp_group().all_gather(local_pair, dim=0)
+        reduced = reduce_tp_argmax_pairs(gathered, tp_size)
+        logger.info_once(
+            "AscendLogitsProcessor.get_top_tokens using TP argmax pair reduction (tp_size=%d)",
+            tp_size,
+        )
+        return reduced
 
     def _get_logits(
         self,
