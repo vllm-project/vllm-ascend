@@ -1,0 +1,7 @@
+pr: 28626
+entries:
+  - category: performance
+    text: >-
+      On Ascend 950, eligible Qwen3.5 MoE prefills with PP4/TP2 and eager sequence
+      parallelism can gather tokens during the GDN input projection. The second
+      projection reuses those gathered rows.
