@@ -77,6 +77,9 @@ env_variables: dict[str, Callable[[], Any]] = {
     # The home path for CANN toolkit. If not set, the default value is
     # /usr/local/Ascend/ascend-toolkit/latest
     "ASCEND_HOME_PATH": lambda: os.getenv("ASCEND_HOME_PATH", None),
+    # Existing HCCL algorithm selection string (non-sensitive, default: unset).
+    # Respect HCCL's per-collective policies when choosing a fused communication path.
+    "HCCL_ALGO": lambda: os.getenv("HCCL_ALGO", ""),
     # The path for HCCL library, it's used by pyhccl communicator backend. If
     # not set, the default value is libhccl.so.
     "HCCL_SO_PATH": lambda: os.getenv("HCCL_SO_PATH", None),
