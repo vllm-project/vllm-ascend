@@ -487,6 +487,39 @@ class WeightUpdateTestWorkerExtension:
             }
         return result
 
+    def snapshot_online_mxfp8(self):
+        """Validate the online MXFP8 reload path and snapshot graph-visible addresses."""
+        from vllm import envs
+        from vllm.model_executor.model_loader.reload.direct import reloads_directly
+
+        from vllm_ascend.quantization.online_methods import (
+            AscendMxfp8OnlineLinearMethod,
+            AscendMxfp8OnlineMoEMethod,
+        )
+
+        model = self.get_model()
+        direct = reloads_directly(model)
+        assert ("direct" if direct else "layerwise") == envs.VLLM_RELOAD_MODE
+        addresses = {}
+        for prefix, layer in model.named_modules():
+            on_load = getattr(layer, "quantizes_on_load", False)
+            layerwise = isinstance(
+                getattr(layer, "quant_method", None), (AscendMxfp8OnlineLinearMethod, AscendMxfp8OnlineMoEMethod)
+            )
+            if not (on_load or layerwise):
+                continue
+            assert on_load == direct and layerwise != direct, prefix
+            names = ("w13_weight", "w2_weight") if hasattr(layer, "w13_weight") else ("weight",)
+            for name in names:
+                weight = getattr(layer, name)
+                scale = getattr(layer, f"{name}_scale")
+                assert weight.dtype == torch.float8_e4m3fn, (prefix, name, weight.dtype)
+                assert scale.dtype == torch.uint8 and scale.numel() > 0, (prefix, name, scale.dtype)
+                addresses[f"{prefix}.{name}"] = (weight.data_ptr(), scale.data_ptr())
+        for name in ("weight", "w13_weight", "w2_weight"):
+            assert any(key.endswith(f".{name}") for key in addresses), f"No online MXFP8 {name}"
+        return addresses
+
     def snapshot_weight_update_models(self):
         result = {}
         for name, model in (("target", self.get_model()), ("draft", self.get_draft_model())):

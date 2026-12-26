@@ -150,6 +150,9 @@ accuracy_tests:
 # for files whose name contains ``_310p``.
 # Patterns are evaluated longest first (most specific wins).
 runner_mapping:
+  # Both online MXFP8 reload modes use the Ascend 950 MX quantization kernels.
+  tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/target/test_qwen_online_quant_hccl\.py$:
+    default: a5-4
   # Qwen MXFP weight export and inference require Ascend 950.
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/target/mxfp/test_qwen_hccl_mxfp8\.py$:
     default: a5-4

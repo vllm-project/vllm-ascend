@@ -82,6 +82,7 @@ class AscendLinearMethod(LinearMethodBase):
     """
 
     def __init__(self, scheme: AscendLinearScheme) -> None:
+        super().__init__()
         self.quant_method = scheme
 
     def create_weights(

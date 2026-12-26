@@ -85,6 +85,13 @@ def _per_expert_nz_weights(weight: torch.Tensor) -> list[torch.Tensor]:
     return weight_list
 
 
+def quantize_mxfp8_weight(weight: torch.Tensor, scale_alg: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Produce the checkpoint layout expected by both Ascend MXFP8 loaders."""
+    values, scales = torch_npu.npu_dynamic_mx_quant(weight, dst_type=torch.float8_e4m3fn, scale_alg=scale_alg)
+    # CANN packs E8M0 scales in pairs, padding the last pair for odd group counts.
+    return values, scales.flatten(-2)[..., : cdiv(weight.shape[-1], 32)].contiguous()
+
+
 @register_scheme("W8A8_MXFP8", "linear")
 class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
     """Linear method for Ascend W8A8_MXFP8 (Microscaling FP8) quantization.
