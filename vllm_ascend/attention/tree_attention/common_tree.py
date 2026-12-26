@@ -58,17 +58,8 @@ class TreeSpecConfig:
             raise ValueError("MegaTree does not support pipeline or prefill context parallelism")
         if parallel.decode_context_parallel_size != 1 or spec.draft_decode_context_parallel_size not in (None, 1):
             raise ValueError("MegaTree does not support decode context parallelism")
-        if gdn_tree_recoverssm_enabled(vllm_config) and getattr(
-            vllm_config.mamba_config, "enable_stochastic_rounding", False
-        ):
-            # Stochastic page rounding would randomize the committed
-            # checkpoint trajectory between identical steps.
-            raise ValueError("RecoverSSM tree verification does not support stochastic rounding")
-        if gdn_tree_recoverssm_enabled(vllm_config) and vllm_config.scheduler_config.async_scheduling:
-            # The RecoverSSM commit reads the acceptance against this step's
-            # attention metadata after the forward pass; async scheduling may
-            # already have swapped in the next step's tables by then.
-            raise ValueError("MegaTree with use_replayssm requires synchronous scheduling")
+        if vllm_config.cache_config.use_replayssm:
+            raise ValueError("MegaTree does not support --use-replayssm")
 
     def validate_sampling_params(self, params: SamplingParams) -> None:
         """Reject unsupported tree sampling before the request reaches EngineCore."""
@@ -91,14 +82,6 @@ class TreeSpecConfig:
 
 
 _TREE_SPEC_CONFIG_ADAPTER = TypeAdapter(TreeSpecConfig)
-
-
-def gdn_tree_recoverssm_enabled(vllm_config: VllmConfig) -> bool:
-    """Resolve RecoverSSM for MegaTree before or after platform validation."""
-    if get_tree_spec_config(vllm_config) is None:
-        return False
-    cache = getattr(vllm_config, "cache_config", None)
-    return bool(getattr(cache, "_ascend_tree_recoverssm", False) or getattr(cache, "use_replayssm", False))
 
 
 def get_tree_spec_config(vllm_config: VllmConfig | None = None) -> TreeSpecConfig | None:

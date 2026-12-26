@@ -55,7 +55,6 @@ from vllm_ascend.ops.triton.fla.utils import (
     prepare_update_chunk_offsets as runtime_prepare_update_chunk_offsets,
 )
 from vllm_ascend.ops.triton.mamba import cached_decode as cached_decode_module
-from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import TreeCommitAddressCache, TreeRecoverPool
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
 from vllm_ascend.worker.v2.model_states.tree_mamba_hybrid import AscendTreeMambaHybridModelState, _tree_decode_rows
@@ -66,6 +65,8 @@ def test_gdn_selects_tree_backend_only_for_tree_models():
     config = SimpleNamespace(additional_config={})
     layer = SimpleNamespace(vllm_config=config, use_gdn_recoverssm=True)
     assert AscendGatedDeltaNetAttention.get_attn_backend(layer) is ascend_gdn.AscendGDNRecoverSSMAttentionBackend
+    layer.use_gdn_recoverssm = False
+    assert AscendGatedDeltaNetAttention.get_attn_backend(layer) is ascend_gdn.AscendGDNFusedAttentionBackend
     config.additional_config["tree_spec_config"] = {"budget": 32}
     assert AscendGatedDeltaNetAttention.get_attn_backend(layer) is gdn_tree.AscendGdnTreeFusedAttentionBackend
 
@@ -128,40 +129,6 @@ def test_tree_build_rebinds_parents_and_clears_padded_state(builder_cls, monkeyp
     assert metadata.spec_decode_metadata is None
     assert builder.spec_init_state_indices[0].tolist() == [NULL_BLOCK_ID] * 3
     assert builder.spec_query_start_loc[:2].tolist() == [0, 0]
-
-
-@pytest.mark.parametrize("tp_size", [1, 2, 4])
-def test_tree_snapshot_preallocation_uses_local_checkpoint_geometry(tp_size):
-    layer = SimpleNamespace(
-        tp_size=tp_size,
-        num_k_heads=4,
-        num_v_heads=8,
-        head_k_dim=16,
-        head_v_dim=32,
-        conv_kernel_size=4,
-        num_spec=15,
-    )
-    shapes = AscendGatedDeltaNetAttention.get_state_shape(layer)
-    builder = object.__new__(AscendGdnTreeHostMetadataBuilder)
-    builder.kv_cache_spec = MambaSpec(block_size=16, shapes=shapes, dtypes=(torch.bfloat16, torch.float32))
-    builder.vllm_config = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=3))
-    builder.decode_cudagraph_max_bs = 48
-    builder.tree_recoverssm = True
-    builder._allocate_tree_recover_buffers(torch.device("cpu"), slots=16)
-    pool = TreeRecoverPool()
-    builder.bind_tree_recover_workspace(pool, ["a"])
-    workspace = builder.tree_recover_workspace
-    assert workspace.snapshots.shape == (3, 8, 8 // tp_size, 32, 16)
-    assert workspace.chain.shape == (3, 8 // tp_size, 1, 16)
-    replay = workspace.replays["a"]
-    assert replay.shape == (3, 8 // tp_size, 16, 49)
-
-    builder.bind_tree_recover_workspace(pool, ["a", "b"])
-    assert builder.tree_recover_workspace is workspace
-    assert workspace.replays["a"] is replay
-    assert workspace.replays["b"].data_ptr() != replay.data_ptr()
-    builder.bind_tree_recover_workspace(TreeRecoverPool(), ["a"])
-    assert builder.tree_recover_workspace.snapshots.data_ptr() != workspace.snapshots.data_ptr()
 
 
 @pytest.mark.parametrize("drafts", [None, [0], [0, 0, 2]])
@@ -238,7 +205,7 @@ def test_tree_verify_plan_refreshes_ragged_rows_in_graph_buffers(budget):
     assert plan.out_indices[padding].tolist() == [7 + i for i in padding]
 
 
-def test_tree_step_shares_only_current_batch(monkeypatch):
+def test_tree_step_shares_only_current_batch():
     step = GDNTreeStep()
     starts = torch.tensor([0, 3, 7])
     drafts = torch.tensor([-1, 3])
@@ -248,31 +215,6 @@ def test_tree_step_shares_only_current_batch(monkeypatch):
     drafts.copy_(torch.tensor([2, -1]))
     next_step = GDNTreeStep()
     assert gdn_tree._get_shared_spec_setup(starts, drafts, 2, next_step)["spec_indices_np"].tolist() == [0]
-
-    def launch(parents, order, branches, *args, **kwargs):
-        order.copy_(parents[: len(order)])
-        branches.fill_(7)
-
-    kernel = Mock()
-    kernel.__getitem__ = Mock(return_value=Mock(side_effect=launch))
-    monkeypatch.setattr(gdn_tree, "_tree_visit_order_kernel", kernel)
-    builders = []
-    for _ in range(2):
-        builder = object.__new__(AscendGdnTreeHostMetadataBuilder)
-        builder.tree_recoverssm = True
-        builder.decode_cudagraph_max_bs = 2
-        builder.vllm_config = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=2))
-        builder._allocate_tree_recover_buffers(torch.device("cpu"), slots=4)
-        builders.append(builder)
-    first, second = builders
-    first.tree_recover_buffers.parent_slots.fill_(3)
-    first._refresh_tree_visit_order(2, step)
-    assert second._refresh_tree_visit_order(2, step).tolist() == [[3] * 4] * 2
-    assert second.tree_recover_buffers.branch_index.tolist() == [[7] * 4] * 2
-    assert kernel.__getitem__.call_count == 1
-    second.tree_recover_buffers.parent_slots.fill_(1)
-    assert second._refresh_tree_visit_order(2, next_step).tolist() == [[1] * 4] * 2
-    assert kernel.__getitem__.call_count == 2
 
 
 def test_sampling_failure_clears_acceptance_before_next_prefill():
@@ -291,73 +233,9 @@ def test_sampling_failure_clears_acceptance_before_next_prefill():
         fallback.assert_called_once_with(sentinel.rows, 0, None)
 
 
-def test_tree_recoverssm_commit_selects_interleaved_decode_rows():
-    # Two chunked prefills precede the first and second decode, respectively.
-    starts = torch.tensor([0, 5, 8, 12, 15], dtype=torch.int32)
-    split = gdn_tree._get_shared_spec_setup(starts, torch.tensor([-1, 2, -1, 2]), 4)
-    rows = torch.from_numpy(split["spec_indices_np"])
-    pages = torch.arange(12, dtype=torch.int32).view(4, 3).index_select(0, rows)
-    spec = SimpleNamespace(
-        tree_recoverssm=True,
-        tree_recover_workspace=SimpleNamespace(replays={"gdn": torch.empty(2, 1, 3, 5)}),
-        tree_state_pages=pages,
-        tree_root_state_indices=pages[:, 0].contiguous(),
-        tree_row_mask=torch.ones(2, dtype=torch.bool),
-    )
-    state = object.__new__(AscendTreeMambaHybridModelState)
-    state.attn_metadata = {"gdn": SimpleNamespace(spec_decode_metadata=spec, spec_sequence_indices=rows)}
-    layers = {"gdn": SimpleNamespace(kv_cache=(None, torch.empty(12, 1, 2, 2)))}
-    state.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=layers))
-    state._tree_commit_addresses = TreeCommitAddressCache()
-    acceptance = SimpleNamespace(
-        path_node_ids=torch.tensor([[-1, -1], [2, -1], [-1, -1], [1, 2]]),
-        num_sampled=torch.tensor([0, 2, 0, 3], dtype=torch.int32),
-    )
-    with patch("vllm_ascend.worker.v2.model_states.tree_mamba_hybrid.tree_recoverssm_commit") as commit:
-        state.commit_tree_recoverssm(acceptance)
-
-    args = commit.call_args.kwargs
-    assert args["accepted_records"].tolist() == [2, 3]
-    assert args["path_node_ids"].tolist() == [[2, -1], [1, 2]]
-    # The subsequent fused cursor update still needs the full batch.
-    assert acceptance.num_sampled.tolist() == [0, 2, 0, 3]
-    assert acceptance.path_node_ids.shape == (4, 2)
-
-
-def test_tree_commit_addresses_refresh_on_layer_or_storage_change():
-    cache = TreeCommitAddressCache()
-    base = torch.empty(8, 4)
-    checkpoints = [base[:4], base[4:]]
-    replays, pages, roots, masks = [[torch.empty(2, 4) for _ in range(2)] for _ in range(4)]
-    names = ["a", "b"]
-    groups = [0, 1]
-
-    def tables():
-        return cache.get(names, checkpoints, replays, groups, list(zip(pages, roots, masks)))
-
-    initial = tables()
-    pages[0] = pages[0][:1]
-    assert tables() is initial
-    assert initial["state_base_addrs"].tolist() == [t.data_ptr() for t in checkpoints]
-    roots[1] = torch.empty_like(roots[1])
-    rebound = tables()
-    assert rebound is not initial
-    assert rebound["root_index_base_addrs"].tolist() == [t.data_ptr() for t in roots]
-    checkpoints[0] = base[::2]
-    strided = tables()
-    assert strided is not rebound
-    assert strided["state_block_strides"].tolist() == [8, 4]
-    groups[1] = 0
-    shared = tables()
-    assert shared["state_page_base_addrs"].tolist() == [pages[0].data_ptr()] * 2
-    names.reverse()
-    assert tables() is not shared
-
-
 def test_full_tree_metadata_refresh_uses_current_mamba_cache_config(monkeypatch):
     builder = AscendGdnTreeHostMetadataBuilder.__new__(AscendGdnTreeHostMetadataBuilder)
     builder.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(enable_prefix_caching=False))
-    builder.tree_recoverssm = False
     builder.kv_cache_spec = MambaSpec(block_size=16, shapes=((4,),), dtypes=(torch.float32,))
     builder.num_speculative_blocks = 2
     builder.spec_tree_slots = 3

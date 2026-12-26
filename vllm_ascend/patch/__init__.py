@@ -52,9 +52,8 @@
 #        all Kimi K3.1 architecture aliases. Ascend also implements it for GLM-Next and Qwen GDN.
 #   How: Select the request-indexed KDA path from its text-config contract,
 #        validate its execution constraints and derive use_kda_recoverssm from
-#        use_replayssm. For Qwen MegaTree, retain the resolved tree mode
-#        before disabling the upstream linear cache path.
-#        Other models and disabled configurations retain the upstream validator.
+#        use_replayssm. Other models and disabled configurations retain the
+#        upstream validator.
 #   Related PR: No upstream platform-specific ReplaySSM selector exists yet.
 #   Future plan: Remove when upstream supports the Ascend KDA configuration contract.
 # --------------------------------

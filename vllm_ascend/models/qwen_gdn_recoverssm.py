@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.qwen4_exp.recoverssm_config import is_qwen4_exp_gdn_model
 
@@ -60,12 +59,7 @@ def is_gdn_model(config: "VllmConfig") -> bool:
 def _uses_gdn_recoverssm(vllm_config: "VllmConfig") -> bool:
     spec = vllm_config.speculative_config
     num_spec = spec.num_speculative_tokens if spec is not None else 0
-    return (
-        vllm_config.cache_config.use_replayssm
-        and is_gdn_model(vllm_config)
-        and (num_spec or 0) > 0
-        and get_tree_spec_config(vllm_config) is None
-    )
+    return vllm_config.cache_config.use_replayssm and is_gdn_model(vllm_config) and (num_spec or 0) > 0
 
 
 def validate_qwen_gdn_recoverssm(config: "VllmConfig") -> None:

@@ -534,11 +534,9 @@ def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(
         d1.assert_not_called()
 
 
-@pytest.mark.parametrize("use_replayssm", [False, True])
-def test_dflash2_tree_speculator_routing(use_replayssm):
+def test_dflash2_tree_speculator_routing():
     config = SimpleNamespace(
         additional_config={"tree_spec_config": {"budget": 32}},
-        cache_config=SimpleNamespace(use_replayssm=use_replayssm),
         speculative_config=SimpleNamespace(
             enforce_eager=False,
             speculator_config=SimpleNamespace(

@@ -3,7 +3,6 @@
 """GDN configuration and model/layer descriptor contract tests."""
 
 import runpy
-from multiprocessing import Pipe
 from pathlib import Path
 from types import SimpleNamespace as NS
 from typing import Any, cast
@@ -11,9 +10,6 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from vllm.config import CacheConfig
-
-from vllm_ascend.attention.tree_attention.common_tree import gdn_tree_recoverssm_enabled
 
 helpers = runpy.run_path(str(Path(__file__).parents[3] / "vllm_ascend/models/qwen_gdn_recoverssm.py"))
 
@@ -132,36 +128,6 @@ def test_speculative_methods_share_recoverssm_validation():
         config = make_config()
         config.speculative_config.method = method
         helpers["validate_qwen_gdn_recoverssm"](config)
-
-
-@pytest.mark.parametrize("use_tree", [False, True])
-@pytest.mark.parametrize("use_replayssm", [False, True])
-def test_gdn_recoverssm_switch_selects_chain_or_tree(monkeypatch, use_tree, use_replayssm):
-    from vllm_ascend.patch.platform import patch_replayssm_config
-
-    config = make_config()
-    config.additional_config = {"tree_spec_config": {"budget": 32}} if use_tree else {}
-    cache_config = CacheConfig(use_replayssm=use_replayssm, enable_prefix_caching=False)
-    config.cache_config = cache_config
-    monkeypatch.setattr(patch_replayssm_config, "validate_qwen_gdn_recoverssm", lambda cfg: None)
-    chain_recover = use_replayssm and not use_tree
-    tree_recover = use_replayssm and use_tree
-
-    assert helpers["_uses_gdn_recoverssm"](config) is chain_recover
-    assert gdn_tree_recoverssm_enabled(config) is tree_recover
-    for _ in range(2):
-        assert patch_replayssm_config.validate_mamba_cached_kernel(config) is config
-        assert config.cache_config.use_replayssm is chain_recover
-        assert config.cache_config.use_kda_recoverssm is chain_recover
-        assert helpers["_uses_gdn_recoverssm"](config) is chain_recover
-        assert gdn_tree_recoverssm_enabled(config) is tree_recover
-        # The worker must receive the resolved private flag with the cache config.
-        receiver, sender = Pipe(duplex=False)
-        with receiver, sender:
-            sender.send(config.cache_config)
-            config.cache_config = receiver.recv()
-    assert gdn_tree_recoverssm_enabled(config) is tree_recover
-    assert cache_config.use_replayssm is use_replayssm
 
 
 @pytest.mark.parametrize("connector", ["MooncakeConnectorV2", "MooncakePullConnector"])
@@ -399,6 +365,8 @@ def test_qwen4exp_descriptors_and_selector_boundaries(architecture, model_type, 
 
 
 def test_internal_qwen4_mtp_config_has_private_non_recovery_cache(monkeypatch):
+    from vllm.config import CacheConfig
+
     from vllm_ascend.models.qwen4_exp import mtp as qwen4_mtp
 
     cache = CacheConfig(use_replayssm=True)

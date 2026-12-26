@@ -57,12 +57,6 @@ if TYPE_CHECKING:
 GDN_TREE_DIRECT_VERIFY_MAX_SLOTS = 16
 _TREE_KERNEL_BLOCK_SIZE = 128
 
-# State blocks per request on the RecoverSSM path: verify reads the root
-# page and commit writes the accepted-path page, so a small ring suffices
-# (the third keeps the conv page out of the rotation); the baseline keeps
-# one block per node.
-RECOVERSSM_STATE_RING_BLOCKS = 3
-
 
 def tree_state_slot_count(vllm_config) -> int | None:
     """Number of GDN state slots needed per request.
@@ -535,35 +529,6 @@ def allocate_tree_verify_plan_buffers(slots: int, rows: int, device: torch.devic
     )
 
 
-@dataclass
-class TreeRecoverBuffers:
-    """Graph-stable RecoverSSM tree tables owned by one cache group's builder.
-
-    Allocated once at the builder's maximum row capacity; FULL graph replays
-    read these buffers by address, so the tensors are never reallocated.
-    """
-
-    state_pages: torch.Tensor
-    parent_slots: torch.Tensor
-    visit_order: torch.Tensor
-    visit_scratch: torch.Tensor
-    branch_index: torch.Tensor
-    root_state_indices: torch.Tensor
-    row_mask: torch.Tensor
-
-
-@dataclass(frozen=True)
-class TreeRecoverTables:
-    """One step's ``[rows, ...]`` views of the graph-stable tree tables."""
-
-    state_pages: torch.Tensor
-    parent_slots: torch.Tensor
-    visit_order: torch.Tensor
-    branch_index: torch.Tensor
-    root_state_indices: torch.Tensor
-    row_mask: torch.Tensor
-
-
 def compute_tree_verify_plan(
     row_widths: torch.Tensor,
     state_indices: torch.Tensor,
@@ -615,7 +580,6 @@ class GDNTreeStep:
     """Intermediate results shared only by GDN cache groups of one batch."""
 
     spec_setups: dict[int, dict] = field(default_factory=dict)
-    visit_orders: dict[tuple[torch.device, int, int], tuple[torch.Tensor, torch.Tensor]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -633,9 +597,6 @@ class SharedGDNTreeMetadata:
     conv_prefix_src: torch.Tensor
     request_id: str | tuple[str, ...] | None = None
     page_batch: "GDNTreePageBatch | None" = field(default=None, repr=False, compare=False)
-    # Which rows carry a live draft tree (``num_nodes > 0``); linear rows keep
-    # the chain convention and must not feed the RecoverSSM commit kernels.
-    row_mask: torch.Tensor | None = field(default=None, repr=False, compare=False)
     step: GDNTreeStep = field(default_factory=GDNTreeStep, repr=False, compare=False)
     _written_graph_inputs: set[int] = field(default_factory=set, init=False, repr=False, compare=False)
 
@@ -653,7 +614,6 @@ class SharedGDNTreeMetadata:
         request_id: str | tuple[str, ...] | None = None,
         use_fused_topology: bool = False,
         page_batch: "GDNTreePageBatch | None" = None,
-        with_row_mask: bool = False,
     ) -> "SharedGDNTreeMetadata":
         if parents.ndim != 2 or not parents.shape[0] or not parents.shape[1]:
             raise ValueError("Shared GDN tree metadata requires rootless parents [rows, budget].")
@@ -693,7 +653,6 @@ class SharedGDNTreeMetadata:
                 conv_prefix_source_rows,
                 request_id=request_id,
                 page_batch=page_batch,
-                row_mask=num_nodes > 0 if with_row_mask else None,
             )
         chain_parents = torch.arange(slots - 1, device=device, dtype=torch.long)
         parent_columns = torch.where(num_nodes[:, None] > 0, parents.to(torch.long), chain_parents[None, :])
@@ -704,7 +663,6 @@ class SharedGDNTreeMetadata:
             page_batch=page_batch,
             conv_width=conv_width,
             request_id=request_id,
-            row_mask=num_nodes > 0 if with_row_mask else None,
             init_state_columns=init_state_columns,
             conv_window_rows=compute_tree_conv_rows(
                 parents,
@@ -762,14 +720,11 @@ class SharedGDNTreeMetadata:
 
 
 def maybe_widen_mamba_spec(spec, configs, layer_name, vllm_config):
-    from vllm_ascend.attention.tree_attention.common_tree import gdn_tree_recoverssm_enabled
-
     tree_slots = tree_state_slot_count(vllm_config)
     if tree_slots is None:
         return spec
-    # The root uses the running-state page. Reserve the remaining
-    # pages for the RecoverSSM ring or for all non-root nodes.
-    tree_blocks = (RECOVERSSM_STATE_RING_BLOCKS if gdn_tree_recoverssm_enabled(vllm_config) else tree_slots) - 1
+    # The root uses the running-state page. Reserve one page per draft node.
+    tree_blocks = tree_slots - 1
     if vllm_version_is("0.34.0"):
         from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
 

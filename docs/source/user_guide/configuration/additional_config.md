@@ -595,7 +595,8 @@ at startup because each node must attend only to the prefix and its ancestors.
 
 Disable prefix caching with `--no-enable-prefix-caching` on the CLI or
 `enable_prefix_caching=False` in `LLM`. MegaTree cannot restore a branched
-convolution history from an aligned prefix cache.
+convolution history from an aligned prefix cache. MegaTree does not support
+`--use-replayssm`.
 
 Set `method` to `"dflash"` and `num_speculative_tokens` to 15 in the
 speculative configuration. The following example sets the per-request
@@ -623,8 +624,3 @@ For a positive temperature, set `top_k` to 0 or -1, `top_p` to 1 and `min_p`
 to 0. The verifier follows the branch matching each target token. Output
 logprobs, logit processors, structured outputs and sampling penalties are
 unsupported.
-
-Tree RecoverSSM requires synchronous scheduling and deterministic state
-rounding. On the CLI, use `--use-replayssm --no-async-scheduling`. Offline,
-pass `use_replayssm=True, async_scheduling=False` to `LLM`. Omit
-`tree_spec_config` to use chain RecoverSSM with the same switch.

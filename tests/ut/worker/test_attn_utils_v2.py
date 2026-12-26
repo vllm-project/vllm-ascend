@@ -104,8 +104,7 @@ if not vllm_version_is("0.35.0"):
 
 @pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Requires the convolution component metadata API.")
 @pytest.mark.parametrize("dim_first", [False, True])
-@pytest.mark.parametrize("recover", [False, True])
-def test_megatree_native_mamba_cache_fits_the_widened_state(monkeypatch, dim_first, recover):
+def test_megatree_native_mamba_cache_fits_the_widened_state(monkeypatch, dim_first):
     draft_depth = 15
     budget = 32
     conv_shape = (128, draft_depth + 3) if dim_first else (draft_depth + 3, 128)
@@ -120,7 +119,7 @@ def test_megatree_native_mamba_cache_fits_the_widened_state(monkeypatch, dim_fir
     layer = SimpleNamespace(is_draft_layer=False, get_kv_cache_config=lambda _: layer_config)
     config = SimpleNamespace(
         additional_config={"tree_spec_config": {"budget": budget}},
-        cache_config=SimpleNamespace(block_size=128, enable_prefix_caching=False, use_replayssm=recover),
+        cache_config=SimpleNamespace(block_size=128, enable_prefix_caching=False),
         speculative_config=SimpleNamespace(num_speculative_tokens=draft_depth),
         attention_config=SimpleNamespace(hisparse_config=None),
     )
@@ -132,7 +131,7 @@ def test_megatree_native_mamba_cache_fits_the_widened_state(monkeypatch, dim_fir
     backing = torch.zeros(2 * updated.spec.page_size_bytes, dtype=torch.int8)
     conv, temporal = attn_utils._reshape_mamba_kv_cache(backing, updated.spec)
 
-    assert updated.manager_config.params.num_speculative_blocks == (2 if recover else budget)
+    assert updated.manager_config.params.num_speculative_blocks == budget
     expected_columns = budget + 1 + 3
     expected_shape = (2, 128, expected_columns) if dim_first else (2, expected_columns, 128)
     assert conv.shape == expected_shape

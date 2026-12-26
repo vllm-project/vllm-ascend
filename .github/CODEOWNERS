@@ -347,7 +347,6 @@
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_build_dflash2_tree.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_build_gdn_tree_state_and_conv_indices.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_build_tree_from_sorted_child_scores.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
-/tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_build_tree_visit_order.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_fill_tree_attention_mask_triton.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_fused_tree_commit.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_npu_recurrent_gated_delta_rule_tree_triton.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
@@ -356,11 +355,8 @@
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_prepare_tree_spec_pos_seq_lens.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_refresh_gdn_tree_state_page_indices.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_tree_causal_conv1d_triton.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
-/tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_tree_recoverssm_commit.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
-/tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_tree_recoverssm_verify.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_update_tree_acceptance_history.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_verify_tree_greedy.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
-/tests/e2e/nightly/single_node/ops/singlecard_ops/triton/tree_recoverssm_test_utils.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/tree_test_utils.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_kda_recoverssm_npu.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_prepare_commit_plan_npu.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh

@@ -60,7 +60,7 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
     metadata = _make_mixed_metadata()
     use_recovery = batch_kind == "spec_recover"
     is_tree = batch_kind == "tree"
-    if use_recovery or is_tree:
+    if use_recovery:
         layer.use_gdn_recoverssm = True
         layer.num_spec = 1
         layer.kv_cache = (*layer.kv_cache, torch.empty(1))

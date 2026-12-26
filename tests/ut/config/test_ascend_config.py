@@ -1809,6 +1809,7 @@ class TestUpstreamConfigCompatibility(TestBase):
         )
         config = SimpleNamespace(
             speculative_config=spec,
+            cache_config=SimpleNamespace(use_replayssm=False),
             model_config=SimpleNamespace(architectures=["Qwen3_5ForConditionalGeneration"], dtype=torch.bfloat16),
             parallel_config=SimpleNamespace(
                 pipeline_parallel_size=1,
@@ -1818,6 +1819,11 @@ class TestUpstreamConfigCompatibility(TestBase):
         )
         tree = TreeSpecConfig(budget=32)
         tree.validate_runtime(config)
+        with (
+            patch.object(config.cache_config, "use_replayssm", True),
+            self.assertRaisesRegex(ValueError, "MegaTree does not support --use-replayssm"),
+        ):
+            tree.validate_runtime(config)
 
         for method, architecture in (("eagle", "DFlash2DraftModel"), ("dflash", "DFlashDraftModel")):
             with self.subTest(method=method, architecture=architecture):

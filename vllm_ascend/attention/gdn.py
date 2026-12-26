@@ -810,7 +810,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         # owns its Q/K preparation and recurrent state transitions.
         spec = attn_metadata.spec_decode_metadata if has_spec_decode else None
         tree = spec if isinstance(spec, GdnTreeSpecDecodeMetadata) else None
-        use_recoverssm = has_spec_decode and tree is None and getattr(self, "use_gdn_recoverssm", False)
+        use_recoverssm = has_spec_decode and getattr(self, "use_gdn_recoverssm", False)
         use_tilelang = use_recoverssm and uses_tilelang_gdn_recovery(getattr(self, "vllm_config", None))
         use_upstream_recurrent = has_spec_decode and attn_metadata.spec_decode_metadata.use_upstream_recurrent
         recurrent_dt_bias = getattr(self, "_recurrent_dt_bias_fp32", self.dt_bias)

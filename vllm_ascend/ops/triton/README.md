@@ -80,7 +80,7 @@ configuration rather than the runner input or sampling interface.
 
 MegaTree uses the [GDN tree recurrence](docs/npu_recurrent_gated_delta_rule_tree_triton.md)
 in [gdn_tree_triton.py](../gdn_tree_triton.py) for direct and indexed verification.
-The tree convolution and RecoverSSM operators are listed below.
+The tree convolution operators are listed below.
 
 HY4 DFly's C8 layout preparation and CANN dispatch live in
 [`models/hy_v4_flash/dfly_attention.py`](../../models/hy_v4_flash/dfly_attention.py).
@@ -209,7 +209,6 @@ calls shared normalization, activation and attention-gate operators directly.
 | [sparse_index_remap.py](sparse_index_remap.py) | Model/attention primitive or shared utility |
 | [spec_decode/dflash2_grouped_conv.py](spec_decode/dflash2_grouped_conv.py) | [Causal grouped convolution for Qwen DFlash2](docs/dflash2_grouped_conv.md) |
 | [spec_decode/dspark_swa_indices.py](spec_decode/dspark_swa_indices.py) | Model attention indices |
-| [spec_decode/tree/recover_ssm.py](spec_decode/tree/recover_ssm.py) | [Visit order](docs/build_tree_visit_order.md), [RecoverSSM verification](docs/tree_recoverssm_verify.md), [RecoverSSM commit](docs/tree_recoverssm_commit.md) |
 | [spec_decode/tree/tree_conv.py](spec_decode/tree/tree_conv.py) | [State and convolution indices](docs/build_gdn_tree_state_and_conv_indices.md), [Page refresh](docs/refresh_gdn_tree_state_page_indices.md), [Tree convolution](docs/tree_causal_conv1d_triton.md) |
 | [step5/fused_add_rms_norm.py](step5/fused_add_rms_norm.py) | Fused optional FP32 residual add, RMSNorm, and BF16 output cast. [Operator documentation](docs/fused_add_rms_norm_cast.md) |
 | [step5/fused_qknorm_rope.py](step5/fused_qknorm_rope.py) | Step5 fused QK RMSNorm + NeoX RoPE with V passthrough. [Operator documentation](docs/step5_fused_qknorm_rope.md) |
