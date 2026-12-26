@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -67,8 +68,12 @@ def coerce_bool_inplace(container: dict[str, Any], key: str, field: str) -> None
 
 
 def coerce_int(value: Any, field: str, *, min_value: int | None = None) -> int:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
-        raise ValueError(f"{field} must be a number, got {value!r}")
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or (isinstance(value, float) and not math.isfinite(value))
+    ):
+        raise ValueError(f"{field} must be a finite number, got {value!r}")
     if isinstance(value, float) and not value.is_integer():
         raise ValueError(f"{field} must be an integer, got {value!r}")
     iv = int(value)
@@ -84,8 +89,8 @@ def coerce_float(
     min_value: float | None = None,
     max_value: float | None = None,
 ) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
-        raise ValueError(f"{field} must be a number, got {value!r}")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{field} must be a finite number, got {value!r}")
     fv = float(value)
     if min_value is not None and fv < min_value:
         raise ValueError(f"{field} must be >= {min_value}, got {fv}")
