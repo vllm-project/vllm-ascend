@@ -58,6 +58,82 @@ class EnvcheckTests(unittest.TestCase):
         self.assertTrue({"DEP-YUANRONG-001", "YUANRONG-MEM-001", "A5-UB-001", "A5-PING-001"} <= a5)
         self.assertTrue(a5.isdisjoint({"A5-SECVERIFY-001", "A5-HUGEPAGE-001", "SSD-001"}))
 
+    def test_a2_memcache_catalog_routes_and_ssd_feature(self):
+        def ids(mode="single-node", ssd=False):
+            return {
+                rule["id"]
+                for rule in self.rules.values()
+                if checker.applies(rule, "A2", "memcache", "roce", mode) and checker.feature_applies(rule, ssd)
+            }
+
+        expected = {
+            "CANN-001",
+            "DEP-MEMCACHE-001",
+            "DEP-MEMCACHE-002",
+            "DOCKER-001",
+            "HDK-001",
+            "MEM-001",
+            "ROCE-001",
+            "ROCE-002",
+        }
+        self.assertEqual(ids(), expected)
+        self.assertEqual(ids(ssd=True), expected | {"SSD-001"})
+        self.assertEqual(ids(mode="multi-node"), expected)
+        self.assertEqual(ids(mode="multi-node", ssd=True), expected | {"SSD-001"})
+        self.assertTrue(expected.isdisjoint({"HCCS-001", "HCCS-002", "LINGQU-001", "KERNEL-001"}))
+        self.assertTrue(
+            expected.isdisjoint({rule_id for rule_id in self.rules if rule_id.startswith(("A5-", "YUANRONG-"))})
+        )
+
+    def test_a2_memcache_hdk_requirement(self):
+        for version, status in (("25.4.9", "BLOCK"), ("25.5", "PASS"), (None, "BLOCK")):
+            with self.subTest(version=version):
+                probe = {"hardware": "A2", "backend": "memcache", "version": version}
+                result = checker.evaluate_hdk_requirement(self.rules["HDK-001"], {"hdk": probe})
+                self.assertEqual(result["status"], status)
+                self.assertEqual(result["evidence"]["minimum_version"], "25.5.0")
+
+    def test_a2_memcache_static_hugepage_evaluation(self):
+        cases = [
+            (
+                "pass",
+                {"HugePages_Total": "16", "HugePages_Free": "12", "HugePages_Rsvd": "2", "Hugepagesize": "2048 kB"},
+                "PASS",
+                "capacity",
+                False,
+            ),
+            (
+                "shortage",
+                {"HugePages_Total": "16", "HugePages_Free": "4", "HugePages_Rsvd": "2", "Hugepagesize": "2048 kB"},
+                "BLOCK",
+                "capacity",
+                True,
+            ),
+            (
+                "wrong-page-size",
+                {"HugePages_Total": "16", "HugePages_Free": "12", "HugePages_Rsvd": "2", "Hugepagesize": "1048576 kB"},
+                "BLOCK",
+                "capability",
+                False,
+            ),
+        ]
+        for name, meminfo, expected_status, failure_kind, has_shortage in cases:
+            with self.subTest(case=name), patch.object(checker, "read_proc_meminfo", return_value=meminfo):
+                probe = checker.probe_a2_static_hugepages(16)
+                result = checker.evaluate_memory_scan(self.rules["MEM-001"], {"memory_scan": probe})
+            self.assertEqual(result["status"], expected_status)
+            self.assertEqual(probe["failure_kind"], None if expected_status == "PASS" else failure_kind)
+            self.assertIn("Method=2MB static huge pages", result["detail"])
+            if has_shortage:
+                self.assertIn("shortage 12MB", result["remediation"]["description"])
+                self.assertIn("HugePages", result["remediation"]["description"])
+            elif expected_status == "PASS":
+                self.assertEqual(
+                    result["remediation"]["description"], self.rules["MEM-001"]["remediation"]["description"]
+                )
+            else:
+                self.assertIn("Hugepagesize=2048kB", result["remediation"]["description"])
+
     def test_versions_at_minimum_and_without_evidence(self):
         for rule_id, probe_name, field, below, minimum in (
             ("CANN-001", "hdk", "cann_version", "9.0.9", "9.1.0"),
