@@ -33,6 +33,7 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
+    HardwareProfile,
     get_current_hardware_profile,
 )
 
@@ -58,6 +59,14 @@ SUPPORTED_KV_CACHE_LAYOUTS: tuple[KVCacheLayout, ...] = (
 def uses_a5_packed_cache() -> bool:
     """Select the V4.1 cache ABI from the detected hardware profile."""
     return get_current_hardware_profile().supports(HardwareCapability.DSV41_PACKED_CACHE)
+
+
+def requires_device_metadata(config: VllmConfig, hardware: HardwareProfile) -> bool:
+    """Only the packed V4.1 target uses the MRV2 metadata producer."""
+    return (
+        hardware.supports(HardwareCapability.DSV41_PACKED_CACHE)
+        and config.model_config.architecture == "DeepseekV41ForCausalLM"
+    )
 
 
 def validate_topology(parallel: ParallelConfig) -> None:

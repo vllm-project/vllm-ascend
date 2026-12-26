@@ -29,7 +29,16 @@ from vllm.v1.attention.backend import AttentionType
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.interface import ModelState
 
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import HardwareCapability, HardwareProfile, get_current_hardware_profile
+
+
+def legacy_requires_device_metadata(vllm_config: VllmConfig, hardware: HardwareProfile) -> bool:
+    """Preserve the original MRV2 defaults for states without a requires_device_metadata hook."""
+    # Load model-specific cache planners only on the compatibility path.
+    from vllm_ascend.models.deepseek_v41 import cache_config as v41
+    from vllm_ascend.models.kimi_k3 import cache_config as kimi
+
+    return v41.requires_device_metadata(vllm_config, hardware) or kimi.requires_device_metadata(vllm_config, hardware)
 
 
 def _has_encoder_only_layers(vllm_config: VllmConfig) -> bool:

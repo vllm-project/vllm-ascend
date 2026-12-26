@@ -112,26 +112,97 @@ def test_cp_defer_scope_forwards_graph_mode_and_restores_both_builders(monkeypat
         assert not builder._device_metadata_in_graph
 
 
-@pytest.mark.parametrize("in_graph", [False, True])
-@pytest.mark.parametrize("stage", list(dsa_v41.DeviceMetadataStage))
-def test_deferred_metadata_keeps_compressor_state_outside_graph(in_graph, stage):
-    builder = dsa_v41.AscendDSAV41MetadataBuilder.__new__(dsa_v41.AscendDSAV41MetadataBuilder)
+def _c2_inputs(in_graph, packed):
+    cls = dsa_v41.AscendDSAV41StateMetadataBuilder
+    builder = cls.__new__(cls)
+    builder._build_compressor_metadata = True
     builder._device_metadata_enabled = True
     builder._device_metadata_in_graph = in_graph
     builder._device_metadata_tasks = ()
-    shared: dict[str, torch.Tensor] = {}
+    builder._supports_device_ops = packed
+    builder._uses_a5_packed_cache = packed
+    if packed:
+        builder._c2_full_source_rope = (torch.ones(1), torch.ones(1))
+        builder._c2_source_cos, builder._c2_source_sin = torch.empty(1), torch.empty(1)
+
+    builder._c2_ring_replay_views = dsa_v41.DecodeReplayPrefixViews()
+    builder._c2_token_replay_views = dsa_v41.DecodeReplayPrefixViews()
+    builder._c2_ring_metadata = torch.zeros(5, dtype=torch.int32)
+    builder._c2_complete_mask = torch.zeros(1, dtype=torch.bool)
+    builder._c2_source_positions = torch.zeros(1, dtype=torch.long)
+    builder.common_v41_metadata = {}
+    common = SimpleNamespace(query_start_loc=torch.tensor([0, 1]), block_table_tensor=torch.tensor([[1]]))
+    req = SimpleNamespace(
+        cache_kind="compressor_state",
+        positions=torch.tensor([1]),
+        seq_lens=torch.tensor([2]),
+        num_reqs=1,
+        num_actual_reqs=1,
+        num_input_tokens=1,
+        num_actual_tokens=1,
+    )
+    return builder, common, req
+
+
+@pytest.mark.parametrize("in_graph,packed", [(False, False), (False, True), (True, True)])
+def test_deferred_metadata_keeps_compressor_state_outside_graph(monkeypatch, in_graph, packed):
+    def build_c2(*args, complete_mask_output, **kwargs):
+        complete_mask_output.fill_(True)
+
+    metadata_op = Mock(side_effect=build_c2)
+    monkeypatch.setattr(dsa_v41, "build_c2_ring_metadata", metadata_op)
+    first, common, first_req = _c2_inputs(in_graph, packed)
+    second, _, second_req = _c2_inputs(in_graph, packed)
+    second.common_v41_metadata = first.common_v41_metadata
+
+    first._build_compressor_cache(common, first_req)
+    second._build_compressor_cache(common, second_req)
+    # Builders sharing the same batch metadata publish C2 only once.
+    assert not second.take_device_metadata_tasks()
+    tasks = first.take_device_metadata_tasks()
+    assert first_req.c2_complete_mask.item() == in_graph
+    if in_graph:
+        assert not tasks
+        assert first_req.c2_metadata_group_id is None
+    else:
+        (task,) = tasks
+        assert task.stage == dsa_v41.DeviceMetadataStage.COMPRESSOR
+        assert task.group_id == first_req.c2_metadata_group_id == id(first._c2_complete_mask)
+        task.run()
+    assert first._c2_complete_mask.item()
+    assert metadata_op.call_count == (1 if packed else 0)
+
+
+@pytest.mark.parametrize("use_aux_stream", [False, True])
+def test_c2_live_counts_cannot_be_captured(use_aux_stream):
+    builder, common, req = _c2_inputs(True, True)
+    builder.c2_policy = dsa_v41.MetadataPolicy(in_graph=True, use_aux_stream=use_aux_stream)
+    with pytest.raises(ValueError, match="live request and token counts"):
+        builder._build_compressor_cache(common, req)
+    assert not builder.take_device_metadata_tasks()
+
+
+@pytest.mark.parametrize("stage", list(dsa_v41.DeviceMetadataStage))
+def test_inline_result_does_not_disable_other_producers(stage):
+    builder = dsa_v41.AscendDSAV41MetadataBuilder.__new__(dsa_v41.AscendDSAV41MetadataBuilder)
+    builder._device_metadata_enabled = True
+    builder._device_metadata_in_graph = True
+    builder._device_metadata_tasks = ()
+    shared: dict = {}
     calls = []
     buffer = torch.zeros(1)
     assert builder._publish_task(shared, "shared", buffer, stage, lambda: calls.append(stage)) is buffer
     assert builder._publish_task(shared, "shared", torch.ones(1), stage, lambda: pytest.fail("duplicate")) is buffer
-    tasks = builder.take_device_metadata_tasks()
-    inline = in_graph and stage == dsa_v41.DeviceMetadataStage.COMPRESSOR
-    assert len(tasks) == (0 if inline else 1)
-    assert calls == ([stage] if inline else [])
-    for task in tasks:
-        assert task.group_id == id(buffer)
-        task.run()
-    assert calls == [stage]
+    inline = dsa_v41.MetadataPolicy(in_graph=False, use_aux_stream=False)
+    builder._publish_task(shared, "inline", torch.ones(1), stage, lambda: calls.append("inline"), policy=inline)
+    builder._publish_task(shared, "inline", torch.ones(1), stage, lambda: pytest.fail("duplicate"), policy=inline)
+    with pytest.raises(ValueError, match="Conflicting policies"):
+        builder._publish_task(shared, "shared", buffer, stage, lambda: pytest.fail("conflict"), policy=inline)
+    assert calls == ["inline"]
+    (task,) = builder.take_device_metadata_tasks()
+    assert task.group_id == id(buffer)
+    task.run()
+    assert calls == ["inline", stage]
     assert builder.take_device_metadata_tasks() == ()
 
 
@@ -319,9 +390,21 @@ def test_qli_metadata_is_only_skipped_for_deepselect_decode_graph(monkeypatch, o
         builder._build_qli_metadata.assert_not_called()
 
 
-@pytest.mark.parametrize("in_graph", [False, True])
+@pytest.mark.parametrize(
+    "full_graph,in_graph,use_aux_stream,wait_at_consumer",
+    [
+        (False, True, True, True),
+        (False, True, False, False),
+        (True, False, False, False),
+        (True, False, True, False),
+        (True, True, False, False),
+        (True, True, True, True),
+    ],
+)
 @pytest.mark.parametrize("num_actual_tokens", [0, 2])
-def test_a5_qli_preserves_graph_mode_after_defer_scope(monkeypatch, in_graph, num_actual_tokens):
+def test_a5_qli_preserves_graph_mode_after_defer_scope(
+    monkeypatch, full_graph, in_graph, use_aux_stream, wait_at_consumer, num_actual_tokens
+):
     builder_cls = dsa_v41.AscendDSAV41IndexerMetadataBuilder
     builder = builder_cls.__new__(builder_cls)
     builder._device_metadata_enabled = False
@@ -330,6 +413,8 @@ def test_a5_qli_preserves_graph_mode_after_defer_scope(monkeypatch, in_graph, nu
     builder._supports_device_ops = True
     builder._uses_a5_packed_cache = True
     builder.common_v41_batch_metadata = {}
+    if not (in_graph and use_aux_stream):
+        builder.qli_policy = dsa_v41.MetadataPolicy(in_graph=in_graph, use_aux_stream=use_aux_stream)
     buffer = torch.full((8,), -1, dtype=torch.int32)
     builder._qli_metadata = buffer
     output = torch.ones_like(buffer)
@@ -355,9 +440,16 @@ def test_a5_qli_preserves_graph_mode_after_defer_scope(monkeypatch, in_graph, nu
         num_reqs=1,
         cache_seq_lens=torch.tensor([1], dtype=torch.int32),
     )
-    with builder.defer_device_metadata(in_graph=in_graph):
+    captured = full_graph and in_graph
+    with builder.defer_device_metadata(in_graph=full_graph):
         builder._build_qli_metadata(SimpleNamespace(query_start_loc=req.query_start_loc), req)
         tasks = builder.take_device_metadata_tasks()
+        assert req.wait_for_qli == wait_at_consumer
+        if not captured and not use_aux_stream:
+            assert not tasks
+            assert metadata_op.call_count == int(num_actual_tokens > 0)
+            torch.testing.assert_close(buffer, output if num_actual_tokens else torch.zeros_like(output))
+            return
         metadata_op.assert_not_called()
 
     # Match TargetDeviceMetadata: run collected tasks only after leaving the scope.
@@ -365,10 +457,12 @@ def test_a5_qli_preserves_graph_mode_after_defer_scope(monkeypatch, in_graph, nu
     assert not builder._device_metadata_enabled
     assert len(tasks) == 1
     assert tasks[0].stage == dsa_v41.DeviceMetadataStage.INDEXER
+    assert tasks[0].policy.in_graph == captured
+    assert tasks[0].policy.use_aux_stream == use_aux_stream
     assert tasks[0].group_id == id(builder._qli_metadata)
     assert req.qli_metadata is builder._qli_metadata
     tasks[0].run()
-    if in_graph or num_actual_tokens:
+    if captured or num_actual_tokens:
         metadata_op.assert_called_once()
         torch.testing.assert_close(req.qli_metadata, output)
     else:
@@ -556,8 +650,10 @@ def test_compressed_cache_writes_align_rope_and_slots_to_latent(monkeypatch, num
     assert calls == ["index", "rotary", "store"]
 
 
-def test_a5_indexer_uses_prequantized_query(monkeypatch):
-    monkeypatch.setattr(a5_indexer, "wait_for_device_metadata", lambda *args: None)
+@pytest.mark.parametrize("uses_aux", [True, False])
+def test_a5_indexer_uses_prequantized_query(monkeypatch, uses_aux):
+    wait = Mock()
+    monkeypatch.setattr(a5_indexer, "wait_for_device_metadata", wait)
     monkeypatch.setattr(
         a5_indexer,
         "quantize_mxfp4_indexer",
@@ -568,6 +664,7 @@ def test_a5_indexer_uses_prequantized_query(monkeypatch):
     scale = torch.zeros(2, 1, 4, dtype=torch.uint8)
     source_metadata = SimpleNamespace(
         qli_metadata=torch.zeros(1),
+        wait_for_qli=uses_aux,
         query_start_loc=torch.zeros(1),
         cache_seq_lens=torch.zeros(1),
         cmp_residual=None,
@@ -584,6 +681,10 @@ def test_a5_indexer_uses_prequantized_query(monkeypatch):
     )
     assert result[0] is quantized
     assert result[1].shape == (2, 1, 2, 2)
+    if uses_aux:
+        wait.assert_called_once_with(dsa_v41.DeviceMetadataStage.INDEXER, id(source_metadata.qli_metadata))
+    else:
+        wait.assert_not_called()
 
 
 @pytest.mark.parametrize(

@@ -15,6 +15,7 @@
 
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
+from weakref import ref
 
 import pytest
 import torch
@@ -25,6 +26,7 @@ from vllm_ascend.worker.device_metadata import (
     DeviceMetadataExecutor,
     DeviceMetadataStage,
     DeviceMetadataTask,
+    MetadataPolicy,
     wait_for_device_metadata,
 )
 
@@ -304,8 +306,10 @@ def test_sas_order_follows_first_consumption(executor_env, consumer_order, full_
     executor.release()
 
 
-def test_submit_failure_keeps_partial_submission_in_flight(executor_env):
+def test_submit_failure_keeps_partial_submission_in_flight(executor_env, monkeypatch):
     executor, calls, _ = executor_env
+    messages = []
+    monkeypatch.setattr(device_metadata.logger, "error", lambda fmt, *args: messages.append(fmt % args))
 
     def fail_task() -> None:
         raise RuntimeError("task failed")
@@ -322,6 +326,8 @@ def test_submit_failure_keeps_partial_submission_in_flight(executor_env):
     with pytest.raises(RuntimeError, match="task failed"):
         executor.submit(tasks)
 
+    assert "fail_task" in messages[0]
+    assert "stage=INDEXER, group=2, stream=auxiliary" in messages[0]
     assert executor.submission_in_flight
     with pytest.raises(RuntimeError, match="has not been released"):
         executor.submit(tasks)
@@ -386,9 +392,19 @@ def execution(state):
 
 class Executor:
     submission_in_flight = False
+    stream = None
 
     def __init__(self, **kwargs):
         self.calls = []
+
+    def ensure_stream(self):
+        if self.stream is None:
+            self.stream = object()
+        return self.stream
+
+    def prepare_capture(self, tasks):
+        if any(task.policy.use_aux_stream for task in tasks):
+            self.ensure_stream()
 
     def submit(self, tasks):
         self.calls.append("submit")
@@ -404,7 +420,7 @@ class Executor:
 
 class Builder:
     enabled = False
-    tasks = ()
+    tasks: tuple[DeviceMetadataTask, ...] = ()
 
     @contextmanager
     def defer_device_metadata(self, *, in_graph=False):
@@ -455,12 +471,253 @@ def test_graph_producers_only_run_inside_forward_not_runtime_prepare(state):
     assert state.executor.calls == ["submit", "wait", "release"]
 
 
+@pytest.mark.parametrize("with_aux", [False, True])
+def test_forward_current_stream_runs_once_before_auxiliary_and_never_on_replay(executor_env, with_aux):
+    _, calls, _ = executor_env
+    target = device_metadata.TargetDeviceMetadata()
+    builder = Builder()
+    group = SimpleNamespace(metadata_builders=[builder], get_metadata_builder=lambda _: builder)
+    auxiliary = DeviceMetadataTask(DeviceMetadataStage.ATTENTION, lambda: calls.append(("aux",)), 10)
+
+    def run_current():
+        assert device_metadata.get_device_metadata_submission() is not None
+        calls.append(("current",))
+
+    current = DeviceMetadataTask(
+        DeviceMetadataStage.INDEXER,
+        run_current,
+        20,
+        MetadataPolicy(in_graph=True, use_aux_stream=False),
+    )
+    for replay in (False, True):
+        calls.clear()
+        with target.build([[group]], full_graph=True):
+            builder.tasks = (auxiliary, current) if with_aux else (current,)
+        assert calls == []
+        if replay:
+            target.finish_replay()
+            assert calls == []
+        else:
+            target.begin_forward()
+            target.begin_forward()
+            assert device_metadata.get_device_metadata_submission() is None
+            target.finish()
+            assert calls[0] == ("current",)
+            assert calls.count(("current",)) == 1
+            assert calls.count(("aux",)) == int(with_aux)
+            assert not target.executor.submission_in_flight
+
+
+@pytest.mark.parametrize("invalid", [dict(in_graph=1, use_aux_stream=True), dict(in_graph=False, use_aux_stream="no")])
+def test_metadata_policy_requires_boolean_choices(invalid):
+    with pytest.raises(TypeError, match="must be bool"):
+        MetadataPolicy(**invalid)
+
+
+@pytest.mark.parametrize("full_graph", [False, True])
+@pytest.mark.parametrize("in_graph", [False, True])
+@pytest.mark.parametrize("use_aux_stream", [False, True])
+def test_task_capture_and_stream_are_independent(executor_env, full_graph, in_graph, use_aux_stream):
+    _, events, allocations = executor_env
+    allocations.clear()
+    target = device_metadata.TargetDeviceMetadata()
+    assert target.producer_stream is None
+    assert not allocations
+    builder = Builder()
+    group = SimpleNamespace(metadata_builders=[builder], get_metadata_builder=lambda _: builder)
+    policy = MetadataPolicy(in_graph=in_graph, use_aux_stream=use_aux_stream)
+    with target.build([[group]], full_graph=full_graph):
+        builder.tasks = (DeviceMetadataTask(DeviceMetadataStage.ATTENTION, lambda: events.append(("run",)), 1, policy),)
+    assert events.count(("run",)) == int(not (full_graph and in_graph))
+    assert (target.producer_stream is not None) == use_aux_stream
+    assert allocations.count("stream") == int(use_aux_stream)
+    if not use_aux_stream:
+        assert not allocations
+    prepared = allocations.copy()
+    if full_graph:
+        target.begin_forward()
+    target.finish()
+    assert allocations == prepared
+    assert events.count(("run",)) == 1
+    assert sum(event[:2] == ("metadata", "record") for event in events) == int(use_aux_stream)
+    assert sum(event[:2] == ("model", "wait") for event in events) == int(use_aux_stream)
+    assert not target.executor.submission_in_flight
+
+
+def test_target_reserves_only_new_auxiliary_groups_before_capture(executor_env):
+    _, _, allocations = executor_env
+    allocations.clear()
+    target = device_metadata.TargetDeviceMetadata()
+    builder = Builder()
+    group = SimpleNamespace(metadata_builders=[builder], get_metadata_builder=lambda _: builder)
+    # A stream and input-ready event are shared. Each group adds one ready event.
+    for groups, total in [((), 0), ((1,), 3), ((), 3), ((1,), 3), ((1, 2), 4)]:
+        with target.build([[group]], full_graph=True):
+            builder.tasks = tuple(DeviceMetadataTask(DeviceMetadataStage.ATTENTION, lambda: None, g) for g in groups)
+        assert len(allocations) == total
+        assert allocations.count("stream") == int(total > 0)
+        target.begin_forward()
+        target.finish()
+        target.reset_after_recovery()
+        assert len(allocations) == total
+
+
+def test_auxiliary_outside_graph_joins_before_capture_and_each_replay(executor_env):
+    _, calls, allocations = executor_env
+    allocations.clear()
+    target = device_metadata.TargetDeviceMetadata()
+    builder = Builder()
+    group = SimpleNamespace(metadata_builders=[builder], get_metadata_builder=lambda _: builder)
+    producers = []
+    callbacks = []
+
+    def build(**kwargs):
+        def captured():
+            producers.append("captured")
+
+        callbacks.append(ref(captured))
+        builder.tasks = (
+            DeviceMetadataTask(DeviceMetadataStage.ATTENTION, captured, 10),
+            DeviceMetadataTask(
+                DeviceMetadataStage.INDEXER,
+                lambda: producers.append("outside"),
+                20,
+                MetadataPolicy(in_graph=False, use_aux_stream=True),
+            ),
+        )
+        return {}
+
+    for capture in (True, False, False):
+        calls.clear()
+        producers.clear()
+        target.run_build(build, attn_groups=[[group]], full_graph_mode=True, for_cudagraph_capture=capture)
+        assert producers == ["outside"]
+        assert (callbacks[-1]() is not None) is capture
+        if capture:
+            assert not target.executor.submission_in_flight
+            target.begin_forward()
+            assert producers == ["outside", "captured"]
+            target.finish()
+        else:
+            assert target.executor.submission_in_flight
+            target.before_replay()
+            assert not target.executor.submission_in_flight
+            assert [event[:2] for event in calls].count(("model", "wait")) == 1
+            target.finish_replay()
+            assert producers == ["outside"]
+        assert callbacks[-1]() is None
+    assert allocations.count("stream") == 1
+
+
+def test_replay_refresh_keeps_external_tasks_and_legacy_providers(executor_env):
+    target = device_metadata.TargetDeviceMetadata()
+    calls = []
+
+    class RefreshBuilder(Builder):
+        @contextmanager
+        def prepare_device_metadata_replay(self):
+            calls.append("refresh")
+            yield
+
+    builder, legacy = RefreshBuilder(), Builder()
+    groups = [SimpleNamespace(metadata_builders=[b], get_metadata_builder=lambda _, b=b: b) for b in (builder, legacy)]
+
+    def build(**kwargs):
+        if builder.enabled:
+            calls.append("register")
+            builder.tasks = (DeviceMetadataTask(DeviceMetadataStage.ATTENTION, lambda: calls.append("captured"), 1),)
+        assert legacy.enabled
+        legacy.tasks = (
+            DeviceMetadataTask(
+                DeviceMetadataStage.INDEXER,
+                lambda: calls.append("external"),
+                2,
+                MetadataPolicy(in_graph=False, use_aux_stream=True),
+            ),
+        )
+        return {}
+
+    target.run_build(build, attn_groups=[groups], for_cudagraph_capture=True)
+    target.begin_forward()
+    target.finish()
+    assert calls == ["register", "external", "captured"]
+    # A legacy caller can enter capture after requesting FULL without a phase.
+    calls.clear()
+    target.run_build(build, attn_groups=[groups], full_graph_mode=True)
+    assert not target.executor.submission_in_flight
+    target.begin_forward()
+    target.finish()
+    assert calls == ["register", "external", "captured"]
+    for _ in range(2):
+        calls.clear()
+        target.run_build(build, attn_groups=[groups], full_graph_mode=True, for_cudagraph_capture=False)
+        target.before_replay()
+        target.finish_replay()
+        assert calls == ["refresh", "external"]
+        assert not target.executor.submission_in_flight
+
+
 def test_build_failure_clears_provider(state):
     builder = Builder()
     with pytest.raises(ValueError), execution(state):
         prepare(state, builder, fail=True)
     assert not builder.enabled and builder.tasks == ()
     assert state.executor.calls == []
+
+
+@pytest.mark.parametrize("phase", ["enter", "exit"])
+def test_failed_provider_scope_does_not_leak_graph_tasks(state, phase):
+    class BrokenBuilder(Builder):
+        @contextmanager
+        def defer_device_metadata(self, *, in_graph=False):
+            with super().defer_device_metadata(in_graph=in_graph):
+                if phase == "enter":
+                    self.tasks = (DeviceMetadataTask(DeviceMetadataStage.ATTENTION, lambda: None, 1),)
+                    raise LookupError(phase)
+                yield
+                raise LookupError(phase)
+
+    builder = BrokenBuilder()
+    with pytest.raises(LookupError, match=phase):
+        prepare(state, builder, full=True)
+    assert not builder.tasks
+    with state.build([], full_graph=True):
+        pass
+    state.begin_forward()
+    assert state.executor.calls == []
+
+
+@pytest.mark.parametrize("fail_cleanup", [False, True])
+def test_collection_failure_does_not_leak_tasks_into_next_batch(executor_env, fail_cleanup):
+    class BrokenBuilder(Builder):
+        failed = False
+
+        def take_device_metadata_tasks(self):
+            if not self.failed:
+                self.failed = True
+                raise LookupError("collection failed")
+            if fail_cleanup:
+                raise RuntimeError("cleanup failed")
+            return super().take_device_metadata_tasks()
+
+    state = device_metadata.TargetDeviceMetadata()
+    calls = []
+    builders = [Builder(), BrokenBuilder(), Builder()]
+    groups = [SimpleNamespace(metadata_builders=[b], get_metadata_builder=lambda _, b=b: b) for b in builders]
+    with pytest.raises(LookupError, match="collection failed"), state.build([groups], full_graph=True):
+        for i, builder in enumerate(builders):
+            builder.tasks = (DeviceMetadataTask(DeviceMetadataStage.ATTENTION, lambda i=i: calls.append(i), i),)
+    assert not builders[-1].tasks
+    if fail_cleanup:
+        state.reset_after_recovery()
+        with pytest.raises(RuntimeError, match="recreate the builders"):
+            prepare(state, Builder())
+    else:
+        with state.build([groups], full_graph=True):
+            pass
+        state.begin_forward()
+        state.finish()
+        assert calls == []
 
 
 @pytest.mark.parametrize("full", [False, True])

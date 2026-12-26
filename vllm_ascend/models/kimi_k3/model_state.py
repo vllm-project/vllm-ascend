@@ -5,6 +5,8 @@
 
 from typing import TYPE_CHECKING
 
+from vllm_ascend.device.hardware_profile import HardwareProfile
+from vllm_ascend.models.kimi_k3 import cache_config
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
 
 if TYPE_CHECKING:
@@ -13,6 +15,9 @@ if TYPE_CHECKING:
 
 class AscendKimiModelState(AscendMambaHybridModelState):
     _skip_spec_cpu_length_sync = False
+
+    def requires_device_metadata(self, hardware: HardwareProfile) -> bool:
+        return cache_config.requires_device_metadata(self.vllm_config, hardware)
 
     def initialize_spec_cpu_length_sync(self, runner: "NPUModelRunner") -> None:
         """Check length consumers after draft attention and KV-cache groups have been bound."""

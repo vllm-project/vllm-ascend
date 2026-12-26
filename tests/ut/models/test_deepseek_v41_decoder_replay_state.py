@@ -98,9 +98,9 @@ def test_only_pcp_compaction_waits_for_batch_producer(state, monkeypatch, uses_p
         calls.stream.wait_stream.assert_not_called()
 
 
-@pytest.mark.parametrize("has_tasks", [False, True])
-@pytest.mark.parametrize("task_fails", [False, True])
-def test_compact_metadata_orders_production_and_first_consumption(state, monkeypatch, has_tasks, task_fails):
+@pytest.mark.parametrize("deferred", [False, True])
+@pytest.mark.parametrize("has_tasks,task_fails", [(False, False), (True, False), (True, True)])
+def test_compact_metadata_orders_production_and_first_consumption(state, monkeypatch, has_tasks, task_fails, deferred):
     calls = Mock()
     monkeypatch.setattr(torch.npu, "current_stream", lambda: calls.main)
 
@@ -124,15 +124,20 @@ def test_compact_metadata_orders_production_and_first_consumption(state, monkeyp
         return metadata
 
     monkeypatch.setattr(state, "_build_metadata", build)
-    if has_tasks and task_fails:
+    reserve = Mock(return_value=calls.producer)
+    replay_inputs = replace(inputs(), metadata_stream_factory=reserve)
+    producer = None if deferred else calls.producer
+    if task_fails:
         with pytest.raises(RuntimeError, match="planner failed"):
-            state._submit_compact_metadata(inputs(), np.array([0, 1]), calls.producer)
+            state._submit_compact_metadata(replay_inputs, np.array([0, 1]), producer)
+        assert reserve.call_count == int(deferred)
         calls.main.wait_stream.assert_called_once_with(calls.producer)
         calls.producer.record_event.assert_not_called()
         assert state.metadata_ready is None
         return
 
-    state._submit_compact_metadata(inputs(), np.array([0, 1]), calls.producer)
+    state._submit_compact_metadata(replay_inputs, np.array([0, 1]), producer)
+    assert reserve.call_count == int(deferred and has_tasks)
     assert state.metadata is metadata
     if has_tasks:
         assert [call[0] for call in calls.mock_calls] == [

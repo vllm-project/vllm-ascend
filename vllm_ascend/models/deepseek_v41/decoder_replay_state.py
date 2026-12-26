@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, cast
@@ -108,6 +108,7 @@ class DecoderReplayInputs:
     encoder_replay_start: torch.Tensor
     pcp_context: "AscendPCPAttentionContext | None" = None
     metadata_producer_stream: torch.npu.Stream | None = None
+    metadata_stream_factory: Callable[[], torch.npu.Stream] | None = None
 
 
 @dataclass(frozen=True)
@@ -542,8 +543,8 @@ class DecoderReplayState:
             self.replay_pcp_context = self._build_replay_pcp_context(inputs, global_kept)
             self.layers.num_padded_rows = plan.num_tokens
 
-        producer = None if plan.uses_pcp_replay else inputs.metadata_producer_stream
-        if producer is None:
+        producer = inputs.metadata_producer_stream
+        if plan.uses_pcp_replay or (producer is None and inputs.metadata_stream_factory is None):
             self.metadata = self._build_metadata(plan.replay_inputs, offsets)
         else:
             self._submit_compact_metadata(plan.replay_inputs, offsets, producer)
@@ -564,7 +565,7 @@ class DecoderReplayState:
         )
         offsets = batch.query_start_loc_np[: num_reqs + 1]
         producer = inputs.metadata_producer_stream
-        if producer is None:
+        if producer is None and inputs.metadata_stream_factory is None:
             self.metadata = self._build_metadata(plan.replay_inputs, offsets, compact=False)
         else:
             self._submit_compact_metadata(plan.replay_inputs, offsets, producer, compact=False)
@@ -575,7 +576,7 @@ class DecoderReplayState:
         self,
         inputs: DecoderReplayInputs,
         offsets: np.ndarray,
-        producer: torch.npu.Stream,
+        producer: torch.npu.Stream | None,
         *,
         compact: bool = True,
     ) -> None:
@@ -596,6 +597,10 @@ class DecoderReplayState:
                     builder.take_device_metadata_tasks()
                 raise
         if tasks:
+            # A compact replay can be the first user of the target stream.
+            if producer is None:
+                assert inputs.metadata_stream_factory is not None
+                producer = inputs.metadata_stream_factory()
             main = torch.npu.current_stream()
             # Target planners are already on this stream. The wait orders
             # compact input tensors, and stream order serializes AICPU scratch.

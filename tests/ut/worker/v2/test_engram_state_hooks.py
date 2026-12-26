@@ -282,6 +282,7 @@ def test_full_replay_refreshes_engram_inside_dp_context(monkeypatch, updatable, 
     manager.update_stream = Mock()
     manager.recovery_replayed_graphs = None
     metadata = Mock()
+    metadata.before_replay.side_effect = lambda: calls.append("join")
     manager.model_runner = SimpleNamespace(
         dp_size=2,
         attn_groups=[],
@@ -315,7 +316,7 @@ def test_full_replay_refreshes_engram_inside_dp_context(monkeypatch, updatable, 
     else:
         with pytest.raises(RuntimeError, match=failure):
             manager.run_fullgraph(desc)
-    assert calls == (["lookup"] if failure == "lookup" else ["lookup", "replay"])
+    assert calls == (["lookup"] if failure == "lookup" else ["lookup", "join", "replay"])
     metadata.finish_replay.assert_called_once_with()
     assert not is_forward_context_available()
 
