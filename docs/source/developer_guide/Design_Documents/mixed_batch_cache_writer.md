@@ -10,7 +10,7 @@ subset.
 For the motivation and scope, see
 [RFC #28413](https://github.com/vllm-project/vllm-ascend/issues/28413). Related
 fused KV-write work to coordinate with: #27073, #26775, #26924, #27345 and
-#21183. The operator-side compact-token contract is tracked separately and
+# 21183. The operator-side compact-token contract is tracked separately and
 should not be bundled with this engine-side ownership split.
 
 ## Contract

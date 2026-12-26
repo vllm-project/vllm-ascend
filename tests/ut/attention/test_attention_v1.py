@@ -788,6 +788,89 @@ class TestAscendAttentionBackendImpl(TestBase):
 
         reshape_and_cache.assert_not_called()
 
+    def test_c8_mixed_batch_cache_writer_ownership_writes_backend_rows_only(self):
+        query = torch.empty(4, 2, 1)
+        output = torch.empty(4, 2, 1)
+        key = torch.arange(4, dtype=torch.float32).reshape(4, 1, 1)
+        value = key + 10
+        slot_mapping = torch.tensor([10, 11, 12, 13])
+        kv_cache = (
+            torch.empty(4, 128, 8, 64),
+            torch.empty(4, 128, 8, 64),
+        )
+        metadata = AscendMetadata(
+            num_actual_tokens=4,
+            slot_mapping=slot_mapping,
+            cache_writer_ownership=CacheWriterOwnership.from_fused_indices(4, [0, 2], device="cpu"),
+        )
+        impl = self.impl_c8_kv_share
+        impl.kv_sharing_target_layer_name = None
+
+        with (
+            patch("torch_npu.npu_scatter_pa_kv_cache", create=True) as scatter,
+            patch("vllm_ascend.attention.attention_v1.notify_kv_cache_written") as notify,
+        ):
+            impl._reshape_and_cache(query, key, value, kv_cache, metadata, output)
+
+        scatter.assert_called_once()
+        kwargs = scatter.call_args.kwargs
+        torch.testing.assert_close(kwargs["key"], key[[1, 3]])
+        torch.testing.assert_close(kwargs["value"], value[[1, 3]])
+        self.assertEqual(kwargs["slot_mapping"].tolist(), [11, 13])
+        notify.assert_called_once()
+
+    def test_c8_mixed_batch_cache_writer_ownership_skips_write_when_all_fused(self):
+        query = torch.empty(2, 2, 1)
+        output = torch.empty(2, 2, 1)
+        key = torch.arange(2, dtype=torch.float32).reshape(2, 1, 1)
+        value = key + 10
+        kv_cache = (
+            torch.empty(4, 128, 8, 64),
+            torch.empty(4, 128, 8, 64),
+        )
+        metadata = AscendMetadata(
+            num_actual_tokens=2,
+            slot_mapping=torch.tensor([4, 5]),
+            cache_writer_ownership=CacheWriterOwnership.from_fused_indices(2, [0, 1], device="cpu"),
+        )
+        impl = self.impl_c8_kv_share
+        impl.kv_sharing_target_layer_name = None
+
+        with (
+            patch("torch_npu.npu_scatter_pa_kv_cache", create=True) as scatter,
+            patch("vllm_ascend.attention.attention_v1.notify_kv_cache_written") as notify,
+        ):
+            impl._reshape_and_cache(query, key, value, kv_cache, metadata, output)
+
+        scatter.assert_not_called()
+        notify.assert_called_once()
+
+    def test_c8_mixed_batch_cache_writer_ownership_rejects_token_count_mismatch(self):
+        query = torch.empty(4, 2, 1)
+        output = torch.empty(4, 2, 1)
+        key = torch.arange(4, dtype=torch.float32).reshape(4, 1, 1)
+        value = key + 10
+        kv_cache = (
+            torch.empty(4, 128, 8, 64),
+            torch.empty(4, 128, 8, 64),
+        )
+        metadata = AscendMetadata(
+            num_actual_tokens=4,
+            slot_mapping=torch.tensor([10, 11, 12, 13]),
+            cache_writer_ownership=CacheWriterOwnership.from_fused_indices(3, [0], device="cpu"),
+        )
+        impl = self.impl_c8_kv_share
+        impl.kv_sharing_target_layer_name = None
+
+        with (
+            patch("torch_npu.npu_scatter_pa_kv_cache", create=True) as scatter,
+            patch("vllm_ascend.attention.attention_v1.notify_kv_cache_written"),
+        ):
+            with self.assertRaisesRegex(ValueError, "cache writer ownership covers 3 tokens"):
+                impl._reshape_and_cache(query, key, value, kv_cache, metadata, output)
+
+        scatter.assert_not_called()
+
     def test_hnd_do_kv_cache_update_passes_bnsd_to_device_operator(self):
         self.mock_vllm_config.cache_config.kv_cache_layout = "LBHNC"
         self.impl.key_cache = None

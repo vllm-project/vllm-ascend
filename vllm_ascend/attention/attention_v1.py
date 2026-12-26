@@ -1955,19 +1955,33 @@ class AscendC8AttentionBackendImpl(AscendAttentionBackendImpl):
             slots = attn_metadata.slot_mapping
 
             encoder_decoder = self.attn_type == AttentionType.ENCODER_DECODER
+            key_to_cache = key[: attn_metadata.num_actual_tokens] if not encoder_decoder else key
+            value_to_cache = value[: attn_metadata.num_actual_tokens] if not encoder_decoder else value
+            slots_to_cache = slots[: attn_metadata.num_actual_tokens] if not encoder_decoder else slots
+            ownership = attn_metadata.cache_writer_ownership
+            has_ownership = isinstance(ownership, CacheWriterOwnership)
+            if has_ownership:
+                if ownership.num_tokens != attn_metadata.num_actual_tokens:
+                    raise ValueError(
+                        f"cache writer ownership covers {ownership.num_tokens} tokens, "
+                        f"but the batch has {attn_metadata.num_actual_tokens} actual tokens."
+                    )
+                key_to_cache, value_to_cache, slots_to_cache = select_backend_cache_inputs(
+                    ownership, key_to_cache, value_to_cache, slots_to_cache
+                )
+            if not has_ownership or ownership.num_backend_tokens > 0:
+                # NZ write path: 5D view + npu_scatter_pa_kv_cache
+                block_size = self._get_kv_cache_block_size(self.key_cache)
+                k_cache_layer = self._nz_5d_view(self.key_cache, block_size)
+                v_cache_layer = self._nz_5d_view(self.value_cache, block_size)
 
-            # NZ write path: 5D view + npu_scatter_pa_kv_cache
-            block_size = self._get_kv_cache_block_size(self.key_cache)
-            k_cache_layer = self._nz_5d_view(self.key_cache, block_size)
-            v_cache_layer = self._nz_5d_view(self.value_cache, block_size)
-
-            torch_npu.npu_scatter_pa_kv_cache(
-                key=key[: attn_metadata.num_actual_tokens] if not encoder_decoder else key,
-                value=value[: attn_metadata.num_actual_tokens] if not encoder_decoder else value,
-                key_cache=k_cache_layer,
-                value_cache=v_cache_layer,
-                slot_mapping=slots[: attn_metadata.num_actual_tokens] if not encoder_decoder else slots,
-            )
+                torch_npu.npu_scatter_pa_kv_cache(
+                    key=key_to_cache,
+                    value=value_to_cache,
+                    key_cache=k_cache_layer,
+                    value_cache=v_cache_layer,
+                    slot_mapping=slots_to_cache,
+                )
 
             notify_kv_cache_written()
         return query, key, value, output

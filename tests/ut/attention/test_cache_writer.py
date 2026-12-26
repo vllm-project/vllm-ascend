@@ -66,6 +66,13 @@ def test_ownership_with_all_tokens_fused_leaves_backend_empty():
     assert backend_slots.shape[0] == 0
 
 
+def test_ownership_with_empty_fused_subset_keeps_all_backend_rows():
+    ownership = CacheWriterOwnership.from_fused_indices(4, [], device="cpu")
+    assert ownership.fused_token_indices.tolist() == []
+    assert ownership.backend_token_indices.tolist() == [0, 1, 2, 3]
+    assert ownership.num_backend_tokens == 4
+
+
 def test_ownership_preserves_slot_dtype():
     ownership = CacheWriterOwnership.from_fused_indices(4, [1], device="cpu")
     slots = torch.tensor([5, 6, 7, 8], dtype=torch.int32)

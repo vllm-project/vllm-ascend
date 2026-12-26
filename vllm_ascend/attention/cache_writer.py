@@ -60,14 +60,16 @@ class CacheWriterOwnership:
         num_tokens: int,
         fused_token_indices: Sequence[int],
         device: torch.device | str,
-    ) -> "CacheWriterOwnership":
+    ) -> CacheWriterOwnership:
         fused = validate_fused_token_subset(num_tokens, fused_token_indices)
-        fused_set = set(fused)
-        backend = tuple(index for index in range(num_tokens) if index not in fused_set)
+        fused_cpu = torch.tensor(fused, dtype=torch.long, device="cpu")
+        mask = torch.ones(num_tokens, dtype=torch.bool, device="cpu")
+        mask[fused_cpu] = False
+        backend_cpu = torch.arange(num_tokens, dtype=torch.long, device="cpu")[mask]
         return cls(
             num_tokens=num_tokens,
-            fused_token_indices=torch.tensor(fused, dtype=torch.long, device=device),
-            backend_token_indices=torch.tensor(backend, dtype=torch.long, device=device),
+            fused_token_indices=fused_cpu.to(device=device),
+            backend_token_indices=backend_cpu.to(device=device),
         )
 
 
