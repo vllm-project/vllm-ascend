@@ -15,7 +15,7 @@ increase latency.
 ### Usage Scenarios
 
 Use expert offload when the routed expert weights exceed the available
-memory on a single Ascend 950PR or 950DT.
+memory on a single Ascend 950PR, 950DT, or A2 device.
 
 - **Native routing (default).** Choose this lossless mode to preserve the model's choice of experts for each token.
 - **[DSpark expert pool](#optional-dspark-expert-pool) (optional).** This lossy optimization limits expert choices at some verification positions to reduce weight transfers. Use it only with DSpark and evaluate the impact on accuracy before deployment.
@@ -24,18 +24,40 @@ memory on a single Ascend 950PR or 950DT.
 
 - Keep tensor, data, pipeline, and context parallel sizes at 1. Disable
   expert parallelism and expert parallel load balancing (EPLB).
-- Expert offload currently supports only W4A8-MXFP and W8A8-MXFP routed experts.
-  Support for additional quantization schemes is planned. All offloaded layers
+- Ascend 950 supports W4A8-MXFP and W8A8-MXFP routed experts.
+  Ascend A2 supports unquantized BF16, bias-free SwiGLU routed experts with
+  fused gate/up and separate down projections. All offloaded layers
   must share the same expert layout. Supported load formats are `auto`,
   `safetensors`, and `pt`.
 - Run the target model in eager mode or use decode-only graphs with
   `mode=NONE` and `cudagraph_mode=FULL_DECODE_ONLY` in `--compilation-config`.
   Compiled, piecewise, and mixed graphs are unsupported.
 - If you reuse an existing launch command, check for [incompatible options](#incompatible-options).
-- Speculative decoding is optional. Expert offload supports checkpoint-native
+- On Ascend 950, speculative decoding is optional. Offload supports checkpoint-native
   DeepSeek V4 DSpark and GLM-5.3-Flash MTP. Both require eager drafting
   (set `"enforce_eager": true` in `--speculative-config`) and fixed verification.
   Only DSpark supports the optional expert pool.
+
+### BF16 on Ascend A2
+
+Use ModelRunner V2, BF16 weights, and native routing. Disable speculative
+decoding and leave DSpark pool fields unset. For example, with 128 routed
+experts and Top-8, cache 96 experts per layer with the existing option:
+
+```bash
+--additional-config '{"expert_offload_config":{"enabled":true,"num_device_experts":96}}'
+```
+
+Choose the slot count for the model and available memory. Allow space for
+both full-layer buffers, the KV cache, and pinned host weights. The runtime
+uses the model's expert count, Top-K, and projection shapes. It keeps the
+default LRC replacement policy and native weight transfers.
+
+Decode graph capture requires `padded_tokens * top_k <= num_device_experts`
+in every offloaded layer. With these example settings, eight single-token
+requests fit, while sixteen use eager execution. Eager decode uses the
+full-layer pool only when the distinct routed experts exceed the slot count.
+This example covers text inference with Qwen3-VL-30B-A3B-Instruct on one 910B2.
 
 ## Feature Usage
 
@@ -181,8 +203,14 @@ steps still run eagerly, check the [slot requirement](#usage-example)
 for the batch. Reduce concurrency or increase `num_device_experts` if
 memory permits.
 
-### Why does startup report an unsupported quantization method?
+### Why does startup reject the expert weights?
 
-Check the quantization scheme of the routed expert layers in the checkpoint.
-The offload path accepts W4A8-MXFP and W8A8-MXFP. Changing the slot count
-cannot make a different weight layout compatible.
+Check the routed expert weights against the device requirements.
+
+- On Ascend A2, use unquantized BF16 weights and bias-free SwiGLU experts
+  with a fused gate/up projection and a separate down projection. Disable
+  speculative decoding and leave the DSpark expert pool disabled.
+- On Ascend 950, use W4A8-MXFP or W8A8-MXFP routed experts.
+
+Changing `num_device_experts` only changes the number of resident slots.
+It cannot make a different weight layout compatible.
