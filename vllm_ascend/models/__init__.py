@@ -163,6 +163,7 @@ def register_model():
     ModelRegistry.register_model("DeepseekV32MTPModel", "vllm_ascend.models.deepseek_mtp:AscendDeepSeekMTP")
     ModelRegistry.register_model("GlmMoeDsaForCausalLM", "vllm_ascend.models.deepseek_mtp:AscendGlmMoeDsaForCausalLM")
     ModelRegistry.register_model("GlmLoopForCausalLM", "vllm_ascend.models.glm54.model:Glm54ForCausalLM")
+    ModelRegistry.register_model("GlmLoopMTPModel", "vllm_ascend.models.glm54.mtp:Glm54MTP")
     ModelRegistry.register_model(
         "GlmLoopForConditionalGeneration", "vllm_ascend.models.glm54.multimodal:Glm54ForConditionalGeneration"
     )
