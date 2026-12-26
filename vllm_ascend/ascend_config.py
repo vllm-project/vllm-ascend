@@ -721,7 +721,11 @@ def normalize_engram_config(vllm_config: VllmConfig) -> None:
 
 @config(config=ConfigDict(frozen=True))
 class ExpertOffloadConfig:
-    """Single-worker expert offload with optional lossy DSpark routing."""
+    """Single-worker expert offload with optional lossy DSpark routing.
+
+    Offload is also exact unless ``resident_substitution`` is enabled; then a decode route to a
+    non-resident expert may be served by a similarly scored resident expert.
+    """
 
     enabled: bool = False
     num_device_experts: int | None = Field(default=None, gt=0)
@@ -729,11 +733,15 @@ class ExpertOffloadConfig:
     # Protected positions include the anchor; suffix experts may be zero.
     protected_positions: int | None = None
     suffix_experts: int | None = None
+    # Off keeps offload exact. The band the switch turns on is fixed in the engine.
+    resident_substitution: bool = False
 
     @model_validator(mode="after")
     def _validate_capacity(self):
         if self.enabled and self.num_device_experts is None:
             raise ValueError("expert_offload_config.num_device_experts is required when enabled")
+        if self.resident_substitution and not self.enabled:
+            raise ValueError("expert_offload_config.resident_substitution requires expert_offload_config.enabled")
         return self
 
 

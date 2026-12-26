@@ -23,6 +23,7 @@ from vllm_ascend.distributed.expert_transfer.expert_offload_manager import (
 )
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import ExpertMapBuffer, get_manager
 from vllm_ascend.distributed.expert_transfer.lrc_policy import LRCExpertCachePolicy
+from vllm_ascend.distributed.expert_transfer.resident_substitution import SubstitutionPlan
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDSDynamicFusedMoEMethod,
     maybe_normalize_mxfp_scale_layout,
@@ -189,6 +190,7 @@ class _ExpertOffloadAudit(TypedDict):
     replays: int
     prefetches: int
     prefetch_after_replay: int
+    substituted: int
 
 
 class ExpertOffloadAuditWorker:
@@ -196,13 +198,19 @@ class ExpertOffloadAuditWorker:
     model_runner: "NPUModelRunner"
 
     def expert_offload_test_audit(self, action):
-        """Inspect a real worker, and observe dispatch without changing its decisions."""
+        """Inspect a real worker, observe dispatch, and set the band substitution classifies with."""
         runner = self.model_runner
         manager = get_manager(runner.model)
         assert manager is not None
         if action == "install":
             assert manager.bindings
-            audit: _ExpertOffloadAudit = {"steps": [], "replays": 0, "prefetches": 0, "prefetch_after_replay": 0}
+            audit: _ExpertOffloadAudit = {
+                "steps": [],
+                "replays": 0,
+                "prefetches": 0,
+                "prefetch_after_replay": 0,
+                "substituted": 0,
+            }
             runner._expert_offload_test_audit = audit
             pool = manager.full_pool
             assert len(pool.buffers) == 2
@@ -216,6 +224,14 @@ class ExpertOffloadAuditWorker:
                 return load_buffer(binding, slot, stream=stream)
 
             pool._load = observed_prefetch
+            apply_plan = SubstitutionPlan.apply
+
+            def observed_apply(plan, topk_ids):
+                substituted = apply_plan(plan, topk_ids)
+                audit["substituted"] += substituted
+                return substituted
+
+            SubstitutionPlan.apply = observed_apply
             prepare = runner._prepare_inputs_impl
 
             def observed_prepare(scheduler_output, batch_req_state, batch_desc):
@@ -236,6 +252,13 @@ class ExpertOffloadAuditWorker:
                 return replay(*args, **kwargs)
 
             runner.cudagraph_manager.run_fullgraph = observed_replay
+        if action == "widen_substitution":
+            # A toy gate on random weights rarely leaves two experts within the engine's band
+            # of each other, so a run that has to observe substitution widens it.
+            for binding in manager.bindings.values():
+                assert binding.resident_substitution is not None
+                assert binding.resident_substitution.threshold == 0.04
+                binding.resident_substitution.threshold = 0.5
         audit = runner._expert_offload_test_audit
         bindings = tuple(manager.bindings.values())
         snapshot = {
@@ -246,6 +269,7 @@ class ExpertOffloadAuditWorker:
             "pool_addresses": [
                 {name: tensor.data_ptr() for name, tensor in buffer.items()} for buffer in manager.full_pool.buffers
             ],
+            "substituted": audit["substituted"],
             "capture_sizes": sorted(
                 {desc.num_tokens for descs in runner.cudagraph_manager._capture_descs.values() for desc in descs}
             ),
@@ -412,3 +436,38 @@ def test_checkpoint_prefill_graph_decode_capacity_fallback_and_cleanup(tiny_chec
     for (actual_tokens, actual_logprobs), (expected_tokens, expected_logprobs) in zip(actual, expected):
         assert actual_tokens == expected_tokens
         torch.testing.assert_close(torch.tensor(actual_logprobs), torch.tensor(expected_logprobs), rtol=1e-3, atol=1e-3)
+
+
+def test_resident_substitution_rewrites_decode_routes(tiny_checkpoint):
+    """Substituted decode routes must keep the run healthy and the slots where they were."""
+    prompts = [[2 + (offset + index) % 200 for index in range(40)] for offset in range(3)]
+    llm = LLM(
+        model=tiny_checkpoint,
+        skip_tokenizer_init=True,
+        worker_extension_cls=f"{__name__}.ExpertOffloadAuditWorker",
+        dtype="bfloat16",
+        quantization="ascend",
+        async_scheduling=False,
+        max_model_len=128,
+        max_num_seqs=4,
+        max_num_batched_tokens=128,
+        kv_cache_memory_bytes=32 * 1024 * 1024,
+        enable_prefix_caching=False,
+        seed=17,
+        additional_config={
+            "expert_offload_config": {"enabled": True, "num_device_experts": 4, "resident_substitution": True}
+        },
+        compilation_config={"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4]},
+    )
+    try:
+        before = llm.collective_rpc("expert_offload_test_audit", args=("install",))[0]
+        llm.collective_rpc("expert_offload_test_audit", args=("widen_substitution",))
+        # The helper asserts a finite logprob for every token the substituted steps sampled.
+        _generate_batches(llm, [[prompts[0]], prompts[:2]])
+        after = llm.collective_rpc("expert_offload_test_audit", args=("snapshot",))[0]
+        assert after["replays"] > 0 and after["substituted"] > 0
+        # A route is only ever rewritten to an expert a slot already holds, so the step reads
+        # the buffers it started with rather than fetching into new ones.
+        assert after["addresses"] == before["addresses"]
+    finally:
+        _stop(llm)

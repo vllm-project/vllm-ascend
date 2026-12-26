@@ -1,0 +1,10 @@
+pr: 26162
+entries:
+  - category: feature
+    text: >-
+      Added optional resident-expert substitution to MoE expert offload on Ascend 950PR and 950DT.
+      Set `expert_offload_config.resident_substitution` to `true` to serve a low-confidence routed
+      expert that is not on the NPU with a similarly scored expert that already is, skipping its
+      host-to-device transfer during decode. Scores are compared within a fixed 4% band. Outputs
+      can then differ from exact offload; leaving the switch off keeps exact offload.
+    hardware: [A5]
