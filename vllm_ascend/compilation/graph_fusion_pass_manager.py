@@ -72,6 +72,10 @@ class GraphFusionPassManager:
             from .passes.muls_add_pass import MulsAddFusionPass
 
             self.passes.append(MulsAddFusionPass(config))
+        if self.ascend_compilation_config.fuse_swiglu and profile.supports(HardwareCapability.GRAPH_SWIGLU_FUSION):
+            from .passes.swiglu_fusion_pass import SwigluFusionPass
+
+            self.passes.append(SwigluFusionPass(config))
         # MegaMoe owns the AI CPU (KFC) comm resources while it is active; a
         # second MC2 operator in the same graph fails (507018). use_cann_megamoe
         # reflects the actual routing (EP size, model, quant) beyond the flags.
