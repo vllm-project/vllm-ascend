@@ -246,6 +246,16 @@ as follows.
   `"synthetic_acceptance_length": 3.51` to `--speculative-config` to set the
   target mean acceptance length to **3.51 tokens per decoding step**.
 
+To benchmark up to 64 concurrent requests per Decode rank on 950DT, use the
+[DP8 Prefill and DP8 Decode templates](#950dt-dp8-prefill-and-dp8-decode)
+without a KV cache pool. Apply the benchmark settings above and pass
+`--enable-prefix-caching` on both nodes. Keep Prefill at 8192 batched tokens
+and 16 sequences. On Decode, set `--max-num-seqs 64` and
+`--max-num-batched-tokens 384`. With five DSpark draft tokens, a full step
+can schedule up to 64 × (1 + 5) = 384 tokens per rank. If you specify
+`max_decode_cudagraph_capture_requests` in `--compilation-config`, change it
+from `86` to `64` to match the sequence limit.
+
 For normal serving and accuracy evaluation, use the original deployment commands.
 
 #### 5.1.2 Hardware Compatibility for Ascend 950 NPUs {: #950-36-core-patch }
