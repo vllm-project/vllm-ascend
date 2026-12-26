@@ -623,19 +623,6 @@ def test_v2_mla_single_raw_backing_selects_layout_by_resolved_backend(monkeypatc
     monkeypatch.setattr(attn_utils, "enable_fa_quant", lambda *_args, **_kwargs: False)
 
     raw_caches = attn_utils._allocate_kv_cache(kv_cache_config, shared_layers={}, device=torch.device("cpu"))
-    if vllm_version_is("0.36.0"):
-        # v0.36.0 lacks KVCacheMemory/KVCacheViews, so the single-raw backing
-        # protocol is unavailable: _allocate_kv_cache keeps the legacy K/V
-        # split allocation instead of one fused raw tensor.
-        assert not attn_utils._uses_single_raw_mla_cache(vllm_config, layer_name, spec)
-        assert isinstance(raw_caches[layer_name], tuple)
-        raw_k, raw_v = raw_caches[layer_name]
-        assert (raw_k.dtype, raw_v.dtype) == (torch.int8, torch.int8)
-        # The 512/64 latent split of a 2 * 488448-byte padded page.
-        assert (raw_k.numel(), raw_v.numel()) == (868352, 108544)
-        assert raw_k.numel() + raw_v.numel() == num_blocks * 488448
-        assert raw_k.untyped_storage() is not raw_v.untyped_storage()
-        return
     assert isinstance(raw_caches[layer_name], tuple)
     assert len(raw_caches[layer_name]) == 1
     (raw_cache,) = raw_caches[layer_name]
@@ -748,16 +735,6 @@ def test_v2_single_raw_mla_path_excludes_unsupported_modes(monkeypatch):
     monkeypatch.setattr(attn_utils, "enable_sfa", lambda *_args, **_kwargs: False)
 
     assert spec.supports_single_raw_backing
-    if vllm_version_is("0.36.0"):
-        # v0.36.0 lacks KVCacheMemory/KVCacheViews, so the single-raw protocol
-        # is disabled unconditionally and no configuration can enable it.
-        assert not attn_utils._uses_single_raw_mla_cache(vllm_config, layer_name, spec)
-        attn_module.impl.use_flashmla = True
-        assert not attn_utils._uses_single_raw_mla_cache(vllm_config, layer_name, spec)
-        attn_module.impl.use_flashmla = False
-        monkeypatch.setattr(attn_utils, "enable_sfa", lambda *_args, **_kwargs: True)
-        assert not attn_utils._uses_single_raw_mla_cache(vllm_config, layer_name, spec)
-        return
     assert attn_utils._uses_single_raw_mla_cache(vllm_config, layer_name, spec)
 
     vllm_config.kv_transfer_config = object()
@@ -850,12 +827,6 @@ def test_kimi_a3_multi_connector_allocation_checks_physical_pcp(monkeypatch, pcp
 
     # The replicated draft can write strided pages even if the runner allocates separate caches.
     assert utils.supports_strided_mla_cache(config, layer, spec)
-    if vllm_version_is("0.36.0"):
-        # v0.36.0 lacks KVCacheMemory/KVCacheViews: the single-raw protocol is
-        # disabled regardless of physical PCP, so no owner lookup happens.
-        assert not attn_utils._uses_single_raw_mla_cache(config, "layer", spec)
-        get_layers.assert_not_called()
-        return
     assert attn_utils._uses_single_raw_mla_cache(config, "layer", spec) is (pcp_size == 1)
     if pcp_size > 1:
         get_layers.assert_not_called()
@@ -870,13 +841,6 @@ def test_v2_flashmla_draft_cache_uses_selected_reader_with_sparse_target(monkeyp
     spec = AscendMLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: {layer_name: layer})
     monkeypatch.setattr(attn_utils, "enable_sfa", lambda config: config.sparse)
-    if vllm_version_is("0.36.0"):
-        # v0.36.0 lacks KVCacheMemory/KVCacheViews: the single-raw protocol is
-        # disabled, so the external reader layout is never selected.
-        assert not attn_utils._uses_single_raw_mla_cache(target_config, layer_name, spec)
-        layer.impl.use_flashmla = False
-        assert not attn_utils._uses_single_raw_mla_cache(target_config, layer_name, spec)
-        return
     assert attn_utils._uses_single_raw_mla_cache(target_config, layer_name, spec)
     layer.impl.use_flashmla = False
     assert not attn_utils._uses_single_raw_mla_cache(target_config, layer_name, spec)

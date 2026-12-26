@@ -788,10 +788,6 @@ def _uses_single_raw_mla_cache(
     kv_cache_spec: KVCacheSpec,
 ) -> bool:
     """Whether an MLA layer uses the Ascend single raw backing protocol."""
-    if vllm_version_is("0.36.0"):
-        # v0.36.0 lacks KVCacheMemory/KVCacheViews, so the unified single-raw
-        # backing protocol is not available; the legacy reshape path applies.
-        return False
     if not isinstance(kv_cache_spec, AscendMLAAttentionSpec):
         return False
     if not kv_cache_spec.supports_single_raw_backing:
