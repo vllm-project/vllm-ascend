@@ -118,6 +118,9 @@ class AscendKVCacheBindingMixin:
             vllm_config=self.vllm_config,  # type: ignore[attr-defined]
             record_copy_views=self._block_copy_views,
         )
+        on_bound = getattr(self, "_on_kv_cache_bound", None)
+        if on_bound is not None:
+            on_bound()
 
 
 class AscendModelState(AscendKVCacheBindingMixin, DefaultModelState):
