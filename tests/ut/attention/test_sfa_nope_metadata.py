@@ -68,6 +68,7 @@ def _common(block_size):
     expanded[1, split:] = -1
     return SimpleNamespace(
         pcp_context=None,
+        pcp_partitioned=False,
         pcp_cache_group_idx=None,
         num_reqs=2,
         num_actual_tokens=3,

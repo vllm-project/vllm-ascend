@@ -3,6 +3,7 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
 import torch
 from vllm.config import AttentionConfig, set_current_vllm_config
 from vllm.distributed.parallel_state import GroupCoordinator
@@ -17,6 +18,7 @@ if "torch_npu._inductor" not in sys.modules:
     sys.modules["torch_npu._inductor"] = MagicMock()
 
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
+from vllm_ascend.attention.projection_binding import rebind_mla_projections
 from vllm_ascend.attention.sfa_kv_offload import (
     AscendSFAKVOffloadImpl,
     AscendSFAKVOffloadMetadataBuilder,
@@ -29,6 +31,7 @@ from vllm_ascend.attention.sfa_v1 import (
     AscendSFAMetadataBuilder,
     PreprocessType,
     _int64_kv_slots,
+    _mask_unwritten_query_rows,
     custom_kv_rmsnorm_rope,
     turboquant_kv_rmsnorm_rope,
 )
@@ -36,6 +39,7 @@ from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim, get_tq_pac
 from vllm_ascend.device.device_op import BaseDeviceAdaptor, DeviceOperator
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.lora.utils import AscendLoRAValidation
 from vllm_ascend.quantization.methods import (
     AscendW8A8DynamicLinearMethod,
     AscendW8A8LinearMethod,
@@ -665,7 +669,7 @@ class TestAscendSFAKPathFusion(TestBase):
     @patch("vllm_ascend.attention.sfa_v1.torch_npu.npu_kv_rmsnorm_rope_cache", create=True)
     def test_exec_kv_reuses_int64_slots_across_layers(self, mock_kv_cache_op):
         impl = AscendSFAImpl.__new__(AscendSFAImpl)
-        impl.pcp_enabled = False
+        impl.is_pcp_decode_sharded = False
         impl.enable_sparse_sfa_c8 = False
         impl.enable_sparse_sfa_turboquant = False
         impl.num_kv_heads = 1
@@ -680,7 +684,7 @@ class TestAscendSFAKPathFusion(TestBase):
         sin = torch.randn(2, 64)
         kv_cache = (torch.zeros(128, 128), torch.zeros(128, 64))
         slots = torch.arange(2, dtype=torch.int32)
-        metadata = SimpleNamespace()
+        metadata = SimpleNamespace(pcp_partitioned=False)
 
         impl.exec_kv(kv_no_split, cos, sin, kv_cache, slots, metadata)
         impl.exec_kv(kv_no_split, cos, sin, kv_cache, slots, metadata)
@@ -692,8 +696,7 @@ class TestAscendSFAKPathFusion(TestBase):
         self.assertIs(first_slots, second_slots)
 
     @patch("vllm_ascend.attention.indexer.DeviceOperator.indexer_select_post_process")
-    @patch("vllm_ascend.attention.indexer.HAS_TRITON", True)
-    @patch("vllm_ascend.attention.indexer.rope_forward_triton_siso", side_effect=lambda x, *a, **k: x)
+    @patch("vllm_ascend.attention.indexer.apply_indexer_rope", side_effect=lambda x, *a, **k: x)
     def test_indexer_forward_reuses_wk_weights_proj(self, mock_rope, mock_devop):
         """forward_k + forward must run wk_weights_proj only once."""
         num_tokens, head_dim, weights_dim = 4, 128, 32
@@ -715,7 +718,7 @@ class TestAscendSFAKPathFusion(TestBase):
         indexer.wq_b = MagicMock(return_value=(torch.randn(num_tokens, n_head * head_dim), None))
         indexer.use_torch_npu_lightning_indexer = False
         indexer.k_cache = SimpleNamespace(kv_cache=torch.zeros(2, 16, 1, 128))
-        indexer.use_pcp = False
+        indexer.pcp_size = 1
         indexer._use_fused_cache_store = False
         indexer._sharded_dcp = False
         indexer._local_topk = False
@@ -725,6 +728,7 @@ class TestAscendSFAKPathFusion(TestBase):
         cos = torch.randn(num_tokens, 1, 1, 64)
         sin = torch.randn(num_tokens, 1, 1, 64)
         indexer_metadata = SimpleNamespace(
+            pcp_partitioned=False,
             num_actual_tokens=num_tokens,
             kv_gather_block_ids=None,
             cos=cos,
@@ -858,12 +862,6 @@ class TestAscendSFAMetadataBuilder(TestBase):
 
         assert builder.device == device
         assert builder.vllm_config == vllm_config
-        assert builder.use_pcp is False
-        vllm_config.parallel_config.prefill_context_parallel_size = 2
-        pcp_builder = AscendSFAMetadataBuilder(
-            kv_cache_spec=kv_cache_spec, layer_names=layer_names, vllm_config=vllm_config, device=device
-        )
-        assert pcp_builder.use_pcp is True
 
     @patch("vllm_ascend.attention.sfa_v1.get_current_vllm_config")
     @patch("vllm_ascend.attention.sfa_v1.get_cos_and_sin_mla")
@@ -898,7 +896,7 @@ class TestAscendSFAMetadataBuilder(TestBase):
             kv_cache_spec=kv_cache_spec, layer_names=layer_names, vllm_config=vllm_config, device=device
         )
 
-        common_attn_metadata = MagicMock()
+        common_attn_metadata = MagicMock(pcp_partitioned=False)
         common_attn_metadata.decode_token_per_req = 1
         common_attn_metadata.max_query_len = 10
         common_attn_metadata.num_reqs = 10
@@ -961,7 +959,7 @@ class TestAscendSFAMetadataBuilder(TestBase):
             kv_cache_spec=kv_cache_spec, layer_names=layer_names, vllm_config=vllm_config, device=device
         )
 
-        common_attn_metadata = MagicMock()
+        common_attn_metadata = MagicMock(pcp_partitioned=False)
         common_attn_metadata.decode_token_per_req = 1
         common_attn_metadata.max_query_len = 10
         common_attn_metadata.num_reqs = 10
@@ -989,6 +987,46 @@ class TestAscendSFAMetadataBuilder(TestBase):
 
         assert isinstance(attn_metadata, AscendSFAMetadata)
         assert attn_metadata.attn_state == AscendAttentionState.DecodeOnly
+
+
+@pytest.mark.parametrize("batch_invariant, expected_fused_tokens", [(False, [2]), (True, [2, 65536])])
+def test_sfa_q_projection_across_packed_token_limit(batch_invariant, expected_fused_tokens):
+    class Projection(SimpleNamespace):
+        _absorb_query = AscendSFAImpl._absorb_query
+
+    impl = Projection(
+        q_proj=lambda x: (x,),
+        local_num_heads=2,
+        qk_head_dim=4,
+        qk_nope_head_dim=2,
+        qk_rope_head_dim=2,
+        W_UK_T=torch.arange(12, dtype=torch.bfloat16).view(2, 2, 3),
+    )
+
+    fused_token_counts = []
+
+    def mock_fused_bmm(query, weight, *, perm_x1, perm_x2, perm_y):
+        # Emulate the fused op on CPU by applying its input and output permutations.
+        fused_token_counts.append(query.shape[0])
+        result = torch.bmm(query.permute(perm_x1).float(), weight.permute(perm_x2).float())
+        return result.permute(perm_y).to(query.dtype)
+
+    # Keep the same two tokens at the front and pad the batch to the non-BI torch.bmm cutoff.
+    request = torch.arange(16, dtype=torch.bfloat16).view(2, 8)
+    packed_input = torch.zeros(65536, 8, dtype=request.dtype)
+    packed_input[:2] = request
+    with (
+        patch("vllm_ascend.attention.sfa_v1.envs_vllm.VLLM_BATCH_INVARIANT", batch_invariant),
+        patch("vllm_ascend.attention.sfa_v1.torch_npu.npu_transpose_batchmatmul", mock_fused_bmm, create=True),
+    ):
+        solo, _ = AscendSFAImpl._q_proj_and_k_up_proj(impl, request)
+        packed, _ = AscendSFAImpl._q_proj_and_k_up_proj(impl, packed_input)
+        empty, _ = AscendSFAImpl._q_proj_and_k_up_proj(impl, request[:0])
+
+    assert torch.equal(packed[:2], solo)
+    assert empty.shape == (0, 2, 3)
+    # The CPU mock and fallback can give identical values, so check which calls reached the fused op.
+    assert fused_token_counts == expected_fused_tokens
 
 
 class TestAscendSFAImpl(TestBase):
@@ -1090,6 +1128,14 @@ class TestAscendSFAImpl(TestBase):
 
         self.impl = AscendSFAImpl(**self.impl_kwargs)
 
+    def test_rebind_only_wrapped_projections(self):
+        original_query = self.impl_kwargs["q_b_proj"]
+        self.assertIs(vars(self.impl)["q_proj"], original_query)
+        wrapper = torch.nn.Identity()
+        rebind_mla_projections(self.impl, {id(original_query): wrapper})
+        self.assertIs(self.impl.q_proj, wrapper)
+        self.assertIs(self.impl.o_proj, self.impl_kwargs["o_proj"])
+
     def test_custom_qsfa_dispatch_for_a3_glm_int8(self):
         config = self.impl.vllm_config
         impl_kwargs = dict(self.impl_kwargs, kv_lora_rank=512, qk_rope_head_dim=64, qk_head_dim=128)
@@ -1150,6 +1196,7 @@ class TestAscendSFAImpl(TestBase):
 
         hidden = torch.zeros(2, 4)
         metadata = SimpleNamespace(
+            pcp_partitioned=False,
             cos=None,
             sin=None,
             slot_mapping=torch.arange(2),
@@ -1491,7 +1538,7 @@ class TestAscendSFAImpl(TestBase):
         )
         mock_custom_kv_rmsnorm_rope.return_value = fake_result
 
-        result = self.impl.exec_kv(kv_no_split, cos, sin, kv_cache, slots, MagicMock())
+        result = self.impl.exec_kv(kv_no_split, cos, sin, kv_cache, slots, MagicMock(pcp_partitioned=False))
         self.assertIs(result, fake_result)
         mock_custom_kv_rmsnorm_rope.assert_called_once()
         mock_npu_kv_rmsnorm_rope_cache.assert_not_called()
@@ -1500,7 +1547,7 @@ class TestAscendSFAImpl(TestBase):
 
     def _set_quant(self, qt):
         """Make _resolve_preprocess_type see *qt* as the layer quant type."""
-        self.impl.fused_qkv_a_proj = MagicMock()
+        self.impl.fused_qkv_a_proj = torch.nn.Identity()
         # Production code derives the type from the scheme *instance*; build one
         # without running __init__ (MXFP8 __init__ needs NPU/vllm config).
         quant_method = qt.__new__(qt) if qt is not None else None
@@ -1510,12 +1557,13 @@ class TestAscendSFAImpl(TestBase):
         patcher_cfg = patch("vllm_ascend.attention.sfa_v1.get_ascend_config", return_value=self.mock_ascend_config)
         patcher_cfg.start()
         self.addCleanup(patcher_cfg.stop)
-        self.impl.q_proj = MagicMock()
+        self.impl.q_proj = torch.nn.Identity()
         self.impl.q_proj._chunk_size = 0
+        self.impl.o_proj = torch.nn.Identity()
         self.impl.kv_a_proj_with_mqa = None
         # Path resolution tests: mock weight processing so only the routing
         # decision is exercised, not tensor operations.
-        patcher = patch.object(self.impl, "_try_enable_prolog_v3", return_value=True)
+        patcher = patch.object(self.impl, "_process_weights_for_fused_prolog_v3")
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -1606,7 +1654,34 @@ class TestAscendSFAImpl(TestBase):
                     self.impl.indexer = overrides["indexer"]
                 if "skip_indexer" in overrides:
                     self.impl.skip_indexer_pre_process = True
+                projections = (self.impl.fused_qkv_a_proj, self.impl.q_proj)
+                o_proj = self.impl.o_proj
+                for projection in projections:
+                    projection._fused_preprocess_lora_unsupported = "previous fused path"
                 self.assertEqual(self.impl._resolve_preprocess_type(torch.bfloat16), expected)
+                reason = "SFA PROLOG_V3" if expected == PreprocessType.PROLOG_V3 else None
+                for projection in projections:
+                    self.assertEqual(getattr(projection, "_fused_preprocess_lora_unsupported", None), reason)
+                self.assertIs(self.impl.q_proj, projections[1])
+                self.assertIs(self.impl.o_proj, o_proj)
+                self.assertFalse(hasattr(o_proj, "_fused_preprocess_lora_unsupported"))
+
+    def test_quantized_indexer_lora_guard_clears_on_native_fallback(self):
+        self._set_quant(AscendW8A8DynamicLinearMethod)
+        wq_b = torch.nn.Identity()
+        wq_b.prefix = "attn.indexer.wq_b"
+        wq_b.weight_scale = torch.ones(1)
+        self.impl.indexer = SimpleNamespace(wq_b=wq_b)
+        self.impl.has_indexer = True
+        self.impl.enable_sparse_sfa_turboquant = False
+
+        self.assertEqual(self.impl._resolve_preprocess_type(torch.bfloat16), PreprocessType.PROLOG_V3)
+        with self.assertRaisesRegex(ValueError, r"LoRA on attn\.indexer\.wq_b.*SFA PROLOG_V3"):
+            AscendLoRAValidation.can_replace_layer(wq_b, MagicMock(), [])
+
+        self.impl.enable_sparse_sfa_turboquant = True
+        self.assertEqual(self.impl._resolve_preprocess_type(torch.bfloat16), PreprocessType.NATIVE)
+        self.assertFalse(hasattr(wq_b, "_fused_preprocess_lora_unsupported"))
 
     def test_resolve_path_static_w8a8_goes_native(self):
         self._set_quant(AscendW8A8LinearMethod)
@@ -1771,7 +1846,7 @@ class TestAscendSFATurboQuantLatentCache(TestBase):
         """exec_kv with enable_sparse_sfa_turboquant delegates to the TQ4 helper."""
         impl = AscendSFAImpl.__new__(AscendSFAImpl)
         impl.use_rope = True
-        impl.pcp_enabled = False
+        impl.is_pcp_decode_sharded = False
         impl.enable_sparse_sfa_turboquant = True
         impl.enable_sparse_sfa_c8 = False
         impl.kv_lora_rank = self.KV_LORA_RANK
@@ -1790,7 +1865,7 @@ class TestAscendSFATurboQuantLatentCache(TestBase):
             torch.randn(tokens, self.ROPE_HEAD_DIM),
             (torch.zeros(4, 8),),
             torch.arange(tokens),
-            MagicMock(),
+            MagicMock(pcp_partitioned=False),
         )
 
         self.assertIs(result, sentinel)
@@ -1866,3 +1941,23 @@ class TestAscendSFATurboQuantLatentCache(TestBase):
         impl.turboquant._initialize.assert_called_once_with(hidden_states.device)
         impl.o_proj.assert_not_called()
         self.assertTrue(torch.equal(result, torch.zeros(2, 4)))
+
+
+def test_mask_unwritten_query_rows_only_rewrites_invalid_rows():
+    # Production rows are 3-D [tokens, heads, dim]; a 2-D input broadcasts the
+    # [rows, 1, 1] mask into an extra dimension.
+    rows = torch.tensor([[[1.0, 2.0]], [[3.0, 4.0]], [[float("nan")] * 2], [[float("nan")] * 2]])
+    result = _mask_unwritten_query_rows((rows, "lse", "extra"), 4, torch.tensor([2]))
+    torch.testing.assert_close(result[0][:2], rows[:2])
+    assert torch.all(result[0][2:] == 0)
+    assert result[1] == "lse" and result[2] == "extra"
+
+
+def test_mask_unwritten_query_rows_keeps_all_valid_values():
+    rows = torch.ones(2, 2)
+    expected = rows.clone()
+    result = (rows, None, None)
+    out = _mask_unwritten_query_rows(result, 2, torch.tensor([2]))
+    assert out[0] is rows
+    assert torch.equal(out[0], expected)
+    assert out[1] is None and out[2] is None

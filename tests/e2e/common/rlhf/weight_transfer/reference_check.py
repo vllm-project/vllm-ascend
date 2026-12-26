@@ -26,6 +26,10 @@ from tests.e2e.common.rlhf.weight_transfer.weight_source import (
 )
 
 UPDATE_ROUNDS = 2
+WORKER_EXTENSION_ARGS = (
+    "--worker-extension-cls",
+    "tests.e2e.common.rlhf.weight_transfer.reference_check.WeightUpdateTestWorkerExtension",
+)
 
 
 FULL_DECODE_ONLY_CONFIG = '{"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1]}'
@@ -132,7 +136,7 @@ def reference_serve_args(
 # Reuse a startup reference only for the same model, memory, TP, logical device
 # and effective child-server environment. Transport and packing do not affect it.
 _REFERENCE_SIGNATURES: dict[
-    tuple[str, int, float, int, int, tuple[tuple[str, str], ...]], list[tuple[str, tuple[float, ...]]]
+    tuple[str, tuple[str, ...], int, float, int, int, tuple[tuple[str, str], ...]], list[tuple[str, tuple[float, ...]]]
 ] = {}
 
 
@@ -158,6 +162,7 @@ def reference_signature(
     """
     cache_key = (
         case.id,
+        case.quantized_modules,
         payload_seed,
         gpu_memory_utilization,
         tensor_parallel_size,
@@ -318,27 +323,51 @@ def weight_transfer_servers(
 
 
 def assert_weight_update_matches_reference(
-    dummy_signature, reference_signature, updated_signatures, case: WeightUpdateModelCase
+    dummy_signature, reference_signature, updated_signatures, case: WeightUpdateModelCase, *, second_reference=None
 ) -> None:
     """Compare every live update against independent startup loading.
 
-    Dummy output must differ to prove the payload is observable. The first
+    When available, dummy output must differ from the reference. The first
     update proves that transfer takes effect; repeated reload checks that
     layerwise reload and graph-captured storage preserve the same behavior.
     Comparing updates only to each other could hide consistently wrong loads.
     """
-    assert dummy_signature != reference_signature, (
-        f"{case.id}: a dummy-loaded model already matches a normally loaded one; "
-        "the reference cannot observe the payload"
-    )
+    # Quantized dummy weights have no valid scales until the first transfer.
+    if dummy_signature is not None:
+        assert dummy_signature != reference_signature, (
+            f"{case.id}: a dummy-loaded model already matches a normally loaded one; "
+            "the reference cannot observe the payload"
+        )
     assert len(updated_signatures) == UPDATE_ROUNDS, (
         f"{case.id}: expected {UPDATE_ROUNDS} updates, got {len(updated_signatures)}"
     )
-    for update_round, signature in enumerate(updated_signatures, start=1):
-        phase = "first live weight update" if update_round == 1 else "repeated live reload"
-        assert signature == reference_signature, (
-            f"{case.id}: {phase} (round {update_round}) does not match normal startup loading of the same weights"
-        )
+    if second_reference is None:
+        second_reference = reference_signature
+    else:
+        assert second_reference != reference_signature, f"{case.id}: the two payloads must produce distinct outputs"
+
+    first, second = updated_signatures
+    assert first == reference_signature, f"{case.id}: first update differs from its cold start"
+    assert second == second_reference, f"{case.id}: second update differs from its cold start"
+
+
+def _worker_results(server, method: str, tensor_parallel_size: int) -> list[Any]:
+    results = post_control(server, "collective_rpc", json={"method": method}).json()["results"]
+    assert len(results) == tensor_parallel_size, f"{method}: expected {tensor_parallel_size} worker results"
+    return results
+
+
+def assert_graph_execution_reused(
+    before, after, *, tensor_parallel_size: int = 1, roles: tuple[str, ...] = ("target", "draft")
+) -> None:
+    assert len(before) == len(after) == tensor_parallel_size, "Missing worker graph execution records"
+    for rank, (previous, current) in enumerate(zip(before, after)):
+        assert current["graphs"] == previous["graphs"], f"Worker {rank}: captured graphs or managers changed"
+        assert current["captures"] == previous["captures"], f"Worker {rank}: unexpected graph recapture"
+        for role in roles:
+            previous_replays = sum(n for name, n in previous["replays"].items() if name.startswith(f"{role}."))
+            current_replays = sum(n for name, n in current["replays"].items() if name.startswith(f"{role}."))
+            assert current_replays > previous_replays, f"Worker {rank}: {role} executed no full graph replay"
 
 
 class WeightUpdateTestWorkerExtension:
@@ -356,7 +385,10 @@ class WeightUpdateTestWorkerExtension:
     def _weight_update_graph_managers(self):
         managers = {}
         seen = set()
-        for role, owner in (("target", self.model_runner), ("draft", self.model_runner.speculator)):
+        speculator = getattr(self.model_runner, "speculator", None)
+        for role, owner in (("target", self.model_runner), ("draft", speculator)):
+            if owner is None:
+                continue
             for name, manager in vars(owner).items():
                 if name.endswith("cudagraph_manager") and manager is not None and id(manager) not in seen:
                     managers[f"{role}.{name}"] = manager
@@ -405,6 +437,13 @@ class WeightUpdateTestWorkerExtension:
         for manager, run, capture in self._graph_methods:
             manager.run_fullgraph, manager.capture = run, capture
         self._graph_methods.clear()
+
+    def snapshot_mxfp8_projection(self):
+        """Watch one live MXFP8 linear without copying or hashing the model."""
+        for name, layer in self.get_model().named_modules():
+            if hasattr(layer, "_mxfp8_weight_buf"):
+                return {"name": name, "weight": layer.weight.data_ptr(), "scale": layer.weight_scale.data_ptr()}
+        raise AssertionError("No MXFP8 target projection found")
 
     def start_draft_output_capture(self):
         speculator = self.model_runner.speculator
@@ -544,8 +583,7 @@ def draft_serve_args(
                 "draft_sample_method": speculative_case.draft_sample_method,
             }
         ),
-        "--worker-extension-cls",
-        "tests.e2e.common.rlhf.weight_transfer.reference_check.WeightUpdateTestWorkerExtension",
+        *WORKER_EXTENSION_ARGS,
         "--compilation-config",
         '{"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4, 8]}',
     ]

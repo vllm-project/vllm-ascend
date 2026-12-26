@@ -27,6 +27,7 @@ vLLM Ascend Plugin
 ---
 *最新消息* 🔥
 
+- [2026/12] 我们发布了新的候选版本 [v0.35.0rc1](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.35.0rc1)！请按照[官方指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.35.0rc1/)开始在 Ascend 上部署 vLLM Ascend Plugin。
 - [2026/12] 我们发布了新的补丁版本 [v0.30.0.post2](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0.post2)！请按照[官方指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.30.0/)开始在 Ascend 上部署 vLLM Ascend Plugin。
 - [2026/10] 我们发布了新的正式版本 [v0.30.0](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0)！请按照[官方指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.30.0/)开始在 Ascend 上部署 vLLM Ascend Plugin。
 - [2026/08] 我们发布了新的正式版本 [v0.23.0](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.23.0)！请按照[官方指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.23.0/)开始在 Ascend 上部署 vLLM Ascend Plugin。
@@ -79,7 +80,7 @@ vLLM 昇腾插件 (`vllm-ascend`) 是一个由社区维护的让vLLM在 Huawei A
 - 软件：
     - Python == 3.12
     - CANN == 9.2.1 (Ascend HDK 版本详见 [版本说明](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/latest/softwareinst/releasenote/9.2.1/release-notes.md))
-    - PyTorch == 2.13.0, TorchNPU == 2.13.0.post1
+    - PyTorch == 2.13.0+cpu, TorchNPU == 2.13.0.post1+dev20261216
     - vLLM（与vllm-ascend版本一致）
 
 ## 访问昇腾NPU
@@ -92,6 +93,7 @@ vLLM 昇腾插件 (`vllm-ascend`) 是一个由社区维护的让vLLM在 Huawei A
 
 | Version    | Release type | Doc                                  |
 |------------|--------------|--------------------------------------|
+| v0.35.0rc1 | 候选版本 | 请查看[快速开始](https://docs.vllm.ai/projects/ascend/zh-cn/v0.35.0rc1/getting_started/quick_start.html)和[安装指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.35.0rc1/getting_started/installation.html)了解更多 |
 | v0.30.0.post2 | 最新正式/稳定版本 | 请查看[快速开始](https://docs.vllm.ai/projects/ascend/zh-cn/v0.30.0/quick_start.html)和[安装指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.30.0/installation.html)了解更多 |
 | v0.30.0 | 正式/稳定版本 | 请查看[快速开始](https://docs.vllm.ai/projects/ascend/zh-cn/v0.30.0/quick_start.html)和[安装指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.30.0/installation.html)了解更多 |
 | v0.23.0 | 正式/稳定版本 | 请查看[快速开始](https://docs.vllm.ai/projects/ascend/zh-cn/v0.23.0/quick_start.html)和[安装指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.23.0/installation.html)了解更多 |

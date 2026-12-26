@@ -6,6 +6,7 @@
 
 import base64
 import json
+from urllib.parse import parse_qs, urlsplit
 
 import codeowner_gate as gate  # noqa: E402  (path set in conftest.py)
 import pytest
@@ -341,6 +342,7 @@ class TestGhApi:
         import io
 
         responses = iter(pages)
+        urls = []
 
         class FakeResponse:
             def __init__(self, body, link):
@@ -357,10 +359,21 @@ class TestGhApi:
                 return self._io.read()
 
         def fake_urlopen(request):
+            urls.append(request.full_url)
             body, link = next(responses)
             return FakeResponse(body, link)
 
         monkeypatch.setattr(gate.urllib.request, "urlopen", fake_urlopen)
+        return urls
+
+    def test_fetch_codeowners_uses_head_ref(self, monkeypatch):
+        monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
+        monkeypatch.setenv("GH_TOKEN", "t")
+        urls = self._mock_urlopen(monkeypatch, [({"content": ""}, "")])
+
+        gate.fetch_codeowners_at("headsha")
+
+        assert parse_qs(urlsplit(urls[0]).query)["ref"] == ["headsha"]
 
     def test_flattens_paginated_arrays(self, monkeypatch):
         self._mock_urlopen(

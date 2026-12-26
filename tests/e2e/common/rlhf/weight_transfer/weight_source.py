@@ -6,8 +6,8 @@
 Synthetic model sources share the seeding scheme and tensor sampler:
 
 ``FixedRandomWeightSource``
-    Enumerates a Transformers meta model.  That works for every architecture
-    Transformers knows, which is what makes the matrix download-free.
+    Enumerates checkpoint shapes from a Transformers meta model or an explicit
+    shape adapter, so it needs configuration assets but no checkpoint weights.
 
 ``DeepseekV41WeightSource``
     Derives the geometry from the published checkpoint's safetensors headers,
@@ -32,9 +32,11 @@ import shutil
 import struct
 import sys
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor
+from copy import copy
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from functools import cache, cached_property
 from importlib import import_module
 from pathlib import Path
@@ -55,6 +57,7 @@ from tests.e2e.common.rlhf.weight_transfer.case import WeightUpdateModelCase
 CHECKPOINT_ASSET_PATTERNS: tuple[str, ...] = (
     "config.json",
     "*token*.json",
+    "tiktoken.model",
     "*preprocessor*.json",
     "vocab.json",
     "merges.txt",
@@ -278,17 +281,24 @@ class FixedRandomWeightSource(WeightSource):
         _apply_hf_overrides(config, case.hf_overrides)
         self._case = case
         meta_config = getattr(config, case.meta_config_attribute) if case.meta_config_attribute else config
-        with torch.device("meta"):
-            if case.meta_model_factory is not None:
-                meta_model = case.meta_model_factory(meta_config)
-            else:
-                meta_model = AutoModelForCausalLM.from_config(meta_config, trust_remote_code=case.trust_remote_code)
-
-        persistent_state_names = set(meta_model.state_dict())
-        self._buffer_values: dict[str, torch.Tensor] = {
-            self._apply_name_map(self._checkpoint_name(name, case), case): tensor
-            for name, tensor in self._fixed_buffer_values(meta_model).items()
-        }
+        self._buffer_values: dict[str, torch.Tensor] = {}
+        if case.checkpoint_shape_builder is not None:
+            named_shapes = case.checkpoint_shape_builder(meta_config)
+            named_buffers: Iterable[tuple[str, torch.Tensor]] = ()
+            persistent_state_names = set()
+        else:
+            with torch.device("meta"):
+                if case.meta_model_builder is not None:
+                    meta_model = case.meta_model_builder(meta_config)
+                else:
+                    meta_model = AutoModelForCausalLM.from_config(meta_config, trust_remote_code=case.trust_remote_code)
+            named_shapes = ((name, tuple(param.shape)) for name, param in meta_model.named_parameters())
+            named_buffers = meta_model.named_buffers()
+            persistent_state_names = set(meta_model.state_dict())
+            self._buffer_values = {
+                self._apply_name_map(self._checkpoint_name(name, case), case): tensor
+                for name, tensor in self._fixed_buffer_values(meta_model).items()
+            }
 
         # Two distinct steps: ``_checkpoint_name`` applies the namespace prefix
         # to the raw meta-model name (once), then the checkpoint rename map runs
@@ -301,9 +311,9 @@ class FixedRandomWeightSource(WeightSource):
                 resize_expert_shape(expanded_name, expanded_shape, case.expert_intermediate_size),
                 torch.bfloat16,
             )
-            for name, parameter in meta_model.named_parameters()
+            for name, shape in named_shapes
             for expanded_name, expanded_shape in case.checkpoint_param_expander(
-                self._checkpoint_name(name, case), tuple(parameter.shape)
+                self._checkpoint_name(name, case), shape
             )
         ]
         # Include persistent checkpoint state in BF16, while integer tables
@@ -314,14 +324,13 @@ class FixedRandomWeightSource(WeightSource):
                 tuple(buffer.shape),
                 torch.bfloat16 if buffer.dtype.is_floating_point else buffer.dtype,
             )
-            for name, buffer in meta_model.named_buffers()
+            for name, buffer in named_buffers
             if name in persistent_state_names or (not buffer.dtype.is_floating_point and not buffer.dtype.is_complex)
         ]
         if case.extra_param_builder is not None:
             assert case.checkpoint_model_prefix is None, "Extra parameter names must already use checkpoint namespaces"
             parameters += case.extra_param_builder(meta_config)
         self._num_experts = int(getattr(meta_config, "n_routed_experts", 0) or 0)
-        del meta_model
 
         if case.checkpoint_parameter_adapter is not None:
             parameters = case.checkpoint_parameter_adapter(meta_config, parameters)
@@ -329,7 +338,7 @@ class FixedRandomWeightSource(WeightSource):
         assert parameters, f"{case.id}: reduced meta model contains no parameters"
         names = [name for name, _, _ in parameters]
         assert len(set(names)) == len(names), f"{case.id}: generated checkpoint parameter names are not unique"
-        self._parameters = parameters
+        self._metadata = [ParamMeta(name, dtype, shape) for name, shape, dtype in parameters]
         self._device = device
         self.seed = seed
         # Keep the two checkpoint namespaces separate. A draft session sends
@@ -378,12 +387,12 @@ class FixedRandomWeightSource(WeightSource):
 
     @cached_property
     def metadata(self) -> list[ParamMeta]:
-        return [ParamMeta(name, dtype, shape) for name, shape, dtype in self._parameters]
+        return self._metadata
 
     def __iter__(self):
         with torch.no_grad():
-            for name, shape, dtype in self._parameters:
-                yield name, self._make_tensor(name, shape, dtype)
+            for meta in self.metadata:
+                yield meta.name, self._make_tensor(meta.name, meta.shape, meta.dtype)
 
     def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
         """vLLM drives updates through `iter_full()`."""
@@ -479,7 +488,6 @@ class Qwen38WeightSource(FixedRandomWeightSource):
 
 
 MX_GROUP_SIZE = 32
-QUANT_DESCRIPTION_FILENAME = "quant_model_description.json"
 
 
 def _mxfp8_dynamic_quant(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -494,7 +502,7 @@ class MXQuantScheme:
     """Keep the ModelSlim recipe, transfer metadata and sender quantizer in sync."""
 
     quant_type: str
-    """ModelSlim ``model_quant_type`` the synthetic recipe declares."""
+    """ModelSlim quantization type used for the selected projections."""
 
     weight_dtype: torch.dtype
     """Storage dtype of the exported weight tensor."""
@@ -514,39 +522,6 @@ MXFP8_SCHEME = MXQuantScheme(
 )
 
 
-def build_msmodelslim_quant_description(
-    source: WeightSource, scheme: MXQuantScheme, projection_pattern: str | None = None
-) -> dict[str, str | int]:
-    """Build a synthetic ModelSlim recipe from the reduced model's expanded checkpoint metadata."""
-    description: dict[str, str | int] = {
-        "quant_method": "ascend",
-        "model_quant_type": scheme.quant_type,
-        "group_size": MX_GROUP_SIZE,
-    }
-    float_modules = {
-        "embed_tokens",
-        "embedding",
-        "lm_head",
-        "gate",
-        "router",
-        "shared_expert_gate",
-    }
-    for param in source.metadata:
-        if not param.name.endswith(".weight"):
-            continue
-        module = param.name.removesuffix(".weight").rsplit(".", 1)[-1]
-        selected = (
-            re.search(projection_pattern, param.name) is not None
-            if projection_pattern is not None
-            else module not in float_modules and "norm" not in module
-        )
-        quantized = len(param.shape) == 2 and selected
-        description[param.name] = scheme.quant_type if quantized else "FLOAT"
-    if not any(name.endswith(".weight") and value == scheme.quant_type for name, value in description.items()):
-        raise ValueError(f"{source.case_id}: no projection weights selected for {scheme.quant_type}")
-    return description
-
-
 class MXFPWeightSource(WeightSource):
     """Simulate a trainer exporting BF16 master weights as MX weights/scales.
 
@@ -561,47 +536,49 @@ class MXFPWeightSource(WeightSource):
         *,
         seed: int = FIXED_WEIGHT_SEED,
         scheme: MXQuantScheme = MXFP8_SCHEME,
-        base_case: WeightUpdateModelCase | None = None,
-        projection_pattern: str | None = None,
+        bf16_source: WeightSource | None = None,
     ) -> None:
-        # Reuse the base model's checkpoint layout and any fixed buffers such as PLE.
-        self._source = make_weight_source(base_case, device) if base_case else FixedRandomWeightSource(case, device)
-        self._source.seed = seed
         self._case = case
+        self.case_id = case.id
+        self._device = device
+        self.seed = seed
         self._scheme = scheme
-        self.quant_description = build_msmodelslim_quant_description(self._source, scheme, projection_pattern)
-
-    @property
-    def case_id(self) -> str:
-        return self._case.id
-
-    @property
-    def seed(self) -> int:
-        return self._source.seed
-
-    @seed.setter
-    def seed(self, value: int) -> None:
-        self._source.seed = value
+        self._bf16 = bf16_source if bf16_source is not None else FixedRandomWeightSource(case, device, seed=seed)
+        self.quantized_weights: set[str] = set()
+        if not case.quantized_modules:
+            raise ValueError(f"{case.id}: specify the checkpoint modules to quantize")
+        for pattern in case.quantized_modules:
+            matches = [p for p in self._bf16.metadata if fnmatchcase(p.name, f"{pattern}.weight")]
+            if not matches:
+                raise ValueError(f"{case.id}: no checkpoint weights matched {pattern!r}")
+            for param in matches:
+                if len(param.shape) != 2:
+                    raise ValueError(f"{case.id}: expected a projection matrix for {param.name}, got {param.shape}")
+                self.quantized_weights.add(param.name)
 
     @cached_property
     def metadata(self) -> list[ParamMeta]:
         result = []
-        for param in self._source.metadata:
-            if self.quant_description.get(param.name) != self._scheme.quant_type:
+        for param in self._bf16.metadata:
+            name, shape = param.name, param.shape
+            if name not in self.quantized_weights:
                 result.append(param)
                 continue
-            if param.shape[-1] % self._scheme.weight_pack_factor:
-                raise ValueError(f"{param.name}: input dimension is not divisible by {self._scheme.weight_pack_factor}")
-            groups = math.ceil(param.shape[-1] / MX_GROUP_SIZE)
-            shape = (*param.shape[:-1], param.shape[-1] // self._scheme.weight_pack_factor)
-            result.append(ParamMeta(param.name, self._scheme.weight_dtype, shape))
-            result.append(ParamMeta(param.name + "_scale", torch.uint8, (*param.shape[:-1], groups)))
+            if shape[-1] % self._scheme.weight_pack_factor:
+                raise ValueError(f"{name}: input dimension is not divisible by {self._scheme.weight_pack_factor}")
+            groups = math.ceil(shape[-1] / MX_GROUP_SIZE)
+            weight_shape = (*shape[:-1], shape[-1] // self._scheme.weight_pack_factor)
+            result.append(ParamMeta(name, self._scheme.weight_dtype, weight_shape))
+            result.append(ParamMeta(name + "_scale", torch.uint8, (*shape[:-1], groups)))
         return result
 
     def __iter__(self) -> Iterator[tuple[str, torch.Tensor]]:
+        # IPC can shallow-copy the exporter for B. Keep each iterator's seed independent.
+        source = copy(self._bf16)
+        source.seed = self.seed
         with torch.no_grad():
-            for name, tensor in self._source.iter_full():
-                if self.quant_description.get(name) != self._scheme.quant_type:
+            for name, tensor in source.iter_full():
+                if name not in self.quantized_weights:
                     yield name, tensor
                     continue
                 weight, scale = self._scheme.quantize(tensor.to(torch.bfloat16).contiguous())
@@ -611,23 +588,35 @@ class MXFPWeightSource(WeightSource):
                 yield name + "_scale", scale.view(torch.uint8).flatten(-2, -1)[..., :groups].contiguous()
 
     def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
-        yield from self
+        return iter(self)
 
     def write_model_config(self, directory: str | Path) -> None:
-        """Write the two files needed to initialize a dummy ModelSlim model."""
+        """Use the same inline quantization config for cold and dummy startup."""
         target = Path(directory)
         target.mkdir(parents=True, exist_ok=True)
         asset_dir = _resolve_checkpoint_asset_dir(self._case.model)
-        shutil.copyfile(asset_dir / "config.json", target / "config.json")
-        (target / QUANT_DESCRIPTION_FILENAME).write_text(json.dumps(self.quant_description), encoding="utf-8")
+        config = json.loads((asset_dir / "config.json").read_text(encoding="utf-8"))
+        # The Ascend loader also needs explicit FLOAT entries for unquantized fused shards.
+        config["quantization_config"] = {
+            "quant_method": "ascend",
+            "model_quant_type": self._scheme.quant_type,
+            "group_size": MX_GROUP_SIZE,
+            **{
+                p.name: self._scheme.quant_type if p.name in self.quantized_weights else "FLOAT"
+                for p in self._bf16.metadata
+                if p.name.endswith(".weight")
+            },
+        }
+        (target / "config.json").write_text(json.dumps(config), encoding="utf-8")
 
     def write_checkpoint(self, directory: str | Path) -> None:
         from safetensors.torch import save_file
 
         target = Path(directory)
         self.write_model_config(target)
-        if self._case.checkpoint_shard_size_bytes:
+        if self._case.checkpoint_shard_size_bytes is not None:
             _write_sharded_safetensors(target, self.iter_full(), self._case.checkpoint_shard_size_bytes)
+            _release_device_cache(self._device, synchronize=True)
             return
         state = {name: tensor.detach().cpu().contiguous() for name, tensor in self}
         save_file(state, str(target / "model.safetensors"), metadata={"format": "pt"})
@@ -642,6 +631,36 @@ class MXFPWeightSource(WeightSource):
 # then the public mirror, then huggingface.co.
 _DSV41_HEADER_CACHE = Path(os.environ.get("DSV41_HEADER_CACHE", "/tmp/dsv41_safetensors_headers"))
 _DSV41_HF_REPO = os.environ.get("DSV41_HF_REPO", "deepseek-ai/DeepSeek-V4.1-Flash")
+# The layout comes from the V4.1 export the cluster already synced: a local
+# directory (DSV41_HF_REPO pointing at one, or the shared export), else the released
+# ModelScope id (whose snapshot the runner caches offline), else the published repo.
+# The export is quantized; only its index and shard headers are read - the payload is
+# generated in bf16 and the quantization companions are filtered out.
+_DSV41_SHARE_DIR = "/mnt/share/weight/DeepSeek-V4.1-Flash-1017-w4a8"
+_DSV41_LAYOUT_REPO = "Eco-Tech/DeepSeek-V4.1-Flash-w4a8"
+
+
+def _dsv41_layout_model() -> str:
+    """The checkpoint directory (or id) the layout is read from."""
+
+    if os.path.isdir(_DSV41_HF_REPO):
+        return _DSV41_HF_REPO
+    if os.path.isdir(_DSV41_SHARE_DIR):
+        return _DSV41_SHARE_DIR
+    try:
+        from modelscope import snapshot_download  # type: ignore[import-untyped]
+
+        return str(snapshot_download(_DSV41_LAYOUT_REPO, local_files_only=True))
+    except Exception:  # noqa: BLE001 - fall back to the published bf16 repository
+        return _DSV41_HF_REPO
+
+
+# Ascend's released quantized checkpoints (``Eco-Tech/DeepSeek-V4.1-Flash-*``) ship
+# ``quant_model_weights.safetensors.index.json``; the bf16 repo uses the plain name.
+_DSV41_INDEX_FILES = (
+    "quant_model_weights.safetensors.index.json",
+    "model.safetensors.index.json",
+)
 
 # Target size of one checkpoint shard written by the V4.1 ``write_checkpoint``.
 _DSV41_SHARD_BYTES = 4 << 30
@@ -667,21 +686,72 @@ _DSV41_VISION_BLOCK = re.compile(r"^vision\.blocks\.(\d+)\.")
 _DSV41_ENGRAM_EMBED = re.compile(r"^layers\.(\d+)\.engram\.embed\.weight$")
 
 
-@dataclass(frozen=True)
-class TensorSpec:
-    """One payload tensor: checkpoint-facing name, torch dtype, logical shape."""
+def _modelscope_cache_dirs(model: str) -> list[Path]:
+    """Where the ModelScope SDK may already have a downloaded snapshot.
 
-    name: str
-    dtype: torch.dtype
-    shape: tuple[int, ...]
+    ``MODELSCOPE_CACHE`` can be the cache root itself, and the SDK nests it under
+    ``hub/`` or ``hub/models/`` depending on version; it also encodes ``.`` in the
+    model name as ``___``. Covering all of these keeps an already-synced checkpoint
+    reachable without another override.
+    """
+    names = [model]
+    if "." in model:
+        names.append(model.replace(".", "___"))
+    roots: list[Path] = []
+    scope_cache = os.environ.get("MODELSCOPE_CACHE")
+    if scope_cache:
+        roots.append(Path(scope_cache))
+    roots.append(Path.home() / ".cache" / "modelscope")
+    dirs: list[Path] = []
+    for root in roots:
+        for name in names:
+            dirs.append(root / name)
+            dirs.append(root / "hub" / name)
+            dirs.append(root / "hub" / "models" / name)
+    return dirs
 
 
-def _model_file(model: str, name: str) -> Path | None:
-    """One of the model's own files, from a local directory or the HF cache."""
-    local = Path(model) / name
-    if local.is_file():
-        return local
+def _dsv41_local_dirs(model: str) -> list[Path]:
+    """Local directories that may already hold the checkpoint, most specific first.
+
+    ``model`` is the released repository, or a directory when ``DSV41_HF_REPO``
+    names the copy CI synced.  A local path and the ModelScope snapshot cache are
+    the other fallbacks.  Reading the index and the shard headers from there keeps
+    the lane off the network when the weights are already on disk.
+    """
+    dirs: list[Path] = []
+    model_path = Path(model)
+    if model_path.is_dir():
+        dirs.append(model_path)
+    dirs.extend(_modelscope_cache_dirs(model))
+    return list(dict.fromkeys(dirs))
+
+
+def _model_file(model: str, name: str, *, download: bool = True) -> Path | None:
+    """One of the model's own files, from a local directory or the hub cache.
+
+    ``download=False`` only looks at local directories and the HF cache, which is
+    what a shard header needs: reading a header must never start a shard download.
+    """
+    for directory in _dsv41_local_dirs(model):
+        candidate = directory / name
+        if candidate.is_file():
+            return candidate
     try:
+        from huggingface_hub import try_to_load_from_cache
+
+        cached = try_to_load_from_cache(model, name)
+    except Exception:  # noqa: BLE001 - no cache entry is a normal miss
+        cached = None
+    if isinstance(cached, str) and (not download or not envs.VLLM_USE_MODELSCOPE):
+        return Path(cached)
+    if not download:
+        return None
+    try:
+        if envs.VLLM_USE_MODELSCOPE:
+            from modelscope import model_file_download  # type: ignore[import-untyped]
+
+            return Path(model_file_download(model, name))
         from huggingface_hub import hf_hub_download
 
         return Path(hf_hub_download(model, name))
@@ -689,11 +759,30 @@ def _model_file(model: str, name: str) -> Path | None:
         return None
 
 
+def _read_safetensors_header(path: Path) -> dict:
+    """Parse a local shard's JSON header, without touching the tensor bytes."""
+    with path.open("rb") as handle:
+        raw_len = handle.read(8)
+        if len(raw_len) < 8:
+            raise RuntimeError(f"{path.name}: short safetensors header")
+        header_len = struct.unpack("<Q", raw_len)[0]
+        raw_header = handle.read(header_len)
+    if len(raw_header) < header_len:
+        raise RuntimeError(f"{path.name}: truncated safetensors header")
+    header = json.loads(raw_header)
+    header.pop("__metadata__", None)
+    return header
+
+
 @cache
 def _read_model_config(model: str) -> dict[str, Any]:
     """The model's ``config.json`` as a dict, read once per model."""
     path = _model_file(model, "config.json")
     if path is None:
+        # Reuse the V4 asset resolution: ModelScope or HF ``snapshot_download`` with
+        # the asset-only patterns, so resolving a config never pulls weights.
+        path = _resolve_checkpoint_asset_dir(model) / "config.json"
+    if not path.is_file():
         raise FileNotFoundError(f"could not read config.json from {model!r}")
     return json.loads(path.read_text())
 
@@ -791,21 +880,43 @@ def _checkpoint_http_get(
     raise RuntimeError(f"could not read {path!r} from any checkpoint host: " + "; ".join(failures))
 
 
-def _dsv41_fetch_weight_map() -> dict[str, str]:
+def _dsv41_fetch_weight_map(model: str) -> dict[str, str]:
     """The checkpoint's ``weight_map`` (tensor name -> shard file)."""
     _DSV41_HEADER_CACHE.mkdir(parents=True, exist_ok=True)
     cached = _DSV41_HEADER_CACHE / "weight_map.json"
     if cached.exists():
         return json.loads(cached.read_text())
 
-    path = f"{_DSV41_HF_REPO}/resolve/main/model.safetensors.index.json"
-    weight_map = json.loads(_checkpoint_http_get(path))["weight_map"]
-    cached.write_text(json.dumps(weight_map))
-    return weight_map
+    root = Path(model)
+    for name in _DSV41_INDEX_FILES:
+        # The lane may point at the synced checkpoint directly (the way the SIT cases
+        # pass a local directory) or name the repository; read a local index when one
+        # exists so the lane stays off the network. The index is a few MiB and may
+        # still be fetched through the hub when the cache misses; shard headers never
+        # are.
+        local = root / name if root.is_dir() else _model_file(model, name)
+        if local is not None and local.is_file():
+            weight_map = json.loads(local.read_text())["weight_map"]
+            cached.write_text(json.dumps(weight_map))
+            return weight_map
+    if root.is_dir():
+        raise FileNotFoundError(f"{model}: no checkpoint index ({' or '.join(_DSV41_INDEX_FILES)}) in the directory")
+
+    failures: list[str] = []
+    for name in _DSV41_INDEX_FILES:
+        path = f"{model}/resolve/main/{name}"
+        try:
+            weight_map = json.loads(_checkpoint_http_get(path))["weight_map"]
+        except Exception as exc:  # noqa: BLE001 - reported after every name failed
+            failures.append(f"{name}: {type(exc).__name__}: {exc}")
+            continue
+        cached.write_text(json.dumps(weight_map))
+        return weight_map
+    raise RuntimeError("could not read the checkpoint index from any source: " + "; ".join(failures))
 
 
-def _dsv41_fetch_header(shard: str) -> dict:
-    """Read one shard's header through a range request; never the weights.
+def _dsv41_fetch_header(shard: str, model: str) -> dict:
+    """Read one shard's header; never the weights.
 
     A shard starts with a ``<u64 header_len>`` followed by a JSON blob of
     ``name -> dtype, shape``, so only the leading bytes are needed.
@@ -820,7 +931,15 @@ def _dsv41_fetch_header(shard: str) -> dict:
     if cached.exists():
         return json.loads(cached.read_text())
 
-    path = f"{_DSV41_HF_REPO}/resolve/main/{shard}"
+    local = _model_file(model, shard, download=False)
+    if local is not None:
+        header = _read_safetensors_header(local)
+        cached.write_text(json.dumps(header))
+        return header
+    if Path(model).is_dir():
+        raise FileNotFoundError(f"{model}: shard {shard} is missing from the checkpoint directory")
+
+    path = f"{model}/resolve/main/{shard}"
     header_len = 0
     for limit in (1 << 20, 8 << 20, 64 << 20):
         raw = _checkpoint_http_get(path, headers={"Range": f"bytes=0-{limit - 1}"}, limit=limit)
@@ -877,7 +996,7 @@ class DeepseekV41WeightSource(WeightSource):
         self._num_vision_blocks = int(
             _read_model_config(case.model).get("vision_config", {}).get("num_hidden_layers", 2)
         )
-        self._specs = self._read_layout()
+        self._metadata = self._read_layout()
 
     # -- layout -------------------------------------------------------------
 
@@ -888,12 +1007,14 @@ class DeepseekV41WeightSource(WeightSource):
         ``num_hidden_layers`` layers, so anything the config still turns on has
         to reach ``load_weights``.
         """
-        if name.endswith(".scale"):
+        if name.endswith((".scale", "weight_scale", "weight_offset", "scale_bias")):
             # Block scales have no counterpart in a bf16 model.  This has to be
             # tested *before* the engram branch: an ``engram.embed.scale`` that
             # slips through gets rewritten to ``...embed_tokens.weight_scale_inv``
             # by the model's name mapper, and a bf16 engram table has no such
-            # parameter, so ``params_dict[name]`` raises ``KeyError``.
+            # parameter, so ``params_dict[name]`` raises ``KeyError``.  The Ascend
+            # quantized checkpoints add ``weight_scale``/``weight_offset``/
+            # ``scale_bias`` companions for every quantized linear.
             # ``hc_attn_scale`` ends in ``_scale``, not ``.scale``, and is real.
             return False
         if name.startswith("mtp."):
@@ -926,15 +1047,22 @@ class DeepseekV41WeightSource(WeightSource):
                 return int(parts[idx + 1]) < self._num_experts
         return True
 
-    def _payload_spec(self, name: str, dtype: str, shape: tuple[int, ...]) -> tuple[torch.dtype, tuple[int, ...]]:
+    def _payload_spec(
+        self, name: str, dtype: str, shape: tuple[int, ...], dense_quant: bool
+    ) -> tuple[torch.dtype, tuple[int, ...]]:
         """Map one checkpoint tensor onto the bf16 model's expectation."""
         if name in self._engram_shapes:
             # The reduced engram_vocab_size moved the row count away from the
             # published header; the layout is the authority here.
             return torch.bfloat16, self._engram_shapes[name]
         if dtype == "I8":
-            # Only routed experts are FP4-packed in this checkpoint; anything
-            # else appearing as int8 would mean the packing assumption is wrong.
+            if dense_quant:
+                # Ascend's W4A8/W8A8 export keeps the dense [out, in] shape and
+                # carries the scaling factors as companion tensors.
+                return torch.bfloat16, shape
+            # The packed FP4 export only quantizes the routed experts and halves
+            # the last dimension; anything else being int8 means the assumption is
+            # wrong.
             assert ".experts." in name, f"{name}: unexpected int8 tensor outside the experts"
             return torch.bfloat16, (*shape[:-1], shape[-1] * 2)
         if dtype.startswith("F8_"):
@@ -944,15 +1072,28 @@ class DeepseekV41WeightSource(WeightSource):
             return _DSV41_TORCH_DTYPES[dtype], (self._num_experts, *shape[1:])
         return _DSV41_TORCH_DTYPES[dtype], shape
 
-    def _read_layout(self) -> list[TensorSpec]:
-        weight_map = _dsv41_fetch_weight_map()
-        specs: list[TensorSpec] = []
-        for shard in sorted(set(weight_map.values())):
-            for name, entry in _dsv41_fetch_header(shard).items():
-                if not self._in_reduced_lane(name):
+    def _read_layout(self) -> list[ParamMeta]:
+        model = _dsv41_layout_model()
+        weight_map = _dsv41_fetch_weight_map(model)
+        # ``weight_offset``/``scale_bias`` belong to an Ascend quantized export; the
+        # packed-FP4 bf16 export has neither, so their presence identifies the
+        # storage format without guessing from shapes.
+        dense_quant = any(name.endswith(".weight_offset") for name in weight_map)
+        # The index already names every tensor, so the reduced filter runs before any
+        # header is read and only the shards that kept a tensor are fetched. The
+        # quantized releases spread 187k tensors (scales, offsets, layers the case
+        # drops) over 85 shards, most of which the lane never needs.
+        needed: dict[str, set[str]] = {}
+        for name, shard in weight_map.items():
+            if self._in_reduced_lane(name):
+                needed.setdefault(shard, set()).add(name)
+        specs: list[ParamMeta] = []
+        for shard, names in sorted(needed.items()):
+            for name, entry in _dsv41_fetch_header(shard, model).items():
+                if name not in names:
                     continue
-                dtype, shape = self._payload_spec(name, entry["dtype"], tuple(entry["shape"]))
-                specs.append(TensorSpec(name, dtype, shape))
+                dtype, shape = self._payload_spec(name, entry["dtype"], tuple(entry["shape"]), dense_quant)
+                specs.append(ParamMeta(name, dtype, shape))
         specs.sort(key=lambda spec: spec.name)
         assert specs, (
             f"{self._case.id}: no tensors survived the reduced filter "
@@ -967,9 +1108,9 @@ class DeepseekV41WeightSource(WeightSource):
     # and never change. Same contract as ``FixedRandomWeightSource``.
     @cached_property
     def metadata(self) -> list[ParamMeta]:
-        return [ParamMeta(spec.name, spec.dtype, spec.shape) for spec in self._specs]
+        return self._metadata
 
-    def _make_tensor(self, spec: TensorSpec) -> torch.Tensor:
+    def _make_tensor(self, spec: ParamMeta) -> torch.Tensor:
         return _sampled_tensor(
             spec.name,
             spec.shape,
@@ -984,7 +1125,7 @@ class DeepseekV41WeightSource(WeightSource):
 
     def __iter__(self) -> Iterator[tuple[str, torch.Tensor]]:
         with torch.no_grad():
-            for spec in self._specs:
+            for spec in self.metadata:
                 yield spec.name, self._make_tensor(spec)
 
     def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
@@ -994,9 +1135,6 @@ class DeepseekV41WeightSource(WeightSource):
     @property
     def case_id(self) -> str:
         return self._case.id
-
-    def max_tensor_bytes(self) -> int:
-        return max(int(torch.tensor(spec.shape).prod()) * spec.dtype.itemsize for spec in self._specs)
 
     def write_checkpoint(self, directory: str | Path) -> None:
         """Materialise this source's payload as a normally-loadable checkpoint.
@@ -1068,13 +1206,13 @@ class Step5WeightSource(WeightSource):
         # Isolate the reference implementation's absolute sibling imports from the trainer.
         with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")) as pool:
             metadata = pool.submit(_step5_meta_layout, backbone_dir, self.config).result()
-        self.specs = [TensorSpec(name, getattr(torch, dtype), tuple(shape)) for name, shape, dtype in metadata]
+        self._metadata = [ParamMeta(name, getattr(torch, dtype), tuple(shape)) for name, shape, dtype in metadata]
 
     @cached_property
     def metadata(self) -> list[ParamMeta]:
-        return [ParamMeta(spec.name, spec.dtype, spec.shape) for spec in self.specs]
+        return self._metadata
 
-    def _make_tensor(self, spec: TensorSpec) -> torch.Tensor:
+    def _make_tensor(self, spec: ParamMeta) -> torch.Tensor:
         cpu = torch.device("cpu")
         for suffix, value in ((".gamma", 0.1), (".ssmax_s", 1.0), (".bias", 0.0)):
             if spec.name.endswith(suffix):
@@ -1092,7 +1230,7 @@ class Step5WeightSource(WeightSource):
         )
 
     def _cpu_tensors(self) -> Iterator[tuple[str, torch.Tensor]]:
-        for spec in self.specs:
+        for spec in self.metadata:
             yield spec.name, self._make_tensor(spec)
 
     def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
@@ -1123,11 +1261,8 @@ def packed_buffer_size_for(source: WeightSource) -> int:
 def make_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
     """Build the payload source a case declares, or the default random one.
 
-    Cases whose architecture Transformers can enumerate use
-    ``FixedRandomWeightSource``. DeepSeek-V4.1 cannot - ``AutoConfig`` raises
-    ``KeyError: 'deepseek_v41'`` - so it names the header-driven source that
-    lives in this module too. ``packed_buffer_size_for`` works on either, because
-    both answer ``metadata()`` with the same ``ParamMeta``.
+    All sources expose an ordered list of ``ParamMeta`` objects through the
+    ``metadata`` property, so ``packed_buffer_size_for`` works across layouts.
     """
     if case.weight_source_factory is not None:
         return case.weight_source_factory(case, device)

@@ -103,8 +103,8 @@ A pull request is reviewed by maintainers and by bots. The bots tell you what to
 ### What the bots do
 
 - **The welcome comment** lists the commands you can use and the labels that control the test scope.
-- **The description is rewritten on every push.** The bot removes all HTML comments and every line that starts with `- vLLM`, then appends the `- vLLM main:` line. If you edit the description through the API or the command line, keep that line.
-- **The gate comment** reports why `ci-gate` failed and what is missing. It is updated in place on each new failure and marked as resolved when the gate passes.
+- **CI Gate Status** updates the `- vLLM main:` line when a PR CI suite reports success or failure for the current commit on a PR targeting `main`. The link points to the version pinned in that commit’s `.github/vllm-main-verified.commit`. A push or review alone leaves the description unchanged. Keep the line when editing via API or CLI.
+- **The gate comment** reports the current `ci-gate` verdict, why it failed, and what is missing. It is edited in place on each evaluation and updates to a success note when the gate passes.
 - **The coverage comment** reports which lines of your change are covered by tests.
 
 ### Start CI
@@ -126,7 +126,6 @@ Whether the E2E suite runs on your pull request depends on a label. Only users w
 | None | The pre-commit checks and the recommended unit tests. E2E tests do not run. |
 | `ready-precise` | The E2E tests that cover the changed lines, on NPU runners. |
 | `main2main` | The full suite, once against the verified vLLM main commit and once against the matched release tag. |
-| `ready-a5` | Adds the curated A5 tests to the run. On its own it does not start the recommended E2E suite. A5 capacity is limited, so this is opt-in. |
 
 A pull request that changes source code cannot merge until a labeled run has passed. Source code means `vllm_ascend/`, `csrc/`, the build files, `tools/`, and the PR E2E tests under `tests/e2e/pull_request/`. A pull request that only changes the unit tests under `tests/ut/` needs no label: pre-commit and the CPU unit tests are enough. If nobody has added a label, ask for `ready-precise` in a comment. [How CI works](./ci.md) explains what each label selects and which paths count as source.
 

@@ -11,7 +11,8 @@ from vllm_ascend.ops.triton.qwen4_exp import qsa
 from vllm_ascend.ops.triton.qwen4_exp.qsa import qsa_store_packed_key_position_rows
 
 pytestmark = pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5), reason="Requires Ascend A3/A5"
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
 )
 
 

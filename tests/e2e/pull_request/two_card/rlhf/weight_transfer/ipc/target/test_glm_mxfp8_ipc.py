@@ -17,8 +17,22 @@ from vllm_ascend.utils import is_950
 GLM53_FLASH_MXFP8 = mxfp8_case(
     GLM53_FLASH_CASE,
     case_id="glm-5.3-flash-mxfp8",
-    # Only the fourth layer uses sparse attention in the reduced stack.
-    projection_pattern=r"\.mlp\..*(gate|up|down)_proj\.|\.layers\.3\.self_attn\.(q_a_proj|q_b_proj|kv_a_proj_with_mqa|o_proj)\.",
+    quantized_modules=(
+        "model.layers.*.mlp.gate_proj",
+        "model.layers.*.mlp.up_proj",
+        "model.layers.*.mlp.down_proj",
+        "model.layers.*.mlp.experts.*.gate_proj",
+        "model.layers.*.mlp.experts.*.up_proj",
+        "model.layers.*.mlp.experts.*.down_proj",
+        "model.layers.*.mlp.shared_experts.gate_proj",
+        "model.layers.*.mlp.shared_experts.up_proj",
+        "model.layers.*.mlp.shared_experts.down_proj",
+        # Only the fourth layer uses sparse attention in the reduced stack.
+        "model.layers.3.self_attn.q_a_proj",
+        "model.layers.3.self_attn.q_b_proj",
+        "model.layers.3.self_attn.kv_a_proj_with_mqa",
+        "model.layers.3.self_attn.o_proj",
+    ),
     check_weights=("model.layers.3.self_attn.q_a_proj.weight", "model.layers.3.mlp.experts.0.gate_proj.weight"),
 )
 

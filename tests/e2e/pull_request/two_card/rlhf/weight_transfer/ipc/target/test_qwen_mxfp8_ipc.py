@@ -29,7 +29,16 @@ QWEN38_FLASH_MXFP8 = mxfp8_case(
         extra_server_args=(*QWEN38_CASE.extra_server_args, "--language-model-only"),
     ),
     case_id="qwen3.8-flash-next-mxfp8",
-    projection_pattern=r"\.mlp\.experts\.\d+\.(gate|up|down)_proj\.|\.self_attn\.([qkvo]_proj|indexer\.index_qk_proj)\.",
+    quantized_modules=(
+        "model.language_model.layers.*.mlp.experts.*.gate_proj",
+        "model.language_model.layers.*.mlp.experts.*.up_proj",
+        "model.language_model.layers.*.mlp.experts.*.down_proj",
+        "model.language_model.layers.*.self_attn.q_proj",
+        "model.language_model.layers.*.self_attn.k_proj",
+        "model.language_model.layers.*.self_attn.v_proj",
+        "model.language_model.layers.*.self_attn.o_proj",
+        "model.language_model.layers.*.self_attn.indexer.index_qk_proj",
+    ),
     check_weights=(
         "model.language_model.layers.3.self_attn.q_proj.weight",
         "model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight",
