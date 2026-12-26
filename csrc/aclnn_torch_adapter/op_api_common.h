@@ -23,8 +23,13 @@
 #include <c10/util/Exception.h>
 #include <dlfcn.h>
 #include <functional>
+#include <memory>
+#include <tuple>
 #include <type_traits>
+#include <utility>
 #include <vector>
+
+#include "op_api_raii.h"
 
 #include <torch_npu/csrc/framework/utils/CalcuOpUtil.h>
 #include <torch_npu/csrc/framework/utils/OpAdapter.h>
@@ -66,6 +71,7 @@ typedef int (*_aclDestroyIntArray)(const aclIntArray *array);
 typedef int (*_aclDestroyFloatArray)(const aclFloatArray *array);
 typedef int (*_aclDestroyBoolArray)(const aclBoolArray *array);
 typedef int (*_aclDestroyTensorList)(const aclTensorList *array);
+typedef int (*_aclDestroyAclOpExecutor)(const aclOpExecutor *executor);
 
 constexpr int kHashBufSize = 8192;
 constexpr int kHashBufMaxSize = kHashBufSize + 1024;
@@ -529,12 +535,29 @@ inline aclTensorList *ConvertType(const at::TensorList &at_tensor_list) {
     return nullptr;
   }
 
-  std::vector<const aclTensor *> tensor_list(at_tensor_list.size());
-  for (size_t i = 0; i < at_tensor_list.size(); i++) {
-    tensor_list[i] = ConvertType(at_tensor_list[i]);
+  std::vector<const aclTensor *> tensor_list(at_tensor_list.size(), nullptr);
+  size_t created = 0;
+  try {
+    for (; created < at_tensor_list.size(); ++created) {
+      tensor_list[created] = ConvertType(at_tensor_list[created]);
+    }
+  } catch (...) {
+    for (size_t j = 0; j < created; ++j) {
+      if (tensor_list[j] != nullptr) {
+        Release(const_cast<aclTensor *>(tensor_list[j]));
+      }
+    }
+    throw;
   }
   auto acl_tensor_list =
       aclCreateTensorList(tensor_list.data(), tensor_list.size());
+  if (acl_tensor_list == nullptr) {
+    for (size_t j = 0; j < created; ++j) {
+      if (tensor_list[j] != nullptr) {
+        Release(const_cast<aclTensor *>(tensor_list[j]));
+      }
+    }
+  }
   return acl_tensor_list;
 }
 
@@ -594,6 +617,9 @@ auto ConvertToOpApiFunc(const Tuple &params, void *opApiAddr) {
 }
 
 inline void Release(aclTensor *p) {
+  if (p == nullptr) {
+    return;
+  }
   static const auto aclDestroyTensor = GET_OP_API_FUNC(aclDestroyTensor);
   if (aclDestroyTensor == nullptr) {
     return;
@@ -602,6 +628,9 @@ inline void Release(aclTensor *p) {
 }
 
 inline void Release(aclScalar *p) {
+  if (p == nullptr) {
+    return;
+  }
   static const auto aclDestroyScalar = GET_OP_API_FUNC(aclDestroyScalar);
   if (aclDestroyScalar == nullptr) {
     return;
@@ -610,6 +639,9 @@ inline void Release(aclScalar *p) {
 }
 
 inline void Release(aclIntArray *p) {
+  if (p == nullptr) {
+    return;
+  }
   static const auto aclDestroyIntArray = GET_OP_API_FUNC(aclDestroyIntArray);
   if (aclDestroyIntArray == nullptr) {
     return;
@@ -619,6 +651,9 @@ inline void Release(aclIntArray *p) {
 }
 
 inline void Release(aclBoolArray *p) {
+  if (p == nullptr) {
+    return;
+  }
   static const auto aclDestroyBoolArray = GET_OP_API_FUNC(aclDestroyBoolArray);
   if (aclDestroyBoolArray == nullptr) {
     return;
@@ -628,6 +663,9 @@ inline void Release(aclBoolArray *p) {
 }
 
 inline void Release(aclTensorList *p) {
+  if (p == nullptr) {
+    return;
+  }
   static const auto aclDestroyTensorList =
       GET_OP_API_FUNC(aclDestroyTensorList);
   if (aclDestroyTensorList == nullptr) {
@@ -635,6 +673,22 @@ inline void Release(aclTensorList *p) {
   }
 
   aclDestroyTensorList(p);
+}
+
+inline void DestroyAclOpExecutorIfValid(aclOpExecutor *executor) noexcept {
+  if (executor == nullptr) {
+    return;
+  }
+  static const auto destroy_fn = []() -> _aclDestroyAclOpExecutor {
+    void *addr = GetOpApiFuncAddr("aclDestroyAclOpExecutor");
+    if (addr == nullptr) {
+      addr = dlsym(RTLD_DEFAULT, "aclDestroyAclOpExecutor");
+    }
+    return reinterpret_cast<_aclDestroyAclOpExecutor>(addr);
+  }();
+  if (destroy_fn != nullptr) {
+    destroy_fn(executor);
+  }
 }
 
 template <typename T>
@@ -656,6 +710,18 @@ void ReleaseConvertTypes(Tuple &t) {
 template <typename... Ts>
 constexpr auto ConvertTypes(Ts &... args) {
   return std::make_tuple(ConvertType(args)...);
+}
+
+template <typename... Ts>
+auto ConvertTypesExceptionSafe(Ts &... args) {
+  auto release_one = [](auto &val) noexcept { Release(val); };
+  std::tuple<vllm_ascend::op_api_detail::OwnedConvertedArg<
+      decltype(ConvertType(args)), decltype(release_one)>...>
+      owned_tuple{vllm_ascend::op_api_detail::OwnedConvertedArg<
+          decltype(ConvertType(args)), decltype(release_one)>(
+          ConvertType(args), release_one)...};
+  return vllm_ascend::op_api_detail::ReleaseOwnedTupleImpl(
+      owned_tuple, std::index_sequence_for<Ts...>{});
 }
 
 template <typename Function, typename Tuple, size_t... I>
@@ -770,20 +836,19 @@ typedef void (*ReleaseHugeMem)(void *, bool);
     }                                                                         \
   } while (false)
 
-#define EXEC_NPU_CMD_WITH_API(api_name_str, get_ws_func_addr,                 \
-                              op_api_func_addr, prepare_fn, ...)              \
+#define EXEC_NPU_CMD_WITH_API(api_name_str, get_ws_func, op_api_func,         \
+                              prepare_fn, ...)                                \
   do {                                                                        \
     const char *_api_name = (api_name_str);                                   \
-    void *_get_ws_func_addr = reinterpret_cast<void *>(get_ws_func_addr);     \
-    void *_op_api_func_addr = reinterpret_cast<void *>(op_api_func_addr);     \
+    auto _get_ws_func = (get_ws_func);                                        \
+    auto _op_api_func = (op_api_func);                                        \
     static const auto initMemAddr =                                           \
         GetOpApiFuncAddr("InitHugeMemThreadLocal");                           \
     static const auto unInitMemAddr =                                         \
         GetOpApiFuncAddr("UnInitHugeMemThreadLocal");                         \
     static const auto releaseMemAddr = GetOpApiFuncAddr("ReleaseHugeMem");    \
-    TORCH_CHECK(                                                              \
-        _get_ws_func_addr != nullptr && _op_api_func_addr != nullptr,         \
-        _api_name, " or ", _api_name, "GetWorkspaceSize is null.");           \
+    TORCH_CHECK(_get_ws_func != nullptr && _op_api_func != nullptr,           \
+                _api_name, " or ", _api_name, "GetWorkspaceSize is null.");   \
     auto acl_stream = c10_npu::getCurrentNPUStream().stream(false);           \
     uint64_t workspace_size = 0;                                              \
     uint64_t *workspace_size_addr = &workspace_size;                          \
@@ -793,90 +858,78 @@ typedef void (*ReleaseHugeMem)(void *, bool);
         reinterpret_cast<InitHugeMemThreadLocal>(initMemAddr);                \
     UnInitHugeMemThreadLocal unInitMemFunc =                                  \
         reinterpret_cast<UnInitHugeMemThreadLocal>(unInitMemAddr);            \
+    ReleaseHugeMem releaseMemFunc =                                           \
+        reinterpret_cast<ReleaseHugeMem>(releaseMemAddr);                     \
     if (initMemFunc) {                                                        \
       initMemFunc(nullptr, false);                                            \
     }                                                                         \
-    auto converted_params = [&]() {                                           \
-      try {                                                                   \
-        return ConvertTypes(__VA_ARGS__, workspace_size_addr, executor_addr); \
-      } catch (...) {                                                         \
-        if (unInitMemFunc) {                                                  \
-          unInitMemFunc(nullptr, false);                                      \
-        }                                                                     \
-        throw;                                                                \
-      }                                                                       \
-    }();                                                                      \
+    auto _huge_mem_uninit_guard =                                             \
+        vllm_ascend::op_api_detail::MakeScopeGuard([unInitMemFunc]() {        \
+          if (unInitMemFunc) {                                                \
+            unInitMemFunc(nullptr, false);                                    \
+          }                                                                   \
+        });                                                                   \
+    auto _huge_mem_release_guard =                                            \
+        vllm_ascend::op_api_detail::MakeScopeGuard([releaseMemFunc]() {       \
+          if (releaseMemFunc) {                                               \
+            releaseMemFunc(nullptr, false);                                   \
+          }                                                                   \
+        });                                                                   \
+    auto converted_params = ConvertTypesExceptionSafe(                        \
+        __VA_ARGS__, workspace_size_addr, executor_addr);                     \
+    auto _params_guard =                                                      \
+        vllm_ascend::op_api_detail::MakeScopeGuard([&converted_params]() {    \
+          ReleaseConvertTypes(converted_params);                              \
+        });                                                                   \
+    auto _executor_guard =                                                    \
+        vllm_ascend::op_api_detail::MakeScopeGuard([&executor]() {            \
+          DestroyAclOpExecutorIfValid(executor);                              \
+        });                                                                   \
+    (prepare_fn)(converted_params);                                           \
+    auto workspace_status = call(_get_ws_func, converted_params);             \
+    TORCH_CHECK(workspace_status == 0, "call ", _api_name,                    \
+                " failed, detail:", aclGetRecentErrMsg());                    \
     void *workspace_addr = nullptr;                                           \
-    /* Keep workspace alive until OpCommand::Run() completes. */              \
     at::Tensor workspace_tensor;                                              \
-    try {                                                                     \
-      (prepare_fn)(converted_params);                                         \
-      auto getWorkspaceSizeFunc =                                             \
-          ConvertToOpApiFunc(converted_params, _get_ws_func_addr);            \
-      auto workspace_status = call(getWorkspaceSizeFunc, converted_params);   \
-      TORCH_CHECK(workspace_status == 0, "call ", _api_name,                  \
-                  " failed, detail:", aclGetRecentErrMsg());                  \
-      if (workspace_size != 0) {                                              \
-        at::TensorOptions options =                                           \
-            at::TensorOptions(torch_npu::utils::get_npu_device_type());       \
-        workspace_tensor = at::empty(                                         \
-            {static_cast<int64_t>(workspace_size)}, options.dtype(kByte));    \
-        workspace_addr =                                                      \
-            const_cast<void *>(workspace_tensor.storage().data());            \
-      }                                                                       \
-    } catch (...) {                                                           \
-      ReleaseConvertTypes(converted_params);                                  \
-      ReleaseHugeMem releaseMemFunc =                                         \
-          reinterpret_cast<ReleaseHugeMem>(releaseMemAddr);                   \
-      if (releaseMemFunc) {                                                   \
-        releaseMemFunc(nullptr, false);                                       \
-      }                                                                       \
-      if (unInitMemFunc) {                                                    \
-        unInitMemFunc(nullptr, false);                                        \
-      }                                                                       \
-      throw;                                                                  \
+    if (workspace_size != 0) {                                                \
+      at::TensorOptions options =                                             \
+          at::TensorOptions(torch_npu::utils::get_npu_device_type());         \
+      workspace_tensor = at::empty(                                           \
+          {static_cast<int64_t>(workspace_size)}, options.dtype(kByte));      \
+      workspace_addr =                                                        \
+          const_cast<void *>(workspace_tensor.storage().data());              \
     }                                                                         \
-    auto acl_call = [converted_params, workspace_addr, workspace_size,        \
-                     acl_stream, executor, _op_api_func_addr,                 \
-                     _api_name]() -> int {                                    \
-      typedef int (*OpApiFunc)(void *, uint64_t, aclOpExecutor *,             \
-                               const aclrtStream);                            \
-      OpApiFunc opApiFunc = reinterpret_cast<OpApiFunc>(_op_api_func_addr);   \
-      auto api_ret =                                                          \
-          opApiFunc(workspace_addr, workspace_size, executor, acl_stream);    \
+    auto _task_owner = vllm_ascend::op_api_detail::MakeExecTaskResourceOwner( \
+        converted_params, executor, std::move(workspace_tensor),              \
+        [](auto &p) noexcept { ReleaseConvertTypes(p); },                     \
+        [](aclOpExecutor *e) noexcept { DestroyAclOpExecutorIfValid(e); },    \
+        [releaseMemFunc]() noexcept {                                         \
+          if (releaseMemFunc) {                                               \
+            releaseMemFunc(nullptr, false);                                   \
+          }                                                                   \
+        });                                                                   \
+    /* Ownership transferred to _task_owner; disarm caller-side guards. */    \
+    _executor_guard.dismiss();                                                \
+    _params_guard.dismiss();                                                  \
+    _huge_mem_release_guard.dismiss();                                        \
+    auto acl_call = [_task_owner, workspace_addr, workspace_size, acl_stream, \
+                     _op_api_func, _api_name]() -> int {                      \
+      _task_owner->mark_executor_consumed();                                  \
+      auto api_ret = _op_api_func(workspace_addr, workspace_size,             \
+                                  _task_owner->executor, acl_stream);         \
       if (api_ret != 0) {                                                     \
         const char *recent_err = aclGetRecentErrMsg();                        \
         std::string err_msg = recent_err ? recent_err : "";                   \
-        ReleaseConvertTypes(converted_params);                                \
-        ReleaseHugeMem releaseMemFunc =                                       \
-            reinterpret_cast<ReleaseHugeMem>(releaseMemAddr);                 \
-        if (releaseMemFunc) {                                                 \
-          releaseMemFunc(nullptr, false);                                     \
-        }                                                                     \
+        _task_owner->release_post_exec();                                     \
         TORCH_CHECK(false, "call ", _api_name, " failed, detail:", err_msg);  \
       }                                                                       \
-      ReleaseConvertTypes(converted_params);                                  \
-      ReleaseHugeMem releaseMemFunc =                                         \
-          reinterpret_cast<ReleaseHugeMem>(releaseMemAddr);                   \
-      if (releaseMemFunc) {                                                   \
-        releaseMemFunc(nullptr, false);                                       \
-      }                                                                       \
+      _task_owner->release_post_exec();                                       \
       return api_ret;                                                         \
     };                                                                        \
-    try {                                                                     \
-      at_npu::native::OpCommand cmd;                                          \
-      cmd.Name(_api_name);                                                    \
-      cmd.SetCustomHandler(acl_call);                                         \
-      cmd.Run();                                                              \
-    } catch (...) {                                                           \
-      if (unInitMemFunc) {                                                    \
-        unInitMemFunc(nullptr, false);                                        \
-      }                                                                       \
-      throw;                                                                  \
-    }                                                                         \
-    if (unInitMemFunc) {                                                      \
-      unInitMemFunc(nullptr, false);                                          \
-    }                                                                         \
+    at_npu::native::OpCommand cmd;                                            \
+    cmd.Name(_api_name);                                                      \
+    cmd.SetCustomHandler(acl_call);                                           \
+    cmd.Run();                                                                \
   } while (false)
 
 #endif

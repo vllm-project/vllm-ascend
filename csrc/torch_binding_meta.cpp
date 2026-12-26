@@ -196,12 +196,8 @@ std::tuple<at::Tensor, at::Tensor> grouped_matmul_swiglu_quant_weight_nz_v2_cann
     int64_t group_list_type,
     c10::optional<at::IntArrayRef> tuning_config)
 {
-    (void)weight;
-    (void)weight_assist_matrix;
     (void)bias;
-    (void)x_scale;
     (void)smooth_scale;
-    (void)group_list;
     (void)dequant_mode;
     (void)dequant_dtype;
     (void)quant_mode;
@@ -209,8 +205,34 @@ std::tuple<at::Tensor, at::Tensor> grouped_matmul_swiglu_quant_weight_nz_v2_cann
     (void)group_list_type;
     (void)tuning_config;
 
+    TORCH_CHECK(x.dim() == 2,
+                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects 2D x [M, K], got dim=",
+                x.dim());
+    TORCH_CHECK(x_scale.dim() == 1,
+                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects 1D x_scale [M], got dim=",
+                x_scale.dim());
+    TORCH_CHECK(group_list.dim() == 1,
+                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects 1D group_list [E], got dim=",
+                group_list.dim());
+    TORCH_CHECK(weight.size() == 1,
+                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects non-empty length-1 weight list, got size=",
+                weight.size());
+    TORCH_CHECK(weight_scale.size() == 1,
+                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects non-empty length-1 weight_scale list, got size=",
+                weight_scale.size());
+    TORCH_CHECK(weight[0].dim() == 3,
+                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects 3D weight[0] [E, K, N/8], got dim=",
+                weight[0].dim());
+    TORCH_CHECK(weight_scale[0].dim() == 2,
+                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects 2D weight_scale[0] [E, N], got dim=",
+                weight_scale[0].dim());
+    TORCH_CHECK(weight_assist_matrix.has_value() && weight_assist_matrix.value().size() == 1,
+                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta requires non-empty length-1 weight_assist_matrix for A8W4 MSD");
+    TORCH_CHECK(weight_assist_matrix.value()[0].defined() && weight_assist_matrix.value()[0].dim() == 2,
+                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects defined 2D weight_assist_matrix[0] [E, N]");
+
     auto m = x.sym_size(0);
-    auto n = weight_scale[0].sym_size(weight_scale[0].dim() - 1);
+    auto n = weight_scale[0].sym_size(1);
 
     c10::SymDimVector output_shape = {m, n / c10::SymInt(2)};
     c10::SymDimVector scale_shape = {m};

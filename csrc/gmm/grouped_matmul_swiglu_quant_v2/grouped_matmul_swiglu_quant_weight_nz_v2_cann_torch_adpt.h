@@ -35,6 +35,7 @@
 #include <aclnn/aclnn_base.h>
 #include <aclnn/opdev/common_types.h>
 
+#include "../../aclnn_torch_adapter/NPUBridge.h"
 #include "../../aclnn_torch_adapter/op_api_common.h"
 
 namespace vllm_ascend {
@@ -68,12 +69,24 @@ static_assert(
         Cann17FunctionTraits<Cann17GetWorkspaceSizeFn>::ArgsTuple>::value == 17,
     "CANN-17 GetWorkspaceSize argument tuple size must be 17");
 static_assert(
+    std::is_same_v<
+        Cann17FunctionTraits<Cann17GetWorkspaceSizeFn>::ArgsTuple,
+        std::tuple<const aclTensor *, const aclTensorList *,
+                   const aclTensorList *, const aclTensorList *,
+                   const aclTensor *, const aclTensor *, const aclTensor *,
+                   const aclTensor *, int64_t, int64_t, int64_t, int64_t,
+                   const aclIntArray *, aclTensor *, aclTensor *, uint64_t *,
+                   aclOpExecutor **>>,
+    "CANN-17 GetWorkspaceSize parameter types and const qualifiers must match "
+    "the official 17-parameter ABI");
+static_assert(
     Cann17FunctionTraits<Cann17ExecuteFn>::kArity == 4,
     "aclnnGroupedMatmulSwigluQuantWeightNzV2 must take 4 parameters");
 static_assert(
-    std::tuple_size<
-        Cann17FunctionTraits<Cann17ExecuteFn>::ArgsTuple>::value == 4,
-    "CANN-17 Execute argument tuple size must be 4");
+    std::is_same_v<
+        Cann17FunctionTraits<Cann17ExecuteFn>::ArgsTuple,
+        std::tuple<void *, uint64_t, aclOpExecutor *, aclrtStream>>,
+    "CANN-17 Execute parameter types must match the official 4-parameter ABI");
 
 inline bool IsCustOpApiPath(const char *path) noexcept {
   if (path == nullptr) {
@@ -121,8 +134,6 @@ class Cann17WeightNzV2Registry {
 
   Cann17GetWorkspaceSizeFn get_ws_fn() const noexcept { return get_ws_fn_; }
   Cann17ExecuteFn exec_fn() const noexcept { return exec_fn_; }
-  void *get_ws_addr() const noexcept { return get_ws_addr_; }
-  void *exec_addr() const noexcept { return exec_addr_; }
   const char *error() const noexcept { return err_; }
   const char *loaded_path() const noexcept { return loaded_path_; }
 
@@ -212,6 +223,8 @@ class Cann17WeightNzV2Registry {
     char exec_real[PATH_MAX]{};
     if (dladdr(ws_sym, &ws_info) == 0 || dladdr(exec_sym, &exec_info) == 0 ||
         ws_info.dli_fname == nullptr || exec_info.dli_fname == nullptr ||
+        ws_info.dli_fbase == nullptr || exec_info.dli_fbase == nullptr ||
+        ws_info.dli_fbase != exec_info.dli_fbase ||
         realpath(ws_info.dli_fname, ws_real) == nullptr ||
         realpath(exec_info.dli_fname, exec_real) == nullptr ||
         std::strcmp(ws_real, expected_real) != 0 ||
@@ -224,8 +237,6 @@ class Cann17WeightNzV2Registry {
     }
 
     handle_ = handle;
-    get_ws_addr_ = ws_sym;
-    exec_addr_ = exec_sym;
     get_ws_fn_ = reinterpret_cast<Cann17GetWorkspaceSizeFn>(ws_sym);
     exec_fn_ = reinterpret_cast<Cann17ExecuteFn>(exec_sym);
     CopyStringTrunc(loaded_path_, sizeof(loaded_path_), expected_real);
@@ -253,46 +264,171 @@ class Cann17WeightNzV2Registry {
     Dl_info ws_info{};
     Dl_info exec_info{};
     if (dladdr(ws_sym, &ws_info) == 0 || dladdr(exec_sym, &exec_info) == 0 ||
-        ws_info.dli_fname == nullptr || exec_info.dli_fname == nullptr) {
+        ws_info.dli_fname == nullptr || exec_info.dli_fname == nullptr ||
+        ws_info.dli_fbase == nullptr || exec_info.dli_fbase == nullptr) {
       std::snprintf(err_, sizeof(err_),
                     "dladdr() failed while resolving CANN-17 symbols from %s",
                     path);
       return false;
     }
 
-    if (IsCustOpApiPath(ws_info.dli_fname) ||
-        IsCustOpApiPath(exec_info.dli_fname)) {
+    char ws_real[PATH_MAX]{};
+    char exec_real[PATH_MAX]{};
+    const bool ws_real_ok = realpath(ws_info.dli_fname, ws_real) != nullptr;
+    const bool exec_real_ok =
+        realpath(exec_info.dli_fname, exec_real) != nullptr;
+    const char *ws_origin = ws_real_ok ? ws_real : ws_info.dli_fname;
+    const char *exec_origin = exec_real_ok ? exec_real : exec_info.dli_fname;
+
+    // Enforce dual-symbol same-origin check on default paths as well.
+    if (ws_info.dli_fbase != exec_info.dli_fbase ||
+        std::strcmp(ws_origin, exec_origin) != 0) {
       std::snprintf(err_, sizeof(err_),
-                    "Rejected CANN-17 symbol resolution from custom library "
-                    "libcust_opapi.so (ws=%s, exec=%s)",
-                    ws_info.dli_fname, exec_info.dli_fname);
+                    "CANN-17 symbols resolved from mismatched shared objects "
+                    "(ws=%s [%p], exec=%s [%p])",
+                    ws_origin, ws_info.dli_fbase, exec_origin,
+                    exec_info.dli_fbase);
       return false;
     }
 
-    char resolved_path[PATH_MAX]{};
-    if (realpath(ws_info.dli_fname, resolved_path) != nullptr) {
-      CopyStringTrunc(loaded_path_, sizeof(loaded_path_), resolved_path);
-    } else {
-      CopyStringTrunc(loaded_path_, sizeof(loaded_path_), ws_info.dli_fname);
+    if (IsCustOpApiPath(ws_origin)) {
+      std::snprintf(err_, sizeof(err_),
+                    "Rejected CANN-17 symbol resolution from custom library "
+                    "libcust_opapi.so (%s)",
+                    ws_origin);
+      return false;
     }
 
     handle_ = handle;
-    get_ws_addr_ = ws_sym;
-    exec_addr_ = exec_sym;
     get_ws_fn_ = reinterpret_cast<Cann17GetWorkspaceSizeFn>(ws_sym);
     exec_fn_ = reinterpret_cast<Cann17ExecuteFn>(exec_sym);
+    CopyStringTrunc(loaded_path_, sizeof(loaded_path_), ws_origin);
     err_[0] = '\0';
     return true;
   }
 
   void *handle_ = nullptr;
-  void *get_ws_addr_ = nullptr;
-  void *exec_addr_ = nullptr;
   Cann17GetWorkspaceSizeFn get_ws_fn_ = nullptr;
   Cann17ExecuteFn exec_fn_ = nullptr;
   char loaded_path_[PATH_MAX]{};
   char err_[512]{};
 };
+
+// Front-load all immutable NZ weight, scale, and A8W4 MSD assist invariants
+// directly on ATen/NPU storage descriptors before allocating any ACL tensors
+// or initializing HugeMem.
+inline void ValidateImmutableNzWeights(
+    const at::Tensor &w0, const at::Tensor &ws0,
+    const c10::optional<at::TensorList> &weight_assist_matrix, int64_t e,
+    int64_t k, int64_t n) {
+  TORCH_CHECK(e > 0 && k > 0 && n > 0,
+              "grouped_matmul_swiglu_quant_weight_nz_v2_cann requires E > 0, "
+              "K > 0, N > 0, got E=",
+              e, ", K=", k, ", N=", n);
+  TORCH_CHECK(k % 16 == 0 && n % 64 == 0,
+              "grouped_matmul_swiglu_quant_weight_nz_v2_cann requires "
+              "K % 16 == 0 and N % 64 == 0, got K=",
+              k, ", N=", n);
+
+  TORCH_CHECK(ws0.dim() == 2 && ws0.size(0) == e && ws0.size(1) == n,
+              "grouped_matmul_swiglu_quant_weight_nz_v2_cann expects 2D "
+              "weight_scale[0] [E, N]");
+  TORCH_CHECK(ws0.scalar_type() == at::kLong ||
+                  ws0.scalar_type() == at::ScalarType::UInt64,
+              "grouped_matmul_swiglu_quant_weight_nz_v2_cann expects INT64 or "
+              "UINT64 weight_scale[0], got ",
+              ws0.scalar_type());
+
+  TORCH_CHECK(w0.is_privateuseone(),
+              "grouped_matmul_swiglu_quant_weight_nz_v2_cann expects NPU "
+              "weight[0]");
+  TORCH_CHECK(w0.scalar_type() == at::kInt,
+              "grouped_matmul_swiglu_quant_weight_nz_v2_cann expects INT32 "
+              "packed weight[0], got ",
+              w0.scalar_type());
+  TORCH_CHECK(w0.dim() == 3 && w0.size(0) == e && w0.size(1) == k &&
+                  w0.size(2) == n / 8,
+              "grouped_matmul_swiglu_quant_weight_nz_v2_cann expects "
+              "weight[0] view shape [E, K, N/8]");
+  TORCH_CHECK(w0.storage_offset() == 0,
+              "grouped_matmul_swiglu_quant_weight_nz_v2_cann requires "
+              "weight[0].storage_offset() == 0");
+
+  const auto &w_desc = NPUBridge::GetNpuStorageImplDesc(w0);
+  TORCH_CHECK(w_desc.npu_format_ == ACL_FORMAT_FRACTAL_NZ,
+              "grouped_matmul_swiglu_quant_weight_nz_v2_cann requires "
+              "weight[0] NPU storage format ACL_FORMAT_FRACTAL_NZ");
+  const auto &w_storage = w_desc.storage_sizes_;
+  TORCH_CHECK(w_storage.size() == 5 && w_storage[0] == e &&
+                  w_storage[1] == n / 64 && w_storage[2] == k / 16 &&
+                  w_storage[3] == 16 &&
+                  (w_storage[4] == 32 || w_storage[4] == 8),
+              "grouped_matmul_swiglu_quant_weight_nz_v2_cann requires "
+              "weight[0] NZ storage shape [E, N/64, K/16, 16, 32 or 8]");
+
+  // Official CANN 17-param A8W4 MSD unconditionally requires a non-null
+  // length-1 FP32 [E, N] weight_assist_matrix (CheckInputOutDimsA4W4orA8W4
+  // rejects nullptr with ACLNN_ERR_PARAM_INVALID).
+  TORCH_CHECK(weight_assist_matrix.has_value() &&
+                  weight_assist_matrix.value().size() == 1,
+              "grouped_matmul_swiglu_quant_weight_nz_v2_cann requires a "
+              "length-1 weight_assist_matrix for A8W4 MSD");
+  const at::Tensor &assist0 = weight_assist_matrix.value()[0];
+  TORCH_CHECK(assist0.defined() && assist0.scalar_type() == at::kFloat,
+              "weight_assist_matrix[0] must be a defined FP32 tensor");
+  TORCH_CHECK(assist0.dim() == 2 && assist0.size(0) == e &&
+                  assist0.size(1) == n,
+              "weight_assist_matrix[0] must have shape [E, N]");
+}
+
+// Adjusts only the temporary ACL descriptors created for this call (zero
+// device copy) before they are passed as const pointers into the 17-param API.
+template <typename ConvertedTuple>
+inline void PrepareCann17WeightNzV2(ConvertedTuple &converted_params,
+                                    int64_t e, int64_t k, int64_t n) {
+  static_assert(
+      std::tuple_size_v<std::decay_t<ConvertedTuple>> == 17,
+      "CANN-17 aclnnGroupedMatmulSwigluQuantWeightNzV2GetWorkspaceSize must "
+      "receive strictly 17 arguments");
+
+  aclTensorList *acl_weight_list = std::get<1>(converted_params);
+  aclTensorList *acl_weight_scale_list = std::get<2>(converted_params);
+  TORCH_CHECK(acl_weight_list != nullptr && acl_weight_list->Size() == 1,
+              "acl weight list must be non-null with size 1");
+  TORCH_CHECK(
+      acl_weight_scale_list != nullptr && acl_weight_scale_list->Size() == 1,
+      "acl weight_scale list must be non-null with size 1");
+
+  aclTensor *acl_weight = const_cast<aclTensor *>((*acl_weight_list)[0]);
+  aclTensor *acl_weight_scale =
+      const_cast<aclTensor *>((*acl_weight_scale_list)[0]);
+  TORCH_CHECK(acl_weight != nullptr && acl_weight_scale != nullptr,
+              "acl weight[0] and weight_scale[0] must be non-null");
+
+  const auto storage_shape = acl_weight->GetStorageShape();
+  const auto view_shape = acl_weight->GetViewShape();
+  TORCH_CHECK(acl_weight->GetDataType() == op::DataType::DT_INT32 &&
+                  acl_weight->GetStorageFormat() ==
+                      op::Format::FORMAT_FRACTAL_NZ &&
+                  acl_weight->GetViewOffset() == 0,
+              "acl weight[0] must be DT_INT32 FORMAT_FRACTAL_NZ with offset 0");
+  TORCH_CHECK(view_shape.GetDimNum() == 3 && view_shape[0] == e &&
+                  view_shape[1] == k && view_shape[2] == n / 8,
+              "acl weight[0] viewShape must match [E, K, N/8]");
+  TORCH_CHECK(storage_shape.GetDimNum() == 5 && storage_shape[0] == e &&
+                  storage_shape[1] == n / 64 && storage_shape[2] == k / 16 &&
+                  storage_shape[3] == 16 &&
+                  (storage_shape[4] == 32 || storage_shape[4] == 8),
+              "acl weight[0] storageShape must match "
+              "[E, N/64, K/16, 16, 32 or 8]");
+  acl_weight->SetStorageShape({e, n / 64, k / 16, 16, 8});
+
+  const auto ws_dtype = acl_weight_scale->GetDataType();
+  TORCH_CHECK(ws_dtype == op::DataType::DT_INT64 ||
+                  ws_dtype == op::DataType::DT_UINT64,
+              "acl weight_scale[0] must have DT_INT64 or DT_UINT64");
+  acl_weight_scale->SetDataType(op::DataType::DT_UINT64);
+}
 
 }  // namespace detail
 
@@ -387,64 +523,15 @@ grouped_matmul_swiglu_quant_weight_nz_v2_cann(
 
   const at::Tensor &w0 = weight[0];
   const at::Tensor &ws0 = weight_scale[0];
-
   TORCH_CHECK(ws0.dim() == 2,
               "grouped_matmul_swiglu_quant_weight_nz_v2_cann expects 2D "
               "weight_scale[0] [E, N], got dim=",
               ws0.dim());
-  TORCH_CHECK(ws0.scalar_type() == at::kLong ||
-                  ws0.scalar_type() == at::ScalarType::UInt64,
-              "grouped_matmul_swiglu_quant_weight_nz_v2_cann expects INT64 or "
-              "UINT64 weight_scale[0], got ",
-              ws0.scalar_type());
-
   const int64_t n = ws0.size(1);
-  TORCH_CHECK(e > 0 && k > 0 && n > 0,
-              "grouped_matmul_swiglu_quant_weight_nz_v2_cann requires E > 0, "
-              "K > 0, N > 0, got E=",
-              e, ", K=", k, ", N=", n);
-  TORCH_CHECK(ws0.size(0) == e,
-              "weight_scale[0].size(0) (", ws0.size(0),
-              ") must match group_list.size(0) (", e, ")");
-  TORCH_CHECK(k % 16 == 0 && n % 64 == 0,
-              "grouped_matmul_swiglu_quant_weight_nz_v2_cann requires "
-              "K % 16 == 0 and N % 64 == 0, got K=",
-              k, ", N=", n);
 
-  TORCH_CHECK(w0.scalar_type() == at::kInt,
-              "grouped_matmul_swiglu_quant_weight_nz_v2_cann expects INT32 "
-              "packed weight[0], got ",
-              w0.scalar_type());
-  TORCH_CHECK(w0.dim() == 3 && w0.size(0) == e && w0.size(1) == k &&
-                  w0.size(2) == n / 8,
-              "grouped_matmul_swiglu_quant_weight_nz_v2_cann expects "
-              "weight[0] view shape [E, K, N/8]");
-  TORCH_CHECK(w0.storage_offset() == 0,
-              "grouped_matmul_swiglu_quant_weight_nz_v2_cann requires "
-              "weight[0].storage_offset() == 0");
+  detail::ValidateImmutableNzWeights(w0, ws0, weight_assist_matrix, e, k, n);
 
-  // Support both asymmetric MSD A8W4 (length-1 FP32 [E, N] list) and
-  // symmetric quantization (nullopt / empty list -> nullptr).
-  c10::optional<at::TensorList> weight_assist_opt = c10::nullopt;
-  if (weight_assist_matrix.has_value() &&
-      !weight_assist_matrix.value().empty()) {
-    const auto &assist_list = weight_assist_matrix.value();
-    TORCH_CHECK(assist_list.size() == 1,
-                "grouped_matmul_swiglu_quant_weight_nz_v2_cann expects empty "
-                "or length-1 weight_assist_matrix, got ",
-                assist_list.size());
-    const at::Tensor &assist0 = assist_list[0];
-    if (assist0.defined() && assist0.numel() > 0) {
-      TORCH_CHECK(assist0.scalar_type() == at::kFloat,
-                  "weight_assist_matrix[0] must be FP32, got ",
-                  assist0.scalar_type());
-      TORCH_CHECK(assist0.dim() == 2 && assist0.size(0) == e &&
-                      assist0.size(1) == n,
-                  "weight_assist_matrix[0] must have shape [E, N]");
-      weight_assist_opt = weight_assist_matrix;
-    }
-  }
-
+  c10::optional<at::TensorList> weight_assist_opt = weight_assist_matrix;
   at::Tensor bias_real = bias.value_or(at::Tensor());
   at::Tensor smooth_scale_real = smooth_scale.value_or(at::Tensor());
 
@@ -460,65 +547,36 @@ grouped_matmul_swiglu_quant_weight_nz_v2_cann(
     return std::tuple<at::Tensor, at::Tensor>(output, output_scale);
   }
 
+  auto ws_fn = registry.get_ws_fn();
+  auto exec_fn = registry.exec_fn();
+  static_assert(
+      std::is_same_v<decltype(ws_fn), detail::Cann17GetWorkspaceSizeFn>,
+      "ws_fn must have the exact const-correct 17-param CANN signature");
+  static_assert(
+      std::is_same_v<decltype(exec_fn), detail::Cann17ExecuteFn>,
+      "exec_fn must have the exact 4-param CANN Execute signature");
+  static_assert(
+      std::is_same_v<
+          decltype(ws_fn),
+          aclnnStatus (*)(
+              const aclTensor *, const aclTensorList *, const aclTensorList *,
+              const aclTensorList *, const aclTensor *, const aclTensor *,
+              const aclTensor *, const aclTensor *, int64_t, int64_t, int64_t,
+              int64_t, const aclIntArray *, aclTensor *, aclTensor *,
+              uint64_t *, aclOpExecutor **)>,
+      "ws_fn must preserve const on params 1-8 and 13");
+  static_assert(
+      std::is_same_v<
+          decltype(exec_fn),
+          aclnnStatus (*)(void *, uint64_t, aclOpExecutor *, aclrtStream)>,
+      "exec_fn must match the 4-param CANN Execute ABI");
+
   auto prepare_descriptors = [e, k, n](auto &converted_params) {
-    using DecayedTuple = std::decay_t<decltype(converted_params)>;
-    static_assert(
-        std::tuple_size<DecayedTuple>::value == 17,
-        "CANN-17 aclnnGroupedMatmulSwigluQuantWeightNzV2GetWorkspaceSize must "
-        "be invoked with strictly 17 arguments");
-    static_assert(
-        std::is_same<
-            DecayedTuple,
-            std::tuple<aclTensor *, aclTensorList *, aclTensorList *,
-                       aclTensorList *, aclTensor *, aclTensor *, aclTensor *,
-                       aclTensor *, int64_t, int64_t, int64_t, int64_t,
-                       aclIntArray *, aclTensor *, aclTensor *, uint64_t *,
-                       aclOpExecutor **>>::value,
-        "CANN-17 converted parameter types do not match the 17-param ABI");
-
-    aclTensorList *acl_weight_list = std::get<1>(converted_params);
-    aclTensorList *acl_weight_scale_list = std::get<2>(converted_params);
-    TORCH_CHECK(acl_weight_list != nullptr && acl_weight_list->Size() == 1,
-                "acl weight list must be non-null with size 1");
-    TORCH_CHECK(
-        acl_weight_scale_list != nullptr && acl_weight_scale_list->Size() == 1,
-        "acl weight_scale list must be non-null with size 1");
-
-    aclTensor *acl_weight = const_cast<aclTensor *>((*acl_weight_list)[0]);
-    aclTensor *acl_weight_scale =
-        const_cast<aclTensor *>((*acl_weight_scale_list)[0]);
-    TORCH_CHECK(acl_weight != nullptr && acl_weight_scale != nullptr,
-                "acl weight[0] and weight_scale[0] must be non-null");
-
-    const auto storage_shape = acl_weight->GetStorageShape();
-    const auto view_shape = acl_weight->GetViewShape();
-    TORCH_CHECK(acl_weight->GetDataType() == op::DataType::DT_INT32,
-                "acl weight[0] must have DT_INT32");
-    TORCH_CHECK(acl_weight->GetStorageFormat() == op::Format::FORMAT_FRACTAL_NZ,
-                "acl weight[0] must have FORMAT_FRACTAL_NZ");
-    TORCH_CHECK(acl_weight->GetViewOffset() == 0,
-                "acl weight[0] must have view offset 0");
-    TORCH_CHECK(view_shape.GetDimNum() == 3 && view_shape[0] == e &&
-                    view_shape[1] == k && view_shape[2] == n / 8,
-                "acl weight[0] viewShape must match [E, K, N/8]");
-    TORCH_CHECK(storage_shape.GetDimNum() == 5 && storage_shape[0] == e &&
-                    storage_shape[1] == n / 64 && storage_shape[2] == k / 16 &&
-                    storage_shape[3] == 16 &&
-                    (storage_shape[4] == 32 || storage_shape[4] == 8),
-                "acl weight[0] storageShape must match "
-                "[E, N/64, K/16, 16, 32 or 8]");
-    acl_weight->SetStorageShape({e, n / 64, k / 16, 16, 8});
-
-    const auto ws_dtype = acl_weight_scale->GetDataType();
-    TORCH_CHECK(ws_dtype == op::DataType::DT_INT64 ||
-                    ws_dtype == op::DataType::DT_UINT64,
-                "acl weight_scale[0] must have DT_INT64 or DT_UINT64");
-    acl_weight_scale->SetDataType(op::DataType::DT_UINT64);
+    detail::PrepareCann17WeightNzV2(converted_params, e, k, n);
   };
 
-  EXEC_NPU_CMD_WITH_API("aclnnGroupedMatmulSwigluQuantWeightNzV2",
-                        registry.get_ws_addr(), registry.exec_addr(),
-                        prepare_descriptors, x, weight, weight_scale,
+  EXEC_NPU_CMD_WITH_API("aclnnGroupedMatmulSwigluQuantWeightNzV2", ws_fn,
+                        exec_fn, prepare_descriptors, x, weight, weight_scale,
                         weight_assist_opt, bias_real, x_scale,
                         smooth_scale_real, group_list, dequant_mode_real,
                         dequant_dtype_real, quant_mode_real,
