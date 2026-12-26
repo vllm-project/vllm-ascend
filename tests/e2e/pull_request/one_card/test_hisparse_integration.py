@@ -675,16 +675,12 @@ def test_direct_target_mirror_survives_legal_draft_writes(
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.hisparse import runtime
     from vllm.v1.hisparse.runtime import HiSparseCacheHandle, PagedCacheView
+    from vllm.v1.hisparse.types import HiSparseRowMirror
     from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 
     from vllm_ascend.hisparse.connector import HiSparseConnector
     from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target_host_mirror
     from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
-
-    if vllm_version_is("0.35.0"):
-        from vllm.v1.hisparse.types import SparseKVRowMirror as HiSparseRowMirror
-    else:
-        from vllm.v1.hisparse.types import HiSparseRowMirror
 
     width, block, gpu_blocks, host_blocks = 656, 128, 5, 3
     page = block * width
@@ -762,8 +758,8 @@ def test_direct_target_mirror_survives_legal_draft_writes(
                 max_num_reqs=max_num_reqs,
                 rows_per_unit=1,
                 **(
-                    {"resident_source_index": group}
-                    if vllm_version_is("0.35.0")
+                    {"device_group_index": group}
+                    if vllm_version_is("0.36.0")
                     else {
                         "device_group_index": group,
                         "residency_hot": view,
@@ -838,7 +834,7 @@ def test_direct_target_mirror_survives_legal_draft_writes(
             worker._set_row_mirrors(mirrors)
             for handle in handles:
                 handle.mirror_slot_mapping = written
-                if vllm_version_is("0.35.0"):
+                if vllm_version_is("0.36.0"):
                     handle.num_actual_tokens = handle.num_decode_tokens = written.numel()
                     handle.decode_batch = handle.host_mirror_required = True
                     handle.req_id_per_token = requests
@@ -865,7 +861,7 @@ def test_direct_target_mirror_survives_legal_draft_writes(
             assert proxy._overlap_draft and proxy._pending_event is worker.host_write_event
             draft = handles[2]
             # Target mirror completion clears the forward state before draft writes.
-            if vllm_version_is("0.35.0"):
+            if vllm_version_is("0.36.0"):
                 draft.num_actual_tokens = written.numel()
             else:
                 draft._forwards[None] = runtime.HiSparseForwardState(num_actual_tokens=written.numel())
