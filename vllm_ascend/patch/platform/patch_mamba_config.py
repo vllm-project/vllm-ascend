@@ -158,32 +158,3 @@ def verify_and_update_config(cls, vllm_config) -> None:
 
 
 vllm.model_executor.models.config.HybridAttentionMambaModelConfig.verify_and_update_config = verify_and_update_config
-
-
-_orig_mamba_verify_and_update_config = MambaModelConfig.verify_and_update_config
-
-
-def _ascend_mamba_verify_and_update_config(vllm_config) -> None:
-    """Allow a non-zero prefix-cache retention interval on Ascend hybrid Mamba.
-
-    vLLM #72081 restricts ``prefix_cache_retention_interval`` to 0/None for
-    Mamba and hybrid Mamba models because the CUDA backend does not implement
-    retention for recurrent groups. Ascend's hybrid KV cache planning honors
-    the interval for hybrid groups (Kimi-K3.1, GLM-5.3 etc.), so keep the
-    pre-#72081 behavior here: neutralize the interval only for the upstream
-    validation, then restore it so the Ascend cache builders still see the
-    requested value.
-    """
-    cache_config = vllm_config.cache_config
-    retention_interval = cache_config.prefix_cache_retention_interval
-    if retention_interval in (0, None):
-        _orig_mamba_verify_and_update_config(vllm_config)
-        return
-    cache_config.prefix_cache_retention_interval = None
-    try:
-        _orig_mamba_verify_and_update_config(vllm_config)
-    finally:
-        cache_config.prefix_cache_retention_interval = retention_interval
-
-
-MambaModelConfig.verify_and_update_config = _ascend_mamba_verify_and_update_config
