@@ -494,19 +494,29 @@ def test_random_bonus_distribution_matches_softmax():
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
     reason="Requires Ascend A2/A3/A5",
 )
+@pytest.mark.parametrize(
+    "target,draft,dtype",
+    [
+        ([0.35, 0.30, 0.20, 0.10, 0.05], [0.10, 0.35, 0.15, 0.15, 0.25], torch.float32),
+        # Token 0 cancels. Compute the reference and log inputs in FP64 so
+        # host-side flushing cannot erase the 1:2 residual on tokens 1 and 2.
+        ([1.0, 2e-41, 2e-41], [1.0, 1e-41, 0.0], torch.float64),
+    ],
+    ids=["normal", "subnormal"],
+)
 @torch.inference_mode()
-def test_full_draft_residual_distribution_matches_positive_p_minus_q():
-    p = torch.tensor([0.35, 0.30, 0.20, 0.10, 0.05], dtype=torch.float32)
-    q = torch.tensor([0.10, 0.35, 0.15, 0.15, 0.25], dtype=torch.float32)
+def test_full_draft_residual_distribution_matches_positive_p_minus_q(target, draft, dtype):
+    p = torch.tensor(target, dtype=dtype)
+    q = torch.tensor(draft, dtype=dtype)
     residual = torch.clamp(p - q, min=0.0)
     expected = residual / residual.sum()
 
     lengths = [2] * STAT_TRIALS
     total_logits = 2 * STAT_TRIALS
     target_logits = torch.empty(total_logits, p.numel(), dtype=torch.float32, device=DEVICE)
-    target_logits[0::2] = p.log().to(DEVICE)
-    target_logits[1::2] = p.log().to(DEVICE)
-    draft_logits = _repeat_rows(q.log(), STAT_TRIALS).unsqueeze(1).to(DEVICE)
+    target_logits[0::2] = p.log().float().to(DEVICE)
+    target_logits[1::2] = p.log().float().to(DEVICE)
+    draft_logits = _repeat_rows(q.log().float(), STAT_TRIALS).unsqueeze(1).to(DEVICE)
     sampled = torch.full((STAT_TRIALS, 2), -1, dtype=torch.int64, device=DEVICE)
     num_sampled = torch.zeros(STAT_TRIALS, dtype=torch.int32, device=DEVICE)
     zeros = torch.zeros(STAT_TRIALS, dtype=torch.float32, device=DEVICE)
