@@ -90,6 +90,15 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Opt-in persistent 2D-burst Triton kernels for Qwen4Exp decomposed TextGatedResidual.
+    "VLLM_ASCEND_HC_DECOMPOSED_PERSISTENT": lambda: _bool_env("VLLM_ASCEND_HC_DECOMPOSED_PERSISTENT", False),
+    # Optional override for minimum eager prefill token count to route Qwen4Exp
+    # TextGatedResidual through decomposed NZ + persistent kernels. When unset,
+    # HardwareProfile.qwen4exp_hc_persistent_prefill_min_rows supplies the
+    # family-calibrated crossover when VLLM_ASCEND_HC_DECOMPOSED_PERSISTENT=1.
+    "VLLM_ASCEND_HC_DECOMPOSED_PREFILL_MIN_ROWS": lambda: (
+        int(v) if (v := os.getenv("VLLM_ASCEND_HC_DECOMPOSED_PREFILL_MIN_ROWS", "").strip()) else None
+    ),
 }
 
 # end-env-vars-definition
