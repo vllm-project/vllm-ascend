@@ -1,0 +1,11 @@
+pr: 26879
+entries:
+  - category: documentation
+    text: >-
+      The Qwen3-8B, Qwen3-4B, Qwen3-1.7B and Qwen3.5-27B Ascend recipe pages now
+      document multi-node tensor parallel deployment (per-node commands,
+      `--headless`, and the HCCL/Gloo interface variables) and LMCache KV offload
+      (install `lmcache` in the vLLM Ascend environment, start `lmcache server`,
+      single node only). The Qwen3.5-27B page also states which A3 and A2
+      configurations were validated and links the model tutorial. Neither path
+      was validated on Ascend beyond the recorded configurations.

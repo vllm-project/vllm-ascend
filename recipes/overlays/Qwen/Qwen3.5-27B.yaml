@@ -243,3 +243,49 @@ strategy_overrides:
         extra_args: ['--data-parallel-size', '1']
       ascend_910b:
         extra_args: ['--data-parallel-size', '1']
+
+guide_sections:
+  ascend: |
+    ## Ascend deployment and evaluation
+
+    Serve the BF16 checkpoint at TP2, or the ModelSlim W8A8 checkpoint with
+    `--quantization ascend`, on one Atlas 800I A3 (16x 910C) or A2 (8x 910B)
+    node. The A3 configuration was validated for this recipe with the
+    throughput, low-latency, long-context and BF16 configurations. The A2 path
+    was not validated on real hardware: the recorded A2 lane is the 32 GB CI
+    configuration (TP2 + DP4, 32768 context), and the 64 GB A2 layout was not
+    exercised. The FP8 and INT4 variants come from the core recipe and were not
+    separately tested on Ascend.
+
+    ### Multi-node deployment
+
+    Multi-node TP splits the model across the NPUs of every selected node. Use
+    the same `--nnodes` and `--master-addr` on every node, with `--master-addr`
+    set to node 0's reachable IP address. Assign each node a unique
+    `--node-rank` starting at `0`. Node 0 serves requests, and every other node
+    adds `--headless`.
+
+    On each node, replace the placeholders with the local interface name and IP
+    address used for inter-node communication.
+
+    ```bash
+    IFACE_NAME="<LOCAL_INTERFACE_NAME>"
+    export HCCL_IF_IP="<LOCAL_COMMUNICATION_IP>"
+    export HCCL_SOCKET_IFNAME="$IFACE_NAME"
+    export GLOO_SOCKET_IFNAME="$IFACE_NAME"
+    export TP_SOCKET_IFNAME="$IFACE_NAME"
+    ```
+
+    Multi-node TP has no recorded Ascend evidence for this checkpoint.
+
+    ### LMCache KV offload
+
+    Pick LMCache in the KV Offload row to attach `LMCacheMPConnector`. Install
+    `lmcache` in the same Python environment as vLLM Ascend, start
+    `lmcache server` from a separate shell, then run the generated `vllm serve`
+    command; the builder renders the server command on the LMCache Server tab.
+    LMCache is single-node only and was not validated for this checkpoint on
+    Ascend. See the [LMCache deployment guide](https://docs.vllm.ai/projects/ascend/en/latest/user_guide/feature_guide/lmcache_deployment.html).
+
+    See the [Qwen3.5-27B tutorial](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen3.5-27B-Qwen3.6-27B.html)
+    for the installation, accuracy and performance procedures.
