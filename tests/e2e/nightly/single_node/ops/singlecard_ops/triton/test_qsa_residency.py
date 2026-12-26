@@ -9,6 +9,7 @@ import vllm_ascend.vllm_ascend_C  # noqa: F401
 
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.host_pool import allocate_mapped_host
+from vllm_ascend.models.qwen4_exp.hisparse_connector import _check_lru_refill
 from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
 from vllm_ascend.ops.triton.qwen4_exp.qsa_lru import qsa_lru_refill
 from vllm_ascend.ops.triton.qwen4_exp.qsa_residency import qsa_refill_groups, qsa_refill_pages
@@ -74,6 +75,7 @@ def test_qsa_lru_mtp_mapped_replay(mx_cache):
     capacity, rows = 1280, 4  # MTP3 can demand 2048 distinct groups.
     pages = torch.arange(1, len(payload), dtype=torch.int32, device="npu").unsqueeze(0)
     src = pages.clone()
+    payload[1, :plane].fill_(0x5A)
     source = _group_bytes(payload[1:], plane)
     queue = pages.new_zeros((2, capacity))
     stats = torch.zeros(6, dtype=torch.int64, device="npu")
@@ -81,26 +83,59 @@ def test_qsa_lru_mtp_mapped_replay(mx_cache):
     ids, starts, states = pages.new_zeros(rows), pages.new_tensor([0, rows]), pages.new_tensor([1])
     active = states.bool()
     scale = torch.arange(256, dtype=torch.uint8).npu()
+    failed = pages.new_zeros(1)
+    positions = pages.new_full((rows,), pages.size(1) * 128 - 1)
+    lengths = positions[:1] + 1
 
     def forward():
-        return qsa_lru_refill(
-            mapped, device, src, pages, indices, ids, starts, states, active, 0, pages.size(1), queue, stats, scale
+        slots = qsa_lru_refill(
+            mapped,
+            device,
+            src,
+            pages,
+            indices,
+            ids,
+            starts,
+            states,
+            active,
+            0,
+            pages.size(1),
+            queue,
+            stats,
+            scale,
+            failed,
         )
+        packed, counts, visible, _, table = prepare_qsa_gbsa_inputs(
+            indices, positions, lengths, ids, pages, 1, group_map=(0, slots)
+        )
+        return slots, packed, counts, visible, table
 
     forward()
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()
     try:
         with torch.npu.graph(graph):
-            result = forward()
+            result, packed, counts, visible, row_table = forward()
 
-        # A failed copy to victim slot zero must be retried on the first full refill.
-        src[0, 0] = -1
+        # Seed victim zero with another group's bytes. Never expose it to GBSA
+        # on this replay, including when all four MTP rows share the miss.
+        device[1].flatten()[:plane].fill_(0xA5)
         indices[:, 0] = 0
-        graph.replay()
-        assert stats.tolist() == [0, 0, 0, 1, 0, 0]
-        assert result[0, 0].item() == 0
-        src.copy_(pages)
+        for table, invalid in ((pages, 0), (pages, len(device)), (src, len(payload)), (src, -1)):
+            queue.zero_()
+            stats.zero_()
+            failed.zero_()
+            table[0, 0] = invalid
+            graph.replay()
+            with pytest.raises(RuntimeError, match="selected cold group"):
+                _check_lru_refill(failed.cpu())
+            assert stats.tolist() == [0, 0, 0, 1, 0, 0]
+            assert result[0, 0].item() > 0
+            assert (packed.cpu() == -1).all() and not counts.cpu().any() and not visible.cpu().any()
+            assert not row_table.cpu().any()
+            assert (device[1].cpu().flatten()[:plane] == 0xA5).all()
+            table[0, 0] = 1
+        failed.zero_()
         # Keep the first half hot. A temporary overflow must miss again on the last replay.
         half = capacity // 2
         for start, count, misses, overflow in [
@@ -116,9 +151,11 @@ def test_qsa_lru_mtp_mapped_replay(mx_cache):
             indices[:, :512].copy_(selection)
             stats.zero_()
             graph.replay()
+            _check_lru_refill(failed.cpu())
             assert stats.tolist() == [misses, misses * (2 * plane // 32 + 32), 0, 0, count - misses, overflow]
             slots = -result[0].cpu()[groups] - 1
             assert slots.min() >= 0
+            assert packed[0, 0, 0].item() == slots[0]
             target = _group_bytes(device[1:].cpu().flatten(1), plane)
             assert torch.equal(source[groups], target[slots])
     finally:

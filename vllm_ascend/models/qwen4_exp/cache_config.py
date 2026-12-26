@@ -40,6 +40,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     LRU_MAX_GROUPS,
     LRU_MAX_ROWS,
 )
+from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheLayerConfig
@@ -513,6 +514,11 @@ def qsa_resident_max_len(vllm_config: VllmConfig) -> int | None:
         return None
     if type(limit) is not int or limit <= 0 or limit != vllm_config.model_config.max_model_len:
         raise ValueError("qsa_resident_max_len must match the positive max_model_len")
+    if vllm_version_is("0.35.0"):
+        raise NotImplementedError(
+            "qsa_resident_max_len requires the HiSparseDeviceManager and device residency API "
+            "from vLLM main. vLLM 0.35.0 does not support native QSA pages."
+        )
     return limit
 
 

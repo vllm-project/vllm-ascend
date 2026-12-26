@@ -44,15 +44,19 @@ It accepts a contiguous per-state queue of packed int32 entries, request
 boundaries, scheduler state IDs and one activation flag per request.
 A zero or negative page ID is invalid on this path. An inactive request
 keeps identity mapping while its cold interval is still being written.
-The result is a contiguous map of negative one-based physical group slots.
+The map uses negative one-based physical group slots for successful
+refills and hits, zero for identity mapping and a positive value for a failed refill.
 GBSA remaps only after sorting logical groups to preserve the accumulation order.
 Each row supplies 512 explicit four-token group indices. The three trailing
 columns describe residual tokens which GBSA reads in place. MTP2 and MTP3
 can therefore select at most 1536 and 2048 distinct groups per request,
 respectively. The queue is scoped to one request and layer. Importing a
 prefix invalidates the old queue for that scheduler slot. A failed copy
-must be retried. The six counters extend the basic four with hit and
-temporary overflow group counts.
+invalidates the slot for retry and sets a shared int32 failure flag.
+The worker clears this flag once per step. GBSA input preparation masks
+the affected query, and the worker rejects the step before delivering
+its output. The six counters extend the basic four with hit and temporary
+overflow group counts.
 
 ## Test Cases
 

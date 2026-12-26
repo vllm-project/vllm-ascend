@@ -2,14 +2,24 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Allocation and Pull lifetimes for native QSA with a Host-backed history interval."""
 
+import math
 from dataclasses import dataclass, replace
 from functools import partial
+from typing import TYPE_CHECKING
 
-from vllm.utils.math_utils import cdiv
-from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager, HiSparseHotManager, MambaManager
+from vllm.utils.math_utils import cdiv, round_up
+from vllm.v1.core.single_type_kv_cache_manager import HiSparseHotManager, MambaManager
 
 from vllm_ascend.models.qwen4_exp.cache_config import QSA_COLD_PAGES_PER_BLOCK, qsa_cold_range, qsa_resident_packing
-from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE, GBSA_V_SCALE_ALIGNMENT_BYTES
+from vllm_ascend.utils import vllm_version_is
+
+if TYPE_CHECKING or not vllm_version_is("0.35.0"):
+    from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager
+else:
+    # TODO: Remove this import alias and the qsa_resident_max_len guard once
+    # the release pin provides both the device manager and its coordinator.
+    from vllm.v1.core.single_type_kv_cache_manager import HiSparseResidentManager as HiSparseDeviceManager
 
 
 def _qsa_pull_prefix(manager, request, max_cache_hit_length=None):
@@ -174,18 +184,44 @@ class QSADeviceManager(HiSparseDeviceManager):
         return super().allocate_new_blocks(request_id, pages * self.block_size, num_tokens_main_model)
 
 
+def _native_block_stride(groups, packing: int, *, cold: bool) -> int:
+    """Size one shared device block before Core budgets and places its tensors."""
+    lanes = QSA_COLD_PAGES_PER_BLOCK if cold else packing
+    lanes_per_bank = lanes // packing
+    alignment = lanes * GBSA_V_SCALE_ALIGNMENT_BYTES
+    size = 0
+    for group in groups:
+        if group.host_resident:
+            continue
+        specs = group.kv_cache_specs.values()
+        alignment = math.lcm(alignment, *(spec.get_block_stride_alignment() for spec in specs))
+        size = max(size, group.page_size_bytes)
+        if group.manager_cls is HiSparseDeviceManager:
+            # Core groups equal-sized layer pages. Each bank must fit every
+            # layer, and a layer page cannot straddle two scratch lanes.
+            page_bytes = next(iter(specs)).page_size_bytes
+            regions_per_lane = cdiv(len(specs), lanes_per_bank)
+            size = max(size, lanes * regions_per_lane * page_bytes)
+    return round_up(size, alignment)
+
+
 def configure_qsa_managers(vllm_config, hisparse_groups):
     """Keep Core's Host and indexer groups, replacing only native device and hot allocation."""
     start, end = qsa_cold_range(vllm_config)
+    packing = qsa_resident_packing(vllm_config)
+    stride = _native_block_stride(hisparse_groups, packing, cold=end > start)
     policy = QSADeviceManager.config(
         cold_start=start,
         cold_end=end,
-        resident_packing=qsa_resident_packing(vllm_config),
+        resident_packing=packing,
         allow_import=vllm_config.kv_transfer_config.kv_connector == "MultiConnector",
     )
     for index, group in enumerate(hisparse_groups):
         if group.manager_cls is HiSparseDeviceManager:
-            hisparse_groups[index] = replace(group, manager_config=policy)
+            # Constrain the shared stride, preserving the offsets shared by
+            # Device and Hot and the single-page layout on Host.
+            specs = {name: replace(spec, block_stride_alignment=stride) for name, spec in group.kv_cache_specs.items()}
+            hisparse_groups[index] = replace(group, manager_config=policy, kv_cache_specs=specs)
         elif group.manager_cls is HiSparseHotManager:
             hot = QSAHotManager.config(blocks_per_request=group.manager_config.params.blocks_per_request)
             hisparse_groups[index] = replace(group, manager_config=hot)

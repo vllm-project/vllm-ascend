@@ -100,6 +100,12 @@ def _prepare_qsa_gbsa_rows_kernel(
             cold = (offset >= 0) & (offset < cold_width)
             slot = tl.load(group_map + request * cold_width + tl.where(cold, offset, 0), cold, 0)
             packed = tl.where(cold & (slot < 0), cold_start - slot - 1, packed)
+            # A failed refill invalidates this query, including its implicit
+            # tail. The worker reports the error before returning any tokens.
+            failed = tl.max(slot, 0) > 0
+            packed = tl.where(failed, -1, packed)
+            count = tl.where(failed, 0, count)
+            visible = tl.where(failed, 0, visible)
         for head in tl.static_range(KV_HEADS):
             tl.store(packed_indices + (head * rows + row) * GROUPS + columns, packed, columns < GROUPS)
     elif tl.sum(((columns < count) & (~valid)).to(tl.int32), 0) == 0:
@@ -138,6 +144,8 @@ def _prepare_qsa_gbsa_rows_kernel(
             page_columns < table_columns,
             other=-1,
         )
+        if REMAP:
+            stored_page = tl.where(failed, 0, stored_page)
         tl.store(row_table + row * table_columns + page_columns, stored_page, page_columns < table_columns)
 
 
@@ -162,8 +170,9 @@ def prepare_qsa_gbsa_inputs(
     The packed tail slots define the residual visibility so MTP skip-topk steps
     reuse both parts of the step-0 selection.
     Optional group_map gives the first logical cold group and a contiguous
-    [requests, cold_groups] map of negative one-based slots. Sort before
-    remapping so cache evictions never change the accumulation order.
+    [requests, cold_groups] map of negative one-based slots, zero for
+    identity and positive for failed refills. Sort before remapping so
+    cache evictions never change the accumulation order.
     Every output element is written before use. No device-to-host reads or
     process-global tensor cache are introduced; inputs can change every call.
     """

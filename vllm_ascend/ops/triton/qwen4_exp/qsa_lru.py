@@ -80,8 +80,13 @@ def _probe_kernel(
     owners,
     candidates,
     available,
+    dst_pages,
+    dst_stride,
+    device_capacity,
+    start,
     width,
     num_states,
+    GROUPS: tl.constexpr,
     CAP: tl.constexpr,
     SLOT_BITS: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -102,10 +107,17 @@ def _probe_kernel(
         tag = valid & (entry > 0) & (group >= 0) & (group < width)
         prev = tl.load(selected + tl.where(tag, group, 0), tag, 0)
         hit = persistent & (prev > 0)
+        # A lost destination cannot be a hit. Retry from Host, keeping
+        # the old queue entry free even if a different victim is chosen.
+        slot = entry & ((1 << SLOT_BITS) - 1)
+        dst = tl.load(dst_pages + req * dst_stride + start + slot // GROUPS, hit, 0)
+        lost = hit & ((dst <= 0) | (dst >= device_capacity))
+        entry = tl.where(lost, slot - (1 << SLOT_BITS), entry)
+        hit = hit & ~lost
         hits = tl.cumsum(hit.to(tl.int32), 0)
         count = tl.sum(hit.to(tl.int32), 0)
         free = CAP - count
-        tl.store(selected + tl.maximum(group, 0), -(entry & ((1 << SLOT_BITS) - 1)) - 1, hit)
+        tl.store(selected + tl.maximum(group, 0), -slot - 1, hit)
         tl.store(candidates + req * CAP + p - hits, entry, valid & ~hit)
         tl.store(base + free + hits - 1, entry, hit)
         tl.store(available + req, free)
@@ -231,7 +243,9 @@ def _copy_kernel(
             # admitted prefix occupies [free - admit, free) in the queue.
             # Preserve the victim's physical slot even when it is zero
             # (a literal zero would be reinitialized to the queue index).
-            tl.store(owners + req * pages * GROUPS + group, 0)
+            # Zero means identity. A positive owner invalidates the GBSA row
+            # until the connector rejects this step's output.
+            tl.store(owners + req * pages * GROUPS + group, 1)
             state = tl.load(states + req).to(tl.int32)
             free = tl.load(available + req)
             if (tl.load(active + req) != 0) & (state >= 0) & (state < num_states) & (j < free):
@@ -246,7 +260,7 @@ def _copy_kernel(
 
 
 @triton.jit
-def _stats_kernel(copied, counts, stats, n, PARALLEL: tl.constexpr, BYTES: tl.constexpr, BLOCK: tl.constexpr):
+def _stats_kernel(copied, counts, stats, failed, n, PARALLEL: tl.constexpr, BYTES: tl.constexpr, BLOCK: tl.constexpr):
     done = 0
     for start in range(0, n * PARALLEL, BLOCK):
         pos = start + tl.arange(0, BLOCK)
@@ -264,16 +278,35 @@ def _stats_kernel(copied, counts, stats, n, PARALLEL: tl.constexpr, BYTES: tl.co
     tl.store(stats + 3, tl.load(stats + 3) + (miss - done).to(tl.int64))
     tl.store(stats + 4, tl.load(stats + 4) + hit.to(tl.int64))
     tl.store(stats + 5, tl.load(stats + 5) + overflow.to(tl.int64))
+    # Sticky across layers and microbatches, cleared once before each forward.
+    if miss != done:
+        tl.store(failed, 1)
 
 
 def qsa_lru_refill(
-    host, device, host_pages, device_pages, compact, req_ids, starts, states, active, start, end, queue, stats, v_scale
+    host,
+    device,
+    host_pages,
+    device_pages,
+    compact,
+    req_ids,
+    starts,
+    states,
+    active,
+    start,
+    end,
+    queue,
+    stats,
+    v_scale,
+    failed,
 ):
     """Return negative one-based physical group addresses indexed by logical group.
 
     Called only on pure decode with at most four rows per request and a
     resident tail. Requests still writing cold KV retain identity addressing.
-    The caller invalidates queues before prefill reuses any scratch lanes.
+    Zero is an inactive identity mapping. A positive entry indicates a
+    failed refill. The caller must reject the step if the shared device
+    flag `failed` is set and invalidate queues before prefill reuses them.
     """
     plane = _validate_refill(host, device, host_pages, device_pages, start, end, stats[:REFILL_STATS_SIZE])
     n, pages = host_pages.shape[0], end - start
@@ -285,6 +318,9 @@ def qsa_lru_refill(
         or rows > LRU_MAX_ROWS * n
         or cols != GBSA_DECODE_GROUPS + GBSA_RESIDUAL_TOKENS
         or stats.shape != (LRU_STATS_SIZE,)
+        or failed.numel() != 1
+        or failed.dtype != torch.int32
+        or failed.device != device.device
         or v_scale.numel() != MXFP8_HEAD_DIM
         or v_scale.element_size() != 1
         or req_ids.shape != (rows,)
@@ -335,8 +371,13 @@ def qsa_lru_refill(
         owners,
         candidates,
         available,
+        device_pages,
+        device_pages.stride(0),
+        device.shape[0],
+        start,
         width,
         queue.shape[0],
+        GROUPS=GBSA_GROUPS_PER_PAGE,
         CAP=capacity,
         SLOT_BITS=LRU_SLOT_BITS,
         BLOCK=triton.next_power_of_2(capacity),
@@ -398,6 +439,7 @@ def qsa_lru_refill(
         copied,
         counts,
         stats,
+        failed,
         n,
         PARALLEL=parallel,
         BYTES=(2 * plane + _SCALE_BYTES) // GBSA_GROUPS_PER_PAGE,

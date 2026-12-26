@@ -6,6 +6,7 @@ import ctypes
 import mmap
 import platform
 
+import regex as re
 import torch
 from vllm.logger import logger
 from vllm.triton_utils import triton
@@ -54,8 +55,9 @@ def _uses_qsa_mx_urma(pool: HiSparseHostPool) -> bool:
 
 def _allocate_rank_local_urma_host(size: int) -> torch.Tensor | None:
     """Pin and map the same anonymous pages used by DEVICE_URMA and AIV."""
-    # CANN requires an already pinned allocation for kernels through 5.10.
-    if tuple(map(int, platform.release().split(".")[:2])) <= _LAST_PREPINNED_KERNEL:
+    # Unknown kernels also use the standard pre-pinned MemFabric allocation.
+    version = re.match(r"([0-9]+)\.([0-9]+)", platform.release())
+    if version is None or tuple(map(int, version.groups())) <= _LAST_PREPINNED_KERNEL:
         return None
     try:
         lib = ctypes.CDLL("libascendcl.so")

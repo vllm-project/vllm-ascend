@@ -279,6 +279,7 @@ def run_offload(
                 views.queue,
                 views.stats,
                 layer.attn.v_cache_scale,
+                cache.runtime.host_pool._qsa_lru_failed,
             )
             batch = replace(batch, table=table, group_map=(start * GBSA_GROUPS_PER_PAGE, addresses))
         else:

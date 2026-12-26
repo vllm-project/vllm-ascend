@@ -3,10 +3,41 @@
 
 from types import SimpleNamespace as NS
 
+import pytest
 import torch
 
 from vllm_ascend.models.qwen4_exp import hisparse_import
 from vllm_ascend.models.qwen4_exp.c8_formats import QSAKVCacheFormat
+from vllm_ascend.models.qwen4_exp.cache_config import qsa_resident_max_len
+from vllm_ascend.utils import vllm_version_is
+
+
+def test_native_pages_require_core_device_residency():
+    transfer = NS(kv_connector="HiSparseConnector", kv_role="kv_consumer", kv_connector_extra_config={})
+    config = NS(kv_transfer_config=transfer, model_config=NS(max_model_len=4096))
+    assert qsa_resident_max_len(config) is None
+    transfer.kv_connector_extra_config["qsa_resident_max_len"] = config.model_config.max_model_len
+    if vllm_version_is("0.35.0"):
+        with pytest.raises(NotImplementedError, match="HiSparseDeviceManager"):
+            qsa_resident_max_len(config)
+    else:
+        assert qsa_resident_max_len(config) == config.model_config.max_model_len
+
+
+def test_failed_lru_step_is_not_hidden_by_next_forward():
+    from vllm_ascend.models.qwen4_exp.hisparse_connector import _QSARefillOutput
+
+    results = []
+    worker = NS(lru_failed=torch.ones(1, dtype=torch.int32), lru_check_pending=True)
+    connector = _QSARefillOutput(NS(transfer_results_taker=lambda: results.append), worker)
+    failed_step = connector.transfer_results_taker()
+    worker.lru_failed.zero_()
+    worker.lru_check_pending = True
+    next_step = connector.transfer_results_taker()
+    with pytest.raises(RuntimeError, match="selected cold group"):
+        failed_step(1)
+    next_step(2)
+    assert results == [1, 2]
 
 
 def test_pull_skips_cold_pages_and_invalidates_only_the_reused_slot(monkeypatch):

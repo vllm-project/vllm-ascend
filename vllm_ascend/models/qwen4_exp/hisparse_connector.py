@@ -4,13 +4,14 @@
 
 from dataclasses import dataclass, replace
 
+import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import HiSparseConnectorMetadata
 from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.hisparse.connector import HiSparseConnector
 from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
 
-from .cache_config import qsa_cold_range, qsa_resident_max_len, qsa_resident_packing
+from .cache_config import qsa_cold_range, qsa_lru_groups, qsa_resident_max_len, qsa_resident_packing
 from .hisparse_scheduler import QSADeviceManager, bind_qsa_pull_prefix
 
 
@@ -49,8 +50,59 @@ def _take_qsa_imports(coordinator, scheduled, computed, *, direct=False):
     return imports
 
 
+def _check_lru_refill(failed: torch.Tensor) -> None:
+    if failed.item():
+        raise RuntimeError("QSA LRU could not refill a selected cold group. Refusing the decode output.")
+
+
+class _QSARefillOutput:
+    """Check each step's private CPU snapshot at the runner's existing output fence."""
+
+    def __init__(self, connector, worker):
+        self._connector = connector
+        self._worker = worker
+
+    def __getattr__(self, name):
+        return getattr(self._connector, name)
+
+    def transfer_results_taker(self):
+        take = self._connector.transfer_results_taker()
+        if not self._worker.lru_check_pending:
+            return take
+        # AsyncOutput waits for the main stream after obtaining this callback.
+        # Its copy event covers this snapshot, even if a later step has started.
+        failed = self._worker.lru_failed.to("cpu", non_blocking=True, copy=True)
+        self._worker.lru_check_pending = False
+
+        def check(output):
+            if take is not None:
+                take(output)
+            _check_lru_refill(failed)
+
+        return check
+
+
 class QSAHiSparseConnectorWorker(AscendHiSparseConnectorWorker):
     """Native QSA owns its device planes and writes any cold KV directly."""
+
+    lru_failed: torch.Tensor | None = None
+    lru_check_pending = False
+
+    def _init_dma(self) -> None:
+        super()._init_dma()
+        if qsa_lru_groups(self.vllm_config):
+            runtime = self.cache_handles[0].runtime
+            self.lru_failed = torch.zeros(1, device=runtime.device, dtype=torch.int32)
+            runtime.host_pool._qsa_lru_failed = self.lru_failed
+
+    def take_transfer_updates(self):
+        # Non-final PP stages and connectors without an output callback
+        # still pass through post_forward before they return their result.
+        if self.lru_check_pending:
+            assert self.lru_failed is not None
+            self.lru_check_pending = False
+            _check_lru_refill(self.lru_failed.cpu())
+        return super().take_transfer_updates()
 
     def _stage_row_mirror_mapping(self, num_tokens: int) -> None:
         # Keep Core's forward token count but skip its packed-row snapshot.
@@ -58,6 +110,9 @@ class QSAHiSparseConnectorWorker(AscendHiSparseConnectorWorker):
 
     def start_step(self, metadata, request_state_indices, request_ids=None, num_tokens=0) -> None:
         super().start_step(metadata, request_state_indices, request_ids, num_tokens=num_tokens)
+        if self.lru_failed is not None and num_tokens:
+            self.lru_failed.zero_()
+            self.lru_check_pending = True
         if metadata.qsa_imports:
             # Core has refreshed the request-to-state map for this batch.
             if request_state_indices is None or request_ids is None:
@@ -81,6 +136,12 @@ class QSAHiSparseConnector(HiSparseConnector):
     def enable_async_restore(self) -> None:
         # QSA imports native planes on the forward stream and never stages packed row mirrors.
         return
+
+    def wrap_hisparse_output(self, connector):
+        worker = self.connector_worker
+        if isinstance(worker, QSAHiSparseConnectorWorker) and worker.lru_failed is not None:
+            return _QSARefillOutput(connector, worker)
+        return connector
 
     def configure_memfabric_pull(self, connectors, vllm_config, kv_cache_config):
         from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import _HiSparseMooncakePullConnector
