@@ -15,16 +15,23 @@
 # This file is a part of the vllm-ascend project.
 #
 ARG PY_VERSION=3.12 
-FROM quay.io/ascend/manylinux:9.2.1-950-manylinux_2_34-py${PY_VERSION}
+ARG VLLM_ASCEND_VERSION=""
+FROM quay.io/ascend/manylinux:9.3.0-beta.2-950-manylinux_2_34-py${PY_VERSION}
 
 ARG SOC_VERSION="ascend950dt_9582"
 ARG MAX_JOBS=2
+ARG VLLM_ASCEND_VERSION
 
 # Define environments
 ENV DEBIAN_FRONTEND=noninteractive
 ENV SOC_VERSION=$SOC_VERSION
 ENV MAX_JOBS=$MAX_JOBS
 ENV CMAKE_BUILD_PARALLEL_LEVEL=$MAX_JOBS
+# Nightly builds pass VLLM_ASCEND_VERSION to force a clean
+# <next-release>.dev<date> wheel version (the git tags reachable from main
+# would produce a stale version). Releases leave it empty; setuptools-scm
+# ignores an empty SETUPTOOLS_SCM_PRETEND_VERSION and uses the tag instead.
+ENV SETUPTOOLS_SCM_PRETEND_VERSION=${VLLM_ASCEND_VERSION}
 RUN yum update -y && \
     yum install -y python3-pip git vim wget net-tools gcc gcc-c++ make cmake numactl-devel && \
     rm -rf /var/cache/yum
