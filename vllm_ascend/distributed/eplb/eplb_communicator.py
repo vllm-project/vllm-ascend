@@ -37,6 +37,33 @@ _STATUS_POLL_SECONDS = 0.0005
 _ExpertMetadata = dict[tuple[int, int], tuple[tuple[int, ...], int]]
 
 
+# The affected driver cannot export one IPC handle across a 1 GiB VA heap.
+# Use the same boundaries on the local and remote ends of each HIXL read.
+_HIXL_IPC_HEAP_BYTES = 1 << 30
+
+
+def _ipc_heap_remaining(address: int) -> int:
+    return _HIXL_IPC_HEAP_BYTES - (address % _HIXL_IPC_HEAP_BYTES)
+
+
+def _ipc_regions(start: int, end: int) -> Iterator[tuple[int, int]]:
+    while start < end:
+        size = min(end - start, _ipc_heap_remaining(start))
+        yield start, size
+        start += size
+
+
+def _ipc_reads(local: int, remote: int, length: int) -> Iterator[tuple[int, int, int]]:
+    if length <= 0:
+        raise ValueError("HIXL EPLB requires positive read lengths")
+    while length:
+        size = min(length, _ipc_heap_remaining(local), _ipc_heap_remaining(remote))
+        yield local, remote, size
+        local += size
+        remote += size
+        length -= size
+
+
 @dataclass(frozen=True)
 class _HixlTransferTiming:
     launch_ms: float
@@ -381,10 +408,10 @@ class _HixlSession:
                 merged[-1] = (merged[-1][0], max(merged[-1][1], end))
             else:
                 merged.append((start, end))
-        ordered_regions = [(start, end - start) for start, end in merged]
+        ordered_regions = [region for start, end in merged for region in _ipc_regions(start, end)]
         if len(ordered_regions) > _HIXL_MAX_REGISTERED_REGIONS:
             raise ValueError(
-                f"HIXL EPLB requires {len(ordered_regions)} registered memory regions after merging; "
+                f"HIXL EPLB requires {len(ordered_regions)} registered memory regions after heap splitting; "
                 f"the maximum is {_HIXL_MAX_REGISTERED_REGIONS}"
             )
         if self._rank == 0:
@@ -487,7 +514,8 @@ class _HixlSession:
                     remote_addr=remote_addr,
                     len=length,
                 )
-                for local_addr, remote_addr, length in descriptors
+                for descriptor in descriptors
+                for local_addr, remote_addr, length in _ipc_reads(*descriptor)
             ]
             status, request = self._engine.transfer_async(
                 self._remote_engines[src_rank],

@@ -1,0 +1,4 @@
+pr: 26607
+entries:
+  - category: bugfix
+    text: Fixed a startup failure on Ascend A3 when expert parallel load balancing (EPLB) uses HIXL and expert buffers cross an IPC heap boundary.
