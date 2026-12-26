@@ -272,9 +272,10 @@ def test_hisparse_store_rejects_pd_roles_before_constructing_children(target, pd
         child = transfer.kv_connector_extra_config["connectors"][0 if target == "hisparse" else 1]
         child["kv_role"] = pd_role
 
+    error = "PD transport" if target == "outer" and pd_role == "kv_consumer" else "PD disaggregation is unsupported"
     with (
         patch.object(MultiConnector, "__init__") as initialize_children,
-        pytest.raises(ValueError, match="PD disaggregation is unsupported"),
+        pytest.raises(ValueError, match=error),
     ):
         AscendMultiConnector(config, KVConnectorRole.SCHEDULER, None)
     initialize_children.assert_not_called()
@@ -364,23 +365,22 @@ def test_load_ready_observer_does_not_advance_child_attention_hooks():
 
 
 @pytest.mark.parametrize(
-    "producer,consumer,method,full_prompt",
+    "kv_role,method,full_prompt",
     [
-        (True, False, "dspark", True),
-        (True, False, "mtp", False),
-        (True, False, None, False),
-        (False, True, "dspark", False),
-        (True, True, "dspark", False),
+        ("kv_producer", "dspark", True),
+        ("kv_producer", "mtp", False),
+        ("kv_producer", None, False),
+        ("kv_consumer", "dspark", False),
+        ("kv_both", "dspark", False),
     ],
 )
 @pytest.mark.parametrize("pd_connector", ["SfaRemoteD2HConnector", "MooncakeConnector"])
-def test_dspark_full_prompt_policy_is_sfa_producer_only(producer, consumer, method, full_prompt, pd_connector):
+def test_dspark_full_prompt_policy_is_sfa_producer_only(kv_role, method, full_prompt, pd_connector):
     config = SimpleNamespace(
-        kv_transfer_config=SimpleNamespace(
+        kv_transfer_config=KVTransferConfig(
             kv_connector="MultiConnector",
-            is_kv_producer=producer,
-            is_kv_consumer=consumer,
-            kv_connector_extra_config={"connectors": [{"kv_connector": pd_connector}]},
+            kv_role=kv_role,
+            kv_connector_extra_config={"connectors": [{"kv_connector": pd_connector, "kv_role": kv_role}]},
         ),
         speculative_config=SimpleNamespace(method=method) if method is not None else None,
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=True),
@@ -409,11 +409,12 @@ def test_dspark_producer_does_not_skip_aux_states_on_repeated_prefix(cached_pref
 
 def _dspark_producer_config():
     return SimpleNamespace(
-        kv_transfer_config=SimpleNamespace(
+        kv_transfer_config=KVTransferConfig(
             kv_connector="MultiConnector",
-            is_kv_producer=True,
-            is_kv_consumer=False,
-            kv_connector_extra_config={"connectors": [{"kv_connector": "SfaRemoteD2HConnector"}]},
+            kv_role="kv_producer",
+            kv_connector_extra_config={
+                "connectors": [{"kv_connector": "SfaRemoteD2HConnector", "kv_role": "kv_producer"}]
+            },
         ),
         speculative_config=SimpleNamespace(method="dspark"),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=True),
@@ -802,12 +803,17 @@ def test_multi_connector_disables_push_delay_free(role):
 @pytest.mark.parametrize(("has_layout", "has_fence"), [(True, False), (True, True), (False, False)])
 def test_mooncake_shared_buffers_require_a_push_fence(has_layout, has_fence):
     config = SimpleNamespace(
-        kv_transfer_config=SimpleNamespace(
+        kv_transfer_config=KVTransferConfig(
             kv_connector="MultiConnector",
+            kv_role="kv_producer",
             kv_connector_extra_config={
                 "connectors": [
-                    {"kv_connector": "AscendStoreConnector", "kv_connector_extra_config": {"use_layerwise": True}},
-                    {"kv_connector": "MooncakePushConnector"},
+                    {
+                        "kv_connector": "AscendStoreConnector",
+                        "kv_role": "kv_producer",
+                        "kv_connector_extra_config": {"use_layerwise": True},
+                    },
+                    {"kv_connector": "MooncakePushConnector", "kv_role": "kv_producer"},
                 ]
             },
         ),
@@ -934,3 +940,263 @@ def test_mamba_state_copy_skipped_without_deferral():
     connector.wait_for_layer_load("model.layers.7.linear_attn")
 
     first.wait_for_layer_load.assert_called_once_with("model.layers.7.linear_attn")
+
+
+def _decode_capacity_config():
+    config = _hisparse_store_multi_config()
+    transfer = config.kv_transfer_config
+    transfer.kv_role = "kv_consumer"
+    transfer.kv_connector_extra_config["connectors"] = [
+        {
+            "kv_connector": "HiSparseConnector",
+            "kv_role": "kv_consumer",
+            "kv_connector_extra_config": {"host_pool_gib": 1},
+        },
+        {
+            "kv_connector": "MooncakeConnectorV2",
+            "kv_role": "kv_consumer",
+            "kv_connector_extra_config": {"transfer_backend": "memfabric"},
+        },
+        {
+            "kv_connector": "AscendStoreConnector",
+            "kv_role": "kv_consumer",
+            "kv_connector_extra_config": {"backend": "memcache", "enable_lookup": False, "save_decode_cache": False},
+        },
+    ]
+    config.cache_config = SimpleNamespace(enable_prefix_caching=False)
+    config.attention_config = SimpleNamespace(hisparse_config=SimpleNamespace(eager_host_mirror=True))
+    config.additional_config = {}
+    return config
+
+
+@pytest.mark.parametrize(
+    ("index", "setting", "value"),
+    [
+        (1, "transfer_backend", None),
+        (1, "transfer_backend", "mooncake"),
+        (2, "backend", "mooncake_memfabric"),
+        (2, "backend", "yuanrong"),
+        (2, "enable_lookup", True),
+        (2, "save_decode_cache", True),
+        (2, "use_layerwise", True),
+        (2, "enable_lookup", "false"),
+        (2, "store_tp_size", 1),
+        (2, "store_tp_size", None),
+    ],
+)
+def test_decode_capacity_rejects_active_or_incompatible_children(index, setting, value):
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+
+    config = _decode_capacity_config()
+    children = config.kv_transfer_config.kv_connector_extra_config["connectors"]
+    children[index]["kv_connector_extra_config"][setting] = value
+    with (
+        patch.object(KVConnectorFactory, "get_connector_class") as factory,
+        pytest.raises(ValueError, match="HiSparse Decode"),
+    ):
+        AscendMultiConnector(config, KVConnectorRole.SCHEDULER, None)
+    factory.return_value.assert_not_called()
+
+
+@pytest.mark.parametrize("name", ["OtherPDConnector", "HiSparseConnector"])
+def test_decode_capacity_rejects_unsupported_transport_before_creating_children(name):
+    config = _decode_capacity_config()
+    transfer = config.kv_transfer_config
+    transfer.kv_connector_extra_config["connectors"][1]["kv_connector"] = name
+    with patch.object(MultiConnector, "__init__") as init, pytest.raises(ValueError, match="supported PD transport"):
+        AscendMultiConnector(config, KVConnectorRole.SCHEDULER, None)
+    init.assert_not_called()
+
+
+@pytest.mark.parametrize("store_position", [0, 1, 2])
+def test_decode_capacity_rejects_pd_before_hisparse(store_position):
+    config = _decode_capacity_config()
+    children = config.kv_transfer_config.kv_connector_extra_config["connectors"]
+    children[0], children[1] = children[1], children[0]
+    children.insert(store_position, children.pop())
+    with patch.object(MultiConnector, "__init__") as init, pytest.raises(ValueError, match="must precede"):
+        AscendMultiConnector(config, KVConnectorRole.WORKER, None)
+    init.assert_not_called()
+
+
+def test_decode_capacity_rejects_hisparse_producer_capability():
+    config = _decode_capacity_config()
+    transfer = config.kv_transfer_config
+    transfer.kv_connector_extra_config["connectors"][0]["kv_role"] = "kv_both"
+    assert transfer.is_kv_consumer and transfer.is_kv_producer
+    with patch.object(MultiConnector, "__init__") as init, pytest.raises(ValueError, match="consumer-only"):
+        AscendMultiConnector(config, KVConnectorRole.WORKER, None)
+    init.assert_not_called()
+
+
+def test_decode_capacity_accepts_another_consumer():
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+
+    config = _decode_capacity_config()
+    children = config.kv_transfer_config.kv_connector_extra_config["connectors"]
+    children.append({"kv_connector": "ExampleConnector", "kv_role": "kv_consumer"})
+    factories = [MagicMock() for _ in children]
+    with (
+        patch.object(KVConnectorFactory, "get_connector_class", side_effect=factories),
+        patch.object(MultiConnector, "all_children_support_hma", return_value=True),
+    ):
+        connector = AscendMultiConnector(config, KVConnectorRole.SCHEDULER, None)
+    connector.shutdown()
+    factories[-1].return_value.shutdown.assert_called_once_with()
+
+
+def test_decode_capacity_rejects_custom_connector_before_creating_children():
+    config = _decode_capacity_config()
+    children = config.kv_transfer_config.kv_connector_extra_config["connectors"]
+    children[2]["kv_connector_module_path"] = "custom"
+    with patch.object(MultiConnector, "__init__") as init, pytest.raises(ValueError, match="built-in"):
+        AscendMultiConnector(config, KVConnectorRole.WORKER, None)
+    init.assert_not_called()
+
+
+def test_decode_capacity_rejects_local_prefix_caching_before_creating_children():
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+
+    config = _decode_capacity_config()
+    config.cache_config.enable_prefix_caching = True
+    with (
+        patch.object(KVConnectorFactory, "get_connector_class") as factory,
+        pytest.raises(ValueError, match="--no-enable-prefix-caching"),
+    ):
+        AscendMultiConnector(config, KVConnectorRole.SCHEDULER, None)
+    factory.return_value.assert_not_called()
+
+
+def _decode_capacity_children(config):
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakeConnectorV2
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
+    from vllm_ascend.hisparse.connector import HiSparseConnector
+
+    with patch.object(
+        KVConnectorFactory,
+        "get_connector_class",
+        side_effect=[HiSparseConnector, MooncakeConnectorV2, AscendStoreConnector],
+    ):
+        return AscendMultiConnector._get_connector_classes_and_configs(config)
+
+
+@pytest.mark.parametrize(
+    ("layerwise", "backend", "benchmark"),
+    [(False, "memcache", False), (False, None, True), (True, "memcache", False), (True, "mooncake", False)],
+    ids=["pull-memcache", "pull-default-mooncake", "push-memcache", "push-mooncake"],
+)
+def test_decode_capacity_selects_children_and_forwards_config(layerwise, backend, benchmark):
+    from vllm_ascend.distributed.kv_transfer.kv_p2p import hisparse_pd
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
+    from vllm_ascend.hisparse.connector import HiSparseConnector
+
+    config = _decode_capacity_config()
+    entries = config.kv_transfer_config.kv_connector_extra_config["connectors"]
+    entries[0]["kv_connector_extra_config"]["transfer_backend"] = "acl"
+    if layerwise:
+        entries[1]["kv_connector_extra_config"]["use_layerwise"] = True
+    if benchmark:
+        entries[1]["kv_connector_extra_config"]["local_decode_benchmark"] = True
+    store = entries[2]["kv_connector_extra_config"]
+    if backend is None:
+        store.clear()
+    else:
+        store["backend"] = backend
+        store["load_async"] = True
+    children = _decode_capacity_children(config)
+    expected = hisparse_pd._HiSparseMooncakePushConnector if layerwise else hisparse_pd._HiSparseMooncakePullConnector
+    assert [cls for cls, _ in children] == [HiSparseConnector, expected, AscendStoreConnector]
+    assert config.kv_transfer_config.kv_connector == "MultiConnector"
+    assert children[-1][1].kv_transfer_config.kv_connector == "AscendStoreConnector"
+    pd_extra = children[1][1].kv_transfer_config.kv_connector_extra_config
+    assert pd_extra.get("local_decode_benchmark", False) is benchmark
+
+
+@pytest.mark.parametrize("fail_init", [False, True], ids=["shutdown", "rollback"])
+@pytest.mark.parametrize(
+    ("store_position", "layerwise"),
+    [(2, False), (2, True), (1, True), (0, False)],
+    ids=["last-pull", "last-push", "middle-push", "first-pull"],
+)
+def test_decode_capacity_shutdown_and_rollback(store_position, layerwise, fail_init):
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+
+    from vllm_ascend.distributed.kv_transfer.kv_p2p import hisparse_pd
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakeBaseConnector, MooncakeConnectorV2
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
+
+    config = _decode_capacity_config()
+    config.attention_config.hisparse_config.eager_host_mirror = False
+    config.model_config = None
+    config.speculative_config = SimpleNamespace(method="mtp", num_speculative_tokens=1)
+    entries = config.kv_transfer_config.kv_connector_extra_config["connectors"]
+    entries[1]["kv_connector_extra_config"]["use_layerwise"] = layerwise
+    entries.insert(store_position, entries.pop())
+    cache = SimpleNamespace(
+        hisparse_host_num_blocks=8,
+        kv_cache_groups=[
+            SimpleNamespace(enable_kv_transfer=True, host_resident=True),
+            SimpleNamespace(enable_kv_transfer=True, role="hisparse_indexer"),
+        ],
+    )
+    source = MagicMock()
+    source.return_value.is_producer = False
+    store = MagicMock(return_value=MagicMock(spec=AscendStoreConnector))
+    factories = [source, MooncakeConnectorV2]
+    factories.insert(store_position, store)
+    expected = ["hisparse", "pd"]
+    expected.insert(store_position, "store")
+    calls = []
+    source.return_value.shutdown.side_effect = lambda: calls.append("hisparse")
+    store.return_value.shutdown.side_effect = lambda: calls.append("store")
+    expected_worker = "_HiSparsePushWorker" if layerwise else "_HiSparsePDWorker"
+    with (
+        patch.object(KVConnectorFactory, "get_connector_class", side_effect=factories),
+        patch.object(MultiConnector, "all_children_support_hma", return_value=True),
+        patch.object(hisparse_pd, expected_worker, autospec=True) as worker,
+        patch.object(AscendMultiConnector, "_configure_draft_host_mirror_save_hook") as configure_hook,
+        patch.object(MooncakeBaseConnector, "shutdown", side_effect=lambda: calls.append("pd")),
+    ):
+        if fail_init:
+            # Fail the last constructor after both earlier children are live.
+            failing = store if store_position == 2 else worker
+            failing.side_effect = RuntimeError("init failed")
+            with pytest.raises(RuntimeError, match="init failed"):
+                AscendMultiConnector(config, KVConnectorRole.WORKER, cache)
+            assert calls == expected[:-1]
+        else:
+            connector = AscendMultiConnector(config, KVConnectorRole.WORKER, cache)
+            configure_hook.assert_not_called()
+            connector.shutdown()
+            assert calls == expected
+        worker.assert_called_once()
+        if layerwise and (not fail_init or store_position == 2):
+            worker.return_value.shutdown.assert_called_once_with()
+
+
+@pytest.mark.parametrize("fail_init", [False, True], ids=["shutdown", "rollback"])
+def test_decode_capacity_store_failure_does_not_skip_other_children(fail_init):
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+
+    config = _decode_capacity_config()
+    children = config.kv_transfer_config.kv_connector_extra_config["connectors"]
+    children.insert(0, children.pop())
+    store, source, pd = [MagicMock(return_value=MagicMock(is_producer=False)) for _ in children]
+    store.return_value.shutdown.side_effect = RuntimeError("store failed")
+    if fail_init:
+        pd.side_effect = RuntimeError("init failed")
+    with (
+        patch.object(KVConnectorFactory, "get_connector_class", side_effect=[store, source, pd]),
+        patch.object(MultiConnector, "all_children_support_hma", return_value=True),
+        pytest.raises(RuntimeError, match="init failed" if fail_init else "store failed"),
+    ):
+        connector = AscendMultiConnector(config, KVConnectorRole.SCHEDULER, None)
+        connector.shutdown()
+    store.return_value.shutdown.assert_called_once_with()
+    source.return_value.shutdown.assert_called_once_with()
+    if fail_init:
+        pd.return_value.shutdown.assert_not_called()
+    else:
+        pd.return_value.shutdown.assert_called_once_with()

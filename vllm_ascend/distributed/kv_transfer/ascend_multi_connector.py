@@ -4,6 +4,7 @@
 [Side-Effect Policy] Delegate KV movement to the configured children.
 """
 
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any, cast
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -14,7 +15,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import uses_sfa_dspark_kv_transfer
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import has_hisparse_cache_layout
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import (
+    HiSparseStoreMode,
+    has_hisparse_cache_layout,
+    hisparse_store_mode,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     get_layerwise_reuse_layout,
 )
@@ -38,6 +43,37 @@ if TYPE_CHECKING:
         HiSparseDraftHostMirrorSaveHook,
     )
     from vllm_ascend.hisparse.connector import HiSparseConnector
+
+
+def _validate_hisparse_decode_topology(config: "VllmConfig") -> None:
+    """Check the Decode parent before Core constructs any child connectors."""
+    from vllm_ascend.hisparse.host_pool import uses_memfabric_pd, validate_hisparse_pd_order
+
+    transfer = config.kv_transfer_config
+    assert transfer is not None
+    children = transfer.kv_connector_extra_config["connectors"]
+    if transfer.kv_connector_module_path or any(child.get("kv_connector_module_path") for child in children):
+        raise ValueError("HiSparse Decode capacity requires built-in connectors")
+    if not uses_memfabric_pd(transfer):
+        raise ValueError("HiSparse Decode requires a supported PD transport with transfer_backend=memfabric")
+    # Core derives the parent role from all children, including HiSparse.
+    if transfer.is_kv_producer:
+        raise ValueError("HiSparse Decode capacity requires consumer-only children")
+    validate_hisparse_pd_order(config)
+
+
+def _normalize_hisparse_metrics(data: dict[str, Any]) -> None:
+    """Use the registered Mooncake name when exporting or restoring HiSparse metrics."""
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
+        _HiSparseMooncakePullConnector,
+        _HiSparseMooncakePushConnector,
+    )
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakeConnectorV2
+
+    for connector in (_HiSparseMooncakePullConnector, _HiSparseMooncakePushConnector):
+        entry = data.pop(connector.__name__, None)
+        if entry is not None:
+            data[MooncakeConnectorV2.__name__] = entry
 
 
 class AscendMultiConnector(MultiConnector, SupportsHMA):
@@ -76,11 +112,18 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         if any(transfer.has_connector(name) for name in ("MooncakeConnectorV2", "MooncakePullConnector")):
             MooncakeSFACompatibleConnector._uses_sparse_offload(vllm_config)
         has_hisparse = transfer.has_connector("HiSparseConnector")
+        decode_capacity = hisparse_store_mode(transfer) is HiSparseStoreMode.DECODE_CAPACITY
         children = super()._get_connector_classes_and_configs(vllm_config)
         for index, (connector_cls, config) in enumerate(children):
+            child_transfer = config.kv_transfer_config
+            assert child_transfer is not None
+            if decode_capacity and child_transfer.kv_connector == "AscendStoreConnector":
+                from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
+                    validate_hisparse_decode_store,
+                )
+
+                validate_hisparse_decode_store(config)
             if connector_cls in (MooncakeConnectorV2, MooncakeSFACompatibleConnector):
-                assert config.kv_transfer_config is not None
-                child_transfer = config.kv_transfer_config
                 # An explicit Pull entry must retain ordinary Pull selection.
                 if child_transfer.kv_connector == "MooncakePullConnector":
                     continue
@@ -102,25 +145,15 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
     ) -> "KVConnectorPromMetrics":
         from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiKVConnectorPromMetrics
 
-        from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import _HiSparseMooncakePullConnector
-        from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakeConnectorV2
-
         metrics = super().build_prom_metrics(vllm_config, metric_types, labelnames, per_engine_labelvalues)
         assert isinstance(metrics, MultiKVConnectorPromMetrics)
-        hisparse_metrics = metrics._prom_metrics.pop(_HiSparseMooncakePullConnector.__name__, None)
-        if hisparse_metrics is not None:
-            metrics._prom_metrics[MooncakeConnectorV2.__name__] = hisparse_metrics
+        _normalize_hisparse_metrics(metrics._prom_metrics)
         return metrics
 
     def get_kv_connector_stats(self) -> "KVConnectorStats | None":
         stats = super().get_kv_connector_stats()
         if stats is not None:
-            from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import _HiSparseMooncakePullConnector
-            from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakeConnectorV2
-
-            hisparse_stats = stats.data.pop(_HiSparseMooncakePullConnector.__name__, None)
-            if hisparse_stats is not None:
-                stats.data[MooncakeConnectorV2.__name__] = hisparse_stats
+            _normalize_hisparse_metrics(stats.data)
         return stats
 
     def __init__(self, vllm_config: "VllmConfig", role: KVConnectorRole, kv_cache_config: "KVCacheConfig"):
@@ -131,18 +164,22 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         transfer = vllm_config.kv_transfer_config
         assert transfer is not None
         children = transfer.kv_connector_extra_config.get("connectors", ())
-        names = {child.get("kv_connector") for child in children}
-        colocated_pair = {"HiSparseConnector", "AscendStoreConnector"}
+        child_names = [child.get("kv_connector", "") for child in children]
+        names = set(child_names)
         if "HiSparseConnector" in names and "MooncakeConnectorStoreV1" in names:
             raise ValueError("Use AscendStoreConnector when combining the pool with HiSparseConnector.")
         self._hisparse_store_shutdown_order: tuple[int, int] | None = None
-        if colocated_pair <= names:
+        mode = hisparse_store_mode(transfer)
+        if mode is HiSparseStoreMode.DECODE_CAPACITY:
+            _validate_hisparse_decode_topology(vllm_config)
+        elif mode is HiSparseStoreMode.COLOCATED:
+            colocated_pair = {"HiSparseConnector", "AscendStoreConnector"}
             # Both children share the local Host Source and Indexer import path.
             # Reject other transfer topologies before creating any child.
-            if transfer.kv_role != "kv_both" or any(child.get("kv_role") != "kv_both" for child in children):
+            if any(child.get("kv_role") != "kv_both" for child in children):
                 raise ValueError(
                     "HiSparse with AscendStore requires kv_role='kv_both' on MultiConnector and all children. "
-                    "PD disaggregation is unsupported."
+                    "PD disaggregation is unsupported for this combination."
                 )
             if names != colocated_pair:
                 raise ValueError(
@@ -161,17 +198,23 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
                 raise ValueError(
                     f"HiSparse with AscendStore requires single-node colocated Prefill and Decode, got {nnodes} nodes."
                 )
-            child_names = [child["kv_connector"] for child in children]
             self._hisparse_store_shutdown_order = (
                 child_names.index("AscendStoreConnector"),
                 child_names.index("HiSparseConnector"),
             )
 
-        super().__init__(
-            vllm_config=vllm_config,
-            role=role,
-            kv_cache_config=kv_cache_config,
-        )
+        try:
+            super().__init__(
+                vllm_config=vllm_config,
+                role=role,
+                kv_cache_config=kv_cache_config,
+            )
+        except Exception:
+            if mode is HiSparseStoreMode.DECODE_CAPACITY and getattr(self, "_connectors", None):
+                # Core logs each cleanup failure. Preserve the original construction error.
+                with suppress(Exception):
+                    super().shutdown()
+            raise
         # Only standalone Push can keep WRITEs in flight across the step boundary.
         for child in self._connectors:
             impl = getattr(
@@ -209,6 +252,7 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         self._draft_host_mirror_save_hook: HiSparseDraftHostMirrorSaveHook | None = None
         if (
             role == KVConnectorRole.WORKER
+            and mode is not HiSparseStoreMode.DECODE_CAPACITY
             and has_hisparse_cache_layout(kv_cache_config)
             and vllm_config.speculative_config is not None
         ):

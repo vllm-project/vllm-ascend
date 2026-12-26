@@ -873,8 +873,11 @@ class NPUWorker(GPUWorker):
         if self.vllm_config.attention_config.hisparse_config is not None:
             # The combined worker allocates one shared slab with alignment
             # headroom after Core plans the number of blocks.
-            transfer = self.vllm_config.kv_transfer_config
-            if transfer is not None and transfer.has_connector("AscendStoreConnector"):
+            from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import (
+                uses_hisparse_store_views,
+            )
+
+            if uses_hisparse_store_views(self.vllm_config.kv_transfer_config):
                 return max(0, available_memory - (DEVICE_BUFFER_ALIGNMENT - 1))
         return available_memory
 

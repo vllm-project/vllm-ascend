@@ -760,6 +760,10 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         excluded_layer_names = None
         self._transfer_layout = None
         if has_hisparse_cache_layout(self.kv_cache_config):
+            if self.capacity_only:
+                # PD owns the request buffers. The Store backend manages the capacity separately.
+                logger.info("Skipping HiSparse buffer registration for capacity-only AscendStoreConnector.")
+                return
             self._transfer_layout, kv_caches, excluded_layer_names = plan_hisparse_store_views(
                 self.kv_cache_config,
                 kv_caches,

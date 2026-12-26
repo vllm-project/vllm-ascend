@@ -30,6 +30,9 @@ On a single A3 or Ascend 950PR&950DT node with colocated Prefill and Decode, you
 to reuse full KV blocks across requests with MemCache. Ascend 950 also
 supports experimental [Mooncake Store transfers over HIXL](#experimental-direct-mooncake-store-transfers-over-hixl).
 
+For disaggregated serving, [contribute spare Decode DRAM](#contributing-decode-dram-to-the-kv-pool)
+for prefix reuse on Prefill with MemCache or Mooncake Store.
+
 ### Constraints and Limitations
 
 **A3 L1 switch.** For both colocated and disaggregated serving over HCCS,
@@ -395,6 +398,84 @@ Recheck `/proc/meminfo` before startup. Verify that
 `HugePages_Free - HugePages_Rsvd` covers all independent pools.
 For example, eight 56 GiB pools on one Decode host require 448 GiB
 (229,376 free 2 MiB pages).
+
+#### Contributing Decode DRAM to the KV pool
+
+Start with [Prefill and Decode disaggregation](#prefill-and-decode-disaggregation)
+and follow the [AscendStore guide](kv_cache_pool_ascend_store.md) to configure
+the same MemCache or Mooncake Store (default) pool on both endpoints.
+Budget each Decode worker's contribution separately from HiSparse's `host_pool_gib`.
+In standalone MemCache mode, the LocalService provides the capacity, so workers
+must contribute zero DRAM and HBM.
+
+On non-A5 devices, including A3, Decode pooling with `AscendStoreConnector`
+requires HDK 26.1.0 or later. The A3 setup instructions for HDK 25.5.x
+apply only when Decode pooling is disabled.
+
+- On Prefill, add `AscendStoreConnector` with `enable_lookup=true` to the
+  `kv_producer` MultiConnector. Keep HiSparse on Decode only.
+- On Decode, use `--no-enable-prefix-caching` for AscendStore capacity-only mode.
+  The Store does not read the HiSparse Host mirror, so it adds no
+  `eager_host_mirror` requirement.
+  Disable Store lookup and saves, and omit `store_tp_size`. Either `load_async`
+  setting is valid because this Store never loads request KV.
+- Keep `transfer_backend=memfabric` on `MooncakeConnectorV2` for either pool
+  backend. The example uses Pull. For Push, set `use_layerwise=true` on
+  `MooncakeConnectorV2` at both ends. Keep `use_layerwise=false` on the
+  Decode `AscendStoreConnector` in both modes.
+
+For Qwen3.8-Flash-Next, match the speculative decoding method and
+`num_speculative_tokens` on both endpoints. A mismatch can cause missing
+draft layers or incompatible KV block sizes on the first request.
+
+In `--kv-transfer-config`, use `kv_consumer` for the parent and each
+built-in connector. Place `HiSparseConnector` before `MooncakeConnectorV2`.
+`AscendStoreConnector` can appear anywhere. Choose the Host pool size for
+your workload.
+
+```json
+{
+  "kv_connector": "MultiConnector",
+  "kv_role": "kv_consumer",
+  "kv_connector_extra_config": {
+    "connectors": [
+      {
+        "kv_connector": "HiSparseConnector",
+        "kv_role": "kv_consumer",
+        "kv_connector_extra_config": {"host_pool_gib": 4}
+      },
+      {
+        "kv_connector": "MooncakeConnectorV2",
+        "kv_role": "kv_consumer",
+        "kv_port": 28100,
+        "kv_connector_extra_config": {"transfer_backend": "memfabric", "use_layerwise": false}
+      },
+      {
+        "kv_connector": "AscendStoreConnector",
+        "kv_role": "kv_consumer",
+        "kv_connector_extra_config": {
+          "backend": "memcache",
+          "enable_lookup": false,
+          "save_decode_cache": false,
+          "use_layerwise": false
+        }
+      }
+    ]
+  }
+}
+```
+
+To verify reuse, set the Prefill contribution to zero and confirm the expected
+Decode capacity on the Mooncake master or MemCache MetaService. Send the same
+request twice. Between requests, clear only the local Prefill cache with
+`POST /reset_prefix_cache?reset_external=false`. Check the Prefill
+[pool counters](#monitoring-ascendstore-prefix-reuse). Decode external hits
+can include P/D transfers and do not establish a pool hit.
+
+With Mooncake Store, an external reset from either endpoint can clear the
+entire shared master, including Prefill entries. For Decode maintenance
+with unchanged weights, use `sleep(level=1, reset_connector=False)` to
+preserve the pool. Keep the default reset when weights change.
 
 #### Prefill DCP with HiSparse on Decode
 
