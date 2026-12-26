@@ -37,6 +37,7 @@ def npu_large_head_prefill_attention(
     head_size: int,
     scale: float,
     is_prefill_no_cache: bool,
+    use_bnsd: bool = False,
 ):
     # A2/A3 FIA TND does not support some large head sizes. Keep those prefill
     # cases on an NPU attention op instead of falling back to Python.
@@ -52,6 +53,7 @@ def npu_large_head_prefill_attention(
         num_kv_heads,
         head_size,
         is_prefill_no_cache,
+        use_bnsd=use_bnsd,
     )
     sparse_mode = 3 if attn_metadata.causal else 0
     pre_tokens = SWA_INT_MAX
@@ -86,6 +88,8 @@ def _get_large_head_prefill_kv(
     num_kv_heads: int,
     head_size: int,
     is_prefill_no_cache: bool,
+    *,
+    use_bnsd: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, list[int]]:
     # PrefillNoCache already has dense TND key/value tensors. Chunked prefill
     # may need historical paged KV cache gathered back to dense TND.
@@ -103,6 +107,7 @@ def _get_large_head_prefill_kv(
         seq_lens,
         num_kv_heads,
         head_size,
+        use_bnsd=use_bnsd,
     )
     actual_seq_lengths_kv = []
     cumsum = 0
@@ -119,10 +124,12 @@ def _gather_paged_kv_to_dense(
     seq_lens: list[int],
     num_kv_heads: int,
     head_size: int,
+    *,
+    use_bnsd: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     # npu_fusion_attention consumes dense TND KV, while cached prefill KV is
     # stored by blocks. Gather only valid tokens from the block table.
-    block_size = key_cache.shape[1]
+    block_size = key_cache.shape[2 if use_bnsd else 1]
     max_seq_len = max(seq_lens)
     seq_lens_tensor = torch.tensor(seq_lens, dtype=torch.long, device=key_cache.device)
     num_blocks = (max_seq_len + block_size - 1) // block_size
@@ -131,8 +138,13 @@ def _gather_paged_kv_to_dense(
     flat_block_ids = block_table.reshape(-1)
     max_tokens_padded = num_blocks * block_size
     dense_shape = (len(seq_lens), max_tokens_padded, num_kv_heads, head_size)
-    gathered_key = key_cache.index_select(0, flat_block_ids).reshape(dense_shape)
-    gathered_value = value_cache.index_select(0, flat_block_ids).reshape(dense_shape)
+    gathered_key = key_cache.index_select(0, flat_block_ids)
+    gathered_value = value_cache.index_select(0, flat_block_ids)
+    if use_bnsd:
+        gathered_key = gathered_key.transpose(1, 2)
+        gathered_value = gathered_value.transpose(1, 2)
+    gathered_key = gathered_key.reshape(dense_shape)
+    gathered_value = gathered_value.reshape(dense_shape)
 
     positions = torch.arange(max_tokens_padded, dtype=torch.long, device=key_cache.device)
     valid_mask = positions.unsqueeze(0) < seq_lens_tensor.unsqueeze(1)

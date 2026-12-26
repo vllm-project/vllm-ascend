@@ -13,12 +13,15 @@ from vllm.config import AttentionConfig
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, KVQuantMode
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
+from vllm_ascend.attention import utils as attention_utils
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.worker import worker as worker_module
 from vllm_ascend.worker.v2 import attn_utils
 from vllm_ascend.worker.v2.attn_utils import (
@@ -38,10 +41,10 @@ def _config():
     )
 
 
-def _cache_config(sliding_groups=5, dtype=torch.bfloat16):
+def _cache_config(sliding_groups=5, dtype=torch.bfloat16, *, head_size=8):
     # Different head dimensions and block sizes, but equal physical pages.
-    full = FullAttentionSpec(block_size=2, num_kv_heads=1, head_size=8, dtype=dtype)
-    sliding = SlidingWindowSpec(block_size=4, num_kv_heads=1, head_size=4, dtype=dtype, sliding_window=8)
+    full = FullAttentionSpec(block_size=2, num_kv_heads=1, head_size=head_size, dtype=dtype)
+    sliding = SlidingWindowSpec(block_size=4, num_kv_heads=1, head_size=head_size // 2, dtype=dtype, sliding_window=8)
     assert full.page_size_bytes == sliding.page_size_bytes
     num_blocks = 8
     layer_size = num_blocks * full.page_size_bytes
@@ -345,3 +348,224 @@ def test_invalid_descriptors_fail_before_allocating(invalid):
     with pytest.raises(ValueError, match="Shared attention|Invalid shared attention"):
         allocate_shared_attention_kv_cache(cache, allocate)
     allocate.assert_not_called()
+
+
+def _gemma4_unified_setup(
+    monkeypatch,
+    *,
+    model_type="gemma4_text",
+    layout=None,
+    backend_cls=None,
+    impl=None,
+    cache_dtype="auto",
+    kv_transfer_config=None,
+    enable_c8_quant=False,
+    shared_layer_name=None,
+):
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
+    from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionBackendImpl
+
+    resolved_layout = KVCacheLayout.LBNHC if layout is None else layout
+    backend = AscendAttentionBackend if backend_cls is None else backend_cls
+    cache = _cache_config(head_size=512)
+    owners = {}
+    for name, spec in _specs(cache).items():
+        layer_impl = impl
+        if layer_impl is None:
+            layer_impl = AscendAttentionBackendImpl.__new__(AscendAttentionBackendImpl)
+            layer_impl.sliding_window = spec.sliding_window
+        owners[name] = SimpleNamespace(
+            get_attn_backend=lambda b=backend: b,
+            impl=layer_impl,
+            num_heads=4,
+            kv_sharing_target_layer_name=None,
+        )
+    shared_layers = {}
+    if shared_layer_name is not None:
+        target = cache.kv_cache_groups[0].layer_names[0]
+        owners[shared_layer_name] = SimpleNamespace(
+            get_attn_backend=owners[target].get_attn_backend,
+            impl=owners[target].impl,
+            num_heads=4,
+            kv_sharing_target_layer_name=target,
+        )
+        shared_layers[shared_layer_name] = target
+
+    config = SimpleNamespace(
+        attention_config=AttentionConfig(),
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(model_type=model_type),
+            use_mla=False,
+            runner_type="generate",
+        ),
+        cache_config=SimpleNamespace(
+            get_resolved_kv_cache_layout=lambda: resolved_layout,
+            cache_dtype=cache_dtype,
+            kv_cache_layout=resolved_layout.name,
+        ),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, prefill_context_parallel_size=1),
+        compilation_config=SimpleNamespace(static_forward_context=owners),
+        quant_config=SimpleNamespace(enable_c8_quant=enable_c8_quant) if enable_c8_quant else None,
+        kv_transfer_config=kv_transfer_config,
+        speculative_config=None,
+    )
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: owners)
+    monkeypatch.setattr(attn_utils, "get_shared_kv_cache_layers", lambda *_: shared_layers)
+    monkeypatch.setattr(attn_utils, "enable_sfa", lambda _: False)
+    return config, cache, owners, shared_layers, resolved_layout
+
+
+@pytest.mark.parametrize("model_type", ["gemma4_text", "gemma4", "gemma4_mtp"])
+@pytest.mark.parametrize("layout_name", ["LBNHC", "LBHNC"])
+def test_gemma4_unified_allocation_shares_pool_across_layouts_and_kv_sharing(monkeypatch, model_type, layout_name):
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
+    layout = getattr(KVCacheLayout, layout_name)
+    config, cache, _, _, _ = _gemma4_unified_setup(
+        monkeypatch,
+        model_type=model_type,
+        layout=layout,
+        shared_layer_name="model.layers.99.self_attn.attn",
+    )
+    monkeypatch.setattr(attn_utils, "requires_contiguous_pa_kv_cache", lambda *_: False)
+    allocate = Mock(side_effect=lambda size, *_: torch.zeros(size, dtype=torch.int8))
+    monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", allocate)
+
+    kernel_sizes = [2] * len(cache.kv_cache_groups)
+    caches = attn_utils.allocate_kv_cache_main(cache, torch.device("cpu"), layout, kernel_sizes)
+
+    allocate.assert_called_once_with(
+        cache.kv_cache_tensors[0].size, attn_utils.KV_CACHE_BUFFER_ALIGNMENT, torch.device("cpu")
+    )
+    if hasattr(caches, "memory"):
+        assert len(caches.memory.base_tensors) == 1
+    target_name = cache.kv_cache_groups[0].layer_names[0]
+    assert caches["model.layers.99.self_attn.attn"] is caches[target_name]
+    assert len({t.untyped_storage().data_ptr() for pair in caches.values() for t in pair}) == 1
+
+    # Verify shapes (including ratio=2 kernel-block split on sliding groups) and block isolation.
+    specs = _specs(cache)
+    for group_id, group in enumerate(cache.kv_cache_groups):
+        for slot, name in enumerate(group.layer_names):
+            spec = specs[name]
+            ratio = spec.block_size // 2
+            expected_shape = (
+                (cache.num_blocks * ratio, spec.num_kv_heads, 2, spec.head_size)
+                if layout is KVCacheLayout.LBHNC
+                else (cache.num_blocks * ratio, 2, spec.num_kv_heads, spec.head_size)
+            )
+            k_cache, v_cache = caches[name]
+            assert k_cache.shape == v_cache.shape == expected_shape
+            assert not k_cache.is_contiguous() and not v_cache.is_contiguous()
+            blk = group_id * ratio
+            k_cache[blk : blk + ratio].fill_(10 * group_id + slot + 1)
+            v_cache[blk : blk + ratio].fill_(-10 * group_id - slot - 1)
+    for group_id, group in enumerate(cache.kv_cache_groups):
+        for slot, name in enumerate(group.layer_names):
+            ratio = specs[name].block_size // 2
+            blk = group_id * ratio
+            k_cache, v_cache = caches[name]
+            assert torch.all(k_cache[blk : blk + ratio] == 10 * group_id + slot + 1)
+            assert torch.all(v_cache[blk : blk + ratio] == -10 * group_id - slot - 1)
+            assert torch.count_nonzero(k_cache[-ratio:]) == 0
+            assert torch.count_nonzero(v_cache[-ratio:]) == 0
+
+
+@pytest.mark.parametrize(
+    "device_type,spec_decode,unified",
+    [(AscendDeviceType.A3, False, False), (AscendDeviceType.A3, True, True), (AscendDeviceType.A5, False, True)],
+)
+def test_gemma4_pa_routing_preserves_shared_pool_and_budget(monkeypatch, device_type, spec_decode, unified):
+    config, cache, _, _, layout = _gemma4_unified_setup(monkeypatch)
+    config.speculative_config = SimpleNamespace() if spec_decode else None
+    monkeypatch.setattr(attention_utils, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
+    allocate = Mock(side_effect=lambda size, *_: torch.zeros(size, dtype=torch.int8))
+    monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", allocate)
+
+    assert attn_utils.can_use_unified_kv_cache(config, cache.kv_cache_groups, layout=layout) is unified
+    caches = attn_utils.allocate_kv_cache_main(cache, torch.device("cpu"), layout, [2] * len(cache.kv_cache_groups))
+    allocate.assert_called_once()
+    for k_cache, v_cache in caches.values():
+        assert k_cache.is_contiguous() is not unified
+        assert v_cache.is_contiguous() is not unified
+
+    # Both unified allocation and the contiguous PA fallback share a single pool.
+    worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
+    worker.vllm_config = config
+    worker.model_config = config.model_config
+    worker.get_kv_cache_layer_configs = lambda: make_layer_cache_configs(_specs(cache))
+    worker.model_runner = SimpleNamespace(
+        supports_standardized_shared_kv_backing=True, use_sparse=False, use_compress=False
+    )
+    monkeypatch.setattr(worker_module, "get_kv_cache_groups", lambda *_: cache.kv_cache_groups)
+    available = 60 * cache.kv_cache_tensors[0].size
+    assert worker._scale_kv_cache_memory_for_multi_group(available) == available
+
+
+def test_gemma4_guards_leave_other_allowlisted_models_unchanged(monkeypatch):
+    config, cache, owners, _, layout = _gemma4_unified_setup(monkeypatch, model_type="qwen3_5_text")
+    _, _, groups = attn_utils._resolve_cache_attention_groups(config, cache, [2] * len(cache.kv_cache_groups))
+
+    monkeypatch.setattr(attn_utils, "requires_contiguous_pa_kv_cache", lambda *_: True)
+    assert attn_utils._can_use_unified_kv_cache(config, cache, layout, groups, attn_layers=owners)
+
+
+@pytest.mark.parametrize("case", ["unoverridden_subclass", "c8_impl", "static_c8_config", "blhnc", "store_on_host"])
+def test_unified_kv_cache_guards_reject_unsupported_gqa_paths(monkeypatch, case):
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
+    from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendC8AttentionBackendImpl
+
+    class _Backend310Like(AscendAttentionBackend):
+        pass
+
+    backend_cls = _Backend310Like if case == "unoverridden_subclass" else AscendAttentionBackend
+    impl = AscendC8AttentionBackendImpl.__new__(AscendC8AttentionBackendImpl) if case == "c8_impl" else None
+    layout = KVCacheLayout.BLHNC if case == "blhnc" else KVCacheLayout.LBNHC
+    config, cache, owners, _, resolved_layout = _gemma4_unified_setup(
+        monkeypatch,
+        layout=layout,
+        backend_cls=backend_cls,
+        impl=impl,
+        cache_dtype="int8" if case == "static_c8_config" else "auto",
+        enable_c8_quant=(case == "static_c8_config"),
+    )
+    if case == "store_on_host":
+        monkeypatch.setattr(FullAttentionSpec, "store_on_host", True, raising=False)
+    monkeypatch.setattr(attn_utils, "requires_contiguous_pa_kv_cache", lambda *_: False)
+    _, _, attn_groups = attn_utils._resolve_cache_attention_groups(config, cache, [2] * len(cache.kv_cache_groups))
+
+    assert not attn_utils.can_use_unified_kv_cache(config, cache.kv_cache_groups, layout=resolved_layout)
+    assert not attn_utils._can_use_unified_kv_cache(config, cache, resolved_layout, attn_groups, attn_layers=owners)
+
+
+@pytest.mark.parametrize(
+    "model_type,supports_shared,full_budget",
+    [("gemma4_text", False, False), ("gemma4_text", True, True), ("qwen3_5_text", True, False)],
+)
+def test_unified_budget_for_hnd_and_kv_transfer(monkeypatch, model_type, supports_shared, full_budget):
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
+    config, cache, _, _, _ = _gemma4_unified_setup(
+        monkeypatch,
+        model_type=model_type,
+        layout=KVCacheLayout.LBHNC,
+        kv_transfer_config=SimpleNamespace(is_kv_producer=True),
+    )
+    monkeypatch.setattr(attn_utils, "requires_contiguous_pa_kv_cache", lambda *_: False)
+    # Legacy contiguous sharing rejects KV transfer, so only unified allocation can keep the full budget.
+    assert not can_share_full_and_sliding_kv_cache(config, _specs(cache).values())
+
+    worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
+    worker.vllm_config = config
+    worker.model_config = config.model_config
+    worker.get_kv_cache_layer_configs = lambda: make_layer_cache_configs(_specs(cache))
+    worker.model_runner = SimpleNamespace(
+        supports_standardized_shared_kv_backing=supports_shared, use_sparse=False, use_compress=False
+    )
+    monkeypatch.setattr(worker_module, "get_kv_cache_groups", lambda *_: cache.kv_cache_groups)
+    available = 60 * cache.kv_cache_tensors[0].size
+    expected = available if full_budget else available // 6
+    assert worker._scale_kv_cache_memory_for_multi_group(available) == expected

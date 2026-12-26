@@ -386,6 +386,7 @@ class BaseDeviceAdaptor:
         head_size: int,
         scale: float,
         is_prefill_no_cache: bool,
+        use_bnsd: bool = False,
         **kwargs,
     ):
         # TODO: Remove this fallback when A2/A3 FIA TND supports Gemma4's
@@ -405,6 +406,7 @@ class BaseDeviceAdaptor:
                 head_size=head_size,
                 scale=scale,
                 is_prefill_no_cache=is_prefill_no_cache,
+                use_bnsd=use_bnsd,
             )
 
         if kwargs.get("block_table") is None:
@@ -1450,8 +1452,10 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         head_size: int,
         scale: float,
         is_prefill_no_cache: bool,
+        use_bnsd: bool = False,
         **kwargs,
     ):
+        del use_bnsd
         if kwargs.get("block_table") is None:
             key = key.contiguous()
             value = value.contiguous()
