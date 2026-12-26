@@ -233,7 +233,7 @@ def build_attn_metadata(
         slot_mapping_rows if slot_mapping_rows is not None else slot_mappings
     )
     kv_cache_groups = kv_cache_config.kv_cache_groups
-    tq_groups = kv_cache_config.global_kv_cache_groups or kv_cache_groups
+    tq_groups = getattr(kv_cache_config, "global_kv_cache_groups", None) or kv_cache_groups
     batch_tq_slots = uses_turboquant_groups(tq_groups)
     formatted_slot_mappings = None
     if batch_tq_slots:
