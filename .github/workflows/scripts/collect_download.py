@@ -21,6 +21,8 @@ PROTECTED_ROOTS = (
     Path("/tmp/kubeconfig"),
 )
 TEST_REPOSITORY = Path("/vllm-workspace/vllm-ascend")
+# Use fast gzip compression to avoid starving pod cleanup on large log trees.
+GZIP_COMPRESSION_LEVEL = 1
 
 
 def validate_path(raw_path: str, *, require_exists: bool = True) -> Path:
@@ -119,7 +121,7 @@ def paths_for_node(defaults: list[str], requested: list[str], node: str) -> list
 def archive_path(sources: list[Path], destination: Path) -> None:
     """Compress files without following links or including common credentials."""
     destination.parent.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(destination, "w:gz") as archive:
+    with tarfile.open(destination, "w:gz", compresslevel=GZIP_COMPRESSION_LEVEL) as archive:
         for index, source in enumerate(sources, start=1):
             # Keep the existing layout for one path; separate multiple paths
             # so files from different directories cannot overwrite each other.

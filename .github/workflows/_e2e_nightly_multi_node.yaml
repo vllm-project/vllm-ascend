@@ -692,6 +692,116 @@ jobs:
           echo "vllm_ascend_hash=${HASH_vllm_ascend:-N/A}" >> "$GITHUB_OUTPUT"
           rm -f "$LEADER_TMP"
 
+      - name: Archive requested paths before pod deletion
+        if: ${{ always() && !cancelled() && steps.prepare-scripts.outputs.script_dir != '' }}
+        timeout-minutes: 10
+        continue-on-error: true
+        env:
+          SCRIPT_DIR: ${{ steps.prepare-scripts.outputs.script_dir }}
+        run: |
+          DOWNLOAD_PATH="${DOWNLOAD_SPEC:-}"
+          [ -n "$DOWNLOAD_PATH" ] || [ "${DEFAULT_DOWNLOAD_PATHS:-[]}" != "[]" ] || exit 0
+          [ -n "${LWS_NAME:-}" ] || exit 0
+
+          # Archive once after normal/failed test completion, before deleting
+          # still-running pods. Cancelled/timed-out runs intentionally skip this
+          # step (!cancelled()) so Post process releases LWS/NPU resources
+          # immediately within GitHub Actions' 5-minute cancellation window.
+          # Pods that exit on their own earlier are covered by run.sh's EXIT trap
+          # (pods terminated by SIGTERM during LWS deletion are not).
+          pids=()
+          while IFS=$'\t' read -r node requested_path; do
+            index="${node#node}"
+            if [ "$index" -eq 0 ]; then
+              pod="${LWS_NAME}-0"
+              container=vllm-leader
+            else
+              pod="${LWS_NAME}-0-${index}"
+              container=vllm-worker
+            fi
+            echo "Archiving requested path from $pod: $requested_path"
+            (
+              if ! timeout --kill-after=10s 480s kubectl exec "$pod" -c "$container" -n "$NAMESPACE" -- \
+                  /bin/bash "$SCRIPT_DIR/download_archive.sh" --strict; then
+                echo "::warning::Could not archive $requested_path from $pod before deletion"
+              fi
+            ) &
+            pids+=($!)
+          done < <(python3 .github/workflows/scripts/collect_download.py \
+            "$DOWNLOAD_PATH" --defaults-json "${DEFAULT_DOWNLOAD_PATHS:-[]}" \
+            --list --node-count "${{ inputs.size }}")
+
+          if [ "${#pids[@]}" -gt 0 ]; then
+            for pid in "${pids[@]}"; do
+              wait "$pid" || true
+            done
+          fi
+
+      - name: Post process
+        if: ${{ always() && steps.prepare-scripts.outputs.script_dir != '' }}
+        env:
+          SCRIPT_DIR: ${{ steps.prepare-scripts.outputs.script_dir }}
+        run: |
+          if [ -z "${LWS_NAME:-}" ]; then
+            echo "LWS_NAME is not set; skipping LWS cleanup."
+            exit 0
+          fi
+
+          echo "Current pod status:"
+          kubectl --request-timeout=30s get pods -n "$NAMESPACE" --ignore-not-found=true || true
+
+          echo "Deleting resources for [$LWS_NAME]..."
+          delete_ok=0
+          if [ -f ./lws.yaml ] && kubectl --request-timeout=30s delete -f ./lws.yaml --ignore-not-found=true --wait=false; then
+            delete_ok=1
+          else
+            echo "Deleting [$LWS_NAME] by resource name..."
+            if kubectl --request-timeout=30s delete leaderworkerset.leaderworkerset.x-k8s.io "$LWS_NAME" -n "$NAMESPACE" --ignore-not-found=true --wait=false; then
+              delete_ok=1
+            fi
+            kubectl --request-timeout=30s delete svc "${LWS_NAME}-leader" -n "$NAMESPACE" --ignore-not-found=true || true
+          fi
+
+          echo "Waiting for pods of [$LWS_NAME] to fully terminate..."
+          TIMEOUT=300
+          SLEEP_INTERVAL=5
+          START_TIME=$(date +%s)
+          pods_gone=0
+          while true; do
+            ELAPSED=$(( $(date +%s) - START_TIME ))
+            if [[ $ELAPSED -ge $TIMEOUT ]]; then
+              echo "Timeout reached ($TIMEOUT seconds) waiting for termination, continuing anyway."
+              kubectl --request-timeout=30s get pods -n "$NAMESPACE" | grep "^${LWS_NAME}-" || true
+              break
+            fi
+            if ! POD_NAMES=$(kubectl --request-timeout=30s get pods -n "$NAMESPACE" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); then
+              echo "Warning: failed to query pods for [$LWS_NAME], retrying..."
+              sleep $SLEEP_INTERVAL
+              continue
+            fi
+            PODS_EXIST=$(printf '%s\n' "$POD_NAMES" | tr ' ' '\n' | grep "^${LWS_NAME}-" || true)
+            if [[ -z "$PODS_EXIST" ]]; then
+              echo "All pods for [$LWS_NAME] have terminated."
+              pods_gone=1
+              break
+            fi
+            echo "Waiting for pods to terminate: $PODS_EXIST"
+            sleep $SLEEP_INTERVAL
+          done
+
+          if [ "$delete_ok" -ne 1 ]; then
+            echo "::warning::Could not confirm deletion of $LWS_NAME. Keeping $SCRIPT_DIR."
+          elif [ "$pods_gone" -ne 1 ]; then
+            echo "::warning::Pods still exist for $LWS_NAME. Keeping $SCRIPT_DIR."
+          elif ! remaining_pods=$(kubectl --request-timeout=30s get pods -n "$NAMESPACE" \
+              -l "leaderworkerset.sigs.k8s.io/name=$LWS_NAME" -o name); then
+            echo "::warning::Could not check pods for $LWS_NAME. Keeping $SCRIPT_DIR."
+          elif [ -n "$remaining_pods" ]; then
+            echo "::warning::Pods still exist for $LWS_NAME. Keeping $SCRIPT_DIR."
+          else
+            rm -rf -- "${SCRIPT_DIR:?}"
+          fi
+
       - name: Dispatch Daily Issue update
         id: daily-report
         if: >-
@@ -818,47 +928,6 @@ jobs:
             ls -la "$SRC" 2>/dev/null || echo "Directory does not exist"
           fi
 
-      - name: Post process
-        if: ${{ always() && steps.prepare-scripts.outputs.script_dir != '' }}
-        env:
-          SCRIPT_DIR: ${{ steps.prepare-scripts.outputs.script_dir }}
-        run: |
-          DOWNLOAD_PATH="${DOWNLOAD_SPEC:-}"
-          # Archive once after the test finishes, before deleting running pods.
-          # The exit trap covers pods that exit earlier.
-          if [ -n "$DOWNLOAD_PATH" ] || [ "${DEFAULT_DOWNLOAD_PATHS:-[]}" != "[]" ]; then
-            while IFS=$'\t' read -r node requested_path; do
-              index="${node#node}"
-              if [ "$index" -eq 0 ]; then
-                pod="${LWS_NAME}-0"
-                container=vllm-leader
-              else
-                pod="${LWS_NAME}-0-${index}"
-                container=vllm-worker
-              fi
-              echo "Archiving requested path from $pod: $requested_path"
-              if ! kubectl exec "$pod" -c "$container" -n "$NAMESPACE" -- \
-                  /bin/bash "$SCRIPT_DIR/download_archive.sh" --strict; then
-                echo "::warning::Could not archive $requested_path from $pod before deletion"
-              fi
-            done < <(python3 .github/workflows/scripts/collect_download.py \
-              "$DOWNLOAD_PATH" --defaults-json "${DEFAULT_DOWNLOAD_PATHS:-[]}" \
-              --list --node-count ${{ inputs.size }})
-          fi
-
-          echo "Deleting resources for [$LWS_NAME]..."
-          if [ -f ./lws.yaml ] && ! kubectl delete -f ./lws.yaml \
-              --ignore-not-found --cascade=foreground --wait=true --timeout=300s; then
-            echo "::warning::Could not confirm deletion of $LWS_NAME. Keeping $SCRIPT_DIR."
-          elif ! pods=$(kubectl get pods -n "$NAMESPACE" -l "leaderworkerset.sigs.k8s.io/name=$LWS_NAME" \
-              --request-timeout=30s -o name); then
-            echo "::warning::Could not check pods for $LWS_NAME. Keeping $SCRIPT_DIR."
-          elif [ -n "$pods" ]; then
-            echo "::warning::Pods still exist for $LWS_NAME. Keeping $SCRIPT_DIR."
-          else
-            rm -rf -- "${SCRIPT_DIR:?}"
-          fi
-
       - name: Collect requested paths from test pods
         if: always()
         id: collect_download
@@ -883,7 +952,7 @@ jobs:
               else
                 pod="${LWS_NAME}-0-${index}"
               fi
-              phase=$(kubectl get pod "$pod" -n "$NAMESPACE" -o jsonpath='{.status.phase}' 2>/dev/null || true)
+              phase=$(kubectl --request-timeout=30s get pod "$pod" -n "$NAMESPACE" -o jsonpath='{.status.phase}' 2>/dev/null || true)
               if [ "$phase" = "Running" ] || [ "$phase" = "Pending" ]; then
                 pending=1
               fi
