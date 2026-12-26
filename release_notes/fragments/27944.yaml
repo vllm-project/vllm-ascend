@@ -1,0 +1,10 @@
+pr: 27944
+entries:
+  - category: feature
+    text: >-
+      MiniMax M3.1 Flash on A5 can now quantize KV on TP4 eager prefill
+      and pull compact pages from TP1 decode with MooncakeConnectorV2.
+      Specify both TP sizes on both peers and disable layerwise transfer.
+      Upgrade both peers together and start with a fresh cache.
+      The eight FP8 fallback layers use high-precision softmax on decode,
+      which can change numerical results.

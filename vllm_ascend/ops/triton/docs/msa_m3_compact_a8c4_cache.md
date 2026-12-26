@@ -24,8 +24,8 @@
   `AscendStoreConnector` for pooled KV, including layerwise storage.
   V2 must be present. Unknown children, custom connector module paths and
   non-layerwise stores with `discard_partial_chunks=false` keep native pages.
-  Use matching layouts on both PD endpoints and a fresh pool namespace
-  when switching from native pages to compact pages.
+  Use matching page layouts on both PD endpoints and a fresh pool namespace
+  whenever the stored byte order changes.
 
 ## Parameters
 
@@ -34,11 +34,15 @@
 | `key`, `value` | Input | Normalized/rotated K and V | BF16 | `[T,H,128]`, contiguous last dimension |
 | `caches` | Output | Accounted physical K/V byte containers | FP8 tensor storage | Two `[B,128,H,80]` planes |
 | `slots` | Input | Paged token locations; negative means padding | int64 | Contiguous `[active_tokens]` |
-| Data views | Output alias | Packed low/even and high/odd FP4 nibbles | uint8 | `[B,128,H,64]` |
-| Scale views | Output alias | One BF16 scale per 16 values | BF16 | `[B,128,H,8]` |
+| Data views | Output alias | Packed low/even and high/odd FP4 nibbles | uint8 | `[B,H,128,64]` |
+| Scale views | Output alias | One BF16 scale per 16 values | BF16 | `[B,H,128,8]` |
 
 ## Constraints
 
+- Both writers store each head's tokens together for GBSA `PA_BNBD` at all TP
+  sizes. Triton prefill reads the same pages through token-first views.
+  Compared with `PA_BBND`, the byte order changes for multiple local KV heads
+  (MiniMax-M3.1 TP1 and TP2) and stays the same for one head (TP4 and TP8).
 - FP8 dtype on the physical allocation is an allocator byte-container contract;
   its contents are not FP8 K/V values. Consumers must use the explicit views.
 - Block size is 128. Each block stores all packed data followed by all scales.
@@ -65,8 +69,17 @@
   Larger batches share one IndexScore call and split at request boundaries.
   Each group reuses its own Union schedule across layers and releases its
   workspace before the next group. If a single request exceeds the page
-  limit or Union is unsupported, the streaming kernel processes selected
-  FP4 pages in 32-token tiles.
+  limit, the streaming kernel processes selected FP4 pages in 32-token tiles.
+- For non-Union prefill with four local KV heads, FP8 Q and head-major
+  A8C4 views, the reader expands each live logical page once per layer.
+  It reuses BF16 K/V for all queries with the same 32-token attention tiles
+  and masks. The temporary table preserves negative page IDs. Shared
+  prefixes can occupy a slot per request. The number of slots is the batch
+  size times the largest active page count per request. At 256 KiB per
+  K/V pair, 512 slots require 128 MiB. BF16 Q and the int32 table are
+  additional temporary tensors. If the slot count exceeds 512 or the
+  query row count, or the layout is unsupported, the reader streams FP4
+  tiles directly. Decode and the Mooncake export pool are unaffected.
 - Native FP8 fallback layers also use FP8 Union prefill on supported A5
   shapes. The decode cache and consumer are unchanged. If Union is
   unavailable, the non-Union path retains its own precision. When fused
@@ -104,6 +117,9 @@
   128 × 128 page per plane. Each program reads contiguous packed bytes and
   group scales using physical page strides, interleaves the two nibbles,
   and masks the final page using the request's KV length.
+  Non-Union expansion uses one launch per plane, four KV heads and
+  16 contiguous rows per program. Page strides and table width are runtime
+  arguments. Only the temporary table uses a dense page numbering scheme.
 
 ## Integration checks
 

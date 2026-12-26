@@ -84,7 +84,7 @@ from vllm_ascend.ops.triton.sharded_indexer import build_local_key_lengths
 # Minimum used by heterogeneous-KV alignment; the final FP8 cache block is 128.
 _MINIMAX_M3_FP8_KV_CACHE_BLOCK_SIZE = 64
 
-MainKVCacheFormat = typing.Literal["native", "fp8_fallback", "a8c4"]
+MainKVCacheFormat = typing.Literal["native", "fp8_fallback", "fp8_bnbd", "a8c4"]
 _A8C4_MAX_DECODE_QUERY_LEN = 16
 
 
@@ -1176,7 +1176,7 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
         hardware_profile = get_current_hardware_profile()
         self.reuse_decode_gbsa_metadata = hardware_profile.supports(HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE)
         self.decode_gbsa_kv_dtype = kv_cache_spec.dtype
-        self.decode_gbsa_configs: set[tuple[int, int, int, int, torch.dtype]] = set()
+        self.decode_gbsa_configs: set[tuple[int, int, int, int, torch.dtype, bool]] = set()
         if (
             self.reuse_decode_gbsa_metadata
             and self.block_size == _MSA_INDEX_BLOCK_SIZE
@@ -1196,12 +1196,10 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
             context = vllm_config.compilation_config.static_forward_context
             for name in layer_names:
                 layer = context[name]
-                kv_dtype = (
-                    torch.uint8 if getattr(layer, "main_kv_cache_format", "native") == "a8c4" else kv_cache_spec.dtype
-                )
-                self.decode_gbsa_configs.add(
-                    (layer.num_heads, layer.num_kv_heads, layer.head_dim, layer.topk_blocks, kv_dtype)
-                )
+                fmt = getattr(layer, "main_kv_cache_format", "native")
+                kv_dtype = torch.uint8 if fmt == "a8c4" else kv_cache_spec.dtype
+                layout = (layer.num_heads, layer.num_kv_heads, layer.head_dim, layer.topk_blocks)
+                self.decode_gbsa_configs.add((*layout, kv_dtype, fmt == "fp8_bnbd"))
         # CANN's fixed output layout is independent of batch size. Each layer
         # configuration/query length can share one persistent buffer across
         # graph sizes: build and forward use the same stream, so copy_ finishes
@@ -1215,9 +1213,11 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
         }
 
     def _decode_gbsa_buffer_key(
-        self, config: tuple[int, int, int, int, torch.dtype], query_len: int
+        self, config: tuple[int, int, int, int, torch.dtype, bool], query_len: int
     ) -> tuple[Any, ...]:
         key = (*config[:4], query_len)
+        if config[5]:
+            return (*key, config[4], "fp8_bnbd")
         # Preserve native keys; distinguish FP8 schedules from A8C4 schedules.
         return key if config[4] == self.decode_gbsa_kv_dtype else (*key, config[4])
 
@@ -1255,7 +1255,8 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
             seq_lens = common_attn_metadata.seq_lens[:num_reqs]
             cu_seqlens_q = self._get_decode_cu_seqlens_q(num_reqs, metadata.decode_query_len)
         num_tokens = seq_lens.numel() * metadata.decode_query_len
-        for num_heads, num_kv_heads, head_size, topk, kv_dtype in self.decode_gbsa_configs:
+        for config in self.decode_gbsa_configs:
+            num_heads, num_kv_heads, head_size, topk, kv_dtype, fp8_bnbd = config
             key = _decode_gbsa_metadata_key(
                 num_tokens,
                 num_heads,
@@ -1264,6 +1265,7 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
                 topk,
                 metadata.decode_query_len,
                 kv_dtype,
+                fp8_bnbd,
             )
             schedule = prepare_decode_gbsa_metadata(
                 seq_lens,
@@ -1275,12 +1277,9 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
                 topk,
                 metadata.block_table.shape[-1],
                 kv_dtype,
+                fp8_bnbd,
             )
-            buffer = self.decode_gbsa_metadata_buffers[
-                self._decode_gbsa_buffer_key(
-                    (num_heads, num_kv_heads, head_size, topk, kv_dtype), metadata.decode_query_len
-                )
-            ]
+            buffer = self.decode_gbsa_metadata_buffers[self._decode_gbsa_buffer_key(config, metadata.decode_query_len)]
             buffer.copy_(schedule)
             metadata.gbsa_metadata_cache[key] = buffer
         metadata.gbsa_metadata_prepared = bool(self.decode_gbsa_configs)
@@ -1555,6 +1554,10 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
             # consume the same packed cache; fallback layers keep native FP8.
             cache = (k4, v4)
             fp4_scales = (ks, vs)
+        elif self.main_kv_cache_format == "fp8_bnbd":
+            from vllm_ascend.models.minimax_m3.fp8_wire_cache import fp8_bnbd_views
+
+            cache = fp8_bnbd_views(kv_cache)
         hd = self.head_size
         q = query[:num_tokens].view(-1, self.num_heads, hd)
 
@@ -1617,7 +1620,7 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                     prefill_q, cache, fp4_scales, p, prefill_topk, prefill_counts, prefill_out
                 )
             elif (
-                (self.main_kv_cache_format == "fp8_fallback" or self.kv_cache_dtype == "int8")
+                (self.main_kv_cache_format in ("fp8_fallback", "fp8_bnbd") or self.kv_cache_dtype == "int8")
                 and _USE_ASCENDC_INDEX_SCORE_PREFILL
                 and prefill_counts is not None
                 and prefill_topk.shape == (1, num_tokens - num_decode_tokens, self.topk_blocks)
@@ -1649,11 +1652,16 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                     **int8_scales,
                 )
             else:
+                # Limit the compact reader to this batch's page count.
+                # The view preserves the runner's original row stride.
+                table = p.block_table
+                if fp4_scales is not None and self.num_kv_heads == 4:
+                    table = table[:, : p.max_kv_blocks]
                 result = minimax_m3_sparse_attn(
                     prefill_q,
                     cache,
                     prefill_topk,
-                    p.block_table,
+                    table,
                     p.cu_seqlens_q,
                     p.seq_lens,
                     p.context_lens,

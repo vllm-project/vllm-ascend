@@ -130,7 +130,11 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_reduce_scatter,
     sp_shard,
 )
-from vllm_ascend.models.minimax_m3.fp8_wire_cache import WIRE_MODULE, wire_capacity
+from vllm_ascend.models.minimax_m3.fp8_wire_cache import (
+    WIRE_MODULE,
+    fp8_bnbd_views,
+    wire_capacity,
+)
 from vllm_ascend.models.minimax_m3.msa_m3 import (
     AscendMiniMaxM3Indexer,
     AscendMiniMaxM3IndexerLinear,
@@ -270,7 +274,12 @@ def _resolve_main_kv_cache_format(
         and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
         and _supports_compact_a8c4_transfer(vllm_config)
     ):
-        return "fp8_fallback" if extract_layer_index(prefix) in _GBSA_FP8_DECODE_LAYER_IDS else "a8c4"
+        if extract_layer_index(prefix) not in _GBSA_FP8_DECODE_LAYER_IDS:
+            return "a8c4"
+        transfer = vllm_config.kv_transfer_config
+        if getattr(transfer, "kv_connector_module_path", None) == WIRE_MODULE and transfer.kv_role == "kv_consumer":
+            return "fp8_bnbd"
+        return "fp8_fallback"
     return "native"
 
 
@@ -633,7 +642,10 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             else:
                 k_insert = _cast_for_cache(k_insert, key_cache)
                 v_insert = _cast_for_cache(v_insert, value_cache)
-            DeviceOperator.reshape_and_cache(k_insert, v_insert, key_cache, value_cache, slots)
+            use_bnsd = self.main_kv_cache_format == "fp8_bnbd"
+            if use_bnsd:
+                key_cache, value_cache = fp8_bnbd_views(self.kv_cache)
+            DeviceOperator.reshape_and_cache(k_insert, v_insert, key_cache, value_cache, slots, use_bnsd=use_bnsd)
 
         idx_caches = self.indexer.index_cache.kv_cache
         if self.indexer.impl.use_mxfp4:
@@ -784,6 +796,10 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         if self.main_kv_cache_format == "a8c4":
             (pk, sk), (pv, sv) = cached_compact_a8c4_cache_views(self, self.kv_cache)
             extras = (pk, pv, sk, sv)
+        elif self.main_kv_cache_format == "fp8_bnbd":
+            # The fused kernel addresses token and head strides independently.
+            k, v = fp8_bnbd_views(self.kv_cache)
+            key_cache, value_cache = k.transpose(1, 2), v.transpose(1, 2)
         index_pair = self.indexer.index_cache.kv_cache
         index_cache = index_pair[0] if isinstance(index_pair, (tuple, list)) else index_pair
         # INT8 C8 caches: quantize K/V/index K in-kernel and write the FP32
