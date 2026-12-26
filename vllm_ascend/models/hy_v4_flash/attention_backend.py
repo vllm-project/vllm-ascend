@@ -557,7 +557,9 @@ def _attend_eager(
             parts.append((start, stop, value))
 
     snapshot = layer.topk_snapshot
-    all_prefill = layer.use_cann_prefill and is_prefill_batch(meta)
+    mixed_c8 = getattr(layer, "mixed_c8_prefill", False)
+    cann_prefill = layer.use_cann_prefill or mixed_c8
+    all_prefill = cann_prefill and is_prefill_batch(meta)
     index_query, index_weight, can_store_bf16 = _encode_eager_index_queries(
         layer, meta, cache, hidden, q_c, positions, query, all_prefill, projected=index_projections
     )
@@ -619,7 +621,7 @@ def _attend_eager(
             and query.dtype == torch.bfloat16
             and query.is_contiguous()
             and cache.dtype == torch.uint8
-            and layer.use_eager_prefill_fusions
+            and (layer.use_eager_prefill_fusions or mixed_c8)
         )
         fuse_sparse_prefill = (
             is_prefill
@@ -631,9 +633,9 @@ def _attend_eager(
             and cache.is_contiguous()
             and cache.shape[-1] % 4 == 0
             and block_table.is_contiguous()
-            and (query.shape[1] > 0 if layer.use_cann_prefill else supports_c8_qk_heads(query.shape[1]))
+            and (query.shape[1] > 0 if cann_prefill else supports_c8_qk_heads(query.shape[1]))
         )
-        use_cann_sparse = layer.use_cann_prefill and fuse_sparse_prefill
+        use_cann_sparse = cann_prefill and fuse_sparse_prefill
         use_c8_indexer = all_prefill and layer.use_c8_prefill_li and is_prefill and may_score_groups
         history_start = max(0, seq_len - num_queries + 1 - layer.window) if layer.indexer is None else 0
         shared_kv = None
@@ -651,7 +653,7 @@ def _attend_eager(
                 shared_positions = torch.arange(history_start, shared_end, device=hidden.device)
             if (
                 batch_early_window
-                and layer.use_cann_prefill
+                and cann_prefill
                 and layer.use_fp8_cache
                 and HAS_TRITON
                 and get_ascend_device_type() is AscendDeviceType.A5
@@ -728,7 +730,7 @@ def _attend_eager(
             )
             processed_until = loop_stop
         chunk = 1 if verify else QUERY_CHUNK
-        early_fusion = layer.use_eager_prefill_fusions and is_prefill and snapshot is None
+        early_fusion = (layer.use_eager_prefill_fusions or mixed_c8) and is_prefill and snapshot is None
         sparse_prefill = None
         if use_cann_sparse:
             prefill_cls = getattr(layer, "prefill_attention_cls", _SparsePrefillAttention)

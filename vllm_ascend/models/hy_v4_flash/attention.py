@@ -869,14 +869,23 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         )
         self.fuse_c8_write = use_a5_c8
         self.fuse_c8_qk = use_a5_c8 and not reuse_target and (self.latent_dim, self.rope_dim) == (512, 64)
-        self.fuse_c8_prefill_window = self.use_cann_prefill and self.fuse_c8_qk
+        # Share request-local kernels without changing the mixed service's cache or decode role.
+        self.mixed_c8_prefill = (
+            vllm_config.kv_transfer_config is None
+            and self.fuse_c8_qk
+            and self.decode_data_fusions
+            and parallel.tensor_parallel_size == 1
+            and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
+            and vllm_config.cache_config.block_size == 128
+        )
+        self.fuse_c8_prefill_window = (self.use_cann_prefill or self.mixed_c8_prefill) and self.fuse_c8_qk
         index_ratio = config.compressed_indexer_compress_ratio
         index_budget = config.compressed_indexer_group_topk - 1
         c8_index_geometry = (
             0 < index_ratio <= 128 and (index_ratio & (index_ratio - 1)) == 0 and 0 < index_budget <= 2048
         )
         self.use_c8_prefill_li = (
-            self.use_cann_prefill
+            (self.use_cann_prefill or self.mixed_c8_prefill)
             and is_a5
             and not self.is_window_layer
             and c8_index_geometry
