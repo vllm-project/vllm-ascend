@@ -1,0 +1,10 @@
+pr: 28051
+entries:
+  - category: feature
+    text: >-
+      MooncakeConnectorV2 pull can leave the final three prompt tokens for
+      Qwen4 DSpine2 decode to reconstruct its GDN history. Set
+      `dspine2_replay_tokens` to 3 in `kv_connector_extra_config` on both
+      services to enable suffix replay. For symmetric TP2, set tp_size to 2
+      in both prefill and decode under kv_connector_extra_config and use
+      PP1 and DP1 on each service.

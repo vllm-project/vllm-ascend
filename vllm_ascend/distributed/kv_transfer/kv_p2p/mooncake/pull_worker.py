@@ -104,6 +104,8 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         self.engine = engine
         self.vllm_config = vllm_config
         self.pull_transfer_mode = self._get_pull_transfer_mode(vllm_config)
+        assert vllm_config.kv_transfer_config is not None
+        self.dspine2_replay = vllm_config.kv_transfer_config.get_from_extra_config("dspine2_replay_tokens", 1) == 3
         self._process_next = (
             self._process_next_request if self.pull_transfer_mode == "request" else self._process_next_batch
         )
@@ -423,6 +425,17 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         one outer entry per required remote head/TP piece and one inner list of
         replica candidates (DCP=1) or participating DCP shards (DCP>1).
         """
+        if self.dspine2_replay and (
+            remote_metadata.tp_size != self.tp_size
+            or remote_metadata.pcp_size != 1
+            or remote_metadata.dcp_size != 1
+            or (self.tp_size == 2 and remote_metadata.pp_size != 1)
+        ):
+            raise ValueError(
+                f"Incompatible DSpine2 producer topology for TP{self.tp_size} decode: "
+                f"TP{remote_metadata.tp_size}/PP{remote_metadata.pp_size}/"
+                f"PCP{remote_metadata.pcp_size}/DCP{remote_metadata.dcp_size}"
+            )
         if remote_metadata.use_kv_pp and (
             remote_metadata.dcp_size != 1
             or any(size > 1 for pp in remote_metadata.metadata_by_pp_rank.values() for size in pp.layer_dcp_sizes)

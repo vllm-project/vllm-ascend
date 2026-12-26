@@ -343,3 +343,70 @@ def test_shared_remote_prefill_tokens(need_truncate, computed, expected):
 def test_shared_local_request_has_no_remote_tokens(params):
     scheduler = MooncakeBaseConnectorScheduler.__new__(MooncakeBaseConnectorScheduler)
     assert scheduler.get_num_new_matched_tokens(make_request(kv_transfer_params=params), 0) == (0, False)
+
+
+@pytest.mark.parametrize("length", [1, 2, 3, 4, 127, 128, 129, 2048, 2050, 2051, 16384])
+def test_dspine2_replays_three_rows_before_prefix_lookup(length):
+    scheduler = MooncakeBaseConnectorScheduler.__new__(MooncakeBaseConnectorScheduler)
+    scheduler.need_truncate = True
+    scheduler.replay_tokens = 3
+    scheduler.kv_cache_config = SimpleNamespace(hash_block_size=2048)
+    scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=0)
+    producer = make_request(
+        prompt_token_ids=list(range(length)),
+        num_prompt_tokens=length,
+        _all_token_ids=list(range(length)),
+        kv_transfer_params={"do_remote_decode": True},
+    )
+    scheduler.on_new_request(producer)
+    scheduler.on_new_request(producer)
+    prefix = length - 3 if length > 3 else length
+    assert producer.prompt_token_ids == producer._all_token_ids == list(range(prefix))
+    assert producer.num_prompt_tokens == prefix
+    assert producer.truncate_block_hashes.call_count == int(length > 3)
+    consumer = make_request(
+        prompt_token_ids=list(range(length)),
+        num_prompt_tokens=length,
+        kv_transfer_params={"do_remote_prefill": True, "remote_num_prompt_tokens": prefix},
+    )
+    assert scheduler.get_num_new_matched_tokens(consumer, 0) == (max(length - 3, 0), length > 3)
+    # An old producer left one row. Its recurrent state is already too new.
+    consumer.kv_transfer_params["remote_num_prompt_tokens"] = length - 1
+    assert scheduler.get_num_new_matched_tokens(consumer, 0) == (0, False)
+
+
+@pytest.mark.parametrize("producer", [True, False])
+@pytest.mark.parametrize("tp", [1, 2])
+def test_dspine2_mooncake_replay_topology(monkeypatch, producer, tp):
+    cfg = make_scheduler_config(is_consumer=not producer, is_producer=producer)
+    cfg.parallel_config.tensor_parallel_size = tp
+    cfg.parallel_config.decode_context_parallel_size = 1
+    cfg.parallel_config.pipeline_parallel_size = 2 if producer and tp == 1 else 1
+    cfg.parallel_config.data_parallel_size = 2 if not producer and tp == 1 else 1
+    extra = {"dspine2_replay_tokens": 3}
+    if tp == 2:
+        extra.update(prefill={"tp_size": 2}, decode={"tp_size": 2})
+    cfg.kv_transfer_config.kv_connector_extra_config = extra
+    cfg.speculative_config = SimpleNamespace(num_speculative_tokens=7, method="ngram" if producer else "dflash")
+    group = KVCacheGroupSpec(layer_names=["layer.34"], kv_cache_spec=make_mamba_spec())
+    cache = SimpleNamespace(kv_cache_groups=[group])
+    monkeypatch.setattr(base_scheduler, "init_ascend_config", MagicMock())
+    monkeypatch.setattr(
+        base_scheduler, "get_ascend_config", lambda: SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
+    )
+    monkeypatch.setattr(base_scheduler, "get_ip", lambda: "127.0.0.1")
+    scheduler = MooncakeBaseConnectorScheduler(cfg, "test", cache)
+    assert scheduler.replay_tokens == 3
+    if tp == 2:
+        peer = "decode" if producer else "prefill"
+        extra[peer]["tp_size"] = 1
+        with pytest.raises(ValueError, match=peer):
+            MooncakeBaseConnectorScheduler(cfg, "test", cache)
+        extra[peer]["tp_size"] = 2
+        cfg.parallel_config.data_parallel_size = 2
+        with pytest.raises(ValueError, match="DP1"):
+            MooncakeBaseConnectorScheduler(cfg, "test", cache)
+        cfg.parallel_config.data_parallel_size = 1
+    cfg.speculative_config.num_speculative_tokens = 3
+    with pytest.raises(ValueError, match="K=7"):
+        MooncakeBaseConnectorScheduler(cfg, "test", cache)

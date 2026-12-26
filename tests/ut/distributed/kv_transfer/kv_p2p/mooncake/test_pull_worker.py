@@ -129,6 +129,7 @@ def test_nhd_tp1_preserves_context_parallel_rank_groups():
 def make_thread(*, thread_cls=MooncakePullRecvingThread, **overrides: object) -> MooncakePullRecvingThread:
     thread = thread_cls.__new__(thread_cls)
     thread.staging_reader = None
+    thread.dspine2_replay = False
     thread.remote_metadata_lock = threading.Lock()
     thread.vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16, enable_fault_tolerance=False)
@@ -372,6 +373,54 @@ def test_mamba_head_groups_follow_worker_rank(local_tp, local_pcp, remote_tp, re
             if rank * local_size < (local_rank + 1) * remote_size and local_rank * remote_size < (rank + 1) * local_size
         ]
         assert thread._get_mamba_remote_tp_rank_groups(remote_pcp, remote_tp) == expected
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_dspine2_tp2_mamba_pull_checks_producer_before_mapping(rank):
+    thread = make_thread(tp_size=2, tp_rank=rank, dspine2_replay=True, kv_cache_specs=[make_mamba_spec()])
+    with pytest.raises(ValueError, match="Incompatible DSpine2"):
+        thread._build_remote_transfer_layout(make_metadata_groups(tp_size=1))
+    remote = make_metadata_groups(tp_size=2, pp_metadata=make_pp_metadata(tp_base_addrs={0: [[5000]], 1: [[6000]]}))
+    groups, _ = thread._build_remote_transfer_layout(remote)
+    assert groups[0][(0, 0)] == [[rank]]
+    _run_mamba_equal_tp_address_generation(2, 1, 2, 1, rank, "native")
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_dspine2_tp2_c8_pull_keeps_key_value_and_dynamic_scale_together(rank):
+    shapes = [(1, 128, 256), (1, 128, 256), (1, 128, 1)]
+    sizes = [32768, 32768, 512]
+    local = [100000, 200000, 300000]
+    peers = {0: [[400000, 500000, 600000]], 1: [[700000, 800000, 900000]]}
+    thread = make_thread(
+        tp_size=2,
+        tp_rank=rank,
+        dspine2_replay=True,
+        kv_cache_specs=[make_full_spec(num_kv_heads=1)],
+        block_shapes=[shapes],
+        block_lens=[sizes],
+        block_strides=[sizes],
+        block_size_scales=[[1, 1, 1]],
+        kv_caches_base_addr=[local],
+    )
+    remote = make_pp_metadata(
+        block_shapes=[shapes],
+        block_lens=[sizes],
+        block_strides=[sizes],
+        block_size_scales=[[1, 1, 1]],
+        tp_base_addrs=peers,
+    )
+    groups, _ = thread._build_remote_transfer_layout(make_metadata_groups(tp_size=2, pp_metadata=remote))
+    assert groups[0][(0, 0)] == [[rank]]
+    src, dst, lengths = [], [], []
+    thread._append_spec_transfer_addresses(
+        0, 0, rank, 1, 2, 1, {(0, 0): [("request", [1], [2])]}, remote, src, dst, lengths
+    )
+    assert _flatten_chunks(src, dst, lengths) == (
+        [base + size for base, size in zip(local, sizes)],
+        [base + 2 * size for base, size in zip(peers[rank][0], sizes)],
+        sizes,
+    )
 
 
 def test_build_remote_layout_matches_layers_across_pp_ranks() -> None:
