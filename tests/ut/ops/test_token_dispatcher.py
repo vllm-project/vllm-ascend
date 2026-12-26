@@ -753,7 +753,49 @@ def test_allgather_w8a8_lora_controls_dispatch_quantization(
         output = dispatcher.token_dispatch(token_dispatch_input)
 
     assert mock_init_routing.call_args.kwargs["quant_mode"] == expected_quant_mode
+    assert mock_init_routing.call_args.kwargs["expert_tokens_num_type"] == EXPERT_TOKEN_NUMS_TYPE_CUMSUM
+    assert output.group_list_type == EXPERT_TOKEN_NUMS_TYPE_CUMSUM
     assert (output.dynamic_scale is not None) == expect_dynamic_scale
+
+
+@pytest.mark.parametrize(
+    ("quant_type", "is_per_channel_weight", "expected_type"),
+    [
+        (QuantType.NONE, False, EXPERT_TOKEN_NUMS_TYPE_CUMSUM),
+        (QuantType.W4A8MXFP, False, EXPERT_TOKEN_NUMS_TYPE_CUMSUM),
+        (QuantType.W4A8, False, EXPERT_TOKEN_NUMS_TYPE_CUMSUM),
+        (QuantType.W4A8, True, EXPERT_TOKEN_NUMS_TYPE_COUNT),
+    ],
+)
+def test_allgather_token_dispatch_selects_expert_tokens_num_type(
+    quant_type,
+    is_per_channel_weight,
+    expected_type,
+):
+    dispatcher = TokenDispatcherWithAllGather(top_k=1, num_experts=2)
+    hidden_states = torch.randn(2, 4, dtype=torch.bfloat16)
+    token_dispatch_input = build_token_dispatch_input_fixture(
+        hidden_states=hidden_states,
+        topk_weights=torch.ones(2, 1),
+        topk_ids=torch.tensor([[0], [1]], dtype=torch.int32),
+        quant_type=quant_type,
+        is_per_channel_weight=is_per_channel_weight,
+    )
+    init_routing_output = (
+        hidden_states,
+        torch.tensor([0, 1], dtype=torch.int32),
+        torch.tensor([1, 2], dtype=torch.int32),
+        torch.randn(2),
+    )
+
+    with patch(
+        "vllm_ascend.ops.fused_moe.token_dispatcher.DeviceOperator.npu_moe_init_routing",
+        return_value=init_routing_output,
+    ) as mock_init_routing:
+        output = dispatcher.token_dispatch(token_dispatch_input)
+
+    assert mock_init_routing.call_args.kwargs["expert_tokens_num_type"] == expected_type
+    assert output.group_list_type == expected_type
 
 
 def test_allgather_bf16_lora_skips_quant_backend_validation():
