@@ -1,4 +1,8 @@
 pr: 27744
 entries:
-  - category: bugfix
-    text: Eligible Qwen GQA models with DSpark, DFlash or DFlash2 use FA3 on A2/A3 and CANN FlashAttn on A5 for target and draft attention. This avoids a MooncakeConnectorV2 startup failure with Qwen3.8-27B and DSpark.
+  - category: feature
+    text: >-
+      Eligible Qwen GQA models using DSpark, DFlash or DFlash2 automatically use FA3 on A2/A3
+      and CANN FlashAttn on A5 for both target and draft attention.
+      When both models use device-side sequence lengths, speculative decoding can skip the
+      per-step copy of token counts to the CPU and the associated wait.
