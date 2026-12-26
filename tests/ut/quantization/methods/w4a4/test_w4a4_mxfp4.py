@@ -11,7 +11,6 @@ from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import create_mock_vllm_config
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
-from vllm_ascend.models.qwen4_exp.modelslim_moe import Qwen4ModelSlimMXFP4MoE
 from vllm_ascend.quantization.methods.base import AscendMoEScheme
 from vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4 import (
     AscendW4A4MXFP4DynamicFusedMoEMethod,
@@ -147,20 +146,6 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
         mx_profile.start().return_value.supports_weight_format.return_value = True
         self.addCleanup(mx_profile.stop)
         self.scheme = AscendW4A4MXFP4DynamicFusedMoEMethod()
-
-    @patch("vllm_ascend.ops.qwen_mxfp4.torch_npu.npu_dynamic_mx_quant")
-    @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.get_current_vllm_config")
-    def test_qwen_c4_empty_expert_skips_quantization_and_reuses_scales(self, mock_config, quantize):
-        mock_config.return_value = create_mock_vllm_config()
-        scheme = Qwen4ModelSlimMXFP4MoE()
-        self.assertFalse(scheme.supports_fused_activation(MoEActivation.SILU))
-        # An EP rank can receive no tokens. Reusing its packed input must skip requantization.
-        empty = torch.empty(0, self.hidden_size, dtype=torch.bfloat16)
-        packed, scales = scheme._quant_hidden_states(empty)
-        dispatched, dispatch_scales = scheme._quant_hidden_states(packed, scales)
-        quantize.assert_not_called()
-        self.assertIs(dispatched, packed)
-        self.assertIs(dispatch_scales, scales)
 
     @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.get_current_vllm_config")
     def test_get_weight_static_method(self, mock_vllm):

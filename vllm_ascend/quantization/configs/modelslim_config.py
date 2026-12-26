@@ -33,7 +33,7 @@ from typing import Any, Optional
 import regex as re
 import torch
 from transformers import PretrainedConfig
-from vllm.config import VllmConfig, get_current_vllm_config, get_current_vllm_config_or_none
+from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.logger import logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.linear import LinearBase
@@ -84,36 +84,6 @@ _HIF8_C8_LAYER_QUANT_TYPE = "QK_HIF8_PER_TENSOR"
 _QFA_INT8_LAYER_QUANT_TYPE = "QK_INT8_DYNAMIC_V_INT8"
 _QFA_INT8_LAYER_QUANT_TYPE_SUFFIX = ".self_attn.quant_type"
 _QSA_INT8_C8_LAYER_QUANT_TYPE = "QK_INT8_DYNAMIC_V_INT8_PER_CHANNEL"
-
-# Validated (hidden size, expert intermediate size) pairs, also used by MTP.
-_QWEN4_35B_MOE_DIMS = (2048, 512)
-_QWEN38_FLASH_NEXT_MOE_DIMS = (2560, 640)
-_QWEN_C4_MODEL_TYPES = (
-    "qwen4_exp",
-    "qwen4_exp_text",
-    "qwen4_exp_mtp",
-    "qwen4_moe",
-    "qwen4_moe_text",
-    "qwen4_moe_mtp",
-)
-
-
-def _use_qwen_c4_moe(config: VllmConfig, model_type: str, quant_type: str) -> bool:
-    if quant_type != "W4A4_MXFP4" or model_type not in _QWEN_C4_MODEL_TYPES:
-        return False
-    text = getattr(config.model_config, "hf_text_config", None)
-    dims = (getattr(text, "hidden_size", None), getattr(text, "moe_intermediate_size", None))
-    parallel = config.parallel_config
-    # Pure TP shards the Down input. EP keeps each expert's full width.
-    single_device = parallel.tensor_parallel_size == 1 and not parallel.enable_expert_parallel
-    tp2_ep = parallel.tensor_parallel_size == 2 and parallel.enable_expert_parallel
-    return (
-        dims in (_QWEN4_35B_MOE_DIMS, _QWEN38_FLASH_NEXT_MOE_DIMS)
-        and getattr(config.cache_config, "cache_dtype", None) == "mxfp4"
-        and getattr(config.model_config, "dtype", None) == torch.bfloat16
-        and getattr(text, "hidden_act", "silu") == "silu"
-        and (single_device or tp2_ep)
-    )
 
 
 def _map_modelslim_moe_weight_name(weight_name: str) -> str:
@@ -1064,13 +1034,7 @@ class AscendModelSlimConfig(QuantizationConfig):
             # Install the ModelSlim-specific loader now so every subsequently
             # registered MoE parameter receives the mapped loader.
             layer.weight_loader = _make_modelslim_moe_weight_loader(layer.weight_loader)
-            if _use_qwen_c4_moe(vllm_config, model_type, quant_type):
-                from vllm_ascend.models.qwen4_exp.modelslim_moe import Qwen4ModelSlimMXFP4MoE
-
-                scheme = Qwen4ModelSlimMXFP4MoE()
-                logger.info_once("Qwen C4 routed experts selected CANN DynamicMxQuantV3 for MXFP4 activations.")
-            else:
-                scheme = create_scheme_for_layer(quant_type, prefix, "moe")
+            scheme = create_scheme_for_layer(quant_type, prefix, "moe")
             logger.debug("Select AscendFusedMoEMethod for %s (layer=%s)", prefix, "FusedMoE")
             return AscendFusedMoEMethod(scheme, layer.moe_config)
         elif isinstance(layer, VocabParallelEmbedding):

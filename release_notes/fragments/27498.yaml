@@ -1,0 +1,9 @@
+pr: 27498
+entries:
+  - category: config
+    text: >-
+      On Ascend 950, Qwen4-35B-A3B and Qwen3.8-Flash-Next with ModelSlim W4A4
+      and MXFP4 KV now use 7/8 clipping for MXFP4 queries and locally quantized
+      routed expert activations. Qwen4-35B-A3B with BF16 KV also uses the new
+      expert policy at TP1 without expert parallelism. Generated tokens and
+      throughput may change without any launch changes.

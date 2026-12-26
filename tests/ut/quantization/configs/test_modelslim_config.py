@@ -22,29 +22,12 @@ from vllm_ascend.quantization.configs.modelslim_config import (
     MODELSLIM_CONFIG_FILENAME,
     AscendModelSlimConfig,
     _make_modelslim_moe_weight_loader,
-    _use_qwen_c4_moe,
     get_quant_type_for_layer,
 )
 from vllm_ascend.utils import get_rotation_path
 
 
 class TestAscendModelSlimConfig(TestBase):
-    def test_qwen_c4_tp2_ep_selection(self):
-        config = SimpleNamespace(
-            parallel_config=SimpleNamespace(tensor_parallel_size=2, enable_expert_parallel=True),
-            cache_config=SimpleNamespace(cache_dtype="mxfp4"),
-            model_config=SimpleNamespace(dtype=torch.bfloat16),
-        )
-        for model_type, hidden, intermediate in (("qwen4_moe", 2048, 512), ("qwen4_exp", 2560, 640)):
-            config.model_config.hf_text_config = SimpleNamespace(hidden_size=hidden, moe_intermediate_size=intermediate)
-            self.assertTrue(_use_qwen_c4_moe(config, model_type, "W4A4_MXFP4"))
-        config.parallel_config.enable_expert_parallel = False
-        self.assertFalse(_use_qwen_c4_moe(config, "qwen4_exp", "W4A4_MXFP4"))
-        config.parallel_config.tensor_parallel_size = 1
-        self.assertTrue(_use_qwen_c4_moe(config, "qwen4_exp", "W4A4_MXFP4"))
-        config.cache_config.cache_dtype = "mxfp8"
-        self.assertFalse(_use_qwen_c4_moe(config, "qwen4_exp", "W4A4_MXFP4"))
-
     def setUp(self):
         self.sample_config = {
             "weight": "INT8",
