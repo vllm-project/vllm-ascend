@@ -45,7 +45,6 @@ from vllm_ascend.attention.context_parallel.common_cp import (
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.models.deepseek_v41.engram import model_state as engram_state
 from vllm_ascend.models.glm5next.kda import Glm5NextGDNHostMetadataBuilder
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import states as states_module
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
@@ -1038,12 +1037,11 @@ class TestReplicatedSpeculativeDecode(TestCase):
                     self.assertFalse(local.is_prefilling_np.any())
                     self.assertEqual(batch.num_draft_tokens, 3)
                     np.testing.assert_array_equal(batch.num_draft_tokens_per_req, drafts)
-                    if vllm_version_is("0.36.0"):
-                        self.assertEqual(local.num_draft_tokens, 0)
-                        self.assertIsNone(local.num_draft_tokens_per_req)
-                    else:
-                        self.assertEqual(local.num_draft_tokens, batch.num_draft_tokens)
-                        np.testing.assert_array_equal(local.num_draft_tokens_per_req, drafts)
+                    # Ascend restores the target verification width on every PCP
+                    # rank; v0.36.0's upstream partition resets it, so the
+                    # manager copies it back from the global batch.
+                    self.assertEqual(local.num_draft_tokens, batch.num_draft_tokens)
+                    np.testing.assert_array_equal(local.num_draft_tokens_per_req, drafts)
                     self.assertEqual(local.attn_state, batch.attn_state)
                     self.assertEqual(local.attn_state, AscendAttentionState.ChunkedPrefill)
                     self.assertEqual(
