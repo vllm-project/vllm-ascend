@@ -1481,7 +1481,17 @@ class AscendC8AttentionBackend(AscendAttentionBackend):
     def customize_spec(spec: AttentionSpec) -> AttentionSpec:
         # Static scales are layer weights. Both BF16/FP16 producer pages and
         # INT8 decode pages contain plain K/V without per-token metadata.
-        return AscendAttentionBackend.customize_spec(replace(spec, kv_quant_mode=KVQuantMode.NONE))
+        spec = replace(spec, kv_quant_mode=KVQuantMode.NONE)
+        if not is_dense_kv_spec(spec):
+            return spec
+        # Static C8 uses contiguous planes for the producer's gather and the
+        # decoder's NZ scatter. A per-page K/V split doubles the block stride.
+        if isinstance(spec, AscendGQASpec):
+            return replace(spec, contiguous_cache_components=True)
+        return AscendGQASpec(
+            **{f.name: getattr(spec, f.name) for f in fields(spec) if f.init},
+            contiguous_cache_components=True,
+        )
 
     @staticmethod
     def get_impl_cls() -> type["AscendC8AttentionBackendImpl"]:
