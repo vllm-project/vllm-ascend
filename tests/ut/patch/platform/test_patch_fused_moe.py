@@ -212,7 +212,7 @@ def test_ling_routed_experts_use_swiglustep_only_for_a_configured_limit():
     # Build the real Ling MoE block. vLLM 0.33.0 passes activation="silu" and the
     # Ascend factory moves a layer with a limit to swiglustep (vllm#65088); later
     # vLLM chooses it in the model. Any other caller keeps the activation it asked for.
-    if vllm_version_is("0.35.0"):
+    if vllm_version_is("0.36.0"):
         from vllm.model_executor.models import bailing_moe_v3 as ling  # type: ignore[import-not-found]
     else:
         from vllm.models.bailing_v3.common import model as ling  # type: ignore[import-not-found]

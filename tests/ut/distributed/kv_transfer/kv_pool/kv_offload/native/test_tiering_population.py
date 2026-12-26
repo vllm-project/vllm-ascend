@@ -260,7 +260,7 @@ def test_scheduler_shares_the_primary_buffer_with_secondary_tiers(monkeypatch):
     spec = _spec(True, 0)
     spec.secondary_tier_configs = [{"type": "first"}, {"type": "second"}]
 
-    if vllm_version_is("0.35.0"):
+    if vllm_version_is("0.36.0"):
         assert spec.get_manager() is manager_factory.return_value
         assert "offloading_parent" not in manager_factory.call_args.kwargs
     else:
@@ -270,12 +270,8 @@ def test_scheduler_shares_the_primary_buffer_with_secondary_tiers(monkeypatch):
 
     first_context = secondary_factory.call_args_list[0].args[1]
     assert secondary_factory.call_args_list[1].args[1] is first_context
-    if vllm_version_is("0.35.0"):
-        assert first_context is primary_view
-        assert "lock" not in manager_factory.call_args.kwargs
-    else:
-        assert first_context.kv_view is primary_view
-        assert manager_factory.call_args.kwargs["lock"] is first_context.lock
+    assert first_context.kv_view is primary_view
+    assert manager_factory.call_args.kwargs["lock"] is first_context.lock
 
 
 def test_tiering_still_rejects_store_threshold_before_mapping(monkeypatch):

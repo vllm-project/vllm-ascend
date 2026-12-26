@@ -457,19 +457,9 @@ def test_flashmla_reorders_adaptive_budget_with_requests():
         num_tokens=9,  # Seven base tokens plus two of the four scheduled drafts.
         num_draft_tokens_np=np.array([3, 1, 0, 0], dtype=np.int32),
     )
-    if vllm_version_is("0.35.0"):
-        # Release looks up each count by request ID after sorting.
-        runner.adaptive_verification = SimpleNamespace(
-            _batch_budget=(
-                {"req-0": 3, "req-1": 1, "req-2": 0, "req-3": 0},
-                {"req-0": 1, "req-1": 1, "req-2": 4, "req-3": 1},
-                2,
-            )
-        )
-    else:
-        runner.adaptive_verification = SimpleNamespace(
-            _batch_budget=(batch.num_draft_tokens_np, np.array([1, 1, 4, 1], dtype=np.int32), 2)
-        )
+    runner.adaptive_verification = SimpleNamespace(
+        _batch_budget=(batch.num_draft_tokens_np, np.array([1, 1, 4, 1], dtype=np.int32), 2)
+    )
 
     with patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(batch, None)):
         gathered, _ = runner.gather_batch_req_state(SimpleNamespace(), False)
@@ -477,9 +467,6 @@ def test_flashmla_reorders_adaptive_budget_with_requests():
     assert gathered.req_ids == ["req-1", "req-3", "req-0", "req-2"]
     scheduled, base, budget = runner.adaptive_verification._batch_budget
     assert budget == 2
-    if vllm_version_is("0.35.0"):
-        scheduled = [scheduled[req_id] for req_id in gathered.req_ids]
-        base = [base[req_id] for req_id in gathered.req_ids]
     np.testing.assert_array_equal(scheduled, [1, 0, 3, 0])
     np.testing.assert_array_equal(base, [1, 1, 1, 4])
 
@@ -1314,7 +1301,7 @@ def test_pcp_dummy_refreshes_captured_buffers_after_real_batch(num_reqs, num_tok
         dummy = AscendInputBatch.make_dummy(num_reqs, num_tokens, runner.input_buffers)
 
     # execute_model stages dummy inputs before preparing attention metadata.
-    if vllm_version_is("0.35.0"):
+    if vllm_version_is("0.36.0"):
         staged = manager.prepare_inputs_for_capture_or_profile(dummy)
     else:
         assert not manager.should_partition_profile(is_profile=True)
@@ -1464,16 +1451,23 @@ def test_pcp_manager_cls():
 
 
 def _pp_handler_with_group(group):
-    if vllm_version_is("0.35.0"):
-        return SimpleNamespace(broadcast_group=group)
-
     from vllm.distributed.pp_transport import NcclBroadcast
 
     device = torch.device("cpu")
+    sampled = {"tokens": (torch.int64, 4), "counts": (torch.int32, 4)}
+    drafts = {"drafts": (torch.int64, 4)}
+    if vllm_version_is("0.36.0"):
+        # v0.36.0 binds every broadcast to the PP broadcast device group and source rank.
+        return SimpleNamespace(
+            broadcasts={
+                "sampled": NcclBroadcast(group, 1, sampled, device),
+                "drafts": NcclBroadcast(group, 1, drafts, device),
+            },
+        )
     return SimpleNamespace(
         broadcasts={
-            "sampled": NcclBroadcast({"tokens": (torch.int64, 4), "counts": (torch.int32, 4)}, device),
-            "drafts": NcclBroadcast({"drafts": (torch.int64, 4)}, device),
+            "sampled": NcclBroadcast(sampled, device),
+            "drafts": NcclBroadcast(drafts, device),
         },
     )
 
@@ -1613,13 +1607,9 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
         if use_pp:
             self.pp_handler = pp_handler
 
-    def destroy_old_group(group):
-        assert group is old_group
-        assert pp_handler.broadcast_group is new_group
-
     get_backend = Mock(return_value=backend_name)
     new_subgroups = Mock(return_value=(new_group, [new_group, torch.distributed.GroupMember.NON_GROUP_MEMBER]))
-    destroy_group = Mock(side_effect=destroy_old_group)
+    destroy_group = Mock()
     broadcast = Mock()
     monkeypatch.setattr(torch.distributed, "get_backend", get_backend)
     monkeypatch.setattr(torch.distributed, "new_subgroups_by_enumeration", new_subgroups)
@@ -1663,30 +1653,42 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
     assert runner.sync_spec_pp_cpu_counts is False
     assert runner.decode_query_len == 1
     broadcast.assert_not_called()
-    if vllm_version_is("0.35.0") and backend_name == "hccl":
+    if vllm_version_is("0.36.0") and backend_name == "hccl":
+        # v0.36.0 builds pp_broadcast outside Ascend's GroupCoordinator patch,
+        # so the runner re-creates it with the HCCL options.
         options = new_subgroups.call_args.kwargs["pg_options"]
         new_subgroups.assert_called_once_with(
             group_ranks, timeout=timeout, backend="hccl", pg_options=options, group_desc="pp_broadcast"
         )
         assert options.hccl_config == {"group_name": "pp_broadcast", "hccl_buffer_size": 200}
         destroy_group.assert_called_once_with(old_group)
-        assert runner.pp_handler.broadcast_group is new_group
+        assert pp_handler.broadcasts["sampled"].group is new_group
     else:
+        # Main creates pp_broadcast through a GroupCoordinator that already
+        # applies the Ascend HCCL options, so nothing is rebuilt.
         new_subgroups.assert_not_called()
         destroy_group.assert_not_called()
-        if vllm_version_is("0.35.0"):
-            assert pp_handler.broadcast_group is old_group
-    if use_pp and vllm_version_is("0.35.0"):
+        if vllm_version_is("0.36.0"):
+            assert pp_handler.broadcasts["sampled"].group is old_group
+    if use_pp and vllm_version_is("0.36.0"):
         get_backend.assert_called_once_with(old_group)
     else:
         get_backend.assert_not_called()
     assert runner.pp_handler is (pp_handler if use_pp else None)
-    if use_pp and not vllm_version_is("0.35.0"):
-        coordinator = Mock(world_size=2)
+    if use_pp:
         tokens = torch.tensor([1])
-        with patch("vllm.distributed.parallel_state.get_pp_broadcast_group", return_value=coordinator):
-            runner.pp_handler.broadcasts["sampled"].send({"tokens": tokens})
-        coordinator.broadcast.assert_called_once_with(tokens, src=1)
+        if vllm_version_is("0.36.0"):
+            # Release broadcasts over the sibling device group bound at build time,
+            # which the runner swaps for the HCCL-optioned one under PP.
+            expected_group = new_group if backend_name == "hccl" else old_group
+            with patch("torch.distributed.broadcast") as dist_broadcast:
+                runner.pp_handler.broadcasts["sampled"].send({"tokens": tokens})
+            dist_broadcast.assert_called_once_with(tokens, src=1, group=expected_group)
+        else:
+            coordinator = Mock(world_size=2)
+            with patch("vllm.distributed.parallel_state.get_pp_broadcast_group", return_value=coordinator):
+                runner.pp_handler.broadcasts["sampled"].send({"tokens": tokens})
+            coordinator.broadcast.assert_called_once_with(tokens, src=1)
 
 
 @pytest.mark.parametrize(
@@ -1800,10 +1802,7 @@ def test_init_spec_pp_full_graph_and_speculator(method, scheduled_tokens):
         runner.postprocess_num_computed_tokens(SimpleNamespace())
     assert copy_counts.call_count == int(scheduled_tokens > 0)
     assert runner.pp_handler is pp_handler
-    if vllm_version_is("0.35.0"):
-        assert runner.pp_handler.broadcast_group is broadcast_group
-    else:
-        assert set(runner.pp_handler.broadcasts) == {"sampled", "drafts"}
+    assert set(runner.pp_handler.broadcasts) == {"sampled", "drafts"}
     assert runner.update_stream is not None
     assert runner.decode_query_len == 2
 
@@ -2247,10 +2246,7 @@ def _run_prepare_inputs(
     ):
         prepared = runner.prepare_inputs(scheduler_output, batch_req_state, batch_desc, 0)
         batch.is_padding = make_batch.call_args.kwargs["is_padding"]
-        if vllm_version_is("0.35.0"):
-            assert "mamba_prefill_checkpoints" not in make_batch.call_args.kwargs
-        else:
-            batch.mamba_prefill_checkpoints = make_batch.call_args.kwargs["mamba_prefill_checkpoints"]
+        batch.mamba_prefill_checkpoints = make_batch.call_args.kwargs["mamba_prefill_checkpoints"]
         assert make_batch.call_args.kwargs["decode_graph_eligible"] == batch_req_state.decode_graph_eligible
         assert make_batch.call_args.kwargs["prefill_runs_as_decode_np"] is batch_req_state.prefill_runs_as_decode_np
         assert make_batch.call_args.kwargs["max_seq_len_np"] is batch_req_state.max_seq_len_np
@@ -2264,8 +2260,7 @@ def test_prepare_inputs_common_path():
     batch_req_state.max_seq_len_np = np.array([8, 8], dtype=np.int32)
     out, partitioned = _run_prepare_inputs(runner, scheduler_output, batch_req_state, batch_desc)
     assert out is partitioned
-    if not vllm_version_is("0.35.0"):
-        assert out.mamba_prefill_checkpoints == {1: {1: (2, 7)}}
+    assert out.mamba_prefill_checkpoints == {1: {1: (2, 7)}}
     runner.eplb.set_batch_phase.assert_called_once_with(True)
     np.testing.assert_array_equal(runner.input_buffers.seq_lens_cpu[:2], np.array([3, 4], dtype=np.int32))
 
@@ -3529,11 +3524,7 @@ def test_adaptive_fia_syncs_only_partial_budget(scheduled, admitted, host, devic
 
 def test_adaptive_cost_diagnostics_reads_only_cpu_budget_inputs():
     manager = SimpleNamespace(
-        _batch_budget=(
-            ({"a": 2, "b": 1}, {"a": 1, "b": 4}, 1)
-            if vllm_version_is("0.35.0")
-            else (np.array([2, 1]), np.array([1, 4]), 1)
-        ),
+        _batch_budget=(np.array([2, 1]), np.array([1, 4]), 1),
         req_states=SimpleNamespace(req_id_to_index={"a": 1, "b": 0}),
         _stale_confidences=[SimpleNamespace(np=np.array([[0.5, 0.01], [0.9, 0.8]]))],
         _stale_idx=0,
