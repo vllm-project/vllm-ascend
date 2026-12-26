@@ -316,6 +316,11 @@ python -c "from cann_ops_nn import union_sparse_gen"
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }
 
+!!! note "Long prompts on A3"
+    With TP2, TP4, or TP8 and a BF16 QSA indexer, a prefill-only batch can distribute index selection across TP ranks. If a request reaches the query length threshold for its cached context, the whole batch participates, including short requests. Otherwise, the batch uses the original selection path. Mixed prefill and decode batches, full graph replay, context parallelism, and batch-invariant mode also keep the original path.
+
+    All ranks receive the same group IDs for every query in a split batch. If groups tie at the top-k boundary, the chosen IDs can differ from an unsharded run and affect generated tokens.
+
 !!! note "PLE host offload on current main"
     With `--engram-config '{"cpu_offload":true}'`, the Ascend PLE backend registers the BF16 embedding table with CANN and uses a Triton lookup to read it directly from host memory. The table requires sufficient host memory, Model Runner V2, and an embedding tensor parallel size equal to the model tensor parallel size (`ETP=TP`). PLE host offload does not require `PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True`.
 

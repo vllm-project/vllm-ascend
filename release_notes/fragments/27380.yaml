@@ -1,0 +1,8 @@
+pr: 27380
+entries:
+  - category: performance
+    text: >-
+      Qwen3.8-Flash-Next on A3 can now distribute index selection for an entire
+      prefill batch across TP2, TP4, or TP8 when at least one prompt is long
+      enough. This applies automatically with a BF16 QSA indexer, including
+      W4A8 deployments that use this indexer.

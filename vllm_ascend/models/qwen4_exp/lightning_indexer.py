@@ -413,7 +413,8 @@ def qsa_select_paged_tokens_lightning_v2(
 ) -> torch.Tensor:
     """Select QSA groups with native request-batched LightningIndexerV2.
 
-    Preserve the original request batch and page table.
+    A prepared TP plan can shard pure prefill before packing. The other
+    paths preserve the original request batch and page table.
     The QSA producer must provide packed, contiguous query suffixes: local row i
     of request r has logical position seq_lens[r] - query_len[r] + i. The upstream
     QSA builder establishes this relationship. Request boundaries start at zero
@@ -497,8 +498,6 @@ def qsa_select_paged_tokens_lightning_v2(
         if int8_quantized
         else int(getattr(attn_metadata, "qsa_num_live_tokens", attn_metadata.num_actual_tokens))
     )
-    if metadata is None or rows != prepared_rows:
-        metadata = metadata_op(q_in.shape[1], 1, _HEAD_DIM, block_topk, batch_size=requests, **meta_kwargs, **common)
     if (
         not quant_mode
         and hisparse_page_tables is not None
@@ -512,18 +511,31 @@ def qsa_select_paged_tokens_lightning_v2(
         )
     ):
         k_in, block_table = _remap_bf16_indexer_pages(k_in, block_table[:requests], hisparse_page_tables)
-    groups, _ = indexer_op(
-        q_in,
-        k_in,
-        weights,
-        *quant_args,
-        block_topk,
-        **quant_kwargs,
-        block_table=block_table[:requests],
-        metadata=metadata,
-        return_value=0,
-        **common,
-    )
+    tp_plan = getattr(attn_metadata, "qsa_tp_indexer", None)
+    if not quant_mode and tp_plan is not None and rows == tp_plan.restore.numel():
+        groups = tp_plan.select(q_in, k_in, weights, block_topk)
+        logger.info_once(
+            "QSA LightningIndexerV2 sharded %s prefill queries across %d TP ranks.",
+            "single-request" if requests == 1 else "batched",
+            tp_plan.group.world_size,
+        )
+    else:
+        if metadata is None or rows != prepared_rows:
+            metadata = metadata_op(
+                q_in.shape[1], 1, _HEAD_DIM, block_topk, batch_size=requests, **meta_kwargs, **common
+            )
+        groups, _ = indexer_op(
+            q_in,
+            k_in,
+            weights,
+            *quant_args,
+            block_topk,
+            **quant_kwargs,
+            block_table=block_table[:requests],
+            metadata=metadata,
+            return_value=0,
+            **common,
+        )
     pack_args = (
         groups.squeeze(1),
         attn_metadata.logical_positions[:rows],

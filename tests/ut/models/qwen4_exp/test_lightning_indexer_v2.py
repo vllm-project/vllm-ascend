@@ -318,3 +318,139 @@ def test_cross_layer_prepared_inputs_are_reused(selector, monkeypatch, fp8_quant
     # Prepared metadata/weights are reusable, but the selection output is not:
     # packing leaves row-dependent unused columns untouched.
     assert not torch.any(inputs["out"] == 123)
+
+
+def _prefill_plan(sizes, history, phases=None):
+    from vllm_ascend.models.qwen4_exp.attention_dispatch import build_qsa_request_plan, prepare_qsa_union_batches
+
+    offsets = torch.tensor([0, *sizes]).cumsum(0)
+    lens = torch.tensor(sizes, dtype=torch.int32) + torch.tensor(history, dtype=torch.int32)
+    table = torch.arange(len(sizes), dtype=torch.int32).view(-1, 1)
+    plan = build_qsa_request_plan(offsets, sum(sizes), torch.tensor(phases or [True] * len(sizes)))
+    return prepare_qsa_union_batches(plan, lens, table, candidate_slots=512), table
+
+
+@pytest.mark.parametrize(
+    "sizes,history,phases",
+    [
+        ([4095], [0], [True]),
+        ([2303], [8192], [True]),
+        ([511, 1], [117376, 0], [True, True]),
+        ([4096, 5], [0, -1], [True, True]),
+        ([8191, 1], [16384, 32], [True, False]),
+        ([4096], [4096], [False]),
+        ([1024, 1024, 1024, 1024], [0] * 4, [True] * 4),
+    ],
+)
+def test_tp_indexer_rejects_short_or_decode_batches(sizes, history, phases):
+    from vllm_ascend.models.qwen4_exp.indexer_tp import prepare_tp_indexer
+
+    plan, table = _prefill_plan(sizes, history, phases)
+    group = SimpleNamespace(world_size=4, rank_in_group=0)
+    assert prepare_tp_indexer(plan, table, sum(sizes), group, 4, 128, 512, 4) is None
+
+
+@pytest.mark.parametrize(
+    "history,minimum",
+    [(0, 4096), (4096, 2560), (8192, 2304), (16384, 1536), (32768, 1024), (65536, 768), (98304, 512)],
+)
+def test_tp_prefill_gate_uses_each_requests_own_history(history, minimum):
+    from vllm_ascend.models.qwen4_exp.indexer_tp import prepare_tp_indexer
+
+    group = SimpleNamespace(world_size=4, rank_in_group=0)
+
+    def eligible(rows, prefix):
+        # The first request has a long history but only one live Q row.
+        plan, table = _prefill_plan([1, rows], [117376, prefix])
+        return prepare_tp_indexer(plan, table, 1 + rows, group, 4, 128, 512, 4) is not None
+
+    assert not eligible(minimum - 1, history)
+    assert eligible(minimum, history)
+    if history:
+        assert not eligible(minimum, history - 1)
+
+
+@pytest.mark.parametrize("tp,heads,rows", [(1, 4, 4096), (4, 8, 4096), (4, 4, 4095)])
+def test_tp_indexer_rejects_unsupported_geometry(tp, heads, rows):
+    from vllm_ascend.models.qwen4_exp.indexer_tp import prepare_tp_indexer
+
+    plan, table = _prefill_plan([4096], [16384])
+    group = SimpleNamespace(world_size=tp, rank_in_group=0)
+    assert prepare_tp_indexer(plan, table, rows, group, heads, 128, 512, 4) is None
+
+
+@pytest.mark.parametrize(
+    "sizes,history,world_size",
+    [
+        ([4096], [0], 4),
+        ([4097], [3], 8),
+        ([4096, 1], [0, 0], 2),
+        ([1, 3, 512], [0, 4097, 117376], 8),
+        ([256, 7168], [130816, 117376], 4),
+        ([4096] + [1] * 63, [0] * 64, 8),
+        ([2560, 31, 1281, 975, 4101], [4096, 117964, 16384, 0, 2], 4),
+        ([768, 0, 2049, 513], [65536, 0, 8193, 98304], 4),
+    ],
+)
+def test_tp_indexer_restores_causal_rows_and_gathers_the_whole_batch(selector, monkeypatch, sizes, history, world_size):
+    from vllm_ascend.models.qwen4_exp import indexer_tp
+
+    module, bindings, packing, _ = selector
+    plan, table = _prefill_plan(sizes, history)
+    rows = sum(sizes)
+    ids = torch.arange(rows, dtype=torch.int32)
+    query = ids[:, None, None]
+    weights = torch.ones(rows, 4)
+    expected_req = torch.repeat_interleave(table[:, 0], torch.tensor(sizes))
+    visible = torch.cat([torch.arange(n) + start + 1 for n, start in zip(sizes, history)])
+
+    def select(q, k, w, topk, **kw):
+        assert kw.get("metadata") is None
+        # Encode the causal mask and the request's physical page in the result.
+        lengths = kw["seqused_k"] * 4 + kw["cmp_residual_k"]
+        widths = kw["cu_seqlens_q"].diff()
+        assert torch.all(widths > 0)
+        assert q.shape[0] == w.shape[0] == widths.sum()
+        ends = torch.cat([torch.arange(end - width + 1, end + 1) for end, width in zip(lengths, widths)])
+        page = torch.repeat_interleave(kw["block_table"][:, 0], widths)
+        return torch.stack((q[:, 0, 0], ends, page), dim=1).unsqueeze(1), None
+
+    bindings.lightning_indexer_v2.side_effect = select
+    packing.pack_qsa_group_indices_npu.side_effect = None
+    plans = []
+    gathered_inputs = []
+    cap = (rows + world_size - 1) // world_size
+    for rank in range(world_size):
+        group = SimpleNamespace(world_size=world_size, rank_in_group=rank)
+        tp = indexer_tp.prepare_tp_indexer(plan, table, rows, group, 4, 128, 512, 4)
+        assert tp is not None
+        assert tp.rows.dtype == tp.restore.dtype == torch.int32
+        assert tp.rows.untyped_storage().data_ptr() == tp.restore.untyped_storage().data_ptr()
+        part = tp.select_local(query, table, weights, 512)
+        assert cap - 1 <= part.shape[0] <= cap
+        gathered_inputs.append(torch.nn.functional.pad(part, (0, 0, 0, 0, 0, cap - len(part)), value=-1))
+        plans.append(tp)
+    bindings.lightning_indexer_v2_metadata.assert_not_called()
+    bindings.lightning_indexer_v2.reset_mock()
+
+    inputs = _inputs()
+    inputs.update(query=query, out=None)
+    metadata = inputs["attn_metadata"]
+    metadata.block_table = table
+    metadata.token_to_req = expected_req
+    metadata.logical_positions = visible - 1
+    metadata.seq_lens = torch.tensor(sizes, dtype=torch.int32) + torch.tensor(history, dtype=torch.int32)
+    metadata.query_start_loc = torch.tensor([0, *sizes]).cumsum(0)
+    metadata.num_actual_tokens = rows
+    for rank, tp in enumerate(plans):
+        gather = Mock(return_value=(torch.cat(gathered_inputs), None))
+        monkeypatch.setattr(indexer_tp, "all_gather_async", gather)
+        metadata.qsa_tp_indexer = tp
+        module.qsa_select_paged_tokens_lightning_v2(**inputs)
+        result = packing.pack_qsa_group_indices_npu.call_args.args[0]
+        gather.assert_called_once()
+        torch.testing.assert_close(gather.call_args.args[0], gathered_inputs[rank])
+        assert gather.call_args.kwargs["async_op"] is False
+        torch.testing.assert_close(result, torch.stack((ids, visible, expected_req), dim=1))
+    assert bindings.lightning_indexer_v2.call_count == world_size
+    bindings.lightning_indexer_v2_metadata.assert_not_called()
