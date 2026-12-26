@@ -1,3 +1,4 @@
+#include <iterator>
 #include <torch/extension.h>
 #include <torch/library.h>
 #include <torch/version.h>
@@ -214,19 +215,21 @@ std::tuple<at::Tensor, at::Tensor> grouped_matmul_swiglu_quant_weight_nz_v2_cann
     TORCH_CHECK(group_list.dim() == 1,
                 "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects 1D group_list [E], got dim=",
                 group_list.dim());
-    TORCH_CHECK(weight.size() == 1,
-                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects non-empty length-1 weight list, got size=",
-                weight.size());
-    TORCH_CHECK(weight_scale.size() == 1,
-                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects non-empty length-1 weight_scale list, got size=",
-                weight_scale.size());
+    const std::size_t weight_list_len = std::size(weight);
+    TORCH_CHECK(weight_list_len == 1,
+                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects non-empty length-1 weight list, got len=",
+                weight_list_len);
+    const std::size_t weight_scale_list_len = std::size(weight_scale);
+    TORCH_CHECK(weight_scale_list_len == 1,
+                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects non-empty length-1 weight_scale list, got len=",
+                weight_scale_list_len);
     TORCH_CHECK(weight[0].dim() == 3,
                 "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects 3D weight[0] [E, K, N/8], got dim=",
                 weight[0].dim());
     TORCH_CHECK(weight_scale[0].dim() == 2,
                 "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects 2D weight_scale[0] [E, N], got dim=",
                 weight_scale[0].dim());
-    TORCH_CHECK(weight_assist_matrix.has_value() && weight_assist_matrix.value().size() == 1,
+    TORCH_CHECK(weight_assist_matrix.has_value() && std::size(weight_assist_matrix.value()) == 1,
                 "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta requires non-empty length-1 weight_assist_matrix for A8W4 MSD");
     const at::Tensor &assist = weight_assist_matrix.value()[0];
     TORCH_CHECK(assist.defined(),
@@ -244,11 +247,11 @@ std::tuple<at::Tensor, at::Tensor> grouped_matmul_swiglu_quant_weight_nz_v2_cann
 
     // Run all symbolic shape checks unconditionally (including when M == 0).
     TORCH_CHECK(x_scale.sym_size(0) == m,
-                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects x_scale.size(0) == x.size(0)");
+                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects x_scale dim 0 [M] to match x dim 0 [M]");
     TORCH_CHECK(weight_scale[0].sym_size(0) == e,
-                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects weight_scale[0].size(0) == group_list.size(0)");
+                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects weight_scale[0] dim 0 [E] to match group_list dim 0 [E]");
     TORCH_CHECK(weight[0].sym_size(0) == e,
-                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects weight[0].size(0) == group_list.size(0)");
+                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects weight[0] dim 0 [E] to match group_list dim 0 [E]");
     TORCH_CHECK(assist.sym_size(0) == e && assist.sym_size(1) == n,
                 "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects weight_assist_matrix[0] shape [E, N]");
 
