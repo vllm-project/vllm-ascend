@@ -238,7 +238,7 @@ def test_graph_callback_failure_exits_even_if_callback_exceptions_are_swallowed(
         binding = LayerOffloadBinding.__new__(LayerOffloadBinding)
         binding.layer_name = "injected_failure"
         binding.device = "cpu"
-        binding.manager = SimpleNamespace(graph_load_stream=None)
+        binding.manager = SimpleNamespace(graph_load_stream=None, vmm_graph=None)
         binding.topk_ids_cpu = torch.tensor([4])
         binding.slot_to_expert = (0, 1)
         binding.lrc = LRCExpertCachePolicy(num_layers=1, num_experts=6, cache_size=2, topk=1)
