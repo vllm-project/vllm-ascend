@@ -506,7 +506,8 @@ class NPUWorker(GPUWorker):
 
             # Finish graph reads and descriptor work before KV transfer frees the pool.
             shutdown()
-        model = getattr(getattr(self, "model_runner", None), "model", None)
+        model_runner = getattr(self, "model_runner", None)
+        model = getattr(model_runner, "model", None)
         close_engram = getattr(model, "close_shared_engram", None)
         engram_error = None
         if callable(close_engram):
@@ -514,15 +515,26 @@ class NPUWorker(GPUWorker):
                 close_engram()
             except Exception as exc:
                 engram_error = exc
-        state = getattr(getattr(self, "model_runner", None), "eplb_state", None)
+        state = getattr(model_runner, "eplb_state", None)
         if isinstance(state, AscendEplbState):
             state.close()
+        # Release PLE/Engram registered host memory before KV transfer
+        # shutdown may reset the device and invalidate the CANN context.
+        host_offload_error = None
+        release_host_offload = getattr(model_runner, "release_host_offload", None)
+        if callable(release_host_offload):
+            try:
+                release_host_offload()
+            except Exception as exc:
+                host_offload_error = exc
         super().shutdown()
         # All runners must release their graphs before the static kernel barrier.
         if self._static_kernel_runtime_initialized:
             self._release_static_kernel_runtime()
         if engram_error is not None:
             raise engram_error
+        if host_offload_error is not None:
+            raise host_offload_error
 
     def _release_static_kernel_runtime(self) -> None:
         world_group = get_world_group()

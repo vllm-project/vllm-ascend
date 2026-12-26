@@ -2724,6 +2724,89 @@ def test_init_kv_zero_meta_excludes_only_registered_topk_components():
     assert "runner_only_attn_layers" not in cls.call_args.kwargs
 
 
+def test_release_host_offload_collects_pending_and_modules_once():
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    calls = []
+    pending = SimpleNamespace(close_host_offload=Mock(side_effect=lambda: calls.append("pending")))
+    first = SimpleNamespace(close_host_offload=Mock(side_effect=lambda: calls.append("first")))
+    second = SimpleNamespace(close_host_offload=Mock(side_effect=lambda: calls.append("second")))
+    runner.model = SimpleNamespace(modules=lambda: [first, SimpleNamespace(), second])
+    runner._shared_engram_shutdown_pending = [pending, first]
+
+    runner.release_host_offload()
+
+    assert calls == ["pending", "first", "second"]
+    assert runner._shared_engram_shutdown_pending == []
+    runner.release_host_offload()
+    assert calls == ["pending", "first", "second"]
+    assert pending.close_host_offload.call_count == 1
+    assert first.close_host_offload.call_count == 1
+    assert second.close_host_offload.call_count == 1
+
+
+def test_release_host_offload_is_noop_without_owners():
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.model = SimpleNamespace(modules=lambda: [])
+    runner._shared_engram_shutdown_pending = []
+
+    runner.release_host_offload()
+    runner.release_host_offload()
+
+    assert runner._shared_engram_shutdown_pending == []
+
+
+def test_release_host_offload_retries_only_failed_owners_even_without_model():
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    failing = SimpleNamespace(close_host_offload=Mock(side_effect=[RuntimeError("unregister failed"), None]))
+    other = SimpleNamespace(close_host_offload=Mock())
+    runner.model = SimpleNamespace(modules=lambda: [failing, other])
+
+    with pytest.raises(RuntimeError, match="unregister failed"):
+        runner.release_host_offload()
+
+    assert other.close_host_offload.call_count == 1
+    assert runner._shared_engram_shutdown_pending == [failing]
+    runner.model = None
+    runner.release_host_offload()
+    assert failing.close_host_offload.call_count == 2
+    assert other.close_host_offload.call_count == 1
+    assert runner._shared_engram_shutdown_pending == []
+
+
+def test_release_host_offload_uses_model_hook_and_retries_it():
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    events = []
+    leaf = SimpleNamespace(close_host_offload=Mock(side_effect=lambda: events.append("leaf")))
+
+    class Model:
+        attempts = 0
+
+        def modules(self):
+            return [self, leaf]
+
+        def close_host_offload(self):
+            self.attempts += 1
+            if self.attempts == 1:
+                raise RuntimeError("adapter cleanup failed")
+            events.append("model")
+
+    model = Model()
+    runner.model = model
+
+    with pytest.raises(RuntimeError, match="adapter cleanup failed"):
+        runner.release_host_offload()
+    assert events == []
+    assert runner._shared_engram_shutdown_pending == [model]
+    leaf.close_host_offload.assert_not_called()
+
+    runner.release_host_offload()
+    assert events == ["model"]
+    assert runner._shared_engram_shutdown_pending == []
+    runner.release_host_offload()
+    assert model.attempts == 2
+    leaf.close_host_offload.assert_not_called()
+
+
 def test_invalid_dense_c8_binding_preserves_existing_cache():
     layer = make_mxfp_layer()
     layers = {"attn": layer}
@@ -2773,60 +2856,12 @@ def test_c8_scale_state_releases_pages_on_rebind_and_detach():
     runner.kv_block_zeroer.zero_block_ids([0])
 
 
-@pytest.mark.parametrize("failure", [None, "parent", "unsynchronized", "synchronized"])
-def test_vmm_shutdown_orders_and_retains_failures(failure):
-    from vllm_ascend.models.deepseek_v41.engram.local_shared_vmm import EngramSharedReleaseError
-
-    runner = NPUModelRunner.__new__(NPUModelRunner)
-    runner.ascend_config = SimpleNamespace(ascend_compilation_config=SimpleNamespace(enable_static_kernel=False))
-    events = []
-    first = SimpleNamespace(local_vmm=True, close_host_offload=Mock(side_effect=lambda: events.append("first")))
-    error = EngramSharedReleaseError("sync") if failure == "synchronized" else RuntimeError("peer")
-    last = SimpleNamespace(local_vmm=True, close_host_offload=Mock())
-
-    def close_last():
-        events.append("last")
-        if failure in ("unsynchronized", "synchronized"):
-            raise error
-
-    last.close_host_offload.side_effect = close_last
-    runner.model = SimpleNamespace(modules=lambda: [first, last])
-    runner._shared_engram_shutdown_pending = [first]
-
-    def parent(_runner):
-        events.append("parent")
-        if failure == "parent":
-            raise RuntimeError("parent")
-
-    with patch.object(GPUModelRunner, "shutdown", parent):
-        if failure:
-            with pytest.raises(RuntimeError):
-                runner.shutdown()
-        else:
-            runner.shutdown()
-    assert events[0] == "parent"
-    assert events[1:] == ([] if failure == "parent" else ["last"] if failure == "unsynchronized" else ["last", "first"])
-    if failure in ("unsynchronized", "synchronized"):
-        assert runner._shared_engram_shutdown_pending == ([first, last] if failure == "unsynchronized" else [last])
-        last.close_host_offload.side_effect = lambda: events.append("retry")
-        runner.model = None
-        with patch.object(GPUModelRunner, "shutdown"):
-            runner.shutdown()
-        assert runner._shared_engram_shutdown_pending == []
-        assert first.close_host_offload.call_count == 1
-    elif failure == "parent":
-        assert runner._shared_engram_shutdown_pending == [first, last]
-    else:
-        assert runner._shared_engram_shutdown_pending == []
-
-
 def test_shutdown_releases_shared_engram_after_parent_cleanup():
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner.ascend_config = SimpleNamespace(ascend_compilation_config=SimpleNamespace(enable_static_kernel=False))
     embedding = MagicMock()
     embedding._shared_pool_client = object()
-    runner.model = MagicMock()
-    runner.model.modules.return_value = [embedding]
+    runner.model = SimpleNamespace(modules=lambda: [embedding])
     calls = []
     embedding.close_host_offload.side_effect = lambda: calls.append("release")
     with patch.object(GPUModelRunner, "shutdown", side_effect=lambda: calls.append("parent")):
@@ -2839,8 +2874,7 @@ def test_shutdown_keeps_shared_engram_if_parent_cleanup_fails():
     runner.ascend_config = SimpleNamespace(ascend_compilation_config=SimpleNamespace(enable_static_kernel=False))
     embedding = MagicMock()
     embedding._shared_pool_client = object()
-    runner.model = MagicMock()
-    runner.model.modules.return_value = [embedding]
+    runner.model = SimpleNamespace(modules=lambda: [embedding])
     with patch.object(GPUModelRunner, "shutdown", side_effect=RuntimeError("cleanup failed")):
         error = pytest.raises(RuntimeError, runner.shutdown)
     assert str(error.value) == "cleanup failed"
@@ -2853,8 +2887,7 @@ def test_shutdown_retries_failed_engram_and_closes_other_clients():
     failing, other = MagicMock(), MagicMock()
     failing._shared_pool_client = other._shared_pool_client = object()
     failing.close_host_offload.side_effect = [RuntimeError("failed"), None]
-    runner.model = MagicMock()
-    runner.model.modules.return_value = [failing, other]
+    runner.model = SimpleNamespace(modules=lambda: [failing, other])
     with patch.object(GPUModelRunner, "shutdown") as parent:
         pytest.raises(RuntimeError, runner.shutdown)
         other.close_host_offload.assert_called_once()
@@ -2868,8 +2901,7 @@ def test_shutdown_retains_engram_when_parent_fails_after_deleting_model():
     runner.ascend_config = SimpleNamespace(ascend_compilation_config=SimpleNamespace(enable_static_kernel=False))
     embedding = MagicMock()
     embedding._shared_pool_client = object()
-    runner.model = MagicMock()
-    runner.model.modules.return_value = [embedding]
+    runner.model = SimpleNamespace(modules=lambda: [embedding])
     calls = []
 
     def parent_shutdown():
@@ -3635,8 +3667,7 @@ def test_load_failure_closes_unpublished_host_owners(published_model, cleanup_fa
         register_host_offload_owner(first)
         register_host_offload_owner(second)
         if published_model:
-            runner.model = MagicMock()
-            runner.model.modules.return_value = [first, second]
+            runner.model = SimpleNamespace(modules=lambda: [first, second])
         raise load_error
 
     with (

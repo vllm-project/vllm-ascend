@@ -1777,6 +1777,57 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 self._engram_edp_buffer = None
             raise
 
+    def close_host_offload(self) -> None:
+        """Release Engram host-offloaded tables with their model-specific ordering.
+
+        Local VMM tables release collectively, so all ranks must process them
+        in the same reverse order. A synchronized ``EngramSharedReleaseError``
+        lets the remaining tables still be attempted; any other failure leaves
+        synchronization unknown and stops immediately. Successfully released
+        owners are skipped on retry.
+        """
+        released = getattr(self, "_engram_host_offload_released", None)
+        if released is None:
+            released = set()
+            self._engram_host_offload_released = released
+        owners = [
+            module
+            for module in self.modules()
+            if module is not self
+            and id(module) not in released
+            and callable(getattr(module, "close_host_offload", None))
+        ]
+        if not owners:
+            return
+
+        first_error = None
+        for embedding in owners:
+            if getattr(embedding, "local_vmm", False) is True:
+                continue
+            try:
+                embedding.close_host_offload()
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+            else:
+                released.add(id(embedding))
+        if first_error is not None:
+            raise first_error
+
+        pending = [owner for owner in owners if getattr(owner, "local_vmm", False) is True]
+        if not pending:
+            return
+        errors = []
+        for index in range(len(pending) - 1, -1, -1):
+            try:
+                pending[index].close_host_offload()
+            except EngramSharedReleaseError as exc:
+                errors.append(str(exc))
+            else:
+                released.add(id(pending[index]))
+        if errors:
+            raise EngramSharedReleaseError("; ".join(errors))
+
     @property
     def local_engram_layer_ids(self) -> tuple[int, ...]:
         return tuple(
@@ -2657,6 +2708,9 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
                 table.weight = None
                 table.weight_scale_inv = None
             self.model.engram_offload_pool = None
+
+    def close_host_offload(self) -> None:
+        self.model.close_host_offload()
 
     def process_weights_after_loading(self) -> None:
         self.model.process_weights_after_loading()

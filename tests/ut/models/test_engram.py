@@ -94,6 +94,124 @@ def test_remote_host_offload_close_retires_reader():
     reader.close.assert_called_once_with()
 
 
+def _model_with_host_offload_owners(*owners):
+    from vllm_ascend.models.deepseek_v41.model import DeepseekV41Model
+
+    model = object.__new__(DeepseekV41Model)
+    torch.nn.Module.__init__(model)
+    for index, owner in enumerate(owners):
+        model.add_module(f"owner_{index}", owner)
+    return model
+
+
+@pytest.mark.parametrize("failure", [None, "synchronized", "unsynchronized"])
+def test_engram_host_offload_orders_and_retains_local_vmm_failures(failure):
+    from vllm_ascend.models.deepseek_v41.engram.local_shared_vmm import EngramSharedReleaseError
+
+    class Owner(torch.nn.Module):
+        def __init__(self, name, *, local_vmm=False):
+            super().__init__()
+            self.name = name
+            self.local_vmm = local_vmm
+            self.calls = 0
+            self.error = None
+
+        def close_host_offload(self):
+            self.calls += 1
+            events.append(self.name)
+            if self.error is not None:
+                error, self.error = self.error, None
+                raise error
+
+    events = []
+    regular = Owner("regular")
+    first = Owner("first", local_vmm=True)
+    last = Owner("last", local_vmm=True)
+    if failure == "synchronized":
+        first.error = EngramSharedReleaseError("sync first")
+        last.error = EngramSharedReleaseError("sync last")
+    elif failure == "unsynchronized":
+        last.error = RuntimeError("peer")
+    model = _model_with_host_offload_owners(regular, first, last)
+
+    if failure is None:
+        model.close_host_offload()
+        model.close_host_offload()
+        assert events == ["regular", "last", "first"]
+    elif failure == "synchronized":
+        with pytest.raises(EngramSharedReleaseError, match="sync last; sync first"):
+            model.close_host_offload()
+        assert events == ["regular", "last", "first"]
+        model.close_host_offload()
+        assert events == ["regular", "last", "first", "last", "first"]
+    else:
+        with pytest.raises(RuntimeError, match="peer"):
+            model.close_host_offload()
+        assert events == ["regular", "last"]
+        model.close_host_offload()
+        assert events == ["regular", "last", "last", "first"]
+    assert regular.calls == 1
+    assert last.calls == (1 if failure is None else 2)
+    assert first.calls == (1 if failure is None else 2 if failure == "synchronized" else 1)
+    before = list(events)
+    model.close_host_offload()
+    assert events == before
+
+
+def test_engram_host_offload_non_vmm_failure_defers_local_vmm_collectives():
+    class Owner(torch.nn.Module):
+        def __init__(self, name, *, local_vmm=False, error=None):
+            super().__init__()
+            self.name = name
+            self.local_vmm = local_vmm
+            self.error = error
+            self.calls = 0
+
+        def close_host_offload(self):
+            self.calls += 1
+            events.append(self.name)
+            if self.error is not None:
+                error, self.error = self.error, None
+                raise error
+
+    events = []
+    failing = Owner("failing", error=RuntimeError("unregister failed"))
+    other = Owner("other")
+    local_vmm = Owner("local_vmm", local_vmm=True)
+    model = _model_with_host_offload_owners(failing, other, local_vmm)
+
+    with pytest.raises(RuntimeError, match="unregister failed"):
+        model.close_host_offload()
+    assert events == ["failing", "other"]
+    model.close_host_offload()
+    assert events == ["failing", "other", "failing", "local_vmm"]
+    assert [failing.calls, other.calls, local_vmm.calls] == [2, 1, 1]
+
+
+def test_deepseek_wrappers_delegate_host_offload_cleanup():
+    from vllm_ascend.models.deepseek_v41.model import AscendDeepseekV41LLMForCausalLM
+    from vllm_ascend.models.deepseek_v41.vl_model import AscendDeepseekV41ForCausalLM
+
+    class Backbone(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def close_host_offload(self):
+            self.calls += 1
+
+    backbone = Backbone()
+    language_model = object.__new__(AscendDeepseekV41LLMForCausalLM)
+    torch.nn.Module.__init__(language_model)
+    language_model.model = backbone
+    wrapper = object.__new__(AscendDeepseekV41ForCausalLM)
+    torch.nn.Module.__init__(wrapper)
+    wrapper.language_model = language_model
+
+    wrapper.close_host_offload()
+    assert backbone.calls == 1
+
+
 @pytest.mark.parametrize("tp", [1, 2, 4])
 @pytest.mark.parametrize("dp", [1, 2])
 @pytest.mark.parametrize("tokens", [0, 3])
@@ -152,7 +270,7 @@ def test_host_uva_aligns_registration_and_frees_original_allocation(monkeypatch,
             self.registered = self.unregistered = self.freed = None
             self.free_count = self.unregister_count = 0
 
-        def aclrtMallocHost(self, output, count, flags):
+        def aclrtMallocHost(self, output, count):
             assert count == size + alignment - 1
             if failure == "malloc":
                 return 1
@@ -194,13 +312,16 @@ def test_host_uva_aligns_registration_and_frees_original_allocation(monkeypatch,
         assert buffer.tensor is not None
         assert buffer.tensor.data_ptr() == lib.registered
         assert lib.original <= lib.registered and lib.registered + size <= lib.original + size + alignment - 1
+        assert owner._buffers["_codes_uva_ptrs"] is buffer.ptrs
         buffer.tensor.fill_(17)
         value = torch.frombuffer(
             lib.storage, dtype=dtype, count=1, offset=lib.registered - ctypes.addressof(lib.storage)
         )
         assert value.item() == 17
         buffer.close()
+        assert "_codes_uva_ptrs" not in owner._buffers
         buffer.close()
+        assert "_codes_uva_ptrs" not in owner._buffers
     if failure in ("malloc", "null"):
         assert lib.registered is lib.unregistered is lib.freed is None
         assert lib.free_count == lib.unregister_count == 0

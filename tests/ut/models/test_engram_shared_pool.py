@@ -591,11 +591,16 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory):
     assert options["shared_pool_endpoint"] is None
 
 
+def _model_runner_shutdown_methods(path):
+    cls = next(
+        n for n in ast.parse(path.read_text()).body if isinstance(n, ast.ClassDef) and n.name == "NPUModelRunner"
+    )
+    names = ("_collect_host_offload_owners", "release_host_offload", "shutdown")
+    return [next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == name) for name in names]
+
+
 def test_shutdown_retry_after_model_deletion_releases_tcp_lease(pool_module, owner):
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/worker/v2/model_runner.py"
-    module = ast.parse(path.read_text())
-    cls = next(n for n in module.body if isinstance(n, ast.ClassDef) and n.name == "NPUModelRunner")
-    shutdown = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "shutdown")
     client = pool_module.SharedPoolClient(owner.endpoint, "model-a", device="npu:0")
     embedding = types.SimpleNamespace(_shared_pool_client=client, close_host_offload=client.close)
 
@@ -607,7 +612,7 @@ def test_shutdown_retry_after_model_deletion_releases_tcp_lease(pool_module, own
 
     runner_class = ast.parse("class Runner(Parent):\n    pass").body[0]
     assert isinstance(runner_class, ast.ClassDef)
-    runner_class.body = [shutdown]
+    runner_class.body = _model_runner_shutdown_methods(path)
     tree = ast.fix_missing_locations(ast.Module(body=[runner_class], type_ignores=[]))
     ns: dict[str, Any] = {"Parent": Parent}
     exec(compile(tree, str(path), "exec"), ns)
@@ -762,9 +767,6 @@ def test_vl_constructor_failure_releases_language_model_lease(pool_module, owner
 
 def test_v2_shutdown_finds_shared_embedding_inside_vl_wrapper(pool_module, owner):
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/worker/v2/model_runner.py"
-    module = ast.parse(path.read_text())
-    cls = next(n for n in module.body if isinstance(n, ast.ClassDef) and n.name == "NPUModelRunner")
-    shutdown = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "shutdown")
     client = pool_module.SharedPoolClient(owner.endpoint, "model-a", device="npu:0")
 
     class Embedding(torch.nn.Module):
@@ -788,7 +790,7 @@ def test_v2_shutdown_finds_shared_embedding_inside_vl_wrapper(pool_module, owner
 
     runner_class = ast.parse("class Runner(Parent):\n    pass").body[0]
     assert isinstance(runner_class, ast.ClassDef)
-    runner_class.body = [shutdown]
+    runner_class.body = _model_runner_shutdown_methods(path)
     tree = ast.fix_missing_locations(ast.Module(body=[runner_class], type_ignores=[]))
     ns: dict[str, Any] = {"Parent": Parent}
     exec(compile(tree, str(path), "exec"), ns)
