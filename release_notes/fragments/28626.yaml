@@ -1,0 +1,7 @@
+pr: 28626
+entries:
+  - category: performance
+    text: >-
+      On Ascend 950, eligible sequence-parallel GDN prefill layers can
+      gather tokens while projecting QKVZ and reuse those tokens for the
+      second projection. Other batches retain the original gather.

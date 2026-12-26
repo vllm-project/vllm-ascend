@@ -1133,6 +1133,14 @@
 #       enabling MoE sequence parallelism with DP=1.
 #
 
+# worker/patch_qwen3_5.py: sequence-parallel GDN input projection.
+# Target: decoder instances with sequence-sharded MoE inputs and a local QKVZ projection.
+# Why: the native decoder gathers the sequence before entering GDN.
+# How: the decoder initializer selects the instance adapter in worker/gdn_agmm.py.
+#      attention/gdn_agmm.py selects the live group and reuses the gathered input from ops/agmm.py.
+# Related PR: vllm-project/vllm-ascend#28626.
+# Future plan: remove the adapter once the decoder accepts a sharded GDN input.
+#
 # worker/patch_qwen3_5.py: GDN internal prefill checkpoints.
 # Why: Ascend replaces the upstream GDN forward/backend.
 # How: initialize the capability-gated per-layer NPU adaptation after upstream init.

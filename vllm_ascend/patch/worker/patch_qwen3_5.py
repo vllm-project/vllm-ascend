@@ -47,6 +47,7 @@ from vllm_ascend.models.qwen_gdn_recoverssm import (
     gdn_mamba_state_shape_from_config,
 )
 from vllm_ascend.ops.gdn_checkpoint import initialize_gdn_checkpoints
+from vllm_ascend.patch.worker.gdn_agmm import install_gdn_agmm
 
 _GDN_PATCH_TARGET = _GDNBaseCls
 _GDN_ORIGINAL_INIT = _GDN_PATCH_TARGET.__init__
@@ -314,7 +315,10 @@ def _qwen3_5_decoder_layer_init_with_dense_sp(
     prefix: str = "",
 ) -> None:
     _QWEN3_5_LAYER_ORIGINAL_INIT(self, vllm_config, layer_type, prefix=prefix)
-    if not enable_dense_sp(vllm_config) or self.use_attn_reduce_scatter_for_moe:
+    if self.use_attn_reduce_scatter_for_moe:
+        install_gdn_agmm(self, vllm_config)
+        return
+    if not enable_dense_sp(vllm_config):
         return
     # Dense FlashComm SP reuses the upstream SP-MoE layer contract: the flag
     # drives Qwen3NextModel's entry chunk / exit all-gather, the MTP head's
