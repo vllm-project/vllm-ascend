@@ -6,7 +6,7 @@ import queue
 import threading
 import time
 from collections.abc import Iterator, Mapping
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from concurrent.futures import wait as wait_futures
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -318,7 +318,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             str, tuple[MooncakeTransferMetadataGroups, dict[WorkerRank, dict[str, TransferPartition]]]
         ] = LRUCache(maxsize=self._remote_metadata.maxsize)
         self._sender_executor: ThreadPoolExecutor | None = None
+        self._done_lock = threading.Lock()
         self._done_executors: dict[str, _DoneExecutor] = {}
+        self._pending_done_completions: set[Future[bool]] = set()
         self._zmq_context: Context | None = None
 
     @property
@@ -1158,22 +1160,112 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 self._pending_sends.append((batch, future))
                 self._sending_futures.setdefault(engine_id, []).append(future)
 
-    def _send_done_after_transfers(
-        self, completions: list[tuple[dict[str, Any], str | None]], transfers: tuple[Future, ...]
-    ) -> bool:
-        # This task is submitted after all its dependencies. Its Future includes
-        # the notification itself, unlike a WRITE Future's add_done_callback.
-        error = None
+    @staticmethod
+    def _collect_transfer_error(transfers: tuple[Future[Any], ...]) -> str | None:
+        error: str | None = None
         for future in transfers:
             try:
                 transfer_error = future.result()
+            except CancelledError:
+                transfer_error = "Push transfer cancelled"
             except Exception as exc:
                 transfer_error = str(exc) or type(exc).__name__
             error = error or transfer_error
-        completions = [(params, request_error or error) for params, request_error in completions]
+        return error
+
+    def _dispatch_done(self, completions: list[tuple[dict[str, Any], str | None]]) -> bool:
         if len(completions) == 1:
             return self._send_done(*completions[0])
         return self._send_done_batch(completions)
+
+    def _submit_done_after_transfers(
+        self,
+        pool: _DoneExecutor,
+        completions: list[tuple[dict[str, Any], str | None]],
+        transfers: tuple[Future[Any], ...],
+    ) -> Future[bool]:
+        """Submit DONE only after WRITE dependencies finish so waiters do not hold a pool slot."""
+        unique_transfers = tuple(dict.fromkeys(transfers))
+        pending = {future for future in unique_transfers if not future.done()}
+        if not pending:
+            transfer_error = self._collect_transfer_error(unique_transfers)
+            resolved = [(params, request_error or transfer_error) for params, request_error in completions]
+            with self._done_lock:
+                if not self._stop_event.is_set():
+                    pool.idle_since = None
+                    try:
+                        return pool.executor.submit(self._dispatch_done, resolved)
+                    except RuntimeError as exc:
+                        logger.warning("Failed to submit Push DONE notification: %s", exc)
+            cancelled: Future[bool] = Future()
+            cancelled.cancel()
+            return cancelled
+
+        # Resolve only after DONE finishes; never run network I/O on a WRITE callback thread.
+        completion: Future[bool] = Future()
+        with self._done_lock:
+            if self._stop_event.is_set():
+                completion.cancel()
+                return completion
+            self._pending_done_completions.add(completion)
+        callback_lock = threading.Lock()
+        registering = True
+        submitted = False
+
+        def maybe_submit() -> None:
+            nonlocal submitted
+            with callback_lock:
+                if registering or pending or submitted:
+                    return
+                submitted = True
+
+            transfer_error = self._collect_transfer_error(unique_transfers)
+            resolved = [(params, request_error or transfer_error) for params, request_error in completions]
+
+            def run_done() -> None:
+                if not completion.set_running_or_notify_cancel():
+                    return
+                try:
+                    result = self._dispatch_done(resolved)
+                except BaseException as exc:
+                    completion.set_exception(exc)
+                else:
+                    completion.set_result(result)
+
+            def on_inner_done(inner: Future[None]) -> None:
+                if inner.cancelled():
+                    completion.cancel()
+                elif not completion.done():
+                    exc = inner.exception()
+                    if exc is not None:
+                        completion.set_exception(exc)
+
+            with self._done_lock:
+                self._pending_done_completions.discard(completion)
+                if self._stop_event.is_set() or completion.done():
+                    completion.cancel()
+                    return
+                pool.idle_since = None
+                try:
+                    inner_future = pool.executor.submit(run_done)
+                except RuntimeError as exc:
+                    logger.warning("Failed to submit Push DONE notification: %s", exc)
+                    completion.cancel()
+                    return
+            inner_future.add_done_callback(on_inner_done)
+
+        def on_write_done(future: Future[Any]) -> None:
+            with callback_lock:
+                pending.discard(future)
+            maybe_submit()
+
+        # Hold submission until every callback is registered because done futures run callbacks inline.
+        for future in tuple(pending):
+            future.add_done_callback(on_write_done)
+        with callback_lock:
+            registering = False
+        maybe_submit()
+        return completion
 
     def _send_completions(self) -> None:
         """Queue DONE after a request's complete set of submitted WRITEs."""
@@ -1218,15 +1310,18 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     )
                     batches.setdefault(key, []).append((destination, state.error))
         for (address, _, _, _, transfers), destinations in batches.items():
-            pool = self._done_executors.get(address)
-            if pool is None:
-                pool = _DoneExecutor(
-                    ThreadPoolExecutor(max_workers=_DONE_MAX_WORKERS, thread_name_prefix="MooncakePushDone")
-                )
-                self._done_executors[address] = pool
-            pool.idle_since = None
-            future = pool.executor.submit(
-                self._send_done_after_transfers,
+            with self._done_lock:
+                if self._stop_event.is_set():
+                    return
+                pool = self._done_executors.get(address)
+                if pool is None:
+                    pool = _DoneExecutor(
+                        ThreadPoolExecutor(max_workers=_DONE_MAX_WORKERS, thread_name_prefix="MooncakePushDone")
+                    )
+                    self._done_executors[address] = pool
+                pool.idle_since = None
+            future = self._submit_done_after_transfers(
+                pool,
                 [(destination.transfer_params, error) for destination, error in destinations],
                 transfers,
             )
@@ -1235,14 +1330,17 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
 
     def _retire_idle_done_executors(self, active_addresses: set[str]) -> None:
         now = time.monotonic()
-        for address, pool in list(self._done_executors.items()):
-            if address in active_addresses:
-                continue
-            if pool.idle_since is None:
-                pool.idle_since = now
-            elif now - pool.idle_since >= _DONE_EXECUTOR_IDLE_TIMEOUT:
-                pool.executor.shutdown(wait=False)
-                del self._done_executors[address]
+        expired: list[_DoneExecutor] = []
+        with self._done_lock:
+            for address, pool in list(self._done_executors.items()):
+                if address in active_addresses:
+                    continue
+                if pool.idle_since is None:
+                    pool.idle_since = now
+                elif now - pool.idle_since >= _DONE_EXECUTOR_IDLE_TIMEOUT:
+                    expired.append(self._done_executors.pop(address))
+        for pool in expired:
+            pool.executor.shutdown(wait=False)
 
     def _submit_shared_layer_writes(self, shared_names: list[str]) -> None:
         # Wait for D metadata and submit WRITEs while this layer still owns the slot.
@@ -1434,9 +1532,15 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         if self._sender_executor is not None:
             self._sender_executor.shutdown(wait=True)
             self._sender_executor = None
-        for pool in self._done_executors.values():
+        with self._done_lock:
+            pools = list(self._done_executors.values())
+            self._done_executors.clear()
+            pending_completions = list(self._pending_done_completions)
+            self._pending_done_completions.clear()
+        for completion in pending_completions:
+            completion.cancel()
+        for pool in pools:
             pool.executor.shutdown(wait=True, cancel_futures=True)
-        self._done_executors.clear()
         if self._zmq_context is not None:
             self._zmq_context.destroy(linger=0)
             self._zmq_context = None
