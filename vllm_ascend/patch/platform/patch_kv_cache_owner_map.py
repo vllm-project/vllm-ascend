@@ -3,19 +3,14 @@
 
 """Preserve metadata missing from the scheduler's KV cache config.
 
-On v0.35.0 capture PP ownership before the scheduler copies one worker.
-On main Mooncake reads the native stage plan, so only Ascend transfer and
+Mooncake reads the native stage plan, so only Ascend transfer and
 speculation metadata need to be propagated.
 """
 
-import functools
 from collections.abc import Sequence
 from typing import Any
 
-import vllm.v1.core.kv_cache_planning as _kv_cache_planning
 import vllm.v1.engine.core as _engine_core
-
-from vllm_ascend.utils import vllm_version_is
 
 
 def collect_group_owner_stages(
@@ -57,33 +52,21 @@ def attach_group_owner_stages(
     kv_cache_configs: Sequence[Any],
     parallel_config: Any,
 ) -> None:
-    """Attach the PP owner map to each v0.35.0 worker config."""
+    """Attach the PP owner map to each worker config."""
     owner_stages = collect_group_owner_stages(kv_cache_configs, parallel_config)
     for config in kv_cache_configs:
         config.pp_group_owner_stages = owner_stages
 
 
-if vllm_version_is("0.35.0"):
-    _OriginalGetKVCacheConfigs = _kv_cache_planning.get_kv_cache_configs
+def _plan_kv_cache(vllm_config, layer_configs, available_memory, global_kv_cache_groups):
+    from vllm.v1.core.kv_cache_planning import plan_kv_cache
 
-    @functools.wraps(_OriginalGetKVCacheConfigs)
-    def _get_kv_cache_configs(vllm_config: Any, *args: Any, **kwargs: Any):
-        configs = _OriginalGetKVCacheConfigs(vllm_config, *args, **kwargs)
-        attach_group_owner_stages(configs, vllm_config.parallel_config)
-        return configs
+    scheduler, workers = plan_kv_cache(vllm_config, layer_configs, available_memory, global_kv_cache_groups)
+    # Core builds a separate, tensor-free scheduler config.
+    worker = workers[0]
+    for field in worker.scheduler_metadata_fields:
+        setattr(scheduler, field, getattr(worker, field))
+    return scheduler, workers
 
-    _kv_cache_planning.get_kv_cache_configs = _get_kv_cache_configs
-    _engine_core.get_kv_cache_configs = _get_kv_cache_configs
-else:
 
-    def _plan_kv_cache(vllm_config, layer_configs, available_memory, global_kv_cache_groups):
-        from vllm.v1.core.kv_cache_planning import plan_kv_cache
-
-        scheduler, workers = plan_kv_cache(vllm_config, layer_configs, available_memory, global_kv_cache_groups)
-        # Core builds a separate, tensor-free scheduler config.
-        worker = workers[0]
-        for field in worker.scheduler_metadata_fields:
-            setattr(scheduler, field, getattr(worker, field))
-        return scheduler, workers
-
-    _engine_core.plan_kv_cache = _plan_kv_cache
+_engine_core.plan_kv_cache = _plan_kv_cache
