@@ -1,0 +1,6 @@
+pr: 28638
+entries:
+  - category: breaking
+    text: >-
+      Prebuilt wheels for A2, A3, 310P and A5 are no longer published for Python 3.10.
+      Use Python 3.11 or 3.12 to install a prebuilt wheel.
