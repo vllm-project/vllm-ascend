@@ -42,6 +42,7 @@ from vllm.utils.math_utils import round_down
 from vllm.utils.network_utils import get_ip, make_zmq_path, make_zmq_socket
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -52,12 +53,6 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.worker.utils import extract_layer_index
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
-    get_group_layout,
-)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import GET_META_MSG
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
@@ -100,6 +95,9 @@ class LayerMetadata:
     kv_caches_base_addr: list[int]
     block_len: list[int]
     block_size_scale: list[int]
+    # Interleaved components share a page, so the distance to the next
+    # block can exceed the payload. Older peers only report dense lengths.
+    block_stride: list[int] = field(default_factory=list)
 
 
 class MooncakeAgentMetadata(msgspec.Struct, omit_defaults=True, dict=True):
@@ -219,7 +217,7 @@ class KVCacheSendingLayerThread(threading.Thread):
         engine: TransferEngine,
         vllm_config: VllmConfig,
         kv_cache_config: KVCacheConfig,
-        kv_cache_specs: list[KVCacheSpec],
+        kv_cache_specs: list[dict[str, KVCacheSpec]],
         attn_resharding_group_idx: set,
         total_layers: int,
         ready_event: threading.Event,
@@ -336,11 +334,13 @@ class KVCacheSendingLayerThread(threading.Thread):
         dst_list: list[int] = []
         length_list: list[int] = []
 
-        layer_kv_cache_spec = self.kv_cache_specs[layer_group_idx]
+        layer_kv_cache_spec = self.kv_cache_specs[layer_group_idx][layer_name]
         remote_block_ids = req_meta.remote_block_ids[layer_group_idx]
         remote_layer_metadata = req_meta.remote_layer_metadata[layer_name]
         local_layer_metadata = self.layer_metadata[layer_name]
         local_block_ids = req_meta.local_block_ids[layer_group_idx]
+        local_strides = local_layer_metadata.block_stride or local_layer_metadata.block_len
+        remote_strides = remote_layer_metadata.block_stride or remote_layer_metadata.block_len
 
         if isinstance(layer_kv_cache_spec, MambaSpec):
             # only support one block transfer for mamba
@@ -349,28 +349,23 @@ class KVCacheSendingLayerThread(threading.Thread):
             else:
                 local_transfer_idx = 0
             remote_transfer_idx = len(remote_block_ids) - self.num_speculative_tokens - 1
-            local_conv_addr, local_ssm_addr = local_layer_metadata.kv_caches_base_addr
-            remote_conv_addr, remote_ssm_addr = remote_layer_metadata.kv_caches_base_addr
             local_conv_len, local_ssm_len = local_layer_metadata.block_len
+            local_conv_addr, local_ssm_addr = (
+                base + local_block_ids[local_transfer_idx] * stride
+                for base, stride in zip(local_layer_metadata.kv_caches_base_addr, local_strides, strict=True)
+            )
+            remote_conv_addr, remote_ssm_addr = (
+                base + remote_block_ids[remote_transfer_idx] * stride
+                for base, stride in zip(remote_layer_metadata.kv_caches_base_addr, remote_strides, strict=True)
+            )
             tp_ratio = self.tp_size // req_meta.remote_tp_size
             if tp_ratio == 1:
-                src_list.extend(
-                    [
-                        local_conv_addr + local_block_ids[local_transfer_idx] * local_conv_len,
-                        local_ssm_addr + local_block_ids[local_transfer_idx] * local_ssm_len,
-                    ]
-                )
-                dst_list.extend(
-                    [
-                        remote_conv_addr + remote_block_ids[remote_transfer_idx] * local_conv_len,
-                        remote_ssm_addr + remote_block_ids[remote_transfer_idx] * local_ssm_len,
-                    ]
-                )
+                src_list.extend([local_conv_addr, local_ssm_addr])
+                dst_list.extend([remote_conv_addr, remote_ssm_addr])
                 length_list.extend([local_conv_len, local_ssm_len])
             else:
                 conv_shape, ssm_shape = layer_kv_cache_spec.shapes
                 conv_dtype, ssm_dtype = layer_kv_cache_spec.dtypes
-                remote_conv_len, remote_ssm_len = remote_layer_metadata.block_len
                 # conv
                 linear_key_head_dim = self.vllm_config.model_config.hf_text_config.linear_key_head_dim
                 linear_num_key_heads = self.vllm_config.model_config.hf_text_config.linear_num_key_heads
@@ -395,108 +390,49 @@ class KVCacheSendingLayerThread(threading.Thread):
                             (i * conv_shape[1] + local_conv_offset) * tp_ratio
                             + (self.tp_rank % tp_ratio) * local_conv_size
                         ) * get_dtype_size(conv_dtype)
-                        src_list.append(
-                            local_conv_addr + local_block_ids[local_transfer_idx] * local_conv_len + local_addr_offset
-                        )
-                        dst_list.append(
-                            remote_conv_addr
-                            + remote_block_ids[remote_transfer_idx] * remote_conv_len
-                            + remote_addr_offset
-                        )
+                        src_list.append(local_conv_addr + local_addr_offset)
+                        dst_list.append(remote_conv_addr + remote_addr_offset)
                         length_list.append(local_conv_size * get_dtype_size(conv_dtype))
                 # ssm
                 remote_addr_offset = (self.tp_rank % tp_ratio) * math.prod(ssm_shape) * get_dtype_size(ssm_dtype)
-                src_list.append(local_ssm_addr + local_block_ids[local_transfer_idx] * local_ssm_len)
-                dst_list.append(
-                    remote_ssm_addr + remote_block_ids[remote_transfer_idx] * remote_ssm_len + remote_addr_offset
-                )
+                src_list.append(local_ssm_addr)
+                dst_list.append(remote_ssm_addr + remote_addr_offset)
                 length_list.append(local_ssm_len)
         else:
             use_staging_buffer = layer_name == send_task.layer_name and (
                 send_task.k_cache is not None or send_task.k_quant_cache is not None
             )
-            if self.pd_head_ratio == 1 or not use_staging_buffer:
-                layer_local_kv_base_addr = local_layer_metadata.kv_caches_base_addr
-                layer_remote_kv_base_addr = remote_layer_metadata.kv_caches_base_addr
-                block_lens = local_layer_metadata.block_len
-                grouped_remote_block_ids, grouped_local_block_ids = group_concurrent_contiguous(
-                    remote_block_ids, local_block_ids
-                )
-                # kv cache quantization scenario
-                if (
-                    use_staging_buffer
-                    and (self.enable_kv_quant or self.enable_c8_quant)
-                    and send_task.k_quant_cache is not None
-                ):
-                    assert len(block_lens) == 2, "Quantization block length must be 2!"
-                    if self.enable_kv_quant:
-                        quant_block_lens = [block_lens[0] // 2, block_lens[1]]
-                    else:
-                        quant_block_lens = [block_lens[0] // 2, block_lens[1] // 2]
-                    layer_local_quant_kv_addr = [self.k_buffer.data_ptr(), self.v_buffer.data_ptr()]
-                    rearrange_block_ids = send_task.group_rearrange_block_ids[layer_group_idx]
-                    # eg:[5,6,7,9] -> {5:0, 6:1, 7:2, 9:3}
-                    rearrange_block_dict = {
-                        value: index
-                        for index, value in enumerate(rearrange_block_ids)  # type:ignore
-                    }
-                    for block_len, src_layer_base_addr, dst_layer_base_addr in zip(
-                        quant_block_lens, layer_local_quant_kv_addr, layer_remote_kv_base_addr
-                    ):
-                        for group_remote_block_id, group_local_block_id in zip(
-                            grouped_remote_block_ids, grouped_local_block_ids
-                        ):
-                            src = src_layer_base_addr + rearrange_block_dict[group_local_block_id[0]] * block_len
-                            dst = dst_layer_base_addr + group_remote_block_id[0] * block_len
-                            length = len(group_local_block_id) * block_len
-                            src_list.append(src)
-                            dst_list.append(dst)
-                            length_list.append(length)
-                else:
-                    for k, (src_layer_base_addr, dst_layer_base_addr) in enumerate(
-                        zip(layer_local_kv_base_addr, layer_remote_kv_base_addr)
-                    ):
-                        block_len = block_lens[k]
-                        for group_remote_block_id, group_local_block_id in zip(
-                            grouped_remote_block_ids, grouped_local_block_ids
-                        ):
-                            src = src_layer_base_addr + group_local_block_id[0] * block_len
-                            dst = dst_layer_base_addr + group_remote_block_id[0] * block_len
-                            length = len(group_local_block_id) * block_len
-                            src_list.append(src)
-                            dst_list.append(dst)
-                            length_list.append(length)
+            reshard = use_staging_buffer and self.pd_head_ratio > 1
+            quantized = use_staging_buffer and send_task.k_quant_cache is not None
+            src_bases = local_layer_metadata.kv_caches_base_addr
+            dst_bases = remote_layer_metadata.kv_caches_base_addr
+            block_lens = local_layer_metadata.block_len
+            if quantized or reshard:
+                assert len(block_lens) == len(dst_bases) == 2, "Staging requires K and V cache tensors."
+                if quantized:
+                    k_len, v_len = block_lens
+                    block_lens = [k_len // 2, v_len if self.enable_kv_quant else v_len // 2]
+                # Gather packs only the selected blocks into dense staging buffers.
+                src_bases = [self.k_buffer.data_ptr(), self.v_buffer.data_ptr()]
+                local_strides = block_lens
+                assert send_task.group_rearrange_block_ids is not None
+                staged_ids = send_task.group_rearrange_block_ids[layer_group_idx]
+                positions = {block_id: i for i, block_id in enumerate(staged_ids)}
+                local_block_ids = [positions[b] for b in local_block_ids]
+
+            # Adjacent IDs can be coalesced only when both components are dense
+            # on both ends. Otherwise a run would include another component.
+            if not reshard and local_strides == remote_strides == block_lens:
+                remote_groups, local_groups = group_concurrent_contiguous(remote_block_ids, local_block_ids)
+                runs = [(s[0], d[0], len(s)) for s, d in zip(local_groups, remote_groups)]
             else:
-                rearrange_block_ids = send_task.group_rearrange_block_ids[layer_group_idx]
-                rearrange_block_dict = {
-                    value: index
-                    for index, value in enumerate(rearrange_block_ids)  # type:ignore
-                }
-                layer_local_kv_base_addr = [self.k_buffer.data_ptr(), self.v_buffer.data_ptr()]
-                layer_remote_kv_base_addr = remote_layer_metadata.kv_caches_base_addr
-                block_lens = local_layer_metadata.block_len
-                remote_block_lens = remote_layer_metadata.block_len
-                assert len(layer_remote_kv_base_addr) == 2, (
-                    "Layer kv_cache resharding only supports two kv cache tensors."
-                )
-                src_list, dst_list, length_list = [], [], []
-                for k, (src_layer_base_addr, dst_layer_base_addr) in enumerate(
-                    zip(layer_local_kv_base_addr, layer_remote_kv_base_addr)
-                ):
-                    block_len = block_lens[k]
-                    if self.enable_c8_quant:
-                        block_len = block_len // 2
-                    remote_block_len = remote_block_lens[k]
-                    for remote_block_id, local_block_id in zip(remote_block_ids, local_block_ids):
-                        src = src_layer_base_addr + rearrange_block_dict[local_block_id] * block_len
-                        dst = (
-                            dst_layer_base_addr
-                            + remote_block_id * remote_block_len
-                            + block_len * ((self.tp_rank // self.num_head_replica) % self.pd_head_ratio)
-                        )
-                        src_list.append(src)
-                        dst_list.append(dst)
-                        length_list.append(block_len)
+                runs = [(s, d, 1) for s, d in zip(local_block_ids, remote_block_ids)]
+            shard = (self.tp_rank // self.num_head_replica) % self.pd_head_ratio if reshard else 0
+            for k, (src_base, dst_base) in enumerate(zip(src_bases, dst_bases)):
+                for src_id, dst_id, count in runs:
+                    src_list.append(src_base + src_id * local_strides[k])
+                    dst_list.append(dst_base + dst_id * remote_strides[k] + shard * block_lens[k])
+                    length_list.append(count * block_lens[k])
         return (src_list, dst_list, length_list)
 
     def _transfer_kv_cache(self, send_task: SendTask) -> str | None:
@@ -876,7 +812,7 @@ class MooncakeLayerwiseConnectorScheduler:
     def __init__(self, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig, engine_id: str):
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
-        self.block_size = [get_group_layout(group).block_size for group in kv_cache_config.kv_cache_groups]
+        self.block_size = [group.block_size for group in kv_cache_config.kv_cache_groups]
         self.engine_id = engine_id
         logger.info("Initializing Mooncake Scheduler %s", engine_id)
 
@@ -919,11 +855,8 @@ class MooncakeLayerwiseConnectorScheduler:
     @staticmethod
     def _iter_kv_cache_specs(kv_cache_config: KVCacheConfig):
         for kv_cache_group in kv_cache_config.kv_cache_groups:
-            kv_cache_spec = get_group_layout(kv_cache_group)
-            if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
-                yield from kv_cache_spec.kv_cache_specs.values()
-            else:
-                yield kv_cache_spec
+            # v0.35 retains global layouts after PP projection.
+            yield from getattr(kv_cache_group, "distinct_specs", kv_cache_group.kv_cache_specs.values())
 
     @classmethod
     def _has_attn_mamba_hybrid_cache(cls, kv_cache_config: KVCacheConfig) -> bool:
@@ -1221,8 +1154,8 @@ class MooncakeLayerwiseConnectorWorker:
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
         self.num_kv_cache_groups = len(self.kv_cache_config.kv_cache_groups)
-        self.kv_cache_specs: list[KVCacheSpec] = [
-            get_group_layout(group) for group in self.kv_cache_config.kv_cache_groups
+        self.kv_cache_specs: list[dict[str, KVCacheSpec]] = [
+            group.kv_cache_specs for group in self.kv_cache_config.kv_cache_groups
         ]
         self.local_engine_id: str = " "
         self.engine_id = engine_id
@@ -1267,7 +1200,7 @@ class MooncakeLayerwiseConnectorWorker:
         self._pending_reuse_layers: set[int] = set()
         self._cache_write_events: list[torch.npu.Event | None] = [None] * self.total_layers
 
-        self.block_size: list[int] = [spec.block_size for spec in self.kv_cache_specs]
+        self.block_size: list[int] = [group.block_size for group in self.kv_cache_config.kv_cache_groups]
         self.kernel_block_size_scale: list[int] = [1 for _ in range(self.num_kv_cache_groups)]
         self.layer_metadata: dict[str, LayerMetadata] = {}
         self.sparse_sfa_c8_layers: set[str] = set()
@@ -1391,6 +1324,10 @@ class MooncakeLayerwiseConnectorWorker:
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         """Register the KV Cache data."""
+        from vllm_ascend.attention.kv_cache_interface import resolve_connector_kv_caches
+
+        context = getattr(getattr(self.vllm_config, "compilation_config", None), "static_forward_context", None)
+        kv_caches = resolve_connector_kv_caches(kv_caches, context)
         layer2group_ids: dict[str, int] = {}
         kv_cache_groups = self.kv_cache_config.kv_cache_groups
         for i, kv_cache_group_spec in enumerate(kv_cache_groups):
@@ -1401,7 +1338,7 @@ class MooncakeLayerwiseConnectorWorker:
         conv_total_padding_size = 0
         for kv_cache_tensor in self.kv_cache_config.kv_cache_tensors:
             for layer_name in get_kv_cache_tensor_layers(kv_cache_tensor):
-                layer_kv_cache_spec = self.kv_cache_specs[layer2group_ids[layer_name]]
+                layer_kv_cache_spec = self.kv_cache_specs[layer2group_ids[layer_name]][layer_name]
                 if isinstance(layer_kv_cache_spec, MambaSpec):
                     use_mamba = True
                     conv_shape, conv_dtype = layer_kv_cache_spec.shapes[0], layer_kv_cache_spec.dtypes[0]
@@ -1422,9 +1359,7 @@ class MooncakeLayerwiseConnectorWorker:
             if isinstance(kv_cache_tuple, (list, tuple)) is False:
                 kv_cache_tuple = [kv_cache_tuple]
             layer_kv_group_id = layer2group_ids[layer_name]
-            layer_kv_cache_spec = get_group_layout(kv_cache_groups[layer_kv_group_id])
-            if isinstance(layer_kv_cache_spec, UniformTypeKVCacheSpecs):
-                layer_kv_cache_spec = layer_kv_cache_spec.kv_cache_specs[layer_name]
+            layer_kv_cache_spec = kv_cache_groups[layer_kv_group_id].kv_cache_specs[layer_name]
             # Read the layout flags directly: some Ascend versions expose the
             # cache spec flags without the corresponding utils helpers.
             is_mla = isinstance(layer_kv_cache_spec, MLAAttentionSpec)
@@ -1444,10 +1379,7 @@ class MooncakeLayerwiseConnectorWorker:
                 not sparse_sfa_c8
                 and "indexer" not in layer_name.lower()
                 and (
-                    (
-                        self.pd_head_ratio > 1
-                        and (isinstance(layer_kv_cache_spec, (FullAttentionSpec, SlidingWindowSpec)))
-                    )
+                    (self.pd_head_ratio > 1 and isinstance(layer_kv_cache_spec, AttentionSpec))
                     or self.enable_kv_quant
                     or self.enable_c8_quant
                 )
@@ -1477,6 +1409,7 @@ class MooncakeLayerwiseConnectorWorker:
                 single_layer_meta.tensor_group_idx.append(layer_kv_group_id)
                 single_layer_meta.kv_caches_base_addr.append(single_kv_cache.data_ptr())
                 single_layer_meta.block_len.append(single_kv_cache.element_size() * math.prod(block_shape))
+                single_layer_meta.block_stride.append(single_kv_cache.stride(0) * single_kv_cache.element_size())
                 single_layer_meta.block_size_scale.append(block_size_scale)
                 self.kernel_block_size_scale[layer2group_ids[layer_name]] = block_size_scale
                 if single_kv_cache.data_ptr() not in ptrs and not self.use_attn_mamba_hybrid:
@@ -1754,7 +1687,7 @@ class MooncakeLayerwiseConnectorWorker:
         remote_block_size = req_meta.remote_block_size
         remote_block_ids = req_meta.remote_block_ids
         for i in range(self.num_kv_cache_groups):
-            if isinstance(self.kv_cache_specs[i], MambaSpec):
+            if issubclass(self.kv_cache_config.kv_cache_groups[i].manager_cls, MambaManager):
                 continue
             if remote_block_size[i] != self.block_size[i] and len(req_meta.remote_block_ids[i]) > 0:
                 assert remote_block_size[i] > self.block_size[i] and remote_block_size[i] % self.block_size[i] == 0, (
@@ -1773,7 +1706,7 @@ class MooncakeLayerwiseConnectorWorker:
 
     def _get_kernel_block_ids(self, block_ids):
         for i in range(self.num_kv_cache_groups):
-            if isinstance(self.kv_cache_specs[i], MambaSpec):
+            if issubclass(self.kv_cache_config.kv_cache_groups[i].manager_cls, MambaManager):
                 continue
             if len(block_ids[i]) > 0:
                 block_ids[i] = [
@@ -1805,8 +1738,8 @@ class MooncakeLayerwiseConnectorWorker:
             for req_idx, (req_id, req_meta) in enumerate(metadata.requests.items()):
                 transfer_mappings: dict[tuple[str, int], dict[str, Any]] = {}
                 self._align_remote_block_ids(req_meta)
-                for i, kv_cache_spec in enumerate(self.kv_cache_specs):
-                    if isinstance(kv_cache_spec, MambaSpec):
+                for i, group in enumerate(self.kv_cache_config.kv_cache_groups):
+                    if issubclass(group.manager_cls, MambaManager):
                         single_group_transfer_mappings = self._get_kv_split_metadata_for_mamba(
                             req_meta, req_idx, req_id, i
                         )
@@ -1929,7 +1862,7 @@ class MooncakeLayerwiseConnectorWorker:
             if layer_name not in self.sparse_sfa_c8_layers and (
                 (
                     self.pd_head_ratio != 1
-                    and (isinstance(self.kv_cache_specs[layer_group_idx], (FullAttentionSpec, SlidingWindowSpec)))
+                    and isinstance(self.kv_cache_specs[layer_group_idx][layer_name], AttentionSpec)
                     and send_task.group_num_blocks[layer_group_idx] > 0
                 )
                 or (self.enable_c8_quant and self.current_layer in self.vllm_config.quant_config.c8_quant_layers)

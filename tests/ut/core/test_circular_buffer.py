@@ -6,15 +6,10 @@ import torch
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
-from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 
-from vllm_ascend.core.kv_cache_compat import (
-    CircularBufferSpec,
-    FullAttentionSpec,
-    KVCacheGroupSpec,
-    UniformTypeKVCacheSpecs,
-)
-from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec, is_prefix_cacheable
+from tests.ut.cache_fixtures import make_cache_group
+from vllm_ascend.attention.kv_cache_interface import CircularBufferSpec, is_circular_kv_cache_spec
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import AscendHybridKVCacheCoordinator
 
 
@@ -31,7 +26,7 @@ def ring_spec():
 def test_ring_lifetime_reuse_and_external_tokens():
     pool = BlockPool(num_gpu_blocks=5, enable_caching=True, hash_block_size=32)
     spec = ring_spec()
-    layout = KVCacheGroupSpec(["ring"], spec)
+    layout = make_cache_group(["ring"], spec)
     manager = CircularBufferManager(
         layout,
         pool,
@@ -72,19 +67,19 @@ def test_ring_lifetime_reuse_and_external_tokens():
 
 def test_uniform_properties_and_single_plane_size():
     spec = ring_spec()
-    uniform = UniformTypeKVCacheSpecs(block_size=32, kv_cache_specs={"s0": spec, "s1": spec})
+    uniform = {"s0": spec, "s1": spec}
     assert spec.page_size_bytes == 131072
-    assert spec.max_memory_usage_bytes(None) == 131072
-    assert uniform.max_num_blocks_per_req(None, 65536) == 1
-    assert is_circular_kv_cache_spec(uniform) and not is_prefix_cacheable(uniform)
-    assert not uniform.prefix_cacheable
-    assert not is_prefix_cacheable(SimpleNamespace(participates_in_prefix_caching=False))
+    group = make_cache_group(list(uniform), uniform)
+    assert group.max_allocated_blocks_per_request(None) * spec.page_size_bytes == 131072
+    assert group.max_num_blocks_per_req(None, 65536) == 1
+    assert all(is_circular_kv_cache_spec(s) for s in group.kv_cache_specs.values()) and not group.prefix_cacheable
+    assert not group.uses_slot_mapping
 
 
 def test_scratch_groups_do_not_reduce_prefix_hits_or_truncation():
-    full = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=8, dtype=torch.float32)
+    full = AttentionSpec(block_size=128, num_kv_heads=1, head_size=8, dtype=torch.float32)
     scratch = ring_spec()
-    groups = [KVCacheGroupSpec(["kv"], full), KVCacheGroupSpec(["state"], scratch)]
+    groups = [make_cache_group(["kv"], full), make_cache_group(["state"], scratch)]
     coordinator = AscendHybridKVCacheCoordinator.__new__(AscendHybridKVCacheCoordinator)
     coordinator.kv_cache_config = SimpleNamespace(kv_cache_groups=groups)
     coordinator.single_type_managers = (SimpleNamespace(), SimpleNamespace())
@@ -103,7 +98,7 @@ def test_scratch_groups_do_not_reduce_prefix_hits_or_truncation():
     assert KVCacheManager.truncate_computed_blocks(host, SimpleNamespace(blocks=([1, 2], [])), 128) == ([1], [])
 
     mamba = MambaSpec(block_size=128, shapes=((1,),), dtypes=(torch.float32,))
-    host.kv_cache_config.kv_cache_groups = [groups[0], KVCacheGroupSpec(["mamba"], mamba), groups[1]]
+    host.kv_cache_config.kv_cache_groups = [groups[0], make_cache_group(["mamba"], mamba), groups[1]]
     host.coordinator.single_type_managers = [
         SimpleNamespace(block_size=128),
         SimpleNamespace(block_size=128),

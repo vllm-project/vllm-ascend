@@ -12,7 +12,7 @@ import torch
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheTensor, MLAAttentionSpec
 
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
+from tests.ut.cache_fixtures import make_cache_group
 from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
     _BlockRegion,
     _contiguous_page_ranges,
@@ -64,7 +64,7 @@ def test_host_allocator_view_keeps_its_contract_with_nhd_npu_layout():
     config = KVCacheConfig(
         num_blocks=3,
         hisparse_host_num_blocks=3,
-        kv_cache_groups=[KVCacheGroupSpec(["source"], spec, host_resident=True, role="hisparse_source")],
+        kv_cache_groups=[make_cache_group(["source"], spec, host_resident=True, role="hisparse_source")],
         kv_cache_tensors=[
             KVCacheTensor(host.nbytes, ["source"], host.nbytes, spec.page_size_bytes, host_resident=True)
         ],
@@ -131,9 +131,9 @@ def test_shared_host_is_imported_once_while_each_rank_keeps_indexer(monkeypatch,
             KVCacheTensor(indexer.nbytes, ["local_only"], indexer.nbytes, spec.page_size_bytes),
         ],
         kv_cache_groups=[
-            KVCacheGroupSpec(["source"], spec, host_resident=True),
-            KVCacheGroupSpec(["indexer"], spec, role="hisparse_indexer"),
-            KVCacheGroupSpec(["local_only"], spec, enable_kv_transfer=False),
+            make_cache_group(["source"], spec, host_resident=True),
+            make_cache_group(["indexer"], spec, role="hisparse_indexer"),
+            make_cache_group(["local_only"], spec, enable_kv_transfer=False),
         ],
     )
     worker = make_consumer_worker(config, {"indexer": NS()}, rank=rank, tp_size=2)
@@ -160,8 +160,8 @@ def test_hisparse_pd_worker_slices_indexer_and_keeps_host_address():
         hisparse_host_num_blocks=4,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(["source"], spec, host_resident=True, role="hisparse_source"),
-            KVCacheGroupSpec(["indexer"], spec, role="hisparse_indexer"),
+            make_cache_group(["source"], spec, host_resident=True, role="hisparse_source"),
+            make_cache_group(["indexer"], spec, role="hisparse_indexer"),
         ],
     )
     worker = make_consumer_worker(config, {"indexer": NS(hisparse_block_stride=2)})
@@ -183,7 +183,7 @@ def test_hisparse_registers_token_major_attention_planes(heads):
     flat = torch.empty(2, page_bytes, dtype=torch.uint8)
     config = KVCacheConfig(
         num_blocks=2,
-        kv_cache_groups=[KVCacheGroupSpec(["attention"], spec)],
+        kv_cache_groups=[make_cache_group(["attention"], spec)],
         kv_cache_tensors=[KVCacheTensor(flat.nbytes, ["attention"], flat.nbytes, page_bytes)],
     )
     worker = make_consumer_worker(config, {"attention": NS(kv_cache=planes)}, qsa=True)
@@ -369,8 +369,8 @@ def indexer_layout(qsa_pd_cache):
     from vllm_ascend.models.qwen4_exp.qsa import AscendQSACompressedKeyBackend
 
     groups = qsa_pd_cache.kv_cache_groups
-    groups[0] = KVCacheGroupSpec(["source"], make_full_spec(128), host_resident=True, role="hisparse_source")
-    groups[1] = KVCacheGroupSpec(["indexer"], _qsa_indexer_spec(1024), role="hisparse_indexer")
+    groups[0] = make_cache_group(["source"], make_full_spec(128), host_resident=True, role="hisparse_source")
+    groups[1] = make_cache_group(["indexer"], _qsa_indexer_spec(1024), role="hisparse_indexer")
     context = {"indexer": NS(get_attn_backend=lambda: AscendQSACompressedKeyBackend)}
     worker = make_consumer_worker(qsa_pd_cache, context, qsa=True)
     worker.xfer_handshake_metadata = make_transfer_metadata(
@@ -690,8 +690,8 @@ def test_memfabric_layout_validation_distinguishes_p_and_d():
 @pytest.fixture
 def qsa_pd_cache():
     groups = [
-        KVCacheGroupSpec(["source"], make_full_spec(), host_resident=True, role="hisparse_source"),
-        KVCacheGroupSpec(["indexer"], make_sfa_indexer_spec(), role="hisparse_indexer"),
+        make_cache_group(["source"], make_full_spec(), host_resident=True, role="hisparse_source"),
+        make_cache_group(["indexer"], make_sfa_indexer_spec(), role="hisparse_indexer"),
         KVCacheGroup.from_layers({"ring": CircularBufferManager.layer_config(make_attention_spec())}),
         KVCacheGroup.from_layers({"gdn": MambaManager.layer_config(make_mamba_spec())}),
     ]
@@ -705,7 +705,7 @@ def test_qsa_pd_requires_all_state_owners(qsa_pd_cache, state, missing):
     owner = next(group for group in groups if state in group.layer_names)
     if missing:
         groups.remove(owner)
-        groups.append(KVCacheGroupSpec(["unrelated"], make_full_spec()))
+        groups.append(make_cache_group(["unrelated"], make_full_spec()))
         error = "raw-key ring and GDN state"
     else:
         groups.append(replace(owner, kv_cache_specs={"other": owner.kv_cache_specs[state]}, enable_kv_transfer=False))
@@ -754,7 +754,7 @@ def test_qsa_pull_registers_bound_state_strides(name, spec):
     flat = torch.empty(2, page_bytes, dtype=torch.uint8)
     config = KVCacheConfig(
         num_blocks=2,
-        kv_cache_groups=[KVCacheGroupSpec([name], spec)],
+        kv_cache_groups=[make_cache_group([name], spec)],
         kv_cache_tensors=[KVCacheTensor(flat.nbytes, [name], flat.nbytes, page_bytes)],
     )
     bound = planes if name == "gdn" else planes[0]

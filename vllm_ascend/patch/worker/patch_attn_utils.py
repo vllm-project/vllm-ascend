@@ -1,37 +1,9 @@
 from functools import cache
 
 import torch
-import vllm
-import vllm.v1.worker.utils as v1_worker_utils
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS, AttentionInterface
-from vllm.config import get_current_vllm_config
-from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
-from vllm.v1.attention.backend import CommonAttentionMetadata
-
-from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend, AscendSFAIndexerBackend
-from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
-from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
-from vllm_ascend.worker.v2.attn_utils import (
-    allocate_kv_cache_main,
-    get_kv_cache_layer_configs,
-)
-
-
-def _get_ascend_sfa_indexer_backend(self):
-    backend = getattr(self, "_ascend_indexer_backend", None)
-    if backend is None:
-        # IndexerWrapper first queries this while constructing the layer.
-        # Post-load platform discovery also queries it, outside that config
-        # context. Keep the choice on this cache rather than consulting a
-        # temporary global context again.
-        backend = (
-            AscendHiSparseIndexerBackend
-            if get_current_vllm_config().attention_config.hisparse_config is not None
-            else AscendSFAIndexerBackend
-        )
-        self._ascend_indexer_backend = backend
-    return backend
-
+from vllm.v1.worker import utils as _worker_utils
+from vllm.v1.worker.gpu import attn_utils as _gpu_attn_utils
 
 # vLLM #63384 moved OLMoE to the Transformers backend, whose
 # `vllm_attention_forward` bakes a layout-dependent `aten.view`.
@@ -84,37 +56,27 @@ AttentionInterface.register = classmethod(_register_attention_impl)
 if _VLLM_ATTENTION_IMPL in ALL_ATTENTION_FUNCTIONS:
     ALL_ATTENTION_FUNCTIONS.register(_VLLM_ATTENTION_IMPL, ALL_ATTENTION_FUNCTIONS[_VLLM_ATTENTION_IMPL])
 
-DeepseekV32IndexerCache.get_attn_backend = _get_ascend_sfa_indexer_backend
-# vLLM #51718 made this the live allocation symbol used by init_kv_cache.
-vllm.v1.worker.gpu.attn_utils.allocate_kv_cache = allocate_kv_cache_main
 
-# vLLM #57169's packed-KV heuristic reads Ascend layerwise alias layouts
-# (`layer_stride == 0`) as block-outermost packing and drops the kernel-block
-# split, so correct the selection before `init_attn_backend` consumes it.
-vllm.v1.worker.gpu.attn_utils.prepare_kernel_block_sizes = prepare_ascend_kernel_block_sizes
-
-# vLLM main (#53781) routes init_kv_cache through bind_kv_cache_to_layers,
-# which Ascend overrides with direct raw-allocation binding.
-vllm.v1.worker.gpu.attn_utils.bind_kv_cache_to_layers = bind_kv_cache_to_layers
+_orig_prepare_kernel_block_sizes = _worker_utils.prepare_kernel_block_sizes
 
 
-vllm.v1.worker.gpu.model_runner.get_kv_cache_layer_configs = get_kv_cache_layer_configs
+def _prepare_kernel_block_sizes(kv_cache_config, attn_groups):
+    block_sizes = _orig_prepare_kernel_block_sizes(kv_cache_config, attn_groups)
+    for gid, (group, groups) in enumerate(zip(kv_cache_config.kv_cache_groups, attn_groups, strict=True)):
+        if any(getattr(g.backend, "selects_kernel_blocks_per_attention_group", False) for g in groups):
+            block_sizes[gid] = group.block_size
+    return block_sizes
 
 
-if hasattr(v1_worker_utils.AttentionGroup, "_with_kernel_block_table"):
-    _original_with_kernel_block_table = v1_worker_utils.AttentionGroup._with_kernel_block_table
+_worker_utils.prepare_kernel_block_sizes = _prepare_kernel_block_sizes
+_gpu_attn_utils.prepare_kernel_block_sizes = _prepare_kernel_block_sizes
 
-    def _with_kernel_block_table(
-        self: v1_worker_utils.AttentionGroup,
-        common_attn_metadata: CommonAttentionMetadata,
-        ubatch_idx: int = 0,
-    ) -> CommonAttentionMetadata:
-        # 310P supplies kernel block IDs to the metadata builder already.
-        if (
-            self.kernel_block_size is not None
-            and getattr(self.get_metadata_builder(ubatch_idx), "block_table_is_kernel_granular", False) is True
-        ):
-            return common_attn_metadata
-        return _original_with_kernel_block_table(self, common_attn_metadata, ubatch_idx)
+if hasattr(_worker_utils.AttentionGroup, "map_kv_cache_to_kernel_blocks"):
+    _orig_map_kv_cache_to_kernel_blocks = _worker_utils.AttentionGroup.map_kv_cache_to_kernel_blocks
 
-    v1_worker_utils.AttentionGroup._with_kernel_block_table = _with_kernel_block_table  # type: ignore[method-assign]
+    def _map_kv_cache_to_kernel_blocks(self, kv_cache: torch.Tensor) -> torch.Tensor:
+        if getattr(self.backend, "uses_qsa_page_major_kv_view", False):
+            return kv_cache
+        return _orig_map_kv_cache_to_kernel_blocks(self, kv_cache)
+
+    _worker_utils.AttentionGroup.map_kv_cache_to_kernel_blocks = _map_kv_cache_to_kernel_blocks

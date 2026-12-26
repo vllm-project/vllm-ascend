@@ -11,6 +11,7 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     KVCacheConfig,
     KVCacheGroup,
     MambaSpec,
@@ -20,7 +21,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.request import Request
 
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec
+from tests.ut.cache_fixtures import MambaLayout, make_cache_group
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     AscendHybridKVCacheCoordinator,
 )
@@ -28,7 +29,7 @@ from vllm_ascend.utils import vllm_version_is
 
 HASH_BLOCK_SIZE = 128
 
-FA_SPEC = FullAttentionSpec(
+FA_SPEC = AttentionSpec(
     block_size=128,
     num_kv_heads=1,
     head_size=8,
@@ -107,13 +108,13 @@ def test_coordinator_uses_resolved_retention_interval(retention_interval):
 @pytest.mark.parametrize("dcp_world_size", [1, 4])
 def test_group_block_sizes_reflect_replicated_draft_geometry(dcp_world_size):
     target = replace(FA_SPEC, block_size=16, dcp_sharded=True)
-    draft = replace(target, is_draft=True, dcp_sharded=False)
+    draft = replace(target, dcp_sharded=False)
     config = KVCacheConfig(
         num_blocks=16,
         kv_cache_tensors=[],
         kv_cache_groups=[
             KVCacheGroup.from_layers({"target": FullAttentionManager.layer_config(target)}),
-            KVCacheGroup.from_layers({"draft": FullAttentionManager.layer_config(draft)}),
+            KVCacheGroup.from_layers({"draft": replace(FullAttentionManager.layer_config(draft), is_draft=True)}),
         ],
     )
     coordinator = AscendHybridKVCacheCoordinator(
@@ -257,7 +258,7 @@ def test_mamba_managers_use_block_pool_lookahead(kv_transfer_config, use_eagle):
 def test_kv_cache_config_builder_mounts_kv_transfer_config(monkeypatch, kv_transfer_config):
     from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
 
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     sentinel_config = SimpleNamespace()
     monkeypatch.setattr(DefaultKVCacheConfigBuilder, "get_kv_cache_config_from_groups", lambda *args: sentinel_config)
@@ -282,7 +283,7 @@ def test_kv_cache_config_builder_mounts_kv_transfer_config(monkeypatch, kv_trans
 def test_public_builder_mounts_kv_transfer_config_on_default_path(monkeypatch, kv_transfer_config):
     from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
 
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     # A generic layout matches no Ascend divisor, so the public builder
     # returns through the upstream default materializer. The PD consumer
@@ -301,7 +302,7 @@ def test_public_builder_mounts_kv_transfer_config_on_default_path(monkeypatch, k
         lambda self, vllm_config, groups, num_blocks: sentinel_config,
     )
     result = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(
-        vllm_config, [KVCacheGroupSpec(["fa-layer"], FA_SPEC, False)], 8
+        vllm_config, [make_cache_group(["fa-layer"], FA_SPEC)], 8
     )
     assert result is sentinel_config
     assert result.kv_transfer_config is kv_transfer_config
@@ -409,7 +410,7 @@ def test_per_group_lookup_matches_scheduler_call_convention():
 def test_per_group_lookup_preserves_replicated_draft_positions():
     coordinator = _make_lookup_coordinator()
     coordinator.dcp_world_size = 2
-    draft_spec = replace(FA_SPEC, is_draft=True, dcp_sharded=False)
+    draft_spec = replace(FA_SPEC, dcp_sharded=False)
     target_manager, draft_manager = coordinator.single_type_managers
     target_manager.dcp_world_size = coordinator.dcp_world_size
     draft_manager.block_size = draft_spec.block_size
@@ -455,7 +456,7 @@ def test_hybrid_coordinator_rejects_partial_compressed_prefix_hit() -> None:
         model_version="deepseek_v4",
         tokens_per_state=4,
     )
-    full_spec = FullAttentionSpec(
+    full_spec = AttentionSpec(
         block_size=physical_block_size,
         num_kv_heads=1,
         head_size=1,
@@ -466,8 +467,8 @@ def test_hybrid_coordinator_rejects_partial_compressed_prefix_hit() -> None:
             num_blocks=16,
             kv_cache_tensors=[],
             kv_cache_groups=[
-                KVCacheGroupSpec(["compressed"], compressed_spec),
-                KVCacheGroupSpec(["full"], full_spec),
+                make_cache_group(["compressed"], compressed_spec),
+                make_cache_group(["full"], full_spec),
             ],
         ),
         max_model_len=logical_block_size,
@@ -518,31 +519,31 @@ def test_hybrid_coordinator_truncates_every_full_attention_group() -> None:
             num_blocks=32,
             kv_cache_tensors=[],
             kv_cache_groups=[
-                KVCacheGroupSpec(
+                make_cache_group(
                     ["full_a"],
-                    FullAttentionSpec(
+                    AttentionSpec(
                         block_size=block_size,
                         num_kv_heads=1,
                         head_size=1,
                         dtype=torch.float32,
                     ),
                 ),
-                KVCacheGroupSpec(
+                make_cache_group(
                     ["full_b"],
-                    FullAttentionSpec(
+                    AttentionSpec(
                         block_size=2 * block_size,
                         num_kv_heads=1,
                         head_size=1,
                         dtype=torch.float32,
                     ),
                 ),
-                KVCacheGroupSpec(
+                make_cache_group(
                     ["mamba"],
-                    LegacyMambaSpec(
+                    MambaLayout(
                         block_size=block_size,
                         shapes=((1,),),
                         dtypes=(torch.float32,),
-                        mamba_cache_mode="align",
+                        params=MambaManager.Params(enable_prefix_caching=True),
                     ),
                 ),
             ],

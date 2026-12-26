@@ -102,19 +102,17 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     KVCacheSpec,
     get_kv_quant_mode,
 )
 
 from vllm_ascend.ascend_config import is_draft_config_context
+from vllm_ascend.attention.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec
 from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
-from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
-)
-from vllm_ascend.core.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightFormat, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
@@ -580,18 +578,15 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         return self.attn_backend
 
     def get_kv_cache_config(self, vllm_config: VllmConfig):
-        spec = self.get_kv_cache_spec(vllm_config)
-        if spec is None:
-            return None
-        return FullAttentionManager.layer_config(spec)
+        return FullAttentionManager.layer_config(self.get_kv_cache_spec(vllm_config))
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         block_size = vllm_config.cache_config.block_size
         indexer_cp = get_indexer_cp_size(vllm_config)
         if indexer_cp > 1 and vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
             # Match Index K's logical span in the native unified cache.
             block_size *= indexer_cp
-        spec_cls = AscendMiniMaxM3Int8CacheSpec if self.kv_cache_torch_dtype == torch.int8 else FullAttentionSpec
+        spec_cls = AscendMiniMaxM3Int8CacheSpec if self.kv_cache_torch_dtype == torch.int8 else AttentionSpec
         physical_head_dim = self.head_dim
         if getattr(self, "main_kv_cache_format", "native") == "a8c4":
             physical_head_dim = COMPACT_A8C4_PHYSICAL_HEAD_SIZE

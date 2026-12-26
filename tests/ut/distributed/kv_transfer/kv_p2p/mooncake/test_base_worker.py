@@ -10,13 +10,18 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 import vllm.v1.kv_cache_interface as kvi
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from tests import kv_cache_utils as cache_storage
+from tests.kv_cache_utils import allocate_cache
+from tests.ut.cache_fixtures import first_layout, make_cache_group
 from vllm_ascend.attention.attention_int8_gqa import qfa_int8_cache_spec, qfa_int8_paged_cache_views
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
-from vllm_ascend.core.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec, AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.kv_cache_interface import (
+    AscendMiniMaxM3Int8CacheSpec,
+    AscendSFAIndexerCacheSpec,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
     MooncakeBaseConnectorWorker,
@@ -24,10 +29,8 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKVConnectorStats
 from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerBackend, AscendMiniMaxM3SparseBackend
 from vllm_ascend.models.qwen4_exp.c8_formats import QSAInt8C8Spec, QSAMXFP8Spec
-from vllm_ascend.worker.v2 import attn_utils
-from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
-from .helpers import make_full_spec, make_kv_cache_tensor, make_sfa_indexer_spec, make_sliding_spec
+from .helpers import make_attention_spec, make_full_spec, make_group, make_kv_cache_tensor, make_sfa_indexer_spec
 
 
 def test_transfer_max_workers() -> None:
@@ -71,7 +74,7 @@ def test_kvpp_publishes_owned_layers_and_mtp(monkeypatch, pcp_rank, tp_rank, tar
             )
             for name, cache in caches.items()
         ],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=names, kv_cache_spec=spec)],
+        kv_cache_groups=[make_cache_group(layer_names=names, kv_cache_spec=spec)],
     )
     worker.engine_id, worker.te_rpc_port = "producer", 9000
     worker.block_size, worker.side_channel_host, worker.handshake_port = 16, "127.0.0.1", 5000
@@ -90,19 +93,16 @@ def test_kvpp_publishes_owned_layers_and_mtp(monkeypatch, pcp_rank, tp_rank, tar
 
 def test_build_spec_mappings_expands_uniform_group_by_layer_spec() -> None:
     full = make_full_spec()
-    sliding = make_sliding_spec()
-    uniform = UniformTypeKVCacheSpecs(
-        block_size=16,
-        kv_cache_specs={"layer.0": full, "layer.1": sliding},
-    )
+    second = make_full_spec(num_kv_heads=2)
+    uniform = {"layer.0": full, "layer.1": second}
     worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
     worker.kv_cache_config = MagicMock(
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer.0", "layer.1"], kv_cache_spec=uniform)]
+        kv_cache_groups=[make_cache_group(layer_names=["layer.0", "layer.1"], kv_cache_spec=uniform)]
     )
 
     worker._build_kv_cache_spec_mappings()
 
-    assert worker.kv_cache_specs == [full, sliding]
+    assert worker.kv_cache_specs == [full, second]
     assert worker.layer_name_to_group_index == {"layer.0": 0, "layer.1": 0}
     assert worker.layer_name_to_spec_index == {"layer.0": 0, "layer.1": 1}
 
@@ -129,13 +129,13 @@ def test_indexer_transfer_metadata_keeps_scheduler_spec(monkeypatch, tp, enabled
     caches = {"main": [main_cache, torch.empty_like(main_cache)], "index": [index_cache]}
     groups = (
         [
-            KVCacheGroupSpec(
+            make_cache_group(
                 layer_names=list(specs),
-                kv_cache_spec=UniformTypeKVCacheSpecs(block_size=logical_span, kv_cache_specs=specs),
+                kv_cache_spec=specs,
             )
         ]
         if shared_group
-        else [KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec) for name, spec in specs.items()]
+        else [make_cache_group(layer_names=[name], kv_cache_spec=spec) for name, spec in specs.items()]
     )
     worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
     worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=128))
@@ -178,9 +178,14 @@ def test_indexer_transfer_metadata_keeps_scheduler_spec(monkeypatch, tp, enabled
 
 
 @pytest.mark.parametrize("layout", ["HND", "NHD"])
-@pytest.mark.parametrize("spec_factory", [make_full_spec, make_sliding_spec])
+@pytest.mark.parametrize("spec_factory", [make_full_spec, make_attention_spec])
 def test_register_kv_caches_uses_config_order_and_publishes_tensor_metadata(monkeypatch, layout, spec_factory) -> None:
     spec = spec_factory()
+    manager = (
+        SlidingWindowManager.config(sliding_window=64)
+        if spec_factory is make_attention_spec
+        else FullAttentionManager.config()
+    )
     shape = (4, 1, 16, 8) if layout == "HND" else (4, 16, 1, 8)
     k_cache = torch.empty(shape, dtype=torch.float16)
     v_cache = torch.empty(shape, dtype=torch.float16)
@@ -194,7 +199,7 @@ def test_register_kv_caches_uses_config_order_and_publishes_tensor_metadata(monk
                 block_stride=spec.page_size_bytes,
             )
         ],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer.0"], kv_cache_spec=spec)],
+        kv_cache_groups=[make_group(spec, manager)],
     )
     worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
     worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
@@ -254,21 +259,8 @@ def test_register_int8_component_layouts(monkeypatch, qsa, layout, heads):
     num_blocks = 2
     raw = torch.empty(num_blocks * spec.page_size_bytes, dtype=torch.int8)
     if qsa:
-        # QSA INT8 C8 pages hold K, V and the FP32 K-scale bank. The per-page
-        # view builder moved into the unified allocation path (#23115), so the
-        # physical layout is described here explicitly: one 128-token kernel
-        # page per manager block, K/V in the layout's order, then K scales.
-        page_shape = (
-            (num_blocks, spec.num_kv_heads, spec.block_size, spec.head_size)
-            if layout == "BLHNC"
-            else (num_blocks, spec.block_size, spec.num_kv_heads, spec.head_size)
-        )
-        caches = create_cache_component_views(
-            raw,
-            (page_shape, page_shape, (num_blocks, spec.num_kv_heads, spec.block_size, 1)),
-            (torch.int8, torch.int8, torch.float32),
-            spec.page_size_bytes,
-        )
+        layout = {"BLNHC": "LBNHC", "BLHNC": "LBHNC"}[layout]
+        caches = spec.split(raw.view(num_blocks, -1), spec.block_size, layout=KVCacheLayout[layout])
     else:
         caches = qfa_int8_paged_cache_views(raw, num_blocks, heads, spec.head_size, spec.block_size)
     worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
@@ -289,14 +281,14 @@ def test_register_int8_component_layouts(monkeypatch, qsa, layout, heads):
                 block_stride=spec.page_size_bytes,
             )
         ],
-        kv_cache_groups=[KVCacheGroupSpec(["attention"], spec)],
+        kv_cache_groups=[make_cache_group(["attention"], spec)],
     )
     monkeypatch.setattr(base_worker, "global_te", MagicMock())
     worker.register_kv_caches({"attention": caches})
     metadata = worker.xfer_handshake_metadata
     assert metadata.block_shapes == [[tuple(cache.shape[1:]) for cache in caches]]
     assert metadata.block_lens == [[cache[0].numel() * cache.element_size() for cache in caches]]
-    assert metadata.nhd_layers == (("attention",) if qsa and layout == "BLNHC" else ())
+    assert metadata.nhd_layers == (("attention",) if qsa and layout == "LBNHC" else ())
     scale = next(cache for cache in caches if cache.dtype == torch.float32)
     assert MooncakeBaseConnectorWorker._get_transfer_block_layout(spec, scale, layout, tp_size=1) == (
         (heads, spec.block_size, 1),
@@ -329,7 +321,7 @@ def test_register_qsa_mxfp8_two_head_hnd_v_scale(monkeypatch) -> None:
                 size=slab.nbytes, layers=["layer.0"], layer_stride=slab.nbytes, block_stride=slab.nbytes
             )
         ],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer.0"], kv_cache_spec=spec)],
+        kv_cache_groups=[make_cache_group(layer_names=["layer.0"], kv_cache_spec=spec)],
     )
     monkeypatch.setattr(base_worker, "global_te", MagicMock())
 
@@ -343,7 +335,12 @@ def test_register_qsa_mxfp8_two_head_hnd_v_scale(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize("group_type", ["compat", "native"])
-def test_register_c8_caches_preserves_packed_page_strides(monkeypatch, group_type) -> None:
+@pytest.mark.parametrize("planes", [False, True])
+def test_register_c8_caches_preserves_component_strides(monkeypatch, group_type, planes) -> None:
+    if not planes:
+        # Exercise the packed fallback as well as the default layer-wide planes.
+        for cls in (AscendMiniMaxM3SparseBackend, AscendMiniMaxM3IndexerBackend):
+            monkeypatch.setattr(cls, "uses_contiguous_cache_components", False)
     backend = AscendMiniMaxM3SparseBackend
     spec = AscendMiniMaxM3Int8CacheSpec(block_size=256, num_kv_heads=1, head_size=128, dtype=torch.int8)
     indexer_spec = replace(
@@ -356,29 +353,33 @@ def test_register_c8_caches_preserves_packed_page_strides(monkeypatch, group_typ
     if group_type == "native":
         group = kvi.KVCacheGroup(specs, FullAttentionManager.config(), spec.block_size)
     else:
-        group = KVCacheGroupSpec(list(specs), UniformTypeKVCacheSpecs(spec.block_size, specs))
-    block_stride = sum(s.page_size_bytes for s in specs.values())
-    config = KVCacheConfig(
-        num_blocks=2,
-        kv_cache_tensors=[
-            make_kv_cache_tensor(
-                size=2 * block_stride,
-                layers=list(specs),
-                layer_stride=spec.page_size_bytes,
-                block_stride=block_stride,
+        group = make_cache_group(list(specs), specs)
+    # Core splits manager blocks only for layer-compact storage. Pack all
+    # layers into the same allocation with a separate page stride per layer.
+    total_bytes = 2 * sum(s.page_size_bytes for s in specs.values())
+    tensors = []
+    offset = 0
+    for name, layer_spec in specs.items():
+        tensors.append(
+            kvi.KVCacheTensor(
+                size=total_bytes,
+                layers=[name],
+                offset=offset,
+                layer_stride=2 * layer_spec.page_size_bytes,
+                block_stride=layer_spec.page_size_bytes,
             )
-        ],
-        kv_cache_groups=[group],
-    )
+        )
+        offset += 2 * layer_spec.page_size_bytes
+    config = KVCacheConfig(num_blocks=2, kv_cache_tensors=tensors, kv_cache_groups=[group])
     vllm_config = SimpleNamespace(
         model_config=None,
         cache_config=SimpleNamespace(cache_dtype="int8"),
         additional_config={},
         kv_transfer_config=SimpleNamespace(kv_connector_extra_config={}),
     )
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: vllm_config)
     monkeypatch.setattr(
-        attn_utils,
+        cache_storage,
         "get_layers_from_vllm_config",
         lambda *_: {
             "layer.0": SimpleNamespace(get_attn_backend=lambda: backend),
@@ -386,7 +387,7 @@ def test_register_c8_caches_preserves_packed_page_strides(monkeypatch, group_typ
             "layer.0.indexer": SimpleNamespace(get_attn_backend=lambda: AscendMiniMaxM3IndexerBackend),
         },
     )
-    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, [128])
+    caches = allocate_cache(config, torch.device("cpu"), KVCacheLayout.LBNHC, [128])
     worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
     worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
     worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
@@ -402,15 +403,21 @@ def test_register_c8_caches_preserves_packed_page_strides(monkeypatch, group_typ
     metadata = worker.xfer_handshake_metadata
     assert metadata.layer_names == list(specs)
     assert metadata.block_lens == [[16384, 16384, 512]] * 2 + [[1024, 512]]
-    assert metadata.block_strides == [[33280] * 3] * 2 + [[1536, 1536]]
+    expected_strides = metadata.block_lens if planes else [[33280] * 3] * 2 + [[1536, 1536]]
+    assert metadata.block_strides == expected_strides
     assert metadata.block_size_scales == [[2] * 3, [2] * 3, [2, 2]]
     assert caches["layer.0"][2].shape == (4, 1, 128, 1)
     assert caches["layer.0"][2].dtype == torch.float32
     transfer_engine.register_buffer.assert_called_once()
     ptrs, lengths = transfer_engine.register_buffer.call_args.args
-    assert ptrs == [caches[name][0].data_ptr() for name in specs]
-    assert all(length >= 4 * 33280 for length in lengths[:2])
-    assert lengths[2] >= 4 * (1024 + 512)
+    # The transfer engine registers the single shared allocation once.
+    assert ptrs == [caches["layer.0"][0].data_ptr()]
+    assert lengths == [total_bytes]
+    for name, addresses in zip(specs, metadata.kv_caches_base_addr, strict=True):
+        assert addresses == [component.data_ptr() for component in caches[name]]
+        for component in caches[name]:
+            assert ptrs[0] <= component.data_ptr()
+            assert component[-1].data_ptr() + component[-1].nbytes <= ptrs[0] + lengths[0]
 
 
 @pytest.mark.parametrize(
@@ -518,7 +525,7 @@ def test_register_kv_caches_merges_page_spans(
                 block_stride=page_bytes,
             )
         ],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer.0"], kv_cache_spec=spec)],
+        kv_cache_groups=[make_cache_group(layer_names=["layer.0"], kv_cache_spec=spec)],
     )
     worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
     worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
@@ -627,7 +634,7 @@ def test_register_kv_caches_publishes_raw_slot_for_component_major_mla_views(
                 block_stride=page_stride * raw_cache.element_size(),
             )
         ],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer.0"], kv_cache_spec=spec)],
+        kv_cache_groups=[make_cache_group(layer_names=["layer.0"], kv_cache_spec=spec)],
     )
     worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
     worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
@@ -693,7 +700,7 @@ def test_register_kv_caches_publishes_sfa_indexer_virtual_block_size(
                 block_stride=cache.stride(0) * cache.element_size(),
             )
         ],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer.0.indexer"], kv_cache_spec=spec)],
+        kv_cache_groups=[make_cache_group(layer_names=["layer.0.indexer"], kv_cache_spec=spec)],
     )
     worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
     worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
@@ -761,7 +768,7 @@ def sharing_registration(monkeypatch, request):
             )
             for name, binding in caches.items()
         ],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=list(caches), kv_cache_spec=spec)],
+        kv_cache_groups=[make_cache_group(layer_names=list(caches), kv_cache_spec=spec)],
     )
     worker.engine_id, worker.te_rpc_port = "engine", 9000
     worker.block_size, worker.side_channel_host, worker.handshake_port = 16, "127.0.0.1", 5000
@@ -887,7 +894,7 @@ def test_register_kv_caches_rejects_missing_and_unconfigured_layers() -> None:
                 block_stride=spec.page_size_bytes,
             )
         ],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer.0"], kv_cache_spec=spec)],
+        kv_cache_groups=[make_cache_group(layer_names=["layer.0"], kv_cache_spec=spec)],
     )
     worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
     worker.vllm_config = SimpleNamespace(
@@ -1024,11 +1031,11 @@ def test_indexer_cp_keeps_connector_dcp_rank_and_size_ordinary(monkeypatch, tp):
     spec = AscendSFAIndexerCacheSpec(
         block_size=128 * tp, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, indexer_cp_size=tp
     )
-    cache = SimpleNamespace(num_blocks=3, kv_cache_groups=[KVCacheGroupSpec(layer_names=["index"], kv_cache_spec=spec)])
+    cache = SimpleNamespace(num_blocks=3, kv_cache_groups=[make_cache_group(layer_names=["index"], kv_cache_spec=spec)])
     worker = MooncakeBaseConnectorWorker(config, "d", cache)
     assert worker.tp_rank == tp - 1
     assert worker.dcp_size == 1 and worker.dcp_rank == 0
-    assert worker.kv_cache_config.kv_cache_groups[0].kv_cache_spec is spec
+    assert first_layout(worker.kv_cache_config.kv_cache_groups[0]) is spec
 
 
 def test_base_worker_initializes_parallel_ranks_and_handshake_port(
@@ -1127,3 +1134,21 @@ def test_base_worker_abstract_contract() -> None:
         worker.get_block_ids_with_load_errors()
     with pytest.raises(NotImplementedError):
         worker.start_load_kv(MagicMock())
+
+
+def test_connector_only_propagates_split_views_to_matching_raw_aliases():
+    from vllm_ascend.attention.kv_cache_interface import resolve_connector_kv_caches
+
+    page = torch.zeros((4, 1, 16, 8))
+    views = page.chunk(2, dim=-1)
+    context = {
+        "owner": SimpleNamespace(kv_cache=views),
+        "reader": SimpleNamespace(kv_sharing_target_layer_name="owner", kv_cache=views),
+    }
+    raw = {"owner": page, "reader": page.view_as(page)}
+    resolved = resolve_connector_kv_caches(raw, context)
+    assert resolved["owner"] is resolved["reader"] is views
+    assert raw["owner"] is page
+    for invalid in (page.clone(), page.view(torch.int32), page.transpose(2, 3)):
+        raw["reader"] = invalid
+        assert resolve_connector_kv_caches(raw, context)["reader"] is invalid

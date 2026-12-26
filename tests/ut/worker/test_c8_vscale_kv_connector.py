@@ -10,8 +10,7 @@ import torch
 
 from tests.ut.worker.mxfp_utils import make_mxfp_layer
 from vllm_ascend.attention.attention_c8_mxfp import mxfp_paged_cache_views
-from vllm_ascend.attention.mxfp_v_scale import fill_mxfp_v_scale_cache
-from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
+from vllm_ascend.attention.mxfp_v_scale import MXFPVScale, fill_mxfp_v_scale_cache
 from vllm_ascend.worker.v2.kv_connector import C8VScaleKVConnector
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
@@ -31,7 +30,7 @@ def _packet(ratio: int = 3):
     runner.vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(cache_dtype="mxfp8"), compilation_config=runner.compilation_config
     )
-    bind_kv_cache_to_layers({"attn": views}, runner.compilation_config.static_forward_context)
+    MXFPVScale.bind(layer, views)
     runner.kv_connector = C8VScaleKVConnector(
         MagicMock(), runner.kv_cache_config, runner.compilation_config.static_forward_context
     )
@@ -120,7 +119,7 @@ def test_pull_refills_shared_pages_with_owner_calibration():
     alias.v_cache_scale.fill_(42)
     alias.kv_sharing_target_layer_name = "attn"
     layers["alias"] = alias
-    bind_kv_cache_to_layers({"alias": views}, layers)
+    MXFPVScale.bind(alias, views)
     runner.kv_cache_config.kv_cache_groups[0].layer_names.append("alias")
 
     delegate = MagicMock()

@@ -12,19 +12,13 @@ from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, compute_layout_strides
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.core.kv_cache_compat import (
-    CircularBufferSpec,
-    KVCacheGroupSpec,
-    UniformTypeKVCacheSpecs,
-    is_kv_cache_spec_uniform,
-    legacy_manager_config,
-    register_all_kvcache_specs,
-)
-from vllm_ascend.core.kv_cache_interface import (
+from tests.ut.cache_fixtures import fixture_policy, make_cache_group
+from vllm_ascend.attention.kv_cache_interface import (
     AscendCircularBufferSpec,
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
     AscendSlidingWindowMLASpec,
+    CircularBufferSpec,
     declared_kwarg,
     get_kv_cache_compression_ratio,
     may_override_num_blocks,
@@ -56,7 +50,8 @@ def test_mixed_mla_indexer_specs_are_not_uniform(indexer_first):
     specs = [("main", main_spec), ("indexer", indexer_spec)]
     if indexer_first:
         specs.reverse()
-    assert not is_kv_cache_spec_uniform(dict(specs))
+    with pytest.raises(AssertionError):
+        specs[0][1].merge([spec for _, spec in specs])
 
 
 @pytest.mark.parametrize("replicas", [1, 2, 8])
@@ -91,7 +86,6 @@ def test_indexer_layout_strides_cover_replicated_keys_and_scales(
 def test_matching_ascend_mla_specs_merge():
     spec = _mla_spec()
     assert AscendMLAAttentionSpec.merge([spec, spec]) == spec
-    assert is_kv_cache_spec_uniform({"layer0": spec, "layer1": spec})
 
 
 @pytest.mark.parametrize("draft_flags", [(False, False), (True, True), (False, True), (True, False)])
@@ -102,7 +96,6 @@ def test_mla_merge_preserves_draft_only_ownership_without_changing_grouping(draf
 
     assert merged.is_draft is all(draft_flags)
     assert specs[0] == specs[1]
-    assert is_kv_cache_spec_uniform(dict(zip(("layer0", "layer1"), specs)))
 
 
 @pytest.mark.parametrize("dcp_sharded", [True, False])
@@ -137,8 +130,8 @@ def test_num_states_and_dcp_memory():
     expected = spec.block_size // get_kv_cache_compression_ratio(spec)
     assert spec.num_states == expected
 
-    uniform = UniformTypeKVCacheSpecs(block_size=16, kv_cache_specs={"layer": spec})
-    assert uniform.first_spec.num_states == expected
+    uniform = {"layer": spec}
+    assert uniform["layer"].num_states == expected
 
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(max_model_len=128),
@@ -166,22 +159,21 @@ def test_sliding_window_mla_storage_and_page_size():
 
 @pytest.mark.parametrize("ascend", [False, True])
 @pytest.mark.parametrize("zeroing", [False, True])
-def test_circular_registry_preserves_spec_and_reports_recycled_pages(ascend, zeroing):
-    from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
+def test_circular_manager_preserves_spec_and_reports_recycled_pages(ascend, zeroing):
+    from vllm_ascend.models.deepseek_v41.cache_config import AscendCircularBufferManager
 
-    register_all_kvcache_specs(None)
     spec_type = AscendCircularBufferSpec if ascend else CircularBufferSpec
     spec = spec_type(block_size=32, num_kv_heads=1, head_size=16, head_size_v=0, dtype=torch.float32)
     merged = spec_type.merge([spec, spec])
     assert type(merged) is spec_type
-    manager_type = legacy_manager_config(merged).manager_cls
+    manager_type = fixture_policy(merged).manager_cls
     assert manager_type is (AscendCircularBufferManager if ascend else CircularBufferManager)
     pool = BlockPool(4, False, 32)
     # Reuse physical IDs released by another cache group.
     old_blocks = pool.get_new_blocks(pool.get_num_free_blocks())
     old_ids = {block.block_id for block in old_blocks}
     pool.free_blocks(old_blocks)
-    layout = KVCacheGroupSpec(["state"], merged)
+    layout = make_cache_group(["state"], merged)
     manager = manager_type(layout, pool, False, 0, scheduler_block_size=32, needs_kv_cache_zeroing=zeroing)
     blocks = manager.allocate_new_blocks("request", 1, 1)
     assert len(blocks) == 1 and blocks[0].block_id in old_ids
@@ -263,7 +255,7 @@ def test_sliding_window_mla_merge_carries_the_retained_token_count():
     asked for, and the blocks of the extra trailing tokens would be dropped
     even though they are what the next request's hit resumes from."""
     if not declared_kwarg(AscendSlidingWindowMLASpec, "extra_retained_tokens", 8):
-        pytest.skip("extra_retained_tokens is absent from this baseline's SlidingWindowSpec.")
+        pytest.skip("extra_retained_tokens is absent from this baseline's sliding-window MLA layout.")
 
     merged = AscendSlidingWindowMLASpec.merge([_swa_spec(extra_retained_tokens=8), _swa_spec(extra_retained_tokens=8)])
 

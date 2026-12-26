@@ -16,18 +16,13 @@
 #
 """C8-MXFP (MXFP8) KV cache attention backend (QFA dual-operator interface).
 
-Installed per layer by the ModelSlim C8 quantization method
-(quantization/methods/kv_cache/mxfp_c8.py) instead of being resolved through
-the backend registry: create_weights assigns ``layer.attn_backend`` and swaps
-``layer.impl.__class__``, so importing this module is only required on the
-C8 path. Also carries the KV cache layout primitives (packet-packed page
-layout, scale-cache shapes, PA_NZ scatter/fill, strided view construction)
-shared by the backend and the model runner.
+Selected by the per-layer KV cache dtype. Also carries the KV cache layout
+primitives (packet-packed page layout, scale-cache shapes, PA_NZ scatter/fill,
+strided view construction) shared by the backend and the model runner.
 """
 
 import math
-from dataclasses import replace
-from typing import TYPE_CHECKING
+from dataclasses import dataclass, fields, replace
 
 import torch
 import torch_npu
@@ -37,7 +32,7 @@ from vllm.v1.attention.backend import (  # type: ignore
     AttentionLayer,
 )
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
-from vllm.v1.kv_cache_layout import KVCacheLayout
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
@@ -46,6 +41,8 @@ from vllm_ascend.attention.attention_v1 import (
     AscendMetadata,
 )
 from vllm_ascend.attention.context_parallel.common_cp import get_pcp_num_replicated_tokens
+from vllm_ascend.attention.kv_cache_interface import AscendPackedAttentionSpec, manager_cache_pages
+from vllm_ascend.attention.mxfp_v_scale import MXFPVScale
 from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,
     is_dcp_enabled,
@@ -53,10 +50,6 @@ from vllm_ascend.attention.utils import (
     wait_for_kv_layer_from_connector,
 )
 from vllm_ascend.utils import uses_ascend_store_memcache, uses_mooncake_connector
-
-if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import AttentionSpec
-
 
 # KV cache MXFP8 scale layouts, PA_NZ flavor (QFA layout_kv="PA_NZ"; golden
 # reference: quant_flash_attn_golden.py "PA_NZ: fp8=[Bn,N,D//32,Bs,32],
@@ -221,6 +214,23 @@ def mxfp_cache_spec(spec: "AttentionSpec") -> "AttentionSpec":
     if result.page_size_padded is not None and result.page_size_padded < result.unpadded_page_size_bytes:
         raise ValueError("MXFP padded page is smaller than its K/V and scale payload.")
     return result
+
+
+@dataclass(frozen=True, kw_only=True)
+class AscendMXFP8CacheSpec(AscendPackedAttentionSpec):
+    """PA_NZ components in kernel packet order."""
+
+    @classmethod
+    def from_spec(cls, spec: AttentionSpec) -> "AscendMXFP8CacheSpec":
+        if isinstance(spec, cls):
+            return spec
+        return cls(**{f.name: getattr(spec, f.name) for f in fields(AttentionSpec) if f.init})
+
+    def get_packed_cache_layout(self, kernel_block_size: int):
+        shapes, dtypes = mxfp_packet_shapes_and_dtypes(
+            1, self.num_kv_heads, self.head_size, self.head_size_v, kernel_block_size
+        )
+        return tuple(shape[1:] for shape in shapes), dtypes
 
 
 def mxfp_paged_cache_views(
@@ -391,26 +401,16 @@ class AscendC8MXFPAttentionBackend(AscendAttentionBackend):
     """
 
     @classmethod
-    def customize_spec(cls, spec: "AttentionSpec") -> "AttentionSpec":
-        return mxfp_cache_spec(spec)
+    def bind_kv_cache(cls, layer, page, spec, config=None):
+        pages, size = manager_cache_pages(spec, page, config)
+        MXFPVScale.bind(layer, AscendMXFP8CacheSpec.from_spec(spec).split(pages, size, contiguous=False))
 
     @classmethod
-    def get_runtime_shapes_and_dtypes(
-        cls,
-        spec: "AttentionSpec",
-        num_blocks: int,
-        layout: KVCacheLayout = KVCacheLayout.LBNHC,
-        kernel_block_size: int | None = None,
-    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-        # PA_NZ has its own physical axes under both compact pool layouts.
-        del layout
-        block_size = spec.block_size if kernel_block_size is None else kernel_block_size
-        if block_size <= 0 or spec.block_size % block_size:
-            raise ValueError("Attention kernel block size must divide the manager block size.")
-        runtime_blocks = num_blocks * (spec.block_size // block_size)
-        return mxfp_packet_shapes_and_dtypes(
-            runtime_blocks, spec.num_kv_heads, spec.head_size, spec.head_size_v, block_size
-        )
+    def customize_spec(cls, spec: "AttentionSpec") -> "AttentionSpec":
+        packed = mxfp_cache_spec(spec)
+        if type(packed) is not AttentionSpec:
+            return packed
+        return AscendMXFP8CacheSpec.from_spec(packed)
 
     @classmethod
     def supports_pcp(cls) -> bool:
@@ -526,9 +526,6 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
     metadata op takes no v_descale (removed from the delivered signature).
     """
 
-    # Installed via ``layer.impl.__class__`` assignment, which does not call
-    # this subclass's constructor. Class-level defaults are therefore
-    # required for objects that predate the class swap.
     enable_hamming_sparse: bool = False
 
     def _qfa_step_cache(self, attn_metadata: AscendMetadata) -> dict:

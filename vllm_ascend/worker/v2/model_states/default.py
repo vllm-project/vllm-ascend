@@ -37,11 +37,13 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.dp_utils import skip_dp_coordination
+from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata, ModelState
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.attention.kv_cache_interface import bind_ascend_kv_caches
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h import get_prebound_copy_sfa_slots
@@ -53,7 +55,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     update_sparse_kv_offload_metadata,
 )
 from vllm_ascend.utils import embedding_tp_enable, should_skip_allreduce_across_dp_group
-from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
+from vllm_ascend.worker.v2.attn_metadata import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
 _SLOT_MAPPING_ROW_CACHE_SIZE = 32
@@ -99,7 +101,36 @@ if TYPE_CHECKING:
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext, AscendPCPManager
 
 
-class AscendModelState(DefaultModelState):
+class AscendKVCacheBindingMixin:
+    """Bind Ascend KV cache component views during upstream ModelState init."""
+
+    def initialize_kv_cache(self, kv_cache_config: KVCacheConfig, block_tables: BlockTables) -> None:
+        # Upstream runs this hook after filtering raw tensors by cache.device
+        # and before creating the KV connector. Keep upstream init first, then
+        # bind split component views and record explicit block-copy views.
+        self._ascend_kv_caches_bound = False
+        super().initialize_kv_cache(kv_cache_config, block_tables)  # type: ignore[misc]
+        self._bind_ascend_kv_caches(kv_cache_config)
+
+    def _bind_ascend_kv_caches(self, kv_cache_config: KVCacheConfig) -> None:
+        if getattr(self, "_ascend_kv_caches_bound", False):
+            return
+        self._ascend_kv_caches_bound = True
+        layers = self.vllm_config.compilation_config.static_forward_context  # type: ignore[attr-defined]
+        self._block_copy_views: dict[int, tuple[torch.Tensor, ...]] = {}
+        bind_ascend_kv_caches(
+            {},
+            layers,
+            kv_cache_config,
+            vllm_config=self.vllm_config,  # type: ignore[attr-defined]
+            record_copy_views=self._block_copy_views,
+        )
+        on_bound = getattr(self, "_on_kv_cache_bound", None)
+        if on_bound is not None:
+            on_bound()
+
+
+class AscendModelState(AscendKVCacheBindingMixin, DefaultModelState):
     """Model state for Ascend NPUs."""
 
     pcp_manager: "AscendPCPManager | None" = None

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU contracts for Mooncake pull layout selection, without the NPU runtime."""
+"""CPU contracts for Mooncake layout selection, without the NPU runtime."""
 
 import ast
 import math
@@ -43,19 +43,11 @@ class AttentionSpec(SimpleNamespace):
     pass
 
 
-class FullAttentionSpec(AttentionSpec):
+class MLAAttentionSpec(AttentionSpec):
     pass
 
 
-class MLAAttentionSpec(FullAttentionSpec):
-    pass
-
-
-class SlidingWindowSpec(AttentionSpec):
-    pass
-
-
-class SlidingWindowMLASpec(SlidingWindowSpec):
+class AscendSlidingWindowMLASpec(AttentionSpec):
     pass
 
 
@@ -186,7 +178,7 @@ def worker():
     return worker
 
 
-@pytest.mark.parametrize("spec_type", [FullAttentionSpec, MLAAttentionSpec, SlidingWindowSpec, SlidingWindowMLASpec])
+@pytest.mark.parametrize("spec_type", [AttentionSpec, MLAAttentionSpec, AscendSlidingWindowMLASpec])
 @pytest.mark.parametrize("heads", [1, 4])
 @pytest.mark.parametrize("local_sharded", [False, True])
 @pytest.mark.parametrize("remote_sharded", [False, True])
@@ -212,7 +204,7 @@ def test_layout_uses_independent_endpoint_flags(worker, spec_type, heads, local_
 def test_routing_and_block_mapping_follow_layout(
     worker, local_sharded, remote_sharded, local_heads, remote_heads, expected
 ):
-    spec = FullAttentionSpec(dcp_sharded=local_sharded)
+    spec = AttentionSpec(dcp_sharded=local_sharded)
     worker.block_shapes = [[(local_heads, 16, 4)]]
     remote = SimpleNamespace(layer_dcp_sizes=[2 if remote_sharded else 1], block_shapes=[[(remote_heads, 16, 4)]])
     remote.layer_names, remote.nhd_layers = ["attention"], ()
@@ -306,4 +298,65 @@ def test_indexer_replication_uses_explicit_metadata(worker, local_replicas, remo
     assert worker._get_attention_dcp_sizes(spec, 0, remote) == (
         1 if local_replicas > 1 else 2,
         1 if remote_replicas > 1 else 4,
+    )
+
+
+def test_layerwise_pp_empty_mamba_group_keeps_state_ids():
+    cls = load_class(
+        "../mooncake_layerwise_connector.py",
+        "MooncakeLayerwiseConnectorWorker",
+        {"_align_remote_block_ids", "_get_kernel_block_ids"},
+    )
+    worker = cls.__new__(cls)
+    worker.kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[
+            SimpleNamespace(manager_cls=FullAttentionManager, kv_cache_specs={"attn": AttentionSpec()}),
+            SimpleNamespace(manager_cls=MambaManager, kv_cache_specs={}),
+        ]
+    )
+    worker.num_kv_cache_groups = 2
+    worker.kernel_block_size_scale = [2, 2]
+    worker.pcp_size = worker.dcp_size = 1
+    worker.block_size = [16, 16]
+    req = SimpleNamespace(remote_block_size=[32, 32], remote_block_ids=[[3], [7]], remote_pcp_size=1, remote_dcp_size=1)
+    worker._align_remote_block_ids(req)
+    assert req.remote_block_ids == [[6, 7], [7]]
+    assert worker._get_kernel_block_ids([[4], [8]]) == [[8, 9], [8]]
+
+
+def test_layerwise_mamba_send_uses_selected_layer_in_group():
+    cls = load_class(
+        "../mooncake_layerwise_connector.py",
+        "KVCacheSendingLayerThread",
+        {"get_transfer_meta"},
+        {"get_dtype_size": lambda dtype: dtype},
+    )
+    worker = cls.__new__(cls)
+    worker.kv_cache_specs = [
+        {
+            "first": MambaSpec(shapes=((2, 3), (4,)), dtypes=(2, 2)),
+            "second": MambaSpec(shapes=((1, 3), (8,)), dtypes=(2, 2)),
+        }
+    ]
+    worker.mamba_cache_mode = "align"
+    worker.num_speculative_tokens = 1
+    worker.tp_size, worker.tp_rank = 2, 1
+    hf = SimpleNamespace(
+        linear_key_head_dim=1, linear_num_key_heads=2, linear_value_head_dim=1, linear_num_value_heads=2
+    )
+    worker.vllm_config = SimpleNamespace(model_config=SimpleNamespace(hf_text_config=hf))
+    metadata = SimpleNamespace(block_stride=[128, 128], block_len=[6, 16], kv_caches_base_addr=[100, 200])
+    worker.layer_metadata = {"second": metadata}
+    req = SimpleNamespace(
+        remote_layer_metadata={"second": metadata},
+        remote_block_ids=[[5, 6, 7]],
+        local_block_ids=[[1, 2, 3]],
+        remote_tp_size=1,
+    )
+    # The second layer has one conv row and a 16-byte SSM shard. The last
+    # block is speculative on both sides.
+    assert worker.get_transfer_meta(None, "req", req, "second", 0) == (
+        [356, 358, 360, 456],
+        [870, 874, 878, 984],
+        [2, 2, 2, 16],
     )

@@ -8,16 +8,15 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, get_group_layer_layouts, get_group_layout
-from vllm_ascend.core.kv_cache_interface import (
+from vllm_ascend.attention.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
+    CircularBufferSpec,
 )
 from vllm_ascend.models.deepseek_v41.cache_config import (
     STATE_RING_ROWS,
-    get_deepseek_v41_kv_cache_config,
-    group_cache_specs,
-    make_cache_groups,
+    group_layer_configs,
+    place_deepseek_v41_cache,
 )
 from vllm_ascend.models.deepseek_v41.model import build_layer_plan
 
@@ -299,18 +298,17 @@ def make_cache_config(num_blocks, *, block_size=128, head_size=512, index_size=1
             cache_dtype_str="bfloat16",
             model_version="deepseek_v41",
         )
-    groups = make_cache_groups(group_cache_specs(specs))
-    return get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=num_blocks)
+    from tests.ut.kvpp_utils import make_layer_cache_configs
+
+    groups = group_layer_configs(make_layer_cache_configs(specs))
+    return place_deepseek_v41_cache(runtime, groups, num_blocks=num_blocks)
 
 
 def allocate_cache_views(config, device="cpu"):
+    from tests.kv_cache_utils import cache_groups, create_kv_cache_runtime_views
     from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheLayer
-    from vllm_ascend.worker.v2.attn_utils import (
-        _get_cache_attention_groups,
-        create_kv_cache_runtime_views,
-    )
 
-    specs = {name: spec for group in config.kv_cache_groups for name, spec in get_group_layer_layouts(group).items()}
+    specs = {name: spec for group in config.kv_cache_groups for name, spec in group.kv_cache_specs.items()}
     context = SimpleNamespace(
         compilation_config=SimpleNamespace(static_forward_context={}),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
@@ -320,8 +318,8 @@ def allocate_cache_views(config, device="cpu"):
     caches = create_kv_cache_runtime_views(
         config,
         raw,
-        _get_cache_attention_groups(config, layers, {}),
-        [get_group_layout(group).block_size for group in config.kv_cache_groups],
+        cache_groups(config, layers),
+        [group.block_size for group in config.kv_cache_groups],
         {},
     )
     for name, cache in caches.items():

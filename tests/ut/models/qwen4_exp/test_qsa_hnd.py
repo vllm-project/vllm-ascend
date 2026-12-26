@@ -21,12 +21,12 @@ from vllm_ascend.ops.triton.qwen4_exp import qsa as triton_qsa
     ],
 )
 def test_unified_qsa_runtime_views_respect_kv_layout(layout_name: str, expected_shape: tuple[int, ...]) -> None:
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheTensor
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
-    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
+    from tests import kv_cache_utils as cache_storage
+    from tests.ut.cache_fixtures import make_cache_group
     from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend
-    from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
 
     dtype = torch.bfloat16
     dtype_size = 2
@@ -35,7 +35,7 @@ def test_unified_qsa_runtime_views_respect_kv_layout(layout_name: str, expected_
     block_stride = (manager_block_size // kernel_size) * 2 * page_bytes
     backing = torch.zeros(num_blocks * block_stride, dtype=torch.int8)
     layer_name = "language_model.model.layers.3.self_attn.attn"
-    main_spec = FullAttentionSpec(
+    main_spec = AttentionSpec(
         block_size=manager_block_size,
         num_kv_heads=heads,
         head_size=head_size,
@@ -53,10 +53,10 @@ def test_unified_qsa_runtime_views_respect_kv_layout(layout_name: str, expected_
                 offset=0,
             )
         ],
-        kv_cache_groups=[KVCacheGroupSpec([layer_name], main_spec)],
+        kv_cache_groups=[make_cache_group([layer_name], main_spec)],
     )
     attn_groups = [
-        SimpleNamespace(
+        cache_storage.AttentionGroup(
             kernel_block_size=kernel_size,
             kv_cache_group_id=0,
             kv_cache_spec=main_spec,
@@ -65,7 +65,7 @@ def test_unified_qsa_runtime_views_respect_kv_layout(layout_name: str, expected_
         )
     ]
 
-    caches = attn_utils_v2.create_kv_cache_runtime_views(
+    caches = cache_storage.create_kv_cache_runtime_views(
         kv_cache_config,
         backing,
         attn_groups,
@@ -83,9 +83,10 @@ def test_unified_qsa_runtime_views_respect_kv_layout(layout_name: str, expected_
     assert value.stride(0) == expected_page_stride
     assert value.data_ptr() - key.data_ptr() == page_bytes
     assert AscendQSABackend.supported_kv_cache_layouts() == (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
+    page = backing.view(dtype).view(num_blocks, heads, main_spec.num_states, -1)
     for unsupported in (KVCacheLayout.BLNHC, KVCacheLayout.BLHNC):
         with pytest.raises(ValueError, match="does not support KV cache layout"):
-            AscendQSABackend.get_runtime_shapes_and_dtypes(main_spec, num_blocks, layout=unsupported)
+            cache_storage.bind_cache(AscendQSABackend, main_spec, page, layout=unsupported)
 
 
 @pytest.mark.parametrize(
@@ -199,19 +200,20 @@ def test_qsa_store_cache_rows_passes_1d_grid_and_strides(monkeypatch, is_hnd: bo
 
 
 def test_unified_allocate_kv_cache_uses_connector_resolved_hnd_without_env_override(monkeypatch) -> None:
-    from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
+    from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec, MLAAttentionSpec
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
+    from tests import kv_cache_utils as cache_storage
+    from tests.ut.cache_fixtures import make_cache_group
     from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
-    from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, FullAttentionSpec, KVCacheGroupSpec
+    from vllm_ascend.attention.kv_cache_interface import CircularBufferSpec
     from vllm_ascend.models.qwen4_exp.cache_config import get_qwen4_exp_kv_cache_config
     from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend, AscendQSAIndexerBackend
-    from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
 
     # Ensure no environment override requests HND.
     monkeypatch.setattr("vllm.envs.VLLM_KV_CACHE_LAYOUT", "NHD")
 
-    main_spec = FullAttentionSpec(
+    main_spec = AttentionSpec(
         block_size=256,
         num_kv_heads=2,
         head_size=64,
@@ -242,10 +244,10 @@ def test_unified_allocate_kv_cache_uses_connector_resolved_hnd_without_env_overr
     compressed_layer = "language_model.model.layers.3.self_attn.indexer.compressed_key_cache"
     gdn_layer = "language_model.model.layers.0.linear_attn"
     kv_cache_groups = [
-        KVCacheGroupSpec([qsa_layer], main_spec),
-        KVCacheGroupSpec([raw_layer], raw_spec),
-        KVCacheGroupSpec([compressed_layer], compressed_spec),
-        KVCacheGroupSpec([gdn_layer], gdn_spec),
+        make_cache_group([qsa_layer], main_spec),
+        make_cache_group([raw_layer], raw_spec),
+        make_cache_group([compressed_layer], compressed_spec),
+        make_cache_group([gdn_layer], gdn_spec),
     ]
     vllm_config = SimpleNamespace(
         additional_config={},
@@ -256,7 +258,7 @@ def test_unified_allocate_kv_cache_uses_connector_resolved_hnd_without_env_overr
         ),
         kv_transfer_config=SimpleNamespace(kv_connector="MooncakeConnectorV2"),
     )
-    kv_cache_config = get_qwen4_exp_kv_cache_config(vllm_config, kv_cache_groups, available_memory=1 << 30)
+    kv_cache_config = get_qwen4_exp_kv_cache_config(vllm_config, kv_cache_groups, num_blocks=3)
     assert kv_cache_config is not None
     # Simulate connector-selected HND resolved onto KVCacheConfig without env override.
     kv_cache_config.kv_cache_layout = KVCacheLayout.LBHNC
@@ -268,25 +270,20 @@ def test_unified_allocate_kv_cache_uses_connector_resolved_hnd_without_env_overr
         compressed_layer: SimpleNamespace(get_attn_backend=lambda: AscendQSAIndexerBackend),
         gdn_layer: SimpleNamespace(get_attn_backend=lambda: AscendGDNAttentionBackend),
     }
-    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: vllm_config)
-    monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: layers)
-    monkeypatch.setattr(attn_utils_v2, "get_shared_kv_cache_layers", lambda _: {})
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: vllm_config)
+    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: layers)
 
-    _, shared_layers, attn_groups = attn_utils_v2._resolve_cache_attention_groups(
-        vllm_config, kv_cache_config, block_sizes
-    )
-    caches = attn_utils_v2.unified_allocate_kv_cache(
+    caches = cache_storage.allocate_cache(
         kv_cache_config,
         torch.device("cpu"),
         kv_cache_config.kv_cache_layout,
         block_sizes,
-        attn_groups=attn_groups,
-        shared_layers=shared_layers,
+        shared_layers={},
     )
 
     key_cache, value_cache = caches[qsa_layer]
-    (raw_cache,) = caches[raw_layer]
-    (compressed_cache,) = caches[compressed_layer]
+    raw_cache = caches[raw_layer]
+    compressed_cache = caches[compressed_layer]
     expected_pages = kv_cache_config.num_blocks * (main_spec.block_size // 128)
     assert tuple(key_cache.shape) == (expected_pages, 2, 128, main_spec.head_size)
     assert tuple(value_cache.shape) == (expected_pages, 2, 128, main_spec.head_size_v)

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from copy import copy
 from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
@@ -9,12 +10,12 @@ import numpy as np
 import pytest
 import torch
 from vllm.config import CUDAGraphMode, KVTransferConfig
+from vllm.v1.core import kv_cache_planning
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from tests.kv_cache_utils import allocate_cache, patch_cache_allocator
 from tests.ut.kvpp_utils import make_layer_cache_configs
-from vllm_ascend.core.kv_cache_compat import get_group_layout, register_all_kvcache_specs
-from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import MooncakeMetadataThread
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeTransferMetadataGroups
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import LayerTransferBatch, LayerTransferRequest
@@ -26,6 +27,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     get_layerwise_reuse_backing_bytes,
     get_layerwise_reuse_layout,
 )
+from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -129,6 +131,13 @@ def make_layout(model="flash", *, block_size=32, cache_format="a3", buffers=2, i
     return runtime, groups, specs
 
 
+def native_block_cost(builder, runtime, groups):
+    """Use Core's normal sizing path with layerwise reuse disabled."""
+    native = copy(runtime)
+    native.kv_transfer_config = None
+    return kv_cache_planning._pool_bytes_per_block_from_builder(builder, native, groups)
+
+
 def make_worker_config(runtime, groups, num_blocks):
     native = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(runtime, groups, num_blocks=num_blocks)
     layout = plan_layerwise_cache_reuse(native, runtime)
@@ -137,14 +146,9 @@ def make_worker_config(runtime, groups, num_blocks):
     return apply_layerwise_kv_cache_plan(native, runtime.kv_transfer_config, layout)
 
 
-@pytest.fixture(autouse=True)
-def register_specs():
-    register_all_kvcache_specs(None)
-
-
 def allocate_test_views(monkeypatch, runtime, config, specs):
+    from tests import kv_cache_utils as cache_storage
     from vllm_ascend.attention.dsa_v1 import AscendDSABackend
-    from vllm_ascend.worker.v2 import attn_utils
 
     allocations = []
 
@@ -152,15 +156,14 @@ def allocate_test_views(monkeypatch, runtime, config, specs):
         allocations.append(size)
         return torch.zeros(size, dtype=torch.int8, device=device)
 
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", allocate)
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
+    patch_cache_allocator(monkeypatch, allocate, transfer=True)
     # DSV4 attention, SWA, state and indexer backends inherit the same runtime
     # view method. Supply the layer registry and use the normal MRv2 entry.
     layer = SimpleNamespace(get_attn_backend=lambda: AscendDSABackend)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: dict.fromkeys(specs, layer))
-    monkeypatch.setattr(attn_utils, "get_shared_kv_cache_layers", lambda _: {})
-    kernel_block_sizes = [get_group_layout(group).block_size for group in config.kv_cache_groups]
-    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, kernel_block_sizes)
+    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: dict.fromkeys(specs, layer))
+    kernel_block_sizes = [group.block_size for group in config.kv_cache_groups]
+    caches = allocate_cache(config, torch.device("cpu"), KVCacheLayout.LBNHC, kernel_block_sizes)
     return caches, allocations
 
 
@@ -172,9 +175,11 @@ def test_real_allocator_and_typed_views_keep_block_ownership(cache_format, model
     config = make_worker_config(runtime, groups, num_blocks=num_blocks)
     layout = get_layerwise_reuse_layout(config)
     assert layout is not None and layout.has_layer_reuse
+    assert any(name.endswith(".swa_cache") for name in layout.reused_cache_names)
+    assert any(name.endswith(".compressor.state_cache") for name in layout.reused_cache_names)
     builder = AscendKVCacheConfigBuilder()
     cost = builder._get_pool_bytes_per_block(runtime, groups)
-    assert 0 < cost < builder._get_native_pool_bytes_per_block(runtime, groups)
+    assert 0 < cost < native_block_cost(builder, runtime, groups)
     caches, allocations = allocate_test_views(monkeypatch, runtime, config, specs)
     assert allocations == [num_blocks * cost]
     assert len({components[0].untyped_storage().data_ptr() for components in caches.values()}) == 1
@@ -282,8 +287,6 @@ def test_push_from_rotating_a5_to_resident_peer_preserves_indexer_bytes(monkeypa
 
 
 def make_capacity_inputs(monkeypatch, model):
-    from vllm.v1.core import kv_cache_planning
-
     runtime, groups, specs = make_layout(model, buffers=3, independent=[0, 1])
     runtime.model_config.original_max_model_len = runtime.model_config.max_model_len = 128
     runtime.max_in_flight_tokens = 32
@@ -294,13 +297,11 @@ def make_capacity_inputs(monkeypatch, model):
 
 
 def test_core_converges_worker_budgets_using_the_reused_physical_cost(monkeypatch):
-    from vllm.v1.core import kv_cache_planning
-
     builder, runtime, groups, specs = make_capacity_inputs(monkeypatch, "flash")
     block_cost = builder._get_pool_bytes_per_block(runtime, groups)
     required = kv_cache_planning._max_memory_usage_bytes_from_groups(builder, runtime, groups)
     budget = required + block_cost  # Block zero is reserved even for a single request.
-    assert budget < required // block_cost * builder._get_native_pool_bytes_per_block(runtime, groups)
+    assert budget < required // block_cost * native_block_cost(builder, runtime, groups)
     layer_configs = make_layer_cache_configs(specs)
     budgets = [budget + 2 * block_cost, budget]
     if vllm_version_is("0.35.0"):

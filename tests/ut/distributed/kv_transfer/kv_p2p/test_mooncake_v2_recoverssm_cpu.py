@@ -10,8 +10,8 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheGroup, MambaSpec
 
+from vllm_ascend.attention.kv_cache_interface import create_cache_component_views
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker as module
-from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
 
 def _spec(recover=False):

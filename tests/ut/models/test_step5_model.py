@@ -14,9 +14,9 @@ import pytest
 import torch
 from vllm.model_executor.models.utils import PPMissingLayer
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import AttentionSpec
 
 import vllm_ascend.models.step5.model as step5_model
+from vllm_ascend.attention.kv_cache_interface import AscendGQASpec
 from vllm_ascend.models.step5.model import (
     AscendStep5Attention,
     AscendStep5DSAAttention,
@@ -371,7 +371,7 @@ def test_dsa_attention_get_kv_cache_config(dsa_env):
     layer_config = attn.get_kv_cache_config(vllm_config)
 
     assert layer_config == FullAttentionManager.layer_config(
-        AttentionSpec(
+        AscendGQASpec(
             block_size=128,
             num_kv_heads=1,
             head_size=128,

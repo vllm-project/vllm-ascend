@@ -7,10 +7,12 @@ import pytest
 import torch
 from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
+from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
 from vllm_ascend.models.qwen4_exp import hisparse, qsa
 from vllm_ascend.models.qwen4_exp.gbsa import GBSA_COMPRESS_RATIO, GBSA_RESIDUAL_TOKENS
-from vllm_ascend.models.qwen4_exp.model_state import AscendMambaHybridModelState, AscendQwen4ExpModelState
+from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
 from vllm_ascend.models.qwen4_exp.qsa import AscendQSAMetadataBuilder, AscendQwen4ExpQSAAttention
 from vllm_ascend.ops.triton.qwen4_exp.qsa_hisparse import expand_qsa_decode_indices
 from vllm_ascend.utils import vllm_version_is
@@ -81,12 +83,13 @@ def test_expand_decode_indices_rejects_invalid_inputs(overrides, error):
         expand_qsa_decode_indices(**(inputs | overrides), compress_ratio=GBSA_COMPRESS_RATIO)
 
 
-def test_model_state_binds_dense_draft_hisparse_cache_before_parent_init(monkeypatch):
+def test_model_state_binds_dense_draft_hisparse_cache_after_parent_init(monkeypatch):
     owner = AscendQwen4ExpQSAAttention.__new__(AscendQwen4ExpQSAAttention)
     torch.nn.Module.__init__(owner)
     owner.num_kv_heads = 2
     owner.head_dim = 4
-    backing = torch.arange(3 * 2 * 5 * 8).reshape(3, 5, 2, 8)
+    owner.attn_backend = qsa.AscendQSAHiSparseDraftBackend
+    backing = torch.arange(3 * 2 * 128 * 8).reshape(3, 128, 2, 8)
     owner.kv_cache = backing[::2].transpose(1, 2)
 
     state = AscendQwen4ExpModelState.__new__(AscendQwen4ExpModelState)
@@ -99,18 +102,19 @@ def test_model_state_binds_dense_draft_hisparse_cache_before_parent_init(monkeyp
         speculative_config=None,
         kv_transfer_config=None,
     )
-    cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["draft"])])
+    spec = AttentionSpec(block_size=128, num_kv_heads=2, head_size=4, head_size_v=4, dtype=backing.dtype)
+    cache_config = SimpleNamespace(num_blocks=2, kv_cache_groups=[SimpleNamespace(kv_cache_specs={"draft": spec})])
 
     def initialize_parent(*_args):
-        assert isinstance(owner.kv_cache, tuple)
+        assert isinstance(owner.kv_cache, torch.Tensor)
 
     parent_init = Mock(side_effect=initialize_parent)
-    monkeypatch.setattr(AscendMambaHybridModelState, "initialize_kv_cache", parent_init)
+    monkeypatch.setattr(MambaHybridModelState, "initialize_kv_cache", parent_init)
     state.initialize_kv_cache(cache_config, None)
     parent_init.assert_called_once_with(cache_config, None)
 
     key, value = owner.kv_cache
-    expected = backing.view(3, 2, 5, 2, 4)[::2]
+    expected = backing.view(3, 2, 128, 2, 4)[::2]
     torch.testing.assert_close(key, expected[:, 0])
     torch.testing.assert_close(value, expected[:, 1])
     backing_ptr = backing.untyped_storage().data_ptr()
@@ -203,27 +207,25 @@ def test_expand_indices_keeps_full_topk_and_residual_tokens():
 
 
 def test_bind_uses_layer_views_and_skips_connector_only_allocations(monkeypatch):
+    from vllm.v1.worker.gpu import attn_utils
+
     class Layer:
         def __init__(self, shape):
             self.kv_cache = torch.empty(shape)
             self.bind_kv_cache = Mock()
 
-    class IndexerCache(Layer):
-        pass
-
-    class RecurrentCache(Layer):
-        pass
-
-    monkeypatch.setattr(hisparse, "MambaBase", RecurrentCache)
-    monkeypatch.setattr(
-        hisparse, "qsa_indexer", SimpleNamespace(QSARawKeyCache=IndexerCache, QSACompressedKeyCache=IndexerCache)
-    )
-    indexer, recurrent = IndexerCache((2, 1, 32, 8)), RecurrentCache((2, 1, 1, 16))
-    unbound = IndexerCache((2, 1, 32, 8))
+    monkeypatch.setattr(attn_utils, "get_shared_kv_cache_layers", lambda _: {})
+    indexer, recurrent = Layer((2, 1, 32, 8)), Layer((2, 1, 1, 16))
+    unbound = Layer((2, 1, 32, 8))
     unbound.kv_cache = None
     context = {"indexer": indexer, "recurrent": recurrent, "unbound": unbound}
     device_layer = "attention.hisparse_resident" if vllm_version_is("0.35.0") else "attention.hisparse_device"
-    hisparse.bind_qsa_hisparse_kv_caches(context, [*context, device_layer])
+    attn_utils.bind_kv_caches(
+        {"indexer": indexer.kv_cache, "recurrent": recurrent.kv_cache, device_layer: torch.empty(1)},
+        context,
+        SimpleNamespace(),
+        SimpleNamespace(),
+    )
 
     indexer.bind_kv_cache.assert_called_once_with(indexer.kv_cache)
     recurrent.bind_kv_cache.assert_called_once_with(recurrent.kv_cache)

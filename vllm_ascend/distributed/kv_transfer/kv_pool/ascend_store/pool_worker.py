@@ -37,7 +37,6 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.worker.mamba_utils import get_mamba_groups
 
 from vllm_ascend.ascend_config import KVPPConfig
-from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     backend_map,
@@ -98,6 +97,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database import (
     ChunkedTokenDatabase,
 )
+from vllm_ascend.worker.kv_cache_placement import map_kvpp_layers_to_owners
 
 SAVE_BATCH_FAILURE_POLL_INTERVAL_S = 1.0
 DRAIN_QUEUED_SAVES_TIMEOUT_S = 60.0
@@ -751,7 +751,16 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         layout = self._transfer_layout
         return layout.get_host_num_blocks(name) if layout is not None else None
 
+    def _resolve_store_caches(self, kv_caches):
+        from vllm_ascend.attention.kv_cache_interface import resolve_connector_kv_caches
+
+        # A Core page can span separate K and V planes. Derive transfer
+        # addresses and strides from the same views that attention writes.
+        context = getattr(getattr(self.vllm_config, "compilation_config", None), "static_forward_context", None)
+        return resolve_connector_kv_caches(kv_caches, context)
+
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+        kv_caches = self._resolve_store_caches(kv_caches)
         if self.shared_pool is not None:
             self.shared_pool.register(kv_caches)
             return

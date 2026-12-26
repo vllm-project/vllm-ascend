@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
+from tests.ut.cache_fixtures import first_layout
 
 # isort: split
 import numpy as np
@@ -23,25 +24,23 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash, resolve_kv_cache_block_sizes
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
+from tests.ut.cache_fixtures import make_cache_group
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
 from tests.ut.distributed.kv_transfer.kv_connector_utils import (
     assert_scheduler_empty,
     create_model_runner_output,
     create_vllm_config,
 )
-from vllm_ascend.core.kv_cache_compat import (
+from vllm_ascend.attention.kv_cache_interface import (
+    AscendMLAAttentionSpec,
+    AscendSlidingWindowMLASpec,
     CircularBufferSpec,
-    FullAttentionSpec,
-    KVCacheGroupSpec,
-    UniformTypeKVCacheSpecs,
-    register_all_kvcache_specs,
 )
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec, is_prefix_cacheable
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import pool_worker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import backend_map
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import Backend
@@ -136,9 +135,9 @@ def cache_layout(request, speculative_method):
         num_blocks=128,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(list(specs), UniformTypeKVCacheSpecs(block_size=128, kv_cache_specs=specs)),
-            KVCacheGroupSpec(["model.layers.0.state_cache"], ring),
-            KVCacheGroupSpec(["model.layers.0.swa_cache"], swa),
+            make_cache_group(list(specs), specs),
+            make_cache_group(["model.layers.0.state_cache"], ring),
+            make_cache_group(["model.layers.0.swa_cache"], swa),
         ],
     )
 
@@ -146,27 +145,27 @@ def cache_layout(request, speculative_method):
         plan.kv_cache_groups.pop(1)
     if request.param == "full-attention":
         plan.kv_cache_groups.pop()
-        plan.kv_cache_groups[0].kv_cache_spec = FullAttentionSpec(
-            block_size=128, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
+        plan.kv_cache_groups[0] = make_cache_group(
+            plan.kv_cache_groups[0].layer_names,
+            AttentionSpec(block_size=128, num_kv_heads=1, head_size=8, dtype=torch.bfloat16),
         )
     if speculative_method:
         draft_names = [f"mtp.{i}.self_attn" for i in range(3 if speculative_method == "dspark" else 1)]
         if request.param == "full-attention":
-            plan.kv_cache_groups[0].layer_names.extend(draft_names)
-            plan.kv_cache_groups[0].is_eagle_group = True
+            plan.kv_cache_groups[0].kv_cache_specs.update(
+                dict.fromkeys(draft_names, first_layout(plan.kv_cache_groups[0]))
+            )
         else:
-            plan.kv_cache_groups.append(KVCacheGroupSpec(draft_names, swa, is_eagle_group=True))
+            plan.kv_cache_groups.append(make_cache_group(draft_names, swa))
 
     def allocate():
         caches = {}
         for group in plan.kv_cache_groups:
             for name in group.layer_names:
-                spec = group.kv_cache_spec
-                if isinstance(spec, UniformTypeKVCacheSpecs):
-                    spec = spec.kv_cache_specs[name]
+                spec = group.kv_cache_specs[name]
                 rows = spec.block_size // spec.tokens_per_state
                 shape = (plan.num_blocks, rows, 1, spec.head_size)
-                planes = 2 if type(spec) is FullAttentionSpec else 1
+                planes = 2 if type(spec) is AttentionSpec else 1
                 raw = aligned_buffer(planes * int(np.prod(shape)) * torch.empty((), dtype=spec.dtype).element_size())
                 tensors = raw.view(spec.dtype).view(planes, *shape)
                 caches[name] = tuple(tensors) if planes == 2 else tensors[0]
@@ -186,7 +185,6 @@ def devices_and_store(monkeypatch, single_rank_pool_worker):
     for registry in (backend_map, pool_worker.backend_map):
         monkeypatch.setitem(registry, "cpu", {"path": __name__, "name": "MemoryBackend"})
         monkeypatch.setitem(registry, "cpu-layerwise", {"path": __name__, "name": "LayerwiseMemoryBackend"})
-    register_all_kvcache_specs(None)
     init_none_hash(sha256)
     # Unix-domain socket paths have a short platform-dependent size limit.
     with TemporaryDirectory(dir="/tmp") as rpc_dir:
@@ -216,11 +214,11 @@ class BytePoolingSession:
         rows = self.block_size // self.scale
         padding = 0 if layout == "contiguous" else 7
         names = [f"model.layers.{layer}.self_attn.attn" for layer in range(2)]
-        spec = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=8, dtype=torch.uint8)
+        spec = AttentionSpec(block_size=128, num_kv_heads=1, head_size=8, dtype=torch.uint8)
         self.plan = KVCacheConfig(
             num_blocks=num_blocks,
             kv_cache_tensors=[],
-            kv_cache_groups=[KVCacheGroupSpec(names, spec)],
+            kv_cache_groups=[make_cache_group(names, spec)],
         )
         config = create_vllm_config(
             max_num_batched_tokens=128,
@@ -702,16 +700,21 @@ def test_private_only_layout_rejected(devices_and_store, role, prefix_unit):
     plan = KVCacheConfig(
         num_blocks=128,
         kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec(["model.layers.0.state_cache"], spec)],
+        kv_cache_groups=[make_cache_group(["model.layers.0.state_cache"], spec)],
     )
     with pytest.raises(AssertionError, match="AscendStore requires at least one prefix-cacheable KV cache group"):
         KVConnectorFactory.create_connector(config, role, plan)
 
 
 @pytest.mark.parametrize("backend", ["memcache", "mooncake"])
-def test_bulk_memcache_keeps_mtp_prefix_in_hbm(devices_and_store, monkeypatch, backend):
+def test_bulk_memcache_keeps_mtp_prefix_in_hbm(devices_and_store, monkeypatch, backend, tmp_path):
     """Replay a one-page prefix, then verify an external load and a boundary fork."""
-    monkeypatch.setitem(backend_map, backend, backend_map["cpu"])
+    for registry in (backend_map, pool_worker.backend_map):
+        monkeypatch.setitem(registry, backend, registry["cpu"])
+    if backend == "memcache":
+        settings = tmp_path / "mmc-local.conf"
+        settings.write_text("ock.mmc.local_service.dram.size = 0GB\n", encoding="utf-8")
+        monkeypatch.setenv("MMC_LOCAL_CONFIG_PATH", str(settings))
     config = create_vllm_config(
         max_num_batched_tokens=256,
         speculative_method="mtp",
@@ -728,13 +731,13 @@ def test_bulk_memcache_keeps_mtp_prefix_in_hbm(devices_and_store, monkeypatch, b
     )
     block_size = config.cache_config.block_size
     config.cache_config.num_gpu_blocks = 16
-    spec = FullAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    spec = AttentionSpec(block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
     plan = make_resolved_cache_config(
         config,
         KVCacheConfig(
             num_blocks=config.cache_config.num_gpu_blocks,
             kv_cache_tensors=[],
-            kv_cache_groups=[KVCacheGroupSpec(["target", "draft"], spec, is_eagle_group=True)],
+            kv_cache_groups=[make_cache_group(["target", "draft"], spec)],
         ),
     )
     worker = KVConnectorFactory.create_connector(config, KVConnectorRole.WORKER, plan)
@@ -808,7 +811,7 @@ def test_raw_sequence_lifecycle(
     plan, allocate = cache_layout
     if len(plan.kv_cache_groups) == 1 and prefix_unit == 32:
         pytest.skip("The upstream single-group scheduler always hashes whole 128-token blocks")
-    has_private_state = any(not is_prefix_cacheable(group.kv_cache_spec) for group in plan.kv_cache_groups)
+    has_private_state = any(not group.prefix_cacheable for group in plan.kv_cache_groups)
     config = create_vllm_config(
         max_num_batched_tokens=256,
         speculative_method=speculative_method,
@@ -885,7 +888,7 @@ def test_raw_sequence_lifecycle(
             )
             if block_ids:
                 for gid, _, _, tensor in cache_entries(plan, caches):
-                    if not is_prefix_cacheable(plan.kv_cache_groups[gid].kv_cache_spec):
+                    if not plan.kv_cache_groups[gid].prefix_cacheable:
                         for bid in block_ids[gid]:
                             tensor[bid].fill_(-7)
             worker.start_load_kv(SimpleNamespace() if output.total_num_scheduled_tokens else None)
@@ -905,7 +908,7 @@ def test_raw_sequence_lifecycle(
                 assert req_meta.load_spec.vllm_cached_tokens == expected_local
                 for gid, name, plane, tensor in cache_entries(plan, caches):
                     for index, bid in enumerate(block_ids[gid]):
-                        if not is_prefix_cacheable(plan.kv_cache_groups[gid].kv_cache_spec):
+                        if not plan.kv_cache_groups[gid].prefix_cacheable:
                             assert torch.all(tensor[bid] == -7)
                         elif bid and (index + 1) * 128 <= expected_hit:
                             assert torch.all(tensor[bid] == payload_value(tokens, (index + 1) * 128, name, plane))
@@ -918,7 +921,7 @@ def test_raw_sequence_lifecycle(
                 # Model-compute leaf: write deterministic CPU bytes to allocated pages.
                 input_tokens = list(request.all_token_ids) + output.scheduled_spec_decode_tokens.get(req_id, [])
                 for gid, name, plane, tensor in cache_entries(plan, caches):
-                    if not is_prefix_cacheable(plan.kv_cache_groups[gid].kv_cache_spec):
+                    if not plan.kv_cache_groups[gid].prefix_cacheable:
                         continue
                     for index, bid in enumerate(block_ids[gid]):
                         if bid and start < (index + 1) * 128 <= end:

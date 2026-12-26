@@ -15,11 +15,10 @@ from vllm.config.cache import CacheDType
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionBackend, CacheOnlyAttentionImpl
 from vllm.triton_utils import HAS_TRITON
-from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
-from vllm.v1.kv_cache_interface import compute_layer_kv_cache_shape_bytes
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_ascend.attention.kv_cache_interface import KVCacheViewMixin
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
@@ -166,7 +165,7 @@ class FlashMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetadata]):
         return metadata
 
 
-class FlashAttentionBackend(CacheOnlyAttentionBackend):
+class FlashAttentionBackend(KVCacheViewMixin, CacheOnlyAttentionBackend):
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["auto", "bfloat16", "fp8"]
     uses_contiguous_cache_components: ClassVar[bool] = True
 
@@ -181,13 +180,6 @@ class FlashAttentionBackend(CacheOnlyAttentionBackend):
     @staticmethod
     def get_impl_cls():
         return FlashAttentionImpl
-
-    @staticmethod
-    def get_runtime_shapes_and_dtypes(spec, num_blocks, layout, kernel_block_size=None):
-        del layout
-        blocks, heads, tokens, content_bytes = compute_layer_kv_cache_shape_bytes(spec, num_blocks, kernel_block_size)
-        dtype = spec.dtype
-        return ((blocks, heads, tokens, content_bytes // get_dtype_size(dtype)),), (dtype,)
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:

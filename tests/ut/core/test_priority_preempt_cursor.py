@@ -28,17 +28,17 @@ from unittest.mock import patch
 import pytest
 import torch
 from vllm.model_executor.models import ModelRegistry
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.request import RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
+from tests.ut.cache_fixtures import make_cache_group
 from tests.ut.distributed.kv_transfer.kv_connector_utils import (
     create_model_runner_output,
     create_request,
     create_vllm_config,
 )
 from vllm_ascend.core.dyntra_lb_scheduler import DyntraLBScheduler
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.patch.platform.patch_balance_schedule import BalanceScheduler
 
 # The Ascend copies of upstream's ``Scheduler.schedule()`` that preempt running
@@ -103,9 +103,9 @@ def _make_config(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
+            make_cache_group(
                 ["layer"],
-                FullAttentionSpec(
+                AttentionSpec(
                     block_size=block_size,
                     num_kv_heads=1,
                     head_size=1,

@@ -149,7 +149,7 @@ def test_core_pool_plan_selects_memfabric_allocator(
     from vllm.v1.hisparse import layout, runtime
     from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
 
-    from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
+    from tests.ut.cache_fixtures import make_cache_group
     from vllm_ascend.hisparse import urma_group
     from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager
     from vllm_ascend.platform import NPUPlatform
@@ -198,7 +198,7 @@ def test_core_pool_plan_selects_memfabric_allocator(
     source_spec = MLAAttentionSpec(
         block_size=128, num_kv_heads=1, head_size=1, dtype=torch.int8, page_size_padded=page_bytes
     )
-    source_group = KVCacheGroupSpec(["source"], source_spec, host_resident=True)
+    source_group = make_cache_group(["source"], source_spec, host_resident=True)
     with host_pool.plan_shared_host_pool(config.kv_transfer_config):
         plan = layout.create_hisparse_layout(config, [source_group], host_budget=7 * alignment)
     assert core_hisparse_backend.get_hisparse_backend() is private_backend

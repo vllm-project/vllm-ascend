@@ -8,12 +8,14 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 from vllm.config import CUDAGraphMode, KVTransferConfig
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheTensor
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
+from tests.kv_cache_utils import bind_cache
+from tests.ut.cache_fixtures import make_cache_group
 from tests.ut.kvpp_utils import make_layer_cache_configs
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
+from vllm_ascend.attention import sfa_v1
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import LayerwiseCachePlanner
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     apply_layerwise_kv_cache_plan,
@@ -24,7 +26,6 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     get_sparse_kv_offload_cpu_pool_size_bytes,
     plan_sparse_kv_offload_memory,
 )
-from vllm_ascend.worker.v2 import attn_utils
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
 
@@ -309,9 +310,7 @@ def test_worker_reports_draft_specs_to_core_for_budget(pd_connector, method):
 
 
 def _mock_runner_cache_specs(specs):
-    from vllm_ascend.worker.v2 import model_runner
-
-    return patch.object(model_runner, "get_kv_cache_layer_configs", return_value=make_layer_cache_configs(specs))
+    return patch.object(GPUModelRunner, "get_kv_cache_layer_configs", return_value=make_layer_cache_configs(specs))
 
 
 def test_prefill_aux_config_delegates_to_backend_before_loading():
@@ -383,7 +382,7 @@ def test_dspark_missing_loaded_ownership_fails_closed(names):
 
 def test_dspark_rejects_gqa_checkpoint_cache():
     runner = _runner()
-    spec = FullAttentionSpec(block_size=128, num_kv_heads=8, head_size=128, dtype=torch.bfloat16)
+    spec = AttentionSpec(block_size=128, num_kv_heads=8, head_size=128, dtype=torch.bfloat16)
     with (
         _mock_runner_cache_specs({"draft.layers.0.attn": spec}),
         pytest.raises(ValueError, match="MLA DSpark"),
@@ -418,7 +417,7 @@ def test_d_side_and_local_dspark_do_not_enable_p_prefill_generation(producer, co
 
 
 def _cache_config(specs, num_blocks=3):
-    groups = [KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec) for name, spec in specs.items()]
+    groups = [make_cache_group(layer_names=[name], kv_cache_spec=spec) for name, spec in specs.items()]
     return KVCacheConfig(num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=groups)
 
 
@@ -502,45 +501,24 @@ def test_hot_cache_rows_follow_request_slots_not_query_width(monkeypatch, width,
         assert not torch.count_nonzero(k) and not torch.count_nonzero(v)  # Private dummy rows start initialized.
 
 
-def test_real_allocator_separates_host_target_and_persistent_mla_draft(monkeypatch):
-    specs = {"target.attn": _mla_spec(), "draft.layers.0.attn": _mla_spec(host=False, non_causal=True)}
-    config = _cache_config(specs)
-    config.kv_cache_tensors = [
-        KVCacheTensor(
-            size=3 * spec.page_size_bytes,
-            layers=[name],
-            layer_stride=3 * spec.page_size_bytes,
-            block_stride=spec.page_size_bytes,
-            offset=0,
-        )
-        for name, spec in specs.items()
-    ]
-    runtime = SimpleNamespace(kv_transfer_config=None, compilation_config=SimpleNamespace(static_forward_context={}))
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils, "enable_sfa", lambda _: True)
-    monkeypatch.setattr(attn_utils, "enable_fa_quant", lambda _: False)
-    monkeypatch.setattr(attn_utils, "_get_attention_kv_cache_dims", lambda *_: (512, 64))
-    monkeypatch.setattr(attn_utils, "get_tensor_model_parallel_rank", lambda: 0)
+def test_sfa_backend_adds_host_mirrors_only_for_offloaded_layers(monkeypatch):
+    spec = replace(_mla_spec(), kv_lora_rank=512, qk_rope_head_dim=64)
+    page = torch.zeros(3, 1, spec.num_states, spec.head_size, dtype=spec.dtype)
+    monkeypatch.setattr(sfa_v1, "get_tp_group", lambda: SimpleNamespace(rank_in_group=0))
+    monkeypatch.setattr(sfa_v1, "get_current_vllm_config", lambda: None)
+    monkeypatch.setattr(sfa_v1, "get_ascend_config", lambda: SimpleNamespace(sparse_kv_offload_config=None))
     monkeypatch.setattr(
-        attn_utils,
-        "get_ascend_config",
-        lambda: SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(keep_device_kv_cache=False)),
+        sfa_v1,
+        "empty_aligned_int8_cpu_tensors",
+        lambda sizes, alignment: [torch.empty(size, dtype=torch.int8) for size in sizes],
     )
-    host_calls = []
-    host_marker = object()
-
-    def allocate_host(k_bytes, v_bytes, alignment, rank, keep_device, allocate_device):
-        host_calls.append((k_bytes, v_bytes, rank, keep_device))
-        return host_marker
-
-    monkeypatch.setattr(attn_utils, "allocate_kv_cache_tensors_for_sparse_kv_offload", allocate_host)
-    raw = attn_utils._allocate_kv_cache(config, shared_layers={}, device=torch.device("cpu"))
-    assert raw["target.attn"] is host_marker
-    draft_k, draft_v = raw["draft.layers.0.attn"]
-    assert host_calls == [(3 * 128 * 512 * 2, 3 * 128 * 64 * 2, 0, False)]
-    assert draft_k.numel() + draft_v.numel() == 3 * specs["draft.layers.0.attn"].page_size_bytes
-    assert draft_k.data_ptr() != draft_v.data_ptr()
-    assert draft_k.device.type == draft_v.device.type == "cpu"  # Requested device in this allocator UT.
+    monkeypatch.setattr(sfa_v1, "allocate_kv_offload_topk_buffer_pair", lambda *_: (None, None))
+    target = bind_cache(sfa_v1.AscendSFABackend, spec, page)
+    draft = bind_cache(sfa_v1.AscendSFABackend, replace(spec, store_on_host=False), page.clone())
+    assert len(target) == 6 and len(draft) == 2
+    for device, host, private in zip(target[:2], target[2:4], draft, strict=True):
+        assert device.shape == host.shape == private.shape
+        assert len({device.data_ptr(), host.data_ptr(), private.data_ptr()}) == 3
 
 
 def test_layerwise_reuse_retains_independent_draft_descriptors():
@@ -553,8 +531,8 @@ def test_layerwise_reuse_retains_independent_draft_descriptors():
     config = KVCacheConfig(
         num_blocks=3,
         kv_cache_groups=[
-            KVCacheGroupSpec(layer_names=target_names, kv_cache_spec=spec),
-            KVCacheGroupSpec(layer_names=draft_names, kv_cache_spec=draft_spec),
+            make_cache_group(layer_names=target_names, kv_cache_spec=spec),
+            make_cache_group(layer_names=draft_names, kv_cache_spec=draft_spec),
         ],
         kv_cache_tensors=[
             KVCacheTensor(

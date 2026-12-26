@@ -14,9 +14,11 @@ import pytest
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 
 # isort: split
+from vllm.v1.kv_cache_interface import AttentionSpec
+
+from tests.ut.cache_fixtures import make_cache_group
 from tests.ut.distributed.ascend_store import test_pool_scheduler as scheduler_tests
 from tests.ut.distributed.ascend_store.test_pool_worker import make_worker
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import MemcacheBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import LayerwiseKVPoolScheduler
@@ -143,9 +145,9 @@ def worker_factory():
 
     def create(backend_name, group_count=2):
         groups = [
-            KVCacheGroupSpec(
+            make_cache_group(
                 [f"model.layers.{index}.attn"],
-                FullAttentionSpec(
+                AttentionSpec(
                     block_size=16,
                     num_kv_heads=1,
                     head_size=1,
@@ -248,29 +250,29 @@ def test_packed_qsa_gdn_pages_restore_disjoint_live_block_ids(backend_name, reco
     from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
     from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
-    from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, LegacyMambaSpec
+    from tests.ut.cache_fixtures import MambaLayout
+    from vllm_ascend.attention.kv_cache_interface import CircularBufferSpec, create_cache_component_views
     from vllm_ascend.models.qwen4_exp.cache_config import get_qwen4_exp_kv_cache_config
-    from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
-    main = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=8, head_size_v=8, dtype=torch.float16)
+    main = AttentionSpec(block_size=128, num_kv_heads=1, head_size=8, head_size_v=8, dtype=torch.float16)
     raw = CircularBufferSpec(block_size=8, num_kv_heads=1, head_size=4, head_size_v=0, dtype=torch.float16)
     compressed = MLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=4, dtype=torch.float16, tokens_per_state=4)
-    gdn = LegacyMambaSpec(
+    gdn = MambaLayout(
         block_size=128,
         mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
         shapes=((2, 4), (4, 4), (4, 9)) if recover else ((2, 4), (4, 4)),
         dtypes=(torch.bfloat16, torch.bfloat16, torch.float32) if recover else (torch.float16, torch.float32),
     )
-    ple = LegacyMambaSpec(
+    ple = MambaLayout(
         block_size=128, mamba_type=MambaAttentionBackendEnum.SHORT_CONV, shapes=((2, 4),), dtypes=(torch.float16,)
     )
     gdn_layer, ple_layer = "model.layers.1.linear_attn", "model.ple"
     groups = [
-        KVCacheGroupSpec(["model.layers.0.self_attn.attn"], main),
-        KVCacheGroupSpec(["model.layers.0.self_attn.indexer.raw_key_cache"], raw),
-        KVCacheGroupSpec(["model.layers.0.self_attn.indexer.compressed_key_cache"], compressed),
-        KVCacheGroupSpec([gdn_layer], gdn),
-        KVCacheGroupSpec([ple_layer], ple),
+        make_cache_group(["model.layers.0.self_attn.attn"], main),
+        make_cache_group(["model.layers.0.self_attn.indexer.raw_key_cache"], raw),
+        make_cache_group(["model.layers.0.self_attn.indexer.compressed_key_cache"], compressed),
+        make_cache_group([gdn_layer], gdn),
+        make_cache_group([ple_layer], ple),
     ]
     blocks = 5
     config = get_qwen4_exp_kv_cache_config(

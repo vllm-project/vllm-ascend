@@ -8,6 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.ut.cache_fixtures import first_layout
+
 pytest.importorskip("vllm.v1.hisparse.coordinator")
 
 import torch
@@ -27,10 +29,9 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.request import Request
 
-from vllm_ascend.core.kv_cache_compat import get_group_layout, register_all_kvcache_specs
-from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import aligned_hisparse_allocation_config
 from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
+from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.utils import vllm_version_is
 
 if vllm_version_is("0.35.0"):
@@ -74,8 +75,6 @@ def _cache_configs(
     block_size=BLOCK_SIZE,
     hot_units=1,
 ):
-    # Register Core types before the combined builder adds its import-only spec.
-    register_all_kvcache_specs(None)
     hf_text_config = SimpleNamespace(model_type="glm_moe_dsa", index_topk=16)
     config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=HiSparseConfig(device_buffer_size=2 * block_size)),
@@ -125,7 +124,7 @@ def _cache_configs(
 
 
 def _cache_manager(config, cache):
-    block_size = get_group_layout(cache.kv_cache_groups[0]).block_size
+    block_size = cache.kv_cache_groups[0].block_size
     if vllm_version_is("0.35.0"):
         from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
 
@@ -149,7 +148,6 @@ def test_hybrid_ascendstore_admission_only_replaces_resident():
         AscendStoreHiSparseResidentSpec,
     )
 
-    register_all_kvcache_specs(None)
     runtime = make_hisparse_runtime(layout=KVCacheLayout.BLHNC)
     state = MambaSpec(block_size=128, shapes=((32,),), dtypes=(torch.float32,))
     inputs = builder_inputs({**sparse_attention_specs(), "state": state})
@@ -163,8 +161,8 @@ def test_hybrid_ascendstore_admission_only_replaces_resident():
     store_source, store_indexer, store_resident, store_hot, store_recurrent = store_groups
     assert (store_source, store_indexer, store_hot, store_recurrent) == (source, indexer, hot, recurrent)
     assert store_resident.layer_names == resident.layer_names
-    assert not isinstance(get_group_layout(resident), AscendStoreHiSparseResidentSpec)
-    assert isinstance(get_group_layout(store_resident), AscendStoreHiSparseResidentSpec)
+    assert not isinstance(first_layout(resident), AscendStoreHiSparseResidentSpec)
+    assert isinstance(first_layout(store_resident), AscendStoreHiSparseResidentSpec)
     assert resident.manager_cls is HiSparseDeviceManager
     assert store_resident.manager_cls is AscendStoreHiSparseResidentManager
 

@@ -71,7 +71,7 @@ def _scale_view(scale: torch.Tensor, pages: torch.Tensor) -> torch.Tensor:
 
 
 def _is_mxfp_cache(kv_cache: object) -> bool:
-    return isinstance(kv_cache, (tuple, list)) and len(kv_cache) == 4
+    return isinstance(kv_cache, (tuple, list)) and len(kv_cache) == 4 and isinstance(kv_cache[3], torch.Tensor)
 
 
 # TODO(vllm-project/vllm-ascend#24634): Remove the dense page refills once
@@ -104,8 +104,8 @@ class MXFPVScale:
             self._page_template = None
 
     @classmethod
-    def bind(cls, layer: Any, kv_cache: tuple[torch.Tensor, ...] | torch.Tensor) -> None:
-        """Keep the previous binding intact until the new V-scale pages are filled."""
+    def bind(cls, layer: Any, kv_cache: tuple[torch.Tensor, ...]) -> None:
+        """Seed the owner's static V scales in the materialized views."""
         if not _is_mxfp_cache(kv_cache):
             raise ValueError("MXFP requires K/V and two scale caches")
         # Only the owner snapshots calibration and writes shared pages.

@@ -88,12 +88,9 @@ def test_warmed_prompt_recomputed_after_recovery(pool_recovered, hbm):
         )
 
     layout = dict(block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32)
-    if hasattr(kvi, "KVCacheGroup"):
-        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
-        group = kvi.KVCacheGroup({"layer": kvi.AttentionSpec(**layout)}, FullAttentionManager.config(), block_size)
-    else:
-        group = kvi.KVCacheGroupSpec(["layer"], kvi.FullAttentionSpec(**layout))
+    group = kvi.KVCacheGroup.from_layers({"layer": FullAttentionManager.layer_config(kvi.AttentionSpec(**layout))})
     manager = KVCacheManager(
         kvi.KVCacheConfig(num_blocks=16, kv_cache_tensors=[], kv_cache_groups=[group]),
         max_model_len=64,

@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from vllm.v1.kv_cache_interface import KVCacheGroup
 from vllm.v1.worker.utils import AttentionGroup
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
@@ -17,7 +18,7 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     get_sfa_dcp_local_block_table,
 )
 from vllm_ascend.attention.indexer import AscendSFAIndexerMetadataBuilder
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.utils import enable_sfa_dcp_sharded_indexer
 
 
@@ -74,7 +75,8 @@ def test_dcp_factory_preserves_complete_physical_pages(indexer, physical_size, m
     spec = spec_cls(block_size=physical_size, num_kv_heads=1, head_size=128, dtype=torch.uint8)
     group = _create_attention_group(spec, config, indexer)
     builder = group.get_metadata_builder()
-    physical_cols = spec.max_num_blocks_per_req(config, max_len)
+    cache_group = KVCacheGroup.from_layers(make_layer_cache_configs({"layer": spec}))
+    physical_cols = cache_group.max_num_blocks_per_req(config, max_len)
     split = physical_size // 128
     assert builder.blocks_per_phys_block == split
     assert builder.max_local_block_table_cols == physical_cols * split

@@ -93,9 +93,26 @@ def get_layerwise_offload_config(kv_transfer_config: Any) -> dict[str, Any] | No
 
 class LayerwiseCachePlanner:
     @staticmethod
-    def can_reuse_spec(spec: KVCacheSpec, rules: SpecReuseRules | None) -> bool:
+    def can_reuse_spec(
+        spec: KVCacheSpec,
+        rules: SpecReuseRules | None,
+        *,
+        manager_cls: type | None = None,
+    ) -> bool:
         """Apply the rule for the concrete spec type, defaulting to false."""
-        # Normalize compat LegacyMambaSpec (the sole MambaSpec subclass) until Stage C/D removes it.
+        from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, SlidingWindowManager
+
+        from vllm_ascend.attention.kv_cache_interface import AscendSlidingWindowMLASpec
+
+        # A plain AttentionSpec can also represent a window. Only a dedicated
+        # window spec can opt in through its own rule (e.g. V4 SWA).
+        if manager_cls is CircularBufferManager or (
+            manager_cls is not None
+            and issubclass(manager_cls, SlidingWindowManager)
+            and not isinstance(spec, AscendSlidingWindowMLASpec)
+        ):
+            return False
+
         spec_type = MambaSpec if isinstance(spec, MambaSpec) else type(spec)
         rule = False if rules is None else rules.get(spec_type, False)
         result = rule(spec) if callable(rule) else rule
@@ -155,7 +172,11 @@ class LayerwiseCachePlanner:
                 for entry_name in group.layer_names
                 if entry_name not in self.draft_names
                 and self.layer_id_by_entry[entry_name] not in independent
-                and self.can_reuse_spec(self.spec_by_entry[entry_name], self.spec_reuse_rules)
+                and self.can_reuse_spec(
+                    self.spec_by_entry[entry_name],
+                    self.spec_reuse_rules,
+                    manager_cls=group.manager_cls,
+                )
             }
         if reusable_entry_names:
             native_cache_views = get_cache_views(self.config, self.spec_by_entry)

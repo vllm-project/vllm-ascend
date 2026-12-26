@@ -23,18 +23,21 @@ per-head static V descale). One QFA call per step covers decode and
 prefill alike.
 """
 
-from dataclasses import replace
+from dataclasses import dataclass, fields, replace
 from typing import TYPE_CHECKING
 
 import torch
 import torch_npu
 from vllm.logger import logger
 from vllm.v1.attention.backend import AttentionType  # type: ignore[import-not-found]
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 from vllm_ascend.attention.attention_v1 import (
+    AscendAttentionBackend,
     AscendAttentionBackendImpl,
     AscendMetadata,
 )
+from vllm_ascend.attention.kv_cache_interface import AscendPackedAttentionSpec
 from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,
     is_pcp_enabled,
@@ -116,6 +119,17 @@ def qfa_int8_packet_shapes(
     return nz_shape, descale_shape, nz_shape
 
 
+@dataclass(frozen=True, kw_only=True)
+class AscendQFAInt8CacheSpec(AscendPackedAttentionSpec):
+    """PA_NZ components in kernel packet order."""
+
+    def get_packed_cache_layout(self, kernel_block_size: int):
+        if self.head_size_v != self.head_size:
+            raise ValueError("QFA INT8 requires equal K and V head sizes.")
+        shapes = qfa_int8_packet_shapes(1, self.num_kv_heads, self.head_size, kernel_block_size)
+        return tuple(shape[1:] for shape in shapes), (torch.int8, torch.float32, torch.int8)
+
+
 def qfa_int8_paged_cache_views(
     raw_tensor: torch.Tensor,
     num_kernel_blocks: int,
@@ -159,6 +173,21 @@ def qfa_int8_paged_cache_views(
         make_page_strided_cache_view(raw_tensor, kd_shape, torch.float32, pitch, k_elems),
         make_page_strided_cache_view(raw_tensor, v_shape, torch.int8, pitch, k_elems + 4 * kd_elems),
     )
+
+
+class AscendQFAInt8AttentionBackend(AscendAttentionBackend):
+    """Backend for QFA INT8 KV cache layers (PA_NZ K, K_descale, V packets)."""
+
+    @classmethod
+    def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
+        packed = qfa_int8_cache_spec(spec)
+        if type(packed) is not AttentionSpec:
+            return packed
+        return AscendQFAInt8CacheSpec(**{f.name: getattr(packed, f.name) for f in fields(packed) if f.init})
+
+    @staticmethod
+    def get_impl_cls() -> type["AscendQFA3Int8Impl"]:
+        return AscendQFA3Int8Impl
 
 
 class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
@@ -210,12 +239,6 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
                 "A3 QFA INT8 does not support prefill context parallelism: the "
                 "packed write path scatters only the local rank's K/V, while the "
                 "regular GQA path gathers the other ranks' K/V first."
-            )
-        if self.vllm_config.cache_config.kv_cache_dtype_skip_layers:
-            raise NotImplementedError(
-                "A3 QFA INT8 does not support --kv-cache-dtype-skip-layers: cache "
-                "planning, backend selection, and scale loading all follow the "
-                "global scheme, so a skipped layer would still be rewritten as INT8."
             )
         if not get_current_hardware_profile().supports(HardwareCapability.QFA_INT8_PAGED_ATTENTION):
             raise NotImplementedError(
@@ -360,10 +383,6 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         if key is None or value is None or num_actual_tokens == 0:
             return query, key, value, output
 
-        if len(kv_cache) != 3:
-            raise RuntimeError(
-                f"A3 QFA INT8 requires a (k, k_descale, v) packet cache tuple, got length {len(kv_cache)}."
-            )
         k_nz, k_descale, v_nz = kv_cache
 
         # Per-token-head dynamic K quantization: payload + FP32 descale [T, N].
@@ -436,10 +455,6 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             raise NotImplementedError("A3 QFA INT8 does not support sliding-window attention.")
         if self.attn_type in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER_DECODER):
             raise NotImplementedError(f"A3 QFA INT8 does not support attn_type={self.attn_type}.")
-        if len(kv_cache) != 3:
-            raise RuntimeError(
-                f"A3 QFA INT8 requires a (k, k_descale, v) packet cache tuple, got length {len(kv_cache)}."
-            )
 
         num_tokens = attn_metadata.num_actual_tokens
         if num_tokens <= 0:

@@ -27,7 +27,7 @@ from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPMetadata, 
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.worker.dcp_utils import DCPManager
-from vllm_ascend.worker.v2 import attn_utils
+from vllm_ascend.worker.v2 import attn_metadata as metadata_ops
 from vllm_ascend.worker.v2.input_batch import AscendInputBuffers
 from vllm_ascend.worker.v2.spec_decode import pcp_utils
 from vllm_ascend.worker.v2.spec_decode.dflash import aclgraph as dflash_graph
@@ -189,7 +189,7 @@ def _speculator(monkeypatch, kind, architecture, width, padded, step, use_dcp=Tr
         else "prepare_dcp_local_seq_lens"
     )
     monkeypatch.setattr(upstream_speculator, prepare_name, prepare_device)
-    monkeypatch.setattr(attn_utils, "get_dcp_group", lambda: SimpleNamespace(rank_in_group=1))
+    monkeypatch.setattr(metadata_ops, "get_dcp_group", lambda: SimpleNamespace(rank_in_group=1))
     return spec, target.clone(), device_lengths.clone()
 
 
@@ -238,7 +238,7 @@ def test_dspark_common_dcp_preparation(monkeypatch, architecture, padded, width,
 def test_mtp_common_dcp_preparation(monkeypatch, architecture, padded, step):
     spec, original_target, device_lengths = _speculator(monkeypatch, "mtp", architecture, 1, padded, step)
     supplied_device_local = _local(device_lengths.tolist())
-    with attn_utils.build_attn_metadata_wrapper():
+    with metadata_ops.build_attn_metadata_wrapper():
         result = spec._build_uniform_attn_metadata(
             batch_desc=BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=padded, num_reqs=padded),
             num_reqs=2,
@@ -276,7 +276,7 @@ def test_non_dcp_uses_per_request_length_bounds(monkeypatch, kind, architecture,
             step=width,
         )
     else:
-        with attn_utils.build_attn_metadata_wrapper() if kind == "mtp" else nullcontext():
+        with metadata_ops.build_attn_metadata_wrapper() if kind == "mtp" else nullcontext():
             if kind == "mtp":
                 result = spec._build_uniform_attn_metadata(
                     batch_desc=BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=2, num_reqs=2),
@@ -398,7 +398,7 @@ def test_draft_query_metadata_scope(monkeypatch, mode, kind, architecture, use_d
     desc = BatchExecutionDescriptor(
         cg_mode=getattr(CUDAGraphMode, mode), num_tokens=12, num_reqs=4 if mode == "FULL" else None
     )
-    module = attn_utils._BUILD_ATTN_METADATA_MODULE
+    module = metadata_ops._BUILD_ATTN_METADATA_MODULE
     original_builder = module.build_attn_metadata
 
     def propose(self, input_batch, *args, **kwargs):

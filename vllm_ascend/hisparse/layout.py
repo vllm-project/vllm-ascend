@@ -30,7 +30,7 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
 )
 
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.hisparse.c8 import restore_c8_indexer_pages
 from vllm_ascend.hisparse.dspark import select_hisparse_groups_for_dspark
 from vllm_ascend.hisparse.utils import CANN_KPOOL_MAX_POOLED_ROWS, is_pooled_hisparse_indexer
@@ -80,26 +80,6 @@ class HiSparseLayout:
             groups = select_hisparse_groups_for_dspark(vllm_config, layers, groups, builder=builder)
         return groups
 
-    def resolve_specs(
-        self,
-        vllm_config: VllmConfig,
-        specs: dict[str, KVCacheSpec],
-        attn_layers: Mapping[str, Any],
-        configs: dict[str, Any],
-        c8_sources: dict[str, KVCacheSpec],
-    ) -> tuple[dict[str, KVCacheSpec], dict[str, Any]]:
-        from vllm.v1.hisparse.binding import resolve_hisparse_specs
-
-        if self._align_c8_to_qsfa_tile and c8_sources:
-            specs = self._prepare_c8_sources(specs, c8_sources, attn_layers)
-        resolved_configs = resolve_hisparse_specs(
-            vllm_config,
-            {name: replace(configs[name], spec=spec) for name, spec in specs.items()},
-            attn_layers,
-        )
-        resolved_specs = {name: config.spec for name, config in resolved_configs.items()}
-        return resolved_specs, resolved_configs
-
     def finalize_specs(self, vllm_config: VllmConfig, aligned_specs: dict[str, KVCacheSpec]) -> dict[str, KVCacheSpec]:
         """Return the aligned specs to publish in the layer configs."""
         if not self._strip_mamba_padding:
@@ -137,6 +117,17 @@ class HiSparseLayout:
                 block_stride_alignment=math.lcm(spec.get_block_stride_alignment(), SFA_QSFA_TILE_SIZE * spec.head_size),
                 page_size_padded=None,
             )
+            # Core has already derived these pages from the logical source.
+            for suffix in _HISPARSE_PAGE_SUFFIXES:
+                page = specs.get(name + suffix)
+                if page is not None:
+                    specs[name + suffix] = replace(
+                        page,
+                        page_size=specs[name].page_size_bytes,
+                        block_stride_alignment=specs[name].block_stride_alignment
+                        if suffix == HISPARSE_HOT_SUFFIX
+                        else page.block_stride_alignment,
+                    )
         return specs
 
 

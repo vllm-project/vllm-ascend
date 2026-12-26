@@ -106,6 +106,20 @@ def align_memory(tensor: torch.Tensor, alignment: int) -> torch.Tensor:
     return tensor[int(offset) :]
 
 
+def allocate_transfer_buffer(size: int, alignment: int, device: torch.device) -> torch.Tensor:
+    """Align the registered region without exposing the padding to the connector."""
+    # Keep worker imports out of scheduler and connector discovery.
+    from vllm.v1.worker.utils import _allocate_kv_cache_buffer
+
+    raw = _allocate_kv_cache_buffer(size + alignment - 1, device)
+    # Core HiSparse uses absolute storage offsets for paged views and
+    # tensor-relative offsets for flat views. Both must start at the
+    # aligned byte, even when the allocator supplied a nonzero prefix.
+    start = align_memory(raw, alignment).storage_offset()
+    storage = raw.untyped_storage()[start : start + size]
+    return raw.new_empty(0).set_(storage, 0, (size,), (1,))
+
+
 def get_transfer_timeout_value():
     ascend_transfer_timeout = os.getenv("ASCEND_TRANSFER_TIMEOUT", "")
     if len(ascend_transfer_timeout) > 0:

@@ -25,7 +25,6 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (  # noqa: E402
 )
 from vllm_ascend.models.qwen4_exp.gbsa import qsa_int8_c8_attention  # noqa: E402
 from vllm_ascend.models.qwen4_exp.lightning_indexer import qsa_select_paged_tokens_lightning_v2  # noqa: E402
-from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_metadata_inputs import prepare_qli_metadata_inputs  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import prepare_qli_query  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.qsa import qsa_compress_groups_with_ratio  # noqa: E402
@@ -34,7 +33,6 @@ from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_kv_rows import store_qsa_c8_k
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_rows import store_qsa_c8_rows  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages  # noqa: E402
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton  # noqa: E402
-from vllm_ascend.worker.v2.attn_utils import create_cache_component_views  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
     not get_current_hardware_profile().supports(HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION),
@@ -91,17 +89,9 @@ def test_qwen4_exp_c8_end_to_end(layout: str) -> None:
     # 2. Strided-slot INT8 KV and indexer paged cache writes
     spec = QSAInt8C8Spec(block_size=128, num_kv_heads=heads, head_size=dim, head_size_v=dim, dtype=torch.int8)
     pitch = 128 * heads * (2 * dim + 4)
-    shapes, dtypes = AscendQSABackend.get_runtime_shapes_and_dtypes(
-        spec,
-        num_blocks=4,
-        layout=KVCacheLayout[layout],
-    )
-    kc, vc, ks = create_cache_component_views(
-        torch.zeros(4 * pitch, dtype=torch.uint8, device="npu"),
-        shapes,
-        dtypes,
-        block_stride=pitch,
-    )
+    raw = torch.zeros(4 * pitch, dtype=torch.uint8, device="npu")
+    pages = raw.as_strided((4, spec.page_size_bytes), (pitch, 1))
+    kc, vc, ks = spec.split(pages, spec.block_size, layout=KVCacheLayout[layout])
     v_scale = torch.rand(heads, dim, device="npu") * 0.01 + 0.01
     k_in = torch.randn(512, heads, dim, dtype=torch.bfloat16, device="npu")
     v_in = torch.randn_like(k_in)

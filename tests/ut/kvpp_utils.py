@@ -18,8 +18,9 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
-from vllm_ascend.core.kv_cache_placement import (
+from tests.ut.cache_fixtures import fixture_policy
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec, KVCacheViewMixin
+from vllm_ascend.worker.kv_cache_placement import (
     apply_kvpp_kv_cache_plan,
     create_kvpp_cache_allocation_plan,
     register_kvpp_draft_layers,
@@ -116,14 +117,32 @@ def make_layer_cache_configs(specs, draft_names=(), manager_config=None):
             name: KVCacheLayerConfig(manager_config, spec, is_draft=name in draft_names) for name, spec in specs.items()
         }
 
-    from vllm_ascend.core.kv_cache_compat import legacy_manager_config
-
     return {
         name: KVCacheLayerConfig(
-            legacy_manager_config(spec), spec, is_draft=name in draft_names or getattr(spec, "is_draft", False)
+            fixture_policy(spec), spec, is_draft=name in draft_names or getattr(spec, "is_draft", False)
         )
         for name, spec in specs.items()
     }
+
+
+def project_cache_groups(groups, local_names):
+    """Apply the same pipeline projection as Core on both supported vLLM versions."""
+    from vllm_ascend.utils import vllm_version_is
+
+    if vllm_version_is("0.35.0"):
+        from vllm.v1.core.kv_cache_planning import _project_kv_cache_groups_to_worker
+
+        return _project_kv_cache_groups_to_worker(groups, dict.fromkeys(local_names))
+    names = set(local_names)
+    return [group.for_layers(names) for group in groups]
+
+
+def cache_block_bytes(runtime, groups):
+    from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block_from_builder
+
+    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
+
+    return _pool_bytes_per_block_from_builder(AscendKVCacheConfigBuilder(), runtime, groups)
 
 
 def make_cache_config(specs, num_blocks=3, manager_config=None):
@@ -181,8 +200,15 @@ def attach_kvpp_backends(layers, specs, *, drafts=()):
             layers[name] = layer
         if not hasattr(layer, "get_attn_backend"):
 
-            def _get_shapes(_spec, num_blocks, layout=None, kernel_block_size=None, s=spec):
-                return ((num_blocks, s.page_size_bytes),), (torch.int8,)
+            def _bind_view(layer, page, s, config=None, *, size=None, sp=spec):
+                del size
+                num_blocks = (
+                    config.num_blocks if config is not None and hasattr(config, "num_blocks") else page.shape[0]
+                )
+                layer.bind_kv_cache((page.view(torch.int8).reshape(num_blocks, sp.page_size_bytes),))
+
+            def make_backend(**attrs):
+                return type("KVPPBackend", (KVCacheViewMixin,), attrs)
 
             common_backend_attrs = dict(
                 get_supported_kernel_block_sizes=lambda _spec=None: [2],
@@ -190,27 +216,42 @@ def attach_kvpp_backends(layers, specs, *, drafts=()):
                 uses_contiguous_cache_components=True,
             )
             if name in drafts:
-                backend = SimpleNamespace(
+
+                def _draft_bind(layer, page, s, config=None, *, size=None, sp=spec):
+                    del size
+                    num_blocks = (
+                        config.num_blocks if config is not None and hasattr(config, "num_blocks") else page.shape[0]
+                    )
+                    half = sp.page_size_bytes // 2
+                    flat = page.view(torch.int8).reshape(num_blocks, sp.page_size_bytes)
+                    layer.bind_kv_cache((flat[:, :half], flat[:, half:]))
+
+                backend = make_backend(
                     full_cls_name=lambda n=name: f"mock.KVPPDraftBackend.{n}",
-                    get_runtime_shapes_and_dtypes=lambda _s, num_blocks, layout=None, kernel_block_size=None, sp=spec: (
-                        ((num_blocks, sp.page_size_bytes // 2), (num_blocks, sp.page_size_bytes // 2)),
-                        (torch.int8, torch.int8),
-                    ),
+                    bind_kv_cache=staticmethod(_draft_bind),
                     **common_backend_attrs,
                 )
             elif name.endswith("indexer.k_cache"):
-                backend = SimpleNamespace(
+
+                def _indexer_bind(layer, page, s, config=None, *, size=None, sp=spec):
+                    del size
+                    num_blocks = (
+                        config.num_blocks if config is not None and hasattr(config, "num_blocks") else page.shape[0]
+                    )
+                    key_bytes = sp.head_size * sp.block_size
+                    scale_bytes = sp.scale_dim * sp.block_size * 2
+                    flat = page.view(torch.int8).reshape(num_blocks, sp.page_size_bytes)
+                    layer.bind_kv_cache((flat[:, :key_bytes], flat[:, key_bytes : key_bytes + scale_bytes]))
+
+                backend = make_backend(
                     full_cls_name=lambda n=name: f"mock.KVPPIndexerBackend.{n}",
-                    get_runtime_shapes_and_dtypes=lambda _s, num_blocks, layout=None, kernel_block_size=None, sp=spec: (
-                        ((num_blocks, sp.head_size * sp.block_size), (num_blocks, sp.scale_dim * sp.block_size * 2)),
-                        (torch.int8, torch.int8),
-                    ),
+                    bind_kv_cache=staticmethod(_indexer_bind),
                     **common_backend_attrs,
                 )
             else:
-                backend = SimpleNamespace(
+                backend = make_backend(
                     full_cls_name=lambda n=name: f"mock.KVPPMainBackend.{n}",
-                    get_runtime_shapes_and_dtypes=_get_shapes,
+                    bind_kv_cache=staticmethod(_bind_view),
                     **common_backend_attrs,
                 )
             layer.get_attn_backend = lambda b=backend: b
@@ -218,17 +259,17 @@ def attach_kvpp_backends(layers, specs, *, drafts=()):
 
 def allocate_kvpp_test_cache(config, specs, rank, *, num_blocks=3, drafts=()):
     """Bind the physical plan to CPU tensors using the worker's native allocator."""
-    from vllm_ascend.worker.v2 import attn_utils
+    from tests import kv_cache_utils as cache_storage
 
     context = config.compilation_config.static_forward_context
     attach_kvpp_backends(context, specs, drafts=drafts)
     plan = create_kvpp_cache_allocation_plan(config, make_layer_cache_configs(specs, drafts), rank)
     cache = apply_kvpp_kv_cache_plan(make_cache_config(specs, num_blocks), plan)
     with (
-        patch.object(attn_utils, "get_current_vllm_config", return_value=config),
-        patch.object(attn_utils, "get_layers_from_vllm_config", return_value=context),
+        patch.object(cache_storage, "get_current_vllm_config", return_value=config),
+        patch.object(cache_storage, "get_layers_from_vllm_config", return_value=context),
     ):
-        tensors = attn_utils.allocate_kv_cache_main(cache, torch.device("cpu"), KVCacheLayout.LBNHC, [2])
+        tensors = cache_storage.allocate_cache(cache, torch.device("cpu"), KVCacheLayout.LBNHC, [2])
     return plan, cache, tensors
 
 

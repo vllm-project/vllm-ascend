@@ -14,7 +14,7 @@ from tests.ut.attention.test_dsa_v41_cp import LAYER, PREFIXES, _batch, _build_p
 from tests.ut.attention.test_dsa_v41_cp import builders as pcp_builders
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.attention.context_parallel import dsa_cp, dsa_v41_cp
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 
 builders = pcp_builders
 

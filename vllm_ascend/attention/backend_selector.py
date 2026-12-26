@@ -310,6 +310,27 @@ def _validate_fa3_backend(key, _attn_selector_config):
     return True
 
 
+def _select_gqa_quant_backend(dtype: str | None) -> str | None:
+    if dtype == "mxfp8":
+        return "vllm_ascend.attention.attention_c8_mxfp.AscendC8MXFPAttentionBackend"
+    if dtype != "int8":
+        return None
+
+    from vllm.config import get_current_vllm_config
+
+    from vllm_ascend.utils import is_qfa_int8_kv_quant
+
+    config = get_current_vllm_config()
+    quant = config.quant_config
+    # vLLM caches both the run dtype and the resolved layer dtype. Static C8
+    # uses (auto, int8), QFA uses (int8, int8), skipped layers use (*, auto).
+    if config.cache_config.cache_dtype == "auto" and getattr(quant, "enable_c8_quant", False):
+        return "vllm_ascend.attention.attention_v1.AscendC8AttentionBackend"
+    if is_qfa_int8_kv_quant(config):
+        return "vllm_ascend.attention.attention_int8_gqa.AscendQFAInt8AttentionBackend"
+    raise ValueError("INT8 GQA requires a C8 or QK_INT8_DYNAMIC_V_INT8 checkpoint.")
+
+
 def _select_attn_backend_cls(attn_selector_config) -> str:
     use_compress = getattr(attn_selector_config, "use_compress", False)
     use_mla = attn_selector_config.use_mla
@@ -345,6 +366,11 @@ def _select_attn_backend_cls(attn_selector_config) -> str:
 
     if get_current_hardware_profile().attention_backend_family is AttentionBackendFamily.COMPATIBILITY:
         return compatibility_backend_map.get(key, compatibility_backend_map[(False, False)])
+
+    if backend_key == (False, False, False):
+        quant_backend = _select_gqa_quant_backend(getattr(attn_selector_config, "kv_cache_dtype", None))
+        if quant_backend is not None:
+            return quant_backend
 
     if attn_selector_config.use_pcp:
         pcp_backend_map = {

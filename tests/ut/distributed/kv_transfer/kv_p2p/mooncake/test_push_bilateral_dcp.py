@@ -18,7 +18,7 @@ from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.helpers import (
     make_mamba_spec,
     vllm_dcp_ranks_by_worker,
 )
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker, push_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeConnectorMetadata
 

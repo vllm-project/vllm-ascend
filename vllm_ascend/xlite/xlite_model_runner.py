@@ -33,7 +33,7 @@ from vllm.v1.worker.utils import extract_layer_index
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.utils import is_hidden_state_cache_spec
-from vllm_ascend.worker.v2.attn_utils import _get_layer_kv_cache_specs
+from vllm_ascend.worker.kv_cache_placement import get_layer_kv_cache_specs
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.xlite.xlite import XliteWrapper
 
@@ -156,14 +156,13 @@ class XliteModelRunner(XliteModelRunnerMixin, NPUModelRunner):  # type: ignore[m
 
     def _xlite_kv_caches(self, kv_cache_config: KVCacheConfig) -> dict[int, dict[str, Any]]:
         """Runner caches grouped by owning layer, dropping drafts, kv-sharing aliases and hidden-state-only layers."""
+        layers = get_layers_from_vllm_config(self.vllm_config, AttentionLayerBase)
         drop = {
             name
-            for name, layer in get_layers_from_vllm_config(self.vllm_config, AttentionLayerBase).items()
+            for name, layer in layers.items()
             if layer.is_draft_layer or layer.kv_sharing_target_layer_name is not None
         } | {
-            name
-            for name, spec in _get_layer_kv_cache_specs(kv_cache_config).items()
-            if is_hidden_state_cache_spec(spec)
+            name for name, spec in get_layer_kv_cache_specs(kv_cache_config).items() if is_hidden_state_cache_spec(spec)
         }
         by_layer: defaultdict[int, dict[str, Any]] = defaultdict(dict)
         # One slot mapping/block table serves both cache families; a split allocation desyncs the decode path.
@@ -177,5 +176,6 @@ class XliteModelRunner(XliteModelRunnerMixin, NPUModelRunner):  # type: ignore[m
                 layer = extract_layer_index(name)
             except (AssertionError, ValueError) as exc:
                 raise ValueError(f"xlite: cannot resolve the owning layer from KV cache name {name!r}.") from exc
-            by_layer[layer][name] = cache
+            bound = getattr(layers.get(name), "kv_cache", None)
+            by_layer[layer][name] = bound if bound is not None else cache
         return by_layer

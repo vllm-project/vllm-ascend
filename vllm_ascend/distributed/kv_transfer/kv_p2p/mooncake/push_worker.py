@@ -34,7 +34,7 @@ from zmq.constants import SocketOption, SocketType
 from zmq.error import Again, ZMQError
 from zmq.sugar.context import Context
 
-from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
+from vllm_ascend.attention.kv_cache_interface import AscendSlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
@@ -627,7 +627,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             )
             return (0, 0, 1) if matched else None
         manager = self._get_layer_group(local_index).manager_cls
-        if isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)) or issubclass(manager, CircularBufferManager):
+        if isinstance(spec, (MLAAttentionSpec, AscendSlidingWindowMLASpec)) or issubclass(
+            manager, CircularBufferManager
+        ):
             # Registration exposes each KVPP target layer only on its persistent owner.
             # That owner supplies the full page to every destination holding the layer.
             if layer_name in self.kvpp_layer_owners:
@@ -898,7 +900,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         num_ranges = 0
         local_offset, remote_offset, heads = batch.partition
         manager = self._get_layer_group(local_index).manager_cls
-        whole = isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)) or issubclass(manager, CircularBufferManager)
+        whole = isinstance(spec, (MLAAttentionSpec, AscendSlidingWindowMLASpec)) or issubclass(
+            manager, CircularBufferManager
+        )
         local = self.transfer_metadata
         local_nhd = batch.layer_name in getattr(self, "nhd_layers", ())
         remote_nhd = batch.layer_name in getattr(pp, "nhd_layers", ())

@@ -1,8 +1,7 @@
 import pytest
 import torch
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
-
-from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
+from vllm.v1.worker.utils import copy_kv_cache_blocks_inplace
 
 
 def test_copy_paired_hybrid_slot_does_not_replay_overlapping_state_views():
@@ -33,7 +32,7 @@ def test_copy_kv_cache_blocks_with_segmented_storage():
     ssm_before = ssm_state.clone()
 
     copy_kv_cache_blocks_inplace(
-        [[conv_state, ssm_state]],
+        [conv_state, ssm_state],
         num_blocks,
         [KVCacheBlockCopy(src_block_id=1, dst_block_id=3)],
     )
@@ -57,19 +56,6 @@ def test_copy_kv_cache_blocks_deduplicates_shared_views():
     torch.testing.assert_close(cache[2], before[0])
 
 
-def test_copy_kv_cache_blocks_skips_none_entries():
-    cache = torch.arange(12, dtype=torch.float32).view(4, 3)
-    before = cache.clone()
-
-    copy_kv_cache_blocks_inplace(
-        [None, [None, cache]],
-        4,
-        [KVCacheBlockCopy(src_block_id=0, dst_block_id=2)],
-    )
-
-    torch.testing.assert_close(cache[2], before[0])
-
-
 @pytest.mark.parametrize("pairs", [[(1, 2)], [(1, 2), (1, 3)]])
 @pytest.mark.parametrize("stride", [6, 12], ids=["contiguous", "strided"])
 def test_copy_disjoint_pages_without_staging(monkeypatch, pairs, stride):
@@ -79,7 +65,7 @@ def test_copy_disjoint_pages_without_staging(monkeypatch, pairs, stride):
     cache = rows.view(-1, stride)[:, :payload]
     expected = rows.clone()
     for source, destination in pairs:
-        expected[destination, :, :payload] = rows[source, :, :payload]
+        expected[destination] = rows[source]
 
     def fail_staging(*args, **kwargs):
         pytest.fail("Disjoint pages do not need a source snapshot")
@@ -166,8 +152,8 @@ def test_copy_kv_cache_blocks_avoids_full_cache_staging(monkeypatch):
     cache = raw_storage.view(4, 8)[:, 2:5]
     before = raw_storage.clone()
     expected = before.clone().view(4, 8)
-    expected[1, 2:5] = before.view(4, 8)[2, 2:5]
-    expected[2, 2:5] = before.view(4, 8)[1, 2:5]
+    expected[1] = before.view(4, 8)[2]
+    expected[2] = before.view(4, 8)[1]
 
     def fail_full_cache_staging(*args, **kwargs):
         raise RuntimeError("Simulated NPU full-cache staging exceeds available memory")
@@ -264,6 +250,6 @@ def test_copy_kv_cache_blocks_copies_combined_kv_with_leading_pair_axis(num_bloc
                 payload_size = 2 * elements_per_kernel_block
                 expected[dst_start : dst_start + payload_size] = before[src_start : src_start + payload_size]
 
-        copy_kv_cache_blocks_inplace([cache], num_blocks, copies)
+        copy_kv_cache_blocks_inplace(cache.unbind(0), num_blocks, copies)
 
         torch.testing.assert_close(raw_storage, expected, rtol=0, atol=0)

@@ -50,14 +50,13 @@ def test_bind_kv_cache_preserves_materialized_attention_tuple() -> None:
     assert layer.kv_cache is allocated
 
 
-def test_layer_binding_takes_precedence_over_adapter() -> None:
-    layer = SimpleNamespace(binds_materialized_kv_cache=True, bind_kv_cache=Mock(), kv_cache_adapter=Mock())
+def test_layer_binding_accepts_materialized_tuple() -> None:
+    layer = SimpleNamespace(binds_materialized_kv_cache=True, bind_kv_cache=Mock())
     cache = (torch.empty(0), torch.empty(0))
 
     patch_bind_kv_cache.bind_kv_cache_to_layers({"attn": cache}, {"attn": layer})
 
     layer.bind_kv_cache.assert_called_once_with(cache)
-    layer.kv_cache_adapter.assert_not_called()
 
 
 @pytest.mark.parametrize("container_type", [list, tuple])
@@ -80,6 +79,13 @@ def test_bind_kv_cache_accepts_materialized_mamba_states(
     assert layer.kv_cache[1].is_contiguous()
     assert layer.kv_cache[0].data_ptr() == conv_state.data_ptr()
     assert layer.kv_cache[1].data_ptr() == temporal_state.data_ptr()
+
+
+def test_bind_page_tensor_uses_upstream_layer_hook() -> None:
+    layer = SimpleNamespace(bind_kv_cache=Mock())
+    page = torch.zeros(2, 1, 1, 32, dtype=torch.int8)
+    patch_bind_kv_cache.bind_kv_cache_to_layers({"layer": page}, {"layer": layer})
+    layer.bind_kv_cache.assert_called_once_with(page)
 
 
 def test_bind_kv_cache_to_layers_dispatches_unpacking_layers(monkeypatch) -> None:

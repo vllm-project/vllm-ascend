@@ -15,9 +15,9 @@
 # This file is a part of the vllm-ascend project.
 #
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 import torch
 import torch_npu
@@ -47,9 +47,14 @@ from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
 )
+from vllm_ascend.attention.kv_cache_interface import (
+    AscendGQASpec,
+    AscendPackedAttentionSpec,
+    KVCacheViewMixin,
+    is_dense_kv_spec,
+)
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
-    KVCacheRuntimeShapes,
     _select_seq_lens,
     is_pcp_enabled,
     needs_layer_aware_fia_graph_replay,
@@ -81,56 +86,29 @@ def _uses_hnd_kv_cache(vllm_config: VllmConfig | None) -> bool:
 
 
 @register_backend(AttentionBackendEnum.CUSTOM, "ASCEND")
-class AscendAttentionBackend(AttentionBackend):
+class AscendAttentionBackend(KVCacheViewMixin, AttentionBackend):
     accept_output_buffer: bool = True
 
-    # Keep AttentionBackend.supported_kv_cache_layouts() as None so GQA (and its
-    # fa_v1.AscendFlashAttentionBackend subclass) stays compatible with
-    # heterogeneous DCP/DSpark drafts, Kimi K3.1 BLHNC caches, and Qwen4 QSA /
-    # HiSparse block-outermost layouts.
+    @staticmethod
+    def customize_spec(spec: AttentionSpec) -> AttentionSpec:
+        if type(spec) is AttentionSpec and is_dense_kv_spec(spec) and spec.dtype != torch.int8:
+            return AscendGQASpec(**{f.name: getattr(spec, f.name) for f in fields(spec) if f.init})
+        return spec
+
     @classmethod
-    def get_runtime_shapes_and_dtypes(
-        cls,
-        spec: AttentionSpec,
-        num_blocks: int,
-        layout: KVCacheLayout = KVCacheLayout.LBNHC,
-        kernel_block_size: int | None = None,
-    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-        """Describe dense K/V views or the QFA INT8 PA_NZ packet."""
-        if cls is not AscendAttentionBackend:
-            raise NotImplementedError(f"{cls.__name__} does not implement unified runtime shapes.")
-        block_size = spec.block_size if kernel_block_size is None else kernel_block_size
-        if block_size <= 0 or spec.block_size % block_size:
-            raise ValueError("Attention kernel block size must divide the manager block size.")
-        runtime_blocks = num_blocks * (spec.block_size // block_size)
-
-        if (
-            spec.dtype == torch.int8
-            and spec.kv_quant_mode == KVQuantMode.CUSTOM
-            and spec.state_content_bytes == 2 * spec.head_size + 4  # INT8 K/V plus FP32 K descale
-        ):
-            from vllm_ascend.attention.attention_int8_gqa import qfa_int8_packet_shapes
-
-            if spec.head_size_v != spec.head_size:
-                raise ValueError("QFA INT8 requires equal K and V head sizes.")
-            # PA_NZ fixes the axes of K, K_descale and V for both pool layouts.
-            shapes = qfa_int8_packet_shapes(runtime_blocks, spec.num_kv_heads, spec.head_size, block_size)
-            return shapes, (torch.int8, torch.float32, torch.int8)
-
-        if (
-            spec.tokens_per_state != 1
-            or spec.num_head_slots is not None
-            or spec.state_content_bytes is not None
-            or spec.kv_quant_mode not in (KVQuantMode.NONE, KVQuantMode.FP8_PER_TENSOR, KVQuantMode.CUSTOM)
-        ):
-            raise ValueError("Dense attention runtime views require one unpacked K/V row per token.")
-        if layout is KVCacheLayout.LBHNC:
-            prefix = (runtime_blocks, spec.num_kv_heads, block_size)
-        elif layout is KVCacheLayout.LBNHC:
-            prefix = (runtime_blocks, block_size, spec.num_kv_heads)
-        else:
-            raise ValueError(f"{cls.get_name()} does not support KV cache layout {layout.name}.")
-        return ((*prefix, spec.head_size), (*prefix, spec.head_size_v)), (spec.dtype, spec.dtype)
+    def get_dense_kv_cache_layout(cls, spec: AttentionSpec, layout: KVCacheLayout) -> Literal["planes", "page"] | None:
+        """Describe how the kernel reads K/V within the span assigned by Core."""
+        if cls not in (AscendAttentionBackend, AscendC8AttentionBackend):
+            if not isinstance(spec, (AscendGQASpec, AscendPackedAttentionSpec)):
+                raise NotImplementedError(f"{cls.__name__} does not declare a dense KV cache layout.")
+            return None
+        if not is_dense_kv_spec(spec):
+            return None
+        if not getattr(spec, "contiguous_cache_components", False):
+            return "page"
+        if layout not in (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC):
+            return None
+        return "planes" if spec.page_size_bytes == spec.real_page_size_bytes else None
 
     @staticmethod
     def get_name() -> str:
@@ -144,13 +122,6 @@ class AscendAttentionBackend(AttentionBackend):
 
     @staticmethod
     def get_impl_cls() -> type["AscendAttentionBackendImpl"]:
-        # get_impl_cls can run without a config context (unit tests call it
-        # bare); no config means the QFA INT8 scheme is not enabled, so fall back to
-        # the default impl.
-        if is_qfa_int8_kv_quant(get_current_vllm_config_or_none()):
-            from vllm_ascend.attention.attention_int8_gqa import AscendQFA3Int8Impl
-
-            return AscendQFA3Int8Impl
         return AscendAttentionBackendImpl
 
     @staticmethod
@@ -178,8 +149,8 @@ class AscendAttentionBackend(AttentionBackend):
 
     @staticmethod
     def swap_blocks(
-        src_kv_cache: list[torch.Tensor],
-        dst_kv_cache: list[torch.Tensor],
+        src_kv_cache: list[torch.Tensor] | torch.Tensor,
+        dst_kv_cache: list[torch.Tensor] | torch.Tensor,
         src_to_dst: torch.Tensor,
     ) -> None:
         src_indices = src_to_dst[:, 0]
@@ -187,6 +158,10 @@ class AscendAttentionBackend(AttentionBackend):
 
         # C8-MXFP layers carry (k, k_scale, v, v_scale) tuples; generalize to
         # any cache tuple length so scale caches are swapped alongside K/V.
+        if isinstance(src_kv_cache, torch.Tensor) and src_kv_cache.ndim == 4:
+            assert isinstance(dst_kv_cache, torch.Tensor)
+            dst_kv_cache[dst_indices] = src_kv_cache[src_indices].to(dst_kv_cache.device)
+            return
         for src_cache, dst_cache in zip(src_kv_cache, dst_kv_cache):
             dst_cache[dst_indices] = src_cache[src_indices].to(dst_cache.device)
 
@@ -199,7 +174,7 @@ class AscendAttentionBackend(AttentionBackend):
         dst_indices = src_to_dists[:, 1]
 
         for kv_cache in kv_caches:
-            for cache in kv_cache:
+            for cache in (kv_cache,) if isinstance(kv_cache, torch.Tensor) and kv_cache.ndim == 4 else kv_cache:
                 cache[dst_indices] = cache[src_indices]
 
     @staticmethod
@@ -925,6 +900,14 @@ class AscendAttentionBackendImpl(AttentionImpl):
         )
         return output
 
+    def _set_kv_cache(self, kv_cache):
+        if isinstance(kv_cache, torch.Tensor) and kv_cache.ndim == 4:
+            raise ValueError("Expected bound K/V views, got an unsplit cache page.")
+        if kv_cache is None or (isinstance(kv_cache, torch.Tensor) and kv_cache.ndim == 0) or len(kv_cache) < 2:
+            return False
+        self.key_cache, self.value_cache = kv_cache[0], kv_cache[1]
+        return True
+
     def _get_kv_cache_block_size(self, cache: torch.Tensor) -> int:
         """Read tokens per page from an NZ, head-major or token-major cache view."""
         if cache.ndim == 5:
@@ -932,7 +915,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
             return cache.shape[3]
         return cache.shape[2 if self.use_bnsd_kv_cache else 1]
 
-    def _get_kv_cache_view(self, key: torch.Tensor, value: torch.Tensor):
+    def _reshape_fia_kv_cache(self, key: torch.Tensor, value: torch.Tensor):
         block_size = self._get_kv_cache_block_size(key)
         if not self.use_bnsd_kv_cache:
             num_block = key.shape[0]
@@ -946,17 +929,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         # only read the producer layer's cache, so it always needs it.
         needs_cache = attn_metadata.attn_state != AscendAttentionState.PrefillNoCache or key is None
         if needs_cache:
-            # Initialize cache from kv_cache if not already set (for DecodeOnly mode)
-            if self.key_cache is None and kv_cache is not None:
-                if (
-                    isinstance(kv_cache, torch.Tensor)
-                    and kv_cache.dim() > 0
-                    and kv_cache.shape[0] == 2
-                    or isinstance(kv_cache, (list, tuple))
-                    and len(kv_cache) >= 2
-                ):
-                    self.key_cache, self.value_cache = kv_cache[0], kv_cache[1]
-
+            self._set_kv_cache(kv_cache)
             if self.key_cache is None or self.value_cache is None:
                 raise RuntimeError(
                     "key_cache or value_cache is None in _get_fia_params for "
@@ -972,15 +945,15 @@ class AscendAttentionBackendImpl(AttentionImpl):
         elif attn_metadata.attn_state == AscendAttentionState.PrefillCacheHit:
             batch_size = attn_metadata.seq_lens.shape[0]
             block_table = attn_metadata.block_tables[:batch_size, :]
-            key, value, block_size = self._get_kv_cache_view(self.key_cache, self.value_cache)
+            key, value, block_size = self._reshape_fia_kv_cache(self.key_cache, self.value_cache)
             actual_seq_lengths_kv = attn_metadata.seq_lens_list
         elif attn_metadata.attn_state == AscendAttentionState.DecodeOnly:
-            key, value, block_size = self._get_kv_cache_view(self.key_cache, self.value_cache)
+            key, value, block_size = self._reshape_fia_kv_cache(self.key_cache, self.value_cache)
             block_table = attn_metadata.block_tables
             actual_seq_lengths_kv = attn_metadata.seq_lens_list
         # chunked prefill.
         else:
-            key, value, block_size = self._get_kv_cache_view(self.key_cache, self.value_cache)
+            key, value, block_size = self._reshape_fia_kv_cache(self.key_cache, self.value_cache)
             block_table = attn_metadata.block_tables
             actual_seq_lengths_kv = attn_metadata.seq_lens_list
         return key, value, block_size, block_table, actual_seq_lengths_kv
@@ -1034,8 +1007,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 sparse_mode = 3
             attn_output, _ = torch_npu.npu_fused_infer_attention_score_v2(
                 query,
-                key.contiguous(),
-                value.contiguous(),
+                key,
+                value,
                 num_query_heads=self.num_heads,
                 num_key_value_heads=self.num_kv_heads,
                 input_layout="TND",
@@ -1305,9 +1278,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         if self.attn_type in (AttentionType.ENCODER_ONLY):
             return
 
-        if self.key_cache is None:
-            self.key_cache, self.value_cache = kv_cache[0], kv_cache[1]
-
+        self._set_kv_cache(kv_cache)
         DeviceOperator.reshape_and_cache(
             key=key,
             value=value,
@@ -1326,9 +1297,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         attn_metadata: AscendMetadata,
         output: torch.Tensor,
     ):
-        if len(kv_cache) > 1:
-            if self.key_cache is None:
-                self.key_cache, self.value_cache = kv_cache[0], kv_cache[1]
+        if self._set_kv_cache(kv_cache):
             if self.kv_sharing_target_layer_name is not None:
                 # KV-sharing target layers consume another layer's cache.
                 # Writing their dummy/current K/V would overwrite shared slots.
@@ -1365,7 +1334,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         attn_metadata: AscendMetadata,
         output: torch.Tensor,
     ):
-        if len(kv_cache) <= 1:
+        if not self._set_kv_cache(kv_cache):
             return query, key, value, output
 
         expanded_slot_mapping = attn_metadata.slot_mapping
@@ -1428,6 +1397,10 @@ class AscendAttentionBackendImpl(AttentionImpl):
             if (
                 attn_metadata.attn_state == AscendAttentionState.DecodeOnly
                 and self.sliding_window is None
+                and self.key_cache is not None
+                and self.key_cache.is_contiguous()
+                and self.value_cache is not None
+                and self.value_cache.is_contiguous()
                 and using_paged_attention(num_tokens, self.vllm_config, self.head_size)
             ):
                 output = self.forward_paged_attention(query, attn_metadata, output)
@@ -1453,8 +1426,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
             query: shape = [num_tokens, num_heads, head_size]
             key: shape = [num_tokens, num_kv_heads, head_size]
             value: shape = [num_tokens, num_kv_heads, head_size]
-            kv_cache: shape =
-                [2, num_blocks, block_size, num_kv_heads, head_size]
+            kv_cache: Core pages [blocks, heads, tokens, K+V] or separate K/V views.
             attn_metadata: Metadata for attention.
         Returns:
             shape = [num_tokens, num_heads * head_size]
@@ -1470,18 +1442,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         if attn_metadata is None:
             return output.fill_(0)
 
-        # Initialize key_cache and value_cache from kv_cache if not already set.
-        # This is needed for DecodeOnly mode where key/value are None but we still
-        # need access to the cache for attention computation.
-        if self.key_cache is None and kv_cache is not None:
-            if (
-                isinstance(kv_cache, torch.Tensor)
-                and kv_cache.dim() > 0
-                and kv_cache.shape[0] == 2
-                or isinstance(kv_cache, (list, tuple))
-                and len(kv_cache) >= 2
-            ):
-                self.key_cache, self.value_cache = kv_cache[0], kv_cache[1]
+        self._set_kv_cache(kv_cache)
 
         output_padded = None
         if key is not None and value is not None:
@@ -1513,14 +1474,41 @@ class AscendAttentionBackendImpl(AttentionImpl):
         return output
 
 
+class AscendC8AttentionBackend(AscendAttentionBackend):
+    """Static per-channel C8 uses the dense GQA cache layout."""
+
+    @staticmethod
+    def customize_spec(spec: AttentionSpec) -> AttentionSpec:
+        # Static scales are layer weights. Both BF16/FP16 producer pages and
+        # INT8 decode pages contain plain K/V without per-token metadata.
+        spec = replace(spec, kv_quant_mode=KVQuantMode.NONE)
+        if not is_dense_kv_spec(spec):
+            return spec
+        # Static C8 uses contiguous planes for the producer's gather and the
+        # decoder's NZ scatter. A per-page K/V split doubles the block stride.
+        if isinstance(spec, AscendGQASpec):
+            return replace(spec, contiguous_cache_components=True)
+        return AscendGQASpec(
+            **{f.name: getattr(spec, f.name) for f in fields(spec) if f.init},
+            contiguous_cache_components=True,
+        )
+
+    @staticmethod
+    def get_impl_cls() -> type["AscendC8AttentionBackendImpl"]:
+        return AscendC8AttentionBackendImpl
+
+
 class AscendC8AttentionBackendImpl(AscendAttentionBackendImpl):
     """Attention backend implementation for INT8 KV cache (C8/QuaRot) models.
 
     This subclass handles static per-channel INT8 KV cache quantization.
-    It is activated via class surgery in AscendC8KVCacheAttentionMethod.create_weights
-    (vllm_ascend/quantization/methods/kv_c8.py)
-    so that C8 attention layers automatically use this forward path.
     """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.is_kv_producer:
+            self.kv_cache_dtype = self.vllm_config.model_config.dtype
+            self.enable_c8_quant = False
 
     def forward(
         self,
@@ -1547,8 +1535,8 @@ class AscendC8AttentionBackendImpl(AscendAttentionBackendImpl):
         self._prepare_c8_scales(layer, query.device)
         # A KV-sharing consumer layer skips _reshape_and_cache, so initialize the
         # producer's cache here before reading it.
-        if key is None and self.key_cache is None and kv_cache is not None and len(kv_cache) > 1:
-            self.key_cache, self.value_cache = kv_cache[0], kv_cache[1]
+        if key is None:
+            self._set_kv_cache(kv_cache)
         float_key, float_value = None, None
         if self.vllm_config.kv_transfer_config is None:
             if key is not None and value is not None:
@@ -1927,9 +1915,7 @@ class AscendC8AttentionBackendImpl(AscendAttentionBackendImpl):
         attn_metadata: AscendMetadata,
         output: torch.Tensor,
     ):
-        if len(kv_cache) > 1:
-            if self.key_cache is None:
-                self.key_cache, self.value_cache = kv_cache[0], kv_cache[1]
+        if self._set_kv_cache(kv_cache):
             if self.kv_sharing_target_layer_name is not None:
                 # C8/NZ cache writes follow the same KV-sharing rule.
                 if self.is_kv_producer:

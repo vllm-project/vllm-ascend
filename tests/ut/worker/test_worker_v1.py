@@ -2,6 +2,7 @@ import importlib
 import tempfile
 import unittest
 from contextlib import ExitStack
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, call, patch
 
@@ -9,6 +10,8 @@ import torch
 from vllm.config import CacheConfig, ModelConfig, ParallelConfig, ProfilerConfig, VllmConfig
 from vllm.config.attention import AttentionConfig
 from vllm.sequence import IntermediateTensors
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 from tests.ut.base import TestBase
 from tests.ut.kvpp_utils import (
@@ -18,16 +21,12 @@ from tests.ut.kvpp_utils import (
     make_kvpp_specs,
     make_layer_cache_configs,
 )
-from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
-    SlidingWindowSpec,
-)
-from vllm_ascend.core.kv_cache_placement import create_kvpp_cache_allocation_plan
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_hardware_profile
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
 from vllm_ascend.utils import get_potential_max_tokens, vllm_version_is
 from vllm_ascend.worker import worker as worker_module
+from vllm_ascend.worker.kv_cache_placement import create_kvpp_cache_allocation_plan
 
 init_cached_hf_modules_path = "vllm.utils.import_utils.init_cached_hf_modules"
 kw_module = importlib.import_module("vllm_ascend.model_executor.warmup.kernel_warmup")
@@ -1972,14 +1971,16 @@ class TestNPUWorkerWeightUpdate(TestBase):
 
 
 class TestKVPPWorkerBudget(TestBase):
-    def get_specs(self, config, specs, drafts, pcp_rank, tp_rank):
+    def get_specs(self, config, specs, drafts, pcp_rank, tp_rank, *, layer_configs=None):
         # NPUWorker construction registers device operators. Start at its CPU
         # cache declaration boundary with the declarations a loaded runner returns.
         worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
         worker.vllm_config = config
         worker.model_runner = SimpleNamespace(
             get_kv_cache_spec=lambda: specs,
-            get_kv_cache_layer_configs=lambda: make_layer_cache_configs(specs, drafts),
+            get_kv_cache_layer_configs=lambda: (
+                layer_configs if layer_configs is not None else make_layer_cache_configs(specs, drafts)
+            ),
             speculator=SimpleNamespace(draft_attn_layer_names=set(drafts)),
         )
         worker._kvpp_cache_allocation_plan = None
@@ -2024,17 +2025,22 @@ class TestKVPPWorkerBudget(TestBase):
                         full = create_kvpp_cache_allocation_plan(config, make_layer_cache_configs(specs, drafts), rank)
                         config.additional_config["enable_kvpp"] = enabled
                         for name in drafts:
-                            specs[name] = SlidingWindowSpec(
+                            specs[name] = AttentionSpec(
                                 block_size=block_size,
                                 num_kv_heads=2,
                                 head_size=8,
                                 dtype=torch.float16,
-                                sliding_window=4,
                             )
-                        worker, returned = self.get_specs(config, specs, drafts, 0, rank)
+                        layers = make_layer_cache_configs(specs, drafts)
                         for name in drafts:
-                            self.assertIsInstance(specs[name], SlidingWindowSpec)
-                            self.assertEqual((specs[name].block_size, specs[name].sliding_window), (block_size, 4))
+                            layers[name] = replace(
+                                SlidingWindowManager.layer_config(specs[name], sliding_window=4), is_draft=True
+                            )
+                        worker, returned = self.get_specs(config, specs, drafts, 0, rank, layer_configs=layers)
+                        for name in drafts:
+                            self.assertEqual(layers[name].manager_config, SlidingWindowManager.config(sliding_window=4))
+                            self.assertEqual(layers[name].spec.block_size, block_size)
+                            self.assertTrue(layers[name].is_draft)
                         plan = worker._kvpp_cache_allocation_plan
                         if not enabled:
                             self.assertIsNone(plan)
@@ -2051,7 +2057,7 @@ class TestKVPPWorkerBudget(TestBase):
                         self.assertEqual(plan.get_num_blocks(8192), full.get_num_blocks(8192))
                         for name, spec in returned.items():
                             if name in drafts:
-                                self.assertIsInstance(spec, FullAttentionSpec)
+                                self.assertIsInstance(spec, AttentionSpec)
                                 self.assertEqual(spec.block_size, 2)
                                 self.assertNotIn(name, plan.layer_owner_ranks)
                             else:

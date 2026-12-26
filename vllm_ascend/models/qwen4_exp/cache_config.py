@@ -12,24 +12,21 @@ from vllm.config import VllmConfig
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.torch_utils import get_dtype_size
+from vllm.v1.core.kv_cache_planning import can_share_block_table
+from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     HiddenStateCacheSpec,
     KVCacheConfig,
+    KVCacheGroup,
+    KVCacheLayerConfig,
     KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
 )
 
-from vllm_ascend.core.kv_cache_compat import (
-    CircularBufferSpec,
-    FullAttentionSpec,
-    KVCacheGroupSpec,
-    UniformTypeKVCacheSpecs,
-    get_group_layer_layouts,
-)
-from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio
+from vllm_ascend.attention.kv_cache_interface import CircularBufferSpec, get_kv_cache_compression_ratio
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE
 
 QWEN4_EXP_MODEL_TYPES: Final = ("qwen4_exp", "qwen4_exp_text", "qwen4_exp_mtp")
@@ -70,7 +67,7 @@ def _classify_spec(layer_name: str, spec: KVCacheSpec, is_draft: bool = False) -
         return DRAFT
     if (
         layer_name.endswith(_QSA_ROLE_SUFFIXES[QSA_MAIN])
-        and isinstance(spec, FullAttentionSpec)
+        and isinstance(spec, AttentionSpec)
         and not isinstance(spec, MLAAttentionSpec)
     ):
         return QSA_MAIN
@@ -82,12 +79,12 @@ def _classify_spec(layer_name: str, spec: KVCacheSpec, is_draft: bool = False) -
     return None
 
 
-def is_qwen4_exp_kv_cache_groups(kv_cache_groups: list[KVCacheGroupSpec]) -> bool:
+def is_qwen4_exp_kv_cache_groups(kv_cache_groups: list[KVCacheGroup]) -> bool:
     """Return True when the groups belong to a Qwen4 QSA hybrid cache layout."""
     return any(
         _classify_spec(layer_name, spec) == QSA_RAW
         for group in kv_cache_groups
-        for layer_name, spec in get_group_layer_layouts(group).items()
+        for layer_name, spec in group.kv_cache_specs.items()
     )
 
 
@@ -117,7 +114,7 @@ class _Qwen4RoleMembers:
 
 
 def _collect_qwen4_role_members(
-    kv_cache_groups: list[KVCacheGroupSpec],
+    kv_cache_groups: list[KVCacheGroup],
 ) -> _Qwen4RoleMembers | None:
     """Classify and validate Qwen4 cache owners without legacy slab sizing."""
     role_members: dict[str, list[tuple[str, KVCacheSpec]]] = {
@@ -136,25 +133,10 @@ def _collect_qwen4_role_members(
         name[: -len(raw_suffix)] for group in kv_cache_groups for name in group.layer_names if name.endswith(raw_suffix)
     }
     qsa_owner_names = {f"{source}{suffix}" for source in raw_qsa_sources for suffix in _QSA_ROLE_SUFFIXES.values()}
-    missing_member_specs: list[str] = []
     for group_id, group in enumerate(kv_cache_groups):
-        is_draft = getattr(group, "is_eagle_group", False)
-        manager_config = getattr(group, "manager_config", None)
-        is_dflash_window = False
-        if manager_config is not None:
-            # Native groups retain the draft allocation policy, rather than
-            # the legacy group-level EAGLE flag.
-            from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
-
-            is_dflash_window = manager_config.manager_cls is DFlashSlidingWindowManager
-        group_spec = getattr(group, "kv_cache_spec", None)
-        missing = (
-            set(group.layer_names) - group_spec.kv_cache_specs.keys()
-            if isinstance(group_spec, UniformTypeKVCacheSpecs)
-            else set()
-        )
-        missing_member_specs.extend(sorted(missing))
-        for layer_name, spec in get_group_layer_layouts(group, excluded_layers=missing).items():
+        is_dflash_window = group.manager_cls is DFlashSlidingWindowManager
+        draft_group = is_dflash_window or getattr(group, "draft_prefix_only", False)
+        for layer_name, spec in group.kv_cache_specs.items():
             owner_group_ids[layer_name] = group_id
             if is_dflash_window and type(spec) is AttentionSpec:
                 role: str | None = DRAFT
@@ -162,8 +144,7 @@ def _collect_qwen4_role_members(
                 role = _classify_spec(
                     layer_name,
                     spec,
-                    (is_draft or is_dflash_window or getattr(spec, "is_draft", False))
-                    and layer_name not in qsa_owner_names,
+                    (draft_group or getattr(spec, "is_draft", False)) and layer_name not in qsa_owner_names,
                 )
             if role is None:
                 unknown.append((layer_name, spec))
@@ -172,8 +153,6 @@ def _collect_qwen4_role_members(
 
     if not role_members[QSA_RAW]:
         return None
-    if missing_member_specs:
-        raise ValueError(f"Qwen4 QSA hybrid cache layout has group members without cache specs: {missing_member_specs}")
     # GDN and PLE are stage-local and allocated only where present. The
     # QSA owners, on the other hand, must form complete per-layer triples.
     required = (QSA_MAIN, QSA_RAW, QSA_COMPRESSED)
@@ -204,7 +183,7 @@ def _collect_qwen4_role_members(
         main_name, main_spec = qsa_by_role[QSA_MAIN][source]
         compressed_name, compressed_spec = qsa_by_role[QSA_COMPRESSED][source]
         raw_name, raw_spec = qsa_by_role[QSA_RAW][source]
-        assert isinstance(main_spec, FullAttentionSpec)
+        assert isinstance(main_spec, AttentionSpec)
         assert isinstance(compressed_spec, MLAAttentionSpec)
         assert isinstance(raw_spec, CircularBufferSpec)
         if main_spec.block_size % GBSA_PAGE_SIZE:
@@ -275,7 +254,7 @@ def _prepare_qsa_composite_groups(
         main_name, main_spec = main[source]
         compressed_name, compressed_spec = compressed[source]
         raw_name, raw_spec = raw[source]
-        assert isinstance(main_spec, FullAttentionSpec)
+        assert isinstance(main_spec, AttentionSpec)
         assert isinstance(compressed_spec, MLAAttentionSpec)
         assert isinstance(raw_spec, CircularBufferSpec)
         ratio = get_kv_cache_compression_ratio(compressed_spec)
@@ -299,22 +278,21 @@ def _prepare_qsa_composite_groups(
 
 
 def _merge_qsa_composite_groups(
-    groups: list[KVCacheGroupSpec],
+    groups: list[KVCacheGroup],
     kv_cache_spec: dict[str, KVCacheSpec],
     main_names: set[str],
     compressed_names: set[str],
     raw_names: set[str],
-) -> list[KVCacheGroupSpec]:
+) -> list[KVCacheGroup]:
     """Give QSA aliases the block-table lifetimes their backing requires."""
 
     def merge_owners(
-        current: list[KVCacheGroupSpec],
+        current: list[KVCacheGroup],
         owner_names: set[str],
         description: str,
         ordered_names: list[str] | None = None,
-    ) -> list[KVCacheGroupSpec]:
+    ) -> list[KVCacheGroup]:
         consumed: list[int] = []
-        eagle = False
         for index, group in enumerate(current):
             members = set(group.layer_names)
             if not members & owner_names:
@@ -322,7 +300,6 @@ def _merge_qsa_composite_groups(
             if not members <= owner_names:
                 raise ValueError(f"QSA {description} owners were mixed with another cache role")
             consumed.append(index)
-            eagle = eagle or group.is_eagle_group
         if not consumed:
             raise ValueError(f"QSA {description} owners were not grouped")
         covered = set().union(*(set(current[index].layer_names) for index in consumed))
@@ -331,15 +308,15 @@ def _merge_qsa_composite_groups(
         ordered = ordered_names or [name for name in kv_cache_spec if name in owner_names]
         if set(ordered) != owner_names or len(ordered) != len(owner_names):
             raise ValueError(f"QSA {description} owner order does not match its cache owners")
-        uniform = UniformTypeKVCacheSpecs.from_specs({name: kv_cache_spec[name] for name in ordered})
-        if uniform is None:
-            raise ValueError(f"QSA {description} owners do not have one lifetime")
-        merged = KVCacheGroupSpec(
-            ordered,
-            uniform,
-            is_eagle_group=eagle,
-        )
         first = min(consumed)
+        owners = {
+            name: KVCacheLayerConfig(current[i].manager_config, kv_cache_spec[name])
+            for i in consumed
+            for name in current[i].layer_names
+        }
+        if not can_share_block_table(owners):
+            raise ValueError(f"QSA {description} owners do not have one lifetime")
+        merged = replace(current[first], kv_cache_specs={name: kv_cache_spec[name] for name in ordered})
         return [
             merged if index == first else group
             for index, group in enumerate(current)
@@ -357,9 +334,10 @@ def _merge_qsa_composite_groups(
 
 
 def _merge_mamba_state_groups(
-    groups: list[KVCacheGroupSpec],
+    groups: list[KVCacheGroup],
     slot_count: int,
-) -> list[KVCacheGroupSpec]:
+    draft_names: set[str],
+) -> list[KVCacheGroup]:
     """Pack compatible state layers into groups bounded by the QSA slot count.
 
     Each group gets a separate scheduler block table and reuses slot ordinals.
@@ -367,18 +345,12 @@ def _merge_mamba_state_groups(
     """
     buckets: dict[tuple, list[tuple[int, str, MambaSpec]]] = {}
     for index, group in enumerate(groups):
-        spec = group.kv_cache_spec
-        layer_specs = (
-            spec.kv_cache_specs
-            if isinstance(spec, UniformTypeKVCacheSpecs)
-            else {name: spec for name in group.layer_names}
-        )
-        if not all(isinstance(member, MambaSpec) for member in layer_specs.values()):
+        if not all(isinstance(spec, MambaSpec) for spec in group.kv_cache_specs.values()):
             continue
-        for name, member in layer_specs.items():
-            key = (member, group.is_eagle_group)
+        for name, member in group.kv_cache_specs.items():
+            key = (member, group.manager_config, name in draft_names)
             buckets.setdefault(key, []).append((index, name, member))
-    replacements: dict[int, list[KVCacheGroupSpec]] = {}
+    replacements: dict[int, list[KVCacheGroup]] = {}
     drop: set[int] = set()
     for members in buckets.values():
         first = members[0][0]
@@ -389,16 +361,8 @@ def _merge_mamba_state_groups(
         for i in range(num_groups):
             chunk = members[i::num_groups]
             specs = {name: spec for _, name, spec in chunk}
-            uniform = UniformTypeKVCacheSpecs.from_specs(specs)
-            assert uniform is not None
-            replacements.setdefault(first, []).append(
-                KVCacheGroupSpec(
-                    list(specs),
-                    chunk[0][2] if len(chunk) == 1 else uniform,
-                    is_eagle_group=groups[first].is_eagle_group,
-                )
-            )
-    result: list[KVCacheGroupSpec] = []
+            replacements.setdefault(first, []).append(replace(groups[first], kv_cache_specs=specs))
+    result: list[KVCacheGroup] = []
     for index, group in enumerate(groups):
         result.extend(replacements.get(index, []))
         if index not in drop:
@@ -407,7 +371,7 @@ def _merge_mamba_state_groups(
 
 
 def _get_qwen4_exp_cache_slots(
-    kv_cache_groups: list[KVCacheGroupSpec],
+    kv_cache_groups: list[KVCacheGroup],
 ) -> list[tuple[int, list[str]]]:
     collected = _collect_qwen4_role_members(kv_cache_groups)
     if collected is None:
@@ -473,25 +437,18 @@ def is_qsa_hisparse_enabled(vllm_config: VllmConfig) -> bool:
     return model_config is not None and model_config.hf_config.model_type == "qwen4_exp"
 
 
-def get_qwen4_exp_pool_bytes_per_block(
-    kv_cache_groups: list[KVCacheGroupSpec],
-) -> int | None:
-    """Charge each shared slot and each private bank once."""
-    slots = _get_qwen4_exp_cache_slots(kv_cache_groups)
-    return sum(round_up(page_size, _CACHE_BANK_ALIGNMENT) for page_size, _ in slots) or None
-
-
 def get_qwen4_exp_kv_cache_groups(
     vllm_config: VllmConfig,
-    kv_cache_spec: dict[str, KVCacheSpec],
-    get_default_groups: Callable[[VllmConfig, dict[str, KVCacheSpec]], list[KVCacheGroupSpec]],
-) -> list[KVCacheGroupSpec] | None:
+    layer_configs: dict[str, KVCacheLayerConfig],
+    get_default_groups: Callable,
+) -> list[KVCacheGroup] | None:
     """Build model-specific alias lifetimes on top of upstream grouping."""
+    kv_cache_spec = {name: layer.spec for name, layer in layer_configs.items()}
     owners = _prepare_qsa_composite_groups(kv_cache_spec)
     if owners is None:
         return None
 
-    # Platform._align_hybrid_block_size only aligns the main FullAttentionSpec
+    # Platform._align_hybrid_block_size only aligns the main AttentionSpec
     # with MambaSpec. Upstream QSA side caches (CircularBufferSpec and
     # QSACompressedKeyCache's MLAAttentionSpec) and quantized MX/GDN layers can
     # be smaller than a skipped BF16 target layer; temporarily pad each bucket
@@ -513,6 +470,7 @@ def get_qwen4_exp_kv_cache_groups(
             for name, spec in bucket.items()
         }
 
+    draft_names = {name for name, layer in layer_configs.items() if layer.is_draft}
     compact_specs = kv_cache_spec.copy()
     strip_padding = is_qwen4_exp_model(vllm_config)
     if strip_padding:
@@ -520,7 +478,7 @@ def get_qwen4_exp_kv_cache_groups(
         # so GDN overlays onto QSA main slots whenever its real page fits.
         qsa_names = set.union(*owners)
         for name, spec in list(compact_specs.items()):
-            if name not in qsa_names and _classify_spec(name, spec, getattr(spec, "is_draft", False)) not in (
+            if name not in qsa_names and _classify_spec(name, spec, name in draft_names) not in (
                 PLE,
                 GDN,
                 DRAFT,
@@ -529,25 +487,18 @@ def get_qwen4_exp_kv_cache_groups(
             assert isinstance(spec, (AttentionSpec, MambaSpec))
             if spec.page_size_padded is not None:
                 compact_specs[name] = replace(spec, page_size_padded=None)
-    draft_specs = {name: spec for name, spec in kv_cache_spec.items() if getattr(spec, "is_draft", False)}
-    target_specs = {name: spec for name, spec in kv_cache_spec.items() if name not in draft_specs}
-    groups = get_default_groups(vllm_config, _align_bucket(target_specs))
-    if draft_specs:
-        groups.extend(get_default_groups(vllm_config, _align_bucket(draft_specs)))
+    groups: list[KVCacheGroup] = []
+    for draft in (False, True):
+        bucket = {n: s for n, s in kv_cache_spec.items() if (n in draft_names) == draft}
+        if bucket:
+            aligned = {n: replace(layer_configs[n], spec=s) for n, s in _align_bucket(bucket).items()}
+            groups.extend(get_default_groups(vllm_config, aligned))
     if strip_padding:
-        unpadded_groups: list[KVCacheGroupSpec] = []
-        for group in groups:
-            spec = group.kv_cache_spec
-            if isinstance(spec, UniformTypeKVCacheSpecs):
-                updated = {name: compact_specs.get(name, member) for name, member in spec.kv_cache_specs.items()}
-                uniform = UniformTypeKVCacheSpecs.from_specs(updated)
-                unpadded_groups.append(replace(group, kv_cache_spec=uniform or spec))
-            else:
-                compact = compact_specs.get(group.layer_names[0], spec)
-                unpadded_groups.append(replace(group, kv_cache_spec=compact))
-        groups = unpadded_groups
+        groups = [
+            replace(group, kv_cache_specs={name: compact_specs[name] for name in group.layer_names}) for group in groups
+        ]
     groups = _merge_qsa_composite_groups(groups, compact_specs, *owners)
-    groups = _merge_mamba_state_groups(groups, len(owners[0]))
+    groups = _merge_mamba_state_groups(groups, len(owners[0]), draft_names)
     logger.info(
         "Using Qwen4 cache grouping: %d main/compressed owners, %d raw circular owners, %d total cache groups",
         len(owners[0]) + len(owners[1]),
@@ -559,10 +510,8 @@ def get_qwen4_exp_kv_cache_groups(
 
 def get_qwen4_exp_kv_cache_config(
     vllm_config: VllmConfig,
-    kv_cache_groups: list[KVCacheGroupSpec],
-    available_memory: int = 0,
-    *,
-    num_blocks: int | None = None,
+    kv_cache_groups: list[KVCacheGroup],
+    num_blocks: int,
 ) -> KVCacheConfig | None:
     """Plan shared QSA/GDN slots and their companion banks in one backing."""
     slots = _get_qwen4_exp_cache_slots(kv_cache_groups)
@@ -570,8 +519,6 @@ def get_qwen4_exp_kv_cache_config(
         return None
 
     bytes_per_block = sum(round_up(page_size, _CACHE_BANK_ALIGNMENT) for page_size, _ in slots)
-    if num_blocks is None:
-        num_blocks = available_memory // bytes_per_block
     backing_size = num_blocks * bytes_per_block
     logger.info_once(
         "Qwen4 cache pool: %d blocks, pool block %d bytes, backing %d bytes",

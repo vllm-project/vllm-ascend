@@ -20,7 +20,7 @@ from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, Mam
 from vllm.v1.hisparse.binding import _largest_exact_kernel_block_size
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheSpec, MambaSpec, MLAAttentionSpec
 
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePullConnector, MooncakePushConnector
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
@@ -749,6 +749,14 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
         super()._register_transfer_buffers(list(regions), list(regions.values()))
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor | list[torch.Tensor]]) -> None:
+        from vllm_ascend.attention.kv_cache_interface import resolve_connector_kv_caches
+
+        forward_context = getattr(
+            getattr(getattr(self, "vllm_config", None), "compilation_config", None),
+            "static_forward_context",
+            None,
+        )
+        kv_caches = resolve_connector_kv_caches(kv_caches, forward_context)
         config = self.kv_cache_config
         transfer_group_ids = set(config.transfer_group_ids)
         if config.hisparse_shared_host_pool and self.tp_rank != 0:

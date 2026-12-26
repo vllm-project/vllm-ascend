@@ -13,54 +13,24 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackendImpl,
     AscendAttentionMetadataBuilder,
     AscendAttentionState,
+    AscendC8AttentionBackend,
     AscendC8AttentionBackendImpl,
     AscendMetadata,
 )
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     needs_layer_aware_fia_graph_replay,
-    requires_contiguous_pa_kv_cache,
     using_paged_attention,
 )
 from vllm_ascend.device.device_op import A5DeviceAdaptor, BaseDeviceAdaptor
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.device.utils import FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE
-from vllm_ascend.utils import AscendDeviceType, vllm_version_is
+from vllm_ascend.utils import AscendDeviceType
 
 LARGE_HEAD_PREFILL_PATH = "vllm_ascend.device.utils.npu_large_head_prefill_attention"
 
 
 class TestAttentionGraphHelpers(TestBase):
-    @patch("vllm_ascend.attention.utils.using_paged_attention", return_value=True)
-    def test_pa_contiguous_cache_requirement_is_limited_to_normal_impl(self, mock_using_pa):
-        config = SimpleNamespace(model_config=SimpleNamespace(runner_type="generate"))
-        spec = AttentionSpec(block_size=8, num_kv_heads=2, head_size=128, dtype=torch.float16)
-        for impl_cls in (AscendAttentionBackendImpl, AscendC8AttentionBackendImpl):
-            with self.subTest(impl=impl_cls):
-                impl = impl_cls.__new__(impl_cls)
-                impl.sliding_window = None
-                self.assertEqual(
-                    requires_contiguous_pa_kv_cache(SimpleNamespace(impl=impl), config, spec),
-                    impl_cls is AscendAttentionBackendImpl,
-                )
-        impl = AscendAttentionBackendImpl.__new__(AscendAttentionBackendImpl)
-        impl.sliding_window = 128
-        self.assertFalse(requires_contiguous_pa_kv_cache(SimpleNamespace(impl=impl), config, spec))
-        self.assertFalse(requires_contiguous_pa_kv_cache(None, config, spec))
-        impl.sliding_window = None
-        config.model_config.runner_type = "pooling"
-        self.assertFalse(requires_contiguous_pa_kv_cache(SimpleNamespace(impl=impl), config, spec))
-        config.model_config.runner_type = "generate"
-        padded_spec = AttentionSpec(
-            block_size=8,
-            num_kv_heads=2,
-            head_size=128,
-            dtype=torch.float16,
-            page_size_padded=spec.real_page_size_bytes + 64,
-        )
-        self.assertFalse(requires_contiguous_pa_kv_cache(SimpleNamespace(impl=impl), config, padded_spec))
-        mock_using_pa.assert_called_once()
-
     def test_paged_attention_allocation_checks_any_configured_shape(self):
         config = SimpleNamespace(
             speculative_config=None,
@@ -112,6 +82,36 @@ class TestAttentionGraphHelpers(TestBase):
             self.assertTrue(using_paged_attention(None, vllm_config, head_size=FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE))
 
 
+@pytest.mark.parametrize("hnd", [False, True])
+@pytest.mark.parametrize("blocks", [1, 2, 4])
+def test_split_padded_kv_page(blocks, hnd):
+    storage = torch.zeros(blocks, 42)
+    page = storage.as_strided((blocks, 2, 3, 6), (42, 18, 6, 1) if hnd else (42, 6, 12, 1), 2)
+    original = AttentionSpec(block_size=6, num_kv_heads=2, head_size=4, head_size_v=2, dtype=page.dtype)
+    spec = AscendAttentionBackend.customize_spec(original)
+    assert spec.page_size_bytes == original.page_size_bytes
+    parts = spec.slice_for_tp_transfer(page.view(torch.uint8))
+    layer = SimpleNamespace()
+    AscendAttentionBackend.bind_kv_cache(layer, page, spec)
+    impl = SimpleNamespace()
+    with pytest.raises(ValueError, match="unsplit cache page"):
+        AscendAttentionBackendImpl._set_kv_cache(impl, page)
+    assert AscendAttentionBackendImpl._set_kv_cache(impl, layer.kv_cache)
+    key, value = impl.key_cache, impl.value_cache
+    shape = (blocks, 2, 3) if hnd else (blocks, 3, 2)
+    assert key.shape == (*shape, 4) and value.shape == (*shape, 2)
+    assert key.stride(0) == value.stride(0) == 42
+    for name, view in (("k", key), ("v", value)):
+        transferred = parts[name].view(page.dtype)
+        logical = view if hnd else view.transpose(1, 2)
+        assert transferred.data_ptr() == logical.data_ptr()
+        assert transferred.shape == logical.shape and transferred.stride() == logical.stride()
+    key.fill_(3)
+    value.fill_(7)
+    assert storage[:, 2:26].eq(3).all() and storage[:, 26:38].eq(7).all()
+    assert not storage[:, :2].any() and not storage[:, 38:].any()
+
+
 class TestAscendAttentionBackend(TestBase):
     def test_get_name(self):
         self.assertEqual(AscendAttentionBackend.get_name(), "CUSTOM")
@@ -132,13 +132,42 @@ class TestAscendAttentionBackend(TestBase):
 
         self.assertFalse(OtherAttentionBackend.supports_pcp())
 
-    def test_get_runtime_shapes_and_dtypes_rejects_subclasses(self):
+    def test_static_c8_preserves_dense_producer_and_decode_layout(self):
+        self.assertIs(AscendC8AttentionBackend.get_impl_cls(), AscendC8AttentionBackendImpl)
+        for dtype in (torch.bfloat16, torch.int8):
+            spec = AttentionSpec(
+                block_size=4, num_kv_heads=2, head_size=8, dtype=dtype, kv_quant_mode=attn_module.KVQuantMode.CUSTOM
+            )
+            dense = AscendC8AttentionBackend.customize_spec(spec)
+            self.assertEqual(dense.kv_quant_mode, attn_module.KVQuantMode.NONE)
+            self.assertEqual(dense.dtype, dtype)
+            self.assertEqual(dense.real_page_size_bytes, 4 * 2 * 8 * 2 * dtype.itemsize)
+            self.assertEqual(
+                AscendC8AttentionBackend.get_dense_kv_cache_layout(dense, attn_module.KVCacheLayout.LBNHC), "planes"
+            )
+
+            from tests.kv_cache_utils import bind_cache
+
+            page = torch.zeros(3, 2, 4, 16, dtype=dtype)
+            key, value = bind_cache(AscendC8AttentionBackend, dense, page, layout=attn_module.KVCacheLayout.LBNHC)
+            self.assertTrue(key.is_contiguous() and value.is_contiguous())
+            self.assertEqual(value.data_ptr() - key.data_ptr(), key.numel() * dtype.itemsize)
+            key[1].fill_(3)
+            value[1].fill_(7)
+            planes = page.view(2, 3, -1)
+            self.assertTrue(planes[0, 1].eq(3).all() and planes[1, 1].eq(7).all())
+            self.assertFalse(planes[:, (0, 2)].any())
+
+    def test_binding_plain_spec_requires_subclass_layout(self):
         class DerivedAttentionBackend(AscendAttentionBackend):
             pass
 
         spec = AttentionSpec(block_size=4, num_kv_heads=2, head_size=8, dtype=torch.float16)
-        with self.assertRaisesRegex(NotImplementedError, "does not implement unified runtime shapes"):
-            DerivedAttentionBackend.get_runtime_shapes_and_dtypes(spec, 3)
+        page = torch.empty(3, 2, 4, 16, dtype=torch.float16)
+        layer = SimpleNamespace(kv_cache=page)
+        with self.assertRaisesRegex(NotImplementedError, "does not declare a dense KV cache layout"):
+            DerivedAttentionBackend.bind_kv_cache(layer, page, spec)
+        self.assertIs(layer.kv_cache, page)
 
     def test_get_kv_cache_shape(self):
         with (
@@ -253,11 +282,10 @@ class TestAscendAttentionMetadataBuilder(TestBase):
         self.assertIs(unpadded_metadata.pcp_context, common_attn_metadata.pcp_context)
         self.assertEqual(unpadded_metadata.pcp_cache_group_idx, 3)
         self.assertTrue(unpadded_metadata.pcp_partitioned)
-        if not vllm_version_is("0.35.0"):
-            draft = common_attn_metadata.replace(pcp_context=None)
-            self.assertFalse(draft.pcp_partitioned)
-            dummy = draft.replace(pcp_partitioned=True)
-            self.assertTrue(dummy.unpadded(num_actual_tokens=5, num_actual_reqs=2).pcp_partitioned)
+        draft = common_attn_metadata.replace(pcp_context=None)
+        self.assertFalse(draft.pcp_partitioned)
+        dummy = draft.replace(pcp_partitioned=True)
+        self.assertTrue(dummy.unpadded(num_actual_tokens=5, num_actual_reqs=2).pcp_partitioned)
 
     @patch.object(AscendAttentionMetadataBuilder, "metadata_cls")
     def test_build(self, mock_ascend_metadata):
@@ -919,6 +947,8 @@ class TestAscendAttentionBackendImpl(TestBase):
         metadata = self.attn_metadata
         metadata.attn_state = AscendAttentionState.DecodeOnly
 
+        self.impl_large_head.key_cache = torch.empty(2, 128, 1, query.shape[-1])
+        self.impl_large_head.value_cache = torch.empty_like(self.impl_large_head.key_cache)
         self.impl_large_head.forward_paged_attention = MagicMock(return_value=output)
         self.impl_large_head.forward_fused_infer_attention = MagicMock(return_value=output)
 

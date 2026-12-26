@@ -44,16 +44,17 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     get_sfa_pcp_global_metadata,
 )
 from vllm_ascend.attention.context_parallel.sharded_indexer import distributed_topk
+from vllm_ascend.attention.kv_cache_interface import (
+    AscendIndexerKPoolTailSpec,
+    DSACacheSpec,
+    KVCacheViewMixin,
+    _resolve_page_layout,
+    get_kv_cache_compression_ratio,
+)
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
-    KVCacheRuntimeShapes,
     has_requests_to_run_as_prefill,
     split_decodes_and_prefills,
-)
-from vllm_ascend.core.kv_cache_interface import (
-    AscendIndexerKPoolTailSpec,
-    AscendMLAAttentionSpec,
-    get_kv_cache_compression_ratio,
 )
 from vllm_ascend.device.hardware_profile import AttentionBackendFamily, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
@@ -783,7 +784,7 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
 _SUPPORTED_KV_CACHE_LAYOUTS = (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC, KVCacheLayout.BLHNC)
 
 
-class AscendIndexerKPoolBackend(AttentionBackend):
+class AscendIndexerKPoolBackend(KVCacheViewMixin, AttentionBackend):
     """Cache-only backend for the compressed indexer keys."""
 
     @staticmethod
@@ -816,33 +817,12 @@ class AscendIndexerKPoolBackend(AttentionBackend):
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
         return _SUPPORTED_KV_CACHE_LAYOUTS
 
-    @staticmethod
-    def get_runtime_shapes_and_dtypes(
-        spec: AscendMLAAttentionSpec | MLAAttentionSpec,
-        num_blocks: int,
-        layout: KVCacheLayout = KVCacheLayout.LBNHC,
-        kernel_block_size: int | None = None,
-    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-        """Describe compressed indexer keys (and optional per-state scales) in physical [B, N, H, C] order."""
-        if layout not in _SUPPORTED_KV_CACHE_LAYOUTS:
+    @classmethod
+    def bind_kv_cache(cls, layer, page, spec, config=None):
+        layout = _resolve_page_layout(page, config)
+        if layout not in cls.supported_kv_cache_layouts():
             raise ValueError(f"Indexer KPool cache does not support KV cache layout {layout.name}.")
-        if spec.num_kv_heads != 1:
-            raise ValueError(f"Indexer KPool cache requires one KV head, got {spec.num_kv_heads}.")
-        compression_ratio = get_kv_cache_compression_ratio(spec)
-        token_block_size = spec.block_size if kernel_block_size is None else kernel_block_size
-        if token_block_size <= 0 or token_block_size % compression_ratio or spec.block_size % token_block_size:
-            raise ValueError(
-                f"Invalid KPool kernel block size {token_block_size} for block_size={spec.block_size} "
-                f"and compression_ratio={compression_ratio}."
-            )
-        states = int(spec.get_num_kernel_states(token_block_size))
-        blocks = num_blocks * (spec.block_size // token_block_size)
-        key_shape = (blocks, states, spec.num_kv_heads, spec.head_size)
-        scale_dim = getattr(spec, "scale_dim", 0)
-        if scale_dim:
-            assert isinstance(spec, AscendMLAAttentionSpec)
-            return (key_shape, (blocks, states, spec.num_kv_heads, scale_dim)), (spec.dtype, spec.scale_dtype)
-        return (key_shape,), (spec.dtype,)
+        layer.bind_kv_cache(DSACacheSpec(spec).split_kpool(page))
 
     @staticmethod
     def get_kv_cache_shape(
@@ -1002,8 +982,15 @@ class AscendIndexerKPoolTailMetadataBuilder(AttentionMetadataBuilder):
         return self.build(0, common_attn_metadata, fast_build=True, draft_index=draft_index, **kwargs)
 
 
-class AscendIndexerKPoolTailBackend(AttentionBackend):
+class AscendIndexerKPoolTailBackend(KVCacheViewMixin, AttentionBackend):
     """Cache-only backend for the GLM-Next compressor tail."""
+
+    @classmethod
+    def bind_kv_cache(cls, layer, page, spec, config=None):
+        layout = _resolve_page_layout(page, config)
+        if layout not in cls.supported_kv_cache_layouts():
+            raise ValueError(f"Indexer KPool tail cache does not support KV cache layout {layout.name}.")
+        super().bind_kv_cache(layer, page, spec, config)
 
     @staticmethod
     def get_impl_cls():
@@ -1036,19 +1023,6 @@ class AscendIndexerKPoolTailBackend(AttentionBackend):
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
         return _SUPPORTED_KV_CACHE_LAYOUTS
-
-    @staticmethod
-    def get_runtime_shapes_and_dtypes(
-        spec: AscendIndexerKPoolTailSpec,
-        num_blocks: int,
-        layout: KVCacheLayout = KVCacheLayout.LBNHC,
-        kernel_block_size: int | None = None,
-    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-        """Describe the per-request FP32 [k | gate] tail ring over shared small pages."""
-        del kernel_block_size
-        if layout not in _SUPPORTED_KV_CACHE_LAYOUTS:
-            raise ValueError(f"Indexer KPool tail cache does not support KV cache layout {layout.name}.")
-        return ((num_blocks, spec.ring_capacity, 2 * spec.head_size),), (spec.dtype,)
 
     @staticmethod
     def get_kv_cache_shape(

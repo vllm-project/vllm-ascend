@@ -9,25 +9,21 @@ import torch
 from vllm.config import KVTransferConfig
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
+from vllm.v1.worker import utils as worker_utils
 
-from vllm_ascend.core import kv_cache_config_builder as builder_module
-from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
-    KVCacheGroupSpec,
-    SlidingWindowSpec,
-    get_group_layer_layouts,
-)
-from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-from vllm_ascend.core.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec, AscendSFAIndexerCacheSpec
+from tests import kv_cache_utils as cache_storage
+from tests.ut.kvpp_utils import cache_block_bytes
+from vllm_ascend.attention.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.models import kv_cache_config_builder as builder_module
+from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.models.minimax_m3 import MiniMaxM3SparseAttention
-from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerBackend, get_indexer_cp_size
+from vllm_ascend.models.minimax_m3.msa_m3 import get_indexer_cp_size
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import get_kv_cache_coordinator
 from vllm_ascend.utils import vllm_version_is
-from vllm_ascend.worker.v2 import attn_utils
 
 
 @pytest.mark.parametrize(
@@ -38,7 +34,6 @@ from vllm_ascend.worker.v2 import attn_utils
 def test_indexer_views_split_scheduler_blocks_into_kernel_pages(
     monkeypatch, scheduler_block_size, indexer_cp_size, expected_pages, scale_dim
 ):
-    name = "model.layers.3.self_attn.indexer.k_cache"
     spec = AscendSFAIndexerCacheSpec(
         block_size=scheduler_block_size,
         num_kv_heads=1,
@@ -48,18 +43,6 @@ def test_indexer_views_split_scheduler_blocks_into_kernel_pages(
         scale_dim=scale_dim,
         scale_dtype=torch.float32,
         indexer_cp_size=indexer_cp_size,
-    )
-    config = KVCacheConfig(
-        num_blocks=2,
-        kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)],
-    )
-    group = SimpleNamespace(
-        kernel_block_size=None,
-        kv_cache_spec=spec,
-        kv_cache_group_id=0,
-        layer_names=[name],
-        backend=AscendMiniMaxM3IndexerBackend,
     )
     local_block_size = scheduler_block_size // indexer_cp_size
     key = torch.arange(2 * local_block_size * 128).to(spec.dtype)
@@ -71,12 +54,7 @@ def test_indexer_views_split_scheduler_blocks_into_kernel_pages(
     assert spec.block_size == scheduler_block_size
     assert spec.page_size_bytes == expected_page_bytes
     assert sum(t.numel() for t in raw) == 2 * expected_page_bytes
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: SimpleNamespace())
-
-    cache = attn_utils._reshape_kv_cache_v2([group], {name: tuple(raw)}, "auto", [128], {}, kv_cache_config=config)[
-        name
-    ]
-
+    cache = tuple(t.squeeze(2) for t in spec.split(tuple(raw), 128))
     assert cache[0].shape == (expected_pages, 128, 128)
     assert cache[0].data_ptr() == key.data_ptr()
     torch.testing.assert_close(cache[0].flatten(), key)
@@ -94,7 +72,7 @@ def _minimax_groups(config, tp):
     shards = tp if config.attention_config.indexer_decode_cp else 1
     specs = {
         "main": MiniMaxM3SparseAttention.get_kv_cache_spec(attention, config),
-        "draft": SlidingWindowSpec(block_size=128, sliding_window=128, **args),
+        "draft": AttentionSpec(block_size=128, **args),
         "main.index_cache": AscendSFAIndexerCacheSpec(
             block_size=128 * shards, indexer_cp_size=shards, max_tp_shards=shards, **args
         ),
@@ -164,15 +142,12 @@ def test_minimax_m3_dspark_shares_bf16_pages(monkeypatch, direct_pull, layout):
             block_size=1024, indexer_cp_size=4, num_kv_heads=1, head_size=64, dtype=torch.int8
         ),
         "c8": AscendMiniMaxM3Int8CacheSpec(**args, dtype=torch.int8),
-        **{f"bf16.{i}": FullAttentionSpec(**args, dtype=torch.bfloat16) for i in range(6)},
-        **{
-            f"draft.{i}": SlidingWindowSpec(**args, dtype=torch.bfloat16, sliding_window=4096, is_draft=True)
-            for i in range(5)
-        },
+        **{f"bf16.{i}": AttentionSpec(**args, dtype=torch.bfloat16) for i in range(6)},
+        **{f"draft.{i}": AttentionSpec(**args, dtype=torch.bfloat16) for i in range(5)},
     }
     layers = {
-        name: replace(SlidingWindowManager.layer_config(spec, sliding_window=spec.sliding_window), is_draft=True)
-        if isinstance(spec, SlidingWindowSpec)
+        name: replace(SlidingWindowManager.layer_config(spec, sliding_window=4096), is_draft=True)
+        if name.startswith("draft.")
         else FullAttentionManager.layer_config(spec)
         for name, spec in specs.items()
     }
@@ -188,14 +163,14 @@ def test_minimax_m3_dspark_shares_bf16_pages(monkeypatch, direct_pull, layout):
     assert draft == replace(owner, layers=list(pairs))
     stride = indexer.block_stride if layout == KVCacheLayout.LBHNC else indexer.layer_stride
     assert stride == specs["indexer"].page_size_bytes
-    assert owner.size == 3 * builder._get_pool_bytes_per_block(runtime, groups) == 3 * groups[0].page_size_bytes
+    assert owner.size == 3 * cache_block_bytes(runtime, groups) == 3 * groups[0].page_size_bytes
 
     assert config.kv_transfer_config is runtime.kv_transfer_config
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {})
-    raw = attn_utils._allocate_kv_cache(config, {}, torch.device("cpu"))
-    assert all(raw[name] is raw[owner] for name, owner in pairs.items())
-    assert len({id(t) for t in raw.values()}) == len(specs) - len(pairs)
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: {})
+    raw = worker_utils.allocate_kv_cache(config, torch.device("cpu"), KVCacheLayout.LBNHC)
+    assert all(raw[name].data_ptr() == raw[owner].data_ptr() for name, owner in pairs.items())
+    assert len({t.data_ptr() for t in raw.values()}) == len(specs) - len(pairs)
 
     if vllm_version_is("0.35.0"):
         from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
@@ -242,7 +217,7 @@ def test_minimax_dcp_physical_page_budget(tp, enabled, layout, monkeypatch):
     config.cache_config.get_resolved_kv_cache_layout = lambda: layout
     shards = tp if enabled else 1
     groups = _minimax_groups(config, tp)
-    layouts = {name: spec for group in groups for name, spec in get_group_layer_layouts(group).items()}
+    layouts = {name: spec for group in groups for name, spec in group.kv_cache_specs.items()}
     by_name = {name: group for group in groups for name in group.layer_names}
     page_bytes = 128 * 128 * torch.bfloat16.itemsize
     if not hybrid:
@@ -254,7 +229,8 @@ def test_minimax_dcp_physical_page_budget(tp, enabled, layout, monkeypatch):
         }
     else:
         assert by_name["draft"] is not by_name["main"]
-        assert layouts["main"].block_size == layouts["draft"].block_size == layouts["draft"].sliding_window == 128
+        assert layouts["main"].block_size == layouts["draft"].block_size == 128
+        assert by_name["draft"].manager_config.params.sliding_window == 128
         assert issubclass(by_name["main"].manager_cls, FullAttentionManager)
         assert issubclass(by_name["draft"].manager_cls, SlidingWindowManager)
         if layout == KVCacheLayout.LBNHC:
@@ -273,11 +249,11 @@ def test_minimax_dcp_physical_page_budget(tp, enabled, layout, monkeypatch):
     assert get_indexer_cp_size(config) == shards  # Final scheduling spans may exceed the initial 128-token page.
     if not hybrid:
         assert resolve_kv_cache_block_sizes(scheduler_cache, config) == (128 * shards, 128 * shards)
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {})
-    for name, tensors in attn_utils._allocate_kv_cache(built, {}, torch.device("meta")).items():
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: {})
+    for name, tensors in worker_utils.allocate_kv_cache(built, torch.device("meta"), KVCacheLayout.LBNHC).items():
         tensors = (tensors,) if isinstance(tensors, torch.Tensor) else tensors
-        assert sum(t.untyped_storage().nbytes() for t in tensors) == 5 * layouts[name].page_size_bytes
+        assert sum(t.nbytes for t in tensors) == 5 * layouts[name].page_size_bytes
     assert config.parallel_config.decode_context_parallel_size == 1
 
 

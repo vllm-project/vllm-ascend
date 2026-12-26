@@ -11,7 +11,7 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheSpec, SparseCacheRole
 
-from vllm_ascend.core.kv_cache_interface import (
+from vllm_ascend.attention.kv_cache_interface import (
     AscendIndexerKPoolSpec,
     AscendIndexerKPoolTailSpec,
 )
@@ -97,10 +97,9 @@ class Glm5NextIndexerCache(nn.Module, AttentionLayerBase):
         static_context[prefix] = self
 
     def get_kv_cache_config(self, vllm_config: VllmConfig):
-        spec = self.get_kv_cache_spec(vllm_config)
-        return FullAttentionManager.layer_config(spec)
+        return FullAttentionManager.layer_config(self.get_kv_cache_spec(vllm_config))
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig | None) -> KVCacheSpec:
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         # Core needs the byte width of a pooled K and its scale to size the
         # shared slab. The two components are bound as separate page views.
         from vllm_ascend.hisparse.utils import is_hisparse_enabled
@@ -167,8 +166,7 @@ class Glm5NextTailCache(nn.Module, AttentionLayerBase):
         static_context[prefix] = self
 
     def get_kv_cache_config(self, vllm_config: VllmConfig):
-        spec = self.get_kv_cache_spec(vllm_config)
-        return KpoolTailManager.layer_config(spec)
+        return KpoolTailManager.layer_config(self.get_kv_cache_spec(vllm_config))
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         del vllm_config

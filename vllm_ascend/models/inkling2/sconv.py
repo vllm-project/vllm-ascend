@@ -8,10 +8,7 @@ from functools import cache
 import torch
 from torch.nn import functional as F
 from vllm.models.inkling.nvidia.sconv_swa_attn import InklingConvState, InklingSconvBackend
-from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import AttentionMetadata, AttentionMetadataBuilder
-from vllm.v1.kv_cache_interface import AttentionSpec, compute_layer_kv_cache_shape_bytes
-from vllm.v1.kv_cache_layout import KVCacheLayout
 
 
 @dataclass
@@ -32,18 +29,6 @@ class AscendInklingSconvBackend(InklingSconvBackend):
     @staticmethod
     def get_builder_cls():
         return ConvMetadataBuilder
-
-    @staticmethod
-    def get_runtime_shapes_and_dtypes(
-        spec: AttentionSpec,
-        num_blocks: int,
-        layout: KVCacheLayout = KVCacheLayout.LBNHC,
-        kernel_block_size: int | None = None,
-    ) -> tuple[tuple[tuple[int, ...], ...], tuple[torch.dtype, ...]]:
-        # The four streams share one [block, head, token, channel] view.
-        del layout
-        blocks, heads, tokens, content_bytes = compute_layer_kv_cache_shape_bytes(spec, num_blocks, kernel_block_size)
-        return ((blocks, heads, tokens, content_bytes // get_dtype_size(spec.dtype)),), (spec.dtype,)
 
 
 class AscendInklingConvState(InklingConvState):

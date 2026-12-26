@@ -28,10 +28,11 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
-from vllm_ascend.core.kv_cache_compat import (
-    SlidingWindowMLASpec,
+from vllm_ascend.attention.kv_cache_interface import (
+    AscendSlidingWindowMLASpec,
+    get_kv_cache_compression_ratio,
+    supports_component_major_mla_pd,
 )
-from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio, supports_component_major_mla_pd
 from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.device.utils import FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE
@@ -138,7 +139,7 @@ def supports_strided_mla_cache(
     LoRA admission checks omit DCP workspaces allocated after model loading.
     """
     if not isinstance(attn_module, MLAAttention) or not isinstance(
-        kv_cache_spec, (MLAAttentionSpec, SlidingWindowMLASpec)
+        kv_cache_spec, (MLAAttentionSpec, AscendSlidingWindowMLASpec)
     ):
         return False
     impl = getattr(attn_module, "impl", None)
@@ -401,7 +402,6 @@ def using_paged_attention(runtime_shape: int | None, vllm_config: VllmConfig, he
 
 def requires_contiguous_pa_kv_cache(layer, vllm_config: VllmConfig, spec: AttentionSpec) -> bool:
     """Require contiguous K/V only for unpadded ordinary Attention layers eligible for PA."""
-    # Import lazily to avoid a circular dependency with attention_v1.
     from vllm_ascend.attention.attention_v1 import AscendAttentionBackendImpl
 
     impl = getattr(layer, "impl", None)
@@ -530,10 +530,15 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
         self._pcp_partitioned = value
 
     def replace(self, **kwargs):
-        if not vllm_version_is("0.35.0"):
-            # dataclasses.replace would copy the derived True when switching
-            # from a target context to replicated draft attention.
-            kwargs.setdefault("pcp_partitioned", self._pcp_partitioned)
+        if vllm_version_is("0.35.0"):
+            # This version has no constructor argument for the explicit flag.
+            partitioned = kwargs.pop("pcp_partitioned", self._pcp_partitioned)
+            result = super().replace(**kwargs)
+            result.pcp_partitioned = partitioned
+            return result
+        # dataclasses.replace would copy the derived True when switching
+        # from a target context to replicated draft attention.
+        kwargs.setdefault("pcp_partitioned", self._pcp_partitioned)
         return super().replace(**kwargs)
 
     # TODO: Remove it when vLLM no longer uses this function.
@@ -543,7 +548,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
         def _slice_reqs(x):
             return x[:num_actual_reqs] if x is not None else None
 
-        return AscendCommonAttentionMetadata(
+        result = AscendCommonAttentionMetadata(
             query_start_loc=self.query_start_loc[: num_actual_reqs + 1],
             query_start_loc_cpu=self.query_start_loc_cpu[: num_actual_reqs + 1],
             seq_lens=self.seq_lens[:num_actual_reqs],
@@ -599,6 +604,9 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             req_ids_tensor=_slice_reqs(self.req_ids_tensor),
             token_to_req=(self.token_to_req[:num_actual_tokens] if self.token_to_req is not None else None),
         )
+        if vllm_version_is("0.35.0"):
+            result.pcp_partitioned = self._pcp_partitioned
+        return result
 
 
 def filter_chunked_req_indices(

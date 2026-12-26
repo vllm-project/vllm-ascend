@@ -629,8 +629,10 @@ def test_qsa_mrope_replay_reads_updated_rows_after_a_larger_batch():
 @pytest.mark.parametrize("query_width", [1, 3])
 @torch.inference_mode()
 def test_qsa_request_page_table_graph_replay(query_width):
+    from vllm.v1.kv_cache_interface import AttentionSpec
+
     from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
-    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+    from vllm_ascend.models.qwen4_exp.input_adapter import Qwen4ExpPreparedInputAdapter
     from vllm_ascend.models.qwen4_exp.qsa import AscendQSAImpl, AscendQSAMetadataBuilder, qsa_metadata_build_scope
 
     rows = 3 * query_width
@@ -653,7 +655,7 @@ def test_qsa_request_page_table_graph_replay(query_width):
     )
     builder = AscendQSAMetadataBuilder.__new__(AscendQSAMetadataBuilder)
     builder.vllm_config = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=None))
-    builder.kv_cache_spec = FullAttentionSpec(
+    builder.kv_cache_spec = AttentionSpec(
         block_size=key.shape[1], num_kv_heads=key.shape[2], head_size=key.shape[3], dtype=key.dtype
     )
     impl = AscendQSAImpl(12, 256, 256**-0.5, 1, "auto")

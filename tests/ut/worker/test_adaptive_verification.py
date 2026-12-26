@@ -346,6 +346,7 @@ def test_adaptive_verification_manager_initialization(cpu_manager_resources, mon
         dcp_size=1,
         dcp_rank=0,
         batch_sharder=None,
+        draft_early_exit=None,
     )
     upstream = patch_model_runner.upstream
     monkeypatch.setattr(

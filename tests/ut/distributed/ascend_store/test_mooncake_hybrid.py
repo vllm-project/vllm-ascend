@@ -9,22 +9,17 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 from numpy.typing import NDArray
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
-from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
+from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config, make_sliding_group
 
 # isort: split
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 
+from tests.ut.cache_fixtures import MambaLayout, make_cache_group
 from tests.ut.distributed.ascend_store import test_pool_scheduler as scheduler_tests
 from tests.ut.distributed.ascend_store.test_pool_worker import make_worker
-from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
-    KVCacheGroupSpec,
-    LegacyMambaSpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
-)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import create_kv_pool_scheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
@@ -132,33 +127,36 @@ class TestMooncakeHybrid(unittest.TestCase):
         pcp_rank=0,
     ):
         groups = [
-            KVCacheGroupSpec(
+            make_cache_group(
                 ["model.layers.0.kv", "model.layers.2.kv"],
-                FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8"),
+                AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8"),
             ),
-            KVCacheGroupSpec(
+            make_cache_group(
                 ["model.layers.1.c4", "model.layers.2.c4", "model.layers.3.c4"],
-                FullAttentionSpec(block_size=32, num_kv_heads=1, head_size=1, dtype="uint8"),
+                AttentionSpec(block_size=32, num_kv_heads=1, head_size=1, dtype="uint8"),
             ),
-            KVCacheGroupSpec(
+            make_sliding_group(
                 ["model.layers.0.state", "model.layers.3.state"],
-                SlidingWindowSpec(block_size=16, sliding_window=16, num_kv_heads=1, head_size=1, dtype="uint8"),
+                AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8"),
+                window=16,
             ),
         ]
         if extra_entry:
-            groups[1].layer_names.append("model.layers.2.c4_indexer")
+            groups[1].kv_cache_specs["model.layers.2.c4_indexer"] = next(iter(groups[1].kv_cache_specs.values()))
         if private_tail:
-            groups[2].kv_cache_spec = LegacyMambaSpec(
-                block_size=16,
-                shapes=((4,), (4,)),
-                dtypes=("uint8", "uint8"),
-                mamba_cache_mode="align",
-                num_speculative_blocks=3,
+            groups[2] = make_cache_group(
+                groups[2].layer_names,
+                MambaLayout(
+                    block_size=16,
+                    shapes=((4,), (4,)),
+                    dtypes=("uint8", "uint8"),
+                    params=MambaManager.Params(enable_prefix_caching=True, num_speculative_blocks=3),
+                ),
             )
 
             # A private ring's capacity is unrelated to token/hash pages.
             # Wrap it like the per-layer specs supplied to real workers.
-            class PrivateTailSpec(FullAttentionSpec):
+            class PrivateTailSpec(AttentionSpec):
                 @property
                 def prefix_cacheable(self):
                     return False
@@ -447,35 +445,39 @@ class TestMooncakeHybrid(unittest.TestCase):
     def test_layout_fingerprint_covers_group_membership_and_page_size(self):
         config = SimpleNamespace(
             kv_cache_groups=[
-                KVCacheGroupSpec(
+                make_cache_group(
                     ["model.layers.0.kv"],
-                    FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8"),
+                    AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8"),
                 ),
             ]
         )
         original = hybrid_layout_id(config)
         self.assertEqual(original, hybrid_layout_id(config))
-        config.kv_cache_groups[0].layer_names.append("model.layers.1.kv")
+        config.kv_cache_groups[0].kv_cache_specs["model.layers.1.kv"] = next(
+            iter(config.kv_cache_groups[0].kv_cache_specs.values())
+        )
         self.assertNotEqual(original, hybrid_layout_id(config))
-        config.kv_cache_groups[0].layer_names.pop()
-        config.kv_cache_groups[0].kv_cache_spec = FullAttentionSpec(
-            block_size=16, num_kv_heads=1, head_size=1, dtype="float16"
+        config.kv_cache_groups[0].kv_cache_specs.popitem()
+        config.kv_cache_groups[0] = make_cache_group(
+            config.kv_cache_groups[0].layer_names,
+            AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="float16"),
         )
         self.assertEqual(original, hybrid_layout_id(config))
-        config.kv_cache_groups[0].kv_cache_spec = FullAttentionSpec(
-            block_size=32, num_kv_heads=1, head_size=1, dtype="float16"
+        config.kv_cache_groups[0] = make_cache_group(
+            config.kv_cache_groups[0].layer_names,
+            AttentionSpec(block_size=32, num_kv_heads=1, head_size=1, dtype="float16"),
         )
         self.assertNotEqual(original, hybrid_layout_id(config))
 
     def test_layout_fingerprint_normalizes_uniform_wrapper(self):
-        spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8")
+        spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8")
         layer_names = ["model.layers.0.kv", "model.layers.1.kv"]
-        scheduler_config = SimpleNamespace(kv_cache_groups=[KVCacheGroupSpec(layer_names, spec)])
+        scheduler_config = SimpleNamespace(kv_cache_groups=[make_cache_group(layer_names, spec)])
         worker_config = SimpleNamespace(
             kv_cache_groups=[
-                KVCacheGroupSpec(
+                make_cache_group(
                     layer_names,
-                    UniformTypeKVCacheSpecs.from_specs({name: spec for name in layer_names}),
+                    {name: spec for name in layer_names},
                 )
             ]
         )
@@ -498,13 +500,13 @@ class TestMooncakeHybrid(unittest.TestCase):
             num_blocks=4,
             kv_cache_tensors=[],
             kv_cache_groups=[
-                KVCacheGroupSpec(
+                make_cache_group(
                     ["model.layers.0.kv"],
-                    FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8"),
+                    AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8"),
                 ),
-                KVCacheGroupSpec(
+                make_cache_group(
                     ["model.layers.1.kv"],
-                    FullAttentionSpec(block_size=32, num_kv_heads=1, head_size=1, dtype="uint8"),
+                    AttentionSpec(block_size=32, num_kv_heads=1, head_size=1, dtype="uint8"),
                 ),
             ],
         )
@@ -767,19 +769,14 @@ class TestMooncakeHybrid(unittest.TestCase):
     def test_shared_coordinator_requires_reachable_state_in_all_groups(self):
         group_config = SimpleNamespace(
             kv_cache_groups=[
-                KVCacheGroupSpec(
+                make_cache_group(
                     ["model.layers.0.kv"],
-                    FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8"),
+                    AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8"),
                 ),
-                KVCacheGroupSpec(
+                make_sliding_group(
                     ["model.layers.1.state"],
-                    SlidingWindowSpec(
-                        block_size=16,
-                        sliding_window=16,
-                        num_kv_heads=1,
-                        head_size=1,
-                        dtype="uint8",
-                    ),
+                    AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8"),
+                    window=16,
                 ),
             ]
         )

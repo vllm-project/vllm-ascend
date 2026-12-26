@@ -26,7 +26,7 @@ import vllm.v1.worker.gpu.spec_decode.dflash2.speculator as speculator2_module
 from vllm.config import ParallelConfig
 
 from vllm_ascend.attention.utils import is_replicated_draft_model_tag
-from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
+from vllm_ascend.worker.v2.attn_metadata import build_attn_metadata
 from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
 from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import (
     _selector_walk_kernel_ascend,
