@@ -1,0 +1,8 @@
+pr: 27232
+entries:
+  - category: bugfix
+    text: >-
+      Forwarded all KVConnector lifecycle hooks through MambaCopyKVConnector in
+      Model Runner V2 so hybrid Mamba/attention disaggregated KV transfers do not
+      silently drop connector callbacks.
+    hardware: [A2, A3]

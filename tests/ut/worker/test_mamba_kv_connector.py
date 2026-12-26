@@ -5,8 +5,13 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from vllm.v1.worker.gpu.kv_connector import KVConnector
 
-from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector
+from vllm_ascend.worker.v2.kv_connector import (
+    C8VScaleKVConnector,
+    MambaCopyKVConnector,
+    _ForwardingKVConnector,
+)
 
 
 @pytest.mark.parametrize("sync_load", [True, False])
@@ -191,3 +196,53 @@ def test_finish_execution_cleans_failed_copy_and_finishes_metadata(failed):
         # A failed load must not leave stale state to copy on a later hook.
         state.copy_state_after_kv_load()
         ctx.run_fused_precopy.assert_not_called()
+
+
+def test_forwarding_wrapper_covers_all_base_kv_connector_methods():
+    """Ensure no public method on vLLM's KVConnector is silently swallowed."""
+    base_methods = {name for name, attr in KVConnector.__dict__.items() if not name.startswith("_") and callable(attr)}
+    forwarded_methods = {
+        name for name, attr in _ForwardingKVConnector.__dict__.items() if not name.startswith("_") and callable(attr)
+    }
+    missing = base_methods - forwarded_methods
+    assert not missing, f"Unforwarded KVConnector methods: {sorted(missing)}"
+
+
+@pytest.mark.parametrize("wrapper_kind", ["mamba", "c8"])
+def test_kv_wrappers_forward_mrope_preemption_checksum_and_poll_hooks(wrapper_kind):
+    output = object()
+    taker = Mock()
+    sched_out = object()
+    inner = SimpleNamespace(
+        requires_step_completion=True,
+        handle_preemptions=Mock(),
+        record_mrope_position_delta=Mock(),
+        add_kv_checksums=Mock(return_value=output),
+        next_poll_time=Mock(return_value=12.5),
+        poll=Mock(),
+        transfer_results_taker=Mock(return_value=taker),
+    )
+    if wrapper_kind == "mamba":
+        wrapped = MambaCopyKVConnector(inner, Mock())
+    else:
+        cfg = SimpleNamespace(num_blocks=1, kv_cache_groups=[])
+        wrapped = C8VScaleKVConnector(inner, cfg, {})
+
+    assert wrapped.requires_step_completion is True
+    inner.requires_step_completion = False
+    assert wrapped.requires_step_completion is False
+    wrapped.requires_step_completion = True
+    assert inner.requires_step_completion is True
+    wrapped.handle_preemptions(sched_out)
+    wrapped.record_mrope_position_delta("req-1", -42)
+    assert wrapped.add_kv_checksums(output) is output
+    assert wrapped.next_poll_time() == 12.5
+    wrapped.poll()
+    assert wrapped.transfer_results_taker() is taker
+
+    inner.handle_preemptions.assert_called_once_with(sched_out)
+    inner.record_mrope_position_delta.assert_called_once_with("req-1", -42)
+    inner.add_kv_checksums.assert_called_once_with(output)
+    inner.next_poll_time.assert_called_once_with()
+    inner.poll.assert_called_once_with()
+    inner.transfer_results_taker.assert_called_once_with()
