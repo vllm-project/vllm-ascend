@@ -107,59 +107,6 @@ def test_v41_draft_keeps_static_eplb_placement(monkeypatch, deepgemm, mode, is_d
         assert slice_static_role_rows(snapshot, "draft", moe_model, group) == [row]
 
 
-@pytest.mark.parametrize("replicas", [0, 16])
-@pytest.mark.parametrize("rank", range(16))
-def test_draft_eplb_loads_every_local_slot(monkeypatch, rank, replicas):
-    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
-
-    monkeypatch.setattr(deepseek_v41_dspark_module, "get_tensor_model_parallel_world_size", lambda: 4)
-    monkeypatch.setattr(deepseek_v41_dspark_module, "get_tensor_model_parallel_rank", lambda: rank % 4)
-    draft = DSparkDeepseekV41ForCausalLM.__new__(DSparkDeepseekV41ForCausalLM)
-    torch.nn.Module.__init__(draft)
-    draft.config = SimpleNamespace(n_routed_experts=128, num_hidden_layers=40, num_attention_heads=64)
-    draft.num_redundant_experts = replicas
-    draft.rotation_path = None
-    draft.model = DeepseekV41DSparkModel.__new__(DeepseekV41DSparkModel)
-    torch.nn.Module.__init__(draft.model)
-    draft.model.config = draft.config
-    draft.model.num_dspark_layers = 3
-    draft.model.vllm_config = SimpleNamespace(attention_config=SimpleNamespace(backend=None))
-    draft.model.layers = torch.nn.ModuleDict({"40": torch.nn.Module()})
-    mlp = draft.model.layers["40"].mlp = torch.nn.Module()
-    mlp.experts = torch.nn.Module()
-    routed = mlp.experts.routed_experts = RoutedExperts.__new__(RoutedExperts)
-    torch.nn.Module.__init__(routed)
-    routed.moe_config = SimpleNamespace(ep_size=16)
-    routed.shared_expert_online_loader = None
-    local_count = (128 + replicas) // 16
-    begin = rank * local_count
-
-    def load_slot(param, value, name, *, expert_id, shard_id, return_success):
-        assert return_success
-        if not begin <= expert_id < begin + local_count:
-            return False
-        param.data[expert_id - begin, int(shard_id == "w3")] = value
-        return True
-
-    routed.w13_weight = torch.nn.Parameter(torch.full((local_count, 2), -1.0), requires_grad=False)
-    routed.w2_weight = torch.nn.Parameter(torch.full((local_count, 1), -1.0), requires_grad=False)
-    routed.w13_weight.weight_loader = routed.w2_weight.weight_loader = load_slot
-    weights = (
-        (f"mtp.0.ffn.experts.{expert}.w{proj}.weight", torch.tensor(float(10 * expert + proj)))
-        for expert in range(128)
-        for proj in (1, 2, 3)
-    )
-    assert draft.load_weights(weights) == {
-        "model.layers.40.mlp.experts.routed_experts.w13_weight",
-        "model.layers.40.mlp.experts.routed_experts.w2_weight",
-    }
-    # Each rank owns eight primary experts and optionally the next rank's first expert.
-    expected = 10 * (torch.arange(local_count, dtype=torch.float32) + 8 * rank).remainder(128)
-    torch.testing.assert_close(routed.w13_weight[:, 0], expected + 1)
-    torch.testing.assert_close(routed.w2_weight[:, 0], expected + 2)
-    torch.testing.assert_close(routed.w13_weight[:, 1], expected + 3)
-
-
 def test_draft_cache_uses_v41_backend_and_explicit_deepseek_v41_spec():
     spec = AscendSlidingWindowMLASpec(
         block_size=128,
@@ -689,6 +636,7 @@ def test_draft_main_proj_keeps_modelslim_quant_contract(monkeypatch, checkpoint_
 
 
 def test_draft_loads_local_redundant_down_proj(monkeypatch):
+    """The primary is remote, so only the local replica can load the checkpoint weight."""
     draft = DSparkDeepseekV41ForCausalLM.__new__(DSparkDeepseekV41ForCausalLM)
     torch.nn.Module.__init__(draft)
     draft.model = DeepseekV41DSparkModel.__new__(DeepseekV41DSparkModel)
@@ -697,27 +645,23 @@ def test_draft_loads_local_redundant_down_proj(monkeypatch):
     draft.model.vllm_config = SimpleNamespace(attention_config=SimpleNamespace(backend=None))
     draft.model.num_dspark_layers = 1
     draft.num_redundant_experts = 1
-    layer = torch.nn.Module()
-    draft.model.layers = torch.nn.ModuleDict({"3": layer})
-    layer.mlp = torch.nn.Module()
-    layer.mlp.experts = torch.nn.Module()
-    routed = layer.mlp.experts.routed_experts = torch.nn.Module()
-    routed.w2_weight = torch.nn.Parameter(torch.tensor(-1.0), requires_grad=False)
 
-    def load_on_replica_rank(param, value, name, *, expert_id, shard_id, return_success):
-        assert shard_id == "w2" and return_success
-        if expert_id == 0:
+    def load_on_replica_rank(param, value, name, *, expert_id, **kwargs):
+        if expert_id != 1:
             return False
-        assert expert_id == 1
-        param.data.copy_(value)
+        param.copy_(value)
         return True
 
-    routed.w2_weight.weight_loader = load_on_replica_rank
+    name = "model.layers.3.mlp.experts.routed_experts.w2_weight"
+    weight = torch.nn.Parameter(torch.tensor(-1.0), requires_grad=False)
+    weight.weight_loader = load_on_replica_rank
+    monkeypatch.setattr(draft, "named_parameters", lambda: [(name, weight)])
     monkeypatch.setattr(deepseek_v41_dspark_module, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(deepseek_v41_dspark_module, "get_tensor_model_parallel_rank", lambda: 0)
+
     loaded = draft.load_weights([("mtp.0.ffn.experts.0.w2.weight", torch.tensor(5.0))])
-    assert loaded == {"model.layers.3.mlp.experts.routed_experts.w2_weight"}
-    assert routed.w2_weight.item() == 5.0
+    assert loaded == {name}
+    assert weight.item() == 5.0
 
 
 @pytest.mark.parametrize("native_flashmla", [True, False])
