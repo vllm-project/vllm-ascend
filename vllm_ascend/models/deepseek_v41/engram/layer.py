@@ -16,6 +16,8 @@ from vllm_ascend.ops.triton.engram_gate_a3 import fused_engram_gate_a3
 
 from .common import engram_gate
 
+PREFILL_GATE_MIN_TOKENS = 8192
+
 
 @torch.library.custom_op("vllm_ascend::dsv41_hbm_engram_gate", mutates_args=())
 def hbm_engram_gate(
@@ -61,6 +63,24 @@ class AscendEngram(nn.Module):
         self.q_weight = nn.Parameter(torch.empty(self.hc_mult, self.dim, dtype=torch.bfloat16))
         self.k_weight = nn.Parameter(torch.empty(self.hc_mult, self.dim, dtype=torch.bfloat16))
 
+    def prepare_prefill_gate(self) -> None:
+        """Rebuild the derived gate weight after loading head-sharded FP8 tables."""
+        if (
+            self.hc_mult != 4
+            or self.dim != 5120
+            or self.embed_tokens.storage_dtype != torch.float8_e4m3fn
+            or self.embed_tokens.cpu_offload
+            or not get_current_hardware_profile().supports(HardwareCapability.ENGRAM_UNROTATED_GATE)
+        ):
+            return
+        try:
+            from tile_kernels.engram import fused_weight  # type: ignore[import-not-found]
+        except ImportError:
+            # Plain lookup also runs on installations without TileKernels.
+            return
+        weight = fused_weight(self.q_weight, self.k_weight)
+        self.register_buffer("prefill_gate_weight", weight, persistent=False)
+
     def supports_packed_lookup(self) -> bool:
         from vllm_ascend.quantization.methods import AscendW8A8MXFP8DynamicLinearMethod
 
@@ -85,6 +105,17 @@ class AscendEngram(nn.Module):
         if hidden_states.device.type == "npu":
             profile = get_current_hardware_profile()
             if rotation is None and profile.supports(HardwareCapability.ENGRAM_UNROTATED_GATE):
+                if (
+                    hasattr(self, "prefill_gate_weight")
+                    and not isinstance(rows, tuple)
+                    and hidden_states.shape[0] >= PREFILL_GATE_MIN_TOKENS
+                    and hidden_states.dtype == kv.dtype == torch.bfloat16
+                    and hidden_states.is_contiguous()
+                    and kv.is_contiguous()
+                    and token_mask.dtype == torch.bool
+                ):
+                    # Plain lookup marks active tokens. The packed and TileKernels masks mark blocked tokens.
+                    return hbm_engram_gate(hidden_states, kv, self.prefill_gate_weight, ~token_mask, self.eps)
                 return fused_engram_gate(
                     hidden_states,
                     kv,

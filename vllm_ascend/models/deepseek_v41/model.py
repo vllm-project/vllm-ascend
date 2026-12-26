@@ -150,7 +150,7 @@ from .engram.embedding import (
     preflight_engram_checkpoint,
 )
 from .engram.hash_state import AscendNgramHashState
-from .engram.layer import AscendEngram
+from .engram.layer import PREFILL_GATE_MIN_TOKENS, AscendEngram
 from .engram.local_shared_vmm import (
     EngramSharedInitError,
     EngramSharedReleaseError,
@@ -1744,12 +1744,15 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                     validate()
 
     def process_weights_after_loading(self) -> None:
-        """Publish row-sharded Engram tables into the DeepEP buffer."""
+        """Prepare Engram gates and publish row-sharded tables into the DeepEP buffer."""
         if self._engram_edp_buffer is not None or not self.has_engram:
             return
         tables = tuple(self.layers[layer_id].engram.embed_tokens for layer_id in self.local_engram_layer_ids)
         row_tables = tuple(table for table in tables if getattr(table, "edp_row_sharded", False))
         if not row_tables:
+            if not self.use_sequence_parallel and not self.engram_rotated:
+                for layer_id in self.local_engram_layer_ids:
+                    self.layers[layer_id].engram.prepare_prefill_gate()
             return
         if len(row_tables) != len(tables):
             raise RuntimeError("all local Engram layers must use the same EDP row-sharding mode")
@@ -2550,12 +2553,26 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 if isinstance(lookup, tuple):
                     hidden_states = layer.engram(hidden_states, (lookup[0][:n], lookup[1][:n]), active_mask, None)
                 else:
-                    hidden_states[:n] = layer.engram(
+                    gated = layer.engram(
                         hidden_states[:n],
                         lookup[:n],
                         active_mask,
                         self.engram_rotation if self.engram_rotated else None,
                     )
+                    # The gate returns all n rows in a fresh tensor. Reuse it like the packed
+                    # path above to avoid copying 320 MiB per Engram layer at 8K prefill.
+                    if (
+                        not use_sequence_parallel
+                        and not self.engram_rotated
+                        and hasattr(layer.engram, "prefill_gate_weight")
+                        and n >= PREFILL_GATE_MIN_TOKENS
+                        and gated.dtype == hidden_states.dtype
+                        and gated.is_contiguous()
+                    ):
+                        hidden_states = gated
+                    else:
+                        hidden_states[:n] = gated
+                    del gated
             next_idx = layer.layer_idx + 1
             next_layer = self.layers[next_idx] if next_idx < fusion_end else None
             hidden_states, pre_mix = layer(
