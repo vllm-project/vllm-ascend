@@ -864,21 +864,25 @@ def test_delivered_indexer_quant_scatter_and_warmup(monkeypatch: pytest.MonkeyPa
     monkeypatch.setitem(sys.modules, "cann_ops_transformer.ops", fake_ops)
     profile = _profile_with_capabilities(HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED)
     monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: profile)
+    A5DeviceAdaptor._load_indexer_quant_cache.cache_clear()
 
     kv = torch.zeros((2, 128), dtype=torch.bfloat16)
     k_cache = torch.zeros((1, 4, 1, 128), dtype=torch.float8_e4m3fn)
     s_cache = torch.zeros((1, 4, 1, 1), dtype=torch.float32)
     slots = torch.tensor([0, 1], dtype=torch.int32)
 
-    out_kv, out_scale = A5DeviceAdaptor.indexer_quant_scatter_part1(kv, k_cache, None, slots, s_cache)
-    assert out_kv is kv and out_scale is None
-    indexer_quant_cache.assert_called_once()
-    assert indexer_quant_cache.call_args.kwargs == {"quant_mode": "fp8", "round_scale": False}
+    try:
+        out_kv, out_scale = A5DeviceAdaptor.indexer_quant_scatter_part1(kv, k_cache, None, slots, s_cache)
+        assert out_kv is kv and out_scale is None
+        indexer_quant_cache.assert_called_once()
+        assert indexer_quant_cache.call_args.kwargs == {"quant_mode": "fp8", "round_scale": False}
 
-    indexer_quant_cache.reset_mock()
-    A5DeviceAdaptor.warmup_indexer_quant_scatter(kv, slots)
-    indexer_quant_cache.assert_called_once()
-    assert indexer_quant_cache.call_args.args[3].tolist() == [-1, -1]
+        indexer_quant_cache.reset_mock()
+        A5DeviceAdaptor.warmup_indexer_quant_scatter(kv, slots)
+        indexer_quant_cache.assert_called_once()
+        assert indexer_quant_cache.call_args.args[3].tolist() == [-1, -1]
+    finally:
+        A5DeviceAdaptor._load_indexer_quant_cache.cache_clear()
 
 
 def test_v41_delivered_mhc_pre_and_post_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:

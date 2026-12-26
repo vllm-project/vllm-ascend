@@ -45,6 +45,13 @@ _DSL_ATTENTION_TAKES_OUT = [True]
 _DROPPED_WARNED: dict[int, bool] = {}
 
 
+@cache
+def _get_accepted_params(fn):
+    import inspect
+
+    return inspect.signature(fn).parameters
+
+
 def _dsl_call(fn, /, **kwargs):
     """Call a delivered DSL kernel by keyword, dropping params this build lacks.
 
@@ -53,10 +60,9 @@ def _dsl_call(fn, /, **kwargs):
     call silently binds the wrong slots. Drop parameters the binding does not
     expose instead of failing the whole call.
     """
-    import inspect
     import warnings
 
-    accepted = inspect.signature(fn).parameters
+    accepted = _get_accepted_params(fn)
     dropped = sorted(k for k in kwargs if k not in accepted)
     if dropped and not _DROPPED_WARNED.get(id(fn)):
         _DROPPED_WARNED[id(fn)] = True

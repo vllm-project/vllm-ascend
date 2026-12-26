@@ -1687,6 +1687,13 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         return ops.quant_lightning_indexer_metadata, ops.quant_lightning_indexer
 
     @staticmethod
+    @lru_cache(maxsize=1)
+    def _load_indexer_quant_cache():
+        from cann_ops_transformer.ops import indexer_quant_cache
+
+        return indexer_quant_cache
+
+    @staticmethod
     def get_dsa_lightning_indexer_op():
         if not get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED):
             return BaseDeviceAdaptor.get_dsa_lightning_indexer_op()
@@ -2105,9 +2112,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         if kv is None:
             return None, None
         if get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED):
-            from cann_ops_transformer.ops import indexer_quant_cache
-
-            indexer_quant_cache(
+            A5DeviceAdaptor._load_indexer_quant_cache()(
                 indexer_k_cache,
                 indexer_scale_cache,
                 kv.reshape(-1, kv.shape[-1]),
