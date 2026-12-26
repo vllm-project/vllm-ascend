@@ -889,10 +889,11 @@ def test_qsa_unified_allocation_preserves_runtime_views(
     )
     source = "model.layers.11.self_attn"
     keys, values = caches[f"{source}.attn"]
-    (raw,) = caches[f"{source}.indexer.raw_key_cache"]
-    (compressed,) = caches[f"{source}.indexer.compressed_key_cache"]
+    raw = caches[f"{source}.indexer.raw_key_cache"]
+    compressed = caches[f"{source}.indexer.compressed_key_cache"]
     conv, ssm = caches["model.layers.0.linear_attn"]
-    (ple,) = caches["model.ple"]
+    ple_spec = next(g.kv_cache_specs["model.ple"] for g in config.kv_cache_groups if "model.ple" in g.kv_cache_specs)
+    (ple,) = ple_spec.split_states(caches["model.ple"])
     hidden = caches["model.cache_only_layers.0"]
     kernel_pages = num_blocks * (manager_block_size // 128)
     assert keys.shape == values.shape == (kernel_pages, 128, 1, 64)
@@ -905,7 +906,9 @@ def test_qsa_unified_allocation_preserves_runtime_views(
     assert ple.shape == (num_blocks, 3, 5) and ple.is_contiguous()
     ple_tensor = next(tensor for tensor in config.kv_cache_tensors if tensor.layers == ["model.ple"])
     assert ple_tensor.block_stride == 3 * 5 * 2
-    assert hidden.shape == (num_blocks, 1, 128, 64)
+    hidden_kernel = kernel_sizes[config.group_id_by_layer["model.cache_only_layers.0"]]
+    assert 128 % hidden_kernel == 0
+    assert hidden.shape == (num_blocks * (128 // hidden_kernel), 1, hidden_kernel, 64)
     components = (keys, values, raw, compressed, conv, ssm, ple, hidden)
     assert len({component.untyped_storage().data_ptr() for component in components}) == 1
 
@@ -1070,7 +1073,7 @@ def test_qsa_raw_cache_binds_keys_and_rope_positions(monkeypatch):
     raw_name = next(
         name for group in config.kv_cache_groups for name in group.layer_names if name.endswith(".raw_key_cache")
     )
-    (raw_tensor,) = caches[raw_name]
+    raw_tensor = caches[raw_name]
     raw_layer = qsa.AscendQSARawKeyCache(
         head_size=32,
         dtype=raw_tensor.dtype,
@@ -1179,7 +1182,7 @@ def test_compressed_qsa_builder_and_cache_use_matching_pages(monkeypatch, manage
     )
     from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 
-    (compressed_tensor,) = caches[name]
+    compressed_tensor = caches[name]
     bind_kv_cache_to_layers({name: caches[name]}, {name: layer})
     assert layer.kv_cache is compressed_tensor
     keys_per_page = kernel_block_size // 4
@@ -1365,8 +1368,17 @@ def _allocate_qsa_composite_cache(monkeypatch, groups, runtime_config, compresse
 
     attn_groups = cache_storage.cache_groups(config, layers, {})
     grouped: list[list[AttentionGroup]] = [[] for _ in config.kv_cache_groups]
+    # Match Core's backend/spec/query-head grouping for the composite pool.
+    by_key = {}
     for group in attn_groups:
-        grouped[group.kv_cache_group_id].append(group)
+        name = group.layer_names[0]
+        key = (group.kv_cache_group_id, group.backend, group.kv_cache_spec, getattr(layers[name], "num_heads", 0))
+        if key in by_key:
+            by_key[key].layer_names.append(name)
+        else:
+            by_key[key] = group
+            grouped[group.kv_cache_group_id].append(group)
+    attn_groups = list(by_key.values())
     block_sizes = prepare_kernel_block_sizes(config, grouped)
     for group in attn_groups:
         kernel_size = select_common_block_size(
@@ -1424,7 +1436,7 @@ def test_qsa_composite_retains_manager_block_for_distinct_kernel_sizes(
 
     key, value = caches[main_group.layer_names[0]]
     assert key.shape == value.shape == (config.num_blocks * expected_main_factor, 128, 1, 64)
-    (compressed_cache,) = caches[compressed_group.layer_names[0]]
+    compressed_cache = caches[compressed_group.layer_names[0]]
     expected_keys_per_page = (manager_block_size // expected_compressed_factor) // 4
     assert compressed_cache.shape == (config.num_blocks * expected_compressed_factor, expected_keys_per_page, 1, 32)
     _assert_qsa_compressed_page_boundary(compressed_cache, compressed_metadata, manager_table, manager_block_size)
@@ -1450,7 +1462,7 @@ def test_qsa_dcp_gathers_from_reserved_composite_pages(monkeypatch, explicit_blo
     )
     name = compressed_group.layer_names[0]
     compressed = config.compilation_config.static_forward_context[name]
-    (cache,) = caches[name]
+    cache = caches[name]
     assert cache.size(1) == keys_per_page
     config.parallel_config.cp_kv_cache_interleave_size = manager_block_size
     layer = qsa.AscendQwen4ExpQSAAttention.__new__(qsa.AscendQwen4ExpQSAAttention)
@@ -1458,9 +1470,9 @@ def test_qsa_dcp_gathers_from_reserved_composite_pages(monkeypatch, explicit_blo
     layer.vllm_config = config
     layer.indexer = SimpleNamespace(compressed_key_cache=compressed)
     layer.attn_backend = main_group.backend
-    layer.num_kv_heads = first_layout(main_group).num_kv_heads
-    layer.head_dim = first_layout(main_group).head_size
-    layer.kv_cache_torch_dtype = first_layout(main_group).dtype
+    layer.num_kv_heads = main_group.kv_cache_spec.num_kv_heads
+    layer.head_dim = main_group.kv_cache_spec.head_size
+    layer.kv_cache_torch_dtype = main_group.kv_cache_spec.dtype
     workspace = WorkspaceManager(torch.device("cpu"))
     monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
     monkeypatch.setattr(qsa_dcp, "current_workspace_manager", lambda: workspace)
@@ -1695,6 +1707,9 @@ def test_hidden_state_cache_views_support_zero_layer_stride() -> None:
         kv_cache_tensors=[descriptor],
         kv_cache_groups=[make_cache_group(layer_names=names, kv_cache_spec=spec)],
     )
+    from vllm_ascend.worker.kv_cache_placement import expand_layerwise_aliases
+
+    config.kv_cache_tensors = expand_layerwise_aliases(config)
     layers = {name: SimpleNamespace(get_attn_backend=lambda: CacheOnlyAttentionBackend) for name in names}
     backing = torch.zeros(backing_size, dtype=torch.int8)
     attn_groups = cache_storage.cache_groups(config, layers, {})
