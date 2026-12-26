@@ -14,6 +14,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
 )
 from vllm.v1.metrics.utils import create_metric_per_engine
 
+LOOKUP_RPC_FAILURES_KEY = "lookup_rpc_failures"
+
 LOAD_GET_HISTOGRAM_BUCKETS = (
     1e-3,
     5e-3,
@@ -44,6 +46,9 @@ class AscendStoreKVConnectorStats(KVConnectorStats):
         return not self.data
 
     def aggregate(self, other: KVConnectorStats) -> KVConnectorStats:
+        # The scheduler publishes cumulative counts; keep the newest snapshot.
+        if lookup := other.data.get(LOOKUP_RPC_FAILURES_KEY):
+            self.data[LOOKUP_RPC_FAILURES_KEY] = dict(lookup)
         if durations := other.data.get("load_get_duration_seconds"):
             self.data.setdefault("load_get_duration_seconds", []).extend(durations)
         if num_keys := other.data.get("load_get_keys"):
@@ -123,8 +128,17 @@ class AscendStorePromMetrics(KVConnectorPromMetrics):
             ),
             per_engine_labelvalues,
         )
+        # Gauge of the client's cumulative total; it carries an extra "failure" label,
+        # so labels are bound at observe time instead of via create_metric_per_engine().
+        self._lookup_rpc_failures = self._gauge_cls(
+            name="vllm:ascend_store_lookup_rpc_failures",
+            documentation="Cumulative AscendStore lookup RPC failures by stage and error code.",
+            labelnames=[*labelnames, "failure"],
+        )
 
     def observe(self, transfer_stats_data: dict[str, Any], engine_idx: int = 0) -> None:
+        for category, count in transfer_stats_data.get(LOOKUP_RPC_FAILURES_KEY, {}).items():
+            self._lookup_rpc_failures.labels(*self.per_engine_labelvalues[engine_idx], category).set(count)
         metric = self._load_get_duration.get(engine_idx)
         if metric is not None:
             for duration in transfer_stats_data.get("load_get_duration_seconds", ()):

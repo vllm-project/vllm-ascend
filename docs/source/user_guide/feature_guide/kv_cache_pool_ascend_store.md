@@ -1674,6 +1674,7 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `kv_load_failure_policy` | str | fail | No | recompute / fail | Behavior when KV loading fails: `recompute` rolls back and recomputes (does not yet support hybrid attention models like DeepSeek-V4, Qwen 3.5), `fail` terminates the request. When using MultiConnector, configure on the top-level `kv-transfer-config`. |
 | `lookup_rpc_port` | str | No default | Yes | Distinct service identifier (e.g., "0", "1") | Local IPC identifier between pooling scheduler and worker processes. DP replicas within a service are isolated automatically; independently launched services sharing the RPC base directory need unique values. The legacy name `mooncake_rpc_port` is deprecated; use `lookup_rpc_port`. |
+| `lookup_rpc_timeout_ms` | int | 5000 | No | Positive integer, in milliseconds; `0`, negative values and values above 2147483647 (the socket-option ceiling) are rejected when the client is created | Wall-clock deadline for one lookup RPC, shared by send, reply wait and reply validation. Any timeout or RPC fault fails open: the lookup reports 0 external hit tokens, the scheduler keeps computing locally, and the client rebuilds its socket inside the same call. |
 | `load_async` | bool | false | No | true / false | Whether to enable asynchronous loading. |
 | `backend` | str | mooncake | No | mooncake / memcache / yuanrong | KV Pool storage backend. |
 | `save_decode_cache` | bool | false | No | true / false | Save complete Decode KV blocks on a consumer. Prefill writes are skipped until Decode saving starts, when missing Prefill ancestors can be filled. Supports blockwise and layerwise transfer. |
@@ -1737,6 +1738,17 @@ An explicit `qos_priority` overrides a different backend value and logs a warnin
 
 - **Mooncake** uses the literal key `comm_resource_config.qos` inside the `store` object of `ASCEND_GLOBAL_RESOURCE_CONFIG`. The worker creates the object if needed and preserves the top-level P/D priority and other settings.
 - **Memcache** uses `MF_DEVICE_UB_QOS`.
+
+### Lookup RPC Wire Protocol
+
+The scheduler-to-worker lookup RPC carries a versioned msgpack envelope in a single reply frame:
+
+- success: `{"version": 1, "status": "ok", "hit_tokens": N, "tail_key_boundaries": [...]}`
+- failure: `{"version": 1, "status": "error", "code": CODE, "message": SANITIZED_MESSAGE}`
+
+A reply that is not this envelope, including the unversioned `(hit_length, tail_key_boundaries)` tuple, is a protocol error and fails open to 0 external hit tokens; an unsupported `version` is treated the same way. A lookup request carries exactly five frames (type, token length, KV group list, HBM hit count, block-hash list); surplus frames are rejected. Error `code` is one of `frame_count`, `field_invalid`, `decode_error`, `backend_error`, or `internal_error`; any other value is classified as `decode:field_invalid`.
+
+The scheduler-side client and the worker-side server are joined by `lookup_rpc_port` and ship in the same package, so both ends are upgraded together. A broken lookup RPC fails open to a cache miss.
 
 ## FAQ
 

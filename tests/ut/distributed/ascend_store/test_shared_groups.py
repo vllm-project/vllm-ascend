@@ -8,7 +8,6 @@ from types import SimpleNamespace
 
 import pytest
 from zmq.constants import SocketOption
-from zmq.error import ZMQError
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import lookup_key
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import SharedPoolTransfer
@@ -86,7 +85,7 @@ def test_unavailable_worker_is_not_a_cache_miss(tmp_path, monkeypatch):
     monkeypatch.setattr(lookup_key, "get_zmq_rpc_path_lookup", lambda _: f"ipc://{tmp_path}/absent")
     client = lookup_key.LookupKeyClient(None)
     client.socket.setsockopt(SocketOption.RCVTIMEO, 20)
-    with pytest.raises(ZMQError):
+    with pytest.raises(RuntimeError, match="timed out"):
         client.describe_shared_groups(4)
     assert client.closed
 

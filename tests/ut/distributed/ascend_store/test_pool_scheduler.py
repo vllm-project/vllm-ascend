@@ -40,8 +40,8 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.serial_utils import MsgpackEncoder
-from zmq.constants import RCVTIMEO, REP
-from zmq.error import Again, ZMQError
+from zmq.constants import RCVTIMEO, REP, SNDTIMEO
+from zmq.error import ZMQError
 from zmq.sugar.context import Context
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
@@ -69,7 +69,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import MEMCACHE_SSD_HIT_GVA
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import LayerwiseKVPoolScheduler
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import RESP_ERR, get_zmq_rpc_path_lookup
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import get_zmq_rpc_path_lookup
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
     AscendStoreKVConnectorWorkerMetadata,
@@ -1955,10 +1955,18 @@ class TestLookupKeyClient(unittest.TestCase):
 
         mock_socket = MagicMock()
         mock_make_socket.return_value = mock_socket
-        mock_socket.recv_multipart.return_value = MsgpackEncoder().encode((32, ()))
+        mock_socket.recv_multipart.return_value = [b"envelope"]
         mock_encoder_cls.return_value.encode.side_effect = [[b"hashes"], [b"groups"]]
 
         client = LookupKeyClient(config)
+        # The decoder is fed the decoded envelope.
+        client.decoder = MagicMock()
+        client.decoder.decode.return_value = {
+            "version": 1,
+            "status": "ok",
+            "hit_tokens": 32,
+            "tail_key_boundaries": [],
+        }
         self.assertEqual(client.lookup(64, [b"\\xaa\\xbb"], hbm_hit_tokens=16), StoreLookupResult(32))
         mock_socket.send_multipart.assert_called_once()
         frames = mock_socket.send_multipart.call_args.args[0]
@@ -1970,7 +1978,7 @@ class TestLookupKeyClient(unittest.TestCase):
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key.make_zmq_socket")
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key.zmq.Context")
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key.MsgpackEncoder")
-    def test_lookup_zmq_error_returns_zero_and_closes_client(
+    def test_lookup_zmq_error_returns_zero_and_rebuilds_socket(
         self, mock_encoder_cls, mock_context_cls, mock_make_socket
     ):
         config = MagicMock()
@@ -1978,18 +1986,30 @@ class TestLookupKeyClient(unittest.TestCase):
         config.parallel_config.data_parallel_index = 0
         config.kv_transfer_config.kv_connector_extra_config = {}
 
-        mock_socket = MagicMock()
-        mock_make_socket.return_value = mock_socket
-        mock_socket.recv_multipart.side_effect = ZMQError("timeout")
-        mock_encoder_cls.return_value.encode.side_effect = [[b"hashes"], [b"groups"]]
+        retired = MagicMock()
+        rebuilt = MagicMock()
+        rebuilt.recv_multipart.return_value = [b"envelope"]
+        mock_make_socket.side_effect = [retired, rebuilt]
+        retired.recv_multipart.side_effect = ZMQError("timeout")
+        mock_encoder_cls.return_value.encode.side_effect = [[b"hashes"], [b"groups"]] * 2
 
         client = LookupKeyClient(config)
+        client.decoder = MagicMock()
+        client.decoder.decode.return_value = {
+            "version": 1,
+            "status": "ok",
+            "hit_tokens": 24,
+            "tail_key_boundaries": [],
+        }
         self.assertEqual(client.lookup(64, [b"\\xaa\\xbb"], hbm_hit_tokens=16), StoreLookupResult(0))
-        self.assertTrue(client.closed)
-        mock_socket.close.assert_called_once_with(linger=0)
-        client.ctx.term.assert_called_once_with()
-        self.assertEqual(client.lookup(64, []), StoreLookupResult(0))
-        mock_socket.send_multipart.assert_called_once()
+        # Recovery happens in the failing call: old handle closed with linger=0, new REQ open.
+        self.assertFalse(client.closed)
+        retired.close.assert_called_once_with(linger=0)
+        self.assertEqual(mock_make_socket.call_count, 2)
+        self.assertIs(client.socket, rebuilt)
+        client.ctx.term.assert_not_called()
+        self.assertEqual(client.lookup(64, [b"\\xaa\\xbb"], hbm_hit_tokens=16), StoreLookupResult(24))
+        client.close()
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key.make_zmq_socket")
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key.zmq.Context")
@@ -2003,7 +2023,29 @@ class TestLookupKeyClient(unittest.TestCase):
         mock_make_socket.return_value = mock_socket
 
         LookupKeyClient(config)
-        mock_socket.setsockopt.assert_called_once_with(RCVTIMEO, 1000)
+        self.assertEqual(
+            list(mock_socket.setsockopt.call_args_list[:2]),
+            [call(SNDTIMEO, 5000), call(RCVTIMEO, 5000)],
+        )
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key.make_zmq_socket")
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key.zmq.Context")
+    def test_lookup_rpc_timeout_ms_is_configurable(self, mock_context_cls, mock_make_socket):
+        config = MagicMock()
+        config.parallel_config.data_parallel_rank = 0
+        config.parallel_config.data_parallel_index = 0
+        config.kv_transfer_config.kv_connector_extra_config = {"lookup_rpc_timeout_ms": 250}
+
+        mock_socket = MagicMock()
+        mock_make_socket.return_value = mock_socket
+
+        client = LookupKeyClient(config)
+
+        self.assertEqual(client.timeout_ms, 250)
+        self.assertEqual(
+            list(mock_socket.setsockopt.call_args_list[:2]),
+            [call(SNDTIMEO, 250), call(RCVTIMEO, 250)],
+        )
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_lookup_failure_rebuilds_client(self, mock_client_cls):
@@ -2103,10 +2145,15 @@ class TestKVPoolSchedulerResetStore(unittest.TestCase):
         scheduler.client.reset.return_value = False
         self.assertFalse(scheduler.reset_store())
 
-    def test_reset_store_rpc_error(self):
+    def test_reset_store_rpc_error_does_not_log_exception_payload(self):
         scheduler = self._scheduler()
-        scheduler.client.reset.side_effect = RuntimeError("zmq")
-        self.assertFalse(scheduler.reset_store())
+        secret = "sensitive-lookup-key"
+        scheduler.client.reset.side_effect = RuntimeError(f"reset failed for {secret}")
+
+        with self.assertLogs("vllm", level="DEBUG") as logs:
+            self.assertFalse(scheduler.reset_store())
+
+        self.assertNotIn(secret, "\n".join(logs.output))
 
     def test_reset_store_rejects_inflight_sends(self):
         scheduler = self._scheduler()
@@ -3213,7 +3260,17 @@ def test_lookup_returns_length_and_tail_boundaries(mock_context_cls, mock_make_s
     config.parallel_config.data_parallel_index = 0
     config.kv_transfer_config.kv_connector_extra_config = {}
     socket = mock_make_socket.return_value
-    socket.recv_multipart.side_effect = [[RESP_ERR], MsgpackEncoder().encode((32, boundaries))]
+    socket.recv_multipart.side_effect = [
+        MsgpackEncoder().encode({"version": 1, "status": "error", "code": "backend_error", "message": "lookup failed"}),
+        MsgpackEncoder().encode(
+            {
+                "version": 1,
+                "status": "ok",
+                "hit_tokens": 32,
+                "tail_key_boundaries": [[boundary.group_id, boundary.num_tokens] for boundary in boundaries],
+            }
+        ),
+    ]
     client = LookupKeyClient(config)
     try:
         assert client.lookup(48, [b"hash"], [0, 1]) == StoreLookupResult(0)
@@ -3359,47 +3416,6 @@ def test_partial_hit_save_policy_for_layerwise_vs_async_bulk(use_layerwise, expe
     if expected_can_save:
         assert (meta.save_start_token, meta.save_end_token) == (0, 64)
         assert load_spec.clamp_save_start(0, 16) == 1
-
-
-# Verify RPC transport failures close resources and prevent a second send on a failed client.
-@pytest.mark.parametrize(
-    "stage,timeout", [("send_multipart", True), ("recv", False)], ids=["send-timeout", "recv-error"]
-)
-def test_lookup_transport_failure_closes_and_short_circuits(stage, timeout):
-    module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key"
-    with patch(f"{module}.zmq.Context"), patch(f"{module}.make_zmq_socket") as make_socket:
-        client = LookupKeyClient(make_config())
-        client.encoder = MagicMock()
-        client.encoder.encode.side_effect = [[b"hash"], [b"group"]]
-        socket = make_socket.return_value
-        sent = []
-        received = []
-        closed = []
-        terminated = []
-
-        def send_multipart(*args, **kwargs):
-            sent.append((args, kwargs))
-            if stage == "send_multipart":
-                raise Again() if timeout else ZMQError("transport failed")
-
-        def recv(*args):
-            received.append(args)
-            if stage == "recv":
-                raise Again() if timeout else ZMQError("transport failed")
-            return MsgpackEncoder().encode((0, ()))
-
-        socket.send_multipart.side_effect = send_multipart
-        socket.recv_multipart.side_effect = recv
-        socket.close.side_effect = lambda **kwargs: closed.append(kwargs)
-        client.ctx.term.side_effect = lambda: terminated.append(True)
-        assert client.lookup(32, [b"a"]) == StoreLookupResult(0)
-        assert client.closed
-        assert client.lookup(32, [b"a"]) == StoreLookupResult(0)
-        client.close()
-        assert len(sent) == 1
-        assert len(received) == (stage == "recv")
-        assert closed == [{"linger": 0}]
-        assert terminated == [True]
 
 
 # Verify unsigned wire values are validated before sending.

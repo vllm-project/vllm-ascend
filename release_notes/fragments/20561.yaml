@@ -1,0 +1,23 @@
+pr: 20561
+entries:
+  - category: feature
+    text: >-
+      Added the `lookup_rpc_timeout_ms` KV-connector extra-config parameter
+      (default 5000 ms) that bounds the AscendStore external KV lookup RPC with
+      one wall-clock deadline covering send, wait and response validation.
+      Non-positive or non-integer values are rejected at client construction.
+  - category: feature
+    text: >-
+      The scheduler-side lookup now reports rate-limited failure counts per
+      stage and error code, with logs limited to counts and durations so KV
+      cache keys are never written to logs. The counts are also exported as
+      the Prometheus gauge `vllm:ascend_store_lookup_rpc_failures`, labelled
+      by engine and `failure="<stage>:<code>"`. An engine with no failures
+      publishes no samples.
+  - category: breaking
+    text: >-
+      The AscendStore lookup RPC response is now a single-frame versioned
+      msgpack envelope instead of a plain `(hit_length, tail_key_boundaries)`
+      tuple, so a zero-hit miss is distinguishable from a worker-side failure.
+      Scheduler and worker are upgraded together; the plain tuple reply is
+      rejected as a protocol error.

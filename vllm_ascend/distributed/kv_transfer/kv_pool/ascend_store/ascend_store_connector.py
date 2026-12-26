@@ -707,6 +707,10 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         return self.connector_worker.build_connector_worker_meta()
 
     def get_kv_connector_stats(self) -> KVConnectorStats | None:
+        # vLLM calls this on the scheduler connector too (Scheduler.update_from_output);
+        # the lookup-RPC failure counters live on the scheduler side.
+        if self.connector_scheduler is not None:
+            return self.connector_scheduler.get_stats()
         if self.connector_worker is None:
             return None
         return self.connector_worker.get_stats()
