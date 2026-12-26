@@ -271,7 +271,44 @@ int main() {
     TEST_CHECK(tr.exec_created == 1);
     tr.assert_clean(1);
   }
+  // 9. Candidate dlopen handle RAII: rejected candidates close, accepted stays resident
+  {
+    int closed = 0;
+    auto close_handle = [&closed](void *h) noexcept {
+      if (h != nullptr) {
+        ++closed;
+      }
+    };
+    int dummy = 0;
+    void *resident = nullptr;
+    // Null candidate: no close
+    {
+      void *h = nullptr;
+      auto guard = vllm_ascend::op_api_detail::MakeScopeGuard(
+          [&h, &close_handle]() noexcept { close_handle(h); });
+      (void)guard;
+    }
+    TEST_CHECK(closed == 0);
+    // Rejected candidate (e.g. dlsym/dladdr/origin failure): closed on scope exit
+    {
+      void *h = &dummy;
+      auto guard = vllm_ascend::op_api_detail::MakeScopeGuard(
+          [&h, &close_handle]() noexcept { close_handle(h); });
+      (void)guard;
+    }
+    TEST_CHECK(closed == 1);
+    // Accepted candidate: disarmed via dismiss(), never closed
+    {
+      void *h = &dummy;
+      auto guard = vllm_ascend::op_api_detail::MakeScopeGuard(
+          [&h, &close_handle]() noexcept { close_handle(h); });
+      guard.dismiss();
+      resident = h;
+    }
+    TEST_CHECK(resident == &dummy);
+    TEST_CHECK(closed == 1);
+  }
 
-  std::printf("test_op_api_raii: ALL 8 FAILURE-INJECTION & HANDOFF CASES PASSED\n");
+  std::printf("test_op_api_raii: ALL 9 FAILURE-INJECTION & HANDOFF CASES PASSED\n");
   return 0;
 }
