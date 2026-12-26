@@ -122,10 +122,18 @@ class AscendModelState(DefaultModelState):
     slot_mappings: torch.Tensor
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig, block_tables: BlockTables) -> None:
-        # NPUModelRunner already splits pages before get_kv_connector runs;
-        # keep this as a no-op fallback for direct unit-test callers.
+        # Upstream runs this hook after filtering raw tensors by cache.device
+        # and before creating the KV connector. Bind split component views and
+        # record explicit block-copy views here instead of wrapping init_kv_cache.
         layers = self.vllm_config.compilation_config.static_forward_context
-        bind_ascend_kv_caches({}, layers, kv_cache_config)
+        self._block_copy_views: dict[int, tuple[torch.Tensor, ...]] = {}
+        bind_ascend_kv_caches(
+            {},
+            layers,
+            kv_cache_config,
+            vllm_config=self.vllm_config,
+            record_copy_views=self._block_copy_views,
+        )
 
     def runner_plan_launch_d2h(self, **kwargs) -> None:
         """Runner-assigned hook: plan and launch the delayed D2H batch."""

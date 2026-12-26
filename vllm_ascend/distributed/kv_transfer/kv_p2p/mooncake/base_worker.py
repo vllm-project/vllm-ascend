@@ -34,12 +34,8 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
-from vllm_ascend.attention.kv_cache_compat import (
-    SlidingWindowMLASpec,
-    UniformTypeKVCacheSpecs,
-    get_group_layout,
-)
-from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
+from vllm_ascend.attention.kv_cache_compat import SlidingWindowMLASpec
+from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
     MooncakePPTransferMetadata,
@@ -526,7 +522,8 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         """Resolve each physical component's shape and multi-head NHD flag together."""
         shape = tuple(cache.shape[1:])
         if (
-            not isinstance(spec, AttentionSpec)
+            is_circular
+            or not isinstance(spec, AttentionSpec)
             or isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec, AscendSFAIndexerCacheSpec))
         ):
             return shape, False
@@ -635,6 +632,14 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         kv_caches: dict[str, torch.Tensor | list[torch.Tensor]],
     ) -> None:
         """Register configured KV cache allocations and publish metadata."""
+        from vllm_ascend.attention.kv_cache_interface import resolve_connector_kv_caches
+
+        forward_context = getattr(
+            getattr(getattr(self, "vllm_config", None), "compilation_config", None),
+            "static_forward_context",
+            None,
+        )
+        kv_caches = resolve_connector_kv_caches(kv_caches, forward_context)
         self.num_blocks = self.kv_cache_config.num_blocks
         logger.info("num_blocks: %s", self.num_blocks)
         self.kv_caches = kv_caches
