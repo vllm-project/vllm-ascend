@@ -13,11 +13,19 @@ REPO = Path(__file__).resolve().parents[3]
 MULTI_NODE = Path("tests/e2e/common/multi_node")
 
 
+def _load_leader_worker_set(manifest):
+    matches = [
+        doc for doc in yaml.safe_load_all(manifest) if isinstance(doc, dict) and doc.get("kind") == "LeaderWorkerSet"
+    ]
+    assert len(matches) == 1, f"Expected one LeaderWorkerSet, found {len(matches)}"
+    return matches[0]
+
+
 @pytest.mark.parametrize("is_pr,ref,install", [("true", "", True), ("false", "main", True), ("false", "", False)])
 def test_squid_mounts_only_for_dependency_setup(is_pr, ref, install):
     template = Template((REPO / MULTI_NODE / "lws.yaml.jinja2").read_text(encoding="utf-8"))
     manifest = template.render(is_pr_test=is_pr, vllm_ref=ref, runner_no_proxy="internal", profile_env={})
-    lws, _service = yaml.safe_load_all(manifest)
+    lws = _load_leader_worker_set(manifest)
     for role in ("leaderTemplate", "workerTemplate"):
         pod = lws["spec"]["leaderWorkerTemplate"][role]["spec"]
         volumes = {v["name"]: v for v in pod["volumes"]}
@@ -97,7 +105,7 @@ def test_delayed_pods_use_their_jobs_scripts(tmp_path):
         staged_files = {path.name for path in script_dir.iterdir() if path.is_file()}
         assert {"run.sh", "download_archive.sh", "bisect_args.sh", "collect_download.py"} <= staged_files
         manifest = template.render(script_dir=outputs["script_dir"], profile_env={}, log_prefix="/logs")
-        lws, _service = yaml.safe_load_all(manifest)
+        lws = _load_leader_worker_set(manifest)
         manifests.append((job, lws["spec"]["leaderWorkerTemplate"]))
 
     # Both jobs have staged different entrypoints before any of the pods start.
