@@ -2,11 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Check small-M W4A8 down projection on the A3 runner."""
 
+from types import SimpleNamespace
+from unittest.mock import patch
+
 import pytest
 import torch
 import torch_npu
 
+from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.quantization.methods.w4a8 import w4a8
 
 pytestmark = pytest.mark.skipif(
     not get_current_hardware_profile().supports(HardwareCapability.W4A8_SMALL_M_GMM2),
@@ -70,11 +75,25 @@ def test_w4a8_gmm2_replay(nz_format, m, k, n, e):
     op = torch.ops._C_ascend.w4a8_gmm2
     original = args[0].clone()
     torch.testing.assert_close(op(*args, counts).cpu(), _native(*args, counts).cpu(), rtol=0, atol=0)
+    # Exercise the target MC2 dispatch with real compiler and stream state.
+    x, weight, scale, bias, token_scale = args
+    method = w4a8.AscendW4A8DynamicFusedMoEMethod.__new__(w4a8.AscendW4A8DynamicFusedMoEMethod)
+    method.use_expert_weight_list = False
+    layer = SimpleNamespace(
+        w13_weight=None, w13_weight_scale=None, w2_weight=weight, w2_weight_scale=scale, w2_scale_bias=bias
+    )
+    inputs = SimpleNamespace(layer=layer, group_list=counts, group_list_type=1)
+    context = SimpleNamespace(moe_comm_type=MoECommType.MC2, is_draft_model=False)
     graph = torch.npu.NPUGraph()
     stream = torch.npu.Stream()
     torch.npu.synchronize()
-    with torch.npu.graph(graph, stream=stream):
-        out = op(*args, counts)
+    with (
+        patch.object(w4a8, "_EXTRA_CTX", context),
+        patch.object(torch.ops._C_ascend, "w4a8_gmm2", wraps=op) as selected,
+        torch.npu.graph(graph, stream=stream),
+    ):
+        out = method.apply_gmm2(inputs, x, token_scale)
+    selected.assert_called_once()
     # Reuse the same graph as active expert IDs, valid rows and tile boundaries change.
     routes = [
         [e - 1] * m,

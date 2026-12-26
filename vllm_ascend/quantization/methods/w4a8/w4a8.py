@@ -643,7 +643,10 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         _, bias2 = self._get_mlp_scale_bias(mlp_compute_input.layer)
         group_list, group_list_type = self._maybe_convert_group_list(mlp_compute_input)
         # MC2 returns expert-major rows with a device-side count per local expert.
-        # Restrict the direct kernel to target graph capture. Replay needs no host reads.
+        # In the tested Model Runner V2 FULL_DECODE_ONLY path, Dynamo sees an
+        # opaque MoE op. Its implementation calls this method at runtime inside
+        # torch.npu.graph capture. If Dynamo traces this method directly, keep
+        # native GMM. Replay runs the recorded kernels without Python dispatch.
         if (
             not self.use_expert_weight_list
             and group_list_type == 1
