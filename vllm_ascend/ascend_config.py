@@ -780,6 +780,7 @@ class AscendConfig:
             "force_eplb_peak_to_mean": 1.0,
             "enable_pcp_o_proj_weight_sharding": true,
             "enable_pcp_embedding_lmhead_weight_sharding": true,
+            "enable_pcp_image_parallel": false,
             "mix_placement": false,
             "pa_shape_list": [],
             "mega_moe_max_tokens": 0,
@@ -918,6 +919,8 @@ class AscendConfig:
     force_eplb_peak_to_mean: float = Field(default=1.0, strict=True, ge=1.0, allow_inf_nan=False)
     enable_pcp_o_proj_weight_sharding: bool = True
     enable_pcp_embedding_lmhead_weight_sharding: bool = True
+    # Shard DeepSeek V4.1 eager image encoding across PCP ranks when TP is disabled.
+    enable_pcp_image_parallel: bool = False
     mix_placement: bool = False
     # When non-zero, force the MC2 combine stage's comm quant_mode to this
     # value (e.g. 4 = MXFP float8_e4m3 communication quantization) regardless of the

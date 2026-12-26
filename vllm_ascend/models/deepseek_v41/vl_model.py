@@ -3,9 +3,12 @@
 """Ascend multimodal wrapper for DeepSeek V4.1."""
 
 from collections.abc import Iterable, Iterator
+from itertools import accumulate, pairwise
 
 import torch
 from torch import nn
+from vllm.distributed import get_pcp_group
+from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import (
     MultiModalEmbeddings,
@@ -15,6 +18,7 @@ from vllm.model_executor.models.interfaces import (
     SupportsPP,
 )
 from vllm.model_executor.models.utils import is_pp_missing_parameter, maybe_prefix
+from vllm.model_executor.models.vision import get_load_balance_assignment
 
 # Upstream #56741 normalized the V4.1 model package name from deepseek_v4_1
 # to deepseek_v41.
@@ -31,6 +35,8 @@ from vllm.models.deepseek_v41.common.mm_preprocess import (
 from vllm.models.deepseek_v41.common.vl_cudagraph import DeepseekV4VLEncoderCudaGraphMixin
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
+
+from vllm_ascend.ascend_config import get_ascend_config
 
 from .engram.shared_pool import rollback_shared_engram
 from .engram_lifecycle import close_engram_on_init_failure
@@ -107,6 +113,14 @@ class AscendDeepseekV41ForCausalLM(
         self.config = config
         self.multimodal_config = model_config.multimodal_config
 
+        parallel_config = vllm_config.parallel_config
+        self.use_pcp_vision = (
+            parallel_config.prefill_context_parallel_size > 1
+            and parallel_config.tensor_parallel_size == 1
+            and vllm_config.ec_transfer_config is None
+            and get_ascend_config().enable_pcp_image_parallel
+        )
+
         image_enabled = config.vision_n_layers > 0 and self.multimodal_config.get_limit_per_prompt("image") > 0
         with self._mark_tower_model(vllm_config, {"image"}):
             self.vision: DeepseekV41ViT | None = None
@@ -171,6 +185,50 @@ class AscendDeepseekV41ForCausalLM(
             n_vit_w,
         )
 
+    def _encode_sharded_images(
+        self,
+        patches: torch.Tensor,
+        grids: list[list[int]],
+        group: GroupCoordinator,
+    ) -> list[torch.Tensor]:
+        """Use upstream image assignment and pack only the images owned by this rank."""
+        assert self.aligner is not None
+        sizes = [h * w for h, w in grids]
+        order, counts, _ = get_load_balance_assignment(sizes, group.world_size)
+        offsets = list(accumulate(counts, initial=0))
+        shards = [order[start:end] for start, end in pairwise(offsets)]
+        r = self.aligner.downsample_ratio
+        rows = [-(-h // r) * -(-w // r) for h, w in grids]
+        rank_rows = [sum(rows[i] for i in shard) for shard in shards]
+        max_rows = max(rank_rows)
+
+        rank = group.rank_in_group
+        indices = shards[rank]
+        parts = patches.split(sizes)
+        if not indices:
+            local = self.aligner.w2.weight.new_zeros((max_rows, self.config.hidden_size))
+        else:
+            if len(indices) == 1:
+                i = indices[0]
+                local = self._encode_image(parts[i].to(self.aligner.w1.weight.dtype), *grids[i])
+            else:
+                local = self.encoder_eager_forward(
+                    {"patches": torch.cat([parts[i] for i in indices]), "vit_grid": [grids[i] for i in indices]}
+                )
+            assert local.shape == (rank_rows[rank], self.config.hidden_size)
+            if rank_rows[rank] < max_rows:
+                local = torch.nn.functional.pad(local, (0, 0, 0, max_rows - rank_rows[rank]))
+
+        # All ranks, including idle ones, gather equally padded blocks in group order.
+        gathered = group.all_gather(local.contiguous(), dim=0)
+        by_image: dict[int, torch.Tensor] = {}
+        for g, shard in enumerate(shards):
+            offset = g * max_rows
+            for i in shard:
+                by_image[i] = gathered[offset : offset + rows[i]]
+                offset += rows[i]
+        return [by_image[i] for i in range(len(grids))]
+
     def _build_image_span(
         self,
         image_embeds: torch.Tensor,
@@ -201,9 +259,12 @@ class AscendDeepseekV41ForCausalLM(
         if not image_grids:
             return ()
 
+        image_rows: Iterable[torch.Tensor]
         if len(grids) == 1:
             h, w = grids[0]
             image_rows = (self._encode_image(patches.to(self.aligner.w1.weight.dtype), h, w),)
+        elif self.use_pcp_vision:
+            image_rows = self._encode_sharded_images(patches, grids, get_pcp_group())
         else:
             # Upstream encode_images() gates packing on FLASH_ATTN, but Ascend
             # can report TORCH_SDPA while its custom FIA op supports cu_seqlens.
