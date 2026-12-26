@@ -12,6 +12,11 @@ from vllm_ascend.lora.lora_ops import _LORA_WRAPPER_IDS, _LORA_WRAPPERS, _lora_i
 from vllm_ascend.lora.utils import refresh_all_lora_classes
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
+_CSRC_ALIGN_BYTES = 32
+_CSRC_EXPAND_TILE_Y = 4096
+_CSRC_EXPAND_REPEAT_ELEMS = 64
+_CSRC_SUPPORTED_EXPAND_RANKS = (8, 16, 32, 64)
+
 
 # The platforms that are compatible with the PyTorch-native implementation can
 # inherit this class
@@ -33,6 +38,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         self._lora_triton_workspaces: dict[int, torch.Tensor] = {}
         self.lora_config = kwargs.get("lora_config")
         ascend_device_type = get_ascend_device_type()
+        self.ascend_device_type = ascend_device_type
         self._use_triton_lora = ascend_device_type in (AscendDeviceType.A3, AscendDeviceType.A5)
         self._use_torch_ops = not self._use_triton_lora and (
             not get_current_hardware_profile().supports(HardwareCapability.LORA_CUSTOM_OPS)
@@ -55,6 +61,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             from vllm_ascend.lora import lora_ops
 
             ops = lora_ops
+        self._use_csrc_lora_ops = not self._use_triton_lora and not self._use_torch_ops
 
         self.bgmv_expand = ops.bgmv_expand
         self.bgmv_expand_slice = ops.bgmv_expand_slice
@@ -71,6 +78,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         # the general BGMV / SGMV backend.
         self._single_lora_slot = ascend_device_type in {AscendDeviceType.A2, AscendDeviceType.A3} and single_lora_slot
         self._single_lora_mask = None
+        self.active_lora_slots: set[int] | None = None
         self._wrapper_id = next(_LORA_WRAPPER_IDS)
         _LORA_WRAPPERS[self._wrapper_id] = self
         if single_lora_slot:
@@ -118,9 +126,131 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             token_count = self.indices_len[0]
             assert token_count is not None
             self._single_lora_mask[:token_count].copy_(self._token_lora_indices[:token_count].eq(0).unsqueeze(1))
-        # PunicaWrapperBase computes this only for prefill. Decode must also
-        # choose between the active-LoRA and base-only quantized MoE paths.
-        self.no_lora = not any(lora_id > 0 for lora_id in mapping.index_mapping)
+        # PunicaWrapperBase computes no_lora only for prefill. Decode and zero-logit
+        # chunked-prefill chunks (where prompt_mapping is empty) must read index_mapping.
+        request_ids = {lora_id for lora_id in set(mapping.index_mapping) if lora_id > 0}
+        self.no_lora = not request_ids
+        self.active_lora_slots = (
+            {slot for slot, lora_id in enumerate(lora_index_to_id) if lora_id in request_ids} if request_ids else set()
+        )
+
+    def _bgmv_shrink_fallback(
+        self,
+        x: torch.Tensor,
+        w_t_all: torch.Tensor,
+        y: torch.Tensor,
+        indices: torch.Tensor,
+        scale: float,
+    ) -> None:
+        if x.size(0) == 0:
+            return
+        active = (indices >= 0).unsqueeze(1)
+        w = w_t_all[indices.clamp(min=0)]
+        if w.ndim == 4:
+            w = w[:, 0]
+        x_safe = torch.where(active, x.to(torch.float32), 0.0)
+        out = torch.bmm(x_safe.unsqueeze(1), w.to(torch.float32).transpose(1, 2)).squeeze(1)
+        if scale != 1.0:
+            out.mul_(scale)
+        y[:, : out.size(1)].copy_(torch.where(active, out, 0.0).to(y.dtype))
+
+    def _bgmv_expand_fallback(
+        self,
+        x: torch.Tensor,
+        w_t_all: torch.Tensor,
+        y: torch.Tensor,
+        indices: torch.Tensor,
+        y_offset: int,
+        y_slice_size: int,
+        add_inputs: bool,
+    ) -> None:
+        if x.size(0) == 0:
+            return
+        active = (indices >= 0).unsqueeze(1)
+        w = w_t_all[indices.clamp(min=0)]
+        if w.ndim == 4:
+            w = w[:, 0]
+        w = w[:, :y_slice_size, :]
+        x_safe = torch.where(active, x.to(torch.float32), 0.0)
+        delta = torch.bmm(x_safe.unsqueeze(1), w.to(torch.float32).transpose(1, 2)).squeeze(1)
+        delta = torch.where(active, delta, 0.0).to(y.dtype)
+        target = y[:, y_offset : y_offset + delta.size(1)]
+        if add_inputs:
+            target.add_(delta)
+        else:
+            target.copy_(torch.where(active, delta, target))
+
+    def _csrc_tensors_ready(
+        self,
+        x: torch.Tensor,
+        w_t_all: torch.Tensor,
+        y: torch.Tensor,
+        dtype: torch.dtype,
+        *,
+        y_contig: bool | None = None,
+    ) -> bool:
+        dtype_ok = dtype is torch.float16 or (
+            dtype is torch.bfloat16 and getattr(self, "ascend_device_type", None) is not AscendDeviceType._310P
+        )
+        return (
+            dtype_ok
+            and x.ndim == y.ndim == 2
+            and x.size(0) > 0
+            and y.size(0) > 0
+            and (w_t_all.ndim == 3 or (w_t_all.ndim == 4 and w_t_all.size(1) == 1))
+            and w_t_all.dtype == dtype
+            and x.is_contiguous()
+            and w_t_all.is_contiguous()
+            and (y.is_contiguous() if y_contig is None else y_contig)
+        )
+
+    def _can_use_csrc_shrink(
+        self, x: torch.Tensor, w_t_all: torch.Tensor, y: torch.Tensor, *, allow_cast: bool = False
+    ) -> bool:
+        if not getattr(self, "_use_csrc_lora_ops", False):
+            return True
+        eff_dtype = w_t_all.dtype if (allow_cast and w_t_all.is_floating_point()) else x.dtype
+        hidden_in, rank = (x.size(1), y.size(1)) if (x.ndim == 2 and y.ndim == 2) else (0, 0)
+        return (
+            y.dtype == torch.float32
+            and not (w_t_all.dtype == torch.float16 and x.dtype != torch.float16)
+            and self._csrc_tensors_ready(x, w_t_all, y, eff_dtype)
+            and hidden_in > rank > 0
+            and w_t_all.shape[-2:] == (rank, hidden_in)
+            and (hidden_in * w_t_all.element_size()) % _CSRC_ALIGN_BYTES == 0
+            and (rank * y.element_size()) % _CSRC_ALIGN_BYTES == 0
+        )
+
+    def _can_use_csrc_expand(
+        self,
+        x: torch.Tensor,
+        w_t_all: torch.Tensor,
+        y: torch.Tensor,
+        y_offset: int,
+        y_slice_size: int,
+        add_inputs: bool,
+        *,
+        y_dtype: torch.dtype | None = None,
+        y_full_dim: int | None = None,
+        y_contig: bool | None = None,
+    ) -> bool:
+        if not getattr(self, "_use_csrc_lora_ops", False):
+            return True
+        eff_dtype = y.dtype if y_dtype is None else y_dtype
+        rank = x.size(1) if x.ndim == 2 else 0
+        full_dim = (y.size(1) if y_full_dim is None else y_full_dim) if y.ndim == 2 else 0
+        elem_size = w_t_all.element_size()
+        return (
+            add_inputs
+            and x.dtype == torch.float32
+            and self._csrc_tensors_ready(x, w_t_all, y, eff_dtype, y_contig=y_contig)
+            and rank in _CSRC_SUPPORTED_EXPAND_RANKS
+            and rank <= y_slice_size
+            and 0 <= y_offset <= full_dim - y_slice_size
+            and w_t_all.shape[-2:] == (y_slice_size, rank)
+            and all((d * elem_size) % _CSRC_ALIGN_BYTES == 0 for d in (y_slice_size, full_dim, y_offset))
+            and ((y_slice_size % _CSRC_EXPAND_TILE_Y) * rank) % _CSRC_EXPAND_REPEAT_ELEMS == 0
+        )
 
     def _shrink_prefill(
         self,
@@ -132,6 +262,10 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         # No LoRA request, so return directly
         if self.no_lora:
             return
+        if not self._can_use_csrc_shrink(x, w_t_all, y, allow_cast=True):
+            self._bgmv_shrink_fallback(x, w_t_all, y, self._get_token_lora_indices(x), scale)
+            return
+        x = self._cast_for_shrink(x, w_t_all)
         self.sgmv_shrink(
             x,
             w_t_all,
@@ -146,8 +280,14 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         x: torch.Tensor,
         w_t_all: torch.Tensor,
         scale: float,
+        indices: torch.Tensor | None = None,
     ):
-        self.bgmv_shrink(x, w_t_all, y, self._get_token_lora_indices(x), scale)
+        idx = self._get_token_lora_indices(x) if indices is None else indices
+        if not self._can_use_csrc_shrink(x, w_t_all, y, allow_cast=True):
+            self._bgmv_shrink_fallback(x, w_t_all, y, idx, scale)
+            return
+        x = self._cast_for_shrink(x, w_t_all)
+        self.bgmv_shrink(x, w_t_all, y, idx, scale)
 
     def _expand_prefill(
         self,
@@ -158,6 +298,9 @@ class PunicaWrapperNPU(PunicaWrapperBase):
     ):
         # No LoRA request, so return directly
         if self.no_lora:
+            return
+        if not self._can_use_csrc_expand(x, w_t_all, y, 0, y.size(1), add_inputs):
+            self._bgmv_expand_fallback(x, w_t_all, y, self._get_token_lora_indices(x), 0, y.size(1), add_inputs)
             return
         self.sgmv_expand(
             x,
@@ -173,8 +316,13 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         x: torch.Tensor,
         w_t_all: torch.Tensor,
         add_inputs: bool,
+        indices: torch.Tensor | None = None,
     ):
-        self.bgmv_expand(x, w_t_all, y, self._get_token_lora_indices(x), add_inputs)
+        idx = self._get_token_lora_indices(x) if indices is None else indices
+        if not self._can_use_csrc_expand(x, w_t_all, y, 0, y.size(1), add_inputs):
+            self._bgmv_expand_fallback(x, w_t_all, y, idx, 0, y.size(1), add_inputs)
+            return
+        self.bgmv_expand(x, w_t_all, y, idx, add_inputs)
 
     def _expand_slice_prefill(
         self,
@@ -187,6 +335,11 @@ class PunicaWrapperNPU(PunicaWrapperBase):
     ):
         # No LoRA request, so return directly
         if self.no_lora:
+            return
+        if not self._can_use_csrc_expand(x, w_t_all, y, y_offset, y_slice_size, add_inputs):
+            self._bgmv_expand_fallback(
+                x, w_t_all, y, self._get_token_lora_indices(x), y_offset, y_slice_size, add_inputs
+            )
             return
         self.sgmv_expand_slice(
             x,
@@ -207,6 +360,11 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         y_slice_size: int,
         add_inputs: bool,
     ):
+        if not self._can_use_csrc_expand(x, w_t_all, y, y_offset, y_slice_size, add_inputs):
+            self._bgmv_expand_fallback(
+                x, w_t_all, y, self._get_token_lora_indices(x), y_offset, y_slice_size, add_inputs
+            )
+            return
         self.bgmv_expand_slice(
             x,
             w_t_all,
@@ -222,7 +380,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
 
     def _in_graph_mode(self) -> bool:
         try:
-            return torch.npu.is_current_stream_capturing()
+            return torch.npu.is_current_stream_capturing() is True
         except Exception:
             return False
 
@@ -238,6 +396,58 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         # Torch BGMV with the existing per-token indices. Eager still uses SGMV.
         return not (self._use_torch_ops and self._in_graph_mode())
 
+    def _cast_for_shrink(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        if self._use_triton_lora or not weight.is_floating_point() or x.dtype == weight.dtype:
+            return x
+        return x.to(weight.dtype)
+
+    def _expand_with_dtype_guard(
+        self,
+        y: torch.Tensor,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        run_expand: Callable[[torch.Tensor, torch.Tensor, int, bool], object],
+        *,
+        y_offset: int = 0,
+        y_slice_size: int | None = None,
+        add_inputs: bool = True,
+        token_indices: torch.Tensor | None = None,
+    ) -> None:
+        """Invoke a LoRA expand kernel with strict weight-to-output dtype parity."""
+        x_fp32 = x if x.dtype == torch.float32 else x.to(torch.float32)
+        if self._use_triton_lora or (
+            y.dtype == weight.dtype and (add_inputs or not getattr(self, "_use_csrc_lora_ops", False))
+        ):
+            run_expand(y, x_fp32, y_offset, add_inputs)
+            return
+        slice_size = y.size(1) if y_slice_size is None else y_slice_size
+        op_dtype = weight.dtype if weight.dtype in (torch.half, torch.bfloat16) else torch.bfloat16
+        if (y.dtype == torch.float32 and weight.dtype == torch.float16) or (
+            getattr(self, "_use_csrc_lora_ops", False)
+            and not self._can_use_csrc_expand(
+                x_fp32,
+                weight,
+                y,
+                0,
+                slice_size,
+                True,
+                y_dtype=op_dtype,
+                y_full_dim=slice_size,
+                y_contig=True,
+            )
+        ):
+            indices = self._get_token_lora_indices(x) if token_indices is None else token_indices
+            self._bgmv_expand_fallback(x_fp32, weight, y, indices, y_offset, slice_size, add_inputs)
+            return
+        delta = torch.zeros((y.size(0), slice_size), dtype=op_dtype, device=y.device)
+        run_expand(delta, x_fp32, 0, True)
+        target = y[:, y_offset : y_offset + slice_size]
+        if add_inputs:
+            target.add_(delta.to(y.dtype))
+        else:
+            indices = self._get_token_lora_indices(x) if token_indices is None else token_indices
+            target.copy_(torch.where((indices >= 0).unsqueeze(-1), delta.to(y.dtype), target))
+
     def _apply_expand(
         self,
         y: torch.Tensor,
@@ -252,9 +462,14 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         computation, which is suitable for the
         GEMM of lora'b.
         """
-
-        expand_slice_fun: Callable = self._expand_slice_prefill if self._use_sgmv() else self._expand_slice_decode
-        expand_slice_fun(y, x, w_t_all, y_offset, y_slice_size, add_inputs)
+        use_sgmv = self._use_sgmv()
+        if use_sgmv and self.no_lora:
+            return
+        expand_fn: Callable = self._expand_slice_prefill if use_sgmv else self._expand_slice_decode
+        run = lambda out, inp, off, add_in: expand_fn(out, inp, w_t_all, off, y_slice_size, add_in)
+        self._expand_with_dtype_guard(
+            y, x, w_t_all, run, y_offset=y_offset, y_slice_size=y_slice_size, add_inputs=add_inputs
+        )
 
     def _apply_shrink(self, y: torch.Tensor, x: torch.Tensor, w_t_all: torch.Tensor, scale: float):
         """
@@ -267,8 +482,10 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         """
         y_org = y
         y = y.view(-1, y.shape[-1])
-        shrink_fun: Callable = self._shrink_prefill if self._use_sgmv() else self._shrink_decode
-        shrink_fun(y, x, w_t_all, scale)
+        if self._use_sgmv():
+            self._shrink_prefill(y, x, w_t_all, scale)
+        else:
+            self._shrink_decode(y, x, w_t_all, scale)
         y = y.view_as(y_org)
 
     def add_shrink(
@@ -361,9 +578,15 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         """
 
         # Embedding layer only need expand op
-        expand_fun: Callable = self._expand_prefill if self._use_sgmv() else self._expand_decode
-        x = x.to(torch.float32)
-        expand_fun(y, x, lora_b_stacked, add_inputs)
+        use_sgmv = self._use_sgmv()
+        if use_sgmv and self.no_lora:
+            return
+        run = lambda out, inp, _off, add_in: (
+            self._expand_prefill(out, inp, lora_b_stacked, add_in)
+            if use_sgmv
+            else self._expand_decode(out, inp, lora_b_stacked, add_in)
+        )
+        self._expand_with_dtype_guard(y, x, lora_b_stacked, run, add_inputs=add_inputs)
 
     def add_lora_linear(
         self,
@@ -508,45 +731,44 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         x = x.view(-1, x.shape[-1])
         y = y.view(-1, y.shape[-1])
         assert self._single_lora_mask is not None
-        adapter_mask = self._single_lora_mask[: x.size(0)]
+        active_mask = self._single_lora_mask[: x.size(0)].bool()
+        # Zero inactive rows before any cross-dtype cast and mask the full delta
+        # with boolean torch.where so overflowed/large base rows never form inf * 0 = NaN.
+        x_masked = torch.where(active_mask, x, x.new_zeros(()))
+
+        def _apply_matmul_slice(target: torch.Tensor, a_mat: torch.Tensor, b_mat: torch.Tensor) -> None:
+            has_fp16_w = a_mat.dtype == torch.float16 or b_mat.dtype == torch.float16
+            compute_dtype = (
+                torch.float32
+                if has_fp16_w and (target.dtype == torch.float32 or x_masked.dtype != torch.float16)
+                else a_mat.dtype
+            )
+            x_in = x_masked if x_masked.dtype == compute_dtype else x_masked.to(compute_dtype)
+            a_in = a_mat if a_mat.dtype == compute_dtype else a_mat.to(compute_dtype)
+            b_in = b_mat if b_mat.dtype == compute_dtype else b_mat.to(compute_dtype)
+            shrink = torch.matmul(x_in, a_in.transpose(0, 1))
+            if scale != 1.0:
+                shrink.mul_(scale)
+            delta = torch.where(active_mask, torch.matmul(shrink, b_in), x_in.new_zeros(()))
+            if delta.dtype != target.dtype:
+                delta = delta.to(target.dtype)
+            target.add_(delta) if add_inputs else target.copy_(delta)
 
         if len(lora_b_stacked) == 1:
             a_mat = lora_a_stacked[0][0, 0]
             b_mat = lora_b_stacked[0][0, 0, : output_slices[0]].transpose(0, 1)
-            shrink = torch.matmul(x, a_mat.transpose(0, 1)).mul_(adapter_mask)
-            if scale != 1.0:
-                shrink.mul_(scale)
-            delta = torch.matmul(shrink, b_mat)
-            if add_inputs:
-                y.add_(delta)
-            else:
-                y.copy_(delta)
+            _apply_matmul_slice(y, a_mat, b_mat)
             return
 
         if packed_lora_a is not None and packed_lora_b is not None:
-            shrink = torch.matmul(x, packed_lora_a[0, 0].transpose(0, 1)).mul_(adapter_mask)
-            if scale != 1.0:
-                shrink.mul_(scale)
-            delta = torch.matmul(shrink, packed_lora_b[0, 0])
-            if add_inputs:
-                y.add_(delta)
-            else:
-                y.copy_(delta)
+            _apply_matmul_slice(y, packed_lora_a[0, 0], packed_lora_b[0, 0])
             return
 
         offset = 0
         for slice_idx, out_size in enumerate(output_slices):
             a_mat = lora_a_stacked[slice_idx][0, 0]
             b_mat = lora_b_stacked[slice_idx][0, 0, :out_size].transpose(0, 1)
-            shrink = torch.matmul(x, a_mat.transpose(0, 1)).mul_(adapter_mask)
-            if scale != 1.0:
-                shrink.mul_(scale)
-            delta = torch.matmul(shrink, b_mat)
-            y_slice = y[:, offset : offset + out_size]
-            if add_inputs:
-                y_slice.add_(delta)
-            else:
-                y_slice.copy_(delta)
+            _apply_matmul_slice(y[:, offset : offset + out_size], a_mat, b_mat)
             offset += out_size
 
     def add_lora_fused_moe(
@@ -594,34 +816,41 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         needed.
         """
         del sorted_token_ids, num_tokens_post_padded, max_lora_rank
-        del shrink_config, expand_config, fully_sharded
+        del shrink_config, expand_config
+        if fully_sharded:
+            raise NotImplementedError("Ascend fused MoE LoRA does not support fully_sharded_loras with tp_size > 1.")
         assert top_k_num == 1, "Ascend MoE LoRA v1 expects pre-expanded rows (top_k_num=1)."
+        if not lora_a_stacked or not lora_b_stacked:
+            return
+        assert len(lora_a_stacked) == len(lora_b_stacked)
         if token_lora_mapping is None:
             token_lora_mapping = self.token_lora_indices
 
         x2d = x.view(-1, x.shape[-1])
         y2d = y.view(-1, y.shape[-1])
         expert_idx = expert_ids.view(-1).to(torch.long)
-        experts_a = lora_a_stacked[0].shape[1]
-        experts_b = lora_b_stacked[0].shape[1]
-        num_experts = max(experts_a, experts_b)
+        num_experts = max(max(a.shape[1], b.shape[1]) for a, b in zip(lora_a_stacked, lora_b_stacked, strict=True))
+        for a, b in zip(lora_a_stacked, lora_b_stacked, strict=True):
+            assert a.shape[1] in (1, num_experts) and b.shape[1] in (1, num_experts), (
+                f"Unexpected MoE LoRA expert dimension: a.shape[1]={a.shape[1]}, "
+                f"b.shape[1]={b.shape[1]}, num_experts={num_experts}."
+            )
 
-        lora_idx_safe = token_lora_mapping.clamp(min=0)
-        enabled = (token_lora_mapping >= 0) & adapter_enabled[lora_idx_safe].bool()
-        combined_idx = torch.where(
-            enabled,
-            lora_idx_safe * num_experts + expert_idx,
-            torch.full_like(token_lora_mapping, -1),
-        ).contiguous()
-        shrink_idx = expand_idx = combined_idx
-        if experts_a != experts_b:
-            # Shared W13 A or W2 B stores one matrix per adapter, while
-            # the other factor still uses the flattened expert index.
-            shared_idx = torch.where(enabled, lora_idx_safe, -1).contiguous()
-            if experts_a == 1:
-                shrink_idx = shared_idx
-            else:
-                expand_idx = shared_idx
+        num_slots = adapter_enabled.numel()
+        if num_slots == 0:
+            return
+
+        lora_mapping = token_lora_mapping.to(torch.long)
+        lora_idx_safe = lora_mapping.clamp(min=0, max=num_slots - 1)
+        valid_slot = (lora_mapping >= 0) & (lora_mapping < num_slots)
+        valid_expert = (expert_idx >= 0) & (expert_idx < num_experts)
+        enabled = valid_slot & valid_expert & adapter_enabled[lora_idx_safe].bool()
+        inactive = torch.full_like(lora_mapping, -1)
+        per_expert_idx = torch.where(enabled, lora_idx_safe * num_experts + expert_idx, inactive).contiguous()
+        has_shared_factor = num_experts > 1 and any(
+            a.shape[1] == 1 or b.shape[1] == 1 for a, b in zip(lora_a_stacked, lora_b_stacked, strict=True)
+        )
+        shared_idx = torch.where(enabled, lora_idx_safe, inactive).contiguous() if has_shared_factor else per_expert_idx
 
         # bgmv_shrink writes fp32 (its Y_T); bgmv_expand reads fp32 (its X_T),
         # so the shrink buffer is fp32.
@@ -629,23 +858,30 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         shrink_out = torch.zeros((x2d.shape[0], rank), dtype=torch.float32, device=x2d.device)
 
         cur_offset = offset
-        for slice_idx in range(len(lora_a_stacked)):
-            # lora_a_stacked[s]/lora_b_stacked[s]: [max_loras, num_experts, rank, *].
+        for a, b in zip(lora_a_stacked, lora_b_stacked, strict=True):
+            # lora_a_stacked[s]/lora_b_stacked[s]: [max_loras, num_experts_or_1, rank/*, *].
             # Flattening the leading two dims turns "gather by (lora, expert)"
             # into "the plain per-row gather" to reuse bgmv_shrink/bgmv_expand.
-            a = lora_a_stacked[slice_idx]
-            b = lora_b_stacked[slice_idx]
             out_size = b.shape[-2]
-            a_flat = a.view(-1, rank, a.shape[-1])
-            b_flat = b.view(-1, out_size, rank)
+            a_flat = a.view(-1, a.shape[-2], a.shape[-1])
+            b_flat = b.view(-1, out_size, b.shape[-1])
+            shrink_idx = shared_idx if a.shape[1] == 1 else per_expert_idx
+            expand_idx = shared_idx if b.shape[1] == 1 else per_expert_idx
 
-            self.bgmv_shrink(x2d, a_flat, shrink_out, shrink_idx, 1.0)
-
-            delta = shrink_out
-            if mul_routed_weight and topk_weights is not None:
-                delta = shrink_out * topk_weights.view(-1, 1)
-
-            self.bgmv_expand_slice(delta, b_flat, y2d, expand_idx, cur_offset, out_size, add_inputs=True)
+            self._shrink_decode(shrink_out, x2d, a_flat, 1.0, indices=shrink_idx)
+            delta = (
+                shrink_out * topk_weights.view(-1, 1)
+                if (mul_routed_weight and topk_weights is not None)
+                else shrink_out
+            )
+            run = lambda out, inp, off, add_in, bw=b_flat, ei=expand_idx, sl=out_size: (
+                self._bgmv_expand_fallback(inp, bw, out, ei, off, sl, add_in)
+                if not self._can_use_csrc_expand(inp, bw, out, off, sl, add_in)
+                else self.bgmv_expand_slice(inp, bw, out, ei, off, sl, add_inputs=add_in)
+            )
+            self._expand_with_dtype_guard(
+                y2d, delta, b_flat, run, y_offset=cur_offset, y_slice_size=out_size, token_indices=expand_idx
+            )
             cur_offset += out_size
 
     def add_lora_logits(
@@ -698,19 +934,9 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             from vllm_ascend.lora.triton_ops import warmup_logits
 
             warmup_logits(x, lora_a_stacked, buffer, lora_b_stacked, y, scale)
-        self.bgmv_shrink(x, lora_a_stacked, buffer, indices, scale)
-        if self._use_triton_lora or y.dtype in (torch.half, torch.bfloat16):
-            self.bgmv_expand(buffer, lora_b_stacked, y, indices, add_inputs=True)
-        else:
-            # Ascend bgmv_expand only writes half/bf16 outputs. Compute
-            # the LoRA delta into a workspace of the weight dtype (matching
-            # the kernel's output dtype) and merge it back, so fp32
-            # classification outputs (classifier LoRA, #53555) work on
-            # vLLM main without quantizing the base logits.
-            op_dtype = lora_b_stacked.dtype
-            delta = torch.zeros(y.shape, dtype=op_dtype, device=y.device)
-            self.bgmv_expand(buffer, lora_b_stacked, delta, indices, add_inputs=True)
-            y.add_(delta.to(y.dtype))
+        self._shrink_decode(buffer, x, lora_a_stacked, scale, indices=indices)
+        run = lambda out, inp, _off, add_in: self._expand_decode(out, inp, lora_b_stacked, add_in, indices=indices)
+        self._expand_with_dtype_guard(y, buffer, lora_b_stacked, run, token_indices=indices)
 
         y = y.view_as(y_org)
 
@@ -737,7 +963,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         delta = torch.bmm(delta.unsqueeze(1), lora_b.to(torch.float32).transpose(1, 2)).squeeze(1)
         delta.mul_(scale)
         delta.masked_fill_(~active.unsqueeze(1), 0)
-        y.add_(delta.to(y.dtype))
+        y[:, : delta.size(1)].add_(delta.to(y.dtype))
 
     def apply_lora_full_linear(
         self,

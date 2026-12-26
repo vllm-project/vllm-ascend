@@ -1,4 +1,6 @@
+from contextlib import contextmanager
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import Mock, patch
 
 import pytest
@@ -21,6 +23,16 @@ from vllm_ascend.ops.fused_moe.dataclass.moe_quant import MoEQuantParams
 from vllm_ascend.quantization.quant_type import QuantType
 
 QUANT_MOE = "vllm_ascend.lora.quant_moe"
+MOE_MLP = "vllm_ascend.ops.fused_moe.moe_mlp"
+
+
+@contextmanager
+def _overlap_stream(stream, overlap: bool = True):
+    with (
+        patch(f"{MOE_MLP}.get_ascend_config", return_value=SimpleNamespace(multistream_overlap_shared_expert=overlap)),
+        patch(f"{MOE_MLP}.torch.npu.current_stream", return_value=stream),
+    ):
+        yield
 
 
 def _make_input(**overrides) -> MoEMlpComputeInput:
@@ -91,7 +103,7 @@ def test_dynamic_int8_lora_injects_at_float_boundaries(comm_type, mlp_input) -> 
         patch(f"{QUANT_MOE}._recover_moe_lora_routing_all2all", return_value=routing) as recover_all2all,
         patch(f"{QUANT_MOE}.moe_lora_apply_w13") as apply_w13,
         patch(f"{QUANT_MOE}.moe_lora_apply_w2") as apply_w2,
-        patch(f"{QUANT_MOE}.torch.npu.current_stream", return_value=stream),
+        _overlap_stream(stream),
     ):
         extra_ctx.moe_comm_type = comm_type
         output, output_event = quant_apply_mlp_with_moe_lora(mlp_compute_input=mlp_input)
@@ -163,7 +175,7 @@ def test_dynamic_int8_lora_reads_weights_from_layer_via_quant_method() -> None:
         patch(f"{QUANT_MOE}._recover_moe_lora_routing_allgather", return_value=routing),
         patch(f"{QUANT_MOE}.moe_lora_apply_w13"),
         patch(f"{QUANT_MOE}.moe_lora_apply_w2"),
-        patch(f"{QUANT_MOE}.torch.npu.current_stream", return_value=stream),
+        _overlap_stream(stream),
     ):
         extra_ctx.moe_comm_type = MoECommType.ALLGATHER
         output, output_event = quant_apply_mlp_with_moe_lora(
@@ -195,12 +207,14 @@ def test_dynamic_int8_lora_rejects_unsupported_modes(comm_type, enable_eplb, mes
 
 
 def test_dynamic_int8_all2all_lora_handles_empty_ep_rank() -> None:
+    idx_fields = ("split_lora_indices", "permuted_lora_indices", "exchanged_lora_indices")
+    lora_ctx = SimpleNamespace(use_ep=True, **{f: torch.tensor([0]) for f in idx_fields})
     mlp_input = _make_input(
         hidden_states=torch.empty(0, 4, dtype=torch.bfloat16),
         group_list=torch.zeros(2, dtype=torch.int64),
         expanded_row_idx=None,
         topk_ids=None,
-        lora_context=SimpleNamespace(use_ep=True),
+        lora_context=lora_ctx,
     )
     event = object()
     stream = SimpleNamespace(record_event=Mock(return_value=event))
@@ -208,13 +222,14 @@ def test_dynamic_int8_all2all_lora_handles_empty_ep_rank() -> None:
     with (
         patch(f"{QUANT_MOE}._EXTRA_CTX") as extra_ctx,
         patch.object(DeviceOperator, "npu_dynamic_quant") as dynamic_quant,
-        patch(f"{QUANT_MOE}.torch.npu.current_stream", return_value=stream),
+        _overlap_stream(stream),
     ):
         extra_ctx.moe_comm_type = MoECommType.ALLTOALL
         output, output_event = quant_apply_mlp_with_moe_lora(mlp_compute_input=mlp_input)
 
     assert output is mlp_input.hidden_states
     assert output_event is event
+    assert all(not hasattr(lora_ctx, f) for f in idx_fields)
     stream.record_event.assert_called_once_with()
     dynamic_quant.assert_not_called()
 
@@ -237,7 +252,7 @@ def test_registered_backend_requires_float_input() -> None:
 def test_unregistered_quantized_moe_lora_fails_fast() -> None:
     with pytest.raises(NotImplementedError, match="no implementation registered"):
         validate_quant_moe_lora_activation_input(
-            quant_type=QuantType.W4A8,
+            quant_type=QuantType.W4A16,
             hidden_states=torch.randn(2, 4),
             dynamic_scale=None,
         )
@@ -252,7 +267,7 @@ def test_duplicate_quant_moe_lora_registration_is_rejected() -> None:
 
 
 def test_validate_skips_when_backend_has_no_activation_check() -> None:
-    impl = QuantMoELoRAImpl(apply=lambda *_args, **_kwargs: None, validate_activation_input=None)
+    impl = QuantMoELoRAImpl(apply=lambda *_args, **_kwargs: (torch.empty(0), None), validate_activation_input=None)
     with patch(f"{QUANT_MOE}._get_quant_moe_lora_impl", return_value=impl):
         validate_quant_moe_lora_activation_input(
             quant_type=QuantType.W8A8,
@@ -335,7 +350,7 @@ def test_dynamic_int8_lora_applies_topk_scales_before_down_proj() -> None:
         patch(f"{QUANT_MOE}._recover_moe_lora_routing_allgather", return_value=routing),
         patch(f"{QUANT_MOE}.moe_lora_apply_w13"),
         patch(f"{QUANT_MOE}.moe_lora_apply_w2"),
-        patch(f"{QUANT_MOE}.torch.npu.current_stream", return_value=stream),
+        _overlap_stream(stream),
     ):
         extra_ctx.moe_comm_type = MoECommType.ALLGATHER
         quant_apply_mlp_with_moe_lora(mlp_compute_input=mlp_input)
@@ -376,3 +391,100 @@ def test_mc2_comm_type_is_unsupported() -> None:
         extra_ctx.moe_comm_type = MoECommType.MC2
         with pytest.raises(NotImplementedError, match="AllGather TP"):
             quant_apply_mlp_with_moe_lora(mlp_compute_input=_make_input())
+
+
+def test_w4a8_lora_boundaries_bf16_overflow_situ_and_apply() -> None:
+    o = lambda *s, dt=torch.float32: [torch.ones(*s, dtype=dt)]
+    ws = {"w1": o(1, 4, 3, dt=torch.int32), "w2": o(1, 3, 2, dt=torch.int32), "w1_scale": o(1, 6), "w2_scale": o(1, 4)}
+    ws |= {"w1_scale_bias": o(1, 6), "w2_scale_bias": o(1, 4)}
+    _w4_in = lambda **kw: _make_input(
+        quant=MoEQuantParams(quant_type=QuantType.W4A8, is_per_channel_weight=kw.pop("pc", True)),
+        layer=kw.pop("layer", SimpleNamespace()),
+        **kw,
+    )
+    _w4_qm = lambda **kw: Mock(
+        get_mlp_weights=Mock(return_value=MoEWeights(**(ws | kw))),
+        get_mlp_group_list=Mock(return_value=(torch.tensor([1, 1], dtype=torch.int64), 1)),
+    )
+    qm, evt = _w4_qm(), object()
+    w = qm.get_mlp_weights.return_value
+    bf16_fx = lambda **kw: [
+        torch.full(
+            (2, 6 if kw["weight"] is w.w1 else 4), 65536.0 if kw["weight"] is w.w1 else 1.5, dtype=kw["output_dtype"]
+        )
+    ]
+    qs = [(torch.ones(2, c, dtype=torch.int8), torch.ones(2)) for c in (4, 3)]
+
+    def _checked_act(g, *a, **k):
+        assert g.dtype == torch.bfloat16 and torch.isfinite(g).all()
+        return torch.ones((2, 3), dtype=g.dtype)
+
+    with (
+        patch(f"{QUANT_MOE}._EXTRA_CTX", SimpleNamespace(moe_comm_type=MoECommType.ALLGATHER)),
+        patch.object(DeviceOperator, "npu_dynamic_quant", side_effect=qs) as dq,
+        patch(f"{QUANT_MOE}.torch_npu.npu_grouped_matmul", side_effect=bf16_fx, create=True) as gmm,
+        patch(f"{QUANT_MOE}._apply_moe_activation", side_effect=_checked_act),
+        patch(f"{QUANT_MOE}._recover_moe_lora_routing_allgather", return_value=(torch.tensor([0, 1]),) * 2),
+        patch(f"{QUANT_MOE}.moe_lora_apply_w13", side_effect=lambda _c, gate_up_out, **_: gate_up_out.add_(1.0)),
+        patch(f"{QUANT_MOE}.moe_lora_apply_w2", side_effect=lambda _c, down_out, **_: down_out.add_(2.0)),
+        _overlap_stream(Mock(record_event=Mock(return_value=evt)), overlap=True),
+    ):
+        out, got_evt = quant_apply_mlp_with_moe_lora(
+            mlp_compute_input=_w4_in(hidden_states=torch.randn(2, 4, dtype=torch.float16)), quant_method=qm
+        )
+    g1, g2 = gmm.call_args_list[0].kwargs, gmm.call_args_list[1].kwargs
+    assert got_evt is evt and dq.call_count == 2 and out.dtype == torch.bfloat16 and torch.isfinite(out).all()
+    torch.testing.assert_close(out, torch.full((2, 4), 3.5, dtype=torch.bfloat16))
+    assert (g1["weight"], g1["bias"], g1["scale"][0].shape, g1["output_dtype"]) == (
+        w.w1,
+        w.w1_scale_bias,
+        (1, 1, 6),
+        torch.bfloat16,
+    )
+    assert (g2["weight"], g2["bias"], g2["scale"][0].shape, g2["output_dtype"]) == (
+        w.w2,
+        w.w2_scale_bias,
+        (1, 4),
+        torch.bfloat16,
+    )
+    with patch("vllm_ascend.ops.fused_moe.moe_mlp._apply_situ", return_value="situ") as m_s:
+        assert (
+            _apply_moe_activation(
+                torch.ones(2, 4),
+                MoEActivation.SITU,
+                0.0,
+                1.0,
+                0.0,
+                activation_situ_beta=4.0,
+                activation_situ_linear_beta=25.0,
+            )
+            == "situ"
+        )
+        assert m_s.call_args.kwargs == {"beta": 4.0, "linear_beta": 25.0}
+
+    from vllm_ascend.quantization.methods.w4a8.w4a8 import AscendW4A8DynamicFusedMoEMethod
+
+    m = AscendW4A8DynamicFusedMoEMethod.__new__(AscendW4A8DynamicFusedMoEMethod)
+    m.use_expert_weight_list, m.is_per_channel_weight = False, True
+    seen, exp_out, ctx = [], torch.ones(2, 4, dtype=torch.bfloat16), SimpleNamespace(use_ep=False)
+
+    def _fe(*, fused_experts_input, **_):
+        seen.append(fused_experts_input.lora_context)
+        return exp_out
+
+    comm = SimpleNamespace(fused_experts=_fe)
+    ld: dict[str, Any] = {"ascend_expert_map": None, "global_redundant_expert_num": 0, "ascend_mc2_mask": None}
+    ld |= {"apply_router_weight_on_input": False, "ascend_pertoken_scale": None, "activation": "silu"}
+    lyr, x_bf = SimpleNamespace(**ld, _ascend_moe_lora_context=ctx), torch.randn(2, 4, dtype=torch.bfloat16)
+    with patch("vllm_ascend.quantization.methods.w4a8.w4a8._EXTRA_CTX", SimpleNamespace(moe_comm_method=comm)):
+        assert m.apply(cast(Any, lyr), x_bf, torch.ones(2, 1), torch.zeros(2, 1), None, None) is exp_out
+    assert seen == [ctx]
+    with patch(f"{QUANT_MOE}._EXTRA_CTX", SimpleNamespace(moe_comm_type=MoECommType.ALLGATHER)):
+        for bad_in, bad_qm, exc, msg in (
+            (_w4_in(pc=False), qm, ValueError, "per-channel"),
+            (_w4_in(), None, NotImplementedError, "quantization method"),
+            (_w4_in(layer=None), qm, AssertionError, "routed-expert layer"),
+            (_w4_in(), _w4_qm(w1=o(1, 4, 3, dt=torch.int32) * 2), NotImplementedError, "per-expert"),
+        ):
+            with pytest.raises(exc, match=msg):
+                quant_apply_mlp_with_moe_lora(mlp_compute_input=bad_in, quant_method=bad_qm)

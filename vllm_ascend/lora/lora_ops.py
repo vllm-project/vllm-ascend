@@ -348,7 +348,7 @@ def _lora_is_capturing() -> bool:
             pass
     try:
         npu = getattr(torch, "npu", None)
-        return bool(npu is not None and npu.is_current_stream_capturing())
+        return bool(npu is not None and npu.is_current_stream_capturing() is True)
     except (AttributeError, RuntimeError):
         return False
 

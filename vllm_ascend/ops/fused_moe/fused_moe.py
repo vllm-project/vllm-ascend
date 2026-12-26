@@ -41,6 +41,7 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
+from vllm_ascend.lora.fused_moe import forward_router_gate_with_lora, uses_precast_router_weight
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import PreparedSharedExpertInput, RoutedMoEMilestones
 from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method, setup_moe_comm_method
 from vllm_ascend.ops.fused_moe.moe_mlp import maybe_record_event
@@ -504,22 +505,23 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             return shared_output + fused_output
         return torch._foreach_add([shared_output], [fused_output])[0]
 
+    def _supports_shared_gate_add_parallel_mode(self, shared: AscendSharedExperts) -> bool:
+        mode = shared.parallel_mode()
+        tp_size = getattr(getattr(self.moe_config, "tp_group", None), "world_size", 0)
+        return shared_expert_gate_add_is_local(mode, tp_size) or (
+            mode is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY
+            and get_ascend_device_type() is AscendDeviceType.A5
+        )
+
     @property
     def _shared_gate_add_enabled(self) -> bool:
         shared = getattr(self, "ascend_shared_experts", None)
+        if shared is None or getattr(shared, "_force_lora_linear_path", False):
+            return False
+        if self._megamoe_shared_expert_fused or not self._plain_tail_add:
+            return False
         return (
-            shared is not None
-            and not self._megamoe_shared_expert_fused
-            and self._plain_tail_add
-            and (
-                shared_expert_gate_add_is_local(
-                    shared.parallel_mode(), getattr(getattr(self.moe_config, "tp_group", None), "world_size", 0)
-                )
-                or (
-                    shared.parallel_mode() is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY
-                    and get_ascend_device_type() is AscendDeviceType.A5
-                )
-            )
+            self._supports_shared_gate_add_parallel_mode(shared)
             and getattr(shared.layer, "expert_gate", None) is not None
             and self.routed_scaling_factor == 1
             and self.routed_output_transform is None
@@ -724,20 +726,24 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         """Prepare only the input needed by a pre-cast FP32 router gate."""
         gate = self.gate
         assert gate is not None
-        if not hasattr(gate, "weight_fp32"):
+        if not uses_precast_router_weight(gate):
             return hidden_states
         return router_logits if router_logits.dtype == torch.float32 else hidden_states.float()
 
-    def _apply_router_linear(self, router_input: torch.Tensor) -> torch.Tensor:
+    def _apply_router_linear(
+        self,
+        router_input: torch.Tensor,
+        *,
+        gathered_input: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Apply the internal router gate to an already prepared input."""
         gate = self.gate
         assert gate is not None
-        # Gates without pre-cast FP32 weights keep their registered forward
-        # path and its dtype semantics.
-        if hasattr(gate, "weight_fp32"):
+        if uses_precast_router_weight(gate):
             return F.linear(router_input, gate.weight_fp32)
-        gate_out = gate(router_input)
-        return gate_out[0] if isinstance(gate_out, tuple) else gate_out
+        return forward_router_gate_with_lora(
+            gate, router_input, moe_config=getattr(self, "moe_config", None), gathered_input=gathered_input
+        )
 
     def _compute_router_logits(
         self,
@@ -753,9 +759,8 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         """
         gate = self.gate
         assert gate is not None
-        if not hasattr(gate, "weight_fp32"):
-            gate_out = gate(hidden_states)
-            return gate_out[0] if isinstance(gate_out, tuple) else gate_out
+        if not uses_precast_router_weight(gate):
+            return self._apply_router_linear(hidden_states)
 
         # AscendUnquantizedLinearMethod normally pre-casts the weight so the
         # hot path only needs to materialize the FP32 activation when required.
@@ -800,7 +805,13 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 prepared_shared_input,
                 shared_input_ready,
             )
-            router_logits = self._apply_router_linear(router_input)
+            gathered_router_input = (
+                prepared_shared_input.hidden_states
+                if prepared_shared_input.is_gathered
+                and self._get_shared_expert_parallel_mode() is not SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL
+                else None
+            )
+            router_logits = self._apply_router_linear(router_input, gathered_input=gathered_router_input)
             router_output_ready = maybe_record_event()
         else:
             shared_input_ready = maybe_record_event()

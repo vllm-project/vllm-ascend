@@ -26,6 +26,7 @@ def _make_vllm_config(
     *,
     enable_expert_parallel: bool = True,
     world_size: int = 8,
+    data_parallel_size: int = 1,
     pipeline_parallel_size: int = 1,
     tensor_parallel_size: int = 1,
     num_experts: int = 128,
@@ -56,6 +57,7 @@ def _make_vllm_config(
     parallel_config = SimpleNamespace(
         enable_expert_parallel=enable_expert_parallel,
         world_size_across_dp=world_size,
+        data_parallel_size=data_parallel_size,
         pipeline_parallel_size=pipeline_parallel_size,
         tensor_parallel_size=tensor_parallel_size,
         prefill_context_parallel_size=1,
@@ -879,3 +881,34 @@ def test_prefill_mc2_capacity_keeps_per_rank_operator_limit(monkeypatch, fused, 
     config.speculative_config = None
     afc.set_mc2_tokens_capacity(config, 500, 1)
     assert afc.get_mc2_tokens_capacity() == expected
+
+
+@pytest.mark.parametrize(
+    ("mode", "cap", "dp", "ep", "ne", "draft", "exp"),
+    [
+        ("NONE", False, 1, 8, 8, False, MoECommType.ALLTOALL),
+        ("PIECEWISE", True, 1, 8, 8, False, MoECommType.ALLTOALL),
+        ("FULL", True, 1, 8, 8, False, MoECommType.ALLGATHER),
+        ("NONE", True, 1, 8, 8, False, MoECommType.ALLGATHER),
+        ("NONE", False, 2, 8, 8, False, MoECommType.MC2),
+        ("NONE", False, 1, 2, 5, False, MoECommType.ALLGATHER),
+        ("NONE", False, 2, 2, 5, False, MoECommType.ALLGATHER),
+        ("NONE", False, 1, 2, 5, True, MoECommType.ALLGATHER),
+        ("NONE", False, 1, 1, 0, False, MoECommType.ALLGATHER),
+    ],
+)
+def test_select_moe_comm_method_lora_ep_and_uneven_routing(monkeypatch, mode, cap, dp, ep, ne, draft, exp):
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A3, capacity=128, ep_world_size=ep)
+    monkeypatch.setattr(afc.torch.npu, "is_current_stream_capturing", lambda: cap)
+    cfg = _make_vllm_config(enable_expert_parallel=ep > 1, data_parallel_size=dp, num_experts=ne)
+    cfg.lora_config = SimpleNamespace(max_loras=1)
+    if draft:
+        cfg.model_config = SimpleNamespace(get_num_experts=lambda: 8)
+        cfg.speculative_config = SimpleNamespace(draft_model_config=SimpleNamespace(get_num_experts=lambda: ne))
+        monkeypatch.setattr(afc, "is_drafter_moe_model", lambda _: True)
+    if ep == 1:
+        monkeypatch.setattr(afc, "get_ep_group", lambda: (_ for _ in ()).throw(AssertionError("EP uninitialized")))
+    got = afc.select_moe_comm_method(
+        512 if ne == 5 else 16, cfg, cudagraph_runtime_mode=getattr(CUDAGraphMode, mode), is_draft_model=draft
+    )
+    assert got == exp

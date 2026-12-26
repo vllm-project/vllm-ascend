@@ -37,7 +37,7 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_shared_expert_tp_group
-from vllm_ascend.lora.fused_moe import has_lora
+from vllm_ascend.lora.fused_moe import has_lora, has_wrapped_shared_expert_lora
 from vllm_ascend.ops.activation import AscendSiluAndMul
 from vllm_ascend.ops.fused_moe import moe_utils
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MegamoeSharedExpertFusion, MegamoeSharedWeights
@@ -785,6 +785,31 @@ class AscendSharedExperts:
         self._megamoe_shared_parts.clear()
         self._megamoe_shared_fusion.weights = None
 
+    @property
+    def _force_lora_linear_path(self) -> bool:
+        """Keep wrapped shared-expert linears on ``LINEAR_WRAPPER`` for base/LoRA numeric parity."""
+        return has_wrapped_shared_expert_lora(getattr(self, "layer", None))
+
+    def _uses_local_dp_shard(self, mode: SharedExpertParallelMode | None = None) -> bool:
+        """Whether SHARED_EXPERT_DATA_PARALLEL_ONLY slices tokens across TP ranks."""
+        resolved = self.parallel_mode() if mode is None else mode
+        return resolved is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY and not getattr(
+            self, "_force_lora_linear_path", False
+        )
+
+    def _needs_sp_sedp_lora_gather(self, mode: SharedExpertParallelMode | None = None) -> bool:
+        """Whether SEQUENCE_PARALLEL_SEDP must gather tokens for LoRA alignment."""
+        resolved = self.parallel_mode() if mode is None else mode
+        return resolved is SharedExpertParallelMode.SEQUENCE_PARALLEL_SEDP and bool(
+            getattr(self, "_force_lora_linear_path", False)
+        )
+
+    def _needs_sp_gather(self, mode: SharedExpertParallelMode) -> bool:
+        return mode in (
+            SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY,
+            SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL,
+        ) or self._needs_sp_sedp_lora_gather(mode)
+
     def set_lora_context(self, lora_context) -> None:
         self.lora_context = lora_context
 
@@ -866,7 +891,7 @@ class AscendSharedExperts:
                 # Only the tail reads routed output. Keep activation, Down
                 # and gate projection overlapped with routed execution.
                 torch.npu.current_stream().wait_event(ready)
-                if self.parallel_mode() is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY:
+                if self._uses_local_dp_shard():
                     row_offset = self.moe_config.tp_group.rank_in_group * shared_out.shape[0]
                     return shared_expert_gate_add(shared_out, gate_out, routed_tensor, row_offset)
                 return shared_expert_gate_add(shared_out, gate_out, routed_tensor)
@@ -972,11 +997,8 @@ class AscendSharedExperts:
         collectives.  This method is intended to overlap the gather only with
         a routed input transform such as Kimi-K3's latent projection.
         """
-        if not (
-            self.multistream_overlap
-            and self.parallel_mode()
-            in (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL)
-        ):
+        mode = self.parallel_mode()
+        if not (self.multistream_overlap and self._needs_sp_gather(mode)):
             return PreparedSharedExpertInput(hidden_states=hidden_states)
 
         if input_ready is None:
@@ -985,7 +1007,7 @@ class AscendSharedExperts:
             torch.npu.current_stream().wait_event(input_ready)
             # Keep TP padding across the custom-op boundary; the shared MLP
             # trims it before computation.
-            if self.parallel_mode() is SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL:
+            if mode is SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL:
                 hidden_states = self._gather_sp_input(hidden_states)
             else:
                 hidden_states = tensor_model_parallel_all_gather(hidden_states, dim=0)
@@ -1007,11 +1029,8 @@ class AscendSharedExperts:
         on the default stream can deadlock HCCL when ranks make different
         progress across the two process groups.
         """
-        if not (
-            self.multistream_overlap
-            and self.parallel_mode()
-            in (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL)
-        ):
+        mode = self.parallel_mode()
+        if not (self.multistream_overlap and self._needs_sp_gather(mode)):
             return PreparedSharedExpertInput(hidden_states=hidden_states)
 
         # Keep TP padding across the custom-op boundary; the shared MLP trims
@@ -1019,7 +1038,7 @@ class AscendSharedExperts:
         # this returns, handing the gathered tensor to the auxiliary stream.
         hidden_states = (
             self._gather_sp_input(hidden_states)
-            if self.parallel_mode() is SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL
+            if mode is SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL
             else tensor_model_parallel_all_gather(hidden_states, dim=0)
         )
         return PreparedSharedExpertInput(
@@ -1067,19 +1086,16 @@ class AscendSharedExperts:
         )
         hidden_states = prepared_input.hidden_states
         local_dp_metadata = None
-        if mode is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY:
+        if self._uses_local_dp_shard(mode):
             # Full activations + replicated weights: shard tokens locally,
             # run the MLP, then gather its complete output.
             hidden_states, local_dp_metadata = self._prepare_local_dp_input(hidden_states)
-        elif (
-            mode
-            in (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL)
-            and not prepared_input.is_gathered
-        ):
-            # TP-sharded weights require full activations. Multistream starts
+        elif self._needs_sp_gather(mode) and not prepared_input.is_gathered:
+            # TP-sharded weights (and SP+SEDP LoRA wrappers that need full-batch
+            # Punica alignment) require full activations. Multistream starts
             # this gather before the routed path; the serial path does it here.
             hidden_states = self._gather_sp_input(hidden_states)
-        elif mode is SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY:
+        elif mode is SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY or self._needs_sp_sedp_lora_gather(mode):
             # An early gather keeps padding across the custom-op boundary so
             # tracing sees the explicit gathered dependency. The MLP consumes
             # only the original tokens.
@@ -1139,7 +1155,11 @@ class AscendSharedExperts:
         hidden_states: LinearInput,
     ) -> LinearInput:
         """Run scheme-owned Vector/AIV preparation before a stage barrier."""
-        if not self.multistream_overlap or has_lora(self.lora_context):
+        if (
+            not self.multistream_overlap
+            or has_lora(self.lora_context)
+            or getattr(self, "_force_lora_linear_path", False)
+        ):
             return hidden_states
         if not isinstance(hidden_states, torch.Tensor):
             # Activation may have already quantized the Down input and scale.
@@ -1490,10 +1510,10 @@ class AscendSharedExperts:
         the generic wrapper path. Active LoRA uses the wrapper path to
         preserve its adapters.
         """
-        has_quantized_shared_without_lora = (
-            not has_lora(self.lora_context)
-            and hasattr(self.layer.gate_up_proj, "weight_scale")
-            and hasattr(self.layer.down_proj, "weight_scale")
+        if has_lora(self.lora_context) or getattr(self, "_force_lora_linear_path", False):
+            return SharedExpertMLPPath.LINEAR_WRAPPER
+        has_quantized_shared = hasattr(self.layer.gate_up_proj, "weight_scale") and hasattr(
+            self.layer.down_proj, "weight_scale"
         )
         # self.quant_type belongs to routed experts and also gates MegaMoe.
         # HY4 checkpoints can use W4A8MXFP/W4A4MXFP routed experts but W8A8MXFP
@@ -1513,20 +1533,18 @@ class AscendSharedExperts:
         # W8A8 and W4A8 share an INT8-activation implementation; A8 names
         # the activation width and does not imply that weights are INT8.
         if (
-            has_quantized_shared_without_lora
+            has_quantized_shared
             and quant_type in (QuantType.W8A8, QuantType.W4A8)
             and self._supports_a8_int_fused_activation()
         ):
             return SharedExpertMLPPath.A8_INT_FUSED
         # This MXFP path currently represents W4A8MXFP only (MXFP4 weights
         # with MXFP8 activations).
-        if has_quantized_shared_without_lora and quant_type == QuantType.W4A8MXFP:
+        if has_quantized_shared and quant_type == QuantType.W4A8MXFP:
             return SharedExpertMLPPath.A8_MXFP_FUSED
         # Selecting this path does not guarantee fusion: tensor metadata and
         # the Down scheme are checked after the registered Gate-Up linear.
-        if not has_lora(self.lora_context) and (
-            quant_type == QuantType.W8A8MXFP or self._block_fp8_down_mx_scheme() is not None
-        ):
+        if quant_type == QuantType.W8A8MXFP or self._block_fp8_down_mx_scheme() is not None:
             return SharedExpertMLPPath.W8A8_MXFP_LINEAR
         return SharedExpertMLPPath.LINEAR_WRAPPER
 
@@ -1579,7 +1597,7 @@ class AscendSharedExperts:
                 or shared_expert_gate_add_can_shard(mode, routed_output_is_reduced)
             ):
                 raise ValueError("Gate/add fusion requires complete token-local shared experts")
-            if mode is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY:
+            if self._uses_local_dp_shard(mode):
                 if submitted_gate_up.local_dp_metadata is None:
                     raise ValueError("Gate/add shard fusion requires prepared TP split metadata")
                 original_rows, pad_rows = submitted_gate_up.local_dp_metadata
@@ -1616,9 +1634,10 @@ class AscendSharedExperts:
         ):
             self.wait_for_output()
 
-        if mode is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY:
-            assert local_dp_metadata is not None
+        if local_dp_metadata is not None:
             shared_out = self._finalize_local_dp_output(shared_out, local_dp_metadata)
+        elif self._needs_sp_sedp_lora_gather(mode):
+            shared_out, _ = self._prepare_local_dp_input(shared_out)
         elif (
             mode
             in (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL)

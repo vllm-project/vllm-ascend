@@ -10,6 +10,7 @@ from vllm.config import set_current_vllm_config
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 from vllm.model_executor.models.utils import sequence_parallel_chunk_impl
 
+from tests.ut.lora.lora_test_utils import make_lora_ctx
 from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.device.hardware_profile import HardwareCapability
 from vllm_ascend.ops.fused_moe import prepare_finalize as pf
@@ -421,6 +422,51 @@ class TestPrepareAndFinalize(unittest.TestCase):
                 self.assertEqual(mock_pcp_group.all_gather.call_count, 3 if pcp_size > 1 else 0)
                 self.assertEqual(mock_pcp_group.reduce_scatter.call_count, 1 if pcp_size > 1 else 0)
 
+    @patch("vllm_ascend.ascend_forward_context.get_forward_context")
+    def test_allgather_and_all2all_lora_prepare_dp_pcp_and_split_indices(self, mock_fc):
+        kw = {"max_tokens_across_dp": 3, "max_tokens_across_pcp": 3, "capturing": False}
+        mock_fc.return_value = MagicMock(capturing=False, additional_kwargs=kw)
+        h, lg, dp_g, mc = torch.randn(2, 4), torch.randn(2, 2), MagicMock(), self.moe_config
+        mc.dp_size = 1
+        cases: tuple[tuple[int, int, set[int], list[int] | None], ...] = (
+            (0, 3, {0, 1}, [0, -1, 0]),
+            (1, 3, {0, 1}, [1, -1, -1]),
+            (1, 0, {0}, []),
+            (1, 3, set(), None),
+        )
+        for r, n, sl, exp in cases:
+            ctx = make_lora_ctx(no_lora=not sl, active=sl, loaded=sl, ep_slots=sl, tokens=[0, -1, 0, 1, -1])
+            with (
+                patch.object(pf, "get_tensor_model_parallel_world_size", return_value=2),
+                patch.object(pf, "get_tensor_model_parallel_rank", return_value=r),
+                patch("vllm_ascend.lora.fused_moe.is_forward_context_available", return_value=False),
+            ):
+                a2a = PrepareAndFinalizeWithAll2All(mc)
+                a2a.set_lora_context(ctx)
+                h_n, lg_n = torch.randn(n, 8, dtype=torch.bfloat16), torch.randn(n, 2, dtype=torch.bfloat16)
+                a2a.prepare(h_n, lg_n, replace_allreduce=True, quant_type=QuantType.W4A8)
+            self.assertEqual(ctx.split_lora_indices.tolist() if hasattr(ctx, "split_lora_indices") else None, exp)
+        mc.dp_size, mc.pcp_size, mc.is_sequence_parallel, mc.dp_group = 2, 1, False, dp_g
+        act = make_lora_ctx(active={0}, loaded={0}, tokens=[-1, 0])
+        ag_lyr = PrepareAndFinalizeWithAllGather(mc)
+        ag_lyr.set_lora_context(act)
+        with self.assertRaisesRegex(NotImplementedError, "data_parallel_size > 1"):
+            ag_lyr.prepare(h, lg)
+        dp_g.all_gather.assert_not_called()
+        pcp_g = MagicMock(all_gather=MagicMock(side_effect=lambda t, dim: torch.cat([t, t], dim=dim)))
+        mc.dp_size, mc.pcp_size = 1, 2
+        pcp_lyr = PrepareAndFinalizeWithAllGather(mc)
+        for ctx, ec, eg in ((act, 3, [-1, 0, -1, -1, 0, -1]), (make_lora_ctx(no_lora=True, tokens=[-1, -1]), 2, None)):
+            pcp_g.all_gather.reset_mock()
+            pcp_lyr.set_lora_context(ctx)
+            with (
+                patch.object(pf, "get_pcp_group", return_value=pcp_g),
+                patch.object(pf, "_EXTRA_CTX", SimpleNamespace(max_tokens_across_pcp=3)),
+            ):
+                pcp_lyr.prepare(h, lg)
+            got = ctx.gathered_lora_indices.tolist() if hasattr(ctx, "gathered_lora_indices") else None
+            self.assertEqual((pcp_g.all_gather.call_count, got), (ec, eg))
+
 
 @pytest.mark.parametrize("local_rows,stride", [(4, 4), (2, 4), (0, 4)])
 def test_flat_ep_uses_single_ep_collective(monkeypatch, local_rows, stride):
@@ -513,6 +559,69 @@ class TestSequenceParallelPCP(unittest.TestCase):
             reduce.assert_called_once_with(gathered_inputs)
             config.dp_group.all_gather.assert_not_called()
             pcp_group.assert_not_called()
+
+    def test_ep_path_lora_quant_skip_partial_rank_and_uneven_sp_slicing(self):
+        ag, fm = "torch.ops.vllm.maybe_all_gather_and_maybe_unpad", "vllm_ascend.lora.fused_moe"
+        x, lg, gs = torch.randn(2, 4, dtype=torch.bfloat16), torch.randn(2, 2, dtype=torch.bfloat16), torch.ones(4)
+        gl, dq_ret = torch.tensor([-1, -1, 0, 0], dtype=torch.long), (torch.ones(2, 4, dtype=torch.int8), torch.ones(2))
+        with (
+            patch.object(pf, "get_dynamic_mx_quant_scale_alg", return_value=0),
+            patch.object(pf, "get_tensor_model_parallel_world_size", return_value=2),
+            patch.object(pf, "get_tensor_model_parallel_rank", return_value=1),
+        ):
+            for ctx, ret, exp_quant, exp_gathers in (
+                (
+                    make_lora_ctx(no_lora=False, active={0}, ep_slots={0}, tokens=[-1, -1, 0, 0]),
+                    [x.repeat(2, 1), lg.repeat(2, 1), gl],
+                    False,
+                    3,
+                ),
+                (
+                    make_lora_ctx(no_lora=True, active=set(), ep_slots=set(), tokens=[-1] * 4),
+                    [x.repeat(2, 1), lg.repeat(2, 1)],
+                    False,
+                    2,
+                ),
+                (
+                    None,
+                    [x.repeat(2, 1), lg.repeat(2, 1), gs],
+                    True,
+                    3,
+                ),
+            ):
+                lyr = PrepareAndFinalizeWithAllGather(MagicMock(is_sequence_parallel=True, pcp_size=1, dp_size=1))
+                lyr.set_lora_context(ctx)
+                with (
+                    patch(ag, side_effect=ret) as g,
+                    patch.object(pf.torch_npu, "npu_dynamic_quant", return_value=dq_ret, create=True) as mq,
+                ):
+                    res = lyr.prepare(x, lg, quant_type=QuantType.W8A8)
+                self.assertEqual(
+                    (mq.call_count, res.pertoken_scale is gs, g.call_count), (int(exp_quant), exp_quant, exp_gathers)
+                )
+                if ctx is not None and exp_gathers == 3:
+                    self.assertEqual(
+                        (g.call_args_list[2].args[0].tolist(), ctx.gathered_lora_indices.tolist()),
+                        ([0, 0], gl.tolist()),
+                    )
+                elif ctx is not None:
+                    self.assertFalse(hasattr(ctx, "gathered_lora_indices"))
+            gt = [10, -1, 20, 30, 40]
+            ctx = make_lora_ctx(active={10}, loaded={10}, ep_slots={10}, tokens=gt)
+            ga, ep4 = torch.tensor(gt, dtype=torch.long).repeat(2), SimpleNamespace(world_size=4, rank_in_group=3)
+            lyr = PrepareAndFinalizeWithAllGather(MagicMock(is_sequence_parallel=True, pcp_size=2, dp_size=1))
+            lyr.set_lora_context(ctx)
+            with (
+                patch(ag, side_effect=[torch.randn(10, 4), torch.randn(10, 2), ga]) as g,
+                patch(f"{fm}.is_forward_context_available", return_value=True),
+                patch(f"{fm}.get_forward_context", return_value=SimpleNamespace(dp_metadata=object())),
+                patch(f"{fm}.get_ep_group", return_value=ep4),
+                patch("vllm_ascend.ops.register_custom_ops._get_ep_local_sizes", return_value=[3, 2, 3, 2]),
+            ):
+                lyr.prepare(x, lg)
+            self.assertEqual(
+                (g.call_args_list[2].args[0].tolist(), ctx.gathered_lora_indices.tolist()), ([30, 40], ga.tolist())
+            )
 
 
 @pytest.mark.parametrize("quant_type", [QuantType.W8A8, QuantType.W8A8MXFP])
