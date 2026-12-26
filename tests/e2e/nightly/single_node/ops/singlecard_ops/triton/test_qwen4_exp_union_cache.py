@@ -115,11 +115,21 @@ def test_union_history_overlay(table, history, queries, bound, expected_pages, e
     v_exp = (page[:, None] + torch.arange(dim)) % 13 - 6
     ref_k = key * torch.exp2(k_exp.float()).repeat_interleave(MX_CHANNELS_PER_SCALE, dim=-1).unsqueeze(2)
     ref_v = (value * torch.exp2(v_exp.float())[:, None, None, :]).expand(shape)
+
+    def pad_pages(tensor: torch.Tensor, pad_bytes: int) -> torch.Tensor:
+        flat = tensor.reshape(num_pages, -1)
+        backing = torch.full((num_pages, flat.shape[1] + pad_bytes), 140, dtype=tensor.dtype, device=tensor.device)
+        backing[:, : flat.shape[1]] = flat
+        return backing[:, : flat.shape[1]].view(tensor.shape)
+
     cache = (
         packed_k,
         packed_v,
-        (k_exp + E8M0_BIAS).to(device=device, dtype=torch.uint8),
-        (v_exp + E8M0_BIAS).repeat_interleave(2, dim=-1).repeat(1, 2).to(device=device, dtype=torch.uint8),
+        pad_pages((k_exp + E8M0_BIAS).to(device=device, dtype=torch.uint8), 64),
+        pad_pages(
+            (v_exp + E8M0_BIAS).repeat_interleave(2, dim=-1).repeat(1, 2).to(device=device, dtype=torch.uint8),
+            128,
+        ),
     )
     current_k = torch.full((len(slots), 1, dim), 3, dtype=torch.bfloat16, device=device)
     current_v = torch.full_like(current_k, 4)

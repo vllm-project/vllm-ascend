@@ -1,0 +1,14 @@
+pr: 26131
+entries:
+  - category: feature
+    text: >-
+      Automatically enable a per-worker MemFabric SHARED+AICPU pool for Ascend
+      950 HiSparse follower prefetch in FULL decode groups on supported pure-DP
+      (TP=PP=PCP=DCP=1) PD Decode deployments when MooncakeConnectorV2 omits
+      hisparse_shared_urma, falling back to SHARED+MTE when unsupported, when no
+      eligible FP8 C8 1+3 decode groups are ready, or when initial AICPU pool
+      setup fails cleanly. Explicit hisparse_shared_urma=false stays on
+      SHARED+MTE without URMA probing, explicit hisparse_shared_urma=true
+      enforces strict validation and propagates failures without switching to
+      MTE, and collocated workers retain automatic per-worker URMA with mapped
+      host fallback.
