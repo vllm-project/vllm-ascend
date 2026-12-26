@@ -1030,6 +1030,13 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
                 use_eager_fp8_encoding=(self.use_cann_prefill and use_a5_c8 and vllm_config.model_config.enforce_eager),
             )
         )
+        self.use_paged_qsfa = (
+            is_a5
+            and self.use_pd_decode
+            and self.native_decode_attention
+            and self.use_fp8_cache
+            and self.indexer is not None
+        )
         requested_decode_li = (
             self.use_pd_decode
             and self.indexer is not None
@@ -1483,39 +1490,30 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
                 write_packed(self, meta, kv)
         return keys
 
-    def attend_paged_c8(self, query, cache, table, block_size, selected, seq_lens):
+    def attend_paged_c8(self, query, cache, table, block_size, selected):
         """Read 656-byte records directly from IndexPool pages or defer to compact attention."""
-        if not (
-            self.use_pd_decode and self.native_decode_attention and self.use_fp8_cache and self.indexer is not None
-        ):
-            return None
-        sink = self.learnable_sink_param
-        if selected.ndim != 3 or not (64 <= block_size <= 4096 and block_size % 64 == 0) or not is_950():
+        if selected.ndim != 3 or selected.dtype not in (torch.int32, torch.int64):
             return None
         batch, slots, width = selected.shape
-        if not (
-            slots in (1, 6)
-            and 0 < batch * slots <= 768
-            and width == 2048
-            and query.shape == (batch * slots, 32, 576)
-            and query.dtype == torch.bfloat16
-            and query.device.type == "npu"
-            and cache.ndim == 2
-            and cache.shape[1] == 1000
-            and cache.shape[0] % block_size == 0
-            and 0 < cache.shape[0] <= 2**31 - 1
-            and cache.dtype == torch.uint8
-            and cache.is_contiguous()
-            and selected.dtype in (torch.int32, torch.int64)
-            and table.ndim == 2
-            and table.shape[0] == batch
-            and 0 < table.shape[1] <= 16384
-            and table.dtype == torch.int32
-            and sink is not None
-            and sink.shape == (32,)
-            and sink.dtype == torch.float32
-            and query.device == cache.device == table.device == selected.device == sink.device
-        ):
+        rows = batch * slots
+        if slots not in (1, 6) or not 0 < rows <= 768 or width != 2048:
+            return None
+        if query.shape != (rows, 32, 576) or query.dtype != torch.bfloat16 or query.device.type != "npu":
+            return None
+
+        # Paged QSFA takes complete pages of 1000-byte records and INT32 page IDs.
+        if not 64 <= block_size <= 4096 or block_size % 64:
+            return None
+        if cache.ndim != 2 or cache.shape[1] != 1000 or cache.dtype != torch.uint8 or not cache.is_contiguous():
+            return None
+        if not 0 < cache.shape[0] <= 2**31 - 1 or cache.shape[0] % block_size:
+            return None
+        if table.ndim != 2 or table.shape[0] != batch or not 0 < table.shape[1] <= 16384 or table.dtype != torch.int32:
+            return None
+        sink = self.learnable_sink_param
+        if sink is None or sink.shape != (32,) or sink.dtype != torch.float32:
+            return None
+        if not query.device == cache.device == table.device == selected.device == sink.device:
             return None
         # select_pages already encoded causal visibility and padding in the IDs. Passing
         # sequence lengths as compact lengths would incorrectly discard live slots after holes.
@@ -1530,7 +1528,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             None,
             block_table=table.contiguous(),
         )
-        return context.view(batch * slots, 32, 512)
+        return context.view(rows, 32, 512)
 
     def _gather_attention_rows(self, cache, block_table, block_size, positions, *, mask_padding=False):
         # Keep small reads fused, including shared sliding-window histories.

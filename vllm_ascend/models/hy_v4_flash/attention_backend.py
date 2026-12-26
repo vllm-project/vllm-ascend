@@ -564,6 +564,9 @@ def _attend_eager(
     index_query, index_weight, can_store_bf16 = _encode_eager_index_queries(
         layer, meta, cache, hidden, q_c, positions, query, all_prefill, projected=index_projections
     )
+    pki_weights_ready = (
+        index_weight is not None and index_weight.dtype == torch.float32 and index_weight.is_contiguous()
+    )
     for i, seq_len in enumerate(meta.seq_lens):
         start, stop = meta.query_start_loc[i : i + 2]
         if start == stop:
@@ -780,8 +783,7 @@ def _attend_eager(
                         selected = cast(torch.Tensor, li_c8_selected)[lo - li_c8_start : hi - li_c8_start]
                     elif (
                         use_c8_indexer
-                        and index_weight.dtype == torch.float32
-                        and index_weight.is_contiguous()
+                        and pki_weights_ready
                         and supports_prefill_pki(
                             q_index,
                             pki_rows,
@@ -975,6 +977,16 @@ def _attend_eager(
     return out
 
 
+def _can_write_pki_snapshot(snapshot, num_tokens):
+    # PKI writes the full top-k output directly into the graph buffer.
+    return (
+        snapshot.dtype == torch.int32
+        and snapshot.is_contiguous()
+        and snapshot.shape[0] >= num_tokens
+        and snapshot.shape[1] == 2048
+    )
+
+
 def _can_use_single_query_compact_c8(layer, query):
     return (
         layer.use_pd_decode
@@ -988,16 +1000,11 @@ def _can_use_single_query_compact_c8(layer, query):
 
 
 def _compact_c8_context(
-    layer, query, cache, table, block_size, selected, prepared_metadata=None, seq_lens=None, *, preserve_gaps=False
+    layer, query, cache, table, block_size, selected, prepared_metadata=None, *, preserve_gaps=False
 ):
     from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import attend_compact_c8
 
     batch, queries, width = selected.shape
-    attend_paged = getattr(layer, "attend_paged_c8", None)
-    if seq_lens is not None and attend_paged is not None:
-        context = attend_paged(query, cache, table, block_size, selected, seq_lens)
-        if context is not None:
-            return context
     if preserve_gaps:
         from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import compact_c8_metadata
 
@@ -1186,7 +1193,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             selected.masked_fill_(lane >= lengths[..., None], -1)
             metadata = None
         context = _compact_c8_context(
-            layer, query, cache, meta.block_table[:batch_size], block_size, selected, metadata, seq_lens=seq_lens
+            layer, query, cache, meta.block_table[:batch_size], block_size, selected, metadata
         )
         selected = selected.flatten(0, 1)
         value = _head_bmm(context, wv)
@@ -1279,11 +1286,10 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             and index_weight.is_contiguous()
         )
     single_query_compact = num_queries == 1 and _can_use_single_query_compact_c8(layer, query)
+    batched_pool = use_paged_pool and layer.use_pd_decode and layer.ops is triton_ops
     batch_sparse = (
-        use_paged_pool
-        and layer.use_pd_decode
+        batched_pool
         and layer.use_fp8_cache
-        and layer.ops is triton_ops
         and cache.shape[-1] % torch.int32.itemsize == 0
         and layer.local_heads == 32
         and (num_queries == BATCH_VERIFY_MAX_QUERIES or single_query_compact)
@@ -1313,15 +1319,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         and 1 <= batch_size <= 256
         and use_c8_pages
         and getattr(layer, "decode_data_fusions", False)
-        and (
-            snapshot is None
-            or (
-                snapshot.dtype == torch.int32
-                and snapshot.is_contiguous()
-                and snapshot.shape[0] >= num_tokens
-                and snapshot.shape[1] == 2048
-            )
-        )
+        and (snapshot is None or _can_write_pki_snapshot(snapshot, num_tokens))
         and supports_decode_pki(
             index_query,
             layer.decode_index_pages,
@@ -1332,13 +1330,8 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
     )
     batched_selected = None
     # Keep partial Decode batches on the paged path as requests finish and new ones arrive.
-    if (
-        use_paged_pool
-        and layer.use_pd_decode
-        and layer.ops is triton_ops
-        # Only a supported PKI invocation may extend the original batched selection shapes.
-        and (use_pki or batch_size in (2, 4, 8))
-    ):
+    # Only PKI extends the original batched selection shapes.
+    if batched_pool and (use_pki or batch_size in (2, 4, 8)):
         from vllm_ascend.ops.triton.hy_v4_flash.select_indexpool import prepare_paged_indexpool_selection, select_pages
 
         logger.info_once("HYV4 Flash batches Decode IndexPool selection across requests.")
@@ -1516,19 +1509,24 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         selected = cast(torch.Tensor, batched_selected)
         if not use_pki and snapshot is not None:
             snapshot[:num_tokens, : selected.shape[-1]].copy_(selected.flatten(0, 1))
-        context = _compact_c8_context(
-            layer,
-            query,
-            cache,
-            meta.block_table[:batch_size],
-            block_size,
-            selected,
-            seq_lens=seq_lens,
-            preserve_gaps=use_pki,
-        )
+        tables = meta.block_table[:batch_size]
+        context = None
+        if getattr(layer, "use_paged_qsfa", False):
+            context = layer.attend_paged_c8(query, cache, tables, block_size, selected)
+        if context is None:
+            context = _compact_c8_context(layer, query, cache, tables, block_size, selected, preserve_gaps=use_pki)
         value = _head_bmm(context, wv)
         out[:num_tokens].copy_(value.reshape_as(out[:num_tokens]))
         return
+    compact_sparse = (
+        layer.use_pd_decode
+        and layer.native_decode_attention
+        and layer.use_fp8_cache
+        and layer.indexer is not None
+        and query.dtype == torch.bfloat16
+        and layer.local_heads == 32
+        and (num_queries == BATCH_VERIFY_MAX_QUERIES or single_query_compact)
+    )
     for request in range(seq_lens.shape[0]):
         start = request * num_queries
         stop = start + num_queries
@@ -1570,30 +1568,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
                 selected = candidates[request]
         if snapshot is not None:
             snapshot[start:stop, : selected.shape[-1]].copy_(selected)
-        attend_paged = getattr(layer, "attend_paged_c8", None)
-        if not layer.use_pd_decode and attend_paged is not None:
-            context = attend_paged(
-                query[start:stop],
-                cache,
-                table.unsqueeze(0),
-                block_size,
-                selected.unsqueeze(0),
-                seq_lens[request : request + 1],
-            )
-            if context is not None:
-                value = _head_bmm(context, wv)
-                out[start:stop].copy_(value.reshape_as(out[start:stop]))
-                continue
-        if (
-            layer.use_pd_decode
-            and layer.native_decode_attention
-            and layer.use_fp8_cache
-            and layer.indexer is not None
-            and query.dtype == torch.bfloat16
-            and layer.local_heads == 32
-            and (num_queries == BATCH_VERIFY_MAX_QUERIES or single_query_compact)
-            and selected.shape[-1] == 2048
-        ):
+        if compact_sparse and selected.shape[-1] == 2048:
             from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import attend_compact_c8
 
             if getattr(layer, "decode_data_fusions", False):

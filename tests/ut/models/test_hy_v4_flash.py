@@ -1101,7 +1101,8 @@ def _decode_index_layer(cache, *, c8: bool):
     return layer
 
 
-def test_graph_admission_refreshes_fp8_history_before_tail_and_pki(monkeypatch):
+@pytest.mark.parametrize("route", ["compact", "paged", "fallback"])
+def test_graph_admission_refreshes_fp8_history_before_tail_and_pki(monkeypatch, route):
     """Check admission flags and production dispatch; A5 tests cover numerical refresh."""
     from vllm_ascend.ops.triton.hy_v4_flash import indexpool_cache, select_indexpool
 
@@ -1150,6 +1151,17 @@ def test_graph_admission_refreshes_fp8_history_before_tail_and_pki(monkeypatch):
         trace.append("pki")
         return pki_out.fill_(7)
 
+    layer.use_paged_qsfa = route != "compact"
+
+    def paged(q, kv, tables, block_size, selected):
+        assert tables.shape == (batch, 1) and block_size == block
+        trace.append("paged")
+        if route == "fallback":
+            return None
+        return selected[:, :, :1].reshape(-1, 1).float()
+
+    monkeypatch.setattr(layer, "attend_paged_c8", paged)
+
     def compact(layer, q, kv, tables, block_size, selected, **kwargs):
         assert kwargs["preserve_gaps"]
         trace.append("attention")
@@ -1181,7 +1193,8 @@ def test_graph_admission_refreshes_fp8_history_before_tail_and_pki(monkeypatch):
             layer, meta, cache.view(-1, 1000), block, rows, rows, rows.T, query, None, out
         )
         torch.testing.assert_close(out, torch.full_like(rows, 7))
-        assert trace == ["seed", "tail", "pki", "attention"]
+        expected = {"compact": ["attention"], "paged": ["paged"], "fallback": ["paged", "attention"]}
+        assert trace == ["seed", "tail", "pki", *expected[route]]
 
 
 def test_flash_backend_runtime_layout_contract():
