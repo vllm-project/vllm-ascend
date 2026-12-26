@@ -4616,10 +4616,11 @@ public:
         // translated in several masked passes over the same tiles instead of
         // falling back to the scalar walk for the whole row.
         //
-        // The vector path also needs whole 64-lane mask repeats: a partial tile
-        // would keep mask bits from the previous CompareScalar. SFA top-k is a
-        // multiple of 128, so requiring a multiple of 64 keeps every production
-        // shape. It repeats the table bounds Translate() checks before reading
+        // The vector path needs whole 64-lane mask repeats: a partial tile
+        // would keep mask bits from the previous CompareScalar. Use it only
+        // for complete repeats and leave the final partial tile to Translate().
+        // This also handles speculative rows that extend an aligned top-k.
+        // It repeats the table bounds Translate() checks before reading
         // either row, and compares host ids in fp32, which cannot tell adjacent
         // ids apart once hostRows passes 2^24.
         const int32_t pageBudget = orderWords > kPageBase ? (orderWords - kPageBase) / 2 / 8 * 8 : 0;
@@ -4631,7 +4632,7 @@ public:
             d.geometry[8] == d.geometry[12] &&
             d.geometry[10] == 128 && d.geometry[14] == 128 &&
             windowColumns > 0 && orderWords >= kPageBase + 2 * windowColumns &&
-            topk >= 64 && topk % 64 == 0 &&
+            topk >= 64 && (topk >= kTile || topk % 64 == 0) &&
             request >= 0 && request < d.geometry[7] &&
             state >= 0 && state < d.geometry[11] && d.geometry[3] <= (1 << 24) &&
             d.geometry[8] <= int64_t(INT32_MAX) / 128 &&
@@ -4660,7 +4661,7 @@ public:
         for (int32_t row = first; row < end; ++row) {
             for (int32_t base = 0; base < topk; base += kTile) {
                 const int32_t n = topk - base < kTile ? topk - base : kTile;
-                if (vecUnion) {
+                if (vecUnion && n % 64 == 0) {
                     UnionTile(row, base, n, handoff, vecEmitGM, windowColumns, windows, windows == 1);
                     continue;
                 }
@@ -4710,7 +4711,10 @@ public:
         const int64_t tagRowBase = int64_t(state) * hot;
         static constexpr event_t kPingEv[2] = {EVENT_ID4, EVENT_ID5};
         int32_t uniqueHits = 0;
-        const bool vecLegacyTags = useVecHash && (hot % 512 == 0) && (extraWords >= 15 * 512 + 96);
+        // Full tag tiles share the existing vector implementation. The scalar
+        // scan below then visits the suffix, preserving ascending slot order.
+        int32_t scalarTagStart = 0;
+        const bool vecLegacyTags = useVecHash && hot >= 512 && (extraWords >= 15 * 512 + 96);
         if (vecLegacyTags) {
             constexpr int32_t p2Chunk = 512;
             constexpr int32_t p2MaskWords = (p2Chunk / 16) / 2;
@@ -4834,27 +4838,29 @@ public:
                 }
             }
             Sync<HardEvent::V_S>();
-        } else {
+            scalarTagStart = tagChunks * p2Chunk;
+        }
+        if (scalarTagStart < hot) {
             const int32_t tagsChunk = permWords >= 4096 ? 2048 : (permWords >= 1024 ? 512 : kTile);
             LocalTensor<int32_t> tagBufs[2] = {
                 permWords >= 1024 ? order[0] : io[0],
                 permWords >= 1024 ? order[tagsChunk] : io[kTile],
             };
-            const int32_t tagChunks = (hot + tagsChunk - 1) / tagsChunk;
+            const int32_t tagChunks = (hot - scalarTagStart + tagsChunk - 1) / tagsChunk;
             Sync<HardEvent::S_MTE2>();
-            const int32_t c0 = hot < tagsChunk ? hot : tagsChunk;
-            DataCopyPad(tagBufs[0], globalTags[tagRowBase],
+            const int32_t c0 = hot - scalarTagStart < tagsChunk ? hot - scalarTagStart : tagsChunk;
+            DataCopyPad(tagBufs[0], globalTags[tagRowBase + scalarTagStart],
                         DataCopyExtParams{1, uint32_t(c0 * sizeof(int32_t)), 0, 0, 0},
                         DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
             SetFlag<HardEvent::MTE2_S>(kPingEv[0]);
             for (int32_t c = 0; c < tagChunks; ++c) {
                 const int32_t cur = c & 1;
                 const int32_t nxt = cur ^ 1;
-                const int32_t base = c * tagsChunk;
+                const int32_t base = scalarTagStart + c * tagsChunk;
                 const int32_t count = hot - base < tagsChunk ? hot - base : tagsChunk;
                 if (c + 1 < tagChunks) {
                     if (c >= 1) WaitFlag<HardEvent::S_MTE2>(kPingEv[nxt]);
-                    const int32_t nbase = (c + 1) * tagsChunk;
+                    const int32_t nbase = scalarTagStart + (c + 1) * tagsChunk;
                     const int32_t ncnt = hot - nbase < tagsChunk ? hot - nbase : tagsChunk;
                     DataCopyPad(tagBufs[nxt], globalTags[tagRowBase + nbase],
                                 DataCopyExtParams{1, uint32_t(ncnt * sizeof(int32_t)), 0, 0, 0},
@@ -4890,7 +4896,10 @@ public:
         globalLru.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t *>(d.pointers[7]));
         const int64_t lruRowBase = int64_t(state) * hot;
         int32_t hits = 0, evictable = 0;
-        const bool vecLegacyLru = (hot % 512 == 0) && (hot <= 32766) && (extraWords >= 4160);
+        // Append the scalar suffix to the same hit/eviction partition rather
+        // than changing the logical hot capacity or padding the resident state.
+        int32_t scalarLruStart = 0;
+        const bool vecLegacyLru = hot >= 512 && (hot <= 32766) && (extraWords >= 4160);
         if (vecLegacyLru) {
             constexpr int32_t p3Chunk = 512;
             auto hitBitmap16 = order[permWords].ReinterpretCast<uint16_t>();
@@ -4967,28 +4976,30 @@ public:
             if (!ValidateLruMinMax512Vec(minV, maxV, slotF, slot32)) {
                 error = -1;
             }
-        } else {
+            scalarLruStart = lruChunks * p3Chunk;
+        }
+        if (scalarLruStart < hot) {
             constexpr int32_t kLruChunk = 1024;
             const int32_t lruBufBase = permWords + hitBitmapWords;
             LocalTensor<int16_t> lruBufs[2] = {
                 order[lruBufBase].ReinterpretCast<int16_t>(),
                 order[lruBufBase + 512].ReinterpretCast<int16_t>(),
             };
-            const int32_t lruChunks = (hot + kLruChunk - 1) / kLruChunk;
+            const int32_t lruChunks = (hot - scalarLruStart + kLruChunk - 1) / kLruChunk;
             Sync<HardEvent::S_MTE2>();
-            const int32_t c0 = hot < kLruChunk ? hot : kLruChunk;
-            DataCopyPad(lruBufs[0], globalLru[lruRowBase],
+            const int32_t c0 = hot - scalarLruStart < kLruChunk ? hot - scalarLruStart : kLruChunk;
+            DataCopyPad(lruBufs[0], globalLru[lruRowBase + scalarLruStart],
                         DataCopyExtParams{1, uint32_t(c0 * sizeof(int16_t)), 0, 0, 0},
                         DataCopyPadExtParams<int16_t>{false, 0, 0, 0});
             SetFlag<HardEvent::MTE2_S>(kPingEv[0]);
             for (int32_t c = 0; c < lruChunks; ++c) {
                 const int32_t cur = c & 1;
                 const int32_t nxt = cur ^ 1;
-                const int32_t base = c * kLruChunk;
+                const int32_t base = scalarLruStart + c * kLruChunk;
                 const int32_t count = hot - base < kLruChunk ? hot - base : kLruChunk;
                 if (c + 1 < lruChunks) {
                     if (c >= 1) WaitFlag<HardEvent::S_MTE2>(kPingEv[nxt]);
-                    const int32_t nbase = (c + 1) * kLruChunk;
+                    const int32_t nbase = scalarLruStart + (c + 1) * kLruChunk;
                     const int32_t ncnt = hot - nbase < kLruChunk ? hot - nbase : kLruChunk;
                     DataCopyPad(lruBufs[nxt], globalLru[lruRowBase + nbase],
                                 DataCopyExtParams{1, uint32_t(ncnt * sizeof(int16_t)), 0, 0, 0},

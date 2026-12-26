@@ -1,0 +1,4 @@
+pr: 27426
+entries:
+  - category: performance
+    text: HiSparse decode on Ascend A2/A3 now retains vector processing for complete selection and Hot-cache tiles when their sizes have unaligned tails, instead of using scalar processing for the entire row. No configuration change is required.

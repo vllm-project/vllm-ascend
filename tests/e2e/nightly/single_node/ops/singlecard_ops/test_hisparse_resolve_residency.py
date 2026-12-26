@@ -1262,23 +1262,35 @@ def test_hisparse_resolve_residency_random_request_unions(compact):
 @_arch22_only
 @pytest.mark.parametrize("compact", [False, True])
 @pytest.mark.parametrize("resident_null_block", [1, 2**32 + 1])
-def test_hisparse_resolve_residency_arch22_matches_reference(compact, resident_null_block):
-    """Check the vector union and wide-sentinel fallback against the torch oracle."""
-    block, topk, hot, cols = 128, 64, 10240, 480
+@pytest.mark.parametrize(
+    "topk,hot,cols",
+    [(64, 10240, 480), (65, 10255, 480), (257, 4097, 480), (511, 1535, 480), (2051, 10255, 2048)],
+)
+def test_hisparse_resolve_residency_arch22_matches_reference(compact, resident_null_block, topk, hot, cols):
+    """Check complete vector tiles, scalar tails and wide-sentinel fallback against the torch oracle."""
+    block = 128
     rows, requests_count = 2, 2
     generator = torch.Generator().manual_seed(37)
     source = torch.arange(1, cols + 1, dtype=torch.int32).repeat(requests_count, 1)
-    hot_table = torch.arange(1, hot // block + 1, dtype=torch.int32).repeat(requests_count, 1)
+    hot_table = torch.arange(1, (hot + block - 1) // block + 1, dtype=torch.int32).repeat(requests_count, 1)
     requests = torch.arange(requests_count, dtype=torch.int32)
     states = torch.arange(requests_count, dtype=torch.int32)
     logical = torch.randint(-1, cols * block, (rows, topk), generator=generator, dtype=torch.int32)
     # Reference block 1, a Hot hit, and a cold miss in each request.
     logical[:, :6] = torch.tensor([-1, -(2**31), cols * block, 0, 3 * block, 4 * block])
+    if topk % 64:
+        # Tail lanes include invalid, repeated-hit and last-page references.
+        logical[:, -3:] = torch.tensor([-1, 3 * block, cols * block - 1])
     resident = torch.full((requests_count, cols), -1, dtype=torch.int32)
     resident[:, :3] = 1 + torch.arange(3, dtype=torch.int32)
     dgi = torch.full((requests_count, hot), -1, dtype=torch.int32)
-    dgi[:, 0] = source[:, 3] * block
+    hit_slot = hot - 1 if hot % 512 else 0
+    dgi[:, hit_slot] = source[:, 3] * block
     lru = torch.stack([torch.randperm(hot, generator=generator) for _ in range(requests_count)]).to(torch.int16)
+    if hot % 512:
+        # Protect a hit in both the tag suffix and the LRU suffix. Other slots
+        # retain a random order, so a missing or reordered tail changes state.
+        lru = torch.stack([torch.cat((row[row != hit_slot], row[row == hit_slot])) for row in lru])
     expected = reference(logical, requests, states, source, resident, hot_table, dgi, lru, block, resident_null_block)
     actual, attention = run_resolver(
         logical,
@@ -1322,25 +1334,28 @@ def test_hisparse_resolve_residency_arch22_matches_reference(compact, resident_n
 @requires_npu_graph
 @_arch22_only
 @pytest.mark.parametrize(
-    "query_rows,hot_size,cross_stream,compact",
+    "query_rows,hot_size,topk,cross_stream,compact",
     [
-        (4, 8192, False, True),
-        (4, 16384, True, True),
-        (4, 10240, False, False),
-        (6, 12288, False, False),
-        (8, 16384, False, False),
-        (8, 20480, False, True),
-        (3, 4096, True, False),
-        (2, 4096, False, True),
+        (4, 8192, 2048, False, True),
+        (4, 16384, 2048, True, True),
+        (4, 10240, 2048, False, False),
+        (6, 12288, 2048, False, False),
+        (8, 16384, 2048, False, False),
+        (8, 20480, 2048, False, True),
+        (3, 4096, 2048, True, False),
+        (2, 4096, 2048, False, True),
+        (4, 10255, 2051, False, False),
+        (4, 10255, 2051, True, True),
+        (2, 4097, 2049, True, False),
     ],
 )
-def test_hisparse_resolve_residency_topk_2048_speculative_union_graph(query_rows, hot_size, cross_stream, compact):
-    """Top-k 2048: eager, cross-stream and graph replay, with optional compact output."""
-    topk, block = 2048, 128
+def test_hisparse_resolve_residency_topk_speculative_union_graph(query_rows, hot_size, topk, cross_stream, compact):
+    """Aligned/speculative top-k: eager, cross-stream and graph replay, with optional compact output."""
+    block = 128
     positions = query_rows * topk
     union = min(positions, hot_size)
     torch.ops._C_ascend.hisparse_resolver_validate_scratch(hot_size, union)
-    blocks = hot_size // block + 1
+    blocks = (hot_size + block - 1) // block + 1
     indices = (torch.arange(positions, dtype=torch.int32) % union).view(query_rows, topk).npu()
     requests = torch.zeros(query_rows, dtype=torch.int32, device="npu")
     states = torch.zeros(1, dtype=torch.int32, device="npu")
