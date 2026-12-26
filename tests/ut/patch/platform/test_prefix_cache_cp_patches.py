@@ -27,6 +27,7 @@ from vllm_ascend.core.kv_cache_compat import (
     LegacyMambaSpec,
     SlidingWindowMLASpec,
     UniformTypeKVCacheSpecs,
+    ascend_kv_cache_config,
     register_all_kvcache_specs,
 )
 from vllm_ascend.core.kv_cache_config_builder import (
@@ -937,11 +938,11 @@ def test_native_mamba_detection_and_zeroing(wrapped, group_kind) -> None:
         group_spec = UniformTypeKVCacheSpecs.from_specs(specs) if wrapped else spec
         assert group_spec is not None
         groups.append(KVCacheGroupSpec(layer_names=list(specs), kv_cache_spec=group_spec))
-    config = KVCacheConfig(num_blocks=3, kv_cache_tensors=[], kv_cache_groups=groups)
+    config = ascend_kv_cache_config(num_blocks=3, kv_cache_tensors=[], kv_cache_groups=groups)
 
-    config.needs_kv_cache_zeroing = config.has_mamba_layers or config.has_mixed_precision_kv_cache
     assert KVCacheConfig.has_mamba_layers.fget.__module__ == "vllm.v1.kv_cache_interface"
     assert config.has_mamba_layers is (group_kind in ("mamba", "mixed"))
+    # ascend_kv_cache_config derives the flag at the Ascend construction site.
     assert config.needs_kv_cache_zeroing is config.has_mamba_layers
 
 
