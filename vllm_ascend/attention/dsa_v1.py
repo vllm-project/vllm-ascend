@@ -2,7 +2,7 @@
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar, TypeAlias
 
 import torch
@@ -1076,6 +1076,32 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             req_metadata=req_metadata,
             hadamard=self.hadamard,
         )
+
+    def draft_prefill_metadata(self, metadata: AscendDSAMetadata) -> AscendDSAMetadata:
+        """Match eager SWA queries to the real requests without touching target graph buffers."""
+        req = metadata.req_metadata
+        if self.compressor_ratio > 1 or req is None or req.sas_metadata is None or req.dspark_swa_indices is not None:
+            return metadata
+        n = req.num_actual_reqs
+        if not n or n >= len(req.seq_lens):
+            return metadata
+
+        # PCP appends whole dummy requests. Slice all request-indexed SAS inputs
+        # together and leave the global cache update and padded O projection intact.
+        draft = replace(
+            req,
+            query_start_loc=req.query_start_loc[: n + 1],
+            seq_lens=req.seq_lens[:n],
+            block_table=req.block_table[:n],
+            sas_metadata=torch.empty_like(req.sas_metadata),
+            reuses_sas_output=False,
+        )
+        cache: dict = {}
+        cu_kv = DeviceOperator.get_dsa_decode_cu_seqlens_ori_kv(
+            cache, "cu_seqlens_ori_kv", draft.seq_lens, n, self._zero_i32, self.cu_seqlens_ori_kv
+        )
+        self._build_sas_metadata(cache, draft, draft.max_seqlen_q, self.model_config.max_model_len, cu_kv)
+        return replace(metadata, req_metadata=draft)
 
     def _build_sas_metadata(
         self,
@@ -2976,21 +3002,6 @@ class AscendDSAImpl(AttentionImplBase[Any]):
 
         if self.turboquant is not None:
             q = self.turboquant.forward(q)
-        # Sharded PCP can reuse the target's full-graph query offsets in
-        # eager MTP prefill. The SWA projection above only built real rows.
-        # Match the TND extent to the padded offsets without changing KV writes.
-        real_rows = q.shape[0]
-        graph_rows = getattr(common_attn_metadata, "local_num_tokens_after_padding", real_rows)
-        pad_query = (
-            self.compress_ratio <= 1
-            and not has_prefill
-            and not getattr(common_attn_metadata, "pcp_has_global_prefill", False)
-            and graph_rows > real_rows
-        )
-        if pad_query:
-            q = torch.nn.functional.pad(q, (0, 0, 0, 0, 0, graph_rows - real_rows))
         with attention_transfer_window():
             result = attn_op(q, **attn_kwargs)[0]
-        if pad_query:
-            result = result[:real_rows]
         return self.turboquant.inverse(result) if self.turboquant is not None else result

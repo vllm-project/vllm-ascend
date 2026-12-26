@@ -451,6 +451,40 @@ def test_pcp_draft_mla_query_lengths_match_real_decode_rows(num_tokens, query_en
         assert draft is target
 
 
+@pytest.mark.parametrize(
+    "mode,global_prefill,rows,trim",
+    [
+        (CUDAGraphMode.NONE, False, 4, True),
+        (CUDAGraphMode.PIECEWISE, False, 8, True),
+        (CUDAGraphMode.NONE, False, 0, False),
+        (CUDAGraphMode.NONE, False, 16, False),
+        (CUDAGraphMode.NONE, True, 4, False),
+        (CUDAGraphMode.FULL, False, 4, False),
+    ],
+)
+def test_draft_prefill_only_trims_padded_dsa_decode(mode, global_prefill, rows, trim):
+    speculator = object.__new__(AscendMTPSpeculator)
+    speculator.draft_attn_layer_names = {"mtp"}
+    builder = MagicMock()
+    speculator._draft_dsa_builders = {"mtp": builder}
+    meta = MagicMock(spec=speculator_module.AscendDSAPCPMetadata)
+    meta.pcp_has_global_prefill = global_prefill
+    meta.num_prefills = 0
+    meta.num_actual_tokens = rows
+    meta.local_num_tokens_after_padding = 16
+    target = {"mtp": meta, "target": meta}
+
+    with (
+        patch.object(speculator, "_lmhead_pad_size_context", return_value=nullcontext()),
+        patch.object(speculator_module.TargetDependentARSpeculator, "_prefill") as parent,
+    ):
+        speculator._prefill(4, 16, target, None, None, mode)
+
+    assert parent.call_args.args[2] == {"mtp": builder.draft_prefill_metadata.return_value if trim else meta}
+    assert target == {"mtp": meta, "target": meta}
+    assert builder.draft_prefill_metadata.call_count == int(trim)
+
+
 def test_pcp_draft_metadata_preserves_other_attention_paths():
     prefill_only = _mla_pcp_decode_metadata(4, [4])
     prefill_only.decode = None
