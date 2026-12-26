@@ -378,6 +378,20 @@
 #       Remove this wrapper when support for vLLM 0.36.0 ends. Upstream main
 #       already accepts DFlash on out-of-tree platforms.
 #
+#   4. `vllm.config.speculative.SpeculativeConfig._select_draft_hf_overrides`
+#    Why:
+#       v0.36.0 forwards only RoPE keys to the draft config, so a DFlash2 draft
+#       that receives `--hf-overrides '{"aux_hidden_state": "hc_mix"}'` never
+#       sees the selection even though main forwards it (vLLM #72364).
+#    How:
+#       On v0.36.0, wrap the selector to also forward `aux_hidden_state` from
+#       the top level and nested VL text wrappers. Other keys and validation
+#       stay upstream-owned.
+#    Related PR (if no, explain why):
+#       https://github.com/vllm-project/vllm/pull/72364
+#    Future Plan:
+#       Remove this wrapper when support for vLLM 0.36.0 ends.
+#
 # * Worker Patch:
 # ========#
 # Entries are listed in alphabetical order by file name.
