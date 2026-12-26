@@ -352,12 +352,17 @@ Only the key parameters specific to this model/scenario are described below. `ma
 
 #### Colocated PCP with RecoverSSM on A3 {: #glm53-flash-colocated-pcp-recoverssm }
 
-The following GLM-5.3-Flash W8A8 example serves text requests on eight A3 NPUs.
-Prefill and Decode share one engine with TP1/PCP8/EP8, PP=1 and DCP=1. Omit
-`--kv-transfer-config` and keep stochastic rounding disabled. The KDA head
-count must be divisible by the PCP size. PCP distributes Decode requests
-across ranks. During MTP verification, each KDA layer gathers the inputs
-for the full batch and updates its local heads for the accepted tokens.
+GLM-5.3-Flash requires PP=1 and DCP=1 with
+[RecoverSSM](../../user_guide/feature_guide/speculative_decoding.md#recoverssm).
+To use PCP > 1 with Prefill and Decode in the same engine, set TP=1 and omit
+`--kv-transfer-config`. With a KV connector, only the Prefill producer
+(`kv_producer`) can use PCP > 1.
+
+The following W8A8 example serves text requests on eight A3 NPUs with
+TP1/PCP8/EP8 and MTP. Keep stochastic rounding disabled. The KDA head count
+must be divisible by the PCP size. PCP distributes Decode requests across
+ranks. During MTP verification, each KDA layer gathers the inputs for the
+full batch and updates its local heads for the accepted tokens.
 
 ```shell
 vllm serve Eco-Tech/GLM-5.3-Flash-w8a8 \
