@@ -44,15 +44,14 @@ variants:
   ascend_w8a8_mxfp8:
     model_id: Eco-Tech/Step-5-Preview-w8a8-mxfp8
     min_vllm_version: '0.34.0'
-    label: W8A8 MXFP8 (Ascend 950DT)
+    label: W8A8 MXFP8 (Ascend)
     precision: mxfp8
     # 273 safetensors shards total 658.89 GB on ModelScope, x 1.2 headroom.
     vram_minimum_gb: 791
     description: >-
-      Ascend-adapted W8A8-MXFP8 checkpoint of Step-5-Preview (~604B total, 27B
-      active), for Atlas 950DT products with eight 96 GB NPUs per
-      node. The Hugging Face checkpoints use a different quantization format
-      and are not interchangeable with this one.
+      Ascend-adapted W8A8 MXFP8 checkpoint (~604B total, 27B active) for 950DT hosts with eight 96 GB NPUs; Hugging
+      Face checkpoints use a different quantization format.
+      https://www.modelscope.cn/models/Eco-Tech/Step-5-Preview-w8a8-mxfp8
     supported_hardware:
       - ascend_950dt_8x
     hub: modelscope
@@ -101,16 +100,15 @@ variants:
               Verify the host libraries match the image before mounting /lib64.
 presets:
   ascend_950dt_w8a8_mxfp8_colocated:
-    label: 950DT co-located (DP4 x TP4, 2 nodes)
+    label: 2 nodes Colocated 1024K
     hardware: ascend_950dt_8x
     strategy: multi_node_tp_dp
     variants: [ascend_w8a8_mxfp8]
     workload: 1M context, MTP, tool calling, image input
     default: true
     description: >-
-      Two 950DT nodes in one data-parallel group: two TP4 ranks per node, DP4
-      across both nodes and expert parallelism over all 16 NPUs (EP16). Node 0
-      serves the API and node 1 joins headless at DP rank 2.
+      Two 950DT hosts (96GB × 8 NPUs each), two TP4 ranks per host in a DP4 group with expert parallelism (EP16) and
+      MTP3 speculative decoding.
     source:
       label: vLLM Ascend Step-5-Preview tutorial, multi-node co-located deployment
       href: https://github.com/vllm-project/vllm-ascend/blob/008fe959a4f34777dcf78036f4b2ea72c7793102/docs/source/tutorials/models/Step-5-Preview.md#L162-L305
@@ -136,7 +134,13 @@ presets:
       HCCL_SOCKET_IFNAME: $IFACE_NAME
       GLOO_SOCKET_IFNAME: $IFACE_NAME
     runbook: |
-      ## Topology
+      Measured on 2 x 950DT with `quay.io/ascend/vllm-ascend:v0.34.0rc1-a5`
+
+      ## Deployment
+
+      Two 950DT hosts (96GB × 8 NPUs each) run one `vllm serve` per host: two TP4 data-parallel ranks per host (`--tensor-parallel-size 4 --data-parallel-size-local 2 --data-parallel-rpc-port 13389`), so the group is DP4 × TP4 with `--enable-expert-parallel` (EP16). Node 0 serves the HTTP API on port 7778; node 1 joins headless with `--data-parallel-start-rank 2`. Set `LOCAL_IP` to this host's service IP, `HEAD_IP` to node 0's service IP, `NODE_IP` to this host's communication IP and `IFACE_NAME` to the NIC that owns it. Mount `/usr/local/Ascend/firmware`, `/etc/hccn.conf`, `/var/log/npu` and `/lib64` read-only as in section 4.1 and give the container 60g of shared memory; verify `fastokens>=0.2.0` before enabling `VLLM_USE_FASTOKENS=1`. Unset `http_proxy`, `https_proxy`, `ftp_proxy`, `all_proxy` and their upper-case forms on both nodes, start node 0 first and node 1 right after it, and wait for node 0 to log `Application startup complete` (the first weight load takes about ten minutes).
+
+      ### Topology
 
       Two Atlas 950DT nodes with eight NPUs (96 GB) each, one `vllm serve` per
       node. Each node runs two TP4 data-parallel ranks, so the group is DP4 x
@@ -144,7 +148,7 @@ presets:
       (EP16). Node 0 serves the HTTP API on port 7778; node 1 joins headless
       with `--data-parallel-start-rank 2`.
 
-      ## Environment
+      ### Environment
 
       Use the same image on both hosts. If you load local weights, mount them
       at the same absolute path in both containers. Reserve host RAM and
@@ -156,13 +160,20 @@ presets:
       variables (`http_proxy`, `https_proxy`, `ftp_proxy`, `all_proxy` and their
       upper-case forms) on both nodes.
 
-      ## Startup
+      ### Startup
 
       Start node 0 first and node 1 right after it. The first weight load takes
       about ten minutes; the service is ready when node 0 logs
       `Application startup complete`.
+
+      ## Config rationale
+
+      Prefill and decode are colocated on two 950DT hosts (96GB × 8 NPUs each), topo TP4 × DP2 per host with global DP4 and expert parallelism over all 16 NPUs (EP16), so no cross-host KV transfer is needed. `--compilation-config` pins FULL_DECODE_ONLY graphs, `--speculative-config` runs `mtp` with 3 speculative tokens, and `--additional-config` enables `enable_flashcomm1`, `enable_shared_expert_dp` and `multistream_overlap_shared_expert`. `--kv-cache-dtype` is the model default and `kv_offload` is off; the model serves 1M context.
   ascend_950dt_w8a8_mxfp8_pd:
-    label: 950DT 2P4D (direct Mooncake)
+    label: 6 nodes PD 1024K
+    description: >-
+      Prefill: 2 hosts, topo TP4 × PP4 × DP1; Decode: 4 hosts, topo TP4 × DP8 (two per host). 950DT hosts (96GB × 8
+      NPUs each); MooncakeConnectorV2 direct transfer, MTP3 speculative decoding.
     hardware: ascend_950dt_8x
     strategy: pd_cluster
     variants: [ascend_w8a8_mxfp8]
@@ -218,15 +229,24 @@ presets:
             kv_port: '48200'
             kv_connector_extra_config: *step_pp
     runbook: |
-      Start P0 followed by P1, then D0 followed immediately by D1–D3.
-      Only P0 and D0 serve HTTP on port 7778. Confirm both /health checks
-      return 200. Add `--workers 1 --max-retries 1` to the proxy command to
-      match the tutorial. Set `ROUTER_PORT` to a free port (9000 here).
+      Measured on 6 x 950DT with `quay.io/ascend/vllm-ascend:v0.34.0rc1-a5`
 
-      For tools or separate reasoning, add `--enable-auto-tool-choice --tool-call-parser step5 --reasoning-parser step5`
-      to the P0 and D0 commands. D0 parses the response.
+      ## Deployment
+
+      Six 950DT hosts (96GB × 8 NPUs each): P0/P1 form one Prefill engine (topo TP4 × PP4 × DP1, layer split `24,25,25,18`, `--master-port 7060`, DP RPC port 13388, KV port 48100) and D0-D3 share one internally balanced Decode group (topo TP4 × DP8, two DP ranks per host, DP RPC port 13389, KV port 48200, `--max-num-batched-tokens 2048`). Only P0 and D0 serve HTTP on port 7778; the other four hosts are headless. Reserve ports 48100-48115 and 48200-48231 for Mooncake.
+
+      Start P0 followed by P1, then D0 followed immediately by D1-D3, wait for HTTP 200 from `/health` on port 7778 on P0 and D0, then run `unset http_proxy https_proxy ftp_proxy all_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY` on P0 and start the Ascend router proxy on port 9000 (`ROUTER_PORT`) with `--workers 1 --max-retries 1`; set `ROUTER_PORT` to a free port (9000 here).
+
+      For tools or separate reasoning, add `--enable-auto-tool-choice --tool-call-parser step5 --reasoning-parser step5` to the P0 and D0 commands; D0 parses the response.
+
+      ## Config rationale
+
+      Prefill: 2 hosts (P0/P1), topo TP4 × PP4 × DP1 (one TP4 PP4 engine with layer split `24,25,25,18` and internal data-parallel load balancing); Decode: 4 hosts (D0-D3), topo TP4 × DP8 (two TP4 ranks per host, internal data-parallel load balancing). Prefill runs `--enforce-eager` and Decode uses `--max-num-batched-tokens 2048`; KV moves directly over MooncakeConnectorV2 with `kv_port` 48100 (Prefill) and 48200 (Decode) and `kv_offload` is off. `--speculative-config` runs `mtp` with 3 speculative tokens, `--kv-cache-dtype` is the model default, and the model serves 1M context.
   ascend_950dt_w8a8_mxfp8_pd_memcache:
-    label: 950DT 2P4D with MemCache (DRAM)
+    label: 6 nodes PD Memcache 1024K
+    description: >-
+      Prefill: 2 hosts, topo TP4 × PP4; Decode: 4 hosts, topo TP4 × DP8 (two per host). 950DT hosts (96GB × 8 NPUs
+      each) with MemCache; KV offloaded to the DRAM pool.
     hardware: ascend_950dt_8x
     strategy: pd_cluster
     variants: [ascend_w8a8_mxfp8]
@@ -405,15 +425,23 @@ presets:
             http_port: 7778
             env: { MMC_LOCAL_CONFIG_PATH: *step_local_path }
     runbook: |
-      Set `POOL_META_HOST` to P0's reachable communication IP on all hosts.
-      Use each host's own communication IP for `NODE_IP` and its own
-      service address for the host entry. Prepare the libraries in every
-      launch shell as described in the Ascend guide. On P0, run MetaService
-      in a separate shell and wait for the metrics endpoint before launching
-      the engines. Prefill and Decode must both have local prefix caching on.
+      Measured on 6 x 950DT with `quay.io/ascend/vllm-ascend:v0.34.0rc1-a5`
 
-      As in direct PD, add `--enable-auto-tool-choice --tool-call-parser step5 --reasoning-parser step5`
-      to P0 and D0 if clients need tools or separate reasoning.
+      ## Deployment
+
+      Six 950DT hosts (96GB × 8 NPUs each): P0/P1 form one Prefill engine (topo TP4 × PP4, layer split `24,25,25,18`, `--master-port 7060`, KV port 48100) and D0-D3 share one internally balanced Decode group (topo TP4 × DP8, two DP ranks per host, DP RPC port 13389, KV port 48200). Only P0 and D0 serve HTTP on port 7778; P1 and D1-D3 are headless.
+
+      Prepare the MemCache pool on all six participating hosts first: `mmc-meta.conf` on P0 (`tcp://${POOL_META_HOST}:5000`, config store `:6000`, metrics `:8000`) and `mmc-local.conf` on every host (`device_urma`, `world_size 256`, 64GB DRAM per rank = 512GB per host); set `POOL_META_HOST` to P0's reachable communication IP on all hosts, `NODE_IP` to each host's own communication IP and its own service address for the host entry, and export `MMC_LOCAL_CONFIG_PATH=${MEMCACHE_CONFIG_DIR}/mmc-local.conf` on every engine and `MMC_META_CONFIG_PATH` on P0.
+
+      Before launching, verify `/dev/uburma` and run `python -c "from memcache_hybrid import MetaService; import memfabric_hybrid"` plus `export PYLIB=$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')` in every engine and MetaService shell as described in the Ascend guide, with `LD_LIBRARY_PATH` including `${PYLIB}/memfabric_hybrid/lib` and `${PYLIB}/memcache_hybrid/lib`.
+
+      Start MetaService on P0 in its own shell and wait for `http://${POOL_META_HOST}:8000/metrics` to return HTTP 200, then start P0 and P1, then D0-D3, wait for `/health` 200 on P0 and D0, and run `unset http_proxy https_proxy ftp_proxy all_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY` on P0 before starting the proxy on port 9000 with `--workers 1 --max-retries 1`. Prefill and Decode must both have local prefix caching on.
+
+      For tools or separate reasoning, add `--enable-auto-tool-choice --tool-call-parser step5 --reasoning-parser step5` to the P0 and D0 commands; D0 parses the response.
+
+      ## Config rationale
+
+      `kv_offload` is set to `ascend_store_memcache`. Prefill: 2 hosts (P0/P1), topo TP4 × PP4 (one TP4 PP4 engine spanning both hosts); Decode: 4 hosts (D0-D3), topo TP4 × DP8 (two TP4 ranks per host). Both roles use a MultiConnector: MooncakeConnectorV2 (KV ports 48100/48200) stays active for direct transfer while AscendStoreConnector keeps KV in the DRAM pool (64GB per rank, `device_urma`, `world_size 256`), so Prefill prefixes are reused across requests and hosts. `--speculative-config` runs `mtp` with 3 speculative tokens, `--kv-cache-dtype` is the model default, and the model serves 1M context.
 hardware_notes:
   ascend_950dt_8x:
     title: Atlas 950DT runs W8A8-MXFP8 on two or six nodes
