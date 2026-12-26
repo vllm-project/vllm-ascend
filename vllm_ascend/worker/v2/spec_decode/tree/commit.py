@@ -3,183 +3,21 @@
 from __future__ import annotations
 
 import math
-from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.triton_utils import tl, triton
-from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 from vllm.v1.kv_cache_interface import MambaSpec
 
-from vllm_ascend.attention.tree_attention.common_tree import TreeShape
 from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, get_group_layout
-from vllm_ascend.ops.triton.spec_decode.tree.input_prep import (
-    fused_tree_spec_prep,
-    prepare_tree_decode_inputs,
-    prepare_tree_spec_pos_seq_lens,
-)
-from vllm_ascend.worker.v2.spec_decode.tree.speculator import AscendDFlash2TreeSpeculator, TreeDraftTokensHandler
-from vllm_ascend.worker.v2.utils import torch_cuda_wrapper
 
 if TYPE_CHECKING:
-    import numpy as np
-    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
     from vllm.v1.worker.gpu.model_runner import ExecuteModelState
 
     from vllm_ascend.worker.v2.input_batch import AscendInputBatch
-    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
     from vllm_ascend.worker.v2.model_states.tree_mamba_hybrid import AscendTreeMambaHybridModelState
     from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeAcceptance
-
-
-class AscendTreeSpecManager:
-    """Connect tree speculation to the v2 model runner lifecycle."""
-
-    @staticmethod
-    def resolve_shape(vllm_config) -> TreeShape | None:
-        return TreeShape.from_config(vllm_config)
-
-    @classmethod
-    def maybe_create(cls, runner, tree_shape) -> AscendTreeSpecManager | None:
-        if tree_shape is None:
-            return None
-        return cls(runner, tree_shape)
-
-    def __init__(self, runner: NPUModelRunner, shape: TreeShape) -> None:
-        self.runner = runner
-        self.shape = shape
-        tree_layout = runner.req_states.tree_layout
-        assert tree_layout is not None
-        self.tree_layout = tree_layout
-        self._commit: TreeCommitCoordinator | None = None
-
-    def install_draft_tokens_handler(self) -> None:
-        runner = self.runner
-        if isinstance(runner.speculator, AscendDFlash2TreeSpeculator):
-            # Both scheduler modes publish the full tree budget. Async
-            # scheduling still keeps the draft-depth generation contract.
-            with torch_cuda_wrapper():
-                runner.draft_tokens_handler = TreeDraftTokensHandler(runner.device, runner.req_states)
-
-    def bind_model(self) -> None:
-        from vllm_ascend.worker.v2.model_states.tree_mamba_hybrid import AscendTreeMambaHybridModelState
-
-        runner = self.runner
-        assert isinstance(runner.speculator, AscendDFlash2TreeSpeculator)
-        assert isinstance(runner.model_state, AscendTreeMambaHybridModelState)
-        # Upstream load_model sizes the target from the draft depth.
-        runner.decode_query_len = self.shape.target_verification_width
-        # Keep the structured-outputs mirror consistent: the core builds the
-        # worker with the chain-shaped decode_query_len before bind_model
-        # widens it to the tree verification width.
-        if runner.structured_outputs_worker is not None:
-            runner.structured_outputs_worker.mask_stride = runner.decode_query_len
-        self._commit = TreeCommitCoordinator(runner, runner.model_state)
-        with runner.jit_warmup_registry.activate():
-            fused_tree_spec_prep.register_warmup(
-                draft_tokens_stride=runner.req_states.draft_tokens.stride(0),
-                tree_depths_stride=self.tree_layout.depths.stride(0),
-                max_num_reqs=runner.input_buffers.seq_lens.shape[0],
-                num_new_sampled_tokens=runner.model_state.num_new_sampled_tokens_per_step,
-                block_t=triton.next_power_of_2(runner.decode_query_len),
-            )
-
-    def prepare_decode_inputs(
-        self,
-        idx_mapping: torch.Tensor,
-        cu_num_logits: torch.Tensor,
-        query_start_loc: torch.Tensor,
-        total_num_logits: int,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        runner = self.runner
-        req_states = runner.req_states
-        buffers = runner.input_buffers
-        return prepare_tree_decode_inputs(
-            idx_mapping,
-            cu_num_logits,
-            query_start_loc,
-            req_states.num_computed_tokens.gpu,
-            req_states.prefill_len.gpu,
-            req_states.last_sampled_tokens,
-            req_states.draft_tokens,
-            self.tree_layout.depths,
-            buffers.positions,
-            buffers.kv_cache_positions,
-            buffers.seq_lens,
-            buffers.input_ids,
-            total_num_logits,
-            runner.model_state.num_new_sampled_tokens_per_step,
-            block_t=triton.next_power_of_2(runner.decode_query_len),
-        )
-
-    def prepare_positions(
-        self,
-        idx_mapping: torch.Tensor,
-        query_start_loc: torch.Tensor,
-        is_prefilling_np: np.ndarray,
-    ) -> None:
-        runner = self.runner
-        buffers = runner.input_buffers
-        is_prefilling = async_copy_to_gpu(torch.from_numpy(is_prefilling_np), device=runner.device)
-        prepare_tree_spec_pos_seq_lens(
-            idx_mapping,
-            query_start_loc,
-            is_prefilling,
-            runner.req_states.num_computed_tokens.gpu,
-            self.tree_layout.depths,
-            buffers.positions,
-            buffers.kv_cache_positions,
-            buffers.seq_lens,
-        )
-
-    def populate_batch(self, input_batch: AscendInputBatch, batch_desc: BatchExecutionDescriptor) -> None:
-        input_batch.tree_target_graph_desc = batch_desc
-        input_batch.tree_layout = self.tree_layout.gather(input_batch.idx_mapping)
-        input_batch.kv_cache_positions = self.runner.input_buffers.kv_cache_positions[
-            : input_batch.num_tokens_after_padding
-        ]
-
-    def prepare_attn(self, input_batch: AscendInputBatch) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
-        """Use unique KV positions for slot mapping and retain RoPE positions."""
-        runner = self.runner
-        kv_cache_positions = input_batch.kv_cache_positions
-        assert kv_cache_positions is not None
-        block_tables = runner.block_tables.gather_block_tables(
-            input_batch.idx_mapping,
-            num_reqs_padded=input_batch.num_reqs_after_padding,
-            num_computed_tokens=runner.req_states.num_computed_tokens.gpu,
-        )
-        slot_mappings = runner.block_tables.compute_slot_mappings(
-            input_batch.idx_mapping,
-            input_batch.query_start_loc,
-            kv_cache_positions,
-            num_tokens_padded=input_batch.num_tokens_after_padding,
-        )
-        return block_tables, slot_mappings
-
-    def commit_accepted(self, state: ExecuteModelState, acceptance: TreeAcceptance, num_rejected: torch.Tensor) -> None:
-        """Consume this batch's path before post_update advances the KV cursor."""
-        assert self._commit is not None
-        self._commit.commit(
-            state.input_batch.idx_mapping,
-            acceptance,
-            num_rejected=num_rejected,
-            input_batch=state.input_batch,
-            hidden_states=state.hidden_states,
-            aux_hidden_states=state.aux_hidden_states,
-        )
-
-    def publish_proposal(self, state: ExecuteModelState | None) -> None:
-        runner = self.runner
-        if (
-            isinstance(runner.speculator, AscendDFlash2TreeSpeculator)
-            and state is not None
-            and state.num_spec_tokens_to_schedule
-            and runner.is_last_pp_rank
-        ):
-            # The runner's draft step already writes the shared draft token tensor.
-            self.tree_layout.publish(state.input_batch.idx_mapping, runner.speculator.tree)
 
 
 _BLOCK = 256
@@ -198,6 +36,17 @@ class TreeCommitCoordinator:
         self.model_state = model_state
         self._kv_tables = None
         self._query_tables = None
+
+    def commit_accepted(self, state: ExecuteModelState, acceptance: TreeAcceptance, num_rejected: torch.Tensor) -> None:
+        """Consume this batch's path before post_update advances the KV cursor."""
+        self.commit(
+            state.input_batch.idx_mapping,
+            acceptance,
+            num_rejected=num_rejected,
+            input_batch=state.input_batch,
+            hidden_states=state.hidden_states,
+            aux_hidden_states=state.aux_hidden_states,
+        )
 
     def commit(
         self,
@@ -522,34 +371,3 @@ def _compact_accepted_query_rows(
         tensor[safe_dst[mask]] = moved[mask]
     query_positions[safe_dst[mask]] = positions[mask]
     return True
-
-
-def remap_graph_capture_candidates(graph_manager) -> None:
-    """Restrict FULL replay to uniform tree rows and keep token-keyed PIECEWISE graphs."""
-    tree_shape = TreeShape.from_config(graph_manager.vllm_config)
-    if tree_shape is None or CUDAGraphMode.FULL not in graph_manager._capture_descs:
-        return
-
-    query_len = tree_shape.target_verification_width
-    remap = {}
-    for desc in graph_manager._capture_descs[CUDAGraphMode.FULL]:
-        if desc.uniform_token_count == query_len:
-            remap[desc] = desc
-        elif desc.uniform_token_count is None and desc.num_tokens % query_len == 0:
-            num_reqs = desc.num_tokens // query_len
-            if 0 < num_reqs <= graph_manager.max_num_reqs:
-                remap[desc] = replace(desc, num_reqs=num_reqs, uniform_token_count=query_len)
-    graph_manager._capture_descs[CUDAGraphMode.FULL] = list(remap.values())
-    # Prefill and mixed batches still use their original token buckets.
-    remap.update((desc, desc) for desc in graph_manager._capture_descs.get(CUDAGraphMode.PIECEWISE, ()))
-    for key, candidates in graph_manager._candidates.items():
-        graph_manager._candidates[key] = [remap[desc] for desc in candidates if desc in remap]
-    # Newer vLLM also dispatches uniform decode through a request-indexed
-    # table. Keep entire tables so request indices retain their meaning.
-    decode_descs = getattr(graph_manager, "_decode_descs", None)
-    if decode_descs is not None:
-        for key, candidates in tuple(decode_descs.items()):
-            if all(desc in remap for desc in candidates):
-                decode_descs[key] = [remap[desc] for desc in candidates]
-            else:
-                del decode_descs[key]

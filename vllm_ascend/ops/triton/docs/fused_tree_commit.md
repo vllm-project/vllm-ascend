@@ -2,7 +2,7 @@
 
 ## Description
 
-- **Function**: [`fused_tree_commit`](../spec_decode/tree/tree_commit.py) compacts accepted KV and query rows and advances tree history. Call [TreeCommitCoordinator.commit](../../../worker/v2/tree_spec_manager.py) to launch `_fused_tree_commit_kernel`.
+- **Function**: [`fused_tree_commit`](../spec_decode/tree/tree_commit.py) compacts accepted KV and query rows and advances tree history. Call [TreeCommitCoordinator.commit](../../../worker/v2/spec_decode/tree/commit.py) to launch `_fused_tree_commit_kernel`.
 - **Formula**: For accepted child `path[j]`, copy logical KV position `prefix+path[j]` to `prefix+j+1`. Query rows use the request start in place of the prefix. Set the recurrent cursor to `last_accepted_node_id+1`.
 - **Algorithm flow**: Translate logical positions through the block table. Gather all accepted sources for each chunk before overwriting any destination. A separate program writes the cursor, accepted path and sampled count.
 - **Supported modes**: Ascend NPU, FULL target replay with fused query moves, eager or PIECEWISE execution with separate query moves, and deferred KV updates without a batch.

@@ -11,7 +11,8 @@ import torch
 from torch import nn
 from vllm.config import VllmConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
-from vllm.logger import init_logger
+from vllm.logger import logger
+from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.spec_decode.utils import DraftTokensHandler
 
@@ -23,9 +24,6 @@ from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeLayout
 
 if TYPE_CHECKING:
     from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
-    from vllm_ascend.worker.v2.states import AscendRequestState
-
-logger = init_logger("vllm." + __name__)
 
 
 class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
@@ -33,7 +31,7 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
 
     _speculator_name = "DFlash2Tree"
 
-    def __init__(self, vllm_config: VllmConfig, device: torch.device):
+    def __init__(self, vllm_config: VllmConfig, device: torch.device, request_draft_tokens: torch.Tensor):
         super().__init__(vllm_config, device)
         if self.use_local_argmax_reduction:
             raise ValueError("MegaTree requires use_local_argmax_reduction=False")
@@ -43,7 +41,6 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
         self.tree_shape = TreeShape(self.num_speculative_steps, tree_cfg.budget)
         self.candidate_size = tree_cfg.candidate_size
         budget = self.tree_shape.draft_node_budget
-        width = self.tree_shape.target_verification_width
         self.tree_graph_stats = TreeGraphStats()
         self.tree_builder: DFlash2MegaTreeBuilder
         # Persistent so FULL replay can update hidden without re-entering Python.
@@ -53,55 +50,23 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
             dtype=self.dtype,
             device=device,
         )
-        # The draft forward still projects every depth. Its published tokens
-        # have exactly B columns, including when B is smaller than that depth.
-        if budget != self.draft_tokens.shape[1]:
-            self.draft_tokens = torch.zeros(
-                self.max_num_reqs,
-                budget,
-                dtype=self.draft_tokens.dtype,
-                device=device,
-            )
-        self.tree_parents = torch.full(
-            (self.max_num_reqs, budget),
-            -1,
-            dtype=torch.int32,
-            device=device,
-        )
-        self.tree_depths = torch.zeros(
-            (self.max_num_reqs, budget),
-            dtype=torch.int32,
-            device=device,
-        )
-        self.tree_num_nodes = torch.zeros(
-            self.max_num_reqs,
-            dtype=torch.int32,
-            device=device,
-        )
-        self.tree_visibility = torch.zeros(
-            (self.max_num_reqs, budget, budget),
-            dtype=torch.bool,
-            device=device,
-        )
-        self.tree_first_child = torch.full(
-            (self.max_num_reqs, width),
-            -1,
-            dtype=torch.int32,
-            device=device,
-        )
-        self.tree_next_sibling = torch.full(
-            (self.max_num_reqs, width),
-            -1,
-            dtype=torch.int32,
-            device=device,
-        )
-        self.tree = self._view_tree_layout(self.max_num_reqs)
+        # The draft workspace is in batch order. Request slots must survive
+        # the next graph replay, which overwrites that workspace.
+        if self.draft_tokens.shape[1] != budget:
+            self.draft_tokens = self.draft_tokens.new_zeros((self.max_num_reqs, budget))
+        self.tree = TreeLayout.for_tokens(self.draft_tokens)
+        self.request_tree = TreeLayout.for_tokens(request_draft_tokens)
+        self.spec_tree_parents = self.request_tree.parents
         logger.info(
             "MegaTree enabled: depth=%d candidates=%d budget=%d",
             self.tree_shape.draft_depth,
             self.candidate_size,
             budget,
         )
+
+    def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        super().add_request(req_index, new_req_data)
+        self.request_tree.reset(req_index)
 
     def load_draft_model(
         self,
@@ -190,6 +155,8 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
         if num_speculative_tokens == 0:
             # Upstream skips proposals when the remaining output budget needs
             # no drafts. Its context-only pass still updates the drafter KV.
+            if not dummy_run:
+                self.request_tree.num_nodes[input_batch.idx_mapping] = 0
             return tokens
         # The draft graph replays forward + tree build as one graph; the
         # eager path builds inside _generate_draft. The tree rows are ready
@@ -198,8 +165,9 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
             self.tree_graph_stats.record_lookup("draft", self._draft_graph_used)
             if self._draft_graph_used:
                 self.tree_graph_stats.record_replay("draft")
-            self.tree = self._view_tree_layout(input_batch.num_reqs)
-            return self.tree.tokens
+            proposal = self.tree[: input_batch.num_reqs]
+            self.request_tree.publish(input_batch.idx_mapping, proposal)
+            return proposal.tokens
         return tokens
 
     def _prepare_graph_replay(
@@ -250,12 +218,12 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
         lattice_shape = (num_reqs, depth, self.candidate_size)
         query_ids = self.input_buffers.input_ids[: num_reqs * self.num_query_per_req]
         root_token_ids = query_ids.view(num_reqs, self.num_query_per_req)[:, 0]
-        self.tree = self.tree_builder.build(
+        self.tree_builder.build(
             candidate_ids.view(lattice_shape),
             logits.view(lattice_shape),
             hidden.view(num_reqs, depth, -1),
             root_token_ids,
-            self._view_tree_layout(num_reqs),
+            self.tree[:num_reqs],
         )
 
     def _generate_draft(
@@ -282,20 +250,6 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
         )
         self._draft_hidden_buf[:num_tokens_padded].copy_(hidden)
         self._build_tree_from_draft_hidden_states(num_reqs)
-
-    def _view_tree_layout(self, num_reqs: int) -> TreeLayout:
-        """Views into persistent buffers."""
-        budget = self.tree_shape.draft_node_budget
-        width = self.tree_shape.target_verification_width
-        return TreeLayout(
-            tokens=self.draft_tokens[:num_reqs, :budget],
-            depths=self.tree_depths[:num_reqs, :budget],
-            parents=self.tree_parents[:num_reqs, :budget],
-            num_nodes=self.tree_num_nodes[:num_reqs],
-            visibility=self.tree_visibility[:num_reqs, :budget, :budget],
-            first_child=self.tree_first_child[:num_reqs, :width],
-            next_sibling=self.tree_next_sibling[:num_reqs, :width],
-        )
 
 
 class DFlash2MegaTreeBuilder:
@@ -342,9 +296,9 @@ class DFlash2MegaTreeBuilder:
 class TreeDraftTokensHandler(DraftTokensHandler):
     """Publish the full tree budget from device request state."""
 
-    def __init__(self, device: torch.device, req_states: "AscendRequestState") -> None:
+    def __init__(self, device: torch.device, draft_tokens: torch.Tensor) -> None:
         super().__init__(device)
-        self.req_states = req_states
+        self.draft_tokens = draft_tokens
 
     def set_draft_tokens(self, input_batch: InputBatch, draft_tokens: torch.Tensor) -> None:
         if draft_tokens.shape[1] == 0:
@@ -354,7 +308,7 @@ class TreeDraftTokensHandler(DraftTokensHandler):
             return
         # MRV2 passes only K columns after #57053. The completed tree proposal
         # is already in request state, where storage retains its B-column width.
-        tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
+        tokens = self.draft_tokens[input_batch.idx_mapping]
         super().set_draft_tokens(input_batch, tokens)
 
 

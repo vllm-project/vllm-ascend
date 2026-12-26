@@ -22,7 +22,6 @@ from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph import (
     CudaGraphManager,
     SpeculatorCudaGraphManager,
 )
-from vllm_ascend.worker.v2.tree_spec_manager import remap_graph_capture_candidates
 
 
 def _parent_init(
@@ -139,7 +138,7 @@ def test_tree_graph_dispatch_preserves_piecewise_prefill_and_mixed_batches(mode)
     manager.vllm_config.speculative_config = SimpleNamespace(num_speculative_tokens=15)
     piecewise = list(manager._capture_descs[CUDAGraphMode.PIECEWISE])
 
-    remap_graph_capture_candidates(manager)
+    aclgraph_utils.remap_graph_capture_candidates(manager)
 
     assert manager._capture_descs[CUDAGraphMode.PIECEWISE] == piecewise
     for requests, tokens, bucket in [(1, 7, 8), (2, 10, 12)]:

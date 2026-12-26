@@ -8,8 +8,8 @@ import torch
 import torch_npu  # noqa: F401
 from vllm.config.compilation import CUDAGraphMode
 
+from vllm_ascend.worker.v2.spec_decode.tree.commit import TreeCommitCoordinator
 from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeAcceptance
-from vllm_ascend.worker.v2.tree_spec_manager import TreeCommitCoordinator
 
 
 @pytest.mark.parametrize(

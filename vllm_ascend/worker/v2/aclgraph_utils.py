@@ -18,6 +18,7 @@
 #
 from collections.abc import Callable, Hashable, Mapping
 from contextlib import contextmanager
+from dataclasses import replace
 from typing import Any
 
 import torch
@@ -40,6 +41,7 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.attention.tree_attention.common_tree import TreeShape
 from vllm_ascend.compilation.breakable_aclgraph import BreakableACLGraphWrapper
 from vllm_ascend.compilation.static_kernel import prepare_static_kernels
 from vllm_ascend.compilation.updatable_graph import (
@@ -49,6 +51,37 @@ from vllm_ascend.compilation.updatable_graph import (
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.utils import communicator_switch
+
+
+def remap_graph_capture_candidates(graph_manager) -> None:
+    """Restrict FULL replay to uniform tree rows and keep token-keyed PIECEWISE graphs."""
+    tree_shape = TreeShape.from_config(graph_manager.vllm_config)
+    if tree_shape is None or CUDAGraphMode.FULL not in graph_manager._capture_descs:
+        return
+
+    query_len = tree_shape.target_verification_width
+    remap = {}
+    for desc in graph_manager._capture_descs[CUDAGraphMode.FULL]:
+        if desc.uniform_token_count == query_len:
+            remap[desc] = desc
+        elif desc.uniform_token_count is None and desc.num_tokens % query_len == 0:
+            num_reqs = desc.num_tokens // query_len
+            if 0 < num_reqs <= graph_manager.max_num_reqs:
+                remap[desc] = replace(desc, num_reqs=num_reqs, uniform_token_count=query_len)
+    graph_manager._capture_descs[CUDAGraphMode.FULL] = list(remap.values())
+    # Prefill and mixed batches still use their original token buckets.
+    remap.update((desc, desc) for desc in graph_manager._capture_descs.get(CUDAGraphMode.PIECEWISE, ()))
+    for key, candidates in graph_manager._candidates.items():
+        graph_manager._candidates[key] = [remap[desc] for desc in candidates if desc in remap]
+    # Newer vLLM also dispatches uniform decode through a request-indexed
+    # table. Keep entire tables so request indices retain their meaning.
+    decode_descs = getattr(graph_manager, "_decode_descs", None)
+    if decode_descs is not None:
+        for key, candidates in tuple(decode_descs.items()):
+            if all(desc in remap for desc in candidates):
+                decode_descs[key] = [remap[desc] for desc in candidates]
+            else:
+                del decode_descs[key]
 
 
 def _get_graph_update_backend(
@@ -130,9 +163,6 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
 
     def _init_candidates(self) -> None:
         super()._init_candidates()
-        # Tree capture remapping lives with the tree spec manager.
-        from vllm_ascend.worker.v2.tree_spec_manager import remap_graph_capture_candidates
-
         remap_graph_capture_candidates(self)
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:

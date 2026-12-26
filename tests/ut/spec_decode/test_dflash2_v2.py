@@ -33,6 +33,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBuffers
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.lilicorr.speculator import LiLiCorrSpeculator
+from vllm.v1.worker.gpu.spec_decode.utils import DraftTokensHandler
 from vllm.v1.worker.utils import AttentionGroup
 
 import vllm_ascend.worker.v2.pcp_manager as pcp_module
@@ -41,6 +42,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.tree_attention.common_tree import ensure_tree_capture_sizes
 from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.worker.v2.input_batch import SpecTreeInputs
 from vllm_ascend.worker.v2.spec_decode import can_reuse_speculator, init_speculator, pcp_utils
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
     AscendDFlashSpeculator,
@@ -50,18 +52,23 @@ from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import (
     _selector_walk_kernel_ascend,
 )
 from vllm_ascend.worker.v2.spec_decode.lilicorr.speculator import AscendLiLiCorrSpeculator
-from vllm_ascend.worker.v2.spec_decode.tree.speculator import AscendDFlash2TreeSpeculator
+from vllm_ascend.worker.v2.spec_decode.tree.speculator import AscendDFlash2TreeSpeculator, TreeDraftTokensHandler
 
 
 def _loader_config(**fields):
     return make_dataclass("LoaderConfig", [(name, object) for name in fields])(**fields)
 
 
-@pytest.mark.parametrize("budget", [8, 32])
-def test_tree_buffers_and_graphs_distinguish_draft_and_target_widths(budget):
-    config = SimpleNamespace(
+def _tree_config(budget):
+    return SimpleNamespace(
         additional_config={"tree_spec_config": {"budget": budget}},
-        speculative_config=SimpleNamespace(num_speculative_tokens=15),
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=15,
+            enforce_eager=False,
+            speculator_config=SimpleNamespace(
+                speculator_class="vllm.v1.worker.gpu.spec_decode.dflash2.speculator.DFlash2Speculator",
+            ),
+        ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=128),
         compilation_config=SimpleNamespace(
             cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
@@ -69,21 +76,85 @@ def test_tree_buffers_and_graphs_distinguish_draft_and_target_widths(budget):
             max_cudagraph_capture_size=64,
         ),
     )
-    ensure_tree_capture_sizes(config)
-    assert config.compilation_config.cudagraph_capture_sizes == sorted([1, 16, budget + 1, 64])
 
+
+def _init_tree(config, req_states):
     def init_draft(self, vllm_config, device):
         self.use_local_argmax_reduction = False
         self.num_speculative_steps = vllm_config.speculative_config.num_speculative_tokens
         self.max_num_reqs, self.hidden_size, self.dtype = 2, 4, torch.float32
-        self.draft_tokens = torch.empty((2, self.num_speculative_steps), device=device, dtype=torch.int32)
+        self.draft_tokens = torch.empty((2, self.num_speculative_steps), device=device, dtype=torch.int64)
 
     with patch.object(AscendDFlashSpeculator, "__init__", init_draft):
-        speculator = AscendDFlash2TreeSpeculator(config, torch.device("cpu"))
+        return init_speculator(config, torch.device("cpu"), req_states)
+
+
+@pytest.mark.parametrize("budget", [8, 15, 32])
+def test_tree_buffers_and_graphs_distinguish_draft_and_target_widths(budget):
+    config = _tree_config(budget)
+    ensure_tree_capture_sizes(config)
+    assert config.compilation_config.cudagraph_capture_sizes == sorted({1, 16, budget + 1, 64})
+
+    draft_tokens = torch.zeros(2, 15, dtype=torch.int64)
+    history = object()
+    req_states = SimpleNamespace(
+        max_num_reqs=2, draft_tokens=draft_tokens, all_token_ids=history, num_speculative_steps=15
+    )
+    speculator = _init_tree(config, req_states)
+    assert req_states.all_token_ids is history
+    assert req_states.num_speculative_steps == speculator.num_speculative_steps == 15
+    assert req_states.draft_tokens.shape == (2, budget)
+    assert (req_states.draft_tokens is draft_tokens) == (budget == 15)
+    assert speculator.request_tree.tokens is req_states.draft_tokens
+    assert speculator.spec_tree_parents is speculator.request_tree.parents
     assert speculator._draft_hidden_buf.shape == (2 * 16, 4)
     assert speculator.tree.tokens.shape == (2, budget)
     assert speculator.tree.visibility.shape == (2, budget, budget)
     assert speculator.tree.first_child.shape == speculator.tree.next_sibling.shape == (2, budget + 1)
+
+
+def test_tree_proposal_survives_next_batch_reorder_and_slot_reuse():
+    req_states = SimpleNamespace(max_num_reqs=2, draft_tokens=torch.zeros(2, 15, dtype=torch.int64))
+    speculator = _init_tree(_tree_config(32), req_states)
+    batch = SimpleNamespace(num_reqs=2, idx_mapping=torch.tensor([1, 0]))
+    inputs = SpecTreeInputs(speculator.request_tree, SimpleNamespace(kv_cache_positions=torch.empty(66)))
+    tokens = torch.arange(64).view(2, 32)
+    parents = torch.arange(32, dtype=torch.int32).expand(2, -1).clone()
+    parents[1, 1:] = 0
+    speculator.tree.tokens.copy_(tokens)
+    speculator.tree.parents.copy_(parents)
+    speculator.tree.num_nodes.fill_(32)
+    with (
+        patch.object(AscendDFlashSpeculator, "propose", return_value=speculator.tree.tokens),
+        patch.object(DraftTokensHandler, "__init__", return_value=None),
+        patch.object(DraftTokensHandler, "set_draft_tokens") as publish,
+    ):
+        handler = TreeDraftTokensHandler(torch.device("cpu"), req_states.draft_tokens)
+        # The base runner writes complete rows and hands only the draft depth to the handler.
+        proposal = speculator.propose(batch, *([None] * 10), num_speculative_tokens=15)
+        req_states.draft_tokens[batch.idx_mapping] = proposal
+        handler.set_draft_tokens(batch, req_states.draft_tokens[batch.idx_mapping, :15])
+        torch.testing.assert_close(publish.call_args.args[1], tokens)
+
+        # A padded graph can overwrite its workspace before the next verification.
+        speculator.tree.tokens.zero_()
+        speculator.tree.parents.fill_(-1)
+        speculator.propose(batch, *([None] * 10), dummy_run=True)
+        next_batch = SimpleNamespace(idx_mapping=torch.tensor([0, 1]), num_tokens_after_padding=66)
+        inputs.populate_batch(next_batch, None)
+        torch.testing.assert_close(next_batch.tree_layout.tokens, tokens.flip(0))
+        torch.testing.assert_close(next_batch.tree_layout.parents, parents.flip(0))
+        assert next_batch.tree_layout.num_nodes.tolist() == [32, 32]
+
+        speculator.add_request(1, MagicMock())
+        assert speculator.spec_tree_parents[1].eq(-1).all()
+        assert speculator.request_tree.num_nodes.tolist() == [32, 0]
+        torch.testing.assert_close(speculator.spec_tree_parents[0], parents[1])
+
+        speculator.propose(batch, *([None] * 10), num_speculative_tokens=0)
+        handler.set_draft_tokens(batch, proposal[:, :0])
+        assert publish.call_args.args[1].shape == (2, 0)
+        assert speculator.request_tree.num_nodes.tolist() == [0, 0]
 
 
 @pytest.mark.parametrize("block_size_kwargs", [{}, {"kernel_block_sizes": [128]}])
@@ -536,18 +607,14 @@ def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(
 
 
 def test_dflash2_tree_speculator_routing():
-    config = SimpleNamespace(
-        additional_config={"tree_spec_config": {"budget": 32}},
-        speculative_config=SimpleNamespace(
-            enforce_eager=False,
-            speculator_config=SimpleNamespace(
-                speculator_class="vllm.v1.worker.gpu.spec_decode.dflash2.speculator.DFlash2Speculator",
-            ),
-        ),
-    )
+    config = _tree_config(32)
     assert not can_reuse_speculator(config)
+    with pytest.raises(ValueError, match="MegaTree requires request states"):
+        init_speculator(config, torch.device("cpu"))
+    req_states = SimpleNamespace(max_num_reqs=2, draft_tokens=torch.zeros(2, 15, dtype=torch.int64))
     with patch("vllm_ascend.worker.v2.spec_decode.tree.speculator.AscendDFlash2TreeSpeculator") as factory:
-        assert init_speculator(config, torch.device("cpu")) is factory.return_value
+        assert init_speculator(config, torch.device("cpu"), req_states) is factory.return_value
+        factory.assert_called_once_with(config, torch.device("cpu"), req_states.draft_tokens)
 
 
 @pytest.mark.parametrize(

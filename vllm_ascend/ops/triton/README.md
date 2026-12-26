@@ -58,9 +58,9 @@ examples and links together.
 | [mamba/cached_decode.py](mamba/cached_decode.py) | `attention/gdn_attn_builder.py` | [cached_decode.md](docs/cached_decode.md) |
 | [mamba/graph_state.py](mamba/graph_state.py) | `attention/gdn_attn_builder.py` | [graph_state.md](docs/graph_state.md) |
 | [spec_decode/entropy_verify.py](spec_decode/entropy_verify.py) | `worker/v2/spec_decode/rejection_sampler_utils.py` | [entropy_verify.md](docs/entropy_verify.md) |
-| [spec_decode/tree/input_prep.py](spec_decode/tree/input_prep.py) | `worker/v2/tree_spec_manager.py`, `attention/tree_attention/fa3_tree.py` | [Decode inputs](docs/prepare_tree_decode_inputs.md), [Positions and lengths](docs/prepare_tree_spec_pos_seq_lens.md), [FA3 mask](docs/fill_tree_attention_mask_triton.md) |
+| [spec_decode/tree/input_prep.py](spec_decode/tree/input_prep.py) | `worker/v2/input_batch.py`, `attention/tree_attention/fa3_tree.py` | [Decode inputs](docs/prepare_tree_decode_inputs.md), [Positions and lengths](docs/prepare_tree_spec_pos_seq_lens.md), [FA3 mask](docs/fill_tree_attention_mask_triton.md) |
 | [spec_decode/tree/mega_tree.py](spec_decode/tree/mega_tree.py) | `worker/v2/spec_decode/tree/speculator.py` | [DFlash2 scoring](docs/build_dflash2_tree.md), [Best-first expansion](docs/build_tree_from_sorted_child_scores.md) |
-| [spec_decode/tree/tree_commit.py](spec_decode/tree/tree_commit.py) | `worker/v2/tree_spec_manager.py`, `worker/v2/spec_decode/tree/rejection_sampler.py`, `worker/v2/model_states/tree_mamba_hybrid.py` | [Verification](docs/verify_tree_greedy.md), [Fused commit](docs/fused_tree_commit.md), [History update](docs/update_tree_acceptance_history.md) |
+| [spec_decode/tree/tree_commit.py](spec_decode/tree/tree_commit.py) | `worker/v2/spec_decode/tree/commit.py`, `worker/v2/spec_decode/tree/rejection_sampler.py`, `worker/v2/model_states/tree_mamba_hybrid.py` | [Verification](docs/verify_tree_greedy.md), [Fused commit](docs/fused_tree_commit.md), [History update](docs/update_tree_acceptance_history.md) |
 
 ## Shared runner support
 

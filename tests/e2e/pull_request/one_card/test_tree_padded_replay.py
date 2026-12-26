@@ -15,8 +15,8 @@ from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, LegacyMambaSpec
 from vllm_ascend.ops.gdn_tree_triton import npu_recurrent_gated_delta_rule_tree_triton
 from vllm_ascend.ops.triton.spec_decode.tree.tree_conv import tree_causal_conv1d_triton
 from vllm_ascend.worker.v2.model_states.tree_mamba_hybrid import AscendTreeMambaHybridModelState
+from vllm_ascend.worker.v2.spec_decode.tree.commit import TreeCommitCoordinator
 from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeAcceptance
-from vllm_ascend.worker.v2.tree_spec_manager import TreeCommitCoordinator
 
 _DRAFT_DEPTH = 15
 _PATH_BUFFER_WIDTH = 16  # Power-of-two backing width for the fused commit kernel.
