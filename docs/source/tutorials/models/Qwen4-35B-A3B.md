@@ -269,6 +269,21 @@ Before starting:
     - TP2 × PP1 × DP1 uses two dies (`0,1`) with `--block-size 2048`, Model Runner V2, chunked prefill, prefix caching, Engram CPU offload (`dp_shared_memory=false`), shared expert DP, and shared expert multistream overlap (`enable_fused_mc2=0`).
     - Uses `FULL_DECODE_ONLY` with three-token MTP; static kernels and super kernels are disabled.
 
+    **Optional DFlash2 configuration**
+
+    For builds that support Qwen4Exp DFlash2 with W4A8C8 and native auxiliary hidden state capture, use the `Eco-Tech/Qwen4-35B-A3B-w4a8c8` serving profile above as a starting point. Keep Model Runner V2 and TP2 × PP1 × DP1. The matching draft is `RadixArk/Qwen4-35B-A3B-DFlash2`. Since this profile enables `VLLM_USE_MODELSCOPE=True`, download the draft checkpoint in advance and pass its local directory.
+
+    Replace the MTP `--speculative-config` option with DFlash2 and add the auxiliary hidden state override.
+
+    ```bash
+    --hf-overrides '{"aux_hidden_state":"hc_mix"}' \
+    --speculative-config '{"method":"dflash","model":"/path/to/Qwen4-35B-A3B-DFlash2","num_speculative_tokens":7}'
+    ```
+
+    Replace `/path/to/Qwen4-35B-A3B-DFlash2` with the downloaded draft directory. The draft's block size is 8, corresponding to seven speculative tokens. See [DFlash2](../../user_guide/feature_guide/speculative_decoding.md#dflash2) for auxiliary state configuration and version requirements.
+
+    The validation results for this A3 profile above apply to MTP. Verify the DFlash2 memory budget and supported context length for your workload before using the same serving limits.
+
 === "950DT products"
 
     This W4A8C8-MXFP deployment uses TP1 × DP1 on a single device (`2`), MXFP8 KV cache (`LBHNC`), a maximum context length of 131072 tokens, and up to 8 active sequences.
