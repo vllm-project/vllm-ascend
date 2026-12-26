@@ -81,6 +81,8 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
+from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
+from vllm_ascend.ops.triton.glm5_next_mhc import MAX_MHC_TOKENS
 from vllm_ascend.utils import pad_sequence_parallel_tokens
 
 from .attention import Glm5NextMLAAttention
@@ -410,6 +412,34 @@ class Glm5NextDecoderLayer(nn.Module):
             self.hc_ffn_fn = nn.Parameter(torch.empty(mix_hc, d_model, dtype=torch.float32))
             self.hc_ffn_base = nn.Parameter(torch.empty(mix_hc, dtype=torch.float32))
             self.hc_ffn_scale = nn.Parameter(torch.empty(3, dtype=torch.float32))
+            # Keep checkpoint weights in FP32 for the native path. Only A2
+            # layers using the four-stream Flash layout need packed weights.
+            self._mhc_bf16_ready = False
+            self._use_split_k = (
+                n == 4
+                and self.hidden_size == 4096
+                and self.mhc_post_mult_value == 2.0
+                and vllm_config.model_config.dtype == torch.bfloat16
+                and get_ascend_device_type() == AscendDeviceType.A2
+            )
+            for name in ("attn", "ffn"):
+                self.register_buffer(f"_hc_{name}_fn_bf16", None, persistent=False)
+                self.register_buffer(f"_hc_{name}_fn_kn32", None, persistent=False)
+
+    @torch.no_grad()
+    def refresh_mhc_bf16_weights(self) -> None:
+        if not self.mhc or self.is_mtp_layer or not self._use_split_k:
+            return
+        # Preserve addresses when reloading weights under a captured graph.
+        for name in ("attn", "ffn"):
+            fn = getattr(self, f"hc_{name}_fn")
+            if not self._mhc_bf16_ready:
+                setattr(self, f"_hc_{name}_fn_bf16", torch.empty_like(fn, dtype=torch.bfloat16))
+                setattr(self, f"_hc_{name}_fn_kn32", fn.new_zeros((fn.shape[1], 32), dtype=torch.bfloat16))
+            packed = getattr(self, f"_hc_{name}_fn_bf16")
+            packed.copy_(fn)
+            getattr(self, f"_hc_{name}_fn_kn32")[:, : fn.shape[0]].copy_(packed.t())
+        self._mhc_bf16_ready = True
 
     def forward(
         self,
@@ -489,6 +519,8 @@ class Glm5NextDecoderLayer(nn.Module):
                 self.hc_attn_base,
                 norm_weight=self.input_layernorm.weight.data,
                 norm_eps=self.input_layernorm.variance_epsilon,
+                hc_fn_bf16=self._hc_attn_fn_bf16,
+                hc_fn_kn32=self._hc_attn_fn_kn32,
             )
 
         # Attention needs the full token sequence; mHC above ran on the SP
@@ -515,6 +547,8 @@ class Glm5NextDecoderLayer(nn.Module):
             self.hc_ffn_base,
             norm_weight=self.post_attention_layernorm.weight.data,
             norm_eps=self.post_attention_layernorm.variance_epsilon,
+            hc_fn_bf16=self._hc_ffn_fn_bf16,
+            hc_fn_kn32=self._hc_ffn_fn_kn32,
         )
 
         # Fully Connected
@@ -581,7 +615,39 @@ class Glm5NextDecoderLayer(nn.Module):
         hc_base: torch.Tensor,
         norm_weight: torch.Tensor | None = None,
         norm_eps: float = 0.0,
+        hc_fn_bf16: torch.Tensor | None = None,
+        hc_fn_kn32: torch.Tensor | None = None,
     ):
+        if (
+            getattr(self, "_mhc_bf16_ready", False)
+            and hc_fn_bf16 is not None
+            and hc_fn_kn32 is not None
+            and norm_weight is not None
+            and x.ndim == 2
+            # Prefill and decode share one dynamic graph. Testing a symbolic
+            # token count here would specialize both to the warmup shape.
+            and (torch.compiler.is_compiling() or 0 < x.shape[0] <= MAX_MHC_TOKENS)
+            and x.shape[1] == 4096
+            and x.dtype == residual.dtype == torch.bfloat16
+            and norm_eps == self.rms_norm_eps
+            and self.n == 4
+            and self.mhc_post_mult_value == 2.0
+        ):
+            return torch.ops.vllm.glm5next_mhc_post_pre_rmsnorm(
+                x,
+                residual,
+                post,
+                comb,
+                hc_fn,
+                hc_fn_bf16,
+                hc_fn_kn32,
+                hc_scale,
+                hc_base,
+                norm_weight,
+                float(norm_eps),
+                float(self.hc_eps),
+                int(self.mhc_sinkhorn_iterations),
+            )
         residual = self.hc_post(x, residual, post, comb)
         post, comb, layer_input = self.hc_pre(
             residual,
@@ -945,6 +1011,9 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                     weight_loader = getattr(param, "weight_loader", default_weight_loader)
                     weight_loader(param, loaded_weight, **kwargs)
             loaded_params.add(name)
+        for layer in self.layers:
+            if isinstance(layer, Glm5NextDecoderLayer):
+                layer.refresh_mhc_bf16_weights()
         return loaded_params
 
 
