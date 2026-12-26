@@ -90,6 +90,8 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Whether to enable the static-engine owner loop ("1"/"0", default "0").
+    "VLLM_ASCEND_OWNER_LOOP": lambda: _bool_env("VLLM_ASCEND_OWNER_LOOP", False),
 }
 
 # end-env-vars-definition
