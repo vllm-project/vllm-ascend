@@ -5,7 +5,7 @@ meta:
   hardware:
     ascend_910b: verified
     ascend_910c: verified
-    ascend_950dt: supported
+    ascend_950dt: verified
 # single_node_tp + variant.tp: 2 (single_node_tep forces TP = GPU count).
 strategy_hardware:
   single_node_tp:
@@ -36,15 +36,15 @@ features:
           ascend_910b:
             args:
               - '--speculative-config'
-              - '{"method":"qwen3_5_mtp","num_speculative_tokens":3}'
+              - '{"method":"mtp","num_speculative_tokens":3}'
           ascend_910c:
             args:
               - '--speculative-config'
-              - '{"method":"qwen3_5_mtp","num_speculative_tokens":3}'
+              - '{"method":"mtp","num_speculative_tokens":3}'
           ascend_950dt:
             args:
               - '--speculative-config'
-              - '{"method":"qwen3_5_mtp","num_speculative_tokens":3}'
+              - '{"method":"mtp","num_speculative_tokens":3}'
 variants:
   # The base recipe's BF16 `default` variant carries no Ascend image; without
   # this block the renderer falls back to the NVIDIA default image and emits
@@ -121,6 +121,7 @@ variants:
         docker_serve_command: "vllm serve"
 
   ascend_w8a8_a3:
+    hub: modelscope
     model_id: Eco-Tech/Qwen3.6-35B-A3B-w8a8
     precision: int8
     label: W8A8 (Ascend A3)
@@ -172,7 +173,55 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.30.0-a3
         docker_serve_command: "vllm serve"
 
+  ascend_w4a8c8_a3:
+    hub: modelscope
+    model_id: Eco-Tech/Qwen3.6-35B-A3B-w4a8c8
+    precision: int4
+    label: W4A8C8 (Ascend A3)
+    vram_minimum_gb: 64
+    supported_hardware: [ascend_910c]
+    supported_frontends: [python]
+    tp: 1
+    min_vllm_version: 0.34.0
+    default_modes:
+      spec_decoding: mtp
+    extra_args:
+      - '--host'
+      - '0.0.0.0'
+      - '--port'
+      - '8000'
+      - '--distributed-executor-backend'
+      - mp
+      - '--data-parallel-size'
+      - '1'
+      - '--quantization'
+      - ascend
+      - '--kv-cache-dtype'
+      - int8
+      - '--served-model-name'
+      - qwen3.6
+      - '--max-model-len'
+      - '135168'
+      - '--max-num-seqs'
+      - '128'
+      - '--max-num-batched-tokens'
+      - '4096'
+      - '--gpu-memory-utilization'
+      - '0.90'
+      - '--no-disable-hybrid-kv-cache-manager'
+      - '--compilation-config'
+      - '{"cudagraph_mode":"PIECEWISE"}'
+    extra_env:
+      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+      VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
+      VLLM_USE_V2_MODEL_RUNNER: '1'
+    hardware_overrides:
+      ascend_910c:
+        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
+        docker_serve_command: "vllm serve"
+
   ascend_w8a8_mxfp8_a5:
+    hub: modelscope
     model_id: Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8
     precision: mxfp8
     label: W8A8 MXFP8
@@ -204,7 +253,7 @@ variants:
       - '--compilation-config'
       - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
       - '--additional-config'
-      - '{"enable_cpu_binding":true,"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}'
+      - '{"enable_cpu_binding":true,"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}'
       - '--enable-prefix-caching'
     extra_env:
       VLLM_USE_MODELSCOPE: 'True'
@@ -219,6 +268,185 @@ variants:
       ascend_950dt:
         docker_image: quay.io/ascend/vllm-ascend:v0.30.0-a5
         docker_serve_command: "vllm serve"
+
+  ascend_w8a8c8_mxfp8_a5:
+    model_id: Eco-Tech/Qwen3.6-35B-A3B-w8a8c8-mxfp8
+    precision: mxfp8
+    label: W8A8C8 MXFP8 (950DT)
+    vram_minimum_gb: 80
+    supported_hardware:
+      - ascend_950dt
+    tp: 1
+    min_vllm_version: 0.34.0
+    default_modes:
+      spec_decoding: mtp
+    extra_args:
+      - '--host'
+      - '0.0.0.0'
+      - '--port'
+      - '8000'
+      - '--quantization'
+      - ascend
+      - '--kv-cache-dtype'
+      - mxfp8
+      - '--max-model-len'
+      - '135168'
+      - '--max-num-seqs'
+      - '128'
+      - '--max-num-batched-tokens'
+      - '4096'
+      - '--gpu-memory-utilization'
+      - '0.90'
+      - '--trust-remote-code'
+      - '--safetensors-load-strategy'
+      - lazy
+      - '--compilation-config'
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      - '--additional-config'
+      - '{"enable_cpu_binding":true,"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}'
+      - '--enable-prefix-caching'
+    extra_env:
+      VLLM_USE_MODELSCOPE: 'True'
+      VLLM_USE_V2_MODEL_RUNNER: '1'
+      VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
+      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+      OMP_PROC_BIND: 'false'
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      TASK_QUEUE_ENABLE: '1'
+    hardware_overrides:
+      ascend_950dt:
+        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
+        docker_serve_command: "vllm serve"
+
+presets:
+  a3_single_host_pd:
+    label: Single-host PD (A3)
+    hardware: ascend_910c
+    strategy: single_node_tp
+    variants: [ascend_w8a8_a3]
+    tp: 2
+    image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
+    source:
+      label: Qwen3.6-35B-A3B tutorial, section 5.3
+      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.6-35B-A3B.html#53-prefill-decode-disaggregation
+    select: &direct_pd_selection
+      frontend: python
+      features:
+        reasoning: false
+        tool_calling: false
+        encoder_parallel: false
+        spec_decoding: mtp
+      kv_offload: 'off'
+    env:
+      <<: &direct_pd_env
+        VLLM_USE_V2_MODEL_RUNNER: '1'
+        VLLM_KV_CACHE_LAYOUT: HND
+        VLLM_HOST_IP: $LOCAL_SERVICE_IP
+        IP_ADDRESS: $LOCAL_SERVICE_IP
+        HCCL_IF_IP: $LOCAL_SERVICE_IP
+        NETWORK_CARD_NAME: $SERVICE_NIC
+        GLOO_SOCKET_IFNAME: $SERVICE_NIC
+        TP_SOCKET_IFNAME: $SERVICE_NIC
+        HCCL_SOCKET_IFNAME: $SERVICE_NIC
+        HCCL_BUFFSIZE: '1024'
+        HCCL_EXEC_TIMEOUT: '204'
+        HCCL_CONNECT_TIMEOUT: '120'
+      VLLM_USE_FASTOKENS: '1'
+    remove_args: ['--enable-expert-parallel', '--safetensors-load-strategy']
+    args:
+      - '--host'
+      - $LOCAL_SERVICE_IP
+      - '--served-model-name'
+      - qwen3.6
+      - '--distributed-executor-backend'
+      - mp
+      - '--data-parallel-size'
+      - '1'
+      - '--seed'
+      - '1024'
+      - '--max-num-batched-tokens'
+      - '16384'
+      - '--no-disable-hybrid-kv-cache-manager'
+      - '--additional-config'
+      - >-
+        {"enable_cpu_binding":true,"enable_fused_mc2":0,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}
+    points:
+      prefill:
+        label: Prefill
+        default: true
+        env: { ASCEND_RT_VISIBLE_DEVICES: '4,5' }
+        args:
+          - '--port'
+          - '30060'
+          - '--kv-transfer-config'
+          - >-
+            {"kv_connector":"MooncakeConnectorV2","kv_buffer_device":"npu","kv_role":"kv_producer","kv_port":"55440","engine_id":"4","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2},"decode":{"dp_size":1,"tp_size":2}}}
+      decode:
+        label: Decode
+        env: { ASCEND_RT_VISIBLE_DEVICES: '6,7' }
+        args:
+          - '--port'
+          - '30050'
+          - '--kv-transfer-config'
+          - >-
+            {"kv_connector":"MooncakeConnectorV2","kv_buffer_device":"npu","kv_role":"kv_consumer","kv_port":"56460","engine_id":"6","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":2},"decode":{"dp_size":1,"tp_size":2}}}
+
+  a5_single_host_pd:
+    label: Single-host PD (950DT)
+    hardware: ascend_950dt
+    strategy: single_node_tp
+    variants: [ascend_w8a8_mxfp8_a5]
+    tp: 1
+    image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
+    source:
+      label: Qwen3.6-35B-A3B tutorial, section 5.2
+      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.6-35B-A3B.html#52-prefill-decode-disaggregation-950dt-products
+    select: *direct_pd_selection
+    env: *direct_pd_env
+    remove_args: ['--enable-expert-parallel']
+    args:
+      - '--host'
+      - $LOCAL_SERVICE_IP
+      - '--served-model-name'
+      - qwen3.6
+      - '--distributed-executor-backend'
+      - mp
+      - '--data-parallel-size'
+      - '1'
+      - '--data-parallel-size-local'
+      - '1'
+      - '--seed'
+      - '1024'
+    points:
+      prefill:
+        label: Prefill
+        default: true
+        env: { ASCEND_RT_VISIBLE_DEVICES: '0' }
+        args:
+          - '--port'
+          - '30060'
+          - '--max-num-batched-tokens'
+          - '65535'
+          - '--compilation-config'
+          - '{"cudagraph_mode":"PIECEWISE"}'
+          - '--additional-config'
+          - >-
+            {"enable_cpu_binding":true,"ascend_compilation_config":{"enable_npugraph_ex":false,"enable_static_kernel":false,"enable_super_kernel":false}}
+          - '--kv-transfer-config'
+          - >-
+            {"kv_connector":"MooncakeConnectorV2","kv_buffer_device":"npu","kv_role":"kv_producer","kv_port":"55440","engine_id":"4","kv_connector_extra_config":{"ascend_local_comm_res_path":"/etc/hixlep","prefill":{"dp_size":1,"tp_size":1},"decode":{"dp_size":1,"tp_size":1}}}
+      decode:
+        label: Decode
+        env: { ASCEND_RT_VISIBLE_DEVICES: '1' }
+        args:
+          - '--port'
+          - '30050'
+          - '--max-num-batched-tokens'
+          - '300'
+          - '--kv-transfer-config'
+          - >-
+            {"kv_connector":"MooncakeConnectorV2","kv_buffer_device":"npu","kv_role":"kv_consumer","kv_port":"56460","engine_id":"6","kv_connector_extra_config":{"ascend_local_comm_res_path":"/etc/hixlep","prefill":{"dp_size":1,"tp_size":1},"decode":{"dp_size":1,"tp_size":1}}}
 
 hardware_notes:
   ascend_910b:
@@ -242,3 +470,65 @@ guide_sections:
     in the Features row when you need them (`--enable-auto-tool-choice
     --tool-call-parser qwen3_coder`, `--reasoning-parser qwen3`,
     `--mm-encoder-tp-mode data`).
+
+    ## Ascend A3 W4A8C8
+
+    Select **W4A8C8 (Ascend A3)** for single-node TP1.
+    To use a local copy, mount the checkpoint directory into the container and replace
+    the generated command's model ID with that directory's container path.
+    Disable ModelScope auto-download when using the mounted checkpoint.
+    Keep the safetensors shards, model configuration, tokenizer, and ModelSlim
+    quantization metadata together, including any optional rotation files.
+    The inspected checkpoint contains mixed W4A8/W8A8 tensors and uses
+    QK_INT8_DYNAMIC_V_INT8 for quantized attention. Use
+    `--quantization ascend --kv-cache-dtype int8` on a runtime that supports
+    that format. The profile reserves one 64 GB A3 device.
+
+    ## Single-host Prefill-Decode disaggregation
+
+    These tutorial configurations run Prefill and Decode in separate shells
+    in one container. Set `LOCAL_SERVICE_IP` and `SERVICE_NIC` in both shells
+    for the same host. Use the commands for both roles of the same preset.
+
+    | Hardware and checkpoint | Prefill | Decode |
+    | --- | --- | --- |
+    | A3 W8A8 | [Devices 4,5 · TP2](?hardware=ascend_910c&variant=ascend_w8a8_a3&strategy=single_node_tp&preset=a3_single_host_pd&point=prefill) | [Devices 6,7 · TP2](?hardware=ascend_910c&variant=ascend_w8a8_a3&strategy=single_node_tp&preset=a3_single_host_pd&point=decode) |
+    | 950DT W8A8 MXFP8 | [Device 0 · TP1](?hardware=ascend_950dt&variant=ascend_w8a8_mxfp8_a5&strategy=single_node_tp&preset=a5_single_host_pd&point=prefill) | [Device 1 · TP1](?hardware=ascend_950dt&variant=ascend_w8a8_mxfp8_a5&strategy=single_node_tp&preset=a5_single_host_pd&point=decode) |
+
+    Prepare the matching container as described in the [model tutorial](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.6-35B-A3B.html#4-installation).
+    Expose all devices for both roles in that container. On 950DT, prepare the
+    HIXL endpoints and mount `/etc/hixlep` read-only. On A3, use the downloaded
+    W8A8 checkpoint by replacing the model ID with its mounted path when using
+    local weights. Before running each generated worker command, add the
+    bundled Mooncake library to that shell's library path:
+
+    ```bash
+    mooncake_dir="$(python3 -c 'import mooncake; print(mooncake.__path__[0])')"
+    export LD_LIBRARY_PATH="${mooncake_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+    ```
+
+    After both workers start, set `LOCAL_SERVICE_IP` in a third shell and run
+    the Pull proxy from the vLLM-Ascend repository root. Prefill and Decode
+    use HTTP ports 30060 and 30050 and Mooncake base ports 55440 and 56460.
+
+    ```bash
+    : "${LOCAL_SERVICE_IP:?Set LOCAL_SERVICE_IP to the worker service IP}"
+    export no_proxy="localhost,127.0.0.1,${LOCAL_SERVICE_IP}"
+    export NO_PROXY="$no_proxy"
+    for port in 30060 30050; do
+      curl -fsS "http://${LOCAL_SERVICE_IP}:${port}/health" || exit 1
+    done
+    python3 examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+      --host "$LOCAL_SERVICE_IP" --port 8000 \
+      --prefiller-hosts "$LOCAL_SERVICE_IP" --prefiller-ports 30060 \
+      --decoder-hosts "$LOCAL_SERVICE_IP" --decoder-ports 30050
+    ```
+
+    Send a request through the proxy from a client shell with the same
+    `LOCAL_SERVICE_IP`:
+
+    ```bash
+    curl --noproxy '*' -fsS "http://${LOCAL_SERVICE_IP}:8000/v1/completions" \
+      -H 'Content-Type: application/json' \
+      -d '{"model":"qwen3.6","prompt":"Explain prefill and decode in one sentence.","max_tokens":50,"temperature":0}'
+    ```
