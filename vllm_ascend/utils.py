@@ -2192,18 +2192,6 @@ def is_mtp_layer(hf_config: Any, layer_name: str | None) -> bool:
     return layer_id >= num_hidden_layers
 
 
-def kv_cache_spec_uses_sparse_sfa_c8(kv_cache_spec) -> bool:
-    from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
-
-    return isinstance(kv_cache_spec, AscendMLAAttentionSpec) and bool(kv_cache_spec.cache_sparse_sfa_c8)
-
-
-def kv_cache_spec_uses_packed_sfa_main_cache(kv_cache_spec) -> bool:
-    from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
-
-    return isinstance(kv_cache_spec, AscendMLAAttentionSpec) and bool(kv_cache_spec.uses_packed_sfa_main_cache)
-
-
 def is_hidden_state_cache_spec(spec) -> bool:
     """Whether ``spec`` marks an ``extract_hidden_states`` cache-only layer."""
     from vllm.v1.kv_cache_interface import HiddenStateCacheSpec
