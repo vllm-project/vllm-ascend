@@ -438,7 +438,7 @@ class KVCacheSendingLayerThread(threading.Thread):
     def _transfer_kv_cache(self, send_task: SendTask) -> str | None:
         key = send_task.k_cache
         value = send_task.v_cache
-        if self.pd_head_ratio > 1 and key is not None and value is not None:
+        if self.pd_head_ratio > 1 and key is not None and value is not None and send_task.k_quant_cache is None:
             with npu_stream_switch(self.resharding_stream):
                 key = key.view(-1, key.shape[-1])  # type:ignore
                 value = value.view(-1, key.shape[-1])  # type:ignore
@@ -446,12 +446,14 @@ class KVCacheSendingLayerThread(threading.Thread):
                 self.v_buffer[: value.shape[0]].copy_(value)
         if send_task.k_quant_cache is not None:
             with npu_stream_switch(self.resharding_stream):
-                key_quant = send_task.k_quant_cache
-                key_quant = key_quant.view(-1, key_quant.shape[-1])  # type:ignore
-                self.k_buffer[: key_quant.shape[0]].copy_(key_quant)
-                value_quant = send_task.v_quant_cache
-                value_quant = value_quant.view(-1, value_quant.shape[-1])  # type:ignore
-                self.v_buffer[: value_quant.shape[0]].copy_(value_quant)
+                # Mixed C8 resharding shares one allocation between INT8 and
+                # unquantized layers. Copy the wire bytes without a dtype cast.
+                for buffer, cache in (
+                    (self.k_buffer, send_task.k_quant_cache),
+                    (self.v_buffer, send_task.v_quant_cache),
+                ):
+                    assert cache is not None
+                    buffer.view(cache.dtype).view(-1)[: cache.numel()].copy_(cache.view(-1))
 
         # Merge transmission tasks of the same session
         session_meta: dict[str, TransferMeta] = {}
@@ -1301,7 +1303,7 @@ class MooncakeLayerwiseConnectorWorker:
             if self.enable_kv_quant:
                 k_dtype = torch.int8
                 v_dtype = first_v_cache.dtype
-            elif self.enable_c8_quant:
+            elif self.enable_c8_quant and not (self.pd_head_ratio > 1 and self._reshard_unquantized):
                 k_dtype = torch.int8
                 v_dtype = torch.int8
             else:
@@ -1354,6 +1356,7 @@ class MooncakeLayerwiseConnectorWorker:
         ptrs = []
         lengths = []
         kv_buffer = None
+        self._reshard_unquantized = False
         group_block_size_scales: dict[int, int] = {}
         for layer_name, kv_cache_tuple in kv_caches.items():
             if isinstance(kv_cache_tuple, (list, tuple)) is False:
@@ -1384,6 +1387,8 @@ class MooncakeLayerwiseConnectorWorker:
                     or self.enable_c8_quant
                 )
             ):
+                if self.enable_c8_quant and self.pd_head_ratio > 1 and context[layer_name].kv_cache_dtype != "int8":
+                    self._reshard_unquantized = True
                 self.attn_resharding_group_idx.add(layer_kv_group_id)
                 if kv_buffer is None:
                     kv_buffer = kv_cache_tuple
@@ -1859,13 +1864,21 @@ class MooncakeLayerwiseConnectorWorker:
             values = None
             quant_keys = None
             quant_values = None
+            # The checkpoint can supply C8 scales for layers explicitly skipped
+            # by vLLM. Use the resolved attention dtype, not the producer's
+            # physical cache dtype (which stays unquantized until transfer).
+            quantize_c8 = (
+                self.enable_c8_quant
+                and layer_name not in self.sparse_sfa_c8_layers
+                and self.vllm_config.compilation_config.static_forward_context[layer_name].kv_cache_dtype == "int8"
+            )
             if layer_name not in self.sparse_sfa_c8_layers and (
                 (
                     self.pd_head_ratio != 1
                     and isinstance(self.kv_cache_specs[layer_group_idx][layer_name], AttentionSpec)
                     and send_task.group_num_blocks[layer_group_idx] > 0
                 )
-                or (self.enable_c8_quant and self.current_layer in self.vllm_config.quant_config.c8_quant_layers)
+                or quantize_c8
                 or (self.enable_kv_quant and self.current_layer in self.vllm_config.quant_config.kvcache_quant_layers)
             ):
                 assert self.resharding_stream is not None
@@ -1915,7 +1928,7 @@ class MooncakeLayerwiseConnectorWorker:
                         values = values.reshape(-1, *kv_layer[1].shape[2:])
 
                         (keys, values) = kv_alltoall_and_rearrange(self.pd_head_ratio, keys, values)
-                    if self.enable_c8_quant:
+                    if quantize_c8:
                         layer = self.vllm_config.compilation_config.static_forward_context[layer_name]
                         quant_keys = torch.clamp(
                             torch.round(keys * layer._c8_k_inv_scale + layer._c8_k_offset),

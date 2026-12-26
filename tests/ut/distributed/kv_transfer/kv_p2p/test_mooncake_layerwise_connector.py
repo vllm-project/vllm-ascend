@@ -518,6 +518,27 @@ class TestKVCacheSendingLayerThread(unittest.TestCase):
         self.assertEqual(dst, [6000 + 10 * 32])
         self.assertEqual(length, [2 * 32])
 
+    @patch(
+        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector.npu_stream_switch",
+        side_effect=lambda *_args, **_kwargs: contextlib.nullcontext(),
+    )
+    def test_mixed_c8_resharding_preserves_wire_bytes(self, _switch):
+        self.thread.pd_head_ratio = 2
+        self.thread.enable_c8_quant = True
+        self.thread.k_buffer = torch.zeros(2, 4, dtype=torch.bfloat16)
+        self.thread.v_buffer = torch.zeros_like(self.thread.k_buffer)
+        keys = torch.arange(8, dtype=torch.bfloat16).view(2, 4) + 0.5
+        task = SendTask(layer_name="layer0", k_cache=keys, v_cache=-keys)
+        self.thread._transfer_kv_cache(task)
+        torch.testing.assert_close(self.thread.k_buffer, keys)
+        torch.testing.assert_close(self.thread.v_buffer, -keys)
+
+        task.k_quant_cache = torch.arange(8, dtype=torch.int8).view(2, 4)
+        task.v_quant_cache = -task.k_quant_cache
+        self.thread._transfer_kv_cache(task)
+        torch.testing.assert_close(self.thread.k_buffer.view(torch.int8)[:1].view(2, 4), task.k_quant_cache)
+        torch.testing.assert_close(self.thread.v_buffer.view(torch.int8)[:1].view(2, 4), task.v_quant_cache)
+
     def test_c8_staging_respects_interleaved_decode_pages(self):
         self.thread.enable_kv_quant = False
         self.thread.enable_c8_quant = True
@@ -1381,6 +1402,22 @@ def test_mooncake_save_records_fallback_event_without_early_hook():
     fallback_event.record.assert_called_once_with()
     queued_send_task = worker.kv_send_layer_thread.send_queue.put.call_args.args[0]
     assert queued_send_task.wait_event is fallback_event
+
+
+def test_skipped_c8_layer_transfers_unquantized_cache_without_scales():
+    worker, metadata = _make_worker_for_cache_write_event_test()
+    worker.enable_c8_quant = True
+    worker.vllm_config.quant_config = SimpleNamespace(c8_quant_layers=[0])
+    worker.vllm_config.compilation_config = SimpleNamespace(
+        static_forward_context={"layer0": SimpleNamespace(kv_cache_dtype="auto")}
+    )
+    worker._cache_write_events[0] = MagicMock()
+    cache = torch.empty(2, 2, 16, 1, 128, dtype=torch.bfloat16)
+    worker.save_kv_layer("layer0", cache.unbind(0), MagicMock(), metadata)
+
+    task = worker.kv_send_layer_thread.send_queue.put.call_args.args[0]
+    assert task.k_cache is task.v_cache is task.k_quant_cache is task.v_quant_cache is None
+    worker._mark_layer_reuse_pending.assert_called_once_with(0)
 
 
 def test_sparse_sfa_c8_save_skips_legacy_quantization_and_preserves_reuse_gate():
