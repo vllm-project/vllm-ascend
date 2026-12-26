@@ -469,7 +469,12 @@ def test_digest_includes_prefix_salt_and_lora():
     reference = prompt_digest(base)
     assert prompt_digest(request([9, 2, 3])) != reference
     assert prompt_digest(request([1, 2, 3], cache_salt="tenant")) != reference
-    assert prompt_digest(request([1, 2, 3], lora_request=SimpleNamespace(lora_name="a", lora_path="p"))) != reference
+    lora = SimpleNamespace(lora_name="a", lora_path="p", lora_version=None)
+    adapter_digest = prompt_digest(request([1, 2, 3], lora_request=lora))
+    assert adapter_digest != reference
+    if not vllm_version_is("0.35.0"):
+        lora.lora_version = "v2"
+        assert prompt_digest(request([1, 2, 3], lora_request=lora)) != adapter_digest
     assert prompt_digest(request([1, 2, 3], request_id="another")) == reference
 
 
