@@ -1,0 +1,2 @@
+type: feature
+summary: "Add startup diagnostics for partial VLLM_PLUGINS configurations and undersized decode ACLGraph ceilings."

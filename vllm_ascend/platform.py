@@ -1704,6 +1704,7 @@ def _setup_compile_backend(
                 compilation_config.cudagraph_capture_sizes = capture_sizes
                 compilation_config.max_cudagraph_capture_size = capture_sizes[-1]
                 update_cudagraph_capture_sizes(vllm_config, capture_sizes)
+        _warn_decode_cudagraph_ceiling(vllm_config)
 
     # Get custom compile backend for graph fusion
     compilation_config.oot_compiler = compile_backend
@@ -1871,3 +1872,43 @@ def _get_reduced_cg_cap(vllm_config: VllmConfig) -> int | None:
         decode_query_len += speculative_config.num_speculative_tokens
 
     return min(max_num_seqs * decode_query_len, 512)
+
+
+def _warn_decode_cudagraph_ceiling(vllm_config: VllmConfig) -> bool:
+    """Warn when decode ACLGraph capture ceiling is smaller than max_num_seqs."""
+    from vllm.config.compilation import CUDAGraphMode
+
+    compilation_config = getattr(vllm_config, "compilation_config", None)
+    scheduler_config = getattr(vllm_config, "scheduler_config", None)
+    model_config = getattr(vllm_config, "model_config", None)
+    if compilation_config is None or scheduler_config is None:
+        return False
+    if getattr(model_config, "enforce_eager", False):
+        return False
+    if getattr(compilation_config, "cudagraph_mode", CUDAGraphMode.NONE) == CUDAGraphMode.NONE:
+        return False
+    max_num_seqs = getattr(scheduler_config, "max_num_seqs", None)
+    if not isinstance(max_num_seqs, int) or isinstance(max_num_seqs, bool) or max_num_seqs <= 0:
+        return False
+    req_sizes = getattr(compilation_config, "decode_cudagraph_capture_request_sizes", None)
+    max_req = getattr(compilation_config, "max_decode_cudagraph_capture_requests", None)
+    captured_cap: int | None = None
+    if req_sizes:
+        int_sizes = [int(s) for s in req_sizes if isinstance(s, int) and not isinstance(s, bool) and s > 0]
+        if int_sizes:
+            captured_cap = max(int_sizes)
+    elif isinstance(max_req, int) and not isinstance(max_req, bool) and max_req > 0:
+        captured_cap = max_req
+    if captured_cap is not None and captured_cap < max_num_seqs:
+        logger.warning(
+            "Decode ACLGraph capture ceiling (%d requests) is smaller than "
+            "scheduler max_num_seqs (%d). Decode batches exceeding %d requests will "
+            "silently fall back to eager execution and suffer a latency cliff. "
+            "Align decode_cudagraph_capture_request_sizes / "
+            "max_decode_cudagraph_capture_requests with --max-num-seqs.",
+            captured_cap,
+            max_num_seqs,
+            captured_cap,
+        )
+        return True
+    return False
