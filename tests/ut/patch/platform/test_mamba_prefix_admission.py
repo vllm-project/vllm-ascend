@@ -17,7 +17,6 @@ from vllm_ascend.core.kv_cache_compat import (
 from vllm_ascend.patch.platform import patch_mamba_manager
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import AscendHybridKVCacheCoordinator
 from vllm_ascend.patch.platform.patch_mamba_manager import AscendMambaManager
-from vllm_ascend.utils import vllm_version_is
 
 
 def upstream_reservation(manager, **kwargs):
@@ -109,11 +108,10 @@ def test_external_extension_of_partial_local_hit_counts_state_once():
         total_computed_tokens=1024,
         num_local_computed_tokens=768,
         num_tokens_main_model=1025,
+        num_prompt_tokens=1536,
+        retention_interval=0,
     )
-    if not vllm_version_is("0.35.0"):
-        kwargs.update(num_prompt_tokens=1536, retention_interval=0)
-    base = upstream_reservation(manager, **kwargs)
-    expected = base + 1 if vllm_version_is("0.35.0") else base
+    expected = upstream_reservation(manager, **kwargs)
     assert manager.get_num_blocks_to_allocate(**kwargs) == expected
 
 
