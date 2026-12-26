@@ -223,7 +223,9 @@ def test_weight_reload_preserves_storage(monkeypatch):
         dt_bias=torch.rand(16),
         norm=NS(weight=torch.rand(16)),
     )
-    gdn.pack_mega_gdn_weights(layer)
+    # Profiling creates inference tensors, but the reload caller can run outside inference mode.
+    with torch.inference_mode():
+        gdn.pack_mega_gdn_weights(layer)
     packed, _, out, *_ = layer._mega_gdn_weights
     addr = packed.data_ptr()
     layer.in_proj_qkvz.weight[17, 35] = 7

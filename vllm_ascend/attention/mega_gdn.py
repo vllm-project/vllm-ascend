@@ -74,7 +74,7 @@ def _pack_linear(proj, in_dim, out_dim):
     raise ValueError(f"Unsupported MegaGDN projection {w.dtype} {tuple(w.shape)} for {in_dim} -> {out_dim}")
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def pack_mega_gdn_weights(layer):
     """Materialize during profiling and refresh captured addresses in place on reload."""
     hidden = layer.hidden_size
