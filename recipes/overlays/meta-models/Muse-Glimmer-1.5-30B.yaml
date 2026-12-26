@@ -1,0 +1,86 @@
+meta:
+  hardware:
+    ascend_910c: verified
+  default_variant:
+    ascend_910c: default
+
+hardware_opt_in_features:
+  ascend_910c: [tool_calling, spec_decoding]
+
+variants:
+  default:
+    supported_hardware: [ascend_910c]
+    tp: {ascend_910c: 2}
+    hardware_overrides:
+      ascend_910c:
+        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
+        docker_serve_command: vllm serve
+        docker_shm_size: 8g
+        install:
+          pip: false
+          docker: {vllm_version: "0.34.0"}
+        extra_env:
+          ASCEND_RT_VISIBLE_DEVICES: "0,1"
+          VLLM_WORKER_MULTIPROC_METHOD: spawn
+          HCCL_OP_EXPANSION_MODE: AIV
+          OMP_NUM_THREADS: "4"
+        extra_args:
+          - --dtype
+          - bfloat16
+          - --no-enable-prefix-caching
+          - --max-model-len
+          - "131072"
+          - --max-num-seqs
+          - "16"
+          - --max-num-batched-tokens
+          - "4096"
+          - --kv-cache-memory-bytes
+          - "17179869184"
+          - --limit-mm-per-prompt
+          - '{"image":1,"video":0}'
+          - --mm-processor-kwargs
+          - '{"max_image_tokens":512}'
+          - --compilation-config
+          - '{"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,4,8,16]}'
+
+presets:
+  ascend_910c_single_request:
+    label: Single request (4K, text only)
+    hardware: ascend_910c
+    strategy: single_node_tp
+    variants: [default]
+    tp: 2
+    remove_args: ["--limit-mm-per-prompt", "--mm-processor-kwargs"]
+    args:
+      - --language-model-only
+      - --max-model-len
+      - "4096"
+      - --max-num-seqs
+      - "1"
+      - --max-num-batched-tokens
+      - "512"
+      - --kv-cache-memory-bytes
+      - "4294967296"
+      - --compilation-config
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1]}'
+
+notes:
+  - title: One Ascend 910C module (two 64 GiB dies)
+    when:
+      hardware: [ascend_910c]
+      variants: [default]
+      strategies: [single_node_tp]
+    body: |
+      TP2 uses the two dies of one module. The Docker example lists devices for a
+      full A3 host. On a smaller host, keep only the numbered `/dev/davinci*`
+      entries for the selected pair, along with the management devices. Check that
+      the pair appears as logical devices `0,1` in the container.
+
+      The default reserves 16 GiB of KV cache per die and allows one image per request.
+      The 128K limit includes the prompt and output. Up to 16 sequences share the cache,
+      so they cannot all use the full context at once.
+      For interactive text, select the single-request preset to reserve 4 GiB per die
+      and capture only the batch-one decode graph.
+
+      Leave static kernels disabled on this image. Enabling them caused repetitive
+      output and missing EOS in greedy decoding ([#27414](https://github.com/vllm-project/vllm-ascend/issues/27414)).
