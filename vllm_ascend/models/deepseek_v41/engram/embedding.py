@@ -38,6 +38,7 @@ from vllm.model_executor.utils import set_weight_attrs
 # Upstream #56741 normalized the V4.1 model package name.
 from vllm.models.deepseek_v41.common.engram import ParallelEngramEmbedding
 
+from .hot_rows import EngramHotRows, HotRowShard
 from .local_shared_vmm import (
     EngramSharedInitError,
     LocalSharedVmmBuffer,
@@ -310,6 +311,47 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
 
         register_host_offload_storage(self)
 
+    hot_row_slots: int | None = None
+    _hot_rows: EngramHotRows | None = None
+    hot_shard: HotRowShard | None = None
+
+    def shard_hot_rows(self, sizes: tuple[int, ...], dp_size: int) -> None:
+        """Keep host storage shared. Partition lookup columns and HBM only."""
+        group = self._shared_group
+        if (
+            group is None
+            or group.world_size != dp_size
+            or self.dp_size != 1
+            or self.tp_size != 1
+            or len(sizes) != self.n_hash_cols
+            or sum(sizes) != self.vocab_end_idx
+            or self._hot_rows is not None
+            or self.edp_row_sharded
+        ):
+            raise ValueError("Engram hot shards require one complete node-local DP group and a shared host table")
+        self.hot_shard = HotRowShard.for_rank(sizes, dp_size, group.rank_in_group)
+
+    def _invalidate_hot_rows(self) -> None:
+        if self._hot_rows is not None:
+            self._hot_rows.close()
+            self._hot_rows = None
+
+    def prepare_hot_rows(self) -> None:
+        """Allocate empty caches after loading weights and before KV sizing."""
+        if self._hot_rows is not None or self.hot_row_slots is None:
+            return
+        codes, scales = self._codes_uva, self._scales_uva
+        if codes is None or scales is None or self.vocab_start_idx != 0 or self.dp_size != 1:
+            raise ValueError("Engram hot rows require an unsharded Host-UVA table")
+        assert codes.tensor is not None and scales.tensor is not None and codes.ptrs is not None
+        self._hot_rows = EngramHotRows(
+            self.hot_row_slots,
+            codes.tensor,
+            scales.tensor,
+            codes.ptrs.device,
+            shard=self.hot_shard,
+        )
+
     def process_weights_after_loading(self) -> None:
         """Ascend storage setup is complete at load time and has no GPU peer table to finalize."""
 
@@ -495,6 +537,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                 torch.empty(0, dtype=self.scale_dtype, device="meta"), requires_grad=False
             )
             return
+        self._invalidate_hot_rows()
         aliases = {
             "_codes_uva": "weight",
             "_scales_uva": "weight_scale_inv",
@@ -563,6 +606,9 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         update_payload = weight_update_active() or self._is_update_payload(loaded_weight)
         if update_payload:
             self._validate_weight_update_storage()
+            # Invalidate on every rank, including non-writers. Until the
+            # post-load hook allocates the next cache, use the updated UVA table.
+            self._invalidate_hot_rows()
             if self._shared_group is None:
                 self._copy_loaded_rows(param, loaded_weight)
             else:
@@ -633,6 +679,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         """
         if getattr(self, "_remote_reader", None) is not None:
             return
+        self._invalidate_hot_rows()
         if getattr(self, "_shared_pool_client", None) is not None:
             pool_key = self._shared_pool_spec[2]
             assert pool_key is not None
@@ -792,7 +839,11 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             out = local_values
         else:
             out = torch.empty(
-                (gathered.shape[0], self.part_n_hash_cols, self.dim),
+                (
+                    gathered.shape[0],
+                    self.hot_shard.heads if self.hot_shard is not None else self.part_n_hash_cols,
+                    self.dim,
+                ),
                 dtype=torch.bfloat16,
                 device=gathered.device,
             )
@@ -800,7 +851,9 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                 self.lookup(gathered, out)
             else:
                 self.lookup(gathered, out, cpu_ids=cpu_ids)
-        if self.dp_size > 1:
+        if self.hot_shard is not None:
+            out = exchange_engram_rows(out, num_tokens, interleaved=True)
+        elif self.dp_size > 1:
             out = exchange_engram_rows(out, num_tokens)
         else:
             out = out[:num_tokens]
@@ -828,7 +881,9 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         """
         num_tokens = indices.shape[0]
         gathered = gather_engram_hashes(
-            indices, dp_shared_memory=self._shared_group is not None or self._offload_pool is not None
+            indices,
+            dp_shared_memory=(self._shared_group is not None or self._offload_pool is not None)
+            and self.hot_shard is None,
         )
         return self.embed_gathered(gathered, num_tokens)
 
@@ -855,10 +910,20 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         if reader is not None:
             reader.lookup(self, indices, out, cpu_ids=cpu_ids)
             return
+        # A hot shard has a global host pointer table. Never subtract the
+        # owner range from the global row ID used for a miss or a refill.
+        shard = self.hot_shard
+        heads = shard.heads if shard is not None else self.part_n_hash_cols
+        if shard is not None and (self._codes_uva is None or out.shape[1] != heads):
+            raise RuntimeError("Engram owner lookup requires the shared Host-UVA table and local head output")
+        if shard is not None:
+            # The existing UVA kernel assumes unit head stride. Pack only the
+            # owner IDs and share that compact input with the CPU sampler.
+            indices = indices[:, shard.rank :: shard.peers].contiguous()
         launch = dict(
-            head_start=self.head_start,
-            local_heads=self.part_n_hash_cols,
-            pad_heads=self.part_n_hash_cols,
+            head_start=0 if shard is not None else self.head_start,
+            local_heads=heads,
+            pad_heads=heads,
             vocab_start=self.vocab_start_idx,
             vocab_end=self.vocab_end_idx,
             output=out.view(-1, self.dim),
@@ -866,7 +931,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         if self._codes_uva is not None:
             codes_uva = cast(HostUvaBuffer, self._codes_uva)
             scales_uva = cast(HostUvaBuffer, self._scales_uva) if self._scales_uva is not None else None
-            gather_dequantize_host_uva(codes_uva, scales_uva, indices, **launch)
+            gather_dequantize_host_uva(codes_uva, scales_uva, indices, hot_rows=self._hot_rows, **launch)
         elif self.weight.device.type != "cpu":
             gather_dequantize_engram_int8(self.weight, self.weight_scale_inv, indices, self.dim, **launch)
         else:

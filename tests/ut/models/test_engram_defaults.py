@@ -408,3 +408,59 @@ def test_unified_engram_rejects_multiple_pools(pools):
     vc = SimpleNamespace(additional_config=additional, engram_config=None)
     with pytest.raises(ValueError, match="only one shared pool"):
         normalize_engram_config(vc)
+
+
+def test_engram_hot_rows_are_opt_in(monkeypatch):
+    monkeypatch.setattr("vllm_ascend.ascend_config.is_950", lambda: True)
+    config = AscendConfig(sparse_kv_offload_config=SimpleNamespace(enabled=False))
+    assert config.engram_hot_rows is None
+    assert config.engram_hot_rows_sharded is False
+    config = AscendConfig(engram_hot_rows={"1": 1024}, sparse_kv_offload_config=SimpleNamespace(enabled=False))
+    assert config.engram_hot_rows == {1: 1024}
+    vc = SimpleNamespace(
+        model_config=SimpleNamespace(
+            architecture="DeepseekV41ForCausalLM",
+            hf_text_config=SimpleNamespace(engram_layer_ids=[1, 14]),
+            enable_sleep_mode=False,
+            enforce_eager=True,
+        ),
+        speculative_config=None,
+        engram_config=SimpleNamespace(cpu_offload=True, dp_shared_memory=True),
+        load_config=SimpleNamespace(load_format="auto"),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1,
+            data_parallel_size=8,
+            enable_expert_parallel=True,
+            prefill_context_parallel_size=1,
+            pipeline_parallel_size=1,
+        ),
+    )
+    config._validate_engram_hot_rows(vc)
+    config.engram_hot_rows_sharded = True
+    with pytest.raises(ValueError, match="every Engram layer"):
+        config._validate_engram_hot_rows(vc)
+    config.engram_hot_rows = {1: 1024, 14: 2048}
+    config._validate_engram_hot_rows(vc)
+    for obj, attr, value, error in [
+        (vc.engram_config, "dp_shared_memory", False, "shared CPU"),
+        (vc.engram_config, "cpu_offload", False, "CPU offload"),
+        (vc.parallel_config, "enable_expert_parallel", False, "synchronized DP"),
+        (vc.parallel_config, "tensor_parallel_size", 2, "TP=PCP=PP"),
+        (vc.model_config, "enable_sleep_mode", True, "eager"),
+        (vc.model_config, "enforce_eager", False, "eager"),
+        (vc.load_config, "load_format", "dummy", "eager"),
+    ]:
+        with monkeypatch.context() as patch:
+            patch.setattr(obj, attr, value)
+            with pytest.raises(ValueError, match=error):
+                config._validate_engram_hot_rows(vc)
+    for mapping in (None, {}, {1: 12}, {1: 0}, {1: -1}, {5: 32}):
+        config.engram_hot_rows = mapping
+        with pytest.raises(ValueError, match="Engram"):
+            config._validate_engram_hot_rows(vc)
+
+
+@pytest.mark.parametrize("slots", [True, 1.5, "2", "profile.npy"])
+def test_engram_hot_rows_reject_invalid_type(slots):
+    with pytest.raises(ValueError, match="engram_hot_rows"):
+        AscendConfig(engram_hot_rows={"1": slots}, sparse_kv_offload_config=SimpleNamespace(enabled=False))

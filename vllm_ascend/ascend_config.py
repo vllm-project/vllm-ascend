@@ -27,7 +27,7 @@ from statistics import NormalDist
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from urllib.parse import urlparse
 
-from pydantic import ConfigDict, Field, TypeAdapter, field_validator, model_validator
+from pydantic import ConfigDict, Field, StrictInt, TypeAdapter, field_validator, model_validator
 from pydantic_core import ArgsKwargs
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
@@ -840,6 +840,9 @@ class AscendConfig:
     # ---- user-input switches: bool/int/list/str, auto type validation ----
     enable_cpu_binding: bool = True
     shared_engram: SharedEngramConfig | EngramOffloadConfig | None = None
+    # Number of empty, direct-mapped MXFP8 slots per layer on this rank.
+    engram_hot_rows: dict[int, StrictInt] | None = None
+    engram_hot_rows_sharded: bool = Field(default=False, strict=True)
     multistream_dsv4_dsa_overlap: bool = True
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;
     # FULL graphs wait on descriptor-specific external events at consumers.
@@ -986,6 +989,40 @@ class AscendConfig:
         return self
 
     # ---- derivations + cross-config downgrades/mutex ----
+    def _validate_engram_hot_rows(self, vc: VllmConfig) -> None:
+        engram_config = getattr(vc, "engram_config", None)
+        if not self.engram_hot_rows:
+            raise ValueError("Engram hot rows require a non-empty engram_hot_rows mapping")
+        if any(slots <= 0 or slots & (slots - 1) for slots in self.engram_hot_rows.values()):
+            raise ValueError("Engram slot counts must be positive powers of two")
+        if not has_deepseek_v41_engram(vc) or not is_950():
+            raise ValueError("engram_hot_rows requires DeepSeek V4.1 on Ascend A5")
+        if not engram_config or not engram_config.cpu_offload or self.shared_engram is not None:
+            raise ValueError("engram_hot_rows requires local Engram CPU offload without a shared pool")
+        pc = vc.parallel_config
+        if pc.tensor_parallel_size != 1 or pc.prefill_context_parallel_size != 1 or pc.pipeline_parallel_size != 1:
+            raise ValueError("engram_hot_rows requires TP=PCP=PP=1")
+        if pc.data_parallel_size > 1 and not engram_config.dp_shared_memory:
+            raise ValueError("Engram hot rows require shared CPU offload for DP > 1")
+        model = vc.model_config
+        spec = vc.speculative_config
+        if spec is not None and model is spec.draft_model_config:
+            model = spec.target_model_config
+        layers = set(model.hf_text_config.engram_layer_ids)
+        if not self.engram_hot_rows.keys() <= layers:
+            raise ValueError("Unknown Engram layer in engram_hot_rows")
+        if self.engram_hot_rows_sharded:
+            if pc.data_parallel_size < 2 or not pc.enable_expert_parallel:
+                raise ValueError("Sharded Engram hot rows require synchronized DP with EP")
+            if self.engram_hot_rows.keys() != layers:
+                raise ValueError("Sharded Engram hot rows require slot counts for every Engram layer")
+        if (
+            vc.model_config.enable_sleep_mode
+            or not vc.model_config.enforce_eager
+            or vc.load_config.load_format == "dummy"
+        ):
+            raise ValueError("engram_hot_rows requires eager execution with checkpoint weights and no sleep mode")
+
     # Business validation: invoked explicitly by init_ascend_config (NOT a
     # pydantic after-validator). Preserves the original __init__ ordering —
     def derive_and_validate(self, vllm_config: VllmConfig) -> AscendConfig:
@@ -1000,6 +1037,8 @@ class AscendConfig:
                 raise ValueError("shared_engram requires --shutdown-timeout > 0 to retire reader leases")
             os.environ.setdefault("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "120")
         engram_config = getattr(vc, "engram_config", None)
+        if self.engram_hot_rows is not None or self.engram_hot_rows_sharded:
+            self._validate_engram_hot_rows(vc)
         if isinstance(shared_config, SharedEngramConfig) and shared_config.backend == "a3":
             if not engram_config or not engram_config.cpu_offload:
                 raise ValueError("shared_engram requires Engram cpu_offload")

@@ -83,7 +83,8 @@ def test_overflow_fails_before_collective_and_bypasses_do_not_need_metadata(runt
 
 
 @pytest.mark.parametrize("counts", [(3, 0, 1, 0), (6, 6, 6, 6)])
-def test_dp_pcp_split_table_round_trip_preserves_query_and_head_order(runtime, monkeypatch, counts):
+@pytest.mark.parametrize("interleaved", [False, True])
+def test_dp_pcp_split_table_round_trip_preserves_query_and_head_order(runtime, monkeypatch, counts, interleaved):
     config, _, _ = runtime
     config.scheduler_config.max_num_batched_tokens = 8
     monkeypatch.setattr(parallel, "get_potential_max_tokens", lambda: 8)
@@ -92,7 +93,8 @@ def test_dp_pcp_split_table_round_trip_preserves_query_and_head_order(runtime, m
 
     def lookup(owner):
         ids = padded[:, 0, 0].view(-1, 1, 1)
-        heads = torch.arange(owner * 2, owner * 2 + 2).view(1, 2, 1)
+        heads = torch.arange(owner, 8, 4) if interleaved else torch.arange(owner * 2, owner * 2 + 2)
+        heads = heads.view(1, 2, 1)
         return torch.where(ids == parallel.DEAD_ID, 0, ids * 100 + heads)
 
     for rank, ids in enumerate(hashes):
@@ -112,7 +114,7 @@ def test_dp_pcp_split_table_round_trip_preserves_query_and_head_order(runtime, m
             recv.copy_(torch.cat([lookup(owner)[rank * 8 : (rank + 1) * 8] for owner in range(4)]))
 
         monkeypatch.setattr(parallel.dist, "all_to_all_single", all_to_all)
-        output = parallel.exchange_engram_rows(lookup(rank), len(ids))
+        output = parallel.exchange_engram_rows(lookup(rank), len(ids), interleaved=interleaved)
         expected = ids[:, 0, 0].view(-1, 1, 1) * 100 + torch.arange(8).view(1, 8, 1)
         torch.testing.assert_close(output, expected)
         assert parallel.gather_engram_hashes(ids, dp_shared_memory=True) is ids
