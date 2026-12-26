@@ -1,0 +1,7 @@
+pr: 28445
+entries:
+  - category: bugfix
+    text: >-
+      Fixed repeated output and missing end-of-sequence tokens during greedy
+      decoding with Muse Glimmer 1.5 30B and static kernel compilation enabled.
+      No configuration change is required.
