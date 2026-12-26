@@ -557,8 +557,11 @@ class BalanceScheduler(Scheduler):
 
                     # Get externally-cached tokens if using a KVConnector.
                     if self.connector is not None:
+                        # Avoid a remote load and local CoW writing the same tail block.
+                        partial_tail = num_new_local_computed_tokens % self.block_size
+                        block_aligned_local = num_new_local_computed_tokens - partial_tail
                         ext_tokens, load_kv_async = self.connector.get_num_new_matched_tokens(
-                            request, num_new_local_computed_tokens
+                            request, block_aligned_local
                         )
 
                         if ext_tokens is None:
@@ -568,6 +571,13 @@ class BalanceScheduler(Scheduler):
                             _skip_request(request_queue)
                             continue
 
+                        if partial_tail and ext_tokens > partial_tail:
+                            new_computed_blocks = self.kv_cache_manager.truncate_computed_blocks(
+                                new_computed_blocks, block_aligned_local
+                            )
+                            num_new_local_computed_tokens = block_aligned_local
+                        elif partial_tail:
+                            ext_tokens, load_kv_async = 0, False
                         num_external_computed_tokens = ext_tokens
                         if hit_diverged and num_external_computed_tokens == 0:
                             # No external load will supply the missing Mamba state.

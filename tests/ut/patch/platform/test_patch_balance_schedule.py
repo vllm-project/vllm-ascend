@@ -784,6 +784,25 @@ def test_balance_schedule_reports_sync_kv_loads(external_tokens, load_kv_async, 
     assert output.has_sync_kv_loads is expected
 
 
+@pytest.mark.parametrize("remote_hit, load_async", [(16, False), (8, True)])
+def test_balance_schedule_arbitrates_partial_tail(remote_hit, load_async):
+    scheduler = _make_balance_scheduler()
+    manager = scheduler.kv_cache_manager
+    scheduler.connector = MagicMock()
+    scheduler.connector.get_num_new_matched_tokens.return_value = (remote_hit, load_async)
+    request = _create_requests(1, num_tokens=32)[0]
+    scheduler.add_request(request)
+
+    # An 8-token local hit shares the first 16-token block with the remote load.
+    tail = manager.create_kv_cache_blocks((manager.block_pool.get_new_blocks(1),))
+    with patch.object(scheduler, "_get_local_prefix_cache_hit", return_value=(tail, 8, 0, False)):
+        output = scheduler.schedule()
+
+    scheduler.connector.get_num_new_matched_tokens.assert_called_once_with(request, 0)
+    assert output.num_scheduled_tokens[request.request_id] == 32 - remote_hit
+    assert bool(output.kv_cache_block_copies) == (remote_hit == 8)
+
+
 def test_balance_schedule_reconciles_missing_gdn_without_external_tokens():
     scheduler = _make_balance_scheduler()
     scheduler.has_mamba_layers = True
