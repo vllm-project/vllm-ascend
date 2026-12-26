@@ -497,7 +497,8 @@ class MooncakeBaseConnectorScheduler:
 
         SWA groups retain only their window suffix, including null slots and an
         unaligned boundary page. Circular groups keep their single state page.
-        Mamba groups only remove speculative tail blocks.
+        Checkpoint-enabled Mamba groups publish only the terminal state.
+        Other Mamba groups remove speculative tail blocks.
         """
         if not block_ids:
             return block_ids
@@ -515,7 +516,17 @@ class MooncakeBaseConnectorScheduler:
                 # RecoverSSM stores its whole verify window in one state page,
                 # so draft tokens do not imply extra checkpoint blocks.
                 num_speculative_blocks = params.num_speculative_blocks
-                transfer_block_ids.append(blocks[:-num_speculative_blocks] if num_speculative_blocks else blocks)
+                if (
+                    params.enable_prefix_caching
+                    and params.num_prefill_checkpoint_blocks > 0
+                ):
+                    # Keep only the terminal state page. Prefix hits can leave
+                    # earlier columns local or detached. The decoder consumes
+                    # the final published page for each Mamba state group.
+                    state_blocks = blocks[:-num_speculative_blocks] if num_speculative_blocks else blocks
+                    transfer_block_ids.append(state_blocks[-1:])
+                else:
+                    transfer_block_ids.append(blocks[:-num_speculative_blocks] if num_speculative_blocks else blocks)
             else:
                 # Indexer CP shards storage within a logical block. Only
                 # ordinary DCP multiplies the scheduler block's token span.

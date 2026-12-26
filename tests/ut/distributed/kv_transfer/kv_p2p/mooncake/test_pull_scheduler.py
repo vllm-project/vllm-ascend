@@ -843,18 +843,23 @@ def test_checkpoint_producer_uses_prompt_embed_length() -> None:
     assert params["remote_num_prompt_tokens"] == prompt_len
 
 
-@pytest.mark.parametrize("blocks", [[41, 0, 43], [41, 43]])
-def test_checkpoint_producer_rejects_missing_terminal_state(blocks):
+@pytest.mark.parametrize(
+    ("blocks", "speculative_blocks", "expected"),
+    [([0, 0, 41, 42, 99], 1, [42]), ([42], 0, [42])],
+)
+def test_checkpoint_producer_uses_terminal_state_page(blocks, speculative_blocks, expected):
     scheduler = make_checkpoint_producer()
     scheduler.group_unique_specs = [
         [
             replace(
-                make_mamba_spec(), mamba_cache_mode="align", num_prefill_checkpoint_blocks=1, num_speculative_blocks=1
+                make_mamba_spec(),
+                mamba_cache_mode="align",
+                num_prefill_checkpoint_blocks=1,
+                num_speculative_blocks=speculative_blocks,
             )
         ]
     ]
-    with pytest.raises(ValueError, match="Missing Mooncake prompt state"):
-        scheduler._get_transfer_block_ids((blocks,), prompt_len=32)
+    assert scheduler._get_transfer_block_ids((blocks,), prompt_len=32) == (expected,)
 
 
 def test_request_finished_delays_blocks_and_builds_remote_params() -> None:
