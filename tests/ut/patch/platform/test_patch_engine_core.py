@@ -24,16 +24,21 @@ re-wrapping ``run_engine_core`` in import order). What is guarded here
 """
 
 import inspect
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
 import vllm.v1.engine.core as _engine_core_mod
+from vllm.config.kv_transfer import KVTransferConfig
+from vllm.config.parallel import ParallelConfig
 from vllm.v1.engine.core import DPEngineCoreProc as _UpstreamDPEngineCoreProc
 from vllm.v1.engine.core import EngineCoreProc as _UpstreamEngineCoreProc
 
 import vllm_ascend.patch.platform.patch_engine_core as _engine_core_patch
 from vllm_ascend.patch.platform.patch_balance_schedule import BalanceDPEngineCoreProc
 from vllm_ascend.patch.platform.patch_dyntra_lb_core import DyntraLBDPEngineCoreProc
+from vllm_ascend.utils import check_kv_extra_config
 
 
 def _dyntra_config(enabled: bool, enable_diagnostics: bool = True):
@@ -151,3 +156,88 @@ def test_run_engine_core_patch_delegates_and_passes_rank_args(monkeypatch):
     ]
     init_ascend.assert_called_once_with(vllm_config)
     dp_proc_patch.assert_called_once_with(vllm_config, 1)
+
+
+@pytest.mark.parametrize("connector", ["MooncakeConnectorV1", "MooncakeConnectorV2", "MooncakeHybridConnector"])
+@pytest.mark.parametrize("role,side", [("kv_consumer", "decode"), ("kv_producer", "prefill")])
+@pytest.mark.parametrize("size,rank", [(2, 0), (2, 1), (4, 3)])
+def test_dense_dp_kv_revalidation(monkeypatch, connector, role, side, size, rank):
+    topology = {
+        "prefill": {"tp_size": 2, "dp_size": 1},
+        "decode": {"tp_size": 1, "dp_size": 1},
+    }
+    topology[side]["dp_size"] = size
+    tp_size = topology[side]["tp_size"]
+    kv = KVTransferConfig(
+        kv_connector=connector,
+        kv_role=role,
+        kv_buffer_device="cpu",
+        kv_connector_extra_config=deepcopy(topology),
+    )
+    # Exercise the real independent-rank transition without starting a distributed runtime.
+    parallel = object.__new__(ParallelConfig)
+    parallel.nnodes = 1
+    parallel.node_rank = 0
+    parallel.tensor_parallel_size = tp_size
+    parallel.data_parallel_size = size
+    parallel.data_parallel_size_local = size
+    config = SimpleNamespace(
+        kv_transfer_config=kv, parallel_config=parallel, model_config=SimpleNamespace(is_moe=False)
+    )
+    check_kv_extra_config(config)
+
+    def run_replica(*, vllm_config, dp_rank, local_dp_rank):
+        parallel.data_parallel_index = dp_rank
+        parallel.data_parallel_rank_local = local_dp_rank
+        parallel.reconfigure_for_independent_dp_rank()
+        check_kv_extra_config(deepcopy(vllm_config))
+        check_kv_extra_config(vllm_config)
+
+    monkeypatch.setattr(_engine_core_patch, "init_ascend_config", MagicMock())
+    monkeypatch.setattr(_engine_core_patch, "_patch_dp_engine_core_proc", MagicMock())
+    monkeypatch.setattr(_engine_core_patch, "_OriginalRunEngineCore", run_replica)
+    _engine_core_patch._run_engine_core_patch_func(vllm_config=config, dp_rank=rank, local_dp_rank=rank)
+    assert parallel.data_parallel_size == 1
+    assert config.kv_transfer_config.kv_connector_extra_config == topology
+    assert kv.kv_connector_extra_config == topology
+
+    # A separate DP=1 instance reusing the input must reject the larger topology.
+    single = SimpleNamespace(
+        parallel_config=SimpleNamespace(data_parallel_size=1, tensor_parallel_size=tp_size), kv_transfer_config=kv
+    )
+    with pytest.raises(ValueError, match=f"Expected 1, but got {size}"):
+        check_kv_extra_config(single)
+
+    invalid_dp = deepcopy(config)
+    invalid_dp.kv_transfer_config.kv_connector_extra_config[side]["dp_size"] = 1
+    with pytest.raises(ValueError, match=f"Expected {size}, but got 1"):
+        check_kv_extra_config(invalid_dp)
+
+    invalid_tp = deepcopy(config)
+    invalid_tp.kv_transfer_config.kv_connector_extra_config[side]["tp_size"] = 1 if tp_size == 2 else 2
+    with pytest.raises(ValueError, match="conflicting tensor parallel size"):
+        check_kv_extra_config(invalid_tp)
+
+
+@pytest.mark.parametrize(
+    "size,is_moe,extra",
+    [
+        (1, False, {"decode": {"dp_size": 1}}),
+        (2, True, {"decode": {"dp_size": 2}}),
+        (2, False, {"decode": {"tp_size": 1}}),
+        (2, False, {"prefill": {"dp_size": 4}}),
+    ],
+)
+def test_skip_replica_kv_copy_when_not_needed(monkeypatch, size, is_moe, extra):
+    kv = KVTransferConfig(kv_connector="ExampleConnector", kv_role="kv_consumer", kv_connector_extra_config=extra)
+    config = SimpleNamespace(
+        kv_transfer_config=kv,
+        parallel_config=SimpleNamespace(data_parallel_size=size, tensor_parallel_size=1),
+        model_config=SimpleNamespace(is_moe=is_moe),
+    )
+    monkeypatch.setattr(_engine_core_patch, "init_ascend_config", MagicMock())
+    monkeypatch.setattr(_engine_core_patch, "_patch_dp_engine_core_proc", MagicMock())
+    monkeypatch.setattr(_engine_core_patch, "_OriginalRunEngineCore", MagicMock())
+    _engine_core_patch._run_engine_core_patch_func(vllm_config=config)
+    assert config.kv_transfer_config is kv
+    check_kv_extra_config(config)

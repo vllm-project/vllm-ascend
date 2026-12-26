@@ -23,6 +23,7 @@ import functools
 import json
 import math
 import os
+from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import lru_cache
@@ -51,7 +52,7 @@ from vllm_ascend.device.device_config import (  # noqa: F401
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightLayoutPolicy, get_current_hardware_profile
 
 if TYPE_CHECKING:
-    from vllm.config import CacheConfig, SpeculativeConfig, VllmConfig
+    from vllm.config import CacheConfig, KVTransferConfig, SpeculativeConfig, VllmConfig
 else:
     VllmConfig = None
 
@@ -1959,6 +1960,14 @@ def is_rl_weight_update_enabled(vllm_config: VllmConfig) -> bool:
     return get_ascend_config().rl_config.enabled or vllm_config.weight_transfer_config is not None
 
 
+def iter_kv_transfer_topologies(kv: KVTransferConfig) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Yield the top-level KV topology entries validated for this rank's roles."""
+    if kv.is_kv_producer:
+        yield "prefill", kv.get_from_extra_config("prefill", {})
+    if kv.is_kv_consumer:
+        yield "decode", kv.get_from_extra_config("decode", {})
+
+
 def check_kv_extra_config(vllm_config):
     def _check(name: str, config: dict):
         tp_key = "tp_size"
@@ -1973,17 +1982,19 @@ def check_kv_extra_config(vllm_config):
                 )
         if dp_key in config:
             config_dp = config[dp_key]
-            vllm_dp = vllm_config.parallel_config.data_parallel_size
-            if config_dp != vllm_dp:
+            local_dp = vllm_config.parallel_config.data_parallel_size
+            kv = vllm_config.kv_transfer_config
+            expected_dp = local_dp
+            if local_dp == 1:
+                expected_dp = getattr(kv, "_ascend_independent_serving_dp", local_dp)
+            if config_dp != expected_dp:
                 raise ValueError(
                     f"KV transfer '{name}' config has a conflicting data parallel size. "
-                    f"Expected {vllm_dp}, but got {config_dp}."
+                    f"Expected {expected_dp}, but got {config_dp}."
                 )
 
-    if vllm_config.kv_transfer_config.is_kv_producer:
-        _check("prefill", vllm_config.kv_transfer_config.get_from_extra_config("prefill", {}))
-    if vllm_config.kv_transfer_config.is_kv_consumer:
-        _check("decode", vllm_config.kv_transfer_config.get_from_extra_config("decode", {}))
+    for name, topology in iter_kv_transfer_topologies(vllm_config.kv_transfer_config):
+        _check(name, topology)
 
 
 def is_gqa_backend(vllm_config: VllmConfig) -> bool:
