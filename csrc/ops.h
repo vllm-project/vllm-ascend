@@ -31,11 +31,13 @@ namespace vllm_ascend {
         void *weight,
         void *indices,
         uint32_t indicesSize,
-        void *y, 
+        void *y,
         uint32_t batch_size,
-        uint32_t num_tokens_per_core,
+        uint32_t aiv_num,
+        uint32_t aic_num,
         uint32_t input_hidden_dim,
         uint32_t lora_rank,
+        int64_t num_adapters,
         float scale);
 
     extern void bgmv_expand_impl(
@@ -65,9 +67,11 @@ namespace vllm_ascend {
         uint32_t seqLenSize,
         void *y,
         uint32_t batch_size,
-        uint32_t num_tokens_per_core,
+        uint32_t aiv_num,
+        uint32_t aic_num,
         uint32_t input_hidden_dim,
         uint32_t lora_rank,
+        int64_t num_adapters,
         float scale);
 
     extern void sgmv_expand_impl(
