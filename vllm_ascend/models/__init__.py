@@ -45,6 +45,7 @@ def register_model():
         "HYV4FlashVLForConditionalGeneration",
         "vllm_ascend.models.hy_v4_flash.model:AscendHYV4FlashVLForConditionalGeneration",
     )
+    ModelRegistry.register_model("ErgoForCausalLM", "vllm_ascend.models.ergo:AscendErgoForCausalLM")
     ModelRegistry.register_model(
         "Inkling2LoopForConditionalGeneration",
         "vllm_ascend.models.inkling2.loop:AscendInkling2LoopForConditionalGeneration",

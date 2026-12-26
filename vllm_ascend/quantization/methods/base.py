@@ -287,6 +287,7 @@ class AscendMoEScheme(ABC):
     # Activations that this method implements through a fused gmm1+act+quant
     # path (``apply_gmm1_act_quant``). Stored as activation string values.
     fused_activations: frozenset[str] = frozenset()
+    supported_non_gated_activations: frozenset[str] = frozenset()
 
     def validate_weight_shapes(self, layer: torch.nn.Module, intermediate_size_per_partition: int) -> None:
         """Validate the partition shapes before allocating expert weights."""

@@ -249,7 +249,7 @@ def quant_methods(monkeypatch, request):
         process_weights_after_loading=Mock(),
         validate_weight_shapes=Mock(),
     )
-    moe_config = SimpleNamespace()
+    moe_config = SimpleNamespace(is_act_and_mul=True)
     weight_loader = object()
     native = AscendFusedMoEMethod(scheme, moe_config)  # type: ignore[arg-type]
     quant_config = SimpleNamespace(online_quantization_config=None, get_quant_method=Mock(return_value=native))

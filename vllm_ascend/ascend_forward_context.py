@@ -23,6 +23,7 @@ from vllm_ascend.utils import (
     has_layer_idx,
     is_drafter_moe_model,
     is_moe_model,
+    requires_per_route_post_gemm2,
 )
 
 
@@ -108,7 +109,7 @@ def draft_megamoe_requires_mxfp() -> bool:
     )
 
 
-def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
+def use_cann_megamoe(vllm_config: VllmConfig, *, is_draft_model: bool = False) -> bool:
     if not is_mega_moe_supported():
         return False
     profile = get_current_hardware_profile()
@@ -118,6 +119,7 @@ def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
         # Loaders can pass the target config while loading draft experts.
         # Use the draft predicate as the target predicate caches its answer.
         vllm_config = draft_config
+        is_draft_model = False
         model_is_moe = is_drafter_moe_model
     # TODO: drop the EP-size guard when MegaMoe supports larger EP sizes.
     return (
@@ -127,12 +129,15 @@ def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
         and vllm_config.parallel_config.enable_expert_parallel
         and 1 < get_ep_group().world_size <= 64
         and getattr(vllm_config, "lora_config", None) is None
+        and not requires_per_route_post_gemm2(vllm_config, is_draft_model)
     )
 
 
-def should_run_megamoe_for_batch(num_tokens: int | None, vllm_config: VllmConfig) -> bool:
+def should_run_megamoe_for_batch(
+    num_tokens: int | None, vllm_config: VllmConfig, *, is_draft_model: bool = False
+) -> bool:
     """Determine whether the current batch should use CANN MegaMoE."""
-    if not use_cann_megamoe(vllm_config):
+    if not use_cann_megamoe(vllm_config, is_draft_model=is_draft_model):
         return False
     # Keep shared-expert fusion consistent across compiled batches.
     if (
@@ -214,7 +219,9 @@ def set_ascend_forward_context(
             model_comm_methods[moe_comm_type] if model_comm_methods is not None else get_moe_comm_method(moe_comm_type)
         )
         forward_context.is_decode_only_node = _is_decode_only_node(vllm_config)
-        forward_context.use_mega_moe = should_run_megamoe_for_batch(max_num_tokens, vllm_config)
+        forward_context.use_mega_moe = should_run_megamoe_for_batch(
+            max_num_tokens, vllm_config, is_draft_model=is_draft_model
+        )
         forward_context.draft_moe_quant_type = draft_moe_quant_type
 
         tp_world_size = get_tensor_model_parallel_world_size()
@@ -387,8 +394,8 @@ def _select_capacity_and_expert_density_moe_comm_method(
 ) -> MoECommType:
     # Large batches bypass both MegaMoE and dispatch_ffn_combine
     # and fall back to the standard MC2/ALLGATHER policy.
-    if use_cann_megamoe(vllm_config):
-        if should_run_megamoe_for_batch(num_tokens, vllm_config):
+    if use_cann_megamoe(vllm_config, is_draft_model=is_draft_model):
+        if should_run_megamoe_for_batch(num_tokens, vllm_config, is_draft_model=is_draft_model):
             return MoECommType.FUSED_MC2
     elif get_ascend_config().enable_fused_mc2 == 1 and get_ep_group().world_size <= 32:
         return MoECommType.FUSED_MC2
@@ -413,7 +420,7 @@ def _select_fused_or_capacity_moe_comm_method(
     is_draft_model: bool = False,
     draft_moe_quant_type: QuantType = QuantType.NONE,
 ) -> MoECommType:
-    if use_cann_megamoe(vllm_config):
+    if use_cann_megamoe(vllm_config, is_draft_model=is_draft_model):
         return MoECommType.FUSED_MC2
     if get_ascend_config().enable_fused_mc2 == 1 and get_ep_group().world_size <= 32:
         return MoECommType.FUSED_MC2
@@ -508,6 +515,10 @@ def select_moe_comm_method(
     if not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size == 1:
         moe_comm_type = MoECommType.ALLGATHER
     elif lora_config is not None:
+        if requires_per_route_post_gemm2(vllm_config, is_draft_model):
+            raise NotImplementedError(
+                "LoRA with expert parallelism is unsupported for per-route post-GEMM2 normalization."
+            )
         # vLLM 0.34 and draft multi-step decode pass NONE while recording
         # FULL graphs. Only the recording stream captures AlltoAllV's host wait.
         full_graph = cudagraph_runtime_mode == CUDAGraphMode.FULL or (
@@ -515,7 +526,8 @@ def select_moe_comm_method(
         )
         # MC2 and FusedMC2 lack the routed expert LoRA hooks.
         moe_comm_type = MoECommType.ALLGATHER if full_graph else MoECommType.ALLTOALL
-    elif moe_comm_policy is MoECommPolicy.ALLGATHER:
+    elif moe_comm_policy is MoECommPolicy.ALLGATHER or requires_per_route_post_gemm2(vllm_config, is_draft_model):
+        # Per-route finalization uses the all-gather routing metadata.
         moe_comm_type = MoECommType.ALLGATHER
     else:
         moe_comm_type = _MOE_COMM_SELECTORS[moe_comm_policy](

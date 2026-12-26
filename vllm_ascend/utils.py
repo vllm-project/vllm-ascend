@@ -1406,6 +1406,25 @@ def is_score_encoder_cache_manager(vllm_config: VllmConfig) -> bool:
     return vllm_config.ec_manager_config.get_encoder_cache_manager_obj() is ScoreEncoderCacheManager
 
 
+def requires_per_route_post_gemm2(vllm_config: VllmConfig, is_draft_model: bool) -> bool:
+    model_config = getattr(vllm_config, "model_config", None)
+    if is_draft_model:
+        speculative_config = getattr(vllm_config, "speculative_config", None)
+        model_config = getattr(speculative_config, "draft_model_config", None) or model_config
+    if model_config is None or getattr(model_config, "hf_config", None) is None:
+        return False
+
+    required = getattr(model_config, "_ascend_requires_per_route_post_gemm2", None)
+    if required is None:
+        from vllm.model_executor.model_loader.utils import get_model_cls
+
+        # Resolve the declaration for each model once, including when weight
+        # preparation needs it before the first forward.
+        required = getattr(get_model_cls(model_config), "requires_per_route_post_gemm2", False)
+        model_config._ascend_requires_per_route_post_gemm2 = required
+    return required
+
+
 def is_moe_model(vllm_config: VllmConfig):
     """Checks if the model is a MoE model by config"""
     global _IS_MOE_MODEL
