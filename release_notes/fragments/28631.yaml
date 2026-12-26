@@ -1,0 +1,7 @@
+pr: 28631
+entries:
+  - category: bugfix
+    text: >-
+      With lazy MemCache initialization over `device_sdma`, subsequent KV pool
+      writes now report a buffer registration failure instead of proceeding
+      with unregistered buffers.
