@@ -612,6 +612,7 @@ class TestMooncakeBackendSetup(unittest.TestCase):
         backend.local_seg = None
         backend._use_fabric_mem = use_fabric_mem
         backend._use_store_independent_te = False
+        backend._native_stream_wait = False
         backend._contribute_memory = contribute_memory
         return backend
 
@@ -760,6 +761,31 @@ class TestMooncakeBackendSetup(unittest.TestCase):
                 self.assertEqual(backend._use_store_independent_te, expected_independent)
                 self.assertEqual(os.environ["ASCEND_ENABLE_USE_FABRIC_MEM"], fabric_mem)
                 self.assertEqual(os.environ["ASCEND_GLOBAL_RESOURCE_CONFIG"], resource_config)
+
+    def test_native_stream_wait_for_layerwise_gets(self):
+        backend = self._make_backend(config=_make_mooncake_store_config(), use_fabric_mem=False)
+        backend._prefetch_conf = SsdPrefetchConf.disabled()
+        for options, stream_api, expected in (
+            (None, True, False),
+            ({"use_layerwise": False, "mooncake_load_stream": True}, True, False),
+            ({"use_layerwise": True}, True, True),
+            ({"use_layerwise": True, "mooncake_load_stream": True}, True, True),
+            ({"use_layerwise": True, "mooncake_load_stream": False}, True, False),
+            ({"use_layerwise": True}, False, False),
+        ):
+            with (
+                self.subTest(options=options, stream_api=stream_api),
+                patch.dict(os.environ, {"ASCEND_ENABLE_USE_FABRIC_MEM": "0", "ASCEND_GLOBAL_RESOURCE_CONFIG": ""}),
+                patch.object(mooncake_module, "global_te") as global_engine,
+            ):
+                backend._configure_transfer_engine(options)
+                store = MagicMock()
+                if not stream_api:
+                    store.submit_batch_get_into_multi_buffer_ranges = None
+                backend._setup_store_kwargs(store, "host", {})
+                global_engine.get_transfer_engine.assert_called_once_with(
+                    "host", device_name=None, native_stream_wait=expected
+                )
 
     def test_shared_engine_preserves_configured_pool_and_local_buffer(self):
         config = _make_mooncake_store_config()

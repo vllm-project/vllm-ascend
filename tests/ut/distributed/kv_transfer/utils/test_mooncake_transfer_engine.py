@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vllm-ascend project
 import importlib.util
+import json
+import os
+import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -33,6 +36,36 @@ class TestGlobalTE(unittest.TestCase):
         spec.loader.exec_module(module)
         self.mte = module
         self.global_te_cls = module.GlobalTE
+
+    def test_native_stream_wait_is_scoped_to_shared_engine_init(self):
+        def initialize(*args):
+            conf = json.loads(os.environ["MC_TENT_CONF"])
+            self.assertEqual(conf["transports"]["ascend_direct"], {"base_port": 1234, "native_stream_wait": True})
+            self.assertEqual(conf["rpc_server_threads"], 3)
+            return 0
+
+        raw = '{"transports":{"ascend_direct":{"base_port":1234}},"rpc_server_threads":3}'
+        with tempfile.TemporaryDirectory() as directory, patch("mooncake.engine.TransferEngine") as factory:
+            path = Path(directory) / "tent.json"
+            path.write_text(raw)
+            factory.return_value.initialize.side_effect = initialize
+            for source in (raw, str(path)):
+                with self.subTest(source=source), patch.dict(os.environ, {"MC_TENT_CONF": source}):
+                    self.global_te_cls().get_transfer_engine("localhost", None, native_stream_wait=True)
+                    self.assertEqual(os.environ["MC_TENT_CONF"], source)
+            self.assertEqual(path.read_text(), raw)
+
+    def test_native_stream_wait_restores_environment_after_failure(self):
+        def fail(*args):
+            self.assertTrue(json.loads(os.environ["MC_TENT_CONF"])["transports"]["ascend_direct"]["native_stream_wait"])
+            return -1
+
+        with patch.dict(os.environ), patch("mooncake.engine.TransferEngine") as factory:
+            os.environ.pop("MC_TENT_CONF", None)
+            factory.return_value.initialize.side_effect = fail
+            with self.assertRaisesRegex(RuntimeError, "initialization failed"):
+                self.global_te_cls().get_transfer_engine("localhost", None, native_stream_wait=True)
+            self.assertNotIn("MC_TENT_CONF", os.environ)
 
     def test_concurrent_getters_only_receive_initialized_engine(self):
         started = threading.Event()

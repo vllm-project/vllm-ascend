@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import inspect
+import json
+import os
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -70,11 +74,39 @@ def batch_transfer_sync_read(
     return _batch_transfer_sync(engine, session_id, src_addrs, dst_addrs, lengths, "batch_transfer_sync_read")
 
 
+@contextmanager
+def _native_stream_wait_config() -> Iterator[None]:
+    # TENT reads MC_TENT_CONF during initialize(). Never edit a user-supplied file.
+    original = os.environ.get("MC_TENT_CONF")
+    raw = original or "{}"
+    if os.path.isfile(raw):
+        raw = Path(raw).read_text(encoding="utf-8")
+    root = json.loads(raw)
+    config = root
+    for key in ("transports", "ascend_direct"):
+        if not isinstance(config, dict):
+            raise ValueError("MC_TENT_CONF and its transports section must be JSON objects")
+        config = config.setdefault(key, {})
+    if not isinstance(config, dict):
+        raise ValueError("MC_TENT_CONF transports.ascend_direct must be a JSON object")
+    config["native_stream_wait"] = True
+    root.pop("transports/ascend_direct/native_stream_wait", None)
+    os.environ["MC_TENT_CONF"] = json.dumps(root, separators=(",", ":"))
+    try:
+        yield
+    finally:
+        if original is None:
+            os.environ.pop("MC_TENT_CONF", None)
+        else:
+            os.environ["MC_TENT_CONF"] = original
+
+
 class GlobalTE:
     def __init__(self):
         self.transfer_engine = None
         self.initialization_args: tuple[str, str | None] | None = None
         self._initialization_attempted = False
+        self._native_stream_wait = False
         self.supports_write_arrays: bool = False
         self.supports_read_arrays: bool = False
         self.registered_buffers: list[tuple[int, int]] = []
@@ -84,7 +116,7 @@ class GlobalTE:
         self.transfer_engine_lock = threading.Lock()
         self.register_buffer_lock = threading.Lock()
 
-    def get_transfer_engine(self, hostname: str, device_name: str | None):
+    def get_transfer_engine(self, hostname: str, device_name: str | None, *, native_stream_wait: bool = False):
         if self.transfer_engine is None:
             with self.transfer_engine_lock:
                 # Double-Checked Locking
@@ -111,7 +143,12 @@ class GlobalTE:
                     engine = TransferEngine()
                     initialization_args = (hostname, device_name)
                     device_name = device_name if device_name is not None else ""
-                    ret_value = engine.initialize(hostname, "P2PHANDSHAKE", "ascend", device_name)
+                    # Preserve the original request when recovery rebuilds this shared engine.
+                    self._native_stream_wait = self._native_stream_wait or (
+                        native_stream_wait and callable(getattr(engine, "wait_batch_on_stream", None))
+                    )
+                    with _native_stream_wait_config() if self._native_stream_wait else nullcontext():
+                        ret_value = engine.initialize(hostname, "P2PHANDSHAKE", "ascend", device_name)
                     if ret_value != 0:
                         raise RuntimeError(
                             f"TransferEngine initialization failed with ret_value: {ret_value}. "
@@ -140,6 +177,8 @@ class GlobalTE:
                         )
                     self.initialization_args = initialization_args
                     self.transfer_engine = engine
+        if native_stream_wait and not self._native_stream_wait:
+            logger.warning_once("Cannot request native_stream_wait on an existing or legacy Mooncake engine.")
         return self.transfer_engine
 
     def release_engine_and_registrations(self) -> list[tuple[int, int]]:

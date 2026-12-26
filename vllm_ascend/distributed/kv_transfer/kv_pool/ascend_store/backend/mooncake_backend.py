@@ -472,6 +472,9 @@ class MooncakeBackend(Backend):
     def _configure_transfer_engine(self, extra_config: dict[str, Any] | None) -> None:
         _inject_store_qos(extra_config)
         _validate_store_qos()
+        # TENT selects the copy path before the worker can enqueue its first stream wait.
+        config = extra_config or {}
+        self._native_stream_wait = config.get("use_layerwise", False) and config.get("mooncake_load_stream", True)
         self._use_fabric_mem = os.getenv("ASCEND_ENABLE_USE_FABRIC_MEM", "0") == "1"
         self._use_store_independent_te = bool(os.getenv("ASCEND_GLOBAL_RESOURCE_CONFIG")) and not self._use_fabric_mem
 
@@ -616,7 +619,10 @@ class MooncakeBackend(Backend):
         # Required supporting hardware versions are as follows:
         # ASCEND_GLOBAL_RESOURCE_CONFIG takes the same store-independent-TE setup path as fabric-mem.
         if not self._use_fabric_mem and not self._use_store_independent_te:
-            transfer_engine = global_te.get_transfer_engine(local_hostname, device_name=None)
+            stream_get = callable(getattr(store, "submit_batch_get_into_multi_buffer_ranges", None))
+            transfer_engine = global_te.get_transfer_engine(
+                local_hostname, device_name=None, native_stream_wait=self._native_stream_wait and stream_get
+            )
             # Batch IDs belong to the exact engine passed to Store.setup().
             self._shared_engine = transfer_engine
             self.local_seg = local_hostname + ":" + str(transfer_engine.get_rpc_port())

@@ -657,6 +657,16 @@ in `kv_connector_extra_config` to opt out, or set it to `true` to require the
 stream API and fail startup on incompatible configurations. Individual
 transfers may still complete synchronously depending on the transport.
 
+With TENT enabled (`MC_USE_TENT=1`) and stream-aware bindings, Mooncake requests
+`transports/ascend_direct/native_stream_wait=true` at shared engine initialization
+when `use_layerwise=true` unless `mooncake_load_stream=false`. This also affects
+copy selection in graph and buffer reuse modes, where GETs remain synchronous.
+AscendStore merges the setting into `MC_TENT_CONF`
+for initialization only, preserving other settings and leaving the source
+file unchanged. This selects ACL copies on A5 and requests HIXL completion
+events when supported. If another connector initializes the shared engine
+first, set the option in its TENT configuration before startup.
+
 #### Mooncake Host Segment Registration with Huge Pages (MC_STORE_USE_HUGEPAGE)
 
 > The cleanup guidance above targets residual-page performance issues on 950PR&950DT. On A2 (910B), and on A3 over RoCE links — the same series/link combinations where the example launch scripts reserve huge pages (`if [ "$HARDWARE_SERIES" == "A2" ] || { [ "$HARDWARE_SERIES" == "A3" ] && [ "$LINK_TYPE" == "ROCE" ]; }`) — the requirement is the opposite of cleanup: you must **reserve** 2MB huge pages **and** let Mooncake actually use them via `MC_STORE_USE_HUGEPAGE=1`, otherwise large host segments may fail RDMA registration intermittently. A3 over HCCS takes the FabricMem path (`ASCEND_ENABLE_USE_FABRIC_MEM=1`) and does not use this mechanism. A5 (950PR&950DT) does not need it — A5 host segments already take an mmap/THP allocation path, and residual huge pages hurt A5 performance (see the cleanup guidance above) — so it is not recommended on A5.
