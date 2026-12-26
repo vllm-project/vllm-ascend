@@ -18,24 +18,21 @@ import zmq
 from vllm.config import KVTransferConfig
 from vllm.utils.network_utils import make_zmq_path
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MambaSpec, MLAAttentionSpec
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, MambaSpec, MLAAttentionSpec
 from vllm.v1.request import RequestStatus
 from zmq.constants import ROUTER
 from zmq.sugar.socket import Socket
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
-from vllm_ascend.core.kv_cache_compat import (
-    CircularBufferSpec,
-    FullAttentionSpec,
-    KVCacheGroupSpec,
-    UniformTypeKVCacheSpecs,
-    is_kv_cache_spec_uniform,
-)
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
-    AscendSlidingWindowMLASpec,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import (
     MAX_REQUESTS_PER_PEER_HANDLER,
@@ -60,7 +57,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import (
     transfer_groups_need_independent_block_ids,
     zmq_ctx,
 )
-from vllm_ascend.utils import get_kv_cache_tensor_layers
+from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
 
 GET_META_MSG = b"get_meta_msg"
 DONE_RECVING_MSG = b"done_recving_msg"
@@ -102,7 +99,7 @@ def make_agent_metadata(**overrides: Any) -> MooncakeAgentMetadata:
     metadata: dict[str, Any] = {
         "engine_id": "engine1",
         "te_rpc_port": 9090,
-        "kv_group2layeridx": {0: ({"kv_cache_spec_type": "FullAttentionSpec"}, [0])},
+        "kv_group2layeridx": {0: ({"kv_cache_spec_type": "AttentionSpec"}, [0])},
         "block_size": 16,
         "kv_caches_base_addr": [[12345678]],
         "block_size_scale": [[1]],
@@ -293,20 +290,11 @@ class TestMooncakeTransferGroups(unittest.TestCase):
             mla_layer: mla_spec,
             mtp_layer: mla_spec,
         }
-        uniform_spec = UniformTypeKVCacheSpecs(
-            block_size=128,
-            kv_cache_specs=layer_specs,
-        )
         worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
         worker.vllm_config = MockVllmConfig()
         worker.total_layers = 60
         worker.kv_cache_config = MockKVCacheConfig(
-            kv_cache_groups=[
-                MockKVCacheGroup(
-                    layer_names=list(layer_specs),
-                    kv_cache_spec=uniform_spec,
-                )
-            ]
+            kv_cache_groups=[make_mock_kv_cache_group(kv_cache_specs=layer_specs)]
         )
         worker._layer_specs = dict(layer_specs)
 
@@ -321,7 +309,7 @@ class TestMooncakeTransferGroups(unittest.TestCase):
     def test_m3_index_spec_is_preserved_and_splits_transfer_group(self):
         main_layer = "model.layers.3.attn"
         index_layer = f"{main_layer}.index_cache"
-        main_spec = FullAttentionSpec(
+        main_spec = AttentionSpec(
             block_size=128,
             num_kv_heads=1,
             head_size=128,
@@ -338,10 +326,6 @@ class TestMooncakeTransferGroups(unittest.TestCase):
             main_layer: main_spec,
             index_layer: index_spec,
         }
-        self.assertFalse(is_kv_cache_spec_uniform(layer_specs))
-        uniform_spec = UniformTypeKVCacheSpecs(block_size=128, kv_cache_specs=layer_specs)
-        from vllm.v1.kv_cache_interface import KVCacheGroup
-
         groups = [KVCacheGroup.from_layers(make_layer_cache_configs(layer_specs))]
         vllm_config = MockVllmConfig()
         vllm_config.cache_config.num_gpu_blocks_override = None
@@ -359,21 +343,14 @@ class TestMooncakeTransferGroups(unittest.TestCase):
         self.assertEqual(allocated_config.num_blocks, num_blocks)
         # vLLM #51718: on main every layer tensor in a KV cache group shares
         # one allocation sized by the group's total bytes-per-block
-        # (UniformTypeKVCacheSpecs sums the per-layer page sizes), so each
+        # (KVCacheGroup.page_size_bytes sums the per-layer page sizes), so each
         # tensor.size is the sum of the two page sizes times num_blocks.
         group_bytes_per_block = main_spec.page_size_bytes + index_spec.page_size_bytes
         self.assertEqual(set(placements), {main_layer, index_layer})
         self.assertEqual(placements[main_layer].size, group_bytes_per_block * num_blocks)
         self.assertEqual(placements[index_layer].size, group_bytes_per_block * num_blocks)
 
-        kv_cache_config = MockKVCacheConfig(
-            kv_cache_groups=[
-                MockKVCacheGroup(
-                    layer_names=list(layer_specs),
-                    kv_cache_spec=uniform_spec,
-                )
-            ]
-        )
+        kv_cache_config = MockKVCacheConfig(kv_cache_groups=groups)
 
         worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
         worker.vllm_config = MockVllmConfig()
@@ -392,7 +369,7 @@ class TestMooncakeTransferGroups(unittest.TestCase):
         self.assertEqual(len(kv_group2layeridx), 2)
         self.assertEqual(kv_group2layeridx[0][0]["kv_cache_group_id"], 0)
         self.assertEqual(kv_group2layeridx[1][0]["kv_cache_group_id"], 0)
-        self.assertEqual(kv_group2layeridx[0][0]["kv_cache_spec_type"], "FullAttentionSpec")
+        self.assertEqual(kv_group2layeridx[0][0]["kv_cache_spec_type"], "AttentionSpec")
         self.assertEqual(kv_group2layeridx[0][1], [3])
         self.assertEqual(kv_group2layeridx[1][0]["kv_cache_spec_type"], "AscendSFAIndexerCacheSpec")
         self.assertEqual(kv_group2layeridx[1][1], [123])
@@ -412,7 +389,7 @@ class TestMooncakeTransferGroups(unittest.TestCase):
             "layer_names": ["model.layers.3.attn.index_cache"],
         }
         main_group = {
-            "kv_cache_spec_type": "FullAttentionSpec",
+            "kv_cache_spec_type": "AttentionSpec",
             "kv_cache_group_id": 0,
             "kv_cache_spec": {"num_kv_heads": 1, "total_num_kv_heads": 4},
             "layer_names": ["model.layers.3.attn"],
@@ -437,11 +414,11 @@ class TestMooncakeTransferGroups(unittest.TestCase):
             "kv_cache_spec": {"num_kv_heads": 1, "total_num_kv_heads": 1},
         }
         full_attention_decode_group = {
-            "kv_cache_spec_type": "FullAttentionSpec",
+            "kv_cache_spec_type": "AttentionSpec",
             "kv_cache_spec": {"num_kv_heads": 4, "total_num_kv_heads": 8},
         }
         replicated_prefill_group = {
-            "kv_cache_spec_type": "FullAttentionSpec",
+            "kv_cache_spec_type": "AttentionSpec",
             "kv_cache_spec": {"num_kv_heads": 1, "total_num_kv_heads": 8},
         }
 
@@ -466,7 +443,7 @@ class TestMooncakeTransferGroups(unittest.TestCase):
             head_size=64,
             dtype=torch.float16,
         )
-        qga_spec = FullAttentionSpec(
+        qga_spec = AttentionSpec(
             block_size=16,
             num_kv_heads=1,
             head_size=64,
@@ -477,7 +454,6 @@ class TestMooncakeTransferGroups(unittest.TestCase):
             "language_model.model.layers.0.self_attn": mla_spec,
             "model.layers.32.self_attn": qga_spec,
         }
-        uniform_spec = UniformTypeKVCacheSpecs(block_size=16, kv_cache_specs=layer_specs)
 
         worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
         worker.vllm_config = MockVllmConfig()
@@ -491,12 +467,7 @@ class TestMooncakeTransferGroups(unittest.TestCase):
         )
         worker.total_layers = 32
         worker.kv_cache_config = MockKVCacheConfig(
-            kv_cache_groups=[
-                MockKVCacheGroup(
-                    layer_names=list(layer_specs),
-                    kv_cache_spec=uniform_spec,
-                )
-            ]
+            kv_cache_groups=[make_mock_kv_cache_group(kv_cache_specs=layer_specs)]
         )
         worker._layer_specs = dict(layer_specs)
 
@@ -511,7 +482,7 @@ class TestMooncakeTransferGroups(unittest.TestCase):
         self.assertEqual(kv_group2layeridx[1][0]["kv_cache_spec"]["num_kv_heads"], 1)
 
     def test_build_kv_group2layeridx_splits_equal_local_heads_by_total_heads(self):
-        shared_local_spec = FullAttentionSpec(
+        shared_local_spec = AttentionSpec(
             block_size=16,
             num_kv_heads=1,
             head_size=64,
@@ -534,12 +505,7 @@ class TestMooncakeTransferGroups(unittest.TestCase):
         )
         worker.total_layers = 32
         worker.kv_cache_config = MockKVCacheConfig(
-            kv_cache_groups=[
-                MockKVCacheGroup(
-                    layer_names=layer_names,
-                    kv_cache_spec=shared_local_spec,
-                )
-            ]
+            kv_cache_groups=[make_mock_kv_cache_group(kv_cache_specs=dict.fromkeys(layer_names, shared_local_spec))]
         )
         worker._layer_specs = {layer_name: shared_local_spec for layer_name in layer_names}
 
@@ -598,7 +564,7 @@ class TestMooncakeTransferGroups(unittest.TestCase):
         worker.kv_group2layeridx = {
             0: (
                 {
-                    "kv_cache_spec_type": "UniformTypeKVCacheSpecs",
+                    "kv_cache_spec_type": "MLAAttentionSpec",
                     "kv_cache_group_id": 0,
                     "kv_cache_spec": {
                         "total_num_kv_heads": 1,
@@ -609,7 +575,7 @@ class TestMooncakeTransferGroups(unittest.TestCase):
             ),
             1: (
                 {
-                    "kv_cache_spec_type": "UniformTypeKVCacheSpecs",
+                    "kv_cache_spec_type": "AttentionSpec",
                     "kv_cache_group_id": 0,
                     "kv_cache_spec": {
                         "total_num_kv_heads": 8,
@@ -697,7 +663,7 @@ class TestMooncakeTransferGroups(unittest.TestCase):
         worker.kv_group2layeridx = {
             0: (
                 {
-                    "kv_cache_spec_type": "FullAttentionSpec",
+                    "kv_cache_spec_type": "AttentionSpec",
                     "kv_cache_group_id": 0,
                     "kv_cache_spec": {"num_kv_heads": 1},
                 },
@@ -705,7 +671,7 @@ class TestMooncakeTransferGroups(unittest.TestCase):
             ),
             1: (
                 {
-                    "kv_cache_spec_type": "FullAttentionSpec",
+                    "kv_cache_spec_type": "AttentionSpec",
                     "kv_cache_group_id": 0,
                     "kv_cache_spec": {"num_kv_heads": 8},
                 },
@@ -1073,7 +1039,7 @@ class TestCoreFunctionality(unittest.TestCase):
             "all_task_done": True,
             "remote_block_size": 16,
         }
-        self.thread.kv_group2layeridx = {0: ({"kv_cache_spec_type": "FullAttentionSpec"}, [0])}
+        self.thread.kv_group2layeridx = {0: ({"kv_cache_spec_type": "AttentionSpec"}, [0])}
         self.thread.group_compress_ratios = {0: 1}
         self.thread.block_size_scale = [[1]]
         self.thread.task_tracker = MagicMock()
@@ -1281,7 +1247,7 @@ class TestCoreFunctionality(unittest.TestCase):
         self.thread.kv_group2layeridx = {
             0: (
                 {
-                    "kv_cache_spec_type": "UniformTypeKVCacheSpecs",
+                    "kv_cache_spec_type": "AttentionSpec",
                     "kv_cache_spec": {"layer_0": {"compress_ratio": "4"}},
                 },
                 [0],
@@ -1796,18 +1762,39 @@ class MockRequest:
         self.truncate_block_hashes = MagicMock()
 
 
-class MockKVCacheGroup:
-    def __init__(self, layer_names=None, kv_cache_spec=None, manager_cls=None):
-        self.layer_names = layer_names or ["model.layers.0.self_attn"]
-        self.kv_cache_spec = kv_cache_spec or MagicMock()
-        self.manager_cls = manager_cls or FullAttentionManager
+def make_mock_kv_cache_group(
+    layer_names: list[str] | None = None,
+    kv_cache_specs: dict[str, Any] | None = None,
+    *,
+    manager_config: Any = None,
+    block_size: int = 16,
+) -> KVCacheGroup:
+    if kv_cache_specs is None:
+        names = layer_names or ["model.layers.0.self_attn"]
+        spec = AttentionSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=64,
+            dtype=torch.float16,
+        )
+        kv_cache_specs = dict.fromkeys(names, spec)
+    else:
+        first_spec = next(iter(kv_cache_specs.values()))
+        block_size = first_spec.block_size
+    first_spec = next(iter(kv_cache_specs.values()))
+    return KVCacheGroup(
+        kv_cache_specs=kv_cache_specs,
+        manager_config=manager_config or FullAttentionManager.config(),
+        block_size=block_size,
+        dcp_sharded=first_spec.dcp_sharded,
+    )
 
 
 class MockKVCacheConfig:
     hash_block_size = 16
 
     def __init__(self, kv_cache_groups=None, num_blocks=10):
-        self.kv_cache_groups = kv_cache_groups or [MockKVCacheGroup()]
+        self.kv_cache_groups = kv_cache_groups or [make_mock_kv_cache_group()]
         self.num_blocks = num_blocks
         self.transfer_group_ids = tuple(range(len(self.kv_cache_groups)))
 
@@ -1845,8 +1832,8 @@ def wire_transfer_contract(monkeypatch, request):
     # Constructor writes this setting; restore it after the case.
     monkeypatch.setenv("ASCEND_TRANSFER_TIMEOUT", "30")
     layer_name = "model.layers.0.self_attn"
-    spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=2, dtype=torch.float16)
-    layer_names = [layer_name]
+    spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=2, dtype=torch.float16)
+    kv_cache_specs: dict[str, Any] = {layer_name: spec}
     local_addrs, remote_addrs = [[0x1000, 0x2000]], [[0x3000, 0x4000]]
     lengths, local_strides, remote_strides, scales = [[64, 64]], [[80, 80]], [[96, 96]], [[1, 1]]
     caches: dict[str, tuple[torch.Tensor, ...]] = {layer_name: (torch.empty(1), torch.empty(1))}
@@ -1856,14 +1843,7 @@ def wire_transfer_contract(monkeypatch, request):
         config.model_config.hf_text_config.num_hidden_layers = 2
         config.model_config.get_total_num_hidden_layers.return_value = 2
         second_layer = "model.layers.1.self_attn"
-        layer_names.append(second_layer)
-        spec = UniformTypeKVCacheSpecs(
-            block_size=16,
-            kv_cache_specs={
-                layer_name: spec,
-                second_layer: MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=2, dtype=torch.float16),
-            },
-        )
+        kv_cache_specs[second_layer] = MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=2, dtype=torch.float16)
         local_addrs.append([0x5000])
         remote_addrs.append([0x6000])
         lengths.append([32])
@@ -1871,7 +1851,7 @@ def wire_transfer_contract(monkeypatch, request):
         remote_strides.append([64])
         scales.append([2])
         caches[second_layer] = (torch.empty(1),)
-    cache_config = MockKVCacheConfig([KVCacheGroupSpec(layer_names=layer_names, kv_cache_spec=spec)])
+    cache_config = MockKVCacheConfig([make_mock_kv_cache_group(kv_cache_specs=kv_cache_specs)])
     worker = MooncakeConnectorWorker(config, "decode-engine", cache_config)
     worker.use_mla = worker.use_sparse = False
     worker.enable_sfa_dcp_replicated_indexer = module.enable_sfa_dcp_replicated_indexer(config)
@@ -2692,6 +2672,60 @@ class TestMooncakeConnectorScheduler(unittest.TestCase):
         ):
             self.scheduler = MooncakeConnectorScheduler(self.config, "test_engine", MockKVCacheConfig())
 
+    def test_scheduler_init_handles_empty_local_pp_group(self):
+        remote_spec = AttentionSpec(block_size=32, num_kv_heads=2, head_size=64, dtype=torch.float16)
+        local_spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
+        local_group = KVCacheGroup(
+            kv_cache_specs={"layer1": local_spec},
+            manager_config=FullAttentionManager.config(),
+            block_size=16,
+            dcp_sharded=local_spec.dcp_sharded,
+        )
+        if vllm_version_is("0.35.0"):
+            empty_group = KVCacheGroup(
+                kv_cache_specs={},
+                manager_config=FullAttentionManager.config(),
+                block_size=32,
+                dcp_sharded=remote_spec.dcp_sharded,
+                unprojected_specs=(remote_spec,),
+            )
+            kv_cache_config = KVCacheConfig(
+                num_blocks=10,
+                kv_cache_tensors=[],
+                kv_cache_groups=[empty_group, local_group],
+            )
+        else:
+            global_group = KVCacheGroup(
+                kv_cache_specs={"layer0": remote_spec},
+                manager_config=FullAttentionManager.config(),
+                block_size=32,
+                dcp_sharded=remote_spec.dcp_sharded,
+            )
+            empty_group = KVCacheGroup(
+                kv_cache_specs={},
+                manager_config=FullAttentionManager.config(),
+                block_size=32,
+                dcp_sharded=remote_spec.dcp_sharded,
+            )
+            kv_cache_config = KVCacheConfig(
+                num_blocks=10,
+                kv_cache_tensors=[],
+                kv_cache_groups=[empty_group, local_group],
+                global_kv_cache_groups=(global_group, local_group),
+            )
+
+        with (
+            patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.init_ascend_config"),
+            patch(
+                "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_ascend_config",
+                return_value=MagicMock(),
+            ),
+        ):
+            scheduler = MooncakeConnectorScheduler(self.config, "test_engine", kv_cache_config)
+        self.assertEqual([info.tokens_per_block for info in scheduler.group_transfer_info], [32, 16])
+        serialized = MooncakeConnectorWorker._serialize_kv_group_spec(scheduler.kv_cache_groups[0])
+        self.assertEqual(serialized["kv_cache_spec"]["num_kv_heads"], 2)
+
     def _make_remote_decode_request(self, prompt_len: int, request_id: str = "req1"):
         return MockRequest(
             request_id,
@@ -3194,7 +3228,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
                 return_value={
                     0: (
                         {
-                            "kv_cache_spec_type": "FullAttentionSpec",
+                            "kv_cache_spec_type": "AttentionSpec",
                             "layer_names": ["model.layers.0.self_attn"],
                         },
                         [0],
@@ -3543,7 +3577,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
             worker.kv_group2layeridx = {
                 0: (
                     {
-                        "kv_cache_spec_type": "FullAttentionSpec",
+                        "kv_cache_spec_type": "AttentionSpec",
                         "layer_names": ["model.layers.0.self_attn"],
                     },
                     [0],
@@ -3619,7 +3653,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
                 # Bd=32 stored as 2 kernels of 16 (scale 2); Bp=16 == 1 kernel.
                 worker.block_size_scale = [[2]]
                 worker.kv_group2layeridx = {
-                    0: ({"kv_cache_spec_type": "FullAttentionSpec"}, [0]),
+                    0: ({"kv_cache_spec_type": "AttentionSpec"}, [0]),
                 }
 
                 meta = types.SimpleNamespace(
@@ -3666,7 +3700,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         worker.handshake_port = worker.side_channel_port + worker.tp_rank
         worker.block_size_scale = [[1]]
         worker.kv_group2layeridx = {
-            0: ({"kv_cache_spec_type": "FullAttentionSpec"}, [0]),
+            0: ({"kv_cache_spec_type": "AttentionSpec"}, [0]),
         }
 
         # 6 prompt blocks, 4 external (P0 = 2 prefix-cached blocks), remote DCP=2.
@@ -3781,7 +3815,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         and trimmed to the local count - all inside _get_kv_split_metadata now."""
         worker = self._build_non_cp_worker()
         worker.block_size_scale = [[1]]
-        worker.kv_group2layeridx = {0: ({"kv_cache_spec_type": "FullAttentionSpec"}, [0])}
+        worker.kv_group2layeridx = {0: ({"kv_cache_spec_type": "AttentionSpec"}, [0])}
 
         meta = types.SimpleNamespace(
             remote_pcp_size=1,
@@ -3807,21 +3841,28 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         self.assertEqual(remote_ids, [([4, 5],)])
 
     def test_serialized_cache_specs_preserve_transfer_geometry(self):
-        specs = (
-            AscendSlidingWindowMLASpec(
-                block_size=128,
-                num_kv_heads=1,
-                head_size=512,
-                dtype=torch.bfloat16,
-                sliding_window=128,
-            ),
-            *(
+        cases = (
+            (
+                "sliding_mla",
                 AscendMLAAttentionSpec(
                     block_size=128,
                     num_kv_heads=1,
                     head_size=512,
                     dtype=torch.bfloat16,
-                    tokens_per_state=ratio,
+                ),
+                SlidingWindowManager.config(sliding_window=128),
+            ),
+            *(
+                (
+                    f"compressed_mla_{ratio}",
+                    AscendMLAAttentionSpec(
+                        block_size=128,
+                        num_kv_heads=1,
+                        head_size=512,
+                        dtype=torch.bfloat16,
+                        tokens_per_state=ratio,
+                    ),
+                    FullAttentionManager.config(),
                 )
                 for ratio in (2, 128)
             ),
@@ -3829,14 +3870,16 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         worker = self._build_non_cp_worker()
         worker.block_size = 128
         worker.block_size_scale = [[1]]
-        for spec in specs:
-            with self.subTest(spec=type(spec).__name__):
-                group = types.SimpleNamespace(layer_names=["layer_0"], kv_cache_spec=spec)
+        for name, spec, manager_config in cases:
+            with self.subTest(case=name):
+                group = make_mock_kv_cache_group(kv_cache_specs={"layer_0": spec}, manager_config=manager_config)
                 serialized = worker._serialize_kv_group_spec(group)
                 # dtype must not collapse the entire dataclass into repr().
                 self.assertEqual(serialized["kv_cache_spec"]["block_size"], 128)
-                if isinstance(spec, AscendSlidingWindowMLASpec):
-                    self.assertEqual(serialized["kv_cache_spec"]["sliding_window"], 128)
+                self.assertEqual(serialized["manager_cls"], manager_config.manager_cls.__name__)
+                self.assertFalse(serialized["is_circular"])
+                if isinstance(manager_config.params, SlidingWindowManager.Params):
+                    self.assertEqual(serialized["sliding_window"], 128)
                 else:
                     # Native block_size already counts original tokens;
                     # compression reduces rows within a page, not page count.
@@ -3860,7 +3903,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         worker = self._build_non_cp_worker()
         worker.block_size = 128
         worker.block_size_scale = [[1]]
-        group_spec = {"kv_cache_spec_type": "FullAttentionSpec", "block_size": 128, "kv_cache_spec": "legacy repr"}
+        group_spec = {"kv_cache_spec_type": "AttentionSpec", "block_size": 128, "kv_cache_spec": "legacy repr"}
         meta = types.SimpleNamespace(
             local_block_ids=([5],),
             local_full_block_ids=([5],),
@@ -3876,9 +3919,13 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         worker = self._build_non_cp_worker()
         worker.block_size = 128
         worker.block_size_scale = [[1]]
-        spec = CircularBufferSpec(block_size=32, num_kv_heads=1, head_size=512, dtype=torch.float32)
-        group = types.SimpleNamespace(layer_names=["layer_0"], kv_cache_spec=spec)
+        spec = AttentionSpec(block_size=32, num_kv_heads=1, head_size=512, dtype=torch.float32)
+        group = make_mock_kv_cache_group(
+            kv_cache_specs={"layer_0": spec}, manager_config=CircularBufferManager.config()
+        )
         serialized = worker._serialize_kv_group_spec(group)
+        self.assertEqual(serialized["manager_cls"], "CircularBufferManager")
+        self.assertTrue(serialized["is_circular"])
         meta = types.SimpleNamespace(
             local_block_ids=([1000],),
             local_full_block_ids=([1000],),
@@ -3898,9 +3945,11 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         worker.block_size = 128
         worker.block_size_scale = [[1]]
         group_spec = {
-            "kv_cache_spec_type": "UniformTypeKVCacheSpecs",
+            "kv_cache_spec_type": "AttentionSpec",
+            "manager_cls": "SlidingWindowManager",
+            "sliding_window": 128,
             "block_size": 128,
-            "kv_cache_spec": {"layer_0": {"sliding_window": 128}},
+            "kv_cache_spec": {},
         }
         # The sender clips SWA tables to their non-null window tail. The
         # receiver retains the absolute positions in its full block table.
@@ -3934,11 +3983,14 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
             (128, [0] * 6 + [5, 6], [37], 1000),
         ):
             with self.subTest(sliding_window=window):
-                group_spec = {
-                    "kv_cache_spec_type": "UniformTypeKVCacheSpecs",
+                group_spec: dict[str, Any] = {
+                    "kv_cache_spec_type": "AttentionSpec",
                     "block_size": 128,
-                    "kv_cache_spec": {"layer_0": {"sliding_window": window}},
+                    "kv_cache_spec": {},
                 }
+                if window:
+                    group_spec["manager_cls"] = "SlidingWindowManager"
+                    group_spec["sliding_window"] = window
                 meta = types.SimpleNamespace(
                     local_block_ids=([5, 6],),
                     local_full_block_ids=(full_ids,),
@@ -3991,10 +4043,12 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         worker.block_size = 128
         worker.block_size_scale = [[1]]
         group_spec = {
-            "kv_cache_spec_type": "UniformTypeKVCacheSpecs",
+            "kv_cache_spec_type": "AttentionSpec",
+            "manager_cls": "SlidingWindowManager",
+            "sliding_window": 8,
             "kv_cache_group_id": 1,
             "block_size": 8,
-            "kv_cache_spec": {"layer_0": {"sliding_window": 8}},
+            "kv_cache_spec": {},
         }
         self.assertEqual(
             worker._get_kernel_block_ids([0], metadata.requests[request.request_id], 0, group_spec),
@@ -4009,7 +4063,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         worker.kv_group2layeridx = {
             0: (
                 {
-                    "kv_cache_spec_type": "UniformTypeKVCacheSpecs",
+                    "kv_cache_spec_type": "AttentionSpec",
                     "kv_cache_spec": {"layer_0": {"compress_ratio": 4}},
                 },
                 [0],
@@ -4067,8 +4121,8 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         worker.use_sparse = False
         worker.block_size_scale = [[1], [1]]
         worker.kv_group2layeridx = {
-            0: ({"kv_cache_spec_type": "FullAttentionSpec"}, [0]),
-            1: ({"kv_cache_spec_type": "FullAttentionSpec"}, [1]),
+            0: ({"kv_cache_spec_type": "AttentionSpec"}, [0]),
+            1: ({"kv_cache_spec_type": "AttentionSpec"}, [1]),
         }
         return worker
 
@@ -4284,7 +4338,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
                 worker.kv_group2layeridx = {
                     0: (
                         {
-                            "kv_cache_spec_type": "FullAttentionSpec",
+                            "kv_cache_spec_type": "AttentionSpec",
                             "kv_cache_spec": {"num_kv_heads": 8},
                         },
                         [0, 1],
@@ -4492,7 +4546,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         worker.kv_group2layeridx = {
             0: (
                 {
-                    "kv_cache_spec_type": "FullAttentionSpec",
+                    "kv_cache_spec_type": "AttentionSpec",
                     "kv_cache_group_id": 0,
                     "kv_cache_spec": {"num_kv_heads": 1},
                 },
@@ -4500,7 +4554,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
             ),
             1: (
                 {
-                    "kv_cache_spec_type": "FullAttentionSpec",
+                    "kv_cache_spec_type": "AttentionSpec",
                     "kv_cache_group_id": 0,
                     "kv_cache_spec": {"num_kv_heads": 8},
                 },
@@ -4790,7 +4844,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         worker.kv_group2layeridx = {
             0: (
                 {
-                    "kv_cache_spec_type": "FullAttentionSpec",
+                    "kv_cache_spec_type": "AttentionSpec",
                     "layer_names": ["model.layers.0.self_attn"],
                 },
                 [0],
@@ -4986,7 +5040,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
                     self.assertEqual(remote_ids, (list(range(10 * remote_cp, 10 * remote_cp + 8)),))
 
     def test_decode_only_dcp_checks_each_cache_group_type(self):
-        for spec_type in ("MLAAttentionSpec", "AscendMLAAttentionSpec", "FullAttentionSpec"):
+        for spec_type in ("MLAAttentionSpec", "AscendMLAAttentionSpec", "AttentionSpec"):
             with self.subTest(spec_type=spec_type):
                 worker = self._build_non_cp_worker()
                 worker.dcp_size = 2

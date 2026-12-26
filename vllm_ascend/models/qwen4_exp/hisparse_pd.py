@@ -13,9 +13,9 @@ from typing_extensions import override
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, MambaSpec, MLAAttentionSpec
 
-from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, FullAttentionSpec, get_group_layer_layouts
 from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
     _BlockRegion,
     _HiSparsePullThread,
@@ -51,12 +51,16 @@ def validate_qsa_state_transfer(kv_cache_config: KVCacheConfig) -> None:
     # The handshake only sees registered layers, so check every state owner before filtering.
     has_ring = has_gdn = False
     for group in kv_cache_config.kv_cache_groups:
-        for name, spec in get_group_layer_layouts(group).items():
-            if isinstance(spec, CircularBufferSpec):
+        for name, spec in group.kv_cache_specs.items():
+            if issubclass(group.manager_cls, CircularBufferManager):
                 has_ring = True
-            elif isinstance(spec, MambaSpec) and (
-                len(spec.shapes) == 2
-                or (len(spec.shapes) == 3 and spec.mamba_type == MambaAttentionBackendEnum.GDN_ATTN)
+            elif (
+                issubclass(group.manager_cls, MambaManager)
+                and isinstance(spec, MambaSpec)
+                and (
+                    len(spec.shapes) == 2
+                    or (len(spec.shapes) == 3 and spec.mamba_type == MambaAttentionBackendEnum.GDN_ATTN)
+                )
             ):
                 # RecoverSSM's replay plane stays on D. Mooncake registers conv and checkpoint.
                 has_gdn = True
@@ -401,10 +405,11 @@ class QSAHiSparsePullThread(_HiSparsePullThread):
                     remote_scale = peer.block_size_scales[remote][0]
                     layouts.add((group_id, peer_group, page_size, local_scale, remote_scale, peer.num_blocks))
                 elif self._qsa_native_pages:
-                    spec = self.kv_cache_specs[self.spec_indices[local]]
-                    if isinstance(spec, (CircularBufferSpec, MambaSpec)):
-                        scratch = spec.num_speculative_blocks if isinstance(spec, MambaSpec) else None
-                        states.add((group_id, peer_group, scratch, peer.num_blocks))
+                    params = group.manager_config.params
+                    if issubclass(group.manager_cls, CircularBufferManager):
+                        states.add((group_id, peer_group, None, peer.num_blocks))
+                    elif isinstance(params, MambaManager.Params):
+                        states.add((group_id, peer_group, params.num_speculative_blocks, peer.num_blocks))
         for local, remote, page_size, local_scale, remote_scale, remote_limit in layouts:
             for request_id, req in requests.items():
                 required = cdiv(min(req.local_num_prompt_tokens, req.remote_num_prompt_tokens), page_size)
@@ -521,7 +526,13 @@ class QSAHiSparsePullThread(_HiSparsePullThread):
         # block ID with its first plane's scale, so K and V must agree on each
         # endpoint. Their byte strides may differ, including D's slot padding.
         spec = self.kv_cache_specs[self.spec_indices[local]]
-        if not isinstance(spec, FullAttentionSpec) or spec.dtype != torch.bfloat16:
+        group = self.kv_cache_config.kv_cache_groups[self.group_indices[local]]
+        if (
+            not issubclass(group.manager_cls, FullAttentionManager)
+            or not isinstance(spec, AttentionSpec)
+            or isinstance(spec, MLAAttentionSpec)
+            or spec.dtype != torch.bfloat16
+        ):
             raise ValueError("QSA HiSparse Pull requires dense BF16 MTP pages")
         shape = (spec.num_kv_heads, GBSA_PAGE_SIZE, spec.head_size)
         size = spec.num_kv_heads * GBSA_PAGE_SIZE * spec.head_size * spec.dtype.itemsize
@@ -584,7 +595,7 @@ class QSAHiSparsePullThread(_HiSparsePullThread):
     def _host_source_page_size(self, local_index: int) -> int:
         if not self._quantized_qsa or local_index not in self._quantized_qsa:
             return super()._host_source_page_size(local_index)
-        block_size = self.kv_cache_specs[self.spec_indices[local_index]].block_size
+        block_size = self.kv_cache_config.kv_cache_groups[self.group_indices[local_index]].block_size
         scale = self.block_size_scales[local_index][0]
         if scale <= 0 or block_size % scale:
             raise ValueError("Quantized QSA HiSparse Pull requires whole Host pages per local block")
