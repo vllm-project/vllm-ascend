@@ -1,0 +1,8 @@
+pr: 24903
+entries:
+  - category: performance
+    text: >-
+      Fused clamped SwiGLU activation (`swiglu_limit > 0`) in MoE MLP on Atlas
+      A2/A3, delivering 1.57x-9.33x activation latency speedup across M=16..65536
+      on Ascend 910B2C with no configuration changes required.
+    hardware: [A2, A3]
