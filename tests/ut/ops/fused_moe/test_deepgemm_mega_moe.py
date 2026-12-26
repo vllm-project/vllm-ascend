@@ -622,6 +622,37 @@ def test_compile_and_apply_use_pd_mega_moe_mode(context, role, capacity, force_l
     assert {k: v for k, v in dependency.fp8_fp4_mega_moe.call_args.kwargs.items() if k == "low_latency"} == expected
 
 
+@pytest.mark.parametrize(
+    ("dp_size", "maximum", "expected"),
+    [(8, None, False), (8, 0, False), (8, 512, True), (8, 513, False), (4, 257, False)],
+)
+def test_short_producer_replay_uses_group_maximum(context, dp_size, maximum, expected, monkeypatch):
+    backend, config, _, dependency = context
+    config.kv_transfer_config = SimpleNamespace(kv_role="kv_producer")
+    config.cache_config = SimpleNamespace(swa_bounded_replay=True)
+    config.parallel_config.data_parallel_size = dp_size
+    config.scheduler_config.max_num_batched_tokens = 8192
+    item = layer()
+    adapter = backend.DeepGemmExperts(item)
+    kernel = dependency.fp8_fp4_mega_moe
+    assert [call.kwargs.get("low_latency") for call in kernel.call_args_list] == (
+        [None, True] if dp_size == 8 else [None]
+    )
+    kwargs = {} if maximum is None else {"decoder_replay_max_tokens": maximum}
+    monkeypatch.setattr(backend, "get_forward_context", lambda: SimpleNamespace(additional_kwargs=kwargs))
+    with (
+        patch.object(backend.torch_npu, "npu_dynamic_mx_quant", side_effect=_quantize_on_cpu),
+        patch.dict(
+            sys.modules,
+            {"vllm_ascend.ops.fused_moe.moe_comm_method": SimpleNamespace(FusedExpertsResult=SimpleNamespace)},
+        ),
+    ):
+        adapter.apply(
+            item, torch.ones((1, 256), dtype=torch.bfloat16), torch.ones((1, 6)), torch.zeros((1, 6), dtype=torch.int32)
+        )
+    assert kernel.call_args.kwargs.get("low_latency", False) is expected
+
+
 @pytest.mark.parametrize(("experts", "topk"), [(384, 6), (128, 3)])
 @pytest.mark.parametrize("mx_source", ["dynamic", "native", "wrong_scale", "wrong_rows"])
 @pytest.mark.parametrize("peak_to_mean", [None, 1.0, 4.0])

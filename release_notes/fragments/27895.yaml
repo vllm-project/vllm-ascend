@@ -1,0 +1,4 @@
+pr: 27895
+entries:
+  - category: performance
+    text: Short bounded decoder replay on DeepSeek V4.1 Flash prefill workers can use the low latency DeepGEMM MegaMoE kernel, reducing time spent processing small replay batches when the expert and data parallel groups match.

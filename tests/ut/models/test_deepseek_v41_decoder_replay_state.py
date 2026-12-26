@@ -655,6 +655,7 @@ def test_replay_context_preserves_moe_cursor_and_restores_mc2(state, monkeypatch
                 [True, True, False, False, False, False] if compact else [True, False, True, False, False, False]
             )
             assert inner.moe_layer_index == 21
+            assert inner.additional_kwargs["decoder_replay_max_tokens"] == 4
             inner.moe_layer_index += 19
             if fail:
                 raise RuntimeError("decoder failure")
