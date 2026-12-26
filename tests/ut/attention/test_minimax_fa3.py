@@ -129,7 +129,12 @@ def selection(monkeypatch, profiles):
         dtype=torch.bfloat16,
         kv_cache_dtype="auto",
     )
-    monkeypatch.setitem(sys.modules, "vllm.config", NS(get_current_vllm_config_or_none=lambda: runtime.config))
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.config",
+        NS(get_current_vllm_config_or_none=lambda: runtime.config, get_current_vllm_config=lambda: runtime.config),
+    )
+    monkeypatch.setitem(sys.modules, "vllm_ascend.utils", NS(is_qfa_int8_kv_quant=lambda _: False))
     monkeypatch.setitem(sys.modules, "vllm.v1.attention.backend", NS(AttentionType=NS(DECODER="decoder")))
     monkeypatch.setitem(sys.modules, "vllm.compilation", NS(backends=NS(model_tag="backbone")))
     namespace = {
@@ -157,6 +162,7 @@ def selection(monkeypatch, profiles):
             "_uses_step5_fa3",
             "_uses_qwen_fa3",
             "_is_supported_flash_attn_draft",
+            "_select_gqa_quant_backend",
             "_select_attn_backend_cls",
         },
         namespace,
@@ -281,6 +287,8 @@ def fa3(monkeypatch):
         "dataclass": dataclass,
         "field": field,
         "KVCacheLayout": KVCacheLayout,
+        "KVCacheViewMixin": type("KVCacheViewMixin", (), {}),
+        "AscendAttentionBackend": NS(customize_spec=Mock(), get_dense_kv_cache_layout=Mock()),
         "AttentionBackend": Base,
         "AttentionMetadata": Base,
         "AttentionMetadataBuilder": AttentionMetadataBuilder,
@@ -516,6 +524,7 @@ def test_glm_dflash_local_draft_routing(selection, device, eager, fault, model_t
     elif fault in ("use_pcp", "use_dcp"):
         setattr(r.selector, fault, True)
     elif fault == "quantized_draft_kv":
+        r.config.quant_config = NS(enable_c8_quant=True)
         r.selector.kv_cache_dtype = "int8"
     elif fault == "missing_operator":
         r.installed = False
