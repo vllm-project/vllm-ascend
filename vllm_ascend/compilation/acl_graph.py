@@ -3,7 +3,7 @@
 
 import dataclasses
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Hashable
 from contextlib import ExitStack
 from typing import Any
 from unittest.mock import patch
@@ -89,6 +89,21 @@ class ACLGraphWrapper:
     trade-off for staying orthogonal to compilation logic. Nevertheless,
     tracing and checking the input addresses to be consistent during replay is
     guaranteed when VLLM_LOGGING_LEVEL == "DEBUG".
+
+    ``execution_identity_fn`` optionally extends the cache key with an execution
+    identity derived from the forward context. Callers that own several
+    fixed-address banks with the same token geometry (for example independent
+    staging/KV/output banks) can return a stable bank identity here, so events,
+    workspaces, handles and attention parameters stay keyed by one execution
+    identity instead of the batch descriptor alone. When it is omitted, the
+    batch descriptor remains the only key.
+
+    .. warning::
+        Since ``execution_identity_fn`` is called on the hot path of every model
+        forward step, it must be extremely lightweight and must not perform any
+        host-device synchronization (such as calling ``.item()``, ``.cpu()``, or
+        ``.tolist()`` on NPU tensors) or data-dependent control flow on device
+        tensors, as this would stall the AsyncScheduler.
     """
 
     def __init__(
@@ -101,6 +116,7 @@ class ACLGraphWrapper:
         use_eagle: bool = False,
         enable_enpu: bool = False,
         update_stream: torch.npu.Stream | None = None,
+        execution_identity_fn: Callable[[Any], Hashable] | None = None,
     ):
         self.runnable = runnable
         self.vllm_config = vllm_config
@@ -122,12 +138,13 @@ class ACLGraphWrapper:
         if cudagraph_options is None:
             cudagraph_options = CUDAGraphOptions()
         self.aclgraph_options = cudagraph_options
-        # the entries for different batch descriptors that we need to capture
-        # aclgraphs for.
-        self.concrete_aclgraph_entries: dict[BatchDescriptor, ACLGraphEntry] = {}
+        # the entries for different execution identities / batch descriptors
+        # that we need to capture aclgraphs for.
+        self.concrete_aclgraph_entries: dict[Hashable, ACLGraphEntry] = {}
         self.enable_enpu = enable_enpu
         self.use_eagle = use_eagle
         self.update_stream = update_stream
+        self.execution_identity_fn = execution_identity_fn
         self.attn_backend = None
         self.draft_model_metadata: list[dict[str, Any]] = []
         _acl_graph_wrappers.add(self)
@@ -145,6 +162,19 @@ class ACLGraphWrapper:
     def unwrap(self) -> Callable:
         # in case we need to access the original runnable.
         return self.runnable
+
+    def _graph_key(self, forward_context: Any, batch_descriptor: BatchDescriptor) -> Hashable:
+        """Return the cache key that owns this graph entry.
+
+        Without ``execution_identity_fn`` the batch descriptor remains the key.
+        With it, the execution identity is paired with the descriptor so
+        independent fixed-address banks with the same token geometry own
+        separate entries and therefore separate parameters, workspaces, handles
+        and events.
+        """
+        if self.execution_identity_fn is None:
+            return batch_descriptor
+        return (batch_descriptor, self.execution_identity_fn(forward_context))
 
     def __call__(self, *args, **kwargs):
         if not is_forward_context_available():
@@ -164,11 +194,12 @@ class ACLGraphWrapper:
             # runtime modes.
             return self.runnable(*args, **kwargs)
 
-        if batch_descriptor not in self.concrete_aclgraph_entries:
-            # create a new entry for this batch descriptor
-            self.concrete_aclgraph_entries[batch_descriptor] = ACLGraphEntry(batch_descriptor=batch_descriptor)
+        graph_key = self._graph_key(forward_context, batch_descriptor)
+        if graph_key not in self.concrete_aclgraph_entries:
+            # create a new entry for this batch descriptor / execution identity
+            self.concrete_aclgraph_entries[graph_key] = ACLGraphEntry(batch_descriptor=batch_descriptor)
 
-        entry = self.concrete_aclgraph_entries[batch_descriptor]
+        entry = self.concrete_aclgraph_entries[graph_key]
 
         if entry.aclgraph is None:
             if self.aclgraph_options.debug_log_enable:
