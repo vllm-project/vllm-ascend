@@ -23,9 +23,13 @@ from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, call
+from unittest.mock import MagicMock, Mock, call
 
 import pytest
+import torch
+from vllm.distributed.parallel_state import _split_tensor_dict
+
+from vllm_ascend.patch.worker.patch_distributed import GroupCoordinatorPatch
 
 _WORKTREE_ROOT = Path(__file__).resolve().parents[5]
 _PATCH_MODULE_PATH = _WORKTREE_ROOT / "vllm_ascend/patch/worker/patch_distributed.py"
@@ -126,6 +130,7 @@ def _load_patch_distributed_module():
     class GroupMember:
         NON_GROUP_MEMBER = non_group_member
 
+    torch_distributed.barrier = MagicMock()
     torch_distributed.Backend = FakeBackend
     torch_distributed.get_rank = get_rank
     torch_distributed.new_group = new_group
@@ -189,6 +194,7 @@ def _load_patch_distributed_module():
             communicator_instances.append(self)
 
     npu_communicator_module.NPUCommunicator = FakeNPUCommunicator
+    utils_module.is_950 = MagicMock(return_value=False)
     utils_module.create_hccl_pg_options = MagicMock(return_value=shared_hccl_options)
 
     vllm_ascend_module.patch = vllm_ascend_patch
@@ -284,6 +290,149 @@ def _make_group(
 
 def _calls_with_backend(module_env, backend: str) -> list[dict[str, object]]:
     return [call_entry for call_entry in module_env.new_group_calls if call_entry["backend"] == backend]
+
+
+@pytest.fixture
+def batched_pp(monkeypatch):
+    pp = object.__new__(GroupCoordinatorPatch)
+    pp._batch_p2p = True
+    pp.ranks = [1, 3, 5]
+    pp.world_size = 3
+    pp.rank_in_group = 1
+    pp.use_cpu_custom_send_recv = False
+    pp.cpu_group, pp.device_group = Mock(), Mock()
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed.distributed_c10d, "get_group_rank", lambda group, rank: pp.ranks.index(rank))
+    batch = Mock()
+    monkeypatch.setattr(torch.distributed, "batch_isend_irecv", batch)
+    return pp, batch
+
+
+@pytest.mark.parametrize("rows", [1, 16384])
+def test_batched_pp_round_trip(batched_pp, rows):
+    pp, batch = batched_pp
+    send_work, recv_work = Mock(), Mock()
+    batch.side_effect = [[send_work], [recv_work]]
+    tp = Mock(world_size=2, rank_in_group=1)
+    data = {
+        "hidden": torch.empty(rows, 4096, dtype=torch.bfloat16, device="meta"),
+        "aux": torch.arange(3),
+        "empty": torch.empty(0, device="meta"),
+        "step": 7,
+        "residual": torch.empty(2, 8, device="meta")[:, ::2],
+        "odd": torch.empty(3, device="meta"),
+    }
+
+    def check_batch(op, peer):
+        batch.assert_called_once()
+        ops = batch.call_args.args[0]
+        assert [p.tensor.numel() for p in ops] == [rows * 2048, 4, 3]
+        assert all(p.op is op and p.peer == peer and p.group is pp.device_group for p in ops)
+        assert ops[0].tensor.storage_offset() == rows * 2048
+        assert ops[1].tensor.is_contiguous()
+
+    cpu_send = Mock()
+    cpu_send.is_completed.side_effect = lambda: cpu_send.wait.called
+    pp.cpu_group.send.side_effect = [Mock(), Mock(), cpu_send]
+    sends = pp.isend_tensor_dict(data, all_gather_group=tp)
+    assert pp.cpu_group.send.call_count == 3  # Metadata length, metadata, CPU tensor.
+    check_batch(torch.distributed.isend, 5)
+    shard = weakref.ref(batch.call_args.args[0][1].tensor)
+    batch.reset_mock()
+    assert shard() is not None
+    for handle in sends:
+        handle.wait()
+    assert shard() is None
+    assert not pp._pending_isends
+    cpu_send.wait.assert_called_once()
+    send_work.wait.assert_called_once()
+
+    pp.recv_object = Mock(return_value=_split_tensor_dict(data)[0])
+    received, handles, gather = pp.irecv_tensor_dict(all_gather_group=tp)
+    pp.recv_object.assert_called_once_with(src=0)
+    pp.cpu_group.recv.assert_called_once()
+    check_batch(torch.distributed.irecv, 1)
+    tp.all_gather.assert_not_called()
+    tp.all_gather.side_effect = [data["hidden"], data["residual"]]
+    for handle in handles:
+        handle.wait()
+    recv_work.wait.assert_called_once()
+    for fn in gather:
+        fn()
+    assert tp.all_gather.call_count == 2
+    assert received["step"] == 7
+    assert all(received[k].shape == v.shape for k, v in data.items() if isinstance(v, torch.Tensor))
+
+
+@pytest.mark.parametrize("size", [0, 1])
+def test_pp_skips_batch_for_at_most_one_tensor(batched_pp, size):
+    pp, batch = batched_pp
+    data = {"x": torch.empty(size, device="meta"), "empty": torch.empty(0, device="meta")}
+    sends = pp.isend_tensor_dict(data, all_gather_group=None)
+    pp.recv_object = Mock(return_value=_split_tensor_dict(data)[0])
+    received, handles, gather = pp.irecv_tensor_dict(all_gather_group=None)
+    for handle in sends + handles:
+        handle.wait()
+    assert received["x"].shape == (size,)
+    assert not gather
+    assert pp.device_group.send.call_count == pp.device_group.recv.call_count == size
+    batch.assert_not_called()
+
+
+def test_pp_batch_does_not_submit_on_error(batched_pp):
+    pp, batch = batched_pp
+    metadata, _ = _split_tensor_dict({"x": torch.empty(2, device="meta")})
+    pp.recv_object = Mock(return_value=[*metadata, ()])
+    with pytest.raises(ValueError):
+        pp.irecv_tensor_dict(all_gather_group=None)
+    pp.device_group.recv.assert_not_called()
+    batch.assert_not_called()
+    torch.distributed.irecv(torch.empty(2, device="meta"), src=1, group=pp.device_group)
+    pp.device_group.recv.assert_called_once()
+
+
+def test_pp_teardown_waits_for_outstanding_send(batched_pp):
+    pp, batch = batched_pp
+    work = Mock()
+    batch.return_value = [work]
+    cpu_send = Mock()
+    cpu_send.is_completed.side_effect = lambda: cpu_send.wait.called
+    pp.cpu_group.send.side_effect = [Mock(), Mock(), cpu_send]
+    handles = pp.isend_tensor_dict(
+        {"x": torch.empty(2, device="meta"), "y": torch.empty(1, device="meta"), "z": torch.ones(1)}
+    )
+    pp.destroy_hccl()
+    for handle in handles:
+        handle.wait()
+    cpu_send.wait.assert_called_once()
+    work.wait.assert_called_once()
+    assert not pp._pending_isends
+
+
+@pytest.mark.parametrize(
+    "name,backend,size,on_950,enabled",
+    [
+        ("pp", "hccl", 2, True, True),
+        ("pp", "hccl", 1, True, False),
+        ("pp", "hccl", 2, False, False),
+        ("pp", "gloo", 2, True, False),
+        ("tp", "hccl", 2, True, False),
+    ],
+)
+def test_batch_p2p_warmup(module_env, name, backend, size, on_950, enabled):
+    module_env.utils_module.is_950.return_value = on_950
+    barrier = module_env.distributed.barrier
+    group = _make_group(module_env, group_ranks=[list(range(size))], backend=backend, group_name=name)
+    assert group._batch_p2p is enabled
+    if not enabled:
+        barrier.assert_not_called()
+        return
+
+    original = group.device_group
+    group.destroy_hccl()
+    assert group.restore_hccl()
+    assert group.device_group is not original
+    assert barrier.call_args_list == [call(group=original), call(group=group.device_group)]
 
 
 def test_group_coordinator_is_patched(module_env):
