@@ -74,6 +74,7 @@ curated_tests:
     - tests/e2e/pull_request/four_card/test_engram_registration_performance.py
     - tests/e2e/pull_request/four_card/test_glm5_3_flash_hif8.py
     - tests/e2e/pull_request/four_card/test_glm5_3_flash_pd.py
+    - tests/e2e/pull_request/four_card/model_runner_v2/test_hy4_flash_dfly_pp.py
     - tests/e2e/pull_request/four_card/test_muse_glimmer.py
     - tests/e2e/pull_request/one_card/test_mla_empty_context.py
     - tests/e2e/pull_request/one_card/test_mla_fp8_decode_layout_a5.py
@@ -154,6 +155,9 @@ runner_mapping:
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/target/mxfp/test_qwen_hccl_mxfp8\.py$:
     default: a5-4
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/mxfp/test_qwen_ipc_mxfp8\.py$:
+    default: a5-4
+  # HY4 Flash uses native block FP8 weights and FP8 KV on Ascend 950.
+  tests/e2e/pull_request/four_card/model_runner_v2/test_hy4_flash_dfly_pp\.py$:
     default: a5-4
   # Step5's IndexerRegionScore implementation requires Ascend 950.
   # TP2 uses two A5 devices.

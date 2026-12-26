@@ -43,6 +43,9 @@ class SpecPPSupport:
 _SPEC_PP_SUPPORT_BY_METHOD: Mapping[str, SpecPPSupport] = MappingProxyType(
     {
         "mtp": SpecPPSupport(),
+        "dfly": SpecPPSupport(
+            architectures=frozenset({"HYV4FlashForCausalLM", "HYV4FlashVLForConditionalGeneration"}),
+        ),
         "eagle3": SpecPPSupport(
             architectures=frozenset(
                 {

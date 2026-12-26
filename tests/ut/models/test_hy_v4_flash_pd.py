@@ -4,21 +4,43 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm import envs
 
 from vllm_ascend.models.hy_v4_flash import native_model as model
+from vllm_ascend.models.hy_v4_flash.dfly_config import AscendFlashDFlyConfig
 
 
-@pytest.mark.parametrize("unsupported", ["graph", "decode", "speculative", "no_ihc"])
-def test_pipeline_rejects_unsupported_execution_modes(unsupported):
-    text = SimpleNamespace(validate_flash_config=lambda: None, enable_ihc=unsupported != "no_ihc")
-    config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_text_config=text, enforce_eager=unsupported != "graph"),
-        parallel_config=SimpleNamespace(pipeline_parallel_size=2, use_sequence_parallel_moe=True),
-        kv_transfer_config=SimpleNamespace(kv_role="kv_consumer" if unsupported == "decode" else "kv_producer"),
-        speculative_config=object() if unsupported == "speculative" else None,
+@pytest.mark.parametrize(
+    "pp,partition,index_layers,kv_layers,missing",
+    [
+        (1, None, 1, [3], None),
+        (2, None, None, [25, 29], None),
+        (2, None, [25, 29, 33, 37, 41], [25, 29, 33, 37, 41], None),
+        (2, "25,17", 25, [29, 41], None),
+        (3, "12,13,17", [25, 29], [33, 41], None),
+        (2, "26,16", 25, [29], [25]),
+        (2, "26,16", [29], [25], [25]),
+        (3, None, [21, 25], [25, 29], [21, 25]),
+    ],
+)
+def test_dfly_sources_must_be_on_last_stage(monkeypatch, pp, partition, index_layers, kv_layers, missing):
+    monkeypatch.setattr(envs, "VLLM_PP_LAYER_PARTITION", partition)
+    target = SimpleNamespace(num_hidden_layers=42, verify_parallel_config=lambda parallel: None)
+    draft = SimpleNamespace(target_index_layer=index_layers, target_kv_layers=kv_layers)
+    spec = SimpleNamespace(
+        target_model_config=SimpleNamespace(hf_text_config=target),
+        draft_model_config=SimpleNamespace(hf_config=draft),
+        target_parallel_config=SimpleNamespace(pipeline_parallel_size=pp),
     )
-    with pytest.raises(ValueError, match="eager iHC prefill"):
-        model.validate_runtime(config)
+    if index_layers is None:
+        with pytest.raises(ValueError, match="target_index_layer"):
+            AscendFlashDFlyConfig.verify_target_parallel_config(spec)
+    elif missing is None:
+        AscendFlashDFlyConfig.verify_target_parallel_config(spec)
+    else:
+        with pytest.raises(ValueError, match="last PP stage") as exc:
+            AscendFlashDFlyConfig.verify_target_parallel_config(spec)
+        assert f"Off-stage layers: {missing}" in str(exc.value)
 
 
 @pytest.mark.parametrize("index,input_sharded,output_sharded", [(1, True, False), (2, False, True)])

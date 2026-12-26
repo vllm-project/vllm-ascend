@@ -326,6 +326,7 @@ the model and hardware requirements in the relevant feature guide.
 | MTP | Supported. |
 | EAGLE3 | Supported only for MiniMax-M3 sparse models; the upstream restriction is lifted for these architectures. |
 | DFlash | Not supported. |
+| DFly | Experimental for HY4 Flash on Ascend 950. Enable iHC and asynchronous scheduling. Disable sequence-parallel MoE. Use eager execution except for the dedicated PP2 Decode configuration below. |
 | DSpark | Supported only for DeepSeek-V4 and GLM-5.2 MoE-DSA models. The drafter taps intermediate target layers, and the tapped hidden states are relayed across PP stages. |
 | PCP (Prefill Context Parallel) | Supported. |
 | DCP (Decode Context Parallel) | Supported; use `MooncakeConnectorV2` for KV transfer. |
@@ -341,12 +342,18 @@ the model and hardware requirements in the relevant feature guide.
 | Shared Expert DP | Supported. |
 | Quantization | Supported for all quantization methods available for the model and hardware, including W4A4, W4A8, and W8A8. |
 | Weight NZ | Supported. |
-| P/D disaggregation | Supported with PP on the Prefill node only; the Decode node must use `PP1`. |
+| P/D disaggregation | Use `PP1` on the Decode node. Experimental HY4 Flash PP Decode requires compatible KV cache groups and `MooncakeConnectorV2` in pull mode. |
 | Async scheduling | Supported. |
 | Sequence parallelism | Supported. |
 
 Notes for speculative decoding with PP:
 
+- HY4 Flash DFly reads the target's KV pages and Top-K indices on the last
+  stage. Keep every layer listed in `dfly_target_kv_layers` and
+  `dfly_target_index_layer` on that stage. For example, with 42 target layers
+  and the earliest source at zero-based index 25, `25,17` is valid and
+  `26,16` leaves a required layer on the first stage. Use matching TP sizes
+  for the target and draft. A dedicated KV producer must run without DFly.
 - DSpark drafts from taps on intermediate target layers
   (`dspark_target_layer_ids`). Taps that fall on an earlier PP stage are
   relayed to the drafter on the last stage automatically. When customizing
@@ -356,6 +363,43 @@ Notes for speculative decoding with PP:
 Speculative-decoding support varies by model, method, and model runner. See
 [Speculative Decoding](speculative_decoding.md) and the relevant model tutorial
 before enabling it with PP.
+
+For a standalone four-card HY4 Flash FP8 deployment with automatic KV sizing:
+
+```bash
+vllm serve tencent/Hy4-flash-FP8 \
+    --tensor-parallel-size 2 --pipeline-parallel-size 2 \
+    --enable-expert-parallel --enforce-eager --async-scheduling --dtype bfloat16 \
+    --kv-cache-dtype fp8 --block-size 64 --max-model-len 2048 \
+    --max-num-seqs 2 --max-num-batched-tokens 256 \
+    --engram-config '{"cpu_offload":true}' \
+    --additional-config '{"enable_fused_mc2":0,"enable_mlapo":false,"enable_flashcomm1":false}' \
+    --speculative-config '{"method":"dfly","num_speculative_tokens":5}'
+```
+
+#### HY4 Flash PP2 Decode graphs
+
+On Ascend 950, a dedicated HY4 Flash Decode worker can experimentally use
+`FULL_DECODE_ONLY` with `MooncakeConnectorV2` in pull mode. Use a ModelSlim
+W4A8 checkpoint (`W4A8_MXFP`, group size 32), BF16 compute, FP8 KV cache and
+iHC. Choose one to five draft tokens and disable sequence-parallel MoE.
+Run the Prefill worker in eager mode without DFly.
+
+Check the KV cache groups before using different PP sizes for Prefill and
+Decode. For each request, layers that share a Decode cache spec and Prefill
+DCP size must use the same Prefill block table. A PP1 Prefill worker and a
+PP2 Decode worker can violate this requirement and fail during KV transfer.
+
+Use these options on the Decode worker with a separate `kv_consumer`
+configuration. Set `decode.pp_size` to `2` on both sides of the connector.
+Omit `--enforce-eager` on the Decode worker.
+
+```bash
+--tensor-parallel-size 1 --data-parallel-size 1 --pipeline-parallel-size 2 \
+--async-scheduling --quantization ascend --dtype bfloat16 --kv-cache-dtype fp8 \
+--compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+--speculative-config '{"method":"dfly","num_speculative_tokens":5}'
+```
 
 ### PP in P/D-Disaggregated Serving
 
