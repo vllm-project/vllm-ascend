@@ -565,20 +565,28 @@ KV transfer configurations and legacy EAGLE/MTP block dropping without
 lookahead hashes fall back to existing prefill scheduling: the scheduler and
 worker cannot safely assume the same internal checkpoint boundary in these modes.
 
-Checkpoint-bearing prefill uses the existing Triton recurrence instead of the
-Ascend C FwdH implementation to export only selected FP32 chunk-start states.
+When using a BF16 SSM cache with an available FLA operator and a vLLM build
+providing the host checkpoint page map, A2/A3 (CHUNK64) and A5 (CHUNK32) run
+native FLA prefill in two stages: the first stage computes all prefixes and
+unsplit requests together and exports their BF16 final states to the cache;
+only requests with remaining tail tokens run a second FLA stage resuming from
+those BF16 states. Batches without internal checkpoint boundaries complete in
+one FLA call. Non-BF16 SSM caches (e.g. FP32), environments without the FLA
+operator, or older vLLM builds without the host page map fall back to the
+Triton recurrence.
+
+On A5, active GDN internal checkpoints enforce at least two lookahead tokens
+(`num_hash_lookahead_tokens >= 2`) so prefix-cache replay stays on the CHUNK32
+prefill path. For example, with a prefix match unit of 128, a 257-token prompt
+reuses at most 128 tokens instead of 256, and prompts differing in the lookahead
+tokens do not share that block. Disabling internal checkpoints restores the
+default behavior.
+
 Convolution history and recurrent state are written through the shared upstream
-checkpoint exporter. Enabled layers use the same Triton recurrence for cold
-prefills and cache-hit tails, including tails without a new checkpoint. At an
-exported boundary, the cold FP32 accumulator is rounded to the configured SSM
-cache dtype before continuing, matching the state restored by a cache hit.
-Decode is unchanged. This backend change needs numerical
-and performance qualification; skipping a model forward does not guarantee a
-net speedup. A persistent FP32 scratch buffer is allocated during profiling, of size
-`max_num_seqs * local_value_heads * 128 * 128 * 4` bytes. Eligible layers
-with the same VllmConfig, device and state shape share it; ubatching is excluded.
-Checkpoint export retains a view of the pre-convolution input; the pinned FLA
-convolution allocates its output separately.
-Small prefix match units can increase checkpoint traffic.
+checkpoint exporter. Only the Triton fallback allocates a persistent FP32
+scratch buffer during profiling (`max_num_seqs * local_value_heads * 128 * 128 * 4`
+bytes, shared across layers with matching `VllmConfig`, device and state shape);
+the native FLA path does not allocate this buffer. Small prefix match units can
+increase checkpoint traffic.
 
 Validate correctness, quality and performance on the deployment hardware before deploying in production.

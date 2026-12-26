@@ -168,6 +168,7 @@ class GDNSpecCausalConv1dMetadata:
 class GDNPrefillMetadata:
     causal_conv1d: GDNCausalConv1dMetadata
     chunk: GDNChunkedPrefillMetadata
+    fla_checkpoint_plan: object | None = None
 
 
 @dataclass
@@ -448,6 +449,12 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             or not all(getattr(context.get(name), "_ascend_internal_checkpoint_enabled", False) for name in layer_names)
         ):
             raise ValueError("Internal GDN checkpoint specs require Ascend-owned checkpoint-capable layers")
+        self._fla_checkpoint_prefill = False
+        if self._ascend_gdn_checkpoints:
+            from vllm_ascend.attention.gdn import use_fla_checkpoint_prefill
+
+            dtypes: tuple[torch.dtype, ...] = getattr(kv_cache_spec, "dtypes", ())
+            self._fla_checkpoint_prefill = len(dtypes) > 1 and use_fla_checkpoint_prefill(dtypes[1])
         self.supports_update_block_table = (
             self._supports_block_table_update()
             # Checkpoint offsets are masked against each group's actual state pages.
@@ -639,6 +646,19 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         prefill_num_rows = attn_metadata.non_spec_query_start_loc.size(0) - 1
         # MRV2 builds complete request metadata for recurrent attention.
         # Fresh requests must ignore reused convolution state on every rank.
+        checkpoint_plan = None
+        checkpoint = getattr(attn_metadata, "checkpoint", None)
+        if checkpoint is not None and self._fla_checkpoint_prefill:
+            from vllm_ascend.ops.gdn_checkpoint import plan_fla_checkpoints
+
+            if checkpoint.query_lens is None or checkpoint.offsets is None:
+                raise ValueError("FLA checkpoint prefill requires host lengths and offsets")
+            checkpoint_plan = plan_fla_checkpoints(
+                self,
+                checkpoint.query_lens,
+                checkpoint.offsets,
+                attn_metadata.prefill_query_start_loc.device,
+            )
         attn_metadata.non_spec_prefill_metadata = GDNPrefillMetadata(
             causal_conv1d=GDNCausalConv1dMetadata(
                 query_start_loc=attn_metadata.non_spec_query_start_loc,
@@ -646,6 +666,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 initial_state_mode=initial_state_mode,
             ),
             chunk=chunk_metadata,
+            fla_checkpoint_plan=checkpoint_plan,
         )
         return attn_metadata
 
@@ -1288,12 +1309,23 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 if checkpoint is not None:
                     # Do not round at a boundary without a reserved cache page.
                     checkpoint.checkpoint_offsets.masked_fill_(checkpoint.state_indices == NULL_BLOCK_ID, 0)
+                    targets = getattr(m, "mamba_prefill_checkpoints", None)
+                    if self._fla_checkpoint_prefill and targets is not None:
+                        # The host scheduler plan uses batch rows before spec
+                        # filtering and padding compaction. Match the device mask.
+                        checkpoint.offsets = [
+                            offset if page != NULL_BLOCK_ID else 0
+                            for offset, page in (targets.get(row, (0, NULL_BLOCK_ID)) for row in prefill_rows)
+                        ]
+                        if not any(checkpoint.offsets):
+                            checkpoint = None
             if self._USE_COMMON_KERNEL_METADATA:
                 non_spec_chunked_prefill_metadata = _build_non_spec_chunked_prefill_metadata(
                     self,
                     prefill_query_start_loc_cpu,
                     query_start_loc.device,
-                    build_device_metadata=self.build_device_chunk_metadata or self._ascend_gdn_checkpoints,
+                    build_device_metadata=(self.build_device_chunk_metadata or self._ascend_gdn_checkpoints)
+                    and not self._fla_checkpoint_prefill,
                 )
                 # Common GDN/KDA callers also consume the upstream chunk fields.
                 chunk_indices = non_spec_chunked_prefill_metadata.chunk_indices_chunk64

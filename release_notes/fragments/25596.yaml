@@ -1,0 +1,12 @@
+pr: 25596
+entries:
+  - category: performance
+    text: >-
+      On A2, A3 and A5, GDN internal prefill checkpoints
+      (`gdn_internal_prefill_checkpoints`) now run two-stage native FLA
+      prefill for BF16 SSM caches when the host checkpoint page map is
+      available: first-stage final states are exported directly without
+      materializing all chunk states, and only requests with remaining tail
+      tokens run a second FLA stage. On A5, active GDN checkpoints enforce at
+      least two lookahead tokens (`num_hash_lookahead_tokens >= 2`), which can
+      slightly reduce prefix reuse near block boundaries.
