@@ -26,6 +26,9 @@ class PunicaWrapperNPU(PunicaWrapperBase):
 
     def __init__(self, max_num_batched_tokens: int, max_batches: int, device: torch.device | str, **kwargs):
         PunicaWrapperBase.__init__(self, max_num_batched_tokens, max_batches, device)
+        # Vision profiling can run before the first LoRA mapping is installed.
+        # Keep the uninitialized token indices out of the LoRA kernels until update_metadata().
+        self.no_lora = True
         refresh_all_lora_classes()
         self._max_num_batched_tokens = max_num_batched_tokens
         self._lora_shrink_buffers: dict[tuple[int, int], torch.Tensor] = {}
