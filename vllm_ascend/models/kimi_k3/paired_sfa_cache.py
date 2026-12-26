@@ -124,7 +124,8 @@ def paired_sfa_cache_config(
     """Derive both regions from local layers, keeping empty scheduler groups intact."""
     main_mla_names, indexer_names, kda_groups = [], [], []
     drafts = {}
-    main_sizes, indexer_sizes = set(), set()
+    main_sizes: set[int] = set()
+    indexer_sizes: set[int] = set()
     for group in kv_cache_groups:
         if not group.kv_cache_specs:
             continue

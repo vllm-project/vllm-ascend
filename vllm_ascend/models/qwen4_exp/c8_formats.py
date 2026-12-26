@@ -154,6 +154,8 @@ class QSAIndexerSpec:
             raise ValueError("QSA indexer block size must divide the manager block and align to compression")
         runtime_blocks = pages.shape[0] * (spec.block_size // block_size)
         num_states = spec.get_num_kernel_states(block_size)
+        shapes: tuple[tuple[int, ...], ...]
+        dtypes: tuple[torch.dtype, ...]
         if not isinstance(spec, CircularBufferSpec) and spec.dtype == torch.uint8:
             if spec.num_kv_heads != 1:
                 raise ValueError("Quantized QSA indexer requires a single key head")

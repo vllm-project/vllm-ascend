@@ -271,8 +271,8 @@ def apply_kvpp_kv_cache_plan(config: KVCacheConfig, plan: KVPPPhysicalCachePlan)
 def ascend_kv_cache_init(vllm_model_runner: Any, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig, device: Any):
     """Inject aligned allocation into upstream init_kv_cache without altering bindings or connector signatures."""
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import is_hisparse_ascendstore_enabled
     from vllm_ascend.distributed.kv_transfer.utils.utils import allocate_transfer_buffer
-    from vllm_ascend.utils import is_hisparse_ascendstore_enabled
 
     needs_aligned_transfer = vllm_config.kv_transfer_config is not None and not is_hisparse_ascendstore_enabled(
         vllm_config, kv_cache_config
