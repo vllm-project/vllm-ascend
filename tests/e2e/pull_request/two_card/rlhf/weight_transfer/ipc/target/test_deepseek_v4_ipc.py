@@ -8,6 +8,14 @@ from tests.e2e.common.rlhf.weight_transfer.case import DEEPSEEK_V4_CASE, WeightU
 from tests.e2e.common.rlhf.weight_transfer.npu_ipc import run_npu_ipc_weight_transfer_transaction
 
 
-@pytest.mark.parametrize(("case", "packed"), pytest_model_cases("npu_ipc", model_cases=(DEEPSEEK_V4_CASE,)))
-def test_deepseek_v4_npu_ipc_direct_reload(case: WeightUpdateModelCase, packed: bool):
-    run_npu_ipc_weight_transfer_transaction(case, packed, reload_mode="direct", distinct_updates=True)
+@pytest.mark.parametrize(
+    ("case", "packed", "reload_mode"),
+    pytest_model_cases(
+        backend="npu_ipc",
+        model_cases=(DEEPSEEK_V4_CASE,),
+        packed_modes=(False,),
+        reload_modes=("direct",),
+    ),
+)
+def test_deepseek_v4_npu_ipc_direct_reload(case: WeightUpdateModelCase, packed: bool, reload_mode: str):
+    run_npu_ipc_weight_transfer_transaction(case, packed, reload_mode=reload_mode, distinct_updates=True)
