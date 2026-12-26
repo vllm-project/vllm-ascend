@@ -1731,19 +1731,39 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
                         out=source_sin,
                     )
 
-            self._publish_task(
+            task_key = "c2:compressor"
+            bundle_key = "c2:compressor:bundle"
+            had_task = task_key in self.common_v41_metadata
+            published_complete_mask = self._publish_task(
                 self.common_v41_metadata,
-                "c2:compressor",
+                task_key,
                 self._c2_complete_mask,
                 DeviceMetadataStage.COMPRESSOR,
                 build_c2_metadata,
             )
-            req.c2_complete_mask = complete_mask
-            req.c2_ring_metadata = ring_meta
-            req.c2_source_positions = source_positions
-            req.c2_source_cos = source_cos
-            req.c2_source_sin = source_sin
-            req.c2_metadata_group_id = None if self._device_metadata_in_graph else id(self._c2_complete_mask)
+            if had_task:
+                bundle = self.common_v41_metadata.get(bundle_key)
+                if bundle is None:
+                    raise RuntimeError("Missing C2 compressor metadata bundle for published task")
+                cached_mask, cached_ring, _, cached_cos, _, _ = bundle
+                if (
+                    cached_ring.shape[1] != req.num_reqs
+                    or cached_mask.shape[0] != req.num_input_tokens
+                    or (cached_cos is not None) != self._supports_device_ops
+                ):
+                    raise ValueError("Shared C2 compressor metadata bundle does not match request layout")
+            else:
+                group_id = None if self._device_metadata_in_graph else id(published_complete_mask)
+                bundle = (complete_mask, ring_meta, source_positions, source_cos, source_sin, group_id)
+                self.common_v41_metadata[bundle_key] = bundle
+            (
+                req.c2_complete_mask,
+                req.c2_ring_metadata,
+                req.c2_source_positions,
+                req.c2_source_cos,
+                req.c2_source_sin,
+                req.c2_metadata_group_id,
+            ) = bundle
 
 
 class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):

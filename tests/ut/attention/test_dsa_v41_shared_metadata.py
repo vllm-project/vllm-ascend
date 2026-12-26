@@ -433,6 +433,117 @@ class TestSharedPCPMetadata:
         assert state.global_metadata.c2_ring_metadata[1].tolist() == [8, 8]
         assert all(not builder.take_device_metadata_tasks() for builder in owners.values())
 
+    @pytest.mark.parametrize("deferred", [False, True])
+    @pytest.mark.parametrize("with_rope", [False, True])
+    def test_shared_c2_metadata_reuses_owner_bundle_and_group_id(self, builders, deferred, with_rope):
+        owner_a = builders(specialized=True)["compressor_state"]
+        owner_b = builders(specialized=True)["compressor_state"]
+        full_cos = full_sin = None
+        for owner in (owner_a, owner_b):
+            owner._uses_a5_packed_cache = False
+            if deferred:
+                owner.enable_device_metadata()
+            owner._supports_device_ops = with_rope
+            if with_rope:
+                owner.prepare_source_rope()
+                full_cos, full_sin = owner._c2_full_source_rope
+                max_tokens = owner._c2_complete_mask.shape[0]
+                rope_dim = full_cos.shape[-1]
+                owner._c2_source_cos = torch.zeros((max_tokens, 1, 1, rope_dim), dtype=full_cos.dtype)
+                owner._c2_source_sin = torch.zeros((max_tokens, 1, 1, rope_dim), dtype=full_sin.dtype)
+            else:
+                owner._c2_full_source_rope = None
+
+        batch = _batch(2, 0, "prefill")
+        shared_group: dict[str, Any] = {}
+        meta_a = owner_a.build(0, batch.local, common_v41_metadata=shared_group)
+        meta_b = owner_b.build(0, batch.local, common_v41_metadata=shared_group)
+
+        expected_group_id = id(owner_a._c2_complete_mask)
+        if deferred:
+            tasks_a = owner_a.take_device_metadata_tasks()
+            tasks_b = owner_b.take_device_metadata_tasks()
+            local_tasks_a = [task for task in tasks_a if task.group_id == expected_group_id]
+            assert len(local_tasks_a) == 1
+            assert local_tasks_a[0].stage == dsa_v41.DeviceMetadataStage.COMPRESSOR
+            assert all(task.group_id != id(owner_b._c2_complete_mask) for task in tasks_b)
+            assert all(task.group_id != expected_group_id for task in tasks_b)
+            for task in tasks_a:
+                task.run()
+
+        assert meta_a.c2_metadata_group_id == expected_group_id
+        assert meta_b.c2_metadata_group_id == expected_group_id
+        assert meta_b.c2_metadata_group_id != id(owner_b._c2_complete_mask)
+
+        assert meta_b.c2_complete_mask.data_ptr() == meta_a.c2_complete_mask.data_ptr()
+        assert meta_b.c2_ring_metadata.data_ptr() == meta_a.c2_ring_metadata.data_ptr()
+        assert meta_b.c2_source_positions.data_ptr() == meta_a.c2_source_positions.data_ptr()
+        assert meta_b.c2_ring_metadata[1].sum().item() > 0
+        assert owner_b._c2_ring_metadata.sum().item() == 0
+
+        if with_rope:
+            assert full_cos is not None and full_sin is not None
+            expected_cos = full_cos[meta_b.c2_source_positions]
+            expected_sin = full_sin[meta_b.c2_source_positions]
+            assert meta_b.c2_source_cos.shape == expected_cos.shape
+            assert meta_b.c2_source_sin.shape == expected_sin.shape
+            assert meta_b.c2_source_cos.data_ptr() == meta_a.c2_source_cos.data_ptr()
+            assert meta_b.c2_source_sin.data_ptr() == meta_a.c2_source_sin.data_ptr()
+            torch.testing.assert_close(meta_b.c2_source_cos, expected_cos)
+            torch.testing.assert_close(meta_b.c2_source_sin, expected_sin)
+            assert owner_b._c2_source_cos.abs().sum().item() == 0
+            assert owner_b._c2_source_sin.abs().sum().item() == 0
+        else:
+            assert meta_a.c2_source_cos is None
+            assert meta_a.c2_source_sin is None
+            assert meta_b.c2_source_cos is None
+            assert meta_b.c2_source_sin is None
+
+    @pytest.mark.parametrize("publisher_in_graph,consumer_in_graph", [(True, True), (False, True), (True, False)])
+    def test_shared_c2_metadata_inherits_publisher_group_id(self, builders, publisher_in_graph, consumer_in_graph):
+        owner_a = builders(specialized=True)["compressor_state"]
+        owner_b = builders(specialized=True)["compressor_state"]
+        for owner, in_graph in ((owner_a, publisher_in_graph), (owner_b, consumer_in_graph)):
+            owner._uses_a5_packed_cache = False
+            owner._supports_device_ops = False
+            owner._device_metadata_in_graph = in_graph
+
+        batch = _batch(2, 0, "prefill")
+        shared_group: dict[str, Any] = {}
+        meta_a = owner_a.build(0, batch.local, common_v41_metadata=shared_group)
+        meta_b = owner_b.build(0, batch.local, common_v41_metadata=shared_group)
+
+        expected_group_id = None if publisher_in_graph else id(owner_a._c2_complete_mask)
+        assert not owner_a.take_device_metadata_tasks()
+        assert not owner_b.take_device_metadata_tasks()
+        assert meta_a.c2_metadata_group_id == expected_group_id
+        assert meta_b.c2_metadata_group_id == expected_group_id
+        assert meta_b.c2_ring_metadata.data_ptr() == meta_a.c2_ring_metadata.data_ptr()
+        assert meta_b.c2_ring_metadata[1].sum().item() > 0
+        assert owner_b._c2_ring_metadata.sum().item() == 0
+
+    def test_shared_c2_metadata_rejects_missing_bundle_and_layout_mismatch(self, builders):
+        owner_a = builders(specialized=True)["compressor_state"]
+        owner_b = builders(specialized=True)["compressor_state"]
+        for owner in (owner_a, owner_b):
+            owner._uses_a5_packed_cache = False
+            owner._supports_device_ops = False
+
+        batch = _batch(2, 0, "prefill")
+        with pytest.raises(RuntimeError, match="Missing C2 compressor metadata bundle"):
+            owner_b.build(
+                0,
+                batch.local,
+                common_v41_metadata={"pcp_local": {"c2:compressor": owner_a._c2_complete_mask}},
+            )
+
+        shared_group: dict[str, Any] = {}
+        owner_a.build(0, batch.local, common_v41_metadata=shared_group)
+        owner_b._supports_device_ops = True
+        owner_b.prepare_source_rope()
+        with pytest.raises(ValueError, match="does not match request layout"):
+            owner_b.build(0, batch.local, common_v41_metadata=shared_group)
+
     def test_shared_batch_signature_is_recorded_and_checked(self, builders):
         builder = builders(specialized=True)["swa"]
         batch = _batch(2, 0, "prefill")
