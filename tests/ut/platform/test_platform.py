@@ -838,6 +838,39 @@ def test_validate_target_dcp_config_rejects_gqa_dcp(pcp_size):
 
 
 @pytest.mark.parametrize(
+    "model_type,architecture,heads",
+    [
+        pytest.param("qwen3_5", "Qwen3_5ForConditionalGeneration", 8, id="dense-0.8b"),
+        pytest.param("qwen3_5_moe", "Qwen3_5MoeForConditionalGeneration", 16, id="moe-35b-a3b"),
+    ],
+)
+def test_qwen3_5_target_dcp(model_type, architecture, heads):
+    from transformers import AutoConfig
+
+    # Construct the hybrid configs offline. TP4 replicates each of the two KV heads
+    # twice, so DCP2 fits the head counts but is unsupported by the Ascend backend.
+    hf_config = AutoConfig.for_model(
+        model_type,
+        architectures=[architecture],
+        text_config={"num_attention_heads": heads, "num_key_value_heads": 2},
+    )
+    model = SimpleNamespace(
+        architecture=architecture,
+        hf_config=hf_config,
+        hf_text_config=hf_config.text_config,
+        use_mla=False,
+        is_hybrid=True,
+    )
+    parallel = SimpleNamespace(tensor_parallel_size=4, prefill_context_parallel_size=1, decode_context_parallel_size=1)
+    config = SimpleNamespace(model_config=model, parallel_config=parallel)
+    _validate_target_dcp_config(config)
+
+    parallel.decode_context_parallel_size = 2
+    with pytest.raises(ValueError, match="DCP.*not supported for GQA/MQA"):
+        _validate_target_dcp_config(config)
+
+
+@pytest.mark.parametrize(
     "architecture,layer_type,heads,supported",
     [
         ("Qwen4ExpForCausalLM", "indexed_attention", 8, True),
