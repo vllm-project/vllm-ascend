@@ -105,6 +105,38 @@
 # the proxy will wait and try until the instances to be started
 # or exceeding the number of attempts
 #
+# Step 6: Prometheus Metrics
+# --------------------------
+# The proxy exposes Prometheus metrics in text exposition format on:
+#
+#   curl http://localhost:9000/metrics
+#
+# They cover the proxy-level signals that the backends cannot report: scheduling
+# load per instance, in-flight requests, recompute fallbacks and the timing split
+# between the prefiller leg and the KV-transfer leg of a request. All values are
+# aggregated inside the shared scheduler, so they stay correct with
+# `--workers > 1` and no PROMETHEUS_MULTIPROC_DIR setup is required.
+#
+# Every admitted request is counted once in `pd_proxy_requests_total`, including
+# one that fails in the prefiller leg or before the decode stream is opened, and
+# `pd_proxy_requests_failed_total{stage}` says where it stopped.
+#
+# A typical scrape configuration looks like:
+#
+#   - job_name: pd-proxy
+#     static_configs:
+#       - targets: ["127.0.0.1:9000"]
+#         labels: {role: proxy}
+#
+# The response also merges the `vllm:*` metrics of every registered prefiller
+# and decoder (relabelled with `role` and `instance`) so Prometheus does not need
+# to know how many backend instances exist or where they are. The merge is
+# refreshed in the background every `--metrics-scrape-interval` seconds (default
+# 5, 0 disables it). Hardware and runtime namespaces such as `npu_*`, `node_*`,
+# `process_*` and `python_*` are dropped before merging; see
+# `--metrics-exclude-prefix`. NPU metrics still come from npu-exporter (port
+# 8082) on every node.
+#
 # Notes:
 # - You can scale the number of prefiller and decoder servers as needed.
 # - The proxy will round-robin requests to balance load.
@@ -122,6 +154,7 @@ import inspect
 import ipaddress
 import json
 import logging
+import math
 import os
 import select
 import socket
@@ -143,6 +176,7 @@ import regex as re
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from prometheus_client.parser import text_string_to_metric_families
 from uvicorn.supervisors import Multiprocess
 
 SSE_FRAME_SEPARATOR = re.compile(rb"\r?\n\r?\n")
@@ -337,6 +371,463 @@ class RolePools:
     tainted: set[str] = field(default_factory=set)
 
 
+PROMETHEUS_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
+
+# Counter families: name -> (help text, label names). Counters without labels
+# are pre-registered with a zero sample so that rate()/increase() have a series
+# from the very first scrape.
+PROXY_COUNTERS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "pd_proxy_requests_total": ("Client requests handled by the proxy, by final result.", ("result",)),
+    "pd_proxy_requests_failed_total": (
+        "Client requests that failed, by pipeline stage.",
+        ("stage",),
+    ),
+    "pd_proxy_recompute_total": ("Recompute fallbacks triggered by stop_reason=recomputed.", ()),
+    "pd_proxy_completion_tokens_total": ("Completion tokens streamed back to clients.", ()),
+    "pd_proxy_instance_pick_total": ("Scheduling decisions per backend instance.", ("role", "instance")),
+    "pd_proxy_instances_added_total": ("Backend instances added at runtime.", ("role",)),
+    "pd_proxy_instances_removed_total": ("Backend instances removed at runtime.", ("role",)),
+}
+
+# Histogram families: name -> (help text, bucket upper bounds).
+# ``pd_proxy_request_seconds`` deliberately carries no ``result`` label: it
+# measures every admitted request, failures included, while the outcome split
+# comes from ``pd_proxy_requests_total`` without multiplying histogram series.
+PROXY_HISTOGRAMS: dict[str, tuple[str, tuple[float, ...]]] = {
+    "pd_proxy_prefill_seconds": (
+        "Proxy scheduling plus prefiller round trip, measured on the first attempt of a request.",
+        (0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0),
+    ),
+    "pd_proxy_kv_wait_seconds": (
+        "Time from the prefiller reply to the first decode chunk, i.e. decoder queueing plus KV transfer.",
+        (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0),
+    ),
+    "pd_proxy_request_seconds": (
+        "End-to-end time a client request spends inside the proxy, including recompute retries.",
+        (0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0),
+    ),
+}
+
+
+@dataclass
+class HistogramState:
+    """Cumulative bucket counts for one histogram family."""
+
+    upper_bounds: tuple[float, ...]
+    counts: list[int]
+    total: float = 0.0
+    observations: int = 0
+
+    def observe(self, value: float) -> None:
+        self.total += value
+        self.observations += 1
+        for index, upper_bound in enumerate(self.upper_bounds):
+            if value <= upper_bound:
+                self.counts[index] += 1
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "upper_bounds": list(self.upper_bounds),
+            "counts": list(self.counts),
+            "total": self.total,
+            "observations": self.observations,
+        }
+
+
+class ProxyMetrics:
+    """Counters and histograms owned by the parent process.
+
+    The state lives next to ``SharedProxyScheduler`` so that every uvicorn worker
+    reports into the same instance. Workers only send observations over the
+    existing manager RPC channel, and ``/metrics`` reads one picklable snapshot,
+    which keeps the numbers consistent without PROMETHEUS_MULTIPROC_DIR.
+    All mutating methods are called while holding the scheduler lock.
+    """
+
+    def __init__(self) -> None:
+        self._counters: dict[str, dict[tuple[str, ...], float]] = {
+            name: {(): 0.0} for name, (_, labelnames) in PROXY_COUNTERS.items() if not labelnames
+        }
+        self._histograms: dict[str, HistogramState] = {
+            name: HistogramState(bounds, [0] * len(bounds)) for name, (_, bounds) in PROXY_HISTOGRAMS.items()
+        }
+
+    def inc(self, name: str, amount: float = 1.0, **labels: str) -> None:
+        labelnames = PROXY_COUNTERS[name][1]
+        key = tuple(labels[label] for label in labelnames)
+        series = self._counters.setdefault(name, {})
+        series[key] = series.get(key, 0.0) + amount
+
+    def observe(self, name: str, value: float) -> None:
+        self._histograms[name].observe(value)
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "counters": {name: dict(series) for name, series in self._counters.items()},
+            "histograms": {name: state.snapshot() for name, state in self._histograms.items()},
+        }
+
+
+def _escape_label_value(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
+def _format_labels(labels: dict[str, str]) -> str:
+    if not labels:
+        return ""
+    rendered = ",".join(f'{name}="{_escape_label_value(value)}"' for name, value in labels.items())
+    return "{" + rendered + "}"
+
+
+def _format_value(value: float) -> str:
+    value = float(value)
+    if math.isnan(value):
+        return "NaN"
+    if math.isinf(value):
+        return "+Inf" if value > 0 else "-Inf"
+    return repr(value)
+
+
+def render_metrics(snapshot: dict[str, Any]) -> bytes:
+    """Render a scheduler snapshot in the Prometheus text exposition format."""
+    lines: list[str] = []
+
+    def emit(name: str, help_text: str, metric_type: str, samples: list[tuple[dict[str, str], float]]) -> None:
+        lines.append(f"# HELP {name} {help_text}")
+        lines.append(f"# TYPE {name} {metric_type}")
+        for labels, value in samples:
+            lines.append(f"{name}{_format_labels(labels)} {_format_value(value)}")
+
+    emit(
+        "pd_proxy_inflight_requests",
+        "Client requests currently tracked by the proxy.",
+        "gauge",
+        [({}, snapshot["inflight_requests"])],
+    )
+    emit(
+        "pd_proxy_waiting_instances",
+        "Backend instances registered but not healthy yet.",
+        "gauge",
+        [({}, snapshot["waiting_instances"])],
+    )
+    for name, field_name, help_text in (
+        ("pd_proxy_instance_active_tokens", "active_tokens", "Token load reserved by the scheduler per instance."),
+        ("pd_proxy_instance_active_kv_cache", "active_kv_cache", "KV pressure reserved by the scheduler per instance."),
+    ):
+        emit(
+            name,
+            help_text,
+            "gauge",
+            [
+                ({"role": item["role"], "instance": item["instance"]}, item[field_name])
+                for item in snapshot["instances"]
+            ],
+        )
+    emit(
+        "pd_proxy_instance_tainted",
+        "1 when the instance is draining and no longer receives new requests.",
+        "gauge",
+        [
+            ({"role": item["role"], "instance": item["instance"]}, 1.0 if item["tainted"] else 0.0)
+            for item in snapshot["instances"]
+        ],
+    )
+
+    for name, (help_text, labelnames) in PROXY_COUNTERS.items():
+        samples = [
+            ({labelnames[index]: label_value for index, label_value in enumerate(key)}, value)
+            for key, value in snapshot["counters"].get(name, {}).items()
+        ]
+        emit(name, help_text, "counter", samples)
+
+    for name, (help_text, _) in PROXY_HISTOGRAMS.items():
+        state = snapshot["histograms"][name]
+        lines.append(f"# HELP {name} {help_text}")
+        lines.append(f"# TYPE {name} histogram")
+        for upper_bound, count in zip(state["upper_bounds"], state["counts"]):
+            lines.append(f'{name}_bucket{{le="{_format_value(upper_bound)}"}} {_format_value(count)}')
+        lines.append(f'{name}_bucket{{le="+Inf"}} {_format_value(state["observations"])}')
+        lines.append(f"{name}_sum {_format_value(state['total'])}")
+        lines.append(f"{name}_count {_format_value(state['observations'])}")
+
+    backend = snapshot.get("backend_metrics")
+    if backend is not None:
+        emit(
+            "pd_proxy_backend_up",
+            "1 when the last background scrape of this backend's /metrics succeeded.",
+            "gauge",
+            [
+                ({"role": role, "instance": instance}, value)
+                for (role, instance), value in sorted((backend.get("up") or {}).items())
+            ],
+        )
+        emit(
+            "pd_proxy_backend_scrape_timestamp_seconds",
+            "Unix time when the last backend metrics scrape round finished (0 before the first round).",
+            "gauge",
+            [({}, float(backend.get("timestamp") or 0.0))],
+        )
+        emit(
+            "pd_proxy_backend_scrape_seconds",
+            "Duration of the last backend metrics scrape round.",
+            "gauge",
+            [({}, float(backend.get("scrape_seconds") or 0.0))],
+        )
+        backend_text = (backend.get("text") or "").strip()
+        if backend_text:
+            lines.append(backend_text)
+
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+# Hardware and runtime namespaces are deliberately not re-exported by the proxy.
+# npu_/node_/dcgm_/dcmi_/container_/machine_ come from hardware exporters rather
+# than vllm serve; process_/python_ are prometheus_client's per-process default
+# collectors and only add duplicate series once merged across backends; pd_proxy_
+# belongs to the proxy itself.
+DEFAULT_METRICS_EXCLUDE_PREFIXES: tuple[str, ...] = (
+    "npu_",
+    "node_",
+    "dcgm_",
+    "dcmi_",
+    "container_",
+    "machine_",
+    "process_",
+    "python_",
+    # The proxy's own namespace; a backend must never collide with it inside the
+    # same exposition (duplicate HELP/TYPE would fail the whole scrape).
+    "pd_proxy_",
+)
+MAX_BACKEND_SCRAPE_CONCURRENCY = 16
+_TYPED_METRIC_FAMILIES = frozenset({"counter", "gauge", "histogram", "summary", "untyped"})
+
+
+def _backend_metrics_headers() -> dict[str, str]:
+    return {"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}"}
+
+
+def _escape_help_text(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("\n", "\\n")
+
+
+def _with_backend_identity_labels(labels: dict[str, str], role: str, instance: str) -> dict[str, str]:
+    """Attach proxy-assigned ``role``/``instance`` labels to a backend sample.
+
+    ``instance`` is what keeps two backends distinguishable after their series
+    are merged into a single scrape target. A backend that already emits either
+    name keeps its value under ``exported_<label>``, following Prometheus'
+    honor_labels convention.
+    """
+    identity = {"role": role, "instance": instance}
+    relabelled = {f"exported_{key}" if key in identity else key: value for key, value in labels.items()}
+    relabelled.update(identity)
+    return relabelled
+
+
+async def fetch_backend_metrics(
+    client: httpx.AsyncClient,
+    role: str,
+    host: str,
+    port: int,
+    timeout: float,
+) -> dict[str, Any]:
+    """GET one backend's ``/metrics``; never raises so one failure cannot sink a round."""
+    instance = instance_label(host, port)
+    try:
+        response = await client.get(
+            f"{build_server_url(host, port)}/metrics",
+            headers=_backend_metrics_headers(),
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        return {"role": role, "instance": instance, "ok": True, "text": response.text}
+    except Exception as exc:  # noqa: BLE001 - one broken backend must not break the whole round
+        logger.warning("Scraping /metrics from %s (%s) failed: %s", instance, role, exc)
+        return {"role": role, "instance": instance, "ok": False, "text": "", "error": str(exc)}
+
+
+async def scrape_backend_metrics(
+    targets: list[tuple[str, str, int]],
+    *,
+    timeout: float = 3.0,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch ``/metrics`` from every target with bounded concurrency.
+
+    Uses its own short-lived client rather than the data-plane ``WorkerRuntime``
+    clients: those are bound to ``/v1`` and shared with inference requests, while
+    a scrape must neither disturb nor be blocked by them.
+    """
+    if not targets:
+        return []
+    concurrency = max(1, min(MAX_BACKEND_SCRAPE_CONCURRENCY, len(targets)))
+    limits = httpx.Limits(max_connections=concurrency, max_keepalive_connections=concurrency)
+    semaphore = asyncio.Semaphore(concurrency)
+    async with httpx.AsyncClient(limits=limits, transport=transport) as client:
+
+        async def bounded(role: str, host: str, port: int) -> dict[str, Any]:
+            async with semaphore:
+                return await fetch_backend_metrics(client, role, host, port, timeout)
+
+        return list(await asyncio.gather(*(bounded(role, host, port) for role, host, port in targets)))
+
+
+def _normalize_family_type(metric_type: str) -> str:
+    return metric_type if metric_type in _TYPED_METRIC_FAMILIES else "untyped"
+
+
+def _metric_is_excluded(name: str, exclude_prefixes: tuple[str, ...]) -> bool:
+    # ``*_created`` samples carry backend wall-clock creation times that are
+    # meaningless once several backends are merged; the parser exposes them as
+    # their own untyped families.
+    return name.endswith("_created") or name.startswith(exclude_prefixes)
+
+
+def merge_backend_metrics(
+    results: list[dict[str, Any]],
+    *,
+    exclude_prefixes: tuple[str, ...] = DEFAULT_METRICS_EXCLUDE_PREFIXES,
+) -> dict[str, Any]:
+    """Merge scraped backend expositions into one relabelled, Prometheus-valid slice.
+
+    Series stay per backend (``instance`` label) instead of being summed here:
+    Prometheus aggregates at query time, so no per-instance attribution is lost.
+    HELP/TYPE metadata is preserved so histogram and counter semantics survive
+    the round trip.
+    """
+    merged: dict[str, dict[str, Any]] = {}
+    seen: dict[str, set[tuple[str, tuple[tuple[str, str], ...]]]] = {}
+    up: dict[tuple[str, str], float] = {}
+    failed: list[str] = []
+
+    for result in results:
+        role, instance = result["role"], result["instance"]
+        up[(role, instance)] = 0.0
+        if not result["ok"]:
+            failed.append(f"{role}:{instance}")
+            continue
+        try:
+            families = list(text_string_to_metric_families(result["text"]))
+        except ValueError as exc:
+            logger.warning("Malformed /metrics exposition from %s (%s): %s", instance, role, exc)
+            failed.append(f"{role}:{instance}")
+            continue
+        up[(role, instance)] = 1.0
+        for family in families:
+            if _metric_is_excluded(family.name, exclude_prefixes):
+                continue
+            metric_type = _normalize_family_type(family.type)
+            existing = merged.get(family.name)
+            if existing is None:
+                existing = {
+                    "name": family.name,
+                    "help": family.documentation,
+                    "type": metric_type,
+                    "samples": [],
+                }
+                merged[family.name] = existing
+            elif existing["type"] != metric_type:
+                logger.warning(
+                    "Dropping %s from %s (%s): type %s conflicts with %s",
+                    family.name,
+                    instance,
+                    role,
+                    metric_type,
+                    existing["type"],
+                )
+                continue
+            for sample in family.samples:
+                if sample.name.endswith("_created"):
+                    continue
+                labels = _with_backend_identity_labels(sample.labels, role, instance)
+                dedupe_key = (sample.name, tuple(sorted(labels.items())))
+                family_seen = seen.setdefault(family.name, set())
+                if dedupe_key in family_seen:
+                    logger.warning("Dropping duplicate sample %s from %s (%s)", sample.name, instance, role)
+                    continue
+                family_seen.add(dedupe_key)
+                existing["samples"].append((sample.name, labels, float(sample.value)))
+
+    return {
+        "families": [merged[name] for name in sorted(merged) if merged[name]["samples"]],
+        "up": up,
+        "failed": failed,
+    }
+
+
+def render_backend_families(families: list[dict[str, Any]]) -> str:
+    """Serialize merged backend families back to the Prometheus text format."""
+    lines: list[str] = []
+    for family in families:
+        help_text = _escape_help_text(family["help"])
+        if help_text:
+            lines.append(f"# HELP {family['name']} {help_text}")
+        lines.append(f"# TYPE {family['name']} {family['type']}")
+        for sample_name, labels, value in family["samples"]:
+            lines.append(f"{sample_name}{_format_labels(labels)} {_format_value(value)}")
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+async def collect_backend_metrics(
+    scheduler: "SharedProxyScheduler",
+    *,
+    timeout: float,
+    exclude_prefixes: tuple[str, ...],
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    """Scrape every registered backend once and return a payload for ``set_backend_metrics``."""
+    snapshot = scheduler.get_snapshot()
+    targets = [("prefill", server["host"], server["port"]) for server in snapshot["prefill_instances"]]
+    targets += [("decode", server["host"], server["port"]) for server in snapshot["decode_instances"]]
+    results = await scrape_backend_metrics(targets, timeout=timeout, transport=transport)
+    payload = merge_backend_metrics(results, exclude_prefixes=exclude_prefixes)
+    payload["text"] = render_backend_families(payload.pop("families"))
+    return payload
+
+
+class BackendMetricsPoller:
+    """Background job that merges every backend's ``/metrics`` into one exposition.
+
+    Runs in the process that owns ``SharedProxyScheduler`` (the parent when
+    ``--workers > 1``, otherwise the single worker), so the fan-out stays one
+    round per ``--metrics-scrape-interval`` regardless of the worker count or how
+    many Prometheus servers scrape the proxy. Workers only read the published
+    payload through ``metrics_snapshot``; they never talk to backends for metrics.
+    """
+
+    def __init__(self, scheduler: "SharedProxyScheduler", args: argparse.Namespace) -> None:
+        self.scheduler = scheduler
+        self.interval = float(args.metrics_scrape_interval)
+        self.timeout = float(args.metrics_scrape_timeout)
+        self.exclude_prefixes = (
+            tuple(args.metrics_exclude_prefix)
+            if args.metrics_exclude_prefix is not None
+            else DEFAULT_METRICS_EXCLUDE_PREFIXES
+        )
+        self.thread = threading.Thread(target=self._run, name="pd-proxy-backend-metrics", daemon=True)
+        self.thread.start()
+
+    def _run(self) -> None:
+        while True:
+            started = time.monotonic()
+            try:
+                payload = asyncio.run(self.scrape_once())
+            except Exception:
+                logger.exception("Backend metrics scrape round failed")
+            else:
+                payload["scrape_seconds"] = time.monotonic() - started
+                payload["timestamp"] = time.time()
+                self.scheduler.set_backend_metrics(payload)
+            time.sleep(max(0.0, self.interval - (time.monotonic() - started)))
+
+    async def scrape_once(self) -> dict[str, Any]:
+        return await collect_backend_metrics(
+            self.scheduler,
+            timeout=self.timeout,
+            exclude_prefixes=self.exclude_prefixes,
+        )
+
+
 def setup_logging(log_level: str) -> None:
     logging.basicConfig(
         level=logging.WARNING,
@@ -383,6 +874,11 @@ def server_key(host: str, port: int) -> str:
     return f"{normalize_host(host)}:{int(port)}"
 
 
+def instance_label(host: str, port: int) -> str:
+    """Human readable instance identity used as a Prometheus label value."""
+    return f"{host}:{int(port)}"
+
+
 def build_server_url(host: str, port: int) -> str:
     url = f"http://{host}:{port}"
     try:
@@ -415,6 +911,9 @@ class SharedProxyScheduler:
             ServerRole.DECODE: RolePools(),
         }
         self._ordinal = 0
+        self.metrics = ProxyMetrics()
+        # Last merged backend /metrics payload, filled by BackendMetricsPoller.
+        self._backend_metrics: dict[str, Any] | None = None
 
         for host, port in prefiller_instances:
             self._add_server_no_lock(ServerRole.PREFILL, host, port)
@@ -513,6 +1012,61 @@ class SharedProxyScheduler:
                 "request_num": self.request_num,
             }
 
+    def set_backend_metrics(self, payload: dict[str, Any]) -> None:
+        with self._lock:
+            self._backend_metrics = payload
+
+    def metrics_snapshot(self) -> dict[str, Any]:
+        """Picklable view of scheduling state plus proxy metrics, for /metrics."""
+        with self._lock:
+            snapshot: dict[str, Any] = {
+                "inflight_requests": self.request_num,
+                "waiting_instances": len(self.waiting_nodes),
+                "backend_metrics": self._backend_metrics,
+                "instances": [
+                    {
+                        "role": role.value,
+                        "instance": instance_label(entry.host, entry.port),
+                        "active_tokens": entry.active_tokens,
+                        "active_kv_cache": entry.active_kv_cache,
+                        "tainted": key in self._pool(role).tainted,
+                    }
+                    for role in ServerRole
+                    for key, entry in sorted(self._pool(role).servers.items(), key=lambda item: item[1].ordinal)
+                ],
+            }
+            snapshot.update(self.metrics.snapshot())
+            return snapshot
+
+    def _record_metrics_no_lock(self, metrics: dict[str, Any] | None) -> None:
+        if not metrics:
+            return
+        recompute = int(metrics.get("recompute") or 0)
+        if recompute > 0:
+            self.metrics.inc("pd_proxy_recompute_total", float(recompute))
+        completion_tokens = int(metrics.get("completion_tokens") or 0)
+        if completion_tokens > 0:
+            self.metrics.inc("pd_proxy_completion_tokens_total", float(completion_tokens))
+
+        failed_stage = metrics.get("failed_stage")
+        if failed_stage == "cancelled":
+            result = "cancelled"
+        elif failed_stage:
+            result = "error"
+            self.metrics.inc("pd_proxy_requests_failed_total", stage=str(failed_stage))
+        else:
+            result = "ok"
+        self.metrics.inc("pd_proxy_requests_total", result=result)
+
+        for field_name, metric_name in (
+            ("prefill_seconds", "pd_proxy_prefill_seconds"),
+            ("kv_wait_seconds", "pd_proxy_kv_wait_seconds"),
+            ("e2e_seconds", "pd_proxy_request_seconds"),
+        ):
+            value = metrics.get(field_name)
+            if value is not None:
+                self.metrics.observe(metric_name, max(0.0, float(value)))
+
     def _pick_server(
         self,
         role: ServerRole,
@@ -542,6 +1096,9 @@ class SharedProxyScheduler:
         if kv_cache:
             entry.active_kv_cache += load
         self._push_heap(role, key)
+        self.metrics.inc(
+            "pd_proxy_instance_pick_total", role=role.value, instance=instance_label(entry.host, entry.port)
+        )
         return {"key": key, "host": entry.host, "port": entry.port}
 
     def _release_load(
@@ -593,12 +1150,14 @@ class SharedProxyScheduler:
         decoder_key: str | None,
         decoder_load: float,
         release_prefill_kv: bool,
+        metrics: dict[str, Any] | None = None,
     ) -> None:
         with self._lock:
             if release_prefill_kv:
                 self._release_load(ServerRole.PREFILL, prefiller_key, prefiller_load, kv_cache=True)
             self._release_load(ServerRole.DECODE, decoder_key, decoder_load, active_tokens=True)
             self.request_num = max(0, self.request_num - 1)
+            self._record_metrics_no_lock(metrics)
 
     def get_waiting_nodes(self) -> dict[str, tuple[str, tuple[str, int], int]]:
         with self._lock:
@@ -633,6 +1192,7 @@ class SharedProxyScheduler:
                 self._push_heap(role, key)
                 return
             if self._add_server_no_lock(role, host, port):
+                self.metrics.inc("pd_proxy_instances_added_total", role=role.value)
                 self.log_status(f"Add {role.value} instance: {host}:{port}.")
 
     def drop_waiting_instance(self, key: str) -> None:
@@ -657,6 +1217,7 @@ class SharedProxyScheduler:
                 self.waiting_nodes.pop(key, None)
             pool.tainted.difference_update(keys)
             if removed:
+                self.metrics.inc("pd_proxy_instances_removed_total", float(len(keys)), role=role.value)
                 self._reset_heap(role, bump_seq=True)
                 self.log_status(f"Remove {role.value} instances: {sorted(keys)}.")
             return False
@@ -673,6 +1234,7 @@ class SharedProxyScheduler:
                 for key in keys:
                     pool.servers.pop(key, None)
                 pool.tainted.clear()
+                self.metrics.inc("pd_proxy_instances_removed_total", float(len(keys)), role=role.value)
                 self._reset_heap(role, bump_seq=True)
                 self.log_status(f"Remove {role.value} instances after drain: {keys}.")
 
@@ -847,6 +1409,33 @@ def parse_args() -> argparse.Namespace:
         help="Check interval (seconds) for waiting nodes to be started",
     )
     parser.add_argument(
+        "--metrics-scrape-interval",
+        type=float,
+        default=5.0,
+        help=(
+            "Seconds between background scrapes of every backend's /metrics merged into this proxy's /metrics. "
+            "Set to 0 to disable backend aggregation and expose proxy-only series."
+        ),
+    )
+    parser.add_argument(
+        "--metrics-scrape-timeout",
+        type=float,
+        default=3.0,
+        help="Per-backend timeout in seconds for the background /metrics scrape.",
+    )
+    parser.add_argument(
+        "--metrics-exclude-prefix",
+        type=str,
+        nargs="*",
+        default=None,
+        metavar="PREFIX",
+        help=(
+            "Metric name prefixes dropped from merged backend metrics. "
+            f"Defaults to: {', '.join(DEFAULT_METRICS_EXCLUDE_PREFIXES)}. "
+            "Pass the flag with no value to keep every backend metric."
+        ),
+    )
+    parser.add_argument(
         "--workers",
         type=int,
         default=4,
@@ -894,6 +1483,8 @@ def bootstrap_parent_process(args: argparse.Namespace) -> None:
 
     shared_scheduler = SharedProxyScheduler(args.prefiller_instances, args.decoder_instances)
     NodeListener(shared_scheduler)
+    if args.metrics_scrape_interval > 0:
+        BackendMetricsPoller(shared_scheduler, args)
 
     authkey = os.urandom(16)
     manager = SchedulerManager(address=("127.0.0.1", 0), authkey=authkey)
@@ -910,6 +1501,8 @@ def _ensure_scheduler(args) -> SharedProxyScheduler:
         return shared_scheduler
     shared_scheduler = SharedProxyScheduler(args.prefiller_instances, args.decoder_instances)
     NodeListener(shared_scheduler)
+    if args.metrics_scrape_interval > 0:
+        BackendMetricsPoller(shared_scheduler, args)
     return shared_scheduler
 
 
@@ -1074,14 +1667,42 @@ async def _abort_prefill_selection(
     prefiller_score: float,
     *,
     is_initial_request: bool,
+    metrics: dict[str, Any] | None = None,
 ) -> None:
     if is_initial_request:
-        await runtime.schedule("finish_request", prefiller_key, prefiller_score, None, 0.0, release_prefill_kv=True)
+        # A failed initial request still has to leave the in-flight gauge and be
+        # counted in pd_proxy_requests_total, so its metrics payload is recorded
+        # by the same finish_request call that releases its reservations.
+        await runtime.schedule(
+            "finish_request",
+            prefiller_key,
+            prefiller_score,
+            None,
+            0.0,
+            release_prefill_kv=True,
+            metrics=metrics,
+        )
     else:
+        # A recompute is part of a request that is already being tracked, so its
+        # failure is reported once by that request's own finish_request.
         await runtime.schedule("release_prefill_kv", prefiller_key, prefiller_score)
 
 
-async def _finish_instance(runtime: WorkerRuntime, info: InstanceInfo, *, release_prefill_kv: bool) -> None:
+def _failure_metrics(stage: str, request_started_at: float | None) -> dict[str, Any]:
+    """Metrics payload for a request that fails before its decode stream starts."""
+    metrics: dict[str, Any] = {"failed_stage": stage}
+    if request_started_at is not None:
+        metrics["e2e_seconds"] = time.monotonic() - request_started_at
+    return metrics
+
+
+async def _finish_instance(
+    runtime: WorkerRuntime,
+    info: InstanceInfo,
+    *,
+    release_prefill_kv: bool,
+    metrics: dict[str, Any] | None = None,
+) -> None:
     await runtime.schedule(
         "finish_request",
         info.prefiller_key,
@@ -1089,6 +1710,7 @@ async def _finish_instance(runtime: WorkerRuntime, info: InstanceInfo, *, releas
         None if info.decoder_released else info.decoder_key,
         info.decoder_score,
         release_prefill_kv,
+        metrics,
     )
     info.decoder_released = True
 
@@ -1106,6 +1728,7 @@ async def assign_instances(
     request_length: int,
     *,
     is_initial_request: bool,
+    request_started_at: float | None = None,
 ) -> InstanceInfo:
     runtime = get_runtime()
     args = get_global_args()
@@ -1128,8 +1751,15 @@ async def assign_instances(
             max_retries=args.max_retries,
             base_delay=args.retry_delay,
         )
-    except (Exception, asyncio.CancelledError):
-        await _abort_prefill_selection(runtime, prefiller_key, prefiller_score, is_initial_request=is_initial_request)
+    except (Exception, asyncio.CancelledError) as exc:
+        stage = "cancelled" if isinstance(exc, asyncio.CancelledError) else "prefill"
+        await _abort_prefill_selection(
+            runtime,
+            prefiller_key,
+            prefiller_score,
+            is_initial_request=is_initial_request,
+            metrics=_failure_metrics(stage, request_started_at) if is_initial_request else None,
+        )
         raise
 
     response_json = response.json()
@@ -1144,8 +1774,15 @@ async def assign_instances(
         decoder_key = decoder["key"]
         prefiller_client = await runtime.get_client(ServerRole.PREFILL, prefiller_key)
         decoder_client = await runtime.get_client(ServerRole.DECODE, decoder_key)
-    except (Exception, asyncio.CancelledError):
-        await _abort_prefill_selection(runtime, prefiller_key, prefiller_score, is_initial_request=is_initial_request)
+    except (Exception, asyncio.CancelledError) as exc:
+        stage = "cancelled" if isinstance(exc, asyncio.CancelledError) else "decode_pick"
+        await _abort_prefill_selection(
+            runtime,
+            prefiller_key,
+            prefiller_score,
+            is_initial_request=is_initial_request,
+            metrics=_failure_metrics(stage, request_started_at) if is_initial_request else None,
+        )
         if decoder_key is not None:
             await runtime.schedule("release_decoder", decoder_key, decoder_score)
         raise
@@ -1197,6 +1834,9 @@ async def handle_completions_impl(api: str, request: Request):
     runtime = get_runtime()
     args = get_global_args()
     request_released = False
+    # Timings used to split end-to-end TTFT into a prefiller leg and a KV leg.
+    request_started_at = time.monotonic()
+    prefill_done_at: float | None = None
     try:
         req_data = await request.json()
         if args.enable_prefill_affinity and (session_id := request.headers.get("X-Session-Id")):
@@ -1205,7 +1845,14 @@ async def handle_completions_impl(api: str, request: Request):
             req_data["request_id"] = request_id
         req_body = await request.body()
         request_length = len(req_body)
-        instance_info = await assign_instances(api, req_data, request_length, is_initial_request=True)
+        instance_info = await assign_instances(
+            api,
+            req_data,
+            request_length,
+            is_initial_request=True,
+            request_started_at=request_started_at,
+        )
+        prefill_done_at = time.monotonic()
         stream_flag = bool(req_data.get("stream", False))
         chat_flag = "messages" in req_data
         # A streaming frame may carry several tokens (--stream-interval > 1),
@@ -1246,13 +1893,23 @@ async def handle_completions_impl(api: str, request: Request):
         except StopAsyncIteration:
             preopened_first = b""
         except httpx.HTTPStatusError as exc:
-            await _finish_instance(runtime, instance_info, release_prefill_kv=True)
+            await _finish_instance(
+                runtime,
+                instance_info,
+                release_prefill_kv=True,
+                metrics=_failure_metrics("decode_status", request_started_at),
+            )
             request_released = True
             return Response(
                 content=exc.response.content, status_code=exc.response.status_code, media_type="application/json"
             )
         except httpx.RequestError as exc:
-            await _finish_instance(runtime, instance_info, release_prefill_kv=True)
+            await _finish_instance(
+                runtime,
+                instance_info,
+                release_prefill_kv=True,
+                metrics=_failure_metrics("decode_connect", request_started_at),
+            )
             request_released = True
             # Log details server-side only: the exception text can carry
             # request-controlled data and must not be echoed to the client.
@@ -1277,6 +1934,8 @@ async def handle_completions_impl(api: str, request: Request):
             retry_count = 0
             retry = True
             completion_tokens = 0
+            first_chunk_at: float | None = None
+            failed_stage: str | None = None
             reported_prefiller_cached_tokens = instance_info.prefiller_cached_tokens
             # Non-streaming replies are assembled into one document instead of
             # one JSON object per frame, so the accumulated document and whether
@@ -1318,6 +1977,8 @@ async def handle_completions_impl(api: str, request: Request):
                     async with aclosing(iter_response_frames(gen)) as frames:
                         async for frame in frames:
                             if not released_kv and frame.raw:
+                                if first_chunk_at is None:
+                                    first_chunk_at = time.monotonic()
                                 await release_prefill_kv_once()
                             if frame.payload is None:
                                 if stream_flag:
@@ -1442,6 +2103,7 @@ async def handle_completions_impl(api: str, request: Request):
                                 f"for request {instance_info.request_id}"
                             )
             except asyncio.CancelledError:
+                failed_stage = "cancelled"
                 logger.warning(
                     "Streaming from decoder %s:%s was cancelled; releasing request %s resources",
                     instance_info.decoder_host,
@@ -1450,10 +2112,12 @@ async def handle_completions_impl(api: str, request: Request):
                 )
                 raise
             except IncompleteNonStreamResponseError:
+                failed_stage = "decode_incomplete"
                 # Propagate so the caller can answer with a 502 instead of an
                 # empty 200 body.
                 raise
             except Exception as exc:
+                failed_stage = "decode_stream"
                 logger.error(
                     "Error during streaming from decoder %s:%s: %s while handling request %s; releasing prefiller KV",
                     instance_info.decoder_host,
@@ -1468,9 +2132,29 @@ async def handle_completions_impl(api: str, request: Request):
                     # caller surface the upstream status code or a 5xx instead.
                     raise
             finally:
-                await _finish_instance(runtime, instance_info, release_prefill_kv=not released_kv)
-                released_kv = True
+                # Mark the request as released before awaiting: if this generator is
+                # cancelled mid-await, the shielded release still completes and the
+                # outer handler does not release the same request twice.
                 request_released = True
+                metrics: dict[str, Any] = {
+                    "prefill_seconds": None if prefill_done_at is None else prefill_done_at - request_started_at,
+                    "kv_wait_seconds": (
+                        None if prefill_done_at is None or first_chunk_at is None else first_chunk_at - prefill_done_at
+                    ),
+                    "e2e_seconds": time.monotonic() - request_started_at,
+                    "recompute": retry_count,
+                    "completion_tokens": completion_tokens,
+                    "failed_stage": failed_stage,
+                }
+                await asyncio.shield(
+                    _finish_instance(
+                        runtime,
+                        instance_info,
+                        release_prefill_kv=not released_kv,
+                        metrics=metrics,
+                    )
+                )
+                released_kv = True
 
         if stream_flag:
             return StreamingResponse(generate_stream(), media_type="text/event-stream; charset=utf-8")
@@ -1487,7 +2171,12 @@ async def handle_completions_impl(api: str, request: Request):
         print(f"Error occurred in disagg prefill proxy server - {api} endpoint")
         print("".join(traceback.format_exception(*exc_info)))
         if not request_released and "instance_info" in locals():
-            await _finish_instance(runtime, instance_info, release_prefill_kv=True)
+            await _finish_instance(
+                runtime,
+                instance_info,
+                release_prefill_kv=True,
+                metrics=_failure_metrics("proxy_error", request_started_at),
+            )
             request_released = True
         if isinstance(e, IncompleteNonStreamResponseError):
             return JSONResponse(
@@ -1629,6 +2318,12 @@ async def reset_prefix_cache(request: Request):
 @app.get("/healthcheck")
 async def healthcheck():
     return get_runtime().scheduler.healthcheck()
+
+
+@app.get("/metrics")
+async def metrics():
+    snapshot = get_runtime().scheduler.metrics_snapshot()
+    return Response(content=render_metrics(snapshot), media_type=PROMETHEUS_CONTENT_TYPE)
 
 
 @app.post("/instances/add")
