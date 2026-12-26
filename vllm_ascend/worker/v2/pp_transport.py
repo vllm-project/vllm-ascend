@@ -9,10 +9,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Protocol
 
 import torch
-import torch.distributed as dist
-from torch.overrides import TorchFunctionMode
 from vllm.config import VllmConfig
-from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.forward_context import get_forward_context
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -23,66 +20,6 @@ if TYPE_CHECKING:
     from transformers import PretrainedConfig
 
 _PP_TRANSPORT_PREFIX = "pp_transport"
-
-
-class _BatchedP2P(TorchFunctionMode):
-    """Defer just the PP device P2P calls made by one tensor dictionary."""
-
-    def __init__(self, pp: GroupCoordinator) -> None:
-        self.pp = pp
-        self.ops: list[dist.P2POp] = []
-        self.works: list[dist.Work] = []
-
-    def __torch_function__(self, func, types, args=(), kwargs=None):
-        kwargs = kwargs or {}
-        if kwargs.get("group") is not self.pp.device_group or func not in (dist.isend, dist.irecv):
-            return func(*args, **kwargs)
-
-        send = func is dist.isend
-        tensor = args[0].contiguous() if send else args[0]
-        peer = kwargs["dst" if send else "src"]
-        self.ops.append(dist.P2POp(func, tensor, peer, group=self.pp.device_group, tag=kwargs["tag"]))
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        super().__exit__(exc_type, exc_val, exc_tb)
-        if exc_type is not None or not self.ops:
-            return
-        if len(self.ops) == 1:
-            op = self.ops[0]
-            self.works = [op.op(op.tensor, op.peer, group=op.group, tag=op.tag)]
-        else:
-            self.works = dist.batch_isend_irecv(self.ops)
-
-    def is_completed(self) -> bool:
-        return all(work.is_completed() for work in self.works)
-
-    def wait(self) -> None:
-        # Each deferred call returned this same handle. Drain the batch once
-        # and retain contiguous send buffers until then.
-        for work in self.works:
-            work.wait()
-        self.works.clear()
-        if self.ops and self.ops[0].op is dist.isend:
-            self.pp._reap_completed_isends()
-        self.ops.clear()
-
-
-class BatchedPPTransport:
-    def __init__(self, pp: GroupCoordinator) -> None:
-        self.pp = pp
-        # Warm up every PP rank before the first neighbor-only batch.
-        dist.barrier(group=pp.device_group)
-
-    def isend_tensor_dict(self, *args, **kwargs):
-        with _BatchedP2P(self.pp) as batch:
-            handles = self.pp.isend_tensor_dict(*args, **kwargs)
-        # Wait for CPU sends too before the batch reaps the upstream send buffers.
-        return [handle for handle in handles if handle is not batch] + [batch]
-
-    def irecv_tensor_dict(self, *args, **kwargs):
-        with _BatchedP2P(self.pp):
-            return self.pp.irecv_tensor_dict(*args, **kwargs)
 
 
 class _PPTransportModel(Protocol):

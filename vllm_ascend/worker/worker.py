@@ -147,8 +147,6 @@ else:
 if TYPE_CHECKING:
     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
 
-    from vllm_ascend.worker.v2.pp_transport import BatchedPPTransport
-
 
 _STATIC_KERNEL_SHUTDOWN_TIMEOUT = timedelta(seconds=3)
 _NPU_SMI_TIMEOUT_SECONDS = timedelta(seconds=10).total_seconds()
@@ -238,8 +236,6 @@ def _warmup_token_budget(free_bytes: int, headroom: int, max_num_tokens: int) ->
 
 
 class NPUWorker(GPUWorker):
-    _pp_batch: "BatchedPPTransport | None" = None
-
     # A weights-only wake can leave bound KV views pointing at unmapped memory.
     _kv_cache_suspended = False
 
@@ -481,8 +477,6 @@ class NPUWorker(GPUWorker):
             # A weights-only wake restores HCCL but leaves graph recapture to
             # the KV-cache wake, so the restore is complete only then.
             if wake_kv:
-                if self._pp_batch is not None:
-                    self._init_pp_transport()
                 self._extra_cleanup_pending = False
         self.synchronize_device()
 
@@ -534,9 +528,6 @@ class NPUWorker(GPUWorker):
 
             # Finish graph reads and descriptor work before KV transfer frees the pool.
             shutdown()
-        if self._pp_batch is not None:
-            self._wait_for_pp_send()
-            self._pp_batch = None
         model = getattr(getattr(self, "model_runner", None), "model", None)
         close_engram = getattr(model, "close_shared_engram", None)
         engram_error = None
@@ -1008,12 +999,6 @@ class NPUWorker(GPUWorker):
             self.torch_allocated / GiB_bytes,
         )
 
-    def _wait_for_pp_send(self) -> None:
-        if self._pp_send_work:
-            for handle in self._pp_send_work:
-                handle.wait()
-            self._pp_send_work = []
-
     @fault_barrier_wrapper
     def execute_model(
         self,
@@ -1024,7 +1009,10 @@ class NPUWorker(GPUWorker):
         if get_ascend_config().msmonitor_use_daemon:
             dp.step()
 
-        self._wait_for_pp_send()
+        if self._pp_send_work:
+            for handle in self._pp_send_work:
+                handle.wait()
+            self._pp_send_work = []
 
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
@@ -1033,8 +1021,9 @@ class NPUWorker(GPUWorker):
                 all_gather_group = None
             else:
                 all_gather_group = get_tp_group()
-            transport = self._pp_batch or get_pp_group()
-            tensor_dict, comm_handles, comm_postprocess = transport.irecv_tensor_dict(all_gather_group=all_gather_group)
+            tensor_dict, comm_handles, comm_postprocess = get_pp_group().irecv_tensor_dict(
+                all_gather_group=all_gather_group
+            )
             assert tensor_dict is not None
             intermediate_tensors = AsyncIntermediateTensors(
                 tensor_dict,
@@ -1058,8 +1047,7 @@ class NPUWorker(GPUWorker):
             all_gather_group = None
         else:
             all_gather_group = get_tp_group()
-        transport = self._pp_batch or get_pp_group()
-        self._pp_send_work = transport.isend_tensor_dict(
+        self._pp_send_work = get_pp_group().isend_tensor_dict(
             output.tensors,
             all_gather_group=all_gather_group,
         )
@@ -1661,14 +1649,7 @@ class NPUWorker(GPUWorker):
                 self.parallel_config.decode_context_parallel_size,
             )
         init_ascend_model_parallel(self.parallel_config, self.vllm_config.engram_config)
-        self._init_pp_transport()
         ensure_ec_transfer_initialized(self.vllm_config)
-
-    def _init_pp_transport(self) -> None:
-        if self.parallel_config.pipeline_parallel_size > 1 and is_950():
-            from vllm_ascend.worker.v2.pp_transport import BatchedPPTransport
-
-            self._pp_batch = BatchedPPTransport(get_pp_group())
 
     def _refresh_recurrent_gate_biases(self) -> None:
         # TODO: Once recurrentGDN supports BF16 self.dt_bias and GDN uses it directly,

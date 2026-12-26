@@ -20,14 +20,16 @@ from functools import wraps
 from typing import Any, cast
 
 import torch
+import torch.distributed as dist
 import vllm
 from torch.distributed import Backend
+from torch.overrides import TorchFunctionMode
 from vllm.distributed.parallel_state import GroupCoordinator, _get_unique_name, _register_group
 from vllm.distributed.utils import get_cpu_distributed_timeout_or_none
 
 from vllm_ascend.distributed.device_communicators.npu_communicator import NPUCommunicator
 from vllm_ascend.patch.worker._hccl_pg_registry import HcclPgKey, HcclPgRegistry, make_hccl_pg_key
-from vllm_ascend.utils import create_hccl_pg_options
+from vllm_ascend.utils import create_hccl_pg_options, is_950
 
 _HCCL_PG_REGISTRY = HcclPgRegistry()
 logger = logging.getLogger(__name__)
@@ -98,7 +100,52 @@ def _patch_destroy_distributed_environment():
     vllm.distributed.destroy_distributed_environment = destroy_fn
 
 
+class _BatchedP2P(TorchFunctionMode):
+    """Defer just the PP device P2P calls made by one tensor dictionary."""
+
+    def __init__(self, pp: GroupCoordinator) -> None:
+        self.pp = pp
+        self.ops: list[dist.P2POp] = []
+        self.works: list[dist.Work] = []
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        if kwargs.get("group") is not self.pp.device_group or func not in (dist.isend, dist.irecv):
+            return func(*args, **kwargs)
+
+        send = func is dist.isend
+        tensor = args[0].contiguous() if send else args[0]
+        peer = kwargs["dst" if send else "src"]
+        self.ops.append(dist.P2POp(func, tensor, peer, group=self.pp.device_group, tag=kwargs["tag"]))
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        super().__exit__(exc_type, exc_val, exc_tb)
+        if exc_type is not None or not self.ops:
+            return
+        if len(self.ops) == 1:
+            op = self.ops[0]
+            self.works = [op.op(op.tensor, op.peer, group=op.group, tag=op.tag)]
+        else:
+            self.works = dist.batch_isend_irecv(self.ops)
+
+    def is_completed(self) -> bool:
+        return all(work.is_completed() for work in self.works)
+
+    def wait(self) -> None:
+        # Each deferred call returned this same handle. Drain the batch once
+        # and retain contiguous send buffers until then.
+        for work in self.works:
+            work.wait()
+        self.works.clear()
+        if self.ops and self.ops[0].op is dist.isend:
+            self.pp._reap_completed_isends()
+        self.ops.clear()
+
+
 class GroupCoordinatorPatch(GroupCoordinator):
+    _batch_p2p = False
+
     def __init__(  # type: ignore[misc]
         self,
         group_ranks: list[list[int]],
@@ -193,6 +240,29 @@ class GroupCoordinatorPatch(GroupCoordinator):
         if self_device_group is not None:
             self.device_group = self_device_group
 
+        self._batch_p2p = self.group_name == "pp" and self.backend == "hccl" and self.world_size > 1 and is_950()
+        if self._batch_p2p:
+            # All ranks must join the first operation before neighbor-only batches.
+            dist.barrier(group=self.device_group)
+
+    def isend_tensor_dict(self, *args, **kwargs):
+        if not self._batch_p2p:
+            return super().isend_tensor_dict(*args, **kwargs)
+        with _BatchedP2P(self) as batch:
+            handles = super().isend_tensor_dict(*args, **kwargs)
+        # Upstream retains this list. Share one idempotent wait with teardown
+        # because Gloo tensor sends cannot be waited twice. Keep metadata first.
+        if len(handles) > 1:
+            batch.works[:0] = [handle for handle in handles[1:] if handle is not batch]
+            handles[1:] = [batch]
+        return handles
+
+    def irecv_tensor_dict(self, *args, **kwargs):
+        if not self._batch_p2p:
+            return super().irecv_tensor_dict(*args, **kwargs)
+        with _BatchedP2P(self):
+            return super().irecv_tensor_dict(*args, **kwargs)
+
     def _init_device_communicator(self) -> None:
         self.device = torch.npu.current_device()
         if self.use_device_communicator and self.world_size > 1:
@@ -204,6 +274,12 @@ class GroupCoordinatorPatch(GroupCoordinator):
             )
 
     def _release_hccl_resources(self) -> bool:
+        if self._batch_p2p and (pending := getattr(self, "_pending_isends", None)):
+            # Waiting on a batch can also reap entries from the upstream queue.
+            for handles, _ in list(pending):
+                for handle in handles:
+                    handle.wait()
+            pending.clear()
         destroyed = False
         device_communicator = getattr(self, "device_communicator", None)
         if device_communicator is not None:

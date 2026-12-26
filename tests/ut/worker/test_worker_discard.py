@@ -163,15 +163,11 @@ def test_extra_cleanup_pending_on_sleep_failure(monkeypatch, worker, calls, fail
 @pytest.mark.parametrize("first_tag", ["weights", "test_tag"])
 def test_non_kv_wake_leaves_restore_pending_until_kv_wakes(monkeypatch, worker, calls, first_tag):
     set_extra_cleanup(monkeypatch, enabled=True)
-    worker._pp_batch = Mock()
-    worker._init_pp_transport = Mock()
 
     worker.sleep(level=1)
     worker.wake_up([first_tag])
     assert worker._extra_cleanup_pending
-    worker._init_pp_transport.assert_not_called()
     worker.wake_up(["kv_cache"])
-    worker._init_pp_transport.assert_called_once_with()
 
     expected = [call([first_tag]), call(["kv_cache"])]
     assert calls.backend.resume.call_args_list == expected

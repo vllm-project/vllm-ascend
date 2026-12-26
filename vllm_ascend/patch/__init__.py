@@ -483,7 +483,8 @@
 #    Why:
 #       Ascend can reuse equivalent HCCL process groups across coordinators
 #       instead of creating a fresh device group for every coordinator, and it
-#       must release those reused groups on teardown.
+#       must release those reused groups on teardown. Ascend 950 can also batch
+#       PP tensor transfers to reduce per-tensor HCCL launches.
 #    How：
 #       Replace `GroupCoordinator` with an Ascend subclass backed by a
 #       process-local `HcclPgRegistry` (see `worker/_hccl_pg_registry.py`) that
@@ -491,10 +492,12 @@
 #       wrap `destroy_distributed_environment` so the registry is cleared after
 #       teardown. The subclass reimplements `__init__`, so it must keep the
 #       upstream CPU group timeout (`--cpu-distributed-timeout-seconds`): a long
-#       weight load synchronizes on that Gloo group.
+#       weight load synchronizes on that Gloo group. The PP coordinator batches
+#       device P2P operations within each upstream tensor dictionary.
 #    Related PR (if no, explain why):
 #       No, HCCL process-group reuse is Ascend-specific.
 #    Future Plan:
+#       Drop the PP overrides when upstream supports batched device transfers.
 #       Remove this patch once upstream exposes process-group reuse and teardown
 #       hooks.
 #
