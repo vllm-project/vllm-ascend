@@ -21,6 +21,7 @@ from vllm_ascend.distributed.expert_transfer.expert_offload_method import Expert
 from vllm_ascend.ops.fused_moe import routed_experts
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
+from vllm_ascend.quantization.methods.kv_cache.nova_kv import is_nova_kv
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import vllm_version_is
 
@@ -87,6 +88,7 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
         {
             "torch": torch,
             "HAS_TILELANG": False,
+            "is_nova_kv": is_nova_kv,
             "expert_offload": expert_offload,
             "logger": Mock(),
             "CUDAGraphMode": SimpleNamespace(NONE=0),

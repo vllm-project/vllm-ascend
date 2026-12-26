@@ -97,6 +97,14 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     reshape_kv_cache_tensors_for_sparse_kv_offload,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import align_memory
+from vllm_ascend.quantization.methods.kv_cache.nova_kv import NOVA_KV_CACHE_DTYPE
+from vllm_ascend.quantization.methods.kv_cache.nova_kv.cache import (
+    NovaKVGQACacheSpec,
+    align_nova_kv_pages,
+    nova_kv_cache_spec,
+    nova_kv_layer_spans,
+    nova_kv_page_layout,
+)
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
 from vllm_ascend.quantization.utils import enable_fa_quant
 from vllm_ascend.utils import (
@@ -186,7 +194,12 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
         if full_attention and spec.dtype == torch.int8 and is_qfa_int8_kv_quant(vllm_config):
             spec = qfa_int8_cache_spec(spec)
         spec = bridge_attention_layout(replace(configs[layer_name], spec=spec))
+        if getattr(attn_module, "kv_cache_dtype", None) == NOVA_KV_CACHE_DTYPE:
+            spec = nova_kv_cache_spec(spec, full_attention=full_attention, layer_name=layer_name)
         kv_cache_spec[layer_name] = spec
+
+    if any(isinstance(spec, NovaKVGQACacheSpec) for spec in kv_cache_spec.values()):
+        align_nova_kv_pages(kv_cache_spec)
 
     if hisparse_enabled:
         from vllm_ascend.hisparse.binding import resolve_ascend_hisparse_specs
@@ -1318,7 +1331,9 @@ def _uses_contiguous_cache_components(backend: Any, layer_spec: KVCacheSpec) -> 
     return bool(hook(layer_spec)) if callable(hook) else bool(hook)
 
 
-def _supports_kv_cache_runtime_views(backend: Any, layer_spec: KVCacheSpec) -> bool:
+def _supports_kv_cache_runtime_views(backend: Any, layer_spec: KVCacheSpec, nova_layout: bool) -> bool:
+    if isinstance(layer_spec, NovaKVGQACacheSpec):
+        return nova_layout
     return (
         hasattr(backend, "get_runtime_shapes_and_dtypes")
         or isinstance(layer_spec, (MambaSpec, CircularBufferSpec))
@@ -1363,6 +1378,12 @@ def _has_contiguous_cache_in_cross_group_slot(
     return False
 
 
+def _uses_nova_kv_layout(layout: KVCacheLayout, attn_groups: Sequence[AttentionGroup]) -> bool:
+    return layout is KVCacheLayout.BLNHC and any(
+        isinstance(group.kv_cache_spec, NovaKVGQACacheSpec) for group in attn_groups
+    )
+
+
 def create_kv_cache_runtime_views(
     kv_cache_config: KVCacheConfig,
     backing: torch.Tensor,
@@ -1372,6 +1393,8 @@ def create_kv_cache_runtime_views(
     layout: KVCacheLayout = KVCacheLayout.LBNHC,
 ) -> dict[str, Any]:
     """Delegate component views to backends using the descriptor placements."""
+    nova_layout = _uses_nova_kv_layout(layout, attn_groups)
+    pages_per_block: dict[int, int] = {}
     placements = {
         name: (descriptor, layer_index)
         for descriptor in kv_cache_config.kv_cache_tensors
@@ -1400,6 +1423,17 @@ def create_kv_cache_runtime_views(
         for name in group.layer_names:
             layer_spec = _get_layer_kv_cache_spec(spec, name)
             descriptor, num_blocks, start, raw = _slice_layer(name, layer_spec)
+            if nova_layout and isinstance(layer_spec, AttentionSpec):
+                # Each slice contains all target pages and the native draft page.
+                # GDN states keep the standard whole-block view below.
+                raw, shapes, types, stride = nova_kv_page_layout(
+                    layer_spec, backing, start, descriptor.block_stride, num_blocks, kernel_block_size
+                )
+                pages = layer_spec.block_size // kernel_block_size
+                if pages_per_block.setdefault(group.kv_cache_group_id, pages) != pages:
+                    raise ValueError("Layers sharing a NOVA-KV block table require the same kernel page size.")
+                caches[name] = create_cache_component_views(raw, shapes, types, stride)
+                continue
             if get_shapes_and_dtypes is not None:
                 cache_shapes, dtypes = get_shapes_and_dtypes(
                     layer_spec,
@@ -1562,12 +1596,22 @@ def unified_allocate_kv_cache(
             if tensor.layer_stride:
                 tensors.append(tensor)
                 continue
-            # Unified allocation only admits layer-outermost layouts.
+            # Each zero-stride alias gets its own descriptor at the same offset.
             stride = tensor.block_stride * kv_cache_config.num_blocks_of(tensor)
             for name in tensor.layers:
                 tensors.append(replace(tensor, layers=[name], layer_stride=stride))
         placement = replace(kv_cache_config, kv_cache_tensors=tensors)
-    memory = KVCacheMemory((buf,), ((buf,),), placement.segments(layout), placement.layer_spans(layout))
+    spans = placement.layer_spans(layout)
+    if _uses_nova_kv_layout(layout, attn_groups):
+        # One shared block segment contains interleaved target and draft
+        # pages. Only their layer spans need splitting. GDN stays contiguous.
+        for group, kernel_size in _runtime_cache_groups(attn_groups, kernel_block_sizes):
+            for name in group.layer_names:
+                spec = _get_layer_kv_cache_spec(group.kv_cache_spec, name)
+                if isinstance(spec, AttentionSpec):
+                    (span,) = spans[name]
+                    spans[name] = nova_kv_layer_spans(span, spec.block_size // kernel_size)
+    memory = KVCacheMemory((buf,), ((buf,),), placement.segments(layout), spans)
     return KVCacheViews(caches, memory, group_sizes)
 
 
@@ -1601,11 +1645,17 @@ def _can_use_unified_kv_cache(
     attn_groups: Sequence[AttentionGroup],
 ) -> bool:
     """Return whether ``allocate_kv_cache_main`` should route through ``unified_allocate_kv_cache``."""
+    nova_layout = _uses_nova_kv_layout(layout, attn_groups)
     model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
-    if model_type not in _UNIFIED_KV_CACHE_MODEL_TYPES and get_kvpp_allocation_plan(kv_cache_config) is None:
+    kvpp = get_kvpp_allocation_plan(kv_cache_config)
+    if model_type not in _UNIFIED_KV_CACHE_MODEL_TYPES and kvpp is None:
+        return False
+    # NOVA-KV interleaves 128-token slices within a block. KVPP descriptors
+    # and ordinary layer-compact views cannot express this placement.
+    if nova_layout and kvpp is not None:
         return False
     return (
-        layout.is_layer_compact
+        (layout.is_layer_compact or nova_layout)
         and layout.is_block_compact
         and not any(
             getattr(spec, "store_on_host", False)
@@ -1613,7 +1663,9 @@ def _can_use_unified_kv_cache(
             for spec in get_group_layer_layouts(group).values()
         )
         and all(
-            _supports_kv_cache_runtime_views(group.backend, _get_layer_kv_cache_spec(group.kv_cache_spec, name))
+            _supports_kv_cache_runtime_views(
+                group.backend, _get_layer_kv_cache_spec(group.kv_cache_spec, name), nova_layout
+            )
             for group in attn_groups
             for name in group.layer_names
         )

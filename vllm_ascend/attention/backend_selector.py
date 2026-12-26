@@ -310,7 +310,28 @@ def _validate_fa3_backend(key, _attn_selector_config):
     return True
 
 
-def _select_attn_backend_cls(attn_selector_config) -> str:
+def _select_nova_kv_backend(selected_backend, selector) -> str:
+    """Resolve the target backend without overriding an explicit attention choice."""
+    if selected_backend is not None and getattr(selected_backend, "name", selected_backend) != "CUSTOM":
+        raise ValueError("NOVA-KV conflicts with an explicitly selected attention backend")
+    if any(
+        getattr(selector, flag, False)
+        for flag in ("use_mla", "use_sparse", "use_compress", "use_pcp", "use_dcp", "use_non_causal")
+    ):
+        raise ValueError("NOVA-KV requires dense decoder attention without context parallelism")
+    rl = get_ascend_config().rl_config
+    if rl.enabled and rl.enable_training_consistency:
+        raise ValueError("NOVA-KV is incompatible with FA3 training consistency")
+    return "vllm_ascend.attention.attention_nova_kv.AscendNovaKVBackend"
+
+
+def _select_attn_backend_cls(attn_selector_config, selected_backend=None) -> str:
+    from vllm_ascend.core.kv_cache_dtype_handlers import NovaKVAscendHandler
+
+    # The MTP draft shares the target model config but has its own layer dtype.
+    if getattr(attn_selector_config, "kv_cache_dtype", None) == NovaKVAscendHandler.name:
+        return _select_nova_kv_backend(selected_backend, attn_selector_config)
+
     use_compress = getattr(attn_selector_config, "use_compress", False)
     use_mla = attn_selector_config.use_mla
     use_sparse = attn_selector_config.use_sparse
