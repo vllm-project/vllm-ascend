@@ -1,0 +1,7 @@
+pr: 27908
+entries:
+  - category: bugfix
+    text: >-
+      On Ascend A3 at deterministic level 3, DeepSeek V4's native Compressor
+      now preserves the K accumulation order across batch sizes to prevent
+      small differences in compressed KV values and cached state.

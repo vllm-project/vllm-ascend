@@ -213,6 +213,7 @@ struct ConstInfo {
     uint32_t nSize = 0;
 
     uint32_t dbSize = 0;
+    bool batchInvariant = false;
 };
 
 struct RunInfo {
