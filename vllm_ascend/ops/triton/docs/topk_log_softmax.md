@@ -1,6 +1,6 @@
 # topk_log_softmax
 
-> Source: `vllm_ascend/worker/v2/sample/logprob.py` (`_topk_log_softmax_kernel`, exposed as `compute_token_logprobs`).
+> Source: [sample/topk_log_softmax.py](../sample/topk_log_softmax.py)
 
 ## Description
 
