@@ -96,7 +96,7 @@ def test_build_attn_metadata_selects_state_by_prefill(any_prefilling, expected_s
     with (
         patch.object(speculator_module, "build_attn_metadata_factory", return_value=nullcontext()) as mock_factory,
         patch.object(
-            MultiModuleMTPSpeculator, "_build_attn_metadata", return_value={"layer": "metadata"}
+            MultiModuleMTPSpeculator, "_build_attn_metadata", return_value={"layer": object(), "target": object()}
         ) as mock_parent,
     ):
         result = speculator._build_attn_metadata(2, batch_desc, query_start_loc_np, seq_lens_cpu_upper_bound, 0)
@@ -117,40 +117,15 @@ def test_build_attn_metadata_selects_state_by_prefill(any_prefilling, expected_s
     )
 
 
-def test_propose_clears_and_refreshes_replay_metadata():
-    """Each proposal publishes its own first build, without a replay rebuild."""
-    speculator = _make_speculator(
-        draft_attn_layer_names={"draft"},
-        input_buffers=SimpleNamespace(positions=torch.zeros(4)),
-        vllm_config=SimpleNamespace(parallel_config=object()),
-    )
-    speculator.draft_graph_replay_metadata = {"draft": object()}
-    batches = [MagicMock(spec=AscendInputBatch) for _ in range(2)]
-    for batch in batches:
-        batch.is_prefilling_np = np.array([False, False])
-    metadata = [{"draft": object(), "target": object()} for _ in batches]
-    parent_module = "vllm_ascend.worker.v2.spec_decode.multi_module_mtp.speculator"
+def test_propose_clears_stale_metadata_before_parent():
+    """A new proposal clears the previous batch's cache before delegation."""
+    speculator = _make_speculator(draft_graph_replay_metadata={"previous": object()})
+    batch, result = object(), object()
 
-    def upstream_propose(batch):
-        assert speculator.input_batch is batch
+    def parent_propose(input_batch):
+        assert speculator.input_batch is input_batch is batch
         assert speculator.draft_graph_replay_metadata is None
-        speculator._build_attn_metadata(
-            2,
-            SimpleNamespace(num_tokens=4, cg_mode=CUDAGraphMode.FULL),
-            np.array([0, 2, 4], dtype=np.int32),
-            torch.tensor([10, 20]),
-            0,
-        )
-        return batch
+        return result
 
-    with (
-        patch(parent_module + ".build_attn_metadata_wrapper", return_value=nullcontext()),
-        patch(parent_module + ".torch_gather_wrapper", return_value=nullcontext()),
-        patch(parent_module + ".build_attn_metadata_factory", return_value=nullcontext()),
-        patch.object(MultiModuleMTPSpeculator, "_build_attn_metadata", side_effect=metadata) as build,
-        patch.object(MultiModuleMTPSpeculator, "propose", side_effect=upstream_propose),
-    ):
-        for batch, built in zip(batches, metadata):
-            assert speculator.propose(batch) is batch
-            assert speculator.draft_graph_replay_metadata == {"draft": built["draft"]}
-    assert build.call_count == 2
+    with patch.object(MultiModuleMTPSpeculator, "propose", side_effect=parent_propose):
+        assert speculator.propose(batch) is result

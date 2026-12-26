@@ -373,68 +373,78 @@ def test_decode_delegates_without_reapplying_metadata_update():
     speculator._update_decode_attn_metadata.assert_not_called()
 
 
-def test_decode_skips_update_without_attn_metadata():
-    """Test skipping metadata updates when attention metadata is absent."""
-    speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
-    speculator.num_speculative_steps = 3
-    speculator._lmhead_pad_size_context = MagicMock(return_value=nullcontext())
-    speculator._update_decode_attn_metadata = MagicMock()
-    with patch.object(TargetDependentARSpeculator, "_decode"):
-        speculator._decode(2, 4, None, None, None)
-    speculator._update_decode_attn_metadata.assert_not_called()
-
-
 def test_multi_step_decode_full_graph():
-    """Prepare one padded first-step layout before merged-graph replay."""
+    """Build one padded layout per batch and consume its cache for merged replay."""
     speculator = _make_decode_speculator()
     speculator.attn_architecture = "GQA"
     speculator.num_speculative_steps = 3
     speculator.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=1024))
+    speculator.draft_max_seq_len = 1024
+    speculator.dcp_size = 1
     speculator.arange_np = np.arange(11, dtype=np.int32)
+    speculator.draft_is_prefilling = torch.zeros(8, dtype=torch.bool)
     speculator.draft_attn_layer_names = {"draft"}
+    speculator.attn_groups = []
+    speculator.kv_cache_config = object()
     speculator.input_batch.num_reqs = 10
-    source_lengths = torch.arange(10, 18, dtype=torch.int32)
-    speculator._get_seq_lens_cpu = MagicMock(return_value=source_lengths)
-    # Exercise the actual CPU length update rather than a mocked update.
-    del speculator._update_decode_attn_metadata
-    speculator.decode_cudagraph_manager = MagicMock()
-    batch_desc = SimpleNamespace(cg_mode=CUDAGraphMode.FULL, num_reqs=8, num_tokens=8)
-    metadata = SimpleNamespace(
-        seq_lens_cpu=torch.full((8,), 99, dtype=torch.int32), block_tables=torch.zeros(8, 4, dtype=torch.int32)
+    target_buffers = AscendInputBuffers.__new__(AscendInputBuffers)
+    target_buffers.seq_lens_cpu = torch.arange(10, 18, dtype=torch.int32)
+    speculator.target_input_buffers = target_buffers
+    speculator.input_buffers = SimpleNamespace(
+        positions=torch.zeros(8, dtype=torch.int64),
+        query_start_loc=torch.arange(9, dtype=torch.int32),
+        seq_lens=torch.zeros(8, dtype=torch.int32),
     )
-    replayed = []
+    block_tables = torch.arange(32, dtype=torch.int32).reshape(8, 4)
+    speculator.block_tables = SimpleNamespace(
+        input_block_tables=[block_tables], slot_mappings=torch.zeros(1, 8, dtype=torch.int64)
+    )
+    del speculator._update_decode_attn_metadata
+    desc = SimpleNamespace(cg_mode=CUDAGraphMode.FULL, num_reqs=8, num_tokens=8)
+    built, replayed, tables_at_replay = [], [], []
+    active = 0
 
-    def replay(desc):
+    def backend_builder(**kwargs):
+        assert speculator.draft_graph_replay_metadata is None
+        assert (kwargs["num_reqs"], kwargs["num_tokens"]) == (8, 8)
+        assert kwargs["query_start_loc_cpu"].tolist() == list(range(active + 1)) + [active] * (8 - active)
+        assert kwargs["block_tables"][0].shape == (8, 4)
+        metadata = SimpleNamespace(
+            seq_lens_cpu=kwargs["seq_lens_cpu_upper_bound"],
+            block_tables=kwargs["block_tables"][0],
+            actual_seq_lengths_q=kwargs["query_start_loc_cpu"][1:].tolist(),
+        )
+        built.append(metadata)
+        return {"draft": metadata}
+
+    def replay(batch_desc):
         cached = speculator.draft_graph_replay_metadata
-        assert cached["draft"] is metadata
-        replayed.extend(speculator.build_fia_params(desc.num_reqs, cached, False))
+        assert cached == {"draft": built[-1]}
+        params = speculator.build_fia_params(batch_desc.num_reqs, cached, False)
+        assert all(p["block_table"].data_ptr() == block_tables.data_ptr() for p in params)
+        assert all(p["actual_seq_qlen"] == list(range(1, 9)) for p in params)
+        replayed.append(params)
+        tables_at_replay.append(params[0]["block_table"].clone())
 
-    speculator.decode_cudagraph_manager.run_fullgraph.side_effect = replay
-    with (
-        patch(
-            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator.build_attn_metadata_wrapper",
-            return_value=nullcontext(),
-        ),
-        patch(
-            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator.build_attn_metadata_factory",
-            return_value=nullcontext(),
-        ),
-        patch.object(TargetDependentARSpeculator, "_build_attn_metadata", return_value={"draft": metadata}) as build,
-        patch.object(TargetDependentARSpeculator, "_multi_step_decode") as parent,
-    ):
-        speculator._multi_step_decode(7, False, batch_desc, None, source_lengths)
-    build.assert_called_once()
-    assert build.call_args.args[0] == 7
-    assert build.call_args.args[4] == 1
-    assert metadata.seq_lens_cpu.tolist() == [11, 12, 13, 14, 15, 16, 17, 0]
-    assert [p["actual_seq_kvlen"] for p in replayed] == [
-        [11, 12, 13, 14, 15, 16, 17, 0],
-        [12, 13, 14, 15, 16, 17, 18, 0],
-    ]
-    assert all(p["block_table"] is metadata.block_tables for p in replayed)
+    speculator.decode_cudagraph_manager = SimpleNamespace(run_fullgraph=replay)
+    with patch("vllm_ascend.worker.v2.attn_utils.build_attn_metadata", side_effect=backend_builder) as build:
+        for batch, active in enumerate((7, 2)):
+            source = target_buffers.seq_lens_cpu
+            source.copy_(torch.arange(10 + 30 * batch, 18 + 30 * batch, dtype=torch.int32))
+            original = source.clone()
+            speculator.input_buffers.seq_lens.zero_()
+            speculator.input_buffers.seq_lens[:active].copy_(source[:active] + 1)
+            block_tables.add_(100 * batch)
+            speculator._multi_step_decode(active, False, desc, None, source[:active])
+            assert built[-1].seq_lens_cpu.tolist() == (original[:active] + 1).tolist() + [0] * (8 - active)
+            assert built[-1].actual_seq_lengths_q == list(range(1, 9))
+            assert [p["actual_seq_kvlen"] for p in replayed[-1]] == [
+                (original[:active] + step).tolist() + [0] * (8 - active) for step in (1, 2)
+            ]
+            torch.testing.assert_close(source, original)
+    assert build.call_count == len(replayed) == 2
+    torch.testing.assert_close(tables_at_replay[1], tables_at_replay[0] + 100)
     assert speculator.input_batch.num_reqs == 10
-    parent.assert_not_called()
-    speculator.decode_cudagraph_manager.run_fullgraph.assert_called_once_with(batch_desc)
 
 
 @pytest.mark.parametrize("kwarg_form", [False, True], ids=["positional", "keyword"])

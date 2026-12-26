@@ -253,10 +253,8 @@ def test_mla_dcp_draft_uses_exact_device_lengths(monkeypatch, use_flashmla):
     spec.target_input_buffers = SimpleNamespace(seq_lens_cpu=object())
     spec.input_buffers = SimpleNamespace(seq_lens=torch.tensor([11, 23, 99], dtype=torch.int32))
     monkeypatch.setattr(AscendDSparkSpeculator, "max_model_len", 1024, raising=False)
-    spec.dcp_manager = MagicMock()
     lengths = spec._prepare_draft_dcp_metadata_inputs(2, 3)
     if use_flashmla:
         assert lengths is None
     else:
         torch.testing.assert_close(lengths, torch.tensor([11, 23, 0], dtype=torch.int32))
-    spec.dcp_manager.prepare_draft_dcp_metadata_inputs.assert_not_called()

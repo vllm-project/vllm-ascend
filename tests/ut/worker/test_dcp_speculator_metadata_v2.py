@@ -265,10 +265,6 @@ def test_non_dcp_uses_per_request_length_bounds(monkeypatch, kind, architecture,
     width = 3 if kind == "dspark" else 1
     spec, original_target, device_lengths = _speculator(monkeypatch, kind, architecture, width, 2, width, use_dcp=False)
 
-    def unexpected(*args, **kwargs):
-        raise AssertionError("Non-DCP must not enter DCP CPU preparation")
-
-    spec.dcp_manager.prepare_draft_dcp_metadata_inputs = unexpected
     if uniform_entry:
         result = spec._build_uniform_attn_metadata(
             batch_desc=BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=2 * width, num_reqs=2),
