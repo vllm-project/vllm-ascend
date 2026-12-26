@@ -18,6 +18,7 @@ from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
+from vllm_ascend.ascend_config import PivotConfig
 from vllm_ascend.attention.context_parallel.dsa_v41_cp import AscendDSAV41PCPMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder, DeepseekV41CacheBackend
 from vllm_ascend.patch.worker import patch_dflash_speculator
@@ -130,7 +131,7 @@ def test_runner_parent_constructs_upstream_dspark_with_preserved_pcp_and_dcp(mon
         observed.append(draft_config.parallel_config)
         raise DraftBaseReached
 
-    monkeypatch.setattr(model_runner, "get_ascend_config", lambda: SimpleNamespace())
+    monkeypatch.setattr(model_runner, "get_ascend_config", lambda: SimpleNamespace(pivot_config=PivotConfig()))
     monkeypatch.setattr(model_runner, "resolve_spec_pp_support", lambda config: None)
     monkeypatch.setattr(model_runner, "torch_cuda_wrapper", nullcontext)
     monkeypatch.setattr(model_runner.GPUModelRunner, "__init__", construct_upstream_draft)

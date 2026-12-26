@@ -48,6 +48,7 @@ ALLOWED_VALUES: dict[str, set[str]] = {
         "dspark",
         "eagle3",
         "sfa_dsa",
+        "pivot",
         "sfa_pcp",
         "dsa_pcp",
         "prefix_caching",
