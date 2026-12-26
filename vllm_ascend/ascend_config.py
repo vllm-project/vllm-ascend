@@ -1304,10 +1304,7 @@ class AscendConfig:
             # Some ModelSlim checkpoints describe only the INT8 projection,
             # not indexer.quant_type. Treat it as C8 only when explicitly
             # requested; W8A8 projection alone does not imply a C8 cache.
-            ("INT8_DYNAMIC", "W8A8_MXFP8", "W8A8_DYNAMIC")
-            if get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
-            and indexer_kv_dtype == "int8"
-            else ("INT8_DYNAMIC", "W8A8_MXFP8"),
+            self._sparse_li_c8_quant_types(indexer_kv_dtype),
         )
         (
             self._sparse_li_c4_layer_ids,
@@ -1664,6 +1661,13 @@ class AscendConfig:
         quant_suffixes = (".indexer.quant_type", ".indexer.wq_b.weight")
         return any(isinstance(key, str) and key.endswith(quant_suffixes) for key in quant_description)
 
+    @staticmethod
+    def _sparse_li_c8_quant_types(indexer_kv_dtype: str) -> tuple[str, ...]:
+        types = ("INT8_DYNAMIC", "W8A8_MXFP8")
+        if indexer_kv_dtype == "int8" and get_current_hardware_profile().supports(HardwareCapability.SPARSE_LI_C8):
+            return (*types, "W8A8_DYNAMIC")
+        return types
+
     @classmethod
     def _parse_sparse_li_layers_from_quant_config(
         cls, quant_config: Any, valid_quant_types: tuple[str, ...]
@@ -1691,7 +1695,7 @@ class AscendConfig:
             # A projection's quantization does not override an explicit
             # indexer cache rollback, such as quant_type="FLOAT".
             if (
-                get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
+                get_current_hardware_profile().supports(HardwareCapability.SPARSE_LI_C8)
                 and matched_suffix == ".indexer.wq_b.weight"
                 and f"{layer_name}.indexer.quant_type" in quant_description
             ):

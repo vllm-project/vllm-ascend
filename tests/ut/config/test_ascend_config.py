@@ -676,6 +676,29 @@ class TestAscendConfig(TestBase):
                     self.assertFalse(result.scheduler_config.recompute_scheduler_enable)
                     self.assertEqual(result.finegrained_tp_config.oproj_tensor_parallel_size, otp_size)
 
+    def test_dynamic_indexer_cache_requires_int8_request_and_device_support(self):
+        prefix = "language_model.model.layers.3.self_attn.indexer"
+        for device, dtype, explicit, expected in (
+            (AscendDeviceType.A2, "int8", None, True),
+            (AscendDeviceType.A2, "int8", "FLOAT", False),
+            (AscendDeviceType.A2, "bfloat16", None, False),
+            (AscendDeviceType.A3, "int8", None, True),
+            (AscendDeviceType.A5, "int8", None, False),
+        ):
+            desc = {f"{prefix}.wq_b.weight": "W8A8_DYNAMIC"}
+            if explicit:
+                desc[f"{prefix}.quant_type"] = explicit
+            with (
+                self.subTest(device=device, dtype=dtype, explicit=explicit),
+                patch(
+                    "vllm_ascend.ascend_config.get_current_hardware_profile", return_value=get_hardware_profile(device)
+                ),
+            ):
+                ids, _ = AscendConfig._parse_sparse_li_layers_from_quant_config(
+                    SimpleNamespace(quant_description=desc), AscendConfig._sparse_li_c8_quant_types(dtype)
+                )
+                self.assertEqual(ids, {3} if expected else set())
+
     def test_sparse_li_c8_layer_filter_uses_indexer_quant_type(self):
         config = self._make_sparse_li_c8_config(
             {
