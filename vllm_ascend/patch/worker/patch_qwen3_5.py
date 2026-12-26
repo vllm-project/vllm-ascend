@@ -38,6 +38,7 @@ except ImportError:
 from vllm.model_executor.models.qwen3_next import Qwen3NextForCausalLM
 
 from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, initialize_packed_conv_weight
+from vllm_ascend.attention.qwen_pp_agmm import try_gdn_agmm
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_add_norm_quant
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
@@ -245,13 +246,22 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
                     in_proj,
                 )
 
-        if use_sp:
+        projected = None
+        if use_sp and is_gdn and not torch.compiler.is_compiling():
+            projected = try_gdn_agmm(self.linear_attn, hidden_states, full_num_tokens)
+        if use_sp and projected is None:
             # Attention (full and GDN) needs the full token sequence; the
             # sequence-parallel output projection above it leaves partial
             # sums that the reduce-scatter below completes on the shard.
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
 
-        if self.layer_type == "linear_attention":
+        if projected is not None:
+            qkvz, gathered = projected
+            hidden_states = AscendGatedDeltaNetAttention._forward_with_qkvz(
+                self.linear_attn, gathered, projected_qkvz=qkvz
+            )
+            del projected, qkvz, gathered
+        elif is_gdn:
             hidden_states = self.linear_attn(hidden_states=hidden_states)
         elif self.layer_type == "full_attention":
             hidden_states = self.self_attn(
