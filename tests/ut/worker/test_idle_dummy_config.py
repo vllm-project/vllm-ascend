@@ -16,7 +16,7 @@ from vllm_ascend.worker.worker import NPUWorker
 def test_idle_dummy_batch_scopes_and_restores_config(fails, cross_dp):
     config = VllmConfig()
     if cross_dp:
-        if not hasattr(config.parallel_config, "tensor_parallel_group_sizes"):
+        if not hasattr(config.parallel_config, "has_cross_dp_tp"):
             pytest.skip("Requires vLLM vocabulary groups")
         config.parallel_config.data_parallel_size = 2
         config.parallel_config.tensor_parallel_group_sizes = {"lm_head": 2}

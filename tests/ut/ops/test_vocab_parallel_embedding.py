@@ -971,7 +971,7 @@ def test_upstream_vocab_exchange(monkeypatch):
 
     config = VllmConfig()
     pc = config.parallel_config
-    if not hasattr(pc, "tensor_parallel_group_sizes"):
+    if not hasattr(pc, "has_cross_dp_tp"):
         pytest.skip("Requires vLLM vocabulary groups")
     pc.data_parallel_size = 2
     pc.tensor_parallel_group_sizes = {"embed_tokens": 2, "lm_head": 2}

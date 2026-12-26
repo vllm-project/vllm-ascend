@@ -1762,7 +1762,7 @@ class FinegrainedTPConfig:
     def sync_vocab_tp_to_upstream(self, pc: Any, *, is_draft: bool = False) -> None:
         """Convert DP widths to vocabulary shard counts on vLLM with #77845."""
         sizes = getattr(pc, "tensor_parallel_group_sizes", None)
-        if not isinstance(sizes, dict):
+        if not isinstance(sizes, dict) or not hasattr(pc, "has_cross_dp_tp"):
             return
 
         overrides = {}

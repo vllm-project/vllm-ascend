@@ -3218,7 +3218,20 @@ class TestEplbConfig(TestBase):
         self.assertEqual(test_vllm_config.additional_config, additional_config)
 
 
-def test_vocab_tp_overrides_only_enabled_groups(request):
+def test_vocab_tp_keeps_legacy_settings_for_attention_only_groups():
+    pc = SimpleNamespace(
+        tensor_parallel_size=2,
+        prefill_context_parallel_size=1,
+        data_parallel_size=4,
+        tensor_parallel_group_sizes={"q_proj": 1},
+    )
+    fg = FinegrainedTPConfig(embedding_tensor_parallel_size=2, lmhead_tensor_parallel_size=4)
+    fg.sync_vocab_tp_to_upstream(pc)
+    assert pc.tensor_parallel_group_sizes == {"q_proj": 1}
+    assert (fg.embedding_tensor_parallel_size, fg.lmhead_tensor_parallel_size) == (2, 4)
+
+
+def test_vocab_tp_overrides_only_enabled_groups(request, monkeypatch):
     config = VllmConfig()
     request.addfinalizer(clear_ascend_config)
     pc = config.parallel_config
@@ -3226,6 +3239,7 @@ def test_vocab_tp_overrides_only_enabled_groups(request):
     pc.data_parallel_size = 4
     original = {"embed_tokens": 4, "lm_head": 8}
     pc.tensor_parallel_group_sizes = original
+    monkeypatch.setattr(type(pc), "has_cross_dp_tp", False, raising=False)
     legacy = {"embedding_tensor_parallel_size": 4, "lmhead_tensor_parallel_size": 0}
     config.additional_config = {"finegrained_tp_config": legacy}
     for _ in range(2):  # Driver and worker construct their own AscendConfig.
@@ -3255,6 +3269,7 @@ def test_invalid_vocab_tp_leaves_configuration_intact():
         prefill_context_parallel_size=1,
         data_parallel_size=4,
         tensor_parallel_group_sizes={},
+        has_cross_dp_tp=False,
     )
     fg = FinegrainedTPConfig(embedding_tensor_parallel_size=2, lmhead_tensor_parallel_size=3)
     with pytest.raises(ValueError, match="lm_head"):
