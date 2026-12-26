@@ -1,0 +1,8 @@
+pr: 28687
+entries:
+  - category: performance
+    text: >-
+      DeepSeek V4.1 Flash now reuses sliding-window attention indices across cache groups
+      during bounded replay with prefill context parallelism on Ascend 950.
+      In single-request eager tests on eight cards with PCP8, 16K or 128K input tokens
+      and one output token, paired end-to-end latency fell by 4.6% to 5.9%.

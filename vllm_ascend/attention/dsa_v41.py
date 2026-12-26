@@ -1584,8 +1584,19 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             and self._a5_causal_swa_indices is not None
             and req.positions is not None
         ):
-            cache_key = f"a5-causal-swa:w{window_size}"
-            cached_window = self.common_v41_batch_metadata.get(cache_key) if replay_visible_lens is None else None
+            cache_key: Hashable | None = None
+            if replay_visible_lens is None:
+                cache_key = f"a5-causal-swa:w{window_size}"
+            elif (
+                getattr(common, "pcp_context", None) is not None
+                and not kwargs.get("full_graph_mode", False)
+                and self.common_v41_batch_metadata.get("batch", {}).get("positions") is req.positions
+            ):
+                # PCP replay groups can share logical windows despite different physical slots.
+                # Only the batch-owned positions are common to all groups in this build.
+                # Keep full graph buffers private and distinguish padded output shapes.
+                cache_key = ("a5-pcp-replay-window", replay_key, req.num_input_tokens)
+            cached_window = self.common_v41_batch_metadata.get(cache_key) if cache_key is not None else None
             if cached_window is None:
                 assert self._device_backend is not None
                 indices, lengths = self._window_replay_views.get(
@@ -1602,7 +1613,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                     indices_output=indices,
                     lengths_output=lengths,
                 )
-                if replay_visible_lens is None:
+                if cache_key is not None:
                     self.common_v41_batch_metadata[cache_key] = cached_window
             req.ori_sparse_indices, req.ori_topk_length = cached_window
         elif replay_visible_lens is not None:
