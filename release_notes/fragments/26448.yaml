@@ -1,0 +1,7 @@
+pr: 26448
+entries:
+  - category: bugfix
+    text: >-
+      Fixed an intermittent mix-up between speculative and prefill requests
+      when GDN models process successive batches through the generic metadata
+      path. No configuration change is required.
