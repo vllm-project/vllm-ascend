@@ -81,6 +81,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
 | `ascend_log_path`                   | str  | `"~/ascend/log/vllm_ascend"` | Deprecated: use `ascend_log_config` with `config_enabled: true` instead; this option will be removed in a future release. Directory for vLLM-Ascend service log files when `ascend_log_config.config_enabled` is `false` (the default). Files are named `vllm_ascend_{YYYYmmdd_HHMMSS}_{pid}.log`. Keep this path on local disk. See [Unified output directory](unified_output_directory.md#unified-output-directory) for the full logging layout and examples. |
 | `ascend_log_config`                 | dict | `{}`    | Ascend service file-log writer selection and settings. `config_enabled` selects the legacy writer or the configurable writer; the optional `file` object controls `enable`, `path`, `level`, `max_bytes`, and `backup_count`. See <a href="#ascend_log_config">ascend_log_config</a>. |
+| `statetier_config`                  | dict | `{}`    | StateTier compressed recurrent-state caching for hybrid Attention + GDN/PLE models (e.g., Qwen4). See <a href="#statetier_config">statetier_config</a>. |
 
 The details of each configuration option are as follows:
 
@@ -118,6 +119,29 @@ disable the sink before any file is created with
 
 For a complete example and interaction with other output paths, see
 [Unified output directory](unified_output_directory.md#unified-output-directory).
+
+<span id="statetier_config"></span>**statetier_config**
+
+StateTier (*"Run Exact, Rest Compressed"*) keeps active recurrent states in exact
+FP32 while packing resting prefix-cache checkpoints at 4:1 density (value-axis
+INT8 SSM + FP32 per-row scales + BF16 conv + PLE) into dynamically borrowed
+slabs from the unified KV cache pool, paired with value-aware coupled eviction
+(log-damped GreedyDual-Size). It requires vLLM `main` (`> 0.35.0`), `--enable-prefix-caching`, non-speculative
+decoding (`num_speculative_blocks == 0`), single-stage topology (`PP/DCP/PCP == 1`),
+no KV-transfer / PD connector (`kv_transfer_config` unset), non-HiSparse attention (`hisparse_config` unset),
+the standard scheduler, and a supported hybrid Attention + GDN/PLE model (such as
+Qwen4); enabling `statetier_config` on vLLM `0.35.0` raises `NotImplementedError`, while unsupported layouts,
+HiSparse attention, parallel topologies, KV-transfer connectors, specialized
+schedulers, or speculative decoding automatically fall back to native Mamba prefix
+caching.
+
+| Name | Type | Default | Description |
+| ---- | ---- | ------- | ----------- |
+| `enabled` | bool | `false` | Enable StateTier compressed resting checkpoints and coupled eviction. |
+
+```bash
+--additional-config '{"statetier_config":{"enabled":true}}'
+```
 
 <span id="expert_offload_config"></span>**expert_offload_config**
 

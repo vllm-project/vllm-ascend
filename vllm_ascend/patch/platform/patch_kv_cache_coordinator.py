@@ -8,9 +8,16 @@ from math import lcm
 import vllm.v1.core.kv_cache_coordinator as upstream
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator as _native_factory
 
+from vllm_ascend.core.statetier_pool import _StateTierCoordinatorMixin
 
-class AscendHybridKVCacheCoordinator(upstream.HybridKVCacheCoordinator):
-    """Use native cache managers with Ascend's prefix lookup policy."""
+
+class AscendHybridKVCacheCoordinator(_StateTierCoordinatorMixin, upstream.HybridKVCacheCoordinator):
+    """Use native cache managers with Ascend's prefix lookup policy and StateTier."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        enable_caching = any(m.enable_caching for m in self.single_type_managers)
+        self._init_statetier_native(self.kv_cache_config, enable_caching, self.hash_block_size)
 
     @property
     def _cache_hit_alignment_tokens(self) -> int:

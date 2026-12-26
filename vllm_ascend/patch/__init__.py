@@ -1344,3 +1344,39 @@
 # upstreamed to vLLM and this patch removed.
 # Worker retry returns a structured result, consumed before the completion vote.
 # Recovery-result API demo (maintainer fork): https://github.com/fangyuchu/vllm/pull/323
+#
+# ** File: platform/patch_statetier.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.v1.core.single_type_kv_cache_manager.MambaManager`
+#      (`max_allocated_blocks_per_request`, `max_num_blocks_per_req`)
+#   2. `vllm.v1.core.block_pool.BlockPool` (`__init__`, `get_num_free_blocks`,
+#      `get_new_blocks`, `reset_prefix_cache`, `touch`, `free_blocks`,
+#      `unpin_blocks`)
+#   3. `vllm.v1.core.sched.output.SchedulerOutput` (`statetier_restores`,
+#      `statetier_snapshots`, `_statetier_step_seq`)
+#   4. `vllm.v1.core.kv_cache_manager.KVCacheManager` (`allocate_slots`,
+#      `filter_statetier_ops`, `take_statetier_ops`, `unpin_statetier_units`)
+#   5. `vllm.v1.core.sched.scheduler.Scheduler` (`__init__`, `schedule`,
+#      `update_from_output`, `reset_prefix_cache`)
+#    Why:
+#       StateTier ("Run Exact, Rest Compressed") caches N:1 value-axis INT8
+#       compressed recurrent states for eligible hybrid linear-attention models
+#       in elastic multi-block slabs while running active requests with a single
+#       exact FP32 slot. Upstream vLLM core does not yet expose hooks for elastic
+#       block-pool accounting, pre-allocation hit pinning, or async step-fenced
+#       unpinning.
+#    How:
+#       Install thin wrappers delegating pool accounting, slot-admission
+#       pinning/eviction, and step-fenced unpinning to
+#       `vllm_ascend.core.statetier_pool` on vLLM `main` (`vllm-main-verified.commit`).
+#       Gated on `additional_config.statetier_config.enabled` (default False, so
+#       default upstream behavior is unchanged on both baselines; enabling
+#       StateTier on vLLM 0.35.0 is rejected at config validation).
+#    Related PR (if no, explain why):
+#       No upstream PR yet; Ascend-first implementation for hybrid QSA/GDN models
+#       on Atlas A2 and Ascend A5.
+#    Future Plan:
+#       Sunset Issue: https://github.com/vllm-project/vllm-ascend/issues/26324
+#       (tracked under Patch Tracker https://github.com/vllm-project/vllm-ascend/issues/26187).
+#       Upstream StateTier elastic recurrent-state pool hooks into vLLM core and
+#       remove this patch once supported vLLM versions provide them.

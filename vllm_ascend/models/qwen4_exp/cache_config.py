@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from typing import Final
 
 import regex as re
+import torch
 from vllm.config import VllmConfig
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv, round_up
@@ -15,6 +16,7 @@ from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     HiddenStateCacheSpec,
+    HiSparsePageSpec,
     KVCacheConfig,
     KVCacheSpec,
     KVCacheTensor,
@@ -597,9 +599,106 @@ def get_qwen4_exp_kv_cache_config(
         )
         offset += num_blocks * round_up(page_size, _CACHE_BANK_ALIGNMENT)
 
-    return KVCacheConfig(
+    kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,
         kv_cache_groups=kv_cache_groups,
         prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
+    )
+    from vllm_ascend.ascend_config import resolve_statetier_active
+
+    resolve_statetier_active(vllm_config, kv_cache_config)
+    return kv_cache_config
+
+
+def resolve_qwen4_statetier_backing(kv_cache_config: KVCacheConfig):
+    """Resolve Qwen4 unified-descriptor backing geometry for StateTier, or None if ineligible."""
+    num_blocks = int(getattr(kv_cache_config, "num_blocks", 0) or 0)
+    groups = getattr(kv_cache_config, "kv_cache_groups", None) or []
+    if (
+        getattr(kv_cache_config, "hisparse_host_num_blocks", None) is not None
+        or num_blocks <= 0
+        or not groups
+        or any(isinstance(s, HiSparsePageSpec) for g in groups for s in get_group_layer_layouts(g).values())
+    ):
+        return None
+    try:
+        collected = _collect_qwen4_role_members(groups)
+    except ValueError:
+        return None
+    if collected is None:
+        return None
+
+    rm, owner_gids = collected.role_members, collected.owner_group_ids
+    gdn_m, ple_m, comp_m = rm[GDN], rm[PLE], rm[QSA_COMPRESSED]
+    if not gdn_m or len(ple_m) > 1 or any(not isinstance(s, MambaSpec) or len(s.shapes) != 2 for _, s in gdn_m):
+        return None
+    if ple_m and owner_gids[ple_m[0][0]] <= min(owner_gids[name] for name, _ in gdn_m):
+        return None
+    conv_set = {math.prod(s.shapes[0]) * get_dtype_size(s.dtypes[0]) for _, s in gdn_m if isinstance(s, MambaSpec)}
+    supports_r5_ple = (bool(comp_m) and not any(s.dtype == torch.uint8 for _, s in comp_m)) or not ple_m
+    if len(conv_set) != 1 or not supports_r5_ple:
+        return None
+
+    placements: dict[str, tuple[int, int]] = {}
+    if tensors := (getattr(kv_cache_config, "kv_cache_tensors", None) or []):
+        for desc in tensors:
+            for idx, name in enumerate(desc.layers):
+                placements[name] = (desc.offset + idx * desc.layer_stride, desc.block_stride)
+    else:
+        off = 0
+        for psize, names in _get_qwen4_exp_cache_slots(groups):
+            for name in names:
+                placements[name] = (off, psize)
+            off += num_blocks * round_up(psize, _CACHE_BANK_ALIGNMENT)
+
+    def _uniform_bank(members: list[tuple[str, KVCacheSpec]]) -> tuple[list[int], int, int] | None:
+        if any(name not in placements for name, _ in members):
+            return None
+        strides = {placements[name][1] for name, _ in members}
+        if len(strides) != 1 or (stride := next(iter(strides))) <= 0:
+            return None
+        offs = sorted({placements[name][0] for name, _ in members})
+        bank = offs[1] - offs[0] if len(offs) > 1 else num_blocks * round_up(stride, _CACHE_BANK_ALIGNMENT)
+        if bank < num_blocks * stride or any(o != offs[0] + i * bank for i, o in enumerate(offs)):
+            return None
+        return offs, stride, bank
+
+    if (gdn_bank := _uniform_bank(gdn_m)) is None:
+        return None
+    gdn_offs, state_stride, slot_backing_size = gdn_bank
+    off_to_slot = {o: s for s, o in enumerate(gdn_offs)}
+    gdn_owners = tuple((name, owner_gids[name], off_to_slot[placements[name][0]]) for name, _ in gdn_m)
+    if len({(gid, slot) for _, gid, slot in gdn_owners}) != len(gdn_owners):
+        return None
+
+    r5_offset = r5_stride = r5_page_bytes = r5_slot_backing = 0
+    r5_slots = len(comp_m)
+    if comp_m:
+        comp_pages = {s.page_size_bytes for _, s in comp_m}
+        comp_bank = _uniform_bank(comp_m) if len(comp_pages) == 1 else None
+        if comp_bank is None:
+            if ple_m:
+                return None
+        else:
+            comp_offs, r5_stride, r5_slot_backing = comp_bank
+            r5_page_bytes, r5_slots, r5_offset = next(iter(comp_pages)), len(comp_offs), comp_offs[0] - gdn_offs[0]
+
+    from vllm_ascend.ops.triton.mamba.statetier import StateTierBackingLayout
+
+    return StateTierBackingLayout(
+        int(slot_backing_size),
+        int(r5_slots),
+        int(state_stride),
+        0,
+        int(state_stride),
+        0,
+        int(next(iter(conv_set))),
+        int(r5_offset),
+        int(r5_stride),
+        int(r5_page_bytes),
+        gdn_owners,
+        ple_m[0][0] if ple_m else None,
+        supports_r5_ple,
+        int(r5_slot_backing),
     )
