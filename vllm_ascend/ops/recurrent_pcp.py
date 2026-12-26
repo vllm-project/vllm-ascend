@@ -179,10 +179,6 @@ def pcp_reduce_scatter_or_select(output: torch.Tensor, pcp_size: int, layer_name
     return pcp_index_mask(pcp_group.all_reduce(output), metadata.pcp_local_idx, metadata.pcp_local_mask)
 
 
-def pcp_reduce_scatter_or_select_fake(output: torch.Tensor, pcp_size: int, layer_name: str) -> torch.Tensor:
-    return output.new_empty((output.shape[0] // pcp_size, output.shape[1]))
-
-
 # Fake shapes depend only on input shapes and configured parallel size. Python
 # request metadata stays outside Dynamo; tensor permutations and collectives
 # remain capturable in PIECEWISE/FULL graphs. Builders refresh stable buffers.
@@ -202,5 +198,5 @@ direct_register_custom_op(
     op_name="pcp_reduce_scatter_or_select",
     op_func=pcp_reduce_scatter_or_select,
     mutates_args=[],
-    fake_impl=pcp_reduce_scatter_or_select_fake,
+    fake_impl=pcp_scatter_tokens_fake,
 )

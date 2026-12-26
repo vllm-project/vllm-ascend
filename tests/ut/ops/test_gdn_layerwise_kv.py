@@ -127,7 +127,8 @@ def _run_gdn_forward(
     return model(hidden_states)
 
 
-@pytest.mark.parametrize(("use_packed_gdn", "num_tokens"), [(False, 1), (False, 2), (True, 2)])
+@pytest.mark.parametrize("use_packed_gdn", [False, True])
+@pytest.mark.parametrize("num_tokens", [0, 1, 2])
 def test_non_interleaved_gdn_requires_model_opt_in_for_packed_path(use_packed_gdn, num_tokens):
     model = _GDNForwardWrapper()
     del model.in_proj_qkv
@@ -165,7 +166,7 @@ def test_non_interleaved_gdn_requires_model_opt_in_for_packed_path(use_packed_gd
     else:
         packed_core.assert_not_called()
         generic_core.assert_called_once()
-        if num_tokens == 1:
+        if num_tokens <= 1:
             supports_prepare.assert_not_called()
             fla_prepare.assert_not_called()
             torch.testing.assert_close(generic_core.call_args.args[0], qkv)
@@ -513,8 +514,7 @@ def test_pcp_prequant_all_gather_shares_prepared_input(monkeypatch):
     from vllm_ascend.attention.gdn import _prequant_pcp_all_gather
     from vllm_ascend.ops.head_parallel import HeadParallelColumnLinear
     from vllm_ascend.quantization.method_adapters import AscendLinearMethod
-    from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
-    from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
+    from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod, AscendW8A8MXFP8DynamicLinearMethod
     from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 
     def make_proj(scheme, out_dim):
@@ -697,58 +697,9 @@ def _make_prefill_metadata(device: torch.device | str = "cpu") -> GDNAttentionMe
     return metadata
 
 
-def test_packed_custom_op_keeps_prepare_outputs_inside_boundary():
-    layer = SimpleNamespace(
-        key_dim=4,
-        value_dim=4,
-        tp_size=1,
-        num_v_heads=2,
-        head_v_dim=2,
-        _forward_core=Mock(),
-    )
-    mixed_qkvz = torch.empty(3, 16)
-    mixed_ba = torch.empty(3, 4)
-    core_attn_out = torch.empty(3, 2, 2)
-    prepared_qkv = torch.empty(3, 12)
-    prepared_z = torch.empty(3, 2, 2)
-    prepared_b = torch.empty(3, 2)
-    prepared_a = torch.empty(3, 2)
-    context = SimpleNamespace(no_compile_layers={"layers.0.linear_attn": layer})
-
-    with (
-        patch("vllm_ascend.attention.gdn.get_forward_context", return_value=context),
-        patch(
-            "vllm_ascend.attention.gdn.fused_gdn_prepare",
-            return_value=(prepared_qkv, prepared_z, prepared_b, prepared_a, core_attn_out),
-        ) as prepare,
-    ):
-        qwen_gdn_packed_attention_core_norm_with_output(
-            mixed_qkvz,
-            mixed_ba,
-            core_attn_out,
-            "layers.0.linear_attn",
-            False,
-        )
-
-    prepare.assert_called_once_with(
-        mixed_qkvz,
-        mixed_ba,
-        12,
-        2,
-        2,
-        core_attn_out=core_attn_out,
-    )
-    layer._forward_core.assert_called_once_with(
-        prepared_qkv,
-        prepared_b,
-        prepared_a,
-        core_attn_out,
-        z=prepared_z,
-    )
-
-
+@pytest.mark.parametrize("restore", [False, True])
 @pytest.mark.parametrize("scatter", [False, True])
-def test_packed_custom_op_forwards_restore_idx_and_full_rank_ordered_z(scatter):
+def test_packed_custom_op_keeps_prepare_outputs_inside_boundary(restore, scatter):
     layer = SimpleNamespace(key_dim=4, value_dim=4, tp_size=1, num_v_heads=2, head_v_dim=2, _forward_core=Mock())
     mixed_qkvz, mixed_ba, core_attn_out = torch.empty(4, 16), torch.empty(4, 4), torch.empty(4, 2, 2)
     scatter_out, scatter_idx, scatter_mask = (
@@ -756,7 +707,7 @@ def test_packed_custom_op_forwards_restore_idx_and_full_rank_ordered_z(scatter):
         torch.tensor([0, 1, 2, 0], dtype=torch.int64),
         torch.tensor([True, True, True, False]),
     )
-    restore_idx = torch.tensor([0, 2, 1, 0], dtype=torch.int64)
+    restore_idx = torch.tensor([0, 2, 1, 0], dtype=torch.int64) if restore else None
     prepared = (torch.empty(4, 12), torch.empty(4, 2, 2), torch.empty(4, 2), torch.empty(4, 2), core_attn_out)
     ctx = SimpleNamespace(no_compile_layers={"layers.0.linear_attn": layer})
 
@@ -784,13 +735,16 @@ def test_packed_custom_op_forwards_restore_idx_and_full_rank_ordered_z(scatter):
     prepare.assert_called_once_with(
         mixed_qkvz, mixed_ba, 12, 2, 2, core_attn_out=core_attn_out, restore_idx=restore_idx
     )
-    extra = (
-        dict(norm_scatter_out=scatter_out, norm_scatter_idx=scatter_idx, norm_scatter_mask=scatter_mask)
-        if scatter
-        else {}
-    )
     layer._forward_core.assert_called_once_with(
-        prepared[0], prepared[2], prepared[3], core_attn_out, z=prepared[1], restore_idx=restore_idx, **extra
+        prepared[0],
+        prepared[2],
+        prepared[3],
+        core_attn_out,
+        z=prepared[1],
+        restore_idx=restore_idx,
+        norm_scatter_out=scatter_out if scatter else None,
+        norm_scatter_idx=scatter_idx if scatter else None,
+        norm_scatter_mask=scatter_mask if scatter else None,
     )
 
 

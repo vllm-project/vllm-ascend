@@ -537,13 +537,12 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     continue
 
                 config = layer.vllm_config
-                pcp = getattr(layer.out_proj, "pcp_group", None)
+                pcp_group = getattr(layer.out_proj, "pcp_group", None)
+                pcp_size = pcp_group.world_size if pcp_group is not None else 1
                 maximum = max(
                     config.scheduler_config.max_num_batched_tokens,
                     max(getattr(config.compilation_config, "cudagraph_capture_sizes", None) or [], default=0),
                 )
-                if pcp is not None:
-                    maximum *= pcp.world_size
                 dtype = config.model_config.dtype
                 descriptor = GdnPrepareWarmupDescriptor(
                     width=(2 * layer.key_dim + layer.value_dim) // layer.tp_size,
@@ -551,15 +550,13 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     dim=layer.head_v_dim,
                     dtype=dtype,
                     ba_dtype=getattr(layer.in_proj_ba, "params_dtype", dtype),
-                    max_tokens=maximum,
+                    max_tokens=maximum * pcp_size,
                 )
                 if getattr(layer, "use_packed_gdn", False):
                     from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import register_packed_gdn_prepare_warmup
 
-                    if pcp is not None and pcp.world_size > 1 and config.parallel_config.tensor_parallel_size == 1:
-                        register_packed_gdn_prepare_warmup(descriptor, pcp=True)
-                    else:
-                        register_packed_gdn_prepare_warmup(descriptor)
+                    pure_pcp = pcp_size > 1 and config.parallel_config.tensor_parallel_size == 1
+                    register_packed_gdn_prepare_warmup(descriptor, pcp=pure_pcp)
                 else:
                     register_gdn_prepare_warmup(descriptor)
 
@@ -2005,8 +2002,6 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
 
 class AscendGDNPCPHostMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendGDNHostMetadataBuilder):
     """Build host-only GDN descriptors and PCP permutations for fused prefill."""
-
-    pass
 
 
 class AscendGDNHostMetadataBackend(AscendGDNAttentionBackend):

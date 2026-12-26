@@ -297,8 +297,8 @@ def assert_compile_metadata_matches_runtime_launches(owner, keys, tokens_to_chec
         assert launch["num_tokens"] == tokens
 
 
-@pytest.mark.parametrize("tp,pcp", [(2, 1), (1, 2), (2, 2)])
-def test_builder_registers_packed_prepare_for_opted_in_layer(tp, pcp, monkeypatch):
+@pytest.mark.parametrize("tp,pcp,restore", [(1, 1, False), (2, 1, False), (1, 2, True), (1, 4, True), (2, 2, False)])
+def test_builder_registers_packed_prepare_for_opted_in_layer(tp, pcp, restore, monkeypatch):
     model = layer(tp=tp * pcp)
     model.use_packed_gdn = True
     model.vllm_config.parallel_config.tensor_parallel_size = tp
@@ -309,18 +309,11 @@ def test_builder_registers_packed_prepare_for_opted_in_layer(tp, pcp, monkeypatc
         builder_cls = builders.AscendGDNPCPHostMetadataBuilder if tp == 1 else builders.AscendGDNPCPMetadataBuilder
         monkeypatch.setattr("vllm_ascend.ops.recurrent_pcp.get_pcp_group", lambda: SimpleNamespace(rank_in_group=0))
     worker, registry = worker_for_layers(model)
-    with (
-        patch.object(ops, "register_gdn_prepare_warmup") as shared_register,
-        patch.object(packed_ops, "register_packed_gdn_prepare_warmup") as packed_register,
-        registry.activate(),
-    ):
+    with registry.activate():
         build_metadata(worker.vllm_config, ["0"], builder_cls)
     expected = descriptor(tp=tp * pcp, maximum=4096 * pcp)
-    if tp == 1 and pcp > 1:
-        packed_register.assert_called_once_with(expected, pcp=True)
-    else:
-        packed_register.assert_called_once_with(expected)
-    shared_register.assert_not_called()
+    assert registry._registrations[packed_ops._PACKED_GDN_PREPARE_KERNEL] == [((expected,), {"pcp": restore})]
+    assert ops._GDN_PREPARE_KERNEL not in registry._registrations
 
 
 @pytest.mark.parametrize("max_tokens", [31, 32, 3584])
@@ -335,22 +328,20 @@ def test_packed_prepare_warmup_uses_runtime_kernel(monkeypatch, max_tokens, pcp)
         ops.GdnPrepareWarmupDescriptor(5120, 24, 128, torch.bfloat16, torch.float32, max_tokens),
         pcp=pcp,
     )
-    assert len(keys) == (2 if pcp else 1)
+    assert [key.use_restore_idx for key in keys] == ([False, True] if pcp else [False])
     with patch.object(torch, "empty", side_effect=AssertionError("warmup must not allocate payloads")):
         for key in keys:
             owner.compile(key)
     assert kernel.warmup.call_count == len(keys)
-    first_call = kernel.warmup.call_args_list[0]
-    assert first_call.kwargs["grid"] == (5,)
-    assert first_call.args[6] is None
-    assert first_call.args[7:] == (1, 5, 8192, 48, 5120, 24, 3072, 5, 8, 1024)
-    if pcp:
-        second_call = kernel.warmup.call_args_list[1]
-        assert second_call.kwargs["grid"] == (5,)
-        assert isinstance(second_call.args[6], TritonWarmupTensor)
-        assert second_call.args[6].dtype == torch.int64
-        assert second_call.args[6].shape == (1,)
-        assert second_call.args[7:] == (1, 5, 8192, 48, 5120, 24, 3072, 5, 8, 1024)
+    for key, call in zip(keys, kernel.warmup.call_args_list):
+        assert call.kwargs["grid"] == (5,)
+        assert call.args[7:] == (1, 5, 8192, 48, 5120, 24, 3072, 5, 8, 1024)
+        restore_idx = call.args[6]
+        if key.use_restore_idx:
+            assert isinstance(restore_idx, TritonWarmupTensor)
+            assert restore_idx.dtype == torch.int64 and restore_idx.shape == (1,)
+        else:
+            assert restore_idx is None
 
 
 @pytest.mark.parametrize("tp,pcp,model_type", [(1, 2, "qwen4_exp"), (2, 4, "qwen4_exp_text")])

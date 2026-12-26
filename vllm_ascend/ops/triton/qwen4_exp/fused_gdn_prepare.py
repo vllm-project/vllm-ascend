@@ -144,10 +144,7 @@ _PACKED_GDN_PREPARE_KERNEL = PackedGdnPrepareKernel()
 
 
 def register_packed_gdn_prepare_warmup(descriptor: GdnPrepareWarmupDescriptor, *, pcp: bool = False) -> None:
-    if pcp:
-        _PACKED_GDN_PREPARE_KERNEL.register_warmup(descriptor, pcp=True)
-    else:
-        _PACKED_GDN_PREPARE_KERNEL.register_warmup(descriptor)
+    _PACKED_GDN_PREPARE_KERNEL.register_warmup(descriptor, pcp=pcp)
 
 
 def fused_gdn_prepare(
