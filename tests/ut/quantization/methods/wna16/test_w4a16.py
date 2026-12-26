@@ -199,6 +199,25 @@ class TestAscendW4A16FusedMoEMethod(TestBase):
         self.assertEqual(param_dict["w13_weight_offset"].dtype, torch.bfloat16)
         self.assertEqual(param_dict["w13_weight_offset"].shape, expected_w13_scale_shape)
 
+    @patch("vllm_ascend.quantization.methods.wna16.w4a16.get_current_vllm_config")
+    def test_explicit_group_size_overrides_config(self, mock_get_current_vllm_config):
+        quant_method = AscendW4A16FusedMoEMethod(group_size=128)
+        mock_get_current_vllm_config.assert_not_called()
+        self.assertEqual(quant_method.group_size, 128)
+
+        param_dict = quant_method.get_dynamic_quant_param(1, 256, 256, torch.bfloat16)
+        self.assertEqual(param_dict["w13_weight_scale"].shape, (1, 512, 2))
+        self.assertEqual(param_dict["w2_weight_scale"].shape, (1, 256, 2))
+
+    @patch("vllm_ascend.quantization.methods.wna16.w4a16.get_current_vllm_config")
+    def test_none_quant_description_defaults_group_size(self, mock_get_current_vllm_config):
+        mock_vllm_config = Mock()
+        mock_vllm_config.quant_config = Mock(quant_description=None)
+        mock_get_current_vllm_config.return_value = mock_vllm_config
+
+        quant_method = AscendW4A16FusedMoEMethod()
+        self.assertEqual(quant_method.group_size, 32)
+
     def test_get_dynamic_quant_param_assertion_intermediate_size_message(self):
         message = "Expecting `intermediate_size_per_partition` 33 can be divided by `group_size` 32"
 
