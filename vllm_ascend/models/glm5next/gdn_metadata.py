@@ -2,12 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBackend, AscendGDNHostMetadataBuilder
+from vllm_ascend.hisparse.utils import is_hisparse_enabled
 from vllm_ascend.models.glm5next.kda import Glm5NextPCPMetadataMixin, prepare_glm_pcp_config
 
 
 class Glm5NextGDNHostMetadataBuilder(Glm5NextPCPMetadataMixin, AscendGDNHostMetadataBuilder):
     def _supports_block_table_update(self) -> bool:
-        return type(self) is Glm5NextGDNHostMetadataBuilder
+        return type(self) is Glm5NextGDNHostMetadataBuilder and is_hisparse_enabled(self.vllm_config)
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         vllm_config = prepare_glm_pcp_config(vllm_config)

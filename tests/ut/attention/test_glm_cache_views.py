@@ -864,10 +864,18 @@ def test_sfa_indexer_dsa_backends_accept_explicit_hnd_layout(monkeypatch):
     for backend in (
         AscendDSABackend,
         DeepseekV41CacheBackend,
+    ):
+        assert backend.supported_kv_cache_layouts() == (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
+
+    for backend in (
         AscendIndexerKPoolBackend,
         AscendIndexerKPoolTailBackend,
     ):
-        assert backend.supported_kv_cache_layouts() == (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
+        assert backend.supported_kv_cache_layouts() == (
+            KVCacheLayout.LBNHC,
+            KVCacheLayout.LBHNC,
+            KVCacheLayout.BLHNC,
+        )
 
     main_spec = AscendMLAAttentionSpec(
         block_size=4,
@@ -962,11 +970,10 @@ def test_sfa_indexer_dsa_backends_accept_explicit_hnd_layout(monkeypatch):
             )
         ]
     ]
-    assert kpool_worker_layouts == [["LBNHC", "LBHNC"]]
-    for unsupported_layout in ("BLNHC", "BLHNC"):
-        monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", unsupported_layout)
-        with pytest.raises(ValueError, match="does not satisfy every supported set"):
-            resolve_kv_cache_layout(_make_glm_runtime(model_type="glm5_next_text"), kpool_worker_layouts, ())
+    assert kpool_worker_layouts == [["LBNHC", "LBHNC", "BLHNC"]]
+    monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", "BLNHC")
+    with pytest.raises(ValueError, match="does not satisfy every supported set"):
+        resolve_kv_cache_layout(_make_glm_runtime(model_type="glm5_next_text"), kpool_worker_layouts, ())
 
 
 def test_ascend_store_asymmetric_kvpp_prefill_matches_unified_decode_segments():

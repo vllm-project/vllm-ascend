@@ -616,15 +616,18 @@ def test_gdn_block_table_reuse_requires_non_pcp_builder(builder_cls, pcp_size):
     assert builder.supports_update_block_table is (pcp_size == 1)
 
 
+@pytest.mark.parametrize("hisparse_enabled", [False, True])
 @pytest.mark.parametrize("pcp_size", [1, 2])
-def test_glm5next_gdn_block_table_reuse_requires_non_pcp(pcp_size):
+def test_glm5next_gdn_block_table_reuse_requires_hisparse_and_non_pcp(hisparse_enabled, pcp_size):
     from vllm_ascend.models.glm5next.gdn_metadata import Glm5NextGDNHostMetadataBuilder
 
     config = _make_vllm_config(num_speculative_tokens=3)
     config.parallel_config.prefill_context_parallel_size = pcp_size
+    if hisparse_enabled:
+        config.attention_config = SimpleNamespace(hisparse_config=SimpleNamespace())
     spec = LegacyMambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,), num_speculative_blocks=3)
     builder = Glm5NextGDNHostMetadataBuilder(spec, ["layer0"], config, torch.device("cpu"))
-    assert builder.supports_update_block_table is (pcp_size == 1)
+    assert builder.supports_update_block_table is (hisparse_enabled and pcp_size == 1)
 
 
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
