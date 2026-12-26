@@ -132,7 +132,12 @@ def test_c2_strided_projections_across_chunks():
 @pytest.mark.parametrize(
     "width,predecessor,use_graph",
     # Pair each predecessor with both widths and execution modes.
-    [(128, "ring", True), (512, "ring", False), (128, "gather", False), (512, "gather", True)],
+    [
+        (128, "ring", True),
+        (512, "ring", False),
+        (128, "gather", False),
+        (512, "gather", True),
+    ],
 )
 @torch.inference_mode()
 def test_projected_chunks_and_replay(width, predecessor, use_graph):
@@ -147,7 +152,13 @@ def test_projected_chunks_and_replay(width, predecessor, use_graph):
     out = torch.full((tokens, width), 17, dtype=torch.bfloat16, device="npu")
     starts = [0, 29, 1, 13, 31, 3]
     metadata = torch.tensor(
-        [starts, [65, 35, 7, 0, 9, 3], [0] * requests, [r * capacity for r in range(requests)], [3, 1, 0, 4, 2, 7]],
+        [
+            starts,
+            [65, 35, 7, 0, 9, 3],
+            [0] * requests,
+            [r * capacity for r in range(requests)],
+            [3, 1, 0, 4, 2, 7],
+        ],
         dtype=torch.int32,
     )
     controls = metadata.npu()
@@ -244,10 +255,23 @@ def test_ring_writes_match_cpu(width, requests, tail, use_graph):
     metadata[1, requests] = 0
     metadata[4, requests:] = torch.tensor([requests + 1, 0, state.shape[0]])
     owners = torch.arange(requests).repeat_interleave(tail)
-    owners = torch.cat((owners, torch.tensor([-1, metadata.shape[1], requests, requests + 1, requests + 2])))
-    offsets = torch.cat((torch.arange(65 - tail, 65).repeat(requests), torch.zeros(5, dtype=torch.int64)))
+    owners = torch.cat(
+        (
+            owners,
+            torch.tensor([-1, metadata.shape[1], requests, requests + 1, requests + 2]),
+        )
+    )
+    offsets = torch.cat(
+        (
+            torch.arange(65 - tail, 65).repeat(requests),
+            torch.zeros(5, dtype=torch.int64),
+        )
+    )
     source = torch.cat(
-        (torch.randperm(count, generator=generator)[: requests * tail], torch.zeros(5, dtype=torch.int64))
+        (
+            torch.randperm(count, generator=generator)[: requests * tail],
+            torch.zeros(5, dtype=torch.int64),
+        )
     )
     device_rows, ring, controls = rows.npu(), state.npu(), metadata.npu()
     source_npu, owners_npu, offsets_npu = source.npu(), owners.npu(), offsets.npu()
@@ -326,7 +350,12 @@ def test_pcp_chunks_share_ring_page(width):
     offsets = torch.arange(tokens - STATE_RING_ROWS, tokens, dtype=torch.int64)
     global_metadata = torch.tensor([[0], [tokens], [0], [0], [1]], dtype=torch.int32, device="npu")
     write_pcp_ring_rows(
-        rows, ring, global_metadata, offsets.npu(), torch.zeros_like(offsets, device="npu"), offsets.npu()
+        rows,
+        ring,
+        global_metadata,
+        offsets.npu(),
+        torch.zeros_like(offsets, device="npu"),
+        offsets.npu(),
     )
     for offset in offsets.tolist():
         state[1, offset % STATE_RING_ROWS] = torch.cat((kv[offset], scores[offset]))
@@ -353,7 +382,140 @@ def test_empty_projected_and_ring_writes(empty):
         prev_row_indices=None,
     )
     indices = torch.empty(0, dtype=torch.int64, device="npu")
-    write_pcp_ring_rows(torch.zeros(tokens, 256, device="npu"), ring, metadata, indices, indices, indices)
+    write_pcp_ring_rows(
+        torch.zeros(tokens, 256, device="npu"),
+        ring,
+        metadata,
+        indices,
+        indices,
+        indices,
+    )
     assert actual.data_ptr() == out.data_ptr()
     torch.testing.assert_close(out.cpu(), torch.zeros(tokens, 128, dtype=torch.bfloat16), rtol=0, atol=0)
     torch.testing.assert_close(ring.cpu(), torch.ones(2, STATE_RING_ROWS, 256), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "width,batches,use_graph",
+    [
+        (128, 3, False),
+        (512, 3, True),
+        (128, 8, True),
+        (512, 8, False),
+        (512, 68, True),
+    ],
+)
+@torch.inference_mode()
+def test_fused_c2_decode_pool_update_and_graph_replay(width, batches, use_graph):
+    """Run real fused C2 decode kernel and verify bit-exact BF16 out + FP32 ring state across graph replays."""
+    generator = torch.Generator().manual_seed(409 + width + batches)
+    capacity = 6
+    tokens = batches * capacity + 4
+    num_blocks = batches + 6
+    init_state = torch.randn(num_blocks, STATE_RING_ROWS, 2 * width, generator=generator, dtype=torch.float32)
+    ring_fused = init_state.npu()
+    ring_unfused = init_state.npu()
+
+    kv = torch.randn(tokens, width, generator=generator, dtype=torch.float32).npu()
+    scores = torch.randn(tokens, width, generator=generator, dtype=torch.float32).npu()
+    out_fused = torch.full((tokens, width), 19.0, dtype=torch.bfloat16, device="npu")
+    out_unfused = torch.full((tokens, width), 19.0, dtype=torch.bfloat16, device="npu")
+
+    # Mix odd/even starts (including ring wrap-around 31 -> 0), padded zero-length slots,
+    # null page 0, and OOB page num_blocks; active valid requests own distinct pages > 0.
+    starts = [(31 if r % 3 == 1 else (r * 5) % STATE_RING_ROWS) for r in range(batches)]
+    pages = [r + 1 for r in range(batches)]
+    if batches >= 8:
+        pages[-2] = 0
+        pages[-1] = num_blocks
+    untouched_pages = sorted(set(range(num_blocks)) - {p for p in pages if 0 < p < num_blocks})
+
+    metadata = torch.tensor(
+        [
+            starts,
+            [capacity] * batches,
+            [0] * batches,
+            [r * capacity for r in range(batches)],
+            pages,
+        ],
+        dtype=torch.int32,
+    )
+    controls = metadata.npu()
+
+    def run_fused():
+        return compressor_from_projected(
+            kv,
+            scores,
+            ring_fused,
+            controls,
+            out_fused,
+            max_query_len=capacity,
+            num_cores=20,
+            prev_rows=None,
+            prev_row_indices=None,
+            allow_fused_decode=True,
+        )
+
+    def run_unfused():
+        return compressor_from_projected(
+            kv,
+            scores,
+            ring_unfused,
+            controls,
+            out_unfused,
+            max_query_len=capacity,
+            num_cores=20,
+            prev_rows=None,
+            prev_row_indices=None,
+            allow_fused_decode=False,
+        )
+
+    graph = None
+    if use_graph:
+        run_fused()
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            run_fused()
+        ring_fused.copy_(init_state)
+
+    step_lengths = (
+        [capacity if r % 5 != 4 else 0 for r in range(batches)],
+        [(r % capacity) + 1 if r < max(1, batches // 2) else 0 for r in range(batches)],
+        [1 if r == 0 else 0 for r in range(batches)],
+    )
+    cpu_state = init_state.clone()
+    for step, lengths in enumerate(step_lengths):
+        cur_k = torch.randn(tokens, width, generator=generator, dtype=torch.float32)
+        cur_s = torch.randn(tokens, width, generator=generator, dtype=torch.float32) * 2.5
+        metadata[0] = torch.tensor(starts, dtype=torch.int32)
+        metadata[1] = torch.tensor(lengths, dtype=torch.int32)
+        expected_out, expected_state = _projected_reference(cur_k, cur_s, cpu_state, metadata, None, None)
+
+        kv.copy_(cur_k)
+        scores.copy_(cur_s)
+        controls.copy_(metadata)
+        out_fused.fill_(19.0)
+        out_unfused.fill_(19.0)
+
+        if graph is not None:
+            graph.replay()
+        else:
+            assert run_fused().data_ptr() == out_fused.data_ptr()
+        run_unfused()
+        torch.npu.synchronize()
+
+        # Exact 0-ULP bit parity between fused and unfused NPU kernels on both BF16 output and full FP32 ring state.
+        torch.testing.assert_close(out_fused.cpu(), out_unfused.cpu(), rtol=0, atol=0)
+        torch.testing.assert_close(ring_fused.cpu(), ring_unfused.cpu(), rtol=0, atol=0)
+        torch.testing.assert_close(out_fused.cpu(), expected_out, rtol=2**-6, atol=2**-6)
+        torch.testing.assert_close(ring_fused.cpu(), expected_state, rtol=0, atol=0)
+        torch.testing.assert_close(
+            ring_fused[untouched_pages].cpu(),
+            init_state[untouched_pages],
+            rtol=0,
+            atol=0,
+        )
+
+        cpu_state = expected_state
+        starts = [s + ln - (1 if step == 0 and ln > 1 else 0) for s, ln in zip(starts, lengths)]
