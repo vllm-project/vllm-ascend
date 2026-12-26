@@ -926,7 +926,9 @@ def test_native_mamba_detection_and_zeroing(wrapped, group_kind) -> None:
         specs = {f"{kind}.0": spec}
         if kind == "mamba":
             # Homogeneous Mamba groups may contain different per-layer layouts.
-            specs[f"{kind}.1"] = replace(mamba, shapes=((3, 2),))
+            specs[f"{kind}.1"] = MambaLayout(
+                block_size=mamba.block_size, shapes=((3, 2),), dtypes=mamba.dtypes, params=mamba.params
+            )
         group_spec = specs if wrapped else spec
         assert group_spec is not None
         groups.append(make_cache_group(layer_names=list(specs), kv_cache_spec=group_spec))
@@ -953,7 +955,10 @@ def test_native_uniform_width_preserves_mamba_speculative_slots(dcp, num_specula
             num_speculative_blocks=num_speculative_blocks, enable_prefix_caching=cache_mode == "align"
         ),
     )
-    wrapped = {"mamba.0": spec, "mamba.1": replace(spec, shapes=((3, 2),))}
+    wrapped = {
+        "mamba.0": spec,
+        "mamba.1": MambaLayout(block_size=spec.block_size, shapes=((3, 2),), dtypes=spec.dtypes, params=spec.params),
+    }
     assert wrapped is not None
     from vllm.v1.kv_cache_interface import KVCacheGroup
 

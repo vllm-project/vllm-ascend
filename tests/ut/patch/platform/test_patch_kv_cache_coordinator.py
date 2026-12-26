@@ -302,7 +302,7 @@ def test_public_builder_mounts_kv_transfer_config_on_default_path(monkeypatch, k
         lambda self, vllm_config, groups, num_blocks: sentinel_config,
     )
     result = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(
-        vllm_config, [make_cache_group(["fa-layer"], FA_SPEC, False)], 8
+        vllm_config, [make_cache_group(["fa-layer"], FA_SPEC)], 8
     )
     assert result is sentinel_config
     assert result.kv_transfer_config is kv_transfer_config

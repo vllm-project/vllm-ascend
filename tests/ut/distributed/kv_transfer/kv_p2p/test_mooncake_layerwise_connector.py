@@ -157,7 +157,7 @@ class TestKVCacheSendingLayerThread(unittest.TestCase):
         self.vllm_config.speculative_config = None
 
         self.kv_cache_config = _make_mock_kv_cache_config()
-        self.kv_cache_specs = [defaultdict(lambda: MagicMock(block_size=16))]
+        self.kv_cache_specs: list[dict[str, MagicMock]] = [defaultdict(lambda: MagicMock(block_size=16))]
 
         self.key = torch.zeros((4, 8), dtype=torch.float32)
         self.value = torch.zeros((4, 8), dtype=torch.float32)
@@ -260,7 +260,7 @@ class TestKVCacheSendingLayerThread(unittest.TestCase):
         vllm_config.speculative_config = None
 
         kv_cache_config = _make_mock_kv_cache_config()
-        kv_cache_specs = [defaultdict(lambda: MagicMock(block_size=16))]
+        kv_cache_specs: list[dict[str, MagicMock]] = [defaultdict(lambda: MagicMock(block_size=16))]
 
         thread = KVCacheSendingLayerThread(
             engine=self.engine,
@@ -827,6 +827,8 @@ class TestKVCacheRecvingLayerThread(unittest.TestCase):
 
 
 class MockVllmConfig:
+    compilation_config: SimpleNamespace
+
     def __init__(self):
         self.model_config = MagicMock()
         self.parallel_config = MagicMock()

@@ -184,10 +184,10 @@ def test_hisparse_maps_target_and_draft_once_and_preserves_indexer_tuple():
 
     assert owner.kv_cache is pages["indexer"]
     runner.vllm_config.compilation_config.static_forward_context = layers
-    group = SimpleNamespace(kv_cache_specs={"indexer": indexer.kv_cache_spec})
+    indexer_group = SimpleNamespace(kv_cache_specs={"indexer": indexer.kv_cache_spec})
     state = AscendModelState.__new__(AscendModelState)
     state.vllm_config = runner.vllm_config
-    state.initialize_kv_cache(SimpleNamespace(kv_cache_groups=[group], num_blocks=2), runner.block_tables)
+    state.initialize_kv_cache(SimpleNamespace(kv_cache_groups=[indexer_group], num_blocks=2), runner.block_tables)
     for name, group in (("target", target), ("draft", draft)):
         group.map_kv_cache_to_kernel_blocks.assert_called_once_with(pages[name])
         assert layers[name].kv_cache is group.map_kv_cache_to_kernel_blocks.return_value
