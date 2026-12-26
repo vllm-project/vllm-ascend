@@ -127,41 +127,59 @@ def test_external_dp_memcache_config_generation(tmp_path, monkeypatch, profile, 
         assert "ubsio.disk.path = /dev/nvme0n1\n" in local_text
 
 
-def test_single_node_start_only_launches_provider_for_standalone_hardware(tmp_path, monkeypatch):
-    for profile, expected_calls in ((A2_PROFILE, 0), (A3_PROFILE, 1)):
-        manager = _single_node_manager(tmp_path / profile._device_type.name, monkeypatch, profile)
-        monkeypatch.setattr(manager, "_write_config", lambda: None)
-        monkeypatch.setattr(manager, "_start_service", lambda: None)
-        monkeypatch.setattr(manager, "_wait_ready", lambda: None)
-        provider_calls = []
-
-        def fake_run_standalone(path, timeout, calls=provider_calls):
-            calls.append((path, timeout))
-            return contextlib.nullcontext()
-
-        monkeypatch.setattr(kv_pool_runtime, "run_standalone_memcache", fake_run_standalone)
-        manager.start()
-        assert len(provider_calls) == expected_calls
-        if expected_calls:
-            assert provider_calls[0][0] == manager.standalone_config_path
-        manager.cleanup()
+@contextlib.contextmanager
+def _record_provider_call(calls, path, timeout):
+    calls.append((path, timeout))
+    yield
 
 
-def test_external_dp_start_only_launches_provider_for_standalone_hardware(tmp_path, monkeypatch):
-    for profile, expected_calls in ((A2_PROFILE, 0), (A3_PROFILE, 1)):
-        manager = _external_manager(tmp_path / profile._device_type.name, monkeypatch, profile)
-        monkeypatch.setattr(manager, "_write_config", lambda: None)
-        monkeypatch.setattr(manager, "_start_service", lambda: None)
-        monkeypatch.setattr(manager, "_wait_ready", lambda: None)
-        provider_calls = []
+@pytest.mark.parametrize(
+    ("profile", "expect_standalone"),
+    [(A2_PROFILE, False), (A3_PROFILE, True)],
+    ids=["a2-embedded", "a3-standalone"],
+)
+def test_single_node_start_only_launches_provider_for_standalone_hardware(
+    tmp_path, monkeypatch, profile, expect_standalone
+):
+    manager = _single_node_manager(tmp_path, monkeypatch, profile)
+    monkeypatch.setattr(manager, "_write_config", lambda: None)
+    monkeypatch.setattr(manager, "_start_service", lambda: None)
+    monkeypatch.setattr(manager, "_wait_ready", lambda: None)
+    provider_calls = []
+    monkeypatch.setattr(
+        kv_pool_runtime,
+        "run_standalone_memcache",
+        lambda path, timeout: _record_provider_call(provider_calls, path, timeout),
+    )
+    manager.start()
+    if expect_standalone:
+        assert provider_calls == [(manager.standalone_config_path, kv_pool_runtime.KV_POOL_READY_TIMEOUT_SECONDS)]
+    else:
+        assert provider_calls == []
+    manager.cleanup()
 
-        def fake_run_standalone(path, timeout, calls=provider_calls):
-            calls.append((path, timeout))
-            return contextlib.nullcontext()
 
-        monkeypatch.setattr(external_dp_runtime.utils, "run_standalone_memcache", fake_run_standalone)
-        manager.start()
-        assert len(provider_calls) == expected_calls
-        if expected_calls:
-            assert provider_calls[0][0] == manager.standalone_config_path
-        manager.cleanup()
+@pytest.mark.parametrize(
+    ("profile", "expect_standalone"),
+    [(A2_PROFILE, False), (A3_PROFILE, True)],
+    ids=["a2-embedded", "a3-standalone"],
+)
+def test_external_dp_start_only_launches_provider_for_standalone_hardware(
+    tmp_path, monkeypatch, profile, expect_standalone
+):
+    manager = _external_manager(tmp_path, monkeypatch, profile)
+    monkeypatch.setattr(manager, "_write_config", lambda: None)
+    monkeypatch.setattr(manager, "_start_service", lambda: None)
+    monkeypatch.setattr(manager, "_wait_ready", lambda: None)
+    provider_calls = []
+    monkeypatch.setattr(
+        external_dp_runtime.utils,
+        "run_standalone_memcache",
+        lambda path, timeout: _record_provider_call(provider_calls, path, timeout),
+    )
+    manager.start()
+    if expect_standalone:
+        assert provider_calls == [(manager.standalone_config_path, external_dp_runtime.KV_POOL_READY_TIMEOUT_SECONDS)]
+    else:
+        assert provider_calls == []
+    manager.cleanup()
