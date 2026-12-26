@@ -415,6 +415,7 @@ def pack_qsa_group_indices_npu(
     slot_mapping: torch.Tensor | None = None,
     source_row_map: torch.Tensor | None = None,
     mask_groups_inplace: bool = False,
+    store_kv_only: bool = False,
 ) -> torch.Tensor:
     """Pack LI-v2 groups and the open-group tail into one fixed buffer.
 
@@ -423,6 +424,7 @@ def pack_qsa_group_indices_npu(
     the caller supplies group IDs selected by the indexer, not Q/K vectors.
     For Union-only prefill, mask_groups_inplace invalidates only unused
     suffixes in the private indexer result and skips the packed output.
+    store_kv_only skips the index work entirely while preserving K/V writes.
     """
     if block_indices.device.type != "npu" or not HAS_TRITON:
         raise RuntimeError("QSA NPU compact packing requires Triton")
@@ -436,9 +438,11 @@ def pack_qsa_group_indices_npu(
         raise ValueError("QSA compressed top-k has an invalid shape")
     if token_to_req.shape != query_positions.shape:
         raise ValueError("QSA request mapping must match query positions")
-    if mask_groups_inplace:
+    if store_kv_only and (key is None or mask_groups_inplace):
+        raise ValueError("Store-only QSA requires joint K/V storage without index masking")
+    if mask_groups_inplace or store_kv_only:
         if out is not None or not block_indices.is_contiguous():
-            raise ValueError("In-place Union masking requires dense indexer rows without out")
+            raise ValueError("Union index reuse requires dense indexer rows without out")
         output_width = block_topk
         out = block_indices
     elif out is None:
@@ -522,6 +526,7 @@ def pack_qsa_group_indices_npu(
             COMPRESS_RATIO=compress_ratio,
             OUTPUT_WIDTH=output_width,
             MASK_GROUPS_INPLACE=mask_groups_inplace,
+            STORE_KV_ONLY=store_kv_only,
             KV_WIDTH=key.shape[1],
             BLOCK_SIZE=block_size,
             USE_SOURCE_ROW_MAP=source_row_map is not None,
@@ -911,59 +916,61 @@ def _pack_qsa_group_indices_and_store_kv_kernel(
     COMPRESS_RATIO: tl.constexpr,
     OUTPUT_WIDTH: tl.constexpr,
     MASK_GROUPS_INPLACE: tl.constexpr,
+    STORE_KV_ONLY: tl.constexpr,
     KV_WIDTH: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     USE_SOURCE_ROW_MAP: tl.constexpr,
 ) -> None:
     row = tl.program_id(0)
     columns = tl.arange(0, BLOCK_SIZE)
-    # A fused launch spans both worklists. Mask selection rows independently of cache writes.
-    selection_row = row < rows
-    query_position = tl.load(query_positions_ptr + row, mask=selection_row, other=0)
-    request = tl.load(token_to_req_ptr + row, mask=selection_row, other=-1)
-    safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
-    sequence_length = tl.load(
-        sequence_lengths_ptr + safe_request * stride_sequence_lengths,
-        mask=selection_row & (request >= 0) & (request < num_requests),
-        other=0,
-    )
-    complete_groups = tl.minimum(
-        tl.minimum(
-            (query_position + 1) // COMPRESS_RATIO,
-            sequence_length // COMPRESS_RATIO,
-        ),
-        BLOCK_TOPK,
-    )
-    complete_groups = tl.maximum(complete_groups, 0).to(tl.int32)
-    if MASK_GROUPS_INPLACE:
-        # Full rows are already the exact Union input. Short rows keep all
-        # prefix IDs (including holes) and invalidate the same suffix as pack.
-        if complete_groups < BLOCK_TOPK:
+    if not STORE_KV_ONLY:
+        # A fused launch spans both worklists. Mask selection rows independently of cache writes.
+        selection_row = row < rows
+        query_position = tl.load(query_positions_ptr + row, mask=selection_row, other=0)
+        request = tl.load(token_to_req_ptr + row, mask=selection_row, other=-1)
+        safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
+        sequence_length = tl.load(
+            sequence_lengths_ptr + safe_request * stride_sequence_lengths,
+            mask=selection_row & (request >= 0) & (request < num_requests),
+            other=0,
+        )
+        complete_groups = tl.minimum(
+            tl.minimum(
+                (query_position + 1) // COMPRESS_RATIO,
+                sequence_length // COMPRESS_RATIO,
+            ),
+            BLOCK_TOPK,
+        )
+        complete_groups = tl.maximum(complete_groups, 0).to(tl.int32)
+        if MASK_GROUPS_INPLACE:
+            # Full rows are already the exact Union input. Short rows keep all
+            # prefix IDs (including holes) and invalidate the same suffix as pack.
+            if complete_groups < BLOCK_TOPK:
+                tl.store(
+                    output_ptr + row * stride_output_row + columns * stride_output_column,
+                    -1,
+                    mask=selection_row & (columns >= complete_groups) & (columns < BLOCK_TOPK),
+                )
+        else:
+            is_group = columns < BLOCK_TOPK
+            safe_group_column = tl.minimum(columns, BLOCK_TOPK - 1)
+            group = tl.load(
+                block_indices_ptr + row * stride_blocks_row + safe_group_column * stride_blocks_column,
+                mask=selection_row & (columns < OUTPUT_WIDTH) & is_group & (columns < complete_groups),
+                other=-1,
+            )
+            tail_offset = columns - BLOCK_TOPK
+            tail_start = ((query_position + 1) // COMPRESS_RATIO) * COMPRESS_RATIO
+            tail_count = tl.minimum((query_position + 1) - tail_start, COMPRESS_RATIO - 1)
+            valid_tail_count = tl.maximum(tl.minimum(tail_count, sequence_length - tail_start), 0).to(tl.int32)
+            tail = tail_start.to(tl.int32) + tail_offset
+            valid_tail = (~is_group) & (tail_offset >= 0) & (tail_offset < valid_tail_count)
+            packed = tl.where(is_group, group, tl.where(valid_tail, tail, -1))
             tl.store(
                 output_ptr + row * stride_output_row + columns * stride_output_column,
-                -1,
-                mask=selection_row & (columns >= complete_groups) & (columns < BLOCK_TOPK),
+                packed,
+                mask=selection_row & (columns < OUTPUT_WIDTH),
             )
-    else:
-        is_group = columns < BLOCK_TOPK
-        safe_group_column = tl.minimum(columns, BLOCK_TOPK - 1)
-        group = tl.load(
-            block_indices_ptr + row * stride_blocks_row + safe_group_column * stride_blocks_column,
-            mask=selection_row & (columns < OUTPUT_WIDTH) & is_group & (columns < complete_groups),
-            other=-1,
-        )
-        tail_offset = columns - BLOCK_TOPK
-        tail_start = ((query_position + 1) // COMPRESS_RATIO) * COMPRESS_RATIO
-        tail_count = tl.minimum((query_position + 1) - tail_start, COMPRESS_RATIO - 1)
-        valid_tail_count = tl.maximum(tl.minimum(tail_count, sequence_length - tail_start), 0).to(tl.int32)
-        tail = tail_start.to(tl.int32) + tail_offset
-        valid_tail = (~is_group) & (tail_offset >= 0) & (tail_offset < valid_tail_count)
-        packed = tl.where(is_group, group, tl.where(valid_tail, tail, -1))
-        tl.store(
-            output_ptr + row * stride_output_row + columns * stride_output_column,
-            packed,
-            mask=selection_row & (columns < OUTPUT_WIDTH),
-        )
 
     store_row = row < num_store_rows
     slot = tl.load(slots_ptr + row, mask=store_row, other=-1)

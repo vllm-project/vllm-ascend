@@ -286,9 +286,9 @@ def _select_paged_tokens_int8_per_row(
         **common,
     )
     groups = groups.squeeze(1)
-    pack_args = (groups, positions, lengths, token_to_req, compress_ratio, token_topk)
     if union_only:
-        return pack_qsa_group_indices_npu(*pack_args, out=None, mask_groups_inplace=True)
+        return groups
+    pack_args = (groups, positions, lengths, token_to_req, compress_ratio, token_topk)
     pack_qsa_group_indices_npu(*pack_args, out[:rows, : block_topk + compress_ratio - 1])
     return out
 
@@ -425,8 +425,8 @@ def qsa_select_paged_tokens_lightning_v2(
     requests have zero query length when the caller trims the query tensor.
     Generate the Liv2 schedule from the same boundaries used by the kernel.
 
-    Union-only prefill can mask unused slots in the dense LI result and return
-    it directly, with or without a joint K/V store. This leaves out untouched.
+    Union-only prefill reuses LI output and leaves out untouched. Keep the
+    original suffix mask when BF16 LI may see no complete group in the batch.
     A3 uses a compact INT32 output buffer. Other profiles preserve the
     established wide layout and clear unused columns before packing. Later MTP
     steps continue to reuse the buffer without invoking selection. DCP can
@@ -526,7 +526,12 @@ def qsa_select_paged_tokens_lightning_v2(
         **common,
     )
     groups = groups.squeeze(1)
-    # LightningIndexer returns a private, contiguous int32 tensor that Union can mask in place.
+    # BF16 LI may leave the output unwritten when every request has zero
+    # complete groups. More than (ratio - 1) rows per request on average
+    # guarantees at least one full group without reading lengths from device.
+    direct = union_only and (quant_mode != 0 or rows > requests * (compress_ratio - 1))
+    if direct and main_key is None:
+        return groups
     pack_args = (
         groups,
         attn_metadata.logical_positions[:rows],
@@ -551,7 +556,8 @@ def qsa_select_paged_tokens_lightning_v2(
             value_cache=main_value_cache,
             slot_mapping=main_slot_mapping,
             source_row_map=main_source_row_map,
-            mask_groups_inplace=union_only,
+            mask_groups_inplace=union_only and not direct,
+            store_kv_only=direct,
         )
         if union_only:
             return groups
