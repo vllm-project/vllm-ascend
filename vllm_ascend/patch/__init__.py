@@ -286,7 +286,7 @@
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   Target: DFlashSlidingWindowManager and KVCacheManager connector lookup on v0.35.0 and v0.36.0.
 #   Why: Partial draft hits need window-aware lookup and a common attention boundary.
-#   How: Reuse full attention's partial hits in the window and reconcile shorter draft hits.
+#   How: Select the window backport only for explicit --prefix-match-unit and reconcile shorter draft hits.
 #   Related PR: https://github.com/vllm-project/vllm/pull/67547 and vllm-project/vllm#66132
 #   Future plan: Drop the connector fix once all supported versions include #66132 and the window patch after #67547.
 #

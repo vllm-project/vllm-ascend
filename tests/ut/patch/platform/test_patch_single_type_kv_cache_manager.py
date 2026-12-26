@@ -10,8 +10,8 @@ from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, MambaSpec
 
-import vllm_ascend.patch.platform.patch_single_type_kv_cache_manager  # noqa: F401
 from tests.ut.distributed.kv_transfer.kv_connector_utils import create_request
+from vllm_ascend.patch.platform.patch_single_type_kv_cache_manager import configure_dflash_prefix_hits
 
 DRAFT = 1
 
@@ -31,6 +31,7 @@ class TestDFlashPrefixCache(TestCase):
             KVCacheGroup.from_layers({"draft": replace(draft, is_draft=True)}),
             KVCacheGroup.from_layers({"gdn": MambaManager.layer_config(state, enable_prefix_caching=True)}),
         ]
+        configure_dflash_prefix_hits(config, groups)
         cache = KVCacheConfig(
             num_blocks=64, kv_cache_tensors=[], kv_cache_groups=groups, prefix_cache_retention_interval=0
         )
@@ -45,8 +46,13 @@ class TestDFlashPrefixCache(TestCase):
         self.coordinator = self.manager.coordinator
         self.request = create_request(request_id=1, num_tokens=length, block_size=granularity)
 
-    def test_cold_mixed_blocks(self):
+    def test_default_mixed_blocks_keep_scheduler_alignment(self):
         self._init_cache(9600, unit=None, draft_block=1024)
+        self.assertEqual(self.coordinator.hash_block_size, 512)
+        self.assertEqual(self.coordinator.single_type_managers[DRAFT].cache_hit_alignment_tokens, 9216)
+
+    def test_cold_mixed_blocks(self):
+        self._init_cache(9600, unit=512, draft_block=1024)
         # The five skipped draft pages are not cached target tokens.
         _, hits = self.coordinator.find_longest_cache_hit_per_group(self.request.block_hashes, 9599, 9600)
         self.assertEqual(hits, (0, 5120, 0))

@@ -111,7 +111,7 @@ class DFlashCacheWorker:
 
     def has_dflash_window(self):
         groups = self.model_runner.kv_cache_config.kv_cache_groups
-        return any(group.manager_cls is DFlashSlidingWindowManager for group in groups)
+        return any(issubclass(group.manager_cls, DFlashSlidingWindowManager) for group in groups)
 
 
 @wait_until_npu_memory_free(0.8)
