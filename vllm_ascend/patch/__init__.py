@@ -28,20 +28,6 @@
 
 # What's Patched and how it works:
 # --------------------------------
-# * vllm_ascend/core/kv_cache_compat.py (process-wide monkey patch):
-#   1. `vllm.v1.kv_cache_interface.KVCacheGroup.distinct_specs`
-#   Why: Ascend's pool scheduling and layerwise key builders read the
-#        deduplicated per-layer spec tuple, which upstream does not expose.
-#   How: Install a `distinct_specs` property at import time.
-#   Note: `KVCacheConfig.needs_kv_cache_zeroing` is not patched process-wide;
-#        `ascend_kv_cache_config()` resolves it at the Ascend construction
-#        sites, because the upstream planner derives it only when it runs.
-#   Related PR: https://github.com/vllm-project/vllm/pull/61452
-#   Future plan: Delete the bridge together with the rest of kv_cache_compat
-#       once Ascend migrates to the native KVCacheLayerConfig/KVCacheGroup
-#       contracts.
-#       Track removal in https://github.com/vllm-project/vllm-ascend/issues/26394
-# --------------------------------
 # * vllm_ascend/hisparse/host_pool.py (HiSparse backend initialization):
 #   Target: vllm.v1.hisparse.runtime.allocate_pinned_host_pool.
 #   Why: AIV mapping alone does not enable DMA to pageable Host storage.
@@ -306,19 +292,6 @@
 #       we'll fix this in vLLM soon.
 #    Future Plan:
 #       Remove this patch when vLLM merges the PR.
-#   2. `vllm.model_executor.models.config.MambaModelConfig.verify_and_update_config`
-#    Why:
-#       vLLM #72081 (v0.36.0) rejects a non-zero prefix_cache_retention_interval
-#       for Mamba and hybrid Mamba models because the CUDA backend does not support
-#       retention for recurrent groups. Ascend's hybrid KV cache planning honors the
-#       interval (e.g. Kimi-K3.1 prefix retention) and v0.35.0 accepted it.
-#    How:
-#       Neutralize the interval only for the upstream validation call, then restore it
-#       so the Ascend cache builders keep the requested value.
-#    Related PR (if no, explain why):
-#       Ascend keeps pre-#72081 behavior until vLLM allows retention for hybrid Mamba.
-#    Future Plan:
-#       Remove this patch when vLLM supports retention for Mamba/hybrid Mamba models.
 #
 # ** 12. File: platform/patch_mamba_config_310.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

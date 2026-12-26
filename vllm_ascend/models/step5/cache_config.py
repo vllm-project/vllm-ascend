@@ -53,7 +53,6 @@ from vllm.v1.kv_cache_interface import (
 from vllm_ascend.core.kv_cache_compat import (
     KVCacheGroupSpec,
     UniformTypeKVCacheSpecs,
-    ascend_kv_cache_config,
 )
 
 _STEP5_RING_SUFFIX = ".csa_tail_ring"
@@ -289,7 +288,7 @@ def get_step5_kv_cache_config_from_groups(
                 f"bases must keep start addresses disjoint."
             )
 
-    return ascend_kv_cache_config(
+    return KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=kv_cache_tensors,
         kv_cache_groups=kv_cache_groups,

@@ -30,7 +30,6 @@ from vllm_ascend.core.kv_cache_compat import (
     SlidingWindowMLASpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
-    ascend_kv_cache_config,
     legacy_manager_config,
 )
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
@@ -328,7 +327,7 @@ def paired_sfa_cache_config(
             )
         )
         offset += draft_layer_size
-    return ascend_kv_cache_config(
+    return KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[t for t in tensors if t.layers],
         kv_cache_groups=kv_cache_groups,
