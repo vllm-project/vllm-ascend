@@ -222,6 +222,10 @@ def test_target_selector_enables_qwen_gdn_architectures(model_type):
     config = make_config()
     config.model_config.hf_text_config.model_type = model_type
     assert helpers["_uses_gdn_recoverssm"](config)
+    config.speculative_config.draft_model_config = config.model_config
+    assert not helpers["is_gdn_model"](config)
+    assert not helpers["_uses_gdn_recoverssm"](config)
+    config.speculative_config.draft_model_config = object()
     config.cache_config.use_replayssm = False
     assert not helpers["_uses_gdn_recoverssm"](config)
 

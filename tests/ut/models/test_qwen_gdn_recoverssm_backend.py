@@ -148,8 +148,18 @@ def test_short_windows_use_tilelang_for_bf16(monkeypatch):
     config.speculative_config.num_speculative_tokens = 4
     assert not provider.uses_tilelang_gdn_recovery(config)
     config.speculative_config.num_speculative_tokens = 3
+    config.model_config.architecture = "Qwen3_5MoeForConditionalGeneration"
+    config.model_config.hf_config = NS(architectures=[config.model_config.architecture])
+    config.model_config.hf_text_config.model_type = "qwen3_5_moe_text"
+    assert provider.uses_tilelang_gdn_recovery(config)
+    config.speculative_config.draft_model_config = config.model_config
+    assert not provider.uses_tilelang_gdn_recovery(config)
+    config.speculative_config.draft_model_config = object()
     config.model_config.architecture = "Qwen3NextForCausalLM"
+    config.model_config.hf_config.architectures = [config.model_config.architecture]
     config.model_config.hf_text_config.model_type = "qwen3_next"
+    assert provider.uses_tilelang_gdn_recovery(config)
+    config.model_config.hf_text_config.model_type = "unsupported_model"
     assert not provider.uses_tilelang_gdn_recovery(config)
     monkeypatch.setattr(provider, "HAS_TILELANG", False)
     for window in (2, 3):
