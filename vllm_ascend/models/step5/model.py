@@ -8,10 +8,10 @@ only the compute that upstream pins to CUDA is swapped:
 
 * DSA (full-attention) layers run ``AscendStep5DSAAttention``: the fused
   Triton QKNorm+RoPE / indexer norm+rope kernels proven on Ascend MRV1, the
-  aclnn region scorer and block-sparse attention operators, and CSA state
-  in the upstream deterministic layout -- ``Step5CSATailRing`` per request
-  plus a per-block FP8 ``Step5SparseSummaryCacheLayer`` (both layer classes
-  are reused verbatim from upstream; only the update kernels are Ascend).
+  platform-selected region scorer and aclnn block-sparse attention. A3
+  uses INT8 queries/summaries with scales and decomposed NPU region
+  selection; A5 retains fused FP8 scoring. CSA state follows the upstream
+  ring and managed summary-page lifetime.
 * Sliding-window (dense) layers run ``AscendStep5Attention`` on the
   platform-selected Ascend attention backend with the same fused
   QKNorm+RoPE kernel.
@@ -93,6 +93,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 
 from vllm_ascend.attention.utils import maybe_save_kv_layer_to_connector, wait_for_kv_layer_from_connector
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_reduce_scatter,
@@ -117,6 +118,7 @@ from vllm_ascend.ops.triton.step5.gated_scale import (
 from vllm_ascend.ops.triton.step5.indexer_qkz_norm_rope import (
     fused_indexer_qkz_norm_rope,
 )
+from vllm_ascend.ops.triton.step5.quantization import quantize_step5_indexer_query
 
 
 def _kv_cache_torch_dtype(cache_config, vllm_config) -> torch.dtype:
@@ -442,10 +444,8 @@ class AscendStep5DSAAttention(nn.Module, AttentionLayerBase):
             self.rope_cos = None
             self.rope_sin = None
 
-        # Upstream ring/summary layers, reused verbatim: the summary page
-        # (one FP8 summary per closed region, sharing this layer's block
-        # ids) and the per-request CSA tail ring (deterministic slot
-        # addressing derived from the block table).
+        # The summary layer owns one row per closed region, including the
+        # scale on A3. The per-request ring keeps the open region's K/Z rows.
         self.sparse_summary_cache = AscendStep5SparseSummaryCacheLayer(
             prefix=f"{prefix}.attn.sparse_summary_cache",
             target_impl=self.impl,
@@ -482,10 +482,10 @@ class AscendStep5DSAAttention(nn.Module, AttentionLayerBase):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Indexer norm+rope and head scores, all local shapes.
 
-        Returns index_q [t, groups, heads_per_group, proxy] (float8_e4m3fn;
-        the kernel quantizes at the store and the scoring op consumes it
-        directly), index_k [t, 1, proxy], index_z [t, 1, proxy],
-        weights [t, groups, heads_per_group] fp32.
+        Returns index_q [t, groups, heads_per_group, proxy] (INT8 on A3,
+        E4M3FN otherwise), index_k/index_z in the input dtype and FP32
+        weights. On INT8, the positive per-head Q scale is folded into
+        weights; the scorer still applies signed weights after ReLU.
         """
         num_tokens = int(hidden_states.shape[0])
         proxy_dim = int(self.sparse_config.proxy_dim)
@@ -494,12 +494,13 @@ class AscendStep5DSAAttention(nn.Module, AttentionLayerBase):
         num_index_q_heads = int(index_q.shape[-1]) // proxy_dim
         num_index_k_heads = int(index_k.shape[-1]) // proxy_dim
         heads_per_group = num_index_q_heads // self.num_kv_heads
+        use_int8 = get_current_hardware_profile().step5_indexer_dtype == "int8"
 
         # One kernel for the whole indexer chain: per-head RMSNorm on
         # index_q, per-head LayerNorm on index_k, NeoX RoPE on both and
         # the Z passthrough, reading the strided split_indexer views in
-        # place (no materializing copy on any of the three inputs) and
-        # quantizing index_q to e4m3 at the store.
+        # place. A5 quantizes Q to E4M3FN at the store; the A3 store keeps
+        # the input dtype before the separate dynamic INT8 quantizer.
         index_q, index_k, index_z = fused_indexer_qkz_norm_rope(
             index_q,
             index_k,
@@ -515,13 +516,23 @@ class AscendStep5DSAAttention(nn.Module, AttentionLayerBase):
             rotary_dim=self.sparse_indexer_rotary_emb.rotary_dim,
             eps=self.sparse_indexer_q_norm.variance_epsilon,
             q_norm_weight_bias=1.0 if self.sparse_indexer_q_norm.zero_centered else 0.0,
+            q_output_dtype=index_q.dtype if use_int8 else torch.float8_e4m3fn,
         )
+        query_scale = None
+        if use_int8:
+            index_q, query_scale = quantize_step5_indexer_query(
+                index_q.reshape(num_tokens, num_index_q_heads, proxy_dim)
+            )
         index_q = index_q.reshape(num_tokens, self.num_kv_heads, heads_per_group, proxy_dim)
         index_k = index_k.reshape(num_tokens, num_index_k_heads, proxy_dim)
         index_z = index_z.reshape(num_tokens, num_index_k_heads, proxy_dim)
         weights = weights.to(dtype=torch.float32)
         weights = weights.view(num_tokens, self.num_kv_heads, heads_per_group)
         weights = weights * (float(heads_per_group) ** -0.5)
+        if query_scale is not None:
+            # ReLU(s_q * dot) == s_q * ReLU(dot) because s_q >= 0.
+            # Fold only this positive scale, never the signed weight into Q.
+            weights = weights * query_scale.reshape_as(weights).float()
         return index_q, index_k, index_z, weights.contiguous()
 
     def _write_kv(self, key: torch.Tensor, value: torch.Tensor) -> None:

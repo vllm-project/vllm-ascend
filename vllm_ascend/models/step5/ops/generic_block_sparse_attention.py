@@ -9,7 +9,7 @@ Contract parity with the previous pack + Triton chain:
 
 - ``ids`` is the ``indexer_score_topk`` output: ``[G*T, topk]`` int32 logical
   region ids, ascending, ``-1`` tail padding, current region NOT included
-  (the fused indexer's mask3 bound keeps it out of the top-k pool).
+  (both indexers exclude it from the causal history).
 - The current region ``floor(position / region_size)`` is appended here into
   a ``topk + 1`` wide tensor at slot ``count`` -- the same slot the Triton
   pack kernels (``decode_pack_from_ids`` / ``prefill_pack_from_ids``) used
@@ -45,13 +45,13 @@ from functools import lru_cache
 
 import torch
 
+from vllm_ascend.device import get_current_hardware_profile
 from vllm_ascend.ops.triton.step5.summary_update import append_current_region
 
 _SPARSE_PATTERN_PER_GROUP_PER_TOKEN = 4
 _MASK_CAUSAL = 1
 _MASK_UNION = 3
 _QUANT_NONE = 0
-_SOFTMAX_PRECISION_FP32 = 1
 _SOFTMAX_PRECISION_BF16 = 0
 _WINDOW_DISABLED = -1
 _RESIDUAL_BLOCK_MODE_DISABLED = 0
@@ -74,9 +74,9 @@ def gbsa_expected_counts(
     region_size: int,
     topk: int,
 ) -> torch.Tensor:
-    """Live block counts the fused path yields for these positions.
+    """Live block counts for these positions on both indexer paths.
 
-    The fused indexer fills exactly ``min(top_k, floor(pos / region_size))``
+    The indexer fills exactly ``min(top_k, floor(pos / region_size))``
     slots per row (its mask3 pool is the regions strictly below the current
     one) and the current-region append adds one more, so the per-row count is
     ``min(topk, floor(pos / region_size)) + 1`` -- a function of the position
@@ -135,7 +135,7 @@ def gbsa_sparse_attention_metadata(
         layout_sparse_pattern=_SPARSE_PATTERN_PER_GROUP_PER_TOKEN,
         mask_mode=_MASK_CAUSAL,
         quant_mode=_QUANT_NONE,
-        softmax_precision=_SOFTMAX_PRECISION_FP32,
+        softmax_precision=get_current_hardware_profile().step5_gbsa_softmax_precision,
         is_consistent_topk=False,
     )
 
@@ -194,7 +194,7 @@ def gbsa_sparse_attention(
         layout_sparse_pattern=_SPARSE_PATTERN_PER_GROUP_PER_TOKEN,
         mask_mode=_MASK_CAUSAL,
         quant_mode=_QUANT_NONE,
-        softmax_precision=_SOFTMAX_PRECISION_FP32,
+        softmax_precision=get_current_hardware_profile().step5_gbsa_softmax_precision,
         is_consistent_topk=False,
     )
     out, _lse = generic_block_sparse_attention(
