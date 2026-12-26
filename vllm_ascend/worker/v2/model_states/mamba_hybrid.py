@@ -144,6 +144,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         self._pending_bulk_copy: tuple[MambaSpecDecodeGPUContext, int, torch.Tensor] | None = None
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig, block_tables: BlockTables) -> None:
+        self._ascend_kv_caches_bound = False
         super().initialize_kv_cache(kv_cache_config, block_tables)
         # TODO: Remove this override when upstream MambaHybridModelState calls
         # super() and reaches AscendKVCacheBindingMixin on every init path.
