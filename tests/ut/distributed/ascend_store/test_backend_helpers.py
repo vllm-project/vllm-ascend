@@ -20,7 +20,6 @@ import unittest
 import numpy as np
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
-
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     BatchResultShapeError,
     query_block_hits,
@@ -99,9 +98,8 @@ class TestRequireAlignedBatchResults(unittest.TestCase):
             ("long", [1, 2], ["a"], "returned 2 results for 1 keys"),
         ]
         for name, results, keys, message in cases:
-            with self.subTest(case=name):
-                with self.assertRaisesRegex(BatchResultShapeError, message):
-                    require_aligned_batch_results("put", keys, results)
+            with self.subTest(case=name), self.assertRaisesRegex(BatchResultShapeError, message):
+                require_aligned_batch_results("put", keys, results)
 
     def test_rejects_non_iterable_results(self):
         with self.assertRaisesRegex(BatchResultShapeError, "non-integer batch results"):
