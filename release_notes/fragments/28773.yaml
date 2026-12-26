@@ -1,0 +1,11 @@
+pr: 28773
+entries:
+  - category: performance
+    text: >-
+      Qwen4-35B-A3B with an INT8 KV cache reuses sparse attention scheduling
+      across compatible layers during single-request prefill. On one A3 at
+      TP2 with three MTP draft tokens and prefix caching disabled, time to
+      first token fell by 1.6–1.8% across six tested prompt lengths from
+      512 to 3072 tokens with one streaming client.
+    model: Qwen4-35B-A3B
+    hardware: [A3]

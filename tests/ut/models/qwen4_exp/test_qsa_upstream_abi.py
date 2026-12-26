@@ -740,7 +740,8 @@ def test_qwen_model_state_scopes_indexer_metadata_to_runtime_mode(monkeypatch, s
     )
     state = AscendQwen4ExpModelState(config, torch.nn.Identity(), None, torch.device("cpu"))
     state.vllm_config = config
-    state.qsa_prepared_input_adapter = Mock()
+    adapter = Mock()
+    state.qsa_prepared_input_adapter = adapter
 
     def build(*args, **kwargs):
         return {"scope": qsa._qsa_metadata_options.get()}
@@ -751,7 +752,9 @@ def test_qwen_model_state_scopes_indexer_metadata_to_runtime_mode(monkeypatch, s
         metadata = state.prepare_attn(batch, mode, (), torch.empty(0), [], KVCacheConfig(0, [], []), *args, **kwargs)
         full_graph, use_triton = metadata["scope"]
         assert full_graph == (mode == CUDAGraphMode.FULL)
-        state.qsa_prepared_input_adapter.prepare_attention_metadata.assert_called_with(metadata, full_graph=full_graph)
+        adapter.prepare_attention_metadata.assert_called_with(
+            metadata, full_graph=full_graph, allow_grouped_prefill=mode == CUDAGraphMode.NONE
+        )
         assert qsa._qsa_metadata_options.get() == (False, False)
         return use_triton
 
@@ -759,6 +762,7 @@ def test_qwen_model_state_scopes_indexer_metadata_to_runtime_mode(monkeypatch, s
     padded = SimpleNamespace(is_dummy=False, num_tokens=3, num_tokens_after_padding=4)
     idle = SimpleNamespace(is_dummy=True)
     assert prepare(batch, CUDAGraphMode.NONE)
+    assert not prepare(padded, CUDAGraphMode.PIECEWISE)
     assert prepare(batch, CUDAGraphMode.FULL)
     assert not prepare(padded, CUDAGraphMode.FULL)
     assert not prepare(batch, CUDAGraphMode.FULL, for_capture=True)

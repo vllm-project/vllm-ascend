@@ -306,7 +306,14 @@ def qsa_int8_c8_attention(
         getattr(attn_metadata, "qsa_c8_gbsa_metadata", None)
         if attn_metadata is not None
         and not reuse_selection
-        and not grouped_prefill
+        and (
+            not grouped_prefill
+            or (
+                not getattr(layer, "is_mtp_qsa", False)
+                and getattr(attn_metadata, "qsa_request_cu_q", None) is not None
+                and getattr(attn_metadata, "max_query_len", None) == num_tokens
+            )
+        )
         and getattr(attn_metadata, "qsa_c8_gbsa_rows", num_tokens) == num_tokens
         else None
     )
@@ -315,7 +322,7 @@ def qsa_int8_c8_attention(
     if saved_row_lengths:
         cu_q: torch.Tensor | None = torch.arange(num_tokens + 1, device=query.device, dtype=torch.int64)
         max_q = 1
-    elif grouped_prefill:
+    elif grouped_prefill and prepared is None:
         cu_q = torch.tensor([0, num_tokens], device=query.device, dtype=torch.int64)
         max_q = num_tokens
     elif prepared is not None:
