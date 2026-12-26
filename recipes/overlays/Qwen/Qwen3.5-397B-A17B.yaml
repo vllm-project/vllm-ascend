@@ -391,7 +391,7 @@ variants:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.5-397B-A17B-w4a8c8
     precision: int4
-    label: W4A8C8 (Ascend)
+    label: W4A8C8 (A2 AND A3 PD)
     vram_minimum_gb: 239
     supported_hardware:
     - ascend_910c
@@ -552,20 +552,24 @@ strategy_hardware:
     ascend_910b: unsupported
   single_node_tep:
     ascend_910b: unsupported
+    ascend_910c: unsupported
   single_node_dep:
     ascend_910b: unsupported
     ascend_910c: unsupported
     ascend_950dt: unsupported
   multi_node_tp:
     ascend_910b: unsupported
+    ascend_910c: unsupported
   multi_node_tp_pp:
     ascend_910b: unsupported
+    ascend_910c: unsupported
   multi_node_dep:
     ascend_910b: unsupported
     ascend_910c: unsupported
     ascend_950dt: unsupported
   multi_node_tep:
     ascend_910b: unsupported
+    ascend_910c: unsupported
   pd_cluster:
     ascend_910b: supported
     ascend_910c: supported
