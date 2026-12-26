@@ -1,8 +1,0 @@
-pr: 28695
-entries:
-  - category: performance
-    text: >-
-      Reduced candidate sorting and merging work in the sharded indexer for
-      decode context parallelism. In a single-NPU A3 benchmark with 512 rows
-      of BF16 scores, Top-K 2048 and eight logical shards, sorted packing took
-      25% less time and owner-local merging took 69% less time.
