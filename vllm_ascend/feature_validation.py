@@ -38,13 +38,70 @@ def _validate_direct_reload_config(vllm_config: VllmConfig, ascend_config: Ascen
         )
 
 
-def _validate_kv_load_failure_policy(vllm_config: VllmConfig) -> None:
+def _validate_kv_load_failure_policy(vllm_config: VllmConfig, ascend_config=None) -> None:
     kv_transfer_config = vllm_config.kv_transfer_config
     if kv_transfer_config is None:
         return
-    if getattr(kv_transfer_config, "kv_load_failure_policy", "fail") == "recompute":
+    policy = getattr(kv_transfer_config, "kv_load_failure_policy", "fail")
+    if policy == "recompute":
         if getattr(vllm_config.model_config, "is_hybrid", False):
             raise AssertionError("Hybrid models do not support recompute mode kv load failure policy now.")
+    elif policy == "repair":
+        # The repair policy needs the upstream scheduler to admit repair-only
+        # steps and to consume their verdicts. The Ascend scheduler forks
+        # replace Scheduler.schedule() with a pinned copy of an older body
+        # and (for the recompute family) update_from_output() as well, so a
+        # repair plan can never be dispatched or settled there: accepting the
+        # policy would strand the request above its rollback floor with the
+        # span's blocks held. Refuse at init instead; 'fail' and 'recompute'
+        # keep working on those paths.
+        mode = None
+        if ascend_config is not None:
+            from vllm_ascend.platform import _swa_bounded_replay_unsupported_mode
+
+            mode = _swa_bounded_replay_unsupported_mode(ascend_config)
+        if mode is not None:
+            raise ValueError(
+                f"kv_load_failure_policy='repair' is not supported with {mode}: "
+                "that scheduling mode replaces Scheduler.schedule() with a "
+                "fork that never admits repair-only steps or consumes their "
+                "verdicts. Disable the scheduling mode or switch the policy "
+                "to 'fail' or 'recompute'."
+            )
+        cache_config = getattr(vllm_config, "cache_config", None)
+        layout = getattr(cache_config, "kv_cache_layout", None) if cache_config is not None else None
+        if not isinstance(layout, str):
+            layout = getattr(envs_vllm, "VLLM_KV_CACHE_LAYOUT", None)
+        if isinstance(layout, str):
+            normalized = layout.upper()
+            if normalized in ("HND", "LBHNC"):
+                raise ValueError(
+                    "kv_load_failure_policy='repair' does not support the head-major "
+                    "KV cache layout (HND/LBHNC) in this release: the head-major "
+                    "attention read (#22649) and its FULL-graph compatibility guard "
+                    "(#23065) are not integrated. Use the token-major LBNHC/NHD layout "
+                    "or switch the policy to 'fail' or 'recompute'."
+                )
+            if normalized not in ("LBNHC", "NHD"):
+                raise ValueError(
+                    "kv_load_failure_policy='repair' supports only the token-major "
+                    f"LBNHC/NHD KV cache layout in this release; requested layout "
+                    f"'{layout}' has no qualified repair view convention. Switch the "
+                    "policy to 'fail' or 'recompute' or use LBNHC/NHD."
+                )
+        compilation_config = getattr(vllm_config, "compilation_config", None)
+        cg_mode = getattr(compilation_config, "cudagraph_mode", None)
+        mode_name = getattr(cg_mode, "name", None)
+        if not isinstance(mode_name, str) and isinstance(cg_mode, str):
+            mode_name = cg_mode
+        if isinstance(mode_name, str) and mode_name not in ("NONE", "FULL"):
+            raise ValueError(
+                f"kv_load_failure_policy='repair' is not qualified with cudagraph_mode="
+                f"{mode_name}: only NONE (eager) and FULL are validated in this "
+                "release (PIECEWISE, FULL_DECODE_ONLY and FULL_AND_PIECEWISE remain "
+                "outside the release claim). Use a qualified graph mode or switch "
+                "the policy to 'fail' or 'recompute'."
+            )
 
 
 def _validate_mooncake_connector_v1_role(vllm_config: VllmConfig) -> None:
@@ -280,7 +337,7 @@ def validate_features(vllm_config: VllmConfig, ascend_config: AscendConfig) -> N
     _validate_parallel_config(vllm_config, ascend_config.kvpp_config)
     _validate_eplb_config(vllm_config)
     _validate_direct_reload_config(vllm_config, ascend_config)
-    _validate_kv_load_failure_policy(vllm_config)
+    _validate_kv_load_failure_policy(vllm_config, ascend_config)
     _validate_mooncake_connector_v1_role(vllm_config)
     _validate_sparse_kv_offload_config(vllm_config, ascend_config)
     _validate_finegrained_tp_config(vllm_config, ascend_config)

@@ -2609,6 +2609,44 @@ class TestNPUPlatform(TestBase):
         with pytest.raises(AssertionError, match="Hybrid models do not support recompute mode kv load failure policy"):
             _validate_kv_load_failure_policy(vllm_config)
 
+    def _repair_fork_ascend_config(self, mode):
+        """An AscendConfig stand-in with exactly one schedule()-fork mode on."""
+        return SimpleNamespace(
+            scheduler_config=SimpleNamespace(
+                recompute_scheduler_enable=mode == "recompute_scheduler_enable",
+                dyntra_lb_config=SimpleNamespace(enabled=mode == "dyntra_lb_config"),
+                enable_balance_scheduling=mode == "enable_balance_scheduling",
+            )
+        )
+
+    def test_validate_kv_load_failure_policy_refuses_repair_on_scheduler_forks(self):
+        for mode in ("recompute_scheduler_enable", "dyntra_lb_config", "enable_balance_scheduling"):
+            with self.subTest(mode=mode):
+                vllm_config = TestNPUPlatform.mock_vllm_config()
+                vllm_config.kv_transfer_config = MagicMock(kv_load_failure_policy="repair")
+                ascend_config = self._repair_fork_ascend_config(mode)
+
+                with pytest.raises(ValueError, match=f"kv_load_failure_policy='repair' is not supported with {mode}"):
+                    _validate_kv_load_failure_policy(vllm_config, ascend_config)
+
+    def test_validate_kv_load_failure_policy_allows_repair_without_forks(self):
+        vllm_config = TestNPUPlatform.mock_vllm_config()
+        vllm_config.kv_transfer_config = MagicMock(kv_load_failure_policy="repair")
+
+        _validate_kv_load_failure_policy(vllm_config, self._repair_fork_ascend_config(None))
+
+    def test_validate_kv_load_failure_policy_keeps_fail_and_recompute_on_forks(self):
+        for policy in ("fail", "recompute"):
+            with self.subTest(policy=policy):
+                vllm_config = TestNPUPlatform.mock_vllm_config()
+                vllm_config.model_config.is_hybrid = False
+                vllm_config.kv_transfer_config = MagicMock(kv_load_failure_policy=policy)
+
+                for mode in ("recompute_scheduler_enable", "dyntra_lb_config", "enable_balance_scheduling"):
+                    with self.subTest(mode=mode):
+                        # Neither policy interacts with the scheduling modes.
+                        _validate_kv_load_failure_policy(vllm_config, self._repair_fork_ascend_config(mode))
+
     @patch("vllm_ascend.quantization.utils.maybe_auto_detect_quantization")
     @patch(
         "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
@@ -3552,3 +3590,41 @@ def test_stale_value_surviving_the_override_warns(_mega_aot_env, monkeypatch):
     _force_fx_aot_cache()
 
     assert warned and MEGA_AOT_ENV in warned[0]
+
+
+def test_validate_kv_load_failure_policy_refuses_head_major_repair_layout():
+    vllm_config = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(kv_load_failure_policy="repair"),
+        cache_config=SimpleNamespace(kv_cache_layout="HND"),
+        compilation_config=None,
+    )
+    with pytest.raises(ValueError, match="head-major"):
+        _validate_kv_load_failure_policy(vllm_config)
+
+
+def test_validate_kv_load_failure_policy_refuses_unqualified_graph_mode():
+    from vllm.config.compilation import CUDAGraphMode
+
+    for mode_name in ("PIECEWISE", "FULL_DECODE_ONLY", "FULL_AND_PIECEWISE"):
+        mode = getattr(CUDAGraphMode, mode_name, None)
+        if mode is None:
+            continue
+        vllm_config = SimpleNamespace(
+            kv_transfer_config=SimpleNamespace(kv_load_failure_policy="repair"),
+            cache_config=SimpleNamespace(kv_cache_layout="LBNHC"),
+            compilation_config=SimpleNamespace(cudagraph_mode=mode),
+        )
+        with pytest.raises(ValueError, match="cudagraph_mode"):
+            _validate_kv_load_failure_policy(vllm_config)
+
+
+def test_validate_kv_load_failure_policy_allows_qualified_graph_modes():
+    from vllm.config.compilation import CUDAGraphMode
+
+    for mode in (CUDAGraphMode.NONE, CUDAGraphMode.FULL):
+        vllm_config = SimpleNamespace(
+            kv_transfer_config=SimpleNamespace(kv_load_failure_policy="repair"),
+            cache_config=SimpleNamespace(kv_cache_layout="LBNHC"),
+            compilation_config=SimpleNamespace(cudagraph_mode=mode),
+        )
+        _validate_kv_load_failure_policy(vllm_config)
