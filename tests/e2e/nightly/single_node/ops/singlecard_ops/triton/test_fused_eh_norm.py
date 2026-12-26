@@ -7,6 +7,7 @@ import torch.nn.functional as F
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.models.glm5next.mtp import GLM_MTP_EH_NORM
 from vllm_ascend.ops.triton.linearnorm.fused_eh_norm import fused_eh_norm
 
 TOLERANCES = {
@@ -77,3 +78,21 @@ def test_fused_eh_norm_matches_reference(dtype, strided_rows, positions_list, hi
     assert torch.count_nonzero(actual_cpu[positions == 0, :hidden_size]) == 0
     torch.testing.assert_close(embeds_npu.cpu(), embeds, rtol=0, atol=0)
     torch.testing.assert_close(previous_npu.cpu(), previous_hidden, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A2, reason="A2 dense MTP prefill")
+@pytest.mark.parametrize("num_tokens", [4095, 4096, 4097])
+@torch.inference_mode()
+def test_dense_mtp_prefill(num_tokens):
+    # Include a masked row in the last partial wave as well as the first.
+    pos = torch.arange(num_tokens, dtype=torch.int64, device="npu")
+    pos[-1] = 0
+    embeds = torch.randn(num_tokens, 4096, dtype=torch.bfloat16, device="npu")
+    previous = torch.randn_like(embeds)
+    ew, hw = torch.randn_like(embeds[0]), torch.randn_like(embeds[0])
+    eps = 1e-5
+    actual = fused_eh_norm(pos, embeds, previous, ew, hw, eps, persistent_kernel=GLM_MTP_EH_NORM)
+    baseline = fused_eh_norm(pos, embeds, previous, ew, hw, eps)
+    torch.testing.assert_close(actual, baseline, rtol=0, atol=0)
+    expected = fused_eh_norm_ref(pos.cpu(), embeds.cpu(), previous.cpu(), ew.cpu(), hw.cpu(), eps)
+    torch.testing.assert_close(actual.cpu(), expected, rtol=2**-6, atol=2**-6)

@@ -24,7 +24,7 @@ from vllm.model_executor.models.utils import maybe_prefix
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
-from vllm_ascend.ops.triton.linearnorm.fused_eh_norm import fused_eh_norm
+from vllm_ascend.ops.triton.linearnorm.fused_eh_norm import PersistentEhNormKernel, fused_eh_norm
 from vllm_ascend.utils import is_rot_weight_used
 
 from .model import (
@@ -34,6 +34,9 @@ from .model import (
     _try_load_fp8_indexer_wk,
     get_spec_layer_idx_from_weight_name,
 )
+
+# Only large GLM MTP prefill batches amortize the persistent weight loads.
+GLM_MTP_EH_NORM = PersistentEhNormKernel(hidden_size=4096, min_tokens=4096)
 
 
 class Glm5NextMultiTokenPredictorLayer(nn.Module):
@@ -46,6 +49,9 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
 
         self.enorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.hnorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        GLM_MTP_EH_NORM.register_warmup(
+            config.hidden_size, self.enorm.weight.dtype, vllm_config.scheduler_config.max_num_batched_tokens
+        )
         self.eh_proj = nn.Linear(config.hidden_size * 2, config.hidden_size, bias=False)
 
         # Reserve room for the incomplete pool tail and align the sparse MLA
@@ -97,6 +103,7 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
             self.enorm.weight,
             self.hnorm.weight,
             self.enorm.variance_epsilon,
+            persistent_kernel=GLM_MTP_EH_NORM,
         )
         hidden_states = self.eh_proj(eh_input)
         # Fuse the residual add and final RMSNorm. Glm5NextMoE already performs

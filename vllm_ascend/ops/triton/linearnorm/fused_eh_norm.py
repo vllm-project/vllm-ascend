@@ -1,7 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from typing import Any
+
 import torch
+from vllm.model_executor.warmup.jit_warmup import kernel_launcher
+from vllm.model_executor.warmup.jit_warmup_triton_helper import LaunchSpec, TritonWarmupTensor
 from vllm.triton_utils import tl, triton
+
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
+from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+
+_PROGRAMS_PER_VECTOR_CORE = 2
 
 
 @triton.jit
@@ -53,6 +64,92 @@ def _fused_eh_norm_kernel(
     tl.store(out_ptr + tok * out_stride + H + off, p_normed, mask=mask)
 
 
+@triton.jit(do_not_specialize=["num_tokens"])
+def _dense_mtp_norm_kernel(
+    pos_ptr,
+    embeds_ptr,
+    prev_ptr,
+    enorm_w_ptr,
+    hnorm_w_ptr,
+    eps,
+    out_ptr,
+    num_tokens,
+    H: tl.constexpr,
+):
+    """Reuse both weight vectors across dense, full-width rows."""
+    cols = tl.arange(0, H)
+    ew = tl.load(enorm_w_ptr + cols).to(tl.float32)
+    hw = tl.load(hnorm_w_ptr + cols).to(tl.float32)
+    for row in range(tl.program_id(0), num_tokens, tl.num_programs(0)):
+        # Offsets in the concatenated output can exceed INT32_MAX.
+        offset = tl.cast(row, tl.int64) * H
+        pos = tl.load(pos_ptr + row)
+        embeds = tl.load(embeds_ptr + offset + cols)
+        prev = tl.load(prev_ptr + offset + cols)
+        embeds = tl.where(pos == 0, 0.0, embeds.to(tl.float32))
+        tl.store(out_ptr + 2 * offset + cols, _rms_norm(embeds, ew, eps, H))
+        tl.store(out_ptr + 2 * offset + H + cols, _rms_norm(prev, hw, eps, H))
+
+
+class PersistentEhNormKernel(AscendTritonJitKernel[torch.dtype]):
+    """A model's explicit opt-in, shared by JIT warmup and forward."""
+
+    kernel = _dense_mtp_norm_kernel
+    bind_launch_inputs = False
+
+    def __init__(self, *, hidden_size: int, min_tokens: int) -> None:
+        super().__init__()
+        # The unmasked tl.arange spans exactly one row.
+        if hidden_size <= 0 or hidden_size & (hidden_size - 1):
+            raise ValueError("Persistent EH norm requires a power-of-two hidden size")
+        if min_tokens <= 0:
+            raise ValueError("Persistent EH norm requires a positive token cutoff")
+        self.hidden_size = hidden_size
+        self.min_tokens = min_tokens
+
+    def supports(self, hidden_size: int, dtype: torch.dtype, num_tokens: int) -> bool:
+        return (
+            num_tokens >= self.min_tokens
+            and hidden_size == self.hidden_size
+            and dtype == torch.bfloat16
+            and get_ascend_device_type() == AscendDeviceType.A2
+        )
+
+    def get_warmup_keys(self, hidden_size: int, dtype: torch.dtype, max_tokens: int) -> list[torch.dtype]:
+        if not self.supports(hidden_size, dtype, max_tokens):
+            return []
+        # The runner uses an aligned INT64 positions buffer.
+        return [torch.int64]
+
+    def warmup_inputs(self, compile_key: torch.dtype) -> dict[str, Any]:
+        n, h = self.min_tokens, self.hidden_size
+        return dict(
+            pos=TritonWarmupTensor(compile_key, shape=(n,)),
+            embeds=TritonWarmupTensor(torch.bfloat16, shape=(n, h)),
+            prev=TritonWarmupTensor(torch.bfloat16, shape=(n, h)),
+            enorm_w=TritonWarmupTensor(torch.bfloat16, shape=(h,)),
+            hnorm_w=TritonWarmupTensor(torch.bfloat16, shape=(h,)),
+            eps=1e-5,
+            out=TritonWarmupTensor(torch.bfloat16, shape=(n, 2 * h)),
+            num_tokens=n,
+            programs=1,
+        )
+
+    @kernel_launcher
+    def __call__(self, pos, embeds, prev, enorm_w, hnorm_w, eps, out, num_tokens, programs) -> LaunchSpec:
+        return (programs,), dict(
+            pos_ptr=pos,
+            embeds_ptr=embeds,
+            prev_ptr=prev,
+            enorm_w_ptr=enorm_w,
+            hnorm_w_ptr=hnorm_w,
+            eps=eps,
+            out_ptr=out,
+            num_tokens=num_tokens,
+            H=self.hidden_size,
+        )
+
+
 def fused_eh_norm(
     positions: torch.Tensor | None,
     inputs_embeds: torch.Tensor,
@@ -63,17 +160,40 @@ def fused_eh_norm(
     *,
     hidden_eps: float | None = None,
     enable_fp_fusion: bool = True,
+    persistent_kernel: PersistentEhNormKernel | None = None,
 ) -> torch.Tensor:
     """Concatenate two weighted RMSNorms, masking embeds only with positions.
 
     None positions leave both inputs unchanged, as required by HY4 DFly.
-    Defaults retain GLM's position-zero masking, shared epsilon and compiler
-    fusion. HY4 can preserve its distinct epsilons and unfused FP32 arithmetic.
+    The general kernel is the default. A model may pass the same persistent
+    kernel it registered for warmup. HY4 keeps its distinct epsilons and
+    unfused FP32 arithmetic.
     """
     if inputs_embeds.shape != previous_hidden.shape:
         raise ValueError("RMSNorm concatenation inputs must have matching shapes")
+    # Both kernels index these vectors with unit stride. Normal model buffers
+    # already have this layout, so contiguous() returns them without a copy.
+    if positions is not None:
+        positions = positions.contiguous()
+    enorm_w = enorm_w.contiguous()
+    hnorm_w = hnorm_w.contiguous()
     n, h = inputs_embeds.shape
     out = torch.empty(n, 2 * h, dtype=inputs_embeds.dtype, device=inputs_embeds.device)
+    if (
+        persistent_kernel is not None
+        and not torch.compiler.is_compiling()
+        and persistent_kernel.supports(h, inputs_embeds.dtype, n)
+        and positions is not None
+        and hidden_eps is None
+        and enable_fp_fusion
+        and inputs_embeds.dtype == previous_hidden.dtype == enorm_w.dtype == hnorm_w.dtype
+        and inputs_embeds.is_contiguous()
+        and previous_hidden.is_contiguous()
+    ):
+        init_device_properties_triton()
+        programs = _PROGRAMS_PER_VECTOR_CORE * get_vectorcore_num()
+        persistent_kernel(positions, inputs_embeds, previous_hidden, enorm_w, hnorm_w, eps, out, n, programs)
+        return out
     _fused_eh_norm_kernel[(n,)](
         positions,
         inputs_embeds,
