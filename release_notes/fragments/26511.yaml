@@ -1,0 +1,4 @@
+pr: 26511
+entries:
+  - category: bugfix
+    text: Fixed a potential out-of-memory error at startup when automatic KV cache sizing overlooked persistent model buffers.
