@@ -320,6 +320,14 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         self._sender_executor: ThreadPoolExecutor | None = None
         self._done_executors: dict[str, _DoneExecutor] = {}
         self._zmq_context: Context | None = None
+        coalesce_layers = self.kv_transfer_config.get_from_extra_config("push_coalesce_layers", 0)
+        if isinstance(coalesce_layers, bool) or not isinstance(coalesce_layers, int) or coalesce_layers < 0:
+            raise ValueError(
+                f"kv_connector_extra_config.push_coalesce_layers must be a non-negative int, got {coalesce_layers!r}"
+            )
+        self._coalesce_group_size: int = 0 if self._shared_layer_indices else coalesce_layers
+        self._coalesce_active: bool = False
+        self._coalesce_ready: int = 0
 
     @property
     def supports_layerwise_buffer_reuse(self) -> bool:
@@ -375,8 +383,26 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             if cache_names is not None:
                 self._layer_index_by_name[alias] = self._layer_index_by_name[cache_names[0]]
 
+    def _update_adaptive_coalescing(self, metadata: MooncakeConnectorMetadata) -> None:
+        """Select per-step layer coalescing without switching while WRITEs are in flight.
+
+        Cold or large transfers release every layer immediately to maximize
+        compute/transfer overlap. When every scheduled request has a larger
+        remote prefix hit than remaining external delta, coalesce multiple
+        small-delta layers into a single Mooncake batch WRITE per peer.
+        """
+        if self._coalesce_group_size <= 1 or self._pending_sends:
+            return
+        requests = metadata.push_send_requests.values()
+        self._coalesce_active = bool(metadata.push_send_requests) and all(
+            r.remote_num_computed_tokens > 0 and r.remote_num_external_tokens < r.remote_num_computed_tokens
+            for r in requests
+        )
+
     def start_load_kv(self, metadata: MooncakeConnectorMetadata) -> None:
         if self.kv_transfer_config.is_kv_producer:
+            self._coalesce_ready = 0
+            self._update_adaptive_coalescing(metadata)
             prefix_event = None
             for local_request_id, request in metadata.push_send_requests.items():
                 state = self._reqs_send_state.get(request.request_id)
@@ -396,6 +422,10 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     and not request.num_external_tokens
                     and not state.available_layers
                     and request.num_computed_tokens
+                    and (
+                        not self._coalesce_active
+                        or request.num_computed_tokens - request.remote_num_computed_tokens > 512
+                    )
                 ):
                     # Local prefixes are already ready before this step; share
                     # their fence so requests can join the same layer batch.
@@ -982,57 +1012,103 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             start = end
         return src, dst, lengths
 
+    def _collect_layer_transfer_arrays(
+        self, batch: LayerTransferBatch
+    ) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint64], npt.NDArray[np.uint64], Any]:
+        local_index = self._layer_indices[batch.layer_name]
+        remote = batch.remote_metadata
+        pp = remote.metadata_by_pp_rank[batch.remote_rank[0]]
+        remote_index = pp.layer_name_to_index[batch.layer_name]
+        worker = pp.metadata_by_pcp_rank[batch.remote_rank[1]].metadata_by_tp_rank[batch.remote_rank[2]]
+        spec = self.kv_cache_specs[self.layer_name_to_spec_index[batch.layer_name]]
+        if isinstance(spec, MambaSpec):
+            src_list: list[int] = []
+            dst_list: list[int] = []
+            length_list: list[int] = []
+            self._append_mamba_transfer_addresses(
+                spec,
+                batch.remote_rank[1],
+                batch.remote_rank[2],
+                remote.tp_size,
+                {
+                    (local_index, remote_index): [
+                        (req.request_id, req.local_block_ids.tolist(), req.remote_block_ids.tolist())
+                        for req in batch.requests
+                    ]
+                },
+                pp,
+                src_list,
+                dst_list,
+                length_list,
+            )
+            src = as_uint64_transfer_array(src_list)
+            dst = as_uint64_transfer_array(dst_list)
+            lengths = as_uint64_transfer_array(length_list)
+        else:
+            src, dst, lengths = self._build_attention_transfer_arrays(
+                batch, local_index, remote_index, pp, worker, spec
+            )
+        return src, dst, lengths, worker
+
+    def _submit_write_arrays(
+        self,
+        worker: Any,
+        src: npt.NDArray[np.uint64],
+        dst: npt.NDArray[np.uint64],
+        lengths: npt.NDArray[np.uint64],
+    ) -> str | None:
+        if not src.size:
+            return None
+        session = f"{worker.local_ip}:{worker.te_rpc_port}"
+        if self._supports_write_arrays:
+            validate_uint64_transfer_columns(src, dst, lengths)
+            ret = self.engine.batch_transfer_sync_write_arrays(session, src, dst, lengths)
+        else:
+            ret = batch_transfer_sync_write(self.engine, session, src, dst, lengths)
+        if ret < 0:
+            return f"Mooncake WRITE failed: session={session}, ret={ret}"
+        return None
+
     def _execute_layer_transfer(self, batch: LayerTransferBatch) -> str | None:
         # Backend contract: synchronous WRITE returns only after host/device
         # accesses finish, including on failure. The connector waits for this
         # return before notifying D or allowing source blocks to be reused.
         try:
-            local_index = self._layer_indices[batch.layer_name]
-            remote = batch.remote_metadata
-            pp = remote.metadata_by_pp_rank[batch.remote_rank[0]]
-            remote_index = pp.layer_name_to_index[batch.layer_name]
-            worker = pp.metadata_by_pcp_rank[batch.remote_rank[1]].metadata_by_tp_rank[batch.remote_rank[2]]
-            spec = self.kv_cache_specs[self.layer_name_to_spec_index[batch.layer_name]]
-            if isinstance(spec, MambaSpec):
-                src_list: list[int] = []
-                dst_list: list[int] = []
-                length_list: list[int] = []
-                self._append_mamba_transfer_addresses(
-                    spec,
-                    batch.remote_rank[1],
-                    batch.remote_rank[2],
-                    remote.tp_size,
-                    {
-                        (local_index, remote_index): [
-                            (req.request_id, req.local_block_ids.tolist(), req.remote_block_ids.tolist())
-                            for req in batch.requests
-                        ]
-                    },
-                    pp,
-                    src_list,
-                    dst_list,
-                    length_list,
-                )
-                src = as_uint64_transfer_array(src_list)
-                dst = as_uint64_transfer_array(dst_list)
-                lengths = as_uint64_transfer_array(length_list)
-            else:
-                src, dst, lengths = self._build_attention_transfer_arrays(
-                    batch, local_index, remote_index, pp, worker, spec
-                )
+            src, dst, lengths, worker = self._collect_layer_transfer_arrays(batch)
             batch.event.synchronize()
-            if src.size:
-                session = f"{worker.local_ip}:{worker.te_rpc_port}"
-                if self._supports_write_arrays:
-                    validate_uint64_transfer_columns(src, dst, lengths)
-                    ret = self.engine.batch_transfer_sync_write_arrays(session, src, dst, lengths)
-                else:
-                    ret = batch_transfer_sync_write(self.engine, session, src, dst, lengths)
-                if ret < 0:
-                    return f"Mooncake WRITE failed: session={session}, ret={ret}"
+            return self._submit_write_arrays(worker, src, dst, lengths)
         except Exception as exc:
             return str(exc) or type(exc).__name__
-        return None
+
+    def _execute_grouped_layer_transfer(self, batches: tuple[LayerTransferBatch, ...]) -> str | None:
+        """Coalesce multiple small-delta layer WRITEs targeting the same peer rank."""
+        try:
+            first = batches[0]
+            peer = first.remote_rank
+            src_parts: list[npt.NDArray[np.uint64]] = []
+            dst_parts: list[npt.NDArray[np.uint64]] = []
+            len_parts: list[npt.NDArray[np.uint64]] = []
+            events: dict[int, Any] = {}
+            worker = None
+            for batch in batches:
+                if batch.remote_rank != peer or batch.remote_metadata is not first.remote_metadata:
+                    return "Inconsistent peer in grouped Mooncake Push WRITE"
+                src, dst, lengths, worker = self._collect_layer_transfer_arrays(batch)
+                if src.size:
+                    src_parts.append(src)
+                    dst_parts.append(dst)
+                    len_parts.append(lengths)
+                events[id(batch.event)] = batch.event
+            for event in events.values():
+                event.synchronize()
+            if not src_parts or worker is None:
+                return None
+            src_all = src_parts[0] if len(src_parts) == 1 else np.concatenate(src_parts)
+            dst_all = dst_parts[0] if len(dst_parts) == 1 else np.concatenate(dst_parts)
+            len_all = len_parts[0] if len(len_parts) == 1 else np.concatenate(len_parts)
+            return self._submit_write_arrays(worker, src_all, dst_all, len_all)
+        except Exception as exc:
+            return str(exc) or type(exc).__name__
 
     def _process_sending_requests(
         self,
@@ -1142,6 +1218,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 state.layers_to_send = {name: None for name in state.layers_to_send if name in deferred_layers}
             else:
                 state.layers_to_send.clear()
+        grouped: dict[tuple[str, WorkerRank], list[LayerTransferBatch]] = {}
         for (engine_id, rank, layer_name, _, _), (remote, event, partition, requests) in batches.items():
             # A later layer/destination may have failed while building this pass.
             active = []
@@ -1154,9 +1231,17 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             if active:
                 batch = LayerTransferBatch(layer_name, rank, remote, tuple(active), event, partition)
                 assert self._sender_executor is not None
+                if self._coalesce_active:
+                    grouped.setdefault((engine_id, rank), []).append(batch)
+                    continue
                 future = self._sender_executor.submit(self._execute_layer_transfer, batch)
                 self._pending_sends.append((batch, future))
                 self._sending_futures.setdefault(engine_id, []).append(future)
+        for (engine_id, _rank), group in grouped.items():
+            assert self._sender_executor is not None
+            future = self._sender_executor.submit(self._execute_grouped_layer_transfer, tuple(group))
+            self._pending_sends.extend((batch, future) for batch in group)
+            self._sending_futures.setdefault(engine_id, []).append(future)
 
     def _send_done_after_transfers(
         self, completions: list[tuple[dict[str, Any], str | None]], transfers: tuple[Future, ...]
@@ -1290,6 +1375,11 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         if shared_names and event is not None:
             self._submit_shared_layer_writes(shared_names)
         elif last_layer or event is not None:
+            if self._coalesce_active:
+                self._coalesce_ready += 1
+                if self._coalesce_ready < self._coalesce_group_size and not last_layer:
+                    return
+                self._coalesce_ready = 0
             self._process_sending_requests(layer_hook=True, force=last_layer)
         if last_layer:
             self._send_completions()
