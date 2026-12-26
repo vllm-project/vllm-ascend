@@ -87,7 +87,13 @@ or an in-place update of the attention input.
 CPU tests check buffer reuse, capacity, aliasing, layout rejection and packet
 pitch forwarding. Ascend 950 tests compare Q and scale bytes, gate and raw
 cache against split QKV, native quantization and cache scatter. The BF16 gate
-uses `rtol=0.008` and `atol=1e-5`. Padding must be unchanged.
+must satisfy `rtol=0.008` and `atol=1e-5` at every element, with a maximum
+absolute error of 1.0. Padding must be unchanged.
+
+The 1,024-token cases check the minimum input size with INT32 positions,
+INT64 slots and FP16 or FP32 reciprocal scales. A negative final slot must
+leave the corresponding cache bytes unchanged. The native reference scatters
+only the valid rows. Both contiguous and fragmented mappings are covered.
 
 ```bash
 pytest -q tests/ut/patch/worker/test_qwen3_5_mxfp8_prefill.py

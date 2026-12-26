@@ -22,7 +22,17 @@ from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
 @pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Packed QFA on Ascend 950")
 @pytest.mark.parametrize(
-    "hq,hk,n", [(4, 1, 20480), (4, 1, 13312), (4, 1, 1025), (8, 1, 2049), (8, 2, 4096), (16, 1, 1025), (16, 1, 20480)]
+    "hq,hk,n",
+    [
+        (4, 1, 1024),
+        (4, 1, 20480),
+        (4, 1, 13312),
+        (4, 1, 1025),
+        (8, 1, 2049),
+        (8, 2, 4096),
+        (16, 1, 1025),
+        (16, 1, 20480),
+    ],
 )
 @pytest.mark.parametrize("fragmented", [False, True])
 def test_packed_prefill(hq, hk, n, fragmented):
@@ -45,13 +55,27 @@ def test_packed_prefill(hq, hk, n, fragmented):
     views = mxfp_paged_cache_views(raw, pages, hk, 256, 256, 512, page_stride_bytes=pitch)
     sl = torch.randperm(n) + 7 if fragmented else torch.arange(n) + 128
     slots = ((pages - 1 - sl // 512) * 512 + sl % 512).int().to(x.device)
+    # The native scatter reference only sees live slots. Leave the last
+    # packet row untouched to check that a negative mapping skips every store.
+    valid_rows = n
+    if n == 1024:
+        valid_rows -= 1
+        slots[-1] = -1
+    live_slots = slots[:valid_rows]
     q8, qs = torch_npu.npu_dynamic_mx_quant(q.view(n, hq, 256), dst_type=torch.float8_e4m3fn)
     k8, ks = torch_npu.npu_dynamic_mx_quant(k.view(n, hk, 256), dst_type=torch.float8_e4m3fn)
     v8 = torch_npu.npu_quantize(v, inv, None, torch.float8_e4m3fn, -1, False)
-    scatter_mxfp_pa_nz_kv_cache(k8, v8.view(n, hk, 256), views[0], views[2], slots)
-    scatter_mxfp_k_scale_cache(ks.view(torch.uint8), views[1], mxfp_k_scale_slot_index(slots, 512))
+    scatter_mxfp_pa_nz_kv_cache(k8[:valid_rows], v8.view(n, hk, 256)[:valid_rows], views[0], views[2], live_slots)
+    scatter_mxfp_k_scale_cache(ks[:valid_rows].view(torch.uint8), views[1], mxfp_k_scale_slot_index(live_slots, 512))
     ref = raw.clone()
     raw.fill_(13)
+
+    # Widen the original rounded scales so both paths use identical values.
+    # Keep the reference on the native operators' original integer dtypes.
+    if n == 1024:
+        pos = pos.int()
+        slots = slots.long()
+        inv = inv.to(torch.float32 if fragmented else torch.float16)
 
     def prepare(mapping, out=None):
         return triton_split_qkv_rmsnorm_mrope_mxfp8(
@@ -80,5 +104,7 @@ def test_packed_prefill(hq, hk, n, fragmented):
     attn = torch.randn(n, hq, 256, device=x.device, dtype=x.dtype)
     out = attn.new_full((n + 1, hq, 256), 17)
     assert triton_qfa_sigmoid_mul(attn, result[2], out) is out
-    torch.testing.assert_close(out[:n], attn * g.view_as(attn).sigmoid(), rtol=0.008, atol=1e-5)
+    expected = attn * g.view_as(attn).sigmoid()
+    torch.testing.assert_close(out[:n], expected, rtol=0.008, atol=1e-5)
+    assert (out[:n].float() - expected.float()).abs().max().item() <= 1.0
     assert torch.all(out[n] == 17)
