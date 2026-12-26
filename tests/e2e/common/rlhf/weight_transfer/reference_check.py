@@ -307,7 +307,7 @@ def weight_transfer_servers(
 
 
 def assert_weight_update_matches_reference(
-    dummy_signature, reference_signature, updated_signatures, case: WeightUpdateModelCase
+    dummy_signature, reference_signature, updated_signatures, case: WeightUpdateModelCase, *, second_reference=None
 ) -> None:
     """Compare every live update against independent startup loading.
 
@@ -323,11 +323,14 @@ def assert_weight_update_matches_reference(
     assert len(updated_signatures) == UPDATE_ROUNDS, (
         f"{case.id}: expected {UPDATE_ROUNDS} updates, got {len(updated_signatures)}"
     )
-    for update_round, signature in enumerate(updated_signatures, start=1):
-        phase = "first live weight update" if update_round == 1 else "repeated live reload"
-        assert signature == reference_signature, (
-            f"{case.id}: {phase} (round {update_round}) does not match normal startup loading of the same weights"
-        )
+    if second_reference is None:
+        second_reference = reference_signature
+    else:
+        assert second_reference != reference_signature, f"{case.id}: the two payloads must produce distinct outputs"
+
+    first, second = updated_signatures
+    assert first == reference_signature, f"{case.id}: first update differs from its cold start"
+    assert second == second_reference, f"{case.id}: second update differs from its cold start"
 
 
 class WeightUpdateTestWorkerExtension:
