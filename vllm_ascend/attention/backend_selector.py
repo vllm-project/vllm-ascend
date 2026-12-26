@@ -132,7 +132,7 @@ def _validate_flash_attn_backend(backend_key, selector) -> bool:
             or selector.use_pcp
             or getattr(selector, "use_adaptive_verification", False)
             or config.parallel_config.prefill_context_parallel_size != 1
-            or not _validate_flash_attn_global_constraints(config, allow_local_draft=False)
+            or not _validate_fa3_global_constraints(config, allow_local_draft=False)
             or config.cache_config.cache_dtype not in ("auto", "float16", "bfloat16")
             or getattr(spec, "enable_adaptive_verification", False)
         ):
@@ -227,7 +227,7 @@ def _validate_fa3_common_constraints(config, selector) -> bool:
     )
 
 
-def _validate_flash_attn_global_constraints(config, *, allow_local_draft: bool) -> bool:
+def _validate_fa3_global_constraints(config, *, allow_local_draft: bool) -> bool:
     """Validate target-global constraints unless a local draft explicitly owns FA3."""
     if allow_local_draft:
         return True
@@ -281,7 +281,7 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     return (
         config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
         and _validate_fa3_common_constraints(config, selector)
-        and _validate_flash_attn_global_constraints(config, allow_local_draft=local_glm_dflash)
+        and _validate_fa3_global_constraints(config, allow_local_draft=local_glm_dflash)
     )
 
 
