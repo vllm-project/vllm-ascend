@@ -16,6 +16,7 @@ from vllm_ascend.device.hardware_profile import (
     get_current_hardware_profile,
 )
 from vllm_ascend.models.config import _MINIMAX_M3_ARCHITECTURES
+from vllm_ascend.models.qwen4_exp.recoverssm_config import QWEN4_GDN_ARCHITECTURES
 
 if TYPE_CHECKING:
     from vllm.config import SpeculativeConfig, VllmConfig
@@ -28,27 +29,26 @@ _STEP3P5_ARCHITECTURES = frozenset(
     }
 )
 
-_QWEN3_HYBRID_TARGETS = frozenset(
+QWEN_FA3_TARGETS = frozenset(
     {
         "Qwen3NextForCausalLM",
         "Qwen3_5ForCausalLM",
         "Qwen3_5MoeForCausalLM",
         "Qwen3_5ForConditionalGeneration",
         "Qwen3_5MoeForConditionalGeneration",
+        "Qwen4ExpForCausalLM",
+        "Qwen4ExpForConditionalGeneration",
+        "Qwen2ForCausalLM",
+        "Qwen2MoeForCausalLM",
+        "Qwen2VLForConditionalGeneration",
+        "Qwen2_5_VLForConditionalGeneration",
+        "Qwen3ForCausalLM",
+        "Qwen3MoeForCausalLM",
+        "Qwen3VLForConditionalGeneration",
+        "Qwen3VLMoeForConditionalGeneration",
+        "Qwen3OmniMoeThinkerForConditionalGeneration",
     }
 )
-QWEN_FA3_TARGETS = _QWEN3_HYBRID_TARGETS | {"Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration"}
-_QWEN_GQA_TARGETS = _QWEN3_HYBRID_TARGETS | {
-    "Qwen2ForCausalLM",
-    "Qwen2MoeForCausalLM",
-    "Qwen2VLForConditionalGeneration",
-    "Qwen2_5_VLForConditionalGeneration",
-    "Qwen3ForCausalLM",
-    "Qwen3MoeForCausalLM",
-    "Qwen3VLForConditionalGeneration",
-    "Qwen3VLMoeForConditionalGeneration",
-    "Qwen3OmniMoeThinkerForConditionalGeneration",
-}
 _QWEN_GQA_ROUTES = {
     "dflash": ("dflash_head", {"DFlashDraftModel", "DFlash2DraftModel"}),
     "dspark": ("dspark_head", {"Qwen3DSparkModel", "Qwen3OmniDSparkModel"}),
@@ -66,7 +66,8 @@ def is_qwen_gqa_spec(config: VllmConfig, model_tag: str | None) -> bool:
     draft_tag, drafts = route
     if model_tag not in ("backbone", draft_tag) or drafts.isdisjoint(spec.draft_model_config.architectures or ()):
         return False
-    if _QWEN_GQA_TARGETS.isdisjoint(config.model_config.hf_config.architectures or ()):
+    targets = QWEN_FA3_TARGETS.intersection(config.model_config.hf_config.architectures or ())
+    if not targets - QWEN4_GDN_ARCHITECTURES:
         return False
     text = getattr(config.model_config, "hf_text_config", None)
     heads = getattr(text, "num_attention_heads", None)
@@ -327,10 +328,13 @@ def _uses_qwen_fa3(config: VllmConfig, model_tag: str | None) -> bool:
     # Preserve existing DFlash2 support independently of GQA head metadata.
     spec = config.speculative_config
     return (
-        not QWEN_FA3_TARGETS.isdisjoint(architectures)
-        and model_tag in ("backbone", "dflash_head")
+        model_tag in ("backbone", "dflash_head")
         and spec.method == "dflash"
         and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
+        and any(
+            arch.startswith(("Qwen3Next", "Qwen3_5", "Qwen4Exp"))
+            for arch in QWEN_FA3_TARGETS.intersection(architectures)
+        )
     )
 
 
