@@ -3,14 +3,14 @@
 """Perceptual hash (pHash) computation and Hamming distance utilities for
 fuzzy matching in the L2 resized cache.
 
-Computes a 64-bit pHash from the resized pixel_values: images with similar
+Computes a 64-bit pHash from the processor's pixel tensor: images with similar
 content get hashes with a small Hamming distance, so encoder cache entries can
 be shared (approximate reuse); hamming=0 means an identical pHash, which still
 requires SSIM confirmation.
 
 pHash pipeline (DCT perceptual hash with a median dead zone):
-  1. pixel_values (num_patches, patch_dim) are un-permuted from the
-     Qwen2/3-VL processor's merge layout back into (t, gh, gw) gray planes;
+  1. the processor output is restored into (t, gh, gw) gray planes by the
+     model's SimilarityLayout (field names and merge permutation);
   2. t > 1 (video) averages frames, then bilinearly resizes to 32x32;
   3. DCT-II (two matmuls with a precomputed cosine matrix), keeping the
      top-left 8x8 low-frequency block;
@@ -39,6 +39,7 @@ from .phash_index import (
 from .phash_index import (
     hamming as hamming,
 )
+from .similarity_layout import SimilarityLayout
 
 _PHASH_SIZE = 32  # DCT input size
 _HASH_SIDE = 8  # Keep the top-left 8x8 low frequencies -> 64 bits
@@ -81,35 +82,20 @@ def _byte_weights(device: torch.device) -> torch.Tensor:
 
 def compute_phash(
     resized: torch.Tensor,
-    grid: tuple[int, ...],
-    merge_size: int = 2,
+    grid: tuple[int, int, int],
+    layout: SimilarityLayout,
 ) -> int | None:
-    """Compute a 64-bit pHash from (resized tensor, grid_thw).
+    """Compute a 64-bit pHash from (resized tensor, grid, layout).
 
-    grid holds (t, h, w) patch counts; returns None on shape mismatch
-    (num_patches != t*h*w, or h/w not divisible by merge_size), and the caller
-    gives up L2 for that entry (same behavior as the legacy path without L2).
+    grid holds (t, h, w) patch counts; returns None when the tensor does not
+    fit the layout (num_patches != t*h*w, or h/w not divisible by the layout's
+    merge size), and the caller gives up L2 for that entry (same behavior as
+    the legacy path without L2).
     """
-    if len(grid) < 3:
-        return None
-    t, gh, gw = int(grid[0]), int(grid[1]), int(grid[2])
-    if t <= 0 or gh <= 0 or gw <= 0:
-        return None
-    if gh % merge_size or gw % merge_size:
-        return None
-    if resized.numel() == 0 or resized.shape[0] != t * gh * gw:
+    gray = layout.to_gray_planes(resized, grid)
+    if gray is None:
         return None
 
-    # Undo the Qwen2/3-VL merge permutation: the flat patch order is
-    # (t, gh/m, gw/m, m, m); permuting back to (t, gh/m, m, gw/m, m)
-    # restores the 2D patch planes (the inverse of HF Qwen2VLImageProcessor).
-    x = (
-        resized.detach()
-        .to(dtype=torch.float32)
-        .reshape(t, gh // merge_size, gw // merge_size, merge_size, merge_size, -1)
-    )
-    x = x.permute(0, 1, 3, 2, 4, 5).reshape(t, gh, gw, -1)
-    gray = x.mean(dim=-1)  # (t, gh, gw) patch mean -> gray plane
     img = gray.mean(dim=0, keepdim=True)  # average video frames -> (1, gh, gw)
     img = F.interpolate(img.unsqueeze(0), size=(_PHASH_SIZE, _PHASH_SIZE), mode="bilinear", align_corners=False)[0, 0]
 

@@ -16,6 +16,9 @@ from vllm_ascend.distributed.ec_transfer.similarity.memcache_resized_tensor_stor
     ResizedTensorLoadRequest,
 )
 from vllm_ascend.distributed.ec_transfer.similarity.similarity_cache_config import MIN_RESIZED_IMAGE_RECV_BUFFER_SIZE
+from vllm_ascend.distributed.ec_transfer.similarity.similarity_layout import (
+    QwenVLSimilarityLayout,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import MmcDirect
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import BufferDescriptor, MemoryLocation
 
@@ -24,7 +27,9 @@ def _store():
     backend = MagicMock()
     backend.exists.return_value = [0]
     backend.put_from.return_value = 0
-    return MemcacheResizedTensorStore(backend, 2, "test-model", MIN_RESIZED_IMAGE_RECV_BUFFER_SIZE)
+    return MemcacheResizedTensorStore(
+        backend, QwenVLSimilarityLayout(), "test-model", MIN_RESIZED_IMAGE_RECV_BUFFER_SIZE
+    )
 
 
 def test_receive_buffer_is_cpu_and_is_reused():

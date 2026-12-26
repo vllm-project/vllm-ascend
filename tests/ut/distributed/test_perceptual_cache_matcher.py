@@ -26,6 +26,9 @@ from vllm_ascend.distributed.ec_transfer.similarity.similarity_cache_config impo
 from vllm_ascend.distributed.ec_transfer.similarity.similarity_index import (
     SimilarityCacheItem,
 )
+from vllm_ascend.distributed.ec_transfer.similarity.similarity_layout import (
+    QwenVLSimilarityLayout,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import BufferDescriptor, MemoryLocation
 
 
@@ -94,7 +97,7 @@ def _make_matcher(max_hamming: int = PHASH_NUM_BANDS - 1) -> PhashSSIMCacheMatch
         backend,
         SimilarityCacheConfig(enabled=True, matcher="phash_ssim", max_hamming=max_hamming),
         store=_InMemoryResizedTensorStore(),
-        merge_size=2,
+        layout=QwenVLSimilarityLayout(),
     )
     return matcher
 
@@ -131,12 +134,12 @@ def test_matcher_owns_similarity_compute_executors() -> None:
             return_value=store_compute_executor,
         ) as store_executor_cls,
     ):
-        store = MemcacheResizedTensorStore(MagicMock(), 2, "test-model")
+        store = MemcacheResizedTensorStore(MagicMock(), QwenVLSimilarityLayout(), "test-model")
         matcher = PhashSSIMCacheMatcher(
             MagicMock(),
             SimilarityCacheConfig(enabled=True, matcher="phash_ssim"),
             store=store,
-            merge_size=2,
+            layout=QwenVLSimilarityLayout(),
         )
 
     assert matcher_executor_cls.call_args.kwargs["max_workers"] == matcher_module.MAX_SIMILARITY_COMPUTE_WORKERS
@@ -529,7 +532,7 @@ def test_cpu_preprocessing_schedules_by_batch_size(count: int) -> None:
 
 
 def test_memcache_resized_store_key_includes_shape_dtype_and_model() -> None:
-    store = MemcacheResizedTensorStore(MagicMock(), 2, "Qwen/Qwen3-VL-8B-Instruct")
+    store = MemcacheResizedTensorStore(MagicMock(), QwenVLSimilarityLayout(), "Qwen/Qwen3-VL-8B-Instruct")
     grid = (1, 10, 10)
 
     resized_key = store.get_resized_key("image-hash", grid, (100, 99), torch.float32)
@@ -545,14 +548,14 @@ def test_memcache_resized_store_key_includes_shape_dtype_and_model() -> None:
     assert store.get_resized_key("image-hash", (1, 5, 20), (100, 99), torch.float32) != (
         store.get_resized_key("image-hash", grid, (100, 99), torch.float32)
     )
-    other_model_store = MemcacheResizedTensorStore(MagicMock(), 2, "other-model")
+    other_model_store = MemcacheResizedTensorStore(MagicMock(), QwenVLSimilarityLayout(), "other-model")
     assert other_model_store.get_resized_key("image-hash", grid, (100, 99), torch.float32) != store.get_resized_key(
         "image-hash", grid, (100, 99), torch.float32
     )
 
 
 def test_memcache_resized_store_calculates_ssim_in_parallel_in_key_order() -> None:
-    store = MemcacheResizedTensorStore(MagicMock(), 2, "test-model")
+    store = MemcacheResizedTensorStore(MagicMock(), QwenVLSimilarityLayout(), "test-model")
     current = torch.zeros(16, 12, dtype=torch.float32)
     grid = (1, 4, 4)
     candidate_tensors = [torch.full_like(current, index) for index in range(4)]
@@ -595,7 +598,7 @@ def test_memcache_resized_store_calculates_ssim_in_parallel_in_key_order() -> No
 
 
 def test_regular_ssim_batches_stop_after_first_qualified_batch() -> None:
-    store = MemcacheResizedTensorStore(MagicMock(), 2, "test-model")
+    store = MemcacheResizedTensorStore(MagicMock(), QwenVLSimilarityLayout(), "test-model")
     current = torch.zeros(16, 12, dtype=torch.float32)
     request_batches = [
         [ResizedTensorLoadRequest(0, "first", current.nbytes)],
@@ -629,7 +632,7 @@ def test_regular_ssim_batches_stop_after_first_qualified_batch() -> None:
 
 def test_oversized_ssim_batches_stop_and_unregister_temporary_buffer() -> None:
     backend = MagicMock()
-    store = MemcacheResizedTensorStore(backend, 2, "test-model")
+    store = MemcacheResizedTensorStore(backend, QwenVLSimilarityLayout(), "test-model")
     current = torch.zeros(16, 12, dtype=torch.float32)
     request_batches = [
         [ResizedTensorLoadRequest(0, "first", current.nbytes)],
@@ -677,7 +680,7 @@ def test_memcache_resized_store_builds_capacity_batches_in_order() -> None:
 def test_memcache_resized_store_classifies_named_load_requests() -> None:
     store = MemcacheResizedTensorStore(
         MagicMock(),
-        2,
+        QwenVLSimilarityLayout(),
         "test-model",
         MIN_RESIZED_IMAGE_RECV_BUFFER_SIZE,
     )
@@ -711,7 +714,7 @@ def test_memcache_resized_store_classifies_named_load_requests() -> None:
 @pytest.mark.parametrize("mode", ["regular", "oversized"])
 @pytest.mark.parametrize("followup_hit", [False, True])
 def test_ssim_batches_handle_empty_scores(mode: str, followup_hit: bool) -> None:
-    store = MemcacheResizedTensorStore(MagicMock(), 2, "test-model")
+    store = MemcacheResizedTensorStore(MagicMock(), QwenVLSimilarityLayout(), "test-model")
     current = torch.zeros(16, 12)
     recv_buffer = torch.empty(current.nbytes, dtype=torch.uint8)
     requests = [[ResizedTensorLoadRequest(i, f"candidate-{i}", current.nbytes)] for i in range(3)]
@@ -732,8 +735,10 @@ def test_ssim_batches_handle_empty_scores(mode: str, followup_hit: bool) -> None
 
 @pytest.mark.parametrize("first_score", [0.8, 0.995])
 def test_regular_best_candidate_skips_oversized_loading(first_score: float) -> None:
-    store = MemcacheResizedTensorStore(MagicMock(), 2, "test-model")
-    matcher = PhashSSIMCacheMatcher(MagicMock(), SimilarityCacheConfig(enabled=True), store=store, merge_size=2)
+    store = MemcacheResizedTensorStore(MagicMock(), QwenVLSimilarityLayout(), "test-model")
+    matcher = PhashSSIMCacheMatcher(
+        MagicMock(), SimilarityCacheConfig(enabled=True), store=store, layout=QwenVLSimilarityLayout()
+    )
     current = torch.zeros(16, 12)
     regular = [ResizedTensorLoadRequest(i, key, current.nbytes) for i, key in enumerate(("first", "best"))]
     oversized = [ResizedTensorLoadRequest(2, "oversized", current.nbytes)]
@@ -758,7 +763,7 @@ def test_regular_best_candidate_skips_oversized_loading(first_score: float) -> N
 
 @pytest.mark.parametrize("mode", ["regular", "oversized"])
 def test_ssim_batches_break_score_ties_by_key(mode: str) -> None:
-    store = MemcacheResizedTensorStore(MagicMock(), 2, "test-model")
+    store = MemcacheResizedTensorStore(MagicMock(), QwenVLSimilarityLayout(), "test-model")
     current = torch.zeros(16, 12)
     recv_buffer = torch.empty(current.nbytes, dtype=torch.uint8)
     requests = [[ResizedTensorLoadRequest(i, key, current.nbytes) for i, key in enumerate(("z", "a"))]]

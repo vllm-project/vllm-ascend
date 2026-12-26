@@ -70,6 +70,10 @@ from vllm_ascend.distributed.ec_transfer.similarity.similarity_index_service imp
     SimilarityIndexUnavailable,
     create_similarity_index,
 )
+from vllm_ascend.distributed.ec_transfer.similarity.similarity_layout import (
+    SimilarityLayout,
+    get_similarity_layout,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import (
     MemcacheBackend,
     MmcDirect,
@@ -106,9 +110,24 @@ def _get_recv_buffer_tokens(vllm_config: "VllmConfig") -> int:
     return recv_buffer_tokens
 
 
+def _recv_buffer_width_hint(model_config: Any) -> int:
+    """Per-token width used only to size the persistent receive buffer.
+
+    Encoder output widths vary by model and modality (vLLM #57904 measures
+    them at startup), and this worker connector is built before that. The
+    layout of each loaded value comes from the request (see
+    ``_build_get_request_params``), so an underestimate here only routes more
+    values through the oversized path; it never reshapes data incorrectly.
+    """
+    hf_config = getattr(model_config, "hf_config", None)
+    width = get_similarity_layout(hf_config).embedding_width_hint(model_config)
+    return model_config.get_inputs_embeds_size() if width is None else int(width)
+
+
 @dataclass
 class ECMemcacheConnectorMetadata(ECConnectorMetadata):
-    mm_hashes_need_loads: list[str] = field(default_factory=list)
+    # mm_hash -> number of encoder embeddings (rows) of the stored value.
+    mm_hashes_need_loads: dict[str, int] = field(default_factory=dict)
     mm_hashes_need_saves: set[str] = field(default_factory=set)
     # Only similarity hits need an alternate lookup key. Exact hits omit an
     # entry and load from Memcache with the request mm_hash itself.
@@ -121,6 +140,7 @@ class _GetRequestParam:
     key: str
     size: int
     num_tokens: int
+    width: int
 
 
 class ECMemcacheConnector(ECConnectorBase):
@@ -133,6 +153,7 @@ class ECMemcacheConnector(ECConnectorBase):
         self._model_id: str = model_config.model
         self._similarity_config = SimilarityCacheConfig.from_vllm_config(vllm_config)
         self._cache_matcher: CacheMatcher | None = None
+        self._similarity_layout: SimilarityLayout | None = None
 
         if role == ECConnectorRole.SCHEDULER:
             # A new connector instance gets a new ID; RPC retries keep this ID.
@@ -144,13 +165,13 @@ class ECMemcacheConnector(ECConnectorBase):
             # cannot be upgraded by constructing a second backend object.
             if self._similarity_config.enabled:
                 hf_config = getattr(model_config, "hf_config", None)
-                vision_config = getattr(hf_config, "vision_config", None)
-                merge_size = int(getattr(vision_config, "spatial_merge_size", 2) or 2)
+                layout = get_similarity_layout(hf_config)
+                self._similarity_layout = layout
                 index = create_similarity_index(
                     self._similarity_config,
                     vllm_config.parallel_config,
                     model_id=self._model_id,
-                    merge_size=merge_size,
+                    merge_size=layout.merge_size,
                 )
                 if self._similarity_config.shared_index_endpoint is not None:
                     # Non-owning reference: matcher shutdown owns index cleanup.
@@ -167,7 +188,7 @@ class ECMemcacheConnector(ECConnectorBase):
                     self._cache_matcher = build_cache_matcher(
                         self._backend,
                         self._similarity_config,
-                        merge_size=merge_size,
+                        layout=layout,
                         model_id=self._model_id,
                         index=index,
                     )
@@ -182,22 +203,13 @@ class ECMemcacheConnector(ECConnectorBase):
             self._similarity_hit_count = 0
             self._miss_count = 0
             # for worker
-            self._mm_hashes_need_loads: set[str] = set()
+            self._mm_hashes_need_loads: dict[str, int] = {}
             self._mm_hash_to_store_key: dict[str, str] = {}
             self._mm_hashes_need_saves: set[str] = set()
         elif role == ECConnectorRole.WORKER:
             # Data-plane client for reading and writing embeddings.
             self._backend = MemcacheBackend(vllm_config.parallel_config)
-            # vLLM #57904 measures the encoder output width at startup; size
-            # the receive buffer the same way, DeepStack-aware for Qwen3-VL
-            # (``out_hidden_size * (1 + N)``).
-            vision_config = getattr(getattr(model_config, "hf_config", None), "vision_config", None)
-            out_hidden_size = getattr(vision_config, "out_hidden_size", None)
-            deepstack_indexes = getattr(vision_config, "deepstack_visual_indexes", None)
-            if out_hidden_size is not None and deepstack_indexes:
-                self._hidden_dim = out_hidden_size * (1 + len(deepstack_indexes))
-            else:
-                self._hidden_dim = model_config.get_inputs_embeds_size()
+            self._hidden_dim = _recv_buffer_width_hint(model_config)
             self._dtype = model_config.dtype
             self._elem_size = torch.empty(0, dtype=self._dtype).element_size()
             self._recv_buffer_tokens = _get_recv_buffer_tokens(vllm_config)
@@ -278,10 +290,11 @@ class ECMemcacheConnector(ECConnectorBase):
     def update_state_after_alloc(self, request: "Request", index: int) -> None:
         feature = request.mm_features[index]
         current_image_mm_hash = feature.identifier
+        num_encoder_embeds = request.get_num_encoder_embeds(index)
 
         # If there is an exact hit for current_image_mm_hash, it will certainly be loaded.
         if current_image_mm_hash in self._mm_hash_hits:
-            self._mm_hashes_need_loads.add(current_image_mm_hash)
+            self._mm_hashes_need_loads[current_image_mm_hash] = num_encoder_embeds
             self._mm_hash_hit_count += 1
             return
 
@@ -296,7 +309,7 @@ class ECMemcacheConnector(ECConnectorBase):
             return
 
         try:
-            self._match_similarity(current_image_mm_hash, feature.data)
+            self._match_similarity(current_image_mm_hash, feature.data, num_encoder_embeds)
         except SimilarityIndexConfigurationError:
             # Configuration disagreement must not silently look like a miss.
             raise
@@ -309,12 +322,17 @@ class ECMemcacheConnector(ECConnectorBase):
                 current_image_mm_hash, reason="similarity_match_exception", feature=feature.data
             )
 
-    def _match_similarity(self, current_image_mm_hash: str, feature: Any) -> None:
+    def _match_similarity(
+        self,
+        current_image_mm_hash: str,
+        feature: Any,
+        num_encoder_embeds: int,
+    ) -> None:
         cache_matcher = self._cache_matcher
         assert cache_matcher is not None
         similar_mm_hash = cache_matcher.get_cached_match(current_image_mm_hash)
         if similar_mm_hash is not None:
-            self._record_similarity_hit(current_image_mm_hash, similar_mm_hash)
+            self._record_similarity_hit(current_image_mm_hash, similar_mm_hash, num_encoder_embeds)
             return
 
         matched_mm_hash = cache_matcher.find_match(current_image_mm_hash, feature)
@@ -341,15 +359,16 @@ class ECMemcacheConnector(ECConnectorBase):
                 feature=feature,
             )
             return
-        self._record_similarity_hit(current_image_mm_hash, matched_mm_hash)
+        self._record_similarity_hit(current_image_mm_hash, matched_mm_hash, num_encoder_embeds)
 
     def _record_similarity_hit(
         self,
         current_image_mm_hash: str,
         similar_mm_hash: str,
+        num_encoder_embeds: int,
     ) -> None:
         self._similarity_hit_count += 1
-        self._mm_hashes_need_loads.add(current_image_mm_hash)
+        self._mm_hashes_need_loads[current_image_mm_hash] = num_encoder_embeds
         self._mm_hash_to_store_key[current_image_mm_hash] = similar_mm_hash
         logger.debug(
             "EC similarity match success: mm_hash=%s similar_mm_hash=%s",
@@ -425,7 +444,7 @@ class ECMemcacheConnector(ECConnectorBase):
 
     def build_connector_meta(self, scheduler_output: "SchedulerOutput") -> ECMemcacheConnectorMetadata:
         meta = ECMemcacheConnectorMetadata(
-            mm_hashes_need_loads=list(self._mm_hashes_need_loads),
+            mm_hashes_need_loads=dict(self._mm_hashes_need_loads),
             mm_hashes_need_saves=self._mm_hashes_need_saves,
             mm_hash_to_store_key=self._mm_hash_to_store_key,
         )
@@ -451,7 +470,7 @@ class ECMemcacheConnector(ECConnectorBase):
             self._report_cache_statistics()
         # ECMemcacheConnectorMetadata will be passed to worker, so states must be cleared before next batch coming
         # and the statistics fields keep remaining
-        self._mm_hashes_need_loads = set()
+        self._mm_hashes_need_loads = {}
         self._mm_hash_to_store_key = {}
         self._mm_hashes_need_saves = set()
         self._mm_hash_hits.clear()
@@ -545,17 +564,19 @@ class ECMemcacheConnector(ECConnectorBase):
     def start_load_caches(self, encoder_cache: dict[str, torch.Tensor], **kwargs) -> None:
         metadata = self._get_connector_metadata()
         assert isinstance(metadata, ECMemcacheConnectorMetadata)
-        loading_hashes_in_current_step = [
-            mm_hash for mm_hash in metadata.mm_hashes_need_loads if mm_hash not in encoder_cache
-        ]
-        if not loading_hashes_in_current_step:
+        loads_in_current_step = {
+            mm_hash: num_encoder_embeds
+            for mm_hash, num_encoder_embeds in metadata.mm_hashes_need_loads.items()
+            if mm_hash not in encoder_cache
+        }
+        if not loads_in_current_step:
             return
 
-        store_keys = [metadata.mm_hash_to_store_key.get(mm_hash, mm_hash) for mm_hash in loading_hashes_in_current_step]
-        embeddings = self._ec_get_batch(store_keys)
+        store_keys = [metadata.mm_hash_to_store_key.get(mm_hash, mm_hash) for mm_hash in loads_in_current_step]
+        embeddings = self._ec_get_batch(store_keys, list(loads_in_current_step.values()))
         if not embeddings:
             return
-        for mm_hash, store_key, embedding in zip(loading_hashes_in_current_step, store_keys, embeddings):
+        for mm_hash, store_key, embedding in zip(loads_in_current_step, store_keys, embeddings):
             if embedding is None:
                 logger.warning(
                     "EC LOAD miss: request_key=%s store_key=%s (may be evicted by memcache?)",
@@ -591,7 +612,7 @@ class ECMemcacheConnector(ECConnectorBase):
         event.synchronize()
         self._recv_buffer_reuse_event = None
 
-    def _ec_get_batch(self, keys: list[str]) -> list[torch.Tensor | None] | None:
+    def _ec_get_batch(self, keys: list[str], num_tokens: list[int]) -> list[torch.Tensor | None] | None:
         if not keys:
             return None
         embeddings: list[torch.Tensor | None] = [None] * len(keys)
@@ -607,17 +628,17 @@ class ECMemcacheConnector(ECConnectorBase):
             )
             return None
 
-        request_params = self._build_get_request_params(keys, key_infos)
+        request_params = self._build_get_request_params(keys, key_infos, num_tokens)
         regular_requests: list[_GetRequestParam] = []
         oversized_requests: list[_GetRequestParam] = []
         for req in request_params:
-            if req.num_tokens > self._recv_buffer_tokens:
+            if req.size > self._recv_buffer_capacity_bytes():
                 oversized_requests.append(req)
             else:
                 regular_requests.append(req)
 
         # First, use the persistent, user-sized buffer for ordinary requests.
-        for regular_batch in self._build_capacity_batches(regular_requests, self._recv_buffer_tokens):
+        for regular_batch in self._build_capacity_batches(regular_requests, self._recv_buffer_capacity_bytes()):
             self._load_regular_requests(regular_batch, embeddings)
 
         # Second, Oversized requests are deferred. so one temporary registration can be
@@ -625,31 +646,40 @@ class ECMemcacheConnector(ECConnectorBase):
         self._load_oversized_requests(oversized_requests, embeddings)
         return embeddings
 
-    def _build_get_request_params(self, keys: list[str], key_infos: list[Any]) -> list[_GetRequestParam]:
-        bytes_per_token = self._elem_size * self._hidden_dim
+    def _recv_buffer_capacity_bytes(self) -> int:
+        return self._recv_buffer_tokens * self._hidden_dim * self._elem_size
+
+    def _build_get_request_params(
+        self, keys: list[str], key_infos: list[Any], num_tokens: list[int]
+    ) -> list[_GetRequestParam]:
+        # The value is a contiguous (rows, width) tensor. Rows come from the
+        # request, so the width is derived per value rather than assumed from
+        # the model config, which differs per modality (vLLM #57904).
         request_params: list[_GetRequestParam] = []
-        for i, (key, key_info) in enumerate(zip(keys, key_infos)):
+        for i, (key, key_info, rows) in enumerate(zip(keys, key_infos, num_tokens)):
             if key_info is None:
                 continue
             nbytes = int(key_info.size())
             if nbytes == 0:
                 continue
-            if nbytes % bytes_per_token != 0:
+            bytes_per_column = rows * self._elem_size
+            if rows <= 0 or nbytes % bytes_per_column != 0:
                 logger.warning(
-                    "EC memcache value size is not aligned with the encoder "
-                    "hidden dimension: key=%s nbytes=%d bytes_per_token=%d",
+                    "EC memcache value size does not match the request's encoder "
+                    "embedding count: key=%s nbytes=%d rows=%d element_size=%d",
                     key,
                     nbytes,
-                    bytes_per_token,
+                    rows,
+                    self._elem_size,
                 )
                 continue
-            num_tokens = nbytes // bytes_per_token
             request_params.append(
                 _GetRequestParam(
                     i,
                     key,
                     nbytes,
-                    num_tokens,
+                    rows,
+                    nbytes // bytes_per_column,
                 )
             )
         return request_params
@@ -681,17 +711,17 @@ class ECMemcacheConnector(ECConnectorBase):
         *,
         should_sync_copy_out_event_immediately: bool,
     ) -> None:
-        bytes_per_token = self._elem_size * self._hidden_dim
         base_addr = recv_buffer.data_ptr()
+        flat_buffer = recv_buffer.view(-1)
         offsets: list[int] = []
-        offset_tokens = 0
+        offset_bytes = 0
         for req in request_params:
-            offsets.append(offset_tokens)
-            offset_tokens += req.num_tokens
+            offsets.append(offset_bytes)
+            offset_bytes += req.size
 
         group_res = self._backend.batch_get_into_buffers(
             [req.key for req in request_params],
-            [base_addr + offset * bytes_per_token for offset in offsets],
+            [base_addr + offset for offset in offsets],
             [req.size for req in request_params],
             MmcDirect.COPY_G2L.value,
         )
@@ -722,10 +752,11 @@ class ECMemcacheConnector(ECConnectorBase):
                 if code != 0:
                     logger.warning("EC memcache get failed: key=%s res=%s", req.key, code)
                     continue
-                staging_view = recv_buffer[offset : offset + req.num_tokens]
+                start = offset // self._elem_size
+                staging_view = flat_buffer[start : start + req.num_tokens * req.width].view(req.num_tokens, req.width)
                 output = torch.empty(
                     req.num_tokens,
-                    self._hidden_dim,
+                    req.width,
                     dtype=self._dtype,
                     device="npu",
                 )
@@ -757,25 +788,25 @@ class ECMemcacheConnector(ECConnectorBase):
 
     @staticmethod
     def _build_capacity_batches(
-        request_params: list[_GetRequestParam], capacity_tokens: int
+        request_params: list[_GetRequestParam], capacity_bytes: int
     ) -> list[list[_GetRequestParam]]:
         """Greedily group requests without changing their relative order."""
         batches: list[list[_GetRequestParam]] = []
         current_batch: list[_GetRequestParam] = []
-        current_batch_tokens = 0
+        current_batch_bytes = 0
         for req in request_params:
-            if req.num_tokens > capacity_tokens:
+            if req.size > capacity_bytes:
                 raise ValueError(
                     "Request exceeds receive buffer capacity: "
-                    f"key={req.key} request_tokens={req.num_tokens} "
-                    f"capacity_tokens={capacity_tokens}"
+                    f"key={req.key} request_bytes={req.size} "
+                    f"capacity_bytes={capacity_bytes}"
                 )
-            if current_batch_tokens + req.num_tokens > capacity_tokens:
+            if current_batch_bytes + req.size > capacity_bytes:
                 batches.append(current_batch)
                 current_batch = []
-                current_batch_tokens = 0
+                current_batch_bytes = 0
             current_batch.append(req)
-            current_batch_tokens += req.num_tokens
+            current_batch_bytes += req.size
         if current_batch:
             batches.append(current_batch)
         return batches
@@ -788,19 +819,18 @@ class ECMemcacheConnector(ECConnectorBase):
         if not request_params:
             return
         self._wait_recv_buffer_reusable()
-        temporary_buffer_tokens = max(req.num_tokens for req in request_params)
+        temporary_buffer_bytes = max(req.size for req in request_params)
         logger.warning(
             "EC memcache values exceed the configured persistent receive "
             "buffer; using one temporary buffer for this batch: "
-            "num_requests=%d temporary_buffer_tokens=%d "
-            "persistent_capacity_tokens=%d",
+            "num_requests=%d temporary_buffer_bytes=%d "
+            "persistent_capacity_bytes=%d",
             len(request_params),
-            temporary_buffer_tokens,
-            self._recv_buffer_tokens,
+            temporary_buffer_bytes,
+            self._recv_buffer_capacity_bytes(),
         )
         temporary_buffer = torch.empty(
-            temporary_buffer_tokens,
-            self._hidden_dim,
+            temporary_buffer_bytes // self._elem_size,
             dtype=self._dtype,
             device="npu",
         )
@@ -814,7 +844,7 @@ class ECMemcacheConnector(ECConnectorBase):
                 [BufferDescriptor(address=temporary_buffer_ptr, size_bytes=temporary_buffer.nbytes)]
             )
             registered = True
-            for batch in self._build_capacity_batches(request_params, temporary_buffer_tokens):
+            for batch in self._build_capacity_batches(request_params, temporary_buffer_bytes):
                 self._load_batch_into_buffer(
                     batch,
                     embeddings,
