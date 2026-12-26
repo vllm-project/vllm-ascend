@@ -2,8 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """CPU-only unit tests for the managed KV-pool MemCache config helpers."""
 
-from pathlib import Path
-
 import pytest
 
 from tests.e2e.common.kv_pool.config import (
@@ -183,7 +181,7 @@ def test_validate_kv_pool_config_rejects_missing_config_sections():
             validate_kv_pool_config(pool)
 
 
-def test_parse_kv_pool_config_does_not_share_raw_config_dict(tmp_path: Path):
+def test_parse_kv_pool_config_does_not_share_raw_config_dict():
     raw_config = {"meta": {}, "local": {}}
     raw = {
         "type": "memcache",
