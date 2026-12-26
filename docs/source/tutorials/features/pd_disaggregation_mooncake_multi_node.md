@@ -1277,6 +1277,14 @@ For `MooncakeConnectorV2` with `use_layerwise=true` on both P and D, use
 `load_balance_proxy_layerwise_server_example.py`. With pull mode, use
 `load_balance_proxy_server_example.py`.
 
+To include `usage.prompt_tokens_details.cached_tokens` in chat responses,
+enable `--enable-prompt-tokens-details` on the Decode API servers. After a
+successful Mooncake V2 layerwise transfer, Decode reports the Prefill
+prefix-cache hit count when the producer supplies it. If no count arrives,
+Decode keeps its local accounting. The aggregate cached-token metric uses
+the same count. The per-source transfer counter still measures KV received
+by Decode.
+
 The layerwise proxy runs independently of vLLM. Copy
 `load_balance_proxy_layerwise_server_example.py` and install `fastapi`, `httpx`,
 `regex`, and `uvicorn` on the proxy host.

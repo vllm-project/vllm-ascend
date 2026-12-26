@@ -131,6 +131,7 @@ def test_push_retains_source_blocks_and_prefix_origin(chosen, range_load, num_ex
     request = SimpleNamespace(
         request_id="p",
         num_prompt_tokens=64,
+        prefill_stats=SimpleNamespace(num_cached_tokens=32),
         kv_transfer_params=dict(
             do_remote_decode=True,
             remote_request_id="d",
@@ -171,6 +172,7 @@ def test_push_retains_source_blocks_and_prefix_origin(chosen, range_load, num_ex
             "cached_property": cached_property,
             "KVConnectorHandshakeMetadata": type("Handshake", (), {}),
             "KVConnectorMetadata": type("Metadata", (), {}),
+            "KVConnectorWorkerMetadata": type("WorkerMetadata", (), {}),
         },
     )
     scope = execute(
@@ -201,4 +203,5 @@ def test_push_retains_source_blocks_and_prefix_origin(chosen, range_load, num_ex
     cached.req_ids, cached.num_computed_tokens, cached.new_block_ids = ["p"], [48], [([4], [10])]
     meta = scope["build_connector_meta"](scheduler, output).push_send_requests["p"]
     assert meta.local_block_ids == ((2, 3, 4), (8, 9, 10))
+    assert meta.prefill_cached_tokens == 32
     assert meta.num_external_tokens == num_external_tokens
