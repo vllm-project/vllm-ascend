@@ -102,6 +102,7 @@ include_directories(
   # Prefer the selected CANN toolkit headers over the ACL snapshot bundled in
   # some torch_npu wheels. Feature checks below use ASCEND_HOME_PATH as well.
   ${ASCEND_HOME_PATH}/include
+  ${ASCEND_HOME_PATH}/include/aclnn
   ${TORCH_NPU_PATH}/include
 )
 
@@ -110,6 +111,7 @@ set(
   ${TORCH_INCLUDE_DIRS}
   ${TORCH_NPU_INCLUDE_DIRS}
   ${ASCEND_HOME_PATH}/include
+  ${ASCEND_HOME_PATH}/include/aclnn
 )
 
 pybind11_add_module(vllm_ascend_C ${VLLM_ASCEND_SRC})
@@ -228,6 +230,7 @@ set(VLLM_ASCEND_C_COMMON_LIBS
   ascendalog
   dl
   opapi
+  nnopbase
 )
 
 if(SOC_VERSION MATCHES "ascend950")

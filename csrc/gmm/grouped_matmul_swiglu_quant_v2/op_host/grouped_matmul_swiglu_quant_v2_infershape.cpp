@@ -136,7 +136,7 @@ static graphStatus InferDataType4GroupedMatmulSwigluQuantV2(gert::InferDataTypeC
     return GRAPH_SUCCESS;
 }
 
-IMPL_OP_INFERSHAPE(GroupedMatmulSwigluQuantV2)
+IMPL_OP_INFERSHAPE(CustomGroupedMatmulSwigluQuantV2)
     .InferShape(InferShape4GroupedMatmulSwigluQuantV2)
     .InferDataType(InferDataType4GroupedMatmulSwigluQuantV2);
 } // namespace ops

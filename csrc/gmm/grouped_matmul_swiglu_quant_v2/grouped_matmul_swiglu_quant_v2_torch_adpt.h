@@ -15,6 +15,9 @@
  */
 #ifndef GROUPED_MATMUL_SWIGLU_QUANT_V2_TORCH_ADPT_H
 #define GROUPED_MATMUL_SWIGLU_QUANT_V2_TORCH_ADPT_H
+
+#include "grouped_matmul_swiglu_quant_weight_nz_v2_cann_torch_adpt.h"
+
 namespace vllm_ascend {
 
 std::tuple<at::Tensor, at::Tensor> grouped_matmul_swiglu_quant_v2(
@@ -51,7 +54,7 @@ std::tuple<at::Tensor, at::Tensor> grouped_matmul_swiglu_quant_v2(
     double swiglu_limit_f = static_cast<double>(swiglu_limit);
     auto ws=weight[0].sizes();
     EXEC_NPU_CMD(
-        aclnnGroupedMatmulSwigluQuantWeightNzV2,
+        aclnnCustomGroupedMatmulSwigluQuantWeightNzV2,
         x,
         weight,
         weight_scale,

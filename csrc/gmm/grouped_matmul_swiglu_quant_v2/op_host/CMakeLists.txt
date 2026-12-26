@@ -16,7 +16,7 @@ if (BUILD_OPEN_PROJECT)
 endif()
 
 add_ops_compile_options(
-    OP_NAME GroupedMatmulSwigluQuantV2
+    OP_NAME CustomGroupedMatmulSwigluQuantV2
     OPTIONS
         --cce-auto-sync=off
         -Wno-deprecated-declarations
