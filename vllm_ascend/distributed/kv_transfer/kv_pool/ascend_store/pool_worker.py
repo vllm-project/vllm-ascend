@@ -474,20 +474,47 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
 
     def _stop_transfer_threads(self) -> None:
         threads = [thread for thread in (self.kv_send_thread, self.kv_recv_thread) if thread is not None]
+        first_error: BaseException | None = None
         for thread in threads:
-            thread.stop()
+            try:
+                thread.stop()
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
         for thread in threads:
-            if thread.is_alive():
-                thread.join()
+            try:
+                if thread.is_alive():
+                    thread.join()
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
 
     def shutdown(self) -> None:
         if self._closed:
             return
-        if self.shared_pool is not None:
-            self.shared_pool.close()
-        self._stop_transfer_threads()
-        self.m_store.close()
-        self._closed = True
+        first_error: BaseException | None = None
+        try:
+            if self.shared_pool is not None:
+                try:
+                    self.shared_pool.close()
+                except BaseException as exc:
+                    first_error = exc
+            try:
+                self._stop_transfer_threads()
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+            try:
+                self.m_store.close()
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+        finally:
+            self._closed = True
+        if first_error is not None:
+            raise first_error
 
     def _build_cache_coordinator(self) -> AscendStoreCoordinator | None:
         if not self.use_hybrid:
