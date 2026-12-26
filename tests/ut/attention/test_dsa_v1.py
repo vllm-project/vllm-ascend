@@ -1253,24 +1253,28 @@ def test_forward_runs_mixed_prefill_and_decode_in_one_attention_call():
 
 
 @pytest.mark.parametrize(
-    ("num_prefills", "num_decodes", "num_decode_tokens"),
+    ("num_prefills", "num_decodes", "num_decode_tokens", "pcp"),
     [
-        (0, 2, 3),
-        (2, 0, 0),
-        (1, 1, 1),
+        (0, 2, 3, False),
+        (0, 1, 3, True),
+        (2, 0, 0, False),
+        (1, 1, 1, False),
+        (1, 1, 1, True),
     ],
-    ids=["decode_only", "prefill_only", "mixed"],
+    ids=["decode_only", "pcp_padded_decode", "prefill_only", "mixed", "pcp_mixed"],
 )
 def test_forward_attention_routes_unified_req_metadata(
     num_prefills: int,
     num_decodes: int,
     num_decode_tokens: int,
+    pcp: bool,
 ):
     impl = _make_impl()
     impl.multistream_dsv4_dsa_overlap = True
     hidden_states = torch.arange(12, dtype=torch.float32).reshape(3, 4)
     q = torch.arange(6, dtype=torch.float32).reshape(3, 1, 2)
-    attention_output = torch.full((3, 1, 2), 7.0)
+    padded_decode = pcp and not num_prefills
+    attention_output = torch.full((6 if padded_decode else 3, 1, 2), 7.0)
     cos = torch.ones((5, 1, 1, 2))
     sin = torch.zeros((5, 1, 1, 2))
     slot_mapping = torch.arange(6, dtype=torch.int32).reshape(3, 2)
@@ -1294,6 +1298,17 @@ def test_forward_attention_routes_unified_req_metadata(
         num_prefills=num_prefills,
         req_metadata=req_metadata,
     )
+    if pcp:
+        if padded_decode:
+            req_metadata.query_start_loc = torch.tensor([0, 3, 6], dtype=torch.int32)
+            req_metadata.seq_lens = torch.tensor([8, 0], dtype=torch.int32)
+        metadata = AscendDSAPCPMetadata.from_local_metadata(
+            local_metadata=metadata,
+            local_num_tokens_after_padding=6,
+            hidden_restore_idx=torch.arange(3),
+            global_dsa_metadata=metadata,
+            pcp_has_global_prefill=bool(num_prefills),
+        )
     swa_kv_cache = torch.empty(0)
     events: list[str] = []
 
@@ -1351,7 +1366,7 @@ def test_forward_attention_routes_unified_req_metadata(
             layer_metadata=layer_metadata,
         )
 
-    assert actual is attention_output
+    torch.testing.assert_close(actual, attention_output[:3])
     assert events == ["wait", "record", "attention"]
     mla_call = mla_prolog.call_args
     assert torch.equal(mla_call.args[0], hidden_states)
@@ -1361,7 +1376,13 @@ def test_forward_attention_routes_unified_req_metadata(
     assert mla_call.args[4] is slot_mapping
     assert mla_call.kwargs["is_prefill"] is bool(num_prefills)
     sparse_call = sparse_attn_op.call_args
-    assert sparse_call.args[0] is q
+    kernel_q = sparse_call.args[0]
+    assert kernel_q.shape[0] == sparse_call.kwargs["cu_seqlens_q"][-1]
+    if padded_decode:
+        torch.testing.assert_close(kernel_q[:3], q)
+        assert torch.count_nonzero(kernel_q[3:]) == 0
+    else:
+        assert kernel_q is q
     assert sparse_call.kwargs["ori_kv"] is swa_kv_cache
     assert sparse_call.kwargs["ori_block_table"] is req_metadata.block_table
     assert sparse_call.kwargs["cu_seqlens_q"] is req_metadata.query_start_loc

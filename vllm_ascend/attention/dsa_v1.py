@@ -2976,6 +2976,21 @@ class AscendDSAImpl(AttentionImplBase[Any]):
 
         if self.turboquant is not None:
             q = self.turboquant.forward(q)
+        # Sharded PCP can reuse the target's full-graph query offsets in
+        # eager MTP prefill. The SWA projection above only built real rows.
+        # Match the TND extent to the padded offsets without changing KV writes.
+        real_rows = q.shape[0]
+        graph_rows = getattr(common_attn_metadata, "local_num_tokens_after_padding", real_rows)
+        pad_query = (
+            self.compress_ratio <= 1
+            and not has_prefill
+            and not getattr(common_attn_metadata, "pcp_has_global_prefill", False)
+            and graph_rows > real_rows
+        )
+        if pad_query:
+            q = torch.nn.functional.pad(q, (0, 0, 0, 0, 0, graph_rows - real_rows))
         with attention_transfer_window():
             result = attn_op(q, **attn_kwargs)[0]
+        if pad_query:
+            result = result[:real_rows]
         return self.turboquant.inverse(result) if self.turboquant is not None else result
