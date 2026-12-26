@@ -1046,7 +1046,8 @@
 #       Preserve #55688's ReplaySSM tracker collection for inherited scheduler
 #       block copies when the supported upstream exports that collector.
 #    Related PR (if no, explain why):
-#       No upstream PR linked; this adapts Ascend multi-tensor allocations.
+#       vLLM #77771 attaches the auxiliary output connector and enables hidden
+#       state capture when required. Keep this step in the Ascend initializer.
 #    Future Plan:
 #       Remove this override when upstream supports multi-tensor allocations
 #       during device filtering without truncating connector cache entries.

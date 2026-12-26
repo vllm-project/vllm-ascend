@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed.aux_output_connector import worker as aux_worker
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import model_runner as upstream
@@ -392,8 +393,9 @@ def test_initialize_builds_aux_output_connector_when_enabled():
     runner.cache_config.kv_sharing_fast_prefill = False
     # Mirror of the case above: exercise the AuxOutput branch only.
     runner.vllm_config.aux_output_config.enabled = True
-    connector = MagicMock()
+    connector = MagicMock(uses_aux_hidden_states=True)
     runner.aux_output_connector = None
+    runner.use_aux_hidden_state_outputs = False
     runner.jit_warmup_registry.activate.side_effect = nullcontext
     config = KVCacheConfig(num_blocks=3, kv_cache_tensors=[], kv_cache_groups=[])
 
@@ -409,7 +411,9 @@ def test_initialize_builds_aux_output_connector_when_enabled():
         patch.object(upstream, "check_attention_cp_compatibility"),
         patch.object(upstream, "init_kv_cache", return_value=caches),
         patch.object(upstream, "get_kv_connector"),
-        patch.object(upstream, "get_aux_output_connector", return_value=connector) as get_aux,
+        patch.object(
+            upstream if vllm_version_is("0.35.0") else aux_worker, "get_aux_output_connector", return_value=connector
+        ) as get_aux,
     ):
         upstream.GPUModelRunner.initialize_kv_cache(runner, config, is_profiling=False)
 
@@ -420,6 +424,8 @@ def test_initialize_builds_aux_output_connector_when_enabled():
     get_aux.assert_called_once_with(runner.model, runner.vllm_config)
     connector.initialize_output_storage.assert_called_once_with(runner.kv_cache_config)
     assert runner.aux_output_connector is connector
+    if not vllm_version_is("0.35.0"):
+        assert runner.use_aux_hidden_state_outputs is True
 
 
 def test_mrv2_block_copy_preserves_segmented_mamba_storage():
