@@ -1,0 +1,9 @@
+pr: 26668
+entries:
+  - category: bugfix
+    text: >-
+      Padded combined Qwen4Exp TextGR down-projection weights to 16-row
+      multiples before FRACTAL_NZ conversion, avoiding alignment failures on
+      non-16-aligned dimensions.
+    model: qwen4-exp
+    hardware: [A2, A3]

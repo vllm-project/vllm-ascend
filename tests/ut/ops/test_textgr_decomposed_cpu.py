@@ -227,3 +227,91 @@ def test_prepare_model_textgr_requires_complete_successful_nz_pair(missing):
         assert down is not None and up is not None
         size = down.untyped_storage().nbytes() + up.untyped_storage().nbytes()
         assert logger.info.call_args.args[1:] == (1, size)
+
+
+def test_prepare_textgr_nz_weights_pads_combined_down_rows_to_16_multiple():
+    import sys
+
+    path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/qwen4_exp/hc_fused.py"
+    parsed = ast.parse(path.read_text(encoding="utf-8")).body
+    cls_node = next(n for n in parsed if isinstance(n, ast.ClassDef) and n.name == "AscendTextGatedResidual")
+
+    class FakeNpuTensor:
+        def __init__(self, tensor: torch.Tensor):
+            self._t = tensor
+            self.dtype = tensor.dtype
+            self.ndim = tensor.ndim
+            self.shape = tensor.shape
+            self.device = SimpleNamespace(type="npu")
+
+        def contiguous(self):
+            return self
+
+    def fake_pad(t, pad):
+        if isinstance(t, FakeNpuTensor):
+            return FakeNpuTensor(F.pad(t._t, pad))
+        return F.pad(t, pad)
+
+    cast_shapes: list[tuple[int, ...]] = []
+
+    def fake_format_cast(t, fmt):
+        cast_shapes.append(tuple(t.shape))
+        return t
+
+    fake_torch_npu = SimpleNamespace(
+        npu_format_cast=fake_format_cast,
+        get_npu_format=lambda t: 29,
+    )
+    fake_F = SimpleNamespace(pad=fake_pad)
+    refilled: dict[str, object] = {}
+
+    def fake_refill_derived(obj, name, val):
+        setattr(obj, name, val)
+        refilled[name] = val
+
+    scope = {
+        "GatedResidual": object,
+        "torch": torch,
+        "F": fake_F,
+        "ACL_FORMAT_FRACTAL_NZ": 29,
+        "_textgr_decomposed_nz_supported": lambda: True,
+        "refill_derived": fake_refill_derived,
+        "logger": Mock(),
+    }
+    exec(compile(ast.Module(body=[cls_node], type_ignores=[]), str(path), "exec"), scope)
+    cls = scope["AscendTextGatedResidual"]
+
+    # Combined Qwen4-like down shape [260, 64] -> zero-padded to [272, 64]
+    down_raw = torch.ones((260, 64), dtype=torch.bfloat16)
+    up_raw = torch.ones((64, 256), dtype=torch.bfloat16)
+    layer = SimpleNamespace(
+        _textgr_enabled=True,
+        _textgr_up=FakeNpuTensor(up_raw),
+        _textgr_nz_down=None,
+        _textgr_nz_up=None,
+        _merged_textgr_down=lambda: FakeNpuTensor(down_raw),
+    )
+    prev_mod = sys.modules.get("torch_npu")
+    sys.modules["torch_npu"] = fake_torch_npu  # type: ignore[assignment]
+    try:
+        assert cls.prepare_textgr_nz_weights(layer) is True
+        assert cast_shapes == [(272, 64), (64, 256)]
+        assert tuple(layer._textgr_nz_down.shape) == (272, 64)
+        assert torch.equal(layer._textgr_nz_down._t[:260], down_raw)
+        assert torch.count_nonzero(layer._textgr_nz_down._t[260:]) == 0
+
+        # Misaligned K dimension (down.shape[1] % 16 != 0) must still fail closed.
+        bad_layer = SimpleNamespace(
+            _textgr_enabled=True,
+            _textgr_up=FakeNpuTensor(up_raw),
+            _textgr_nz_down=None,
+            _textgr_nz_up=None,
+            _merged_textgr_down=lambda: FakeNpuTensor(torch.ones((260, 60), dtype=torch.bfloat16)),
+        )
+        assert cls.prepare_textgr_nz_weights(bad_layer) is False
+        assert bad_layer._textgr_nz_down is None and bad_layer._textgr_nz_up is None
+    finally:
+        if prev_mod is None:
+            sys.modules.pop("torch_npu", None)
+        else:
+            sys.modules["torch_npu"] = prev_mod
