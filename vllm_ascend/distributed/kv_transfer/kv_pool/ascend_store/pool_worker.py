@@ -5,6 +5,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from typing import Any
 
 import torch
 import vllm.envs as envs
@@ -16,6 +17,7 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
 )
 from vllm.distributed.kv_events import BlockStored
 from vllm.logger import logger
@@ -68,8 +70,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import
     KVCacheStoreSendingThread,
     KVTransferThread,
     dcp_write_layout,
+    get_mla_kv,
     group_lookup_key_coordinates,
     key_head_or_tp_rank,
+    mla_read_count,
     record_failed_blocks,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
@@ -479,6 +483,9 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         for thread in threads:
             if thread.is_alive():
                 thread.join()
+            release = getattr(thread, "release_exchange_buffers", None)
+            if release is not None:
+                release()
 
     def shutdown(self) -> None:
         if self._closed:
@@ -1529,6 +1536,8 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
 class KVPoolWorker(BaseKVPoolWorker):
     """Blockwise worker: cache layout, transfer threads, and TP shard I/O."""
 
+    _mla_read_group: torch.distributed.ProcessGroup | None = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -1536,6 +1545,7 @@ class KVPoolWorker(BaseKVPoolWorker):
         kv_cache_config: KVCacheConfig,
     ) -> None:
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
+        self._mla_exchange_buffers: dict[str, Any] = {}
         self._init_cache_layout()
 
     def set_external_slot_release_waiter(self, waiter: Callable[[int], None]) -> bool:
@@ -1564,6 +1574,30 @@ class KVPoolWorker(BaseKVPoolWorker):
                 for layer_index, local_layer in enumerate(local_layers):
                     self.physical_layer_to_group_layers.setdefault(local_layer, []).append((group_id, layer_index))
 
+    def _can_dedup_mla_reads(self) -> bool:
+        # MLA does not set tp_mismatch, even when the peer has a different TP size.
+        return (
+            self._extra_config.get("mla_read_dedup") is True
+            and self.use_mla
+            and self.tp_size > 1
+            and self.put_step == self.tp_size == self.peer_tp_size
+            and self.dcp_size == self.pcp_size == 1
+            and self.backend_name in ("memcache", "mooncake")
+            and self.shared_pool is None
+            and self._transfer_layout is None
+            and not (self.use_layerwise or self.use_kvpp or self.use_mamba or self.sharded_mamba_group_ids)
+            and not any(self.group_uses_align_state)
+            and torch.distributed.is_initialized()
+            and hasattr(torch.ops._C_ascend, "swap_blocks_batch")
+        )
+
+    def _stop_transfer_threads(self) -> None:
+        super()._stop_transfer_threads()
+        if self._mla_read_group is not None and self.load_async:
+            torch.distributed.destroy_process_group(self._mla_read_group)
+        self._mla_read_group = None
+        self._mla_exchange_buffers.clear()
+
     def _start_kv_transfer_threads(self) -> None:
         if self._transfer_threads_started:
             return
@@ -1591,6 +1625,16 @@ class KVPoolWorker(BaseKVPoolWorker):
                 sharded_mamba_group_ids=self.sharded_mamba_group_ids,
                 host_memory_group_ids=host_memory_group_ids,
             )
+        if self._can_dedup_mla_reads():
+            tp = get_tp_group()
+            # Background receives must not interleave with model TP collectives.
+            self._mla_read_group = (
+                torch.distributed.new_group(ranks=tp.ranks, backend="hccl", use_local_synchronization=True)
+                if self.load_async
+                else tp.device_group
+            )
+        elif self._extra_config.get("mla_read_dedup") is True:
+            logger.warning("MLA read deduplication unavailable for this KV pool configuration, using per-rank GET.")
         if self.load_async:
             self.kv_recv_thread = KVCacheStoreRecvingThread(
                 self.m_store,
@@ -1602,6 +1646,7 @@ class KVPoolWorker(BaseKVPoolWorker):
                 invalid_block_ids_lock=self._invalid_block_ids_lock,
                 worker=self if self.tp_mismatch else None,
                 record_operation=self._record_kv_connector_operation,
+                mla_read_group=self._mla_read_group,
                 host_memory_group_ids=host_memory_group_ids,
             )
         try:
@@ -1717,10 +1762,12 @@ class KVPoolWorker(BaseKVPoolWorker):
                     block_id_list.append(block_id)
             if not key_list:
                 continue
-            key_list_c = _circular_shift(key_list, self.tp_rank % len(key_list))
-            addr_list_c = _circular_shift(addr_list, self.tp_rank % len(addr_list))
-            size_list_c = _circular_shift(size_list, self.tp_rank % len(size_list))
-            block_id_list_c = _circular_shift(block_id_list, self.tp_rank % len(block_id_list))
+            # Replicas must pack the same keys in the same order.
+            rotation = 0 if self._mla_read_group is not None else self.tp_rank % len(key_list)
+            key_list_c = _circular_shift(key_list, rotation)
+            addr_list_c = _circular_shift(addr_list, rotation)
+            size_list_c = _circular_shift(size_list, rotation)
+            block_id_list_c = _circular_shift(block_id_list, rotation)
             logger.debug(
                 "KV pool worker calls backend get request=%s token_len=%d groups=%s keys=%d sample_keys=%s",
                 request.req_id,
@@ -1731,15 +1778,27 @@ class KVPoolWorker(BaseKVPoolWorker):
             )
             load_get_start = time.perf_counter()
             self._wait_for_block_zeroing_before_get()
-            ret = self.m_store.get(key_list_c, addr_list_c, size_list_c)
+            if self._mla_read_group is not None:
+                ret = get_mla_kv(
+                    self.m_store,
+                    key_list_c,
+                    addr_list_c,
+                    size_list_c,
+                    self._mla_read_group,
+                    exchange_buffers=self._mla_exchange_buffers,
+                )
+            else:
+                ret = self.m_store.get(key_list_c, addr_list_c, size_list_c)
             self._record_kv_connector_operation(
                 "load_get",
                 time.perf_counter() - load_get_start,
-                len(key_list_c),
+                mla_read_count(len(key_list_c), self._mla_read_group),
             )
-            if (self.backend_name == "memcache" or self.enable_partial_hash_hits) and (
-                ret is None or len(ret) != len(key_list_c) or any(r != 0 for r in ret)
-            ):
+            if (
+                self.backend_name == "memcache"
+                or self.enable_partial_hash_hits
+                or (self._mla_read_group is not None and len(request.block_ids_by_group) > 1)
+            ) and (ret is None or len(ret) != len(key_list_c) or any(r != 0 for r in ret)):
                 self._record_failed_request(request)
                 continue
             if ret is not None and any(r != 0 for r in ret):
