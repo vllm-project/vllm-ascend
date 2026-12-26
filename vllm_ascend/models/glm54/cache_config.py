@@ -49,12 +49,6 @@ class Glm54CacheGroup(KVCacheGroup):
     source_layers: dict[str, str] = field(default_factory=dict, compare=False)
 
 
-def is_glm54_model(config):
-    model = getattr(config, "model_config", None)
-    text = getattr(model, "hf_text_config", getattr(model, "hf_config", None))
-    return getattr(text, "model_type", None) == "glm_loop_text"
-
-
 def get_glm54_kv_cache_groups(
     vllm_config: VllmConfig, layer_configs: dict[str, KVCacheLayerConfig]
 ) -> list[KVCacheGroup]:

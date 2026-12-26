@@ -6,14 +6,14 @@ from unittest.mock import Mock
 import pytest
 import torch
 from vllm.sampling_params import SamplingParams
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+from vllm.v1.kv_cache_interface import KVCacheGroup
 from vllm.v1.request import Request
 
 from tests.ut.distributed.ascend_store.test_pool_worker import make_worker
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import MemcacheBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import LayerwiseKVPoolScheduler
-from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 
 
 @pytest.mark.parametrize(
@@ -30,22 +30,28 @@ def test_pool_lookup_bounds_hit_by_retained_window_start(
         cache_hit_alignment_tokens=128,
         prefix_cache_retention_interval=0,
         kv_cache_groups=[
-            KVCacheGroupSpec(
-                ["model.layers.0.attn"],
-                AscendMLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=2, dtype=torch.bfloat16),
+            KVCacheGroup.from_layers(
+                {
+                    "model.layers.0.attn": FullAttentionManager.layer_config(
+                        AscendMLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=2, dtype=torch.bfloat16)
+                    )
+                }
             ),
-            KVCacheGroupSpec(
-                ["model.layers.1.window"],
-                Glm54WindowCacheSpec(
-                    kv_lora_rank=1,
-                    qk_rope_head_dim=1,
-                    block_size=128,
-                    num_kv_heads=1,
-                    head_size=2,
-                    dtype=torch.bfloat16,
-                    sliding_window=128,
-                    dcp_sharded=False,
-                ),
+            KVCacheGroup.from_layers(
+                {
+                    "model.layers.1.window": SlidingWindowManager.layer_config(
+                        AscendMLAAttentionSpec(
+                            kv_lora_rank=1,
+                            qk_rope_head_dim=1,
+                            block_size=128,
+                            num_kv_heads=1,
+                            head_size=2,
+                            dtype=torch.bfloat16,
+                            dcp_sharded=False,
+                        ),
+                        sliding_window=128,
+                    )
+                }
             ),
         ],
     )

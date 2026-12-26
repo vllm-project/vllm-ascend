@@ -9,10 +9,10 @@ from unittest.mock import Mock, call
 import numpy as np
 import pytest
 import torch
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.distributed.ascend_store.test_layerwise_cache_layout import _runtime
-from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import plan_layerwise_cache_reuse
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
@@ -30,7 +30,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_wor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import LoadSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.transfer_metadata import RequestTransferState
 from vllm_ascend.models.glm54.cache_config import (
-    Glm54WindowCacheSpec,
+    Glm54WindowLayerConfig,
     get_glm54_kv_cache_config,
     get_glm54_kv_cache_groups,
 )
@@ -42,11 +42,12 @@ def entry(layer):
     return f"model.layers.{layer}.attn"
 
 
-@pytest.mark.parametrize("fixed", [[0], [0, 54]])
+@pytest.mark.parametrize("fixed", [[0], [0, 26]])
 @pytest.mark.parametrize("packed", [False, True])
 def test_loop_packs_and_last_reader(fixed, packed, monkeypatch):
     config = _runtime(106, 2, "glm_loop_text", layerwise_independent_layers=fixed)
     config.scheduler_config = SimpleNamespace(disable_hybrid_kv_cache_manager=False)
+    config.attention_config = SimpleNamespace(hisparse_config=None)
     config.cache_config.prefix_cache_retention_interval = None
     args = dict(
         block_size=128, num_kv_heads=1, head_size=656 if packed else 576, dtype=torch.int8 if packed else torch.bfloat16
@@ -55,39 +56,40 @@ def test_loop_packs_and_last_reader(fixed, packed, monkeypatch):
         entry(i): AscendMLAAttentionSpec(**args, kv_lora_rank=512, qk_rope_head_dim=64, cache_sparse_sfa_c8=packed)
         for i in (*range(54), *range(82, 106))
     }
-    for i in range(54, 82):
-        specs[entry(i)] = Glm54WindowCacheSpec(
-            **args,
-            kv_lora_rank=512,
-            qk_rope_head_dim=64,
-            source_layer_index=i - 28,
-            source_entry_name=entry(i - 28),
-            sliding_window=128,
-            uses_packed_sfa_main_cache=packed,
-        )
     for i in (0, 1, 2, *range(6, 54, 4), *range(82, 106, 4)):
         specs[f"model.layers.{i}.indexer.k_cache"] = AscendSFAIndexerCacheSpec(
             **{**args, "head_size": 128, "dtype": torch.int8}, scale_dim=1, scale_dtype=torch.float32
         )
-    groups = get_glm54_kv_cache_groups(config, make_layer_cache_configs(specs))
+    configs = {name: FullAttentionManager.layer_config(spec) for name, spec in specs.items()}
+    for i in range(54, 82):
+        specs[entry(i)] = specs[entry(i - 28)]
+        configs[entry(i)] = Glm54WindowLayerConfig(
+            spec=specs[entry(i)],
+            manager_config=SlidingWindowManager.config(sliding_window=128),
+            source_layer_name=entry(i - 28),
+        )
+    config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.LBNHC
+    groups = get_glm54_kv_cache_groups(config, configs)
     native = get_glm54_kv_cache_config(config, groups, num_blocks=64)
+    descriptors = {name: t for t in native.kv_cache_tensors for name in t.layers}
+    assert descriptors[entry(0)] is not descriptors[entry(54)]
+    assert descriptors[entry(0)].layer_stride == descriptors[entry(54)].layer_stride > 0
     plan = plan_layerwise_cache_reuse(native, config)
     slot = {name: t for t in plan.kv_cache_tensors for name in t.layers}
     assert set(slot) == set(specs)
-    for i in range(26, 54):
-        assert slot[entry(i)] is slot[entry(i + 28)]
-    # Rotating slots can hold several owner/window pairs. The owner of
-    # layer 55 shares its slot but is not the first layer in that descriptor.
-    assert entry(27) in slot[entry(55)].layers[1:]
-    if 54 in fixed:
-        assert set(slot[entry(54)].layers) == {entry(26), entry(54)}
+    # Window slots overlay the full group's prefix. Their logical source
+    # is still the named Loop1 entry, independent of this placement.
+    for i in range(28):
+        assert slot[entry(i)] is slot[entry(i + 54)]
+    assert set(slot[entry(54)].layers) == {entry(0), entry(54)}
+    if 26 in fixed:
         assert 54 not in plan.restore_entries
+        assert set(slot[entry(26)].layers) == {entry(26), entry(80)}
     else:
-        assert len(plan.restore_entries) == 28
-        assert plan.restore_entries[54] == (entry(26),)
-        assert plan.restore_entries[56] == (entry(28),)
         assert {26, 52} <= set(plan.prefetch_layer_map[54])
         assert plan.prefetch_layer_map[56] == (28, 54)
+    expected = {i: (entry(i - 28),) for i in range(54, 82) if i - 28 not in fixed}
+    assert plan.restore_entries == expected
     native.kv_cache_tensors = list(plan.kv_cache_tensors)
     sfa, indexer = GlmLoopTextConfig.get_ascend_mla_backends()
     layers = {}
@@ -104,8 +106,8 @@ def test_loop_packs_and_last_reader(fixed, packed, monkeypatch):
 
     monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", allocate)
     raw = attn_utils.allocate_kv_cache_main(native, torch.device("cpu"), KVCacheLayout.LBNHC, [128] * len(groups))
-    assert len(raw[entry(26)]) == (1 if packed else 2)
-    assert [v.data_ptr() for v in raw[entry(26)]] == [v.data_ptr() for v in raw[entry(54)]]
+    assert len(raw[entry(0)]) == (1 if packed else 2)
+    assert [v.data_ptr() for v in raw[entry(0)]] == [v.data_ptr() for v in raw[entry(54)]]
     assert len(slot) == 127
     assert sum(allocated) == plan.kv_cache_tensors[0].size
 

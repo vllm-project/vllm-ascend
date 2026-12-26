@@ -293,8 +293,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             hisparse_groups = get_hybrid_sfa_hisparse_groups(vllm_config, configs)
             if hisparse_groups is None:
                 hisparse_groups = super().get_kv_cache_groups(vllm_config, configs)
-                layout = get_hisparse_layout([config.spec for config in configs.values()])
-                hisparse_groups = layout.adapt_groups(vllm_config, hisparse_groups, configs)
+                layout = get_hisparse_layout([config.spec for config in configs.values()], configs)
+                hisparse_groups = layout.adapt_groups(vllm_config, hisparse_groups)
                 speculative = getattr(vllm_config, "speculative_config", None)
                 if speculative is not None and speculative.method == "dspark":
                     hisparse_groups = select_hisparse_groups_for_dspark(

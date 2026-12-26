@@ -22,19 +22,13 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheGroupRole, MLAAttentionSpec, SparseCacheRole
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from tests.ut.core.test_kv_cache_config_builder import builder_inputs
-from vllm_ascend.core.kv_cache_compat import (
-    get_group_layer_layouts,
-    get_group_layout,
-    register_all_kvcache_specs,
-)
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
 )
 from vllm_ascend.hisparse.binding import align_hisparse_indexer_specs
-from vllm_ascend.hisparse.layout import get_hisparse_layout, use_expanded_hisparse_indexer
+from vllm_ascend.hisparse.layout import get_hisparse_layout
 from vllm_ascend.models.glm54.attention import Glm54SFAImpl
 from vllm_ascend.models.glm54.cache_config import Glm54WindowLayerConfig
 from vllm_ascend.models.glm54.config import GlmLoopTextConfig
@@ -69,7 +63,7 @@ def make_layer_configs(specs):
                 source_layer_name=name.removesuffix(".loop_kv") + ".attn",
             )
         else:
-            layers[name] = replace(FullAttentionManager.layer_config(spec), is_draft=spec.is_draft)
+            layers[name] = replace(FullAttentionManager.layer_config(spec), is_draft=getattr(spec, "is_draft", False))
     return layers
 
 
@@ -189,9 +183,10 @@ def test_replicated_draft_keeps_default_layout_restrictions():
 
 
 @pytest.mark.parametrize(
-    "model_type,dtype,scale_dtype,expand",
+    "model_type,dtype,scale_dtype,push",
     [
         ("glm_loop_text", torch.float8_e4m3fn, torch.float32, False),
+        ("glm_loop_text", torch.int8, torch.float16, False),
         ("glm_moe_dsa", torch.float8_e4m3fn, torch.float32, False),
         ("glm_moe_dsa", torch.float8_e4m3fn, torch.float32, True),
         ("glm_moe_dsa", torch.int8, torch.float16, True),
@@ -199,8 +194,7 @@ def test_replicated_draft_keeps_default_layout_restrictions():
         ("glm_loop_text", torch.int8, torch.float16, True),
     ],
 )
-def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type, dtype, scale_dtype, expand):
-    register_all_kvcache_specs(None)
+def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type, dtype, scale_dtype, push):
     specs = {}
     indexers = {0, 1, *range(2, 78, 4)}
     for layer in range(78):
@@ -227,23 +221,22 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type,
             block_stride_alignment=656,
         )
         if model_type == "glm_loop_text" and 26 <= layer < 54:
-            specs[name + ".loop"] = Glm54WindowCacheSpec(
+            specs[name + ".loop_kv"] = AscendMLAAttentionSpec(
                 kv_lora_rank=512,
                 qk_rope_head_dim=64,
                 block_size=128,
                 num_kv_heads=1,
                 head_size=656,
                 dtype=dtype,
-                sliding_window=128,
                 block_stride_alignment=656,
-                uses_packed_sfa_main_cache=True,
+                cache_sparse_sfa_c8=True,
             )
     config = make_config()
     config.compilation_config.static_forward_context = {
         name: SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64) for name in specs
     }
     config.attention_config = SimpleNamespace(hisparse_config=HiSparseConfig())
-    config.model_config.max_model_len = 1048576 if expand else 33792
+    config.model_config.max_model_len = 1048576 if push else 33792
     config.parallel_config = SimpleNamespace(decode_context_parallel_size=1, prefill_context_parallel_size=1)
     config.scheduler_config.max_num_batched_tokens = 2048
     config.max_in_flight_tokens = 2048
@@ -255,7 +248,7 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type,
     config.kv_transfer_config = KVTransferConfig(
         kv_connector="HiSparseConnector", kv_role="kv_both", kv_connector_extra_config={"host_pool_gib": 12}
     )
-    if expand:
+    if push:
         config.kv_transfer_config = KVTransferConfig(
             kv_connector="MultiConnector",
             kv_role="kv_consumer",
@@ -276,38 +269,36 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type,
         )
     monkeypatch.setattr("vllm.v1.hisparse.layout.use_shared_hisparse_host_pool", lambda _: False)
     builder = AscendKVCacheConfigBuilder()
-    expanded = use_expanded_hisparse_indexer(config)
-    assert expanded == expand
     aligned = align_hisparse_indexer_specs(specs, packed_row_bytes=656)
-    layout = get_hisparse_layout(specs.values())
+    layout = get_hisparse_layout(specs.values(), make_layer_configs(specs))
     final = layout.finalize_specs(config, aligned)
     for name, spec in aligned.items():
-        if not (expand and isinstance(spec, Glm54WindowCacheSpec)):
+        if not name.endswith(".loop_kv"):
             assert final[name] == spec
-    inputs = builder_inputs(final)
-    expected_manager_size = specs["model.layers.0.indexer"].block_size
-    if expand:
-        core_groups = DefaultKVCacheConfigBuilder().get_kv_cache_groups(config, inputs.copy())
-        (core_indexer,) = [group for group in core_groups if group.role is KVCacheGroupRole.HISPARSE_INDEXER]
-        expected_manager_size = get_group_layout(core_indexer).block_size
+    inputs = make_layer_configs(final)
+    core_groups = DefaultKVCacheConfigBuilder().get_kv_cache_groups(config, inputs.copy())
+    (core_indexer,) = [group for group in core_groups if group.role is KVCacheGroupRole.HISPARSE_INDEXER]
+    expected_manager_size = core_indexer.block_size
 
     groups = builder.get_kv_cache_groups(config, inputs)
     (indexer,) = [group for group in groups if group.role is KVCacheGroupRole.HISPARSE_INDEXER]
-    manager_size = get_group_layout(indexer).block_size
+    manager_size = indexer.block_size
     assert manager_size == expected_manager_size
-    window_names = {name for name in specs if name.endswith(".loop")}
-    assert all(spec.block_size == manager_size for spec in get_group_layer_layouts(indexer).values())
+    if model_type == "glm_loop_text":
+        assert manager_size > specs["model.layers.0.indexer"].block_size
+    window_names = {name for name in specs if name.endswith(".loop_kv")}
+    assert all(spec.block_size == manager_size for spec in indexer.kv_cache_specs.values())
     windows = [group for group in groups if window_names.intersection(group.layer_names)]
     assert sorted(name for group in windows for name in group.layer_names) == sorted(window_names)
-    assert all(get_group_layout(group).block_size == 128 for group in windows)
+    assert all(group.block_size == 128 for group in windows)
 
     stride = _pool_bytes_per_block_from_builder(builder, config, groups)
     spec = specs["model.layers.0.indexer"]
     assert stride % spec.head_size == 0
     assert stride % 656 == 0
-    if model_type == "glm_moe_dsa" and expand:
-        # Push must not impose whole C8 pages on models without a packed window.
-        native = builder_inputs(align_hisparse_indexer_specs(specs, packed_row_bytes=656))
+    if model_type == "glm_moe_dsa":
+        # Do not impose whole C8 pages on models without a packed window.
+        native = make_layer_configs(align_hisparse_indexer_specs(specs, packed_row_bytes=656))
         native_groups = builder.get_kv_cache_groups(config, native)
         assert stride == _pool_bytes_per_block_from_builder(builder, config, native_groups)
     if manager_size > spec.block_size:

@@ -45,13 +45,17 @@ from vllm_ascend.core.kv_cache_compat import (
     register_all_kvcache_specs,
 )
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, AscendSlidingWindowMLASpec
+from vllm_ascend.core.kv_cache_interface import (
+    AscendMLAAttentionSpec,
+    AscendSFAIndexerCacheSpec,
+    AscendSlidingWindowMLASpec,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import cache_planner
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     LAYERWISE_REUSE_BACKING_BYTES,
     get_layerwise_reuse_backing_bytes,
 )
-from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
+from vllm_ascend.models.glm54.cache_config import Glm54WindowLayerConfig
 from vllm_ascend.quantization.methods.kv_cache.turboquant import (
     SLOT_BYTES,
     TURBOQUANT_CACHE_DTYPE,
@@ -560,74 +564,67 @@ def test_glm52_uses_core_grouping(use_hisparse):
     assert any(group.host_resident for group in groups) == use_hisparse
 
 
-@pytest.mark.parametrize("is_consumer", [False, True])
-@pytest.mark.parametrize("legacy", [False, True])
-def test_glm54_push_expands_window_retention_without_changing_page_layout(is_consumer, legacy):
+@pytest.mark.parametrize("mode", ["producer", "local", "pull", "push"])
+def test_glm54_pd_expands_window_retention_without_changing_page_layout(mode):
     runtime = make_runtime()
     runtime.model_config.hf_config.model_type = "glm_loop_text"
     runtime.parallel_config = SimpleNamespace(decode_context_parallel_size=1)
     runtime.cache_config = SimpleNamespace(enable_prefix_caching=True)
     runtime.num_hash_lookahead_tokens = 5
+    retain = mode in ("push", "pull")
     runtime.kv_transfer_config = SimpleNamespace(
-        is_kv_consumer=is_consumer,
-        kv_connector_extra_config={
+        kv_connector="HiSparseConnector" if mode == "local" else "MultiConnector",
+        is_kv_consumer=mode != "producer",
+        kv_connector_extra_config={}
+        if mode == "local"
+        else {
             "connectors": [
                 {
                     "kv_connector": "MooncakeConnectorV2",
-                    "kv_connector_extra_config": {"transfer_backend": "memfabric", "use_layerwise": True},
+                    "kv_role": "kv_consumer" if retain else "kv_producer",
+                    "kv_connector_extra_config": {"transfer_backend": "memfabric", "use_layerwise": mode == "push"},
                 }
             ]
         },
     )
-    specs = {
-        "indexer": FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=16, dtype=torch.bfloat16),
-        "window": Glm54WindowCacheSpec(
-            kv_lora_rank=8,
-            qk_rope_head_dim=8,
-            block_size=128,
-            num_kv_heads=1,
-            head_size=16,
-            dtype=torch.bfloat16,
-            sliding_window=128,
-            dcp_sharded=False,
-        ),
-    }
-    expanded = FullAttentionSpec(block_size=1792, num_kv_heads=1, head_size=16, dtype=torch.bfloat16)
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+    from vllm.v1.kv_cache_interface import KVCacheGroup
+
     from vllm_ascend.hisparse.layout import Glm54HiSparseLayout, get_hisparse_layout
 
-    planner = get_hisparse_layout(specs.values())
-    assert isinstance(planner, Glm54HiSparseLayout)
-    role = KVCacheGroupRole.HISPARSE_INDEXER
-    if legacy:
-        groups = [KVCacheGroupSpec(["indexer"], expanded, role=role), KVCacheGroupSpec(["window"], specs["window"])]
-        _, window = planner.adapt_window_retention(runtime, groups, window_group_ids=[1])
-    else:
-        from vllm.v1.kv_cache_interface import KVCacheGroup
-
-        # One layer beyond the device block budget forces a second window group.
-        capacity = expanded.page_size_bytes // specs["window"].page_size_bytes
-        windows = {f"window{i}": specs["window"] for i in range(capacity + 1)}
-        groups = [
-            KVCacheGroup.from_layers(make_layer_cache_configs({"indexer": expanded}), role=role),
-            KVCacheGroup.from_layers(make_layer_cache_configs(windows)),
-        ]
-        adapted = planner.adapt_groups(
-            runtime, groups, make_layer_cache_configs({"indexer": specs["indexer"], **windows})
+    spec = AscendMLAAttentionSpec(
+        kv_lora_rank=8,
+        qk_rope_head_dim=8,
+        block_size=128,
+        num_kv_heads=1,
+        head_size=16,
+        dtype=torch.bfloat16,
+        dcp_sharded=False,
+    )
+    expanded = AscendSFAIndexerCacheSpec(block_size=1792, num_kv_heads=1, head_size=16, dtype=torch.bfloat16)
+    capacity = expanded.page_size_bytes // spec.page_size_bytes
+    windows = {
+        f"window{i}": Glm54WindowLayerConfig(
+            spec=spec, manager_config=SlidingWindowManager.config(sliding_window=128), source_layer_name=f"attn{i}"
         )
-        window = adapted[1]
-        if is_consumer:
-            assert adapted[0] is groups[0]
-            assert len(adapted) == 3
-            assert adapted[2].manager_config.params.extra_retained_tokens == 1796
-    layout = get_group_layout(window)
-    assert layout.sliding_window == layout.block_size == 128
-    assert layout.page_size_bytes == specs["window"].page_size_bytes
-    assert layout.extra_retained_tokens == (1796 if is_consumer else specs["window"].extra_retained_tokens)
-    if not legacy:
-        assert window.manager_config.params.extra_retained_tokens == layout.extra_retained_tokens
-        if is_consumer:
-            # Retain the full slab history while Push is pending. A replay
-            # hit at token 1792 only requires the immediately preceding page.
+        for i in range(capacity + 1)
+    }
+    planner = get_hisparse_layout([spec, expanded], windows)
+    assert isinstance(planner, Glm54HiSparseLayout)
+    groups = [
+        KVCacheGroup.from_layers(
+            {"indexer": FullAttentionManager.layer_config(expanded)}, role=KVCacheGroupRole.HISPARSE_INDEXER
+        ),
+        KVCacheGroup.from_layers(windows),
+    ]
+    adapted = planner.adapt_groups(runtime, groups)
+    assert adapted[0] is groups[0]
+    assert len(adapted) == 3
+    for window in adapted[1:]:
+        assert window.manager_config.params.sliding_window == window.block_size == 128
+        assert all(layer is spec for layer in window.kv_cache_specs.values())
+        assert window.manager_config.params.extra_retained_tokens == (1796 if retain else 0)
+        if retain:
             assert window.sliding_window_reach == 1796 + 127
             mask = window.manager_cls.reachable_block_mask(
                 start_block=0,
@@ -639,9 +636,8 @@ def test_glm54_push_expands_window_retention_without_changing_page_layout(is_con
                 reachable_boundaries=(1792,),
             )
             assert mask == [False] * 13 + [True]
-    if is_consumer:
-        runtime.kv_transfer_config.kv_connector_extra_config = {"transfer_backend": "memfabric", "use_layerwise": True}
-        assert planner.get_push_window_alignment(runtime, groups) == 1792
+    if retain:
+        assert planner.get_pd_window_alignment(runtime, groups) == 1792
 
 
 @pytest.mark.parametrize(

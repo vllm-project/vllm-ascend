@@ -333,7 +333,7 @@ def test_padded_page_layout_rejected_for_packed_hybrid_pool():
     assert not requires_padded_page_layout(specs)
 
 
-def test_native_hisparse_preserves_c8_indexer_pages_with_dspark():
+def test_native_hisparse_preserves_core_expansion_with_dspark():
     from vllm.config.attention import HiSparseConfig
     from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, FullAttentionManager
     from vllm.v1.hisparse.layout import get_hisparse_kv_cache_groups, get_hisparse_page_layer_configs
@@ -382,8 +382,9 @@ def test_native_hisparse_preserves_c8_indexer_pages_with_dspark():
 
     groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(config, layers, resolve_dcp_interleave=False)
     native_indexer = next(group for group in groups if group.role is KVCacheGroupRole.HISPARSE_INDEXER)
-    assert native_indexer.block_size == indexer.block_size
-    assert native_indexer.kv_cache_specs[INDEXER] == indexer
+    assert native_indexer.block_size == core_indexer.block_size
+    assert native_indexer.kv_cache_specs == core_indexer.kv_cache_specs
+    assert native_indexer.kv_cache_specs[INDEXER].get_block_stride_alignment() % indexer.page_size_bytes == 0
     _validate_indexer_spec(native_indexer.kv_cache_specs[INDEXER])
 
     draft_group = next(group for group in groups if "draft" in group.layer_names)
@@ -417,7 +418,6 @@ def test_glm53_hisparse_dspark_chooses_draft_groups(
     from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
     from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
     from vllm_ascend.hisparse.binding import align_hisparse_indexer_specs
-    from vllm_ascend.hisparse.c8 import restore_c8_indexer_pages
 
     config = _make_config()
     config.model_config.supports_kv_cache_grouping = False
@@ -481,7 +481,7 @@ def test_glm53_hisparse_dspark_chooses_draft_groups(
         from vllm.v1.hisparse.layout import get_hisparse_layers
 
     on_layers = {**layers, **get_hisparse_page_layer_configs(config, get_hisparse_layers(layers))}
-    baseline = restore_c8_indexer_pages(DefaultKVCacheConfigBuilder().get_kv_cache_groups(config, on_layers), on_layers)
+    baseline = DefaultKVCacheConfigBuilder().get_kv_cache_groups(config, on_layers)
     groups = builder.get_kv_cache_groups(config, on_layers, resolve_dcp_interleave=False)
     baseline_target = [group for group in baseline if set(group.layer_names).isdisjoint(draft_names)]
     actual_target = [group for group in groups if not group.draft_prefix_only]
@@ -495,7 +495,7 @@ def test_glm53_hisparse_dspark_chooses_draft_groups(
     indexer_group = next(group for group in groups if group.role is KVCacheGroupRole.HISPARSE_INDEXER)
     assert indexer_group.block_size == 128
     if indexer.cache_sparse_li_c8:
-        assert indexer_group.kv_cache_specs["indexer.0"] == indexer
+        assert indexer_group.kv_cache_specs["indexer.0"].page_size_bytes == indexer.page_size_bytes
 
     placement = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=10_000)
     device_tensors = [tensor for tensor in placement.kv_cache_tensors if not tensor.host_resident]

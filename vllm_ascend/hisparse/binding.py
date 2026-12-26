@@ -173,7 +173,7 @@ def resolve_ascend_hisparse_specs(
     """Resolve HiSparse specs and apply Ascend indexer/packed-row alignment."""
     from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 
-    layout = get_hisparse_layout(kv_cache_spec.values())
+    layout = get_hisparse_layout(kv_cache_spec.values(), configs)
     c8_sources = {name: spec for name, spec in kv_cache_spec.items() if is_hisparse_c8_source_spec(spec)}
     resolved_specs, resolved_configs = layout.resolve_specs(
         vllm_config, kv_cache_spec, attn_layers, configs, c8_sources
@@ -198,20 +198,14 @@ def get_hisparse_indexer_specs(
 
 
 def hisparse_indexer_transfer_views(caches: Sequence[torch.Tensor], layer: Any) -> tuple[torch.Tensor, ...]:
-    """Recover logical pages from the dense Indexer alias used by attention."""
+    """Expose one complete payload per manager block for transfer and zeroing."""
     stride = getattr(layer, "hisparse_block_stride", 1)
-    if stride > 1:
-        (dense_cache,) = caches
-        return (dense_cache[::stride],)
-    return tuple(caches)
-
-
-def hisparse_indexer_zero_views(caches: Sequence[torch.Tensor], layer: Any) -> tuple[torch.Tensor, ...]:
-    stride = layer.hisparse_block_stride
+    if stride == 1:
+        return tuple(caches)
     if len(caches) == 1:
-        return hisparse_indexer_transfer_views(caches, layer)
-    # Expanded C8 pages interleave K and scale per kernel page. Zero exactly
-    # the combined payload of each manager page, preserving neighboring layers.
+        return (caches[0][::stride],)
+    # Expanded C8 interleaves K and scale per kernel page. Expose the full
+    # manager payload without including gaps occupied by neighboring layers.
     key = caches[0].view(torch.uint8)
     pages_per_block = layer.hisparse_manager_block_size // key.shape[1]
     kernel_bytes = key.stride(0)

@@ -253,8 +253,9 @@ def test_window_continuation_uses_native_full_keys_and_private_unhashed_pages(ow
 
 def test_dcp_continuation_keeps_only_unscaled_window_pages():
     import torch
+    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 
-    from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, SlidingWindowSpec
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
 
     w = worker()
@@ -265,16 +266,15 @@ def test_dcp_continuation_keeps_only_unscaled_window_pages():
     w.cache_transfer_granularity = 1024
     w._reused_layers_by_group[1] = {1}
     groups = [
-        KVCacheGroupSpec(
-            [f"model.layers.{i}.attn"],
-            SlidingWindowSpec(
-                block_size=128,
-                num_kv_heads=1,
-                head_size=4,
-                dtype=torch.bfloat16,
-                sliding_window=128,
-                dcp_sharded=sharded,
-            ),
+        KVCacheGroup.from_layers(
+            {
+                f"model.layers.{i}.attn": SlidingWindowManager.layer_config(
+                    AttentionSpec(
+                        block_size=128, num_kv_heads=1, head_size=4, dtype=torch.bfloat16, dcp_sharded=sharded
+                    ),
+                    sliding_window=128,
+                )
+            }
         )
         for i, sharded in enumerate((False, True))
     ]

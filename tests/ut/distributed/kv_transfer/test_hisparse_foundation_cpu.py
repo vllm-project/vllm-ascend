@@ -1578,6 +1578,10 @@ def test_c8_expanded_indexer_subpages_share_the_correct_k_and_scale(monkeypatch,
     _bind_indexer_views(caches, {"indexer": spec}, {"indexer": layer})
     key, scale = caches["indexer"]
     assert (layer.hisparse_manager_block_size, layer.hisparse_block_stride) == (256, 5)
+    (transfer,) = hisparse_indexer_transfer_views(caches["indexer"], layer)
+    assert transfer.shape == (2, 2 * page_bytes)
+    assert transfer.stride() == (stride, 1)
+    assert transfer.data_ptr() == raw.data_ptr()
     assert key.shape == (7, 128, 1, 128)
     assert scale.shape == (7, 128, 1, 1)
     metadata = NS(block_table=torch.tensor([[0, 1, 2, 3]]), slot_mapping=torch.tensor([127, 128, 383, 384, -1]))

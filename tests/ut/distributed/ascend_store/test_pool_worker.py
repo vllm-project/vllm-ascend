@@ -39,15 +39,14 @@ import torch
 from vllm.config.model import ModelConfig
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncCalculator
 from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMambaSpec,
     UniformTypeKVCacheSpecs,
-    get_group_layout,
 )
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import (
@@ -96,7 +95,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     StoreLookupResult,
     block_hash_to_str,
 )
-from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 
 
 class TestSharedPoolConnector(unittest.TestCase):
@@ -694,10 +692,13 @@ class TestPCPPoolWorker(unittest.TestCase):
     def test_glm54_dcp_shards_main_but_replicates_window(self):
         common = dict(block_size=128, num_kv_heads=1, head_size=2, dtype=torch.bfloat16)
         main = AscendMLAAttentionSpec(**common, dcp_sharded=True)
-        window = Glm54WindowCacheSpec(
-            **common, kv_lora_rank=1, qk_rope_head_dim=1, sliding_window=128, dcp_sharded=False
-        )
-        groups = [KVCacheGroupSpec(["model.layers.0.attn"], main), KVCacheGroupSpec(["model.layers.1.window"], window)]
+        window = AscendMLAAttentionSpec(**common, kv_lora_rank=1, qk_rope_head_dim=1, dcp_sharded=False)
+        groups = [
+            KVCacheGroup.from_layers({"model.layers.0.attn": FullAttentionManager.layer_config(main)}),
+            KVCacheGroup.from_layers(
+                {"model.layers.1.window": SlidingWindowManager.layer_config(window, sliding_window=128)}
+            ),
+        ]
         worker = make_worker(
             self,
             use_layerwise=True,
@@ -3193,9 +3194,10 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         if num_groups > 1:
             # The key builder derives DCP ownership from each group's spec.
             # Give every simulated attention group its own layout entry.
-            spec = get_group_layout(worker.kv_cache_config.kv_cache_groups[0])
+            spec = next(iter(worker.kv_cache_config.kv_cache_groups[0].kv_cache_specs.values()))
             worker.kv_cache_config.kv_cache_groups = [
-                KVCacheGroupSpec([f"model.layers.{index}.attn"], spec) for index in range(num_groups)
+                KVCacheGroup.from_layers({f"model.layers.{index}.attn": FullAttentionManager.layer_config(spec)})
+                for index in range(num_groups)
             ]
             worker.layerwise_keys = worker.layerwise_backend.bind_layerwise_keys(
                 vllm_config=worker.vllm_config,
