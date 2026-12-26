@@ -65,6 +65,7 @@ def _make_runner(*args, **kwargs):
         kvpp_config=SimpleNamespace(size=1),
     )
     runner.vllm_config = SimpleNamespace(
+        speculative_config=None,
         kv_transfer_config=None,
         parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1),
     )
@@ -126,7 +127,10 @@ _SKIP_SCOPES_FULL_TUPLES = [
 def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_tp, dcp_size, base_can_skip):
     runner = _make_runner(need_timing=False)
     runner.dcp_size = dcp_size
-    scheduler_output = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
+    runner.vllm_config.speculative_config = SimpleNamespace(
+        method="dspark", uses_dynamic_speculative_decoding=lambda: False
+    )
+    scheduler_output = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={}, skip_drafts=True)
     active = set()
     events: list[str | tuple[str, bool]] = []
 
@@ -140,8 +144,10 @@ def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_t
 
     module = "vllm_ascend.worker.v2.model_runner."
     monkeypatch.setattr(module + "has_kv_transfer_group", lambda: False)
+    monkeypatch.setattr(module + "requires_collective_draft_step", lambda _: True)
     monkeypatch.setattr(
-        module + "should_skip_allreduce_across_dp_group", lambda _config, *, includes_draft_vote: base_can_skip
+        module + "should_skip_allreduce_across_dp_group",
+        lambda _config, *, require_fused_mc2_for_decode, **kwargs: require_fused_mc2_for_decode and base_can_skip,
     )
     monkeypatch.setattr(module + "lmhead_tp_enable", lambda: lmhead_tp)
     monkeypatch.setattr(module + "requires_lmhead_dp_sync", lambda _config: lmhead_tp and dcp_size == 1)
@@ -158,6 +164,8 @@ def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_t
     def forward(_self, _output, **kwargs):
         expected_skip = base_can_skip and (not lmhead_tp or dcp_size > 1)
         assert active == ({"dp_skip"} if expected_skip else set())
+        assert runner.model_state.force_draft is (expected_skip and not profile)
+        assert scheduler_output.skip_drafts is (not (dummy and expected_skip and not profile))
         assert kwargs["dummy_run"] is dummy
         assert kwargs["is_profile"] is profile
         events.append("forward")
@@ -642,7 +650,7 @@ def test_execute_model_skips_dp_coordination_when_safe():
     ):
         runner.execute_model(scheduler_output)
 
-    mock_should_skip.assert_called_once_with(runner.vllm_config, includes_draft_vote=True)
+    mock_should_skip.assert_called_once_with(runner.vllm_config, require_fused_mc2_for_decode=False)
     mock_skip_context.assert_called_once_with()
     coordination_context.__enter__.assert_called_once_with()
     coordination_context.__exit__.assert_called_once()
@@ -827,7 +835,7 @@ def test_finalize_dump_data_keeps_window_open_for_graph_debugger():
 def stub_dp_skip_gate(monkeypatch):
     monkeypatch.setattr(
         "vllm_ascend.worker.v2.model_runner.should_skip_allreduce_across_dp_group",
-        lambda _config, *, includes_draft_vote: False,
+        lambda _config, *, require_fused_mc2_for_decode: False,
     )
 
 
@@ -1254,7 +1262,9 @@ def test_replicated_draft_profile_keeps_target_sampling_local(
     runner._draft_workspace_lane = int(speculator_cls is ascend_dspark.AscendDSparkSpeculator)
     speculator = object.__new__(speculator_cls)
     speculator.num_query_per_req, speculator.supports_mm_inputs = 3, False
-    speculator.pcp_manager = None  # KV cache initialization has not run.
+    speculator.pcp_manager = None
+    if not is_profile:
+        speculator.model_state = SimpleNamespace(force_draft=False)
     speculator.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=1))
     speculator.use_dcp, speculator.max_num_tokens = False, 32
     speculator.input_buffers = InputBuffers(2, 32, runner.device)
@@ -1326,7 +1336,6 @@ def test_pcp_dummy_refreshes_captured_buffers_after_real_batch(num_reqs, num_tok
     }
     for name, value in captured.items():
         value.fill_(False if name == "is_padding" else 99)
-    input_buffers.seq_lens_np.fill(99)
     with patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"):
         dummy = AscendInputBatch.make_dummy(num_reqs, num_tokens, runner.input_buffers)
 
@@ -1468,7 +1477,7 @@ def test_kvpp_history_ignores_padding_and_dummy_work(
     monkeypatch.setattr(GPUModelRunner, "execute_model", forward)
     monkeypatch.setattr(
         "vllm_ascend.worker.v2.model_runner.should_skip_allreduce_across_dp_group",
-        lambda _config, *, includes_draft_vote: False,
+        lambda _config, *, require_fused_mc2_for_decode: False,
     )
     scheduler_output = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
     assert runner.execute_model(scheduler_output, dummy_run=dummy_run, is_profile=is_profile) is metadata
@@ -2647,38 +2656,54 @@ def test_zero_block_ids_validates_ids_before_writes(block_ids, bad_id):
     assert torch.equal(raw, before)
 
 
-@pytest.mark.parametrize("with_dense", [False, True])
-def test_init_kv_zero_meta_refills_only_shared_mxfp8_pages(with_dense):
+@pytest.mark.parametrize("with_shared", [False, True])
+def test_init_kv_zero_meta_refills_only_shared_mxfp8_pages(with_shared):
+    class DedicatedMXFPVScale(MXFPVScale):
+        shared_pages = False
+
     _, views, layer, _, _ = _c8_packet(ratio=1)
     key, value, key_scale, dense = views
     dedicated = torch.zeros_like(dense)
-    owner = torch.nn.Module()
-    owner.attn = layer
-    owner._v_scale_view = lambda cache: cache[3]
-    QSAMXFPVScale.bind(owner, (key, value, key_scale, dedicated))
+    dedicated_layer = torch.nn.Module()
+    dedicated_layer.v_cache_scale = layer.v_cache_scale
+    DedicatedMXFPVScale.bind(dedicated_layer, (key, value, key_scale, dedicated))
     assert torch.equal(dedicated, dense)
     dedicated.fill_(37)
 
-    layers = {"qsa": owner}
-    if with_dense:
+    qsa_scales = torch.zeros_like(dense)
+    owner = torch.nn.Module()
+    owner.attn = layer
+    owner._v_scale_view = lambda cache: cache[3]
+    QSAMXFPVScale.bind(owner, (key, value, key_scale, qsa_scales))
+    assert owner.mxfp_v_scale.shared_pages is True
+    assert torch.equal(qsa_scales, dense)
+
+    layers = {"dedicated": dedicated_layer}
+    if with_shared:
         layers["dense"] = layer
+        layers["qsa"] = owner
     runner = _c8_mxfp_runner(layers)
     delegate = _init_c8_zeroer(runner)
-    if not with_dense:
+    if not with_shared:
         assert runner.kv_block_zeroer is delegate
 
-    expected = dense[1].clone() if with_dense else torch.zeros_like(dense[1])
+    expected = dense[1].clone() if with_shared else torch.zeros_like(dense[1])
     dense.zero_()
+    qsa_scales.zero_()
     runner.kv_block_zeroer.warmup(2)
     delegate.warmup.assert_called_once_with(2)
     runner.kv_block_zeroer.zero_block_ids([1])
     assert torch.equal(dense[1], expected)
+    assert torch.equal(qsa_scales[1], expected)
     assert not dense[0].any()
+    assert not qsa_scales[0].any()
     assert torch.all(dedicated == 37)
     runner._zero_null_block()
     delegate.zero_block_ids.assert_called_with([0])
     assert torch.equal(dense[0], expected)
     assert torch.equal(dense[1], expected)
+    assert torch.equal(qsa_scales[0], expected)
+    assert torch.equal(qsa_scales[1], expected)
     assert torch.all(dedicated == 37)
 
 

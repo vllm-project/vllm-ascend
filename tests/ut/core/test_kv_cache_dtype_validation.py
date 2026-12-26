@@ -121,7 +121,7 @@ def _get_backend_cls(kv_cache_dtype=None, *, backend_cls=AscendDSABackend, selec
     config = selector if selector is not None else _selector_config(kv_cache_dtype)
     with (
         _selected_backend(backend_cls),
-        patch.object(NPUPlatform, "_select_attn_backend_cls", return_value=_BACKEND_PATH),
+        patch("vllm_ascend.platform._select_attn_backend_cls", return_value=_BACKEND_PATH),
     ):
         return NPUPlatform.get_attn_backend_cls(None, config)
 
@@ -181,7 +181,7 @@ class TestRejectedKvCacheDtype:
         with (
             _hardware_profile(compressed_cache=True),
             patch("vllm.utils.import_utils.resolve_obj_by_qualname", side_effect=ImportError("flash_attn_npu_v3")),
-            patch.object(NPUPlatform, "_select_attn_backend_cls", return_value=_BACKEND_PATH),
+            patch("vllm_ascend.platform._select_attn_backend_cls", return_value=_BACKEND_PATH),
         ):
             assert NPUPlatform.get_attn_backend_cls(None, _selector_config("auto")) == _BACKEND_PATH
 

@@ -42,6 +42,7 @@ from vllm_ascend.attention.mla_v1 import (
     MLAQuantization,
     resolve_mla_quantization,
 )
+from vllm_ascend.attention.projection_binding import MLA_PROJECTION_NAMES
 from vllm_ascend.attention.utils import mark_fused_preprocess_weights
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
@@ -260,6 +261,18 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
             ascend_indexer = None
         q_projection = mla_modules.q_b_proj if q_lora_rank is not None else mla_modules.q_proj
         self.dcp_q_replicate_enabled = getattr(q_projection, "qrep_active", False) is True
+        if getattr(vllm_config, "lora_config", None) is not None:
+            # MLA and SFA decode use cached W_UK_T/W_UV instead of KV-B forward.
+            # The adapter loader rejects only checkpoints containing this layer.
+            mla_modules.kv_b_proj._ascend_mla_absorbed_kv_b = True
+            # Keep projections visible to the LoRA manager even when the model
+            # passes them only through MLAModules.
+            self.projections = nn.ModuleDict()
+            for name in MLA_PROJECTION_NAMES:
+                module = getattr(mla_modules, name)
+                if isinstance(module, nn.Module):
+                    self.projections[name] = module
+
         layer_name = f"{prefix}.attn"
         attn_backend, mla_quantization = self._select_mla_backend(
             vllm_config,

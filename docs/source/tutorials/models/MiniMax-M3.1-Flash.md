@@ -28,8 +28,8 @@ The official release of MiniMax-M3.1-Flash is available on [Hugging Face](https:
 
 | Weight Version | Deployment | Model Path |
 | --- | --- | --- |
-| MiniMax-M3.1-Flash-W4A8 | Atlas 800I A2, two-node PD colocation or six-host PD disaggregation (1P1D, Prefill spans two hosts, Decode spans four hosts) <br> Atlas 800I A3, single-node deployment or three-host PD disaggregation (1P1D, Decode spans two hosts) | [ModelScope](https://www.modelscope.cn/models/vllm-ascend/MiniMax-M3.1-Flash-W4A8) |
-| MiniMax-M3.1-Flash-W4A4 | 950DT products, single-node deployment or three-host PD disaggregation (1P1D, Decode spans two hosts) | [ModelScope](https://www.modelscope.cn/models/vllm-ascend/MiniMax-M3.1-Flash-W4A4) |
+| MiniMax-M3.1-Flash-W4A8 | Atlas 800I A2, two-node PD colocation or six-host PD disaggregation (1P1D, Prefill spans two hosts, Decode spans four hosts) <br> Atlas 800I A3, single-node deployment or three-host PD disaggregation (1P1D, Decode spans two hosts) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/MiniMax-M3.1-Flash-w4a8c8) |
+| MiniMax-M3.1-Flash-W4A4 | 950DT products, single-node deployment or three-host PD disaggregation (1P1D, Decode spans two hosts) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/MiniMax-M3.1-Flash-w4a4-mxfp4) |
 
 Download the weight variant used by the serving commands to the same model directory on all participating nodes. It is recommended to place the model weight in a shared cache directory.
 
@@ -81,10 +81,10 @@ Use the same image digest on all hosts of a distributed deployment. If your vLLM
 
 === "A3 series (W4A8)"
 
-    Set the model path to the W4A8 checkpoint on each A3 host. The nightly tag tracks the 0.35 release candidate branch.
+    Set the model path to the W4A8 checkpoint on each A3 host.
 
     ```bash
-    export IMAGE="quay.io/ascend/vllm-ascend:nightly-releases-v0.35.0rc-a3-openeuler"
+    export IMAGE="quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a3-openeuler"
     export CONTAINER_NAME=minimax_m31_flash
     export MODEL_DIR="<MINIMAX_M31_FLASH_W4A8_PATH>"
     export WORK_DIR="<DEPLOYMENT_DIRECTORY>"
@@ -2509,6 +2509,8 @@ For a replay test on A3, prepare 32 distinct prefixes of 117,760 tokens each. Fo
 On A3, compare counters before and after replay. A rise in `vllm:external_prefix_cache_hits_total` on **P** shows that the store supplied tokens. A rise on **D** measures the P→D handoff. For SSD reuse, also verify that `memcache_get_hits_ssd_total` increases and `memcache_rewarm_failed_total` stays unchanged. A prefix served entirely from P's HBM does not exercise the store read path.
 
 ### 5.5 1M-Token Context Deployment {: #55-1m-token-context-deployment }
+
+For this 1M deployment, add `--ulimit memlock=-1` to the `docker run` commands in section 4.1 when creating the Prefill and Decode containers. CPU weight offloading on Decode requires pinned host memory and can fail with `aclrtMallocHostWithCfg 207001` if the memlock limit is too low.
 
 On both A3 and 950DT, set `--max-model-len 1048576` on Prefill and Decode. This 1M-token context includes **1,047,552 input tokens** (including the chat template) and **1,024 tokens reserved for output**. Both deployments use text-only 1P1D with one Prefill host and two hosts for a single distributed Decode service. Disable local prefix caching on all three hosts.
 

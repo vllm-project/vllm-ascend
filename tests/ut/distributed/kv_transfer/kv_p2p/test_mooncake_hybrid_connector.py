@@ -21,10 +21,9 @@ from vllm.v1.core.single_type_kv_cache_manager import (  # noqa: E402
     MambaManager,
     SlidingWindowManager,
 )
-from vllm.v1.kv_cache_interface import MambaSpec  # noqa: E402
+from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec  # noqa: E402
 from vllm.v1.request import RequestStatus  # noqa: E402
 
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec  # noqa: E402
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector import (  # noqa: E402
     MAX_REQUESTS_PER_PEER_HANDLER,
     KVCacheRecvingThread,
@@ -383,12 +382,12 @@ class TestMooncakeHybridConnectorWorker(unittest.TestCase):
         state_dtypes = (torch.float32, torch.float32)
         from vllm.v1.kv_cache_interface import KVCacheGroup
 
-        attention = FullAttentionSpec(block_size=512, num_kv_heads=1, head_size=8, dtype=torch.float32)
+        attention = AttentionSpec(block_size=512, num_kv_heads=1, head_size=8, dtype=torch.float32)
         if use_mamba:
             state = MambaSpec(block_size=128, shapes=state_shapes, dtypes=state_dtypes)
             state_layer = MambaManager.layer_config(state)
         else:
-            state = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=8, dtype=torch.float32)
+            state = AttentionSpec(block_size=128, num_kv_heads=1, head_size=8, dtype=torch.float32)
             state_layer = SlidingWindowManager.layer_config(state, sliding_window=512)
         groups = [
             KVCacheGroup.from_layers({"layer.0": FullAttentionManager.layer_config(attention)}),
@@ -1163,6 +1162,7 @@ class TestMooncakeHybridConnectorScheduler(unittest.TestCase):
         scheduler.num_swa_blocks = [0, 2]
         # C4 exposes a 512-token logical block backed by one 128-token page.
         scheduler.group_block_size = [512, 128]
+        scheduler.is_circular_group = [False, False]
         scheduler._reqs_need_send = {}
         scheduler.block_size = 128
         scheduler.engine_id = "engine"
@@ -1183,10 +1183,7 @@ class TestMooncakeHybridConnectorScheduler(unittest.TestCase):
 
     def test_compute_transfer_block_ids_preserves_circular_groups(self):
         scheduler = self._make_scheduler()
-        scheduler.kv_cache_specs = [
-            [types.SimpleNamespace(is_circular=True)],
-            [types.SimpleNamespace(is_circular=False)],
-        ]
+        scheduler.is_circular_group = [True, False]
         block_ids = (list(range(10)), [100, 101, 102, 103])
 
         transfer_block_ids = scheduler._compute_transfer_block_ids(block_ids, prompt_len=129)
@@ -1196,6 +1193,7 @@ class TestMooncakeHybridConnectorScheduler(unittest.TestCase):
     def test_request_finished_preserves_group_layout_with_pcp(self):
         scheduler = self._make_scheduler()
         scheduler.group_block_size = [512, 16384, 128]
+        scheduler.is_circular_group = [False, False, False]
         scheduler.num_swa_blocks = [0, 0, 2]
         request = MockRequest(
             "req-compressed",

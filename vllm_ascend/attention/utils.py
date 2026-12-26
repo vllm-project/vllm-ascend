@@ -128,11 +128,14 @@ def supports_strided_mla_cache(
     vllm_config: VllmConfig,
     attn_module: AttentionLayerBase | None,
     kv_cache_spec: KVCacheSpec,
+    *,
+    require_workspace: bool = True,
 ) -> bool:
     """Share the writer contract between post-load weights and cache allocation.
 
     Attention post-load hooks see upstream MLA specs before the runners add
     Ascend layout metadata, so inspect the geometry and layer markers directly.
+    LoRA admission checks omit DCP workspaces allocated after model loading.
     """
     if not isinstance(attn_module, MLAAttention) or not isinstance(
         kv_cache_spec, (MLAAttentionSpec, SlidingWindowMLASpec)
@@ -152,7 +155,7 @@ def supports_strided_mla_cache(
         return False
     if getattr(impl, "use_pcp", False) or getattr(impl, "is_pcp_decode_sharded", False):
         return False
-    if getattr(impl, "use_dcp", False):
+    if require_workspace and getattr(impl, "use_dcp", False):
         buffers_are_sufficient = getattr(impl, "_dcp_current_kv_buffers_are_sufficient", None)
         if buffers_are_sufficient is None or getattr(impl, "_dcp_current_kv_buffers", None) is None:
             return False
@@ -246,6 +249,18 @@ def get_quant_flashmla_ops() -> tuple[Callable, Callable] | None:
 class PreprocessType(enum.Enum):
     NATIVE = "native"
     PROLOG_V3 = "prolog_v3"
+
+
+def mark_fused_preprocess_lora_unsupported(
+    impl: MLAAttentionImpl, path: str | None, *, indexer_wq_b: torch.nn.Module | None = None
+) -> None:
+    """Let LoRA dispatch reject selected projections whose base weights are read directly."""
+    for layer in (getattr(impl, "fused_qkv_a_proj", None), getattr(impl, "q_proj", None), indexer_wq_b):
+        if layer is not None:
+            if path is None:
+                layer.__dict__.pop("_fused_preprocess_lora_unsupported", None)
+            else:
+                layer._fused_preprocess_lora_unsupported = path
 
 
 def mark_fused_preprocess_weights(impl: MLAAttentionImpl) -> None:

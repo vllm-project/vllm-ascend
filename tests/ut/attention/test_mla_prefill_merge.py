@@ -55,13 +55,25 @@ def _prepare_update(lses, previous_anchor):
 
 
 class TestMLAPrefillMerge(unittest.TestCase):
-    def _run(self, outputs, lses, heads, *, layout="HT", skip_empty=False, no_context=False):
+    def _run(
+        self,
+        outputs,
+        lses,
+        heads,
+        *,
+        layout="HT",
+        skip_empty=False,
+        no_context=False,
+        query_ends=None,
+        kv_ends=None,
+        rope_dim=2,
+    ):
         tokens, _, width = outputs[0].shape
         impl = AscendMLAImpl.__new__(AscendMLAImpl)
         impl.num_heads = heads
         impl.v_head_dim = width
         impl.qk_nope_head_dim = 4
-        impl.qk_rope_head_dim = 2
+        impl.qk_rope_head_dim = rope_dim
         impl.head_padding = int(heads == 3)
         impl.scale = 1.0
         impl.fa_quant_layer = False
@@ -79,17 +91,19 @@ class TestMLAPrefillMerge(unittest.TestCase):
         chunked = SimpleNamespace(
             seq_tot=sizes,
             starts=[torch.zeros(1, dtype=torch.int32)] * len(sizes),
-            chunk_actual_seq_lengths_kv_list=[[2]] * len(sizes),
+            chunk_actual_seq_lengths_kv_list=kv_ends if kv_ends is not None else [[2]] * len(sizes),
         )
         metadata = SimpleNamespace(
             prefill=SimpleNamespace(
-                chunked_context=None if no_context else chunked, actual_seq_lengths_q=[tokens], flash_attn_plans=None
+                chunked_context=None if no_context else chunked,
+                actual_seq_lengths_q=query_ends if query_ends is not None else [tokens],
+                flash_attn_plans=None,
             )
         )
-        cache = (torch.zeros(2, 2, 1, 8), torch.zeros(2, 2, 1, 2))
+        cache = (torch.zeros(2, 2, 1, 8), torch.zeros(2, 2, 1, rope_dim))
 
         def lse_layout(lse):
-            return lse.T if layout == "HT" else lse[..., None]
+            return lse.T.contiguous() if layout == "HT" else lse[..., None]
 
         pairs = iter(zip(outputs[1:], lses[1:]))
 
@@ -114,7 +128,13 @@ class TestMLAPrefillMerge(unittest.TestCase):
             patch.object(mla_v1.DeviceOperator, "kv_cache_load"),
         ):
             result, result_lse = impl._compute_prefill_context(
-                torch.zeros(tokens, heads, 4), torch.zeros(tokens, heads, 2), cache, 2, metadata, outputs[0], prefix_lse
+                torch.zeros(tokens, heads, 4),
+                torch.zeros(tokens, heads, rope_dim),
+                cache,
+                rope_dim,
+                metadata,
+                outputs[0],
+                prefix_lse,
             )
         if len(outputs) == 1 or no_context:
             self.assertIs(result, outputs[0])
@@ -129,6 +149,47 @@ class TestMLAPrefillMerge(unittest.TestCase):
             remaining = (len(outputs) - 1) % 15 + 1
             self.assertEqual(calls[-1], (16, 1) if remaining == 1 else (remaining, 0))
         return result
+
+    def test_empty_history_in_mixed_prefill(self):
+        # Each context chunk covers a different subset of requests. FIA may
+        # leave a stale finite value or NaN in the LSE for an empty KV range.
+        query_ends = [2, 3, 5, 6, 8]
+        kv_ends = [[0, 1, 1, 1, 2], [1, 1, 2, 2, 2]]
+        for layout in ("HT", "TH1"):
+            with self.subTest(layout=layout):
+                prefix = torch.ones(8, 3, 8)
+                outputs = [prefix, torch.zeros_like(prefix), torch.zeros_like(prefix)]
+                lses = [torch.zeros(8, 3), torch.full((8, 3), torch.nan), torch.full((8, 3), 1000.0)]
+                for index, rows in enumerate(([2, 6, 7], [0, 1, 3, 4]), start=1):
+                    outputs[index][rows] = 3.0
+                    lses[index][rows] = 0.0
+                result = self._run(outputs, lses, 3, layout=layout, query_ends=query_ends, kv_ends=kv_ends)
+                expected = torch.full_like(prefix, 2.0)
+                expected[5] = prefix[5]  # No history in either chunk.
+                torch.testing.assert_close(result, expected)
+
+    def test_empty_history_without_rope_across_merge_boundary(self):
+        # The second request only has history in the first chunk. Stale LSEs
+        # must be ignored both before and after the first intermediate merge.
+        chunks = mla_v1.ATTENTION_UPDATE_MAX_INPUTS
+        heads = 2
+        prefix = torch.ones(3, heads, 8)
+        outputs = [prefix] + [torch.full_like(prefix, 3.0) for _ in range(chunks)]
+        lses = [torch.zeros(3, heads) for _ in outputs]
+        for output, lse in zip(outputs[2:], lses[2:]):
+            output[1:] = 0
+            lse[1:] = torch.nan
+        result = self._run(
+            outputs,
+            lses,
+            heads,
+            rope_dim=0,
+            query_ends=[1, 3],
+            kv_ends=[[1, 2]] + [[2, 2]] * (chunks - 1),
+        )
+        expected = torch.full_like(prefix, 2.0)
+        expected[0] = (1.0 + 3.0 * chunks) / (1 + chunks)
+        torch.testing.assert_close(result, expected)
 
     @staticmethod
     def _ragged_prefill_inputs():

@@ -87,7 +87,11 @@ defaults:
 # and ignore the lint / 1 card / 2 cards / 4 cards test type
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.image }}-${{ inputs.runner }}-${{inputs.model_list}}
-  cancel-in-progress: true
+  # Only cancel in-progress runs for PR-triggered / manual rerun requests (which
+  # carry a request_id). Scheduled nightly runs must not be preempted by a newer
+  # scheduled run of the same case: the older queued request wins the runner and
+  # would otherwise cancel a run that already started.
+  cancel-in-progress: ${{ inputs.request_id != '' }}
 
 permissions:
   contents: read
@@ -157,6 +161,7 @@ jobs:
         if: ${{ inputs.request_id != '' }}
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ inputs.vllm_ascend_ref }}
           path: ./temp-vllm-ascend
           fetch-depth: 1
@@ -310,15 +315,22 @@ jobs:
           for model in $models; do
             echo "Running test for model: $model"
             config_path="./tests/e2e/models/configs/${model}.yaml"
-            model_type=$(python3 -c "import yaml,sys; c=yaml.safe_load(open('${config_path}')); print(c.get('model_type','vllm'))" 2>/dev/null || echo "vllm")
-            if [[ "$model_type" == "vllm-asr" ]]; then
-              test_script="./tests/e2e/models/test_asr_eval_correctness.py"
-            elif [[ "$model_type" == "vllm-rm" ]]; then
-              test_script="./tests/e2e/models/test_rm_eval_correctness.py"
-            else
-              test_script="./tests/e2e/models/test_lm_eval_correctness.py"
+            if ! model_type=$(python3 -c 'import sys, yaml; print(yaml.safe_load(open(sys.argv[1])).get("model_type", "vllm"))' "$config_path"); then
+              echo "Failed to read model config: $config_path"
+              any_failure=1
+              continue
             fi
-            echo "  model_type=${model_type} → ${test_script}"
+            case "$model_type" in
+              vllm-asr) evaluator="asr" ;;
+              vllm-rm)  evaluator="rm" ;;
+              *)        evaluator="lm" ;;
+            esac
+            test_script="./tests/e2e/models/${evaluator}_evaluator.py"
+            # Older release branches and prebuilt images use the original filenames.
+            if [[ ! -f "$test_script" ]]; then
+              test_script="./tests/e2e/models/test_${evaluator}_eval_correctness.py"
+            fi
+            echo "  Running ${test_script} with ${config_path}"
             pytest -sv "${test_script}" \
               --config "${config_path}" || {
               echo "Test failed for model: $model"
