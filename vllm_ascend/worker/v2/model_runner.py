@@ -158,6 +158,7 @@ from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 from vllm_ascend.worker.v2.spec_decode import can_reuse_speculator, init_speculator
 from vllm_ascend.worker.v2.spec_decode.tree.commit import TreeCommitCoordinator
+from vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler import TreeRejectionSampler
 from vllm_ascend.worker.v2.spec_decode.tree.speculator import AscendDFlash2TreeSpeculator, TreeDraftTokensHandler
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
@@ -395,6 +396,8 @@ class NPUModelRunner(GPUModelRunner):
             # memory profiling.
             join_nz_warm_thread()
 
+        self._init_tree_sampling()
+
         if self.is_pooling_model:
             from vllm.model_executor.models.transformers.pooling import (
                 ClassifierWithReshape,
@@ -430,15 +433,41 @@ class NPUModelRunner(GPUModelRunner):
                 before_verify = torch.npu.memory_allocated(self.device)
                 prepare_kda_verify(layers)
                 self.model_memory_usage += torch.npu.memory_allocated(self.device) - before_verify
-        if isinstance(self.speculator, AscendDFlash2TreeSpeculator):
-            # The base loader sizes verification and grammar masks from draft depth.
-            self.decode_query_len = self.speculator.tree_shape.target_verification_width
-            if self.structured_outputs_worker is not None:
-                self.structured_outputs_worker.mask_stride = self.decode_query_len
-            self.spec_tree = SpecTreeInputs(self.speculator.request_tree, self.input_buffers)
-            self.tree_commit = TreeCommitCoordinator(self, self.model_state)
-            with self.jit_warmup_registry.activate():
-                self.spec_tree.register_warmup(self.model_state.num_new_sampled_tokens_per_step)
+
+    def _init_tree_sampling(self) -> None:
+        """Bind the loaded proposal table and select its verifier before graph capture."""
+        # vLLM 0.35 initializes samplers in load_model, newer versions in
+        # _init_runtime_state. Both have selected the target sampler at this point.
+        self.spec_tree = (
+            SpecTreeInputs(self.speculator.request_tree, self.input_buffers)
+            if isinstance(self.speculator, AscendDFlash2TreeSpeculator)
+            else None
+        )
+        if self.spec_tree is None:
+            self.tree_commit = None
+            return
+
+        assert self.sampler is not None and self.speculative_config is not None
+        # Preserve the checks vLLM applies to model-provided rejection samplers.
+        draft_logits = self.speculator.draft_logits
+        assert draft_logits is None or draft_logits.row_mapping is None, (
+            "MegaTree verification cannot read batch-sharded draft logits"
+        )
+        self.vllm_config._check_supports_watermarking(custom_sampler=True)
+        self.rejection_sampler = TreeRejectionSampler(
+            self.sampler,
+            self.speculative_config,
+            self.device,
+            async_scheduling=self.vllm_config.scheduler_config.async_scheduling,
+        )
+
+        # The base loader sizes verification and grammar masks from draft depth.
+        self.decode_query_len = self.speculator.tree_shape.target_verification_width
+        if self.structured_outputs_worker is not None:
+            self.structured_outputs_worker.mask_stride = self.decode_query_len
+        self.tree_commit = TreeCommitCoordinator(self, self.model_state)
+        with self.jit_warmup_registry.activate():
+            self.spec_tree.register_warmup(self.model_state.num_new_sampled_tokens_per_step)
 
     @runtime_guard_sample_tokens
     def sample_tokens(self, grammar_output):

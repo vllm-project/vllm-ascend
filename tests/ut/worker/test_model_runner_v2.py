@@ -53,6 +53,8 @@ from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.spec_decode import pcp_utils as draft_pcp_utils
 from vllm_ascend.worker.v2.spec_decode.dflash import speculator as ascend_dflash
 from vllm_ascend.worker.v2.spec_decode.dspark import speculator as ascend_dspark
+from vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler import TreeRejectionSampler
+from vllm_ascend.worker.v2.spec_decode.tree.speculator import AscendDFlash2TreeSpeculator
 
 
 def _make_runner(*args, **kwargs):
@@ -949,6 +951,68 @@ def test_sample_tokens_closes_dump_cycle_on_last_rank():
 
     assert result == "out"
     debugger.step.assert_called_once_with()
+
+
+def _make_tree_sampling_runner(async_scheduling=False):
+    runner = _make_runner()
+    runner.device = torch.device("cpu")
+    runner.sampler = Mock()
+    runner.speculative_config = Mock(num_speculative_tokens=15, rejection_sample_method="standard")
+    runner.vllm_config.scheduler_config = SimpleNamespace(async_scheduling=async_scheduling)
+    runner.vllm_config._check_supports_watermarking = Mock()
+    runner.input_buffers = Mock()
+    runner.structured_outputs_worker = SimpleNamespace(mask_stride=16)
+    runner.jit_warmup_registry = MagicMock()
+    runner.model_state.num_new_sampled_tokens_per_step = 1
+    runner.speculator = Mock(spec=AscendDFlash2TreeSpeculator, draft_logits=None)
+    runner.speculator.tree_shape = SimpleNamespace(target_verification_width=33)
+    runner.speculator.request_tree = Mock()
+    return runner
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_tree_verifier_uses_loaded_proposals_and_target_sampler(async_scheduling):
+    runner = _make_tree_sampling_runner(async_scheduling)
+    target_sampler = runner.sampler
+    with patch("vllm_ascend.worker.v2.input_batch.SpecTreeInputs.register_warmup"):
+        runner._init_tree_sampling()
+
+    assert runner.spec_tree.tree_layout is runner.speculator.request_tree
+    assert runner.spec_tree.buffers is runner.input_buffers
+    assert isinstance(runner.rejection_sampler, TreeRejectionSampler)
+    assert runner.rejection_sampler.sampler is runner.sampler is target_sampler
+    assert runner.rejection_sampler.async_scheduling is async_scheduling
+    assert runner.rejection_sampler.num_speculative_steps == 15
+    assert runner.decode_query_len == runner.structured_outputs_worker.mask_stride == 33
+
+
+def test_tree_verifier_preserves_custom_sampler_restrictions():
+    runner = _make_tree_sampling_runner()
+    runner.speculator.draft_logits = SimpleNamespace(row_mapping=torch.tensor([0]))
+    with pytest.raises(AssertionError, match="batch-sharded draft logits"):
+        runner._init_tree_sampling()
+
+    runner.speculator.draft_logits.row_mapping = None
+    runner.vllm_config._check_supports_watermarking.side_effect = ValueError("watermarking")
+    with pytest.raises(ValueError, match="watermarking"):
+        runner._init_tree_sampling()
+    runner.vllm_config._check_supports_watermarking.assert_called_once_with(custom_sampler=True)
+
+
+@pytest.mark.parametrize("with_draft", [False, True])
+def test_non_tree_keeps_parent_sampler_selection(with_draft):
+    runner = _make_runner()
+    runner.speculator = Mock(spec=DFlashSpeculator) if with_draft else None
+    runner.sampler = target_sampler = Mock()
+    runner.rejection_sampler = verifier = Mock() if with_draft else None
+    runner.decode_query_len = 16 if with_draft else 1
+
+    runner._init_tree_sampling()
+
+    assert runner.spec_tree is None
+    assert runner.sampler is target_sampler
+    assert runner.rejection_sampler is verifier
+    assert runner.decode_query_len == (16 if with_draft else 1)
 
 
 @pytest.mark.parametrize("load_dummy_weights,with_kda", [(False, True), (True, False)])
