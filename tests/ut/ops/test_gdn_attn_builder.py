@@ -122,7 +122,13 @@ def _assert_reused_gdn_metadata_matches(actual, expected):
 
 
 @pytest.mark.parametrize(
-    "builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder, KimiKDAHostMetadataBuilder]
+    "builder_cls",
+    [
+        AscendGDNAttentionMetadataBuilder,
+        AscendGDNHostMetadataBuilder,
+        KimiKDAHostMetadataBuilder,
+        Glm5NextGDNHostMetadataBuilder,
+    ],
 )
 @pytest.mark.parametrize("mamba_cache_mode", ["none", "align"])
 @pytest.mark.parametrize(
@@ -178,9 +184,19 @@ def test_rebind_gdn_group_matches_full_build(
             ascend_gdn_attn_builder, "_build_actual_seq_lengths", side_effect=AssertionError("Must reuse lengths")
         ),
     ):
-        updates: list | None = [] if builder_cls is KimiKDAHostMetadataBuilder else None
-        actual = builders[1].update_block_table(source, other_table, common.slot_mapping, graph_state_updates=updates)
+        glm = builder_cls is Glm5NextGDNHostMetadataBuilder
+        updates: list | None = [] if glm or builder_cls is KimiKDAHostMetadataBuilder else None
+        actual = builders[1].update_block_table(
+            source,
+            other_table,
+            common.slot_mapping,
+            graph_state_updates=updates,
+            conv_index_updates=[] if glm else None,
+            defer_finalize=glm,
+        )
         if updates is not None:
+            if glm:
+                updates.append(lambda: builders[1].finalize_followers([(builders[1], actual)]))
             builders[0].graph_state_updater.apply(updates)
     _assert_reused_gdn_metadata_matches(actual, expected)
     assert actual is not source
@@ -628,6 +644,7 @@ def test_glm5next_gdn_block_table_reuse_requires_hisparse_and_non_pcp(hisparse_e
     spec = LegacyMambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,), num_speculative_blocks=3)
     builder = Glm5NextGDNHostMetadataBuilder(spec, ["layer0"], config, torch.device("cpu"))
     assert builder.supports_update_block_table is (hisparse_enabled and pcp_size == 1)
+    assert builder.batch_follower_finalize is (hisparse_enabled and pcp_size == 1)
 
 
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
@@ -933,9 +950,15 @@ def _make_builder(
         mamba_cache_mode=mamba_cache_mode,
         num_speculative_blocks=num_speculative_blocks,
     )
+    if builder_cls is Glm5NextGDNHostMetadataBuilder:
+        vllm_config.attention_config = SimpleNamespace(hisparse_config=SimpleNamespace())
+        vllm_config.compilation_config.static_forward_context["layer0"] = SimpleNamespace(
+            use_contiguous_conv_indices=True, use_shared_conv_output=True, local_projection_size=8
+        )
     builder = builder_cls(spec, ["layer0"], vllm_config, device)
     if builder_cls is KimiKDAHostMetadataBuilder:
         builder.compilation_config.static_forward_context["layer0"] = SimpleNamespace(use_contiguous_conv_indices=True)
+    if builder_cls in (KimiKDAHostMetadataBuilder, Glm5NextGDNHostMetadataBuilder):
         if device.type == "cpu" and mamba_cache_mode == "align":
             # Use the portable APC path for the leader. Follower writes still run on CPU.
             builder._build_fused_metadata = Mock(return_value=None)
@@ -3121,17 +3144,21 @@ def test_spec_padding_keeps_existing_token_limit() -> None:
     assert not builder._can_pad_spec_decode(4, 16)
 
 
-def test_host_update_block_table_batches_conv_finalizers_across_followers():
+@pytest.mark.parametrize("queue_indices", [True, False])
+@pytest.mark.parametrize("batched", [True, False])
+def test_glm_hisparse_finalizes_follower_conv_after_state_writes(queue_indices, batched):
     config = _make_vllm_config(max_num_seqs=8, num_speculative_tokens=3, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
+    config.attention_config = SimpleNamespace(hisparse_config=SimpleNamespace())
     config.cache_config.mamba_cache_mode = "none"
     config.model_config.dtype = torch.bfloat16
+    names = [f"layer{i}" for i in range(9)]
     config.compilation_config.static_forward_context = {
         n: SimpleNamespace(use_contiguous_conv_indices=True, use_shared_conv_output=True, local_projection_size=8)
-        for n in ("layer0", "layer2", "layer4")
+        for n in names
     }
     spec = MambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,))
-    leader = AscendGDNHostMetadataBuilder(spec, ["layer0"], config, torch.device("cpu"))
-    followers = [AscendGDNHostMetadataBuilder(spec, [n], config, torch.device("cpu")) for n in ("layer2", "layer4")]
+    leader = Glm5NextGDNHostMetadataBuilder(spec, ["layer0"], config, torch.device("cpu"))
+    followers = [Glm5NextGDNHostMetadataBuilder(spec, [n], config, torch.device("cpu")) for n in names[1:]]
     common = create_common_attn_metadata(BatchSpec([24, 48, 0, 0], [4, 4, 4, 4]), 16, torch.device("cpu"))
     common.block_table_tensor = torch.arange(64, dtype=torch.int32).view(4, 16) + 1
     source = leader.build(
@@ -3139,13 +3166,38 @@ def test_host_update_block_table_batches_conv_finalizers_across_followers():
     )
 
     updates: list = []
-    tables = [common.block_table_tensor + 1000, common.block_table_tensor + 2000]
-    results = [f.update_block_table(source, tbl, graph_state_updates=updates) for f, tbl in zip(followers, tables)]
+    tables = [common.block_table_tensor + 1000 * i for i in range(1, len(names))]
+    conv_indices = [] if queue_indices else None
+    results = [
+        f.update_block_table(
+            source, tbl, graph_state_updates=updates, conv_index_updates=conv_indices, defer_finalize=batched
+        )
+        for f, tbl in zip(followers, tables)
+    ]
+    if batched:
+
+        def finalize():
+            # Check the ordering at callback entry, before the batch binds outputs.
+            for f, tbl in zip(followers, tables):
+                torch.testing.assert_close(f.spec_state_indices_tensor[:2, 0], tbl[:2, 0])
+                if queue_indices:
+                    torch.testing.assert_close(f._spec_conv_indices[:2], tbl[:2, 0])
+            leader.finalize_followers(list(zip(followers, results)))
+
+        updates.append(finalize)
+    assert sum(callable(item) for item in updates) == int(queue_indices) + (1 if batched else len(followers))
+    # Stale captured buffers must be refreshed by the post-write callbacks.
     for f in followers:
+        f.spec_state_indices_tensor.fill_(-99)
         f._conv_output_buffer.fill_(7)
         f._spec_conv_indices.fill_(-1)
-    leader.graph_state_updater.apply(updates)
+    with patch.object(torch, "_foreach_zero_", wraps=torch._foreach_zero_) as batch_zero:
+        leader.graph_state_updater.apply(updates)
+    assert batch_zero.call_count == int(batched)
+    if queue_indices:
+        assert len(conv_indices) == len(followers)
     for f, res, tbl in zip(followers, results, tables):
         conv = res.spec_decode_metadata.spec_causal_conv1d
         assert conv.output_buffer is f._conv_output_buffer and torch.count_nonzero(f._conv_output_buffer) == 0
+        assert conv.cache_indices.data_ptr() == f._spec_conv_indices.data_ptr()
         assert conv.cache_indices.tolist() == [tbl[0, 0].item(), tbl[1, 0].item(), NULL_BLOCK_ID, NULL_BLOCK_ID]

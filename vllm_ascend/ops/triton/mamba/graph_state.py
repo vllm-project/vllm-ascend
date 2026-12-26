@@ -3,8 +3,6 @@
 
 """Batch group-local GDN graph input writes without changing captured storage."""
 
-from itertools import groupby
-
 import torch
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
@@ -62,16 +60,6 @@ class GDNGraphStateUpdater:
         self._pointers = None
         self._buffers = None
 
-    @staticmethod
-    def _run_finalizers(finalizers) -> None:
-        for cls, run in groupby(finalizers, type):
-            batch = getattr(cls, "finalize_batch", None)
-            if batch is None:
-                for finalize in run:
-                    finalize()
-            else:
-                batch(list(run))
-
     def apply(self, updates):
         if not updates:
             return
@@ -80,7 +68,8 @@ class GDNGraphStateUpdater:
         finalizers = [item for item in updates if callable(item)]
         writes = [item for item in updates if not callable(item)]
         if not writes:
-            self._run_finalizers(finalizers)
+            for finalize in finalizers:
+                finalize()
             return
         source, destination, actual_rows, graph_rows, padding, clear = writes[0]
         width = destination.size(1) if destination.ndim == 2 else 1
@@ -111,7 +100,8 @@ class GDNGraphStateUpdater:
                 dst[actual:graph].fill_(pad)
                 if reset is not None:
                     reset[:graph].fill_(PAD_SLOT_ID)
-            self._run_finalizers(finalizers)
+            for finalize in finalizers:
+                finalize()
             return
         signature = tuple(
             (src.data_ptr(), dst.data_ptr(), 0 if reset is None else reset.data_ptr())
@@ -139,4 +129,5 @@ class GDNGraphStateUpdater:
                 multibuffer=False,
                 unit_flag=False,
             )
-        self._run_finalizers(finalizers)
+        for finalize in finalizers:
+            finalize()

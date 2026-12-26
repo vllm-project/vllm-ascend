@@ -19,6 +19,7 @@
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -628,6 +629,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                 # Complete the layer map and graph state writes before step hooks run.
                 graph_updates: dict[GDNGraphStateUpdater, list] = defaultdict(list)
                 conv_updates: dict[GDNGraphStateUpdater, list] = defaultdict(list)
+                pending: dict[GDNGraphStateUpdater, list] = defaultdict(list)
                 for group_id, group, builder, (first_layer, updater) in followers:
                     updated = builder.update_block_table(
                         metadata[first_layer],
@@ -635,10 +637,17 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                         slot_mappings[group_id],
                         graph_state_updates=graph_updates[updater],
                         conv_index_updates=conv_updates[updater],
+                        defer_finalize=builder.batch_follower_finalize,
                     )
+                    if builder.batch_follower_finalize:
+                        pending[updater].append((builder, updated))
                     for layer_name in group.layer_names:
                         metadata[layer_name] = updated
                 for updater, updates in graph_updates.items():
+                    # Append last so the shared MTP column refresh runs first.
+                    if batch := pending.get(updater):
+                        first_builder, _ = batch[0]
+                        updates.append(partial(first_builder.finalize_followers, batch))
                     if updates:
                         updater.apply(updates)
 

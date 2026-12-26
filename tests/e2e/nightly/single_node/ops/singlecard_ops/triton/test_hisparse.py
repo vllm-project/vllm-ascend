@@ -172,15 +172,21 @@ def _invalidation_graph(forward):
         graph.reset()
 
 
-@pytest.mark.parametrize("hot_capacity", [4, 10240])
+@pytest.mark.parametrize(
+    ("hot_capacity", "write_repeats"),
+    [(4, 1), (10240, 1), pytest.param(10240, 1024, id="sorted-4096-writes")],
+)
 @requires_950
-def test_invalidate_hot_capacity_graph(hot_capacity):
+def test_invalidate_hot_capacity_graph(hot_capacity, write_repeats):
     dgi = torch.arange(2 * hot_capacity, dtype=torch.int32, device="npu").view(2, hot_capacity)
     group_table = torch.tensor([dgi.data_ptr()], dtype=torch.int64, device=dgi.device)
     initial = dgi.cpu()
     states = torch.tensor([1, 0], dtype=torch.int32, device="npu")
     requests = torch.tensor([0, 1, 1, -1], dtype=torch.int32, device="npu")
     written = torch.tensor([2 * hot_capacity - 1, 0, hot_capacity - 1, hot_capacity], dtype=torch.int64, device="npu")
+    # Duplicate writes preserve the expected tags while exercising the sorted route.
+    requests = requests.repeat(write_repeats)
+    written = written.repeat(write_repeats)
     expected = initial.clone()
     expected[1, -1] = expected[0, 0] = expected[0, -1] = -1
 

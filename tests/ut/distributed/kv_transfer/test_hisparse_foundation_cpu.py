@@ -1263,11 +1263,52 @@ def test_c8_overlap_waits_for_each_follower_on_consecutive_steps(monkeypatch):
                 follower.wait_for_staged_swap()
 
 
-def test_c8_overlap_does_not_retry_after_dispatch(monkeypatch):
-    # Run the real packed attention path with CPU storage standing in for NPU tensors.
-    class NPUTensor(torch.Tensor):
-        device = NS(type="npu")
+class NPUTensor(torch.Tensor):
+    """CPU storage with the device tag expected by the NPU wrappers."""
 
+    device = NS(type="npu")
+
+
+@pytest.mark.parametrize(
+    ("is_950", "writes", "expected"),
+    [
+        (False, 64, "batched"),
+        (False, 65, "batched"),
+        (False, 96, "batched"),
+        (False, 4096, "batched"),
+        (False, 8192, "batched"),
+        (True, 65, "direct"),
+        (True, 4096, "sorted"),
+        (True, 8192, "sorted"),
+    ],
+)
+def test_written_slot_invalidation_dispatch(monkeypatch, is_950, writes, expected):
+    """Pin kernel selection even when all three kernels produce identical tags."""
+    monkeypatch.setattr(hisparse_ops, "is_950", lambda: is_950)
+    monkeypatch.setattr(hisparse_ops.triton, "cdiv", lambda a, b: (a + b - 1) // b, raising=False)
+    kernels = {
+        "batched": "invalidate_written_slots_batched",
+        "direct": "invalidate_kernel",
+        "sorted": "invalidate_written_slots_sorted",
+    }
+    launches = {route: MagicMock() for route in kernels}
+    for route, name in kernels.items():
+        monkeypatch.setattr(hisparse_ops, name, launches[route])
+    monkeypatch.setattr(hisparse_ops, "pack_written_slot_keys", MagicMock())
+
+    groups = torch.zeros(3, dtype=torch.int64).as_subclass(NPUTensor)
+    states = torch.arange(5, dtype=torch.int32).as_subclass(NPUTensor)
+    requests = torch.zeros(writes, dtype=torch.int32).as_subclass(NPUTensor)
+    slots = torch.arange(writes, dtype=torch.int64).as_subclass(NPUTensor)
+    # The sorted route needs a CPU scratch buffer in place of the NPU allocation.
+    monkeypatch.setattr(torch, "empty", lambda size, *, dtype, device: torch.zeros(size, dtype=dtype))
+    hisparse_ops.HiSparseNPUOps.hisparse_invalidate_written_slots(groups, states, requests, slots, 5, 10240)
+    assert {route: op.__getitem__.return_value.call_count for route, op in launches.items()} == {
+        route: int(route == expected) for route in kernels
+    }
+
+
+def test_c8_overlap_does_not_retry_after_dispatch(monkeypatch):
     query = torch.zeros(1, 8, 512, dtype=torch.bfloat16).as_subclass(NPUTensor)
     rope = query[:, :, :64]
     cache = torch.empty(1, 128, C8_ROW_BYTES, dtype=torch.int8).as_subclass(NPUTensor)
