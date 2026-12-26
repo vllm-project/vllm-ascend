@@ -1,0 +1,8 @@
+pr: 28650
+entries:
+  - category: feature
+    text: >-
+      Users can now run Qwen4-35B-A3B with a DFlash2 draft across multiple
+      pipeline stages on Model Runner V2. Both `hc_mix` and `hc_mean` auxiliary
+      states are relayed to the final stage in layer order.
+    model: Qwen4-35B-A3B
