@@ -1,0 +1,7 @@
+pr: 28075
+entries:
+  - category: feature
+    text: >-
+      Users running MooncakeConnector with `kv_role="kv_both"` on MemFabric
+      can now perform bidirectional KV transfers without role-mismatch errors
+      by co-hosting paired Prefill and Decode transfer engines on each NPU.
