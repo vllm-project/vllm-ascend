@@ -271,6 +271,35 @@ def maybe_auto_detect_quantization(vllm_config) -> None:
 
     vllm_config.quant_config = _VllmConfig._get_quantization_config(model_config, vllm_config.load_config)
 
+    # The draft ModelConfig is built during VllmConfig.__post_init__, which
+    # runs before this auto-detection. A quantized draft co-located in the
+    # target checkpoint (e.g. ModelSlim MTP layers) therefore resolved to
+    # ``quantization=None`` at construction time (MTPSpeculatorConfig only
+    # inherits ``target.quantization``, which was still unset), and the
+    # drafter silently falls back to unquantized weights that fail to load
+    # the quantized checkpoint tensors. Detect the draft checkpoint
+    # independently so it picks up the same ModelSlim signature; a separate
+    # unquantized draft (e.g. a bf16 EAGLE head) still resolves to None and
+    # stays unquantized.
+    speculative_config = getattr(vllm_config, "speculative_config", None)
+    draft_model_config = (
+        getattr(speculative_config, "draft_model_config", None)
+        if speculative_config is not None
+        else None
+    )
+    if draft_model_config is not None and draft_model_config.quantization is None:
+        draft_detected = detect_quantization_method(
+            draft_model_config.model, revision=draft_model_config.revision
+        )
+        if draft_detected is not None:
+            draft_model_config.quantization = draft_detected
+            logger.info_once(
+                "Auto-detected quantization method '%s' for the speculative "
+                "draft model '%s'.",
+                draft_detected,
+                draft_model_config.model,
+            )
+
 
 def enable_fa_quant(vllm_config, layer_name=None, *, draft_quant_config: "QuantizationConfig | None" = None) -> bool:
     model_config = getattr(vllm_config, "model_config", None)
