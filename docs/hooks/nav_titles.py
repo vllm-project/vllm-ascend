@@ -214,6 +214,19 @@ TITLES = {
     },
     "tutorials/models/Qwen3-VL-Embedding.md": {"en": "Qwen3-VL-Embedding", "zh": "Qwen3-VL-Embedding"},
     "tutorials/models/Qwen3-VL-Reranker.md": {"en": "Qwen3-VL-Reranker", "zh": "Qwen3-VL-Reranker"},
+    "tutorials/models/Rex-Omni.md": {"en": "Rex-Omni (Qwen2.5-VL-3B)", "zh": "Rex-Omni (Qwen2.5-VL-3B)"},
+    "tutorials/models/rex-omni/CASE_STUDY_V2.md": {
+        "en": "Case Study V2 (Chinese)",
+        "zh": "吞吐优化案例 V2",
+    },
+    "tutorials/models/rex-omni/METHODOLOGY.md": {
+        "en": "Methodology (Chinese)",
+        "zh": "部署优化方法论",
+    },
+    "tutorials/models/rex-omni/REPORT.md": {
+        "en": "Report (Chinese)",
+        "zh": "部署优化报告",
+    },
     "tutorials/models/SigLIP2.md": {"en": "SigLIP2", "zh": "SigLIP2"},
     "tutorials/models/Qwen3.5-27B-Qwen3.6-27B.md": {
         "en": "Qwen3.5-27B & Qwen3.6-27B",
