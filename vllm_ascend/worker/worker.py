@@ -290,8 +290,11 @@ class NPUWorker(GPUWorker):
 
         self.npugraph_memory_bytes = 0
         # Set once the RL extra cleanup has torn down HCCL groups and ACL graphs,
-        # cleared when the KV cache wakes and the graphs are recaptured.
+        # cleared when both the weights and KV-cache pools are back (in either
+        # wake order) and the graphs are recaptured.
         self._extra_cleanup_pending = False
+        self._extra_cleanup_weights_restored = False
+        self._extra_cleanup_kv_restored = False
         self.sleep_wakeup_manager = SleepWakeupManager(vllm_config, self, lambda: getattr(self, "model_runner", None))
 
         # FixMe: this is a patch to fix the issue cause by https://github.com/vllm-project/vllm/commit/de94289a98d7ec52a5ef02719e01a1db8b505170
@@ -398,6 +401,8 @@ class NPUWorker(GPUWorker):
         if rl_config.enabled and rl_config.sleep_mode_extra_cleanup:
             self.synchronize_device()
             self._extra_cleanup_pending = True
+            self._extra_cleanup_weights_restored = False
+            self._extra_cleanup_kv_restored = False
             self.sleep_wakeup_manager.sleep()
 
         super().sleep(level)
@@ -452,9 +457,13 @@ class NPUWorker(GPUWorker):
         # but leaves HCCL groups and ACL graphs valid.
         if self._extra_cleanup_pending:
             self.sleep_wakeup_manager.wakeup(tags)
-            # A weights-only wake restores HCCL but leaves graph recapture to
-            # the KV-cache wake, so the restore is complete only then.
-            if wake_kv:
+            weights_restored = getattr(self, "_extra_cleanup_weights_restored", False) or wake_weights
+            kv_restored = getattr(self, "_extra_cleanup_kv_restored", False) or wake_kv
+            self._extra_cleanup_weights_restored = weights_restored
+            self._extra_cleanup_kv_restored = kv_restored
+            # Keep the pending state until both pools are resident; the
+            # executor allows either wake order.
+            if weights_restored and kv_restored:
                 self._extra_cleanup_pending = False
         self.synchronize_device()
 
