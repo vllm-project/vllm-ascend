@@ -612,6 +612,17 @@ class KVCacheViewMixin:
         if isinstance(spec, AscendGQASpec) and not planes:
             layer.kv_cache = spec.split_kv(page, layout)
             return
+        if (
+            isinstance(spec, AscendSFAIndexerCacheSpec)
+            and spec.indexer_cp_size > 1
+            and not spec.scale_dim
+            and spec.sfa_dcp_replicated_indexer_size == 1
+            and spec.num_kv_heads == 1
+        ):
+            # Core has already sharded the indexer. Consecutive kernel slots
+            # can have gaps, so do not regroup them into dense manager pages.
+            layer.bind_kv_cache(DSACacheSpec(spec).split(page))
+            return
         pages, size = manager_cache_pages(spec, page, config)
         contiguous = (planes or uses_contiguous_cache_components(cls, spec)) and can_use_component_planes(
             pages, config, layer
