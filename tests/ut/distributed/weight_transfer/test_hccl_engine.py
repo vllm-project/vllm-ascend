@@ -207,9 +207,6 @@ def test_trainer_init_preserves_caller_pause(engine_cls, paused):
             plan_info = replace(info, use_load_plan=True)
             with pytest.raises(ValueError, match="requires metadata"):
                 engine_cls.trainer_init(plan_info, client=client)
-            plan_info.metadata = [ParamMeta(name="w", dtype=torch.float32, shape=(1,))]
-            with pytest.raises(NotImplementedError, match="use_load_plan"):
-                engine_cls.trainer_init(plan_info, client=client)
             init.assert_not_called()
             assert client.method_calls == []
         engine = engine_cls.trainer_init(info, client=client, source=source)

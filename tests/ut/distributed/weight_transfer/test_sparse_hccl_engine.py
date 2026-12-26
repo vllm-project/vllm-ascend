@@ -10,12 +10,14 @@ import pytest
 import torch
 
 from vllm_ascend.distributed.weight_transfer.sparse_hccl_engine import (
+    SparseHCCLTrainerInitInfo,
     SparseHCCLTrainerWeightTransferEngine,
     SparseHCCLWeightTransferEngine,
     SparseWeightPatch,
     _checkpoint_weight_loader_view,
     checkpoint_loader_views,
 )
+from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.mark.parametrize(
@@ -38,7 +40,7 @@ def test_unsupported_configuration(target, field, value):
         ) as initialize,
         pytest.raises(NotImplementedError),
     ):
-        engine.init_transfer_engine(MagicMock())
+        engine.init_transfer_engine(MagicMock(use_load_plan=False))
     initialize.assert_not_called()
 
 
@@ -61,6 +63,99 @@ def make_patch(**kwargs):
         values=torch.tensor([2.0, 3.0]),
     )
     return SparseWeightPatch(**(fields | kwargs))
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Requires sparse LoadPlan support in vLLM")
+def test_sparse_load_plan_round_trip(monkeypatch):
+    from vllm.distributed.weight_transfer import ParamMeta
+    from vllm.model_executor.model_loader.reload.direct import record_checkpoint_layout
+
+    model = torch.nn.Module()
+    model.weight = torch.nn.Parameter(torch.zeros(4), requires_grad=False)
+
+    def load_weights(weights):
+        for name, weight in weights:
+            getattr(model, name).data.copy_(weight)
+        return {"weight"}
+
+    model.load_weights = load_weights
+    record_checkpoint_layout(model)
+    original = model.weight.data_ptr()
+    client = MagicMock()
+    client.is_paused.return_value = True
+    info = SparseHCCLTrainerInitInfo(
+        "host", 1234, 2, rank=0, use_load_plan=True, metadata=[ParamMeta("weight", torch.float32, (4,))]
+    )
+    with patch("vllm_ascend.distributed.weight_transfer.hccl_common.trainer_init") as endpoint:
+        trainer = SparseHCCLTrainerWeightTransferEngine.trainer_init(info, client=client)
+    endpoint.assert_called_once_with(info, rank=0)
+    payload = client.init_weight_transfer_engine.call_args.args[0]
+    assert payload["metadata"] == [("weight", "float32", [4])]
+    assert payload["use_load_plan"] is True
+    with pytest.raises(ValueError, match="metadata"):
+        trainer.send_weights([make_patch()])
+    client.start_weight_update.assert_not_called()
+
+    engine = object.__new__(SparseHCCLWeightTransferEngine)
+    engine.model = engine._default_model = model
+    engine.parallel_config = SimpleNamespace(
+        pipeline_parallel_size=1, enable_eplb=False, data_parallel_index=0, world_size=1, rank=0
+    )
+    engine.model_config = SimpleNamespace(quantization=None)
+    engine.model_update_group = None
+    engine.device = torch.device("cpu")
+    group = MagicMock(device=engine.device)
+    engine._stateless_init_process_group = MagicMock(return_value=group)
+    monkeypatch.setattr(torch.npu, "device", lambda _: nullcontext())
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(torch.accelerator, "device_index", lambda _: nullcontext())
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda _: None)
+    worker_info = engine.init_info_cls(**payload)
+    engine.init_transfer_engine(worker_info)
+    assert engine._plan is None
+    engine.start_weight_update()
+    plan = engine._plan
+    assert plan is not None
+    update = engine.update_info_cls(
+        names=["weight"], dtype_names=["float32"], shapes=[[4]], num_updates_list=[2], wire_batch_bytes=1024
+    )
+    with patch.object(model, "load_weights", side_effect=AssertionError("unexpected staging")):
+        for value in (1.0, 2.0):
+            wire = iter([torch.tensor([0, 3], dtype=torch.int32), torch.tensor([value, -value])])
+            group.broadcast.side_effect = lambda tensor, wire=wire, **kwargs: tensor.copy_(next(wire))
+            engine.receive_weights(update)
+            assert model.weight.data_ptr() == original
+            torch.testing.assert_close(model.weight, torch.tensor([value, 0.0, 0.0, -value]))
+            engine.start_weight_update()
+            assert engine._plan is plan
+
+    engine.shutdown()
+    group.close.assert_called_once()
+    assert engine._plan is engine._plan_metadata is engine._plan_manifest is None
+    trainer.shutdown()
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Requires sparse LoadPlan support in vLLM")
+def test_sparse_load_plan_refusal_closes_hccl_group():
+    engine = object.__new__(SparseHCCLWeightTransferEngine)
+    engine.model_update_group = None
+    engine.model = engine._default_model = torch.nn.Module()
+    group = MagicMock()
+    module = "vllm_ascend.distributed.weight_transfer.sparse_hccl_engine"
+
+    def connect(worker, info):
+        worker.model_update_group = group
+
+    with (
+        patch(f"{module}.HCCLWeightTransferEngine.init_transfer_engine", connect),
+        patch.object(engine, "_validate_model_support"),
+        patch(f"{module}._checkpoint_loader_layers", return_value=iter([torch.nn.Module()])),
+        pytest.raises(NotImplementedError, match="transposed expert"),
+    ):
+        engine.init_transfer_engine(SimpleNamespace(use_load_plan=True))
+    group.close.assert_called_once()
+    assert engine.model_update_group is None
+    assert engine._plan is engine._plan_metadata is engine._plan_manifest is None
 
 
 @pytest.mark.parametrize("empty_only", [False, True])
