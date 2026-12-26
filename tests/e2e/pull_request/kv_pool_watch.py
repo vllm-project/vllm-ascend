@@ -978,6 +978,7 @@ def run_pool_ab(
     acceptance_ratio: float | None = None,
     trim_perf_waves: bool = True,
     after_perf: Callable[[Any], None] | None = None,
+    perf_concurrency: int = AB_CONCURRENCY,
     perf_warmup_requests: int = AB_WARMUP_REQUESTS,
     perf_extra_concurrencies: Sequence[int] = (),
     perf_extra_concurrency_max_wave_seconds: float | None = None,
@@ -988,10 +989,13 @@ def run_pool_ab(
     assert tier-3 storage/readback after the workload has overflowed the DRAM
     segment.
 
+    ``perf_concurrency`` is the number of requests in each timed wave of the
+    gated measurement, sixteen by default.
+
     ``perf_extra_concurrencies`` repeats the throughput waves in each leg at
     other concurrency levels, in the given order, and only prints the results
     together with the mean time of one wave; the verdict still
-    comes from the default-concurrency measurement. When
+    comes from the ``perf_concurrency`` measurement. When
     ``perf_extra_concurrency_max_wave_seconds`` is set, a leg stops at the
     first extra level whose mean wave takes longer than that.
     """
@@ -1040,6 +1044,7 @@ def run_pool_ab(
                     pool_leg=use_pool,
                     trim_waves=trim_perf_waves,
                     warmup_requests=perf_warmup_requests,
+                    concurrency=perf_concurrency,
                 )
                 for extra_concurrency in perf_extra_concurrencies:
                     extra_throughput = _collect_perf(
