@@ -1344,3 +1344,33 @@
 # upstreamed to vLLM and this patch removed.
 # Worker retry returns a structured result, consumed before the completion vote.
 # Recovery-result API demo (maintainer fork): https://github.com/fangyuchu/vllm/pull/323
+#
+# ** File: worker/patch_vit_int8_qfa.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   Targets:
+#       `vllm.model_executor.models.qwen2_5_vl.Qwen2_5_VisionAttention.__init__`
+#       `vllm.model_executor.models.qwen2_5_vl.Qwen2_5_VisionAttention.process_weights_after_loading`
+#   1. The ViT attention module built by `Qwen2_5_VisionAttention.__init__`
+#    Why:
+#       msmodelslim W8A8C8 checkpoints ship INT8-quantized ViT attention
+#       projections plus per-head `fa_v.scale` / `fa_v.offset`. Upstream
+#       `MMEncoderAttention` only ships BF16 and FP8 encoder paths, so the C8
+#       INT8 attention weights and their per-head V scales cannot be consumed
+#       without an Ascend-side INT8 path.
+#    How:
+#       Keep the upstream `MMEncoderAttention` construction, then swap the
+#       instance for `MMEncoderAttentionInt8QFA`, which runs
+#       `quant_flash_attn` in INT8 GQA mode=12 (TND layout, non-causal) and
+#       falls back to the upstream forward when not armed. Register an `fa_v`
+#       submodule whose parameters carry a TP-aware weight loader for the
+#       checkpoint scales, and arm the INT8 path in
+#       `process_weights_after_loading` only after `fa_v.scale` actually
+#       loaded. Both steps are gated on `VLLM_ASCEND_VIT_INT8_QFA`.
+#    Related PR:
+#       TBD
+#    Future Plan:
+#       Propose an INT8 encoder-attention backend upstream (or extend the
+#       existing FP8 encoder path) so this monkey-patch can be removed.
+#       This patch also assumes the encoder quantization config stays on
+#       `MMEncoderAttention`; if upstream hoists it into the vision attention
+#       container, the swap point here has to be re-aligned.
