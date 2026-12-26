@@ -3156,7 +3156,9 @@ def _qsa_shared_dynamic_quant_with_output(
         )
         return
     if layer.use_fused_qsa_prepare:
-        layer._run_qsa(hidden_states, positions, None, None, None, output, qkv=qkv, gate=gate, prepared_input=prepared)
+        layer._run_qsa(
+            hidden_states, positions, None, None, None, output, qkv=qkv, gate=gate, prepared_input=prepared.weak_ref()
+        )
     else:
         q, k, v, projected_gate = layer._project_qkv_gate(qkv, positions)
         rows = hidden_states.shape[0]
@@ -3165,7 +3167,7 @@ def _qsa_shared_dynamic_quant_with_output(
         value = v.view(rows, layer.num_kv_heads, layer.head_dim)
         assert projected_gate is not None
         gate.copy_(projected_gate.view_as(gate))
-        layer._run_qsa(hidden_states, positions, query, key, value, output, prepared_input=prepared)
+        layer._run_qsa(hidden_states, positions, query, key, value, output, prepared_input=prepared.weak_ref())
 
 
 __all__ = ["AscendQSAIndexer", "AscendQwen4ExpQSAAttention"]
