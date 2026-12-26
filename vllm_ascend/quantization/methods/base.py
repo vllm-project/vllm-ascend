@@ -368,6 +368,9 @@ class AscendMoEScheme(ABC):
             self._act_quant_scale_alg = scale_alg
         return scale_alg
 
+    def _get_act_quant_round_mode(self) -> str | None:
+        return None
+
     def _quant_hidden_states(
         self,
         hidden_states: torch.Tensor,
@@ -389,10 +392,16 @@ class AscendMoEScheme(ABC):
         if dynamic_scale is None:
             # When hidden_states haven't been quanted, we need to quant hidden_states.
             if use_mxfp_quant:
+                mx_quant_kwargs: dict[str, Any] = {
+                    "dst_type": self.act_quant_type,
+                    "scale_alg": self._get_act_quant_scale_alg(),
+                }
+                round_mode = self._get_act_quant_round_mode()
+                if round_mode is not None:
+                    mx_quant_kwargs["round_mode"] = round_mode
                 hidden_states, dynamic_scale = torch_npu.npu_dynamic_mx_quant(
                     hidden_states,
-                    dst_type=self.act_quant_type,
-                    scale_alg=self._get_act_quant_scale_alg(),
+                    **mx_quant_kwargs,
                 )
                 return hidden_states, maybe_normalize_mxfp_scale_layout(dynamic_scale)
             return torch_npu.npu_dynamic_quant(hidden_states, dst_type=self.act_quant_type)
