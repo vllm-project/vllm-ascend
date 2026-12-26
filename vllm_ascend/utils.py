@@ -1210,6 +1210,14 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
 
     REGISTERED_ASCEND_OPS["KimiK3MultiHeadLatentAttentionWrapper"] = AscendKimiK3MultiHeadLatentAttention
 
+    if get_current_hardware_profile().supports(HardwareCapability.TRITON_BF16_GEGLU):
+        from vllm.triton_utils import HAS_TRITON
+
+        if HAS_TRITON:
+            from vllm_ascend.ops.activation import AscendGeluAndMul
+
+            REGISTERED_ASCEND_OPS["GeluAndMul"] = AscendGeluAndMul
+
     if vllm_config is None:
         try:
             from vllm.config import get_current_vllm_config

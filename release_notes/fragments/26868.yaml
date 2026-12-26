@@ -1,0 +1,8 @@
+pr: 26868
+entries:
+  - category: performance
+    text: >-
+      Ascend 950 now uses fused BF16 tanh GeGLU automatically for eligible
+      batches with Triton. On one Ascend 950DT running Gemma 4 31B IT in
+      eager mode, median paired latency for one output token fell by
+      1.1% to 2.0% at 512, 1024 and 2048 input tokens.
