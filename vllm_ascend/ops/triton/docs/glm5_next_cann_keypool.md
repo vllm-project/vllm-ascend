@@ -1,5 +1,38 @@
 # glm5_next_cann_keypool
 
+## DCP decode selection metadata
+
+On Atlas A2, `try_build_dcp_pool_selection` fuses the per-query causal
+pool lengths and request block-table expansion used by
+`AscendIndexerKPoolMetadataBuilder._build_dcp_selection` for GLM-5.3-Flash.
+It returns whether the caller-owned outputs were written; other hardware
+or unsupported inputs use the existing PyTorch metadata path.
+
+For query row `t`, find the first cumulative query end `>= t+1`. With
+position `p`, pool size `P`, DCP world size `D`, rank `r` and pooled
+interleave `I`, let `q=(p+1)//P`. The local visible pool count is
+`(q//(I*D))*I + clip(q%(I*D)-r*I, 0, I)`. Padding rows have count zero.
+The output block-table row comes from that request, or the last request
+for padding. Column zero is cleared exactly when the local count is zero.
+
+The fused path accepts 1–1024 contiguous int64 positions and cumulative
+ends, an int32 block table with contiguous columns (padded row stride is
+allowed) and 1–2048 columns, pool sizes 2/4/8/16, DCP sizes 2/4/8 and
+pooled interleave 1–512. Its contiguous outputs are int64 pool lengths,
+int32 visible lengths and an int32 block table. Actual positions are
+nonnegative and cumulative ends are nondecreasing. It does not alter the
+source table or buffer lifetime. The empty-request path remains in the
+builder. Each launch searches the current query ends, then writes all
+three outputs, including padding, so graph replay can refresh in place.
+Runtime request counts and table dimensions avoid per-shape JIT variants;
+the pool and DCP topology are fixed specialization parameters.
+
+This follows the direct per-token device metadata construction used in
+DeepInfer's `prepare_v4_decode_metadata.py` and `prepare_cp_prefill_metadata.py`,
+adapted to the GLM KPool DCP layout. The independent scalar reference and
+graph-replay checks are in
+`tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_glm5next_dcp_pool_selection.py`.
+
 ## Description
 
 - **Function**: Three Triton kernel types adapt GLM-5.3-Flash metadata, cache writes and token indices to CANN `KeyPool`/`PoolKeyIndexer`. The entry points are in `vllm_ascend/ops/triton/glm5_next_cann_keypool.py`.
