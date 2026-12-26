@@ -15,6 +15,30 @@ from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.utils import super_kernel_scope, vllm_version_is, weak_ref_tensor, weak_ref_tensors
 
 
+def logical_kv_cache(layer, name, cache, num_blocks):
+    """Expose only scheduler pages without changing the bound A5 cache."""
+    allocation = getattr(layer, "tree_cache_blocks", None)
+    if allocation is None:
+        return cache
+    logical, physical = allocation
+
+    def prefix(component):
+        if not isinstance(component, torch.Tensor) or not component.numel():
+            return component
+        # DSA runtime views use one leading entry per manager page. Both
+        # compression and index folding change rows *within* that page.
+        if logical != num_blocks or component.shape[0] != physical:
+            raise AssertionError(
+                f"{name}: got {component.shape[0]} physical and {num_blocks} logical blocks, "
+                f"expected {physical} physical and {logical} logical blocks"
+            )
+        return component[:logical]
+
+    if isinstance(cache, (tuple, list)):
+        return type(cache)(prefix(component) for component in cache)
+    return prefix(cache)
+
+
 class AscendV2KVBlockZeroer(KVBlockZeroer):
     """Zero V2 caches whose forward-context binding is a tensor tuple/list.
 
@@ -78,6 +102,8 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
                         component = kv_cache[component_id]
                     # Ascend Block Zeroer unpacks tuple/list KV caches; skip empty views to avoid zero-sized launches.
                     if isinstance(component, torch.Tensor) and component.numel() > 0:
+                        layer = static_forward_context[layer_name]
+                        component = logical_kv_cache(layer, layer_name, component, num_blocks)
                         layer_names.append(layer_name)
                         component_context[layer_name] = SimpleNamespace(kv_cache=component)
                 if layer_names:

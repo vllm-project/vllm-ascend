@@ -197,6 +197,11 @@ class AscendModelState(DefaultModelState):
         self.decoder_replay: AscendDecoderReplayLayers | None = getattr(self.model, "decoder_replay_layers", None)
         if self.decoder_replay is None:
             return
+        if get_ascend_config().tree_spec_decode.enabled:
+            # The generic linear replay path also owns a DP coordination
+            # bypass. All tree ranks must use the original target batch.
+            self.decoder_replay = None
+            return
         tp_size = self.vllm_config.parallel_config.tensor_parallel_size
         max_capture = self.vllm_config.compilation_config.max_cudagraph_capture_size or 0
         capacity = max(self.max_num_tokens, max_capture)
@@ -748,7 +753,14 @@ class AscendModelState(DefaultModelState):
             and isinstance(slot_mappings, torch.Tensor)
             else None
         )
+        tree = getattr(self, "tree_full_graph_manager", None)
+        full_tree = tree is not None and tree.prepare(
+            input_batch, block_tables, capture=for_capture, full=cudagraph_mode == CUDAGraphMode.FULL
+        )
+        tree_plan = tree.pending.plan if full_tree and tree.capturing else getattr(input_batch, "tree_plan", None)
         self.attn_metadata = build_metadata(
+            tree_batch=full_tree or tree_plan is not None,
+            pure_tree_decode=full_tree or (tree_plan is not None and not tree_plan["mixed"]),
             attn_groups=attn_groups,
             num_reqs=num_reqs,
             num_actual_reqs=num_actual_reqs,
@@ -790,6 +802,16 @@ class AscendModelState(DefaultModelState):
             if self.decoder_replay is not None or (xlite_cfg is not None and xlite_cfg.enabled)
             else None,
         )
+        if tree_plan is not None:
+            from vllm_ascend.worker.v2.spec_decode.tree.shared_metadata import attach_tree_plan
+
+            attach_tree_plan(tree_plan, self.attn_metadata)
+            if full_tree and tree.capturing:
+                from vllm_ascend.models.deepseek_v41.tree_metadata import prepare_static_slots
+
+                prepare_static_slots(
+                    tree_plan, self.attn_metadata, self.vllm_config.compilation_config.static_forward_context
+                )
         self._prepare_decoder_replay(input_batch, cudagraph_mode, attn_groups, kv_cache_config)
         restored = False
         if restore_copy_sfa_tails:

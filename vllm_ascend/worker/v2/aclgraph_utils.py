@@ -103,6 +103,16 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         varlen_decode: bool = False,
         ubatch_runner: UBatchRunner | None = None,
     ):
+        self.tree_full_graph_manager = None
+        self.tree_shape = getattr(getattr(model_runner, "speculator", None), "tree_shape", None)
+        if self.tree_shape is not None and cudagraph_mode.decode_mode() == CUDAGraphMode.FULL:
+            # Only a full, uniform verification can share these scratch lanes.
+            # The proposal graph retains its own model-defined query length.
+            cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+            decode_query_lens = {self.tree_shape.target_query_len: vllm_config.scheduler_config.max_num_seqs}
+            varlen_decode = False
+        elif self.tree_shape is not None:
+            cudagraph_mode = CUDAGraphMode.NONE
         # vLLM main (#51700) passes the microbatch runner into the graph
         # manager.
         super().__init__(
@@ -120,6 +130,39 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         expert_offload.prepare_graph_capture(self, super().needs_capture)
         self.recovery_replayed_graphs: set[BatchExecutionDescriptor] | None = None
 
+    def _capture_stream(self, desc):
+        # Called after the last create_forward_fn, including re-preparation
+        # after warmup, immediately before the native FULL capture.
+        stream = super()._capture_stream(desc)
+        if self.tree_full_graph_manager is not None:
+            from vllm_ascend.ops.triton.spec_decode.tree.a5_joint_topk import reserve_private_scores
+
+            self.tree_full_graph_manager.finish_target(desc)
+            with torch.npu.stream(stream):
+                reserve_private_scores(self.device, desc.num_tokens, self.tree_shape.depth + 1)
+        return stream
+
+    def release_graphs(self):
+        super().release_graphs()
+        tree = self.tree_full_graph_manager
+        if tree is not None:
+            tree.release_graphs()
+            self.tree_full_graph_manager = None
+            self.model_runner.model_state.tree_full_graph_manager = None
+            graph_outputs = getattr(self, "graph_outputs", None)
+            if graph_outputs is not None:
+                graph_outputs.clear()
+            self.hidden_states = None
+            self.aux_hidden_states.clear()
+            # Target recapture is followed by speculator.capture(). Drop the
+            # draft graphs that still reference the old model and KV storage.
+            draft = getattr(self.model_runner.speculator, "query_cudagraph_manager", None)
+            if draft is not None:
+                draft.release_graphs()
+
+    def clear_graphs(self):
+        self.release_graphs()
+
     def run_pw_graph(self, model: nn.Module, model_inputs: dict[str, Any]) -> Any:
         try:
             return super().run_pw_graph(model, model_inputs)
@@ -136,6 +179,10 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         attn_metadata = self.model_runner.model_state.attn_metadata
         metadata = getattr(self.model_runner.model_state, "device_metadata", None)
         try:
+            if self.tree_full_graph_manager is not None:
+                self.tree_full_graph_manager.stage(
+                    desc, runtime_idle=self.model_runner.model_state.is_runtime_idle_dp_run
+                )
             prepare_engram = getattr(self.model_runner.model_state, "prepare_engram", None)
             has_pending_engram = getattr(self.model_runner.model_state, "has_pending_engram", True)
             if prepare_engram is not None and has_pending_engram:
@@ -200,7 +247,14 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
     ) -> None:
         """Capture CUDA graphs for model forward pass."""
         metadata = getattr(model_state, "device_metadata", None)
-        model = ModelWithContext(model, device_metadata=metadata)
+        if self.tree_shape is not None and self.needs_capture():
+            from vllm_ascend.ops.cannbot_dsl import preload_available_cbd_kernels
+            from vllm_ascend.worker.v2.spec_decode.tree.full_graph import TreeFullGraphManager
+
+            preload_available_cbd_kernels()
+            self.tree_full_graph_manager = TreeFullGraphManager(self.tree_shape)
+            model_state.tree_full_graph_manager = self.tree_full_graph_manager
+        model = ModelWithContext(model, device_metadata=metadata, tree_manager=self.tree_full_graph_manager)
         # vLLM main supplies a handler for layout-aware PP capture.
         capture_kwargs: dict[str, Any] = {} if vllm_version_is("0.35.0") else {"pp_handler": pp_handler}
         try:
@@ -219,11 +273,17 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                     progress_bar_desc=progress_bar_desc,
                     **capture_kwargs,
                 )
+                if self.tree_full_graph_manager is not None:
+                    self.tree_full_graph_manager.capture_tails(self)
                 # Draft warmup can overwrite global and rank-local lengths still in use on the target stream.
                 # TODO(vLLM 0.37): Revisit this wait once target and draft use separate dummy buffers.
                 if pcp_manager is not None and self._draft_prefill_reuses_pcp_inputs():
                     assert self.capture_stream is not None
                     torch.npu.current_stream().wait_stream(self.capture_stream)
+        except BaseException:
+            if self.tree_full_graph_manager is not None:
+                self.release_graphs()
+            raise
         finally:
             # Input preparation can fail before ModelWithContext.forward runs.
             if metadata is not None:
@@ -235,12 +295,20 @@ class ModelWithContext(nn.Module):
     so we can inherit vllm's CudaGraphManager._capture_full_graph.
     """
 
-    def __init__(self, original_model, is_draft_model=False, is_draft_model_prefill=False, device_metadata=None):
+    def __init__(
+        self,
+        original_model,
+        is_draft_model=False,
+        is_draft_model_prefill=False,
+        device_metadata=None,
+        tree_manager=None,
+    ):
         super().__init__()
         self.original_model = original_model
         self.is_draft_model = is_draft_model
         self.is_draft_model_prefill = is_draft_model_prefill
         self.device_metadata = device_metadata
+        self.tree_manager = tree_manager
 
     def forward(self, *args, **kwargs):
         forward_context = get_forward_context()
@@ -250,6 +318,14 @@ class ModelWithContext(nn.Module):
             torch.npu.is_current_stream_capturing()
             and forward_context.cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE
         )
+        # A FULL capture may enter with runtime mode NONE. Warmup must
+        # never bind the previous descriptor's mask.
+        if self.tree_manager is not None and _EXTRA_CTX.capturing and self.tree_manager.recording is not None:
+            # The native forward context has resolved this EP group's route.
+            # Bind outside the model so both overlap streams see the same view.
+            self.tree_manager.recording.mc2_mask.bind(
+                forward_context, getattr(self.original_model, "moe_comm_methods", None)
+            )
         if self.is_draft_model:
             _EXTRA_CTX.is_draft_model = True
         if self.is_draft_model_prefill:

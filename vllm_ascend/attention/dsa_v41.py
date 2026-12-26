@@ -58,6 +58,7 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     SUPPORTED_KV_CACHE_LAYOUTS,
     uses_a5_packed_cache,
 )
+from vllm_ascend.ops import cannbot_dsl as cbd
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
     get_full_cos_and_sin_dsa_for_layer,
@@ -180,6 +181,8 @@ class AscendDSAV41Metadata(AttentionMetadata):
     flat_slot_mapping: torch.Tensor | None = None
     dcp_read_layout: DCPReadLayout | None = field(default=None, kw_only=True)
     cache_kind: str = "unknown"
+    tree_plan: dict | None = None
+    tree_scratch: Any = None
     # MRV2 producer ownership follows this forward's metadata, including capture.
     device_metadata_executor: Any = None
     positions: torch.Tensor | None = None
@@ -299,6 +302,8 @@ def _request_counts(common: Any, num_reqs: int):
         and query_start_loc_cpu.ndim == 1
         and query_start_loc_cpu.dtype in (torch.int32, torch.int64)
     ):
+        # Never classify FIA padding or a stale CPU suffix as a real
+        # phase. Prompt chunks and verification requests can interleave.
         num_flags = min(num_reqs, is_prefilling.numel(), query_start_loc_cpu.numel() - 1)
         if num_flags <= 0:
             return 0, 0, 0, 0
@@ -384,6 +389,10 @@ class AscendDSAV41Impl:
         long_kv = metadata[self.long_kv_source_prefix] if self.long_kv_source_prefix is not None else None
         index_k = metadata[self.index_k_source_prefix] if self.index_k_source_prefix is not None else None
         compressor_state = metadata[self.compressor_state_prefix] if self.compressor_state_prefix is not None else None
+        if swa.tree_plan is not None:
+            from vllm_ascend.models.deepseek_v41.tree_metadata import bind_tree_caches
+
+            swa, long_kv, index_k = bind_tree_caches(self, swa, long_kv, index_k)
         return DeepseekV41LayerMetadata(
             attention=long_kv,
             swa=swa,
@@ -429,7 +438,22 @@ class AscendDSAV41Impl:
 
     @classmethod
     def _project_kv(cls, attn, hidden_states, cos, sin):
-        kv = attn.kv_norm(attn.wkv(hidden_states)).view(-1, 1, attn.head_dim)
+        return cls._normalize_kv(attn, attn.wkv(hidden_states), cos, sin)
+
+    @classmethod
+    def _normalize_kv(cls, attn, kv, cos, sin):
+        # Only forward interleaved KV RoPE. Inverse output RoPE stays separate.
+        if (
+            kv.ndim == 2
+            and kv.shape[-1] == attn.head_dim == 512
+            and attn.nope_head_dim == 448
+            and not getattr(attn.rotary_emb, "is_neox_style", False)
+            and getattr(attn.rotary_emb, "rotary_mode", "interleave") == "interleave"
+        ):
+            fused = cbd.kv_norm_rope(kv, attn.kv_norm, cos, sin)
+            if fused is not None:
+                return fused
+        kv = attn.kv_norm(kv).view(-1, 1, attn.head_dim)
         cls._apply_rotary(attn, kv, cos, sin)
         return kv.squeeze(1)
 
@@ -442,6 +466,12 @@ class AscendDSAV41Impl:
         if self.role.is_kv_source:
             self._compress_and_write_caches(attn, hidden_states, cos, sin, metadata, metadata)
 
+    def can_share_mx(self, attn):
+        if not self.multistream_dsv4_dsa_overlap:
+            return True
+        impl = attn.dsa_attn.dsa_attn.impl
+        return all(cv._is_mxfp8_dynamic and not cv._has_communication for cv in (impl.cv_wq_a, impl.cv_wkv))
+
     def _prepare_inputs_and_caches(self, attn, hidden_states, metadata, metadata_by_prefix):
         return self._preprocess(attn, hidden_states, metadata, metadata)
 
@@ -452,6 +482,7 @@ class AscendDSAV41Impl:
         local_metadata,
         global_metadata,
         *,
+        packed_input=None,
         start_swa_cache_write: Callable[[torch.Tensor], Callable[[], None]] | None = None,
     ):
         """Prepare rank-local queries and replicated caches.
@@ -462,6 +493,8 @@ class AscendDSAV41Impl:
         stream and returns a function that finishes it on the main stream.
         """
         hidden_states = hidden_states[: local_metadata.swa.num_actual_tokens]
+        if packed_input is not None:
+            packed_input = tuple(t[: hidden_states.shape[0]] for t in packed_input)
         cos, sin = (
             local_metadata.rope(attn.rotary_emb.layername, hidden_states.shape[0])
             if hidden_states.shape[0]
@@ -470,18 +503,30 @@ class AscendDSAV41Impl:
         finish_swa_cache_write = None
         if hidden_states.shape[0] and self.multistream_dsv4_dsa_overlap:
             q, qr, finish_swa_cache_write = self._multistream_qkv(
-                attn, hidden_states, cos, sin, local_metadata.swa, start_swa_cache_write=start_swa_cache_write
+                attn,
+                hidden_states,
+                cos,
+                sin,
+                local_metadata.swa,
+                packed_input=packed_input,
+                start_swa_cache_write=start_swa_cache_write,
             )
         else:
             if hidden_states.shape[0]:
-                qr = attn.q_norm(attn.wq_a(hidden_states))
-                if self.role.is_index_source and attn.indexer.fused_prologue_qw is not None:
-                    projection = attn.dsa_attn.dsa_attn.impl.cv_wq_b
-                    qr = projection.quantize(qr)
+                projection_input = hidden_states if packed_input is None else packed_input
+                q_a = attn.wq_a(projection_input)
+                fused_index = self.role.is_index_source and attn.indexer.fused_prologue_qw is not None
+                projection = attn.dsa_attn.dsa_attn.impl.cv_wq_b if fused_index else None
+                if fused_index and (projection._has_communication or not projection._is_mxfp8_dynamic):
+                    qr, qr_mx = attn.q_norm(q_a), None
+                else:
+                    qr, qr_mx = cbd.norm_input(attn.q_norm, q_a, attn.wq_b)
+                if fused_index:
+                    qr = projection.quantize(qr) if qr_mx is None else qr_mx
                     q = projection.matmul(*qr, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
                 else:
-                    q = attn.wq_b(qr).unflatten(-1, (-1, attn.head_dim))
-                kv = self._project_kv(attn, hidden_states, cos, sin)
+                    q = attn.wq_b(qr if qr_mx is None else qr_mx).unflatten(-1, (-1, attn.head_dim))
+                kv = self._project_kv(attn, projection_input, cos, sin)
             else:
                 q = qr = None
                 kv = hidden_states.new_empty((0, attn.head_dim))
@@ -581,6 +626,7 @@ class AscendDSAV41Impl:
         sin,
         swa_metadata,
         *,
+        packed_input=None,
         start_swa_cache_write: Callable[[torch.Tensor], Callable[[], None]] | None = None,
     ):
         """Overlap Q Vector work with KV Cube work, then reverse their roles.
@@ -599,9 +645,9 @@ class AscendDSAV41Impl:
         kv_scheme = getattr(wkv._quant_method, "quant_method", wkv._quant_method)
         share_quant = type(q_scheme) is type(kv_scheme) and wq_a._has_communication == wkv._has_communication
         # Part 1: Q_a matmul (Cube) overlaps independent KV quantization (Vector).
-        q_quant, q_scale = wq_a.quantize(hidden_states)
+        q_quant, q_scale = wq_a.quantize(hidden_states) if packed_input is None else packed_input
         kv_quant_done = None
-        if share_quant:
+        if packed_input is not None or share_quant:
             kv_quant, kv_scale = q_quant, q_scale
         else:
             q_quant_done = main_stream.record_event()
@@ -619,8 +665,11 @@ class AscendDSAV41Impl:
             aux_stream.wait_event(part2_start)
             kv = wkv.matmul(kv_quant, kv_scale, bias=attn.wkv.bias)
             kv_matmul_done = aux_stream.record_event()
-        qr = attn.q_norm(q_a)
-        q_b_quant, q_b_scale = wq_b.quantize(qr)
+        if wq_b._is_mxfp8_dynamic and not wq_b._has_communication:
+            qr, qr_mx = cbd.norm_input(attn.q_norm, q_a, attn.wq_b)
+        else:
+            qr, qr_mx = attn.q_norm(q_a), None
+        q_b_quant, q_b_scale = wq_b.quantize(qr) if qr_mx is None else qr_mx
 
         # Part 3: Q_b matmul (Cube) overlaps KV norm and RoPE (Vector).
         # A5 prefill/mixed cache publication follows the stream join below.
@@ -630,16 +679,15 @@ class AscendDSAV41Impl:
         main_stream.wait_event(kv_matmul_done)
         with npu_stream_switch(aux_stream):
             aux_stream.wait_event(part3_start)
-            kv = attn.kv_norm(kv).view(-1, 1, attn.head_dim)
-            self._apply_rotary(attn, kv, cos, sin)
+            kv = self._normalize_kv(attn, kv, cos, sin)
             if start_swa_cache_write is not None:
-                finish_swa_cache_write = start_swa_cache_write(kv.squeeze(1))
+                finish_swa_cache_write = start_swa_cache_write(kv)
             elif not write_cache_on_main:
-                self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
+                self._write_swa_cache(attn, swa_metadata, kv)
         q = wq_b.matmul(q_b_quant, q_b_scale, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
         main_stream.wait_stream(aux_stream)
         if write_cache_on_main and start_swa_cache_write is None:
-            self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
+            self._write_swa_cache(attn, swa_metadata, kv)
         if self.role.is_index_source and attn.indexer.fused_prologue_qw is not None:
             qr = (q_b_quant, q_b_scale)
         return q, qr, finish_swa_cache_write
@@ -670,7 +718,10 @@ class AscendDSAV41Impl:
             self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
             kv = compressor.wkv(hidden_states_fp32)
             score = compressor.wgate(hidden_states_fp32)
-            latent = compressor.pool_projected(kv, score, state_metadata, prev_rows=None, prev_row_indices=None)
+            if state_metadata.tree_plan is not None:
+                latent = compressor.pool_tree(kv, score, state_metadata)
+            else:
+                latent = compressor.pool_projected(kv, score, state_metadata, prev_rows=None, prev_row_indices=None)
             source_cos = state_metadata.c2_source_cos
             source_sin = state_metadata.c2_source_sin
             if source_cos is None or source_sin is None:
@@ -753,6 +804,8 @@ class AscendDSAV41Impl:
     def _can_use_mqa(self, prepared_indexer, metadata):
         if (
             not self.use_deepselect_indexer
+            # Both dense cache preparation and MQA selection assume linear causality.
+            or getattr(metadata.swa, "tree_plan", None) is not None
             or prepared_indexer.quantized_query is None
             or metadata.indexer.cache.max_cache_seq_len <= 0
         ):
@@ -868,6 +921,10 @@ class AscendDSAV41Impl:
             compressed_lengths = None
             if self.role.has_long_context and attn.shared_state.topk_lengths is not None:
                 compressed_lengths = attn.shared_state.topk_lengths[: q.shape[0]]
+            if metadata.swa.tree_plan is not None:
+                from vllm_ascend.models.deepseek_v41.tree_metadata import prepare_tree_attention
+
+                metadata = prepare_tree_attention(metadata, q, compressed_lengths, attn.window_size)
             return backend.qsmla(
                 q,
                 attn.dsa_attn.swa_cache_layer.kv_cache,
@@ -939,7 +996,7 @@ class AscendDSAV41Impl:
         )
         return output
 
-    def forward(self, attn, positions, hidden_states, output: torch.Tensor | None = None):
+    def forward(self, attn, positions, hidden_states, output: torch.Tensor | None = None, *, packed_input=None):
         # The custom-op caller provides a graph-stable output buffer.  Write
         # O-projection results into it directly instead of materializing a
         # second full hidden-state tensor and copying it at the graph boundary.
@@ -971,9 +1028,12 @@ class AscendDSAV41Impl:
             return output
         metadata = self._get_layer_metadata(forward_context.attn_metadata)
         wait_for_kv_layer_from_connector(attn.v41_layer_name)
-        q, prepared_indexer = self._prepare_inputs_and_caches(
-            attn, hidden_states, metadata, forward_context.attn_metadata
-        )
+        if packed_input is None:
+            q, prepared_indexer = self._prepare_inputs_and_caches(
+                attn, hidden_states, metadata, forward_context.attn_metadata
+            )
+        else:
+            q, prepared_indexer = self._preprocess(attn, hidden_states, metadata, metadata, packed_input=packed_input)
         num_tokens = metadata.swa.num_actual_tokens
         if num_tokens:
             positions = metadata.positions[:num_tokens]
@@ -1308,6 +1368,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False, **kwargs):
         self._device_metadata_tasks = ()
+        self._pure_tree_decode = self._uses_a5_packed_cache and kwargs.get("pure_tree_decode", False)
         common = common_attn_metadata
         num_reqs = int(getattr(common, "num_reqs", common.seq_lens.shape[0]))
         num_actual_reqs = min(int(kwargs.pop("num_actual_reqs", num_reqs)), num_reqs)
@@ -1326,7 +1387,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             counts = dict(
                 zip(
                     ("num_decodes", "num_decode_tokens", "num_prefills", "num_prefill_tokens"),
-                    _request_counts(common, num_reqs),
+                    _request_counts(common, num_actual_reqs if kwargs.get("tree_batch", False) else num_reqs),
                 )
             )
             counts_cache["request_counts"] = counts
@@ -1369,6 +1430,9 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         return req
 
     def _build_cache_slots(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
+        if self._pure_tree_decode:
+            # bind_tree_caches supplies private scratch destinations.
+            return
         # SWA uses original-token coordinates; circular state has no token slots.
         # Long KV and index K are addressed in completed compression groups.
         compressed = req.cache_kind in {"long_kv", "index_k"}
@@ -1579,7 +1643,8 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 replay_plans = self.common_v41_batch_metadata.setdefault("replay_smla_plans", {})
                 self.common_v41_smla_metadata = replay_plans.setdefault(replay_key, {})
         if (
-            not noncausal
+            not self._pure_tree_decode
+            and not noncausal
             and req.ori_sparse_indices is None
             and self._a5_causal_swa_indices is not None
             and req.positions is not None
@@ -1980,7 +2045,7 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
     def prepare_step_metadata(self, attn_metadata, layer_names, rows, prepared_metadata_ids):
         # Target MRV2 captures this producer and its event in the same graph as
         # the consumer. Other runners keep their existing per-layer ABI.
-        if not self._device_metadata_in_graph or not use_deepselect_indexer(self.vllm_config):
+        if self._pure_tree_decode or not self._device_metadata_in_graph or not use_deepselect_indexer(self.vllm_config):
             return
         if id(attn_metadata) in prepared_metadata_ids:
             return
@@ -2025,6 +2090,8 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
         self._build_qli_metadata(common, req, **kwargs)
 
     def _build_qli_metadata(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
+        if self._pure_tree_decode:
+            return
         text_config = self.vllm_config.model_config.hf_text_config
         index_topk = int(get_config_value(text_config, "index_topk"))
         if self._supports_device_ops and req.cache_kind == "index_k":

@@ -155,6 +155,7 @@ from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
     MXFPVScaleBlockZeroer,
     communicator_switch,
+    logical_kv_cache,
     prepare_v41_source_rope,
     torch_cuda_wrapper,
 )
@@ -164,6 +165,12 @@ if TYPE_CHECKING:
 
 
 def _should_skip_dp_metadata_sync(config: VllmConfig, collective_draft: bool) -> bool:
+    from vllm_ascend.worker.v2.spec_decode import tree_enabled
+
+    # This decision must be configuration-wide: a rank without local
+    # drafts still votes on the shared target and draft graph descriptors.
+    if tree_enabled(config):
+        return False
     if collective_draft:
         spec = config.speculative_config
         assert spec is not None
@@ -287,6 +294,8 @@ class NPUModelRunner(GPUModelRunner):
                 self.speculator = init_speculator(self.vllm_config, self.device, self.req_states)
             # Share the update stream between the target and draft graph managers.
             self.speculator.update_stream = self.update_stream
+            if self.ascend_config.tree_spec_decode.enabled:
+                self.speculator.bind_runner(self)
         # AscendInputBuffers has extra `seq_lens_cpu` attribute.
         # so reinitialize input_buffers here.
         self.input_buffers: AscendInputBuffers = AscendInputBuffers(
@@ -311,6 +320,8 @@ class NPUModelRunner(GPUModelRunner):
         verification_width = (
             self.num_speculative_steps if vllm_version_is("0.35.0") else vllm_config.num_spec_tokens_for_verification
         )
+        if self.ascend_config.tree_spec_decode.enabled:
+            verification_width = self.speculator.tree_shape.budget
         self.decode_query_len = verification_width + state_cls.num_new_sampled_tokens_per_step
         # Set _mc2_tokens_capacity and _reserved_mc2_mask for MoE communication optimization.
         # TODO: remove set_cos_and_sin (together with update_cos_sin) when mla can properly handle cos/sin internally
@@ -397,6 +408,7 @@ class NPUModelRunner(GPUModelRunner):
                     # Ascend's verified GEMM input rank and the new 2D logits.
                     classifier.__class__ = type("ClassifierWithReshape", (ClassifierWithReshape, type(classifier)), {})
 
+        self._configure_tree_sampling()
         expert_offload.initialize(self)
 
         # In cudagraph modes the dumper must be started before graph capture so
@@ -419,6 +431,22 @@ class NPUModelRunner(GPUModelRunner):
                 before_verify = torch.npu.memory_allocated(self.device)
                 prepare_kda_verify(layers)
                 self.model_memory_usage += torch.npu.memory_allocated(self.device) - before_verify
+
+    def _configure_tree_sampling(self) -> None:
+        if not self.ascend_config.tree_spec_decode.enabled:
+            return
+        from vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler import TreeRejectionSampler
+
+        # Core load_model recreates the sampler and grammar worker with the
+        # linear width. Both count target rows including the root, while the
+        # drafter and accepted-path buffers still use num_speculative_steps.
+        self.decode_query_len = self.speculator.tree_shape.target_query_len
+        if getattr(self, "structured_outputs_worker", None) is not None:
+            self.structured_outputs_worker.mask_stride = self.decode_query_len
+        self.batch_sharder = None  # Path pointers index the original batch.
+        if self.sampler is not None:
+            self.sampler.num_speculative_tokens = self.decode_query_len
+            self.rejection_sampler = TreeRejectionSampler(self.sampler, self.speculative_config, self.device)
 
     @runtime_guard_sample_tokens
     def sample_tokens(self, grammar_output):
@@ -484,6 +512,22 @@ class NPUModelRunner(GPUModelRunner):
         # Dummy GDN state writes can alias the reserved attention block.
         if self.kv_block_zeroer is not None:
             self.kv_block_zeroer.zero_block_ids([0])
+
+    def _init_tree_copy_views(self, shared_layers: dict[str, str]) -> None:
+        # Grouped CoW and its flat fallback both address logical blocks.
+        # Keep the connector's allocation and the layer bindings intact.
+        num_blocks = self.kv_cache_config.num_blocks
+        layers = self.compilation_config.static_forward_context
+        self.kv_caches_by_layer = {
+            name: logical_kv_cache(layers[shared_layers.get(name, name)], name, cache, num_blocks)
+            for name, cache in self.kv_caches_by_layer.items()
+        }
+        self.kv_caches = [
+            tensor
+            for cache in self.kv_caches_by_layer.values()
+            for tensor in (cache if isinstance(cache, (tuple, list)) else (cache,))
+            if tensor is not None and tensor.device == self.device
+        ]
 
     def _init_kv_zero_meta(self) -> None:
         """Use a tuple-aware zeroer for Ascend V1-compatible cache protocols."""
@@ -610,6 +654,8 @@ class NPUModelRunner(GPUModelRunner):
                 [] if resident_draft_names else getattr(self.speculator, "attn_groups", [])
             )
         shared_layers = get_shared_kv_cache_layers(self.vllm_config)
+        if getattr(self, "kv_caches_by_layer", None) and self.ascend_config.tree_spec_decode.enabled:
+            self._init_tree_copy_views(shared_layers)
         layer_specs = _get_layer_kv_cache_specs(self.kv_cache_config, shared_layers)
         if any(is_circular_kv_cache_spec(spec) for spec in layer_specs.values()):
             from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
@@ -1051,6 +1097,17 @@ class NPUModelRunner(GPUModelRunner):
                 manager._batch_budget = (drafts, batch_state.num_scheduled_tokens - drafts, budget)
         if self.pcp_manager is not None:
             self.pcp_manager.set_dispatch_batch_req_state(batch_state)
+        if self.ascend_config.tree_spec_decode.enabled and batch_state is not None:
+            # Never replay the tree graph for a same-sized prompt or a
+            # truncated proposal. Keep upstream's dummy/idle DP dispatch.
+            drafts = batch_state.num_draft_tokens_np
+            if (
+                batch_state.has_prefill
+                or drafts is None
+                or not np.all(drafts == self.decode_query_len - 1)
+                or not np.all(batch_state.num_scheduled_tokens == self.decode_query_len)
+            ):
+                uniform_token_count = None
         expert_offload.prepare_batch(self, batch_state)
         return batch_state, uniform_token_count
 
@@ -1356,6 +1413,11 @@ class NPUModelRunner(GPUModelRunner):
         # helper; PCPManager.partition_batch now takes the batch descriptor.
         if self.pcp_manager is not None:
             input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
+
+        if self.ascend_config.tree_spec_decode.enabled:
+            from vllm_ascend.worker.v2.spec_decode.tree.chain_pack import stage_tree_batch
+
+            stage_tree_batch(input_batch, self.speculator.pool, self.speculator.tree_shape)
 
         # For mla/sfa, update cos/sin. Here is for execute_model.
         update_cos_sin(input_batch.positions)

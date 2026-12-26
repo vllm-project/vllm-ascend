@@ -378,6 +378,58 @@ def get_mc2_mask():
     return _reserved_mc2_mask
 
 
+class TreeMC2Mask:
+    """Descriptor-private input for uniform target MC2 dispatch and combine.
+
+    Forward-context setup and the draft graph both write the reserved mask.
+    Neither can overwrite this binding, so a repeated prefix needs no refill.
+    MegaMoE and non-uniform dispatch keep their native communication contract.
+    """
+
+    def __init__(self, num_tokens, device):
+        self.mask = torch.ones(num_tokens, dtype=torch.bool, device=device)
+        self.bound = False
+        self.key = None
+
+    def bind(self, context, target_methods=None):
+        extras = context.additional_kwargs
+        if (
+            extras.get("moe_comm_type") is not MoECommType.MC2
+            or extras.get("is_draft_model")
+            or extras.get("use_mega_moe")
+        ):
+            return
+        # The generic registry may already hold the drafter's methods.
+        # Prefer the snapshot taken while constructing the target.
+        method = (target_methods or {}).get(MoECommType.MC2) or extras.get("moe_comm_method")
+        if getattr(getattr(method, "token_dispatcher", None), "global_bs", None) != 0:
+            return
+        if getattr(getattr(method, "moe_config", None), "deepgemm_mega_moe", False):
+            return
+        if extras.get("mc2_mask") is None or extras.get("padded_num_tokens") != self.mask.numel():
+            raise RuntimeError("Uniform tree MC2 needs one mask entry per captured target token")
+        extras["mc2_mask"] = self.mask
+        self.bound = True
+
+    def stage(self, active_tokens, *, runtime_idle):
+        if not self.bound:
+            return
+        n = self.mask.numel()
+        k = 0 if runtime_idle else n if active_tokens is None else active_tokens
+        if not 0 <= k <= n:
+            raise ValueError(f"Tree MC2 active prefix {k} exceeds graph capacity {n}")
+        stream = torch.npu.current_stream(self.mask.device)
+        key = (self.mask.data_ptr(), n, runtime_idle, k, stream.npu_stream)
+        if key == self.key:
+            return
+        self.key = None
+        if k:
+            self.mask[:k].fill_(True)
+        if k < n:
+            self.mask[k:].fill_(False)
+        self.key = key
+
+
 def _select_capacity_and_expert_density_moe_comm_method(
     num_tokens: int,
     vllm_config: VllmConfig,

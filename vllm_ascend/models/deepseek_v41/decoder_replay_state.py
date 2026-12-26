@@ -130,7 +130,12 @@ class _DecoderReplayPlan:
 
 class DecoderReplayState:
     def __init__(self, config: VllmConfig, layers: AscendDecoderReplayLayers, device: torch.device) -> None:
+        from vllm_ascend.tree_config import TreeSpecDecodeConfig
+
         self.config = config
+        self.tree_enabled = TreeSpecDecodeConfig.parse(
+            (config.additional_config or {}).get("tree_spec_decode", {})
+        ).enabled
         self.layers = layers
         num_reqs = config.scheduler_config.max_num_seqs
         local_reqs = num_reqs * (2 if getattr(config.parallel_config, "prefill_context_parallel_size", 1) > 1 else 1)
@@ -347,6 +352,11 @@ class DecoderReplayState:
         if self.slots is None:
             self._initialize(inputs)
         if for_capture or mode != CUDAGraphMode.NONE or get_mrv2_in_profile_run():
+            return
+
+        # Use a configuration-wide decision, including idle DP peers. Linear
+        # compaction and replay floors cannot represent sibling ownership.
+        if self.tree_enabled:
             return
 
         # Compaction requires coordinated execution lengths across DP replicas.

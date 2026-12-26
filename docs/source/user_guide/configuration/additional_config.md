@@ -35,6 +35,7 @@ The following table lists additional configuration options available in vLLM Asc
 
 | Name                                | Type | Default | Description                                                                                               |
 |-------------------------------------|------|---------|-----------------------------------------------------------------------------------------------------------|
+| `tree_spec_decode` | dict | `{"enabled": false}` | A5 V4.1 MRV2 eager tree verification for DFlash and DSpark. Set `budget` (1–63 non-root nodes) between draft depth and depth times `topk` (1–16, default 1). Optional `depth_penalty` is nonnegative and `keep_origin_chain` defaults to false. Disable to use the regular chain. |
 | `xlite_graph_config`                | dict | `{}`    | Configuration options for Xlite graph mode                                                                |
 | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |

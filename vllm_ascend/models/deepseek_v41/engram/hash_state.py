@@ -32,6 +32,7 @@ from vllm.triton_utils import triton
 
 from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 from vllm_ascend.ops.triton.engram_hash import _engram_req_index_kernel, _hash_ids_kernel
+from vllm_ascend.tree_config import TreeSpecDecodeConfig
 
 _HASH_BLOCK_TOKENS = 32
 
@@ -114,7 +115,9 @@ def create_engram_hash_state(
     layout = EngramLayout.from_config(config)
     assert layout is not None, "Engram hash state needs at least one Engram layer"
     state = AscendNgramHashState(vllm_config, layout, AscendEngramSlotCache(swa_cache_layer))
+    tree = TreeSpecDecodeConfig.parse((vllm_config.additional_config or {}).get("tree_spec_decode", {}))
     state.register_hash_warmup(
+        tree_width=tree.budget if tree.enabled else 0,
         image_token_id=config.image_token_id,
         image_pad_token_id=getattr(config, "image_pad_token_id", config.image_token_id + 1),
         row_sharded=row_sharded,
@@ -154,12 +157,27 @@ class AscendNgramHashState(NgramHashState):
         mask_out: torch.Tensor | None = None,
         blocked_mask: bool = False,
         layer_first: bool = False,
+        tree_parents: torch.Tensor | None = None,
+        tree_num_nodes: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Compute [tokens, layers, hash columns] (or layer-first) int32 hashes.
 
         When ``dead_mask`` is None, image-sentinel and valid-token masking plus
         keep-mask emission are fused into ``_hash_ids_kernel``.
         """
+        if tree_parents is not None or tree_num_nodes is not None:
+            requests = query_start_loc.numel() - 1
+            if (
+                self.use_slot_cache
+                or tree_parents is None
+                or tree_num_nodes is None
+                or tree_parents.ndim != 2
+                or tree_parents.shape[0] != requests
+                or tree_num_nodes.shape != (requests,)
+                or not tree_parents.is_contiguous()
+                or not tree_num_nodes.is_contiguous()
+            ):
+                raise ValueError("Tree hashing requires contiguous slotless parent and count tensors")
         cache = self._cache if self.use_slot_cache else None
         num_tokens = input_ids.shape[0]
         num_layers, max_ngram = self.multipliers.shape
@@ -192,13 +210,15 @@ class AscendNgramHashState(NgramHashState):
                 mask_out=mask_out,
                 blocked_mask=blocked_mask,
                 layer_first=layer_first,
+                tree_parents=tree_parents,
+                tree_num_nodes=tree_num_nodes,
             ),
             (grid, num_layers),
         )
         return output
 
     def register_hash_warmup(
-        self, *, image_token_id: int, image_pad_token_id: int, row_sharded: bool, layer_first: bool
+        self, *, image_token_id: int, image_pad_token_id: int, row_sharded: bool, layer_first: bool, tree_width: int = 0
     ) -> None:
         # MRV2 uses contiguous input and lookback buffers. Token and request
         # counts are dynamic, but masking and the output layout specialize.
@@ -233,6 +253,12 @@ class AscendNgramHashState(NgramHashState):
                         layer_first=layer_first,
                     )
                 )
+        if tree_width:
+            # Parents and counts match allocate_layout's root-excluded INT32
+            # storage. Keep the linear signatures for prefill and dummy runs.
+            parents = TritonWarmupTensor(torch.int32, shape=(1, tree_width))
+            counts = TritonWarmupTensor(torch.int32, shape=(1,))
+            cases += [dict(case, tree_parents=parents, tree_num_nodes=counts, TREE_WIDTH=tree_width) for case in cases]
         _HASH_IDS.register_warmup(tuple(cases))
 
     def _hash_launch_args(
@@ -254,6 +280,8 @@ class AscendNgramHashState(NgramHashState):
         mask_out=None,
         blocked_mask=False,
         layer_first=False,
+        tree_parents=None,
+        tree_num_nodes=None,
     ):
         num_heads = self.primes.shape[-1]
         # Compile-only inputs need pointer dtypes, while forward uses the
@@ -305,5 +333,8 @@ class AscendNgramHashState(NgramHashState):
             WRITE_MASK=mask_out is not None,
             BLOCKED_MASK=blocked_mask,
             LAYER_FIRST=layer_first,
+            tree_parents=tree_parents,
+            tree_num_nodes=tree_num_nodes,
+            TREE_WIDTH=0 if tree_parents is None else tree_parents.shape[1],
             num_warps=4,
         )

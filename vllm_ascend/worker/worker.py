@@ -407,7 +407,7 @@ class NPUWorker(GPUWorker):
                     if os.path.exists(lock_file_path):
                         os.remove(lock_file_path)
                 except Exception:
-                    return
+                    pass
 
     def set_metrics_level(self, level: str) -> str:
         """Set this worker process's MS metric level. Called by collective RPC."""
@@ -918,6 +918,14 @@ class NPUWorker(GPUWorker):
         kv_cache_groups = get_kv_cache_groups(self.vllm_config, configs)
         if not kv_cache_groups or get_shared_backing_layers(kv_cache_groups):
             return available_memory
+        tree = get_ascend_config().tree_spec_decode
+        if tree.enabled:
+            from vllm_ascend.models.deepseek_v41.cache_config import tree_tail_layout
+
+            _, reserved, _ = tree_tail_layout(self.vllm_config, kv_cache_groups, tree)
+            if available_memory <= reserved:
+                raise ValueError("Insufficient KV memory for tree scratch")
+            return available_memory - reserved
         # Ascend's DSV4/V4.1 and GLM-Next planners already account for shared
         # physical storage across all groups. Their budgets must not take the
         # generic per-layer scale, including when the runner uses sparse SFA.
@@ -1124,6 +1132,17 @@ class NPUWorker(GPUWorker):
                 self.model_runner.get_model(),
             )
 
+    def _execute_tree_warmup(self, scheduler_output: SchedulerOutput):
+        # Core synthesizes draft placeholders from draft depth, bypassing
+        # TreeScheduler. Only the target rows expand to the verification budget.
+        for req_id in scheduler_output.scheduled_spec_decode_tokens:
+            scheduler_output.scheduled_spec_decode_tokens[req_id] = [0] * (self.model_runner.decode_query_len - 1)
+        for request in scheduler_output.scheduled_new_reqs:
+            # Tree rejection does not support generated-token logprobs.
+            if request.sampling_params is not None:
+                request.sampling_params.logprobs = None
+        return self.execute_model(scheduler_output)
+
     def compile_or_warm_up_model(self) -> CompilationTimes:
         # Note: need to adapt for graph mode.
         warmup_sizes = (self.vllm_config.compilation_config.compile_sizes or []).copy()
@@ -1234,7 +1253,11 @@ class NPUWorker(GPUWorker):
                         eplb.suppress() if eplb is not None else nullcontext(),
                         offload_manager.suppress_cache_observation() if offload_manager is not None else nullcontext(),
                     ):
-                        warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
+                        execute = self.execute_model
+                        tree = getattr(get_ascend_config(), "tree_spec_decode", None)
+                        if tree is not None and tree.enabled is True:
+                            execute = self._execute_tree_warmup
+                        warmup_kernels(self.model_runner, execute, self.sample_tokens)
                 except torch.OutOfMemoryError:
                     # A warmup is an optimization, never a reason to fail engine
                     # startup: fall back to compiling those kernels on first use.

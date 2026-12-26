@@ -87,6 +87,11 @@ class AscendW4A8MXFPDynamicLinearMethod(AscendLinearScheme):
         params_dict["weight_scale"] = torch.empty(output_size, input_size // self.group_size, dtype=torch.uint8)
         return params_dict
 
+    @property
+    def accepts_cbd_mx(self) -> bool:
+        """Accept unpadded group-32 E4M3 activations with MAX_EXPONENT scales."""
+        return self.group_size == 32
+
     def prepare_input_for_overlap(
         self,
         layer: torch.nn.Module,

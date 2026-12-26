@@ -78,9 +78,10 @@ from vllm_ascend.ascend_config import (
     get_ascend_config,
     is_deepgemm_mega_moe_requested,
 )
-from vllm_ascend.ascend_forward_context import MoECommType, select_moe_comm_method
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, select_moe_comm_method
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
 from vllm_ascend.attention.dsa_v41 import (
+    AscendDSAV41Impl,
     DeepseekV41CacheLayer,
     dsa_v41_forward,
     dsa_v41_write_kv,
@@ -98,6 +99,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
 )
 from vllm_ascend.models.deepseek_v41.mega_mhc import mega_mhc, mega_mhc_qkv
 from vllm_ascend.models.deepseek_v41.mega_mhc_moe import mega_mhc_moe
+from vllm_ascend.ops import cannbot_dsl as cbd
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
 from vllm_ascend.ops.fused_moe.router.fused_topk_router import (
     DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID,
@@ -245,8 +247,8 @@ class DeepseekV41MLP(nn.Module):
 
     def forward(self, x):
         gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
-        x, _ = self.down_proj(x)
+        packed = cbd.down_input(gate_up, self.act_fn, self.down_proj)
+        x, _ = self.down_proj(self.act_fn(gate_up) if packed is None else packed)
         return x
 
 
@@ -424,6 +426,7 @@ class DeepseekV41MoE(nn.Module):
         hidden_states: torch.Tensor,
         input_ids: torch.Tensor | None = None,
         already_sequence_parallel: bool = False,
+        shared_mx: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
@@ -440,6 +443,7 @@ class DeepseekV41MoE(nn.Module):
             hidden_states=hidden_states,
             router_logits=router_logits,
             input_ids=input_ids,
+            **({"shared_mx": shared_mx} if shared_mx is not None else {}),
         )
 
         fused_moe_out_is_tuple = isinstance(fused_moe_out, tuple)
@@ -1316,6 +1320,7 @@ class DeepseekV41DecoderLayer(nn.Module):
 
     def _forward_ffn(self, x, residual, attn_mixes: MHCMixes, input_ids, image_token_mask=None):
         norm = self.post_attention_layernorm
+        shared_mx = None
         if self._supports_deepgemm_mega_mhc(x, residual, norm):
             args = self._mega_mhc_args(
                 x,
@@ -1341,23 +1346,88 @@ class DeepseekV41DecoderLayer(nn.Module):
                     return residual, x, MHCMixes(pre=pre, post=post, comb=comb)
             residual, x, post, comb, pre = mega_mhc(*args)
         else:
-            residual = self.hc_post(x, residual, attn_mixes.post, attn_mixes.comb)
+            fused = None
+            if not self.use_sequence_parallel and not self.use_pcp:
+                fused = cbd.hc_post_norm(x, residual, attn_mixes, norm)
+            residual = fused[0] if fused is not None else self.hc_post(x, residual, attn_mixes.post, attn_mixes.comb)
+            # hc_pre_v3 always writes y as well as the three next mixes.
+            # With CBD the incoming pre already supplied the delayed collapse.
             x, post, comb, pre = self.hc_pre(
                 residual, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, attn_mixes.pre
             )
-            x = norm(x)
-        x = self.mlp(x, input_ids=input_ids, already_sequence_parallel=self.use_sequence_parallel)
+            # Keep the router input in BF16. Only local, standalone shared
+            # experts can reuse this exact token order and scale layout.
+            shared = getattr(self.mlp, "shared_experts", None)
+            can_share = (
+                shared is not None
+                and not self.use_sequence_parallel
+                and not self.use_pcp
+                and self.mlp.tp_size == 1
+                and not self.mlp.is_sequence_parallel
+                and getattr(self.mlp.experts, "ascend_shared_experts", None) is not None
+                and not self.mlp.experts._megamoe_shared_expert_fused
+            )
+            if fused is not None:
+                x = fused[1]
+                if can_share and cbd.accepts_mx(shared.gate_up_proj):
+                    shared_mx = fused[2:]
+            elif can_share:
+                x, shared_mx = cbd.norm_input(norm, x, shared.gate_up_proj)
+            else:
+                x = norm(x)
+        x = self.mlp(
+            x,
+            input_ids=input_ids,
+            already_sequence_parallel=self.use_sequence_parallel,
+            **({"shared_mx": shared_mx} if shared_mx is not None else {}),
+        )
         return residual, x, MHCMixes(pre=pre, post=post, comb=comb)
 
-    def _prepare_attention_input(self, hidden_states, pre_mix):
+    def _prepare_attention_input(self, hidden_states, pre_mix, *, for_decode=False):
         x, post, comb, pre = self.hc_pre(hidden_states, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, pre_mix)
-        return self.input_layernorm(x), MHCMixes(pre=pre, post=post, comb=comb)
+        attn = self.self_attn
+        packed = None
+        if (
+            for_decode
+            and not self.use_sequence_parallel
+            and not self.use_pcp
+            and type(attn.v41_impl) is AscendDSAV41Impl
+            and attn.v41_impl.can_share_mx(attn)
+        ):
+            x, packed = cbd.norm_input(self.input_layernorm, x, attn.wq_a, attn.wkv)
+        else:
+            x = self.input_layernorm(x)
+        return x, MHCMixes(pre=pre, post=post, comb=comb), packed
 
     def _try_fuse_attention_input(self, x, residual, ffn_mixes: MHCMixes, mhc_state: DecoderMHCState):
         norm = self.input_layernorm
         # Engram must update the materialized residual before attention.
-        if self.engram is not None or not self._supports_deepgemm_mega_mhc(x, residual, norm):
+        if self.engram is not None:
             return None
+        if not self._supports_deepgemm_mega_mhc(x, residual, norm):
+            if self.use_sequence_parallel or self.use_pcp:
+                return None
+            mask = None
+            if is_forward_context_available() and _EXTRA_CTX.moe_comm_type == MoECommType.MC2:
+                extras = get_forward_context().additional_kwargs
+                if not extras.get("use_mega_moe") and not extras.get("is_draft_model"):
+                    mask = _EXTRA_CTX.mc2_mask
+            fused = cbd.hc_post_norm(x, residual, ffn_mixes, norm, mask)
+            if fused is None:
+                return None
+            residual, x, q, scale_mx = fused
+            _, post, comb, pre = self.hc_pre(
+                residual, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, ffn_mixes.pre
+            )
+            attn = self.self_attn
+            if (
+                type(attn.v41_impl) is AscendDSAV41Impl
+                and attn.v41_impl.can_share_mx(attn)
+                and cbd.accepts_mx(attn.wq_a)
+                and cbd.accepts_mx(attn.wkv)
+            ):
+                mhc_state.attention_qkv = (q, scale_mx)
+            return residual, (x, MHCMixes(pre=pre, post=post, comb=comb))
         args = self._mega_mhc_args(
             x,
             residual,
@@ -1394,7 +1464,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         """Project the attention input and write this layer's cache only."""
         assert not self.use_sequence_parallel and self.prefill_context_parallel_size == 1
         del positions, input_ids
-        x, _ = self._prepare_attention_input(hidden_states, pre_mix)
+        x, _, _ = self._prepare_attention_input(hidden_states, pre_mix)
         self.self_attn.write_kv(x)
 
     def forward(
@@ -1410,7 +1480,7 @@ class DeepseekV41DecoderLayer(nn.Module):
     ):
         packed_qkv = None
         if mhc_state is None or mhc_state.attention_inputs is None:
-            x, attn_mixes = self._prepare_attention_input(hidden_states, pre_mix)
+            x, attn_mixes, packed_qkv = self._prepare_attention_input(hidden_states, pre_mix, for_decode=True)
         else:
             x, attn_mixes = mhc_state.attention_inputs
             mhc_state.attention_inputs = None
@@ -1849,6 +1919,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         block_table=None,
         *,
         token_indices=None,
+        tree_parents=None,
+        tree_num_nodes=None,
         force_dummy=False,
         output_buffers=None,
         ready_events=None,
@@ -1941,6 +2013,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                     None,
                     slot_mapping,
                     block_table,
+                    tree_parents=tree_parents,
+                    tree_num_nodes=tree_num_nodes,
                     image_token_id=image_token_id,
                     image_pad_token_id=image_pad_token_id,
                     valid_token_count=valid_token_count,
@@ -1972,6 +2046,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                     engram_dead_mask(lookback_token_ids, image_token_id, image_pad_token_id),
                     slot_mapping,
                     block_table,
+                    tree_parents=tree_parents,
+                    tree_num_nodes=tree_num_nodes,
                 )
                 if token_indices is not None:
                     hashes = hashes.index_select(0, token_indices)
@@ -2130,7 +2206,16 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         )
 
     @contextmanager
-    def captured_engram_inputs(self, input_ids, positions, lookback_token_ids, query_start_loc, valid_token_count):
+    def captured_engram_inputs(
+        self,
+        input_ids,
+        positions,
+        lookback_token_ids,
+        query_start_loc,
+        valid_token_count,
+        tree_parents=None,
+        tree_num_nodes=None,
+    ):
         """Capture producer (and optional overlap stream) inside the same graph.
 
         When ``_engram_overlap_enabled`` is False (single-stream, DeepInfer
@@ -2150,6 +2235,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                     query_start_loc,
                     output_tokens=num_tokens,
                     valid_token_count=valid_token_count,
+                    tree_parents=tree_parents,
+                    tree_num_nodes=tree_num_nodes,
                     direct_packed=True,
                 )
                 yield {
@@ -2167,6 +2254,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 output_tokens=num_tokens,
                 mask_output_buffer=mask_buffer,
                 valid_token_count=valid_token_count,
+                tree_parents=tree_parents,
+                tree_num_nodes=tree_num_nodes,
             )
             yield {
                 "engram_lookups": buffers,
@@ -2183,7 +2272,15 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         assert self._engram_capture_events is not None
         mask_ready, events = self._engram_capture_events
         try:
-            self._start_captured_engram(input_ids, positions, lookback_token_ids, query_start_loc, valid_token_count)
+            self._start_captured_engram(
+                input_ids,
+                positions,
+                lookback_token_ids,
+                query_start_loc,
+                valid_token_count,
+                tree_parents,
+                tree_num_nodes,
+            )
             yield {
                 "engram_lookups": buffers,
                 "engram_mask": mask_buffer,
@@ -2201,6 +2298,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         lookback_token_ids: torch.Tensor,
         query_start_loc: torch.Tensor,
         valid_token_count: torch.Tensor,
+        tree_parents=None,
+        tree_num_nodes=None,
     ) -> None:
         # Runner-owned input storage and model-owned output storage outlive replay.
         # Lookup intermediates are allocated and consumed on the auxiliary stream.
@@ -2221,6 +2320,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 mask_output_buffer=mask_buffer,
                 mask_ready_event=mask_ready,
                 valid_token_count=valid_token_count,
+                tree_parents=tree_parents,
+                tree_num_nodes=tree_num_nodes,
             )
 
     @staticmethod
@@ -2307,6 +2408,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         block_table=None,
         *,
         token_indices=None,
+        tree_parents=None,
+        tree_num_nodes=None,
         force_dummy=False,
         cg_mode=None,
     ):
@@ -2352,6 +2455,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 slot_mapping,
                 block_table,
                 token_indices=token_indices,
+                tree_parents=tree_parents,
+                tree_num_nodes=tree_num_nodes,
                 force_dummy=force_dummy,
                 output_tokens=output_tokens,
                 direct_packed=True,
@@ -2377,6 +2482,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             slot_mapping,
             block_table,
             token_indices=token_indices,
+            tree_parents=tree_parents,
+            tree_num_nodes=tree_num_nodes,
             force_dummy=force_dummy,
             output_buffers=graph_inputs["engram_lookups"],
             ready_events=graph_inputs.get("engram_pending"),
@@ -2404,6 +2511,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 slot_mapping,
                 block_table,
                 token_indices,
+                tree_parents,
+                tree_num_nodes,
             ):
                 if isinstance(tensor, torch.Tensor) and tensor.device.type == "npu":
                     tensor.record_stream(stream)
@@ -2729,6 +2838,8 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         block_table=None,
         *,
         token_indices=None,
+        tree_parents=None,
+        tree_num_nodes=None,
         force_dummy=False,
         cg_mode=None,
     ):
@@ -2741,6 +2852,8 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
             slot_mapping,
             block_table,
             token_indices=token_indices,
+            tree_parents=tree_parents,
+            tree_num_nodes=tree_num_nodes,
             force_dummy=force_dummy,
             cg_mode=cg_mode,
         )
@@ -2778,12 +2891,20 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         engram_mask_ready_event=None,
         engram_query_start_loc=None,
         engram_valid_token_count=None,
+        engram_tree_parents=None,
+        engram_tree_num_nodes=None,
     ):
         if self.use_flashmla:
             self.model.shared_attention_state.begin_flashmla_forward()
         if engram_query_start_loc is not None:
             with self.model.captured_engram_inputs(
-                input_ids, positions, lookback_token_ids, engram_query_start_loc, engram_valid_token_count
+                input_ids,
+                positions,
+                lookback_token_ids,
+                engram_query_start_loc,
+                engram_valid_token_count,
+                engram_tree_parents,
+                engram_tree_num_nodes,
             ) as graph_inputs:
                 return self.model(
                     input_ids,

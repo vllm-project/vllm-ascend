@@ -251,6 +251,123 @@ class DeepseekV41Indexer(nn.Module):
             return quantize_mxfp4_indexer(query)
         return quantize_indexer_query(query)
 
+    def _select_tree(self, query, weights, positions, cache, metadata, **options):
+        """Score committed prefix and private emitting ancestors independently."""
+        from vllm_ascend.ops import packaged_attention as ops
+        from vllm_ascend.ops.triton.spec_decode.tree.a5_joint_topk import merge_a5_tree_indexer_topk
+
+        plan = metadata.tree_plan
+        q = options["quantized_query"]
+        qs = options["query_scale"].view(q.shape[0], q.shape[1], 2, 2)
+        weights = weights.float().contiguous()
+        topk = options["topk"]
+        ratio = options["compress_ratio"]
+        candidates = options["candidates"]
+        lengths = options["candidate_lengths"]
+        selected = options["indices_output"]
+        selected_lengths = options["topk_lengths"]
+        producer = options["is_candidate_source"]
+        consumer = options["uses_candidate_filter"]
+        block_size = options["candidate_block_size"]
+        if metadata.qli_metadata is not None:
+            wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(metadata.qli_metadata))
+
+        # Ordinary prompt chunks retain causal QLI/QSLI and linear writes.
+        # Preserve their candidates before merging the tree rows below.
+        if plan["mixed"]:
+            _, linear_candidates = self.packed_cache_ops.run_a5_indexer(
+                query, weights, positions, cache, metadata, **options
+            )
+            if producer:
+                candidates.copy_(linear_candidates)
+        live = plan["req_valid"][:, None]
+        used = (plan["prefix"] // ratio).int().contiguous()
+        common = dict(
+            cu_seqlens_q=plan["query_start_loc"].int().contiguous(),
+            seqused_k=used,
+            cmp_residual_k=None,
+            mask_mode=0,
+            cmp_ratio=ratio,
+            layout_q="TND",
+            layout_k="PA_BBND",
+            max_seqlen_q=-1,
+        )
+        geometry = dict(
+            batch_size=plan["n_req"], max_seqlen_k=-1, num_heads_q=q.shape[1], num_heads_k=1, head_dim=128, topk=topk
+        )
+        if consumer:
+            if len(cache) != 3 or block_size != 8:
+                raise ValueError("A5 QSLI requires folded 8-row candidate blocks")
+            # The linear pass needs its original candidate lengths on every
+            # consumer. Only the prefix pass excludes prefill and empty prefixes.
+            # Keep zero-prefix tree rows live for the private ancestor merge.
+            prefix_lengths = torch.where(live & (plan["start"][:, None] >= ratio), lengths, 0).contiguous()
+            op_meta = ops.quant_sparse_lightning_indexer_metadata(
+                prefix_lengths, **common, **geometry, quant_mode=1, candidate_block_size=block_size
+            )
+            ids, values = ops.quant_sparse_lightning_indexer(
+                q,
+                cache[2].squeeze(2),
+                weights,
+                qs,
+                candidates,
+                prefix_lengths,
+                topk,
+                1,
+                block_size,
+                **common,
+                block_table=metadata.block_table,
+                metadata=op_meta,
+                return_value=True,
+            )
+        else:
+            candidate_args = dict(
+                candidate_topk_blocks=options["candidate_topk_blocks"] if producer else -1,
+                candidate_block_size=block_size if producer else -1,
+            )
+            op_meta = ops.quant_lightning_indexer_metadata(**common, **geometry, **candidate_args)
+            # The packaged dispatcher views both scales as E8M0 for CANN.
+            ids, values, blocks, counts = ops.quant_lightning_indexer(
+                q,
+                cache[0],
+                weights,
+                qs,
+                cache[1].unflatten(-1, (2, 2)),
+                topk,
+                5,
+                **common,
+                **candidate_args,
+                block_table=metadata.block_table,
+                metadata=op_meta,
+                return_value=True,
+            )
+            if producer:
+                blocks = torch.where(live[:, :, None], blocks, candidates if plan["mixed"] else -1)
+                counts = torch.where(live, counts, lengths if plan["mixed"] else 0)
+                candidates.copy_(blocks)
+                lengths.copy_(counts)
+        joint, sizes = merge_a5_tree_indexer_topk(
+            plan,
+            ratio,
+            metadata.block_table.shape[1],
+            metadata.tree_scratch,
+            ids,
+            values,
+            q,
+            qs,
+            weights,
+            cache[0],
+            cache[1],
+            topk=topk,
+        )
+        winners = joint.squeeze(1)
+        if plan["mixed"]:
+            winners = torch.where(live, winners, selected)
+            sizes = torch.where(live, sizes, selected_lengths)
+        selected.copy_(winners)
+        selected_lengths.copy_(sizes)
+        return selected, candidates
+
     def select_projected(
         self,
         query,
@@ -287,6 +404,28 @@ class DeepseekV41Indexer(nn.Module):
             if is_candidate_source:
                 candidates = torch.full(candidate_shape, -1, dtype=torch.int32, device=query.device)
             return selected, candidates
+        if getattr(source_metadata, "tree_plan", None) is not None:
+            if quantized_query is None:
+                quantized_query, query_scale = self.quantize_query(query)
+            return self._select_tree(
+                query,
+                weights,
+                positions,
+                source_cache,
+                source_metadata,
+                topk=topk,
+                compress_ratio=self.compress_ratio,
+                is_candidate_source=is_candidate_source,
+                uses_candidate_filter=uses_candidate_filter,
+                candidate_topk_blocks=candidate_topk_blocks,
+                candidate_block_size=candidate_block_size,
+                candidates=candidates,
+                candidate_lengths=candidate_lengths,
+                topk_lengths=topk_lengths,
+                indices_output=indices_output,
+                quantized_query=quantized_query,
+                query_scale=query_scale,
+            )
         if source_metadata.max_cache_seq_len == 0:
             if indices_output is not None:
                 indices_output.fill_(-1)

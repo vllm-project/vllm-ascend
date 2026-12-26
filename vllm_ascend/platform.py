@@ -644,6 +644,13 @@ class NPUPlatform(Platform):
         apply_model_overrides(vllm_config)
         _fix_upstream_eplb_config(vllm_config, ascend_config)
         _configure_scheduler(vllm_config, ascend_config)
+        if ascend_config.tree_spec_decode.enabled:
+            scheduler = vllm_config.scheduler_config
+            name = "TreeAsyncScheduler" if scheduler.async_scheduling else "TreeScheduler"
+            cls_name = f"vllm_ascend.core.tree_scheduler.{name}"
+            if scheduler.scheduler_cls not in (None, cls_name):
+                raise ValueError("Tree verification needs the standard MRV2 scheduling policy")
+            scheduler.scheduler_cls = cls_name
         _update_compilation_modes(vllm_config, ascend_config)
         _setup_compile_backend(
             vllm_config,

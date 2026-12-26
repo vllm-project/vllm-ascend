@@ -45,6 +45,33 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
         # because upstream's init_cudagraph_manager creates the manager without it.
         self.speculator = speculator
 
+    def _capture_stream(self, desc):
+        stream = super()._capture_stream(desc)
+        shape = getattr(self.speculator, "tree_shape", None)
+        if shape is not None:
+            from vllm_ascend import envs
+            from vllm_ascend.ops.triton.spec_decode.tree.topk_lse_v2 import _split_geometry, reserve_candidates
+
+            # The upstream manager can skip eager warmup for some descriptors.
+            if envs.VLLM_ASCEND_TREE_FUSED_TOPK_LSE:
+                rows = desc.num_reqs or min(desc.num_tokens, self.max_num_reqs)
+                v = self.vllm_config.model_config.get_vocab_size()
+                k = min(shape.topk, shape.budget, v)
+                # DSpark scores one root then k frontier parents per request.
+                # Independent DFlash scores every depth in a single call.
+                frontier_rows = rows * k
+                with torch.npu.stream(stream):
+                    for m in sorted({rows, frontier_rows, rows * shape.depth}):
+                        geometry = _split_geometry(m, v, k)
+                        if geometry:
+                            reserve_candidates(self.device, m, k, geometry[0])
+        return stream
+
+    def release_graphs(self) -> None:
+        super().release_graphs()
+        if self.speculator is not None:
+            self.speculator.draft_graph_replay_metadata = None
+
     def capture(
         self,
         forward_fn: Callable,

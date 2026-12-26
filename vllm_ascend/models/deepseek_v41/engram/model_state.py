@@ -113,6 +113,16 @@ class EngramModelState(AscendModelState):
                     "engram_query_start_loc": torch.zeros(self.max_num_reqs + 1, dtype=torch.int32, device=device),
                     "engram_valid_token_count": torch.zeros(1, dtype=torch.int32, device=device),
                 }
+                from vllm_ascend.tree_config import TreeSpecDecodeConfig
+
+                tree = TreeSpecDecodeConfig.parse((vllm_config.additional_config or {}).get("tree_spec_decode", {}))
+                if tree.enabled:
+                    self._engram_graph_inputs.update(
+                        engram_tree_parents=torch.zeros(
+                            (self.max_num_reqs, tree.budget), dtype=torch.int32, device=device
+                        ),
+                        engram_tree_num_nodes=torch.zeros(self.max_num_reqs, dtype=torch.int32, device=device),
+                    )
 
     def add_request(self, req_index: int, new_req_data) -> None:
         super().add_request(req_index, new_req_data)
@@ -302,11 +312,24 @@ class EngramModelState(AscendModelState):
             if not dummy:
                 query[: batch.num_reqs + 1].copy_(batch.query_start_loc[: batch.num_reqs + 1])
             graph_inputs["engram_valid_token_count"].fill_(valid_tokens)
+            if "engram_tree_parents" in graph_inputs:
+                parents = graph_inputs["engram_tree_parents"]
+                counts = graph_inputs["engram_tree_num_nodes"]
+                plan = None if dummy else getattr(batch, "tree_plan", None)
+                n = 0 if plan is None else batch.num_reqs
+                if plan is not None:
+                    parents[:n].copy_(plan["parents"])
+                    counts[:n].copy_(plan["counts"])
+                parents[n:].zero_()
+                counts[n:].zero_()
             model_inputs.update(graph_inputs)
             # Replay reads these buffers directly, bypassing the model pre-hook.
             return model_inputs
         # DP lookup needs the forward context, which is not established yet.
+        from ..engram_lifecycle import tree_hash_inputs
+
         self._engram_inputs = {
+            **({} if dummy else tree_hash_inputs(batch)),
             "input_ids": batch.input_ids[: batch.num_tokens],
             "positions": batch.positions[: batch.num_tokens],
             "padded_tokens": input_batch.num_tokens_after_padding,

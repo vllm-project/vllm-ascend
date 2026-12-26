@@ -49,6 +49,16 @@ def _bool_env(name: str, default: bool) -> bool:
 
 
 env_variables: dict[str, Callable[[], Any]] = {
+    # Offline CBD artifact store and live A/B controls (read again at recapture).
+    "VLLM_ASCEND_CBD_CACHE_DIR": lambda: os.getenv("VLLM_ASCEND_CBD_CACHE_DIR"),
+    "VLLM_ASCEND_CBD_ALLOW_LAZY_COMPILE": lambda: _bool_env("VLLM_ASCEND_CBD_ALLOW_LAZY_COMPILE", False),
+    "VLLM_ASCEND_CBD_EAGER": lambda: _bool_env("VLLM_ASCEND_CBD_EAGER", False),
+    "VLLM_ASCEND_CBD_CLIPPED_SWIGLU": lambda: _bool_env("VLLM_ASCEND_CBD_CLIPPED_SWIGLU", True),
+    "VLLM_ASCEND_CBD_RMSNORM_MXQUANT": lambda: _bool_env("VLLM_ASCEND_CBD_RMSNORM_MXQUANT", True),
+    "VLLM_ASCEND_TREE_FUSED_TOPK_LSE": lambda: _bool_env("VLLM_ASCEND_TREE_FUSED_TOPK_LSE", True),
+    "VLLM_ASCEND_TREE_HEAD_TILED_PRIVATE": lambda: _bool_env("VLLM_ASCEND_TREE_HEAD_TILED_PRIVATE", True),
+    "VLLM_ASCEND_CBD_KV_NORM_ROPE": lambda: _bool_env("VLLM_ASCEND_CBD_KV_NORM_ROPE", True),
+    "VLLM_ASCEND_CBD_HC_POST_NORM": lambda: _bool_env("VLLM_ASCEND_CBD_HC_POST_NORM", False),
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
     # means all number of CPU cores will be used.

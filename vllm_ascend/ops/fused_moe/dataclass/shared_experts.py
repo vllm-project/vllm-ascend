@@ -83,3 +83,4 @@ class PreparedSharedExpertInput:
     hidden_states: torch.Tensor
     is_gathered: bool = False
     ready_event: torch.npu.Event | None = None
+    shared_mx: tuple[torch.Tensor, torch.Tensor] | None = None
