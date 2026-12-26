@@ -17,6 +17,9 @@
 # AscendMTPSpeculator layers the shared Ascend draft loop
 # (AscendTargetDependentARSpeculator) on upstream MTPSpeculator. All MLA-specific
 # handling lives in the base, gated by is_mla.
+from functools import wraps
+
+import torch
 from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
 
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import AscendTargetDependentARSpeculator
@@ -26,4 +29,12 @@ class AscendMTPSpeculator(AscendTargetDependentARSpeculator, MTPSpeculator):
     """Ascend MTP speculator (MLA draft). All MLA handling is in the base
     (AscendTargetDependentARSpeculator)"""
 
-    pass
+    @wraps(AscendTargetDependentARSpeculator.propose)
+    @torch.inference_mode()
+    def propose(self, input_batch, attn_metadata, slot_mappings, last_hidden_states, *args, **kwargs):
+        # Only target states need preparation. Subsequent steps consume draft feedback directly.
+        draft = getattr(self, "model", None)
+        prepare = getattr(draft, "prepare_target_hidden_states", None)
+        if prepare is not None:
+            last_hidden_states = prepare(last_hidden_states)
+        return super().propose(input_batch, attn_metadata, slot_mappings, last_hidden_states, *args, **kwargs)
