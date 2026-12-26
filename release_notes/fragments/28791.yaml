@@ -1,0 +1,5 @@
+pr: 28791
+entries:
+  - category: bugfix
+    text: >-
+      Fixed unbounded host memory growth on MooncakeConnectorV1 decode instances in P/D disaggregation that accumulated with every request and could cause out-of-memory failures over long-running serving, particularly with decode context parallelism (DCP) or hybrid KV cache layouts. Duplicate completion signals sent to idle prefill ports on multi-pull transfers are also eliminated. No configuration change is required.
