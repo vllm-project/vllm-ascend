@@ -109,6 +109,8 @@ class HardwareCapability(Enum):
     ENGRAM_UNROTATED_GATE = auto()
     # Separate inverse-rotation MatMul followed by a chunked fused A3 gate.
     ENGRAM_ROTATED_GATE = auto()
+    # Fuse the MRV2 Engram history and graph-coordinate staging on A2.
+    ENGRAM_GRAPH_INPUT_STAGING = auto()
     # Decode native FP8 codes and E8M0 group scales in Engram table lookups.
     ENGRAM_MXFP8 = auto()
     # Enable the DeepGEMM MegaMHC integration on supported devices.
@@ -491,6 +493,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 HardwareCapability.RMS_NORM_CAST,
                 HardwareCapability.NPU_TOP_K_TOP_P,
                 HardwareCapability.QFA_INT8_PAGED_ATTENTION,
+                HardwareCapability.ENGRAM_GRAPH_INPUT_STAGING,
                 # Atlas A2 provides the CANN MegaMoe operator for the INT
                 # quant paths (arch22 kernel, e.g.
                 # mega_moe_kernel_a2_bf16_w4a8.hpp). CANN_MEGAMOE_MXFP is

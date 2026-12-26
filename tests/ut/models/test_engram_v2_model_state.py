@@ -479,7 +479,8 @@ def test_state_without_engram_window_is_passthrough(runtime, monkeypatch):
 
 @pytest.mark.parametrize("dummy", [False, True])
 @pytest.mark.parametrize("mode", [CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE])
-def test_graph_producer_stages_fixed_coordinates_without_external_submission(runtime, monkeypatch, dummy, mode):
+@pytest.mark.parametrize("fused", [False, True])
+def test_graph_producer_stages_fixed_coordinates_without_external_submission(runtime, monkeypatch, dummy, mode, fused):
     model = make_model()
     state = make_state(model, monkeypatch)
     state._cg_mode = mode
@@ -501,10 +502,24 @@ def test_graph_producer_stages_fixed_coordinates_without_external_submission(run
     req_states = SimpleNamespace(
         all_token_ids=SimpleNamespace(gpu=torch.zeros(4, 8)), num_computed_tokens=SimpleNamespace(gpu=torch.zeros(4))
     )
+    if fused:
+
+        def stage(window, mapping, computed, tokens, count, starts, graph_query, graph_valid, valid_tokens):
+            assert not dummy
+            window.fill_(7)
+            graph_query.fill_(valid_tokens)
+            graph_query[: count + 1].copy_(starts[: count + 1])
+            graph_valid.fill_(valid_tokens)
+            return True
+
+        monkeypatch.setattr(engram_lookback, "try_stage_graph_inputs", stage)
     result = state.prepare_engram_inputs(batch, req_states)
     assert result["engram_query_start_loc"] is query
     assert query.tolist() == ([0] * 5 if dummy else [0, 2, 3, 3, 3])
     assert valid.tolist() == ([0] if dummy else [3])
+    if fused and not dummy:
+        assert (result["lookback_token_ids"] == 7).all()
+        engram_lookback._gather_lookback_kernel.__getitem__.assert_not_called()
     captured = state.prepare_engram_dummy_inputs(4, 8)
     assert captured["engram_query_start_loc"] is query
     assert captured["engram_valid_token_count"] is valid

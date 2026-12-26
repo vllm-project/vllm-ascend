@@ -275,13 +275,29 @@ class EngramModelState(AscendModelState):
             # Hash contiguous requests; select local rows only after hashing.
             batch = self.pcp_context.global_batch
             token_indices = self.pcp_context.local_token_indices
+        graph_inputs = (
+            self._engram_graph_inputs if self._cg_mode in (CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE) else None
+        )
         if dummy:
             # Idle ranks still participate in lookup, but have no history.
             window.fill_(-1)
         else:
             all_token_ids = req_states.all_token_ids.gpu
             depth = window.shape[1]
-            from vllm_ascend.ops.triton.engram_lookback import _gather_lookback_kernel
+            from vllm_ascend.ops.triton.engram_lookback import _gather_lookback_kernel, try_stage_graph_inputs
+
+            if graph_inputs is not None and try_stage_graph_inputs(
+                window,
+                batch.idx_mapping,
+                req_states.num_computed_tokens.gpu,
+                all_token_ids,
+                batch.num_reqs,
+                batch.query_start_loc,
+                graph_inputs["engram_query_start_loc"],
+                graph_inputs["engram_valid_token_count"],
+                batch.num_tokens,
+            ):
+                return {"lookback_token_ids": window, **graph_inputs}
 
             _gather_lookback_kernel[(window.shape[0],)](
                 window,
@@ -294,8 +310,7 @@ class EngramModelState(AscendModelState):
                 BLOCK_DEPTH=triton.next_power_of_2(depth),
             )
         model_inputs["lookback_token_ids"] = window
-        if self._engram_graph_inputs is not None and self._cg_mode in (CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE):
-            graph_inputs = self._engram_graph_inputs
+        if graph_inputs is not None:
             query = graph_inputs["engram_query_start_loc"]
             valid_tokens = 0 if dummy else batch.num_tokens
             query.fill_(valid_tokens)
