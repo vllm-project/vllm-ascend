@@ -75,6 +75,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes import make_data_plane
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.block_key import BlockKeyDataPlane
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.recv_trace import (
+    close_recv_trace,
+    maybe_attach_recv_trace,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
     AscendStoreKVConnectorWorkerMetadata,
@@ -489,6 +493,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             if thread.is_alive():
                 thread.join()
         try:
+            close_recv_trace(self.kv_recv_thread)
             if self._step_load_keys:
                 result = self.m_store.batch_remove_lease(list(self._step_load_keys))
                 if result != 0:
@@ -576,6 +581,28 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self.kv_recv_thread.save_disabled = self._save_disabled
         if self.kv_send_thread is not None:
             self.kv_send_thread.save_disabled = self._save_disabled
+        maybe_attach_recv_trace(
+            self.kv_recv_thread,
+            self,
+            self._extra_config,
+            channel="layerwise",
+            metrics_probe=lambda: {
+                "npu_allocated_bytes": torch.npu.memory_allocated(),
+                "npu_peak_allocated_bytes": torch.npu.max_memory_allocated(),
+                "npu_reserved_bytes": torch.npu.memory_reserved(),
+                "step_lease_keys": len(self._step_load_keys),
+                "send_queue_depth": (
+                    self.kv_send_thread.request_queue.qsize() if self.kv_send_thread is not None else None
+                ),
+                "recv_queue_depth": (
+                    self.kv_recv_thread.request_queue.qsize() if self.kv_recv_thread is not None else None
+                ),
+                "backend_queue_depth": None,
+            },
+            send_queue_depth_probe=lambda: (
+                self.kv_send_thread.request_queue.qsize() if self.kv_send_thread is not None else None
+            ),
+        )
         self.kv_recv_thread.start()
         ready_event.wait()
         self._transfer_threads_started = True

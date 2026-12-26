@@ -964,19 +964,26 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             # in-flight range read. Recheck abort under the same lock so
             # a queued batch cannot start after cleanup closed the session.
             malformed = False
+            submitted = False
             try:
                 with self._load_session_lock:
                     if self._load_abort_event.is_set():
                         return
+                    self._trace_mark("backend_submit")
+                    submitted = True
                     batch_results = self.m_store.batch_copy_get(active_keys, buffers, sizes, offsets)
                 results = require_aligned_batch_results("batch_copy_get", active_keys, batch_results)
             except BatchResultShapeError as exc:
                 logger.error("Invalid batch_copy_get results at layer %d: %s", layer_id, exc)
                 malformed = True
                 results = [-1] * len(active_keys)
+            finally:
+                if submitted:
+                    self._trace_mark("backend_complete")
             _emit_range_debug_event("load", layer_id, active_sizes, active_offsets, results)
             failed_indices = [index for index, result in zip(active_indices, results, strict=True) if result < 0]
             if failed_indices:
+                self._trace_mark("backend_error")
                 if not malformed:
                     _log_range_failure("GET", self.tp_rank, req_meta, active_keys, results, len(failed_indices))
                 self._mark_invalid_range_indices(req_meta, failed_indices)
@@ -990,23 +997,31 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
 
     def _wait_for_reuse_saves(self, data: LayerLoadTask) -> bool:
         for source in data.wait_for_save_layers:
+            self._trace_mark("save_cpu_wait_begin", source)
             if not self._wait_for_event(self.layer_save_finished_events[source], self.save_failure_checker):
                 return False
+            self._trace_mark("save_cpu_wait_end", source)
             if self.save_failure_checker is not None:
                 self.save_failure_checker()
             # Saves record this event at the layer end, after compute has read
             # the cache. Even a source with no PUT tasks must finish that work
             # before a future layer can overwrite its shared buffer.
+            self._trace_mark("save_npu_wait_begin", source)
             self.sync_save_events[source].synchronize()
+            self._trace_mark("save_npu_wait_end", source)
             if self.external_slot_release_waiter is not None:
+                self._trace_mark("external_slot_wait_begin", source)
                 self.external_slot_release_waiter(source)
+                self._trace_mark("external_slot_wait_end", source)
         return True
 
     def _handle_range_layer_task(self, data: LayerLoadTask) -> None:
         layer_id = data.layer_id
         try:
             if data.compute_boundary is not None:
+                self._trace_mark("compute_boundary_wait_begin")
                 data.compute_boundary.synchronize()
+                self._trace_mark("compute_boundary_wait_end")
             if not self._wait_for_reuse_saves(data):
                 return
 
@@ -1014,14 +1029,18 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 if not self._wait_for_event(data.load_gate):
                     return
             if self.external_slot_release_waiter is not None:
+                self._trace_mark("external_slot_wait_begin")
                 self.external_slot_release_waiter(layer_id)
+                self._trace_mark("external_slot_wait_end")
             for task in data.transfer_tasks:
                 shared = task.shared_block_data
                 if shared is None:
                     raise RuntimeError("Layerwise range load requires shared block metadata")
                 builder = self.group_builders[task.group_id] if self.group_builders else self.layer_batch_builder
+                self._trace_mark("metadata_begin")
                 req_meta = builder.build_addrs(shared, task.layer_idx_in_group)
                 if not isinstance(req_meta, LayerRangeReqMeta):
+                    self._trace_mark("metadata_end")
                     raise TypeError(f"Expected layerwise range metadata, got {type(req_meta).__name__}")
                 if data.merged_layer_tasks:
                     # The shared metadata fixes the key order. Extend each
@@ -1032,6 +1051,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                         assert next_task.shared_block_data is shared
                         next_meta = builder.build_addrs(shared, next_task.layer_idx_in_group)
                         if not isinstance(next_meta, LayerRangeReqMeta):
+                            self._trace_mark("metadata_end")
                             raise TypeError(f"Expected layerwise range metadata, got {type(next_meta).__name__}")
                         for buffers, next_buffers in zip(req_meta.all_buffers, next_meta.all_buffers, strict=True):
                             buffers.extend(next_buffers)
@@ -1039,6 +1059,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                         offsets.extend(next_meta.all_offsets[0])
                     req_meta.all_sizes = [sizes] * len(req_meta.keys)
                     req_meta.all_offsets = [offsets] * len(req_meta.keys)
+                self._trace_mark("metadata_end")
                 req_meta.layer_id = layer_id
                 # Resident and shared layers can select different requests within one group.
                 previous = self._group_load_indices.get(task.group_id)
@@ -1062,16 +1083,40 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 self.layer_load_finished_events[layer_id].set()
             self.request_queue.task_done()
 
+    def _handle_traced_store_layer_load(self, data: StoreLayerLoadTask) -> None:
+        if data.ready is not None:
+            self._trace_mark("pd_ready_wait_begin")
+            data.ready.synchronize()
+            self._trace_mark("pd_ready_wait_end")
+        self._trace_mark("copy_lock_wait_begin")
+        data.copy_lock.acquire()
+        try:
+            self._trace_mark("copy_lock_wait_end")
+            self._trace_mark("backend_submit")
+            try:
+                for session in data.sessions:
+                    data.io.copy(session, data.owners)
+            except BaseException:
+                self._trace_mark("backend_error")
+                raise
+            finally:
+                self._trace_mark("backend_complete")
+        finally:
+            data.copy_lock.release()
+
     def _handle_request(  # type: ignore[override]
         self, data: LayerLoadTask | StoreLayerLoadTask
     ):
         if isinstance(data, StoreLayerLoadTask):
             try:
-                if data.ready is not None:
-                    data.ready.synchronize()
-                with data.copy_lock:
-                    for session in data.sessions:
-                        data.io.copy(session, data.owners)
+                if self.recv_trace is None:
+                    if data.ready is not None:
+                        data.ready.synchronize()
+                    with data.copy_lock:
+                        for session in data.sessions:
+                            data.io.copy(session, data.owners)
+                else:
+                    self._handle_traced_store_layer_load(data)
             except Exception as exc:
                 self._fatal_error = exc
                 raise
@@ -1104,17 +1149,22 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
 
         if self.load_disabled.is_set():
             if self.external_slot_release_waiter is not None:
+                self._trace_mark("external_slot_wait_begin")
                 self.external_slot_release_waiter(layer_id)
+                self._trace_mark("external_slot_wait_end")
             return False
 
         if len(transfer_tasks) == 0:
             if self.external_slot_release_waiter is not None:
+                self._trace_mark("external_slot_wait_begin")
                 self.external_slot_release_waiter(layer_id)
+                self._trace_mark("external_slot_wait_end")
             assert not self.layer_load_finished_events[layer_id].is_set()
             logger.debug("Layer load event set: layer %d", layer_id)
             return True
 
         # Build req_meta for all tasks first; if all are None, early return.
+        self._trace_mark("metadata_begin")
         task_metas: list[tuple[LayerTransferTask, LayerBatchReqMeta]] = []
         for task in transfer_tasks:
             shared = task.shared_block_data
@@ -1122,19 +1172,24 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             if shared is not None:
                 built_meta = builder.build_addrs(shared, task.layer_idx_in_group)
                 if not isinstance(built_meta, LayerBatchReqMeta):
+                    self._trace_mark("metadata_end")
                     raise TypeError(f"Expected GVA layer metadata, got {type(built_meta).__name__}")
                 req_meta: LayerBatchReqMeta | None = built_meta
             else:
                 candidate_meta = builder.build(task, is_save=False)
                 if candidate_meta is not None and not isinstance(candidate_meta, LayerBatchReqMeta):
+                    self._trace_mark("metadata_end")
                     raise TypeError(f"Expected GVA layer metadata, got {type(candidate_meta).__name__}")
                 req_meta = candidate_meta
             if req_meta is not None:
                 task_metas.append((task, req_meta))
 
+        self._trace_mark("metadata_end")
         if not task_metas:
             if self.external_slot_release_waiter is not None:
+                self._trace_mark("external_slot_wait_begin")
                 self.external_slot_release_waiter(layer_id)
+                self._trace_mark("external_slot_wait_end")
             assert not self.layer_load_finished_events[layer_id].is_set()
             logger.debug("Layer load event set: layer %d", layer_id)
             return True
@@ -1161,8 +1216,14 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         addr_array = np.concatenate(all_addrs) if len(all_addrs) > 1 else all_addrs[0]
         size_array = np.concatenate(all_sizes) if len(all_sizes) > 1 else all_sizes[0]
         if self.external_slot_release_waiter is not None:
+            self._trace_mark("external_slot_wait_begin")
             self.external_slot_release_waiter(layer_id)
+            self._trace_mark("external_slot_wait_end")
+        self._trace_mark("backend_submit")
         res = self._batch_copy(gvas_array, addr_array, size_array, 1, uses_scheduler_lease=data.uses_scheduler_lease)
+        self._trace_mark("backend_complete")
+        if res != 0:
+            self._trace_mark("backend_error")
         if layer_id <= 2 or res != 0:
             logger.debug(
                 "load_thread: layer=%d groups=%d blocks=%d res=%d",
