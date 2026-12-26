@@ -46,6 +46,20 @@ def test_unverified_interface_rejects_calls_without_worker_state(name):
         method(*args, **kwargs)
 
 
+def test_worker_pp_transport_import():
+    from vllm.distributed import pp_transport
+
+    from vllm_ascend.utils import vllm_version_is
+    from vllm_ascend.worker.worker import create_pp_transport
+
+    if vllm_version_is("0.35.0"):
+        from vllm_ascend.distributed.pp_transport import HcclTransport
+
+        assert issubclass(HcclTransport, pp_transport.PPTransport)
+    else:
+        assert create_pp_transport is pp_transport.create_pp_transport
+
+
 def test_shutdown_weight_transfer_engine_is_inherited():
     from vllm.v1.worker.gpu_worker import Worker as GPUWorker
 
@@ -393,12 +407,12 @@ def construct_worker(setup, worker_class=None, cache_dtype="auto", *, is_mm_enco
     assert worker._weight_update_active is False
     assert worker._weight_update_is_draft is False
     assert worker.profiler is None
-    assert worker._pp_send_work == []
     assert worker._sleep_mode_backend is None
     assert worker.worker_sentinel is None
     assert worker.profiler_config is config.profiler_config
     assert worker.device is None
     assert worker.model_runner is None
+    assert worker._pp_transport is None
     assert worker.sleep_wakeup_manager is setup.sleep_manager
     assert setup.sleep_manager.worker is worker
     assert setup.sleep_manager.get_runner() is None
