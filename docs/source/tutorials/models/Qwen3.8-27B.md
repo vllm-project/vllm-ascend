@@ -40,6 +40,10 @@ The following model weights are available:
 - `Qwen3.8-27B-w8a8c8` (W8A8 quantization with C8 INT8 KV cache): serve it with `--kv-cache-dtype int8` on Atlas 800I A3 / Atlas 800I A2; the checkpoint's full-attention layers declare the `QK_INT8_DYNAMIC_V_INT8` attention quant type. Recommended for long-sequence scenarios.
 - `Qwen3.8-27B-w8a8c8-mxfp8` (W8A8 MXFP8 quantization with C8 MXFP8 KV cache): serve it with `--kv-cache-dtype mxfp8`; recommended for long-sequence scenarios.
 
+!!! note "Atlas 800I A2 HBM requirements"
+
+    The Atlas 800I A2 examples target 64GB HBM per NPU; on 32GB HBM devices, use the W8A8 checkpoint, increase TP, and lower `--max-model-len` (not validated in this tutorial).
+
 It is recommended to download the model weight to the shared directory of multiple nodes, such as `/root/.cache/`.
 
 > **Path description**: Download the model weights to a directory of your choice and record it. Ensure the model path in the subsequent deployment command matches this directory.
@@ -363,7 +367,7 @@ Before starting the service:
 
 === "Atlas 800I A2"
 
-    The following example is for Atlas 800I A2. On the 8-NPU (64GB) A2 node, TP2 is used; the parameter values match the validated A2 deployment.
+    The following example is for Atlas 800I A2. On the 8-NPU (64GB) A2 node, TP2 is used; the parameter values match the validated A2 deployment. This example targets 64GB HBM per NPU; for 32GB HBM devices, see the Atlas 800I A2 note in Section 3.1.
 
     ```bash
     #!/bin/sh
