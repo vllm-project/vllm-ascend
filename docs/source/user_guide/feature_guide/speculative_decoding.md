@@ -961,23 +961,6 @@ vllm serve Qwen/Qwen3.6-35B-A3B \
     method and window, draft checkpoint if used, prefix-caching settings,
     state dtypes, and convolution layout.
 
-For MemCache pooling on Qwen3.8-Flash-Next and Qwen4-35B-A3B, enable
-`--use-replayssm` on both roles with PP, PCP and DCP set to 1. Use the built-in
-`MultiConnector` with `MooncakeConnectorV2` and `AscendStoreConnector`
-(`backend="memcache"`). Match both child roles to the parent and leave
-`store_tp_size` unset.
-
-For this pooled deployment, enable prefix caching on Prefill so it can read
-and write Mamba state layer by layer. Disable prefix caching on Decode when
-it only contributes pool capacity and receives state via Mooncake. The table
-shows the Qwen4 configuration tested on Ascend 950DT. Set the last three
-options on the `AscendStoreConnector` child.
-
-| Role | Server flag | `use_layerwise` | `enable_lookup` | `save_decode_cache` |
-| --- | --- | --- | --- | --- |
-| Prefill | `--enable-prefix-caching` | `true` | `true` | `false` |
-| Decode | `--no-enable-prefix-caching` | `false` | `false` | `false` |
-
 #### Dynamic Speculative Decoding
 
 Add `num_speculative_tokens_per_batch_size` to `speculative_config`.
