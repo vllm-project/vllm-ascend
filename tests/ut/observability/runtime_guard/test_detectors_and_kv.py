@@ -2003,3 +2003,91 @@ def test_spec_acceptance_config_rejects_contradictory_thresholds():
     ok = _runtime_config(low=0.2, high=0.9)
     validate_runtime_config(ok)
     assert ok["detector"]["spec_acceptance"]["low_threshold"] == 0.2
+
+
+def _reloadable_token_repeat(tmp_path: Path, threshold: int, ignore: list[int], consecutive_hits: int = 1):
+    from vllm_ascend.observability.runtime_config.config import RuntimeConfig
+
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
+    section = {
+        "enabled": True,
+        "window": 8,
+        "repeat_sum_threshold": threshold,
+        "min_tokens": 2,
+        "consecutive_hits": consecutive_hits,
+        "ignore_token_ids": ignore,
+    }
+    path = tmp_path / "c_reload.json"
+    overlay = {"detector": {"token_repeat": section}}
+    cfg = RuntimeConfig(path, report_dir=tmp_path / "r", ensure_file=True, hot_reload=True, startup_overlay=overlay)
+    det = TokenRepeatDetector(runtime_config=cfg, runner=SimpleNamespace(tp_rank=0))
+
+    def reload_cfg(**updates) -> None:
+        path.write_text(json.dumps({"detector": {"token_repeat": {**section, **updates}}}), encoding="utf-8")
+        assert cfg.reload(force=True) is True
+
+    return det, reload_cfg
+
+
+def test_token_repeat_reload_remove_ignore_replays(tmp_path: Path):
+    det, reload_cfg = _reloadable_token_repeat(tmp_path, threshold=2, ignore=[7])
+    assert det.check_all([[7, 7, 7]], req_ids=["r1"]) == []
+    assert det._consumed_len["r1"] == 3 and det._states["r1"].repeat_sum == 0
+    reload_cfg(ignore_token_ids=[])
+    alerts = det.check_all(None, req_ids=["r1"])
+    assert len(alerts) == 1 and alerts[0].incident_type == "token_repeat" and alerts[0].req_id == "r1"
+    assert alerts[0].detail["repeat_sum"] == 3 and alerts[0].detail["output_token_count"] == 3
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
+
+
+def test_token_repeat_reload_add_ignore_clears_state(tmp_path: Path):
+    det, reload_cfg = _reloadable_token_repeat(tmp_path, threshold=3, ignore=[])
+    assert det.check_all([[7, 7, 7]], req_ids=["r_pending"]) == []
+    assert len(det.check_all([[7, 7, 7, 7]], req_ids=["r_alerted"])) == 1 and "r_alerted" in det._alerted
+    reload_cfg(ignore_token_ids=[7])
+    det.refresh_from_config()
+    assert det._states == {} and det._alerted == set() and det._consumed_len == {"r_pending": 3, "r_alerted": 4}
+    assert det.check_all([[8, 8]], req_ids=["r_pending"]) == []
+    assert det._states["r_pending"].repeat_sum == 1 and 7 not in det._states["r_pending"].freq
+    assert det.check_all(None, req_ids=["r_alerted"]) == []
+    assert "r_alerted" not in det._alerted and det._states["r_alerted"].repeat_sum == 0
+    later = det.check_all([[9, 9, 9, 9]], req_ids=["r_alerted"])
+    assert len(later) == 1 and later[0].req_id == "r_alerted"
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
+
+
+def test_token_repeat_reload_same_or_invalid_ignore(tmp_path: Path):
+    det, reload_cfg = _reloadable_token_repeat(tmp_path, threshold=4, ignore=[7, 8])
+    assert det.check_all([[10, 11, 12]], req_ids=["r1"]) == []
+    assert len(det.check_all([[20, 20, 20, 20]], req_ids=["r2"])) == 1 and "r2" in det._alerted
+    state_before = det._states["r1"]
+    reload_cfg(ignore_token_ids=[8, 7, 7], repeat_sum_threshold=5)
+    det.refresh_from_config()
+    assert det._states["r1"] is state_before and det._consumed_len["r1"] == 3 and "r2" in det._alerted
+    assert det._repeat_sum_threshold == 5 and det.check_all(None, req_ids=["r2"]) == []
+    det._apply_detector_values({"window": 8, "ignore_token_ids": "bad"}.get)
+    assert det._ignore_token_ids == frozenset({7, 8})
+    assert det._states["r1"] is state_before and det._consumed_len["r1"] == 3 and "r2" in det._alerted
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
+
+
+def test_token_repeat_reload_preserves_step_hit_boundary(tmp_path: Path):
+    det, reload_cfg = _reloadable_token_repeat(tmp_path, threshold=2, ignore=[99], consecutive_hits=2)
+    assert det.check_all([[7, 7, 7]], req_ids=["r1"]) == [] and det._states["r1"].consecutive_hits == 1
+    reload_cfg(ignore_token_ids=[])
+    assert det.check_all([[8]], req_ids=["r1"]) == []
+    assert det._states["r1"].consecutive_hits == 0 and det._states["r1"].repeat_sum == 3
+    assert det.check_all([[7]], req_ids=["r1"]) == [] and det._states["r1"].consecutive_hits == 1
+    alerts = det.check_all([[7]], req_ids=["r1"])
+    assert len(alerts) == 1 and alerts[0].detail["consecutive_hits"] == 2
+    assert det.check_all([[7, 7, 7]], req_ids=["r2"]) == [] and det._states["r2"].consecutive_hits == 1
+    assert det.check_all([[8]], req_ids=["r2"]) == [] and det._states["r2"].consecutive_hits == 0
+    reload_cfg(window=6, ignore_token_ids=[])
+    assert det.check_all(None, req_ids=["r2"]) == [] and det._states["r2"].consecutive_hits == 0
+    assert det.check_all([[7]], req_ids=["r2"]) == [] and det._states["r2"].consecutive_hits == 1
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
