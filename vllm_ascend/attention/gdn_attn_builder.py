@@ -64,6 +64,41 @@ def _stable_argsort_for_npu(tensor: torch.Tensor) -> torch.Tensor:
     return torch.argsort(tensor, stable=True)
 
 
+def _contiguous_spec_token_slices(
+    spec_sequence_masks_cpu: torch.Tensor | None,
+    query_start_loc_cpu: torch.Tensor | None,
+    num_spec_decodes: int,
+    num_spec_tokens: int,
+    num_actual_tokens: int,
+    *,
+    adaptive: bool = False,
+) -> tuple[tuple[int, int], tuple[int, int]] | None:
+    """Return ((spec_start, spec_end), (non_spec_start, non_spec_end)) when
+    mixed speculative and non-speculative tokens form two contiguous spans."""
+    if (
+        adaptive
+        or spec_sequence_masks_cpu is None
+        or query_start_loc_cpu is None
+        or num_spec_decodes <= 0
+        or num_spec_decodes >= spec_sequence_masks_cpu.numel()
+        or num_spec_tokens <= 0
+        or num_spec_tokens >= num_actual_tokens
+        or query_start_loc_cpu.numel() != spec_sequence_masks_cpu.numel() + 1
+        or int(query_start_loc_cpu[-1].item()) != num_actual_tokens
+    ):
+        return None
+    if bool(spec_sequence_masks_cpu[:num_spec_decodes].all().item()):
+        if int(query_start_loc_cpu[num_spec_decodes].item()) == num_spec_tokens:
+            return (0, num_spec_tokens), (num_spec_tokens, num_actual_tokens)
+        return None
+    num_non_spec = spec_sequence_masks_cpu.numel() - num_spec_decodes
+    if bool(spec_sequence_masks_cpu[num_non_spec:].all().item()):
+        non_spec_tokens = num_actual_tokens - num_spec_tokens
+        if int(query_start_loc_cpu[num_non_spec].item()) == non_spec_tokens:
+            return (non_spec_tokens, num_actual_tokens), (0, non_spec_tokens)
+    return None
+
+
 def _remove_spec_graph_padding_queries(
     common_attn_metadata: CommonAttentionMetadata,
     num_decode_draft_tokens_cpu: torch.Tensor | None,
@@ -1132,6 +1167,17 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         else:
             block_table_tensor = self._get_mamba_block_table(mamba_block_table, m.seq_lens, mamba_cache_mode)
 
+        adaptive_verification = bool(
+            self.speculative_config and getattr(self.speculative_config, "enable_adaptive_verification", False)
+        )
+        spec_token_slices = _contiguous_spec_token_slices(
+            spec_sequence_masks_cpu,
+            query_start_loc_cpu,
+            num_spec_decodes,
+            num_spec_decode_tokens,
+            m.num_actual_tokens,
+            adaptive=adaptive_verification,
+        )
         non_spec_conv1d_cache_indices: torch.Tensor | None = None
         if spec_sequence_masks is not None:
             assert spec_sequence_masks_cpu is not None
@@ -1172,6 +1218,26 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 spec_query_start_loc = query_start_loc[: num_spec_decodes + 1]
                 non_spec_query_start_loc = None
                 non_spec_query_start_loc_cpu = None
+            elif spec_token_slices is not None:
+                (s0, s1), (n0, n1) = spec_token_slices
+                spec_sequence_indices, non_spec_sequence_indices = self._copy_sequence_indices_to_device(
+                    spec_sequence_masks_cpu,
+                    num_spec_decodes,
+                )
+                spec_token_indx = torch.arange(s0, s1, dtype=torch.int64, device=query_start_loc.device)
+                non_spec_token_indx = torch.arange(n0, n1, dtype=torch.int64, device=query_start_loc.device)
+                if s0 == 0:
+                    spec_state_indices_tensor = block_table_tensor[:num_spec_decodes, : self.num_spec + 1]
+                    non_spec_state_indices_tensor = block_table_tensor[num_spec_decodes:, 0]
+                    spec_query_start_loc = query_start_loc[: num_spec_decodes + 1]
+                    non_spec_query_start_loc = query_start_loc[num_spec_decodes:] - num_spec_decode_tokens
+                else:
+                    num_non_spec_reqs = m.num_reqs - num_spec_decodes
+                    non_spec_state_indices_tensor = block_table_tensor[:num_non_spec_reqs, 0]
+                    spec_state_indices_tensor = block_table_tensor[num_non_spec_reqs:, : self.num_spec + 1]
+                    non_spec_query_start_loc = query_start_loc[: num_non_spec_reqs + 1]
+                    spec_query_start_loc = query_start_loc[num_non_spec_reqs:] - (n1 - n0)
+                non_spec_conv1d_cache_indices = non_spec_state_indices_tensor
             else:
                 spec_sequence_indices, non_spec_sequence_indices = self._copy_sequence_indices_to_device(
                     spec_sequence_masks_cpu,
@@ -1233,6 +1299,11 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             assert num_accepted_tokens is not None
             if num_prefills == 0 and num_decodes == 0:
                 num_accepted_tokens = num_accepted_tokens[:num_spec_decodes]
+            elif spec_token_slices is not None:
+                if spec_token_slices[0][0] == 0:
+                    num_accepted_tokens = num_accepted_tokens[:num_spec_decodes]
+                else:
+                    num_accepted_tokens = num_accepted_tokens[m.num_reqs - num_spec_decodes :]
             else:
                 num_accepted_tokens = torch.index_select(num_accepted_tokens, 0, spec_sequence_indices)
 
@@ -1371,6 +1442,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         attn_metadata.gdn_seq_lens = m.seq_lens
         attn_metadata.spec_sequence_indices = spec_sequence_indices
         attn_metadata.non_spec_sequence_indices = non_spec_sequence_indices
+        attn_metadata.spec_token_slices = spec_token_slices
         if (
             layout_key is not None
             and num_spec_decodes == num_actual_reqs
@@ -1904,6 +1976,17 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         self._attach_non_spec_prefill_metadata(metadata, chunk, non_spec_states)
         self._attach_spec_decode_metadata(metadata, spec_lengths, self._spec_conv_indices)
         self._attach_non_spec_decode_metadata(metadata, non_spec_states, non_spec_lengths)
+        metadata.spec_token_slices = (
+            _contiguous_spec_token_slices(
+                spec_sequence_masks_cpu,
+                m.query_start_loc_cpu,
+                num_spec_decodes,
+                num_spec_tokens,
+                m.num_actual_tokens,
+            )
+            if mixed_spec
+            else None
+        )
         return self._finalize_metadata(metadata, fused=True)
 
     def build(

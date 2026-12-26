@@ -991,3 +991,110 @@ def test_recurrent_gate_bias_refresh_preserves_loaded_values_and_storage():
     assert layer._recurrent_dt_bias_fp32.data_ptr() == ptr
     torch.testing.assert_close(layer._recurrent_dt_bias_fp32, layer.dt_bias.float(), rtol=0, atol=0)
     assert "_recurrent_dt_bias_fp32" not in layer.state_dict()
+
+
+@pytest.mark.parametrize(
+    "masks,qsl,num_spec,spec_toks,total,adaptive,expected",
+    [
+        ([True, True, False], [0, 3, 6, 14], 2, 6, 14, False, ((0, 6), (6, 14))),
+        ([False, False, True], [0, 5, 11, 14], 1, 3, 14, False, ((11, 14), (0, 11))),
+        ([True, False, True], [0, 3, 10, 13], 2, 6, 13, False, None),
+        ([True, False], [0, 3, 10], 1, 3, 10, True, None),
+        ([True, True], [0, 3, 6], 2, 6, 6, False, None),
+    ],
+)
+def test_contiguous_spec_token_slices_detection(masks, qsl, num_spec, spec_toks, total, adaptive, expected):
+    from vllm_ascend.attention.gdn_attn_builder import _contiguous_spec_token_slices
+
+    got = _contiguous_spec_token_slices(
+        torch.tensor(masks, dtype=torch.bool),
+        torch.tensor(qsl, dtype=torch.int32),
+        num_spec,
+        spec_toks,
+        total,
+        adaptive=adaptive,
+    )
+    assert got == expected
+
+
+@pytest.mark.parametrize("spec_first", [True, False])
+@pytest.mark.parametrize("with_z", [False, True])
+def test_mixed_spec_contiguous_slices_match_indexed_path(spec_first, with_z):
+    """Contiguous spec/non-spec slicing and split-norm match indexed gather/scatter bit-for-bit."""
+    k, n_non = 2, 3
+    total = k + n_non
+    spec_slice = (0, k) if spec_first else (n_non, total)
+    non_slice = (k, total) if spec_first else (0, n_non)
+    spec_idx = torch.arange(spec_slice[0], spec_slice[1], dtype=torch.int64)
+    non_idx = torch.arange(non_slice[0], non_slice[1], dtype=torch.int64)
+
+    packed = torch.arange(total * 6, dtype=torch.bfloat16).reshape(total, 6) * 0.1
+    b = torch.linspace(-1.0, 1.0, total, dtype=torch.bfloat16).unsqueeze(1)
+    a = torch.linspace(0.2, 1.2, total, dtype=torch.bfloat16).unsqueeze(1)
+    z = torch.linspace(-0.5, 0.5, total * 2, dtype=torch.bfloat16).reshape(total, 1, 2) if with_z else None
+
+    def run(use_slices: bool) -> torch.Tensor:
+        layer = _make_layer()
+        layer.dt_bias.fill_(0.5)
+        layer.A_log.fill_(0.25)
+        layer.norm = SimpleNamespace(
+            forward_oot=lambda x, z_in, out=None: out.copy_(x * z_in) if out is not None else x * z_in
+        )
+        metadata = _make_mixed_metadata()
+        metadata.num_decodes = metadata.num_decode_tokens = 0
+        metadata.num_prefills = 1
+        metadata.num_prefill_tokens = n_non
+        metadata.num_spec_decodes = 1
+        metadata.num_spec_decode_tokens = k
+        metadata.num_actual_tokens = total
+        metadata.spec_token_indx = spec_idx
+        metadata.non_spec_token_indx = non_idx
+        metadata.spec_token_slices = (spec_slice, non_slice) if use_slices else None
+        metadata.spec_state_indices_tensor = torch.zeros((1, 2), dtype=torch.int32)
+        metadata.prefill_query_start_loc = torch.tensor([0, n_non], dtype=torch.int32)
+        metadata.non_spec_prefill_metadata.causal_conv1d.query_start_loc = metadata.prefill_query_start_loc
+        metadata.non_spec_prefill_metadata.causal_conv1d.cache_indices = torch.tensor([1], dtype=torch.int32)
+        metadata.non_spec_prefill_metadata.causal_conv1d.initial_state_mode = torch.tensor([1], dtype=torch.int32)
+        metadata.spec_decode_metadata = GDNSpecDecodeMetadata(
+            spec_causal_conv1d=GDNSpecCausalConv1dMetadata(
+                query_start_loc=torch.tensor([0, k], dtype=torch.int32),
+                cache_indices=torch.tensor([0], dtype=torch.int32),
+                num_accepted_tokens=torch.tensor([1], dtype=torch.int32),
+            ),
+            actual_seq_lengths=torch.tensor([0, k], dtype=torch.int32),
+            use_native_2d_state_indices=True,
+        )
+        out = torch.full((total, 1, 2), -99.0, dtype=torch.bfloat16)
+        ctx = ForwardContext(
+            no_compile_layers={layer.prefix: layer},
+            attn_metadata={layer.prefix: metadata},
+            slot_mapping={},
+        )
+        with (
+            override_forward_context(ctx),
+            patch("vllm_ascend.attention.gdn.get_pcp_group", return_value=SimpleNamespace(world_size=1)),
+            patch("vllm_ascend.attention.gdn._supports_fused_recurrent_gdn", return_value=False),
+            patch("vllm_ascend.attention.gdn._get_fla_gdn_prefill_op", return_value=None),
+            patch.object(AscendGatedDeltaNetAttention, "_probe_fused_chunk", return_value=False),
+            patch("vllm_ascend.attention.gdn.causal_conv1d_update", side_effect=lambda x, *a, **kw: x + 0.5),
+            patch("vllm_ascend.attention.gdn.causal_conv1d_fn", side_effect=lambda x, *a, **kw: x - 0.25),
+            patch("vllm_ascend.attention.gdn.l2norm_fwd", side_effect=lambda x: x),
+            patch(
+                "vllm_ascend.attention.gdn.DeviceOperator.fused_gdn_gating",
+                side_effect=lambda al, ga, gb, db, **kw: (ga.unsqueeze(0).float(), gb.unsqueeze(0)),
+            ),
+            patch(
+                "vllm_ascend.attention.gdn.recurrent_gated_delta_rule",
+                side_effect=lambda q, k_, v, *a, **kw: v * 2.0,
+            ),
+            patch(
+                "vllm_ascend.attention.gdn.chunk_gated_delta_rule",
+                side_effect=lambda **kw: (kw["v"] * 3.0, kw["initial_state"]),
+            ),
+            patch("vllm_ascend.attention.gdn.clear_ssm_states"),
+            patch("vllm_ascend.attention.gdn.maybe_save_kv_layer_to_connector"),
+        ):
+            AscendGatedDeltaNetAttention._forward_core(layer, packed, b, a, out, z=z)
+        return out
+
+    torch.testing.assert_close(run(True), run(False), rtol=0, atol=0)

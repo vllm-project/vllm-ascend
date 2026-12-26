@@ -797,6 +797,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         has_spec_decode = attn_metadata.num_spec_decodes > 0
         spec_token_indx = attn_metadata.spec_token_indx
         non_spec_token_indx = attn_metadata.non_spec_token_indx
+        spec_token_slices = getattr(attn_metadata, "spec_token_slices", None)
         spec_state_indices_tensor = attn_metadata.spec_state_indices_tensor  # noqa: E501
         non_spec_state_indices_tensor = attn_metadata.non_spec_state_indices_tensor  # noqa: E501
         self_kv_cache = self.kv_cache
@@ -832,6 +833,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
                 mixed_qkv_spec = mixed_qkv
                 mixed_qkv_non_spec = None
+            elif spec_token_slices is not None and mixed_qkv.is_contiguous():
+                (s0, s1), (n0, n1) = spec_token_slices
+                mixed_qkv_spec = mixed_qkv[s0:s1]
+                mixed_qkv_non_spec = mixed_qkv[n0:n1]
             else:
                 mixed_qkv_spec = mixed_qkv.index_select(0, spec_token_indx)
                 mixed_qkv_non_spec = mixed_qkv.index_select(0, non_spec_token_indx)
@@ -1048,8 +1053,13 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         if has_spec_decode:
             if is_mixed_batch:
-                a_non_spec = a.index_select(0, non_spec_token_indx)
-                b_non_spec = b.index_select(0, non_spec_token_indx)
+                if spec_token_slices is not None and a.is_contiguous() and b.is_contiguous():
+                    (_, _), (n0, n1) = spec_token_slices
+                    a_non_spec = a[n0:n1]
+                    b_non_spec = b[n0:n1]
+                else:
+                    a_non_spec = a.index_select(0, non_spec_token_indx)
+                    b_non_spec = b.index_select(0, non_spec_token_indx)
             else:
                 a_non_spec = b_non_spec = None
         else:
@@ -1063,12 +1073,18 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             # Verify computes its own gates from the raw projections.
             a_spec, b_spec = a, b
             if is_mixed_batch:
-                a_spec = a.index_select(0, spec_token_indx)
-                b_spec = b.index_select(0, spec_token_indx)
+                if spec_token_slices is not None and a.is_contiguous() and b.is_contiguous():
+                    (s0, s1), (_, _) = spec_token_slices
+                    a_spec = a[s0:s1]
+                    b_spec = b[s0:s1]
+                else:
+                    a_spec = a.index_select(0, spec_token_indx)
+                    b_spec = b.index_select(0, spec_token_indx)
+                assert a_non_spec is not None and b_non_spec is not None
                 g_non_spec, beta_non_spec = DeviceOperator.fused_gdn_gating(
                     self.A_log,
-                    a.index_select(0, non_spec_token_indx),
-                    b.index_select(0, non_spec_token_indx),
+                    a_non_spec,
+                    b_non_spec,
                     self.dt_bias,
                 )
         elif has_spec_decode or attn_metadata.num_decodes > 0:
@@ -1077,10 +1093,19 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             else:
                 g, beta = DeviceOperator.fused_gdn_gating(self.A_log, a, b, self.dt_bias)
             if is_mixed_batch:
-                g_spec = g.index_select(1, spec_token_indx)
-                beta_spec = beta.index_select(1, spec_token_indx)
-                g_non_spec = g.index_select(1, non_spec_token_indx)
-                beta_non_spec = beta.index_select(1, non_spec_token_indx)
+                if spec_token_slices is not None and g.is_contiguous() and beta.is_contiguous():
+                    (s0, s1), (n0, n1) = spec_token_slices
+                    g_spec = g[:, s0:s1]
+                    beta_spec = beta[:, s0:s1]
+                    if attn_metadata.num_decodes > 0:
+                        g_non_spec = g[:, n0:n1]
+                        beta_non_spec = beta[:, n0:n1]
+                else:
+                    g_spec = g.index_select(1, spec_token_indx)
+                    beta_spec = beta.index_select(1, spec_token_indx)
+                    if attn_metadata.num_decodes > 0:
+                        g_non_spec = g.index_select(1, non_spec_token_indx)
+                        beta_non_spec = beta.index_select(1, non_spec_token_indx)
             elif has_spec_decode:
                 g_spec, beta_spec = g, beta
             else:
@@ -1386,15 +1411,41 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             core_attn_out_non_spec, last_recurrent_state = None, None
 
         # 3. Merge core attention output
+        if (
+            has_spec_decode
+            and core_attn_out_non_spec is not None
+            and spec_token_slices is not None
+            and norm_scatter_out is None
+        ):
+            (s0, s1), (n0, n1) = spec_token_slices
+            spec_rows = core_attn_out_spec.squeeze(0)
+            non_spec_rows = core_attn_out_non_spec.squeeze(0)
+            if z is None:
+                core_attn_out[s0:s1] = spec_rows
+                core_attn_out[n0:n1] = non_spec_rows
+            else:
+                self.norm.forward_oot(spec_rows, z[s0:s1], out=core_attn_out[s0:s1])
+                self.norm.forward_oot(non_spec_rows, z[n0:n1], out=core_attn_out[n0:n1])
+            maybe_save_kv_layer_to_connector(self.prefix, [])
+            return
         if has_spec_decode and core_attn_out_non_spec is not None:
-            merged_out = torch.empty(
-                (1, num_actual_tokens, *core_attn_out_spec.shape[2:]),
-                dtype=core_attn_out_non_spec.dtype,
-                device=core_attn_out_non_spec.device,
-            )
-            merged_out.index_copy_(1, spec_token_indx, core_attn_out_spec)
-            merged_out.index_copy_(1, non_spec_token_indx, core_attn_out_non_spec)
-            recurrent_out = merged_out.squeeze(0)
+            if spec_token_slices is not None:
+                (s0, _), (_, _) = spec_token_slices
+                merged_parts = (
+                    (core_attn_out_spec, core_attn_out_non_spec)
+                    if s0 == 0
+                    else (core_attn_out_non_spec, core_attn_out_spec)
+                )
+                recurrent_out = torch.cat(merged_parts, dim=1).squeeze(0)
+            else:
+                merged_out = torch.empty(
+                    (1, num_actual_tokens, *core_attn_out_spec.shape[2:]),
+                    dtype=core_attn_out_non_spec.dtype,
+                    device=core_attn_out_non_spec.device,
+                )
+                merged_out.index_copy_(1, spec_token_indx, core_attn_out_spec)
+                merged_out.index_copy_(1, non_spec_token_indx, core_attn_out_non_spec)
+                recurrent_out = merged_out.squeeze(0)
         elif has_spec_decode:
             recurrent_out = core_attn_out_spec.squeeze(0)
         else:
