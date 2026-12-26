@@ -138,6 +138,7 @@ from .gbsa import (
 )
 from .lightning_indexer import (
     INDEXER_MXFP4_PACKET_BYTES,
+    QSAIndexerCache,
     QSAIndexerMetadataProtocol,
     indexer_cache_views,
     qsa_select_paged_tokens_lightning_v2,
@@ -628,7 +629,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         self,
         tensor: torch.Tensor,
         positions: torch.Tensor,
-        compressed_cache: torch.Tensor | None = None,
+        compressed_cache: QSAIndexerCache | None = None,
     ) -> bool:
         if compressed_cache is not None and not can_fuse_qsa_compress_norm_store(
             tensor, self.k_layernorm.weight, compressed_cache
@@ -928,11 +929,10 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         compressed_slots = compressed_metadata.slot_mapping
         packed = isinstance(compressed_cache, tuple) or compressed_cache.dtype == torch.uint8
         quantized = packed or compressed_cache.dtype == torch.int8
+        indexer_format = getattr(self, "qsa_indexer_format", None)
+        fuse_int4 = isinstance(compressed_cache, tuple) and indexer_format is QSAIndexerFormat.INT4_DYNAMIC
         fuse_fp8 = (
-            packed
-            and getattr(self, "qsa_indexer_format", None) is QSAIndexerFormat.FP8_E4M3
-            and packed_rows is None
-            and source_row_map is None
+            packed and indexer_format is QSAIndexerFormat.FP8_E4M3 and packed_rows is None and source_row_map is None
         )
         compression_args = (
             raw_rows,
@@ -971,12 +971,12 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             )
         if (
             not fused
-            and not packed
+            and (not packed or fuse_int4)
             and packed_rows is None
             and source_row_map is None
             and self._fused_norm_rope_eligible(raw_rows, positions, compressed_cache)
         ):
-            # Keep main's existing fusion when the optional cache extension is absent.
+            # The Triton path can write INT4 directly into its two dense planes.
             rotary_cache = self.rotary_emb._match_cos_sin_cache_dtype(raw_rows)  # noqa: SLF001
             qsa_compress_groups_with_ratio_fused(
                 *compression_args,

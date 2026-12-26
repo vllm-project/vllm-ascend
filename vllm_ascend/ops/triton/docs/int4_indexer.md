@@ -2,8 +2,9 @@
 
 ## Description
 
-`prepare_qli_int4_query` and `store_qli_int4_keys` prepare signed INT4 inputs for
-CANN QuantLightningIndexerV2 on Atlas A3. The operator selects compressed groups
+`prepare_qli_int4_query` packs queries for CANN QuantLightningIndexerV2 on Atlas A3.
+`qsa_compress_groups_with_ratio` can write signed INT4 keys directly to the cache.
+The standalone store uses `store_qli_int4_keys`. The operator selects compressed groups
 with `quant_mode=7`. QSA continues to use the configured main K/V format for GBSA.
 
 For each token and head, compute `s = max(max(abs(x)) / 7, 2**-23)` in FP32.
@@ -21,7 +22,7 @@ head. Query heads use weight `1 / sqrt(128)`. Padded heads have zero weight and 
 | codes | Output | Packed queries | UINT8 | [T, Hpad, 64] |
 | query scales, weights | Output | Per-head descales and weights | FP16 | [T, Hpad] |
 | keys | In-place output | Packed key plane | UINT8 | [P, S, 1, 64] |
-| scales | In-place output | Key descales | FP16 | [P, S, 1] |
+| scales | In-place output | Key descales | FP16 | [P, S, 1, 1] in the cache, [P, S, 1] for CANN |
 
 ## Constraints
 
@@ -42,9 +43,19 @@ and replay.
 
 ## Origin and Differences
 
-This implementation shares the QSA INT8 rounding helper. It combines quantization
-and byte packing in one Triton launch for each of the two operations. The
-query and scatter variants specialize on head geometry and use runtime row counts.
+Query preparation and both key stores use the same row quantizer. It reads all
+128 channels together, reduces once per head and splits adjacent rounded codes
+into pairs. For unpadded 4- or 8-head queries, complete 16-head tiles can span
+tokens. Each head keeps its own scale and weight. Other shapes retain token
+boundaries to keep padding local.
+
+For eligible BF16 D128 input with 64 rotary channels, the compression kernel
+pools the group, applies RMSNorm and RoPE or interleaved [11, 11, 10] MRoPE,
+then packs the result directly into the two cache planes. Each step preserves
+the standalone BF16 rounding boundaries. The two grid axes cover groups and
+offsets within a group. Programs without a valid destination exit before pooling.
+The raw ring is updated separately after all readers finish. Incompatible rotary
+layouts keep the standalone store.
 
 ## Test Cases
 
@@ -54,5 +65,7 @@ Run the single-card tests on A3 with a mode-7 CANN package.
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_c8.py -k int4
 ```
 
-The test compares packed bytes and scales with CPU calculations, exercises
-non-contiguous slot mappings and checks selected groups against reference scores.
+The tests compare packed bytes, scales and weights with CPU calculations and
+check selected groups against reference scores. Fused and standalone stores
+must agree exactly across ring wraparound, page boundaries, strided slots and
+invalid destinations, including untouched guard pages.

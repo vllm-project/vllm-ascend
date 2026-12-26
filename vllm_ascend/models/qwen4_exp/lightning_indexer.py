@@ -27,7 +27,11 @@ from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4, store_mxf
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_metadata_inputs import prepare_qli_metadata_inputs
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import prepare_qli_query
 from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu, quantize_qsa_indexer_rows
-from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import INDEXER_MXFP4_KEY_BYTES, INDEXER_MXFP4_SCALE_BYTES
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
+    INDEXER_MXFP4_KEY_BYTES,
+    INDEXER_MXFP4_SCALE_BYTES,
+    is_dense_int4_indexer_cache,
+)
 
 from .c8_formats import QSAIndexerFormat, qsa_int8_c8_indexer_cache_views
 from .qsa_quantization import INDEXER_HEAD_DIM as _HEAD_DIM
@@ -76,15 +80,7 @@ def indexer_cache_views(packet: QSAIndexerCache) -> tuple[torch.Tensor, torch.Te
     if isinstance(packet, tuple):
         keys, scales = packet
         if scales.dtype == torch.float16:
-            if (
-                keys.ndim != 4
-                or keys.dtype != torch.uint8
-                or keys.shape[2:] != (1, _HEAD_DIM // 2)
-                or scales.shape != (*keys.shape[:3], 1)
-                or keys.device != scales.device
-                or not keys.is_contiguous()
-                or not scales.is_contiguous()
-            ):
+            if not is_dense_int4_indexer_cache(keys, scales):
                 raise ValueError("QSA INT4 requires separate contiguous D128 key and FP16 scale planes")
             return keys, scales.squeeze(-1)
         return keys, scales if keys.dtype == torch.uint8 else scales.squeeze(-1)

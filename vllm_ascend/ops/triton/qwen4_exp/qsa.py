@@ -14,10 +14,12 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (
     qsa_int8_c8_indexer_cache_views,
 )
 from vllm_ascend.ops.triton.qwen4_exp.c8_utils import round_c8_symmetric
+from vllm_ascend.ops.triton.qwen4_exp.int4_indexer import _quantize_pack_int4_rows
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     GBSA_PAGE_SIZE,
     MX_GROUP_SIZE,
     MXFP8_HEAD_DIM,
+    is_dense_int4_indexer_cache,
     resolve_qsa_kv_layout,
 )
 
@@ -200,6 +202,7 @@ def _compress_qsa_groups_kernel(
     NORM_EPS: tl.constexpr = 1e-6,
     FUSE_NORM_STORE: tl.constexpr = False,
     FUSE_C8_STORE: tl.constexpr = False,
+    FUSE_INT4_STORE: tl.constexpr = False,
     C8_QMAX: tl.constexpr = 127.0,
     C8_SMIN: tl.constexpr = 1e-12,
     ROTARY_DIM: tl.constexpr = _FUSED_ROPE_DIM,
@@ -207,10 +210,20 @@ def _compress_qsa_groups_kernel(
     MROPE_SECTION_W: tl.constexpr = _FUSED_MROPE_SECTIONS[2],
 ) -> None:
     row = tl.program_id(0)
+    if FUSE_INT4_STORE:
+        # Consecutive programs handle the same offset in different groups.
+        # This spreads the valid stores across cores even for a single long request.
+        row = row * COMPRESS_RATIO + tl.program_id(1)
+        if row >= num_rows:
+            return
     dims = tl.arange(0, BLOCK_D)
+    compressed_slot = tl.load(compressed_slots_ptr + row.to(tl.int64) * stride_compressed_slots)
+    if FUSE_INT4_STORE:
+        # Only the last token of a complete group has a destination.
+        if (compressed_slot < 0) | (compressed_slot >= COMPRESSED_NUM_SLOTS):
+            return
     request = tl.load(token_to_req_ptr + row)
     end_position = tl.load(logical_positions_ptr + row)
-    compressed_slot = tl.load(compressed_slots_ptr + row.to(tl.int64) * stride_compressed_slots)
     valid_request = (request >= 0) & (request < num_requests)
     safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
     query_row_start = tl.load(query_start_loc_ptr + safe_request, mask=valid_request, other=0)
@@ -359,6 +372,13 @@ def _compress_qsa_groups_kernel(
         product_sin = (partner * sin).to(tl.bfloat16)
         rotated = (product_cos + tl.where(dims < HALF_ROPE, -product_sin, product_sin)).to(tl.bfloat16)
         values = tl.where(dims < ROTARY_DIM, rotated, normalized)
+        if FUSE_INT4_STORE:
+            packed, scale = _quantize_pack_int4_rows(tl.reshape(values, (1, HEAD_DIM)), 1)
+            slot = compressed_slot.to(tl.int64)
+            pairs = tl.arange(0, HEAD_DIM // 2)
+            tl.store(compressed_cache_ptr + slot * (HEAD_DIM // 2) + pairs, tl.reshape(packed, (HEAD_DIM // 2,)))
+            tl.store(compressed_scales_ptr + slot + tl.arange(0, 1), scale.to(tl.float16))
+            return
         # Match the old store mask, including zero results for invalid owners.
         valid_slot = (compressed_slot >= 0) & (compressed_slot < COMPRESSED_NUM_SLOTS)
         # Keep masked addresses in bounds, as in _store_qsa_rows_kernel.
@@ -624,7 +644,7 @@ def qsa_store_cache_rows(
 def can_fuse_qsa_compress_norm_store(
     raw_keys: torch.Tensor,
     norm_weight: torch.Tensor,
-    compressed_cache: torch.Tensor,
+    compressed_cache: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
 ) -> bool:
     """Check the tensor contract shared by fusion dispatch and the wrapper.
 
@@ -632,8 +652,23 @@ def can_fuse_qsa_compress_norm_store(
     table and compression metadata. Any positive ratio fitting the state ring
     uses the same parameterized pooling loop in both kernel modes.
     """
-    if raw_keys.dtype != torch.bfloat16:
+    if not (
+        raw_keys.dtype == torch.bfloat16
+        and raw_keys.ndim == 3
+        and raw_keys.shape[1:] == (1, _FUSED_INDEX_HEAD_DIM)
+        and norm_weight.shape == (_FUSED_INDEX_HEAD_DIM,)
+        and norm_weight.is_contiguous()
+        and norm_weight.dtype == raw_keys.dtype
+        and norm_weight.device == raw_keys.device
+    ):
         return False
+    if isinstance(compressed_cache, tuple):
+        return (
+            len(compressed_cache) == 2
+            and is_dense_int4_indexer_cache(*compressed_cache)
+            and compressed_cache[0].numel() > 0
+            and compressed_cache[0].device == raw_keys.device
+        )
     is_bf16_cache = compressed_cache.dtype == raw_keys.dtype and compressed_cache.shape[2:] == (
         1,
         _FUSED_INDEX_HEAD_DIM,
@@ -643,13 +678,7 @@ def can_fuse_qsa_compress_norm_store(
         _FUSED_INDEX_HEAD_DIM + INT8_C8_SCALE_BYTES,
     )
     return (
-        raw_keys.ndim == 3
-        and raw_keys.shape[1:] == (1, _FUSED_INDEX_HEAD_DIM)
-        and norm_weight.shape == (_FUSED_INDEX_HEAD_DIM,)
-        and norm_weight.is_contiguous()
-        and norm_weight.dtype == raw_keys.dtype
-        and norm_weight.device == raw_keys.device
-        and compressed_cache.ndim == 4
+        compressed_cache.ndim == 4
         and all(compressed_cache.shape)
         and (is_bf16_cache or is_c8_cache)
         and compressed_cache.device == raw_keys.device
@@ -696,7 +725,7 @@ def qsa_compress_groups_with_ratio(
     source_row_map: torch.Tensor | None = None,
     norm_weight: torch.Tensor | None = None,
     rotary_cache: torch.Tensor | None = None,
-    compressed_cache: torch.Tensor | None = None,
+    compressed_cache: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None = None,
     norm_eps: float = 1e-6,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Pool groups, optionally normalizing and storing directly into the cache.
@@ -781,15 +810,19 @@ def qsa_compress_groups_with_ratio(
         load_rope_positions = False
     else:
         load_rope_positions = True
-    fuse_c8_store = compressed_cache is not None and compressed_cache.dtype == torch.int8
-    if fuse_c8_store:
+    fuse_c8_store = isinstance(compressed_cache, torch.Tensor) and compressed_cache.dtype == torch.int8
+    grid: tuple[int, ...] = (rows,)
+    if isinstance(compressed_cache, tuple):
+        compressed_codes, compressed_scales = compressed_cache
+        grid = (triton.cdiv(rows, compress_ratio), compress_ratio)
+    elif fuse_c8_store:
         compressed_codes, compressed_scales = qsa_int8_c8_indexer_cache_views(compressed_cache)
     else:
         compressed_codes, compressed_scales = compressed_cache, None
     source_row_map_arg = token_to_req if source_row_map is None else source_row_map
     # Reuse the pooling path's fixed 4-warp launch for the fused row program;
     # this change does not introduce or claim a new hardware-tuned setting.
-    _compress_qsa_groups_kernel[(rows,)](
+    _compress_qsa_groups_kernel[grid](
         raw_keys,
         raw_positions,
         compressor_state_cache,
@@ -846,6 +879,7 @@ def qsa_compress_groups_with_ratio(
         NORM_EPS=norm_eps,
         FUSE_NORM_STORE=fuse_norm_store,
         FUSE_C8_STORE=fuse_c8_store,
+        FUSE_INT4_STORE=isinstance(compressed_cache, tuple),
         C8_QMAX=float(INT8_C8_QUANT_MAX),
         C8_SMIN=INT8_C8_SCALE_MIN,
         ROTARY_DIM=_FUSED_ROPE_DIM,

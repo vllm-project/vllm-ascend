@@ -387,8 +387,13 @@ def test_idle_pcp_rank_writes_gathered_global_kv(monkeypatch):
 
 
 @pytest.mark.parametrize("position_dims", [1, 2])
-@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.int8])
-def test_standalone_compression_retains_existing_fused_store(monkeypatch, position_dims, cache_dtype):
+@pytest.mark.parametrize(
+    "cache_dtype,rotary_dim,expect_fused",
+    [(torch.bfloat16, 64, True), (torch.int8, 64, True), (torch.uint8, 64, True), (torch.uint8, 32, False)],
+)
+def test_standalone_compression_retains_existing_fused_store(
+    monkeypatch, position_dims, cache_dtype, rotary_dim, expect_fused
+):
     from unittest.mock import Mock
 
     layer = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
@@ -396,17 +401,21 @@ def test_standalone_compression_retains_existing_fused_store(monkeypatch, positi
     layer.compress_ratio, layer.index_head_dim = 4, 128
     raw = torch.zeros(1, 8, 1, 128, dtype=torch.bfloat16)
     rope = torch.zeros(1, 8, 1, 3, dtype=torch.int64)
-    width = layer.index_head_dim + (qsa.INT8_C8_SCALE_BYTES if cache_dtype == torch.int8 else 0)
-    compressed = torch.zeros(1, 128, 1, width, dtype=cache_dtype)
+    if cache_dtype == torch.uint8:
+        layer.qsa_indexer_format = qsa.QSAIndexerFormat.INT4_DYNAMIC
+        compressed = (torch.zeros(1, 32, 1, 64, dtype=torch.uint8), torch.zeros(1, 32, 1, 1, dtype=torch.float16))
+    else:
+        width = layer.index_head_dim + (qsa.INT8_C8_SCALE_BYTES if cache_dtype == torch.int8 else 0)
+        compressed = torch.zeros(1, 128, 1, width, dtype=cache_dtype)
     layer.raw_key_cache = SimpleNamespace(key_cache=raw, rope_position_cache=rope)
     layer.compressed_key_cache = SimpleNamespace(kv_cache=compressed)
     layer.k_layernorm = SimpleNamespace(weight=torch.ones(128, dtype=torch.bfloat16), variance_epsilon=1e-6)
     layer.rotary_emb = SimpleNamespace(
-        rotary_dim=64,
+        rotary_dim=rotary_dim,
         is_neox_style=True,
         mrope_interleaved=True,
         mrope_section=[11, 11, 10],
-        _match_cos_sin_cache_dtype=lambda _: torch.zeros(32, 64, dtype=torch.bfloat16),
+        _match_cos_sin_cache_dtype=lambda _: torch.zeros(32, rotary_dim, dtype=torch.bfloat16),
     )
     metadata = SimpleNamespace(
         num_actual_tokens=4,
@@ -426,14 +435,30 @@ def test_standalone_compression_retains_existing_fused_store(monkeypatch, positi
     fused = Mock(side_effect=lambda *_a, **_kw: events.append("fused"))
     monkeypatch.setattr(qsa, "qsa_compress_groups_with_ratio_fused", fused)
     monkeypatch.setattr(qsa, "_store_qsa_cache_rows", lambda *_a: events.append("ring"))
-    layer.normalize_compressed_keys = Mock(side_effect=AssertionError("unnecessary decomposition"))
+    pooled = torch.zeros(4, 1, 128, dtype=torch.bfloat16)
+    first_positions = torch.zeros(4, 3, dtype=torch.int64)
+    compress = Mock(return_value=(pooled, first_positions))
+    store = Mock(side_effect=lambda *_a: events.append("quantized-store"))
+    monkeypatch.setattr(qsa, "_compress_qsa_groups", compress)
+    monkeypatch.setattr(qsa, "store_quantized_indexer_rows", store)
+    layer.normalize_compressed_keys = Mock(return_value=torch.ones_like(pooled))
     positions = torch.arange(4)
     if position_dims == 2:
         positions = positions.repeat(3, 1)
     layer._update_and_compress(torch.zeros(4, 1, 128, dtype=torch.bfloat16), positions, metadata, metadata)
+    if not expect_fused:
+        assert events == ["quantized-store", "ring", "ring"]
+        fused.assert_not_called()
+        compress.assert_called_once()
+        layer.normalize_compressed_keys.assert_called_once_with(pooled, first_positions)
+        store.assert_called_once_with(compressed, metadata.slot_mapping, layer.normalize_compressed_keys.return_value)
+        return
     assert events == ["fused", "ring", "ring"]
     assert fused.call_args.kwargs["compressed_cache"] is compressed
+    assert fused.call_args.args[7] is metadata.slot_mapping
+    compress.assert_not_called()
     layer.normalize_compressed_keys.assert_not_called()
+    store.assert_not_called()
 
 
 @pytest.mark.parametrize("selection_width", [259, 131])
