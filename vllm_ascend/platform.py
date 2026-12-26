@@ -1311,7 +1311,7 @@ def _fix_upstream_eplb_config(vllm_config: VllmConfig, ascend_config: AscendConf
 def _configure_scheduler(vllm_config: VllmConfig, ascend_config) -> None:
     """Validate Ascend-specific options.
 
-    Covers the scheduler extension policies (enable_balance_scheduling / short_request_first_config /
+    Covers the scheduler extension policies (short_request_first_config /
     dyntra_lb_config / decoder_append_prefill_enable / recompute_scheduler_enable).
     Reads from the AscendConfig singleton
     initialized from vllm_config; env fallbacks are handled inside AscendConfig.
@@ -1331,17 +1331,6 @@ def _configure_scheduler(vllm_config: VllmConfig, ascend_config) -> None:
     if decoder_append:
         # Fail before Ascend policy selection can overwrite cache admission.
         _validate_decoder_append_prefill_policies(vllm_config, scheduler_extension_config)
-
-    # enable_balance_scheduling: only supported in PD-mixed mode
-    if scheduler_extension_config.enable_balance_scheduling:
-        kv_transfer_config = vllm_config.kv_transfer_config
-        kv_role = getattr(kv_transfer_config, "kv_role", None)
-        if kv_transfer_config is not None and kv_role != "kv_both":
-            raise ValueError(
-                "enable_balance_scheduling only supports PD-mixed mode "
-                "(kv_role='kv_both' or no kv_transfer_config), and is not supported in "
-                "PD-disaggregated mode (kv_role='kv_producer'/'kv_consumer')."
-            )
 
     # short_request_first_config requires FCFS and excludes batch-job and
     # kv-consumer paths.
@@ -1363,21 +1352,38 @@ def _configure_scheduler(vllm_config: VllmConfig, ascend_config) -> None:
                 "ShortRequestFirst scheduling is supported only on prefill or PD-mixed nodes, "
                 "not PD-disaggregated D nodes (kv_role='kv_consumer')."
             )
-        if vllm_config.scheduler_config.async_scheduling:
-            vllm_config.scheduler_config.scheduler_cls = (
-                "vllm_ascend.core.short_request_first_scheduler.ShortRequestFirstAsyncScheduler"
+        if getattr(vllm_config, "diffusion_config", None) is not None:
+            raise ValueError(
+                "ShortRequestFirst scheduling cannot be combined with diffusion_config. "
+                "Disable short_request_first_config to use the diffusion scheduler."
             )
+        scheduler_config = vllm_config.scheduler_config
+        if scheduler_config.async_scheduling:
+            default_cls = "vllm.v1.core.sched.async_scheduler.AsyncScheduler"
+            srf_cls = "vllm_ascend.core.short_request_first_scheduler.ShortRequestFirstAsyncScheduler"
+        else:
+            default_cls = "vllm.v1.core.sched.scheduler.Scheduler"
+            srf_cls = "vllm_ascend.core.short_request_first_scheduler.ShortRequestFirstScheduler"
+
+        scheduler_cls = scheduler_config.scheduler_cls
+        if isinstance(scheduler_cls, type):
+            scheduler_cls = f"{scheduler_cls.__module__}.{scheduler_cls.__qualname__}"
+        if scheduler_cls not in (None, default_cls, srf_cls):
+            raise ValueError(
+                "ShortRequestFirst scheduling cannot be combined with a custom scheduler_cls "
+                f"({scheduler_config.scheduler_cls!r}). "
+                "Disable short_request_first_config or use the default scheduler."
+            )
+        scheduler_config.scheduler_cls = srf_cls
 
     dyntra_lb_config = scheduler_extension_config.dyntra_lb_config
     if dyntra_lb_config.enabled:
         # DyntraLB targets decoder-only inference on the decode side of a
         # PD-disaggregated deployment. It balances attention KV-cache load
         # across multiple data-parallel ranks within one node.
-        # It is unavailable on prefill or PD-mixed nodes, across multiple
-        # DP nodes, or with balance scheduling.
+        # It is unavailable on prefill or PD-mixed nodes or across multiple
+        # DP nodes.
         # Verified models: Qwen3-30B, Qwen3.5-35B
-        if scheduler_extension_config.enable_balance_scheduling:
-            raise ValueError("DyntraLB cannot be used with enable_balance_scheduling.")
         kv_transfer_config = vllm_config.kv_transfer_config
         kv_role = getattr(kv_transfer_config, "kv_role", None)
         if kv_transfer_config is None or kv_role != "kv_consumer":
@@ -1437,8 +1443,6 @@ def _validate_decoder_append_prefill_policies(vllm_config, config) -> None:
     restrictions on all agentic workloads or on using a proxy in general.
     """
     unsupported = (
-        # Balance has no PD-disaggregated P/D implementation.
-        (config.enable_balance_scheduling, "balance", "only supports PD-mixed deployments"),
         # Append-prefill violates DyntraLB's decode-only execution contract.
         (
             config.dyntra_lb_config.enabled,
@@ -1776,9 +1780,7 @@ def _swa_bounded_replay_unsupported_mode(ascend_config) -> str | None:
     Modes that reach upstream's ``schedule()`` inherit the rewind.
     For example, ``batch_job_aware_scheduler`` calls ``super()``, and
     ``short_request_first_scheduler`` does not override ``schedule()`` at all --
-    it only installs a request queue. Note that ``enable_balance_scheduling`` is
-    a fork despite being a monkeypatch rather than a ``scheduler_cls``, and that
-    its ``super().schedule()`` fallback only applies while balancing is off.
+    it only installs a request queue.
 
     """
     scheduler_config = ascend_config.scheduler_config
@@ -1786,8 +1788,6 @@ def _swa_bounded_replay_unsupported_mode(ascend_config) -> str | None:
         return "recompute_scheduler_enable"
     if scheduler_config.dyntra_lb_config.enabled:
         return "dyntra_lb_config"
-    if scheduler_config.enable_balance_scheduling:
-        return "enable_balance_scheduling"
     return None
 
 

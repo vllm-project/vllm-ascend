@@ -396,7 +396,7 @@ def test_per_group_lookup_uses_native_manager_policy():
 
 
 def test_per_group_lookup_matches_scheduler_call_convention():
-    # RecomputeScheduler / DyntraLBScheduler / BalanceScheduler all call with
+    # RecomputeScheduler / DyntraLBScheduler both call with
     # exactly two positional args: (request.block_hashes, request.num_tokens-1).
     coordinator = _make_lookup_coordinator()
     block_hashes = ["hash-0", "hash-1"]
