@@ -12,10 +12,11 @@ from typing import Any
 
 import torch
 from vllm.logger import logger
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec, MLAAttentionSpec
 
 from vllm_ascend.attention.kv_cache_compat import SlidingWindowMLASpec
-from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
+from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakePPTransferMetadata,
     MooncakeTransferMetadata,
@@ -608,6 +609,14 @@ class MooncakeSFAPullRecvingThread(MooncakePullRecvingThread):
 class MooncakeSFAConnectorWorker(MooncakePullConnectorWorker):
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor | list[torch.Tensor]]) -> None:
         """Project SFA cache views before entering the shared registration lifecycle."""
+        from vllm_ascend.attention.kv_cache_interface import resolve_connector_kv_caches
+
+        forward_context = getattr(
+            getattr(getattr(self, "vllm_config", None), "compilation_config", None),
+            "static_forward_context",
+            None,
+        )
+        kv_caches = resolve_connector_kv_caches(kv_caches, forward_context)
         super().register_kv_caches(self._prepare_transfer_caches(kv_caches))
 
     def _prepare_transfer_caches(
