@@ -454,8 +454,8 @@ query($owner: String!, $repo: String!, $number: Int!, $sha: GitObjectID!, $after
 
 
 def update_fast_track(api, number, sha, result, scope):
-    # Only the gate job checks out the other workflow scripts. PR Create
-    # and PR Labeler run this file in isolation.
+    # Keep this import local. PR Create and PR Labeler download only
+    # pr_labeler.py. Only CI Gate Status checks out the other scripts.
     from pr_ci_prepare import test_scope
 
     def is_current(live):

@@ -29,9 +29,12 @@ they are not wired into any CI lane.
 
 | Workflow | [`pr_labeler.py`](pr_labeler.py) command | What it does |
 | --- | --- | --- |
-| PR Create | `label-first-timer` | Adds `first-time-contributor` when a first-time contributor opens a PR. |
-| PR Labeler | `sync` | Updates `merge-conflicts` and removes `fast-track` on a new push or a confirmed conflict. |
-| CI Gate Status | `update-fast-track` | Adds `fast-track` to eligible PRs when all tests selected for the current commit pass. Removes it if any fail. |
+| [`bot_pr_create.yaml`](../bot_pr_create.yaml) | `label-first-timer` | Adds `first-time-contributor` when a first-time contributor opens a PR. |
+| [`bot_pr_labeler.yaml`](../bot_pr_labeler.yaml) | `sync` | Updates `merge-conflicts` and removes `fast-track` on a new push or a confirmed conflict. |
+| [`bot_ci_gate_status.yaml`](../bot_ci_gate_status.yaml) | `update-fast-track` | Adds `fast-track` to eligible PRs when all tests selected for the current commit pass. Removes it if any fail. |
+
+The repository must already have the `merge-conflicts` label. The bot creates
+`first-time-contributor` and `fast-track` on first use.
 
 A manual change to `first-time-contributor` or `fast-track` stops the bot from
 managing that label for the rest of the PR. A separate `actions/labeler` step

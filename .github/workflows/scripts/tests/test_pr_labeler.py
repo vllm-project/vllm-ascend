@@ -3,6 +3,9 @@
 """Test PR labeling workflows without contacting GitHub."""
 
 import json
+import shutil
+import subprocess
+import sys
 import urllib.error
 from io import BytesIO
 from unittest.mock import Mock, call
@@ -17,7 +20,7 @@ GEMINI = {"id": 13, "login": "gemini-code-assist[bot]", "type": "Bot"}
 
 
 # =========================================================================================
-# Shared PR and GitHub helpers
+# Shared helpers and CLI
 # =========================================================================================
 
 
@@ -68,6 +71,18 @@ def run_command(monkeypatch, tmp_path):
 
 def rest_writes(api):
     return [c.args for c in api.request.call_args_list if c.args[0] != "GET" and c.args[1] != "graphql"]
+
+
+def test_labeler_runs_as_standalone_script(tmp_path):
+    script = shutil.copy(labeler.__file__, tmp_path)
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", script, "--help"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "label-first-timer" in result.stdout
+    assert "sync" in result.stdout
 
 
 # =========================================================================================
