@@ -1651,6 +1651,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         slot_mapping: torch.Tensor,
         *,
         attn_metadata: M | None = None,
+        use_indexer: bool = True,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -1678,7 +1679,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             rmsnorm_gamma_ckv=self.kv_a_layernorm.weight.data,
             rmsnorm_epsilon_cq=self.q_a_layernorm.variance_epsilon,
             rmsnorm_epsilon_ckv=self.kv_a_layernorm.variance_epsilon,
-            query_norm_flag=self.has_indexer and not getattr(self, "_nope_native_indexer_query", False),
+            query_norm_flag=use_indexer and self.has_indexer and not getattr(self, "_nope_native_indexer_query", False),
             qc_qr_scale=1.0,
             kc_scale=1.0,
             cache_mode="PA_BSND",
@@ -1760,6 +1761,8 @@ class AscendSFAImpl(MLAAttentionImpl):
         ql_nope = ql_nope.view(-1, num_h, self.kv_lora_rank)
         q_pe = q_pe.view(hidden_states.shape[0], num_h, self.qk_rope_head_dim)
 
+        if not use_indexer:
+            return hidden_states, ql_nope, q_pe, None
         if getattr(self, "_nope_native_indexer_query", False):
             # KPool consumes the original BF16 query; Prolog's INT8 query would change its top-k inputs.
             assert self.fused_qkv_a_proj is not None

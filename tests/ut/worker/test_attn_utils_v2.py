@@ -1027,7 +1027,9 @@ def test_null_block_and_recycled_blocks(monkeypatch, pages, shared):
     target = (key, value) if shared else (target_k, target_v)
     context = {
         "target": SimpleNamespace(kv_cache=target),
-        "draft": SimpleNamespace(kv_cache=(key, value, k_scale, v_scale), static_kv_cache_components=(3,)),
+        "draft": SimpleNamespace(
+            kv_cache=(key, value, k_scale, v_scale), kv_cache_dtype="mxfp8", static_kv_cache_components=(3,)
+        ),
     }
     kwargs = dict(block_size=4 * pages, num_kv_heads=1, head_size=4, dtype=backing.dtype)
     full = FullAttentionSpec(**kwargs)
@@ -1401,7 +1403,7 @@ def test_kimi_uses_unified_cache_only_for_supported_placements():
     plan.kv_cache_groups = [replace(group, kv_cache_spec=replace(spec, store_on_host=True))]
     assert not attn_utils._can_use_unified_kv_cache(config, plan, KVCacheLayout.LBNHC, attn_groups)
 
-    # Multi-component contiguous caches cannot overlay across groups, whereas
+    # Multi-component planes cannot overlay a different layout, whereas
     # single-component contiguous caches stay block-local at i * block_stride.
     other = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
     for mla_layout, expected in (("component_major", False), ("token_interleaved", True)):
@@ -1428,6 +1430,42 @@ def test_kimi_uses_unified_cache_only_for_supported_placements():
             AttentionGroup(AscendAttentionBackend, ["other"], other, 1),
         ]
         assert attn_utils._can_use_unified_kv_cache(config, overlaid, KVCacheLayout.LBNHC, overlaid_groups) is expected
+
+
+@pytest.mark.parametrize("change", ["none", "widths", "dtype", "contiguous", "kernel_size", "block_stride"])
+def test_shared_slots_require_matching_contiguous_planes(change):
+    spec = AscendMLAAttentionSpec(
+        block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16, kv_lora_rank=512, qk_rope_head_dim=64
+    )
+    other = {
+        "widths": replace(spec, kv_lora_rank=448, qk_rope_head_dim=128),
+        "dtype": replace(spec, dtype=torch.float16),
+        "contiguous": replace(spec, contiguous_cache_components=False),
+    }.get(change, spec)
+    page = spec.page_size_bytes
+    # Only the second slot is shared. Its address includes the layer stride.
+    plan = KVCacheConfig(
+        num_blocks=2,
+        kv_cache_tensors=[
+            KVCacheTensor(size=4 * page, layers=["a", "b"], offset=0, layer_stride=2 * page, block_stride=page),
+            KVCacheTensor(
+                size=4 * page,
+                layers=["c"],
+                offset=2 * page,
+                layer_stride=2 * page,
+                block_stride=page + 1 if change == "block_stride" else page,
+            ),
+        ],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers(dict.fromkeys(("a", "b"), FullAttentionManager.layer_config(spec))),
+            KVCacheGroup.from_layers({"c": SlidingWindowManager.layer_config(other, sliding_window=128)}),
+        ],
+    )
+    groups = [AttentionGroup(AscendSFABackend, ["a", "b"], spec, 0), AttentionGroup(AscendSFABackend, ["c"], other, 1)]
+    sizes = [128, 64 if change == "kernel_size" else 128]
+    assert attn_utils._has_contiguous_cache_in_cross_group_slot(plan, groups, KVCacheLayout.LBNHC, sizes) == (
+        change != "none"
+    )
 
 
 @pytest.mark.parametrize(

@@ -442,7 +442,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
         self._is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         self._use_fused_cache_store = (
-            type(self) is AscendSFAIndexerBackend
+            self.supports_fused_cache_store()
             and self.pcp_size == 1  # Keep PCP cache gathering and slot remapping on the existing path.
             and self.enable_sparse_li_c8
             and self.c8_k_cache_dtype == torch.int8  # INT8 config uses FP16 scales; C8 may also be FP8.
@@ -480,6 +480,10 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self._is_kimi_k31 = hf_config.model_type == "kimi_k31" or getattr(type(hf_config), "is_kimi_k31", False)
         self._q_stream: torch.npu.Stream | None = None
         self._fused_k_cache: Callable[..., None] | None = None
+
+    @classmethod
+    def supports_fused_cache_store(cls) -> bool:
+        return cls is AscendSFAIndexerBackend
 
     @property
     def enable_sparse_li_quant(self) -> bool:

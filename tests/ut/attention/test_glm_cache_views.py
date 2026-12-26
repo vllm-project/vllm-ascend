@@ -589,10 +589,10 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
             dtype=torch.float16,
             is_draft=True,
         )
-    elif scenario == "multi_group_layerwise":
-        specs["draft.0"] = replace(main, is_draft=True)
     config = _build_glm_plan(runtime, specs, num_blocks=3)
     if scenario == "multi_group_layerwise":
+        # Equal page sizes can still place the RoPE plane at different offsets.
+        specs["draft.0"] = replace(main, is_draft=True, kv_lora_rank=4, qk_rope_head_dim=8)
         config.kv_cache_groups = [
             _make_cache_group(["main.0", "main.1"], main),
             _make_cache_group(["draft.0"], specs["draft.0"]),
