@@ -1,0 +1,8 @@
+pr: 25362
+entries:
+  - category: bugfix
+    text: >-
+      Models with an FP8-quantized LM head now start on Ascend NPU. Previously
+      engine start-up failed while loading weights and printed
+      `aclnnInplaceFillScalar failed` with
+      `EZ1001: Tensor self not implemented for DT_FLOAT8_E4M3FN`.
