@@ -1,0 +1,7 @@
+pr: 26032
+entries:
+  - category: bugfix
+    text: >-
+      When only short jobs are queued, the batch-job-aware scheduler now
+      considers the job with the shortest predicted decode length first,
+      even when the admission budget is high.
