@@ -448,6 +448,8 @@ meta:
   # pinned above for installability only.
   default_variant:
     ascend_910c: ascend_w8a8
+  supported_variants:
+    ascend_910c: [default, r1_0528, ascend_w8a8]
   hardware:
     # The first-party runs used v0.23.0-a3 (single-node accuracy and four-node
     # PD) and nightly/rc1 images (single-node service verification);

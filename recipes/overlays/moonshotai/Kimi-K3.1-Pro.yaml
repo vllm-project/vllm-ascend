@@ -1,6 +1,9 @@
 # Source: https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/models/Kimi-K3.1-Pro.md
 meta:
   date_updated: 2026-12-23
+  supported_variants:
+    ascend_910c: [ascend_w4a8]
+    ascend_950dt: [ascend_mxfp]
   hardware:
     ascend_910c: supported
     ascend_950dt: supported

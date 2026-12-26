@@ -5,9 +5,11 @@ meta:
   supported_variants:
     ascend_910b: [ascend_w4a8]
     ascend_910c: [ascend_w4a8_mtp, ascend_w4a8, ascend_w4a8_0813_a3]
+    ascend_950dt: [default, fp8, dspark]
   default_variant:
     ascend_910b: ascend_w4a8
     ascend_910c: ascend_w4a8_mtp
+    ascend_950dt: default
   date_updated: "2026-12-23"
   hardware:
     # verified: the four-node DP4/TP8 pool came up completely, /health returned
