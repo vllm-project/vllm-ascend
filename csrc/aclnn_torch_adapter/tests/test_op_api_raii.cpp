@@ -16,13 +16,12 @@
 
 // Standalone host-compilable C++17 failure-injection test for op_api_raii.h.
 // Build & run on any Linux host without CANN or PyTorch:
-//   g++ -std=c++17 -Wall -Wextra -Werror \
-//       csrc/aclnn_torch_adapter/tests/test_op_api_raii.cpp \
-//       -o /tmp/test_op_api_raii && /tmp/test_op_api_raii
+//   g++ -std=c++17 -Wall -Wextra -Werror csrc/aclnn_torch_adapter/tests/test_op_api_raii.cpp -o /tmp/test_op_api_raii && /tmp/test_op_api_raii
 
-#include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -31,6 +30,15 @@
 #include "../op_api_raii.h"
 
 namespace {
+
+#define TEST_CHECK(cond)                                                     \
+  do {                                                                       \
+    if (!(cond)) {                                                           \
+      std::fprintf(stderr, "TEST_CHECK failed at %s:%d: %s\n", __FILE__,     \
+                   __LINE__, #cond);                                         \
+      std::abort();                                                          \
+    }                                                                        \
+  } while (false)
 
 struct FakeDesc {
   int id;
@@ -72,12 +80,12 @@ struct Tracker {
   int exec_consumed = 0;
 
   void assert_clean(int expected_consumed) const {
-    assert(huge_mem_init == 1);
-    assert(huge_mem_release == 1);
-    assert(huge_mem_uninit == 1);
-    assert(desc_created == desc_released);
-    assert(exec_consumed == expected_consumed);
-    assert(exec_created == exec_destroyed + exec_consumed);
+    TEST_CHECK(huge_mem_init == 1);
+    TEST_CHECK(huge_mem_release == 1);
+    TEST_CHECK(huge_mem_uninit == 1);
+    TEST_CHECK(desc_created == desc_released);
+    TEST_CHECK(exec_consumed == expected_consumed);
+    TEST_CHECK(exec_created == exec_destroyed + exec_consumed);
   }
 };
 
@@ -225,9 +233,9 @@ void ExpectThrow(FailPoint fp, int expected_desc_created,
   } catch (const std::exception &) {
     threw = true;
   }
-  assert(threw);
-  assert(tr.desc_created == expected_desc_created);
-  assert(tr.exec_created == expected_exec_created);
+  TEST_CHECK(threw);
+  TEST_CHECK(tr.desc_created == expected_desc_created);
+  TEST_CHECK(tr.exec_created == expected_exec_created);
   tr.assert_clean(expected_consumed);
 }
 
@@ -251,16 +259,16 @@ int main() {
   {
     Tracker tr;
     RunSimulatedExec(FailPoint::kNone, tr, false);
-    assert(tr.desc_created == 4);
-    assert(tr.exec_created == 1);
+    TEST_CHECK(tr.desc_created == 4);
+    TEST_CHECK(tr.exec_created == 1);
     tr.assert_clean(1);
   }
   // 8. Happy path (async queue copy)
   {
     Tracker tr;
     RunSimulatedExec(FailPoint::kNone, tr, true);
-    assert(tr.desc_created == 4);
-    assert(tr.exec_created == 1);
+    TEST_CHECK(tr.desc_created == 4);
+    TEST_CHECK(tr.exec_created == 1);
     tr.assert_clean(1);
   }
 

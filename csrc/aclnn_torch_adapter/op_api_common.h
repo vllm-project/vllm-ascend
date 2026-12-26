@@ -394,6 +394,12 @@ inline at::Tensor CopyScalarToDevice(const c10::Scalar &cpu_scalar,
       scalar_to_tensor(cpu_scalar).to(scalar_data_type));
 }
 
+inline void Release(aclTensor *p);
+inline void Release(aclScalar *p);
+inline void Release(aclIntArray *p);
+inline void Release(aclBoolArray *p);
+inline void Release(aclTensorList *p);
+
 inline aclTensor *ConvertType(const at::Tensor &at_tensor) {
   static const auto aclCreateTensor = GET_OP_API_FUNC(aclCreateTensor);
   if (aclCreateTensor == nullptr) {
