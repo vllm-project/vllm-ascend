@@ -1,0 +1,7 @@
+pr: 28682
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a "got multiple values for argument 'num_experts'" error when
+      building MoE layers that pass factory arguments positionally, such as
+      during pipeline-parallel model loading.
