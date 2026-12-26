@@ -194,11 +194,6 @@ class DeepSeekV4TransferStrategy(CacheTransferStrategy):
                     raise ValueError(f"DSA conversion requires a complete unsharded page for {name}")
                 local_group = peer.local.group_indices[local_index]
                 remote_group = stage.group_indices[remote_index]
-                if local_group != remote_group:
-                    raise ValueError(
-                        f"DSA conversion requires matching local and remote KV group indices for {name}: "
-                        f"local={local_group}, remote={remote_group}"
-                    )
                 source_rows = source.group_sizes[remote_group]
                 target_rows = peer.target.group_sizes[local_group]
                 components = source.layers[name]
