@@ -120,6 +120,41 @@ class AscendRMSNorm(RMSNorm):
 
 
 class AscendGemmaRMSNorm(GemmaRMSNorm):
+    _residual_weight: torch.Tensor | None
+
+    def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
+        super().__init__(hidden_size, eps)
+        self.register_buffer("_residual_weight", None, persistent=False)
+        self.register_load_state_dict_post_hook(self._after_state_dict_load)
+
+    def _after_state_dict_load(self, module, incompatible_keys) -> None:
+        self.process_weights_after_loading()
+
+    @torch.no_grad()
+    def process_weights_after_loading(self) -> None:
+        """Prepare gamma for Ascend residual operators after each vLLM load or reload."""
+        weight = self.weight
+        if weight.is_meta:
+            self._residual_weight = None
+            return
+
+        # Keep the address used by captured graphs on same-layout reloads.
+        gamma = self._residual_weight
+        if gamma is None or gamma.device != weight.device or gamma.dtype != weight.dtype or gamma.shape != weight.shape:
+            # A later checkpoint load may run outside the initial inference context.
+            with torch.inference_mode(False):
+                gamma = torch.empty_like(weight)
+            self._residual_weight = gamma
+        torch.add(weight, 1.0, out=gamma)
+
+    @property
+    def residual_weight(self) -> torch.Tensor:
+        # Loaders that skip finalization still need the offset. The standalone
+        # Gemma operator consumes the original zero-centered parameter instead.
+        if self._residual_weight is None:
+            return 1.0 + self.weight
+        return self._residual_weight
+
     def forward_oot(
         self,
         x: torch.Tensor,
@@ -128,7 +163,7 @@ class AscendGemmaRMSNorm(GemmaRMSNorm):
         import torch_npu
 
         if residual is not None:
-            x, _, residual = torch_npu.npu_add_rms_norm(x, residual, 1.0 + self.weight, self.variance_epsilon)
+            x, _, residual = torch_npu.npu_add_rms_norm(x, residual, self.residual_weight, self.variance_epsilon)
             return x, residual
 
         x = DeviceOperator.npu_gemma_rms_norm(x, self.weight, self.variance_epsilon)

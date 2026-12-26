@@ -9,6 +9,7 @@ from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
 from vllm_ascend.ops import layernorm as ascend_layernorm
 from vllm_ascend.ops.layernorm import (
     AscendFusedRMSNormGated,
+    AscendGemmaRMSNorm,
     AscendRMSNorm,
     AscendRMSNormGated,
     LayerNormFn,
@@ -125,6 +126,54 @@ def test_GemmaRMSNorm_residual_uses_native_op(
     mock_bias_op.assert_not_called()
     assert torch.allclose(out_x, 2 * dummy_tensor)
     assert torch.allclose(out_residual, 2 * residual)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_gemma_residual_weight_survives_reload(dtype):
+    layer = AscendGemmaRMSNorm(hidden_size=2048).to(dtype)
+    raw = torch.linspace(-1.5, 1.5, 2048, dtype=dtype)
+    with torch.no_grad():
+        layer.weight.copy_(raw)
+    assert torch.equal(layer.residual_weight, 1.0 + raw)
+
+    with torch.inference_mode():
+        layer.process_weights_after_loading()
+    gamma = layer.residual_weight
+    assert torch.equal(gamma, 1.0 + raw)
+    assert torch.equal(layer.weight, raw)
+    assert set(layer.state_dict()) == {"weight"}
+
+    # Simulate an in-place vLLM reload, then a regular PyTorch checkpoint load.
+    with torch.no_grad():
+        layer.weight.zero_()
+    layer.process_weights_after_loading()
+    assert layer.residual_weight is gamma
+    assert torch.equal(gamma, torch.ones_like(raw))
+    layer.load_state_dict({"weight": -raw})
+    assert layer.residual_weight is gamma
+    assert torch.equal(gamma, 1.0 + (-raw))
+
+
+def test_gemma_meta_weight():
+    layer = AscendGemmaRMSNorm(hidden_size=8).to("meta")
+    layer.process_weights_after_loading()
+    assert "_residual_weight" not in dict(layer.named_buffers())
+    layer.to_empty(device="cpu")
+    raw = torch.arange(8, dtype=layer.weight.dtype)
+    layer.load_state_dict({"weight": raw})
+    assert torch.equal(layer.residual_weight, raw + 1.0)
+
+
+@patch("torch_npu.npu_add_rms_norm", create=True, side_effect=mock_add_rms_norm)
+def test_gemma_only_residual_path_uses_precomputed_weight(native):
+    layer = AscendGemmaRMSNorm(hidden_size=8)
+    layer.process_weights_after_loading()
+    x = torch.randn(4, 8)
+    layer.forward_oot(x, torch.zeros_like(x))
+    assert native.call_args.args[2] is layer.residual_weight
+    with patch.object(ascend_layernorm.DeviceOperator, "npu_gemma_rms_norm") as standalone:
+        layer.forward_oot(x)
+        assert standalone.call_args.args[1] is layer.weight
 
 
 def test_FusedRMSNormGated_dispatches_to_ascend_kernel(default_vllm_config):

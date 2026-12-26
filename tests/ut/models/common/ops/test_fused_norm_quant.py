@@ -34,6 +34,7 @@ def default_vllm_config():
         (AscendRMSNorm, False, None, torch.float32, 2, False),
         (AscendRMSNorm, False, None, torch.float16, 3, False),
         (AscendGemmaRMSNorm, True, None, torch.float16, 2, True),
+        (AscendGemmaRMSNorm, True, None, torch.bfloat16, 2, True),
     ],
 )
 def test_maybe_fused_add_norm_quant_routes_by_guards(
@@ -41,10 +42,12 @@ def test_maybe_fused_add_norm_quant_routes_by_guards(
 ):
     default_vllm_config.quant_config = None
     layer = norm_cls(hidden_size=8)
+    if is_gemma:
+        layer.process_weights_after_loading()
     hidden = torch.zeros((4, 8), dtype=dtype) if ndim == 2 else torch.zeros((2, 4, 8), dtype=dtype)
     residual = torch.zeros_like(hidden)
     linear = MagicMock(custom_op=custom_op)
-    key = kInt8StaticTensorSym
+    key = kInt8DynamicTokenSym if dtype == torch.bfloat16 else kInt8StaticTensorSym
     producer = MagicMock(return_value=("quantized", residual))
     with (
         patch("vllm_ascend.models.common.ops.fused_norm_quant.get_ascend_input_quant_key", return_value=key),
@@ -59,6 +62,8 @@ def test_maybe_fused_add_norm_quant_routes_by_guards(
         assert all(a is b for a, b in zip(args[:4], (layer, hidden, residual, linear)))
         expected = 1.0 + layer.weight if is_gemma else layer.weight
         assert torch.equal(args[4], expected)
+        if is_gemma:
+            assert args[4] is layer.residual_weight
         native.assert_not_called()
     else:
         producer.assert_not_called()
