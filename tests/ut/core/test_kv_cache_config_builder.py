@@ -636,8 +636,7 @@ def test_glm54_pd_expands_window_retention_without_changing_page_layout(mode):
                 reachable_boundaries=(1792,),
             )
             assert mask == [False] * 13 + [True]
-    if retain:
-        assert planner.get_pd_window_alignment(runtime, groups) == 1792
+    assert planner.get_pd_window_alignment(runtime, groups) == (1792 if retain else 0)
 
 
 @pytest.mark.parametrize(

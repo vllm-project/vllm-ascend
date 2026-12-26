@@ -75,6 +75,7 @@ def make_config(layout=KVCacheLayout.LBNHC):
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         cache_config=SimpleNamespace(
+            enable_prefix_caching=False,
             num_gpu_blocks_override=None,
             prefix_cache_retention_interval=None,
             get_resolved_kv_cache_layout=lambda: layout,
