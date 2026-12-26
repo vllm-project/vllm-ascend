@@ -482,8 +482,10 @@ class RejectionSamplerConfig:
             raise ValueError(
                 f"rejection_sampler_config.posterior_threshold must be in (0, 1], got {self.posterior_threshold}"
             )
-        if self.posterior_alpha < 0:
-            raise ValueError(f"rejection_sampler_config.posterior_alpha must be >= 0, got {self.posterior_alpha}")
+        if not math.isfinite(self.posterior_alpha) or self.posterior_alpha < 0:
+            raise ValueError(
+                f"rejection_sampler_config.posterior_alpha must be finite and >= 0, got {self.posterior_alpha}"
+            )
         return self
 
 

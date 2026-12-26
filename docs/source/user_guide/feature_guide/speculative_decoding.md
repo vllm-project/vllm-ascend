@@ -734,7 +734,7 @@ vllm serve Qwen/Qwen3-8B \
 | Option | Default | Effect |
 | --- | --- | --- |
 | `posterior_threshold` | `0.95` | Caps the threshold. Valid range is `(0, 1]`. |
-| `posterior_alpha` | `0.4` | Controls the entropy adjustment. Use a nonnegative value or 0 for a fixed threshold. |
+| `posterior_alpha` | `0.4` | Controls the entropy adjustment. Use a finite nonnegative value or 0 for a fixed threshold. |
 
 The threshold per position is `min(exp(-entropy * posterior_alpha), posterior_threshold)`,
 using entropy computed after request sampling settings.

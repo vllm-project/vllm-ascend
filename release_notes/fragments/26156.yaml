@@ -1,0 +1,8 @@
+pr: 26156
+entries:
+  - category: bugfix
+    text: >-
+      Fixed rejection_sampler_config.posterior_alpha accepting non-finite
+      values: setting it to "NaN" or "inf" now fails validation at startup
+      instead of failing later during entropy verification (or letting +inf
+      reach the sampler kernel).
