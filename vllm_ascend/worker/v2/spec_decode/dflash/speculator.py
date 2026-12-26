@@ -114,6 +114,7 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
     _sp_aux_projected = False
     _aux_staging: torch.Tensor | None = None
     _inactive_aux_staging: torch.Tensor | None = None
+    query_cudagraph_manager: Any = None
 
     # Cache builder metadata for FIA parameter updates during UpdatableGraph replay.
     draft_graph_replay_metadata: dict[str, Any] | None = None
@@ -155,15 +156,16 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         template = self._inactive_aux_staging
         if template is None:
             return
-        graphs = getattr(getattr(self, "query_cudagraph_manager", None), "graphs", None)
-        if graphs and self._aux_staging is None:
+        if self.query_cudagraph_manager and self.query_cudagraph_manager.graphs and self._aux_staging is None:
             # Keep eager combination when a FULL graph was captured without _aux_staging.
             return
         raw_width = input_size
         if raw_width <= 0:
-            aux_layers = getattr(target, "aux_hidden_state_layers", None)
-            target_hidden = getattr(getattr(target, "config", None), "hidden_size", self.hidden_size)
-            raw_width = len(aux_layers) * target_hidden if aux_layers and target_hidden > 0 else 0
+            aux_layers = getattr(target, "aux_hidden_state_layers", ())
+            target_config = getattr(target, "config", None)
+            target_hidden = getattr(target_config, "hidden_size", self.hidden_size)
+            if aux_layers and isinstance(target_hidden, int) and target_hidden > 0:
+                raw_width = len(aux_layers) * target_hidden
         if raw_width <= 0:
             self._aux_staging = None
             return
@@ -205,8 +207,8 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
             return False
 
         def resolve_projection(input_size: int):
-            graphs = getattr(getattr(self, "query_cudagraph_manager", None), "graphs", None)
-            if input_size <= 0 or (graphs and self._aux_staging is not None):
+            has_graphs = bool(self.query_cudagraph_manager and self.query_cudagraph_manager.graphs)
+            if input_size <= 0 or (has_graphs and self._aux_staging is not None):
                 projection = None
             else:
                 projection = get_projection(input_size, output_size=self.hidden_size, dtype=self.dtype)
