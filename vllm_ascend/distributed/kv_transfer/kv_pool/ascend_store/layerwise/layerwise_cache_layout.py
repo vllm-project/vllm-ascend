@@ -30,9 +30,6 @@ class CacheReusePolicy:
     spec_reuse_rules: SpecReuseRules
     supported_backends: tuple[str, ...] = ()
     preserve_native_cache_entry_bindings: bool = False
-    resolve_source_kv_entry_dependencies: (
-        Callable[[Mapping[str, KVCacheSpec], Mapping[str, int]], dict[str, tuple[str, ...]]] | None
-    ) = None
 
 
 @dataclass(frozen=True)

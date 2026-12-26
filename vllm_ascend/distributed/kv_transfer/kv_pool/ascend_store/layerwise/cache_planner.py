@@ -333,10 +333,7 @@ class LayerwiseCachePlanner:
         restore_entries = {}
         kv_cache_tensors: tuple[KVCacheTensor, ...] = ()
         if save_dependencies_by_layer:
-            resolve_dependencies = self.reuse_policy.resolve_source_kv_entry_dependencies
-            if resolve_dependencies is not None and (
-                kv_dependencies := resolve_dependencies(self.spec_by_entry, self.layer_id_by_entry)
-            ):
+            if kv_dependencies := getattr(self.config, "kv_dependencies", None):
                 # restore_entries[layer]: source KV entry names to reload for this layer.
                 # wait_layers_before_overwrite[layer]: layer IDs to wait for before this layer overwrites the slot.
                 restore_entries, wait_layers_before_overwrite = self._plan_cross_layer_kv_dependencies(
