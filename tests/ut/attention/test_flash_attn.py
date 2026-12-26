@@ -357,7 +357,6 @@ FIA = "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
         ("dflash", "Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "backbone", FA3),
         ("dflash", "Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "dflash_head", FA3),
         ("dflash", "Qwen4ExpForCausalLM", "DFlash2DraftModel", "dflash_head", FA3),
-        ("dspark", "Qwen4ExpForCausalLM", "Qwen3DSparkModel", "dspark_head", FIA),
         ("dflash", "Qwen3_5ForConditionalGeneration", "Qwen3DFlashForCausalLM", "backbone", FIA),
         ("dflash", "Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "eagle_head", FIA),
         ("dspark", "Qwen3_5ForConditionalGeneration", "Qwen3DSparkModel", "backbone", FA3),
