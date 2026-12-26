@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, Mock, patch
 import numpy as np
 import pytest
 import torch
+from vllm.config import LoadConfig, OffloadConfig
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 from vllm.v1.kv_cache_layout import KVCacheLayout
@@ -571,6 +572,7 @@ def test_sample_without_drafts_updates_cpu_history(has_rejection_sampler, needs_
     )
     output, num_sampled, num_rejected = runner.sample(torch.zeros(2, 3), batch, grammar_output=None)
     if needs_cpu_history:
+        assert runner._sampled_tokens_cpu is not None
         assert runner._sampled_tokens_cpu.device.type == "cpu"
     else:
         assert runner._sampled_tokens_cpu is None
@@ -958,3 +960,35 @@ def test_adjust_kernel_block_sizes_respects_physical_blocks(block_sizes, head_si
 def test_adjust_kernel_block_sizes_rejects_incompatible_physical_blocks():
     with pytest.raises(NotImplementedError, match="divides every attention cache block size"):
         _adjust_kernel_block_sizes([96], [128])
+
+
+@pytest.mark.parametrize("mode", ["disabled", "mtp", "untouched", "compacted"])
+def test_single_nz_vocab_memory_and_reload(mode):
+    runner = object.__new__(NPUModelRunner310V2)
+    runner.model, runner.model_memory_usage = object(), 1024
+    runner.ascend_config = SimpleNamespace(multistream_overlap_shared_expert=False)
+    runner.vllm_config = _make_vllm_config(
+        speculative_config=object() if mode == "mtp" else None,
+        weight_transfer_config=None,
+        offload_config=OffloadConfig(),
+        load_config=LoadConfig(),
+    )
+    runner.vllm_config.model_config.hf_config = SimpleNamespace(
+        enable_310p_single_nz_vocab=mode != "disabled", model_type="qwen3_5"
+    )
+    runner.vllm_config.model_config.enable_sleep_mode = False
+    with (
+        patch.object(NPUModelRunner, "load_model"),
+        patch.object(NPUModelRunner, "reload_weights") as reload,
+        patch.object(model_runner_module, "compact_vocab_weights", return_value=0 if mode == "untouched" else 256),
+    ):
+        runner.load_model()
+        if mode == "compacted":
+            assert runner.model_memory_usage == 768
+            with pytest.raises(NotImplementedError, match="single-NZ"):
+                runner.reload_weights()
+            reload.assert_not_called()
+        else:
+            assert runner.model_memory_usage == 1024
+            runner.reload_weights()
+            reload.assert_called_once()
