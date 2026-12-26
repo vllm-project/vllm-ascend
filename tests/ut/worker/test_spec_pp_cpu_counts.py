@@ -94,6 +94,7 @@ def runner_cls(mamba_state_cls):
 
     namespace = {
         "Parent": Parent,
+        "QWEN4_GDN_ARCHITECTURES": {"Qwen4ExpForCausalLM"},
         "AscendFlashAttentionBackend": type("Flash", (), {}),
         "MambaHybridModelState": mamba_state_cls,
         "get_mamba_cache_mode": get_mamba_cache_mode,
@@ -362,6 +363,15 @@ def test_fa3_draft_cpu_sync_policy(fa3_runner, case):
     runner.initialize_spec_cpu_length_sync()
     runner.model_state.initialize_spec_cpu_length_sync.assert_called_once_with(runner)
     assert runner._can_skip_spec_cpu_length_sync() is (case == "fa3")
+
+
+def test_qwen4_fa3_respects_model_sync_policy(fa3_runner):
+    fa3_runner.model_config.architecture = "Qwen4ExpForCausalLM"
+    fa3_runner.model_config.hf_text_config = SimpleNamespace(model_type="qwen4_exp")
+    fa3_runner.speculative_config.method = "dflash"
+    fa3_runner.model_state.can_skip_spec_cpu_length_sync = lambda: False
+    fa3_runner.initialize_spec_cpu_length_sync()
+    assert not fa3_runner._can_skip_spec_cpu_length_sync()
 
 
 def test_qwen_cann_sync_requires_device_length_target_and_draft(fa3_runner, monkeypatch):

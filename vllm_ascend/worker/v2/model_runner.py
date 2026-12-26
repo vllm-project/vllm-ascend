@@ -113,6 +113,7 @@ from vllm_ascend.hisparse.pcp import adapt_pcp_hisparse_connector
 from vllm_ascend.model_executor.offloader import create_offloader
 from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
 from vllm_ascend.models.host_offload import track_host_offload_owners
+from vllm_ascend.models.qwen4_exp.recoverssm_config import QWEN4_GDN_ARCHITECTURES
 from vllm_ascend.observability.runtime_guard.hooks import (
     runtime_guard_sample_tokens,
     runtime_guard_step,
@@ -1508,11 +1509,17 @@ class NPUModelRunner(GPUModelRunner):
             initialize_cpu_lengths(self)
 
         draft_backends = [group.backend for groups in getattr(self.speculator, "attn_groups", []) for group in groups]
+        # Qwen4 QSA requires its model-state checks even when the draft uses FA3.
+        is_qwen4 = getattr(self.model_config, "architecture", None) in QWEN4_GDN_ARCHITECTURES
         # FA3 consumes corrected device lengths. The full class name distinguishes
         # it from fa_v1 without importing the optional FA3 package.
-        self._skip_fa3_cpu_length_sync = bool(draft_backends) and all(
-            backend.full_cls_name() == ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
-            for backend in draft_backends
+        self._skip_fa3_cpu_length_sync = (
+            not is_qwen4
+            and bool(draft_backends)
+            and all(
+                backend.full_cls_name() == ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
+                for backend in draft_backends
+            )
         )
 
         # CANN FlashAttn also consumes device lengths. Do not skip for mixed dense backends.
