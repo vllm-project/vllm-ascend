@@ -1,0 +1,4 @@
+pr: 26259
+entries:
+  - category: bugfix
+    text: Fixed an out-of-memory error that could occur when loading unquantized MoE weights on NPUs.

@@ -140,6 +140,7 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
             else:
                 # Preserve the storage used by captured graphs across direct reloads.
                 replace_parameter(layer, name, transposed)
+            del transposed, weight
 
         # TODO: Current dispatch_ffn_combine/mega_moe fusion operator ONLY supports NZ format.
         # Therefore, we must cast weights to NZ when fusion is enabled.
