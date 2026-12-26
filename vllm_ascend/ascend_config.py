@@ -514,9 +514,16 @@ class RlConfig:
         RlConfig._disable_expandable_segments()
 
         if self.enable_batch_invariant:
-            os.environ["VLLM_BATCH_INVARIANT"] = "1"
+            self._enable_env_flag("VLLM_BATCH_INVARIANT")
 
-        os.environ["VLLM_SERVER_DEV_MODE"] = "1"
+        self._enable_env_flag("VLLM_SERVER_DEV_MODE")
+
+    @staticmethod
+    def _enable_env_flag(name: str) -> None:
+        previous = os.getenv(name)
+        if previous != "1":
+            os.environ[name] = "1"
+            logger.warning("RL config set %s=1 (previously %s).", name, "unset" if previous is None else repr(previous))
 
     @staticmethod
     def _disable_expandable_segments() -> None:
@@ -533,7 +540,12 @@ class RlConfig:
         updated_configs = ",".join(filtered_configs)
         if updated_configs != npu_alloc_configs:
             os.environ["PYTORCH_NPU_ALLOC_CONF"] = updated_configs
-            logger.info("Removed expandable_segments from PYTORCH_NPU_ALLOC_CONF: %s", updated_configs)
+            logger.warning(
+                "RL config changed PYTORCH_NPU_ALLOC_CONF from %r to %r "
+                "because expandable_segments conflicts with sleep mode.",
+                npu_alloc_configs,
+                updated_configs,
+            )
 
 
 @config(config=ConfigDict(frozen=True))

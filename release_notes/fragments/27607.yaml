@@ -1,0 +1,8 @@
+pr: 27607
+entries:
+  - category: config
+    text: >-
+      Users can now see a warning when `rl_config.enabled=true` sets
+      `VLLM_SERVER_DEV_MODE=1`, changes `PYTORCH_NPU_ALLOC_CONF`, or sets
+      `VLLM_BATCH_INVARIANT=1` with `rl_config.enable_batch_invariant=true`.
+      The settings and their precedence are unchanged.

@@ -517,6 +517,32 @@ class TestRlConfig(TestBase):
         with self.assertRaises(ValueError):
             RlConfig(refresh=False)  # type: ignore[call-arg]
 
+    def test_apply_warns_only_when_environment_changes(self):
+        config = RlConfig(enabled=True, enable_batch_invariant=True)
+        ascend_config = SimpleNamespace(weight_nz_mode=0)
+        env = {
+            "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True,page_size:1g",
+            "VLLM_BATCH_INVARIANT": "0",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            with self.assertLogs("vllm", level="WARNING") as logs:
+                config.apply(ascend_config)
+
+            self.assertEqual(os.environ["PYTORCH_NPU_ALLOC_CONF"], "page_size:1g")
+            self.assertEqual(os.environ["VLLM_BATCH_INVARIANT"], "1")
+            self.assertEqual(os.environ["VLLM_SERVER_DEV_MODE"], "1")
+            for name in ("PYTORCH_NPU_ALLOC_CONF", "VLLM_BATCH_INVARIANT", "VLLM_SERVER_DEV_MODE"):
+                self.assertEqual(sum(name in message for message in logs.output), 1, name)
+
+            with self.assertNoLogs("vllm", level="WARNING"):
+                config.apply(ascend_config)
+
+    def test_apply_preserves_batch_invariance_without_opt_in(self):
+        env = {"VLLM_SERVER_DEV_MODE": "1", "VLLM_BATCH_INVARIANT": "0"}
+        with patch.dict(os.environ, env, clear=True), self.assertNoLogs("vllm", level="WARNING"):
+            RlConfig(enabled=True).apply(SimpleNamespace(weight_nz_mode=0))
+            self.assertEqual(os.environ["VLLM_BATCH_INVARIANT"], "0")
+
 
 class TestQuantizedAllReduceConfig(TestBase):
     """Validate communication settings without initializing the upstream runtime."""

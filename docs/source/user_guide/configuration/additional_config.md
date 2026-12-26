@@ -445,9 +445,16 @@ With `short_queue_policy="sjf"`, ShortRequestFirst disables an active `cache_awa
 
 <span id="rl_config"></span>**rl_config**
 
-`rl_config` is a one-click RL mode switch. When `enabled` is `true`, it refreshes the global Ascend configuration on every initialization, forces `AscendConfig.weight_nz_mode=0`, sets `VLLM_SERVER_DEV_MODE=1`, and removes the `expandable_segments` entry from `PYTORCH_NPU_ALLOC_CONF` with an informational log. These fixed RL behaviors are not configurable as `rl_config` sub-fields. When `enabled` is `false`, all other sub-fields are ignored.
+`rl_config.enabled=true` refreshes the global Ascend configuration on every initialization. When `enabled` is `false`, vLLM-Ascend ignores the other `rl_config` fields.
 
-When RL mode is enabled, its fixed NZ setting takes precedence over the top-level `weight_nz_mode` configuration. `VLLM_BATCH_INVARIANT=1` remains enabled when `rl_config.enable_batch_invariant` is false.
+!!! warning "Settings overridden by RL mode"
+
+    RL mode logs a warning for each setting it changes, including environment variables it sets for the first time. Matching values produce no warning.
+
+    - Weight updates require `weight_nz_mode=0`. RL mode overrides top-level values of `1` or `2`.
+    - RL mode sets `VLLM_SERVER_DEV_MODE=1` even if you set it to `0`. Restrict access to the development endpoints to trusted clients.
+    - RL mode removes `expandable_segments` from `PYTORCH_NPU_ALLOC_CONF` because expandable segments conflict with the sleep-mode memory pool. It keeps other allocator options. Without sleep mode, platform initialization can add `expandable_segments:True` back.
+    - With `rl_config.enable_batch_invariant=true`, RL mode sets `VLLM_BATCH_INVARIANT=1` even if you set it to `0`. With the option disabled, it preserves the environment value.
 
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
