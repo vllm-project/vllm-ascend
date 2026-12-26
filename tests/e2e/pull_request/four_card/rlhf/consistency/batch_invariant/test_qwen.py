@@ -32,7 +32,7 @@ QWEN35_MODEL = "Qwen/Qwen3.5-35B-A3B"
     quantization="BF16",
     graph_mode="full_and_piecewise",
 )
-@pytest.mark.model(**model_kwargs(DEFAULT_MODEL, utilization=0.20, overrides=SMALL_QWEN3_OVERRIDES))
+@pytest.mark.model(**model_kwargs(DEFAULT_MODEL, utilization=0.95, overrides=SMALL_QWEN3_OVERRIDES))
 def test_qwen3_moe_logprobs_bitwise_batch_invariance_bs1_vs_bsN(vllm_runner):
     """Verify bitwise token/logprob invariance across batch sizes with the default graph configuration."""
     assert_bitwise_batch_invariance(vllm_runner)
@@ -48,7 +48,7 @@ def test_qwen3_moe_logprobs_bitwise_batch_invariance_bs1_vs_bsN(vllm_runner):
     quantization="BF16",
     graph_mode="full_and_piecewise",
 )
-@pytest.mark.model(**model_kwargs(QWEN35_MODEL, utilization=0.70))
+@pytest.mark.model(**model_kwargs(QWEN35_MODEL, utilization=0.9))
 def test_qwen35_moe_logprobs_bitwise_batch_invariance_bs1_vs_bsN(vllm_runner):
     """Same bitwise check as above, for the hybrid linear/full attention MoE model."""
     assert_bitwise_batch_invariance(vllm_runner)
