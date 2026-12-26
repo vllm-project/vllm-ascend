@@ -1,0 +1,8 @@
+pr: 24880
+entries:
+  - category: feature
+    text: >-
+      Ascend users can select sharded_rdt_hixl with direct reload and Ray workers on the
+      verified vLLM revision to update only the required weight shards. The sharded_rdt
+      entry still requires Ray 2.56 or later in the upstream executor. On unsupported
+      vLLM releases, select hccl instead.
