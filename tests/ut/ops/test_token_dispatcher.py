@@ -880,6 +880,41 @@ class TestTokenDispatcherWithAll2AllV(TestBase):
 
         self.dispatcher = TokenDispatcherWithAll2AllV(top_k=2, num_experts=4, num_local_experts=2, with_quant=False)
 
+    def test_combine_postprocess_routing_weight_dtype(self):
+        # These weights round to the same BF16 value, so an early cast loses
+        # the residual when the two experts have opposite outputs.
+        weights = torch.tensor([[0.50048828125, 0.49951171875]], dtype=torch.float32)
+        metadata = SimpleNamespace(
+            topk_weights=weights,
+            reversed_local_input_permutation_mapping=torch.arange(2),
+            hidden_shape_before_permute=torch.Size([1, 1]),
+            hidden_shape=torch.Size([1, 1]),
+        )
+
+        def unpermute(*, permuted_tokens, sorted_indices, probs, restore_shape):
+            tokens = permuted_tokens[sorted_indices].float()
+            return (probs.float() @ tokens).to(permuted_tokens.dtype)
+
+        self.mock_npu_moe_token_unpermute.side_effect = unpermute
+        for device, dtype, probs_dtype in (
+            (AscendDeviceType.A3, torch.bfloat16, torch.float32),
+            (AscendDeviceType.A3, torch.float16, torch.float16),
+            (AscendDeviceType.A2, torch.bfloat16, torch.bfloat16),
+            (AscendDeviceType.A5, torch.bfloat16, torch.bfloat16),
+        ):
+            with (
+                self.subTest(device=device, dtype=dtype),
+                patch(
+                    "vllm_ascend.ops.fused_moe.token_dispatcher.get_current_hardware_profile",
+                    return_value=get_hardware_profile(device),
+                ),
+            ):
+                tokens = torch.tensor([[1.0], [-1.0]], dtype=dtype)
+                result = self.dispatcher._combine_postprocess(tokens, metadata)
+                expected = weights.to(probs_dtype).float() @ tokens.float()
+                torch.testing.assert_close(result, expected.to(dtype), rtol=0, atol=0)
+                self.assertEqual(self.mock_npu_moe_token_unpermute.call_args.kwargs["probs"].dtype, probs_dtype)
+
     def test_w8a8_lora_dispatch_preserves_float_activations(self):
         hidden_states = torch.randn(8, 16, dtype=torch.bfloat16)
         topk_weights = torch.rand(8, 4)

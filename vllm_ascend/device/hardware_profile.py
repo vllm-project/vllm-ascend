@@ -199,6 +199,8 @@ class HardwareCapability(Enum):
     MOE_DISPATCH_EXTRA_ARGS = auto()
     # Pass shared-expert, expert-scale, quant-mode, and output-dtype metadata to MoE dispatch.
     MOE_DISPATCH_SHARED_EXPERT_ARGS = auto()
+    # Token unpermute accepts FP32 routing probabilities with BF16 expert outputs.
+    MOE_UNPERMUTE_BF16_FP32_PROBS = auto()
     # Route DeepSeek-V4 vision and hash rows through the fused
     # ``moe_gating_top_k_hash`` ABI with ``bias_vl`` and image sentinels.
     MOE_GATING_TOP_K_HASH_VISION = auto()
@@ -526,6 +528,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 HardwareCapability.GLM_DSA_PACKED_INT8_QSFA,
                 HardwareCapability.FUSED_CATEGORICAL_SAMPLING,
                 HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
+                HardwareCapability.MOE_UNPERMUTE_BF16_FP32_PROBS,
                 HardwareCapability.NPU_TOP_K_TOP_P,
                 HardwareCapability.QFA_INT8_PAGED_ATTENTION,
             },

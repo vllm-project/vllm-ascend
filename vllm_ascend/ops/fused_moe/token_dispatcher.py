@@ -805,11 +805,20 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
         permutated_local_input_tokens: torch.Tensor,
         combine_metadata: MoEAllToAllCombineMetadata,
     ) -> torch.Tensor:
-        # Unpermutation 1: AlltoAll output to output
+        expert_dtype = permutated_local_input_tokens.dtype
+        # Rounding FP32 router weights before the weighted sum loses precision even
+        # when the final output is BF16. Keep them if the unpermute kernel supports it.
+        probs = combine_metadata.topk_weights
+        if not (
+            expert_dtype == torch.bfloat16
+            and probs.dtype == torch.float32
+            and get_current_hardware_profile().supports(HardwareCapability.MOE_UNPERMUTE_BF16_FP32_PROBS)
+        ):
+            probs = probs.to(expert_dtype)
         output = torch_npu.npu_moe_token_unpermute(
             permuted_tokens=permutated_local_input_tokens,
             sorted_indices=combine_metadata.reversed_local_input_permutation_mapping.to(torch.int32),
-            probs=combine_metadata.topk_weights.to(permutated_local_input_tokens.dtype),
+            probs=probs,
             restore_shape=combine_metadata.hidden_shape_before_permute,
         )
         output = output.view(combine_metadata.hidden_shape)
