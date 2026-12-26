@@ -55,6 +55,7 @@ from vllm_ascend.models.config import (
     prepare_model_prerequisites,
     validate_model_constraints,
 )
+from vllm_ascend.models.mtp_layers import get_mtp_draft_layers
 
 # isort: off
 from vllm_ascend.utils import (
@@ -630,6 +631,9 @@ class NPUPlatform(Platform):
 
         # 2. Complete config prerequisites and initialize AscendConfig
         prepare_model_prerequisites(vllm_config)
+        # Report MTP draft layers that stay unused because no
+        # --speculative-config reached the server (#24546).
+        _warn_if_mtp_draft_layers_unused(vllm_config)
         maybe_auto_detect_quantization(vllm_config)
         _fix_incompatible_config(vllm_config)
         # ascend_config is only used for verification, this object must NOT be modified here
@@ -1871,3 +1875,44 @@ def _get_reduced_cg_cap(vllm_config: VllmConfig) -> int | None:
         decode_query_len += speculative_config.num_speculative_tokens
 
     return min(max_num_seqs * decode_query_len, 512)
+
+
+def _warn_if_mtp_draft_layers_unused(vllm_config: VllmConfig) -> None:
+    """Report MTP draft layers that no speculative config makes use of.
+
+    A ``--speculative-config`` that never reaches the server (for example a
+    quoting problem in the launch script) leaves the engine running without
+    speculative decoding: no warning, no error and no spec decoding metrics,
+    only a slower decode. Report the unused draft layers once at startup so
+    that misconfiguration is visible in the server log (#24546).
+
+    The declared count itself belongs to the model adapters and is read with
+    ``vllm_ascend.models.mtp_layers.get_mtp_draft_layers``; this helper only
+    decides whether to log and what to say.
+    """
+    if getattr(vllm_config, "speculative_config", None) is not None:
+        return
+
+    model_config = getattr(vllm_config, "model_config", None)
+    if model_config is None:
+        return
+
+    draft_layers = get_mtp_draft_layers(model_config)
+    if draft_layers.count <= 0:
+        return
+
+    # The text config names the model that declares the draft layers; a multimodal
+    # outer model_type only names the wrapper around it. The outer config is the
+    # fallback for a text config that declares no model_type.
+    hf_config = getattr(model_config, "hf_config", None)
+    hf_text_config = getattr(model_config, "hf_text_config", None)
+    model_type = getattr(hf_text_config, "model_type", None) or getattr(hf_config, "model_type", None)
+    model_type = model_type or "unknown"
+    logger.warning_once(
+        "Speculative decoding is not enabled, but model %s declares %d MTP draft layer(s) "
+        "(%s). Pass --speculative-config to enable MTP; otherwise the draft layers stay "
+        "unused and decoding runs at the non-speculative speed.",
+        model_type,
+        draft_layers.count,
+        draft_layers.field,
+    )
