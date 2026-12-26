@@ -12,7 +12,7 @@ from typing import Any, NamedTuple
 from vllm.config import VllmConfig
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.core import kv_cache_planning
-from vllm.v1.hisparse.layout import HISPARSE_HOT_SUFFIX, get_hisparse_kv_cache_groups
+from vllm.v1.hisparse.layout import HISPARSE_DEVICE_SUFFIX, HISPARSE_HOT_SUFFIX, get_hisparse_kv_cache_groups
 from vllm.v1.kv_cache_interface import (
     HiSparsePageSpec,
     KVCacheGroup,
@@ -24,12 +24,6 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
-from vllm_ascend.utils import vllm_version_is
-
-if vllm_version_is("0.35.0"):
-    from vllm.v1.hisparse.layout import HISPARSE_RESIDENT_SUFFIX as HISPARSE_DEVICE_SUFFIX
-else:
-    from vllm.v1.hisparse.layout import HISPARSE_DEVICE_SUFFIX
 
 HISPARSE_PAGE_TYPES = (HiSparsePageSpec,)
 
