@@ -436,3 +436,65 @@ run. Record prefix-cache hits, time to first token (TTFT), and cache usage.
 ### 28. Why does the container fail to start with a Glibc version error? {: #faq-glibc-version-error }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
+
+### 29. Why do `vllm: command not found` or `libc_sec.so: cannot open shared object file` happen only in non-interactive shells? {: #faq-non-interactive-shell }
+
+Commands that work in an interactive terminal (`docker exec -it <container> bash`,
+or a plain `ssh <host>` session) can fail when the same command is run
+non-interactively — `ssh <host> '<cmd>'`, cron jobs, CI runners, Ansible/Fabric
+tasks, or systemd units:
+
+```text
+bash: line 1: vllm: command not found
+npu-smi: error while loading shared libraries: libc_sec.so: cannot open shared object file: No such file or directory
+```
+
+**Root cause:** the Ascend / vllm-ascend images wire the runtime environment up
+through shell startup files that only take effect in *interactive* shells:
+
+- The Python bin directory (e.g. `/usr/local/python3.12.13/bin`, where the `vllm`
+  entry point lives) and the Ascend driver library paths are put on `PATH` /
+  `LD_LIBRARY_PATH` by `~/.bashrc` or scripts sourced from it. Many images also
+  guard `~/.bashrc` with an interactivity check (`case $- in *i*)…`), so the file
+  exits early even for `bash -lc '<cmd>'` (login, but non-interactive). Relying on
+  a login shell is therefore not a portable fix.
+- `libc_sec.so` ships with the Ascend driver under
+  `/usr/local/Ascend/driver/lib64/…`. `npu-smi` itself is on the default `PATH`,
+  but it cannot load this library until `LD_LIBRARY_PATH` includes the driver
+  paths — which is why the symptom is a shared-library error instead of
+  “command not found”.
+
+**Fix:** load the environment explicitly at the top of whatever runs the command.
+Keep a small env script in the container (e.g. `/root/ascend-env.sh`) and source
+it from scripts, cron entries, or remote commands:
+
+```bash
+#!/bin/bash
+# Adjust the Python bin path to your image: check `which vllm` inside an
+# interactive shell, or `ls /usr/local | grep python`.
+export PATH=/usr/local/python3.12.13/bin:$PATH
+export LD_LIBRARY_PATH=/usr/local/Ascend/driver/lib64/common:/usr/local/Ascend/driver/lib64/driver:$LD_LIBRARY_PATH
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+source /usr/local/Ascend/nnal/atb/set_env.sh
+```
+
+```bash
+# non-interactive remote execution
+ssh <host> '. /root/ascend-env.sh && vllm serve <model> --tensor-parallel-size 2'
+
+# scripts / cron
+. /root/ascend-env.sh
+npu-smi info
+```
+
+**Verify the environment is loaded:**
+
+```bash
+. /root/ascend-env.sh
+vllm --version   # prints the installed vLLM version
+npu-smi info     # prints the NPU table
+```
+
+If you also see `libatb.so: cannot open shared object file` or
+`Failed to infer device type`, the same env script applies — see FAQ 6 above
+for the NNAL/CANN `set_env.sh` details.
