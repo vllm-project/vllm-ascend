@@ -27,7 +27,6 @@ from vllm.utils.network_utils import get_ip
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_ascend.core.kv_cache_compat import get_group_layout
-from vllm_ascend.distributed.kv_transfer.utils.utils import dp_rank_for_port
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextDescriptor,
     resident_mla_context_group_ids,
@@ -44,6 +43,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.copy_sfa_topk_slots i
     copy_sfa_pool_capacity,
     copy_sfa_prefill_dest_geometry,
 )
+from vllm_ascend.distributed.kv_transfer.utils.utils import dp_rank_for_port
 from vllm_ascend.worker.dspark_utils import get_dspark_aux_layer_ids
 
 if TYPE_CHECKING:

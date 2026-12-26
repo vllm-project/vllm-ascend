@@ -24,7 +24,6 @@ from vllm.v1.core.single_type_kv_cache_manager import (  # noqa: E402
 from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec  # noqa: E402
 from vllm.v1.request import RequestStatus  # noqa: E402
 
-from vllm_ascend.distributed.kv_transfer.utils.utils import dp_rank_for_port  # noqa: E402
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector import (  # noqa: E402
     MAX_REQUESTS_PER_PEER_HANDLER,
     KVCacheRecvingThread,
@@ -37,6 +36,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector import
     MooncakeConnectorWorker,
     _reconstruct_shared_pages,
 )
+from vllm_ascend.distributed.kv_transfer.utils.utils import dp_rank_for_port  # noqa: E402
 
 
 class MockRequest:
