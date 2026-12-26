@@ -12,6 +12,23 @@ from .c8_utils import round_c8_symmetric
 from .prepare_qli_query import QLI_V2_MAX_QUERY_HEADS, qli_padded_query_heads
 from .qsa_layout import INDEXER_HEAD_DIM, INDEXER_INT4_KEY_BYTES
 
+_MAX_HEAD_BLOCK = 16
+
+
+@triton.jit
+def _quantize_pack_int4_rows(values, ROWS: tl.constexpr):
+    """Pack [ROWS, 128] into [ROWS, 64] bytes and return one FP32 scale per row."""
+    QUANT_MAX: tl.constexpr = 7.0
+    SCALE_MIN: tl.constexpr = 2.0**-23
+    values = values.to(tl.float32)
+    scale = tl.maximum(tl.div_rn(tl.max(tl.abs(values), axis=1), QUANT_MAX), SCALE_MIN)
+    rounded = round_c8_symmetric(values, scale[:, None])
+    codes = tl.minimum(tl.maximum(rounded, -QUANT_MAX), QUANT_MAX).to(tl.int32)
+    # Even channels occupy the low nibble of each byte.
+    low, high = tl.split(tl.reshape(codes, (ROWS, 64, 2)))
+    packed = ((low & 15) | ((high & 15) << 4)).to(tl.uint8)
+    return packed, scale
+
 
 @triton.jit(do_not_specialize=("num_rows", "slot_stride", "capacity"))
 def _pack_int4_rows(
@@ -30,9 +47,7 @@ def _pack_int4_rows(
     HEAD_WEIGHT: tl.constexpr,
     SCATTER: tl.constexpr,
 ):
-    # Each program handles whole D128 heads, with one scale per token and head.
-    quant_max: tl.constexpr = 7.0
-    scale_min: tl.constexpr = 2.0**-23
+    channels = tl.arange(0, 2 * WIDTH)
     pairs = tl.arange(0, WIDTH)
     for row in range(tl.program_id(0), num_rows, tl.num_programs(0)):
         dest = row.to(tl.int64)
@@ -41,19 +56,13 @@ def _pack_int4_rows(
         if (dest >= 0) & (dest < capacity):
             for tile in tl.static_range(PADDED_HEADS // HEAD_BLOCK):
                 heads = tile * HEAD_BLOCK + tl.arange(0, HEAD_BLOCK)
-                src = (row.to(tl.int64) * HEADS + heads)[:, None] * (2 * WIDTH) + 2 * pairs[None, :]
+                src = (row.to(tl.int64) * HEADS + heads)[:, None] * (2 * WIDTH) + channels[None, :]
                 active = heads < HEADS
-                even = tl.load(rows_ptr + src, active[:, None], other=0.0).to(tl.float32)
-                odd = tl.load(rows_ptr + src + 1, active[:, None], other=0.0).to(tl.float32)
-                peak = tl.max(tl.maximum(tl.abs(even), tl.abs(odd)), axis=1)
-                scale = tl.maximum(tl.div_rn(peak, quant_max), scale_min)
-                low = tl.minimum(tl.maximum(round_c8_symmetric(even, scale[:, None]), -quant_max), quant_max).to(
-                    tl.int32
-                )
-                high = tl.minimum(tl.maximum(round_c8_symmetric(odd, scale[:, None]), -quant_max), quant_max).to(
-                    tl.int32
-                )
-                packed = ((low & 15) | ((high & 15) << 4)).to(tl.uint8)
+                if HEADS == PADDED_HEADS:
+                    values = tl.load(rows_ptr + src)
+                else:
+                    values = tl.load(rows_ptr + src, active[:, None], other=0.0)
+                packed, scale = _quantize_pack_int4_rows(values, HEAD_BLOCK)
                 output = dest * PADDED_HEADS + heads
                 tl.store(codes_ptr + output[:, None] * WIDTH + pairs[None, :], packed)
                 tl.store(scales_ptr + output, tl.where(active, scale, 1.0).to(tl.float16))
@@ -71,18 +80,24 @@ def prepare_qli_int4_query(query: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
     scales = torch.empty((tokens, padded), dtype=torch.float16, device=query.device)
     weights = torch.empty_like(scales)
     if tokens:
-        _pack_int4_rows[(min(tokens, get_vectorcore_num()),)](
+        # Without padding, adjacent tokens form one contiguous tile of independent
+        # heads. Keep the original token boundaries for partial tiles and padding.
+        rows = tokens
+        if heads == padded and heads < _MAX_HEAD_BLOCK and tokens * heads % _MAX_HEAD_BLOCK == 0:
+            rows = tokens * heads // _MAX_HEAD_BLOCK
+            heads = padded = _MAX_HEAD_BLOCK
+        _pack_int4_rows[(min(rows, get_vectorcore_num()),)](
             query.contiguous(),
             None,
             codes,
             scales,
             weights,
-            tokens,
+            rows,
             0,
-            tokens,
+            rows,
             HEADS=heads,
             PADDED_HEADS=padded,
-            HEAD_BLOCK=min(padded, 16),
+            HEAD_BLOCK=min(padded, _MAX_HEAD_BLOCK),
             WIDTH=INDEXER_INT4_KEY_BYTES,
             HEAD_WEIGHT=1.0 / math.sqrt(dim),
             SCATTER=False,

@@ -51,7 +51,7 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.mark.skipif(not get_current_hardware_profile().supports(HardwareCapability.QLI_INT4), reason="A3 INT4 QLI")
-@pytest.mark.parametrize("rows,heads,batched", [(1, 4, True), (4, 3, False), (16, 4, True)])
+@pytest.mark.parametrize("rows,heads,batched", [(1, 4, True), (4, 3, False), (16, 4, True), (5, 17, True)])
 @torch.inference_mode()
 def test_qli_int4_selection(rows, heads, batched):
     init_device_properties_triton()
@@ -89,11 +89,18 @@ def test_qli_int4_selection(rows, heads, batched):
     torch.testing.assert_close(cache[1].cpu().view_as(scales), scales, atol=0, rtol=0)
 
     query = torch.randn(rows, heads, dim, generator=rng).bfloat16()
+    # Exercise nearest-even rounding and signed nibble order at scale 1.
+    query[0, 0, :8] = torch.tensor([7.0, -7.0, -2.5, -1.5, -0.5, 0.5, 1.5, 2.5])
     q_codes, q_scales, weights = prepare_qli_int4_query(query.npu())
+    q_codes, q_scales, weights = q_codes.cpu(), q_scales.cpu(), weights.cpu()
     codes, scales, q = reference(query)
-    torch.testing.assert_close(q_codes.cpu()[:, :heads], codes, atol=0, rtol=0)
-    torch.testing.assert_close(q_scales.cpu()[:, :heads], scales, atol=0, rtol=0)
-    assert not weights.cpu()[:, heads:].any()
+    torch.testing.assert_close(q_codes[:, :heads], codes, atol=0, rtol=0)
+    torch.testing.assert_close(q_scales[:, :heads], scales, atol=0, rtol=0)
+    assert not q_codes[:, heads:].any()
+    assert (q_scales[:, heads:] == 1).all()
+    expected_weights = torch.zeros_like(weights)
+    expected_weights[:, :heads] = dim**-0.5
+    torch.testing.assert_close(weights, expected_weights, atol=0, rtol=0)
     table = torch.randperm(pages, generator=rng, dtype=torch.int32)
     meta = SimpleNamespace(
         num_actual_tokens=rows,
