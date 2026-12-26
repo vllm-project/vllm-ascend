@@ -168,14 +168,20 @@ class AsyncStoreGetExecutor:
         """Collect completed GETs and surface fatal Store or reader failures."""
         if self._store_client is not None:
             self._store_client._check_healthy()
-        pending = []
-        for batch in self._pending:
+        pending: list[_PendingStoreGet] = []
+        batches = self._pending
+        self._pending = pending
+        for idx, batch in enumerate(batches):
             if not batch.future.done():
                 pending.append(batch)
                 continue
             # Safe operation failures are explicit. Unexpected failures,
             # including uncertain native completion, remain fatal.
-            result = batch.future.result()
+            try:
+                result = batch.future.result()
+            except BaseException:
+                pending.extend(batches[idx + 1 :])
+                raise
             for identifier in batch.identifiers:
                 if identifier in result.failures:
                     self._failures.add(identifier)
@@ -184,7 +190,6 @@ class AsyncStoreGetExecutor:
                 tensor = result.tensors.get(identifier)
                 self._ready[identifier] = tensor
                 (self._misses if tensor is None else self._hits).add(identifier)
-        self._pending = pending
 
     def consume(
         self,
