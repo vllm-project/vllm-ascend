@@ -75,6 +75,10 @@ class WeightUpdateModelCase:
     # Enumerate checkpoint shapes without importing training kernels.
     checkpoint_shape_builder: Callable[[Any], Iterable[tuple[str, tuple[int, ...]]]] | None = None
 
+    # Module globs in the expanded checkpoint namespace, without the .weight suffix.
+    # Model owners select the projections offline. Unlisted modules keep their original dtype.
+    quantized_modules: tuple[str, ...] = ()
+
     def server_args(self) -> list[str]:
         # Run the worker out-of-process. With a single-process executor the
         # worker shares the engine core's ``VllmConfig``, and ``EngineCoreProc``
@@ -218,6 +222,39 @@ QWEN38_CASE = WeightUpdateModelCase(
         str(4 * 2**30),
     ),
 )
+
+
+def _mxfp8_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
+    from tests.e2e.common.rlhf.weight_transfer.weight_source import MXFPWeightSource
+
+    return MXFPWeightSource(case, device)
+
+
+QWEN35_W8A8_MXFP_CASE = replace(
+    QWEN35_CASE,
+    id="qwen35-quant-mxfp8",
+    weight_source_factory=_mxfp8_weight_source,
+    extra_server_args=("--quantization", "ascend"),
+    # Select all shards of each fused projection using checkpoint names.
+    quantized_modules=(
+        "model.language_model.layers.*.linear_attn.in_proj_qkv",
+        "model.language_model.layers.*.linear_attn.in_proj_z",
+        "model.language_model.layers.*.linear_attn.in_proj_b",
+        "model.language_model.layers.*.linear_attn.in_proj_a",
+        "model.language_model.layers.*.linear_attn.out_proj",
+        "model.language_model.layers.*.self_attn.q_proj",
+        "model.language_model.layers.*.self_attn.k_proj",
+        "model.language_model.layers.*.self_attn.v_proj",
+        "model.language_model.layers.*.self_attn.o_proj",
+        "model.language_model.layers.*.mlp.shared_expert.gate_proj",
+        "model.language_model.layers.*.mlp.shared_expert.up_proj",
+        "model.language_model.layers.*.mlp.shared_expert.down_proj",
+        "model.language_model.layers.*.mlp.experts.*.gate_proj",
+        "model.language_model.layers.*.mlp.experts.*.up_proj",
+        "model.language_model.layers.*.mlp.experts.*.down_proj",
+    ),
+)
+
 
 DEEPSEEK_V4_CASE = WeightUpdateModelCase(
     id="deepseek-v4-flash-bf16",

@@ -368,6 +368,28 @@ vllm bench serve --model Qwen/Qwen3-VL-8B-Instruct --served-model-name qwen3vl -
 
 After several minutes, you can get the performance evaluation result.
 
+The `random` dataset generates text-only requests and does not exercise the vision encoder. To load-test the multimodal path, use `random-mm` with the chat backend and an image bucket. For example:
+
+```shell
+vllm bench serve \
+  --backend openai-chat \
+  --model Qwen/Qwen3-VL-8B-Instruct \
+  --served-model-name qwen3vl \
+  --dataset-name random-mm \
+  --random-input-len 200 \
+  --random-output-len 128 \
+  --random-mm-base-items-per-request 1 \
+  --random-mm-limit-mm-per-prompt '{"image": 1, "video": 0}' \
+  --random-mm-bucket-config '{(1080, 1920, 1): 1.0}' \
+  --enable-multimodal-chat \
+  --num-prompts 200 \
+  --request-rate inf \
+  --save-result \
+  --result-dir ./results
+```
+
+Use `--request-rate inf` to saturate the server. A finite rate such as `1` measures steady-state serving instead. Revisit the image size, prompt and output lengths, and concurrency together so that the benchmark reflects the target visual workload. Run the accuracy evaluation in Section 7 in addition to the serving benchmark to cover output quality.
+
 ## 9 Performance Tuning
 
 ### 9.1 Recommended Configurations
