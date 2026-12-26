@@ -20,7 +20,9 @@ import sys
 import tempfile
 import types
 import unittest
+from collections.abc import Callable
 from contextlib import contextmanager
+from typing import Any
 from unittest.mock import patch
 
 import regex as re
@@ -40,6 +42,8 @@ def _without_env(*keys):
 
 
 class _TempConfigMixin:
+    addCleanup: Callable[..., None]
+
     def write_config(self, content):
         with tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False, encoding="utf-8") as handle:
             handle.write(content)
@@ -205,7 +209,7 @@ class TestMemcacheSessionPlacement(unittest.TestCase):
                 if supports_session_ids:
                     self.sessionIds = None
 
-        module = types.ModuleType("memcache_hybrid")
+        module: Any = types.ModuleType("memcache_hybrid")
         module.ReplicateConfig = ReplicateConfig
         return module
 
