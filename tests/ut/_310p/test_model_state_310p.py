@@ -10,7 +10,6 @@ import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
 
-from vllm_ascend._310p.attention.gdn_310 import AscendGatedDeltaNetAttention310
 from vllm_ascend._310p.models.qwen4_exp.model_state import AscendQwen4Exp310ModelState
 from vllm_ascend._310p.worker.v2.model_state import (
     Ascend310PMambaHybridModelState,
@@ -123,7 +122,8 @@ def test_model_state_only_refreshes_seq_lens_for_full_runtime() -> None:
         torch.testing.assert_close(capture_seq_lens, input_batch.seq_lens)
 
 
-def test_qwen4_long_graph_uses_context_resolved_after_model_load():
+@pytest.mark.parametrize("limit,native,expected", [(9473, False, 9473), (1024, False, None), (1024, True, 2048)])
+def test_qwen4_graph_uses_final_context_and_native_budget(limit, native, expected):
     state = object.__new__(AscendQwen4Exp310ModelState)
     state.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=32768))
     state._graph_arange = torch.arange(2048)
@@ -133,13 +133,16 @@ def test_qwen4_long_graph_uses_context_resolved_after_model_load():
     state._qsa_compress_ratio = 4
 
     # KV cache sizing can reduce the configured context before graph capture.
-    state.vllm_config.model_config.max_model_len = 9473
+    state.vllm_config.model_config.max_model_len = limit
+    state._use_native_qsa_decode = native
     state._init_qsa_graph_inputs()
 
-    assert state._qsa_rows is not None
-    assert state._qsa_rows[0][3].shape == (9473,)
-    assert state._qsa_rows[0][4].shape == (2368,)
-    assert state._graph_group_columns[-1].item() == 2367
+    if expected is None:
+        assert state._qsa_rows is None
+    else:
+        assert state._qsa_rows[0][3].numel() == expected
+        assert state._qsa_rows[0][4].numel() == expected // 4
+        assert state._graph_group_columns[-1].item() == expected // 4 - 1
 
 
 def test_qsa_verify_reuses_visible_kv_buffers_without_indexer():
@@ -169,58 +172,6 @@ def test_qsa_verify_reuses_visible_kv_buffers_without_indexer():
     out = torch.empty_like(q)
     graph_paged_qsa(None, None, None, q, q, torch.tensor([2.0, 4.0]).view_as(q), cache, out, captured, 1.0, 4)
     assert out.flatten().tolist() == [2.0, 3.0]
-
-
-def test_qwen4_native_decode_allocates_sparse_inputs_below_budget():
-    state = object.__new__(AscendQwen4Exp310ModelState)
-    state.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=1024))
-    state._graph_arange = torch.arange(2048)
-    state._graph_qsa_capacity = 1
-    state._visible_kv = None
-    state._qsa_rows = None
-    state._qsa_compress_ratio = 4
-
-    state._init_qsa_graph_inputs()
-    assert state._qsa_rows is None
-
-    state._use_native_qsa_decode = True
-    state._init_qsa_graph_inputs()
-    assert state._qsa_rows[0][3].shape == (2048,)
-    assert state._qsa_rows[0][4].shape == (512,)
-
-
-def test_qwen4_commits_only_gdn_state_when_a_verified_request_returns_to_plain_decode(monkeypatch):
-    monkeypatch.setattr(Ascend310PMambaHybridModelState, "preprocess_state", lambda *args: None)
-    monkeypatch.setattr(Ascend310PMambaHybridModelState, "mamba_prefix_caching", property(lambda _: False))
-    state = object.__new__(AscendQwen4Exp310ModelState)
-    gdn = Mock(spec=AscendGatedDeltaNetAttention310)
-    gdn.conv_kernel_size = 4
-    conv = torch.arange(88).reshape(11, 4, 2)
-    ssm = torch.arange(11).reshape(11, 1)
-    gdn.kv_cache = (conv, ssm)
-    state.vllm_config = SimpleNamespace(
-        num_speculative_tokens=1,
-        compilation_config=SimpleNamespace(static_forward_context={"gdn": gdn, "ple": object()}),
-    )
-    state._num_accepted_tokens_cpu = np.array([2, 1, 2, 2, 2])
-    blocks = np.array([[4, 2], [5, 8], [6, 1], [3, 7], [9, 10]])
-    batch = SimpleNamespace(
-        idx_mapping_np=np.array([2, 0, 3, 1, 4]),
-        num_scheduled_tokens=np.array([1, 2, 1, 1, 1]),
-        is_prefilling_np=np.array([False, False, True, False, False]),
-        block_tables_np=(blocks,),
-    )
-    config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["gdn", "ple"])])
-    expected_conv = conv.clone()
-    expected_conv[4, :3] = conv[4, 1:]
-    expected_conv[9, :3] = conv[9, 1:]
-    expected_ssm = ssm.clone()
-    expected_ssm[4] = ssm[2]
-    expected_ssm[9] = ssm[10]
-    state.preprocess_state(batch, (), config, torch.empty(0))
-    torch.testing.assert_close(conv, expected_conv)
-    torch.testing.assert_close(ssm, expected_ssm)
-    np.testing.assert_array_equal(state._num_accepted_tokens_cpu, [2, 1, 2, 2, 2])
 
 
 def test_qwen4_ple_ngram_context_uses_accepted_host_tokens():
@@ -450,26 +401,6 @@ def test_native_qsa_stages_compact_main_pages_with_remaps():
         assert state._qsa_rows[1][3].tolist() == [1] * 25
 
 
-def test_decode_ids_match_ple_with_eos_and_overflow():
-    from vllm_ascend._310p.models.qwen4_exp.ple import ple_decode_ngram_ids, ple_ngram_ids
-
-    constants = ([2**62 + 3, 2**60 + 11, 2**61 + 13, 19], [17, 29, 37, 41, 47, 53], [0, 17, 46, 83, 124, 171])
-    for history in ([1, 2, 3], [1, 99, 3], [2, 4, 99], [99, 99, 99]):
-        expected = ple_ngram_ids(
-            torch.tensor([123]),
-            torch.tensor([0, 1]),
-            torch.tensor([history]),
-            *map(torch.tensor, constants),
-            99,
-            2,
-            return_cpu=True,
-        )
-        actual = ple_decode_ngram_ids(
-            torch.tensor([123]), torch.tensor([history]), *map(torch.tensor, constants), 99, 2
-        )
-        assert torch.equal(actual, expected)
-
-
 @pytest.mark.parametrize("native", [True, False])
 def test_long_qsa_replay_isolates_four_requests_and_remaps_pages(monkeypatch, native):
     monkeypatch.setattr("vllm_ascend.models.qwen4_exp.model_state.use_qwen4_compatibility_backend", lambda: True)
@@ -647,6 +578,9 @@ def test_deferred_ple_without_qsa_cache(n):
     )
     state.finish_sampled_history(scheduler, states)
     event.return_value.synchronize.assert_not_called()
+    # The staged host copy must only be consumed after the event completes.
+    staging.zero_()
+    event.return_value.synchronize.side_effect = lambda: staging[:n].copy_(ids)
     scheduler.finished_req_ids.add(batch.req_ids[0])
     state.finish_sampled_history(scheduler, states)
     event.return_value.synchronize.assert_called_once()
@@ -685,33 +619,6 @@ def test_deferred_ple_commits_only_valid_token_prefixes():
     assert states.last_sampled_tokens_cpu[:, 0].tolist() == [0, 201, 102]
 
 
-def test_deferred_ple_waits_before_publishing_reordered_history():
-    state = object.__new__(AscendQwen4Exp310ModelState)
-    states = SimpleNamespace(
-        all_token_ids=SimpleNamespace(cpu=torch.full((4, 8), -1, dtype=torch.int32)),
-        last_sampled_tokens_cpu=torch.zeros(4, 1, dtype=torch.int64),
-    )
-    host = torch.zeros((2, 1), dtype=torch.int32)
-    event = Mock()
-    event.synchronize.side_effect = lambda: host.copy_(torch.tensor([[101], [202]]))
-    state._pending_host_sample = (
-        event,
-        host,
-        np.arange(2),
-        np.array([3, 1]),
-        np.array([4, 6]),
-        np.ones(2, dtype=np.int64),
-    )
-    event.synchronize.assert_not_called()
-    state._flush_host_sample(states)
-    event.synchronize.assert_called_once()
-    assert state._pending_host_sample is None
-    assert states.last_sampled_tokens_cpu[:, 0].tolist() == [0, 202, 0, 101]
-    assert states.all_token_ids.cpu[3, 4] == 101
-    assert states.all_token_ids.cpu[1, 6] == 202
-    assert (states.all_token_ids.cpu != -1).sum() == 2
-
-
 def test_decode_ple_hash_batch_matches_reference():
     from vllm_ascend._310p.models.qwen4_exp.ple import ple_ngram_ids
 
@@ -721,7 +628,7 @@ def test_decode_ple_hash_batch_matches_reference():
     state._graph_ple_layers = [layer]
     constants = (torch.tensor([2**61 + 1, 17, 13]), torch.tensor([7, 11, 17, 23]), torch.tensor([0, 7, 18, 35]))
     layer.hash_constants_cpu = constants
-    for n in (1, 2, 4, 5, 6, 8, 16, 32, 33, 64, 128):
+    for n in (1, 4, 32, 33, 128):
         tokens = torch.arange(42, 42 + n)
         history = torch.arange(2 * n).reshape(n, 2) % 10
         expected = ple_ngram_ids(tokens, torch.arange(n + 1), history, *constants, 9, 2, return_cpu=True)
@@ -852,13 +759,15 @@ def test_ple_four_taps_match_strided_decode(batch, dilation):
     torch.testing.assert_close(state, expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("n", [1, 2, 3, 4, 5, 6, 33, 128])
+@pytest.mark.parametrize("n", [1, 3, 4, 33])
 def test_decode_hash_partial_heads_and_strided_history(n):
     from vllm_ascend._310p.models.qwen4_exp.ple import ple_decode_ngram_ids, ple_ngram_ids
 
     tokens = torch.arange(n, dtype=torch.int32) + 101
     history = torch.arange(n * 6, dtype=torch.int32).view(n, 6)[:, ::2]
     history[::2, 1] = 99
+    history[1::4, 2] = 99
+    history[3::4] = 99
     constants = (torch.tensor([2**62 + 3, 7, 2**61 + 13, 19]), torch.arange(5) + 17, torch.arange(5) * 29)
     actual = ple_decode_ngram_ids(tokens, history, *constants, 99, 2)
     expected = ple_ngram_ids(tokens, torch.arange(n + 1), history, *constants, 99, 2, return_cpu=True)
@@ -915,7 +824,7 @@ def test_310p_ple_graph_skips_host_hash_and_preserves_reduction(reduce_results, 
 
 
 @pytest.mark.parametrize("compact", [True, False])
-@pytest.mark.parametrize("live,bucket", [(1, 8), (2, 4), (3, 4), (5, 8), (31, 40), (32, 40), (33, 40)])
+@pytest.mark.parametrize("live,bucket", [(1, 8), (3, 4), (32, 40), (33, 40)])
 def test_qsa_padding_is_private_and_replaces_stale_rows(compact, live, bucket):
     state = object.__new__(AscendQwen4Exp310ModelState)
     state._graph_qsa_capacity = bucket

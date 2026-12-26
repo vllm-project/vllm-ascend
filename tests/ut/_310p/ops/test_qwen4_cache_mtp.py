@@ -13,7 +13,7 @@ from vllm_ascend._310p.attention.gdn_310 import AscendGatedDeltaNetAttention310
 from vllm_ascend._310p.models.qwen4_exp.model_state import AscendQwen4Exp310ModelState
 from vllm_ascend._310p.models.qwen4_exp.ple import ple_conv
 from vllm_ascend._310p.models.qwen4_exp.qsa import configure_paged_qsa
-from vllm_ascend._310p.models.qwen4_exp.qsa_sparse import _selected_tokens, _update_indexer
+from vllm_ascend._310p.models.qwen4_exp.qsa_sparse import _select_top_groups, _selected_tokens, _update_indexer
 from vllm_ascend._310p.worker.v2.model_state import Ascend310PMambaHybridModelState
 
 
@@ -65,15 +65,16 @@ def test_gdn_partial_acceptance_and_reordered_slots(monkeypatch, prefix):
     ssm = torch.arange(32).reshape(32, 1)
     layer.kv_cache = (conv, ssm)
     state.vllm_config = SimpleNamespace(
-        num_speculative_tokens=3, compilation_config=SimpleNamespace(static_forward_context={"gdn": layer})
+        num_speculative_tokens=3,
+        compilation_config=SimpleNamespace(static_forward_context={"gdn": layer, "ple": object()}),
     )
-    state._mamba_state_idx_cpu = np.array([1, 0, 1, 1])
-    state._num_accepted_tokens_cpu = np.array([2, 1, 4, 3])
-    slots = np.arange(1, 21).reshape(4, 5)
+    state._mamba_state_idx_cpu = np.array([1, 0, 1, 1, 0, 0])
+    state._num_accepted_tokens_cpu = np.array([2, 1, 4, 3, 2, 2])
+    slots = np.arange(1, 31).reshape(6, 5)
     batch = SimpleNamespace(
-        idx_mapping_np=np.array([3, 2, 0, 1]),
-        num_scheduled_tokens=np.ones(4, dtype=np.int32),
-        is_prefilling_np=np.zeros(4, dtype=bool),
+        idx_mapping_np=np.array([3, 2, 0, 1, 4, 5]),
+        num_scheduled_tokens=np.array([1, 1, 1, 1, 2, 1]),
+        is_prefilling_np=np.array([False] * 5 + [True]),
         block_tables_np=(slots,),
     )
     expected = conv.clone()
@@ -83,10 +84,11 @@ def test_gdn_partial_acceptance_and_reordered_slots(monkeypatch, prefix):
         base = slots[row, col]
         expected[base, :3] = conv[base, offset : offset + 3]
         recurrent[base] = ssm[slots[row, col + offset]]
-    config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["gdn"])])
+    config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["gdn", "ple"])])
     state.preprocess_state(batch, (), config, torch.empty(0))
     assert torch.equal(conv, expected)
     assert torch.equal(ssm, recurrent)
+    np.testing.assert_array_equal(state._num_accepted_tokens_cpu, [2, 1, 4, 3, 2, 2])
 
 
 @pytest.mark.parametrize("drafts", [1, 2, 3])
@@ -338,3 +340,37 @@ def test_ple_graph_groups_keep_independent_buffers():
     prepare_ple_graph_inputs(dict(reversed(metadata.items())), batch, buffers, 1, False, None)
     assert captured["a"].tolist() == [3, 4]
     assert captured["b"].tolist() == [7, 8]
+
+
+def test_sparse_topk_is_independent_of_capture_padding():
+    scores = torch.zeros(3, 513)
+    scores[0, 505:] = 1
+    scores[1, 511] = 1
+    scores[1, 512] = torch.nextafter(torch.tensor(1.0), torch.tensor(2.0))
+    scores[2, 300:] = -torch.inf
+    padded = torch.nn.functional.pad(scores, (0, 4096 - scores.shape[-1]), value=-torch.inf)
+
+    eager = _select_top_groups(scores, 512)
+    graph = _select_top_groups(padded, 512)
+    torch.testing.assert_close(eager, graph)
+    assert eager[0, :8].tolist() == list(range(505, 513))
+    assert eager[1, :2].tolist() == [512, 511]
+    assert eager[2, :300].tolist() == list(range(300))
+
+
+def test_prefill_tile_uses_host_boundary_without_scalar_reads(monkeypatch):
+    q = torch.zeros(2, 4, 2)
+    groups = torch.zeros(2, 4, 1, 2)
+    table = torch.tensor([1, 0])
+
+    def reject_item(*args):
+        raise AssertionError("unexpected scalar read")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(torch.Tensor, "item", reject_item)
+        prefix, mask = _selected_tokens(q, groups, table, torch.tensor([8, 9]), 4, 8, 9)
+        sparse, valid = _selected_tokens(q, groups, table, torch.tensor([11, 12]), 4, 8, 12)
+    assert prefix.shape == (2, 10)
+    assert mask.sum(1).tolist() == [9, 10]
+    assert sparse[0, valid[0]].tolist() == list(range(8))
+    assert sparse[1, valid[1]].tolist() == [*range(8), 12]

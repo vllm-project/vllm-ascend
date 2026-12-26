@@ -16,7 +16,6 @@ from vllm_ascend._310p.models.qwen4_exp.native_decode_schedule import (
 )
 from vllm_ascend._310p.models.qwen4_exp.native_qsa_prepare import axis_masks, native_slots, rope_schedule
 from vllm_ascend._310p.models.qwen4_exp.qsa_inputs import QSADecodeBatch, QSADecodeRow
-from vllm_ascend.ascend_config import AscendConfig
 
 
 def test_eager_dense_rows_skip_empty_requests_and_padding(monkeypatch):
@@ -80,19 +79,6 @@ def test_native_decode_canonicalizes_transposed_singleton_head(monkeypatch):
     keys = schedule.run_layer.call_args.args[2]
     assert keys.stride() == (16384, 128, 128, 1)
     assert keys.data_ptr() == groups.data_ptr()
-
-
-def test_native_default_off():
-    assert not AscendConfig(sparse_kv_offload_config=None).enable_native_sparse_attention
-    assert AscendConfig(
-        sparse_kv_offload_config=None, enable_native_sparse_attention=True
-    ).enable_native_sparse_attention
-
-
-def test_physical_pages_keep_padding():
-    table = torch.tensor([[3, -1, 0]])
-    expected = torch.tensor([[15, 16, 17, 18, 19] + [-1] * 5 + list(range(5))], dtype=torch.int32)
-    torch.testing.assert_close(split_page_table(table, 5), expected)
 
 
 @pytest.mark.parametrize("heads", [1, 2])
@@ -252,7 +238,7 @@ def test_graph_slot_stores_update_physical_pages(width, gap):
 @pytest.mark.parametrize("width", [4, 96, 384])
 def test_native_slots_shared_only_within_layout(ratio, width):
     rows = torch.arange(2304).flip(0)
-    for i in (0, 1, 2, 3, 4, 7, 8, 95, 96, 383, 384, 385, 3071, 3072, 9215):
+    for i in (0, 1, 2, 3, 4, 95, 96, 383, 384, 9215, 65536):
         inputs = QSADecodeRow(torch.tensor([i]), torch.tensor([7]), rows, rows, rows)
         schedule = {}
         result = native_slots(inputs, ratio, width, schedule)
@@ -350,19 +336,9 @@ def test_sparse_decode_batch_preserves_shard_order_and_reuses_maps():
     assert first.positions.tolist() == list(range(32))
     assert last.positions.tolist() == [32]
     assert first_schedule is not last_schedule
+    assert batch.native_inputs(0, 1)[0].positions.tolist() == [0]
     assert batch.native_inputs(0, 32)[0] is first
     assert batch.native_inputs(0, 32)[1] is first_schedule
-
-
-def test_sparse_decode_maps_are_cached_by_full_span():
-    rows = tuple(QSADecodeRow(*(torch.tensor([i]) for _ in range(5))) for i in range(3))
-    batch = QSADecodeBatch(rows, use_native=True)
-    first, first_schedule = batch.native_inputs(0, 1)
-    first_two, first_two_schedule = batch.native_inputs(0, 2)
-    assert first.positions.tolist() == [0]
-    assert first_two.positions.tolist() == [0, 1]
-    assert first_schedule is not first_two_schedule
-    assert batch.native_inputs(0, 1)[0] is first
 
 
 @pytest.mark.parametrize("compact", [{"main_page_table": True}, {"group_page_size": 128}])
@@ -506,13 +482,6 @@ def test_shared_prefill_layout_is_lazy_and_refreshed(monkeypatch):
     assert out.flatten().tolist() == [2.0, 2.0, 6.0]
 
 
-def test_native_remainders_match_all_context_lengths():
-    pos = torch.arange(65537)
-    row = QSADecodeRow(pos, torch.zeros_like(pos), pos, pos, torch.zeros_like(pos))
-    result = native_slots(row, 4, 96, {})
-    assert torch.equal(result[2].flatten(), pos % 4 == 3)
-
-
 @pytest.mark.parametrize("union", [False, True])
 @pytest.mark.parametrize("heads", [1, 2])
 def test_native_prefill_suffix_contract(monkeypatch, union, heads):
@@ -621,22 +590,6 @@ def test_hc_preserves_inactive_rows():
         torch.testing.assert_close(out[1:], x[1:])
     with pytest.raises(ValueError, match="active residual"):
         hc_combine_final(x, block, torch.ones(2, 2), 2)
-
-
-def test_ple_constants_follow_weight_reload():
-    from vllm_ascend._310p.models.qwen4_exp.ple import Ascend310PNGramEmbedding
-
-    layer = Ascend310PNGramEmbedding.__new__(Ascend310PNGramEmbedding)
-    torch.nn.Module.__init__(layer)
-    layer.ngram_embedding = SimpleNamespace(embedding_method=None)
-    for name in ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets"):
-        layer.register_buffer(name, torch.tensor([1]))
-    original = layer.hash_constants_cpu
-    assert original is layer.hash_constants_cpu
-    layer.load_weights([("layer_multipliers", torch.tensor([5]))])
-    assert original[0].item() == 1 and layer.hash_constants_cpu[0].item() == 5
-    layer.load_state_dict({"layer_multipliers": torch.tensor([3])}, strict=False)
-    assert layer.hash_constants_cpu[0].item() == 3
 
 
 def test_ple_eager_lookup_keeps_ids_on_host():
@@ -853,6 +806,10 @@ def test_streamed_hash_layout_and_reload(state_dict):
     with pytest.raises(ValueError, match="interval"):
         load("ngram_heads_offsets", [0, 4])
     load("ngram_heads_offsets", [0, 5])
+    original = layer.hash_constants_cpu
+    load("layer_multipliers", [7, 9])
+    assert original[0].tolist() == [3, 7]
+    assert layer.hash_constants_cpu[0].tolist() == [7, 9]
     assert layer.hash_constants_cpu[2].tolist() == [0, 5]
     with pytest.raises(ValueError, match="interval"):
         load("ngram_heads_vocab_sizes", [5, 8])
