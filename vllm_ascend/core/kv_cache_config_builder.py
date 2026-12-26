@@ -252,8 +252,6 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             speculative = getattr(vllm_config, "speculative_config", None)
             if speculative is not None and speculative.method == "dspark":
                 groups = _annotate_dspark_groups(groups, kv_cache_spec)
-            elif speculative is not None and speculative.method == "dflash":
-                groups = plan_dflash_groups(vllm_config, groups, kv_cache_spec)
 
         if resolve_dcp_interleave:
             adjust_dcp_kv_cache_interleave_size(vllm_config, groups)
@@ -295,7 +293,11 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 else:
                     groups = _get_kimi_k3_dspark_mixed_kv_cache_groups(specs, layer_configs=configs)
         if groups is None:
-            return super().get_kv_cache_groups(vllm_config, configs)
+            native = super().get_kv_cache_groups(vllm_config, configs)
+            speculative = getattr(vllm_config, "speculative_config", None)
+            if speculative is not None and speculative.method == "dflash":
+                return plan_dflash_groups(vllm_config, native, configs)
+            return native
         return [
             KVCacheGroup.from_layers(
                 {name: replace(configs[name], spec=layout) for name, layout in get_group_layer_layouts(group).items()},

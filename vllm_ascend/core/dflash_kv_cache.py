@@ -14,12 +14,19 @@ def plan_dflash_groups(
     config: VllmConfig, groups: list[KVCacheGroup], layers: dict[str, KVCacheLayerConfig]
 ) -> list[KVCacheGroup]:
     """Keep dense draft kernels separate and reuse padding on eligible producers."""
-    if config.cache_config.cache_dtype != "mxfp8":
+    if getattr(config.cache_config, "cache_dtype", None) != "mxfp8":
         return groups
     groups = _split_mixed_groups(groups, layers)
-    if _can_align_windows(config):
-        return _align_windows(groups, layers)
-    return groups
+    if not _can_align_windows(config) or any(g.unprojected_specs for g in groups):
+        return groups
+
+    # The draft may be replicated while target pages are interleaved across
+    # context ranks. Only compare complete, non-partitioned page layouts.
+    from vllm_ascend.attention.utils import is_dcp_enabled, is_pcp_enabled
+
+    if is_dcp_enabled(config) or is_pcp_enabled(config):
+        return groups
+    return _align_windows(groups, layers)
 
 
 def _split_mixed_groups(groups: list[KVCacheGroup], layers: dict[str, KVCacheLayerConfig]) -> list[KVCacheGroup]:
@@ -46,7 +53,6 @@ def _split_mixed_groups(groups: list[KVCacheGroup], layers: dict[str, KVCacheLay
 
 def _can_align_windows(config: VllmConfig) -> bool:
     transfer = config.kv_transfer_config
-    parallel = config.parallel_config
     return (
         transfer is not None
         and transfer.kv_connector == "MooncakeConnectorV2"
@@ -56,9 +62,6 @@ def _can_align_windows(config: VllmConfig) -> bool:
         and getattr(config.speculative_config, "prefill_context_kv_only", False)
         and config.cache_config.prefix_match_unit is None
         and config.cache_config.enable_prefix_caching
-        and parallel.decode_context_parallel_size == 1
-        and parallel.prefill_context_parallel_size == 1
-        and parallel.pipeline_parallel_size == 1
     )
 
 

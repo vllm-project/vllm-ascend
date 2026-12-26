@@ -2,7 +2,7 @@ pr: 28540
 entries:
   - category: performance
     text: >-
-      Qwen3.5 DFlash now projects auxiliary features locally before gathering them
-      in eager, single-stage sequence-parallel deployments with matching target
-      and draft tensor parallelism. Eligible MXFP8 prefill producers can also
-      cache more draft sliding-window tokens per page without allocating extra bytes.
+      DFlash prefill producers can split the context projection across tensor
+      parallel ranks when the draft projection is replicated. Eligible MXFP8
+      producers can also store more draft sliding-window tokens per page
+      without allocating extra bytes.

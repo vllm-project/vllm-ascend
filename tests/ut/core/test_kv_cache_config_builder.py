@@ -684,17 +684,22 @@ def test_core_applies_capacity_and_converges_worker_layouts(monkeypatch, overrid
 
 
 @pytest.mark.parametrize(
-    "method, cache_dtype, page_bytes, match_unit, consumer, expected",
+    "method, cache_dtype, page_bytes, match_unit, consumer, topology, expected",
     [
-        ("dflash", "mxfp8", 540672, None, False, [1024, 1024, 1024]),
-        ("dflash", "mxfp8", 65536, None, False, [1024, 1024, 128]),
-        ("dflash", "mxfp8", 540672, 128, False, [1024, 1024, 128]),
-        ("dflash", "mxfp8", 540672, None, True, [1024, 1024, 128]),
-        ("dflash", "auto", 540672, None, False, [1024, 128]),
-        ("mtp", "mxfp8", 540672, None, False, [1024, 128]),
+        ("dflash", "mxfp8", 540672, None, False, {}, [1024, 1024, 1024]),
+        ("dflash", "mxfp8", 65536, None, False, {}, [1024, 1024, 128]),
+        ("dflash", "mxfp8", 540672, 128, False, {}, [1024, 1024, 128]),
+        ("dflash", "mxfp8", 540672, None, True, {}, [1024, 1024, 128]),
+        ("dflash", "mxfp8", 540672, None, False, {"decode_context_parallel_size": 2}, [1024, 1024, 128]),
+        ("dflash", "mxfp8", 540672, None, False, {"prefill_context_parallel_size": 2}, [1024, 1024, 128]),
+        ("dflash", "auto", 540672, None, False, {}, [1024, 128]),
+        ("dflash", None, 540672, None, False, {}, [1024, 128]),
+        ("mtp", "mxfp8", 540672, None, False, {}, [1024, 128]),
     ],
 )
-def test_mxfp8_dflash_group_planning(monkeypatch, method, cache_dtype, page_bytes, match_unit, consumer, expected):
+def test_mxfp8_dflash_group_planning(
+    monkeypatch, method, cache_dtype, page_bytes, match_unit, consumer, topology, expected
+):
     from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, FullAttentionManager
     from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 
@@ -704,13 +709,14 @@ def test_mxfp8_dflash_group_planning(monkeypatch, method, cache_dtype, page_byte
     config.kv_transfer_config = SimpleNamespace(
         kv_connector="MooncakeConnectorV2", is_kv_producer=True, is_kv_consumer=consumer
     )
-    config.parallel_config = SimpleNamespace(
-        pipeline_parallel_size=1, decode_context_parallel_size=1, prefill_context_parallel_size=1
-    )
+    config.parallel_config = SimpleNamespace(decode_context_parallel_size=1, prefill_context_parallel_size=1)
+    vars(config.parallel_config).update(topology)
     # The scheduler has yet to resolve its final block size.
     config.cache_config = SimpleNamespace(
         cache_dtype=cache_dtype, block_size=128, enable_prefix_caching=True, prefix_match_unit=match_unit
     )
+    if cache_dtype is None:
+        del config.cache_config.cache_dtype
     target = AttentionSpec(block_size=1024, num_kv_heads=1, head_size=256, dtype=torch.float8_e4m3fn)
     dense = replace(target, head_size=128, head_size_v=128, dtype=torch.bfloat16)
     window = replace(dense, block_size=128, page_size_padded=page_bytes)
@@ -721,7 +727,7 @@ def test_mxfp8_dflash_group_planning(monkeypatch, method, cache_dtype, page_byte
     sw = {"window": replace(DFlashSlidingWindowManager.layer_config(window, sliding_window=4096), is_draft=True)}
     native = [KVCacheGroup.from_layers(full), KVCacheGroup.from_layers(sw)]
     builder = AscendKVCacheConfigBuilder()
-    monkeypatch.setattr(builder, "_get_native_groups", lambda *_: native)
+    monkeypatch.setattr(DefaultKVCacheConfigBuilder, "get_kv_cache_groups", lambda *_: native)
 
     groups = builder.get_kv_cache_groups(config, full | sw, resolve_dcp_interleave=False)
 
