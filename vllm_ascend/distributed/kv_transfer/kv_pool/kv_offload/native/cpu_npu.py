@@ -376,6 +376,87 @@ class SingleDirectionNPUOffloadingHandler:
         self.dst_tensors = []
 
 
+def _next_pow2(n: int) -> int:
+    return 1 << (n - 1).bit_length() if n > 1 else 1
+
+
+def _pack_pinned_cpu_tensors(
+    shapes: list[tuple[int, int]],
+    *,
+    pin_memory: bool,
+    align: int = 256,
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """Pack 2D int8 CPU KV tensors into power-of-2-bounded pinned slabs.
+
+    ``torch_npu``'s ``CachingHostAllocator`` rounds each separate pinned
+    allocation up to the next power of two, which can inflate host DRAM usage
+    by up to ~1.9x on hybrid multi-tensor KV caches (e.g. QSA + GDN/Mamba).
+    Binary first-fit decreasing packing groups tensors into a handful of
+    256-byte-aligned contiguous slabs while keeping views identical to
+    per-tensor allocations.
+    """
+    if not shapes:
+        return [], []
+
+    items: list[tuple[int, int, int, int, int]] = []
+    for idx, (rows, cols) in enumerate(shapes):
+        nbytes = rows * cols
+        aligned = ((nbytes + align - 1) // align) * align if nbytes > 0 else 0
+        items.append((aligned, nbytes, rows, cols, idx))
+
+    items.sort(key=lambda x: x[0], reverse=True)
+    slabs_meta: list[tuple[int, list[tuple[int, int, int, int, int]]]] = []
+    remaining = list(items)
+    while remaining:
+        rem_sum = sum(x[0] for x in remaining)
+        max_item = remaining[0][0]
+        if rem_sum == 0:
+            slabs_meta.append((0, remaining))
+            break
+        hi = _next_pow2(rem_sum)
+        lo = hi >> 1
+        cap = lo if (lo >= max_item and lo < rem_sum < hi) else max(hi, _next_pow2(max_item))
+        bucket: list[tuple[int, int, int, int, int]] = []
+        used = 0
+        nxt: list[tuple[int, int, int, int, int]] = []
+        for it in remaining:
+            if used + it[0] <= cap:
+                bucket.append(it)
+                used += it[0]
+            else:
+                nxt.append(it)
+        slabs_meta.append((used, bucket))
+        remaining = nxt
+
+    backing_slabs: list[torch.Tensor] = []
+    views: list[torch.Tensor | None] = [None] * len(shapes)
+    total_logical = sum(r * c for r, c in shapes)
+    total_unpacked_pow2 = sum(_next_pow2(r * c) for r, c in shapes if r * c > 0)
+    total_slab_pow2 = 0
+
+    for alloc_bytes, bucket in slabs_meta:
+        total_slab_pow2 += _next_pow2(alloc_bytes) if alloc_bytes > 0 else 0
+        slab = torch.zeros((alloc_bytes,), dtype=torch.int8, device="cpu", pin_memory=pin_memory)
+        backing_slabs.append(slab)
+        off = 0
+        for aligned, nbytes, rows, cols, idx in bucket:
+            views[idx] = slab[off : off + nbytes].view(rows, cols)
+            off += aligned
+
+    logger.info(
+        "[PINNED_SLAB_PACK] Packed %d CPU tensors into %d slab(s): "
+        "logical=%.2f GiB, slab_pow2=%.2f GiB (vs unpacked_pow2=%.2f GiB, saved=%.2f GiB / %.1f%%)",
+        len(shapes),
+        len(backing_slabs),
+        total_logical / (1024**3),
+        total_slab_pow2 / (1024**3),
+        total_unpacked_pow2 / (1024**3),
+        max(0, total_unpacked_pow2 - total_slab_pow2) / (1024**3),
+        100.0 * max(0.0, 1.0 - total_slab_pow2 / max(total_unpacked_pow2, 1)),
+    )
+    return backing_slabs, [v for v in views if v is not None]
+
+
 class NPUOffloadingWorker(OffloadingWorker):
     """Native CPU offloading worker backed by Ascend batched DMA."""
 
@@ -387,10 +468,12 @@ class NPUOffloadingWorker(OffloadingWorker):
         mmap_region: SharedOffloadRegion | None = None,
         pin_shared_mmap: bool = False,
         worker_slot_only: bool = False,
+        pack_pinned_slabs: bool = False,
     ) -> None:
         self._mmap_region = mmap_region
         self._mmap_pinned = False
         self._pinned_tensors: list[torch.Tensor] = []
+        self._pinned_slabs: list[torch.Tensor] = []
         self._pinned_registration: _PinnedMmapRegistration | None = None
         pin_memory = is_pin_memory_available()
         logger.info("Allocating %d CPU tensors...", len(kv_caches.tensors))
@@ -398,7 +481,11 @@ class NPUOffloadingWorker(OffloadingWorker):
         npu_tensors: list[torch.Tensor] = []
         cpu_tensors: list[torch.Tensor] = []
         try:
+            use_slab_pack = (
+                mmap_region is None and pin_memory and len(kv_caches.tensors) > 1 and bool(pack_pinned_slabs)
+            )
             create_worker_view = _get_worker_view_factory(mmap_region) if mmap_region is not None else None
+            slab_shapes: list[tuple[int, int]] = []
             for kv_cache_tensor in kv_caches.tensors:
                 npu_page_size_bytes = kv_cache_tensor.page_size_bytes
                 npu_tensor = kv_cache_tensor.tensor
@@ -415,9 +502,12 @@ class NPUOffloadingWorker(OffloadingWorker):
                         f"page_size_bytes={npu_page_size_bytes}"
                     )
                 cpu_page_size_bytes = npu_page_size_bytes * blocks_per_chunk
+                npu_tensors.append(npu_tensor)
 
-                if create_worker_view is not None:
-                    cpu_tensor = create_worker_view(cpu_page_size_bytes)
+                if use_slab_pack:
+                    slab_shapes.append((num_cpu_blocks, cpu_page_size_bytes))
+                elif create_worker_view is not None:
+                    cpu_tensors.append(create_worker_view(cpu_page_size_bytes))
                 else:
                     start_time = time.monotonic()
                     cpu_tensor = torch.zeros(
@@ -433,9 +523,12 @@ class NPUOffloadingWorker(OffloadingWorker):
                         num_cpu_blocks * cpu_page_size_bytes / 1e9,
                         time.monotonic() - start_time,
                     )
+                    cpu_tensors.append(cpu_tensor)
 
-                npu_tensors.append(npu_tensor)
-                cpu_tensors.append(cpu_tensor)
+            if use_slab_pack and slab_shapes:
+                slabs, packed_views = _pack_pinned_cpu_tensors(slab_shapes, pin_memory=pin_memory)
+                self._pinned_slabs.extend(slabs)
+                cpu_tensors.extend(packed_views)
 
             self._pin_shared_region(pin_shared_mmap, worker_slot_only)
             if mmap_region is None and pin_memory and cpu_tensors:
@@ -473,6 +566,7 @@ class NPUOffloadingWorker(OffloadingWorker):
             # Failed sync/unregister must skip mmap cleanup: native registrations
             # still need the mapping, retained by the process-scoped owner.
             self._unpin_shared_region()
+            self._pinned_slabs.clear()
             if mmap_region is not None:
                 mmap_region.cleanup()
                 self._mmap_region = None
@@ -593,6 +687,7 @@ class NPUOffloadingWorker(OffloadingWorker):
                 # Failed sync/unregister intentionally skips cleanup below.
                 # The registration owner keeps the mmap alive for retry or exit.
                 self._unpin_shared_region()
+                self._pinned_slabs.clear()
                 # Drop all mmap-backed tensor views before closing the mapping.
                 if self._mmap_region is not None:
                     self._mmap_region.cleanup()

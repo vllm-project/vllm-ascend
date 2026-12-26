@@ -1,0 +1,4 @@
+pr: 27820
+entries:
+  - category: performance
+    text: Added opt-in `pack_pinned_slabs` support in `kv_connector_extra_config` for `NPUOffloadingSpec` to pack multi-tensor pinned CPU KV buffers into power-of-two slabs, cutting host pinned DRAM overhead on hybrid attention/SSM models without affecting default behavior.

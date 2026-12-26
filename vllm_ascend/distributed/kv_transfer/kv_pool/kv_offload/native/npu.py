@@ -49,6 +49,9 @@ class _NPUWorkerMixin:
 class NPUOffloadingSpec(_NPUWorkerMixin, _CPUOffloadingSpec):
     """Single CPU-tier offloading with pinned host tensors and NPU DMA."""
 
+    if not vllm_version_is("0.35.0"):
+        extra_config_keys = _CPUOffloadingSpec.extra_config_keys | {"pack_pinned_slabs"}
+
     @override
     def create_worker(
         self,
@@ -57,10 +60,17 @@ class NPUOffloadingSpec(_NPUWorkerMixin, _CPUOffloadingSpec):
         # Keep the single-tier path on PyTorch's pinned allocator. This spec
         # does not use a shared mmap, so upstream's _uses_shared_region() gate
         # keeps replicated_layout disabled.
+        pack_pinned_slabs = self.extra_config.get("pack_pinned_slabs", False)
+        if isinstance(pack_pinned_slabs, str):
+            pack_pinned_slabs = pack_pinned_slabs.lower() not in ("0", "false", "no")
+        else:
+            pack_pinned_slabs = bool(pack_pinned_slabs)
+
         return NPUOffloadingWorker(
             kv_caches=kv_caches,
             blocks_per_chunk=self.blocks_per_chunk,
             num_cpu_blocks=self.num_chunks,
+            pack_pinned_slabs=pack_pinned_slabs,
         )
 
 

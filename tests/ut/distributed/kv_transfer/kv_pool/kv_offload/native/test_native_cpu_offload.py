@@ -379,3 +379,130 @@ def test_ascend_offloading_connector_layout_requirement() -> None:
     hisparse_cfg = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=object()))
     assert AscendOffloadingConnector.get_required_kvcache_layout(standard_cfg) is None  # type: ignore[arg-type]
     assert AscendOffloadingConnector.get_required_kvcache_layout(hisparse_cfg) == "BLHNC"  # type: ignore[arg-type]
+
+
+def test_pack_pinned_cpu_tensors_alignment_disjoint_and_savings() -> None:
+    from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.cpu_npu import (
+        _next_pow2,
+        _pack_pinned_cpu_tensors,
+    )
+
+    # Scaled hybrid QSA + Mamba/GDN tensor profile (41 tensors, non-pow2 sizes).
+    shapes = [(16, 2048 + 384)] * 32 + [(16, 704)] * 9
+    slabs, views = _pack_pinned_cpu_tensors(shapes, pin_memory=False)
+
+    assert len(views) == len(shapes)
+    assert len(slabs) < len(shapes)
+
+    slab_bases = [(s.data_ptr(), s.data_ptr() + s.numel()) for s in slabs]
+    for idx, (view, shape) in enumerate(zip(views, shapes)):
+        assert tuple(view.shape) == shape
+        assert view.dtype == torch.int8
+        assert view.is_contiguous()
+        ptr = view.data_ptr()
+        matching = [base for base, end in slab_bases if base <= ptr and ptr + view.numel() <= end]
+        assert len(matching) == 1
+        assert (ptr - matching[0]) % 256 == 0
+        view.fill_((idx % 120) + 1)
+
+    for idx, view in enumerate(views):
+        assert torch.all(view == (idx % 120) + 1)
+
+    unpacked_pow2 = sum(_next_pow2(r * c) for r, c in shapes)
+    packed_pow2 = sum(_next_pow2(s.numel()) for s in slabs)
+    assert packed_pow2 < unpacked_pow2 * 0.80
+
+
+def test_pack_pinned_cpu_tensors_edge_cases() -> None:
+    from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.cpu_npu import (
+        _pack_pinned_cpu_tensors,
+    )
+
+    assert _pack_pinned_cpu_tensors([], pin_memory=False) == ([], [])
+    slabs, views = _pack_pinned_cpu_tensors([(3, 17), (5, 31)], pin_memory=False)
+    assert len(slabs) == 1
+    assert [tuple(v.shape) for v in views] == [(3, 17), (5, 31)]
+    base = slabs[0].data_ptr()
+    for view in views:
+        assert (view.data_ptr() - base) % 256 == 0
+
+
+def test_npu_offloading_worker_slab_pack_opt_in_and_shutdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.cpu_npu as cpu_npu_mod
+
+    alloc_calls: list[tuple[tuple[int, ...], bool]] = []
+    real_zeros = torch.zeros
+
+    def fake_zeros(size, *, dtype=None, device=None, pin_memory=False):
+        alloc_calls.append((tuple(size), bool(pin_memory)))
+        return real_zeros(size, dtype=dtype, device=device, pin_memory=False)
+
+    class _DummyHandler:
+        def __init__(self, npu_tensors, cpu_tensors, **_kwargs) -> None:
+            self.npu_tensors = npu_tensors
+            self.cpu_tensors = cpu_tensors
+            self.closed = False
+            created_handlers.append(self)
+
+        def shutdown(self) -> None:
+            self.closed = True
+
+    created_handlers: list[_DummyHandler] = []
+
+    monkeypatch.setattr(cpu_npu_mod, "is_pin_memory_available", lambda: True)
+    monkeypatch.setattr(cpu_npu_mod, "register_pinned_host_memory", lambda: None)
+    monkeypatch.setattr(cpu_npu_mod, "SingleDirectionNPUOffloadingHandler", _DummyHandler)
+    monkeypatch.setattr(cpu_npu_mod.torch, "zeros", fake_zeros)
+
+    kv_caches = SimpleNamespace(
+        tensors=[
+            SimpleNamespace(tensor=torch.empty((2, 160), dtype=torch.int8), page_size_bytes=160),
+            SimpleNamespace(tensor=torch.empty((2, 160), dtype=torch.int8), page_size_bytes=160),
+            SimpleNamespace(tensor=torch.empty((2, 96), dtype=torch.int8), page_size_bytes=96),
+            SimpleNamespace(tensor=torch.empty((2, 96), dtype=torch.int8), page_size_bytes=96),
+        ],
+        group_data_refs=[[]],
+    )
+
+    # Default OFF: allocates one pinned tensor per canonical KV tensor.
+    alloc_calls.clear()
+    worker_off = NPUOffloadingWorker(kv_caches=kv_caches, blocks_per_chunk=2, num_cpu_blocks=4)
+    assert len(alloc_calls) == 4
+    assert all(pinned for _, pinned in alloc_calls)
+    assert worker_off._pinned_slabs == []
+
+    # Opt-in ON: packs all 4 tensors into fewer pinned slabs and clears on shutdown.
+    alloc_calls.clear()
+    created_handlers.clear()
+    worker_on = NPUOffloadingWorker(
+        kv_caches=kv_caches,
+        blocks_per_chunk=2,
+        num_cpu_blocks=4,
+        pack_pinned_slabs=True,
+    )
+    assert 1 <= len(worker_on._pinned_slabs) < 4
+    assert len(alloc_calls) == len(worker_on._pinned_slabs)
+    assert [tuple(t.shape) for t in created_handlers[0].cpu_tensors] == [
+        (4, 320),
+        (4, 320),
+        (4, 192),
+        (4, 192),
+    ]
+    worker_on.shutdown()
+    assert worker_on._pinned_slabs == []
+    assert all(h.closed for h in created_handlers)
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Main validates offloading options before spec construction")
+def test_npu_offloading_spec_validates_pack_pinned_slabs_option() -> None:
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import validate_extra_config
+
+    options = {
+        "spec_name": "NPUOffloadingSpec",
+        "spec_module_path": "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.npu",
+        "cpu_bytes_to_use": 1024 * 1024,
+        "pack_pinned_slabs": True,
+    }
+    validate_extra_config(_make_config(options))
