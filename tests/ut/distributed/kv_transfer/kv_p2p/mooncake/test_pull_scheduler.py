@@ -2170,3 +2170,112 @@ def test_default_producer_lease_lasts_120_seconds_and_renews_for_80(monkeypatch)
     assert thread.get_and_clear_finished_requests() == set()
     clock.return_value = 140.0
     assert thread.get_and_clear_finished_requests() == {"renewed"}
+
+
+def test_pull_scheduler_supports_kv_both_and_push_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_scheduler
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_scheduler import (
+        MooncakePushConnectorScheduler,
+    )
+
+    def _make_cfg(*, is_consumer: bool, is_producer: bool, kv_role: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            kv_transfer_config=SimpleNamespace(
+                is_kv_consumer=is_consumer,
+                is_kv_producer=is_producer,
+                kv_role=kv_role,
+                kv_port=6000,
+                get_from_extra_config=lambda _k, default=None: default,
+            ),
+            cache_config=SimpleNamespace(block_size=16),
+            speculative_config=None,
+            parallel_config=SimpleNamespace(
+                pipeline_parallel_size=1,
+                tensor_parallel_size=1,
+                prefill_context_parallel_size=1,
+                decode_context_parallel_size=1,
+                data_parallel_size=1,
+                data_parallel_rank=0,
+                data_parallel_index=0,
+            ),
+            model_config=SimpleNamespace(hf_config=SimpleNamespace(compress_ratios=None)),
+        )
+
+    kv_cache_cfg = SimpleNamespace(
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer.0"], kv_cache_spec=make_full_spec())]
+    )
+    ascend_cfg = SimpleNamespace(kvpp_config=SimpleNamespace(size=1), sparse_kv_offload_config=None)
+    monkeypatch.setattr(base_scheduler, "init_ascend_config", lambda _: None)
+    monkeypatch.setattr(base_scheduler, "get_ascend_config", lambda: ascend_cfg)
+    monkeypatch.setattr(base_scheduler, "get_ip", lambda: "127.0.0.1")
+
+    receiver = MagicMock()
+
+    def _create_receiver(ready: threading.Event) -> MagicMock:
+        ready.set()
+        return receiver
+
+    heartbeat = MagicMock()
+    sender_factory = MagicMock()
+    sender_factory.return_value.is_alive.return_value = True
+    sender_factory.return_value.start.side_effect = lambda: sender_factory.call_args.args[9].set()
+    monkeypatch.setattr(pull_scheduler, "MooncakeSchedulerRecvingThread", _create_receiver)
+    monkeypatch.setattr(pull_scheduler, "MooncakeHeartbeatThread", heartbeat)
+    monkeypatch.setattr(pull_scheduler, "MooncakeSchedulerSendingThread", sender_factory)
+
+    # Pull scheduler accepts kv_both and initializes consumer + producer threads.
+    both_cfg = _make_cfg(is_consumer=True, is_producer=True, kv_role="kv_both")
+    scheduler = MooncakePullConnectorScheduler(both_cfg, "engine-both", kv_cache_cfg)  # type: ignore[arg-type]
+    assert scheduler._recving_thread is receiver
+    assert scheduler._heartbeat_thread is heartbeat.return_value
+    scheduler.set_xfer_handshake_metadata_from_workers({0: make_transfer_metadata()})
+    assert scheduler._sending_thread is sender_factory.return_value
+
+    # Producer request exposes delayed blocks; consumer request enters recv path.
+    p_req = make_request(
+        request_id="p-req",
+        prompt_token_ids=[1] * 32,
+        num_prompt_tokens=32,
+        status=RequestStatus.FINISHED_LENGTH_CAPPED,
+        output_token_ids=[42],
+        kv_transfer_params={"do_remote_decode": True, "do_remote_prefill": False},
+    )
+    delay_free, out_params = scheduler.request_finished(p_req, ([10, 11],))
+    assert delay_free is True
+    assert out_params is not None
+    assert out_params["do_remote_prefill"] is True
+    assert out_params["remote_engine_id"] == "engine-both"
+    sender_factory.return_value.add_delayed_request.assert_called_once_with("p-req")
+
+    d_req = make_request(
+        request_id="d-req",
+        prompt_token_ids=[1] * 32,
+        num_prompt_tokens=32,
+        kv_transfer_params={
+            "do_remote_prefill": True,
+            "do_remote_decode": False,
+            "remote_block_ids": ([1, 2],),
+            "remote_engine_id": "engine-peer",
+            "remote_host": "127.0.0.2",
+            "remote_port": 6100,
+            "remote_request_id": "peer-req",
+            "remote_kv_lease_duration": scheduler._kv_lease_duration,
+        },
+    )
+    scheduler.on_new_request(d_req)
+    heartbeat.return_value.add_request.assert_called_once_with("d-req", "127.0.0.2", 6100, "peer-req")
+    scheduler.update_state_after_alloc(d_req, make_blocks(([3, 4],), ([3, 4],)), num_external_tokens=32)
+    assert "d-req" in scheduler._reqs_need_recv
+    assert d_req.kv_transfer_params["do_remote_prefill"] is False
+
+    scheduler.shutdown()
+    receiver.shutdown.assert_called_once()
+    heartbeat.return_value.shutdown.assert_called_once()
+    sender_factory.return_value.shutdown.assert_called_once()
+
+    # Neither role is still rejected by Pull, and Push still rejects kv_both.
+    neither_cfg = _make_cfg(is_consumer=False, is_producer=False, kv_role="invalid")
+    with pytest.raises(ValueError, match="exactly one KV transfer role"):
+        MooncakePullConnectorScheduler(neither_cfg, "engine-bad", kv_cache_cfg)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="exactly one KV transfer role"):
+        MooncakePushConnectorScheduler(both_cfg, "engine-push", kv_cache_cfg)  # type: ignore[arg-type]
