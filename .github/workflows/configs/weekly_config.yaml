@@ -101,6 +101,14 @@ a3:
 
   double_node:
     test_config:
+      - name: Kimi-K3.1-Pro-W4A8-E256-A3-1P1D-APC-Functional
+        config_file_path: Kimi-K3.1-Pro-A3-PD-APC-Functional.yaml
+        config_base_path: tests/SIT/cases/models/configs/Kimi
+        size: 2
+      - name: Kimi-K3.1-Pro-W4A8-E256-A3-1P1D-APC-Performance
+        config_file_path: Kimi-K3.1-Pro-A3-PD-APC-Performance.yaml
+        config_base_path: tests/SIT/cases/models/configs/Kimi
+        size: 2
       - name: GLM-5.3-Flash-W8A8-130k-PD-StaticKernel
         config_file_path: GLM-5.3-Flash-W8A8-130k-PD.yaml
         config_base_path: tests/SIT/cases/models/configs/GLM
