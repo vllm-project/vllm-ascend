@@ -135,7 +135,7 @@ def run_npu_ipc_weight_transfer_transaction(
         "ASCEND_RT_VISIBLE_DEVICES": server_visible_devices(INFERENCE_DEVICE_INDEX, INFERENCE_WORLD_SIZE),
     }
     if reload_mode is not None:
-        env_dict.update(VLLM_RELOAD_MODE=reload_mode, VLLM_USE_V2_MODEL_RUNNER="1")
+        env_dict["VLLM_RELOAD_MODE"] = reload_mode
 
     settings = _IPCServerSettings(
         tensor_parallel_size=INFERENCE_WORLD_SIZE,
