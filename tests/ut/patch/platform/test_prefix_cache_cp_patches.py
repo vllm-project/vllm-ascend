@@ -24,7 +24,6 @@ from vllm_ascend.core import kv_cache_config_builder
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
-    KVCacheSpecRegistry,
     LegacyMambaSpec,
     SlidingWindowMLASpec,
     UniformTypeKVCacheSpecs,
@@ -35,13 +34,16 @@ from vllm_ascend.core.kv_cache_config_builder import (
     _get_kimi_k3_dspark_mixed_kv_cache_groups,
     _get_kv_cache_config_deepseek_v4_main,
     get_ascend_kv_cache_config_from_groups,
-    group_and_unify_kv_cache_specs,
 )
 from vllm_ascend.core.kv_cache_interface import (
     AscendCircularBufferSpec,
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
+)
+from vllm_ascend.models.deepseek_v4.cache_config import (
+    _get_kv_cache_groups_uniform_groups,
+    group_and_unify_kv_cache_specs,
 )
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     AscendHybridKVCacheCoordinator,
@@ -893,10 +895,9 @@ def test_deepseek_v4_groups_use_logical_sizes_and_full_attention_manager() -> No
     )
 
     assert grouped_specs is not None
-    assert [group.block_size for group in grouped_specs[:2]] == [512, 16384]
-    for group in grouped_specs[:2]:
-        spec = next(iter(group.kv_cache_specs.values()))
-        assert KVCacheSpecRegistry.get_manager_class(spec) is FullAttentionManager
+    groups = _get_kv_cache_groups_uniform_groups(grouped_specs)
+    assert [group.block_size for group in groups[:2]] == [512, 16384]
+    assert all(group.manager_cls is FullAttentionManager for group in groups[:2])
 
 
 @pytest.mark.parametrize(

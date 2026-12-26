@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any, ClassVar, Literal
 
 import torch
+from vllm.model_executor.utils import copy_weight_
 
 
 @dataclass(frozen=True)
@@ -375,7 +376,7 @@ class WeightSwitchMixin:
                         f"{dim_attr}={target_shard_dim}, load_rank={load_partition.rank}, "
                         f"load_world_size={load_partition.world_size}."
                     )
-                param_data.copy_(loaded_weight)
+                copy_weight_(param_data, loaded_weight)
                 return None
 
             param.weight_loader = weight_loader
