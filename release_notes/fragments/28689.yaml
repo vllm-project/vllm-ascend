@@ -1,0 +1,7 @@
+pr: 28689
+entries:
+  - category: bugfix
+    text: >-
+      Fixed an issue on Ascend A5 where speculative decoding could select
+      the most likely target token after a rejection even when only other
+      tokens had a small positive probability of being sampled.
