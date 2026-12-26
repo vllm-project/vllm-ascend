@@ -1,8 +1,10 @@
+import math
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from itertools import chain
 
+import numpy as np
 import torch
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
@@ -16,6 +18,229 @@ from vllm.v1.worker.utils import (
     prepare_kernel_block_sizes,
     select_common_block_size,
 )
+
+# Direction code for device-to-device copies in csrc/torch_binding.cpp::swap_blocks_batch.
+_SWAP_BLOCKS_D2D = 2
+# Cap strided runs per page sent through aclrtMemcpyAsync; heavily transposed views
+# with fine-grained inner strides stay on the tensor ViewCopy path.
+_MAX_BATCH_RUNS_PER_PAGE = 64
+
+CoWGroupCacheKey = tuple[
+    int,
+    tuple[tuple[torch.device, int, tuple[int, ...], tuple[int, ...], int], ...],
+]
+CoWPagePlanCache = dict[int, tuple[CoWGroupCacheKey, "KVBlockCopyPlan"]]
+
+
+@dataclass(frozen=True)
+class _BatchCopySegment:
+    """Precomputed byte-run geometry `[base, block_stride, run_bytes]` for consecutive views."""
+
+    views: tuple[torch.Tensor, ...]
+    bases: np.ndarray
+    strides: np.ndarray
+    sizes: np.ndarray
+
+
+def _has_disjoint_pages(blocks: torch.Tensor) -> bool:
+    """Return whether distinct indices along axis 0 occupy non-overlapping storage."""
+    if blocks.numel() == 0:
+        return True
+    if blocks.stride(0) <= 0:
+        return False
+    page_span = 1 + sum((size - 1) * stride for size, stride in zip(blocks.shape[1:], blocks.stride()[1:]))
+    return page_span <= blocks.stride(0)
+
+
+def _block_copy_runs(blocks: torch.Tensor) -> np.ndarray | None:
+    """Decompose one page of ``blocks`` into non-overlapping contiguous byte runs."""
+    if blocks.requires_grad or not _has_disjoint_pages(blocks):
+        return None
+    shape = list(blocks.shape[1:])
+    strides = list(blocks.stride()[1:])
+    run_len = 1
+    while shape and (shape[-1] == 1 or strides[-1] == run_len):
+        if shape[-1] > 1:
+            run_len *= shape[-1]
+        shape.pop()
+        strides.pop()
+    non_trivial_axes = [(size, stride) for size, stride in zip(shape, strides) if size > 1]
+    num_runs = math.prod(size for size, _ in non_trivial_axes)
+    if num_runs > _MAX_BATCH_RUNS_PER_PAGE:
+        return None
+    span = run_len
+    for size, stride in sorted(non_trivial_axes, key=lambda axis: axis[1]):
+        if stride < span:
+            return None
+        span += (size - 1) * stride
+    offsets: np.ndarray = np.zeros(1, dtype=np.int64)
+    for size, stride in non_trivial_axes:
+        offsets = (offsets[:, None] + np.arange(size, dtype=np.int64) * stride).ravel()
+    itemsize = blocks.element_size()
+    runs: np.ndarray = np.empty((len(offsets), 3), dtype=np.int64)
+    runs[:, 0] = blocks.data_ptr() + offsets * itemsize
+    runs[:, 1] = blocks.stride(0) * itemsize
+    runs[:, 2] = run_len * itemsize
+    return runs
+
+
+def _expand_segment_descriptors(
+    segment: _BatchCopySegment,
+    src_ids: np.ndarray,
+    dst_ids: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Expand static run descriptors across `[num_copies]` block ID pairs."""
+    src_ptrs: np.ndarray = (segment.bases[:, None] + src_ids * segment.strides[:, None]).ravel()
+    dst_ptrs: np.ndarray = (segment.bases[:, None] + dst_ids * segment.strides[:, None]).ravel()
+    sizes: np.ndarray = np.repeat(segment.sizes, len(src_ids))
+    return src_ptrs, dst_ptrs, sizes
+
+
+def _can_use_swap_blocks_batch(device: torch.device | None) -> bool:
+    return device is not None and device.type == "npu" and hasattr(torch.ops._C_ascend, "swap_blocks_batch")
+
+
+def _submit_d2d_batch(
+    device: torch.device,
+    views: Sequence[torch.Tensor],
+    src_ptrs: np.ndarray,
+    dst_ptrs: np.ndarray,
+    sizes: np.ndarray,
+) -> None:
+    """Submit pre-expanded D2D byte descriptors in one stream-ordered batch."""
+    if sizes.size == 0:
+        return
+    if device.type == "npu":
+        with torch.npu.device(device):
+            stream = torch.npu.current_stream()
+            for blocks in views:
+                blocks.record_stream(stream)
+            torch.ops._C_ascend.swap_blocks_batch(
+                torch.from_numpy(src_ptrs),
+                torch.from_numpy(dst_ptrs),
+                torch.from_numpy(sizes),
+                _SWAP_BLOCKS_D2D,
+            )
+    else:
+        torch.ops._C_ascend.swap_blocks_batch(
+            torch.from_numpy(src_ptrs),
+            torch.from_numpy(dst_ptrs),
+            torch.from_numpy(sizes),
+            _SWAP_BLOCKS_D2D,
+        )
+    versioned_views = [blocks for blocks in views if not blocks.is_inference() and blocks.numel() > 0]
+    if versioned_views:
+        torch.autograd.graph.increment_version(versioned_views)
+
+
+def _normalize_block_copies(
+    copies: Sequence[KVCacheBlockCopy],
+    num_blocks: int,
+    has_disjoint_pages: bool,
+) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Validate block IDs, resolve negative indices, and check in-place safety."""
+    if isinstance(copies[0], tuple):
+        pairs = np.asarray(copies, dtype=np.int64)
+    else:
+        pairs = np.array([(copy.src_block_id, copy.dst_block_id) for copy in copies], dtype=np.int64)
+    if np.any((pairs < -num_blocks) | (pairs >= num_blocks)):
+        raise IndexError(f"KV cache copy block index out of range for num_blocks={num_blocks}")
+    normalized = np.where(pairs < 0, pairs + num_blocks, pairs)
+    src_ids = normalized[:, 0]
+    dst_ids = normalized[:, 1]
+    if not has_disjoint_pages:
+        return src_ids, dst_ids, False
+    dst_list = dst_ids.tolist()
+    dst_set = set(dst_list)
+    can_copy_in_place = len(dst_set) == len(dst_list) and dst_set.isdisjoint(src_ids.tolist())
+    return src_ids, dst_ids, can_copy_in_place
+
+
+class KVBlockCopyPlan:
+    """Reusable copy-on-write plan over Ascend's segmented KV cache page views."""
+
+    def __init__(self, views: Sequence[torch.Tensor]) -> None:
+        self.num_blocks = views[0].shape[0] if views else 0
+        self.device: torch.device | None = views[0].device if views else None
+        self.views = tuple(view for view in views if view.numel() > 0)
+        self.has_disjoint_pages = all(_has_disjoint_pages(view) for view in self.views)
+
+        steps: list[_BatchCopySegment | torch.Tensor] = []
+        if self.views and self.has_disjoint_pages:
+            pending_views: list[torch.Tensor] = []
+            pending_runs: list[np.ndarray] = []
+            for view in self.views:
+                runs = _block_copy_runs(view)
+                if runs is not None:
+                    pending_views.append(view)
+                    pending_runs.append(runs)
+                    continue
+                if pending_runs:
+                    steps.append(_build_batch_segment(pending_views, pending_runs))
+                    pending_views = []
+                    pending_runs = []
+                steps.append(view)
+            if pending_runs:
+                steps.append(_build_batch_segment(pending_views, pending_runs))
+        self._steps: tuple[_BatchCopySegment | torch.Tensor, ...] = tuple(steps)
+        self._single_segment: _BatchCopySegment | None = (
+            self._steps[0] if len(self._steps) == 1 and isinstance(self._steps[0], _BatchCopySegment) else None
+        )
+
+    @classmethod
+    def from_kv_caches(
+        cls,
+        kv_caches: Iterable[torch.Tensor | Sequence[torch.Tensor | None] | None],
+        num_blocks: int,
+    ) -> "KVBlockCopyPlan":
+        return cls(prepare_kv_cache_copy_pages(kv_caches, num_blocks))
+
+    def copy(self, copies: Sequence[KVCacheBlockCopy]) -> None:
+        if not copies or self.num_blocks == 0:
+            return
+        src_ids, dst_ids, can_copy_in_place = _normalize_block_copies(
+            copies,
+            self.num_blocks,
+            self.has_disjoint_pages,
+        )
+        if not self.views:
+            return
+        if not can_copy_in_place:
+            src_list = src_ids.tolist()
+            dst_list = dst_ids.tolist()
+            for blocks in self.views:
+                source_blocks = torch.stack([blocks[src] for src in src_list])
+                for index, dst in enumerate(dst_list):
+                    blocks[dst].copy_(source_blocks[index])
+            return
+
+        if _can_use_swap_blocks_batch(self.device):
+            assert self.device is not None
+            for step in self._steps:
+                if isinstance(step, _BatchCopySegment):
+                    src_ptrs, dst_ptrs, sizes = _expand_segment_descriptors(step, src_ids, dst_ids)
+                    _submit_d2d_batch(self.device, step.views, src_ptrs, dst_ptrs, sizes)
+                else:
+                    _copy_disjoint_kv_pages_indexed(step, src_ids.tolist(), dst_ids.tolist())
+            return
+
+        src_list = src_ids.tolist()
+        dst_list = dst_ids.tolist()
+        for blocks in self.views:
+            _copy_disjoint_kv_pages_indexed(blocks, src_list, dst_list)
+
+
+def _build_batch_segment(
+    views: Sequence[torch.Tensor],
+    runs_list: Sequence[np.ndarray],
+) -> _BatchCopySegment:
+    merged = np.concatenate(runs_list, axis=0)
+    return _BatchCopySegment(
+        views=tuple(views),
+        bases=merged[:, 0],
+        strides=merged[:, 1],
+        sizes=merged[:, 2],
+    )
 
 
 def copy_kv_cache_blocks_inplace(
@@ -34,28 +259,16 @@ def copy_kv_cache_blocks_inplace(
     """
     if not kv_cache_block_copies:
         return
-
-    source_ids = {copy.src_block_id for copy in kv_cache_block_copies}
-    destination_ids = {copy.dst_block_id for copy in kv_cache_block_copies}
-    independent_copies = source_ids.isdisjoint(destination_ids) and all(
-        0 <= block_id < num_blocks for block_id in source_ids | destination_ids
-    )
-    for blocks in prepare_kv_cache_copy_pages(kv_caches, num_blocks):
-        if independent_copies:
-            # The strided view may have holes within the page. Check its
-            # entire address span before reading directly from any source.
-            page_span = 1 + sum((size - 1) * stride for size, stride in zip(blocks.shape[1:], blocks.stride()[1:]))
-            if page_span <= blocks.stride(0):
-                _copy_disjoint_kv_pages(blocks, kv_cache_block_copies)
-                continue
-        source_blocks = torch.stack([blocks[copy.src_block_id] for copy in kv_cache_block_copies])
-        for index, copy in enumerate(kv_cache_block_copies):
-            blocks[copy.dst_block_id].copy_(source_blocks[index])
+    KVBlockCopyPlan.from_kv_caches(kv_caches, num_blocks).copy(kv_cache_block_copies)
 
 
-def _copy_disjoint_kv_pages(blocks: torch.Tensor, copies: Sequence[KVCacheBlockCopy]) -> None:
-    for copy in copies:
-        blocks[copy.dst_block_id].copy_(blocks[copy.src_block_id])
+def _copy_disjoint_kv_pages_indexed(
+    blocks: torch.Tensor,
+    src_ids: Sequence[int],
+    dst_ids: Sequence[int],
+) -> None:
+    for src_id, dst_id in zip(src_ids, dst_ids):
+        blocks[dst_id].copy_(blocks[src_id])
 
 
 def iter_kv_cache_copy_tensors(
@@ -158,7 +371,7 @@ def defer_grouped_kv_cache_copies(
     kv_cache_config: KVCacheConfig | None,
     caches: Mapping[str, torch.Tensor | Sequence[torch.Tensor | None] | None] | None,
     replay_copy_tensors: Sequence[torch.Tensor] | torch.Tensor | None,
-    page_views: dict[int, tuple[tuple[int, ...], list[torch.Tensor]]] | None,
+    page_views: CoWPagePlanCache | None,
 ) -> Iterator[None]:
     """Leave unsupported copies to the upstream runner and defer direct copies until after zeroing."""
     copies = scheduler_output.kv_cache_block_copies
@@ -180,18 +393,59 @@ def defer_grouped_kv_cache_copies(
         yield
     finally:
         scheduler_output.kv_cache_block_copies = copies
-    for pages, group_copies in plan:
-        for view in pages:
-            _copy_disjoint_kv_pages(view, group_copies)
+    _execute_grouped_kv_cache_copies(plan)
+
+
+def _execute_grouped_kv_cache_copies(
+    plan: Sequence[tuple[KVBlockCopyPlan, Sequence[KVCacheBlockCopy]]],
+) -> None:
+    """Execute grouped CoW plans, coalescing multi-group NPU descriptors into one batch when eligible."""
+    if len(plan) == 1:
+        group_plan, group_copies = plan[0]
+        group_plan.copy(group_copies)
+        return
+
+    first_device = plan[0][0].device
+    if _can_use_swap_blocks_batch(first_device) and all(
+        group_plan.device == first_device and group_plan._single_segment is not None for group_plan, _ in plan
+    ):
+        assert first_device is not None
+        all_views: list[torch.Tensor] = []
+        all_src_ptrs: list[np.ndarray] = []
+        all_dst_ptrs: list[np.ndarray] = []
+        all_sizes: list[np.ndarray] = []
+        for group_plan, group_copies in plan:
+            if not group_copies:
+                continue
+            segment = group_plan._single_segment
+            assert segment is not None
+            src_ids, dst_ids, _ = _normalize_block_copies(group_copies, group_plan.num_blocks, has_disjoint_pages=True)
+            src_ptrs, dst_ptrs, sizes = _expand_segment_descriptors(segment, src_ids, dst_ids)
+            all_views.extend(segment.views)
+            all_src_ptrs.append(src_ptrs)
+            all_dst_ptrs.append(dst_ptrs)
+            all_sizes.append(sizes)
+        if all_sizes:
+            _submit_d2d_batch(
+                first_device,
+                all_views,
+                np.concatenate(all_src_ptrs),
+                np.concatenate(all_dst_ptrs),
+                np.concatenate(all_sizes),
+            )
+        return
+
+    for group_plan, group_copies in plan:
+        group_plan.copy(group_copies)
 
 
 def _prepare_grouped_kv_cache_copies(
     scheduler_output: SchedulerOutput,
     kv_cache_config: KVCacheConfig,
     caches: Mapping[str, torch.Tensor | Sequence[torch.Tensor | None] | None],
-    page_views: dict[int, tuple[tuple[int, ...], list[torch.Tensor]]],
+    page_views: CoWPagePlanCache,
     copies: Sequence[KVCacheBlockCopy],
-) -> list[tuple[list[torch.Tensor], list[KVCacheBlockCopy]]] | None:
+) -> list[tuple[KVBlockCopyPlan, list[KVCacheBlockCopy]]] | None:
     sources = {copy.src_block_id for copy in copies}
     destinations = {copy.dst_block_id for copy in copies}
     num_blocks = kv_cache_config.num_blocks
@@ -228,29 +482,33 @@ def _prepare_grouped_kv_cache_copies(
         group_id = group_by_dst[copy.dst_block_id]
         grouped.setdefault(group_id, []).append(copy)
 
-    plan = []
+    plan: list[tuple[KVBlockCopyPlan, list[KVCacheBlockCopy]]] = []
     for group_id, group_copies in grouped.items():
         names = cache_groups[group_id].layer_names
         if not names or any(name not in caches for name in names):
             return None
         tensors = [caches[name] for name in names]
-        pointers = tuple(tensor.data_ptr() for tensor in iter_kv_cache_copy_tensors(tensors))
+        signature: CoWGroupCacheKey = (
+            num_blocks,
+            tuple(
+                (tensor.device, tensor.data_ptr(), tuple(tensor.shape), tuple(tensor.stride()), tensor.element_size())
+                for tensor in iter_kv_cache_copy_tensors(tensors)
+            ),
+        )
         cached = page_views.get(group_id)
-        if cached is not None and cached[0] == pointers:
+        if cached is not None and cached[0] == signature:
             plan.append((cached[1], group_copies))
             continue
         try:
             views = prepare_kv_cache_copy_pages(tensors, num_blocks)
         except (AssertionError, RuntimeError):
             return None
-        # Direct copies require disjoint physical pages.
-        if not views or any(
-            1 + sum((size - 1) * stride for size, stride in zip(view.shape[1:], view.stride()[1:])) > view.stride(0)
-            for view in views
-        ):
+        group_plan = KVBlockCopyPlan(views)
+        # Direct copies require non-empty, disjoint physical pages.
+        if not group_plan.views or not group_plan.has_disjoint_pages:
             return None
-        page_views[group_id] = (pointers, views)
-        plan.append((views, group_copies))
+        page_views[group_id] = (signature, group_plan)
+        plan.append((group_plan, group_copies))
 
     return plan
 

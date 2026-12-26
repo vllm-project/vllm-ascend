@@ -546,3 +546,42 @@ def test_grouped_copy_refreshes_views_when_component_changes(grouped_copy_runner
     assert torch.equal(conv_state[2], conv_state[0])
     assert torch.equal(new_ssm_state[2], new_ssm_state[0])
     assert (old_ssm_state[2] == -1).all()
+
+
+def test_grouped_copy_coalesces_groups_and_reuses_cached_plans(grouped_copy_runner, monkeypatch):
+    import ctypes
+
+    from vllm_ascend.worker import utils as worker_utils
+
+    runner = grouped_copy_runner
+    batches: list[int] = []
+
+    def fake_swap_blocks_batch(src_ptrs, dst_ptrs, sizes, direction):
+        assert direction == 2
+        batches.append(sizes.numel())
+        for src_ptr, dst_ptr, num_bytes in zip(src_ptrs.tolist(), dst_ptrs.tolist(), sizes.tolist()):
+            ctypes.memmove(dst_ptr, src_ptr, num_bytes)
+
+    monkeypatch.setattr(worker_utils, "_can_use_swap_blocks_batch", lambda device: device is not None)
+    monkeypatch.setattr(torch.ops._C_ascend, "swap_blocks_batch", fake_swap_blocks_batch, raising=False)
+    monkeypatch.setattr(upstream.GPUModelRunner, "update_requests", lambda self, output: None)
+
+    step1 = _make_grouped_copy_output(
+        [KVCacheBlockCopy(0, 2), KVCacheBlockCopy(1, 3)],
+        new_tables=[([2], [3])],
+    )
+    runner.update_requests(step1)
+    gdn_plan = runner._cow_page_views[0][1]
+    attn_plan = runner._cow_page_views[1][1]
+
+    step2 = _make_grouped_copy_output(
+        [KVCacheBlockCopy(2, 1), KVCacheBlockCopy(3, 0)],
+        new_tables=[([1], [0])],
+    )
+    runner.update_requests(step2)
+
+    assert batches == [2, 2]
+    assert runner._cow_page_views[0][1] is gdn_plan
+    assert runner._cow_page_views[1][1] is attn_plan
+    assert torch.equal(runner.kv_caches_by_layer["gdn"][1], runner.kv_caches_by_layer["gdn"][0])
+    assert torch.equal(runner.kv_caches_by_layer["attention"][0], runner.kv_caches_by_layer["attention"][1])
