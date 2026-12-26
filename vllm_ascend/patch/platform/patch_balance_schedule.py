@@ -1138,8 +1138,8 @@ class BalanceDPEngineCoreProc(DPEngineCoreProc):
 # The scheduler is constructed as ``Scheduler(...)`` from
 # ``vllm.v1.core.sched.scheduler``. This takes effect when scheduler_cls is
 # unset, covering ordinary synchronous, PD-prefill, and PD-mixed paths.
-# vLLM-Ascend's recompute, dynamic-batch, and profiling schedulers set
-# scheduler_cls and correctly bypass this name.
+# Explicit scheduler_cls selections, such as recompute scheduling, bypass
+# this module-level replacement.
 _sched_mod.Scheduler = BalanceScheduler
 
 # The patch for engine core has been moved to patch_engine_core.py

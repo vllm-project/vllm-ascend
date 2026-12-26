@@ -414,18 +414,18 @@ class TestMooncakePipeline(unittest.TestCase):
     def test_layout_identity_is_rank_independent_but_config_sensitive(self):
         worker, _ = self.make_stage(0, MemoryRangeStore())
         config = worker.vllm_config
-        original = protocol.layerwise_topology_namespace(config)
+        original = protocol.layerwise_topology_namespace(config, worker.kv_cache_config)
         for rank in range(4):
             config.parallel_config.rank = rank
-            self.assertEqual(original, protocol.layerwise_topology_namespace(config))
+            self.assertEqual(original, protocol.layerwise_topology_namespace(config, worker.kv_cache_config))
         config.cache_config.cache_dtype = "fp8"
-        self.assertNotEqual(original, protocol.layerwise_topology_namespace(config))
+        self.assertNotEqual(original, protocol.layerwise_topology_namespace(config, worker.kv_cache_config))
         config.cache_config.cache_dtype = "auto"
         config.model_config.compute_hash.return_value = "different-model-or-attention-config"
-        self.assertNotEqual(original, protocol.layerwise_topology_namespace(config))
+        self.assertNotEqual(original, protocol.layerwise_topology_namespace(config, worker.kv_cache_config))
         config.model_config.compute_hash.return_value = "test-model-config"
         config.model_config.get_layers_start_end_indices.side_effect = lambda p: ((0, 4), (4, 7))[p.rank // 2]
-        self.assertNotEqual(original, protocol.layerwise_topology_namespace(config))
+        self.assertNotEqual(original, protocol.layerwise_topology_namespace(config, worker.kv_cache_config))
         groups = worker.kv_cache_config.kv_cache_groups
         wrapped = SimpleNamespace(
             kv_cache_groups=[

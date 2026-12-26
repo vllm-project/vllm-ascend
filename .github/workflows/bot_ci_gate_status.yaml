@@ -298,6 +298,7 @@ jobs:
           git checkout-index -f .github/CODEOWNERS
 
       - name: Run the gate evaluator
+        id: gate
         if: steps.resolve.outputs.resolved != 'false'
         env:
           GH_TOKEN: ${{ secrets.PAT_TOKEN }}
@@ -316,3 +317,18 @@ jobs:
             --pr "$PR_NUMBER" \
             --head-sha "$HEAD_SHA" \
             --target-url "$TARGET_URL"
+
+      - name: Update fast-track after a test result
+        # Pending owner approvals make the gate step fail even with green tests.
+        if: ${{ !cancelled() && steps.gate.outputs.test_result != '' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.resolve.outputs.pr_number }}
+          HEAD_SHA: ${{ steps.inputs.outputs.head_sha }}
+          TEST_SCOPE: ${{ steps.gate.outputs.test_scope }}
+          TEST_RESULT: ${{ steps.gate.outputs.test_result }}
+        run: |
+          python3 gate-scripts/.github/workflows/scripts/pr_labeler.py update-fast-track \
+            --pr "$PR_NUMBER" --head-sha "$HEAD_SHA" \
+            --result "$TEST_RESULT" --scope "$TEST_SCOPE"
