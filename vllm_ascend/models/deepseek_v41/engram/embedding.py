@@ -38,6 +38,7 @@ from vllm.model_executor.utils import set_weight_attrs
 # Upstream #56741 normalized the V4.1 model package name.
 from vllm.models.deepseek_v41.common.engram import ParallelEngramEmbedding
 
+from .host_pread import read_mapped_range
 from .local_shared_vmm import (
     EngramSharedInitError,
     LocalSharedVmmBuffer,
@@ -700,11 +701,16 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             f"under {root} (found: {', '.join(named) or 'no index'})."
         )
 
-    def _store_rows(self, parameter, buffer, offset, source):
+    def _store_rows(self, parameter, buffer, offset, source, *, name=None, as_bytes=False):
         if isinstance(buffer, (LocalSharedVmmBuffer, LocalSharedVmmScaleView)):
             buffer.publish(offset, source.to(dtype=parameter.dtype))
         else:
-            parameter.data[offset : offset + len(source)].copy_(source)
+            target = parameter.data[offset : offset + len(source)]
+            if as_bytes:
+                target = target.view(torch.uint8)
+                source = source.view(torch.uint8)
+            if not read_mapped_range(source, target, name or "table"):
+                target.copy_(source)
 
     def _load_into_storage(self, model_path, key, chunk_rows) -> None:
         start, end = self.storage_start_idx, self.storage_end_idx
@@ -724,7 +730,13 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                 for chunk_start in range(source_start, source_end, chunk_rows):
                     stop = min(chunk_start + chunk_rows, source_end)
                     offset = chunk_start - start
-                    self.weight.data[offset : offset + stop - chunk_start].copy_(tensor[chunk_start:stop])
+                    self._store_rows(
+                        self.weight,
+                        getattr(self, "_codes_uva", None),
+                        offset,
+                        tensor[chunk_start:stop],
+                        name=key,
+                    )
             elif self.weight.dtype == torch.float8_e4m3fn:
                 if source_dtype not in ("F8_E4M3", "F8_E4M3FN"):
                     raise ValueError(f"{key}: expected MXFP8 source for MXFP8 storage")
@@ -735,13 +747,24 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                     for chunk_start in range(source_start, source_end, chunk_rows):
                         stop = min(chunk_start + chunk_rows, source_end)
                         offset = chunk_start - start
-                        target_end = offset + stop - chunk_start
                         # Preserve the checkpoint bits; uint8 scales hold the
                         # E8M0 exponent, not a numerically cast integer value.
-                        self.weight.data[offset:target_end].view(torch.uint8).copy_(
-                            tensor[chunk_start:stop].view(torch.uint8)
+                        self._store_rows(
+                            self.weight,
+                            getattr(self, "_codes_uva", None),
+                            offset,
+                            tensor[chunk_start:stop],
+                            name=key,
+                            as_bytes=True,
                         )
-                        self.weight_scale_inv.data[offset:target_end].copy_(scale[chunk_start:stop].view(torch.uint8))
+                        self._store_rows(
+                            self.weight_scale_inv,
+                            getattr(self, "_scales_uva", None),
+                            offset,
+                            scale[chunk_start:stop],
+                            name=scale_key,
+                            as_bytes=True,
+                        )
             elif source_dtype in ("I8", "INT8"):
                 with safe_open(root / index[scale_key], framework="pt", device="cpu") as sf:
                     scale = sf.get_slice(scale_key)
@@ -749,10 +772,18 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                         stop = min(chunk_start + chunk_rows, source_end)
                         offset = chunk_start - start
                         self._store_rows(
-                            self.weight, getattr(self, "_codes_uva", None), offset, tensor[chunk_start:stop]
+                            self.weight,
+                            getattr(self, "_codes_uva", None),
+                            offset,
+                            tensor[chunk_start:stop],
+                            name=key,
                         )
                         self._store_rows(
-                            self.weight_scale_inv, getattr(self, "_scales_uva", None), offset, scale[chunk_start:stop]
+                            self.weight_scale_inv,
+                            getattr(self, "_scales_uva", None),
+                            offset,
+                            scale[chunk_start:stop],
+                            name=scale_key,
                         )
             elif source_dtype in ("F8_E4M3", "F8_E4M3FN"):
                 # Older devices use INT8/FP32 storage. Decode the checkpoint's

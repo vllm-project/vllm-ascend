@@ -7,6 +7,7 @@ import ctypes
 import gc
 import json
 import logging
+import os
 import threading
 import weakref
 from concurrent.futures import ThreadPoolExecutor
@@ -16,6 +17,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from safetensors import safe_open
 from safetensors.torch import save_file
 
 pytest.importorskip(
@@ -30,6 +32,7 @@ from vllm_ascend.models.deepseek_v41.engram import embedding as embedding_mod
 from vllm_ascend.models.deepseek_v41.engram import npu
 from vllm_ascend.models.deepseek_v41.engram.common import engram_gate, load_engram_rotation_block
 from vllm_ascend.models.deepseek_v41.engram.hash_state import DEAD_ID, AscendNgramHashState
+from vllm_ascend.models.deepseek_v41.engram.host_pread import read_mapped_range
 from vllm_ascend.models.deepseek_v41.engram.parallel import resolve_dp_shared_memory
 
 
@@ -414,6 +417,57 @@ def test_loader_preserves_checkpoint_shards_across_dp_pcp_tp(tmp_path, monkeypat
     assert sorted(set(loaded_ranges)) == (shared_ranges if shared else split_ranges)
     assert sorted(writers) == (shared_ranges if shared else split_ranges)
     assert len(barriers) == (8 if shared else 0)
+
+
+@pytest.mark.skipif(not hasattr(os, "preadv"), reason="preadv is only available on Linux")
+def test_host_pread_reads_mapped_slice(tmp_path):
+    key = "layers.1.engram.embed.weight"
+    source = torch.arange(23 * 64, dtype=torch.uint8).reshape(23, 64)
+    save_file({key: source}, tmp_path / "model.safetensors")
+    with safe_open(tmp_path / "model.safetensors", framework="pt", device="cpu") as handle:
+        mapped = handle.get_slice(key)[5:18]
+    destination = torch.zeros_like(mapped)
+
+    assert read_mapped_range(mapped, destination, key)
+    assert torch.equal(destination, mapped)
+
+
+def test_host_pread_falls_back_for_in_memory_tensor():
+    source = torch.arange(23 * 64, dtype=torch.uint8).reshape(23, 64)
+    destination = torch.zeros_like(source)
+
+    assert not read_mapped_range(source, destination, "memory")
+    assert not destination.any()
+
+
+@pytest.mark.skipif(not hasattr(os, "preadv"), reason="preadv is only available on Linux")
+def test_host_pread_rejects_truncated_checkpoint(tmp_path):
+    key = "layers.1.engram.embed.weight"
+    source = torch.arange(23 * 64, dtype=torch.uint8).reshape(23, 64)
+    path = tmp_path / "model.safetensors"
+    save_file({key: source}, path)
+    with safe_open(path, framework="pt", device="cpu") as handle:
+        mapped = handle.get_slice(key)[:]
+    os.truncate(path, path.stat().st_size - 16)
+
+    with pytest.raises(RuntimeError, match="truncated"):
+        read_mapped_range(mapped, torch.zeros_like(mapped), key)
+
+
+@pytest.mark.skipif(not hasattr(os, "preadv"), reason="preadv is only available on Linux")
+def test_host_pread_closes_fd_on_probe_error(tmp_path, monkeypatch):
+    from vllm_ascend.models.deepseek_v41.engram import host_pread
+
+    key = "layers.1.engram.embed.weight"
+    source = torch.arange(23 * 64, dtype=torch.uint8).reshape(23, 64)
+    save_file({key: source}, tmp_path / "model.safetensors")
+    with safe_open(tmp_path / "model.safetensors", framework="pt", device="cpu") as handle:
+        mapped = handle.get_slice(key)[:]
+    monkeypatch.setattr(host_pread, "_pages_unwritten", Mock(side_effect=ValueError("bad pagemap")))
+    descriptors_before = len(os.listdir("/proc/self/fd"))
+
+    assert host_pread._open_file_backing(mapped) is None
+    assert len(os.listdir("/proc/self/fd")) == descriptors_before
 
 
 @pytest.mark.parametrize(
