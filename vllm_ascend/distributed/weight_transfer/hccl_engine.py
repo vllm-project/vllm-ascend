@@ -28,7 +28,7 @@ from vllm.distributed.weight_transfer.nccl_engine import (
     NCCLWeightTransferUpdateInfo,
 )
 
-from vllm_ascend.distributed.weight_transfer import hccl_common
+from vllm_ascend.distributed.weight_transfer import hccl_common, use_layerwise_reload_view
 from vllm_ascend.distributed.weight_transfer.hccl_common import (
     HCCLWeightTransferInitInfo,
     _validate_packed_params,
@@ -177,6 +177,15 @@ class HCCLWeightTransferEngine(NCCLWeightTransferEngine):
         # The inherited wrapper synchronizes the ambient device at the end.
         with torch.npu.device(self.device):
             super().update_weights(update_info)
+
+    # vLLM v0.34.0 lacks vllm-project/vllm#68048. Keep transport cleanup upstream.
+    def start_weight_update(self) -> None:
+        with use_layerwise_reload_view(self):
+            super().start_weight_update()
+
+    def finish_weight_update(self) -> None:
+        with use_layerwise_reload_view(self):
+            super().finish_weight_update()
 
     def shutdown(self) -> None:
         # PyHcclCommunicator releases its comm through `close()`, not `destroy()`.

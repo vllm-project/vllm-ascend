@@ -507,6 +507,15 @@ class NPUWorker(GPUWorker):
 
     def _start_weight_update(self, is_draft: bool = False) -> None:
         self._check_nz_disabled()
+        # vLLM v0.34.0 lacks both WeightReloadValidator and the weight-update
+        # preflight in vllm-project/vllm#75256. Use the same hook by name before
+        # the engine modifies any parameters. Remove once upstream runs it.
+        model = self.get_draft_model() if is_draft else self.get_model()
+        if model is not None:
+            for module in model.modules():
+                validate = getattr(module, "validate_weight_reload", None)
+                if callable(validate):
+                    validate()
         super()._start_weight_update(is_draft=is_draft)
 
     def finish_weight_update(self) -> None:
