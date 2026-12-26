@@ -184,8 +184,8 @@ for retiring a replica and can replace a cold expert in the same layer.
 A move needs a net improvement above 1% of the target layer's peak.
 On the first useful update, ranks can fill empty slots in parallel. Each
 rank can send or receive once and each layer can gain at most one copy in
-that update. The group commits or rolls back the entire batch. Subsequent
-intervals move at most one replica. Primary experts stay in place by default.
+that update. The group commits or rolls back the entire batch. By default, later
+intervals move at most one replica and keep primary experts in place.
 
 To allow online exchanges of primary experts, replace the additional
 configuration in the example with the following option.
@@ -194,20 +194,27 @@ configuration in the example with the following option.
 --additional-config '{"eplb_config":{"mode":"cross_layer","allow_primary_migration":true}}'
 ```
 
-After the initial replica fill, or when no replica can improve an empty
-pool, the planner can exchange two primary experts in the same layer across
-EP ranks. It preserves each rank's primary count and all existing replicas.
-An exchange transfers two experts, so its predicted peak reduction must
-exceed both 1% of the layer peak and twice the best net replica gain.
-Ties favor a replica. Each interval executes at most one exchange, on its own.
-The controller updates weights in place and uses a separate calibration
-cache for this mode. Eager execution reserves one extra expert-sized rollback
-buffer per rank. Graph execution reuses the existing rollback buffer.
+With primary migration enabled, the planner compares replica moves with
+same-layer exchanges of primary experts. It ranks candidates by predicted
+peak reduction per transferred expert. An exchange costs two transfers.
+Ties favor a replica. Independent moves can share an interval when they
+use disjoint ranks and layers, including layers that give up a replica.
+Each rank still needs only one receive buffer.
 
-Weight transfer uses Gloo CPU staging between forwards. This blocks serving
-and can outweigh the balancing benefit. All ranks vote before accepting the
-new assignment. A rejected publication restores the previous mapping and
-weight contents and references. A broken process group requires a restart.
+A smaller load window can favor a layout that hurts a recent large prefill.
+The planner keeps the large window as a reference and rejects changes
+that raise any affected layer's predicted peak by more than 1% against that
+reference. A comparable window (at least 99% of the reference volume) or
+enough cumulative routed tokens refreshes it. This uses the collected loads
+and requires no phase labels.
+
+Gloo transfers run on a background worker while inference continues with
+the previous mapping. Each rank polls for readiness between forwards,
+including dummy steps. The foreground still plans, votes and publishes.
+A rejected publication restores the previous weights and routes on every
+rank. A broken process group requires a restart. Eager execution with
+primary migration reserves an additional expert-sized rollback buffer
+per rank. Graph execution reuses the existing rollback buffer.
 
 ### Static Deployment Import
 

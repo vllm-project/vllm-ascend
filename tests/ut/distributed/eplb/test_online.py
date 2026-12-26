@@ -606,3 +606,92 @@ def test_background_does_not_publish_until_all_ready(monkeypatch, action, primar
                 pool.drain(3)
             pool.pending = None
         pool.close(3)
+
+
+def test_match_independent_pairs_without_reusing_storage():
+    # Two hot senders, two cold destinations, one suffix per rank and layer.
+    t = np.repeat(np.array([[[0, 1, -1], [2, 3, -1], [4, 5, -1], [6, 7, -1]]]), 3, axis=0)
+    x = np.array(
+        [
+            [70.0, 60.0, 0.0, 0.0, 48.0, 48.0, 48.0, 48.0],
+            [48.0, 48.0, 48.0, 48.0, 70.0, 60.0, 0.0, 0.0],
+            [72.0, 60.0, 0.0, 0.0, 48.0, 48.0, 48.0, 48.0],
+        ]
+    )
+    old = t.copy()
+    moves = online.choose_batch(t, x, 1, allow_primary_migration=True)
+    assert len(moves) == 2
+    assert moves[0] == choose_move(t, x, 1, allow_primary_migration=True)
+    (a, left), (b, right) = [online._scope(t, o) for o in moves]
+    assert a | b == set(range(4)) and not left & right
+    np.testing.assert_array_equal(old, t)
+    assert not online.choose_batch(t, np.ones_like(x), 1, allow_primary_migration=True)
+
+
+@pytest.mark.parametrize("accepted", [False, True])
+def test_mixed_batch_keeps_local_swap_and_checks_donor(monkeypatch, accepted):
+    pool = _pool(monkeypatch, ep=4, num_layers=3, allow_primary_migration=True)
+    transport = SimpleNamespace(
+        add_recv=lambda tensors, *args: tensors[0].fill_(0), add_send=lambda *a: None, execute=lambda: None
+    )
+    monkeypatch.setattr(online, "AscendGlooEplbCommunicator", lambda group: transport)
+    swap = PrimarySwap(0, 0, 2)
+    # Disjoint endpoints alone are insufficient if a donor or destination is shared.
+    assert pool._stage(swap, PrimarySwap(1, 1, 4)) is None
+    assert pool._stage(swap, PrimarySwap(0, 4, 6)) is None
+    pool.table[0, 3, -1] = 4
+    assert pool._stage(swap, ReplicaMove(3, 0, 2, 4)) is None
+    pool.table[0, 3, -1] = -1
+    votes = iter([True, accepted])
+    monkeypatch.setattr(pool, "_agree", lambda ok: ok and next(votes))
+    assert pool._apply(swap, PrimarySwap(1, 4, 6)) is accepted
+    assert pool.views[0][0][0].item() == (0 if accepted else 2)
+    assert pool.table[1, 2, 0] == (6 if accepted else 4)
+
+
+def test_window_expires_by_route_volume_and_does_not_slide_the_ceiling():
+    t = np.array([[[0, 1, -1], [2, 3, -1]]])
+    x = np.array([[48, 48, 48, 48]])
+    remembered, guard = online._remember_window(None, t, x)
+    assert guard is None and remembered.remaining == 192
+    interim, guard = online._remember_window(remembered, t, x // 4)
+    assert guard is remembered and interim.ceiling is remembered.ceiling
+    assert interim.remaining == 144
+    assert online._remember_window(interim, t, x * 0)[0] is interim
+    replaced, guard = online._remember_window(interim, t, x * 3 // 4)
+    assert guard is None and replaced.remaining == 144
+    with pytest.raises(ValueError, match="reference counts"):
+        online._remember_window(replaced, t, -x)
+
+
+def test_window_rejects_damaging_primary_but_permits_equal_cost_exchange():
+    t = np.array([[[0, 1, -1], [2, 3, -1]]])
+    old = t.copy()
+    ref, _ = online._remember_window(None, t, np.array([[90.0, 10.0, 10.0, 90.0]]))
+    assert not online._preserves_reference(t, PrimarySwap(0, 0, 2), ref, {0})
+    assert online._preserves_reference(t, PrimarySwap(0, 0, 3), ref, {0})
+    current = np.array([[54.0, 52.0, 50.0, 49.0]])
+    assert not online.choose_batch(t, current, 1, allow_primary_migration=True, reference=ref)
+    np.testing.assert_array_equal(t, old)
+
+
+def test_window_considers_donor_and_replacement_independently():
+    t = np.array([[[0, 1, -1], [2, 3, 0]], [[0, 1, -1], [2, 3, -1]]])
+    saved = t.copy()
+    ref, _ = online._remember_window(None, t, np.array([[90.0, 10.0, 5.0, 5.0], [90.0, 10.0, 5.0, 5.0]]))
+    assert not online._preserves_reference(t, online.ReplicaMove(1, 0, 1, 0), ref, {0, 1})
+    assert online._preserves_reference(t, online.ReplicaMove(1, -1, 1, 0), ref, {1})
+    assert not online._preserves_reference(t, online.ReplicaMove(1, 0, 0, 1), ref, {0})
+    np.testing.assert_array_equal(t, saved)
+
+
+def test_comparable_prefill_refreshes_reference_before_small_steps():
+    t = np.array([[[0, 1, -1], [2, 3, -1]]])
+    high = np.array([[12500, 12500, 12500, 12500]])
+    latest = high - 1
+    anchor, _ = online._remember_window(None, t, high)
+    fresh, guard = online._remember_window(anchor, t, latest)
+    assert guard is None and fresh.remaining == latest.sum()
+    small, guard = online._remember_window(fresh, t, np.full_like(high, 16))
+    assert guard is fresh and small.remaining == latest.sum() - 64
+    np.testing.assert_array_equal(guard.counts, latest)

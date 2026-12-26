@@ -4,6 +4,7 @@
 """Share a bounded pool of extra experts across MoE layers on each EP rank."""
 
 import time
+from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
@@ -122,16 +123,15 @@ def _score_moves(table: np.ndarray, counts: np.ndarray, budget: int = 1, *, grap
     return _Scores(benefit, choices, donors, busiest, work, share)
 
 
-def _primary_swap(table: np.ndarray, scores: _Scores, minimum: float) -> PrimarySwap | None:
+def _primary_candidates(table: np.ndarray, scores: _Scores) -> Iterator[tuple[float, PrimarySwap]]:
     """Exchange two primaries in one layer, keeping every replica and its address."""
-    best = None
     for layer, hot in enumerate(scores.busiest):
         work = scores.work[layer]
         peak = work[hot]
         # Any improving swap must involve the unique peak. Even swapping
         # with the runner-up cannot lower both ranks below the old runner-up.
         second = np.partition(work, -2)[-2]
-        threshold = max(minimum, 0.01 * peak)
+        threshold = 0.01 * peak
         if peak - second <= threshold:
             continue
         ids = table[layer, :, :-1]
@@ -147,9 +147,112 @@ def _primary_swap(table: np.ndarray, scores: _Scores, minimum: float) -> Primary
         dst, i, j = np.unravel_index(after.argmin(), after.shape)
         gain = peak - max(second, after[dst, i, j])
         if gain > threshold:
-            minimum = gain
-            best = PrimarySwap(layer, int(ids[hot, i]), int(ids[dst, j]))
-    return best
+            yield float(gain / 2), PrimarySwap(layer, int(ids[hot, i]), int(ids[dst, j]))
+
+
+def _scope(table: np.ndarray, move: ReplicaMove | PrimarySwap) -> tuple[set[int], set[int]]:
+    """Resolve endpoints against the live primaries, never the replica suffix."""
+    rows = table[move.layer, :, :-1]
+    if isinstance(move, PrimarySwap):
+        (src,) = np.nonzero(rows == move.left)[0]
+        (dst,) = np.nonzero(rows == move.right)[0]
+        return {int(src), int(dst)}, {move.layer}
+    (src,) = np.nonzero(rows == move.expert)[0]
+    layers = {move.layer}
+    if move.donor >= 0:
+        layers.add(move.donor)
+    return {int(src), move.rank}, layers
+
+
+def _projected_peak(table: np.ndarray, counts: np.ndarray) -> np.ndarray:
+    """Compute a rank peak for each layer, with equal routing across copies."""
+    rows = np.arange(len(table))[:, None, None]
+    copies = np.zeros((len(table), counts.shape[1] + 1), dtype=np.int64)
+    np.add.at(copies, (rows, table), 1)
+    share = np.zeros_like(copies, dtype=np.float64)
+    share[:, :-1] = counts / copies[:, :-1]
+    return share[rows, table].sum(axis=2).max(axis=1)
+
+
+class _Reference(NamedTuple):
+    counts: np.ndarray
+    ceiling: np.ndarray
+    remaining: float
+
+
+def _remember_window(
+    prior: _Reference | None, table: np.ndarray, counts: np.ndarray
+) -> tuple[_Reference | None, _Reference | None]:
+    """Protect a larger window until another window's worth of routes has arrived."""
+    volume = float(counts.sum())
+    if not np.isfinite(volume) or volume < 0 or (counts < 0).any():
+        raise ValueError("Invalid reference counts")
+    if volume == 0:
+        return prior, None
+    # Renew on a comparable window too. Otherwise a slightly smaller
+    # prefill can consume nearly all the reference just before decoding.
+    if prior is None or volume >= prior.remaining or volume >= 0.99 * prior.counts.sum():
+        # Reuse the existing one percent move threshold as a per-layer
+        # envelope. It is relative to one fixed layout, not to each new move.
+        peak = _projected_peak(table, counts)
+        return _Reference(counts, 1.01 * peak, volume), None
+    return prior._replace(remaining=prior.remaining - volume), prior
+
+
+def _preserves_reference(
+    table: np.ndarray, item: ReplicaMove | PrimarySwap, reference: _Reference, layers: set[int]
+) -> bool:
+    # A donor and its destination may be in different layers. Both matter.
+    affected = sorted(layers)
+    proposal = table[affected]
+    layer = proposal[affected.index(item.layer)]
+    if isinstance(item, PrimarySwap):
+        primaries = layer[:, :-1]
+        left, right = primaries == item.left, primaries == item.right
+        primaries[left], primaries[right] = item.right, item.left
+    else:
+        if item.donor >= 0:
+            proposal[affected.index(item.donor), item.rank, -1] = -1
+        layer[item.rank, -1] = item.expert
+    after = _projected_peak(proposal, reference.counts[affected])
+    return bool((after <= reference.ceiling[affected]).all())
+
+
+def choose_batch(
+    table: np.ndarray,
+    counts: np.ndarray,
+    budget: int = 1,
+    *,
+    graph: bool = False,
+    allow_primary_migration: bool = False,
+    reference: _Reference | None = None,
+) -> list[ReplicaMove | PrimarySwap]:
+    """Pack independent moves in score order, respecting the previous high-volume window."""
+    scores = _score_moves(table, counts, budget, graph=graph)
+    candidates: list[tuple[float, ReplicaMove | PrimarySwap]] = []
+    # Preserve tie order: replicas before swaps, then receiver and layer.
+    for dest, layer in zip(*np.isfinite(scores.gain.T).nonzero()):
+        move = ReplicaMove(int(dest), int(scores.donors[layer, dest]), int(layer), int(scores.experts[layer, dest]))
+        candidates.append((float(scores.gain[layer, dest]), move))
+    if allow_primary_migration:
+        candidates.extend(_primary_candidates(table, scores))
+    busy: set[int] = set()
+    touched: set[int] = set()
+    selected = []
+    for _, item in sorted(candidates, key=lambda x: -x[0]):
+        if item.layer in touched:
+            continue
+        pair, layers = _scope(table, item)
+        if len(pair) != 2 or pair & busy or layers & touched:
+            continue
+        if reference is not None and not _preserves_reference(table, item, reference, layers):
+            continue
+        selected.append(item)
+        busy.update(pair)
+        touched.update(layers)
+        if len(busy) + 2 > table.shape[1]:
+            break
+    return selected
 
 
 def choose_move(
@@ -160,17 +263,8 @@ def choose_move(
     graph: bool = False,
     allow_primary_migration: bool = False,
 ) -> ReplicaMove | PrimarySwap | None:
-    """Compare peak relief per transferred expert. Prefer a replica on ties."""
-    scores = _score_moves(table, counts, budget, graph=graph)
-    dest, layer = divmod(int(scores.gain.T.argmax()), len(table))
-    gain = scores.gain[layer, dest]
-    if allow_primary_migration:
-        swap = _primary_swap(table, scores, 2 * max(0.0, gain))
-        if swap is not None:
-            return swap
-    if gain <= 0:
-        return None
-    return ReplicaMove(dest, int(scores.donors[layer, dest]), layer, int(scores.experts[layer, dest]))
+    moves = choose_batch(table, counts, budget, graph=graph, allow_primary_migration=allow_primary_migration)
+    return moves[0] if moves else None
 
 
 def initial_moves(table: np.ndarray, counts: np.ndarray) -> list[ReplicaMove]:
@@ -291,6 +385,7 @@ class OnlineReplicas:
         self.generation = 0
         self._transport: AscendGlooEplbCommunicator | None = None
 
+        self._reference: _Reference | None = None
         self.pending: _InFlight | None = None
         self._worker: ThreadPoolExecutor | None = None
         self._stream: torch.Stream | None = None
@@ -452,7 +547,7 @@ class OnlineReplicas:
         transport.add_recv(self.spares[-1], peer, received)
         return target
 
-    def _stage(self, move: ReplicaMove | PrimarySwap, *others: ReplicaMove) -> _Staged | None:
+    def _stage(self, move: ReplicaMove | PrimarySwap, *others: ReplicaMove | PrimarySwap) -> _Staged | None:
         if self.pending is not None:
             raise RuntimeError("Cross-layer transfer already in flight")
         table = self.table.copy()
@@ -463,22 +558,27 @@ class OnlineReplicas:
         before = {}
         accepted = False
         try:
+            # Validate the whole batch before enqueuing any point-to-point transfer.
+            touched: set[int] = set()
+            for item in (move, *others):
+                pair, layers = _scope(self.table, item)
+                if len(pair) != 2 or pair & endpoints or layers & touched:
+                    raise ValueError("Overlapping cross-layer moves")
+                endpoints.update(pair)
+                touched.update(layers)
             # Keep pinned CPU buffers across moves. A failed prepare vote
             # must discard this queue, including any send or receive already added.
             transport = self._transport or AscendGlooEplbCommunicator(self.group)
             self._transport = None
             for item in (move, *others):
                 if isinstance(item, PrimarySwap):
-                    if others:
-                        raise ValueError("A primary exchange must run alone")
-                    target = self._stage_swap(table, item, transport)
+                    local = self._stage_swap(table, item, transport)
+                    if local is not None:
+                        target = local
                     changed.append(item.layer)
                     continue
                 rank, donor, layer, expert = item
                 source, slot = self._prepare(table, item)
-                if others and (donor >= 0 or layer in changed or source in endpoints or rank in endpoints):
-                    raise ValueError("Overlapping online replica transfers")
-                endpoints.update((rank, source))
                 if donor >= 0 and donor != layer:
                     changed.append(donor)
                 changed.append(layer)
@@ -502,7 +602,7 @@ class OnlineReplicas:
             return None
         return _Staged(transport, table, changed, target, incoming, before)
 
-    def _apply(self, move: ReplicaMove | PrimarySwap, *others: ReplicaMove) -> bool:
+    def _apply(self, move: ReplicaMove | PrimarySwap, *others: ReplicaMove | PrimarySwap) -> bool:
         staged = self._stage(move, *others)
         if staged is None:
             return False
@@ -553,10 +653,22 @@ class OnlineReplicas:
             if self.rank == 0:
                 try:
                     counts = bins.sum(dim=0).cpu().numpy()
-                    first = (self.table[:, :, -1] < 0).all()
-                    if first:
+                    if self.allow_primary_migration and self._worker is not None:
+                        if counts.shape != (len(self.table), self.base * self.table.shape[1]):
+                            raise ValueError("Invalid cross-layer load shape")
+                        updated, reference = _remember_window(self._reference, self.table, counts)
+                        proposal = choose_batch(
+                            self.table,
+                            counts,
+                            self.budget,
+                            graph=self.graph,
+                            allow_primary_migration=True,
+                            reference=reference,
+                        )
+                        self._reference = updated
+                    elif (self.table[:, :, -1] < 0).all() and not self.allow_primary_migration:
                         proposal = list(initial_moves(self.table, counts))
-                    if not first or (not proposal and self.allow_primary_migration):
+                    else:
                         move = choose_move(
                             self.table,
                             counts,
@@ -621,28 +733,10 @@ class OnlineReplicas:
     def _log_result(self, start: float, moves: list[ReplicaMove | PrimarySwap], committed: bool) -> None:
         if self.rank == 0:
             elapsed_ms = (time.monotonic() - start) * 1000
-            if isinstance(moves[0], PrimarySwap):
-                logger.info(
-                    "Cross-layer EPLB generation=%d committed=%s swap=%s elapsed_ms=%.2f",
-                    self.generation,
-                    committed,
-                    moves[0],
-                    elapsed_ms,
-                )
-                return
-            if len(moves) > 1:
-                logger.info(
-                    "Cross-layer EPLB generation=%d committed=%s initial_moves=%s elapsed_ms=%.2f",
-                    self.generation,
-                    committed,
-                    moves,
-                    elapsed_ms,
-                )
-                return
             logger.info(
-                "Cross-layer EPLB generation=%d committed=%s rank=%d donor=%d layer=%d expert=%d elapsed_ms=%.2f",
+                "Cross-layer EPLB generation=%d committed=%s moves=%s elapsed_ms=%.2f",
                 self.generation,
                 committed,
-                *moves[0],
+                moves,
                 elapsed_ms,
             )
