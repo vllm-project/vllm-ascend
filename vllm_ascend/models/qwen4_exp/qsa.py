@@ -1754,7 +1754,12 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         phases = common_attn_metadata.is_prefilling
         if phases is None or phases.device.type != "cpu":
             raise ValueError("QSA phase dispatch requires scheduler CPU is_prefilling metadata")
-        has_prefill = any(phases.tolist())
+        phase_flags = phases.tolist()
+        has_prefill = any(phase_flags)
+        # Reject mixed verification batches: their last accepted row can precede
+        # the end of the scheduled suffix. Never use padded request capacity.
+        if has_prefill and not full_graph_mode and all(phase_flags):
+            metadata.mtp_prefill_reqs = common_attn_metadata.num_reqs
         metadata.qsa_qli_decode = not has_prefill
         quantized = self.uses_quantized_cache()
         if has_prefill and (not quantized or self.uses_prefill_union()):
@@ -2797,6 +2802,66 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         row_width = key.shape[-1] if key.ndim == 2 else key.shape[1] * key.shape[2]
         return key_cache.ndim == 4 and key_cache.shape[2] == 1 and key_cache.shape[3] == row_width
 
+    def supports_mtp_prefill_rows(self) -> bool:
+        parallel = self.vllm_config.parallel_config
+        transfer = self.vllm_config.kv_transfer_config
+        # Small-M projections may change draft logits. Limit the optimization
+        # to dedicated prefill producers, never local generation or consumers.
+        return (
+            transfer is not None
+            and transfer.kv_role == "kv_producer"
+            and self.is_mtp_qsa
+            and self.hisparse_cache is None
+            and self.vllm_config.attention_config.hisparse_config is None
+            and parallel.tensor_parallel_size in (1, 2)
+            and parallel.data_parallel_size == 1
+            and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
+            and layer_kv_format(self) in (QSAKVCacheFormat.INT8_C8, QSAKVCacheFormat.BF16)
+        )
+
+    def mtp_prefill_rows(self, rows: torch.Tensor, num_tokens: int) -> torch.Tensor | None:
+        if self.indexer.skip_topk or not is_forward_context_available():
+            return None
+        ctx = get_forward_context()
+        if ctx.cudagraph_runtime_mode != CUDAGraphMode.NONE or not isinstance(ctx.attn_metadata, dict):
+            return None
+        main = ctx.attn_metadata.get(self.layer_name)
+        if main is None:
+            return None
+        n = getattr(main, "mtp_prefill_reqs", 0)
+        if not (0 < n < num_tokens and n <= rows.shape[0] and main.num_actual_tokens == num_tokens):
+            return None
+        if main.block_table.shape[0] != n or torch.npu.is_current_stream_capturing():
+            return None
+        return rows[:n].long()
+
+    def forward_mtp_prefill(
+        self, positions: torch.Tensor, hidden_states: torch.Tensor, rows: torch.Tensor
+    ) -> torch.Tensor:
+        qkv, _ = self.qkv_proj(hidden_states)
+        index_query = index_key = None
+        if self.fuse_indexer_projection:
+            qkv, index_qk = qkv.split((self.main_qkv_size, self.index_qk_size), dim=-1)
+            index_query, index_key = self.indexer.prepare_projected_qk(index_qk, positions)
+        q, k, v, gate = self._project_qkv_gate(qkv, positions)
+        output = q.new_empty((rows.shape[0], self.num_heads, self.head_dim))
+        self._run_qsa(
+            hidden_states,
+            positions,
+            q.view(-1, self.num_heads, self.head_dim),
+            k.view(-1, self.num_kv_heads, self.head_dim),
+            v.view(-1, self.num_kv_heads, self.head_dim),
+            output,
+            projected_index_query=index_query,
+            projected_index_key=index_key,
+            select_rows=rows,
+        )
+        flat = output.flatten(1)
+        if gate is not None:
+            flat = flat * torch.sigmoid(gate.index_select(0, rows))
+        result, _ = self.o_proj(flat)
+        return result
+
     def _run_qsa(
         self,
         hidden_states: torch.Tensor,
@@ -2812,6 +2877,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         index_projection: torch.Tensor | None = None,
         projected_index_query: torch.Tensor | None = None,
         projected_index_key: torch.Tensor | None = None,
+        select_rows: torch.Tensor | None = None,
     ) -> None:
         metadata = get_forward_context().attn_metadata
         if isinstance(metadata, list):
@@ -2907,7 +2973,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             )
             write_key, write_value = gathered_main_kv.unbind(dim=1)
         can_fuse_main_store = (
-            main_key_cache is not None
+            select_rows is None
+            and main_key_cache is not None
             and layer_kv_format(self) is QSAKVCacheFormat.BF16
             and self._can_fuse_main_kv_store(
                 write_key,
@@ -2923,9 +2990,34 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         fused_key_cache = canonicalize_singleton_dim_strides(main_key_cache) if can_fuse_main_store else None
         fused_value_cache = canonicalize_singleton_dim_strides(main_value_cache) if can_fuse_main_store else None
 
-        selected = self.topk_indices_buffer[:num_tokens]
+        out_rows = num_tokens if select_rows is None else select_rows.shape[0]
+        selected = self.topk_indices_buffer[:out_rows]
         dcp_topk = None
-        if use_dcp:
+        if select_rows is not None:
+            compressed = metadata[self.indexer.compressed_key_cache.prefix]
+            if projected_index_query is None or projected_index_key is None:
+                projected_index_query, projected_index_key = self.indexer.project_qk(hidden_states, positions)
+            self.indexer._update_and_compress(projected_index_key, positions, side_metadata, compressed)
+            # Rebuild the read-only view after the full cache update. replace()
+            # drops precomputed schedules and Union plans for the original rows.
+            side_metadata = replace(
+                compressed,
+                num_actual_tokens=out_rows,
+                num_decodes=out_rows,
+                num_decode_tokens=out_rows,
+                num_prefills=0,
+                num_prefill_tokens=0,
+                max_query_len=1,
+                decode_query_len=1,
+                query_start_loc=torch.arange(out_rows + 1, device=query.device, dtype=compressed.query_start_loc.dtype),
+                token_to_req=compressed.token_to_req.index_select(0, select_rows),
+                logical_positions=compressed.logical_positions.index_select(0, select_rows),
+                visible_blocks=compressed.visible_blocks.index_select(0, select_rows),
+            )
+            selected = self.indexer._select(projected_index_query.index_select(0, select_rows), side_metadata, selected)
+            query = query.index_select(0, select_rows)
+            main_metadata = replace(main_metadata, num_actual_tokens=out_rows, max_query_len=1)
+        elif use_dcp:
             selected, dcp_topk = self.indexer.prepare_topk(
                 hidden_states,
                 positions,
@@ -2952,7 +3044,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 projected_index_key=projected_index_key,
                 indexer_pcp_payload=indexer_pcp_payload,
             )[0]
-        if selected.shape != (num_tokens, self.indexer.output_width):
+        if selected.shape != (out_rows, self.indexer.output_width):
             raise RuntimeError("QSA indexer returned an invalid selection shape")
         if rotated is not None:
             main_stream.wait_stream(aux_stream)
@@ -2994,6 +3086,10 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 dcp_topk=dcp_topk,
             )
         restore_oscar_output_(self, output)
+        if select_rows is not None:
+            # Upstream compact_topk_indices still gathers the original row IDs.
+            # The destination can overlap the compact prefix used by GBSA.
+            self.topk_indices_buffer.index_copy_(0, select_rows, selected.clone())
         maybe_save_kv_layer_to_connector(self.layer_name, list(self.kv_cache))
 
 
