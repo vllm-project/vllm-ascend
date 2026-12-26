@@ -60,7 +60,7 @@ from vllm_ascend.lora.custom_layer import AscendDeepseekV4GroupedWoAWithLoRA
 from vllm_ascend.models.deepseek_v4.cache_reuse import get_swa_save_layer_name
 from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata
 from vllm_ascend.models.deepseek_v4.grouped_wo_a import grouped_wo_a_projection
-from vllm_ascend.models.deepseek_v4.indexer import AscendIndexerMetadata, IndexerOverlapPlan
+from vllm_ascend.models.deepseek_v4.indexer import AscendIndexerMetadata, IndexerOverlapPlan, get_indexer_k_dtype
 from vllm_ascend.ops.cv_linear import CVLinearWrapper
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa, get_dspark_rope_views, get_full_cos_and_sin_dsa
@@ -799,6 +799,11 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             and not self._device_metadata_enabled
             and not getattr(self.model_config.hf_config, "vision_n_layers", 0)
         )
+
+    def _indexer_quant_mode(self) -> int:
+        # The indexer dtype comes from the model configuration: a fallback builder's own
+        # kv_cache_spec may describe the main attention cache, not the indexer cache.
+        return DeviceOperator.get_dsa_indexer_quant_mode(get_indexer_k_dtype(self.vllm_config))
 
     def __init__(
         self,
@@ -2036,9 +2041,12 @@ class AscendDSAIndexerMetadataBuilder(AscendDSAAttentionMetadataBuilder):
         max_seqlen_q: int,
         max_seqlen_kv: int,
     ) -> torch.Tensor:
+        quant_mode = self._indexer_quant_mode()
+        qli_cache_key = ("qli", quant_mode)
+        qli_output_key = ("qli_output", quant_mode)
         use_specialized_metadata = self._use_specialized_metadata()
-        if use_specialized_metadata and "qli_output" in metadata_cache:
-            return metadata_cache["qli_output"][0]
+        if use_specialized_metadata and qli_output_key in metadata_cache:
+            return metadata_cache[qli_output_key][0]
         # Share the tiling output AND its length/residual buffers for this batch.
         seq_lens_i32 = seq_lens
         if seq_lens_i32.dtype != torch.int32:
@@ -2049,8 +2057,7 @@ class AscendDSAIndexerMetadataBuilder(AscendDSAAttentionMetadataBuilder):
         torch.div(seq_lens_i32, 4, rounding_mode="floor", out=qli_seqused_k)
         torch.remainder(seq_lens_i32, 4, out=qli_cmp_residual_k)
 
-        quant_mode = DeviceOperator.get_dsa_indexer_quant_mode(self.kv_cache_spec.dtype)
-        qli_metadata = metadata_cache.get("qli")
+        qli_metadata = metadata_cache.get(qli_cache_key)
         if qli_metadata is None:
             qli_metadata_kwargs = dict(
                 num_heads_q=self.model_config.hf_config.index_n_heads,
@@ -2071,15 +2078,12 @@ class AscendDSAIndexerMetadataBuilder(AscendDSAAttentionMetadataBuilder):
                 device=str(self.seqused_q.device),
             )
             qli_metadata = DeviceOperator.get_dsa_lightning_indexer_metadata(**qli_metadata_kwargs)
-            metadata_cache["qli"] = qli_metadata
+            metadata_cache[qli_cache_key] = qli_metadata
 
-        # Buffer capacity is pre-calculated from the device core count in __init__;
-        # only the actual metadata words returned by the operator are copied here.
-        metadata_size = qli_metadata.numel()
-
-        self.qli_metadata_buffer[:metadata_size].copy_(qli_metadata)
+        # Copy only the operator-reported metadata words into the pre-sized persistent buffer.
+        self.qli_metadata_buffer[: qli_metadata.numel()].copy_(qli_metadata)
         if use_specialized_metadata:
-            metadata_cache["qli_output"] = (self.qli_metadata_buffer, qli_seqused_k, qli_cmp_residual_k)
+            metadata_cache[qli_output_key] = (self.qli_metadata_buffer, qli_seqused_k, qli_cmp_residual_k)
         return self.qli_metadata_buffer
 
     def build_req_metadata(
@@ -2130,7 +2134,7 @@ class AscendDSAIndexerMetadataBuilder(AscendDSAAttentionMetadataBuilder):
             req.qli_metadata = build_qli_metadata()
         req.qli_cu_seqlens_q = req.query_start_loc
         if self._use_specialized_metadata():
-            _, req.qli_seqused_k, req.qli_cmp_residual_k = metadata_cache["qli_output"]
+            _, req.qli_seqused_k, req.qli_cmp_residual_k = metadata_cache[("qli_output", self._indexer_quant_mode())]
         else:
             num_reqs = req.seq_lens.shape[0]
             req.qli_seqused_k = self.qli_seqused_k[:num_reqs]

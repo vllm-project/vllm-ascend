@@ -72,6 +72,13 @@ from vllm_ascend.worker.v2.pcp_manager import (
     AscendPCPManager,
 )
 
+
+@pytest.fixture(autouse=True)
+def _default_indexer_dtype():
+    with patch("vllm_ascend.attention.dsa_v1.get_indexer_k_dtype", return_value=torch.float8_e4m3fn):
+        yield
+
+
 _DSA_C_ASCEND_OPS = (
     "npu_sparse_attn_sharedkv",
     "npu_sparse_attn_sharedkv_metadata",
