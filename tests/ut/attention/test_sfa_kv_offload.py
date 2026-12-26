@@ -191,7 +191,7 @@ def test_mtp_rewrite_invalidates_membership_slot_map():
             "vllm_ascend.attention.sfa_kv_offload.get_forward_context",
             return_value=SimpleNamespace(capturing=False),
         ),
-        patch("vllm_ascend.attention.sfa_kv_offload._EXTRA_CTX", SimpleNamespace(capturing=False)),
+        patch("vllm_ascend.attention.sfa_kv_offload.is_full_graph_capturing", return_value=False),
     ):
         impl._invalidate_fused_overlap_selection_rows(
             selection_status,
@@ -288,7 +288,7 @@ def test_fused_overlap_external_plan_passes_raw_topk_and_full_selection_state():
             "vllm_ascend.attention.sfa_kv_offload.get_forward_context",
             return_value=SimpleNamespace(capturing=False),
         ),
-        patch("vllm_ascend.attention.sfa_kv_offload._EXTRA_CTX", SimpleNamespace(capturing=False)),
+        patch("vllm_ascend.attention.sfa_kv_offload.is_full_graph_capturing", return_value=False),
     ):
         output = impl._execute_fused_overlap_offload_decode(
             ql_nope,
@@ -368,7 +368,7 @@ def test_fused_overlap_common_inputs_are_reused_only_within_one_forward():
             "vllm_ascend.attention.sfa_kv_offload.get_forward_context",
             side_effect=lambda: current_forward[0],
         ),
-        patch("vllm_ascend.attention.sfa_kv_offload._EXTRA_CTX", SimpleNamespace(capturing=False)),
+        patch("vllm_ascend.attention.sfa_kv_offload.is_full_graph_capturing", return_value=False),
     ):
         first = impl._prepare_fused_overlap_decode_common_inputs(
             metadata,

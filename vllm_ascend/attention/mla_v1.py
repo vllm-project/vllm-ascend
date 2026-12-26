@@ -34,7 +34,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.workspace import current_workspace_manager
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, is_full_graph_capturing
 from vllm_ascend.attention.a3_mla_sink import A3MLAAdapter, A3MLAConfig, get_a3_mla_ops, supports_a3_mla
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
@@ -3495,7 +3495,7 @@ class AscendMLAImpl(MLAAttentionImpl):
                 "dequant_scale_value": self.fak_descale_float,
             }
             common_kwargs.update(extra_fa_args)
-        if _EXTRA_CTX.capturing:
+        if is_full_graph_capturing():
             workspace = get_capture_resource(
                 ("mla_fia_v2_workspace", num_tokens),
                 lambda: torch_npu._npu_fused_infer_attention_score_v2_get_max_workspace(

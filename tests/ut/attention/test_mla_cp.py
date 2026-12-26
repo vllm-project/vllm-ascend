@@ -236,7 +236,7 @@ def test_mla_dcp_uses_padded_local_chunk_lengths() -> None:
 
 @patch(
     "vllm_ascend.attention.context_parallel.mla_cp._EXTRA_CTX",
-    SimpleNamespace(is_draft_model=False, is_draft_model_prefill=False, capturing=False),
+    SimpleNamespace(is_draft_model=False, is_draft_model_prefill=False),
 )
 @patch("vllm_ascend.attention.context_parallel.mla_cp.torch_npu.npu_fused_infer_attention_score_v2")
 def test_mla_dcp_mixed_cache_hit_batch_uses_decode_bsnd_metadata(mock_fia) -> None:
@@ -307,7 +307,7 @@ def test_mla_dcp_mixed_cache_hit_batch_uses_decode_bsnd_metadata(mock_fia) -> No
 
 @patch(
     "vllm_ascend.attention.context_parallel.mla_cp._EXTRA_CTX",
-    SimpleNamespace(is_draft_model=False, is_draft_model_prefill=False, capturing=False),
+    SimpleNamespace(is_draft_model=False, is_draft_model_prefill=False),
 )
 @patch("vllm_ascend.attention.context_parallel.mla_cp.torch_npu.npu_fused_infer_attention_score_v2")
 def test_mla_dcp_uses_native_global_query_heads_for_fia(mock_fia) -> None:
@@ -541,10 +541,11 @@ def test_mla_dcp_fia_v2_preserves_strided_cache_and_lse(monkeypatch, fia_v2_boun
         num_decodes=num_decodes,
         query_lens=query_lens,
     )
+    monkeypatch.setattr(mla_cp, "is_full_graph_capturing", lambda: capturing)
     monkeypatch.setattr(
         mla_cp,
         "_EXTRA_CTX",
-        SimpleNamespace(capturing=capturing, is_draft_model=False, is_draft_model_prefill=False),
+        SimpleNamespace(is_draft_model=False, is_draft_model_prefill=False),
     )
     nope, rope = _make_page_strided_mla_cache()
     fused_query = torch.randn(2, 2, 6)
@@ -585,10 +586,11 @@ def test_mla_dcp_split_fia_v2_returns_lse(monkeypatch, fia_v2_boundary, mla_fia_
     impl.num_kv_heads = 1
     impl.scale = 0.5
     impl.layer_name = "model.layers.0.self_attn.attn"
+    monkeypatch.setattr(mla_cp, "is_full_graph_capturing", lambda: capturing)
     monkeypatch.setattr(
         mla_cp,
         "_EXTRA_CTX",
-        SimpleNamespace(capturing=capturing, is_draft_model=False, is_draft_model_prefill=False),
+        SimpleNamespace(is_draft_model=False, is_draft_model_prefill=False),
     )
     q_nope, q_pe = torch.randn(2, 2, 4), torch.randn(2, 2, 2)
     if scope is CPKVScope.HISTORY:
@@ -661,7 +663,7 @@ def test_mla_split_selection_matches_shared_policy(use_spec_decode, is_draft, is
     )
     with patch(
         "vllm_ascend.attention.context_parallel.mla_cp._EXTRA_CTX",
-        SimpleNamespace(is_draft_model=is_draft, is_draft_model_prefill=is_prefill, capturing=True),
+        SimpleNamespace(is_draft_model=is_draft, is_draft_model_prefill=is_prefill),
     ):
         assert impl._decode_requires_current_kv(metadata) is expected
 
@@ -804,7 +806,7 @@ def test_split_decode_packs_on_main_overlapping_current_attention(dcp_size, dcp_
         patch.object(
             mla_cp,
             "_EXTRA_CTX",
-            SimpleNamespace(capturing=False, is_draft_model=False, is_draft_model_prefill=False),
+            SimpleNamespace(is_draft_model=False, is_draft_model_prefill=False),
         ),
         patch.object(mla_cp, "cp_decode_comm_stream", return_value=attn),
         patch.object(torch.npu, "current_stream", return_value=main),

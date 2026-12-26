@@ -132,7 +132,7 @@ def test_forward_non_pa_branches_receive_contiguous_kv(branch, contiguous, cross
     output = torch.empty_like(query)
 
     with (
-        patch.object(attn_module, "_EXTRA_CTX", SimpleNamespace(capturing=False)),
+        patch.object(attn_module, "is_full_graph_capturing", return_value=False),
         patch.object(attn_module.envs_vllm, "VLLM_BATCH_INVARIANT", False),
         patch.object(attn_module, "get_current_hardware_profile", return_value=Mock(supports=lambda _: False)),
         patch.object(attn_module.torch_npu, "npu_fused_infer_attention_score", create=True) as direct_fia,

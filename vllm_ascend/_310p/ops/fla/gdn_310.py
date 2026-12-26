@@ -18,7 +18,7 @@
 import torch
 
 from vllm_ascend._310p.ops.fla.l2norm import l2norm_310p
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.ascend_forward_context import is_full_graph_capturing
 
 
 def _flatten_state_indices(
@@ -34,7 +34,7 @@ def _flatten_state_indices(
 
     # Uniform spec-decode ACL graph uses fixed q_len per request; reshape avoids
     # NPU masked_select and seq_lens scalar reads which break stream capture.
-    if _EXTRA_CTX.capturing or total_tokens == num_seqs * q_per_seq:
+    if is_full_graph_capturing() or total_tokens == num_seqs * q_per_seq:
         flat = ssm_state_indices[:num_seqs, :q_per_seq].reshape(-1)
         return flat[:total_tokens].to(torch.int32).contiguous()
 

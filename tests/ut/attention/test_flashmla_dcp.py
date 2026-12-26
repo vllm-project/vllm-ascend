@@ -277,6 +277,7 @@ def runtime(monkeypatch):
         "AscendMLADCPDecodeMetadata": SimpleNamespace,
         "CPKVScope": AttentionKind,
         "_EXTRA_CTX": context,
+        "is_full_graph_capturing": lambda: context.capturing,
         "cp_decode_comm_stream": lambda: attn_stream,
         "get_graph_params": Mock(side_effect=AssertionError("FlashMLA must not prepare FIA graph tasks")),
     }

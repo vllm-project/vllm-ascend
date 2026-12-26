@@ -23,7 +23,7 @@ from vllm_ascend.attention.mla_v1 import (
 )
 # isort: on
 
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, is_full_graph_capturing
 from vllm_ascend.attention.context_parallel.common_cp import (
     CPKVScope,
     DCPImplMixin,
@@ -591,7 +591,7 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             common_kwargs["block_table"] = block_table
             common_kwargs["block_size"] = block_size
 
-        if not _EXTRA_CTX.capturing:
+        if not is_full_graph_capturing():
             return torch_npu.npu_fused_infer_attention_score_v2(
                 q_nope,
                 k_nope,
@@ -877,7 +877,7 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             "return_softmax_lse": True,
         }
 
-        if _EXTRA_CTX.capturing:
+        if is_full_graph_capturing():
             assert self.layer_name is not None
             workspace = get_capture_resource(
                 (

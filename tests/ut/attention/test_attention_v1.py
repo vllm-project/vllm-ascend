@@ -776,7 +776,7 @@ class TestAscendAttentionBackendImpl(TestBase):
         metadata.actual_seq_lengths_q = [2]
         metadata.causal = True
         metadata.attn_mask = None
-        mock_get_forward_context.return_value = MagicMock(capturing=False, additional_kwargs={"capturing": False})
+        mock_get_forward_context.return_value = MagicMock(capturing=False, additional_kwargs={})
 
         with (
             patch.object(attn_module, "DeviceOperator", BaseDeviceAdaptor),
@@ -841,9 +841,7 @@ class TestAscendAttentionBackendImpl(TestBase):
                     # is None, so clear it instead of leaking the previous
                     # case's value.
                     metadata.max_query_len = None
-                mock_get_forward_context.return_value = MagicMock(
-                    capturing=False, additional_kwargs={"capturing": False}
-                )
+                mock_get_forward_context.return_value = MagicMock(capturing=False, additional_kwargs={})
                 mock_fia.return_value = (torch.empty_like(query), None)
 
                 self.impl.key_cache = torch.empty(4, 128, 8, 64)
@@ -901,7 +899,7 @@ class TestAscendAttentionBackendImpl(TestBase):
                     # is None, so clear it instead of leaking the previous
                     # case's value.
                     metadata.max_query_len = None
-                mock_get_forward_context.return_value = MagicMock(capturing=True, additional_kwargs={"capturing": True})
+                mock_get_forward_context.return_value = MagicMock(capturing=True, additional_kwargs={})
 
                 impl = getattr(self, impl_attr)
                 impl.key_cache = torch.empty(4, 128, 8, 64)
@@ -1055,7 +1053,7 @@ class TestAscendAttentionBackendImpl(TestBase):
         )
 
         with (
-            patch.object(attn_module, "_EXTRA_CTX", MagicMock(capturing=False)),
+            patch.object(attn_module, "is_full_graph_capturing", return_value=False),
             patch.object(attn_module, "using_paged_attention", return_value=False),
             patch.object(self.impl, "_reshape_and_cache_pcp", return_value=(query, query, query, output)) as cache,
             patch.object(
@@ -1095,14 +1093,14 @@ class TestAscendAttentionBackendImpl(TestBase):
         metadata.slot_mapping = torch.zeros(10, dtype=torch.long)
         layer = self.layer_no_quant
 
-        mock_get_forward_context.return_value = MagicMock(capturing=False, additional_kwargs={"capturing": False})
+        mock_get_forward_context.return_value = MagicMock(capturing=False, additional_kwargs={})
         mock_npu_fused_infer_attention_score.return_value = (torch.ones(10, 8, 64), torch.ones(10, 8, 64))
         output = self.impl.forward(layer, query, key, value, kv_cache, metadata, output)
 
         mock_npu_fused_infer_attention_score.assert_called_once()
         assert output.shape == (10, 8, 64)
 
-    @patch("vllm_ascend.attention.attention_v1._EXTRA_CTX")
+    @patch("vllm_ascend.attention.attention_v1.is_full_graph_capturing", return_value=False)
     @patch("vllm_ascend.attention.attention_v1.DeviceOperator.reshape_and_cache")
     @patch("vllm_ascend.attention.attention_v1.torch_npu._npu_paged_attention")
     @patch("vllm_ascend.attention.attention_v1.using_paged_attention", return_value=True)
@@ -1111,10 +1109,9 @@ class TestAscendAttentionBackendImpl(TestBase):
         mock_using_paged_attention,
         mock_paged_attention,
         mock_reshape_and_cache,
-        mock_extra_ctx,
+        mock_is_capturing,
     ):
         """Test forward pass in DecodeOnly state"""
-        mock_extra_ctx.capturing = False
 
         query = torch.randn(4, 8 * 64)
         key = torch.randn(4, 8 * 64)
@@ -1153,7 +1150,7 @@ class TestAscendAttentionBackendImpl(TestBase):
         kv_cache = torch.empty(2, 5, 128, 8, 64)
         output = torch.empty(10, 8, 64)
 
-        mock_get_forward_context.return_value = MagicMock(capturing=False, additional_kwargs={"capturing": False})
+        mock_get_forward_context.return_value = MagicMock(capturing=False, additional_kwargs={})
 
         metadata = self.attn_metadata
         metadata.attn_state = AscendAttentionState.DecodeOnly
@@ -1171,14 +1168,13 @@ class TestAscendAttentionBackendImpl(TestBase):
         mock_fused_infer_attention_score.assert_called_once()
         assert output.shape == (10, 8, 64)
 
-    @patch("vllm_ascend.attention.attention_v1._EXTRA_CTX")
+    @patch("vllm_ascend.attention.attention_v1.is_full_graph_capturing", return_value=False)
     @patch("vllm_ascend.attention.attention_v1.DeviceOperator.reshape_and_cache")
     @patch("vllm_ascend.attention.attention_v1.torch_npu.npu_fused_infer_attention_score_v2")
     def test_forward_decode_only_swa_sink(
-        self, mock_fused_infer_attention_score_v2, mock_reshape_and_cache, mock_extra_ctx
+        self, mock_fused_infer_attention_score_v2, mock_reshape_and_cache, mock_is_capturing
     ):
         """Test forward pass in DecodeOnly state"""
-        mock_extra_ctx.capturing = False
 
         query = torch.randn(10, 8 * 64)
         key = torch.randn(10, 8 * 64)
@@ -1206,7 +1202,7 @@ class TestAscendAttentionBackendImpl(TestBase):
         mock_reshape_and_cache.assert_called_once()
         assert output.shape == (10, 8, 64)
 
-    @patch("vllm_ascend.attention.attention_v1._EXTRA_CTX")
+    @patch("vllm_ascend.attention.attention_v1.is_full_graph_capturing", return_value=False)
     @patch("vllm_ascend.attention.attention_v1.DeviceOperator.reshape_and_cache")
     @patch("vllm_ascend.attention.attention_v1.torch_npu._npu_paged_attention")
     @patch("vllm_ascend.attention.attention_v1.torch_npu.npu_fused_infer_attention_score")
@@ -1215,10 +1211,9 @@ class TestAscendAttentionBackendImpl(TestBase):
         mock_fused_infer_attention_score,
         mock_paged_attention,
         mock_reshape_and_cache,
-        mock_extra_ctx,
+        mock_is_capturing,
     ):
         """Test forward pass in DecodeOnly state when seq)len_mismatch"""
-        mock_extra_ctx.capturing = False
 
         query = torch.randn(10, 8, 64)
         key = torch.randn(10, 8, 64)

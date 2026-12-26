@@ -599,7 +599,6 @@ def _test_mla_attention_correctness(
         _EXTRA_CTX.num_tokens = num_tokens
         _EXTRA_CTX.is_draft_model = False
         _EXTRA_CTX.is_draft_model_prefill = False
-        _EXTRA_CTX.capturing = False
 
         backend_output, impl = run_mla_attention_backend(
             kv_cache_spec,

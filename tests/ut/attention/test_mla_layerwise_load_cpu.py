@@ -392,7 +392,8 @@ def test_decode_attention_runs_for_speculative_and_regular_paths(speculative):
         "torch": torch,
         "torch_npu": SimpleNamespace(npu_fused_infer_attention_score_v2=attention),
         "AscendAttentionState": state,
-        "_EXTRA_CTX": SimpleNamespace(is_draft_model=False, capturing=False),
+        "_EXTRA_CTX": SimpleNamespace(is_draft_model=False),
+        "is_full_graph_capturing": lambda: False,
         "get_graph_params": lambda: None,
     }
     impl = SimpleNamespace(

@@ -244,12 +244,6 @@ class ModelWithContext(nn.Module):
 
     def forward(self, *args, **kwargs):
         forward_context = get_forward_context()
-        # In warmup phase, capturing=False by default.
-        # when capturing, we need to set capturing=True in forward context.
-        _EXTRA_CTX.capturing = (
-            torch.npu.is_current_stream_capturing()
-            and forward_context.cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE
-        )
         if self.is_draft_model:
             _EXTRA_CTX.is_draft_model = True
         if self.is_draft_model_prefill:

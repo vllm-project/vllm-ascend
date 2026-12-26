@@ -763,18 +763,24 @@ def test_set_ascend_forward_context_pins_current_vllm_config(monkeypatch, model_
     assert seen["inside"] is False
 
 
-def test_extra_ctx_lives_in_additional_kwargs_and_hides_gpu_capturing(monkeypatch):
-    # GPU V2 ForwardContext has no vllm_config; Ascend extras live in
-    # additional_kwargs, start unset, and must not read (or write) the GPU
-    # ``capturing`` attribute on the forward context itself.
-    forward_context = SimpleNamespace(additional_kwargs={}, capturing=True)
-    monkeypatch.setattr(afc, "get_forward_context", lambda: forward_context)
+def test_extra_ctx_rejects_capturing(monkeypatch):
+    ctx = SimpleNamespace(additional_kwargs={}, capturing=True)
+    monkeypatch.setattr(afc, "get_forward_context", lambda: ctx)
+    with pytest.raises(AttributeError):
+        afc._EXTRA_CTX.capturing = False
+    with pytest.raises(AttributeError):
+        _ = afc._EXTRA_CTX.capturing
+    assert ctx.capturing is True
+    assert ctx.additional_kwargs == {}
 
-    assert afc._EXTRA_CTX.capturing is None
-    afc._EXTRA_CTX.capturing = False
-    assert afc._EXTRA_CTX.capturing is False
-    assert forward_context.capturing is True
-    assert forward_context.additional_kwargs["capturing"] is False
+
+@pytest.mark.parametrize("mode", [CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE])
+def test_full_graph_capture_tracks_stream_across_warmup(monkeypatch, mode):
+    ctx = SimpleNamespace(cudagraph_runtime_mode=mode)
+    monkeypatch.setattr(afc, "get_forward_context", lambda: ctx)
+    for active in (False, True, False):
+        monkeypatch.setattr(afc.torch.npu, "is_current_stream_capturing", lambda active=active: active)
+        assert afc.is_full_graph_capturing() is (active and mode != CUDAGraphMode.PIECEWISE)
 
 
 @pytest.mark.parametrize(

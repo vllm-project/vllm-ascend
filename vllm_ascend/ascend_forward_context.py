@@ -596,11 +596,19 @@ def get_moe_comm_type_for_layer(context, layer_name: str | None) -> MoECommType 
     return context.moe_comm_type
 
 
+def is_full_graph_capturing() -> bool:
+    # Warmup shares the runtime mode with capture. PIECEWISE segments
+    # can capture a stream but must not enter full-graph attention paths.
+    return (
+        torch.npu.is_current_stream_capturing()
+        and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE
+    )
+
+
 class _ExtraForwardContextProxy:
     """Unified forward-context access for the Model Runner V2 pipeline."""
 
     extra_attrs = (
-        "capturing",
         "moe_comm_type",
         "moe_comm_method",
         "draft_moe_comm_types",

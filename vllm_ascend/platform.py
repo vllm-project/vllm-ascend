@@ -744,10 +744,6 @@ class NPUPlatform(Platform):
             # initializing TP. Keep the minimal extras there.
             return {"dynamic_mx_quant_scale_alg": dynamic_mx_quant_scale_alg}
 
-        # NOTE: This cannot be set using set_forward_context
-        # due to multiple warmups before actual capturing.
-        capturing = False
-
         mmrs_fusion = True
         if is_moe_model(vllm_config):
             mmrs_fusion = False
@@ -794,7 +790,6 @@ class NPUPlatform(Platform):
             "moe_comm_method": moe_comm_method,
             "use_mega_moe": should_run_megamoe_for_batch(max_tokens_across_dp, vllm_config),
             "is_decode_only_node": _is_decode_only_node(vllm_config),
-            "capturing": capturing,
             "mmrs_fusion": mmrs_fusion,
             "num_tokens": num_tokens,
             "padded_length": padded_length,
