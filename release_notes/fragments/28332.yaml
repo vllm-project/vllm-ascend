@@ -1,0 +1,6 @@
+pr: 28332
+entries:
+  - category: bugfix
+    text: Fixed BailingMoE Lightning Attention prefill accuracy across block boundaries and non-256-aligned chunked prefills, crashes when Q/K head width exceeds 128, empty-sequence handling, and earlier-token NaN corruption when later tokens contain non-finite values under causal masking.
+    model: BailingMoE
+    hardware: [A2, A3]
