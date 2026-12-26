@@ -313,8 +313,11 @@ across PP stages. Therefore, the last stage can contain:
 - The local drafter and its supporting modules.
 
 If the last rank is constrained by memory or latency, reduce its target hidden
-layers with a custom partition. `draft_tensor_parallel_size` controls only the
-draft model's TP size; it does not define a draft-model PP partition.
+layers with a custom partition. `draft_tensor_parallel_size` does not define a
+draft-model PP partition, and on current Model Runner V2 it does not create a
+separate draft TP group either: the draft uses the target TP group. See
+[Draft Tensor Parallel Size](speculative_decoding.md#draft-tensor-parallel-size)
+for the affected methods and current behavior.
 
 The following matrix lists the features that can be stacked with PP. Support
 describes each individual feature combination with PP and remains subject to

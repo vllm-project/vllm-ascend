@@ -33,6 +33,15 @@ See [DFlash](#dflash) for draft checkpoint and graph requirements, [Sampling Con
 
 !!! warning
 
+    On the current Model Runner V2 path, `draft_tensor_parallel_size=1` does not
+    create a separate draft TP group when the target uses TP > 1. For
+    draft-model methods such as `eagle`, `eagle3`, `mtp`, `dflash`, `dspark`,
+    and `draft_model`, the draft model still runs on the target TP group. See
+    [Draft Tensor Parallel Size](#draft-tensor-parallel-size) for the affected
+    methods and current behavior.
+
+!!! warning
+
     In the rare cases where decode uses FIA with the TND layout, set `num_speculative_tokens` to at most `15`.
 
 ## Feature Usage
@@ -220,8 +229,11 @@ for the general mechanism.
 
 #### EAGLE
 
-Set `method` to `eagle`, `model` to the matching draft checkpoint, and
-`draft_tensor_parallel_size` to 1. The example uses ModelScope checkpoints.
+For a TP=1 target, set `method` to `eagle`, `model` to the matching draft
+checkpoint, and `draft_tensor_parallel_size` to 1. The example uses ModelScope
+checkpoints. If the target uses TP > 1, the draft still runs on the target TP
+group even when `draft_tensor_parallel_size` is `1`; see
+[Draft Tensor Parallel Size](#draft-tensor-parallel-size).
 
 **Offline inference**
 
@@ -835,6 +847,47 @@ upstream vLLM.
 
 ### Other Speculative Decoding Settings
 
+#### Draft Tensor Parallel Size {: #draft-tensor-parallel-size}
+
+On the current Model Runner V2 (MRV2) path, vLLM Ascend does not create a
+separate tensor-parallel process group for the draft model. The worker
+initializes model-parallel groups only from the target model's
+`parallel_config.tensor_parallel_size`. Therefore, when the target uses TP > 1,
+`draft_tensor_parallel_size=1` is accepted but does not make the draft model run
+at TP=1: the draft layers still query and use the target TP group, so the
+effective draft TP equals the target TP size. Omitting
+`draft_tensor_parallel_size` or setting it to the target TP size gives the same
+effective draft sharding and is the predictable choice on the current MRV2 path.
+
+!!! warning
+
+    With target TP > 1, setting `draft_tensor_parallel_size` to `1` does not
+    reduce draft memory per rank or create a single-rank drafter. The draft is
+    still sharded across the target TP group; plan memory, collective
+    communication, and latency for the target TP size.
+
+The following table summarizes current MRV2 behavior when the target model
+uses TP > 1:
+
+| `speculative_config.method` | Drafters | `draft_tensor_parallel_size=1` with target TP > 1 | Effective draft TP |
+| --- | --- | --- | --- |
+| `eagle`, `eagle3` | EAGLE and EAGLE-3 | Accepted; the value does not change draft sharding | Target TP |
+| `mtp` | MTP, including Gemma 4 MTP and Ascend multi-module MTP | Accepted; the value does not change draft sharding | Target TP |
+| `dflash` | DFlash, DFlash2, LiLiCorr, DSpine, XPress | Accepted; the value does not change draft sharding | Target TP |
+| `dspark` | DSpark checkpoints | Accepted by the common path; model-specific validators or EPLB topologies can reject it (see below) | Target TP |
+| `draft_model` | Standalone draft LLM | Accepted; the value does not change draft sharding | Target TP |
+| `ngram`, `suffix` | Prompt and request-history matching | Not applicable; no draft model is loaded | None |
+| `extract_hidden_states` | Target hidden-state collection | Not a draft-model TP setting; the helper uses the target config | Target TP |
+
+- `dfly` is not silently ignored: the DFly speculator requires the draft TP to
+  equal the target TP and raises `ValueError` otherwise.
+- For `dspark`, model-specific validators and some EPLB topologies can reject
+  a mismatched draft TP instead of ignoring it; for example, Cohere DSpark
+  requires the draft and target TP sizes to match.
+- Configuration-level logic can still read the configured value, for example
+  for DSpark sizing, EPLB checks, or compile hash factors. This does not create
+  a separate draft TP group or change how draft layers are sharded.
+
 #### P/D Separation
 
 Set `num_speculative_tokens` on the prefill and decode roles when speculative decoding is enabled.
@@ -1026,4 +1079,4 @@ See [vLLM's Prometheus metrics for speculative decoding](https://docs.vllm.ai/en
 | `method` | `str` | `None` | When the method cannot be inferred | Speculative decoding method. See [Use Cases](#use-cases) for supported methods. |
 | `model` | `str` | `None` | When separate draft or assistant weights cannot be resolved automatically | Local path or checkpoint ID for the draft or assistant model. |
 | `num_speculative_tokens` | `int` | `None` | When the draft length cannot be inferred | Positive number of draft tokens to generate per step (`K`). Some checkpoints supply it through `n_predict`. |
-| `draft_tensor_parallel_size` | `int` | `None` | No | Tensor parallel size of the draft model. Set to `1` or the target TP size, subject to the drafter's requirements. |
+| `draft_tensor_parallel_size` | `int` | `None` | No | Tensor parallel size of the draft model. Allowed values are `1` or the target TP size, subject to the drafter's requirements. On current MRV2, it does not create a separate draft TP group; with target TP > 1, the effective draft TP is the target TP even when set to `1`. See [Draft Tensor Parallel Size](#draft-tensor-parallel-size). |
