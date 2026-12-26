@@ -1,0 +1,18 @@
+pr: 28323
+entries:
+  - category: feature
+    text: >-
+      The example PD load balance proxy now probes the /health endpoint of
+      its prefill and decode backends, stops routing to backends that keep
+      failing, and retries a request on another backend when the selected
+      prefill or decode backend fails before returning any data. The
+      thresholds can be tuned with the new --health-check-*, --cb-* and
+      --failover-* command-line flags, and per-backend state is reported by
+      the /healthcheck and /metrics endpoints.
+  - category: config
+    text: >-
+      Health probing, circuit breaking and request failover are now enabled
+      by default in the example PD load balance proxy; previously none of
+      them ran. No action is needed to use them. Pass --disable-health-check,
+      --disable-circuit-breaker or --disable-failover to restore the previous
+      behavior.
