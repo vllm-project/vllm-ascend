@@ -17,6 +17,7 @@
 
 import unittest
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
@@ -82,7 +83,8 @@ class TestCacheConfigHelpers(unittest.TestCase):
     def test_as_positive_int_invalid_values_fall_back_to_default(self):
         self.assertEqual(_as_positive_int(4, 7), 4)
         self.assertEqual(_as_positive_int("5", 7), 5)
-        for value in ("bad", None, 0, -3, {}):
+        values: tuple[Any, ...] = ("bad", None, 0, -3, {})
+        for value in values:
             with self.subTest(value=value):
                 self.assertEqual(_as_positive_int(value, 7), 7)
 
@@ -269,7 +271,7 @@ class TestCacheConfigHelpers(unittest.TestCase):
 
     def test_is_capacity_only_requires_all_conditions(self):
         self.assertTrue(is_capacity_only(_config()))
-        cases = [
+        cases: list[dict[str, Any]] = [
             {"kv_role": "kv_producer"},
             {"connector": "MooncakeConnectorV2"},
             {"extra": {"enable_lookup": True}},
