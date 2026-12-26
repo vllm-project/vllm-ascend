@@ -459,11 +459,8 @@ def resample(
         if draft_logits.stride(-1) != 1:
             raise ValueError("draft_logits vocabulary dimension must be contiguous")
         draft_vocab_size = draft_logits.size(-1)
-        if vllm_version_is("0.35.0"):
-            vocab_size = min(vocab_size, draft_vocab_size)
-        else:
-            # Main treats target-only tokens as having zero draft mass.
-            assert draft_vocab_size <= vocab_size
+        # Main treats target-only tokens as having zero draft mass.
+        assert draft_vocab_size <= vocab_size
     elif draft_logits is None:
         draft_logits = target_logits.new_empty(1, 1, 1)
 
@@ -501,7 +498,7 @@ def resample(
         BLOCK_SIZE=_RESAMPLE_BLOCK_SIZE,
         HAS_DRAFT_LOGITS=has_draft_logits,
         USE_BLOCK_VERIFICATION=use_block_verification,
-        NAN_SAFE=not vllm_version_is("0.35.0"),
+        NAN_SAFE=not vllm_version_is("0.36.0"),
         has_auto_blockify_blacklist_op=True,
     )
 
@@ -539,5 +536,5 @@ def resample(
         HAS_DRAFT_LOGITS=has_draft_logits,
         RESAMPLE_NOISE_SALT=1 << 29,
         USE_BLOCK_VERIFICATION=use_block_verification,
-        NAN_SAFE=not vllm_version_is("0.35.0"),
+        NAN_SAFE=not vllm_version_is("0.36.0"),
     )

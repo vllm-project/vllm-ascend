@@ -530,7 +530,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
         self._pcp_partitioned = value
 
     def replace(self, **kwargs):
-        if not vllm_version_is("0.35.0"):
+        if not vllm_version_is("0.36.0"):
             # dataclasses.replace would copy the derived True when switching
             # from a target context to replicated draft attention.
             kwargs.setdefault("pcp_partitioned", self._pcp_partitioned)
@@ -543,6 +543,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
         def _slice_reqs(x):
             return x[:num_actual_reqs] if x is not None else None
 
+        pcp_partitioned_extra = {} if vllm_version_is("0.36.0") else {"pcp_partitioned": self._pcp_partitioned}
         return AscendCommonAttentionMetadata(
             query_start_loc=self.query_start_loc[: num_actual_reqs + 1],
             query_start_loc_cpu=self.query_start_loc_cpu[: num_actual_reqs + 1],
@@ -553,7 +554,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             num_actual_tokens=num_actual_tokens,
             max_query_len=self.max_query_len,
             pcp_context=self.pcp_context,
-            **({} if vllm_version_is("0.35.0") else {"pcp_partitioned": self._pcp_partitioned}),
+            **pcp_partitioned_extra,
             pcp_cache_group_idx=self.pcp_cache_group_idx,
             draft_index=self.draft_index,
             decode_token_per_req=self.decode_token_per_req,
