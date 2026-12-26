@@ -11,7 +11,7 @@ is installed from. The example versions below follow the pins on the development
 | torch | 2.13.0+cpu | `requirements.txt`<br>`pyproject.toml` `[build-system]`<br>`CMakeLists.txt` | PyTorch CPU index <https://download.pytorch.org/whl/cpu/> |
 | torch-npu | 2.13.0.post2 | `requirements.txt`<br>`pyproject.toml` `[build-system]` | PyPI <https://pypi.org/simple> |
 | torchvision / torchaudio | 0.28.0 / 2.11.0 | `requirements.txt` | PyTorch CPU index (images), PyPI (CI) |
-| triton-ascend | 3.6.0+dev20261215 | `requirements.txt`<br>`pyproject.toml` `[build-system]`<br>`.github/workflows/_selected_tests.yaml`<br>`.github/workflows/schedule_main2main.yaml` | Ascend mirror (nightly) <https://repo.huaweicloud.com/ascend/repos/pypi/nightly> |
+| triton-ascend | 3.6.0.post3 | `requirements.txt`<br>`pyproject.toml` `[build-system]`<br>`.github/workflows/_selected_tests.yaml`<br>`.github/workflows/schedule_main2main.yaml` | PyPI <https://pypi.org/simple> |
 | memfabric-hybrid / memcache-hybrid | 1.5.0.dev20261221 | `requirements.txt`<br>`pyproject.toml` `[build-system]` | Ascend mirror (nightly) <https://repo.huaweicloud.com/ascend/repos/pypi/nightly> |
 | mindie-motor-coord | 3.3.0.dev20261217 | `requirements.txt`<br>`pyproject.toml` `[build-system]` | Ascend mirror (nightly) <https://repo.huaweicloud.com/ascend/repos/pypi/nightly> |
 | flash-linear-attention-npu (FLA) | 26.11.0.dev20261210 | Image build —<br>`Dockerfile`<br>`Dockerfile.openEuler`<br>`Dockerfile.a3`<br>`Dockerfile.a3.openEuler`<br>`Dockerfile.a5`<br>`Dockerfile.a5.openEuler`<br>PR —<br>`.github/workflows/_selected_tests.yaml`<br>`_selected_tests_upstream.yaml`<br>`schedule_e2e_upstream_test.yaml`<br>main2main —<br>`.github/workflows/schedule_main2main.yaml` | Ascend mirror (nightly) <https://repo.huaweicloud.com/ascend/repos/pypi/nightly>; the nightly build is published as `26.11.0.dev20261210+<commit>` for both x86_64 and aarch64; pin with `==26.11.0.dev20261210` (PEP 440 ignores the local version; `===` would require the full `+<commit>` string), and pip selects the matching wheel |
@@ -38,14 +38,14 @@ file. The `-` lines use the example versions from the table; replace
 -torch-npu==2.13.0.post2
 -torchvision==0.28.0
 -torchaudio==2.11.0
--triton-ascend===3.6.0+dev20261215
+-triton-ascend==3.6.0.post3
 -memfabric-hybrid===1.5.0.dev20261221
 -memcache-hybrid===1.5.0.dev20261221
 +torch==<new-version>
 +torch-npu==<new-version>
 +torchvision==<compatible-torchvision-version>
 +torchaudio==<compatible-torchaudio-version>
-+triton-ascend===<new-version>
++triton-ascend==<new-version>
 +memfabric-hybrid===<new-version>
 +memcache-hybrid===<new-version>
 ```
@@ -57,12 +57,12 @@ file. The `-` lines use the example versions from the table; replace
 -    "torch==2.13.0+cpu",
 -    "memfabric-hybrid===1.5.0.dev20261221",
 -    "memcache-hybrid===1.5.0.dev20261221",
--    "triton-ascend===3.6.0+dev20261215"
+-    "triton-ascend==3.6.0.post3"
 +    "torch-npu==<new-version>",
 +    "torch==<new-version>",
 +    "memfabric-hybrid===<new-version>",
 +    "memcache-hybrid===<new-version>",
-+    "triton-ascend===<new-version>"
++    "triton-ascend==<new-version>"
 ```
 
 ### `CMakeLists.txt`
@@ -126,11 +126,11 @@ Update `TORCH_REQUIRED_VERSION` to match the PyTorch pin in `requirements.txt`.
 
 ```diff
 -uv pip install 'mooncake-transfer-engine-npu===0.3.14.post1'
--uv pip install --force-reinstall --no-deps 'triton-ascend===3.6.0+dev20261215'
+-uv pip install --force-reinstall --no-deps 'triton-ascend==3.6.0.post3'
 -uv pip install --no-deps "flash-linear-attention-npu-${NPU_TYPE}===26.10.0+feature"
 -uv pip install --no-deps flash-linear-attention-npu-a3===26.10.0+feature
 +uv pip install 'mooncake-transfer-engine-npu===<new-version>'
-+uv pip install --force-reinstall --no-deps 'triton-ascend===<new-version>'
++uv pip install --force-reinstall --no-deps 'triton-ascend==<new-version>'
 +uv pip install --no-deps "flash-linear-attention-npu-${NPU_TYPE}===<new-version>"
 +uv pip install --no-deps flash-linear-attention-npu-a3===<new-version>
 ...
@@ -144,10 +144,10 @@ Update `TORCH_REQUIRED_VERSION` to match the PyTorch pin in `requirements.txt`.
 
 ```diff
 -uv pip install 'mooncake-transfer-engine-npu===0.3.14.post1'
--uv pip install --force-reinstall --no-deps 'triton-ascend===3.6.0+dev20261215'
+-uv pip install --force-reinstall --no-deps 'triton-ascend==3.6.0.post3'
 -uv pip install --no-deps flash-linear-attention-npu-a3===26.10.0+feature
 +uv pip install 'mooncake-transfer-engine-npu===<new-version>'
-+uv pip install --force-reinstall --no-deps 'triton-ascend===<new-version>'
++uv pip install --force-reinstall --no-deps 'triton-ascend==<new-version>'
 +uv pip install --no-deps flash-linear-attention-npu-a3===<new-version>
 ```
 
