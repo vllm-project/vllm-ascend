@@ -852,7 +852,9 @@ class KVPoolScheduler:
             if last_block_key is not None:
                 request_tracker.last_block_key = last_block_key
         if new_block_ids is not None:
-            request_tracker.update(new_block_ids)
+            # Match allocate_slots/remove_skipped_blocks so retired Mamba slots
+            # are nulled before a recycled block ID is appended to the tracker.
+            request_tracker.update(new_block_ids, cached_reqs.num_computed_tokens[i])
         load_spec = None
         return self._build_req_meta(
             request_tracker,
@@ -1005,6 +1007,9 @@ class KVPoolScheduler:
         for group_id in self.mamba_group_ids:
             group_block_ids = req_meta.block_ids_by_group[group_id]
             current_step_sending.extend([block_id for block_id in group_block_ids if block_id > 0])
+        # BlockPool.free_blocks deduplicates physical blocks. Take one matching
+        # reference per save event even if a source occurs in multiple slots.
+        current_step_sending = list(dict.fromkeys(current_step_sending))
         logger.debug("event: %s touch blocks: %s", using_event_id, current_step_sending)
         assert self._block_pool is not None
         self._block_pool.touch([self._block_pool.blocks[block_id] for block_id in current_step_sending])
