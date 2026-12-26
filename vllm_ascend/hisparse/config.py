@@ -86,6 +86,16 @@ def reconcile_hisparse_auto_host_mem_config(vllm_config: VllmConfig) -> None:
                 ),
                 None,
             )
-            if hisparse_idx is not None and memfabric_idx is not None and hisparse_idx > memfabric_idx:
-                # validate_hisparse_pd_order() requires HiSparseConnector before MemFabric MooncakeConnectorV2.
-                connectors.insert(memfabric_idx, connectors.pop(hisparse_idx))
+            if memfabric_idx is not None:
+                if hisparse_idx is not None and hisparse_idx > memfabric_idx:
+                    # validate_hisparse_pd_order() requires HiSparseConnector before MemFabric MooncakeConnectorV2.
+                    connectors.insert(memfabric_idx, connectors.pop(hisparse_idx))
+                    memfabric_idx += 1
+                offload_idx = next(
+                    (i for i, c in enumerate(connectors) if c.get("kv_connector") == "OffloadingConnector"),
+                    None,
+                )
+                if offload_idx is not None and offload_idx > memfabric_idx:
+                    # Place OffloadingConnector ahead of MemFabric MooncakeConnectorV2 so D checks local CPU offload
+                    # before claiming remote prefill tokens from P.
+                    connectors.insert(memfabric_idx, connectors.pop(offload_idx))
