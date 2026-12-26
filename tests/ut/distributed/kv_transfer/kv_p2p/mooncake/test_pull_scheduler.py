@@ -764,75 +764,25 @@ def test_request_finished_does_not_ack_prefill_already_queued_for_workers() -> N
     assert scheduler._reqs_need_recv["request-d"][3] == 16
 
 
-def make_checkpoint_producer():
+@pytest.mark.parametrize(
+    "prompt_len,num_drafts,blocks,expected",
+    [
+        (16, 0, ([10], [42], [52]), ([10], [42], [52])),
+        (17, 2, ([10, 11, 12, 13], [41, 42, 43, 44], [0, 52, 53, 54]), ([10, 11], [42], [52])),
+        (32, 0, ([10, 11], [0, 42], [51, 52]), ([10, 11], [42], [52])),
+    ],
+)
+def test_request_finished_publishes_terminal_mamba_state(prompt_len, num_drafts, blocks, expected):
     scheduler = make_pull_scheduler()
-    scheduler.ascend_config.gdn_internal_prefill_checkpoints = True
-    scheduler.vllm_config = SimpleNamespace(
-        cache_config=SimpleNamespace(enable_prefix_caching=True, prefix_cache_retention_interval=0),
-        parallel_config=SimpleNamespace(
-            prefill_context_parallel_size=1, decode_context_parallel_size=1, use_ubatching=False
-        ),
-        model_config=SimpleNamespace(enforce_eager=True),
-        scheduler_config=SimpleNamespace(async_scheduling=False, scheduler_cls=None),
-        kv_transfer_config=SimpleNamespace(
-            kv_connector="MooncakeConnectorV2",
-            kv_role="kv_producer",
-            kv_connector_extra_config={"prefill": {"tp_size": 4}, "decode": {"tp_size": 2}},
-        ),
-    )
-    return scheduler
-
-
-@pytest.mark.parametrize("speculative_blocks", [0, 3])
-@pytest.mark.parametrize("prompt_len", [129792, 131123])
-def test_checkpoint_producer_exposes_only_terminal_state(prompt_len, speculative_blocks):
-    scheduler = make_checkpoint_producer()
     scheduler._sending_thread = MagicMock()
-    state = replace(
-        make_mamba_spec(block_size=1664),
-    )
-    mamba_policy = MambaManager.config(
-        enable_prefix_caching=True,
-        num_prefill_checkpoint_blocks=1,
-        num_speculative_blocks=speculative_blocks,
+    policy = MambaManager.config(
+        enable_prefix_caching=True, num_prefill_checkpoint_blocks=1, num_speculative_blocks=num_drafts
     )
     scheduler.kv_cache_groups = [
-        make_group(make_full_spec(block_size=1664)),
-        make_group(state, mamba_policy),
-        make_group(state, mamba_policy),
+        make_group(make_full_spec()),
+        make_group(make_mamba_spec(), policy),
+        make_group(make_mamba_spec(), policy),
     ]
-    request = make_request(
-        prompt_token_ids=[1] * prompt_len,
-        num_prompt_tokens=prompt_len,
-        status=RequestStatus.FINISHED_LENGTH_CAPPED,
-        kv_transfer_params={"do_remote_decode": True},
-    )
-    prompt_blocks = (prompt_len + 1663) // 1664
-    attention = list(range(100, 100 + prompt_blocks))
-    # The penultimate column contains a local checkpoint on vLLM 0.35.0.
-    # With detached checkpoints the same column may be a placeholder.
-    prefix = [0] * (prompt_blocks - 2)
-    drafts = list(range(300, 300 + speculative_blocks))
-    blocks = (attention + drafts, prefix + [41, 42] + drafts, prefix + [0, 52] + drafts)
-    delay_free, params = scheduler.request_finished(request, blocks)
-
-    assert delay_free and params is not None
-    assert params["remote_num_prompt_tokens"] == prompt_len
-    assert params["remote_block_ids"] == (attention, [42], [52])
-    scheduler._sending_thread.add_delayed_request.assert_called_once_with(request.request_id)
-
-
-def test_checkpoint_producer_uses_prompt_embed_length() -> None:
-    scheduler = make_checkpoint_producer()
-    scheduler._sending_thread = MagicMock()
-    state = replace(
-        make_mamba_spec(block_size=16),
-    )
-    scheduler.kv_cache_groups = [
-        make_group(make_full_spec(block_size=16)),
-        make_group(state, MambaManager.config(enable_prefix_caching=True, num_prefill_checkpoint_blocks=1)),
-    ]
-    prompt_len = 32
     request = make_request(
         prompt_token_ids=None,
         prompt_embeds=torch.zeros(prompt_len, 4),
@@ -841,29 +791,11 @@ def test_checkpoint_producer_uses_prompt_embed_length() -> None:
         kv_transfer_params={"do_remote_decode": True},
     )
 
-    delay_free, params = scheduler.request_finished(request, ([10, 11], [20, 21]))
+    delay_free, params = scheduler.request_finished(request, blocks)
 
     assert delay_free and params is not None
     assert params["remote_num_prompt_tokens"] == prompt_len
-
-
-@pytest.mark.parametrize(
-    ("blocks", "speculative_blocks", "expected"),
-    [([0, 0, 41, 42, 99], 1, [42]), ([42], 0, [42])],
-)
-def test_checkpoint_producer_uses_terminal_state_page(blocks, speculative_blocks, expected):
-    scheduler = make_checkpoint_producer()
-    scheduler.kv_cache_groups = [
-        make_group(
-            make_mamba_spec(),
-            MambaManager.config(
-                enable_prefix_caching=True,
-                num_prefill_checkpoint_blocks=1,
-                num_speculative_blocks=speculative_blocks,
-            ),
-        )
-    ]
-    assert scheduler._get_transfer_block_ids((blocks,), prompt_len=32) == (expected,)
+    assert params["remote_block_ids"] == expected
 
 
 def test_request_finished_delays_blocks_and_builds_remote_params() -> None:

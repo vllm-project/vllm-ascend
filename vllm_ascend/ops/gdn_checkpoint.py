@@ -19,25 +19,20 @@ GDN_CHECKPOINT_ALIGNMENT = 64
 def _supports_checkpoint_boundary_policy(config) -> bool:
     transfer = config.kv_transfer_config
     if transfer is None:
-        # Local prefill keeps the original checkpoint eligibility. Layer
-        # initialization performs the model and cache capability checks.
         return True
 
-    # Limit PD to the non-pooled pull producer. Its prefix lookup and final
-    # state transfer share the same truncated prompt endpoint.
-    extra_config = transfer.kv_connector_extra_config or {}
-    return not (
-        transfer.kv_connector != "MooncakeConnectorV2"
-        or transfer.kv_role != "kv_producer"
-        or not {"prefill", "decode"} <= set(extra_config)
-        or "pool" in extra_config
-        or extra_config.get("use_layerwise", False)
-        or not getattr(config.model_config, "enforce_eager", False)
-        or not getattr(config.cache_config, "enable_prefix_caching", False)
-        or getattr(config.cache_config, "prefix_cache_retention_interval", None) != 0
-        or getattr(config.parallel_config, "prefill_context_parallel_size", 1) != 1
-        or getattr(config.parallel_config, "decode_context_parallel_size", 1) != 1
-        or getattr(config.parallel_config, "use_ubatching", False)
+    # The non-pooled Mooncake pull producer uses the same truncated prompt
+    # for prefix lookup and terminal state transfer.
+    if transfer.kv_connector != "MooncakeConnectorV2" or transfer.kv_role != "kv_producer":
+        return False
+    extra = transfer.kv_connector_extra_config
+    if "pool" in extra or extra.get("use_layerwise") or not {"prefill", "decode"}.issubset(extra):
+        return False
+
+    return (
+        config.model_config.enforce_eager
+        and config.cache_config.prefix_cache_retention_interval == 0
+        and config.parallel_config.decode_context_parallel_size == 1
     )
 
 
