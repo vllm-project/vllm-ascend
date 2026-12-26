@@ -11,7 +11,11 @@ from unittest.mock import Mock
 import httpx
 import msgspec
 import pytest
+from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
+from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiKVConnectorWorkerMetadata
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager, SlidingWindowManager
+from vllm.v1.metrics.stats import PrefillStats
+from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
 from zmq.constants import SocketOption, SocketType
 from zmq.sugar.context import Context
@@ -23,11 +27,14 @@ from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.helpers import (
     make_mamba_spec,
 )
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+from vllm_ascend.distributed.kv_transfer.ascend_multi_connector import AscendMultiConnector
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import utils
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import GET_META_MSG
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePushConnector
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeTransferMetadata,
     MooncakeTransferMetadataGroups,
+    PushWorkerMetadata,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler import (
     ACK_MSG,
@@ -83,6 +90,7 @@ def scheduler():
     obj.kv_cache_groups = [make_group(make_full_spec()) for _ in range(2)]
     obj.num_speculative_tokens = 0
     obj._reqs_pending_recv = {}
+    obj._pending_usage = {}
     obj._reqs_need_send_layerwise = {}
     obj._reqs_sent_to_worker = set()
     obj._reqs_need_send = {}
@@ -238,6 +246,7 @@ def producer_scheduler(scheduler):
 
 def prefill_request(request_id="p-request"):
     return SimpleNamespace(
+        prefill_stats=PrefillStats(),
         request_id=request_id,
         num_prompt_tokens=48,
         kv_transfer_params={
@@ -280,6 +289,95 @@ def allocate(scheduler, request, blocks=([1], [11])):
     scheduler.update_state_after_alloc(request, SimpleNamespace(get_block_ids=lambda: blocks), 0)
 
 
+@pytest.mark.parametrize(
+    "cached,outcome,expected",
+    [
+        (0, "ok", 0),
+        (16, "ok", 16),
+        (None, "ok", 31),
+        (33, "ok", 31),
+        (16, "failed", 31),
+        (16, "abort", 31),
+        (16, "recompute", 8),
+        (True, "ok", 31),
+    ],
+)
+def test_push_usage_after_global_receive(scheduler, cached, outcome, expected):
+    scheduler.metaserver_client = Mock()
+    request = SimpleNamespace(
+        request_id="d-request-12345678",
+        kv_transfer_params={"do_remote_prefill": True, "num_computed_tokens": 0},
+        prefill_stats=PrefillStats(),
+    )
+    request.prefill_stats.set(32, 0, 31)
+    req_id = request.request_id
+    scheduler.update_state_after_alloc(request, SimpleNamespace(get_block_ids=lambda: ([1, 2], [3, 4])), 31)
+    # Metadata may arrive before the last D rank completes, or after cancellation.
+    if outcome == "abort":
+        scheduler.request_finished(request, ([], []))
+        assert not scheduler._pending_usage
+    meta = PushWorkerMetadata({req_id: cached}) if cached is not None else None
+    scheduler.update_connector_output(SimpleNamespace(kv_connector_worker_meta=meta, finished_recving=None))
+    assert request.prefill_stats.num_cached_tokens == 31
+    scheduler.update_connector_output(
+        SimpleNamespace(
+            kv_connector_worker_meta=None,
+            finished_recving={req_id},
+            failed_recving={req_id} if outcome == "failed" else set(),
+        )
+    )
+    assert not scheduler._pending_usage
+    stats = request.prefill_stats
+    if outcome == "recompute":
+        stats.set(32, 8, 0)
+        stats.finalize(32)
+        assert (stats.num_cached_tokens, stats.num_cache_creation_tokens) == (expected, 24)
+        return
+    stats.finalize(32)
+    assert stats.num_cached_tokens == expected
+    assert stats.num_cache_creation_tokens == 1
+    assert stats.num_external_cached_tokens == 31
+    assert stats.num_computed_tokens == 1
+
+
+@pytest.mark.parametrize("push_index,failed", [(0, False), (1, False), (0, True)])
+def test_multi_connector_waits_for_all_decode_ranks(scheduler, push_index, failed):
+    multi = AscendMultiConnector.__new__(AscendMultiConnector)
+    multi._async_restore_source = None
+    sibling = Mock()
+    push = object.__new__(MooncakePushConnector)
+    push.connector_scheduler = scheduler
+    multi._connectors = [sibling]
+    multi._connectors.insert(push_index, push)
+    req_id = "decode"
+    stats = PrefillStats()
+    stats.set(48, 0, 47)
+    req = SimpleNamespace(prefill_stats=stats)
+    scheduler._pending_usage[req_id] = (req, None)
+    aggregator = KVOutputAggregator(2)
+    for rank in (0, 1):
+        # The sibling has metadata on the other rank and must not overwrite Push.
+        slots = [None, None]
+        slots[push_index if rank == 0 else 1 - push_index] = PushWorkerMetadata({req_id: 32 if rank == 0 else 8})
+        worker_output = KVConnectorOutput(
+            finished_recving={req_id},
+            failed_recving={req_id} if rank and failed else set(),
+            kv_connector_worker_meta=MultiKVConnectorWorkerMetadata(tuple(slots)),
+        )
+        outputs = [SimpleNamespace(kv_connector_output=KVConnectorOutput()) for _ in range(2)]
+        outputs[rank].kv_connector_output = worker_output
+        result = aggregator.aggregate(outputs, output_rank=1)
+        assert result is not None and result.kv_connector_output is not None
+        combined = result.kv_connector_output
+        multi.update_connector_output(combined)
+        assert isinstance(combined.kv_connector_worker_meta, MultiKVConnectorWorkerMetadata)
+        if rank == 0:
+            assert req.prefill_stats is stats
+    req.prefill_stats.finalize(48)
+    assert req.prefill_stats.num_cached_tokens == (47 if failed else 32)
+    assert not scheduler._pending_usage
+
+
 def test_producer_snapshots_new_and_cached_prefill_chunks(producer_scheduler):
     scheduler = producer_scheduler
     request = prefill_request()
@@ -292,6 +390,7 @@ def test_producer_snapshots_new_and_cached_prefill_chunks(producer_scheduler):
     assert chunk.local_block_ids == ((1, 2), (11, 12))
     assert (chunk.num_computed_tokens, chunk.num_scheduled_tokens, chunk.num_prompt_tokens) == (16, 16, 48)
     assert chunk.request_id == "d-request-123"
+    assert chunk.prefill_cached_tokens == 0
     assert not second.push_requests
     third = scheduler.build_connector_meta(step(request, ([3], [13]), computed=32, scheduled=20))
     assert third.push_send_requests[request.request_id].num_scheduled_tokens == 16
@@ -316,11 +415,13 @@ def test_producer_mamba_excludes_speculative_tail(producer_scheduler, num_specul
 
 def test_prefix_hit_publishes_cached_prefix_and_new_token_range(producer_scheduler):
     request = prefill_request()
+    request.prefill_stats.set(48, 16, 16)
     allocate(producer_scheduler, request, ([1, 2, 3], [11, 12, 13]))
     output = step(request, ([1, 2, 3], [11, 12, 13]))
     output.scheduled_new_reqs[0].num_computed_tokens = 32
     chunk = producer_scheduler.build_connector_meta(output).push_send_requests[request.request_id]
     assert (chunk.num_computed_tokens, chunk.num_scheduled_tokens) == (32, 16)
+    assert chunk.prefill_cached_tokens == 32
     assert chunk.local_block_ids == ((1, 2, 3), (11, 12, 13))
 
 
@@ -456,7 +557,7 @@ def test_metaserver_failure_is_propagated_without_redispatch(scheduler, failure,
     assert len(calls) == (3 if failure == "connect" else 1)
     # The next metadata-only step carries failures; other scheduler hooks
     # neither raise nor consume the result before the worker can see it.
-    scheduler.update_connector_output(SimpleNamespace(finished_recving=set()))
+    scheduler.update_connector_output(SimpleNamespace(finished_recving=set(), kv_connector_worker_meta=None))
     scheduler.update_state_after_alloc(SimpleNamespace(kv_transfer_params=None), None, 0)
     meta = scheduler.build_connector_meta(SimpleNamespace())
     assert meta.push_failed_requests == {"request": failure == "connect"}

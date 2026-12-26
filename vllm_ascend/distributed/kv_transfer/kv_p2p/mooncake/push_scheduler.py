@@ -12,6 +12,7 @@ from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandshakeMetadata
 from vllm.utils.network_utils import make_zmq_path
+from vllm.v1.metrics.stats import PrefillStats
 from vllm.v1.request import RequestStatus
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import (
@@ -22,6 +23,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import (
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
     MooncakeTransferMetadataGroups,
+    PushWorkerMetadata,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import MooncakeMetaserverClient
 
@@ -31,6 +33,27 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.outputs import KVConnectorOutput
     from vllm.v1.request import Request
+
+
+class _PushPrefillStats(PrefillStats):
+    """Keep D's physical KV counts until vLLM computes cache creation."""
+
+    def __init__(self, stats: PrefillStats, cached_tokens: int) -> None:
+        super().__init__()
+        super().set(stats.num_prompt_tokens, stats.num_local_cached_tokens, stats.num_external_cached_tokens)
+        self._prefill_cached_tokens: int | None = cached_tokens
+
+    def set(self, num_prompt_tokens: int, num_local_cached_tokens: int, num_external_cached_tokens: int) -> None:
+        # A fresh prefill after preemption no longer belongs to the completed Push.
+        self._prefill_cached_tokens = None
+        super().set(num_prompt_tokens, num_local_cached_tokens, num_external_cached_tokens)
+
+    def finalize(self, num_cached_tokens: int) -> None:
+        super().finalize(num_cached_tokens)
+        if self._prefill_cached_tokens is not None:
+            # The API and aggregate cached-token metrics share this field.
+            # Keep the source counters and actual compute count local to D.
+            self.num_cached_tokens = self._prefill_cached_tokens
 
 
 class MooncakePushMetadataThread(MooncakeMetadataThread):
@@ -59,6 +82,7 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
         super().__init__(vllm_config, engine_id, kv_cache_config)
         self._metadata_thread: MooncakePushMetadataThread | None = None
         self._reqs_pending_recv: dict[str, tuple[Request, BlockIds, int]] = {}
+        self._pending_usage: dict[str, tuple[Request, int | None]] = {}
         self._reqs_need_send_layerwise: dict[str, tuple[Request, BlockIds, int]] = {}
         self._reqs_sent_to_worker: set[str] = set()
         self._reqs_need_send: dict[str, float] = {}
@@ -68,6 +92,7 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
         self.metaserver_client = MooncakeMetaserverClient() if self.kv_transfer_config.is_kv_consumer else None
 
     def shutdown(self) -> None:
+        self._pending_usage.clear()
         try:
             if self.metaserver_client is not None:
                 self.metaserver_client.shutdown()
@@ -105,6 +130,8 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
             if params.get("do_virtual", False):
                 # Health probes complete locally without dispatching P through the proxy.
                 return
+            if num_external_tokens > 0:
+                self._pending_usage[request.request_id] = (request, None)
             # The proxy matches external IDs; workers retain the full D ID.
             external_request_id = request.request_id[:-9]
             # D may replay the last prompt token. Align the published table's
@@ -160,6 +187,7 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
                 local_num_computed_tokens = num_computed_tokens[req_id]
                 if local_num_computed_tokens >= request.num_prompt_tokens:
                     continue
+                stats = request.prefill_stats
                 meta.add_new_push_send_req(
                     request_id=req_id,
                     # Match D's transfer table: the final Mamba block must be
@@ -172,6 +200,7 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
                     ),
                     kv_transfer_params=request.kv_transfer_params,
                     num_external_tokens=num_external_tokens,
+                    prefill_cached_tokens=stats.num_cached_tokens if stats is not None else None,
                 )
                 self._reqs_sent_to_worker.add(req_id)
             # These notifications must also be delivered in connector-only steps.
@@ -202,6 +231,7 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
 
     def request_finished(self, request: "Request", block_ids: BlockIds) -> tuple[bool, dict[str, Any] | None]:
         if not self.kv_transfer_config.is_kv_producer:
+            self._pending_usage.pop(request.request_id, None)
             params = request.kv_transfer_params
             if params is not None and params.get("do_virtual", False):
                 self._reqs_pending_recv.pop(request.request_id, None)
@@ -238,6 +268,7 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
 
     def update_connector_output(self, connector_output: "KVConnectorOutput") -> None:
         if not self.kv_transfer_config.is_kv_producer:
+            self._update_prefill_usage(connector_output)
             return
         finished_sending: set[str] = set()
         for req_id in connector_output.finished_sending or ():
@@ -250,6 +281,23 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
                 self._reqs_aborted.pop(req_id, None)
         if self.delay_free:
             connector_output.finished_sending = finished_sending or None
+
+    def _update_prefill_usage(self, output: "KVConnectorOutput") -> None:
+        # Rank zero may finish several steps before all D workers acknowledge.
+        meta = output.kv_connector_worker_meta
+        if isinstance(meta, PushWorkerMetadata):
+            for req_id, cached in meta.prefill_cached_tokens.items():
+                pending = self._pending_usage.get(req_id)
+                if pending is not None:
+                    self._pending_usage[req_id] = (pending[0], cached)
+        for req_id in output.finished_recving or ():
+            pending = self._pending_usage.pop(req_id, None)
+            if pending is None or req_id in output.failed_recving:
+                continue
+            request, cached = pending
+            stats = request.prefill_stats
+            if stats is not None and type(cached) is int and 0 <= cached <= stats.num_prompt_tokens:
+                request.prefill_stats = _PushPrefillStats(stats, cached)
 
     def set_xfer_handshake_metadata_from_workers(
         self, metadata: Mapping[int | tuple[int, ...], KVConnectorHandshakeMetadata]
