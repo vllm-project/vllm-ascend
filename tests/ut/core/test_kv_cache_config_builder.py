@@ -50,6 +50,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     LAYERWISE_REUSE_BACKING_BYTES,
     get_layerwise_reuse_backing_bytes,
 )
+from vllm_ascend.hisparse.layout import get_hisparse_layout
 from vllm_ascend.quantization.methods.kv_cache.turboquant import (
     SLOT_BYTES,
     TURBOQUANT_CACHE_DTYPE,
@@ -262,6 +263,28 @@ def _make_pooled_hisparse_fixture(monkeypatch, *, dtype_mode: str = "fp8", tp_si
     return config, main, index, state
 
 
+@pytest.mark.parametrize("layout_kind", ["default", "hybrid", "pooled"])
+def test_hisparse_mamba_padding_is_layout_specific(monkeypatch, layout_kind):
+    if layout_kind == "pooled":
+        config, main, indexer, state = _make_pooled_hisparse_fixture(monkeypatch)
+        specs = {"main": main, "indexer": indexer}
+    else:
+        config = make_hisparse_runtime()
+        specs = sparse_attention_specs()
+        if layout_kind == "default":
+            specs["indexer"] = MLAAttentionSpec(
+                block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, cache_role=SparseCacheRole.INDEXER
+            )
+        state = MambaSpec(block_size=128, shapes=((32,),), dtypes=(torch.float32,))
+
+    padding = config.cache_config.mamba_page_size_padded = 2 * state.page_size_bytes
+    specs["state"] = replace(state, page_size_padded=padding)
+    specs["other"] = replace(state, page_size_padded=2 * padding)
+    final = get_hisparse_layout(specs.values()).finalize_specs(config, specs)
+    assert final["state"].page_size_bytes == (padding if layout_kind == "default" else state.page_size_bytes)
+    assert final["other"].page_size_bytes == 2 * padding
+
+
 @pytest.mark.parametrize(
     ("dtype_mode", "tp_size", "row_bytes", "expected_bs", "expected_stride", "expected_kda_sizes"),
     [
@@ -325,8 +348,9 @@ def test_pooled_hisparse_layout_and_fine_grained_hits(
         expected_rows * row_bytes,
     )
     assert all(g.block_size == expected_bs for g in states)
-    stride = kv_cache_planning._pool_bytes_per_block(config, [g for g in groups if not g.host_resident])
-    assert stride == expected_stride
+    assert (
+        kv_cache_planning._pool_bytes_per_block(config, [g for g in groups if not g.host_resident]) == expected_stride
+    )
 
     kv_cfg = KVCacheConfig(num_blocks=64, kv_cache_tensors=[], kv_cache_groups=groups)
     sched_bs, hash_bs = resolve_kv_cache_block_sizes(kv_cfg, config)
@@ -353,9 +377,7 @@ def test_pooled_hisparse_cann_cap_worker_sync_and_validation(monkeypatch):
     model_state = object.__new__(AscendMambaHybridModelState)
     model_state.vllm_config, model_state.cache_config = config, config.cache_config
     monkeypatch.setattr(MambaHybridModelState, "initialize_kv_cache", lambda *_: None)
-    kv_cfg = KVCacheConfig(
-        num_blocks=16, kv_cache_tensors=[], kv_cache_groups=small_groups, hisparse_host_num_blocks=8
-    )
+    kv_cfg = KVCacheConfig(num_blocks=16, kv_cache_tensors=[], kv_cache_groups=small_groups, hisparse_host_num_blocks=8)
     model_state.initialize_kv_cache(kv_cfg, None)
     assert model_state.cache_config.mamba_block_size == 8192
 
@@ -369,6 +391,7 @@ def test_pooled_hisparse_cann_cap_worker_sync_and_validation(monkeypatch):
     config.kv_transfer_config = SimpleNamespace(has_connector=lambda name: name == "AscendStoreConnector")
     with pytest.raises(ValueError, match="AscendStore"):
         _validate_hisparse_config(config, ascend_cfg)
+
 
 def test_hybrid_hisparse_keeps_different_physical_page_sizes_separate():
     @dataclass(frozen=True, kw_only=True)

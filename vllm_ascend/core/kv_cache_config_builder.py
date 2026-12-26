@@ -61,9 +61,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     LAYERWISE_REUSE_BACKING_BYTES,
     get_layerwise_reuse_backing_bytes,
 )
-from vllm_ascend.hisparse.c8 import restore_c8_indexer_pages
-from vllm_ascend.hisparse.dspark import select_hisparse_groups_for_dspark
-from vllm_ascend.hisparse.layout import get_hybrid_sfa_hisparse_groups
+from vllm_ascend.hisparse.layout import get_hisparse_layout
+from vllm_ascend.hisparse.utils import is_hisparse_enabled
 from vllm_ascend.models.deepseek_v4.cache_config import (
     _get_kv_cache_groups_uniform_groups,
     get_deepseek_v4_cache_layout,
@@ -124,11 +123,6 @@ class _DSparkKVCacheGroup(KVCacheGroup):
     backing_layers: dict[str, str] = field(default_factory=dict, compare=False)
 
 
-def _is_hisparse_enabled(vllm_config: VllmConfig) -> bool:
-    attention = getattr(vllm_config, "attention_config", None)
-    return getattr(attention, "hisparse_config", None) is not None
-
-
 def _get_shared_backing_groups(
     config: VllmConfig, layer_configs: dict[str, KVCacheLayerConfig]
 ) -> list[KVCacheGroup] | None:
@@ -167,7 +161,7 @@ def _plan_shared_backing(
     # Preserve the draft window here, before generic grouping promotes it
     # to full attention. The producer keeps its unified block table.
     if (
-        _is_hisparse_enabled(config)
+        is_hisparse_enabled(config)
         or config.parallel_config.pipeline_parallel_size != 1
         or KVPPConfig.from_vllm_config(config).size != 1
         or not get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
@@ -273,16 +267,11 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         return groups
 
     def _get_native_groups(self, vllm_config, configs):
-        if _is_hisparse_enabled(vllm_config):
-            hisparse_groups = get_hybrid_sfa_hisparse_groups(vllm_config, configs)
-            if hisparse_groups is None:
-                hisparse_groups = restore_c8_indexer_pages(super().get_kv_cache_groups(vllm_config, configs), configs)
-                speculative = getattr(vllm_config, "speculative_config", None)
-                if speculative is not None and speculative.method == "dspark":
-                    hisparse_groups = select_hisparse_groups_for_dspark(
-                        vllm_config, configs, hisparse_groups, builder=self
-                    )
+        if is_hisparse_enabled(vllm_config):
+            layout = get_hisparse_layout(tuple(config.spec for config in configs.values()))
+            hisparse_groups = layout.make_groups(vllm_config, configs, builder=self)
             return _apply_hisparse_ascendstore_admission(vllm_config, hisparse_groups)
+
         specs = {name: config.spec for name, config in configs.items()}
         if is_deepseek_v41_cache(specs):
             return group_layer_configs(configs)
@@ -326,7 +315,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             config.scheduler_metadata_fields = ()
             return config
         host_pool_plan: AbstractContextManager[None] = nullcontext()
-        hisparse_enabled = _is_hisparse_enabled(vllm_config)
+        hisparse_enabled = is_hisparse_enabled(vllm_config)
         if hisparse_enabled:
             from vllm_ascend.hisparse.host_pool import plan_shared_host_pool
 
@@ -403,7 +392,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         kv_cache_groups,
     ) -> int | None:
         """Return the pool cost used to build the native descriptors."""
-        if _is_hisparse_enabled(vllm_config):
+        if is_hisparse_enabled(vllm_config):
             return super()._get_pool_bytes_per_block(vllm_config, kv_cache_groups)
         if get_shared_backing_layers(kv_cache_groups):
             return _upstream_pool_bytes_per_block(vllm_config, kv_cache_groups[:1])
