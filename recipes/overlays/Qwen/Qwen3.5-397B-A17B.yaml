@@ -587,7 +587,7 @@ strategy_hardware:
   multi_node_tp_pp:
     ascend_910b: unsupported
   multi_node_dep:
-    ascend_910b: supported
+    ascend_910b: unsupported
     ascend_910c: unsupported
     ascend_950dt: unsupported
   multi_node_tep:
@@ -598,14 +598,6 @@ strategy_hardware:
     ascend_950dt: supported
     npu: unsupported
 strategy_overrides:
-  multi_node_dep:
-    hardware_overrides:
-      ascend_910b:
-        extra_args:
-        - --tensor-parallel-size
-        - '8'
-        - --data-parallel-size-local
-        - '1'
   pd_cluster:
     prefill:
       tp:
@@ -614,31 +606,6 @@ strategy_overrides:
       tp:
         ascend_910b: 2
 presets:
-  ascend_a2_w8a8_mp:
-    label: A2 W8A8 MP (two nodes)
-    hardware: ascend_910b
-    strategy: multi_node_dep
-    variants:
-    - ascend_w8a8_mtp
-    default: true
-    source:
-      label: Qwen3.5-397B-A17B, section 5.2
-      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.5-397B-A17B.html#52-multi-node-deployment-with-mp-recommended
-    select:
-      nodes: 2
-      frontend: python
-    data_parallel_lb: internal
-    args:
-    - --api-server-count
-    - '2'
-    - --data-parallel-rpc-port
-    - '13389'
-    env:
-      IP_ADDRESS: $NODE_IP
-      NETWORK_CARD_NAME: $IFACE_NAME
-      HCCL_IF_IP: $NODE_IP
-      HCCL_SOCKET_IFNAME: $IFACE_NAME
-      GLOO_SOCKET_IFNAME: $IFACE_NAME
   ascend_a3_w8a8_tp16:
     label: A3 W8A8 TP16
     hardware: ascend_910c
@@ -2205,10 +2172,6 @@ guide_sections:
     is available. Use the Python frontend and the alias `qwen3.5` for the
     quantized configurations below.
 
-    - A2 uses two hosts for [W8A8 MTP](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w8a8-mtp).
-      For the MP preset, set `HEAD_IP` to node 0's service IP. On each host
-      set `NODE_IP` and `IFACE_NAME` to the local service IP and its NIC.
-      Node 0 serves the API and node 1 joins headless at DP rank 1.
     - A3 runs W8A8 MTP on one 16-device host.
     - 950DT uses [W4A4 MXFP4](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a4-mxfp4)
       or [W8A8 MXFP8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w8a8-mxfp8)

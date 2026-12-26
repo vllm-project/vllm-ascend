@@ -113,6 +113,24 @@ class RopeDataProxy:
             return layer_result
 
 
+# DSpark produces all query tokens in one pass, using the first (one-based) draft slot.
+DSPARK_ROPE_DRAFT_INDEX = 1
+
+
+def get_dspark_rope_views(layer_names: Iterable[str], num_tokens: int) -> tuple[RopeDataProxy, RopeDataProxy]:
+    """Bind SWA metadata to the draft rows that the first query layer fills."""
+    data = {}
+    slot = DSPARK_ROPE_DRAFT_INDEX - 1
+    for name in layer_names:
+        if name.endswith(".swa_cache") and name not in _ROPE_STATE.layer_info:
+            name = f"{name.removesuffix('.swa_cache')}.attn"
+        key, _ = _ROPE_STATE.layer_info[name]
+        if key not in data:
+            cos, sin = _ROPE_STATE.spec_runtime_buffer[key]["default"]
+            data[key] = {"default": (cos[slot][:num_tokens], sin[slot][:num_tokens])}
+    return RopeDataProxy(data, is_cos=True), RopeDataProxy(data, is_cos=False)
+
+
 def get_cos_and_sin_dsa(
     positions: torch.Tensor | dict[str, torch.Tensor],
     use_cache: bool = False,

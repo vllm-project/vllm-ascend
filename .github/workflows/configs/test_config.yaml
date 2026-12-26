@@ -144,6 +144,9 @@ runner_mapping:
   # TP2 uses two devices on the smallest available A5 runner.
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_step5_ipc\.py$:
     default: a5-4
+  # BF16 DeepSeek-V4 Direct Reload is validated on the Ascend 950.
+  tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_deepseek_v4_ipc\.py$:
+    default: a5-4
   # The A5 AllGather EPLB regression in this file requires Ascend 950.
   tests/e2e/pull_request/four_card/test_data_parallel_tp2\.py$:
     default: a5-4
