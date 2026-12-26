@@ -417,7 +417,9 @@ class AscendHiSparseImpl(AscendSFAImpl):
             scope[key] = cached
         return cached[1]
 
-    def _sfa_preprocess_prolog_v3(self, hidden_states, kv_cache, cos, sin, slot_mapping, *, attn_metadata=None):
+    def _sfa_preprocess_prolog_v3(
+        self, hidden_states, kv_cache, cos, sin, slot_mapping, *, attn_metadata=None, use_indexer: bool = True
+    ):
         if attn_metadata is None:
             raise ValueError("HiSparse Prolog requires current row-validity metadata")
         rows = hidden_states.shape[0]
@@ -432,6 +434,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 sin,
                 local_slots[:rows],
                 attn_metadata=attn_metadata,
+                use_indexer=use_indexer,
             )
         cache = self.hisparse_cache
         destination, mapping, _ = hisparse_write_target(cache, attn_metadata, rows, slot_mapping.numel())
@@ -442,6 +445,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             sin,
             self._prolog_slot_mapping(mapping, rows),
             attn_metadata=attn_metadata,
+            use_indexer=use_indexer,
         )
         finish_hisparse_kv_update(cache, attn_metadata)
         return result

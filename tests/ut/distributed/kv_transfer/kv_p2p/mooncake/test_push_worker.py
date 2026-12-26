@@ -169,6 +169,38 @@ def test_completion_before_or_after_allocation_and_duplicates(worker, early, bat
     assert not worker._reqs_recv_state
 
 
+@pytest.mark.parametrize("confirmed", [None, 0, 12])
+def test_retained_window_receive_requires_producer_confirmation(worker, confirmed):
+    meta = MooncakeConnectorMetadata()
+    meta.add_new_push_req("d-request", ([1, 2],), 32, {"num_computed_tokens": 0, "retained_window_start": 0})
+    worker.start_load_kv(meta)
+    send(worker, completion(retained_window_start=confirmed))
+    result = finish(worker)
+    assert result.finished_recving == {"d-request"}
+    assert result.failed_recving == (set() if confirmed == 0 else {"d-request"})
+
+
+def test_batched_done_preserves_per_request_window_confirmation(worker):
+    meta = MooncakeConnectorMetadata()
+    for request_id, start in (("d-request", 0), ("other", 12)):
+        meta.add_new_push_req(request_id, ([1, 2],), 32, {"num_computed_tokens": 0, "retained_window_start": start})
+    worker.start_load_kv(meta)
+    message = completion()
+    message.pop("request_id")
+    message.pop("status")
+    message.update(
+        kind="done_batch",
+        requests=[
+            {"request_id": "d-request", "status": "ok", "retained_window_start": 0},
+            {"request_id": "other", "status": "ok", "retained_window_start": 12},
+        ],
+    )
+    send(worker, message)
+    result = finish(worker)
+    assert result.finished_recving == {"d-request", "other"}
+    assert not result.failed_recving
+
+
 def test_all_sources_required_and_error_is_reported(worker):
     worker.start_load_kv(metadata())
     first = dict(completion(), producer_sizes=[1, 1, 2], status="error")

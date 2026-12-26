@@ -258,6 +258,11 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
             self.dcp_size,
             hisparse=has_hisparse_cache_layout(kv_cache_config),
         )
+        self.dcp_replicated_group_ids = frozenset(
+            group_id
+            for group_id, (physical, logical) in enumerate(zip(self.original_block_size, self.grouped_block_size))
+            if self.dcp_size > 1 and physical == logical
+        )
         self.block_size = self.grouped_block_size[0]
         self.num_kv_cache_groups = len(self.grouped_block_size)
         self.kv_cache_group_families = infer_group_cache_families(kv_cache_groups, self.compress_ratios, self.hf_config)
@@ -624,7 +629,25 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         )
         return get_physical_layer_index(layer_name, base_layers)
 
+    def _uses_shared_dcp_region(self, group_id: int) -> bool:
+        """Whether a GVA key contains more than one context shard.
+
+        Head replicas may share a key. TP1 with PCP=DCP uses one key per shard.
+        Replicated groups, such as GLM-5.4 windows, need only one payload.
+        """
+        if self.dcp_size <= 1 or group_id in getattr(self, "dcp_replicated_group_ids", ()):
+            return False
+        keys = getattr(self, "layerwise_keys", None)
+        if keys is not None and keys.uses_dcp_keys(group_id):
+            return False
+        return self.put_step > 1
+
+    def _global_group_alloc_size(self, group_id: int) -> int:
+        return self._data_plane.group_object_layout(group_id)[0]
+
     def _infer_cache_group_metadata(self, group_id: int, layer_names: list[str]):
+        if not hasattr(self, "offsets_by_cache_entry"):
+            self.offsets_by_cache_entry = {}
         group_addrs: list[int] = []
         group_block_lens: list[int] = []
         group_block_strides: list[int] = []
@@ -643,6 +666,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
                     (group_id, len(layer_cache_entry_offsets) - 1)
                 )
             for layer_name in sorted(layer_names_by_physical[phys]):
+                entry_start = len(group_addrs)
                 cache_or_caches = self.kv_caches[layer_name]
                 caches = self._as_cache_tuple(cache_or_caches)
                 combined = self._get_combined_cache_transfer_segments(caches, group_id, num_blocks=num_blocks)
@@ -657,6 +681,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
                         group_addrs.append(base_addr)
                         group_block_lens.append(block_len)
                         group_block_strides.append(block_stride)
+                self.offsets_by_cache_entry[layer_name] = (entry_start, len(group_addrs))
                 if combined is not None:
                     logger.info(
                         "KVPool coalesced bulk cache layer=%s group=%d descriptors=%d->%d",
@@ -792,6 +817,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         self.group_kv_caches_base_addr: dict[int, list[int]] = {}
         self.group_block_len: dict[int, list[int]] = {}
         self.group_block_stride: dict[int, list[int]] = {}
+        self.offsets_by_cache_entry: dict[str, tuple[int, int]] = {}
         self.group_layer_cache_entry_offsets: dict[int, list[int]] = {}
         self.group_cache_entry_segments: dict[int, list[tuple[int, int]]] = {}
         self.kv_caches = kv_caches

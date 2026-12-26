@@ -24,10 +24,11 @@ from vllm_ascend.models.glm5next.processor import (
     Glm5NextProcessor,
     Glm5NextVideoProcessor,
 )
+from vllm_ascend.models.glm54.multimodal import Glm54ProcessingInfo
 
 
 @pytest.fixture
-def processor():
+def processor(request):
     tokens = [
         "[UNK]",
         "<|image|>",
@@ -43,7 +44,7 @@ def processor():
         image_processor=Glm5NextImageProcessor(), video_processor=Glm5NextVideoProcessor(), tokenizer=tokenizer
     )
     config = SimpleNamespace(image_start_token_id=3, image_end_token_id=4, video_start_token_id=5, video_end_token_id=6)
-    info = object.__new__(Glm5NextProcessingInfo)
+    info = object.__new__(getattr(request, "param", Glm5NextProcessingInfo))
     info.ctx = SimpleNamespace(get_tokenizer=lambda: tokenizer, get_hf_config=lambda *args, **kwargs: config)
     info._glm5_next_hf_processor = hf_processor
     result = object.__new__(Glm5NextMultiModalProcessor)
@@ -259,6 +260,7 @@ def test_prime_image_budget_fits_vision_rotary_cache(profiling_info):
     assert profiling_info.get_max_image_tokens() == 7918
 
 
+@pytest.mark.parametrize("processor", [Glm5NextProcessingInfo, Glm54ProcessingInfo], indirect=True)
 @pytest.mark.parametrize("options", [{"max_pixels": 100352}, {"videos_kwargs": {"max_image_tokens": 64}}])
 def test_video_profile_covers_processor_output(profiling_info, options):
     info = profiling_info

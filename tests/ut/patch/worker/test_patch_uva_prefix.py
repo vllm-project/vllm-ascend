@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 import torch
 
+from vllm_ascend import ascend_config
 from vllm_ascend.patch.worker import patch_uva
 
 
@@ -14,6 +15,7 @@ def buffer(monkeypatch):
     buf._cpu = torch.zeros(16, dtype=torch.int64)
     buf._np = buf._cpu.numpy()
     buf._uva = torch.zeros_like(buf._cpu)
+    buf._pin_memory = True
     buf._use_real_uva = False
     buf._modified_indices = set()
     buf._dirty_prefix_end = 0
@@ -132,3 +134,25 @@ def test_nonzero_contiguous_range_avoids_indexed_copy(buffer, monkeypatch, prefi
         assert actual[:prefix].tolist() == [3] * prefix
     assert buffer._dirty_prefix_end == 0
     assert not buffer._modified_indices
+
+
+@pytest.mark.parametrize("pageable", [None, False, True])
+def test_uva_staging_memory(monkeypatch, pageable):
+    config = None
+    if pageable is not None:
+        config = ascend_config.AscendConfig(
+            sparse_kv_offload_config=ascend_config.SparseKVOffloadConfig(), use_pageable_uva_staging=pageable
+        )
+    monkeypatch.setattr(ascend_config, "_ASCEND_CONFIG", config)
+    monkeypatch.setattr(patch_uva, "_zeros_on_npu", torch.zeros_like)
+    monkeypatch.setattr(patch_uva, "is_uva_available", lambda: False)
+    zeros = torch.zeros
+
+    def allocate(size, *, dtype, device, pin_memory):
+        assert pin_memory is (not pageable)
+        return zeros(size, dtype=dtype, device=device)
+
+    monkeypatch.setattr(torch, "zeros", allocate)
+    buf = patch_uva.UvaBufferWrapper(4, torch.int64)
+    buf.np[:2] = 7
+    assert buf.uva().tolist() == [7, 7, 0, 0]

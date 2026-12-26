@@ -2350,3 +2350,83 @@ def test_swa_rejects_incompatible_layout(worker, p_page, d_page, p_scale, d_scal
     )
     with pytest.raises(ValueError, match=error):
         worker._build_layer_transfer_request("d-request", state, destination, layer)
+
+
+@pytest.mark.parametrize("computed,prefill_start", [(0, 8), (12, 12)])
+def test_swa_push_streams_backed_windows_before_source_retirement(worker, computed, prefill_start):
+    spec = make_attention_spec(4)
+    worker.kv_cache_specs = [spec]
+    worker.kv_cache_config.kv_cache_groups[0] = make_group(spec, SlidingWindowManager.config(sliding_window=4))
+    params = target_params()
+    params.update(
+        remote_block_ids=[[0, 0, 12, 13, 14, 15]],
+        remote_num_computed_tokens=computed,
+        remote_num_external_tokens=21 - computed,
+        retained_window_groups=(0,),
+        retained_window_start=prefill_start,
+    )
+
+    first = MooncakeConnectorMetadata()
+    first.add_new_push_send_req("p-request", ([0, 0, 3, 4],), 21, prefill_start, 16 - prefill_start, params)
+    worker.start_load_kv(first)
+    worker.wait_for_save()
+    wait_for_writes(worker)
+    assert not worker._send_done.called
+    first_page = prefill_start // 4
+    # Push coalesces consecutive pages into a single write.
+    assert worker.engine.batch_transfer_sync_write.call_args.args[1:] == (
+        [1000 + (first_page + 1) * 32],
+        [10000 + (first_page + 10) * 32],
+        [(4 - first_page) * 32],
+    )
+
+    final = MooncakeConnectorMetadata()
+    # The earlier source pages have now been reclaimed. Only 4 and 5 are live.
+    final.add_new_push_send_req("p-request", ([0, 0, 0, 0, 5, 6],), 21, 16, 5, params)
+    worker.start_load_kv(final)
+    worker.wait_for_save()
+    wait_for_completions(worker)
+    assert worker.engine.batch_transfer_sync_write.call_args.args[1:] == ([1160], [10448], [64])
+
+
+@pytest.mark.parametrize("origin", ["local", "pool", "missing"])
+def test_push_reuses_checkpoint_page_and_skips_unrequested_window(worker, origin):
+    spec = make_attention_spec(4)
+    worker.kv_cache_specs = [spec]
+    worker.kv_cache_config.kv_cache_groups[0] = make_group(spec, SlidingWindowManager.config(sliding_window=4))
+    # P resumes at 12. Its cached page 2 backs the checkpoint. D only
+    # requests this page and the two live pages around position 21.
+    params = target_params()
+    params.update(
+        remote_block_ids=[[0, 0, 12, 0, 14, 15]],
+        remote_num_computed_tokens=0,
+        remote_num_external_tokens=21,
+        retained_window_groups=(0,),
+        retained_window_start=12,
+    )
+    meta = MooncakeConnectorMetadata()
+    meta.add_new_push_send_req(
+        "p-request",
+        ([0, 0, 0 if origin == "missing" else 3, 0, 5, 6],),
+        21,
+        12,
+        9,
+        params,
+        num_external_tokens=12 if origin == "pool" else 0,
+    )
+    worker.start_load_kv(meta)
+    worker.wait_for_save()
+    wait_for_completions(worker)
+    done, error = worker._send_done.call_args.args
+    if origin == "missing":
+        assert "not resident" in error
+        return
+    assert error is None and done["retained_window_start"] == 12
+    # A local prefix can be sent before the live pages become ready.
+    # Check every write across batches, including duplicates and unexpected pages.
+    writes = [
+        span
+        for call in worker.engine.batch_transfer_sync_write.call_args_list
+        for span in zip(*call.args[1:], strict=True)
+    ]
+    assert sorted(writes) == [(1096, 10384, 32), (1160, 10448, 64)]

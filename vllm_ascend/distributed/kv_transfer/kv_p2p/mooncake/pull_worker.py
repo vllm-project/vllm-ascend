@@ -48,6 +48,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeTransferMetadataGroups,
     ReqMeta,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKVConnectorStats
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transport import _MemFabricTransport
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     REMOTE_ENGINE_CACHE_MAX_SIZE,
@@ -180,6 +181,8 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         self.finished_requests: queue.SimpleQueue[tuple[str, bool]] = queue.SimpleQueue()
         self.invalid_block_ids: set[int] = set()
         self.invalid_block_ids_lock = threading.Lock()
+        self.transfer_stats = MooncakeKVConnectorStats()
+        self.transfer_stats_lock = threading.Lock()
         assert self.local_metadata is not None
 
     def add_not_transfer_request(self, request_id: str) -> None:
@@ -214,6 +217,12 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             results.finished_recving.add(request_id)
             if failed:
                 results.failed_recving.add(request_id)
+
+    def get_and_clear_transfer_stats(self) -> MooncakeKVConnectorStats | None:
+        with self.transfer_stats_lock:
+            if self.transfer_stats.is_empty():
+                return None
+            return self.transfer_stats.clone_and_reset()
 
     def get_and_clear_invalid_block_ids(self) -> set[int]:
         """Drain local block IDs affected by failed pull attempts."""
@@ -332,6 +341,8 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         """Publish completion only after all submitted reads have stopped."""
         if failed:
             self._mark_request_failed(request)
+            with self.transfer_stats_lock:
+                self.transfer_stats.record_failed_transfer()
         self.finished_requests.put((request_id, failed))
 
     def _track_request(
@@ -1541,14 +1552,17 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             )
         for action in post_read_actions:
             action()
-        transfer_elapsed_ms = (time.perf_counter() - transfer_start_time) * 1000
+        transfer_duration = time.perf_counter() - transfer_start_time
+        transferred_bytes = int(lengths.sum())
+        with self.transfer_stats_lock:
+            self.transfer_stats.record_transfer(transfer_duration, transferred_bytes)
         logger.info(
             "KV cache transfer for requests %s took %.2f ms (%d ranges, %d bytes). "
             "local_ip %s local_device_id %s remote_session_id %s",
             request_ids,
-            transfer_elapsed_ms,
+            transfer_duration * 1000,
             int(lengths.size),
-            int(lengths.sum()),
+            transferred_bytes,
             self.local_metadata.local_ip,
             self.tp_rank,
             session_id,
@@ -1756,6 +1770,11 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
             if self._recving_thread is not None
             else KVConnectorTransferResults()
         )
+
+    def get_kv_connector_stats(self) -> MooncakeKVConnectorStats | None:
+        if self._recving_thread is None:
+            return None
+        return self._recving_thread.get_and_clear_transfer_stats()
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         """Return local block IDs whose pull operations failed."""

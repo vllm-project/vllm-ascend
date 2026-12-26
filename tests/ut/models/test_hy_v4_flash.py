@@ -22,7 +22,7 @@ pytest.importorskip(
 
 import torch
 from torch import nn
-from vllm.config import CUDAGraphMode
+from vllm.config import CUDAGraphMode, KVTransferConfig
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
@@ -1317,16 +1317,18 @@ def test_packed_swa_uses_public_pd_tail_and_mapping(prompt_tokens):
     nn.Module.__init__(layer)
     layer.cache_width, layer.window = 1000, 512
     layer.use_fp8_cache = layer.is_window_layer = True
+    transfer = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_producer")
     config = layer.get_kv_cache_config(
         SimpleNamespace(
             cache_config=SimpleNamespace(block_size=64),
             scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
-            kv_transfer_config=SimpleNamespace(kv_role="kv_producer"),
+            kv_transfer_config=transfer,
         )
     )
     spec = config.spec
     group = KVCacheGroup.from_layers({"attn": config})
     producer = MooncakePullConnectorScheduler.__new__(MooncakePullConnectorScheduler)
+    producer.kv_transfer_config = transfer
     producer.vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="hy_v4_flash"))
     )

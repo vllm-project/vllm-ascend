@@ -610,6 +610,25 @@ class TestGVALayerReceivingTaskOwnership(unittest.TestCase):
                 self.assertEqual(thread.request_queue.unfinished_tasks, 0)
                 thread.raise_if_failed()
 
+    def test_cross_layer_load_failure_stops_the_reader(self):
+        for deadline in (None, 0.0):
+            with self.subTest(deadline=deadline):
+                thread, load_finished, _, _ = self._make_thread()
+                thread.m_store.store.batch_copy.return_value = -1 if deadline is None else 0
+                request = ReqMeta("r1", block_ids_by_group=[[7], [8]], block_hashes=[])
+                shared = SharedBlockData(np.array([7]), np.array([100]), [], [], write_lease_deadline=deadline)
+                restore = LayerTransferTask(0, [LayerBlockRange(request, 0, 1)], shared)
+                load = LayerLoadTask(wait_for_save_layers=(), transfer_tasks=[restore], layer_id=1)
+                thread.request_queue.put(load)
+
+                with self.assertRaisesRegex(RuntimeError, "Cross-layer KV restore"):
+                    thread._handle_request(load)
+
+                self.assertEqual(thread.get_and_clear_failed_requests(), {"r1"})
+                self.assertTrue(load_finished[1].is_set())
+                with self.assertRaises(RuntimeError):
+                    thread.raise_if_failed()
+
     def test_range_load_submits_complete_segments_and_tracks_failed_blocks(self):
         thread, _, _, _ = self._make_thread()
         thread.m_store.batch_copy_get.return_value = [25, -1]

@@ -17,6 +17,7 @@ import unittest
 from collections.abc import Mapping
 from copy import copy
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, ClassVar
@@ -99,9 +100,13 @@ def _load_production():
         and any(isinstance(target, ast.Name) and target.id == "_PCP_DCP_KEY_NAMESPACE" for target in node.targets)
     ]
     exec(compile(ast.Module(body=constants, type_ignores=[]), "memcache_constants", "exec"), namespace)
-    load("backend/layerwise_keys.py", {"LayerwiseKeyBuilder", "layerwise_cp_layout_digest"})
+    load(
+        "backend/layerwise_keys.py",
+        {"LayerwiseKeyBuilder", "layerwise_cp_layout_digest", "with_mtp_layer_order_namespace"},
+    )
     load("backend/memcache_backend.py", {"_cp_layout_namespace"})
     load("backend/memcache_backend.py", {"bind_layerwise_keys"}, "MemcacheBackend")
+    load("pool_worker.py", {"_uses_shared_dcp_region"}, "BaseKVPoolWorker")
     load("layerwise/kv_transfer.py", {"LayerBatchBuilder"})
     load("layerwise/planes/gva.py", {"__init__", "group_object_layout"}, "GvaDataPlane")
     load(
@@ -203,6 +208,7 @@ class TestMemcachePCPDCP(unittest.TestCase):
                     num_kv_cache_groups=1,
                     pp_size=4,
                     tp_size=1,
+                    layerwise_keys=keys,
                     put_step=1,
                     dcp_size=8,
                     dcp_rank=rank,
@@ -212,6 +218,7 @@ class TestMemcachePCPDCP(unittest.TestCase):
                     group_num_layers={0: 1},
                     token_database=database,
                 )
+                worker._uses_shared_dcp_region = partial(self.production["_uses_shared_dcp_region"], worker)
                 worker._data_plane = self.production["GvaDataPlane"](worker)
                 builder = self.production["_build_group_layer_builders"](worker)[0]
                 self.assertEqual(builder.page_size_bytes, shard_bytes)

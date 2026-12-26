@@ -442,7 +442,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
         self._is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         self._use_fused_cache_store = (
-            type(self) is AscendSFAIndexerBackend
+            self.supports_fused_cache_store()
             and self.pcp_size == 1  # Keep PCP cache gathering and slot remapping on the existing path.
             and self.enable_sparse_li_c8
             and self.c8_k_cache_dtype == torch.int8  # INT8 config uses FP16 scales; C8 may also be FP8.
@@ -480,6 +480,10 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self._is_kimi_k31 = hf_config.model_type == "kimi_k31" or getattr(type(hf_config), "is_kimi_k31", False)
         self._q_stream: torch.npu.Stream | None = None
         self._fused_k_cache: Callable[..., None] | None = None
+
+    @classmethod
+    def supports_fused_cache_store(cls) -> bool:
+        return cls is AscendSFAIndexerBackend
 
     @property
     def enable_sparse_li_quant(self) -> bool:
@@ -2023,26 +2027,41 @@ class AscendHiSparseIndexerMetadataBuilder(AscendSFAIndexerMetadataBuilder):
 
     def _build(self, common_attn_metadata, buffer_key, use_cached_rope, copy_rope, **kwargs):
         metadata = super()._build(common_attn_metadata, buffer_key, use_cached_rope, copy_rope, **kwargs)
-        strides = {getattr(layer, "hisparse_block_stride", 1) for layer in self._cache_layers}
-        if len(strides) != 1:
-            raise RuntimeError("HiSparse indexers sharing metadata must have the same physical block stride")
-        stride = strides.pop()
-        if stride == 1:
+        layouts = {
+            (
+                getattr(layer, "hisparse_manager_block_size", self.kernel_block_size),
+                getattr(layer, "hisparse_block_stride", 1),
+            )
+            for layer in self._cache_layers
+        }
+        if len(layouts) != 1:
+            raise RuntimeError("HiSparse indexers sharing metadata must have the same page layout")
+        manager_size, stride = layouts.pop()
+        pages_per_manager = manager_size // self.kernel_block_size
+        if stride == pages_per_manager:
             return metadata
+        rows, columns = metadata.block_table.shape
         if buffer_key not in self._physical_metadata_buffers:
+            max_rows, max_columns = self._table_capacity
+            table_shape = (max_rows, _round_up(max_columns, pages_per_manager))
             self._physical_metadata_buffers[buffer_key] = (
-                torch.empty(self._table_capacity, dtype=metadata.block_table.dtype, device=self.device),
+                torch.empty(table_shape, dtype=metadata.block_table.dtype, device=self.device),
                 torch.empty(self._slot_capacity, dtype=metadata.slot_mapping.dtype, device=self.device),
             )
         table_buffer, slot_buffer = self._physical_metadata_buffers[buffer_key]
-        rows, columns = metadata.block_table.shape
         table = table_buffer[:rows, :columns]
         slots = slot_buffer[: metadata.slot_mapping.numel()]
-        torch.mul(metadata.block_table, stride, out=table)
+        if pages_per_manager == 1:
+            torch.mul(metadata.block_table, stride, out=table)
+        else:
+            # Core expands each manager page into consecutive logical kernel pages.
+            logical_table = metadata.block_table
+            torch.div(logical_table, pages_per_manager, rounding_mode="floor", out=table)
+            table.mul_(stride).add_(logical_table.remainder(pages_per_manager))
         logical = metadata.slot_mapping
         nonnegative = logical.clamp_min(0)
-        physical = (nonnegative // self.kernel_block_size) * (self.kernel_block_size * stride)
-        physical += nonnegative % self.kernel_block_size
+        physical = (nonnegative // manager_size) * (self.kernel_block_size * stride)
+        physical += nonnegative % manager_size
         slots.copy_(torch.where(logical >= 0, physical, -1))
         metadata.block_table = table
         metadata.slot_mapping = slots

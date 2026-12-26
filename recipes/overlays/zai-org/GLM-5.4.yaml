@@ -228,7 +228,6 @@ presets:
       PYTHONUNBUFFERED: '1'
       VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT: '1800'
       QLI_V2_S1_FP32_QK: '1'
-      GLM54_PD_PAGEABLE_STAGING: '1'
       PROMETHEUS_MULTIPROC_DIR: '/dev/shm/vllm_metrics'
       PYTHONHASHSEED: '0'
     json_args:
@@ -305,6 +304,7 @@ presets:
                     layerwise_prefetch_layers: 3
                     layerwise_independent_layers: [0]
           --additional-config:
+            use_pageable_uva_staging: true
             ascend_fusion_config:
               fusion_ops_two_bank_mla: false
               fusion_ops_catlass_qsfa: true
@@ -395,6 +395,7 @@ presets:
             hisparse_config:
               eager_host_mirror: true
           --additional-config:
+            use_pageable_uva_staging: true
             ascend_fusion_config:
               fusion_ops_two_bank_mla: false
               fusion_ops_catlass_qsfa: true
@@ -585,7 +586,6 @@ presets:
       VLLM_ENGINE_READY_TIMEOUT_S: '1800'
       VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '4200'
       ASCEND_ENABLE_USE_FABRIC_MEM: '1'
-      GLM54_PD_PAGEABLE_STAGING: '1'
       PYTORCH_NPU_ALLOC_CONF: 'expandable_segments:True,pin_memory_expandable_segments:True'
       USE_LIBUV: '0'
       OMP_NUM_THREADS: '1'
@@ -643,6 +643,7 @@ presets:
             indexer_kv_dtype: int8
           --speculative-config: {num_speculative_tokens: 1, method: mtp, enforce_eager: true, quantization: ascend}
           --additional-config:
+            use_pageable_uva_staging: true
             enable_fused_mc2: 2
           --kv-transfer-config:
             kv_connector: MultiConnector
@@ -717,6 +718,7 @@ presets:
               device_buffer_size: 14336
               eager_host_mirror: true
           --additional-config:
+            use_pageable_uva_staging: true
             scheduler_config:
               recompute_scheduler_enable: true
             finegrained_tp_config:
@@ -949,7 +951,6 @@ presets:
         env:
           MMC_LOCAL_CONFIG_PATH: $MMC_LOCAL_CONFIG_PATH
           ASCEND_ENABLE_USE_FABRIC_MEM: '1'
-          GLM54_PD_PAGEABLE_STAGING: '1'
           PYTORCH_NPU_ALLOC_CONF: 'expandable_segments:True,pin_memory_expandable_segments:True'
           VLLM_ENGINE_READY_TIMEOUT_S: '1800'
           VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '4200'
@@ -961,6 +962,7 @@ presets:
             indexer_kv_dtype: int8
           --speculative-config: {num_speculative_tokens: 1, method: mtp, enforce_eager: true, quantization: ascend}
           --additional-config:
+            use_pageable_uva_staging: true
             enable_fused_mc2: 0
           --kv-transfer-config:
             kv_connector: MultiConnector

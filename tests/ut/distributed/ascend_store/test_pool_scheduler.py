@@ -33,6 +33,7 @@ from vllm import SamplingParams
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.output import KVConnectorBlockState, NewRequestData
 from vllm.v1.core.sched.scheduler import Scheduler
@@ -46,6 +47,7 @@ from zmq.sugar.context import Context
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
+from tests.ut.distributed.kv_transfer.kv_connector_utils import create_request
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
@@ -1027,6 +1029,15 @@ class TestKVPoolScheduler(unittest.TestCase):
         self.assertTrue(is_async)
 
 
+def _bind_pool_to_core(pool, manager):
+    core = Scheduler.__new__(Scheduler)
+    core.connector = AscendStoreConnector.__new__(AscendStoreConnector)
+    core.connector.connector_scheduler = pool
+    core.kv_cache_manager = manager
+    core.connector.bind_kv_cache_manager(manager)
+    return core
+
+
 class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_shared_pool_prefix_survives_save_only_chunk(self, mock_client_cls):
@@ -1166,12 +1177,8 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
                     self.assertEqual(probe.call_count, case_state["attempt"] + 1)
                     return None, min(case_state["local"], bound), 0
 
-                core = Scheduler.__new__(Scheduler)
-                core.connector = AscendStoreConnector.__new__(AscendStoreConnector)
-                core.connector.connector_scheduler = scheduler
                 manager = SimpleNamespace(get_computed_blocks=local_lookup, block_pool=None)
-                core.kv_cache_manager = manager
-                core.connector.bind_kv_cache_manager(manager)
+                core = _bind_pool_to_core(scheduler, manager)
                 # Binding the same manager a second time must be a no-op.
                 wrapped = manager.get_computed_blocks
                 core.connector.bind_kv_cache_manager(manager)
@@ -3594,7 +3601,7 @@ def test_review_readability_count_mismatch_is_a_miss(contiguous_review_scheduler
     assert scheduler._query_layerwise_block_hits([["a"], ["b"], ["c"]]) == [False] * 3
 
 
-def _make_hybrid_lookup_scheduler(mode, family, lookahead):
+def _make_hybrid_lookup_scheduler(mode, family, lookahead, *, num_blocks=16):
     config = make_config(extra_config={"backend": "memcache" if mode.startswith("memcache") else "mooncake"})
     config.scheduler_config.disable_hybrid_kv_cache_manager = False
     config.num_hash_lookahead_tokens = lookahead
@@ -3609,12 +3616,60 @@ def _make_hybrid_lookup_scheduler(mode, family, lookahead):
         ),
         KVCacheGroupSpec(["layer.1"], state_spec),
     ]
-    cache = KVCacheConfig(num_blocks=16, kv_cache_tensors=[], kv_cache_groups=groups)
+    cache = KVCacheConfig(num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=groups)
     if mode == "memcache_offload":
         cache.kv_transfer_config = SimpleNamespace(kv_connector_extra_config={LAYERWISE_REUSE_BACKING_BYTES: 4096})
     return create_kv_pool_scheduler(
         config, use_layerwise=mode != "bulk", kv_cache_config=make_resolved_cache_config(config, cache)
     )
+
+
+@pytest.mark.parametrize("start,cap,expected", [(48, None, 48), (48, 35, 32), (0, None, 0)])
+def test_push_window_bounds_local_and_external_prefix_adoption(start, cap, expected):
+    pool = _make_hybrid_lookup_scheduler("memcache_offload", "swa", lookahead=0)
+    request = create_request(1, num_tokens=96)
+    request.kv_transfer_params = {"do_remote_decode": True, "retained_window_start": start}
+    local_lookup = MagicMock(side_effect=lambda req, limit: ("blocks", min(16, limit), 0))
+    core = _bind_pool_to_core(pool, SimpleNamespace(get_computed_blocks=local_lookup, block_pool=None))
+    with patch.object(pool, "_get_layerwise_hit_tokens", return_value=expected) as lookup:
+        _, local, _, _ = core._get_local_prefix_cache_hit(request, cap)
+        external, _ = core.connector.get_num_new_matched_tokens(request, local)
+
+    assert local + external == expected
+    local_lookup.assert_called_once_with(request, expected)
+    if expected:
+        lookup.assert_called_once_with(request, expected, 0)
+    else:
+        lookup.assert_not_called()
+
+
+def test_offload_limits_reuse_to_the_recoverable_window():
+    pool = _make_hybrid_lookup_scheduler("memcache_offload", "swa", lookahead=0, num_blocks=64)
+    manager = KVCacheManager(
+        pool.kv_cache_config, max_model_len=128, scheduler_block_size=16, hash_block_size=16, enable_caching=True
+    )
+
+    # A has 64 cached tokens. B shares its prompt, but the pool can only restore 48.
+    a = create_request(1, num_tokens=96)
+    assert manager.allocate_slots(a, 64) is not None
+    a.num_computed_tokens = 64
+    original_blocks = tuple(group.copy() for group in manager.get_block_ids(a.request_id))
+
+    b = create_request(1, num_tokens=96)
+    b.request_id = "B"
+    core = _bind_pool_to_core(pool, manager)
+    with patch.object(pool, "_get_layerwise_hit_tokens", return_value=48):
+        blocks, local, _, _ = core._get_local_prefix_cache_hit(b)
+        external, _ = core.connector.get_num_new_matched_tokens(b, local)
+    assert local + external == 48
+    assert pool.load_specs[b.request_id].can_load
+    allocated = manager.allocate_slots(
+        b, 16, num_new_computed_tokens=local, new_computed_blocks=blocks, num_external_computed_tokens=external
+    )
+    assert allocated is not None
+    # The third Window page covers tokens 32 through 47.
+    assert manager.get_block_ids(b.request_id)[1][2] != 0
+    assert manager.get_block_ids(a.request_id) == original_blocks
 
 
 @pytest.mark.parametrize("discard_partial_chunks,expected_limit", [(True, 64), (False, 65)])
