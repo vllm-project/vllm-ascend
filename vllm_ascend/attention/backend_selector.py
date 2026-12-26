@@ -214,7 +214,6 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
         model_tag == "dflash_head"
         and FlashAttentionNpu3Model.DFLASH in profile.flash_attn_npu_3_models
         and "DFlashDraftModel" in (spec.draft_model_config.architectures or ())
-        and get_ascend_config().enable_dflash_fa3
     ):
         return _validate_fa3_common_constraints(config, selector)
 

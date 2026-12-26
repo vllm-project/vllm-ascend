@@ -2,12 +2,7 @@ pr: 27476
 entries:
   - category: performance
     text: >-
-      On A3, DFlash drafts using FlashAttention 3 now update attention
-      scheduling on the device during full-graph replay, avoiding per-step
-      host updates when every draft layer supports graph replay.
-  - category: config
-    text: >-
-      On A3, set `enable_dflash_fa3` to `true` in `--additional-config` to use
-      FlashAttention 3 for compatible DFlash drafts with `flash_attn_npu_3`
-      installed. The option defaults to `false`. The target model keeps its
-      existing backend.
+      On Ascend A3, compatible DFlash draft layers automatically use
+      FlashAttention 3 when `flash_attn_npu_3` is installed. When all draft
+      layers support graph replay, attention scheduling updates run on the
+      device during full-graph decoding.
