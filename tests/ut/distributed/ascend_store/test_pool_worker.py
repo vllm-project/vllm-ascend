@@ -5779,6 +5779,7 @@ class TestLazyInitGate(unittest.TestCase):
         cache_dtype: str,
         architectures=None,
         *,
+        model_architectures=None,
         role="kv_producer",
         a5=False,
         version="25.5.1",
@@ -5800,6 +5801,7 @@ class TestLazyInitGate(unittest.TestCase):
         worker.hf_config = SimpleNamespace(architectures=architectures)
         worker.vllm_config = SimpleNamespace(
             cache_config=SimpleNamespace(cache_dtype=cache_dtype),
+            model_config=SimpleNamespace(architectures=model_architectures),
         )
         backend_cls = MagicMock()
         fake_module = SimpleNamespace(Backend=backend_cls)
@@ -5827,12 +5829,19 @@ class TestLazyInitGate(unittest.TestCase):
         self.assertEqual(mixed.call_args.kwargs, plain.call_args.kwargs)
 
     def test_old_hdk_rejects_decode_pool_even_for_dense_models(self):
-        for version in ("26.0.rc2", "26.0.9", "26.1.rc1"):
+        for version in ("26.0.rc2", "26.0.0"):
             with self.subTest(version=version), self.assertRaisesRegex(AssertionError, "Decode KV pooling"):
                 self._run_init_backend(False, False, "auto", role="kv_consumer", version=version)
 
     def test_a5_or_new_hdk_disables_lazy_init(self):
-        for a5, version in ((True, "25.5.1"), (False, "26.1.0"), (False, "26.10.0")):
+        for a5, version in (
+            (True, "25.5.1"),
+            (False, "26.0.1"),
+            (False, "26.0.9"),
+            (False, "26.1.rc1"),
+            (False, "26.1.0"),
+            (False, "26.10.0"),
+        ):
             with self.subTest(a5=a5, version=version):
                 backend = self._run_init_backend(True, False, "auto", role="kv_consumer", a5=a5, version=version)
                 self.assertFalse(backend.call_args.kwargs["lazy_init"])
@@ -5841,6 +5850,20 @@ class TestLazyInitGate(unittest.TestCase):
         for version in ("", OSError("driver unavailable")):
             with self.subTest(version=version):
                 backend = self._run_init_backend(True, False, "auto", version=version)
+                self.assertTrue(backend.call_args.kwargs["lazy_init"])
+
+    def test_qwen4_moe_defers_with_top_level_architecture(self):
+        for architectures in (None, []):
+            with self.subTest(architectures=architectures):
+                backend = self._run_init_backend(
+                    False,
+                    False,
+                    "auto",
+                    architectures=architectures,
+                    model_architectures=["Qwen4MoeForConditionalGeneration"],
+                    role="kv_both",
+                    version="26.0.0",
+                )
                 self.assertTrue(backend.call_args.kwargs["lazy_init"])
 
     def test_lazy_init_gate(self):
@@ -5870,6 +5893,7 @@ class TestLazyInitGate(unittest.TestCase):
             None,
             [],
             ["Qwen4ExpForCausalLM"],
+            ["Qwen4MoeForCausalLM"],
             ["Qwen4ExpForConditionalGenerationExtra"],
             ["LlamaForCausalLM"],
         ):

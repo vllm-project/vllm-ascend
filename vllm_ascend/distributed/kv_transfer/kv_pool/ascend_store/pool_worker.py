@@ -444,19 +444,25 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         # Backends still decide whether their transport supports lazy initialization.
         is_a5 = is_950()
         hdk_version = None if is_a5 else _get_hdk_version()
-        if is_a5 or (hdk_version is not None and hdk_version >= Version("26.1.0")):
+        if is_a5 or (hdk_version is not None and hdk_version > Version("26.0.0")):
             backend_kwargs["lazy_init"] = False
         else:
             if hdk_version is not None:
                 assert self.kv_role != "kv_consumer", (
-                    "Decode KV pooling requires HDK 26.1.0 or later on non-A5 devices. "
+                    "Decode KV pooling requires HDK newer than 26.0.0 on non-A5 devices. "
                     "Remove AscendStoreConnector from the decode node or upgrade HDK."
                 )
             cache_dtype = self.vllm_config.cache_config.cache_dtype
             packed_c8_path = self.use_sparse and cache_dtype in ("fp8", "int8")
-            architectures = getattr(self.hf_config, "architectures", None) or []
+            # Multimodal models may only declare architectures on the top-level config.
+            architectures = (
+                getattr(self.hf_config, "architectures", None) or self.vllm_config.model_config.architectures or []
+            )
             backend_kwargs["lazy_init"] = (
-                self.use_compress or packed_c8_path or "Qwen4ExpForConditionalGeneration" in architectures
+                self.use_compress
+                or packed_c8_path
+                or "Qwen4ExpForConditionalGeneration" in architectures
+                or "Qwen4MoeForConditionalGeneration" in architectures
             )
         # The connector's extra_config (with MultiConnector the child's own
         # config, not the top-level one) carries the QoS the backends inject.
