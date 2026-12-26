@@ -5,17 +5,20 @@ import importlib.util
 import sys
 import unittest
 from pathlib import Path
+from types import ModuleType
 from types import SimpleNamespace as NS
+from typing import ClassVar
 from unittest.mock import Mock, patch
 
 import torch
 
 
-def load_adapter():
+def load_adapter() -> tuple[ModuleType, torch.library.Library]:
     # Load the leaf module with scoped collaborators so these CPU tests can
     # also run without importing the accelerator plugin/worker package.
     path = Path(__file__).resolve().parents[4] / "vllm_ascend/ops/fused_moe/qwen_add_rms_norm_moe.py"
     spec = importlib.util.spec_from_file_location("qwen_adapter_test_target", path)
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     library = torch.library.Library("vllm", "FRAGMENT")
 
@@ -40,8 +43,7 @@ def load_adapter():
         },
     ):
         spec.loader.exec_module(module)
-    module._test_library = library
-    return module
+    return module, library
 
 
 def make_config():
@@ -125,9 +127,13 @@ def make_decoder(device="meta"):
 
 
 class TestQwenMoEAdapter(unittest.TestCase):
+    op: ClassVar[ModuleType]
+    # Retain the CPU registrations for the lifetime of the test class.
+    _test_library: ClassVar[torch.library.Library]
+
     @classmethod
     def setUpClass(cls):
-        cls.op = load_adapter()
+        cls.op, cls._test_library = load_adapter()
 
     def setUp(self):
         # CPU and meta tensors emulate the physical allocation with a regular view.
@@ -173,8 +179,11 @@ class TestQwenMoEAdapter(unittest.TestCase):
             with self.subTest(transfer=transfer):
                 self.assert_skips_fusion(config)
         for policy in ("enable_fused_mc2", "enable_force_eplb", "expert_offload_config"):
-            value = NS(enabled=True) if policy == "expert_offload_config" else True
-            with self.subTest(policy=policy), patch.object(self.op.get_ascend_config.return_value, policy, value):
+            setting = NS(enabled=True) if policy == "expert_offload_config" else True
+            with (
+                self.subTest(policy=policy),
+                patch.object(self.op.get_ascend_config.return_value, policy, setting),
+            ):
                 self.assert_skips_fusion(make_config())
 
     def assert_skips_fusion(self, config):
