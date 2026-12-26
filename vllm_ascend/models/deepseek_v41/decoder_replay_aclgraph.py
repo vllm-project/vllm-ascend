@@ -197,6 +197,13 @@ class DecoderReplayAclGraphManager:
         """
         from vllm.distributed.parallel_state import graph_capture
 
+        has_early_aux = getattr(self.layers, "has_early_aux", None)
+        if has_early_aux is not None and has_early_aux():
+            # Early auxiliary outputs are still live in the outer graph's pool
+            # when the replay graphs are captured. Give them a separate stream
+            # (graph pool) so inner capture cannot overwrite those outputs.
+            stream = None
+
         with graph_capture(self.device, stream) as context:
             self.capture_stream = context.stream
             for bucket in self.sizes:

@@ -31,10 +31,15 @@ class AscendDecoderReplayLayers:
         row_buffers: list[torch.Tensor],
         write_batch_kv: Callable[..., None] | None = None,
         first_swa_prefix: str | None = None,
+        has_early_aux: Callable[[], bool] | None = None,
     ) -> None:
         self.window = window
         self.run_layers = run_layers
         self.row_buffers = row_buffers
+        # Layers before the replay break may capture aux hidden states in the
+        # outer graph. Capture-time check because aux selection is configured
+        # after model construction.
+        self.has_early_aux = has_early_aux if has_early_aux is not None else (lambda: False)
         # PP exports these states in the original, query-local token layout.
         self.output_row_buffers: list[torch.Tensor] = []
         self.write_batch_kv = write_batch_kv
@@ -327,6 +332,9 @@ def make_decoder_replay(model: "DeepseekV41Model", config: VllmConfig) -> Ascend
             row_buffers,
             write_batch_kv=write_batch_kv,
             first_swa_prefix=first_swa_prefix,
+            has_early_aux=lambda: any(
+                start <= layer_idx < replay_start for layer_idx in getattr(model, "aux_hidden_state_layers", ())
+            ),
         )
         replay.sequence_parallel = model.use_sequence_parallel
         ratios = getattr(model.config, "compress_ratios", None)
