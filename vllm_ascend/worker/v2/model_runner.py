@@ -795,8 +795,13 @@ class NPUModelRunner(GPUModelRunner):
             if encoder_manager is not None and self.update_stream is not None:
                 encoder_manager.update_stream = self.update_stream
 
-        # Capture-time buffers are keyed by geometry; drop entries from a
-        # previous capture pass so a re-capture starts from a clean cache.
+        # Capture-time buffers are keyed by geometry and a captured FA4 launch
+        # stores their device addresses, so an entry may only be dropped once no
+        # graph can replay it. This pass rebuilds the runner's graph set, and
+        # the sleep path releases the old graphs (release_graphs) before the
+        # re-capture, so clearing here is safe. Never clear the cache while a
+        # captured graph is still replayable: the replay would refresh live
+        # tensors while the kernel reads the dropped ones.
         from vllm_ascend.attention.flash_attention_v4 import clear_fa4_buffer_cache
 
         clear_fa4_buffer_cache()

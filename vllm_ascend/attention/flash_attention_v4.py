@@ -234,7 +234,14 @@ def get_fa4_graph_buffers(
 
 
 def clear_fa4_buffer_cache() -> None:
-    """Drop all capture-time buffers. Call before capturing a new graph set."""
+    """Drop all capture-time buffers. Call only when no graph can replay them.
+
+    A captured FA4 launch keeps the buffers' device addresses, so dropping an
+    entry while its graph is still replayable leaves the kernel reading memory
+    that the next geometry reuses. ``capture_model`` calls this before a
+    capture pass, which replaces the runner's graph set; a re-capture that kept
+    the old graphs alive has to release them first.
+    """
     _FA4_BUFFER_CACHE.clear()
 
 

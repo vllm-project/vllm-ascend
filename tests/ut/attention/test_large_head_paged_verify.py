@@ -565,6 +565,25 @@ def test_attach_full_replay_verify_refreshes_fa4_buffers(scope):
     scope["get_fa4_graph_buffers"].assert_not_called()
 
 
+def test_attach_full_replay_rejects_context_longer_than_the_frozen_bound(scope):
+    scope["in_full_cudagraph_mode"].return_value = True
+    scope["expand_pa_per_token_rows"].side_effect = scope["real_expand_pa_per_token_rows"]
+    scope["lookup_fa4_graph_buffers"].return_value.max_seqlen_k = 6
+    builder = _builder(scope, num_speculative_tokens=3, use_fa4=True)
+    metadata = _metadata(
+        actual_seq_lengths_q=[4, 8],
+        block_tables=torch.tensor([[1], [2]], dtype=torch.int32),
+        seq_lens_list=[9, 1],
+        seq_lens=torch.tensor([9, 1], dtype=torch.int32),
+    )
+
+    # The captured launch froze max_seqlen_k=6 and cannot be widened at replay
+    # time, so a longer step has to fail instead of planning for 6 positions.
+    with pytest.raises(RuntimeError, match="max_seqlen_k=6"):
+        scope["_attach_large_head_metadata"](builder, metadata, for_capture=False)
+    scope["update_fa4_graph_buffers"].assert_not_called()
+
+
 def test_attach_full_replay_single_token_prefill_uses_fa4(scope):
     scope["in_full_cudagraph_mode"].return_value = True
     scope["expand_pa_per_token_rows"].side_effect = scope["real_expand_pa_per_token_rows"]

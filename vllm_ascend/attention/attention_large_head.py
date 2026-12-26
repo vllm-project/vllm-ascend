@@ -347,6 +347,18 @@ class AscendLargeHeadAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
             buffers = lookup_fa4_graph_buffers(**geometry)
             if buffers is None:
                 return False
+        # ``max_seqlen_k`` is a host scalar frozen into the captured launch, so
+        # a replay that presented a longer context would have the kernel plan
+        # for fewer KV positions instead of failing. Every row's context length
+        # is bounded by its request's ``seq_lens``, so compare against that here
+        # and fail loudly rather than silently truncating attention.
+        longest_context = max(metadata.seq_lens_list, default=0)
+        if longest_context > buffers.max_seqlen_k:
+            raise RuntimeError(
+                f"The large-head FA4 capture of layer {self.kv_cache_spec.head_size}-dim attention froze "
+                f"max_seqlen_k={buffers.max_seqlen_k}, but this step presents a context of "
+                f"{longest_context} KV positions."
+            )
         update_fa4_graph_buffers(buffers, page_table, seqused_k)
         metadata.large_head_strategy = LARGE_HEAD_STRATEGY_FA4
         metadata.b1_pa_graph = False
