@@ -165,8 +165,7 @@ def make_connector(padded_tokens=3):
     active.kv_connector = underlying
     active._disabled = False
     active._pending_load_kwargs = None
-    if not vllm_version_is("0.36.0"):
-        active.kv_checksum_worker = None
+    active.kv_checksum_worker = None
     active._start_load_kv = Mock()
     gathered_slots = torch.full((3, padded_tokens * 2), -1)
     manager = NS(
