@@ -1231,9 +1231,7 @@ async def reassign_instances(
     if not previous_prefiller_kv_released:
         await runtime.schedule("release_prefill_kv", previous_instance.prefiller_key, previous_instance.prefiller_score)
     await _release_decoder_once(runtime, previous_instance)
-    return await assign_instances(
-        api, req_data, request_length, is_initial_request=False, prompt_tokens=prompt_tokens
-    )
+    return await assign_instances(api, req_data, request_length, is_initial_request=False, prompt_tokens=prompt_tokens)
 
 
 async def _replay_first_chunk(first_chunk: bytes, gen: Any):
