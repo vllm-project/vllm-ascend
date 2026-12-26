@@ -26,7 +26,6 @@ from unittest.mock import patch
 import regex as re
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
-
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     memcache_backend as memcache_module,
 )
@@ -42,9 +41,8 @@ def _without_env(*keys):
 
 class _TempConfigMixin:
     def write_config(self, content):
-        handle = tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False, encoding="utf-8")
-        handle.write(content)
-        handle.close()
+        with tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False, encoding="utf-8") as handle:
+            handle.write(content)
         self.addCleanup(os.unlink, handle.name)
         return handle.name
 
@@ -79,9 +77,8 @@ class TestMemcacheConfigHelpers(_TempConfigMixin, unittest.TestCase):
         self.assertEqual(settings[self.PROTOCOL_KEY], "host_tcp")
 
     def test_read_local_settings_requires_env_var(self):
-        with _without_env("MMC_LOCAL_CONFIG_PATH"):
-            with self.assertRaisesRegex(ValueError, "MMC_LOCAL_CONFIG_PATH"):
-                memcache_module.read_memcache_local_settings(self.PROTOCOL_KEY)
+        with _without_env("MMC_LOCAL_CONFIG_PATH"), self.assertRaisesRegex(ValueError, "MMC_LOCAL_CONFIG_PATH"):
+            memcache_module.read_memcache_local_settings(self.PROTOCOL_KEY)
 
     def test_meta_prefetch_configuration(self):
         with _without_env("MMC_META_CONFIG_PATH"):
@@ -134,14 +131,15 @@ class TestMemcacheConfigHelpers(_TempConfigMixin, unittest.TestCase):
         for name, expected_message, content in cases:
             with self.subTest(case=name):
                 path = self.write_config(content)
-                with patch.dict(os.environ, {"MMC_LOCAL_CONFIG_PATH": path}):
-                    with self.assertRaisesRegex(ValueError, re.escape(expected_message)):
-                        memcache_module.validate_standalone_memcache_worker_config()
+                with (
+                    patch.dict(os.environ, {"MMC_LOCAL_CONFIG_PATH": path}),
+                    self.assertRaisesRegex(ValueError, re.escape(expected_message)),
+                ):
+                    memcache_module.validate_standalone_memcache_worker_config()
 
     def test_validate_standalone_worker_config_wraps_config_read_errors(self):
-        with _without_env("MMC_LOCAL_CONFIG_PATH"):
-            with self.assertRaisesRegex(ValueError, "standalone MemCache"):
-                memcache_module.validate_standalone_memcache_worker_config()
+        with _without_env("MMC_LOCAL_CONFIG_PATH"), self.assertRaisesRegex(ValueError, "standalone MemCache"):
+            memcache_module.validate_standalone_memcache_worker_config()
 
     def test_memcache_protocol_and_hisparse_guard(self):
         path = self.write_config(f"{self.PROTOCOL_KEY}=host_tcp\n")
@@ -149,9 +147,11 @@ class TestMemcacheConfigHelpers(_TempConfigMixin, unittest.TestCase):
             self.assertEqual(memcache_module._get_memcache_protocol(), "host_tcp")
             memcache_module.require_hisparse_host_tcp()
         path = self.write_config(f"{self.PROTOCOL_KEY}=device_sdma\n")
-        with patch.dict(os.environ, {"MMC_LOCAL_CONFIG_PATH": path}):
-            with self.assertRaisesRegex(ValueError, "host_tcp"):
-                memcache_module.require_hisparse_host_tcp()
+        with (
+            patch.dict(os.environ, {"MMC_LOCAL_CONFIG_PATH": path}),
+            self.assertRaisesRegex(ValueError, "host_tcp"),
+        ):
+            memcache_module.require_hisparse_host_tcp()
         path = self.write_config("")
         with patch.dict(os.environ, {"MMC_LOCAL_CONFIG_PATH": path}):
             self.assertIsNone(memcache_module._get_memcache_protocol())
@@ -165,9 +165,12 @@ class TestMemcacheConfigHelpers(_TempConfigMixin, unittest.TestCase):
                     os.environ["MF_DEVICE_UB_QOS"] = value
                 memcache_module._validate_device_ub_qos()
         for value in ("abc", "-1", "8"):
-            with self.subTest(value=value), patch.dict(os.environ, {"MF_DEVICE_UB_QOS": value}):
-                with self.assertRaises(ValueError):
-                    memcache_module._validate_device_ub_qos()
+            with (
+                self.subTest(value=value),
+                patch.dict(os.environ, {"MF_DEVICE_UB_QOS": value}),
+                self.assertRaises(ValueError),
+            ):
+                memcache_module._validate_device_ub_qos()
         with (
             patch.dict(os.environ, {"MF_DEVICE_UB_QOS": "5"}),
             patch.object(memcache_module.logger, "warning") as warning,
