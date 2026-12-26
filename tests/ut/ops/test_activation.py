@@ -18,9 +18,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from vllm.config import set_current_vllm_config
-from vllm.model_executor.layers.activation import QuickGELU, SiluAndMul, SiluAndMulWithClamp
+from vllm.model_executor.layers.activation import FatreluAndMul, MulAndSilu, QuickGELU, SiluAndMul, SiluAndMulWithClamp
 
-from vllm_ascend.ops.activation import AscendSiluAndMulWithClamp
+from vllm_ascend.ops.activation import AscendFatreluAndMul, AscendMulAndSilu, AscendSiluAndMulWithClamp
 
 
 @pytest.fixture
@@ -95,3 +95,18 @@ def test_SiluAndMulWithClamp_forward(
 
     expected_out = dummy_tensor[..., : dummy_tensor.shape[-1] // 2] + 1
     assert torch.allclose(out, expected_out)
+
+
+@pytest.mark.parametrize(
+    "op, ascend_op, kwargs",
+    [(FatreluAndMul, AscendFatreluAndMul, {"threshold": 0.5}), (MulAndSilu, AscendMulAndSilu, {})],
+)
+def test_gated_mul_registration_and_fallback(op, ascend_op, kwargs, default_vllm_config):
+    layer = op(**kwargs)
+    assert isinstance(layer, ascend_op)
+    assert layer.name == op.name
+    x = torch.randn(2, 64)
+    with patch.object(layer, "forward_native", wraps=layer.forward_native) as native:
+        out = layer.forward_oot(x)
+        native.assert_called_once_with(x)
+    torch.testing.assert_close(out, layer.forward_native(x))

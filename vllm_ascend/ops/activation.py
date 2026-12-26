@@ -18,14 +18,51 @@
 import torch
 import torch_npu
 from vllm.model_executor.layers.activation import (
+    FatreluAndMul,
+    MulAndSilu,
     QuickGELU,
     SiluAndMul,
     SiluAndMulWithClamp,
     SwigluOAIAndMul,
     SwigluStepAndMul,
 )
+from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device.device_op import DeviceOperator
+
+
+def _can_use_gated_mul(x: torch.Tensor) -> bool:
+    return (
+        HAS_TRITON
+        and not torch.compiler.is_compiling()
+        and x.device.type == "npu"
+        # Eager Triton launch overhead exceeds the cost of the native pair.
+        and torch.npu.is_current_stream_capturing()
+        and x.dtype in (torch.float16, torch.bfloat16)
+        and x.is_contiguous()
+        and not (torch.is_grad_enabled() and x.requires_grad)
+        and 0 < x.numel() < 2**31
+        and x.ndim >= 1
+        and x.shape[-1] % 32 == 0
+    )
+
+
+class AscendFatreluAndMul(FatreluAndMul):
+    def forward_oot(self, x: torch.Tensor) -> torch.Tensor:
+        if not _can_use_gated_mul(x):
+            return self.forward_native(x)
+        from vllm_ascend.ops.triton.activation.gated_mul import gated_mul
+
+        return gated_mul(x, self.threshold)
+
+
+class AscendMulAndSilu(MulAndSilu):
+    def forward_oot(self, x: torch.Tensor) -> torch.Tensor:
+        if not _can_use_gated_mul(x):
+            return self.forward_native(x)
+        from vllm_ascend.ops.triton.activation.gated_mul import gated_mul
+
+        return gated_mul(x)
 
 
 class AscendQuickGELU(QuickGELU):

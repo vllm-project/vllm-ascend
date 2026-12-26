@@ -1135,6 +1135,8 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
     from vllm.model_executor.custom_op import CustomOp
 
     from vllm_ascend.ops.activation import (
+        AscendFatreluAndMul,
+        AscendMulAndSilu,
         AscendQuickGELU,
         AscendSiluAndMul,
         AscendSiluAndMulWithClamp,
@@ -1258,12 +1260,18 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
     else:
         from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention
 
+        REGISTERED_ASCEND_OPS["FatreluAndMul"] = AscendFatreluAndMul
+        REGISTERED_ASCEND_OPS["MulAndSilu"] = AscendMulAndSilu
         REGISTERED_ASCEND_OPS["GatedDeltaNetAttention"] = AscendGatedDeltaNetAttention
 
     for name, op_cls in REGISTERED_ASCEND_OPS.items():
         registered_cls = CustomOp.register_oot(_decorated_op_cls=op_cls, name=name)
-        if name == "TPAwareRMSNorm":
-            # Lookup uses the class name, while custom_ops uses the upstream RMSNorm switch.
+        # OOT lookup uses class names, while custom_ops uses upstream switches.
+        if name == "FatreluAndMul":
+            registered_cls.name = "fatrelu_and_mul"
+        elif name == "MulAndSilu":
+            registered_cls.name = "mul_and_silu"
+        elif name == "TPAwareRMSNorm":
             registered_cls.name = "rms_norm"
 
     # NOTE: Keep this at last to ensure all custom actions are registered
