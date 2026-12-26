@@ -21,6 +21,7 @@ from vllm_ascend.distributed.ec_transfer.ec_memcache_connector import (
     _get_recv_buffer_tokens,
 )
 from vllm_ascend.distributed.ec_transfer.similarity.cache_statistics import CacheStatistics
+from vllm_ascend.distributed.ec_transfer.similarity.phash_ssim_matcher import PhashSSIMCacheMatcher
 from vllm_ascend.distributed.ec_transfer.similarity.similarity_cache_config import (
     DEFAULT_RESIZED_IMAGE_RECV_BUFFER_SIZE,
     MAX_RESIZED_IMAGE_RECV_BUFFER_SIZE,
@@ -260,6 +261,40 @@ def _make_scheduler_connector() -> ECMemcacheConnector:
     connector._mm_hash_to_store_key = {}
     connector._mm_hashes_need_saves = set()
     return connector
+
+
+@pytest.mark.parametrize(("score", "expected"), [(0.995, "ready"), (0.99, None)])
+def test_fresh_ssim_match_skips_evicted_best_embedding(score: float, expected: str | None) -> None:
+    connector = _make_scheduler_connector()
+    connector._backend.exists.side_effect = lambda keys: [int(key == "ready") for key in keys]
+    index = LocalSimilarityIndex(connector._similarity_config)
+    index.batch_register_phashes([(key, 123, key) for key in ("query", "evicted", "ready")])
+    store = MagicMock()
+    store.get_mm_hash_from_resized_key.side_effect = lambda key: key
+    matcher = PhashSSIMCacheMatcher(
+        connector._backend, connector._similarity_config, store=store, merge_size=2, index=index
+    )
+    connector._cache_matcher = matcher
+    feature = {
+        "pixel_values": SimpleNamespace(data=torch.ones(16, 12)),
+        "image_grid_thw": SimpleNamespace(data=torch.tensor([[1, 4, 4]])),
+    }
+    request = SimpleNamespace(mm_features=[SimpleNamespace(identifier="query", data=feature)])
+    scores = [(0.999, "evicted"), (score, "ready")]
+    try:
+        with (
+            patch.object(matcher, "_get_ssim_score_list", return_value=scores) as compute,
+            patch.object(matcher, "persist_miss") as persist,
+        ):
+            connector.update_state_after_alloc(request, 0)
+        compute.assert_called_once()
+        assert matcher.get_cached_match("query") == expected
+        assert connector._mm_hash_to_store_key.get("query") == expected
+        assert connector._mm_hashes_need_loads == ({"query"} if expected else set())
+        assert connector._mm_hashes_need_saves == (set() if expected else {"query"})
+        assert persist.call_count == (0 if expected else 1)
+    finally:
+        matcher.shutdown()
 
 
 def test_update_state_after_alloc_uses_cached_ssim_match() -> None:
