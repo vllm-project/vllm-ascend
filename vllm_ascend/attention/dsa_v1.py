@@ -102,7 +102,6 @@ else:
 
 
 SAS_METADATA_BUFFER_SIZE = 1024
-# Current release metadata operators (in-tree and packaged) publish 1024 int32 words.
 QLI_METADATA_BUFFER_SIZE = 1024
 
 
@@ -912,8 +911,9 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         self.sas_metadata_buffer: torch.Tensor = torch.zeros(
             self.sas_metadata_buffer_size, dtype=torch.int32, device=self.device
         )
+        qli_metadata_buffer_size = DeviceOperator.get_dsa_lightning_indexer_metadata_buffer_size(self.device)
         self.qli_metadata_buffer: torch.Tensor = torch.zeros(
-            QLI_METADATA_BUFFER_SIZE, dtype=torch.int32, device=self.device
+            qli_metadata_buffer_size, dtype=torch.int32, device=self.device
         )
         # QLI v2 PA_BBND reads the compressed K length plus the residual from
         # the original length. Persistent buffers keep their addresses stable
@@ -2073,6 +2073,8 @@ class AscendDSAIndexerMetadataBuilder(AscendDSAAttentionMetadataBuilder):
             qli_metadata = DeviceOperator.get_dsa_lightning_indexer_metadata(**qli_metadata_kwargs)
             metadata_cache["qli"] = qli_metadata
 
+        # Buffer capacity is pre-calculated from the device core count in __init__;
+        # only the actual metadata words returned by the operator are copied here.
         metadata_size = qli_metadata.numel()
         if metadata_size > self.qli_metadata_buffer.numel():
             raise ValueError(
