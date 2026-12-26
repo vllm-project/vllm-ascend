@@ -5026,6 +5026,7 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
             [10, 11],
             8,
             4,
+            "r1",
         )
         worker.m_store.get.assert_not_called()
 
@@ -5180,7 +5181,7 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
         worker.m_store = MagicMock()
         worker.m_store.get.return_value = [0]  # success
 
-        worker._load_kv_tp_mismatch(block_hashes=[b"h0"], block_ids=[5], token_len=4, mask_num=0)
+        worker._load_kv_tp_mismatch(block_hashes=[b"h0"], block_ids=[5], token_len=4, mask_num=0, req_id="r1")
         worker.m_store.get.assert_called_once()
         stats = worker.get_stats()
         self.assertEqual(stats.data["load_get_keys"], len(worker.m_store.get.call_args.args[0]))
@@ -5203,10 +5204,19 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
                 worker.load_async = load_async
                 operations = MagicMock()
                 operations.get.side_effect = lambda keys, *_: [0] * len(keys)
+                worker.m_store = MagicMock()
                 worker.m_store.get = operations.get
+                worker.m_store.batch_add_lease.side_effect = lambda keys, ttl: [0] * len(keys)
+                worker.m_store.batch_remove_lease.return_value = 0
 
                 with patch.object(torch.npu, "current_stream", return_value=operations):
-                    worker._load_kv_tp_mismatch(block_hashes=[b"h0"], block_ids=[5], token_len=4, mask_num=0)
+                    worker._load_kv_tp_mismatch(
+                        block_hashes=[b"h0"],
+                        block_ids=[5],
+                        token_len=4,
+                        mask_num=0,
+                        req_id="r1",
+                    )
 
                 expected = [call.synchronize()] if expected_sync else []
                 self.assertEqual(operations.method_calls, [*expected, call.get(ANY, ANY, ANY)])
