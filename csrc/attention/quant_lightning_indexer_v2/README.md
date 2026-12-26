@@ -135,8 +135,13 @@ QLI V2 和 metadata 算子包，以及重新编译的 vllm-ascend C++ 扩展。
 非 A5、非 sharded DCP 及非 C8 路由不由本次接入切换。
 原有私有本地候选接口继续保留，其契约如下。
 
-回归入口：`tests/e2e/nightly/single_node/ops/singlecard_ops/test_a5_qli_native_dcp.py`。
-覆盖因果边界、共享页 stride、长 KV、旧路径/CPU 数值对照、图重放和候选合并。
+DCP 回归测试分为两组。
+
+- `tests/e2e/pull_request/ops/singlecard_ops/test_quant_lightning_indexer_v2.py`
+  验证因果边界、共享页 stride、长 KV 和图重放，并与旧路径及 CPU 参考结果进行数值对照。
+- `tests/e2e/pull_request/ops/singlecard_ops/triton/test_dcp_candidates.py`
+  覆盖候选打包和全局 TopK 合并。
+
 单卡模拟 owner 合并不等于真实 DCP 通信或整网性能验证。
 
 `torch.ops._C_ascend.npu_quant_lightning_indexer_local_candidates` 使用现有 QLI

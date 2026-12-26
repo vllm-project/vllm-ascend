@@ -69,7 +69,7 @@ All three arguments are required. The Python function returns `None` and updates
 
 ## Test Cases
 
-The NPU suite is located under the nightly single-card Triton operator directory:
+The NPU suite is located under the single-card Triton operator directory:
 
 ```bash
 pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_mxfp_k_scale_scatter.py
