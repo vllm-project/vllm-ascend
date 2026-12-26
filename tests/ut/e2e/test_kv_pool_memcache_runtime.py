@@ -3,6 +3,7 @@
 """CPU-only tests for A2 embedded vs A3 standalone MemCache pool runtimes."""
 
 import contextlib
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -145,7 +146,7 @@ def test_single_node_start_only_launches_provider_for_standalone_hardware(
     monkeypatch.setattr(manager, "_write_config", lambda: None)
     monkeypatch.setattr(manager, "_start_service", lambda: None)
     monkeypatch.setattr(manager, "_wait_ready", lambda: None)
-    provider_calls = []
+    provider_calls: list[tuple[Path | None, int]] = []
     monkeypatch.setattr(
         kv_pool_runtime,
         "run_standalone_memcache",
@@ -171,7 +172,7 @@ def test_external_dp_start_only_launches_provider_for_standalone_hardware(
     monkeypatch.setattr(manager, "_write_config", lambda: None)
     monkeypatch.setattr(manager, "_start_service", lambda: None)
     monkeypatch.setattr(manager, "_wait_ready", lambda: None)
-    provider_calls = []
+    provider_calls: list[tuple[Path | None, int]] = []
     monkeypatch.setattr(
         external_dp_runtime.utils,
         "run_standalone_memcache",
