@@ -19,9 +19,18 @@ def _require_ascendc_ops():
     assert bi.HAS_ASCENDC_BATCH_INVARIANT, "The nightly image must provide batch_invariant_ops"
 
 
-def _assert_exact(actual: torch.Tensor, expected: torch.Tensor):
+def _assert_exact(actual: torch.Tensor, expected: torch.Tensor, *, context: str = ""):
     """Use zero tolerance for comparisons between runs of the same kernel."""
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, msg=lambda msg: f"{context} {msg}".strip())
+
+
+def _check_mixed_batch(run, inputs, batched, *, context):
+    """Keep the first request fixed while changing its neighbors, position and batch size."""
+    anchor = inputs[:1]
+    # A permutation alone cannot expose errors that depend on the other requests' magnitudes.
+    mixed = torch.cat((-32 * inputs[1:2], anchor, inputs[2:3] / 32, anchor))
+    expected = torch.cat((batched[:1], batched[:1]))
+    _assert_exact(run(mixed)[1::2], expected, context=context)
 
 
 # ReduceSum and the reduction inside Softmax
@@ -39,7 +48,9 @@ class _ReduceSumProbe(TorchDispatchMode):
         return func(*args, **(kwargs or {}))
 
 
-def _check_reduction_case(dtype, width, generator):
+def _check_reduction_case(dtype, shape, generator, *, check_softmax=True):
+    rows, width = shape
+
     def run(op, *args, **kwargs):
         with _ReduceSumProbe() as probe:
             result = op(*args, **kwargs)
@@ -47,7 +58,7 @@ def _check_reduction_case(dtype, width, generator):
         return result.cpu()
 
     # Positive inputs avoid cancellation when comparing different reduction orders.
-    values = torch.rand((32, width), generator=generator).to(dtype)
+    values = torch.rand(shape, generator=generator).to(dtype)
     x = values.npu()
     expected = bi.torch_sum(values.float(), dim=-1).to(dtype)
 
@@ -55,14 +66,18 @@ def _check_reduction_case(dtype, width, generator):
     torch.testing.assert_close(batched, expected)
     kept = run(x.sum, dim=1, keepdim=True)
     torch.testing.assert_close(kept, expected.unsqueeze(1))
-    softmax = run(softmax_batch_invariant, x, dim=-1)
-    torch.testing.assert_close(softmax, torch.softmax(values.float(), dim=-1).to(dtype))
+    if check_softmax:
+        softmax = run(softmax_batch_invariant, x, dim=-1)
+        torch.testing.assert_close(softmax, torch.softmax(values.float(), dim=-1).to(dtype))
 
-    for row in (0, 15, 31):
+    for row in (0, (rows - 1) // 2, rows - 1):
         single = run(torch.sum, x[row : row + 1], dim=-1)
-        _assert_exact(single, batched[row : row + 1])
+        _assert_exact(single, batched[row : row + 1], context=f"ReduceSum {dtype} {width=} {row=}")
     perm = torch.randperm(len(values), generator=generator)
     _assert_exact(run(torch.sum, values[perm].npu(), dim=-1), batched[perm])
+    _check_mixed_batch(
+        lambda batch: run(torch.sum, batch.npu(), dim=-1), values, batched, context=f"ReduceSum {dtype} {width=}"
+    )
 
 
 def _check_reduction_fallback(generator):
@@ -80,15 +95,16 @@ def _check_reductions(_rank):
     generator = torch.Generator().manual_seed(42)
     for dtype in (torch.float16, torch.bfloat16, torch.float32):
         for width in (4095, 4096, 4097):
-            _check_reduction_case(dtype, width, generator)
+            _check_reduction_case(dtype, (32, width), generator)
     _check_reduction_fallback(generator)
+
+    # Wide rows can change the reduction order with batch size, even if row zero matches.
+    _check_reduction_case(torch.float32, (65, 16384), generator.manual_seed(42), check_softmax=False)
 
 
 # Matrix multiplication
-def _check_matmul_case(op, probe, shape, dtype, generator):
-    x = torch.randn(shape, generator=generator).to(dtype)
-    weight = torch.randn((shape[-1], 128), generator=generator).to(dtype)
-    expected = (x.float() @ weight.float()).to(dtype)
+def _check_matmul_case(op, probe, x, weight, generator):
+    expected = (x.float() @ weight.float()).to(x.dtype)
     rhs = weight.npu()
 
     def run(lhs):
@@ -98,12 +114,12 @@ def _check_matmul_case(op, probe, shape, dtype, generator):
         return result
 
     batched = run(x)
-    torch.testing.assert_close(
-        batched, expected, rtol=0.01, atol=0.001, msg=lambda msg: f"{op.__name__} {shape=} {dtype}: {msg}"
-    )
-    _assert_exact(run(x[:1]), batched[:1])
+    case = f"{op.__name__} shape={tuple(x.shape)} {x.dtype}"
+    torch.testing.assert_close(batched, expected, rtol=0.01, atol=0.001, msg=lambda msg: f"{case}: {msg}")
+    _assert_exact(run(x[:1]), batched[:1], context=f"{case} singleton")
     perm = torch.randperm(len(x), generator=generator)
-    _assert_exact(run(x[perm]), batched[perm])
+    _assert_exact(run(x[perm]), batched[perm], context=f"{case} permutation")
+    _check_mixed_batch(run, x, batched, context=f"{case} mixed batch")
 
 
 def _check_matmuls(_rank):
@@ -118,8 +134,17 @@ def _check_matmuls(_rank):
 
     generator = torch.Generator().manual_seed(42)
     for dtype in (torch.float16, torch.bfloat16):
-        _check_matmul_case(torch.mm, mm, (32, 256), dtype, generator)
-        _check_matmul_case(torch.matmul, matmul, (8, 16, 256), dtype, generator)
+        for op, probe, shape in ((torch.mm, mm, (32, 256)), (torch.matmul, matmul, (8, 16, 256))):
+            x = torch.randn(shape, generator=generator).to(dtype)
+            weight = torch.randn((shape[-1], 128), generator=generator).to(dtype)
+            _check_matmul_case(op, probe, x, weight, generator)
+
+        # Exercise both dispatch paths with the same wide projection, one decode token per request.
+        wide = torch.Generator().manual_seed(42)
+        x = torch.randn((129, 7168), generator=wide).to(dtype)
+        weight = (torch.randn((x.shape[-1], 512), generator=wide) * x.shape[-1] ** -0.5).to(dtype)
+        _check_matmul_case(torch.mm, mm, x, weight, wide)
+        _check_matmul_case(torch.matmul, matmul, x.unsqueeze(1), weight, wide)
 
 
 # Fused inference attention (FIA) - layout-specific metadata
@@ -195,7 +220,10 @@ def _check_fia_batches(pack, expected, output_sizes, *, phase):
     result, lse = torch_npu.npu_fused_infer_attention_score(*inputs, **kwargs)
     assert result.dtype == inputs[0].dtype
     batched = result.cpu()
-    case = f"FIA {kwargs['input_layout']} {phase} {result.dtype} query={tuple(inputs[0].shape)}"
+    case = (
+        f"FIA {kwargs['input_layout']} {phase} {result.dtype} query={tuple(inputs[0].shape)} "
+        f"kv={kwargs['actual_seq_lengths_kv']} kv_heads={kwargs['num_key_value_heads']}"
+    )
     # Short causal prefixes expose BF16 rounding near zero. Batch and workspace comparisons stay exact.
     atol = 0.005 if result.dtype == torch.bfloat16 else 0.001
     torch.testing.assert_close(
@@ -205,22 +233,27 @@ def _check_fia_batches(pack, expected, output_sizes, *, phase):
         atol=atol,
         msg=lambda msg: f"{case}: {msg}",
     )
-    _assert_exact(_run_fia_with_workspace(inputs, kwargs, result, lse), batched)
+    _assert_exact(_run_fia_with_workspace(inputs, kwargs, result, lse), batched, context=f"{case} workspace")
 
     # Compare complete requests. Reversing the token axis would also reverse tokens within each request.
     parts = batched.split(output_sizes)
     for order in ([0], [1], [1, 0]):
         inputs, kwargs = pack(order)
         actual, _ = torch_npu.npu_fused_infer_attention_score(*inputs, **kwargs)
-        _assert_exact(actual.cpu(), torch.cat([parts[i] for i in order]))
+        _assert_exact(actual.cpu(), torch.cat([parts[i] for i in order]), context=f"{case} {order=}")
     max_error = (batched.float() - expected).abs().max()
     print(f"{case} max_abs_error={max_error:.6f} workspace and batch checks passed")
 
 
 # FIA inputs and independent CPU references
-def _check_bnsd_fia(dtype, query_len, generator):
-    q, k, v = [torch.randn((2, 8, length, 128), generator=generator).to(dtype) for length in (query_len, 512, 512)]
-    expected = torch.nn.functional.scaled_dot_product_attention(q.float(), k.float(), v.float())
+def _check_bnsd_fia(dtype, query_len, generator, *, kv_len=512, heads=8, kv_heads=8):
+    q, k, v = [
+        torch.randn((2, length, count, 128), generator=generator).to(dtype).transpose(1, 2).contiguous()
+        for length, count in ((query_len, heads), (kv_len, kv_heads), (kv_len, kv_heads))
+    ]
+    # Dense, unmasked attention lets each KV head serve its query group without copying the cache.
+    grouped_q = q.reshape(2, kv_heads, -1, 128)
+    expected = torch.nn.functional.scaled_dot_product_attention(grouped_q.float(), k.float(), v.float()).reshape_as(q)
 
     def pack(order):
         inputs = tuple(x[order].npu() for x in (q, k, v))
@@ -254,16 +287,18 @@ def _check_tnd_prefill(dtype, generator):
     _check_fia_batches(pack, expected, output_sizes=lengths, phase="prefill")
 
 
-def _check_tnd_decode(dtype, generator):
-    lengths = (129, 201)
+def _check_tnd_decode(dtype, generator, *, lengths=(129, 201)):
     heads, dim, block_size = 8, 128, 128
-    q = torch.randn((2, heads, dim), generator=generator).to(dtype)
-    k, v = [torch.randn((2, 2 * block_size, heads, dim), generator=generator).to(dtype) for _ in range(2)]
+    batch = len(lengths)
+    blocks_per_request = (max(lengths) + block_size - 1) // block_size
+    capacity = blocks_per_request * block_size
+    q = torch.randn((batch, heads, dim), generator=generator).to(dtype)
+    k, v = [torch.randn((batch, capacity, heads, dim), generator=generator).to(dtype) for _ in range(2)]
     expected = torch.cat(
         [_tnd_reference(q[i : i + 1], k[i, :length], v[i, :length], causal=False) for i, length in enumerate(lengths)]
     )
     cache = tuple(x.view(-1, block_size, heads * dim).npu() for x in (k, v))
-    blocks = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
+    blocks = torch.arange(batch * blocks_per_request, dtype=torch.int32).view(batch, blocks_per_request)
 
     def pack(order):
         # Keep physical pages fixed while selecting the logical requests.
@@ -286,6 +321,12 @@ def _check_fia(_rank):
             _check_bnsd_fia(dtype, query_len, generator)
         _check_tnd_prefill(dtype, generator)
         _check_tnd_decode(dtype, generator)
+
+    # With long KV, singleton and batched decode can both pass the FP32 check yet disagree in BF16.
+    # Give each case a fixed input independent of the short cases and their execution order.
+    _check_bnsd_fia(torch.bfloat16, 1, generator.manual_seed(42), kv_len=4096)
+    _check_tnd_decode(torch.bfloat16, generator.manual_seed(42), lengths=(4089, 4089))
+    _check_bnsd_fia(torch.bfloat16, 1, generator.manual_seed(42), kv_len=8192, heads=64, kv_heads=4)
 
 
 # Registration changes process-wide torch functions and NPU dispatch tables.
