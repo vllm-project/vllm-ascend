@@ -1,0 +1,11 @@
+pr: 24427
+entries:
+  - category: performance
+    text: >-
+      W4A8 MoE grouped matmuls now receive a power-of-two per-expert token
+      estimate as CANN's tiling hint (GMM1 always, GMM2 for 16+ local experts).
+      On Ascend A3 with CANN 9.3.0, GMM2 device time drops 5-24% for large
+      prefill batches once the per-expert token count crosses the 128-token
+      tile boundary (e.g. 64 local experts, 8,256-16,384 routed tokens), while
+      decode-sized batches stay neutral and output stays bit-exact.
+    hardware: [A3]
