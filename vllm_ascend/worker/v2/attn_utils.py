@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
+import vllm.envs as envs_vllm
 import vllm.models.qwen4_exp.common.qsa_indexer as qsa_indexer  # type: ignore[import-not-found]
 import vllm.v1.worker.gpu.spec_decode.speculator as _speculator
 from vllm.config import (
@@ -678,8 +679,16 @@ def _reshape_combined_attention_kv_cache(
     page_stride_bytes: int,
     num_blocks_per_kv_block: int = 1,
     v_head_size: int | None = None,
+    use_planar_layout: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Create page-local K/V views: each kernel block stores [K_b | V_b] in its padded page."""
+    """Create K/V views over one combined allocation.
+
+    By default, each kernel block stores interleaved ``[K_b | V_b]`` in its
+    padded page. When ``use_planar_layout=True`` and the raw buffer is
+    contiguous and unpadded, partition the same buffer planarly as
+    ``[K_all | V_all]`` so both K and V views are contiguous with zero extra
+    memory.
+    """
     if len(kv_cache_shape) != 5 or kv_cache_shape[0] != 2:
         raise ValueError("Combined Attention cache must have shape [K/V, blocks, block_size, heads, dim].")
     k_shape = tuple(kv_cache_shape[1:])
@@ -697,6 +706,15 @@ def _reshape_combined_attention_kv_cache(
     if kernel_stride < k_elements + v_elements:
         raise ValueError("Physical Attention page is too small for its kernel blocks.")
     typed_cache = raw_cache.view(dtype)
+
+    if use_planar_layout and raw_cache.is_contiguous() and kernel_stride == k_elements + v_elements:
+        k_total = k_shape[0] * k_elements
+        v_total = v_shape[0] * v_elements
+        flat_cache = typed_cache.view(-1)
+        if flat_cache.numel() >= k_total + v_total:
+            k_cache = flat_cache[:k_total].view(k_shape)
+            v_cache = flat_cache[k_total : k_total + v_total].view(v_shape)
+            return k_cache, v_cache
 
     def component_view(shape: tuple[int, ...], offset: int) -> torch.Tensor:
         inner_strides = [math.prod(shape[dim + 1 :]) for dim in range(1, len(shape))]
@@ -1728,6 +1746,16 @@ def _reshape_kv_cache_v2(
     vllm_config = get_current_vllm_config()
     layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config, shared_kv_cache_layers)
     kv_caches: dict[str, Any] = {}
+    # Under VLLM_BATCH_INVARIANT=1, CANN's batch-invariant FIA kernel copies
+    # non-contiguous K/V views on every layer and step. Use planar [K_all | V_all]
+    # views for unpadded, exclusive-backing layers when KV transfer is disabled.
+    planar_kv_candidate = bool(envs_vllm.VLLM_BATCH_INVARIANT) and vllm_config.kv_transfer_config is None
+    storage_ref_counts: dict[int, int] = {}
+    if planar_kv_candidate:
+        for raw_entry in kv_cache_raw_tensors.values():
+            raw_tensors = raw_entry if isinstance(raw_entry, tuple) else (raw_entry,)
+            for storage_ptr in {t.untyped_storage().data_ptr() for t in raw_tensors if isinstance(t, torch.Tensor)}:
+                storage_ref_counts[storage_ptr] = storage_ref_counts.get(storage_ptr, 0) + 1
     for group, selected_kernel_block_size in _runtime_cache_groups(attn_groups, kernel_block_sizes):
         group_spec = group.kv_cache_spec
         kernel_block_size = selected_kernel_block_size
@@ -2017,6 +2045,11 @@ def _reshape_kv_cache_v2(
                         raw_cache, k_shape, v_shape, k_dtype, page_stride_bytes, num_blocks_per_kv_block
                     )
                 else:
+                    use_planar_layout = (
+                        planar_kv_candidate
+                        and kv_cache_spec.page_size_padded is None
+                        and storage_ref_counts.get(raw_cache.untyped_storage().data_ptr(), 0) == 1
+                    )
                     k_cache, v_cache = _reshape_combined_attention_kv_cache(
                         raw_cache,
                         kv_cache_shape,
@@ -2024,6 +2057,7 @@ def _reshape_kv_cache_v2(
                         page_stride_bytes,
                         num_blocks_per_kv_block,
                         v_head_size=v_shape[-1],
+                        use_planar_layout=use_planar_layout,
                     )
                 kv_caches[layer_name] = (k_cache, v_cache)
                 logger.debug(
