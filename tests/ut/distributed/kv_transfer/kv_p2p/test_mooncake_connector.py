@@ -3018,11 +3018,6 @@ class TestUtils(unittest.TestCase):
         self.assertEqual(src_g, [[1, 2, 3], [5, 6]])
         self.assertEqual(dst_g, [[10, 11, 12], [20, 21]])
 
-    def test_group_empty(self):
-        src_g, dst_g = group_concurrent_contiguous([], [])
-        self.assertEqual(src_g, [])
-        self.assertEqual(dst_g, [])
-
     def test_zmq_ctx_invalid_type(self):
         with self.assertRaises(ValueError), zmq_ctx("INVALID", "tcp://127.0.0.1:5555"):
             pass

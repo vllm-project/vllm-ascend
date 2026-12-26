@@ -8,6 +8,7 @@
 
 namespace optiling {
 namespace {
+
 // Input positions follow the registered def order.
 constexpr size_t kLogicalInput = 0;
 constexpr size_t kHotTableInput = 1;
@@ -289,10 +290,11 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     const uint64_t minCoopExW = std::max<uint64_t>(
         4224ULL, std::min<uint64_t>(static_cast<uint64_t>(hot), hashSize) / 2ULL);
     const bool compactMode = (*attentionCapacity != 0);
+    // The cooperative path walks rows in 512-wide tiles whose last tile may be partial. A partial tile is
+    // moved and written back as a whole number of 32-byte blocks, so topk only has to be a multiple of 8.
     const bool coopEligible = arch22 && aivNum >= 2 &&
                               rows <= 2 * static_cast<int64_t>(kResolverArch22Tile) &&
-                              topk >= 512 && (topk % 512 == 0) &&
-                              hot >= 512 && (hot % 512 == 0) && hot <= 32766 &&
+                              resolver_coop_topk(topk) && resolver_coop_hot(hot) &&
                               *hostRows <= (1LL << 24) &&
                               hashSize >= 8192 && hashSize <= 32768 &&
                               source != nullptr && resident != nullptr &&
