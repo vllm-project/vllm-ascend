@@ -409,7 +409,12 @@ def test_dflash_sp_aux_projection_revalidates_and_syncs_staging_on_tap_reload(mo
     monkeypatch.setattr(glm5next_model, "pad_sequence_parallel_tokens", lambda x: x)
     monkeypatch.setattr(glm5next_model, "sp_shard", lambda x: x[:2])
     gathered = []
-    monkeypatch.setattr(glm5next_model, "sp_all_gather", lambda x: (gathered.append(x.shape), torch.cat((x, x)))[1])
+
+    def gather(x):
+        gathered.append(x.shape)
+        return torch.cat((x, x))
+
+    monkeypatch.setattr(glm5next_model, "sp_all_gather", gather)
 
     draft = DFlash2Qwen3ForCausalLM.__new__(DFlash2Qwen3ForCausalLM)
     nn.Module.__init__(draft)
@@ -474,6 +479,7 @@ def test_dflash_sp_aux_projection_revalidates_and_syncs_staging_on_tap_reload(mo
     # On the 2-tap fallback, FULL-graph prefix staging into _aux_staging and eager tail combination both work.
     spec.hidden_states.zero_()
     spec._store_hidden_states(3, hidden, aux, num_graph_tokens=2)
+    assert spec._aux_staging is not None
     spec.hidden_states[:2].copy_(draft.combine_hidden_states(spec._aux_staging[:2]))
     torch.testing.assert_close(spec.hidden_states[:3], inputs + 2 * (inputs + 2))
 
