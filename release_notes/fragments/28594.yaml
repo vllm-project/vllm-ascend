@@ -1,0 +1,7 @@
+pr: 28594
+entries:
+  - category: performance
+    text: >-
+      Reduced post-collective casting overhead in DFlash2 vocabulary-parallel candidate Top-K
+      selection by keeping packed gathered scores in FP32 and casting only the selected Top-K token
+      IDs to INT64 (from 99.8-107.2 us to 61.2-62.9 us for 8-32 requests at TP8, top_k=16 on Atlas A3).

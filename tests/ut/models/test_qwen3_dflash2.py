@@ -191,3 +191,62 @@ def test_mla_profiles_context_without_cache(mla_context_model):
         model.precompute_and_store_context_kv(states, torch.arange(4))
     project.assert_called_once()
     torch.testing.assert_close(project.call_args.args[0], model.hidden_norm(states))
+
+
+@pytest.mark.parametrize(
+    ("parallel_mode", "dtype", "multiplier"),
+    [
+        (dflash2.VocabParallelMode.STANDARD, torch.bfloat16, 1.0),
+        (dflash2.VocabParallelMode.FINE_GRAINED, torch.float16, 1.25),
+    ],
+)
+def test_packed_candidate_gather_keeps_fp32_scores_and_slices_before_topk(
+    monkeypatch, parallel_mode, dtype, multiplier
+):
+    tp_size, num_rows, padded_rows, shard_size, top_k = 2, 2, 4, 4, 2
+    monkeypatch.setattr(dflash2, "get_tensor_model_parallel_world_size", lambda: tp_size)
+    monkeypatch.setattr(
+        dflash2,
+        "_maybe_gather_lm_head_hidden_states",
+        lambda x, _head, _cap: (
+            torch.cat((x, torch.zeros_like(x)), dim=0) if parallel_mode is dflash2.VocabParallelMode.FINE_GRAINED else x
+        ),
+    )
+
+    # Shard 1 carries exact BF16/FP16 values; verify compute_candidates skips
+    # the fp32 -> score_dtype -> fp32 round-trip and trims padded DP rows.
+    shard0_pairs = torch.tensor(
+        [[[1.5, 1.0], [0.5, 3.0]], [[3.0, 2.0], [0.25, 0.0]], [[9.0, 0.0], [8.0, 1.0]], [[9.0, 2.0], [8.0, 3.0]]],
+        dtype=torch.float32,
+    )
+    active_rows = padded_rows if parallel_mode is dflash2.VocabParallelMode.FINE_GRAINED else num_rows
+    monkeypatch.setattr(
+        dflash2,
+        "gather_lm_head_outputs",
+        lambda pairs, _mode, _group: torch.cat((shard0_pairs[:active_rows], pairs), dim=-2),
+    )
+
+    weight = torch.tensor([[0.0, 2.0], [1.0, 0.0], [0.0, 0.5], [2.5, 0.0]], dtype=dtype)
+    head = SimpleNamespace(
+        weight=weight,
+        quant_method=dflash2.UnquantizedEmbeddingMethod(),
+        parallel_mode=parallel_mode,
+        num_embeddings_padded=tp_size * shard_size,
+        shard_indices=SimpleNamespace(num_org_vocab_padding=0, org_vocab_start_index=shard_size),
+        output_gather_group=None,
+    )
+    model: Any = SimpleNamespace(
+        lm_head=head,
+        lmhead_tp_candidate_capacity=num_rows,
+        model=SimpleNamespace(candidate_selector=SimpleNamespace(top_k=top_k)),
+        output_multiplier=multiplier,
+        final_logit_softcapping=None,
+    )
+    hidden = torch.tensor([[1.0, 1.0], [0.5, 2.0]], dtype=dtype)
+    ids, values = dflash2.DFlash2Qwen3ForCausalLM.compute_candidates(model, hidden)
+
+    assert ids.shape == (num_rows, top_k) and ids.dtype == torch.int64
+    assert values.shape == (num_rows, top_k) and values.dtype == torch.float32
+    assert ids.tolist() == [[7, 4], [4, 2]]
+    expected_scores = torch.tensor([[2.5, 2.0], [4.0, 3.0]], dtype=torch.float32) * multiplier
+    torch.testing.assert_close(values, expected_scores, rtol=0, atol=0)
