@@ -378,3 +378,79 @@ def test_fused_recurrent_kda_fp32(
         e = cu_seqlens[i + 1]
         tri_state = tri_ht[e - 1].transpose(-1, -2).unsqueeze(0)
         assert_close(f"ht_{i}", ref_states[i], tri_state, NPU_RMSE_RATIO_HT)
+
+
+# ---------------------------------------------------------------------------
+# Test 4: GQA (HV > H), V != K, and non-power-of-two K tail (K=48, BK=64)
+# ---------------------------------------------------------------------------
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
+@pytest.mark.parametrize(
+    ("H", "HV", "K", "V", "dtype"),
+    [
+        pytest.param(2, 4, 32, 64, torch.float32, id="H2-HV4-K32-V64-fp32"),
+        pytest.param(2, 4, 48, 64, torch.float32, id="H2-HV4-K48-V64-fp32"),
+        pytest.param(4, 4, 48, 64, torch.float16, id="H4-HV4-K48-V64-fp16"),
+    ],
+)
+@pytest.mark.skip_global_cleanup
+@torch.inference_mode()
+def test_fused_recurrent_kda_gqa_and_tail_k(H: int, HV: int, K: int, V: int, dtype: torch.dtype):
+    """Verify HV > H / V != K output shape and masked tail gate loads (K < BK)."""
+    B, cu_seqlens = 1, [0, 1, 4]
+    T, N = cu_seqlens[-1], len(cu_seqlens) - 1
+
+    torch.manual_seed(42)
+    cu_seqlens_t = torch.LongTensor(cu_seqlens).to(DEVICE)
+    q = torch.randn(B, T, H, K, dtype=dtype, device=DEVICE)
+    k = torch.randn(B, T, H, K, dtype=dtype, device=DEVICE)
+    v = torch.randn(B, T, HV, V, dtype=dtype, device=DEVICE)
+    # Place NaN guard elements immediately after `g`'s contiguous storage so an
+    # unmasked `tl.load(p_gk)` on K=48/BK=64 reads NaN and poisons the output.
+    g_numel = B * T * HV * K
+    g_backing = torch.full((g_numel + 64,), float("nan"), dtype=dtype, device=DEVICE)
+    g_backing[:g_numel] = F.logsigmoid(torch.randn(g_numel, dtype=torch.float32, device=DEVICE)).to(dtype)
+    g = g_backing[:g_numel].view(B, T, HV, K)
+    beta = torch.rand(B, T, HV, dtype=dtype, device=DEVICE).sigmoid()
+    h0 = torch.randn(T, HV, V, K, dtype=torch.float32, device=DEVICE)
+
+    q_rep = q.repeat_interleave(HV // H, dim=2)
+    k_rep = k.repeat_interleave(HV // H, dim=2)
+    ref_outputs, ref_states = [], []
+    for i in range(N):
+        s, e = cu_seqlens[i], cu_seqlens[i + 1]
+        o_i, ht_i = naive_recurrent_kda(
+            reference_l2norm(q_rep[:, s:e].contiguous()),
+            reference_l2norm(k_rep[:, s:e].contiguous()),
+            v[:, s:e],
+            g[:, s:e],
+            beta[:, s:e],
+            initial_state=h0[s].transpose(-1, -2).unsqueeze(0),
+            output_final_state=True,
+        )
+        ref_outputs.append(o_i)
+        ref_states.append(ht_i)
+    ref_o = torch.cat(ref_outputs, dim=1)
+
+    # Pass `g` without cloning so trailing NaNs stay directly after `g`.
+    tri_o, tri_ht = fused_recurrent_kda(
+        q=q.clone(),
+        k=k.clone(),
+        v=v.clone(),
+        g=g,
+        beta=beta.clone(),
+        initial_state=h0.clone(),
+        inplace_final_state=False,
+        use_qk_l2norm_in_kernel=True,
+        cu_seqlens=cu_seqlens_t,
+    )
+
+    assert tri_o.shape == (B, T, HV, V)
+    assert tri_o.dtype == v.dtype
+    assert not torch.isnan(tri_o).any(), "Triton output o contains NaN"
+    assert not torch.isnan(tri_ht).any(), "Triton output ht contains NaN"
+    assert_close("o", ref_o, tri_o, NPU_RMSE_RATIO_O)
+    for i in range(N):
+        e = cu_seqlens[i + 1]
+        assert_close(f"ht_{i}", ref_states[i], tri_ht[e - 1].transpose(-1, -2).unsqueeze(0), NPU_RMSE_RATIO_HT)
