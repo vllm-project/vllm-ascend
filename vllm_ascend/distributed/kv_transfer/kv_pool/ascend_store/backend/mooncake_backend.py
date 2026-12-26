@@ -660,18 +660,28 @@ class MooncakeBackend(Backend):
         ptrs, sizes = buffer_arrays(buffers)
         if self._use_store_independent_te or self._prefetch_conf.use_dict_setup:
             assert self.store is not None
-            for ptr, size in zip(ptrs, sizes):
-                ret = self.store.register_buffer(ptr, size)
-                if ret != 0:
-                    # Fail fast, matching GlobalTE.register_buffer(): KV transfer
-                    # threads must not start over partially registered regions.
-                    raise RuntimeError(
-                        f"Failed to register buffer via store: ptr={ptr}, length={size}, ret={ret}. "
-                        "Aborting KV cache initialization to avoid starting transfers over "
-                        "partially registered regions."
-                    )
-                else:
-                    self._registered_regions[ptr] = size
+            newly_registered: list[tuple[int, int]] = []
+            try:
+                for ptr, size in zip(ptrs, sizes):
+                    ret = self.store.register_buffer(ptr, size)
+                    if ret != 0:
+                        # Fail fast, matching GlobalTE.register_buffer(): KV transfer
+                        # threads must not start over partially registered regions.
+                        raise RuntimeError(
+                            f"Failed to register buffer via store: ptr={ptr}, length={size}, ret={ret}. "
+                            "Aborting KV cache initialization to avoid starting transfers over "
+                            "partially registered regions."
+                        )
+                    newly_registered.append((ptr, size))
+            except Exception:
+                for reg_ptr, _ in reversed(newly_registered):
+                    try:
+                        self.store.unregister_buffer(reg_ptr)
+                    except Exception:
+                        pass
+                raise
+            for reg_ptr, reg_size in newly_registered:
+                self._registered_regions[reg_ptr] = reg_size
         elif not self._use_fabric_mem:
             local_hostname = get_ip()
             global_te.get_transfer_engine(local_hostname, device_name=None)
