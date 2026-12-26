@@ -399,15 +399,153 @@ def using_paged_attention(runtime_shape: int | None, vllm_config: VllmConfig, he
     return bool(pa_shape_list) if runtime_shape is None else runtime_shape in pa_shape_list
 
 
+def in_full_cudagraph_mode(vllm_config: VllmConfig | None = None) -> bool:
+    """True when the engine runs whole steps inside FULL cudagraphs.
+
+    FULL graphs capture every op of the step, so the large-head layers are
+    captured by the stock PagedAttention path and must keep the natural KV
+    cache layout. Falls back to the current vLLM config when none is given.
+    """
+    if vllm_config is None:
+        from vllm.config import get_current_vllm_config_or_none
+
+        vllm_config = get_current_vllm_config_or_none()
+    compilation_config = getattr(vllm_config, "compilation_config", None)
+    if compilation_config is None:
+        return False
+    cudagraph_mode = getattr(compilation_config, "cudagraph_mode", None)
+    if cudagraph_mode is None:
+        return False
+    from vllm.config.compilation import CUDAGraphMode
+
+    return cudagraph_mode == CUDAGraphMode.FULL
+
+
+def in_full_decode_only_cudagraph_mode(vllm_config: VllmConfig | None = None) -> bool:
+    """True when the engine captures decode-only steps inside ACLGraph.
+
+    ``FULL_DECODE_ONLY`` captures decode graphs but runs prefill eagerly. The
+    large-head group serves both through the expanded PagedAttention view so
+    that a captured decode graph and its replay bind the same parameters.
+    """
+    if vllm_config is None:
+        from vllm.config import get_current_vllm_config_or_none
+
+        vllm_config = get_current_vllm_config_or_none()
+    compilation_config = getattr(vllm_config, "compilation_config", None)
+    if compilation_config is None:
+        return False
+    cudagraph_mode = getattr(compilation_config, "cudagraph_mode", None)
+    if cudagraph_mode is None:
+        return False
+    from vllm.config.compilation import CUDAGraphMode
+
+    return cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+
+
+def expand_pa_per_token_rows(metadata) -> bool:
+    """Re-lay the large-head group's PagedAttention metadata as one query per row.
+
+    ``torch_npu._npu_paged_attention`` is decode-only: it splits the query
+    tensor evenly over the rows of ``context_lens``, so every row must hold
+    exactly one query. FULL cudagraph steps do not satisfy that -- the MTP
+    verify runs k+1 queries per request and prefills run many per request --
+    and the op then silently returns wrong values (verified on NPU: a single
+    multi-query row matches neither causal nor full-context attention, while
+    one-query-per-row stays within bf16 noise of a torch reference for every
+    context length tried).
+
+    Splitting each request's query block into one row per token -- the row's
+    context length being the request's computed prefix plus its own causal
+    position -- restores exact causal attention with the same output row
+    order. The expanded layout is written to ``pa_block_tables`` /
+    ``pa_seq_lens`` only, never over ``block_tables`` / ``seq_lens``: FULL mode
+    does not guarantee that every step is replayed from a graph, and a step
+    that misses the capture sizes runs eagerly through the stock FIA path,
+    which binds one block-table row per request. The per-request view
+    therefore has to stay intact; only ``full_graph_pa`` and the PA param
+    provider read the expanded fields. Zero-query rows (the pad row the runner
+    appends) contribute no PA rows unless every real query is single-token, in
+    which case the per-request view already is the one-query-per-row view.
+    """
+    if getattr(metadata, "pa_rows_expanded", False) and getattr(metadata, "pa_view_key", None) is None:
+        # The view was already built by a caller that does not record the raw
+        # query layout; there is nothing to compare, so keep it.
+        return True
+    block_tables = getattr(metadata, "block_tables", None)
+    query_lengths = getattr(metadata, "actual_seq_lengths_q", None)
+    seq_lens_list = getattr(metadata, "seq_lens_list", None)
+    if block_tables is None or not query_lengths or not seq_lens_list:
+        return False
+    if len(query_lengths) != len(seq_lens_list):
+        return False
+    query_lens: list[int] = []
+    prev = 0
+    for end in query_lengths:
+        query_lens.append(int(end) - prev)
+        prev = int(end)
+    num_tokens = int(query_lengths[-1])
+    if sum(query_lens) != num_tokens:
+        return False
+    layout_key = (tuple(query_lens), tuple(seq_lens_list))
+    if getattr(metadata, "pa_rows_expanded", False) and getattr(metadata, "pa_view_key", None) == layout_key:
+        # The metadata is shared by every layer of the attention group and the
+        # layout does not change within a step, so the expansion is built once.
+        # A draft step that hands over a copied metadata with different lengths
+        # produces a new key and is rebuilt.
+        return True
+    if query_lens and max(query_lens) <= 1:
+        # Already one query per row (zero-query rows are padded graph rows that
+        # still own a query row); the per-request view is exact, so the PA view
+        # aliases it instead of copying.
+        metadata.pa_block_tables = block_tables
+        metadata.pa_seq_lens = getattr(metadata, "seq_lens", None)
+        metadata.pa_rows_expanded = True
+        metadata.pa_view_key = layout_key
+        return True
+    context_lens: list[int] = []
+    for query_len, seq_len in zip(query_lens, seq_lens_list):
+        if query_len <= 0:
+            continue
+        # seq_len counts the computed prefix plus this step's queries; the
+        # query at index j therefore attends prefix + j + 1 KV positions.
+        prefix = max(int(seq_len) - query_len, 0)
+        context_lens.extend(prefix + j + 1 for j in range(query_len))
+    if len(context_lens) != num_tokens:
+        return False
+    counts = torch.tensor(query_lens, dtype=torch.long, device=block_tables.device)
+    metadata.pa_block_tables = block_tables.repeat_interleave(counts, dim=0)
+    # The PagedAttention workspace query reads context_lens on the host, and it
+    # is re-run on every graph replay in UpdatableGraph.update. Keep this on the
+    # host (the stock PA path also hands the op its host seq_lens mirror): a
+    # device tensor would force a sync at capture and replay time.
+    metadata.pa_seq_lens = torch.tensor(context_lens, dtype=torch.int32)
+    metadata.pa_rows_expanded = True
+    metadata.pa_view_key = layout_key
+    return True
+
+
 def requires_contiguous_pa_kv_cache(layer, vllm_config: VllmConfig, spec: AttentionSpec) -> bool:
     """Require contiguous K/V only for unpadded ordinary Attention layers eligible for PA."""
     # Import lazily to avoid a circular dependency with attention_v1.
     from vllm_ascend.attention.attention_v1 import AscendAttentionBackendImpl
 
     impl = getattr(layer, "impl", None)
+    if type(impl) is not AscendAttentionBackendImpl:
+        # The large-head backend captures its layers through the stock
+        # PagedAttention path in FULL cudagraph mode, and that op needs
+        # contiguous K/V components. This cannot ride on
+        # using_paged_attention(): speculative decoding turns it off, even
+        # though the verify step still runs through the paged path.
+        from vllm_ascend.attention.attention_large_head import AscendLargeHeadAttentionBackendImpl
+
+        return (
+            type(impl) is AscendLargeHeadAttentionBackendImpl
+            and getattr(vllm_config.model_config, "runner_type", None) != "pooling"
+            and spec.page_size_bytes == spec.real_page_size_bytes
+        )
     return (
-        type(impl) is AscendAttentionBackendImpl
-        and impl.sliding_window is None
+        impl.sliding_window is None
         and getattr(vllm_config.model_config, "runner_type", None) != "pooling"
         and spec.page_size_bytes == spec.real_page_size_bytes
         and using_paged_attention(None, vllm_config, spec.head_size)
@@ -891,3 +1029,37 @@ def merge_prefill_chunks(
     relative_lse, anchor = prepare_attention_update(lse_list, lse_anchor)
     output, lse = torch_npu.npu_attention_update(relative_lse, tuple(out_list), int(return_lse))
     return output, lse, anchor
+
+
+def derive_query_lengths(actual_seq_lengths_q: list[int] | None) -> list[int]:
+    """Cumulative query ends -> per-request query lengths."""
+    if not actual_seq_lengths_q:
+        return []
+    lengths: list[int] = []
+    prev = 0
+    for end in actual_seq_lengths_q:
+        lengths.append(int(end) - prev)
+        prev = int(end)
+    return lengths
+
+
+def uniform_query_len(actual_seq_lengths_q: list[int] | None) -> int | None:
+    """Per-request query length when every request has the same value."""
+    if not actual_seq_lengths_q:
+        return None
+    prev = 0
+    query_len = int(actual_seq_lengths_q[0])
+    for end in actual_seq_lengths_q:
+        if int(end) - prev != query_len:
+            return None
+        prev = int(end)
+    return query_len
+
+
+def cumulative_q_lens(actual_seq_lengths_q: list[int], device: torch.device) -> torch.Tensor:
+    """list[int] -> int32 device tensor for a cu_seqlens_q argument."""
+    return torch.tensor([0, *actual_seq_lengths_q], dtype=torch.int32, device=device)
+
+
+def max_query_len(actual_seq_lengths_q: list[int] | None) -> int:
+    return max(derive_query_lengths(actual_seq_lengths_q), default=1)
