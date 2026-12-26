@@ -118,7 +118,13 @@ def test_scheduler_conversion_retains_resident_draft_in_shared_block_group():
 
     # Core constructs a fresh scheduler config without worker-specific attributes.
     scheduler_plan = replace(physical, kv_cache_tensors=[])
-    with patch("vllm.v1.core.kv_cache_planning.plan_kv_cache", return_value=(scheduler_plan, [physical])):
+    # The Ascend owner-map wrapper captures the upstream planner at import, so
+    # patch that binding: patching the module attribute leaves the wrapper
+    # calling the real planner.
+    with patch(
+        "vllm_ascend.patch.platform.patch_kv_cache_owner_map._OriginalPlanKVCache",
+        return_value=(scheduler_plan, [physical]),
+    ):
         scheduler_config, _ = plan_kv_cache(vllm_config, [{}], [0], scheduler_plan.kv_cache_groups)
     scheduler_group = scheduler_config.kv_cache_groups[0]
     assert scheduler_group.kv_cache_specs["target"].store_on_host is True

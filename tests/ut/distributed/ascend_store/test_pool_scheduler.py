@@ -290,7 +290,13 @@ def test_joint_prefix_group_ownership_survives_scheduler_conversion_and_empty_pp
 
     # Core constructs a fresh scheduler config without worker-specific attributes.
     scheduler_plan = replace(result, kv_cache_tensors=[])
-    with patch("vllm.v1.core.kv_cache_planning.plan_kv_cache", return_value=(scheduler_plan, [result])):
+    # The Ascend owner-map wrapper captures the upstream planner at import, so
+    # patch that binding: patching the module attribute leaves the wrapper
+    # calling the real planner.
+    with patch(
+        "vllm_ascend.patch.platform.patch_kv_cache_owner_map._OriginalPlanKVCache",
+        return_value=(scheduler_plan, [result]),
+    ):
         scheduler_config, _ = plan_kv_cache(config, [{}], [0], scheduler_plan.kv_cache_groups)
     assert scheduler_config.dspark_draft_only_group_ids == (0, 3)
     assert scheduler_config.kv_cache_groups[0].layer_names == []
