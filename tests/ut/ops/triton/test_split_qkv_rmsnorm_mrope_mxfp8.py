@@ -69,11 +69,11 @@ class TestPackedPrefill(unittest.TestCase):
             q, scales, gate = self.prepare()
             self.assertEqual((q.shape, scales.shape, gate.shape), ((1024, 4, 256), (1024, 4, 4, 2), (1024, 1024)))
             self.assertEqual((q.dtype, scales.dtype, gate.dtype), (torch.float8_e4m3fn, torch.uint8, torch.bfloat16))
-            self.assertEqual(self.launch.call_args.args[19], pitch)
+            self.assertEqual(self.launch.call_args.kwargs["pitch"], pitch)
 
     def test_only_live_rows_are_passed_to_kernel(self):
-        def write_outputs(*args):
-            for buf in args[11:14]:
+        def write_outputs(*, q_out, scale_out, gate_out, **kwargs):
+            for buf in (q_out, scale_out, gate_out):
                 buf.view(torch.uint8).fill_(7)
 
         self.launch.side_effect = write_outputs
@@ -99,6 +99,15 @@ class TestPackedPrefill(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIsNone(self.prepare(out))
                 self.launch.assert_not_called()
+
+    def test_invalid_packet_declines_with_or_without_buffers(self):
+        k, scales, v, v_scales = self.cache
+        for packet in ((k, scales, v), (k, scales, v, None), (k, scales.transpose(2, 3), v, v_scales)):
+            self.cache = packet
+            for buffers in (None, self.buffers):
+                with self.subTest(preallocated=buffers is not None):
+                    self.assertIsNone(self.prepare(buffers))
+                    self.launch.assert_not_called()
 
     def test_output_gate_declines_short_destination(self):
         with patch.object(op, "_qfa_sigmoid_mul_kernel") as kernel:
