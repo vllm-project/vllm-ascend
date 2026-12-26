@@ -169,14 +169,11 @@ class LayerwiseCachePlanner:
                 last_layer, displaced_entry = previous
                 if last_layer == layer:
                     raise ValueError(f"Layer {layer} requires two entries at the same KV address")
-                displaced_owner = self.layer_id_by_entry[displaced_entry]
                 if entry != own_entry:
                     restores[layer].append(entry)
-                    # Wait for both saves and for the last layer using the destination.
-                    wait_layers_before_overwrite[layer].update(
-                        (self.layer_id_by_entry[entry], displaced_owner, last_layer)
-                    )
-                elif last_layer != displaced_owner:
+                    # Wait for the source KV to be saved and the destination to be free.
+                    wait_layers_before_overwrite[layer].update((self.layer_id_by_entry[entry], last_layer))
+                elif last_layer != self.layer_id_by_entry[displaced_entry]:
                     # The next writer must also wait for the layer that read the displaced entry.
                     wait_layers_before_overwrite[layer].add(last_layer)
         return {layer: tuple(entries) for layer, entries in restores.items()}, wait_layers_before_overwrite
