@@ -176,6 +176,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [packed_cache_slot_mapping.py](packed_cache_slot_mapping.py) | Model/attention primitive or shared utility |
 | [paged_mqa_rows.py](paged_mqa_rows.py) | DeepSeek V4.1 [paged MQA row preparation](docs/paged_mqa_rows.md) |
 | [pcp_kv_cache.py](pcp_kv_cache.py) | Model/attention primitive or shared utility |
+| [pcp_rope_gather.py](pcp_rope_gather.py) | DeepSeek V4.1 PCP rotary table lookup. [Operator documentation](docs/pcp_rope_gather.md) |
 | [prepare_indexer_indices.py](prepare_indexer_indices.py) | Model/attention primitive or shared utility |
 | [prepare_nonempty_keypool_inputs.py](prepare_nonempty_keypool_inputs.py) | Model/attention primitive or shared utility |
 | [quantize_indexer_query.py](quantize_indexer_query.py) | Model/attention primitive or shared utility |

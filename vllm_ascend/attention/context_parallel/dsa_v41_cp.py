@@ -34,6 +34,7 @@ from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa, get_full_cos_and_sin_dsa_for_layer
+from vllm_ascend.ops.triton.pcp_rope_gather import gather_pcp_rope
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
 
 
@@ -355,9 +356,7 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
                 cos, sin = buffers[offset : offset + 2]
                 cos, sin = cos[:num_tokens], sin[:num_tokens]
                 if num_tokens:
-                    indices = positions.reshape(-1, 1, 1, 1).expand(num_tokens, 1, 1, full_cos.shape[-1])
-                    torch.gather(full_cos, 0, indices, out=cos)
-                    torch.gather(full_sin, 0, indices, out=sin)
+                    gather_pcp_rope(positions, full_cos, full_sin, cos, sin)
                 views = (cos, sin)
                 gathered[key] = views
             cos_views[layer_name], sin_views[layer_name] = views
