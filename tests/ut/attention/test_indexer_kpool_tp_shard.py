@@ -12,15 +12,18 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 
 from vllm_ascend.attention.indexer_kpool import (
-    _ROW_SHARD_EXCHANGE_WORKSPACE,
+    MIN_GLM53_INDEXER_TP_SHARD_COST,
     MIN_GLM53_INDEXER_TP_SHARD_ROWS_PER_RANK,
     AscendIndexerKPoolMetadataBuilder,
     AscendIndexerKPoolRowShard,
-    _ensure_row_shard_exchange_workspace,
     _exchange_row_shard_topk,
     _row_shard_exchange_chunk_rows,
-    _row_shard_exchange_reservation_supported,
+)
+from vllm_ascend.attention.indexer_row_shard import (
+    _PREFILL_SHARD_EXCHANGE_WORKSPACE,
     balanced_indexer_row_shard,
+    ensure_prefill_shard_exchange_workspace,
+    prefill_shard_exchange_supported,
 )
 
 POOL_SIZE = 4
@@ -84,6 +87,7 @@ def test_balanced_row_shard_partitions_and_declines():
                 POOL_SIZE,
                 tp_size,
                 MIN_GLM53_INDEXER_TP_SHARD_ROWS_PER_RANK,
+                MIN_GLM53_INDEXER_TP_SHARD_COST,
             )
             assert sizes is not None and len(sizes) == tp_size
             assert sum(sizes) == sum(query_lens)
@@ -105,8 +109,10 @@ def test_balanced_row_shard_partitions_and_declines():
             worst_row_cost = int(row_costs.max())
             assert max(costs) <= fair + worst_row_cost
     lens = torch.tensor([MIN_GLM53_INDEXER_TP_SHARD_ROWS_PER_RANK - 1], dtype=torch.int32)
-    assert balanced_indexer_row_shard(lens, lens, POOL_SIZE, 4, MIN_GLM53_INDEXER_TP_SHARD_ROWS_PER_RANK) is None
-    assert balanced_indexer_row_shard(lens, lens, POOL_SIZE, 1, MIN_GLM53_INDEXER_TP_SHARD_ROWS_PER_RANK) is None
+    rows_floor = MIN_GLM53_INDEXER_TP_SHARD_ROWS_PER_RANK
+    cost_floor = MIN_GLM53_INDEXER_TP_SHARD_COST
+    assert balanced_indexer_row_shard(lens, lens, POOL_SIZE, 4, rows_floor, cost_floor) is None
+    assert balanced_indexer_row_shard(lens, lens, POOL_SIZE, 1, rows_floor, cost_floor) is None
 
 
 def test_row_shard_gate_rejects_unsupported_configurations():
@@ -252,7 +258,7 @@ def test_row_shard_uploads_npu_metadata_in_one_non_blocking_copy():
 def test_exchange_pads_slices_and_restores_global_row_order():
     """The padded all-gather reassembles per-rank slices in place; trailing
     padding rows of the output buffer are never touched."""
-    _ROW_SHARD_EXCHANGE_WORKSPACE.clear()
+    _PREFILL_SHARD_EXCHANGE_WORKSPACE.clear()
     sizes = (5, 2, 4)
     total = sum(sizes)
     width = 6
@@ -307,7 +313,7 @@ def test_exchange_allocates_and_shares_workspace_across_layers():
     allocates it (sized to the output buffer's capacity), every later layer
     reuses the same tensors, and rows beyond the step's extents are never
     touched."""
-    _ROW_SHARD_EXCHANGE_WORKSPACE.clear()
+    _PREFILL_SHARD_EXCHANGE_WORKSPACE.clear()
     sizes = (5, 2, 4)
     total = sum(sizes)
     width = 6
@@ -345,14 +351,16 @@ def test_exchange_allocates_and_shares_workspace_across_layers():
     # The workspace was allocated once from the first exchange, sized to
     # ceil(capacity / world_size) per rank so gather_out stays O(capacity).
     expected_chunk_rows = _row_shard_exchange_chunk_rows(capacity, len(sizes))
-    scratch, gather = _ROW_SHARD_EXCHANGE_WORKSPACE[torch.empty(0).device]
+    scratch, gather = _PREFILL_SHARD_EXCHANGE_WORKSPACE[torch.empty(0).device]
     assert scratch.shape == (expected_chunk_rows, width)
     assert gather.shape == (len(sizes) * expected_chunk_rows, width)
     # Every layer's exchange staged and gathered through the same tensors.
     assert seen_ptrs and all(local == scratch.data_ptr() and out == gather.data_ptr() for local, out in seen_ptrs)
     # A later layer (or the draft model) fetching the workspace gets the
     # identical tensors -- no per-backend copy.
-    again = _ensure_row_shard_exchange_workspace(buffers[0], width, len(sizes))
+    again = ensure_prefill_shard_exchange_workspace(
+        buffers[0].device, expected_chunk_rows, width, len(sizes) * expected_chunk_rows, buffers[0].dtype
+    )
     assert again[0].data_ptr() == scratch.data_ptr()
     assert again[1].data_ptr() == gather.data_ptr()
 
@@ -365,14 +373,14 @@ def test_row_shard_workspace_reserved_only_when_gate_supports():
     def parallel(tp=8, pcp=1, dcp=1):
         return NS(tensor_parallel_size=tp, prefill_context_parallel_size=pcp, decode_context_parallel_size=dcp)
 
-    assert _row_shard_exchange_reservation_supported(parallel(), CUDAGraphMode.FULL_DECODE_ONLY)
+    assert prefill_shard_exchange_supported(parallel(), CUDAGraphMode.FULL_DECODE_ONLY)
     for cfg in (
         parallel(tp=1),
         parallel(pcp=2),
         parallel(dcp=2),
     ):
-        assert not _row_shard_exchange_reservation_supported(cfg, CUDAGraphMode.FULL_DECODE_ONLY)
-    assert not _row_shard_exchange_reservation_supported(parallel(), CUDAGraphMode.FULL)
+        assert not prefill_shard_exchange_supported(cfg, CUDAGraphMode.FULL_DECODE_ONLY)
+    assert not prefill_shard_exchange_supported(parallel(), CUDAGraphMode.FULL)
 
 
 def test_row_shard_falls_back_when_cpu_mirrors_absent():
@@ -405,6 +413,7 @@ def test_row_shard_gates_on_cumulative_cost_not_row_count_alone():
             POOL_SIZE,
             tp_size,
             MIN_GLM53_INDEXER_TP_SHARD_ROWS_PER_RANK,
+            MIN_GLM53_INDEXER_TP_SHARD_COST,
         )
         assert shallow is None
         deep = balanced_indexer_row_shard(
@@ -413,6 +422,7 @@ def test_row_shard_gates_on_cumulative_cost_not_row_count_alone():
             POOL_SIZE,
             tp_size,
             MIN_GLM53_INDEXER_TP_SHARD_ROWS_PER_RANK,
+            MIN_GLM53_INDEXER_TP_SHARD_COST,
         )
         assert deep is not None
         assert sum(deep) == rows and min(deep) >= 1
@@ -435,7 +445,7 @@ def test_topk_buffer_padding_survives_exchange_and_mtp_compact():
     """
     from vllm_ascend.models.glm5next.mtp import Glm5NextMultiTokenPredictor
 
-    _ROW_SHARD_EXCHANGE_WORKSPACE.clear()
+    _PREFILL_SHARD_EXCHANGE_WORKSPACE.clear()
     sizes = (5, 2, 4)
     total = sum(sizes)
     # Logical top-k width < 128-aligned buffer (e.g. 2051 vs 2176 in GLM-5.3).
@@ -527,7 +537,7 @@ def test_exchange_chunks_skewed_shards_in_place_without_aliasing():
     """Skewed splits exceeding chunk_rows exchange in multiple bounded chunks,
     preserve total gathered rows (sum(chunk_lens) == max(sizes)), never
     overwrite unread local rows or tail sentinels, and keep workspace O(N)."""
-    _ROW_SHARD_EXCHANGE_WORKSPACE.clear()
+    _PREFILL_SHARD_EXCHANGE_WORKSPACE.clear()
     sizes = (11, 1, 1, 1)
     total = sum(sizes)
     capacity = 16  # chunk_rows = ceil(16 / 4) = 4 -> 3 chunks: [4, 4, 3]
@@ -578,16 +588,16 @@ def test_exchange_chunks_skewed_shards_in_place_without_aliasing():
             chunk_lens_per_rank.append(seen_chunks)
 
     assert all(chunks == [4, 4, 3] for chunks in chunk_lens_per_rank)
-    scratch, gather = _ROW_SHARD_EXCHANGE_WORKSPACE[torch.empty(0).device]
+    scratch, gather = _PREFILL_SHARD_EXCHANGE_WORKSPACE[torch.empty(0).device]
     assert scratch.shape == (4, width)
     assert gather.shape == (16, width)
-    _ROW_SHARD_EXCHANGE_WORKSPACE.clear()
+    _PREFILL_SHARD_EXCHANGE_WORKSPACE.clear()
 
 
 def test_exchange_handles_zero_sized_shard_without_skipping_peer():
     """A zero-row rank shares offset 0 with the next non-empty rank; self-copy
     skipping must not drop that peer's rows."""
-    _ROW_SHARD_EXCHANGE_WORKSPACE.clear()
+    _PREFILL_SHARD_EXCHANGE_WORKSPACE.clear()
     sizes = (0, 6, 2)
     total = sum(sizes)
     capacity = 9  # chunk_rows = ceil(9 / 3) = 3 -> 2 chunks: [3, 3]
@@ -621,4 +631,4 @@ def test_exchange_handles_zero_sized_shard_without_skipping_peer():
                 _exchange_row_shard_topk(buffer, shard, width)
             assert torch.equal(buffer[:total], expected)
             assert torch.all(buffer[total:] == -7)
-    _ROW_SHARD_EXCHANGE_WORKSPACE.clear()
+    _PREFILL_SHARD_EXCHANGE_WORKSPACE.clear()
