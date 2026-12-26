@@ -342,7 +342,7 @@ the model and hardware requirements in the relevant feature guide.
 | Shared Expert DP | Supported. |
 | Quantization | Supported for all quantization methods available for the model and hardware, including W4A4, W4A8, and W8A8. |
 | Weight NZ | Supported. |
-| P/D disaggregation | Use `PP1` on the Decode node. HY4 Flash also admits experimental PP Decode with `MooncakeConnectorV2` in pull mode. |
+| P/D disaggregation | Use `PP1` on the Decode node. Experimental HY4 Flash PP Decode requires compatible KV cache groups and `MooncakeConnectorV2` in pull mode. |
 | Async scheduling | Supported. |
 | Sequence parallelism | Supported. |
 
@@ -382,8 +382,13 @@ vllm serve tencent/Hy4-flash-FP8 \
 On Ascend 950, a dedicated HY4 Flash Decode worker can experimentally use
 `FULL_DECODE_ONLY` with `MooncakeConnectorV2` in pull mode. Use a ModelSlim
 W4A8 checkpoint (`W4A8_MXFP`, group size 32), BF16 compute, FP8 KV cache and
-iHC. Keep sequence-parallel MoE disabled. Run the Prefill worker in eager
-mode without DFly.
+iHC. Choose one to five draft tokens and disable sequence-parallel MoE.
+Run the Prefill worker in eager mode without DFly.
+
+Check the KV cache groups before using different PP sizes for Prefill and
+Decode. For each request, layers that share a Decode cache spec and Prefill
+DCP size must use the same Prefill block table. A PP1 Prefill worker and a
+PP2 Decode worker can violate this requirement and fail during KV transfer.
 
 Use these options on the Decode worker with a separate `kv_consumer`
 configuration. Set `decode.pp_size` to `2` on both sides of the connector.

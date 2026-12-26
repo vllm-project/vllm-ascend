@@ -1487,14 +1487,13 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         dst_chunks: list[npt.NDArray[np.uint64]] = []
         length_chunks: list[npt.NDArray[np.uint64]] = []
         for spec_index, transfer_entries_by_layer in transfer_entries_by_spec.items():
-            # A single decode spec can span several producer KV groups after
-            # PP partitioning. Each group has its own block table per request.
-            entries_by_layout: dict[tuple[int, int], dict[tuple[int, int], list[tuple[str, list[int], list[int]]]]] = {}
+            # Equal local specs can correspond to different remote sequence
+            # layouts. Only share block/address caches within one such layout.
+            entries_by_dcp_size: dict[int, dict[tuple[int, int], list[tuple[str, list[int], list[int]]]]] = {}
             for layer_pair, entries in transfer_entries_by_layer.items():
-                remote_layer = layer_pair[1]
-                layout = (remote_metadata.layer_dcp_sizes[remote_layer], remote_metadata.group_indices[remote_layer])
-                entries_by_layout.setdefault(layout, {})[layer_pair] = entries
-            for grouped_entries in entries_by_layout.values():
+                layer_dcp_size = remote_metadata.layer_dcp_sizes[layer_pair[1]]
+                entries_by_dcp_size.setdefault(layer_dcp_size, {})[layer_pair] = entries
+            for grouped_entries in entries_by_dcp_size.values():
                 post_read_action = self._append_spec_transfer_addresses(
                     spec_index=spec_index,
                     remote_pcp_rank=remote_pcp_rank,

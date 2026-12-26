@@ -299,7 +299,6 @@ def pull_layout(cls=_HiSparsePullThread):
     peer = NS(kv_caches_base_addr=[[1000, 2000]])
     remote = NS(
         layer_names=thread.layer_names,
-        group_indices=[0],
         nhd_layers=(),
         block_lens=[[4, 2]],
         block_strides=[[4, 2]],
