@@ -1115,7 +1115,6 @@ def test_worker_registers_largest_same_pointer_view(reverse, large_scale):
     with (
         patch(f"{module}.torch.zeros", side_effect=unpinned_zeros),
         patch(f"{module}.torch.npu.Stream"),
-        patch(f"{module}.get_kv_cache_tensor_layers", side_effect=lambda t: t.layers),
     ):
         worker.register_kv_caches(caches)
         assert worker.gpu_kv_caches is not None
@@ -1172,7 +1171,6 @@ def test_worker_keeps_mamba_views_separate_from_attention(reverse, attention_sca
     with (
         patch(f"{module}.torch.zeros", side_effect=unpinned_zeros),
         patch(f"{module}.torch.npu.Stream"),
-        patch(f"{module}.get_kv_cache_tensor_layers", side_effect=lambda t: t.layers),
         patch(f"{module}.torch.npu.synchronize"),
         patch(f"{module}.torch.npu.stream", side_effect=lambda stream: nullcontext()),
         patch(f"{module}.torch.npu.Event"),
@@ -1285,7 +1283,6 @@ def test_worker_only_deduplicates_identical_mamba_state_views(difference):
     with (
         patch(f"{module}.torch.zeros", side_effect=unpinned_zeros),
         patch(f"{module}.torch.npu.Stream"),
-        patch(f"{module}.get_kv_cache_tensor_layers", side_effect=lambda t: t.layers),
     ):
         worker.register_kv_caches(caches)
         assert worker.gpu_kv_caches is not None
