@@ -112,6 +112,11 @@ variants:
       - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
       - '--speculative-config'
       - '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":true}'
+      # Stable model id that matches the guide's OpenAI client example
+      # (deepseek-ai/DeepSeek-V4-Flash) instead of the raw checkpoint path or
+      # ModelSlim repo id. Fixes #27861.
+      - '--served-model-name'
+      - deepseek-ai/DeepSeek-V4-Flash
     extra_env:
       HCCL_OP_EXPANSION_MODE: AIV
       HCCL_BUFFSIZE: '1024'
