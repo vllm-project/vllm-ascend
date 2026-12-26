@@ -9,9 +9,11 @@ import pytest
 import torch
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.utils.torch_utils import get_dtype_size
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
+    KVCacheLayerConfig,
     KVCacheLayout,
     KVCacheTensor,
     MambaSpec,
@@ -22,7 +24,6 @@ from vllm.v1.worker.utils import AttentionGroup
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.models.kimi_k3.paired_sfa_cache import paired_sfa_cache_config, paired_sfa_cache_groups
 from vllm_ascend.ops.kimi_kda import KimiKDAHostMetadataBackend
@@ -57,63 +58,66 @@ def vllm_config(monkeypatch):
 
 def make_paired_cache(config, scale_dtype, with_draft=True, local_layers=None, dcp_size=1):
     config.parallel_config.decode_context_parallel_size = dcp_size
-    specs = {}
+    configs = {}
     for layer in (3, 7):
-        specs[f"model.layers.{layer}.attn"] = AscendMLAAttentionSpec(
-            block_size=BLOCK_SIZE, num_kv_heads=1, head_size=656, dtype=torch.int8, cache_sparse_sfa_c8=True
+        configs[f"model.layers.{layer}.attn"] = FullAttentionManager.layer_config(
+            AscendMLAAttentionSpec(
+                block_size=BLOCK_SIZE, num_kv_heads=1, head_size=656, dtype=torch.int8, cache_sparse_sfa_c8=True
+            )
         )
-        specs[f"model.layers.{layer}.indexer.k_cache"] = AscendSFAIndexerCacheSpec(
-            block_size=BLOCK_SIZE,
-            num_kv_heads=1,
-            head_size=128,
-            dtype=torch.int8,
-            scale_dim=1,
-            scale_dtype=scale_dtype,
-            cache_sparse_li_c8=True,
-            sfa_dcp_replicated_indexer_size=dcp_size,
+        configs[f"model.layers.{layer}.indexer.k_cache"] = FullAttentionManager.layer_config(
+            AscendSFAIndexerCacheSpec(
+                block_size=BLOCK_SIZE,
+                num_kv_heads=1,
+                head_size=128,
+                dtype=torch.int8,
+                scale_dim=1,
+                scale_dtype=scale_dtype,
+                cache_sparse_li_c8=True,
+                sfa_dcp_replicated_indexer_size=dcp_size,
+            )
         )
     for layer in range(3):
-        specs[f"model.layers.{layer}.linear_attn"] = MambaSpec(
-            block_size=BLOCK_SIZE,
-            shapes=((3, 32), (8, 8)),
-            dtypes=(torch.bfloat16, torch.float32),
-            page_size_padded=BLOCK_SIZE * 656,
+        configs[f"model.layers.{layer}.linear_attn"] = MambaManager.layer_config(
+            MambaSpec(
+                block_size=BLOCK_SIZE,
+                shapes=((3, 32), (8, 8)),
+                dtypes=(torch.bfloat16, torch.float32),
+                page_size_padded=BLOCK_SIZE * 656,
+            )
         )
     if with_draft:
         for layer, dtype in ((8, torch.bfloat16), (9, torch.int8)):
-            specs[f"model.layers.{layer}.attn"] = AscendMLAAttentionSpec(
-                block_size=BLOCK_SIZE,
-                num_kv_heads=1,
-                head_size=576,
-                dtype=dtype,
-                kv_lora_rank=512,
-                qk_rope_head_dim=64,
-                mla_cache_layout="component_major",
-                contiguous_cache_components=False,
+            configs[f"model.layers.{layer}.attn"] = KVCacheLayerConfig(
+                FullAttentionManager.config(),
+                AscendMLAAttentionSpec(
+                    block_size=BLOCK_SIZE,
+                    num_kv_heads=1,
+                    head_size=576,
+                    dtype=dtype,
+                    kv_lora_rank=512,
+                    qk_rope_head_dim=64,
+                    mla_cache_layout="component_major",
+                    contiguous_cache_components=False,
+                    is_draft=True,
+                ),
                 is_draft=True,
-                non_causal_multi_token_decode=True,
             )
-    groups = paired_sfa_cache_groups(config, specs)
+    groups = paired_sfa_cache_groups(config, configs)
     if local_layers is not None:
         groups = [
             replace(
-                group, layer_names=[name for name in group.layer_names if extract_layer_index(name) in local_layers]
+                group,
+                kv_cache_specs={
+                    name: spec
+                    for name, spec in group.kv_cache_specs.items()
+                    if extract_layer_index(name) in local_layers
+                },
             )
             for group in groups
         ]
-    local_specs = {name: specs[name] for group in groups for name in group.layer_names}
+    local_specs = {name: spec for group in groups for name, spec in group.kv_cache_specs.items()}
     plan = paired_sfa_cache_config(config, groups, num_blocks=NUM_BLOCKS)
-    if local_layers is not None:
-        # Planning uses global page geometry. Workers only receive stage-local specs, even for empty groups.
-        plan.kv_cache_groups = [
-            KVCacheGroup(
-                kv_cache_specs=group.kv_cache_specs,
-                manager_config=group.manager_config,
-                block_size=group.block_size,
-                dcp_sharded=group.dcp_sharded,
-            )
-            for group in groups
-        ]
     return plan, local_specs
 
 
@@ -140,7 +144,13 @@ def test_k31_unified_views_keep_components_in_each_kernel_page(monkeypatch, vllm
         cache_sparse_li_c8=True,
         sfa_dcp_replicated_indexer_size=replicas,
     )
-    groups = paired_sfa_cache_groups(vllm_config, {main_name: main, indexer_name: indexer})
+    groups = paired_sfa_cache_groups(
+        vllm_config,
+        {
+            main_name: FullAttentionManager.layer_config(main),
+            indexer_name: FullAttentionManager.layer_config(indexer),
+        },
+    )
     plan = paired_sfa_cache_config(vllm_config, groups, num_blocks=NUM_BLOCKS)
     layers = {
         main_name: SimpleNamespace(get_attn_backend=lambda: AscendSFABackend),
@@ -449,10 +459,7 @@ def test_generic_sfa_mixed_group_keeps_private_caches(monkeypatch, vllm_config, 
         num_blocks=NUM_BLOCKS,
         kv_cache_tensors=descriptors,
         kv_cache_groups=[
-            KVCacheGroupSpec(
-                layer_names=list(specs),
-                kv_cache_spec=UniformTypeKVCacheSpecs(block_size=BLOCK_SIZE, kv_cache_specs=specs),
-            )
+            KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(spec) for name, spec in specs.items()})
         ],
     )
     monkeypatch.setattr(attn_utils, "_uses_single_raw_mla_cache", lambda *_args: False)
