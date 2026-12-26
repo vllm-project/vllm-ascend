@@ -161,3 +161,6 @@ vllm serve <moe-model> \
   --enable-expert-parallel \
   --additional-config '{"enable_flashcomm1": true}'
 ```
+
+> [!NOTE]
+> **Version requirement.** FlashComm1 requires the fix in #15500 (first release v0.27.1rc1). On older builds, do not enable FlashComm1 together with `multistream_overlap_shared_expert=true`; disable multistream first, or upgrade.
