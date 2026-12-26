@@ -840,6 +840,7 @@ def _dummy_batch_state(*, recording: bool | None):
     state.expert_load_window_size = 2
     state.should_record_tensor = None
     state.allgather_record_tensor = None
+    state._step_used_allgather = False
     model_state = SimpleNamespace(
         model=SimpleNamespace(num_moe_layers=1),
         _load_mapping_generation=0,
@@ -852,11 +853,32 @@ def _dummy_batch_state(*, recording: bool | None):
     return state
 
 
-def test_idle_dummy_step_keeps_the_dispatched_counts():
+class _ForbiddenSyncTensor:
+    """Stand-in for ``allgather_record_tensor`` that fails on device->host sync."""
+
+    def item(self) -> int:
+        raise AssertionError("Non-AllGather EPLB step must not call .item() on allgather_record_tensor")
+
+
+@pytest.mark.parametrize(
+    "has_allgather_tensor,is_sampling",
+    [
+        (False, False),
+        (True, False),
+        (True, True),
+    ],
+)
+def test_idle_dummy_step_keeps_the_dispatched_counts(has_allgather_tensor, is_sampling):
     # An idle DP rank executes the tokens the other ranks dispatched; the
     # execute_dummy_batch forward kept the record gate alive, so the counts
-    # sit in expert_load_pass. Upstream would zero them for a dummy step.
+    # sit in expert_load_pass. Upstream would zero them for a dummy step. On
+    # A5, operator-counted paths (FusedMC2 / MC2 / All2All) never mark
+    # _step_used_allgather, so step() must keep the counts without calling
+    # .item() on allgather_record_tensor (which would break Async Scheduling).
     state = _dummy_batch_state(recording=True)
+    state._is_load_sampling_step = is_sampling
+    if has_allgather_tensor:
+        state.allgather_record_tensor = _ForbiddenSyncTensor()
     with patch.object(upstream_eplb_state.EplbState, "step") as upstream_step:
         state.step(is_dummy=True)
 
@@ -869,6 +891,20 @@ def test_idle_dummy_step_keeps_the_dispatched_counts():
     # Real steps set the fresh-load flag; a dummy step must not, or an
     # all-idle group would rearrange on its own padding counts.
     assert state._has_fresh_recorded_load is False
+
+
+def test_busy_non_allgather_step_with_phase_filter_skips_device_sync():
+    state = _dummy_batch_state(recording=True)
+    state._is_load_sampling_step = True
+    state._should_collect_local_load = True
+    state._uses_phase_filter = True
+    state.allgather_record_tensor = _ForbiddenSyncTensor()
+    with patch.object(upstream_eplb_state.EplbState, "step") as upstream_step:
+        state.step(is_dummy=False)
+
+    assert upstream_step.call_args.kwargs["is_dummy"] is False
+    assert state._has_fresh_recorded_load is True
+    assert int(state._local_load_collection_mask[0]) == 1
 
 
 def test_suppressed_dummy_step_zeroes_the_counts():
@@ -895,13 +931,72 @@ def test_unrecorded_dummy_step_is_passed_through():
     assert int(state._local_load_collection_mask[0]) == 0
 
 
-def test_allgather_dummy_step_still_follows_the_gathered_contract():
+@pytest.mark.parametrize("is_sampling", [False, True])
+def test_allgather_dummy_step_still_follows_the_gathered_contract(is_sampling):
     # The gathered decision owns the AllGather path; the operator-counted
-    # branch must not touch it.
+    # branch must not override a gathered 0 decision.
     state = _dummy_batch_state(recording=True)
-    state.allgather_record_tensor = torch.tensor(0)
+    state._is_load_sampling_step = is_sampling
+    state._step_used_allgather = True
+    state.allgather_record_tensor = torch.tensor(0, dtype=torch.int32)
     with patch.object(upstream_eplb_state.EplbState, "step") as upstream_step:
         state.step(is_dummy=True)
 
     assert upstream_step.call_args.kwargs["is_dummy"] is True
     assert int(state._local_load_collection_mask[0]) == 0
+    assert state._step_used_allgather is False
+
+
+def test_profile_dummy_step_stays_dummy_when_sentinel_is_unset():
+    state = _dummy_batch_state(recording=True)
+    state.allgather_record_tensor = _ForbiddenSyncTensor()
+    with patch.object(upstream_eplb_state.EplbState, "step") as upstream_step:
+        state.step(is_dummy=True, is_profile=True)
+
+    assert upstream_step.call_args.kwargs["is_dummy"] is True
+    assert upstream_step.call_args.kwargs["is_profile"] is True
+
+
+def test_propagate_shared_tensors_marks_allgather_usage_on_record_load(monkeypatch):
+    state = _dummy_batch_state(recording=True)
+    state.should_record_tensor = torch.tensor(True)
+    layer_state = AscendEplbLayerState()
+    layer_state.expert_load_view = torch.zeros(4, dtype=torch.int32)
+    layer_state.local_expert_start = 0
+    layer_state.local_expert_count = 2
+    layer_state.allgather_source_is_padding = torch.zeros(1, dtype=torch.bool)
+    model = SimpleNamespace(moe_layers=[SimpleNamespace(eplb_state=layer_state)])
+    unpadded = [torch.tensor(1, dtype=torch.int32)]
+
+    monkeypatch.setattr(
+        eplb_state,
+        "get_current_hardware_profile",
+        lambda: get_hardware_profile(AscendDeviceType.A5),
+    )
+    monkeypatch.setattr(
+        upstream_eplb_state.EplbState,
+        "_propagate_shared_tensors",
+        lambda self, m, u: setattr(layer_state, "num_unpadded_tokens_tensors", u)
+        or setattr(layer_state, "should_record_tensor", self.should_record_tensor),
+    )
+    monkeypatch.setattr(
+        eplb_state,
+        "get_forward_context",
+        lambda: SimpleNamespace(is_padding=None, additional_kwargs={}),
+    )
+    monkeypatch.setattr(torch.ops.vllm, "ascend_eplb_record_expert_tokens", MagicMock())
+    monkeypatch.setattr(eplb_state, "count_allgather_tokens", lambda *args: torch.zeros(2, dtype=torch.int32))
+
+    state._propagate_shared_tensors(model, unpadded)
+    # Operator-counted forward leaves the host AllGather flag cleared.
+    layer_state.record_load(torch.zeros(2), 1, topk_ids=torch.zeros((1, 1), dtype=torch.int32), num_source_tokens=1)
+    assert state._step_used_allgather is False
+    # AllGather forward sets the host AllGather flag.
+    layer_state.record_load(
+        torch.zeros(2),
+        1,
+        topk_ids=torch.zeros((1, 1), dtype=torch.int32),
+        num_source_tokens=1,
+        all_gather_mask=lambda mask: mask,
+    )
+    assert state._step_used_allgather is True

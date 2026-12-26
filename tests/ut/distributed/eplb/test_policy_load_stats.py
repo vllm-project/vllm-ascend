@@ -81,6 +81,7 @@ def test_allgather_step_uses_remote_eligibility_for_owner_load(
     state._is_load_sampling_step = True
     state._should_collect_local_load = source_eligible
     state._uses_phase_filter = True
+    state._step_used_allgather = True
     state.allgather_record_tensor = torch.tensor(gathered)
     state._has_fresh_recorded_load = False
     state.step(is_dummy=is_dummy)
@@ -96,6 +97,7 @@ def test_a5_default_policy_marks_freshness_only_on_actual_step(monkeypatch):
     state.policy = None
     state._is_load_sampling_step = True
     state._should_collect_local_load = True
+    state._step_used_allgather = True
     state.allgather_record_tensor = torch.tensor(1)
     state._has_fresh_recorded_load = False
     state.step(is_profile=True)

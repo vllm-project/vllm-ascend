@@ -40,13 +40,19 @@ from vllm.v1.worker.gpu.ubatch_utils import UBatchRunner
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.ascend_forward_context import (
+    _EXTRA_CTX,
+    MoECommType,
+    select_draft_moe_comm_routes,
+    select_moe_comm_method,
+)
 from vllm_ascend.compilation.breakable_aclgraph import BreakableACLGraphWrapper
 from vllm_ascend.compilation.static_kernel import prepare_static_kernels
 from vllm_ascend.compilation.updatable_graph import (
     ContextSource,
     UpdatableGraph,
 )
+from vllm_ascend.device.hardware_profile import MoECommPolicy, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.utils import communicator_switch
@@ -68,9 +74,78 @@ def _get_graph_update_backend(
     raise RuntimeError("No executable attention backend is available for full-graph parameter updates.")
 
 
+def _forward_context_uses_allgather_eplb() -> bool:
+    """Return whether the active forward context routes any MoE layer through AllGather on A5."""
+    if get_current_hardware_profile().moe_comm_policy is not MoECommPolicy.CAPACITY_AND_WORLD_SIZE:
+        return False
+    routes = getattr(_EXTRA_CTX, "draft_moe_comm_types", None)
+    if routes:
+        return MoECommType.ALLGATHER in routes.values()
+    return _EXTRA_CTX.moe_comm_type is MoECommType.ALLGATHER
+
+
 class AscendGraphManagerMixin:
     vllm_config: VllmConfig
     breakable_cg_runner: BreakableACLGraphWrapper | None
+
+    def _get_eplb_state(self) -> Any | None:
+        model_runner = getattr(self, "model_runner", None)
+        if model_runner is not None:
+            eplb = getattr(model_runner, "eplb", None)
+            return None if eplb is None else getattr(eplb, "state", None)
+        speculator = getattr(self, "speculator", None)
+        return None if speculator is None else getattr(speculator, "eplb_state", None)
+
+    def _desc_uses_allgather_eplb(self, desc: BatchExecutionDescriptor) -> bool:
+        if get_current_hardware_profile().moe_comm_policy is not MoECommPolicy.CAPACITY_AND_WORLD_SIZE:
+            return False
+        speculator = getattr(self, "speculator", None)
+        if speculator is not None:
+            draft_config = getattr(speculator, "draft_vllm_config", None) or self.vllm_config
+            default_route, layer_routes = select_draft_moe_comm_routes(
+                desc.num_tokens, draft_config, CUDAGraphMode.FULL
+            )
+            routes = layer_routes.values() if layer_routes else (default_route,)
+            return MoECommType.ALLGATHER in routes
+        return (
+            select_moe_comm_method(
+                desc.num_tokens,
+                self.vllm_config,
+                cudagraph_runtime_mode=CUDAGraphMode.FULL,
+            )
+            is MoECommType.ALLGATHER
+        )
+
+    def _mark_fullgraph_allgather_eplb(self, desc: BatchExecutionDescriptor) -> None:
+        # Graph replay skips Python record_load(); cache per-descriptor route
+        # selection so A5 non-AllGather steps avoid reading allgather_record_tensor.
+        state = self._get_eplb_state()
+        if state is None or getattr(state, "allgather_record_tensor", None) is None:
+            return
+        cache = getattr(self, "_allgather_eplb_descs", None)
+        if cache is None:
+            cache = {}
+            self._allgather_eplb_descs = cache
+        uses_allgather = cache.get(desc)
+        if uses_allgather is None:
+            uses_allgather = self._desc_uses_allgather_eplb(desc)
+            cache[desc] = uses_allgather
+        if uses_allgather:
+            state.mark_allgather_used()
+
+    def run_fullgraph(self, desc: BatchExecutionDescriptor) -> Any:
+        self._mark_fullgraph_allgather_eplb(desc)
+        return super().run_fullgraph(desc)
+
+    def run_pw_graph(self, model: nn.Module, model_inputs: dict[str, Any]) -> Any:
+        state = self._get_eplb_state()
+        if (
+            state is not None
+            and getattr(state, "allgather_record_tensor", None) is not None
+            and _forward_context_uses_allgather_eplb()
+        ):
+            state.mark_allgather_used()
+        return super().run_pw_graph(model, model_inputs)
 
     def _warmup_for_capture(self, forward_fn: Callable[[CUDAGraphMode], None]) -> None:
         if self.vllm_config.attention_config.hisparse_config is not None:

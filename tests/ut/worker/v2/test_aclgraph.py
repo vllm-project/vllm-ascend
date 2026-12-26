@@ -16,7 +16,8 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import Target
 
 from vllm_ascend import ascend_forward_context as afc
 from vllm_ascend.compilation import breakable_aclgraph
-from vllm_ascend.device.hardware_profile import MoECommPolicy
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import MoECommPolicy, get_hardware_profile
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.worker.v2 import aclgraph_utils
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph import (
@@ -571,3 +572,49 @@ def test_multi_module_param_source_keeps_fia_parameters():
     assert isinstance(source, SharedSource)
     assert source.params is params
     speculator.build_fia_params.assert_called_once_with(2, metadata, False, num_tokens=4)
+
+
+@pytest.mark.parametrize(
+    ("comm_type", "expect_marked"),
+    [
+        (afc.MoECommType.FUSED_MC2, False),
+        (afc.MoECommType.MC2, False),
+        (afc.MoECommType.ALLGATHER, True),
+    ],
+)
+def test_aclgraph_replay_tracks_allgather_eplb_without_recomputing_route(comm_type, expect_marked):
+    desc = cudagraph_utils.BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=16, num_reqs=4)
+    state = MagicMock()
+    state.allgather_record_tensor = torch.tensor(-1, dtype=torch.int32)
+    manager = aclgraph_utils.ModelAclGraphManager.__new__(aclgraph_utils.ModelAclGraphManager)
+    manager.vllm_config = SimpleNamespace()
+    manager.update_stream = MagicMock()
+    manager.recovery_replayed_graphs = None
+    manager.use_breakable_cg = False
+    manager.graphs = {desc: SimpleNamespace(tasks=[])}
+    manager.model_runner = SimpleNamespace(
+        model_state=SimpleNamespace(attn_metadata={}, device_metadata=None),
+        eplb=SimpleNamespace(state=state),
+    )
+
+    with (
+        patch.object(
+            aclgraph_utils,
+            "get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A5),
+        ),
+        patch.object(aclgraph_utils, "select_moe_comm_method", return_value=comm_type) as select_comm,
+        patch.object(aclgraph_utils.ModelCudaGraphManager, "run_fullgraph", return_value="ok"),
+        patch.object(aclgraph_utils.ModelCudaGraphManager, "run_pw_graph", return_value="pw_ok"),
+        patch.object(aclgraph_utils, "_EXTRA_CTX", SimpleNamespace(moe_comm_type=comm_type)),
+    ):
+        assert manager.run_fullgraph(desc) == "ok"
+        assert manager.run_fullgraph(desc) == "ok"
+        assert manager.run_pw_graph(torch.nn.Identity(), {}) == "pw_ok"
+
+    # Full-graph route classification is cached per descriptor.
+    select_comm.assert_called_once_with(16, manager.vllm_config, cudagraph_runtime_mode=CUDAGraphMode.FULL)
+    if expect_marked:
+        assert state.mark_allgather_used.call_count == 3
+    else:
+        state.mark_allgather_used.assert_not_called()

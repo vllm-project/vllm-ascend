@@ -7,6 +7,7 @@ import inspect
 import sys
 import threading
 import time
+import weakref
 from collections.abc import Callable
 from contextlib import suppress
 from contextvars import ContextVar
@@ -81,6 +82,7 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
         self.allgather_expert_replica_routing_table: torch.Tensor | None = None
         self.allgather_record_tensor: torch.Tensor | None = None
         self.allgather_source_is_padding: torch.Tensor | None = None
+        self._eplb_state_ref: weakref.ReferenceType["AscendEplbState"] | None = None
         self.local_expert_start = 0
         self.local_expert_count = 0
         self.load_recording_enabled = True
@@ -136,6 +138,10 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
             return
         local_load = None
         if all_gather_mask is not None:
+            if self._eplb_state_ref is not None:
+                owner = self._eplb_state_ref()
+                if owner is not None:
+                    owner.mark_allgather_used()
             assert self.num_unpadded_tokens_tensors is not None and self.should_record_tensor is not None
             num_unpadded_tokens = self.num_unpadded_tokens_tensors[dbo_current_ubatch_id()]
             # Every MoE layer of this model derives the same mask from the same
@@ -296,6 +302,7 @@ class AscendEplbState(_eplb_state.EplbState):
         self._should_collect_local_load = False
         self.allgather_record_tensor: torch.Tensor | None = None
         self._uses_phase_filter = False
+        self._step_used_allgather = False
         # Main creates and resets this event in the upstream worker lifecycle.
         self._stop_async = self.async_worker_stop
         self._suspended = False
@@ -539,9 +546,19 @@ class AscendEplbState(_eplb_state.EplbState):
             return
         if self.allgather_record_tensor is None:
             self.allgather_record_tensor = torch.full((), -1, dtype=torch.int32, device=self.device)
+        state_ref = weakref.ref(self)
         for layer in model.moe_layers:
             if isinstance(layer.eplb_state, AscendEplbLayerState):
                 layer.eplb_state.allgather_record_tensor = self.allgather_record_tensor
+                layer.eplb_state._eplb_state_ref = state_ref
+
+    def mark_allgather_used(self) -> None:
+        """Record on host that this step executed an AllGather EPLB path."""
+        self._step_used_allgather = True
+
+    def reset_step_allgather(self) -> None:
+        """Clear the per-step host AllGather marker before or after a step."""
+        self._step_used_allgather = False
 
     def wait_for_rearrangement(self, stream) -> bool:
         """Allow an idle worker to stop without recording a fake device event."""
@@ -696,6 +713,59 @@ class AscendEplbState(_eplb_state.EplbState):
         )
         return PreparedLoadStats(logical_values[..., :-1], physical_stats.sample_counts)
 
+    def _resolve_step_recording(
+        self,
+        *,
+        is_dummy: bool,
+        is_profile: bool,
+    ) -> tuple[bool, bool, bool]:
+        """Resolve final ``(is_dummy, is_sampling, should_collect)`` for this step."""
+        is_sampling = getattr(self, "_is_load_sampling_step", False) and not is_profile
+        should_collect = getattr(self, "_should_collect_local_load", False)
+        if is_profile:
+            return is_dummy, False, False
+
+        allgather_record = getattr(self, "allgather_record_tensor", None)
+        used_allgather = allgather_record is not None and self._step_used_allgather
+
+        # Busy steps only consult the gathered device decision when this step
+        # actually ran AllGather under phase filtering; operator-counted paths
+        # (FusedMC2 / MC2 / All2All) stay purely host-side with zero sync.
+        if not is_dummy:
+            if is_sampling and allgather_record is not None:
+                if used_allgather and getattr(self, "_uses_phase_filter", False):
+                    # The device decision preserves phase filtering under replay.
+                    gathered = int(allgather_record.item())
+                    if gathered >= 0:
+                        should_collect = gathered != 0
+                if should_collect:
+                    self._has_fresh_recorded_load = True
+            return False, is_sampling, should_collect
+
+        # Dummy steps on A5 check the gathered decision only when this step
+        # actually ran AllGather. Skipping the read on operator-counted paths
+        # avoids a per-step NPU->CPU sync on idle lockstep DP ranks.
+        if used_allgather:
+            if not is_sampling and not self._should_record_value:
+                return True, False, False
+            # A source-idle owner can still execute remote tokens.
+            gathered = int(allgather_record.item())
+            if gathered >= 0:
+                if is_sampling and gathered != 0:
+                    self._has_fresh_recorded_load = True
+                    return False, True, True
+                return True, False, False
+            # Sentinel stayed -1: fall through to operator-counted handling.
+
+        # Operator-counted idle-DP dummy steps (A2/A3, or A5 FusedMC2 / MC2 /
+        # All2All): execute_dummy_batch kept the record gate alive so
+        # expert_load_pass holds tokens dispatched by busy ranks. Keep the
+        # counts without setting _has_fresh_recorded_load so an all-idle group
+        # never rearranges on its own padding counts.
+        if self._should_record_value:
+            return False, True, True
+        return True, False, False
+
     def step(
         self,
         is_dummy: bool = False,
@@ -706,39 +776,13 @@ class AscendEplbState(_eplb_state.EplbState):
         self.raise_if_close_failed()
         if self._hixl_session is not None:
             _raise_if_async_worker_stopped(self)
-        is_sampling = getattr(self, "_is_load_sampling_step", False) and not is_profile
-        should_collect = getattr(self, "_should_collect_local_load", False)
-        allgather_record = getattr(self, "allgather_record_tensor", None)
-        if is_sampling and allgather_record is not None:
-            if is_dummy or getattr(self, "_uses_phase_filter", False):
-                # A source-idle owner can still execute remote tokens. The
-                # device decision also preserves phase filtering under replay.
-                gathered = int(allgather_record.item())
-                if gathered >= 0:
-                    should_collect = gathered != 0
-                    if should_collect:
-                        is_dummy = False
-            if not is_dummy and should_collect:
-                self._has_fresh_recorded_load = True
-        elif is_dummy and allgather_record is None and self._should_record_value:
-            # Operator-counted paths (MC2, FusedMC2 and All2All) have no
-            # gathered decision, and a dummy forward never passes through the
-            # controller, so ``should_collect`` holds the cleared value here.
-            # An idle DP rank still dispatches the tokens the other ranks
-            # sent, and its experts execute them: the execute_dummy_batch
-            # forward keeps the record gate alive, so the counts sit in
-            # ``expert_load_pass`` while the host mirror holds the very gate
-            # they were recorded under. Passing the dummy step upstream would
-            # zero the pass and drop that load; keep it and mark the slot
-            # complete instead. The fresh-load flag stays off, so a group
-            # where no rank executed real tokens never rearranges on this
-            # data.
-            is_dummy = False
-            is_sampling = True
-            should_collect = True
-        is_sampling = is_sampling and not is_dummy
+        is_dummy, is_sampling, should_collect = self._resolve_step_recording(
+            is_dummy=is_dummy,
+            is_profile=is_profile,
+        )
         self._is_load_sampling_step = False
         self._should_collect_local_load = False
+        self._step_used_allgather = False
         if self._tracks_load_sample_axis:
             self._discard_samples_from_old_mapping()
             if not is_profile:

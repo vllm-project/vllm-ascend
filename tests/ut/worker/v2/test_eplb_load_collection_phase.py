@@ -148,6 +148,7 @@ class TestAscendEplbFreshLoadGate(unittest.TestCase):
         state.should_record_tensor = None
         state._should_record_value = None
         state._has_fresh_recorded_load = False
+        state._step_used_allgather = False
         return state
 
     @staticmethod
@@ -264,14 +265,20 @@ def test_suppress_mirrors_onto_the_host_record_gate():
     controller = TestEplbLoadCollectionPhase._make_controller()
     state = MagicMock()
     state._should_record_value = True
+    state._step_used_allgather = False
     controller.state = state
 
     with controller.suppress():
         assert state._should_record_value is False
+        assert state._step_used_allgather is False
+        # Warmup/capture AllGather runs must not leak into real steps.
+        state._step_used_allgather = True
         with controller.suppress():
             assert state._should_record_value is False
+            assert state._step_used_allgather is False
         assert state._should_record_value is False
     assert state._should_record_value is True
+    assert state._step_used_allgather is False
 
 
 def test_suppress_clears_the_device_record_gate_for_synthetic_forwards():
