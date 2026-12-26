@@ -27,7 +27,7 @@ from typing import Any
 from unittest.mock import patch
 
 from pydantic import ValidationError
-from vllm.config import CacheConfig, DeviceConfig, KernelConfig, KVTransferConfig
+from vllm.config import DeviceConfig, KernelConfig, KVTransferConfig
 from vllm.config import VllmConfig as _VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 
@@ -55,74 +55,11 @@ from vllm_ascend.ascend_config import (
     init_ascend_config,
     is_mega_moe_supported,
 )
-from vllm_ascend.core.kv_cache_dtype_handlers import INT8_SWA_BF16
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.feature_validation import _validate_parallel_config
-from vllm_ascend.platform import _fix_upstream_eplb_config, _setup_worker_and_scheduler
+from vllm_ascend.platform import _fix_upstream_eplb_config
 from vllm_ascend.utils import clear_enable_sp, enable_sp, shared_expert_dp_enabled
-
-
-def test_int8_long_kv_accepts_pcp4_tp2_but_rejects_kv_transfer():
-    import pytest
-
-    config = VllmConfig(device_config=DeviceConfig(device="cpu"))
-    config.model_config.hf_config = SimpleNamespace(model_type="deepseek_v41")
-    config.parallel_config.prefill_context_parallel_size = 4
-    config.parallel_config.tensor_parallel_size = 2
-    config.cache_config = CacheConfig(cache_dtype=INT8_SWA_BF16)
-    ascend_config = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig())
-    with patch("vllm_ascend.ascend_config.get_ascend_device_type", return_value=AscendDeviceType.A3):
-        ascend_config.derive_and_validate(config)
-        config.kv_transfer_config = KVTransferConfig(kv_connector="ExampleConnector", kv_role="kv_both")
-        with pytest.raises(ValueError, match="KV transfer"):
-            ascend_config.derive_and_validate(config)
-
-
-def test_int8_long_kv_rejects_unsupported_config():
-    import pytest
-
-    config = VllmConfig(device_config=DeviceConfig(device="cpu"))
-    config.model_config.hf_config = SimpleNamespace(model_type="deepseek_v4")
-    config.cache_config = CacheConfig(cache_dtype=INT8_SWA_BF16)
-    ascend_config = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig())
-    with pytest.raises(ValueError, match="requires a DeepSeek V4.1 model"):
-        ascend_config.derive_and_validate(config)
-
-    config.model_config.hf_config = SimpleNamespace(model_type="deepseek_v41")
-    for device in (AscendDeviceType.A5, AscendDeviceType._310P):
-        with (
-            patch("vllm_ascend.ascend_config.get_ascend_device_type", return_value=device),
-            pytest.raises(ValueError, match="requires an Ascend A2 or A3 device"),
-        ):
-            ascend_config.derive_and_validate(config)
-
-
-def test_int8_long_kv_validates_effective_block_size():
-    import pytest
-
-    config = VllmConfig(device_config=DeviceConfig(device="cpu"))
-    config.model_config.hf_config = SimpleNamespace(model_type="deepseek_v41")
-    config.model_config.is_hybrid = False
-    config.parallel_config.worker_cls = "test.Worker"
-    ascend_config = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig())
-
-    def resolve(block_size, *, prefix=False, chunked=False, cache_dtype=INT8_SWA_BF16):
-        config.cache_config = CacheConfig(cache_dtype=cache_dtype, block_size=block_size, enable_prefix_caching=prefix)
-        config.scheduler_config.enable_chunked_prefill = chunked
-        with patch("vllm_ascend.ascend_config.get_ascend_device_type", return_value=AscendDeviceType.A3):
-            ascend_config.derive_and_validate(config)
-        _setup_worker_and_scheduler(config, ascend_config)
-        return config.cache_config.block_size
-
-    assert resolve(64, prefix=True) == 128
-    assert resolve(16, chunked=True) == 128
-    assert resolve(16, cache_dtype="auto") == 16
-    for block_size in (32, 64, 96, 128):
-        assert resolve(block_size) == block_size
-    for block_size in (16, 48, 80, 112, 256):
-        with pytest.raises(ValueError, match=rf"int8_swa_bf16 requires --block-size .*got {block_size}"):
-            resolve(block_size)
 
 
 def test_shared_engram_config_schema():

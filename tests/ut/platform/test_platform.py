@@ -30,6 +30,7 @@ from vllm_ascend.attention.context_parallel.generic_dcp import (
     validate_dcp_kv_interleave,
 )
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+from vllm_ascend.core.kv_cache_dtype_handlers import INT8_SWA_BF16
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.feature_validation import (
     _validate_adaptive_verification_config,
@@ -67,6 +68,56 @@ from vllm_ascend.utils import (
     model_supports_dcp,
     vllm_version_is,
 )
+
+
+def test_int8_long_kv_accepts_pcp4_tp2_but_rejects_kv_transfer():
+    config = TestNPUPlatform.mock_vllm_config()
+    config.model_config.hf_config = SimpleNamespace(model_type="deepseek_v41")
+    config.parallel_config.prefill_context_parallel_size = 4
+    config.parallel_config.tensor_parallel_size = 2
+    config.cache_config = CacheConfig(cache_dtype=INT8_SWA_BF16)
+    with patch.object(platform, "get_ascend_device_type", return_value=AscendDeviceType.A3):
+        platform._validate_int8_swa_bf16(config)
+        config.kv_transfer_config = KVTransferConfig(kv_connector="ExampleConnector", kv_role="kv_both")
+        with pytest.raises(ValueError, match="KV transfer"):
+            platform._validate_int8_swa_bf16(config)
+
+
+def test_int8_long_kv_rejects_unsupported_config():
+    config = TestNPUPlatform.mock_vllm_config()
+    config.model_config.hf_config = SimpleNamespace(model_type="deepseek_v4")
+    config.cache_config = CacheConfig(cache_dtype=INT8_SWA_BF16)
+    with pytest.raises(ValueError, match="requires a DeepSeek V4.1 model"):
+        platform._validate_int8_swa_bf16(config)
+
+    config.model_config.hf_config = SimpleNamespace(model_type="deepseek_v41")
+    for device in (AscendDeviceType.A5, AscendDeviceType._310P):
+        with (
+            patch.object(platform, "get_ascend_device_type", return_value=device),
+            pytest.raises(ValueError, match="requires an Ascend A2 or A3 device"),
+        ):
+            platform._validate_int8_swa_bf16(config)
+
+
+def test_int8_long_kv_validates_effective_block_size():
+    config = TestNPUPlatform.mock_vllm_config()
+    config.model_config.hf_config = SimpleNamespace(model_type="deepseek_v41")
+    ascend_config = TestNPUPlatform.mock_vllm_ascend_config()
+
+    def resolve(block_size, *, prefix=False, chunked=False, cache_dtype=INT8_SWA_BF16):
+        config.cache_config = CacheConfig(cache_dtype=cache_dtype, block_size=block_size, enable_prefix_caching=prefix)
+        config.scheduler_config.enable_chunked_prefill = chunked
+        platform._setup_worker_and_scheduler(config, ascend_config)
+        return config.cache_config.block_size
+
+    assert resolve(64, prefix=True) == 128
+    assert resolve(16, chunked=True) == 128
+    assert resolve(16, cache_dtype="auto") == 16
+    for block_size in (32, 64, 96, 128):
+        assert resolve(block_size) == block_size
+    for block_size in (16, 48, 80, 112, 256):
+        with pytest.raises(ValueError, match=rf"int8_swa_bf16 requires --block-size .*got {block_size}"):
+            resolve(block_size)
 
 
 def _dcp_kv_transfer_config(
