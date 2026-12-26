@@ -27,6 +27,7 @@ from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     UniformTypeKVCacheSpecs,
+    ascend_kv_cache_config,
     get_group_layer_layouts,
 )
 from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio
@@ -597,7 +598,7 @@ def get_qwen4_exp_kv_cache_config(
         )
         offset += num_blocks * round_up(page_size, _CACHE_BANK_ALIGNMENT)
 
-    return KVCacheConfig(
+    return ascend_kv_cache_config(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,
         kv_cache_groups=kv_cache_groups,
