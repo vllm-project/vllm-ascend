@@ -245,16 +245,29 @@ class MappedHostTensor:
     def close(self) -> None:
         if self.closed:
             return
-        if self._urma_pool is not None and self._urma_pool.urma_resources is not None:
-            self._urma_pool.urma_resources.close()
-        if self._memfabric_cleanup is not None:
-            self._memfabric_cleanup.close()
-        elif self._lib is not None:
-            status = self._lib.aclrtHostUnregister(self.host_address)
-            if status:
-                raise RuntimeError(f"aclrtHostUnregister for HiSparse failed: {status}")
-        self.closed = True
-        self._urma_pool = None
+        first_error: BaseException | None = None
+        try:
+            if self._urma_pool is not None and self._urma_pool.urma_resources is not None:
+                try:
+                    self._urma_pool.urma_resources.close()
+                except BaseException as exc:
+                    first_error = exc
+            try:
+                if self._memfabric_cleanup is not None:
+                    self._memfabric_cleanup.close()
+                elif self._lib is not None:
+                    status = self._lib.aclrtHostUnregister(self.host_address)
+                    if status:
+                        raise RuntimeError(f"aclrtHostUnregister for HiSparse failed: {status}")
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+        finally:
+            self.closed = True
+            self._urma_pool = None
+            self._memfabric_cleanup = None
+        if first_error is not None:
+            raise first_error
 
 
 class _UrmaCleanupError(RuntimeError):
