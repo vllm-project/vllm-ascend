@@ -138,6 +138,7 @@ def split_qkv_rmsnorm_mrope_kernel(
     index_projection_ptr=None,
     INDEX_INPUT_ROW_SIZE: tl.constexpr = 0,
     SEPARATE_INDEXER_INPUT: tl.constexpr = False,
+    FP32_UNIT_OFFSET: tl.constexpr = False,
 ):
     block_idx = tl.program_id(0)
 
@@ -156,7 +157,11 @@ def split_qkv_rmsnorm_mrope_kernel(
     if HAS_INDEXER:
         index_q_rmsnorm_weight = tl.load(index_q_weight_ptr + tl.arange(0, INDEX_HEAD_SIZE)).to(tl.float32) + 1.0
 
-    if WEIGHT_OFFSET != 0.0 or GATHER_CACHE:
+    if FP32_UNIT_OFFSET:
+        # GemmaRMSNorm adds the unit offset in FP32 before scaling Q and K.
+        q_rmsnorm_weight = q_rmsnorm_weight.to(tl.float32) + 1.0
+        k_rmsnorm_weight = k_rmsnorm_weight.to(tl.float32) + 1.0
+    elif WEIGHT_OFFSET != 0.0 or GATHER_CACHE:
         # Match (1 + weight) in the parameter dtype, including BF16 rounding.
         q_rmsnorm_weight = (q_rmsnorm_weight.to(tl.float32) + (WEIGHT_OFFSET if WEIGHT_OFFSET != 0.0 else 1.0)).to(
             q_rmsnorm_weight.dtype
@@ -507,14 +512,19 @@ def _triton_split_qkv_rmsnorm_mrope(
     positions: torch.Tensor | None = None,
     weight_offset: float = 0.0,
     gate_output: torch.Tensor | None = None,
+    fp32_unit_offset: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Split, normalize and rotate QKV, optionally gathering positions inline.
 
     With ``positions=None``, preserve the original ABI: cos_sin contains
     gathered rows and Q/K weights already include the unit offset. With
     positions, cos_sin is the full rotary table and Q/K weights are the raw
-    zero-centered parameters; unit offsets are added in their dtype in-kernel.
+    zero-centered parameters. By default their unit offset rounds to the
+    parameter dtype. Qwen3.5 passes raw weights with fp32_unit_offset=True
+    to keep the offset in FP32 through the normalization multiply.
     """
+    if fp32_unit_offset and weight_offset != 0.0:
+        raise ValueError("fp32_unit_offset expects raw weights without an explicit weight_offset")
     core_num = get_vectorcore_num()
 
     q_size = num_q_heads * head_size
@@ -614,6 +624,7 @@ def _triton_split_qkv_rmsnorm_mrope(
         cache_stride=cos_sin.stride(0) if gather_cache else None,
         cache_rows=cos_sin.shape[0] if gather_cache else None,
         GATHER_CACHE=gather_cache,
+        FP32_UNIT_OFFSET=fp32_unit_offset,
     )
 
     return q_output, k_output, v_output, gate_output
@@ -636,6 +647,7 @@ def triton_split_qkv_rmsnorm_mrope(
     has_gate: bool = False,
     positions: torch.Tensor | None = None,
     weight_offset: float = 0.0,
+    fp32_unit_offset: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     return _triton_split_qkv_rmsnorm_mrope(
         qkv=qkv,
@@ -654,6 +666,7 @@ def triton_split_qkv_rmsnorm_mrope(
         has_gate=has_gate,
         positions=positions,
         weight_offset=weight_offset,
+        fp32_unit_offset=fp32_unit_offset,
     )
 
 
@@ -904,6 +917,7 @@ def triton_split_qkv_rmsnorm_mrope_fake(
     has_gate: bool = False,
     positions: torch.Tensor | None = None,
     weight_offset: float = 0.0,
+    fp32_unit_offset: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     num_tokens = qkv.shape[0]
     q_size = num_q_heads * head_size
