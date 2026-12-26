@@ -1,0 +1,218 @@
+# SPDX-License-Identifier: Apache-2.0
+
+import torch
+import torch.nn.functional as F
+from vllm.forward_context import get_forward_context
+from vllm.v1.kv_cache_layout import KVCacheLayout
+
+from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAIndexerMetadataBuilder
+from vllm_ascend.attention.mla_v1 import AscendMLAAttention
+from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAImpl, AscendSFAMetadata, AscendSFAMetadataBuilder
+from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE, PreprocessType, merge_prefill_chunks
+from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.hisparse.c8 import compact_c8_indices
+
+
+def _bank_state(
+    result: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    active: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    output, maximum, mass = result
+    # SFA reports [KV heads, tokens, query groups]. A fully masked bank
+    # can leave its output undefined, even though its softmax mass is zero.
+    valid = (mass > 0).transpose(0, 1).flatten(1) & active
+    lse = (maximum.float() + mass.float().log()).transpose(0, 1).flatten(1)
+    return output.masked_fill(~valid.unsqueeze(-1), 0), lse.masked_fill(~valid, -torch.inf)
+
+
+def _merge_banks(first, window, query_ends: torch.Tensor) -> torch.Tensor:
+    # Graph replay can leave both the output and the statistics of padded rows unwritten.
+    rows = torch.arange(first[0].shape[0], device=first[0].device, dtype=query_ends.dtype)
+    active = rows[:, None] < query_ends[-1]
+    main, main_lse = _bank_state(first, active)
+    local, local_lse = _bank_state(window, active)
+    # At least one LSE must be finite for attention_update, including padding.
+    both_empty = (main_lse == -torch.inf) & (local_lse == -torch.inf)
+    main_lse = main_lse.masked_fill(both_empty, 0)
+    merged, _, _ = merge_prefill_chunks(
+        [main.flatten(0, 1).float(), local.flatten(0, 1).float()],
+        [main_lse.flatten(), local_lse.flatten()],
+        None,
+        return_lse=False,
+    )
+    return merged.view_as(main).to(main.dtype)
+
+
+def _sfa_indices(indices: torch.Tensor) -> torch.Tensor:
+    padding = -indices.shape[-1] % SFA_QSFA_TILE_SIZE
+    if padding:
+        indices = F.pad(indices, (0, padding), value=-1)
+    return indices.unsqueeze(1)
+
+
+def _uses_model_rope(vllm_config):
+    return "mrope_section" in (vllm_config.model_config.hf_text_config.rope_parameters or {})
+
+
+class Glm54IndexerMetadataBuilder(AscendSFAIndexerMetadataBuilder):
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self.use_rope = self.use_rope and not _uses_model_rope(vllm_config)
+
+
+class Glm54IndexerBackend(AscendSFAIndexerBackend):
+    supports_unified_kv_cache = True
+
+    def __init__(self, vllm_indexer, qk_rope_head_dim):
+        super().__init__(vllm_indexer, qk_rope_head_dim)
+        self.is_rope_neox_style = False
+        self.use_torch_npu_lightning_indexer = True
+
+    @classmethod
+    def supports_fused_cache_store(cls) -> bool:
+        return True
+
+    @staticmethod
+    def get_builder_cls():
+        return Glm54IndexerMetadataBuilder
+
+
+class Glm54SFAMetadataBuilder(AscendSFAMetadataBuilder):
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device, **kwargs):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device, **kwargs)
+        self.use_rope = self.use_rope and not _uses_model_rope(vllm_config)
+
+
+class Glm54SFABackend(AscendSFABackend):
+    supports_unified_kv_cache = True
+
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        return (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
+
+    @classmethod
+    def is_mla(cls) -> bool:
+        return True
+
+    @staticmethod
+    def get_builder_cls():
+        return Glm54SFAMetadataBuilder
+
+    @classmethod
+    def get_impl_cls(cls):
+        if super().get_impl_cls() is not AscendSFAImpl:
+            raise ValueError("GLM-5.4 requires local SFA without KV offload or context parallelism")
+        return Glm54SFAImpl
+
+
+class Glm54SFAImpl(AscendSFAImpl):
+    """The first pass owns the projections and the Top-K reused by later passes."""
+
+    def _preprocess_window(
+        self, hidden_states: torch.Tensor, cache: tuple[torch.Tensor, ...], metadata: AscendSFAMetadata
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        count = hidden_states.shape[0]
+        assert metadata.cos is not None and metadata.sin is not None
+        cos, sin = metadata.cos[:count], metadata.sin[:count]
+        slots = metadata.slot_mapping[:count]
+        if self.preprocess_type == PreprocessType.PROLOG_V3:
+            _, q_latent, q_rope, _ = self._sfa_preprocess_prolog_v3(
+                hidden_states, cache, cos, sin, slots, attn_metadata=metadata
+            )
+            return q_latent, q_rope
+
+        assert self.fused_qkv_a_proj is not None and self.q_a_layernorm is not None
+        q_c, kv = self.fused_qkv_a_proj(hidden_states)[0].split(
+            (self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim), dim=-1
+        )
+        q_c = self.q_a_layernorm(q_c)
+        kv_outputs = self.exec_kv(kv, cos, sin, cache, slots, metadata)
+        q_latent, q_rope = self._q_proj_and_k_up_proj(q_c)
+        q_rope = self.rope_single(q_rope, cos, sin)
+        if self.uses_packed_sfa_main_cache:
+            if callable(kv_outputs):
+                kv_outputs = kv_outputs()
+            k_rope, k_latent = kv_outputs[:2]
+            scale = kv_outputs[2] if len(kv_outputs) == 3 else None
+            self._store_packed_kv_cache(k_rope, k_latent, scale, cache, slots, metadata)
+        return q_latent, q_rope
+
+    def forward_window(
+        self,
+        hidden_states: torch.Tensor,
+        window_cache: tuple[torch.Tensor, ...],
+        window_metadata: AscendSFAMetadata,
+        output: torch.Tensor,
+        *,
+        main_cache: tuple[torch.Tensor, ...],
+        main_metadata: AscendSFAMetadata,
+        window_size: int,
+    ) -> torch.Tensor:
+        count = window_metadata.num_actual_tokens
+        q_latent, q_rope = self._preprocess_window(hidden_states[:count], window_cache, window_metadata)
+        self._prefetch_o_proj_in_preprocess()
+        assert window_metadata.positions is not None
+        positions = window_metadata.positions[:count].to(torch.int32)
+        selected = self._get_indexcache_topk_indices(count).squeeze(1)
+        selected = selected.masked_fill((selected < 0) | (selected > positions[:, None]), -1)
+        # SFA stops at the first -1. Only saved Top-K can contain holes.
+        selected = compact_c8_indices(selected.to(torch.int32))
+        start = (positions + 1 - window_size).clamp_min(0)
+        local = start[:, None] + torch.arange(window_size, device=positions.device, dtype=torch.int32)
+        local = local.masked_fill(local > positions[:, None], -1)
+        packed_query = torch.cat((q_latent, q_rope), dim=-1) if self.uses_packed_sfa_main_cache else None
+
+        def attend_bank(cache, indices, metadata):
+            return DeviceOperator.execute_sparse_flash_attention_process(
+                self,
+                q_latent,
+                q_rope,
+                cache,
+                indices,
+                metadata,
+                metadata.cum_query_lens,
+                metadata.seq_lens,
+                sparse_mode=0,
+                return_lse=True,
+                packed_query=packed_query,
+            )
+
+        first = attend_bank(main_cache, _sfa_indices(selected), main_metadata)
+        window = attend_bank(window_cache, _sfa_indices(local), window_metadata)
+        latent = _merge_banks(first, window, window_metadata.cum_query_lens)
+        self._finalize_o_proj(self._v_up_proj(latent), output[:count])
+        output[count:].zero_()
+        return output
+
+
+class LoopAttentionImpl:
+    """Bind the physical attention layer to an independent window cache."""
+
+    def __init__(self, source: AscendMLAAttention, window: int):
+        if not isinstance(source.impl, Glm54SFAImpl):
+            raise ValueError("GLM-5.4 requires the Ascend SFA loop implementation")
+        self.source = source
+        self.window = window
+        source.impl.use_index_cache = True
+
+    def forward(
+        self,
+        layer_name: str,
+        hidden_states: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, ...],
+        attn_metadata: AscendSFAMetadata | None,
+        output: torch.Tensor,
+    ) -> torch.Tensor:
+        if attn_metadata is None or attn_metadata.num_actual_tokens == 0 or attn_metadata.cum_query_lens.numel() == 0:
+            return output.zero_()
+        metadata = get_forward_context().attn_metadata
+        assert isinstance(metadata, dict)
+        return self.source.impl.forward_window(
+            hidden_states,
+            kv_cache,
+            attn_metadata,
+            output,
+            main_cache=self.source.kv_cache,
+            main_metadata=metadata[self.source.layer_name],
+            window_size=self.window,
+        )
