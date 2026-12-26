@@ -95,10 +95,12 @@ def runner_cls(mamba_state_cls):
         "contextmanager": contextmanager,
     }
     utils = ast.parse((source.parents[2] / "utils.py").read_text())
-    predicate = next(
-        node for node in utils.body if isinstance(node, ast.FunctionDef) and node.name == "is_deepseek_v41"
-    )
-    module = ast.fix_missing_locations(ast.Module(body=[predicate, copy_ctx, cls], type_ignores=[]))
+    predicates = [
+        node
+        for node in utils.body
+        if isinstance(node, ast.FunctionDef) and node.name in {"is_deepseek_v4", "is_deepseek_v41"}
+    ]
+    module = ast.fix_missing_locations(ast.Module(body=[*predicates, copy_ctx, cls], type_ignores=[]))
     exec(compile(module, str(source), "exec", flags=__future__.annotations.compiler_flag), namespace)
     return namespace["NPUModelRunner"]
 
