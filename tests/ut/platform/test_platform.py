@@ -2082,7 +2082,7 @@ class TestNPUPlatform(TestBase):
         with (
             patch(
                 "vllm_ascend.quantization.utils.get_dynamic_mx_quant_scale_alg",
-                return_value=1,
+                side_effect=lambda _cfg, dst_type=None: 0 if dst_type is not None else 1,
             ),
             patch(
                 "vllm.distributed.get_tensor_model_parallel_world_size",
@@ -2096,14 +2096,20 @@ class TestNPUPlatform(TestBase):
                 num_tokens=5,
             )
 
-        self.assertEqual(kwargs, {"dynamic_mx_quant_scale_alg": 1})
+        self.assertEqual(
+            kwargs,
+            {
+                "dynamic_mx_quant_scale_alg": 1,
+                "dynamic_mx_quant_fp4_scale_alg": 0,
+            },
+        )
 
     def test_set_additional_forward_context_v1_includes_dynamic_mx_scale_alg(self):
         vllm_config = TestNPUPlatform.mock_vllm_config()
 
         with patch(
             "vllm_ascend.quantization.utils.get_dynamic_mx_quant_scale_alg",
-            return_value=1,
+            side_effect=lambda _cfg, dst_type=None: 2 if dst_type is not None else 1,
         ):
             kwargs = self.platform.set_additional_forward_context(
                 attn_metadata=None,
@@ -2112,7 +2118,13 @@ class TestNPUPlatform(TestBase):
                 num_tokens=5,
             )
 
-        self.assertEqual(kwargs, {"dynamic_mx_quant_scale_alg": 1})
+        self.assertEqual(
+            kwargs,
+            {
+                "dynamic_mx_quant_scale_alg": 1,
+                "dynamic_mx_quant_fp4_scale_alg": 2,
+            },
+        )
 
     def test_set_additional_forward_context_reads_v2_profile_override(self):
         vllm_config = TestNPUPlatform.mock_vllm_config()

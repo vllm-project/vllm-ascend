@@ -166,6 +166,7 @@ from vllm_ascend.ops.triton.msa.msa_m3_compact_a8c4_cache import (
     cached_compact_a8c4_cache_views,
     compact_cache_scatter,
 )
+from vllm_ascend.quantization.mx_scale_policy import DynamicMXQuantScaleAlg, MXQuantScalePolicy
 from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_ND,
@@ -2032,6 +2033,12 @@ class MiniMaxM3SparseForCausalLM(
     SupportsEagle3,
     MixtureOfExperts,
 ):
+    mx_quant_scale_policy = MXQuantScalePolicy(
+        fp8_scale_alg=DynamicMXQuantScaleAlg.CEIL,
+        fp4_scale_alg=DynamicMXQuantScaleAlg.FP4_CEIL,
+        mc2_scale_alg=DynamicMXQuantScaleAlg.CEIL,
+    )
+
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "indexer_proj": ["index_q_proj", "index_k_proj"],

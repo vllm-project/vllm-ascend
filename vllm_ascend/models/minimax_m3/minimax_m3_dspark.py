@@ -29,6 +29,7 @@ from vllm.models.minimax_m3.common.dspark import MiniMaxM3DSparkForCausalLM
 
 from vllm_ascend.models.minimax_m3.minimax_m3 import MiniMaxM3MLP
 from vllm_ascend.models.qwen3_dspark import AscendQwen3DSparkForCausalLM
+from vllm_ascend.quantization.mx_scale_policy import DynamicMXQuantScaleAlg, MXQuantScalePolicy
 from vllm_ascend.utils import maybe_trans_nz
 
 PREFIX = "language_model.model.dspark."
@@ -245,6 +246,11 @@ class MiniMaxFlashDSparkModel(Qwen3DSparkModel):
 
 
 class MiniMaxFlashDSparkForCausalLM(AscendQwen3DSparkForCausalLM):
+    mx_quant_scale_policy = MXQuantScalePolicy(
+        fp8_scale_alg=DynamicMXQuantScaleAlg.CEIL,
+        fp4_scale_alg=DynamicMXQuantScaleAlg.FP4_CEIL,
+        mc2_scale_alg=DynamicMXQuantScaleAlg.CEIL,
+    )
     model_cls = MiniMaxFlashDSparkModel
 
     def __init__(self, *, vllm_config, prefix=""):
