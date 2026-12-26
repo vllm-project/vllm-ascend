@@ -20,6 +20,8 @@ copy_prefill_pool_keys(cache, block_table, keys, first_group, block_size, ratio,
 supports_c8_page_layout(block_size, ratio)
 refresh_pages(cache, pages, table, block_size, sequence_length, *, scales=None, ratio=RATIO)
 write_pages(keys, pages, table, first, end, block_size)
+seed_history(cache, pages, tables, lengths, flags, block_size, num_queries, ratio, *, scales=None)
+write_c8_tail(cache, pages, scales, tables, keys, first, end, block_size)
 read_index_history(cache, table, block_size, first_token, count, key_offset, position_ndim)
 assemble_index_pool_groups(cache, block_table, block_size, key_offset, keys, positions_ndim, segments)
 ```
@@ -36,6 +38,16 @@ The table groups parameters shared by the interfaces above; a parameter belongs 
 | block_size, ratio, key_offset | Attribute | Page geometry, compression ratio and byte/word sidecar location expected by entry | Host int | N/A |
 | write | Attribute | True writes keys into cache; False reads into keys | bool | N/A |
 | return / supplied destinations | Output | Copied keys/positions or updated scoring pages; address helper returns device addresses | Tensor / tuple / None | ND |
+
+Graph admission restores complete groups preceding the query window from the
+transferable BF16 lanes. With FP32 scales, the same conversion as eager
+refresh writes E4M3 codes and scales together. Zero flags skip warm requests.
+
+For Q6 and ratio four, each of 9–32 requests contributes up to two completed
+groups. `read_c8_tail` gathers four BF16 keys and their three int64 coordinates per complete group, zeroing inactive slots without reading page zero. The tail kernel resolves duplicate physical groups in request order
+before writing either destination. It reads the strided page table and
+device-resident group bounds on every replay. The 64-entry comparison
+covers at most 32 requests and two groups per request.
 
 ## Constraints
 
@@ -56,6 +68,7 @@ retains its fixed64-token read contract.
 | Kernel/helper | Explicit compile-time arguments | Decorator controls |
 | --- | --- | --- |
 | `pool_key_addresses` | `ROW_WIDTH`, `BLOCK_SIZE`, `RATIO`, `LANES_PER_ROW` | `triton.jit` |
+| `_write_c8_tail` | `STRIDE`, `PAGE`, `ROW` | `count` is not specialized |
 | `_copy_pool_keys` | `ROW_WIDTH`, `BLOCK_SIZE`, `RATIO`, `LANES_PER_ROW`, `WIDTH`, `GROUPS`, `WRITE`, `DEVICE_START`, `DEVICE_END`, `WRITE_C8` | `triton.jit(do_not_specialize=['first_group', 'num_groups'])` |
 | `_refresh_pages` | `ROW_WIDTH`, `PAGE_SIZE`, `QUANTIZED`, `COPY_GROUPS`, `WIDTH`, `RATIO` | `triton.jit(do_not_specialize=['end_group'])` |
 | `_write_pages` | `PAGE_SIZE`, `COPY_GROUPS`, `WIDTH`, `RATIO` | `triton.jit(do_not_specialize=['count'])` |

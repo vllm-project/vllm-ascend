@@ -172,6 +172,10 @@ def _expand_paged_c8_positions(
 def _expand_paged_c8_candidates(groups, visible, max_groups, ratio, budget):
     # Float32 represents these group IDs exactly and keeps Sort on AI Core.
     ordered = mask_group_ids(groups, max_groups, torch.float32).sort(dim=-1).values
+    return expand_ordered_c8_candidates(ordered, visible, ratio, budget)
+
+
+def expand_ordered_c8_candidates(ordered, visible, ratio, budget):
     output = visible.new_empty((*visible.shape, (budget + 1) * ratio), dtype=torch.int64)
     tile = 1024
     _expand_paged_c8_positions[(triton.cdiv(output.numel(), tile),)](

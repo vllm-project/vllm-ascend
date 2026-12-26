@@ -490,7 +490,7 @@ def test_compact_decode_tiles_keep_request_page_tables_and_output_order(monkeypa
     assert max(observed) <= 8
 
 
-@pytest.mark.parametrize("batch", [1, 2, 4, 8, 9, 16, 128])
+@pytest.mark.parametrize("batch", [1, 2, 4, 8, 9, 16, 32, 33, 128])
 @pytest.mark.parametrize(
     "quantized,ratio,budget,paged_bf16",
     [(False, 4, 511, False), (True, 4, 511, False), (True, 8, 255, False), (False, 4, 511, True)],
@@ -529,6 +529,7 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(
         scales=None,
         selection_state=None,
     ):
+        assert batch <= 8
         assert scales is page_scales
         assert selection_state is (paged_state if quantized else None)
         assert (ratio, budget) == expected_geometry
@@ -539,6 +540,17 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(
         assert torch.equal(q.view(size, queries)[:, 0], page_table.flatten() * queries)
         assert visible.shape == (size, queries)
         return q.view(size, queries, 1)
+
+    from vllm_ascend.ops.triton.hy_v4_flash import indexpool_scores
+
+    def select_large(q, weights, source, tables, visible, block_size, max_groups):
+        assert source is cache and quantized and 8 < batch <= 32 and ratio == 4
+        assert updated_requests == list(range(batch))
+        assert torch.equal(tables, table) and visible.shape == (batch, queries)
+        request_tiles.append(batch)
+        return q.view(batch, queries, 1)
+
+    monkeypatch.setattr(indexpool_scores, "select_batched_pool", select_large)
 
     def select_one(q, weights, pool, visible, state, *, fuse_postprocess, block_table=None, max_groups=None):
         if block_table is not None:
@@ -616,7 +628,7 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(
     out = torch.empty_like(rows)
     query = torch.zeros(batch * queries, 1, 576)
     attention_backend._forward_decode_graph(layer, meta, cache, 64, rows, rows, rows.T, query, None, out)
-    if batch in (2, 4, 8):
+    if batch in (2, 4, 8) or (quantized and ratio == 4 and 8 < batch <= 32):
         assert request_tiles == [batch]
         assert update_tiles == [batch]
         assert not single_requests
@@ -665,7 +677,7 @@ def test_batched_indexpool_encoding_preserves_scalar_page_write_order(monkeypatc
     assert writes == expected_writes
 
 
-@pytest.mark.parametrize("batch", [1, 9])
+@pytest.mark.parametrize("batch", [1, 9, 16, 32])
 @pytest.mark.parametrize("quantized", [False, True])
 def test_paged_selection_metadata_preserves_padded_query_window(monkeypatch, batch, quantized):
     ops = SimpleNamespace()
@@ -1105,8 +1117,8 @@ def test_decode_index_pages_are_shared_by_physical_cache(c8):
     else:
         assert layers["a"].decode_index_scales is None
         assert layers["b"].decode_index_scales is None
-        assert all(layer.pool_refresh is state._pool_refresh for layer in layers.values())
-        torch.testing.assert_close(state._pool_refresh, torch.zeros(8, dtype=torch.int32))
+    assert all(layer.pool_refresh is state._pool_refresh for layer in layers.values())
+    torch.testing.assert_close(state._pool_refresh, torch.zeros(8, dtype=torch.int32))
 
 
 @pytest.mark.parametrize("c8", [False, True])
