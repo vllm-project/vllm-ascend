@@ -15,7 +15,10 @@
      `B * CP_SIZE`, assign interleaved positions to ranks, and compact each
      rank's positions before looking up the manager block. Replicated groups
      use the original token position.
-  2. For each token tile, stage a bounded window of the request's block-table
+  2. On Atlas A2 with `CP_SIZE=1`, a request with exactly one token reads its
+     manager block ID directly. The device checks the request length on each
+     replay, so mixed batches may use both paths in one launch. For other
+     requests, stage a bounded window of the request's block-table
      row and gather its manager block IDs. The wrapper selects the window as
      `next_power_of_2(ceil(TRITON_BLOCK_SIZE / min(block_sizes)) + 1)`.
      The extra entry covers tiles starting near a block boundary, and the
@@ -24,7 +27,7 @@
      groups, and unused output capacity. The last program on the request axis
      pads the output tail for graph capture.
 - **Supported modes**: The single-card test targets Atlas A2, Atlas A3, and
-  Ascend A5. The recorded hardware validation for this change is on Atlas A3.
+  Ascend A5. The direct lookup is enabled only on Atlas A2.
 
 ## Parameters
 
@@ -43,6 +46,7 @@
 | `PAD_ID` | Attribute | Sentinel for slots that do not correspond to local live tokens. | int | Scalar |
 | `TRITON_BLOCK_SIZE`, `BLOCK_TABLE_WINDOW_SIZE` | Attribute | Token tile size (1024 in production) and power-of-two staging window. | int | Scalar |
 | `HAS_SLOT_MAPPING_ENABLED` | Attribute | Enables the per-group slot-mapping flag. | bool | Scalar |
+| `DIRECT_SINGLE_TOKEN` | Attribute | Enables direct lookup for one-token requests when `CP_SIZE=1`. | bool | Scalar |
 
 ## Constraints
 
@@ -87,6 +91,12 @@ CP sizes 1, 2, and 4, sharded and replicated groups, requests crossing block
 and tile boundaries, empty requests, and padding. It also checks the
 caller's preallocated `out` buffer and its padded tail.
 
+The replay test changes request lengths, row IDs and positions in place.
+It checks exact integer slots, dummy requests, disabled groups, padding and
+the guard columns of a strided output. The benchmark compares both paths on
+the same inputs and output allocation, including multi-token controls.
+
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_compute_slot_mapping.py
+python benchmarks/benchmark_single_token_slot_mapping.py
 ```
