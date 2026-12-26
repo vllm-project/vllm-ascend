@@ -1,0 +1,9 @@
+pr: 28622
+entries:
+  - category: performance
+    text: >-
+      Ascend 950 users can set `enable_dflash_mxfp8_decode` to true in
+      `--additional-config` on a MooncakeConnectorV2 decode consumer with
+      local prefix caching disabled. This experimental option can reduce KV
+      padding and repeated attention setup for DFlash with MXFP8 target KV.
+      It defaults to false. The verification layout can change rounding.

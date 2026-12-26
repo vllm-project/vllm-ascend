@@ -444,6 +444,46 @@ class TestC8MXFPQfaMetadataPlan(TestBase):
             plans = [self.impl._get_qfa_metadata(attn_metadata, **{**defaults, **call}) for call in calls]
         return plans, invocations
 
+    def test_six_row_layout_is_opt_in_and_preserves_scale_bytes(self):
+        self.impl.num_heads, self.impl.num_kv_heads, self.impl.head_size = 16, 1, 256
+        scale = torch.arange(6 * 16 * 4 * 2).to(torch.uint8).view(6, 16, 4, 2)
+        self.assertEqual(self.impl._qfa_query_scale_for_layout(scale, 6)[1], "TND")
+        with patch("vllm_ascend.attention.attention_c8_mxfp.dflash_mxfp8_decode_enabled", return_value=True):
+            direct, layout = self.impl._qfa_query_scale_for_layout(scale, 6)
+            self.assertEqual(layout, "N2TGD")
+            self.assertEqual(direct.shape, (1, 6, 16, 4, 2))
+            torch.testing.assert_close(direct[0], scale)
+            self.assertEqual(self.impl._qfa_query_scale_for_layout(scale, 7)[1], "TND")
+
+    def test_sharing_lasts_one_build_and_keeps_slots_local(self):
+        starts = torch.tensor([0, 6, 12], dtype=torch.int32)
+        seq = torch.tensor([10, 20], dtype=torch.int32)
+
+        def group(plans):
+            return SimpleNamespace(
+                query_start_loc_gpu=starts, seq_lens_gpu=seq, qfa_metadata_cache={"verify_plans": plans}
+            )
+
+        def plan(metadata, tokens):
+            q, kv = self.impl._qfa_step_lengths(metadata, tokens)
+            return self.impl._get_qfa_metadata(
+                metadata, cu_seqlens_q=q, seqused_kv=kv, max_seqlen_q=6, mask_mode=3, layout_q_descale="N2TGD"
+            )
+
+        shared = {}
+        first, second = group(shared), group(shared)
+        ops = MagicMock()
+        with patch.dict("sys.modules", {"cann_ops_transformer.ops": ops}):
+            plan(first, 12)
+            plan(second, 12)
+            self.assertEqual(ops.quant_flash_attn_metadata.call_count, 1)
+            plan(second, 9)
+            plan(group({}), 12)
+            self.assertEqual(ops.quant_flash_attn_metadata.call_count, 3)
+        for metadata, slot in ((first, 0), (second, 512)):
+            blocks, _, _ = self.impl._qfa_k_scale_slot_index(metadata, torch.tensor([slot]), 512)
+            self.assertEqual(blocks.tolist(), [slot // 512])
+
     def test_one_plan_serves_every_layer(self):
         # Bypassing the cache during graph capture used to record one AICPU op per layer.
         # This test checks plan reuse without simulating capture.
