@@ -170,6 +170,8 @@ def _dflash2_aux_source(vllm_config: VllmConfig) -> str | None:
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
     """Qwen4Exp backbone with Ascend graph and DFlash2 auxiliary outputs."""
 
+    embed_tokens: VocabParallelEmbedding | PPMissingLayer
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         source = _dflash2_aux_source(vllm_config)
         self._use_dflash2_hc_mix = source == "hc_mix"
