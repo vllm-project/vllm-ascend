@@ -536,12 +536,17 @@ class MXFPWeightSource(WeightSource):
         *,
         seed: int = FIXED_WEIGHT_SEED,
         scheme: MXQuantScheme = MXFP8_SCHEME,
+        bf16_source: WeightSource | None = None,
     ) -> None:
         self._case = case
         self.case_id = case.id
         self.seed = seed
         self._scheme = scheme
-        self._bf16 = FixedRandomWeightSource(case, device, seed=seed)
+        self._device = device
+        # Models without a Transformers meta layout (DeepSeek-V4.1) supply
+        # their own deterministic BF16 source; the exporter only adds the
+        # selected MXFP weights and their scales.
+        self._bf16 = bf16_source if bf16_source is not None else FixedRandomWeightSource(case, device, seed=seed)
         self.quantized_weights: set[str] = set()
         if not case.quantized_modules:
             raise ValueError(f"{case.id}: specify the checkpoint modules to quantize")
@@ -611,6 +616,15 @@ class MXFPWeightSource(WeightSource):
         from safetensors.torch import save_file
 
         target = Path(directory)
+        if isinstance(self._bf16, DeepseekV41WeightSource):
+            # DeepSeek-V4.1 has no Transformers meta model and its optional
+            # Engram table requires an indexed checkpoint. Reuse the BF16
+            # source's assets and stream the quantized payload in shards.
+            _copy_checkpoint_assets(_resolve_checkpoint_asset_dir(self._case.model), target)
+            self.write_model_config(target)
+            _write_sharded_safetensors(target, self.iter_full(), _DSV41_SHARD_BYTES, filename_prefix="model")
+            _release_device_cache(self._device)
+            return
         self.write_model_config(target)
         state = {name: tensor.detach().cpu().contiguous() for name, tensor in self}
         save_file(state, str(target / "model.safetensors"), metadata={"format": "pt"})
@@ -634,9 +648,11 @@ _DSV41_SHARE_DIR = "/mnt/share/weight/DeepSeek-V4.1-Flash-1017-w4a8"
 _DSV41_LAYOUT_REPO = "Eco-Tech/DeepSeek-V4.1-Flash-w4a8"
 
 
-def _dsv41_layout_model() -> str:
+def _dsv41_layout_model(model: str | None = None) -> str:
     """The checkpoint directory (or id) the layout is read from."""
 
+    if model is not None and os.path.isdir(model):
+        return model
     if os.path.isdir(_DSV41_HF_REPO):
         return _DSV41_HF_REPO
     if os.path.isdir(_DSV41_SHARE_DIR):
@@ -1067,7 +1083,7 @@ class DeepseekV41WeightSource(WeightSource):
         return _DSV41_TORCH_DTYPES[dtype], shape
 
     def _read_layout(self) -> list[ParamMeta]:
-        model = _dsv41_layout_model()
+        model = _dsv41_layout_model(self._case.model)
         weight_map = _dsv41_fetch_weight_map(model)
         # ``weight_offset``/``scale_bias`` belong to an Ascend quantized export; the
         # packed-FP4 bf16 export has neither, so their presence identifies the

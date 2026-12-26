@@ -13,6 +13,7 @@ from torch import nn
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.dsa_v41 import (
     DeepseekV41CacheLayer,
     scatter_cache_sk,
@@ -102,6 +103,10 @@ class DeepseekV41Indexer(nn.Module):
         if (
             self.packed_cache_ops is not None
             and shape == _QW_FLASH_SHAPE
+            # The fused prologue repacks both projections into internal NZ
+            # storage.  Ascend 950 cannot reload those in place, so RL runs
+            # (where NZ is disabled) must use the ordinary ND projections.
+            and get_ascend_config().weight_nz_mode != 0
             and self.weights_proj.weight.dtype == torch.bfloat16
             and main_q_projection.can_share_mxfp8_input(self.wq_b, group_size=32)
         ):

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from functools import partial
@@ -370,6 +371,55 @@ DEEPSEEK_V41_CASE = WeightUpdateModelCase(
 
 
 DEEPSEEK_V41_CASES = (DEEPSEEK_V41_CASE,)
+
+
+# Offline low-precision module selection adapted from the ModelSlim
+# deepseek_v4_1_flash_w8a8_mxfp8 recipe.  Keep this explicit in the test case:
+# the test neither reads nor executes the recipe YAML.  Patterns use expanded
+# checkpoint names without the ``.weight`` suffix.  The reduced case disables
+# MTP, so its separately quantized MTP patterns are intentionally absent here.
+# The recipe's Engram table uses a separate INT8_SYM storage format, not W8A8
+# MXFP8, and is disabled for this first MXFP8 weight-update case.
+DEEPSEEK_V41_W8A8_MXFP8_MODULES = (
+    "layers.*.attn.wq_b",
+    "layers.*.attn.indexer.wq_b",
+    "layers.*.ffn.shared_experts.w1",
+    "layers.*.ffn.shared_experts.w2",
+    "layers.*.ffn.shared_experts.w3",
+    "layers.*.ffn.experts.*.w1",
+    "layers.*.ffn.experts.*.w2",
+    "layers.*.ffn.experts.*.w3",
+)
+
+DEEPSEEK_V41_W8A8_MXFP8_MODEL = os.environ.get("DSV41_W8A8_MXFP8_MODEL", "/mnt/weight/DeepSeek-V4.1-Flash-w8a8-mxfp8")
+
+
+def _deepseek_v41_mxfp8_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
+    """Export selected V4.1 projections as W8A8 MXFP8 on top of BF16 masters."""
+    from tests.e2e.common.rlhf.weight_transfer.weight_source import DeepseekV41WeightSource, MXFPWeightSource
+
+    return MXFPWeightSource(case, device, bf16_source=DeepseekV41WeightSource(case, device))
+
+
+_DEEPSEEK_V41_MXFP8_HF_OVERRIDES = {
+    key: value for key, value in DEEPSEEK_V41_CASE.hf_overrides.items() if key != "quantization_config"
+}
+_DEEPSEEK_V41_MXFP8_HF_OVERRIDES["engram_layer_ids"] = []
+DEEPSEEK_V41_W8A8_MXFP8_CASE = replace(
+    DEEPSEEK_V41_CASE,
+    id="deepseek-v4.1-flash-w8a8-mxfp8-6l",
+    model=DEEPSEEK_V41_W8A8_MXFP8_MODEL,
+    full_transfer_matrix=True,
+    hf_overrides=_DEEPSEEK_V41_MXFP8_HF_OVERRIDES,
+    extra_server_args=("--tokenizer-mode", "deepseek_v41", "--quantization", "ascend"),
+    weight_source_factory=_deepseek_v41_mxfp8_weight_source,
+    quantized_modules=DEEPSEEK_V41_W8A8_MXFP8_MODULES,
+    skip_reason=None
+    if os.path.isdir(DEEPSEEK_V41_W8A8_MXFP8_MODEL)
+    else f"local DeepSeek-V4.1 W8A8 MXFP8 checkpoint is not available at {DEEPSEEK_V41_W8A8_MXFP8_MODEL}",
+)
+
+DEEPSEEK_V41_MXFP8_CASES = (DEEPSEEK_V41_W8A8_MXFP8_CASE,)
 
 
 DEEPSEEK_V4_VISION_CASE = WeightUpdateModelCase(
@@ -774,6 +824,16 @@ def pytest_qwen_mxfp_reload_cases(backend: str) -> list[Any]:
     return [
         pytest.param(*parameter.values, "direct", marks=parameter.marks, id=f"{parameter.id}-direct")
         for parameter in pytest_model_cases(backend, model_cases=QWEN_QUANT_CASES)
+    ]
+
+
+def pytest_deepseek_v41_mxfp8_direct_cases(backend: str) -> list[Any]:
+    """Exercise direct reload for DeepSeek-V4.1 MXFP8 with the shared transfer marks."""
+    import pytest
+
+    return [
+        pytest.param(*parameter.values, "direct", marks=parameter.marks, id=f"{parameter.id}-direct")
+        for parameter in pytest_model_cases(backend, model_cases=DEEPSEEK_V41_MXFP8_CASES)
     ]
 
 
