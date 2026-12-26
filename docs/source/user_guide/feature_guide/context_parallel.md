@@ -38,6 +38,10 @@ PCP support is experimental. The following table shows the basic backend support
 
 KDA PCP requires its head count to be divisible by `TP × PCP`. Qwen3.8-Flash-Next PCP requires `DCP=1`, with GDN key/value head counts divisible by `TP × PCP`.
 
+On A2 and A3, INT8 GQA supports PCP with tensor parallelism (TP). Keep `--decode-context-parallel-size` at 1.
+Each rank keeps its queries local and quantizes new K/V rows before a single AllGather of INT8 K/V and FP32 K descales.
+Replicated decode rows stay local. KV heads follow the usual TP sharding or replication rules.
+
 !!! note "Legacy DSA-CP"
 
     DSA-CP was supported only with Model Runner V1. Model Runner V2 does not support it.

@@ -62,3 +62,25 @@ def pcp_index_mask(input_: torch.Tensor, indices: torch.Tensor, valid: torch.Ten
         BLOCK_SIZE=block_size,
     )
     return output
+
+
+@triton.jit
+def _invert_pcp_permutation_kernel(restore_ptr, scatter_ptr, valid_ptr, n, capacity, BLOCK_SIZE: tl.constexpr):
+    logical = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    live = logical < n
+    physical = tl.load(restore_ptr + logical, mask=live, other=0)
+    # The PCP partitioner emits unique physical slots. Padding stays zero.
+    write = live & (physical >= 0) & (physical < capacity)
+    tl.store(scatter_ptr + physical, logical.to(tl.int64), mask=write)
+    tl.store(valid_ptr + physical, live, mask=write)
+
+
+def invert_pcp_permutation(restore: torch.Tensor, scatter: torch.Tensor, valid: torch.Tensor) -> None:
+    """Write the inverse and validity bits into pre-zeroed rank-major buffers."""
+    n = restore.numel()
+    if n == 0:
+        return
+    block_size = 512
+    _invert_pcp_permutation_kernel[(triton.cdiv(n, block_size),)](
+        restore.contiguous(), scatter, valid, n, scatter.numel(), BLOCK_SIZE=block_size
+    )

@@ -6,7 +6,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
-import torch_npu  # noqa: F401
+import torch_npu
 
 from vllm_ascend.attention.attention_int8_gqa import (
     qfa_int8_packet_section_sizes,
@@ -20,6 +20,7 @@ from vllm_ascend.ops.triton.qfa_kv_scatter import (
     scatter_k_descale,
     scatter_kv_payload,
 )
+from vllm_ascend.ops.triton.qfa_pcp import quantize_pcp_kv, scatter_pcp_kv
 
 BLOCK_SIZE = 128
 DIM = 256
@@ -304,4 +305,38 @@ def test_back_to_back_launches_last_write_wins():
     _scatter(views, k1.npu(), v1.npu(), kd1.npu(), slot_index)
     _scatter(views, k2.npu(), v2.npu(), kd2.npu(), slot_index)
     torch.npu.synchronize()
+    torch.testing.assert_close(raw.cpu(), expected, rtol=0, atol=0)
+
+
+@ASCEND_ONLY
+@pytest.mark.parametrize("heads,rows,prefix,peers", [(1, 257, 0, 2), (2, 35, 3, 4), (4, 8193, 0, 2)])
+def test_pcp_quantize_and_scatter(heads, rows, prefix, peers):
+    """Read rank packets in place, skip padding and write a replicated prefix only once."""
+    blocks = (peers * rows + BLOCK_SIZE - 1) // BLOCK_SIZE + 1
+    raw = torch.full((blocks * _pitch(heads, 256),), 13, dtype=torch.int8, device="npu")
+    expected = raw.cpu()
+    views = _views_on(raw, heads, blocks, padding=256)
+    reference = _views_on(expected, heads, blocks, padding=256)
+    gen = torch.Generator().manual_seed(42)
+    scale = torch.linspace(0.022, 0.036, heads).npu()
+    slots = torch.randperm(rows * peers, generator=gen) + BLOCK_SIZE
+    slots[-1] = -1
+    packets = []
+    for rank in range(peers):
+        # Noncontiguous sources mimic a split projection. The last rank also has padding.
+        x = torch.randn(rows, 2 * heads, DIM, dtype=torch.bfloat16, generator=gen)
+        x[0] = 0
+        key, value = x.npu().chunk(2, dim=1)
+        send, local = quantize_pcp_kv(key, value, scale, prefix)
+        packets.append(send)
+        if rank == 0:
+            local_prefix = local
+        start = prefix if rank else 0
+        end = rows - int(rank == peers - 1)
+        ki, kd = torch_npu.npu_dynamic_quant(key[start:end].contiguous(), dst_type=torch.int8)
+        vi = torch_npu.npu_quantize(value[start:end].contiguous(), scale, None, torch.int8, axis=1, div_mode=True)
+        _write_reference(reference, slots[rank * rows + start : rank * rows + end], ki.cpu(), vi.cpu(), kd.cpu())
+
+    # Concatenation here simulates the HCCL result on a single device.
+    scatter_pcp_kv(torch.cat(packets), local_prefix, slots.npu(), views, rows, prefix)
     torch.testing.assert_close(raw.cpu(), expected, rtol=0, atol=0)

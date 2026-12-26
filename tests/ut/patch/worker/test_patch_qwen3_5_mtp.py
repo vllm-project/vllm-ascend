@@ -60,6 +60,35 @@ def test_standard_gdn_constructor_registers_packed_weight_after_base_init(checkp
     assert not getattr(layer, "_ascend_internal_checkpoint_enabled", False)
 
 
+@pytest.mark.parametrize(
+    "overrides,expected",
+    [
+        ({}, True),
+        ({"use_packed_gdn": False}, False),
+        ({"disable_tp_for_ba_proj": True, "tp_size": 1}, True),
+        ({"disable_tp_for_ba_proj": True}, False),
+        ({"out_proj": SimpleNamespace(pcp_group=object())}, False),
+    ],
+)
+def test_gdn_constructor_sets_packed_default(overrides, expected):
+    def init(layer):
+        layer.vllm_config = SimpleNamespace()
+        layer.gqa_interleaved_layout = False
+        layer.out_proj = SimpleNamespace()
+        layer.tp_size = 2
+        vars(layer).update(overrides)
+
+    layer = SimpleNamespace()
+    with (
+        patch.object(patch_qwen3_5, "_GDN_ORIGINAL_INIT", init),
+        patch.object(patch_qwen3_5, "_uses_gdn_recoverssm", return_value=False),
+        patch.object(patch_qwen3_5, "initialize_packed_conv_weight"),
+        patch.object(patch_qwen3_5, "initialize_gdn_checkpoints"),
+    ):
+        patch_qwen3_5._gdn_init_with_packed_weight(layer)
+    assert layer.use_packed_gdn is expected
+
+
 def test_qwen3_5_text_attention_uses_standard_rope():
     attention = SimpleNamespace(
         config=SimpleNamespace(model_type="qwen3_5_moe_text"),

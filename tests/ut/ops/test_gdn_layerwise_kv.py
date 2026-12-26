@@ -731,3 +731,51 @@ def test_connector_observes_updated_gdn_state_for_each_compiled_call():
     for execution, (conv_state, ssm_state) in enumerate(observed_states, start=1):
         torch.testing.assert_close(conv_state, torch.full_like(conv_state, execution))
         torch.testing.assert_close(ssm_state, torch.full_like(ssm_state, execution))
+
+
+def test_recurrent_pcp_permutations_shared_only_for_same_layout_and_step():
+    def make_builder():
+        return SimpleNamespace(
+            pcp_size=2,
+            pcp_rank=0,
+            head_parallel_size=4,
+            _pcp_restore_idx=torch.zeros(8, dtype=torch.long),
+            _pcp_restore_mask=torch.zeros(8, dtype=torch.bool),
+            _pcp_local_idx=torch.zeros(4, dtype=torch.long),
+            _pcp_local_mask=torch.zeros(4, dtype=torch.bool),
+            _pcp_scatter_idx=torch.zeros(8, dtype=torch.long),
+            _pcp_scatter_mask=torch.zeros(8, dtype=torch.bool),
+            _pcp_logical_idx=torch.arange(8),
+        )
+
+    def attach(context, cache, group, builder=None):
+        builder = builder or make_builder()
+        builder.pcp_permutation_cache = cache
+        return recurrent_pcp.PCPRecurrentMetadataBuilderMixin._attach_pcp(
+            builder, SimpleNamespace(group=group), context
+        )
+
+    restore = torch.tensor([0, 3, 1, 4, 2])
+    context = SimpleNamespace(
+        local_num_tokens=3,
+        global_batch=SimpleNamespace(num_tokens=5),
+        hidden_restore_idx=restore,
+        local_token_indices=torch.tensor([0, 2, 4]),
+    )
+    cache: dict[tuple, tuple[torch.Tensor, ...]] = {}
+    owner = make_builder()
+    first = attach(context, cache, 0, owner)
+    for group in (1, 2):
+        other = attach(context, cache, group)
+        assert other.group == group
+        for name in ("restore_idx", "restore_mask", "scatter_idx", "scatter_mask", "local_idx", "local_mask"):
+            assert getattr(first, "pcp_" + name) is getattr(other, "pcp_" + name)
+    assert first.pcp_scatter_mask.tolist() == [True] * 5 + [False] * 3
+    context.local_token_indices = torch.tensor([1, 3])
+    distinct = attach(context, cache, 3, owner)
+    assert first.pcp_local_mask.tolist() == [True, True, True]
+    assert distinct.pcp_local_mask.tolist() == [True, True, False]
+    restore.copy_(torch.arange(5))
+    refreshed = attach(context, {}, 0)
+    assert refreshed.pcp_scatter_idx.tolist() == list(range(5)) + [0] * 3
+    assert not torch.equal(first.pcp_scatter_idx, refreshed.pcp_scatter_idx)
