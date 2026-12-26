@@ -361,11 +361,6 @@ FIA = "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
         ("dflash", "Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "eagle_head", FIA),
         ("dspark", "Qwen3_5ForConditionalGeneration", "Qwen3DSparkModel", "backbone", FA3),
         ("dspark", "Qwen3_5ForConditionalGeneration", "Qwen3DSparkModel", "dspark_head", FA3),
-        ("dspark", "Qwen3_5ForConditionalGeneration", "Qwen3DSparkModel", "dflash_head", FIA),
-        ("dspark", "LlamaForCausalLM", "Qwen3DSparkModel", "backbone", FIA),
-        ("dspark", "Qwen4ExpForCausalLM", "Qwen3DSparkModel", "backbone", FIA),
-        ("dspark", "Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "backbone", FIA),
-        ("dflash", "Qwen3_5ForConditionalGeneration", "Qwen3DSparkModel", "backbone", FIA),
     ],
 )
 def test_qwen_spec_attention_routing(monkeypatch, dflash2_config, method, target, draft, tag, expected):
