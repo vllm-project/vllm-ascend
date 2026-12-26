@@ -239,8 +239,7 @@ def _write_rows(
         # With Indexer CP the whole tile often belongs to a different rank.
         if tl.max(slot, 0) < 0:
             return
-    # A C8 page ends with a scale ledger. Even consecutive slots
-    # cannot be written as one tile when they straddle that ledger.
+    # Per-block K/V and C8 scales interrupt consecutive rows at page boundaries.
     fast = (first >= 0) & (tl.sum((slot != first + rows).to(tl.int32), 0) == 0)
     if CACHE_PAGE_STRIDE != PAGE_SIZE * HEAD_DIM:
         fast = fast & (first % PAGE_SIZE + ROWS <= PAGE_SIZE)
@@ -650,13 +649,14 @@ def _supports_tiled_kv(key_cache, value_cache, index_cache, k_scale):
         return False
     if max(pages * stride, index_cache.numel()) >= 2**31:
         return False
-    # A single page never uses the outer stride of the packed C8 views.
-    if k_scale is None or pages == 1:
+    # A single page never uses the outer stride.
+    if pages == 1:
         return key_cache.is_contiguous() and value_cache.is_contiguous()
+    # Tiled K/V stores share one page stride and address dense rows within each page.
     return (
         stride >= page_size * dim
         and key_cache.stride() == value_cache.stride() == (stride, dim, dim, 1)
-        and k_scale.stride(0) * k_scale.element_size() == stride
+        and (k_scale is None or k_scale.stride(0) * k_scale.element_size() == stride)
     )
 
 

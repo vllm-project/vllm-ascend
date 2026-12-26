@@ -3,18 +3,19 @@
 
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
-from vllm.config import KVTransferConfig
+from vllm.config import KVTransferConfig, set_current_vllm_config
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.core import kv_cache_config_builder as builder_module
 from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
     KVCacheGroupSpec,
     SlidingWindowSpec,
     get_group_layer_layouts,
@@ -24,7 +25,12 @@ from vllm_ascend.core.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec, As
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.minimax_m3 import MiniMaxM3SparseAttention
-from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerBackend, get_indexer_cp_size
+from vllm_ascend.models.minimax_m3.msa_m3 import (
+    AscendMiniMaxM3IndexerBackend,
+    AscendMiniMaxM3IndexerCache,
+    AscendMiniMaxM3SparseBackend,
+    get_indexer_cp_size,
+)
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import get_kv_cache_coordinator
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils
@@ -96,7 +102,7 @@ def _minimax_groups(config, tp):
         "main": MiniMaxM3SparseAttention.get_kv_cache_spec(attention, config),
         "draft": SlidingWindowSpec(block_size=128, sliding_window=128, **args),
         "main.index_cache": AscendSFAIndexerCacheSpec(
-            block_size=128 * shards, indexer_cp_size=shards, max_tp_shards=shards, **args
+            block_size=128 * shards, indexer_cp_size=shards, tokens_per_state=shards, max_tp_shards=shards, **args
         ),
     }
     assert specs["main"].block_size == (
@@ -115,7 +121,9 @@ def _config(tp, max_len):
             use_mla=False,
             supports_kv_cache_grouping=False,
             hf_config=SimpleNamespace(model_type="minimax_m3", architectures=["MiniMaxM3SparseForCausalLM"]),
-            hf_text_config=SimpleNamespace(num_hidden_layers=1, index_n_heads=4, layer_types=["minimax_m3_sparse"]),
+            hf_text_config=SimpleNamespace(
+                model_type="minimax_m3_vl_text", num_hidden_layers=1, index_n_heads=4, layer_types=["minimax_m3_sparse"]
+            ),
         ),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=1,
@@ -141,8 +149,88 @@ def _config(tp, max_len):
     )
 
 
+@pytest.mark.parametrize(
+    "cache_dtype,dtype,cache_format",
+    [
+        ("auto", torch.bfloat16, "native"),
+        ("fp8", torch.float8_e4m3fn, "native"),
+        ("fp8", torch.float8_e4m3fn, "fp8_fallback"),
+        ("fp8", torch.float8_e4m3fn, "a8c4"),
+        ("int8", torch.int8, "native"),
+    ],
+)
+def test_minimax_msa_component_layout(monkeypatch, cache_dtype, dtype, cache_format):
+    layer = SimpleNamespace(
+        num_kv_heads=1,
+        head_dim=128,
+        kv_cache_torch_dtype=dtype,
+        kv_cache_dtype=cache_dtype,
+        main_kv_cache_format=cache_format,
+    )
+    runtime = _config(1, 8192)
+    runtime.speculative_config = None
+    runtime.parallel_config.pipeline_parallel_size = 1
+    layout = KVCacheLayout.LBHNC
+    runtime.cache_config.get_resolved_kv_cache_layout = lambda: layout
+    layer.get_attn_backend = lambda: AscendMiniMaxM3SparseBackend
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {"msa": layer})
+    monkeypatch.setattr(attn_utils, "_allocate_kv_cache", lambda *_a, **_kw: pytest.fail("unexpected legacy path"))
+    with set_current_vllm_config(runtime):
+        spec = MiniMaxM3SparseAttention.get_kv_cache_spec(layer, runtime)
+        builder = AscendKVCacheConfigBuilder()
+        layers = {"msa": FullAttentionManager.layer_config(spec)}
+        groups = builder.get_kv_cache_groups(runtime, layers, resolve_dcp_interleave=False)
+        config = builder.get_kv_cache_config_from_groups(runtime, groups, 3)
+        k, v, *scales = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, [128])["msa"]
+    assert k.shape == v.shape == (3, 128, 1, 80 if cache_format == "a8c4" else 128)
+    assert v.data_ptr() - k.data_ptr() == k[0].nbytes
+    assert k.stride(0) == v.stride(0) == spec.page_size_bytes // dtype.itemsize
+    if dtype == torch.int8:
+        (scale,) = scales
+        assert scale.data_ptr() == v.data_ptr() + v[0].nbytes
+    else:
+        assert not scales
+
+
+@pytest.mark.parametrize(
+    "cache_dtype,dtype,head_size,page_bytes",
+    [
+        ("int8", torch.int8, 128, 16896),
+        ("mxfp4", torch.uint8, 64, 8704),
+    ],
+)
+def test_unpaired_indexer_cp_unified_pages(monkeypatch, cache_dtype, dtype, head_size, page_bytes):
+    runtime = _config(4, 8192)
+    runtime.speculative_config = None
+    runtime.parallel_config.pipeline_parallel_size = 1
+    layout = KVCacheLayout.LBHNC
+    runtime.cache_config.get_resolved_kv_cache_layout = lambda: layout
+    runtime.compilation_config = SimpleNamespace(static_forward_context={})
+    with set_current_vllm_config(runtime):
+        indexer = AscendMiniMaxM3IndexerCache(
+            head_dim=128, prefix="indexer", kv_cache_dtype=cache_dtype, kv_cache_torch_dtype=dtype
+        )
+        builder = AscendKVCacheConfigBuilder()
+        layers = {"indexer": indexer.get_kv_cache_config(runtime)}
+        spec = layers["indexer"].spec
+        assert spec.contiguous_cache_components
+        assert AscendMiniMaxM3IndexerBackend.uses_contiguous_cache_components(spec)
+        assert not AscendMiniMaxM3IndexerBackend.uses_contiguous_cache_components(
+            replace(spec, contiguous_cache_components=False)
+        )
+        groups = builder.get_kv_cache_groups(runtime, layers, resolve_dcp_interleave=False)
+        config = builder.get_kv_cache_config_from_groups(runtime, groups, 3)
+        assert config.kv_cache_tensors[0].block_stride == page_bytes
+        monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {"indexer": indexer})
+        monkeypatch.setattr(attn_utils, "_allocate_kv_cache", lambda *_a, **_kw: pytest.fail("unexpected legacy path"))
+        key, scale = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, [128])["indexer"]
+    assert key.shape == (3, 128, head_size)
+    assert scale.data_ptr() == key.data_ptr() + key.nbytes
+    assert key.nbytes + scale.nbytes == 3 * page_bytes
+
+
 @pytest.mark.parametrize("direct_pull", [False, True])
-@pytest.mark.parametrize("layout", [KVCacheLayout.LBHNC, KVCacheLayout.BLHNC])
+@pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.LBHNC, KVCacheLayout.BLHNC])
 def test_minimax_m3_dspark_shares_bf16_pages(monkeypatch, direct_pull, layout):
     monkeypatch.setattr(
         builder_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3)
@@ -159,23 +247,28 @@ def test_minimax_m3_dspark_shares_bf16_pages(monkeypatch, direct_pull, layout):
             kv_connector_extra_config={"use_ascend_direct": True},
         )
     args = dict(block_size=128, num_kv_heads=1, head_size=128)
+    msa = SimpleNamespace(num_kv_heads=1, head_dim=128, kv_cache_torch_dtype=torch.bfloat16, kv_cache_dtype="auto")
+    owner_spec = MiniMaxM3SparseAttention.get_kv_cache_spec(msa, runtime)
+    window = SlidingWindowManager.layer_config(AttentionSpec(**args, dtype=torch.bfloat16), sliding_window=4096)
+    draft_layer = SimpleNamespace(
+        is_draft_layer=True,
+        sliding_window=4096,
+        get_attn_backend=lambda: AscendAttentionBackend,
+        get_kv_cache_config=lambda _: window,
+    )
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {"draft": draft_layer})
+    with set_current_vllm_config(runtime):
+        draft_config = attn_utils.get_kv_cache_layer_configs(runtime)["draft"]
+    assert draft_config.is_draft
     specs = {
         "indexer": AscendSFAIndexerCacheSpec(
             block_size=1024, indexer_cp_size=4, num_kv_heads=1, head_size=64, dtype=torch.int8
         ),
         "c8": AscendMiniMaxM3Int8CacheSpec(**args, dtype=torch.int8),
-        **{f"bf16.{i}": FullAttentionSpec(**args, dtype=torch.bfloat16) for i in range(6)},
-        **{
-            f"draft.{i}": SlidingWindowSpec(**args, dtype=torch.bfloat16, sliding_window=4096, is_draft=True)
-            for i in range(5)
-        },
+        **{f"bf16.{i}": owner_spec for i in range(6)},
     }
-    layers = {
-        name: replace(SlidingWindowManager.layer_config(spec, sliding_window=spec.sliding_window), is_draft=True)
-        if isinstance(spec, SlidingWindowSpec)
-        else FullAttentionManager.layer_config(spec)
-        for name, spec in specs.items()
-    }
+    layers = {name: FullAttentionManager.layer_config(spec) for name, spec in specs.items()}
+    layers.update({f"draft.{i}": draft_config for i in range(5)})
     builder = AscendKVCacheConfigBuilder()
     groups = builder.get_kv_cache_groups(runtime, layers, resolve_dcp_interleave=False)
     config = builder.get_kv_cache_config_from_groups(runtime, groups, 3)
@@ -186,16 +279,47 @@ def test_minimax_m3_dspark_shares_bf16_pages(monkeypatch, direct_pull, layout):
     assert groups[1].backing_layers == pairs
     owner, indexer, _, draft = config.kv_cache_tensors
     assert draft == replace(owner, layers=list(pairs))
-    stride = indexer.block_stride if layout == KVCacheLayout.LBHNC else indexer.layer_stride
+    stride = indexer.block_stride if layout.is_layer_compact else indexer.layer_stride
     assert stride == specs["indexer"].page_size_bytes
     assert owner.size == 3 * builder._get_pool_bytes_per_block(runtime, groups) == 3 * groups[0].page_size_bytes
 
     assert config.kv_transfer_config is runtime.kv_transfer_config
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {})
-    raw = attn_utils._allocate_kv_cache(config, {}, torch.device("cpu"))
-    assert all(raw[name] is raw[owner] for name, owner in pairs.items())
-    assert len({id(t) for t in raw.values()}) == len(specs) - len(pairs)
+    sparse = SimpleNamespace(get_attn_backend=lambda: AscendMiniMaxM3SparseBackend)
+    layers_by_name = dict.fromkeys(layers, sparse)
+    layers_by_name["indexer"] = SimpleNamespace(get_attn_backend=lambda: AscendMiniMaxM3IndexerBackend)
+    layers_by_name.update(dict.fromkeys(pairs, draft_layer))
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers_by_name)
+    if not layout.is_layer_compact:
+        with set_current_vllm_config(runtime), pytest.raises(ValueError, match="Packed attention requires unified"):
+            attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, [128, 128])
+    else:
+        with set_current_vllm_config(runtime):
+            caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, [128, 128])
+
+            # Separate component planes cannot share a slot across groups.
+            with (
+                patch.object(AscendAttentionBackend, "uses_contiguous_cache_components", True, create=True),
+                pytest.raises(ValueError, match="Packed attention requires unified"),
+            ):
+                attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, [128, 128])
+
+        index_key = caches["indexer"][0]
+        c8_key, c8_value, _ = caches["c8"]
+        assert index_key.shape == (6, 128, 64)
+        assert index_key.untyped_storage().data_ptr() == c8_key.untyped_storage().data_ptr()
+        assert c8_value.data_ptr() - c8_key.data_ptr() == c8_key[0].nbytes
+        draft_head_axis = 1 if layout == KVCacheLayout.LBHNC else 2
+        for name, target in pairs.items():
+            k, v = caches[name]
+            assert k.data_ptr() == caches[target][0].data_ptr()
+            assert v.data_ptr() == caches[target][1].data_ptr() == k.data_ptr() + k[0].nbytes
+            assert k.squeeze(draft_head_axis).stride() == caches[target][0].squeeze(2).stride()
+            assert v.squeeze(draft_head_axis).stride() == caches[target][1].squeeze(2).stride()
+            assert k.stride(0) == v.stride(0) == 2 * k[0].numel()
+            caches[target][0][1].fill_(1)
+            v[0].fill_(2)
+            assert torch.all(k[1] == 1)
 
     if vllm_version_is("0.35.0"):
         from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
@@ -216,7 +340,7 @@ def test_minimax_m3_dspark_shares_bf16_pages(monkeypatch, direct_pull, layout):
     target, window = coordinator.allocate_new_blocks("request", 1024, 1024)
     assert target[0].block_id != window[0].block_id
 
-    incompatible = replace(layers["draft.0"], spec=replace(specs["draft.0"], num_kv_heads=2))
+    incompatible = replace(draft_config, spec=replace(draft_config.spec, num_kv_heads=2))
     assert builder_module._get_shared_backing_groups(runtime, layers | {"draft.0": incompatible}) is None
     if direct_pull:
         extras = runtime.kv_transfer_config.kv_connector_extra_config

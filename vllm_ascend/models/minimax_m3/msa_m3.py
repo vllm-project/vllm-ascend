@@ -44,10 +44,12 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheSpec,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.utils import KVCacheRuntimeShapes
+from vllm_ascend.core.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.device.hardware_profile import (
     DeviceAdaptorFamily,
     HardwareCapability,
@@ -279,6 +281,20 @@ def _is_minimax_m3_fp8_kv_cache(vllm_config: VllmConfig | None) -> bool:
 
 
 class AscendMiniMaxM3DenseBackend(AscendAttentionBackend):
+    @classmethod
+    def get_runtime_shapes_and_dtypes(
+        cls,
+        spec: AttentionSpec,
+        num_blocks: int,
+        layout: KVCacheLayout = KVCacheLayout.LBNHC,
+        kernel_block_size: int | None = None,
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        # M3 uses standard K/V views with different kernel block sizes.
+        # Call the base class directly to pass its exact-type check.
+        return AscendAttentionBackend.get_runtime_shapes_and_dtypes(
+            spec, num_blocks, layout=layout, kernel_block_size=kernel_block_size
+        )
+
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
         if _is_minimax_m3_fp8_kv_cache(get_current_vllm_config_or_none()):
@@ -311,6 +327,32 @@ class AscendMiniMaxM3IndexerBackend(AttentionBackend):
     @staticmethod
     def get_name() -> str:
         return "ASCEND_MINIMAX_M3_SPARSE_INDEXER"
+
+    @staticmethod
+    def uses_contiguous_cache_components(spec: AscendSFAIndexerCacheSpec) -> bool:
+        return spec.contiguous_cache_components
+
+    @classmethod
+    def get_runtime_shapes_and_dtypes(
+        cls,
+        spec: AscendSFAIndexerCacheSpec,
+        num_blocks: int,
+        layout: KVCacheLayout = KVCacheLayout.LBNHC,
+        kernel_block_size: int | None = None,
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        """Split each rank's local index rows into kernel pages without a KV head axis."""
+        block_size = _MSA_INDEX_BLOCK_SIZE if kernel_block_size is None else kernel_block_size
+        local_rows = spec.num_states
+        if block_size <= 0 or local_rows % block_size:
+            raise ValueError("MiniMax indexer kernel block size must divide the rank-local rows.")
+        blocks = num_blocks * spec.sfa_dcp_replicated_indexer_size * (local_rows // block_size)
+        key_shape = cls.get_kv_cache_shape(blocks, block_size, spec.num_kv_heads, spec.head_size)
+        if not spec.scale_dim:
+            return (key_shape,), (spec.dtype,)
+        scale_shape = cls.get_kv_cache_shape(blocks, block_size, spec.num_kv_heads, spec.scale_dim)
+        if spec.cache_sparse_li_c4:
+            scale_shape = (*scale_shape[:-1], spec.scale_dim // 2, 2)
+        return (key_shape, scale_shape), (spec.dtype, spec.scale_dtype)
 
     @classmethod
     def supports_batch_invariance(cls) -> bool:
@@ -353,14 +395,6 @@ class AscendMiniMaxM3IndexerBackend(AttentionBackend):
         del num_kv_heads, cache_dtype_str
         return (num_blocks, block_size, head_size)
 
-    @staticmethod
-    def get_kv_cache_stride_order(
-        include_num_layers_dimension: bool = False,
-    ) -> tuple[int, ...]:
-        if include_num_layers_dimension:
-            raise NotImplementedError
-        return (0, 1, 2)
-
 
 class AscendMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
     def __init__(
@@ -394,6 +428,9 @@ class AscendMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
         return AscendSFAIndexerCacheSpec(
             block_size=vllm_config.cache_config.block_size * shards,
             indexer_cp_size=shards,
+            # The logical block spans all Indexer CP ranks. The planner divides block_size
+            # by tokens_per_state to get the rows stored per rank (e.g. 512 / 4 = 128).
+            tokens_per_state=shards,
             max_tp_shards=shards,
             num_kv_heads=1,
             head_size=self.head_dim // 2 if self.kv_cache_dtype == "mxfp4" else self.head_dim,
@@ -983,6 +1020,25 @@ class AscendMiniMaxM3SparseBackend(AttentionBackend):
         return "ASCEND_MINIMAX_M3_SPARSE"
 
     @classmethod
+    def get_runtime_shapes_and_dtypes(
+        cls,
+        spec: AttentionSpec,
+        num_blocks: int,
+        layout: KVCacheLayout = KVCacheLayout.LBNHC,
+        kernel_block_size: int | None = None,
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        """MSA keeps token-major pages for both pool layouts, including the 80-byte A8C4 container."""
+        block_size = spec.block_size if kernel_block_size is None else kernel_block_size
+        if block_size <= 0 or spec.block_size % block_size:
+            raise ValueError("MiniMax attention kernel block size must divide the manager block size.")
+        blocks = num_blocks * (spec.block_size // block_size)
+        if isinstance(spec, AscendMiniMaxM3Int8CacheSpec):
+            shapes, dtypes = spec.get_packed_cache_layout(block_size)
+            return tuple((blocks, *shape) for shape in shapes), dtypes
+        key_shape = cls.get_kv_cache_shape(blocks, block_size, spec.num_kv_heads, spec.head_size)[1:]
+        return (key_shape, (*key_shape[:-1], spec.head_size_v)), (spec.dtype, spec.dtype)
+
+    @classmethod
     def supports_batch_invariance(cls) -> bool:
         # vLLM #60271 added the batch-invariance support check in
         # `init_attn_backend` in both supported vLLM revisions.
@@ -1021,14 +1077,6 @@ class AscendMiniMaxM3SparseBackend(AttentionBackend):
         cache_dtype_str: str = "auto",
     ) -> tuple[int, ...]:
         return (2, num_blocks, block_size, num_kv_heads, head_size)
-
-    @staticmethod
-    def get_kv_cache_stride_order(
-        include_num_layers_dimension: bool = False,
-    ) -> tuple[int, ...]:
-        if include_num_layers_dimension:
-            raise NotImplementedError
-        return (0, 1, 2, 3, 4)
 
 
 @dataclass
