@@ -19,6 +19,7 @@ from .attention import NanoGDP, NanoMQA
 from .logits import AscendMistral5LogitsProcessor
 from .moe import NanoExperts, NanoFFN
 from .ops import copy_expert_shard, dequantize_expert_shard
+from .residual_write import AscendWideResidualConnection
 from .sparse import validate_sparse_operators
 from .wide_residual import AscendWideResidualConnection, AscendWideResidualReadout
 
