@@ -428,6 +428,7 @@ def test_temporary_save_plan_failure_discards_only_owned_pages():
 @pytest.mark.parametrize("failure", ["disabled", "expired"])
 def test_prefetch_is_submitted_at_52_and_copies_both_inputs_after_release(monkeypatch, failure):
     worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
+    worker.supports_attention_prefetch_gate = True
     worker._uses_scheduler_lease = False
     worker.current_layer, worker.next_layer_to_submit = 52, 54
     worker.num_prefetch_layers, worker.num_layers = 2, 106

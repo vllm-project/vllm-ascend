@@ -19,8 +19,16 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable
 from contextlib import contextmanager
+from typing import TYPE_CHECKING
 
 import torch
+
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+    has_shared_kv_sources,
+)
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
 
 _lock = threading.RLock()
 _attention_load_gate: AttentionLoadGate | None = None
@@ -101,3 +109,14 @@ def attention_transfer_window():
             load_gate.on_attention_enter = None
             on_attention_enter()
     yield
+
+
+def uses_attention_prefetch_gate(vllm_config: VllmConfig, *, use_layerwise: bool) -> bool:
+    """Return True when layerwise AscendStore uses per-layer attention load gates."""
+    if not use_layerwise:
+        return False
+    kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    if kv_transfer_config is None:
+        return False
+    extra_config = getattr(kv_transfer_config, "kv_connector_extra_config", None) or {}
+    return "store_tp_size" not in extra_config and not has_shared_kv_sources(vllm_config)
