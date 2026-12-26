@@ -66,17 +66,24 @@ def _pil_image(h, w, seed=0):
     return Image.fromarray(arr)
 
 
-def test_raw_preprocess_emits_flat_payload():
+@pytest.mark.filterwarnings("error:.*not writable.*:UserWarning")
+@pytest.mark.parametrize("mode", ["RGB", "L", "RGBA", "P"])
+def test_raw_preprocess_emits_flat_payload(mode):
     """Default resize settings + device normalize (do_rescale/do_normalize
     disabled): flat raw values + original (H, W) + smart_resize grid."""
     proc = _make_image_processor()
-    out = proc(images=[_pil_image(56, 56)], return_tensors="pt", **RAW_KWARGS)
-    assert "image_hw" in out
-    assert out["pixel_values"].ndim == 1
-    assert out["pixel_values"].numel() == C * 56 * 56
-    assert float(out["pixel_values"].max()) <= 255.0
-    torch.testing.assert_close(out["image_hw"], torch.tensor([[56, 56]]))
-    torch.testing.assert_close(out["image_grid_thw"], torch.tensor([[1, 4, 4]]))
+    images = [_pil_image(56, 56), _pil_image(84, 56, seed=1).convert(mode)]
+    out = proc(images=images, return_tensors="pt", **RAW_KWARGS)
+    expected = [torch.from_numpy(np.array(img.convert("RGB"))).permute(2, 0, 1).flatten() for img in images]
+    torch.testing.assert_close(out["pixel_values"], torch.cat(expected))
+    torch.testing.assert_close(out["image_hw"], torch.tensor([[56, 56], [84, 56]]))
+    torch.testing.assert_close(out["image_grid_thw"], torch.tensor([[1, 4, 4], [1, 6, 4]]))
+
+
+def test_raw_preprocess_respects_requested_device():
+    proc = _make_image_processor()
+    out = proc(images=[_pil_image(56, 84)], device=torch.device("meta"), return_tensors="pt", **RAW_KWARGS)
+    assert out["pixel_values"].device.type == "meta"
 
 
 def test_do_resize_false_keeps_stock_grid():
