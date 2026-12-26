@@ -3028,8 +3028,8 @@ def test_qwen_dspark_cann_cpu_length_sync():
     runner.speculative_config.enable_adaptive_verification = False
     runner.vllm_config.model_config = runner.model_config
     runner.vllm_config.speculative_config = runner.speculative_config
-    runner.parallel_config = runner.vllm_config.parallel_config
-    runner.parallel_config.pipeline_parallel_size = 1
+    runner.vllm_config.quant_config = None
+    runner.vllm_config.parallel_config.pipeline_parallel_size = 1
     draft = SimpleNamespace(backend=AscendFlashAttentionBackend, layer_names=["draft"])
     runner.speculator = SimpleNamespace(attn_groups=[[draft]], draft_attn_layer_names={"draft"})
     target = SimpleNamespace(backend=AscendFlashAttentionBackend, layer_names=["target"])

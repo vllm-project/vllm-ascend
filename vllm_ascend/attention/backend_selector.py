@@ -52,7 +52,7 @@ QWEN_FA3_TARGETS = frozenset(
 )
 
 
-def is_qwen_gqa_spec(config: VllmConfig, model_tag: str | None) -> bool:
+def _is_qwen_gqa_spec(config: VllmConfig, model_tag: str | None) -> bool:
     """Match GQA target and draft layers while the loader retains the target config."""
     spec = config.speculative_config
     if spec is None or spec.draft_model_config is None:
@@ -105,6 +105,16 @@ def _is_supported_flash_attn_draft(spec: SpeculativeConfig, model_tag: str | Non
     return False
 
 
+def supports_qwen_cann_flash_attn(config: VllmConfig, model_tag: str | None) -> bool:
+    """Share A5 eligibility between layer selection and the runner's length policy."""
+    return (
+        _is_qwen_gqa_spec(config, model_tag)
+        and _validate_fa3_global_constraints(config, allow_local_draft=False)
+        and config.parallel_config.prefill_context_parallel_size == 1
+        and not getattr(config.speculative_config, "enable_adaptive_verification", False)
+    )
+
+
 def _validate_flash_attn_backend(backend_key, selector) -> bool:
     """Select CANN FlashAttn for eligible A5 target/draft pairs."""
     # backend_key is (use_mla, use_sparse, use_compress).
@@ -115,6 +125,7 @@ def _validate_flash_attn_backend(backend_key, selector) -> bool:
 
     from vllm.compilation import backends
     from vllm.config import get_current_vllm_config_or_none
+    from vllm.v1.attention.backend import AttentionType
 
     config = get_current_vllm_config_or_none()
     spec = config.speculative_config if config is not None else None
@@ -128,22 +139,17 @@ def _validate_flash_attn_backend(backend_key, selector) -> bool:
         "DSparkMiniMaxDraftModel",
     }.intersection(spec.draft_model_config.architectures or ()):
         return _validate_minimax_dspark_flash_attn(config, selector)
-    if (
-        "Qwen3ForCausalLM" not in (config.model_config.hf_config.architectures or ())
-        and not _is_step3p5_architecture(config)
-        and not _is_supported_flash_attn_draft(spec, model_tag)
+    if not (
+        "Qwen3ForCausalLM" in (config.model_config.hf_config.architectures or ())
+        or _is_step3p5_architecture(config)
+        or _is_supported_flash_attn_draft(spec, model_tag)
+        or (
+            supports_qwen_cann_flash_attn(config, model_tag)
+            and selector.attn_type == AttentionType.DECODER
+            and config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
+        )
     ):
-        from vllm.v1.attention.backend import AttentionType
-
-        if (
-            not is_qwen_gqa_spec(config, model_tag)
-            or selector.attn_type != AttentionType.DECODER
-            or config.parallel_config.prefill_context_parallel_size != 1
-            or not _validate_fa3_global_constraints(config, allow_local_draft=False)
-            or config.cache_config.cache_dtype not in ("auto", "float16", "bfloat16")
-            or getattr(spec, "enable_adaptive_verification", False)
-        ):
-            return False
+        return False
 
     from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 
@@ -324,7 +330,7 @@ def _uses_qwen_fa3(config: VllmConfig) -> bool:
     if FlashAttentionNpu3Model.QWEN not in models or not targets:
         return False
     model_tag = getattr(backends, "model_tag", None)
-    if is_qwen_gqa_spec(config, model_tag):
+    if _is_qwen_gqa_spec(config, model_tag):
         return True
 
     # Preserve existing DFlash2 support independently of GQA head metadata.

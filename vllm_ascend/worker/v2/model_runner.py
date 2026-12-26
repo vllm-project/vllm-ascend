@@ -74,7 +74,7 @@ from vllm_ascend.ascend_forward_context import (
     set_mc2_tokens_capacity,
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
-from vllm_ascend.attention.backend_selector import is_qwen_gqa_spec
+from vllm_ascend.attention.backend_selector import supports_qwen_cann_flash_attn
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
@@ -1520,29 +1520,19 @@ class NPUModelRunner(GPUModelRunner):
             for backend in draft_backends
         ):
             self._skip_flash_attn_cpu_length_sync = True
-        elif all(backend is AscendFlashAttentionBackend for backend in draft_backends) and is_qwen_gqa_spec(
-            self.vllm_config, "backbone"
-        ):
-            # The runner also holds draft groups. Require CANN FlashAttn on the target itself.
+        elif all(
+            backend is AscendFlashAttentionBackend for backend in draft_backends
+        ) and supports_qwen_cann_flash_attn(self.vllm_config, "backbone"):
+            # Only target attention layers count. Hybrid GDN has its own length metadata.
             draft_names = self.speculator.draft_attn_layer_names
             targets = {
                 group.backend
                 for groups in self.attn_groups
                 for group in groups
-                if any(name not in draft_names for name in group.layer_names)
+                if not issubclass(group.backend, AscendGDNAttentionBackend)
+                and any(name not in draft_names for name in group.layer_names)
             }
-            parallel = self.parallel_config
-            self._skip_flash_attn_cpu_length_sync = (
-                AscendFlashAttentionBackend in targets
-                and all(
-                    backend is AscendFlashAttentionBackend or issubclass(backend, AscendGDNAttentionBackend)
-                    for backend in targets
-                )
-                and parallel.pipeline_parallel_size == 1
-                and parallel.prefill_context_parallel_size == 1
-                and parallel.decode_context_parallel_size == 1
-                and not self.speculative_config.enable_adaptive_verification
-            )
+            self._skip_flash_attn_cpu_length_sync = targets == {AscendFlashAttentionBackend}
 
     def _can_skip_spec_cpu_length_sync(self) -> bool:
         """Allow device lengths for supported speculative-decoding paths."""
