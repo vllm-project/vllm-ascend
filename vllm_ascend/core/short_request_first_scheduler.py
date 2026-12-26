@@ -306,7 +306,7 @@ class ShortRequestFirstRequestQueue(RequestQueue):
 
     def prepend_requests(self, requests: RequestQueue) -> None:
         self._clear_pin()
-        for request in requests:
+        for request in reversed(list(requests)):
             self.prepend_request(cast(Request, request))
 
     def remove_request(self, request: Request) -> None:
