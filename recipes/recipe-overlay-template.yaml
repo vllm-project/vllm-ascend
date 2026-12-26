@@ -1725,7 +1725,8 @@ guide_sections:
 # pool_mode=existing checks the approved files and endpoints.
 # For pool_mode=new use a fresh directory and check the image templates and per-role
 # transport settings. Every file here specifies memcache_template so Pool Config can show its
-# INI overrides. For a complete INI set memcache_template to false. Keep SSD storage disabled
+# INI overrides (MemCache 1.5 ships a unified mmc.conf template). For a complete INI set
+# memcache_template to false. Keep SSD storage disabled
 # in this DRAM example.
 # For local weights, set WEIGHTS_DIR to the parent of the example-checkpoint directory. Keep
 # the checkpoint ID in the variant. Remove model_path and the weight mount for a hub download.
@@ -1764,7 +1765,7 @@ guide_sections:
 #         - id: meta
 #           host: pd
 #           path: "$MEMCACHE_CONFIG_DIR/mmc-meta.conf"
-#           memcache_template: mmc-meta.conf
+#           memcache_template: mmc.conf
 #           text: |
 #             ock.mmc.meta_service_url = tcp://$HOST_PD:5000
 #             ock.mmc.meta_service.config_store_url = tcp://$HOST_PD:6000
@@ -1772,9 +1773,10 @@ guide_sections:
 #         - id: local-p
 #           roles: [prefill]
 #           path: "$MEMCACHE_CONFIG_DIR/p.conf"
-#           memcache_template: mmc-local.conf
+#           memcache_template: mmc.conf
 #           text: |
 #             ock.mmc.meta_service_url = tcp://$HOST_PD:5000
+#             ock.mmc.meta_service.config_store_url = tcp://$HOST_PD:6000
 #             ock.mmc.local_service.config_store_url = tcp://$HOST_PD:6000
 #             ock.mmc.local_service.hcom_url = tcp://$HOST_PD:27000
 #             ock.mmc.local_service.protocol = device_rdma
@@ -1783,9 +1785,10 @@ guide_sections:
 #         - id: local-d
 #           roles: [decode]
 #           path: "$MEMCACHE_CONFIG_DIR/d.conf"
-#           memcache_template: mmc-local.conf
+#           memcache_template: mmc.conf
 #           text: |
 #             ock.mmc.meta_service_url = tcp://$HOST_PD:5000
+#             ock.mmc.meta_service.config_store_url = tcp://$HOST_PD:6000
 #             ock.mmc.local_service.config_store_url = tcp://$HOST_PD:6000
 #             ock.mmc.local_service.hcom_url = tcp://$HOST_PD:28000
 #             ock.mmc.local_service.protocol = device_rdma
@@ -2153,9 +2156,10 @@ guide_sections:
 #       pool_config:
 #         - id: client
 #           path: "$MEMCACHE_CONFIG_DIR/client.conf"
-#           memcache_template: mmc-local.conf
+#           memcache_template: mmc.conf
 #           text: |
 #             ock.mmc.meta_service_url = tcp://$HOST_PD:5000
+#             ock.mmc.meta_service.config_store_url = tcp://$HOST_PD:6000
 #             ock.mmc.local_service.config_store_url = tcp://$HOST_PD:6000
 #             ock.mmc.local_service.protocol = device_sdma
 #             ock.mmc.local_service.dram.size = 0GB
@@ -2163,9 +2167,10 @@ guide_sections:
 #             ock.mmc.local_service.storage.enabled = false
 #         - id: provider
 #           path: "$MEMCACHE_CONFIG_DIR/provider.conf"
-#           memcache_template: mmc-local.conf
+#           memcache_template: mmc.conf
 #           text: |
 #             ock.mmc.meta_service_url = tcp://$HOST_PD:5000
+#             ock.mmc.meta_service.config_store_url = tcp://$HOST_PD:6000
 #             ock.mmc.local_service.config_store_url = tcp://$HOST_PD:6000
 #             ock.mmc.local_service.protocol = device_sdma
 #             ock.mmc.local_service.dram.size = 1GB
