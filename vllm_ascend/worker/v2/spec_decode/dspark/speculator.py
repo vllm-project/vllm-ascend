@@ -20,6 +20,7 @@ from typing import Any, cast
 
 import numpy as np
 import torch
+from vllm.compilation.backends import set_model_tag
 from vllm.config import VllmConfig, get_layers_from_vllm_config, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_dcp_group
@@ -33,12 +34,11 @@ from vllm.v1.worker.gpu.spec_decode.dspark.speculator import (
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_layers_from_config
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
-from vllm_ascend.core.kv_cache_compat import get_group_layout
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextChunk,
     initialize_draft_context_chunk,
 )
-from vllm_ascend.utils import embedding_tp_enable, lmhead_tp_enable, lmhead_tp_max_num_logits, vllm_version_is
+from vllm_ascend.utils import embedding_tp_enable, lmhead_tp_enable, lmhead_tp_max_num_logits
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2.attn_utils import (
     build_attn_metadata_factory,
@@ -50,10 +50,7 @@ from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
 )
 from vllm_ascend.worker.v2.spec_decode.draft_metadata import prepare_draft_fia_lengths, update_draft_attn_metadata
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
-from vllm_ascend.worker.v2.spec_decode.pcp_utils import (
-    build_dspark_draft_config,
-    prepare_replicated_draft_profile_inputs,
-)
+from vllm_ascend.worker.v2.spec_decode.pcp_utils import prepare_replicated_draft_profile_inputs
 
 
 class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
@@ -61,7 +58,6 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     draft_graph_replay_metadata: dict[str, Any] | None = None
 
     _speculator_name = "DSpark"
-    context_kv_only = False
     # DSpark samples via compute_draft_logits and never calls sample_draft, so
     # the mixin's speculator-level logits hook is not used; load_draft_model
     # wraps the draft model's compute_draft_logits to pad the LM-head input to
@@ -74,9 +70,9 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         return False
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
-        vllm_config = build_dspark_draft_config(vllm_config)
         super().__init__(vllm_config, device)
-        self._lmhead_tp_validate_draft_sampling()
+        if not self.context_kv_only:
+            self._lmhead_tp_validate_draft_sampling()
         self.attn_architecture: str | None = None
         self.use_flashmla: bool = False
         self.use_a3_mla_sink: bool = False
@@ -105,8 +101,8 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             target_model,
             model,
             self.vllm_config,
-            getattr(self, "draft_model_config", None),
-            context_kv_only=getattr(self, "context_kv_only", False),
+            self.draft_model_config,
+            context_kv_only=self.context_kv_only,
         )
         if hasattr(model, "post_process"):
             model.post_process(self.vllm_config)
@@ -128,7 +124,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         (``max_num_reqs * num_speculative_steps``) into the LM-head
         collectives, then the logits are trimmed back to the real rows.
         """
-        if not lmhead_tp_enable():
+        if not lmhead_tp_enable() or self.context_kv_only:
             return
 
         original = model.compute_draft_logits
@@ -174,10 +170,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             layer_group_ids = tuple(group_ids[index] for index in self._layer_group_idx)
         if not group_ids or not layer_group_ids:
             raise ValueError("DSpark context initialization requires loaded draft attention layers")
-        block_sizes = {
-            group_id: get_group_layout(self.kv_cache_config.kv_cache_groups[group_id]).block_size
-            for group_id in group_ids
-        }
+        block_sizes = {group_id: self.kv_cache_config.kv_cache_groups[group_id].block_size for group_id in group_ids}
         return group_ids, layer_group_ids, block_sizes
 
     @torch.inference_mode()
@@ -233,21 +226,20 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         block_tables: Any,
         target_input_buffers: Any,
         target_attn_groups: Any,
-        kernel_block_sizes: list[int] | None = None,
+        kernel_block_sizes: list[int],
     ) -> None:
-        # Initialize the draft attention backend with its PCP=1 config.
         with set_current_vllm_config(self.attn_vllm_config):
-            assert kernel_block_sizes is not None or vllm_version_is("0.34.0"), (
-                "kernel_block_sizes is required by vLLM main"
-            )
-            super().set_attn(
-                model_state,
-                kv_cache_config,
-                block_tables,
-                target_input_buffers,
-                target_attn_groups,
-                **({} if vllm_version_is("0.34.0") else {"kernel_block_sizes": kernel_block_sizes}),
-            )
+            # Model loading has already restored the backbone tag. Reapply the draft
+            # tag so builder selection accounts for replicated queries even when PCP > 1.
+            with set_model_tag("dspark_head"):
+                super().set_attn(
+                    model_state,
+                    kv_cache_config,
+                    block_tables,
+                    target_input_buffers,
+                    target_attn_groups,
+                    kernel_block_sizes=kernel_block_sizes,
+                )
             self._context_slot_mappings = self._context_slot_mappings.to(torch.int32)  # type: ignore[has-type]
             # npu needs attn_backends to update full graph params in run_fullgraph.
             attn_backends: dict[str, type[AttentionBackend]] = {}
@@ -267,7 +259,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
 
             self.attn_backends = attn_backends
             self.attn_architecture, self.use_flashmla, self.use_a3_mla_sink = detect_draft_attn_architecture(
-                self.attn_groups, inspect_mla_builders=vllm_version_is("0.34.0") or not self.context_kv_only
+                self.attn_groups
             )
             install_ascend_dflash_input_preparation()
 
@@ -302,6 +294,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             # Keep the upstream length bound and leave the attention state unset.
             seq_lens_cpu = None
             attn_state = None
+        transform_model_metadata = getattr(getattr(self, "model_state", None), "with_idle_dp_attn_metadata", None)
         with (
             build_attn_metadata_wrapper(),
             build_attn_metadata_factory(
@@ -310,6 +303,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 seq_lens_cpu=seq_lens_cpu,
                 attn_state=attn_state,
                 parallel_config=self.attn_vllm_config.parallel_config,
+                transform_model_metadata=transform_model_metadata,
             ),
         ):
             attn_metadata = super()._build_attn_metadata(
@@ -366,13 +360,14 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             input_batch, last_hidden_states, aux_hidden_states = prepare_replicated_draft_profile_inputs(
                 input_batch, last_hidden_states, aux_hidden_states, self.input_buffers
             )
-        if sync_state is not None and not is_profile and (lmhead_tp_enable() or embedding_tp_enable()):
-            # Fine-grained vocabulary collectives need the same query pass on
-            # active and idle DP peers. The runner discards local K=0 drafts.
-            if getattr(sync_state, "skip_drafts", False):
-                num_speculative_tokens = 0
-            elif num_speculative_tokens == 0:
+        # Profiling can call propose before set_attn binds the shared model state.
+        if not is_profile:
+            # The runner still masks drafts using the local K.
+            if self.model_state.force_draft:
                 num_speculative_tokens = None
+            elif sync_state is not None and (lmhead_tp_enable() or embedding_tp_enable()):
+                # Vocabulary collectives need the same query pass on active and idle DP peers.
+                num_speculative_tokens = 0 if sync_state.skip_drafts else None
         self.draft_graph_replay_metadata = None
         return super().propose(
             input_batch,

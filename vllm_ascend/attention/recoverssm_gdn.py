@@ -4,17 +4,18 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 
-from vllm_ascend.ops.triton.gdn.gdn_recoverssm_commit import gdn_recoverssm_commit
+from vllm_ascend.ops.tilelang import gdn_recoverssm_adapter as gdn_ops
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import validate_gdn_state_replay
-from vllm_ascend.ops.triton.mamba.compact_conv_state import compact_conv_state
-from vllm_ascend.ops.triton.mamba.prepare_commit_plan import prepare_commit_plan
-from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
+if TYPE_CHECKING:
+    from vllm_ascend.ops.tilelang.gdn_recoverssm.commit import CommitDescriptors
+
+_COMMIT_PLAN_ROWS = 6  # Shared per-request fields in the plan below.
 GDN_PAGE_COUNT = 3  # conv, checkpoint, packed FP32 replay
 
 
@@ -38,6 +39,12 @@ class GDNRecoverSSMLayerCache:
     replay_base_addr: int
     replay_block_stride: int
     num_key_heads: int
+    source_conv: torch.Tensor = field(repr=False)
+
+    def matches(self, layer: Any) -> bool:
+        # Compare the original view before the optional convolution transpose.
+        conv, checkpoint, replay = layer.kv_cache
+        return conv is self.source_conv and checkpoint is self.checkpoint and replay is self.replay
 
     @classmethod
     def from_layer(cls, layer: Any) -> "GDNRecoverSSMLayerCache":
@@ -47,6 +54,7 @@ class GDNRecoverSSMLayerCache:
         if not is_conv_state_dim_first():
             conv = conv.transpose(-1, -2)
         return cls(
+            source_conv=layer.kv_cache[0],
             conv=conv,
             conv_base_addr=conv.data_ptr(),
             conv_block_stride=conv.stride(0),
@@ -128,6 +136,7 @@ class GDNRecoverSSMCommitPlan:
     final_state_indices: torch.Tensor
     boundary_state_indices: torch.Tensor
     boundary_recovery_lens: torch.Tensor
+    storage: torch.Tensor = field(repr=False)
 
     @classmethod
     def allocate(cls, max_num_reqs: int, device: torch.device) -> "GDNRecoverSSMCommitPlan":
@@ -152,8 +161,9 @@ class GDNRecoverSSMCommitPlan:
         #                                      ├───────────┼───────────┼───────────┼───────────┤
         # storage[5] boundary_recovery_lens    │           │           │           │           │
         #                                      └───────────┴───────────┴───────────┴───────────┘
-        storage = torch.empty((6, max_num_reqs), dtype=torch.int32, device=device)
+        storage = torch.empty((_COMMIT_PLAN_ROWS, max_num_reqs), dtype=torch.int32, device=device)
         return cls(
+            storage=storage,
             commit_lens=storage[0],
             state_commit_lens=storage[1],
             boundary_commit_lens=storage[2],
@@ -175,6 +185,8 @@ def _validate_layer_caches(
     if reference.checkpoint.ndim != 4:
         raise ValueError("GDN RecoverSSM checkpoint must have four dimensions")
     blocks, num_value_heads, value_dim, key_dim = reference.checkpoint.shape
+    if not blocks:
+        raise ValueError("GDN RecoverSSM requires at least the null page")
     for cache in layer_caches:
         validate_gdn_state_replay(cache.checkpoint, cache.replay, num_value_heads, value_dim, key_dim, spec_query_len)
         if cache.num_key_heads != reference.num_key_heads:
@@ -234,6 +246,8 @@ class GDNRecoverSSMCommitContext:
     # Device-side int64 table [2, 2, num_layers]: checkpoint/replay,
     # base address/block stride in elements, layer index.
     _state_commit_cache_address_stride_table: torch.Tensor = field(repr=False)
+    # Prepared tensor views only. The operator resolves kernels at execution.
+    commit_layout: "CommitDescriptors | None" = field(init=False, repr=False, default=None)
 
     @classmethod
     def create(
@@ -249,9 +263,7 @@ class GDNRecoverSSMCommitContext:
         layer_caches = tuple(GDNRecoverSSMLayerCache.from_layer(layer) for layer in layers)
         history_len = _validate_layer_caches(layer_caches, spec_query_len)
         device = layer_caches[0].checkpoint.device
-        if device.type == "npu":
-            init_device_properties_triton()
-        return cls(
+        context = cls(
             layer_caches=layer_caches,
             commit_plan=GDNRecoverSSMCommitPlan.allocate(max_num_reqs, device),
             spec_query_len=spec_query_len,
@@ -260,6 +272,8 @@ class GDNRecoverSSMCommitContext:
             _conv_cache_address_stride_table=_create_conv_cache_address_stride_table(layer_caches),
             _state_commit_cache_address_stride_table=_create_state_commit_cache_address_stride_table(layer_caches),
         )
+        context.commit_layout = gdn_ops.prepare_gdn_commit(context, getattr(layers[0], "vllm_config", None))
+        return context
 
     def commit(
         self,
@@ -273,7 +287,6 @@ class GDNRecoverSSMCommitContext:
         commit_conv: bool = True,
     ) -> None:
         """Commit each request's accepted prefix into every bound GDN layer."""
-        align_mode = block_table is not None
         if block_table is not None:
             if num_computed_tokens is None or mamba_block_size is None:
                 raise ValueError("GDN RecoverSSM align metadata is incomplete")
@@ -292,67 +305,66 @@ class GDNRecoverSSMCommitContext:
             raise ValueError("GDN RecoverSSM sampler mapping must be one-dimensional and cover every request")
         if request_indices is None and num_accepted_tokens.numel() < batch:
             raise ValueError("GDN RecoverSSM acceptance counts are too short")
-        reference = self.layer_caches[0]
-        device = reference.checkpoint.device
+        if num_accepted_tokens.ndim != 1 or (num_computed_tokens is not None and num_computed_tokens.ndim != 1):
+            raise ValueError("GDN RecoverSSM requires one-dimensional sampler counts")
+        if any(
+            t is not None and t.dtype not in (torch.int32, torch.int64)
+            for t in (num_accepted_tokens, state_indices, query_start_loc, request_indices, num_computed_tokens)
+        ):
+            raise ValueError("GDN RecoverSSM requires integer request metadata")
+        device = self.layer_caches[0].checkpoint.device
         if any(t.device != device for t in (num_accepted_tokens, state_indices, query_start_loc)):
             raise ValueError("GDN RecoverSSM commit tensors must share the cache device")
         if request_indices is not None and request_indices.device != device:
             raise ValueError("GDN RecoverSSM sampler mapping must be on the cache device")
-        if align_mode and num_computed_tokens is not None:
+        if block_table is not None and num_computed_tokens is not None:
             if block_table.device != device or num_computed_tokens.device != device:
                 raise ValueError("GDN RecoverSSM align metadata must be on the cache device")
             if request_indices is None and (block_table.shape[0] < batch or num_computed_tokens.numel() < batch):
                 raise ValueError("GDN RecoverSSM align metadata must cover the sampler rows")
+        if request_indices is not None and request_indices.device.type == "cpu":
+            limit = num_accepted_tokens.numel()
+            if block_table is not None and num_computed_tokens is not None:
+                limit = min(limit, block_table.shape[0], num_computed_tokens.numel())
+            if any(not 0 <= row < limit for row in request_indices[:batch].tolist()):
+                raise ValueError("GDN RecoverSSM mapping exceeds sampler metadata")
         if not batch:
             return
 
-        plan = self.commit_plan
-        # 1. Resolve accepted lengths and both destinations once per request.
-        prepare_commit_plan(
+        gdn_ops.gdn_recoverssm_commit(
+            self,
             num_accepted_tokens,
             state_indices,
             query_start_loc,
-            plan.commit_lens,
-            plan.state_commit_lens,
-            plan.boundary_commit_lens,
-            plan.final_state_indices,
-            plan.boundary_state_indices,
-            plan.boundary_recovery_lens,
-            spec_query_len=self.spec_query_len,
-            null_block_id=0,
             request_indices=request_indices,
             block_table=block_table,
             num_computed_tokens=num_computed_tokens,
             mamba_block_size=mamba_block_size,
+            commit_conv=commit_conv,
         )
-        # 2. Copy final and optional boundary convolution histories.
-        if commit_conv:
-            compact_conv_state(
-                reference.conv,
-                self._conv_cache_address_stride_table[0],
-                self._conv_cache_address_stride_table[1],
-                self._conv_cache_address_stride_table[2],
-                self._conv_cache_address_stride_table[3],
-                state_indices,
-                plan.commit_lens,
-                plan.final_state_indices,
-                plan.boundary_state_indices,
-                plan.boundary_recovery_lens,
-                conv_history_len=self.conv_history_len,
-                align_mode=align_mode,
-                dim_stride=self.conv_shared_dim_stride,
-                null_block_id=0,
-            )
-        # 3. Compose accepted records backwards, then merge the checkpoint.
-        gdn_recoverssm_commit(
-            reference.checkpoint,
-            reference.replay,
-            self._state_commit_cache_address_stride_table,
-            state_indices,
-            plan.commit_lens,
-            plan.final_state_indices,
-            plan.boundary_state_indices,
-            plan.boundary_recovery_lens,
-            spec_query_len=self.spec_query_len,
-            align_mode=align_mode,
+
+
+def prepare_gdn_recoverssm(vllm_config: Any, kv_cache_config: Any) -> None:
+    """Bind the final GDN cache views while the worker warmup registry is active."""
+    if not gdn_ops.uses_tilelang_gdn_recovery(vllm_config):
+        return
+    forward_ctx = vllm_config.compilation_config.static_forward_context
+    window = int(vllm_config.speculative_config.num_speculative_tokens) + 1
+    for group in kv_cache_config.kv_cache_groups:
+        layers = [
+            forward_ctx[name]
+            for name in group.layer_names
+            if name in forward_ctx and getattr(forward_ctx[name], "use_gdn_recoverssm", False)
+        ]
+        if not layers or not getattr(layers[0], "kv_cache", None):
+            continue
+        caches = tuple(GDNRecoverSSMLayerCache.from_layer(layer) for layer in layers)
+        gdn_ops.register_gdn_warmup(
+            vllm_config,
+            group.block_size if hasattr(group, "block_size") else group.kv_cache_spec.block_size,
+            layers,
+            caches,
+            window,
+            _validate_layer_caches(caches, window),
+            _get_shared_conv_dim_stride(caches),
         )

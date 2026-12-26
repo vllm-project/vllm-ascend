@@ -73,7 +73,7 @@ class MemoryGVAStore:
     def batch_is_readable(self, keys):
         return [key in self.published for key in keys]
 
-    def batch_alloc(self, keys, sizes, _ttl=0):
+    def batch_alloc(self, keys, sizes, _ttl=0, session_ids=None):
         result = []
         for key, size in zip(keys, sizes, strict=True):
             if key not in self.objects:
@@ -352,17 +352,16 @@ class TestMooncakeSharedSourceLayerwise(unittest.TestCase):
                     torch.testing.assert_close(cache[1], expected[name])
                     self.assertEqual(int(cache[0].sum()), 0)
 
-    def test_failed_range_load_releases_sessions_before_attention(self):
+    def test_malformed_multi_group_load_drains_invalid_blocks_and_releases_sessions(self):
         connector, worker, store, _ = self.make_connector(bounded=True, draft=False)
         self.bind_step(connector, worker)
         self.forward(connector, worker)
         self.bind_step(connector, worker, load=True)
-        with (
-            patch.object(store, "batch_copy_get", side_effect=lambda keys, *_: [-1] * len(keys)),
-            self.assertRaisesRegex(RuntimeError, "refusing incomplete"),
-        ):
+        with patch.object(store, "batch_copy_get", return_value=[]):
             self.forward(connector, worker)
-        self.assertTrue(worker.get_block_ids_with_load_errors())
+        self.assertEqual(worker._invalid_block_ids, {1})
+        self.assertEqual(connector.get_block_ids_with_load_errors(), set())
+        self.assertFalse(worker.get_block_ids_with_load_errors())
         self.assertFalse(store.open_reads)
 
     def test_shared_read_ahead_waits_for_compute_boundary_on_receive_thread(self):

@@ -14,6 +14,7 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.logger import logger
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
+from vllm_ascend.ascend_forward_context import use_cann_megamoe
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import sp_reduce_scatter
@@ -56,10 +57,18 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         # fine-grained OTP) keeps ownership; this op only delegates to it.
         self._previous_op = layer.custom_op
         self._static_reason = self._find_static_reason()
+        # MegaMoe owns the device AI CPU (KFC) comm resources; the fused MM+RS
+        # kernel must not run in the same process (507018). The op stays
+        # installed so aligned decode batches keep the sharded direct write.
+        self._block_fused_kernel = self._static_reason is None and use_cann_megamoe(get_current_vllm_config())
         if self._static_reason is None:
             logger.info_once("Layer MMRS enabled for %s", self.prefix)
         else:
             logger.info_once("Layer MMRS disabled for %s: %s", self.prefix, self._static_reason)
+        if self._block_fused_kernel:
+            logger.info_once(
+                "Layer MMRS fused kernel blocked for %s: MegaMoe owns the AI CPU communication resources", self.prefix
+            )
 
     def _find_static_reason(self) -> str | None:
         """Collect the facts fixed after loading; None leaves fusion possible."""
@@ -160,7 +169,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         return self._run_fused(input_)
 
     def _can_fuse(self, x: torch.Tensor) -> bool:
-        if self._static_reason is not None:
+        if self._static_reason is not None or self._block_fused_kernel:
             return False
         if not is_forward_context_available():
             return False

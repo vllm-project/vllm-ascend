@@ -21,7 +21,6 @@ from vllm_ascend.distributed.eplb.placement import (
 from vllm_ascend.ops.fused_moe.eplb import record_expert_tokens
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
 
 
@@ -97,6 +96,7 @@ def _make_controller(path: str, *, log_balancedness: bool = False) -> AscendEPLB
             log_balancedness_interval=2,
             step_interval=10,
             rebalance=True,
+            window_size=2,
             _vllm_ascend_eplb_auto_selected=True,
         ),
     )
@@ -145,10 +145,9 @@ def test_static_controller_modes_pp_and_log_balancedness(tmp_path):
     target_cfg = SimpleNamespace(model="t", compile_factors=lambda: {"model": "t"})
     draft_cfg = SimpleNamespace(model="d", compile_factors=lambda: {"model": "d"}, is_moe=True)
     spec_cfg = SimpleNamespace(draft_model_config=draft_cfg, method="mtp", prefill_context_kv_only=False)
-    if not vllm_version_is("0.34.0"):
-        from vllm.v1.worker.gpu.spec_decode.mtp.config import MTPSpeculatorConfig
+    from vllm.v1.worker.gpu.spec_decode.mtp.config import MTPSpeculatorConfig
 
-        spec_cfg.speculator_config = object.__new__(MTPSpeculatorConfig)
+    spec_cfg.speculator_config = object.__new__(MTPSpeculatorConfig)
     vllm_cfg = SimpleNamespace(
         load_config=SimpleNamespace(load_format="safetensors"),
         parallel_config=SimpleNamespace(enable_eplb=True),
@@ -267,6 +266,7 @@ def test_static_controller_modes_pp_and_log_balancedness(tmp_path):
             torch.tensor([3, 1], dtype=torch.int32), 1, topk_ids=zeros_topk, num_source_tokens=2
         )
         log_ctrl.step()
+        assert log_ctrl.state.expert_load_window_step == 0
         assert mock_all_reduce.call_count == 2 and bool(log_ctrl.state.should_record_tensor.item()) is False
 
         # Step 1 (1 % 2 != 0): skips recording, flushes step 0 balancedness log

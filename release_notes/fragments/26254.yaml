@@ -1,0 +1,12 @@
+pr: 26254
+entries:
+  - category: performance
+    text: >-
+      With TP8 and EP (MoE tokens dispatched via all-gather), `--enable-eplb`
+      load recording no longer gathers the token mask once per MoE layer
+      (since #20726). For Qwen3.5-397B-A17B (W4A8) on eight Ascend 950 NPUs,
+      faster per-layer expert load counting reduced mean time to first token
+      (TTFT) by 3.40% and P95 TTFT by 3.28% while increasing input throughput
+      by 3.52%. Each of three eager prefill runs per version served 36 requests
+      at concurrency 4 with 65,536 input tokens and one output token per
+      request and no prefix cache hits.

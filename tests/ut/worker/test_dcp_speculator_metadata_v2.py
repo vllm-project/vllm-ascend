@@ -11,6 +11,8 @@ import pytest
 import torch
 from vllm.config import AttentionConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.spec_decode import speculator as upstream_speculator
 from vllm.v1.worker.gpu.spec_decode.dflash import speculator as upstream_dflash
@@ -56,7 +58,7 @@ def _dcp_local_cpu(common):
 def _speculator(monkeypatch, kind, architecture, width, padded, step, use_dcp=True):
     config = SimpleNamespace(
         attention_config=AttentionConfig(),
-        model_config=SimpleNamespace(max_model_len=128),
+        model_config=SimpleNamespace(max_model_len=128, dtype=torch.bfloat16),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=8 if use_dcp else 1,
             cp_kv_cache_interleave_size=4,
@@ -65,12 +67,16 @@ def _speculator(monkeypatch, kind, architecture, width, padded, step, use_dcp=Tr
     manager = DCPManager(config.parallel_config.decode_context_parallel_size, int(use_dcp), config)
     cls = {"dspark": AscendDSparkSpeculator, "dflash": AscendDFlashSpeculator, "mtp": AscendMTPSpeculator}[kind]
     spec = object.__new__(cls)
+    spec.dtype = config.model_config.dtype
     spec.replicated_pcp = False
     spec.pcp_manager = None
     spec.enable_adaptive_verification = False
     if kind == "mtp":
+        spec.supports_decode_metadata_update = False
         spec._sparse_kv_offload_metadata = SimpleNamespace(build_kwargs=lambda *args: None)
         spec.model_state = object()
+    else:
+        spec.model_state = SimpleNamespace(force_draft=False, prepare_draft_inputs=lambda shared, groups: False)
     spec.attn_architecture = architecture
     spec.attn_backends = {"draft.layer": AscendMLABackend if architecture == "MLA" else AscendAttentionBackend}
     if kind in ("dspark", "dflash"):
@@ -100,6 +106,8 @@ def _speculator(monkeypatch, kind, architecture, width, padded, step, use_dcp=Tr
         is_prefilling_np=np.array([True, False]),
         seq_lens_cpu_upper_bound=target[:2],
     )
+    if kind == "dspark":
+        spec._num_draft_reqs = spec.input_batch.num_reqs
     # Deliberately different from the target CPU upper bound. DSpark's input
     # preparation has already applied rejection correction and query width;
     # its host metadata must copy this exact view without modifying either input.
@@ -120,7 +128,7 @@ def _speculator(monkeypatch, kind, architecture, width, padded, step, use_dcp=Tr
         input_block_tables=[torch.zeros((4, 4), dtype=torch.int32)],
         slot_mappings=torch.zeros((1, padded * width), dtype=torch.int64),
     )
-    spec.kv_cache_config = SimpleNamespace(kv_cache_groups=[None])
+    spec.kv_cache_config = KVCacheConfig(1, [], [KVCacheGroup({}, FullAttentionManager.config(), 16)])
 
     class RecordingBuilder:
         # vLLM main inspects this on the builder before building metadata.
@@ -305,7 +313,7 @@ def test_sfa_consumer_uses_device_local_lengths_and_ignores_cpu(monkeypatch):
     builder.device = torch.device("cpu")  # Device stand-in; no NPU kernels run.
     builder.dcp_local_seq_lens_buf = torch.empty(4, dtype=torch.int32)
     builder.decode_threshold = 4
-    builder.vllm_config = None
+    builder.vllm_config = SimpleNamespace(model_config=None, kv_transfer_config=None)
     monkeypatch.setattr(AscendSFADCPMetadataBuilder, "use_dcp", False, raising=False)
     monkeypatch.setattr(sfa_cp, "split_decodes_and_prefills", lambda *a, **kw: (4, 0, 4, 0))
     block_table = torch.zeros((4, 2), dtype=torch.int32)
@@ -489,6 +497,7 @@ def test_dspark_full_proposal_reuses_built_metadata_for_replay(monkeypatch, flas
     monkeypatch.setattr(upstream_dflash, "dispatch_cg_and_sync_dp", lambda *args, **kwargs: (desc, None))
     monkeypatch.setattr(spec, "_prepare_graph_replay", Mock())
     monkeypatch.setattr(spec, "_prepare_eplb_forward", Mock())
+    manager.graphs = {desc: SimpleNamespace(tasks=[object()])}
     monkeypatch.setattr(manager, "_updatable_graph_replay", replay)
     monkeypatch.setattr(dflash_graph.DFlashCudaGraphManager, "run_fullgraph", direct_replay)
 
@@ -496,7 +505,8 @@ def test_dspark_full_proposal_reuses_built_metadata_for_replay(monkeypatch, flas
     # lengths before upstream builds metadata and dispatches the captured graph.
     device_lengths = spec.input_buffers.seq_lens
 
-    def prepare_inputs(*args):
+    def prepare_inputs(input_buffers, *args, **kwargs):
+        assert input_buffers is spec.input_buffers
         device_lengths[:2] = target[:2] + width - rejected
 
     monkeypatch.setattr(upstream_dflash, "prepare_dflash_inputs", prepare_inputs)
@@ -552,6 +562,7 @@ def test_dspark_profile_without_attention_skips_cpu_lengths(monkeypatch):
     spec, _, _ = _speculator(monkeypatch, "dspark", "MLA", 3, 2, 3)
     spec.max_num_tokens = 12
     del spec.target_input_buffers
+    del spec.model_state
     sentinel = object()
     monkeypatch.setattr(pcp_utils, "get_pcp_group", lambda: SimpleNamespace(world_size=1))
     monkeypatch.setattr(DSparkSpeculator, "propose", lambda *args, **kwargs: sentinel)

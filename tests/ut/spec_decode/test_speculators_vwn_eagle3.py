@@ -156,7 +156,7 @@ def _mock_npu_env():
         # These tests do not exercise context parallelism. Short-circuit the
         # backend routing checks so their mocked config stays scoped to VWN.
         patch(
-            "vllm_ascend.attention.sfa_v1.enable_sfa_dcp_replicated_indexer",
+            "vllm_ascend.attention.sfa_v1.enable_sfa_dcp",
             return_value=False,
         ),
         patch("vllm_ascend.attention.mla_v1.is_dcp_enabled", return_value=False),
@@ -235,6 +235,7 @@ def _create_vllm_config_for_vwn(
     vllm_config.cache_config.block_size = 16
     vllm_config.cache_config.kv_cache_dtype_skip_layers = None
     vllm_config.cache_config.cache_dtype = "auto"
+    vllm_config.cache_config.sliding_window_cache_dtype = None
 
     # scheduler_config
     vllm_config.scheduler_config = MagicMock()
