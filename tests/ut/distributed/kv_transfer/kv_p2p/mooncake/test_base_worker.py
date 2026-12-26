@@ -1118,3 +1118,21 @@ def test_base_worker_abstract_contract() -> None:
         worker.get_block_ids_with_load_errors()
     with pytest.raises(NotImplementedError):
         worker.start_load_kv(MagicMock())
+
+
+def test_connector_only_propagates_split_views_to_matching_raw_aliases():
+    from vllm_ascend.attention.kv_cache_interface import resolve_connector_kv_caches
+
+    page = torch.zeros((4, 1, 16, 8))
+    views = page.chunk(2, dim=-1)
+    context = {
+        "owner": SimpleNamespace(kv_cache=views),
+        "reader": SimpleNamespace(kv_sharing_target_layer_name="owner", kv_cache=views),
+    }
+    raw = {"owner": page, "reader": page.view_as(page)}
+    resolved = resolve_connector_kv_caches(raw, context)
+    assert resolved["owner"] is resolved["reader"] is views
+    assert raw["owner"] is page
+    for invalid in (page.clone(), page.view(torch.int32), page.transpose(2, 3)):
+        raw["reader"] = invalid
+        assert resolve_connector_kv_caches(raw, context)["reader"] is invalid

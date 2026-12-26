@@ -413,14 +413,14 @@ def resolve_connector_kv_caches(
     """
     if not forward_context:
         return kv_caches
-    resolved = dict(kv_caches)
+    resolved = {}
     shared_targets = {
         name: target
         for name, layer in forward_context.items()
         if (target := getattr(layer, "kv_sharing_target_layer_name", None))
     }
     for name, page in kv_caches.items():
-        if not (isinstance(page, torch.Tensor) and page.ndim == 4):
+        if name in shared_targets or not (isinstance(page, torch.Tensor) and page.ndim == 4):
             continue
         layer = forward_context.get(name)
         bound = getattr(layer, "kv_cache", None)
@@ -434,10 +434,20 @@ def resolve_connector_kv_caches(
         ):
             # Mooncake checks the ring's logical shape, even when both views share a page.
             resolved[name] = bound
+    if not resolved:
+        return kv_caches
+    # Only propagate a split owner view to an alias of its original page.
+    # Keep divergent bindings visible to the connector's sharing validation.
     for reader, owner in shared_targets.items():
-        if reader in resolved and owner in resolved:
+        alias = kv_caches.get(reader)
+        if (
+            owner in resolved
+            and isinstance(alias, torch.Tensor)
+            and alias.dtype == kv_caches[owner].dtype
+            and alias.is_set_to(kv_caches[owner])
+        ):
             resolved[reader] = resolved[owner]
-    return resolved
+    return {**kv_caches, **resolved}
 
 
 def bind_ascend_kv_caches(
