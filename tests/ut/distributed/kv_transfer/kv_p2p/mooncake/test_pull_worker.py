@@ -18,8 +18,10 @@ from cachetools import LRUCache
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, MambaManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 
+from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker, pull_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
@@ -37,8 +39,10 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
 from vllm_ascend.distributed.kv_transfer.utils.utils import concat_uint64_chunks
 
 from .helpers import (
+    make_attention_spec,
     make_circular_spec,
     make_full_spec,
+    make_group,
     make_kpool_tail_spec,
     make_mamba_spec,
     make_metadata_groups,
@@ -142,10 +146,8 @@ def make_thread(*, thread_cls=MooncakePullRecvingThread, **overrides: object) ->
     thread.num_key_value_heads = 0
     thread.num_speculative_tokens = 0
     thread.layer_names = ["model.layers.0.self_attn"]
-    thread.group_indices = [0]
     thread.spec_indices = [0]
     thread.layer_block_sizes = [16]
-    thread.kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(host_resident=False)])
     thread.kv_cache_specs = [make_full_spec()]
     thread.local_metadata = make_transfer_metadata()
     thread.kv_caches_base_addr = [[1000]]
@@ -160,6 +162,10 @@ def make_thread(*, thread_cls=MooncakePullRecvingThread, **overrides: object) ->
     thread.request_queue = queue.Queue()
     for name, value in overrides.items():
         setattr(thread, name, value)
+    if "group_indices" not in overrides:
+        thread.group_indices = [0] * len(thread.layer_names)
+    if "kv_cache_config" not in overrides:
+        thread.kv_cache_config = SimpleNamespace(kv_cache_groups=[make_group(thread.kv_cache_specs[0])])
     thread._process_next = (
         thread._process_next_request if thread.pull_transfer_mode == "request" else thread._process_next_batch
     )
@@ -276,7 +282,7 @@ def test_pcp_dcp_selects_one_complete_replica_group() -> None:
         request_id="request",
         remote_tp_rank_groups=[[0, 1, 2, 3]],
         remote_dcp_size=2,
-        spec_index=0,
+        group_index=0,
         local_block_size=16,
         remote_block_size=16,
         local_group_block_ids=[10, 11],
@@ -310,7 +316,7 @@ def test_pcp2_tp4_full_dcp_block_order_matches_vllm_rank_order() -> None:
             request_id="request",
             remote_tp_rank_groups=thread._get_attention_remote_tp_rank_groups(4, 2, 8, 8, 1),
             remote_dcp_size=8,
-            spec_index=0,
+            group_index=0,
             local_block_size=16,
             remote_block_size=16,
             local_group_block_ids=[10],
@@ -487,7 +493,7 @@ def test_compute_full_attention_blocks_skips_remote_prefix_and_balances_replica(
         request_id="request",
         remote_tp_rank_groups=[[2, 3]],
         remote_dcp_size=1,
-        spec_index=0,
+        group_index=0,
         local_block_size=16,
         remote_block_size=16,
         local_group_block_ids=[10, 11],
@@ -524,7 +530,7 @@ def test_compute_sfa_indexer_blocks_uses_virtual_block_size_for_prefix(
         request_id="request",
         remote_tp_rank_groups=[[0]],
         remote_dcp_size=remote_scale,
-        spec_index=0,
+        group_index=0,
         local_block_size=32,
         remote_block_size=remote_block_size,
         local_group_block_ids=[10, 11],
@@ -555,7 +561,7 @@ def test_compute_non_replicated_sfa_indexer_uses_dcp_sequence_shards() -> None:
         request_id="request",
         remote_tp_rank_groups=[list(range(8))],
         remote_dcp_size=8,
-        spec_index=0,
+        group_index=0,
         local_block_size=16,
         remote_block_size=16,
         local_group_block_ids=[10],
@@ -631,7 +637,7 @@ def test_indexer_cp_original_specs_copy_main_kv_and_owned_index_tokens(
                 request_id="indexer-cp",
                 remote_tp_rank_groups=[list(range(tp))] if is_index else [[rank]],
                 remote_dcp_size=remote_shards,
-                spec_index=0,
+                group_index=0,
                 local_block_size=span // shards,
                 remote_block_size=128,
                 local_group_block_ids=block_ids[prefix // span :],
@@ -663,7 +669,7 @@ def test_dcp8_sharded_indexer_pd_uses_interleave_not_kernel_multiplier(rank, com
         request_id="request",
         remote_tp_rank_groups=[[0]],
         remote_dcp_size=1,
-        spec_index=0,
+        group_index=0,
         local_block_size=1536,
         remote_block_size=1536,
         local_group_block_ids=[10, 11],
@@ -870,7 +876,9 @@ def test_unsharded_fa_uses_tp_transfer_with_global_dcp() -> None:
 
 
 def test_compute_sliding_window_blocks_uses_unhashed_suffix() -> None:
-    thread = make_thread()
+    spec = make_attention_spec()
+    thread = make_thread(kv_cache_specs=[spec])
+    thread.kv_cache_config.kv_cache_groups = [make_group(spec, SlidingWindowManager.config(sliding_window=64))]
 
     result = thread._compute_group_block_ids(
         "request",
@@ -887,7 +895,7 @@ def test_compute_sliding_window_blocks_uses_unhashed_suffix() -> None:
         32,
         1,
         1,
-        make_sliding_spec(),
+        spec,
         0,
         remote_interleave_size=16,
     )
@@ -896,7 +904,10 @@ def test_compute_sliding_window_blocks_uses_unhashed_suffix() -> None:
 
 
 def test_swa_pull_with_unequal_logical_pages() -> None:
-    result = make_thread()._compute_group_block_ids(
+    spec = make_attention_spec()
+    thread = make_thread(kv_cache_specs=[spec])
+    thread.kv_cache_config.kv_cache_groups = [make_group(spec, SlidingWindowManager.config(sliding_window=64))]
+    result = thread._compute_group_block_ids(
         "request",
         [[0]],
         1,
@@ -911,7 +922,7 @@ def test_swa_pull_with_unequal_logical_pages() -> None:
         num_computed_tokens=21,
         local_block_size_scale=4,
         remote_block_size_scale=2,
-        spec=make_sliding_spec(16),
+        spec=spec,
         selection_index=0,
         remote_interleave_size=4,
     )
@@ -934,7 +945,9 @@ def test_swa_pull_with_unequal_logical_pages() -> None:
 def test_compute_sliding_window_tail_preserves_logical_positions(
     remote_prompt_len, local_prompt_len, remote_start, unhashed_start, scale
 ) -> None:
-    thread = make_thread()
+    spec = make_attention_spec()
+    thread = make_thread(kv_cache_specs=[spec])
+    thread.kv_cache_config.kv_cache_groups = [make_group(spec, SlidingWindowManager.config(sliding_window=64))]
     remote_end = (remote_prompt_len + 15) // 16
     local_end = (local_prompt_len + 15) // 16
     local_full = list(range(100, 100 + local_end))
@@ -955,7 +968,7 @@ def test_compute_sliding_window_tail_preserves_logical_positions(
         unhashed_start * 16,
         scale,
         scale,
-        make_sliding_spec(),
+        spec,
         0,
         remote_interleave_size=16,
     )
@@ -969,6 +982,7 @@ def test_compute_sliding_window_tail_preserves_logical_positions(
 @pytest.mark.parametrize("spec", [make_circular_spec(), make_kpool_tail_spec()])
 def test_compute_circular_blocks_transfers_the_single_complete_page(spec: KVCacheSpec) -> None:
     thread = make_thread(num_speculative_tokens=3)
+    thread.kv_cache_config.kv_cache_groups = [KVCacheGroupSpec(["layer.0"], spec)]
 
     result = thread._compute_group_block_ids(
         "request",
@@ -995,7 +1009,8 @@ def test_compute_circular_blocks_transfers_the_single_complete_page(spec: KVCach
 
 def test_compute_circular_blocks_rejects_partial_or_mismatched_pages() -> None:
     thread = make_thread()
-    spec = make_circular_spec()
+    spec = make_attention_spec()
+    thread.kv_cache_config.kv_cache_groups = [make_group(spec, CircularBufferManager.config())]
 
     with pytest.raises(ValueError, match="exactly one block"):
         thread._compute_group_block_ids(
@@ -1048,6 +1063,10 @@ def test_compute_mamba_state_selects_pre_speculative_local_block(
     num_speculative_tokens, num_speculative_blocks, local_blocks, checkpoint
 ) -> None:
     thread = make_thread(num_speculative_tokens=num_speculative_tokens)
+    spec = make_mamba_spec()
+    thread.kv_cache_config.kv_cache_groups = [
+        make_group(spec, MambaManager.config(num_speculative_blocks=num_speculative_blocks))
+    ]
 
     result = thread._compute_group_block_ids(
         "request",
@@ -1064,7 +1083,7 @@ def test_compute_mamba_state_selects_pre_speculative_local_block(
         0,
         1,
         1,
-        replace(make_mamba_spec(), num_speculative_blocks=num_speculative_blocks),
+        spec,
         0,
         remote_interleave_size=16,
     )
@@ -1159,6 +1178,30 @@ def test_hybrid_dcp_mapping_uses_token_interleave_before_scheduler_pages(rank, c
         source_page = 20 if global_token < 50688 else 21
         expected[10 * 792 + local_token // 128] = source_page * 396 + (global_token % 50688) // 128
     assert pairs == expected
+
+
+def test_pull_uses_local_group_policy_when_spec_and_group_indices_differ() -> None:
+    # A preceding group has two layouts. The next group reuses its first
+    # layout, but has an independent block table and a sliding window.
+    spec = make_attention_spec()
+    other = replace(spec, head_size=16)
+    full = make_group(spec)
+    full.kv_cache_specs["layer.1"] = other
+    swa = make_group(spec, SlidingWindowManager.config(sliding_window=64))
+    thread = make_thread(kv_cache_specs=[spec, other, spec], spec_indices=[2], group_indices=[1])
+    thread.kv_cache_config.kv_cache_groups = [full, swa]
+    # P published pages 3..7 as group 0. D already has pages 0..4.
+    request = replace(
+        make_req_meta(local=([], [15, 16, 17]), remote=([23, 24, 25, 26, 27],)),
+        local_full_block_ids=([], list(range(10, 18))),
+        local_num_prompt_tokens=128,
+        remote_num_prompt_tokens=128,
+        num_computed_tokens=80,
+    )
+    buckets, _ = thread._build_transfer_block_buckets(
+        make_pp_metadata(), [(0, 0)], {(0, 0): [[0]]}, 1, 1, {"request": request}, {}
+    )
+    assert buckets[(0, 0)][2][(0, 0)] == [("request", [15, 16, 17], [25, 26, 27])]
 
 
 def test_pp_transfer_uses_producer_layer_group_and_separates_mapping_cache():
@@ -1997,6 +2040,7 @@ def test_circular_address_generation_transfers_whole_page_with_independent_strid
         block_strides=[[256]],
         block_lens=[[128]],
     )
+    thread.kv_cache_config.kv_cache_groups = [KVCacheGroupSpec(["layer.0"], thread.kv_cache_specs[0])]
     remote = make_pp_metadata(
         block_strides=[[512]],
         block_lens=[[128]],
@@ -2032,6 +2076,7 @@ def test_circular_transfer_rejects_equal_size_different_layout(local_shape, remo
         block_strides=[[9216]],
         block_lens=[[9216]],
     )
+    thread.kv_cache_config.kv_cache_groups = [KVCacheGroupSpec(["layer.0"], thread.kv_cache_specs[0])]
     remote = make_pp_metadata(
         block_shapes=[[remote_shape]],
         block_strides=[[9216]],
@@ -2518,6 +2563,7 @@ def test_layer_remote_tp_rank_groups_apply_spec_specific_dcp_rules() -> None:
 
     circular_thread = make_thread(tp_size=4, tp_rank=2, pcp_size=2, dcp_size=4)
     for circular_spec in (make_circular_spec(), make_kpool_tail_spec()):
+        circular_thread.kv_cache_config.kv_cache_groups = [KVCacheGroupSpec(["layer.0"], circular_spec)]
         assert circular_thread._get_layer_remote_tp_rank_groups(
             0,
             0,
@@ -2584,7 +2630,7 @@ def test_compute_block_ids_across_equal_block_size_dcp_matrix(
         request_id="request",
         remote_tp_rank_groups=[candidate_ranks],
         remote_dcp_size=remote_dcp_size,
-        spec_index=0,
+        group_index=0,
         local_block_size=16,
         remote_block_size=16,
         local_group_block_ids=local_blocks,
@@ -2675,7 +2721,7 @@ def test_compute_block_ids_across_unequal_block_size_dcp_matrix(
         request_id="request",
         remote_tp_rank_groups=[candidate_ranks],
         remote_dcp_size=remote_dcp_size,
-        spec_index=0,
+        group_index=0,
         local_block_size=local_block_size,
         remote_block_size=remote_block_size,
         local_group_block_ids=local_blocks,
@@ -2699,6 +2745,7 @@ def test_compute_block_ids_across_unequal_block_size_dcp_matrix(
 def test_replicated_mamba_selects_one_complete_producer_replica(local_tp: int, remote_tp: int, remote_pcp: int) -> None:
     spec = replace(make_mamba_spec(), tp_replicated=True)
     thread = make_thread(tp_size=local_tp, tp_rank=local_tp - 1)
+    thread.kv_cache_config.kv_cache_groups = [make_group(spec, MambaManager.config())]
     groups = thread._get_layer_remote_tp_rank_groups(0, 0, spec, make_pp_metadata(), remote_pcp, remote_tp, 1)
     assert groups == [list(range(remote_pcp * remote_tp))]
     transfers = thread._compute_group_block_ids(
@@ -2769,7 +2816,7 @@ def test_interleaved_dcp_rejects_invalid_alignment(interleave, message) -> None:
     with pytest.raises(ValueError, match=message):
         thread._compute_group_block_ids(
             request_id="request",
-            spec_index=0,
+            group_index=0,
             spec=make_full_spec(block_size=512),
             local_group_block_ids=[],
             remote_dcp_size=1,
@@ -2796,7 +2843,7 @@ def test_interleaved_dcp_does_not_copy_a_fully_cached_partial_block() -> None:
     assert (
         thread._compute_group_block_ids(
             request_id="request",
-            spec_index=0,
+            group_index=0,
             spec=make_full_spec(block_size=512),
             local_group_block_ids=[],
             remote_dcp_size=1,
@@ -2831,7 +2878,7 @@ def test_interleaved_dcp_crosses_local_pages_using_full_block_table(computed, lo
         request_id="request",
         remote_tp_rank_groups=[[0]],
         remote_dcp_size=1,
-        spec_index=0,
+        group_index=0,
         local_block_size=512,
         remote_block_size=256,
         local_group_block_ids=[17] if computed else [10, 17],
@@ -2882,7 +2929,7 @@ def _run_dcp_mapping_uses_each_peers_interleave(
             request_id="request",
             remote_tp_rank_groups=rank_groups,
             remote_dcp_size=remote_dcp,
-            spec_index=0,
+            group_index=0,
             local_block_size=local_page,
             remote_block_size=remote_page,
             local_group_block_ids=[],

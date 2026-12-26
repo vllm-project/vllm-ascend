@@ -157,6 +157,7 @@ estimated_times:
   tests/e2e/pull_request/two_card/test_shared_expert_dp.py: 210
   tests/e2e/pull_request/two_card/test_shared_expert_dp_graph.py: 200
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_qwen_ipc.py: 760
+  tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/mxfp/test_qwen_ipc_mxfp8.py: 510
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/draft/test_qwen_ipc.py: 480
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_glm_ipc.py: 730
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_kimi_ipc.py: 800
@@ -166,6 +167,7 @@ estimated_times:
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_deepseek_vision_ipc.py: 300
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_step5_ipc.py: 300
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/target/test_qwen_hccl.py: 650
+  tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/target/mxfp/test_qwen_hccl_mxfp8.py: 650
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/draft/test_qwen_hccl.py: 900
   # Collection only while the module-level DeepSeek HCCL skip remains in place.
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/draft/test_deepseek_hccl.py: 20
@@ -176,7 +178,8 @@ estimated_times:
   tests/e2e/pull_request/two_card/_310p/test_vl_model_310p.py: 330
   tests/e2e/pull_request/four_card/_310p/test_dense_model_310p.py: 300
   tests/e2e/pull_request/four_card/_310p/test_moe_model_310p.py: 400
-  tests/e2e/pull_request/four_card/context_parallel/test_accuracy_v2.py: 1410
+  tests/e2e/pull_request/two_card/test_dcp_q_replication.py: 360
+  tests/e2e/pull_request/four_card/context_parallel/test_accuracy_v2.py: 1050
   tests/e2e/pull_request/four_card/context_parallel/test_deepseek_v4.py: 810
   tests/e2e/pull_request/four_card/context_parallel/test_prefix_caching_cp.py: 210
   tests/e2e/pull_request/four_card/model_runner_v2/test_deepseek_v4.py: 1630
@@ -209,7 +212,8 @@ estimated_times:
   tests/e2e/pull_request/two_card/test_gemma4.py: 310
   tests/e2e/pull_request/four_card/test_minimax_m3.py: 380
   tests/e2e/pull_request/four_card/test_muse_glimmer.py: 780
-  tests/e2e/pull_request/four_card/test_kimi_k3.py: 620
+  tests/e2e/pull_request/two_card/test_kimi_k3.py: 240
+  tests/e2e/pull_request/four_card/test_kimi_k3.py: 380
   tests/e2e/pull_request/four_card/model_runner_v2/test_kimi_k3.py: 820
   tests/e2e/pull_request/four_card/test_glm5_3_flash.py: 990
   tests/e2e/pull_request/four_card/test_glm5_3_flash_hif8.py: 430
@@ -220,7 +224,7 @@ estimated_times:
   tests/e2e/pull_request/one_card/test_sfa_v1_precision.py: 80
   tests/e2e/pull_request/one_card/test_eplb_map_to_physical_npu.py: 50
   tests/e2e/pull_request/one_card/test_gdn_layerwise_kv.py: 70
-  tests/e2e/pull_request/two_card/test_activation.py: 40
+  tests/e2e/pull_request/two_card/ops/test_activation.py: 40
   tests/e2e/pull_request/two_card/test_eplb_placement_export.py: 50
   tests/e2e/pull_request/two_card/test_kimi_kda_fused_norm_gate.py: 80
   tests/e2e/pull_request/one_card/test_linear_quantization.py: 50
