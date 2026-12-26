@@ -406,13 +406,10 @@ class AscendC8MXFPAttentionBackend(AscendAttentionBackend):
         return AscendMXFP8CacheSpec(**{f.name: getattr(packed, f.name) for f in fields(packed) if f.init})
 
     @classmethod
-    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, transfer=False, name=None):
+    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, name=None):
         # PA_NZ has its own physical axes under both compact pool layouts.
         if isinstance(spec, AscendMXFP8CacheSpec):
-            return super().get_kv_cache_view(
-                spec, page, layout=layout, config=config, size=size, transfer=transfer, name=name
-            )
-        del transfer
+            return super().get_kv_cache_view(spec, page, layout=layout, config=config, size=size, name=name)
         _, num_blocks, block_size, planes = cls._resolve_page_grid(
             spec, page, layout=layout, config=config, size=size, name=name, cls=cls
         )

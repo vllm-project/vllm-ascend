@@ -815,9 +815,8 @@ class AscendIndexerKPoolBackend(KVCacheViewMixin, AttentionBackend):
         return _SUPPORTED_KV_CACHE_LAYOUTS
 
     @classmethod
-    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, transfer=False, name=None):
+    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, name=None):
         """Slice compressed indexer keys (and optional per-state scales) in physical [B, N, H, C] order."""
-        del transfer
         layout, num_blocks, kernel_block_size, planes = cls._resolve_page_grid(
             spec, page, layout=layout, config=config, size=size, name=name, cls=cls
         )
@@ -1043,16 +1042,14 @@ class AscendIndexerKPoolTailBackend(KVCacheViewMixin, AttentionBackend):
         return _SUPPORTED_KV_CACHE_LAYOUTS
 
     @classmethod
-    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, transfer=False, name=None):
+    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, name=None):
         """Slice the per-request FP32 [k | gate] tail ring over shared small pages."""
         resolved_layout, _, _, _ = cls._resolve_page_grid(
             spec, page, layout=layout, config=config, size=size, name=name, cls=cls
         )
         if resolved_layout not in (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC):
             raise ValueError(f"Indexer KPool tail cache does not support KV cache layout {resolved_layout.name}.")
-        return super().get_kv_cache_view(
-            spec, page, layout=resolved_layout, config=config, size=size, transfer=transfer, name=name
-        )
+        return super().get_kv_cache_view(spec, page, layout=resolved_layout, config=config, size=size, name=name)
 
     @staticmethod
     def get_kv_cache_shape(

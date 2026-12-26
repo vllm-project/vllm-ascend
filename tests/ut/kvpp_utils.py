@@ -211,8 +211,8 @@ def attach_kvpp_backends(layers, specs, *, drafts=()):
             layers[name] = layer
         if not hasattr(layer, "get_attn_backend"):
 
-            def _get_view(s, page, *, layout=None, config=None, size=None, transfer=False, name=None, sp=spec):
-                del layout, transfer, name, size
+            def _get_view(s, page, *, layout=None, config=None, size=None, name=None, sp=spec):
+                del layout, name, size
                 num_blocks = (
                     config.num_blocks if config is not None and hasattr(config, "num_blocks") else page.shape[0]
                 )
@@ -228,8 +228,8 @@ def attach_kvpp_backends(layers, specs, *, drafts=()):
             )
             if name in drafts:
 
-                def _draft_view(s, page, *, layout=None, config=None, size=None, transfer=False, name=None, sp=spec):
-                    del layout, transfer, name, size
+                def _draft_view(s, page, *, layout=None, config=None, size=None, name=None, sp=spec):
+                    del layout, name, size
                     num_blocks = (
                         config.num_blocks if config is not None and hasattr(config, "num_blocks") else page.shape[0]
                     )
@@ -244,8 +244,8 @@ def attach_kvpp_backends(layers, specs, *, drafts=()):
                 )
             elif name.endswith("indexer.k_cache"):
 
-                def _indexer_view(s, page, *, layout=None, config=None, size=None, transfer=False, name=None, sp=spec):
-                    del layout, transfer, name, size
+                def _indexer_view(s, page, *, layout=None, config=None, size=None, name=None, sp=spec):
+                    del layout, name, size
                     num_blocks = (
                         config.num_blocks if config is not None and hasattr(config, "num_blocks") else page.shape[0]
                     )

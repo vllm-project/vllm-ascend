@@ -111,15 +111,12 @@ class AscendAttentionBackend(KVCacheViewMixin, AttentionBackend):
     # heterogeneous DCP/DSpark drafts, Kimi K3.1 BLHNC caches, and Qwen4 QSA /
     # HiSparse block-outermost layouts.
     @classmethod
-    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, transfer=False, name=None):
+    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, name=None):
         """Describe dense K/V views for non-AscendGQASpec callers or delegate to spec.split()."""
         if isinstance(spec, (AscendGQASpec, AscendPackedAttentionSpec)):
-            return super().get_kv_cache_view(
-                spec, page, layout=layout, config=config, size=size, transfer=transfer, name=name
-            )
+            return super().get_kv_cache_view(spec, page, layout=layout, config=config, size=size, name=name)
         if cls not in (AscendAttentionBackend, AscendC8AttentionBackend):
             raise NotImplementedError(f"{cls.__name__} does not implement unified runtime views.")
-        del transfer
         layout, num_blocks, block_size, planes = cls._resolve_page_grid(
             spec, page, layout=layout, config=config, size=size, name=name, cls=cls
         )

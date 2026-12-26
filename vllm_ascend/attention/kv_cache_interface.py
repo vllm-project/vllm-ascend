@@ -531,6 +531,19 @@ def bind_ascend_kv_caches(
     return bound_kv_caches
 
 
+def _split_gqa_page_views(
+    spec: AscendGQASpec,
+    page: torch.Tensor,
+    layout: KVCacheLayout,
+) -> tuple[torch.Tensor, ...]:
+    """Split a Core 4D GQA page via upstream MultiComponentSpec.split()."""
+    parts = spec.split(page.view(torch.uint8))
+    return tuple(
+        (part if layout in (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC) else part.transpose(1, 2)).view(comp.dtype)
+        for part, comp in zip(parts.values(), spec.components.values(), strict=True)
+    )
+
+
 class KVCacheViewMixin:
     """Interpret bound Core pages without changing the manager tensors."""
 
@@ -548,13 +561,7 @@ class KVCacheViewMixin:
             ):
                 layer.bind_kv_cache(cls.get_kv_cache_view(spec, page, layout=layout, config=config, name=layer_name))
             else:
-                parts = spec.split(page.view(torch.uint8))
-                layer.kv_cache = tuple(
-                    (part if layout in (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC) else part.transpose(1, 2)).view(
-                        page.dtype
-                    )
-                    for part in parts.values()
-                )
+                layer.kv_cache = _split_gqa_page_views(spec, page, layout)
         elif type(spec) in (kvi.AttentionSpec, SlidingWindowSpec) or isinstance(
             spec, (AscendCacheComponents, AscendSlidingWindowMLASpec, FullAttentionSpec)
         ):
@@ -601,8 +608,7 @@ class KVCacheViewMixin:
         return create_cache_component_views(pages, shapes, dtypes)
 
     @classmethod
-    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, transfer=False, name=None):
-        del transfer
+    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, name=None):
         layout, blocks, size, planes = cls._resolve_page_grid(
             spec, page, layout=layout, config=config, size=size, name=name, cls=cls
         )
@@ -614,13 +620,7 @@ class KVCacheViewMixin:
             pages = page.view(torch.int8).as_strided((blocks, spec.page_size_bytes), (pitch, 1))
             if planes and pitch == spec.page_size_bytes and pages.is_contiguous():
                 return _split_contiguous_gqa_planes(pages, spec, layout, blocks, size)
-            parts = spec.split(page.view(torch.uint8))
-            return tuple(
-                (part if layout in (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC) else part.transpose(1, 2)).view(
-                    comp.dtype
-                )
-                for part, comp in zip(parts.values(), spec.components.values(), strict=True)
-            )
+            return _split_gqa_page_views(spec, page, layout)
         if isinstance(spec, AscendCacheComponents):
             ratio, remainder = divmod(page.shape[0], blocks)
             if remainder or not ratio:
