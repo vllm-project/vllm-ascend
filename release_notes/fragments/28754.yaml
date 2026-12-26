@@ -1,0 +1,4 @@
+pr: 28754
+entries:
+  - category: bugfix
+    text: Fixed TCP port collisions between MooncakeConnectorV2 scheduler control sockets and worker handshake sockets when running dense-model data parallelism (dp >= 2) on the same host. No configuration changes are required and the total kv_port span is unchanged.

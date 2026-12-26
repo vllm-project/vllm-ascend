@@ -423,21 +423,19 @@ class MooncakeBaseConnectorScheduler:
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
         # Scheduler token spans use ordinary DCP; transfer sharding is per spec.
         self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
-        self.max_device_id = (
-            self.tp_size
-            * vllm_config.parallel_config.data_parallel_size
-            * self.pcp_size
-            * vllm_config.parallel_config.pipeline_parallel_size
-        )
+        devices_per_dp = self.tp_size * self.pcp_size * self.pp_size
+        self.max_device_id = devices_per_dp * vllm_config.parallel_config.data_parallel_size
 
-        # Worker handshake ports occupy
-        # [kv_port, kv_port + dp_size * pp_size * pcp_size * tp_size).
-        # Keep one scheduler control port per DP rank immediately after that
-        # range so it cannot collide with a worker handshake socket.
-        # Dense engines reset their compute DP rank to zero; the serving
-        # index still identifies each independent replica.
+        # Each serving replica owns a contiguous block of (devices_per_dp + 1)
+        # ports: [0, devices_per_dp) for worker handshake sockets and
+        # devices_per_dp for the scheduler control socket. Keeping each replica
+        # self-contained prevents scheduler control ports from colliding with
+        # another replica's worker handshake ports when dense DP resets
+        # data_parallel_size to 1 while preserving data_parallel_index.
         self.side_channel_port = (
-            self.kv_transfer_config.kv_port + self.max_device_id + vllm_config.parallel_config.data_parallel_index
+            self.kv_transfer_config.kv_port
+            + vllm_config.parallel_config.data_parallel_index * (devices_per_dp + 1)
+            + devices_per_dp
         )
 
         self.kv_cache_groups = list(get_global_kv_cache_groups(kv_cache_config))

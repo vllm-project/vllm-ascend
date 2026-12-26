@@ -90,7 +90,7 @@ def test_base_scheduler_initializes_parallel_layout_and_control_port(
     assert scheduler.ascend_config is ascend_config
     assert scheduler.side_channel_host == "10.0.0.1"
     assert scheduler.max_device_id == 24
-    assert scheduler.side_channel_port == 6025
+    assert scheduler.side_channel_port == 6017
     assert scheduler.group_block_size == [16]
     assert scheduler.need_truncate is sliding_window
     init_ascend_config.assert_called_once_with(config)
@@ -195,7 +195,7 @@ def test_base_scheduler_accepts_producer_pcp(monkeypatch: pytest.MonkeyPatch) ->
 
     assert scheduler.pcp_size == 2
     assert scheduler.max_device_id == 48
-    assert scheduler.side_channel_port == 6049
+    assert scheduler.side_channel_port == 6033
 
 
 def test_same_layout_uses_each_groups_transfer_policy() -> None:

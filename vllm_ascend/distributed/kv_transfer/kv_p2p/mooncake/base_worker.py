@@ -380,12 +380,15 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         self.dcp_size = dcp_group.world_size
         self.dcp_rank = dcp_group.rank_in_group if self.dcp_size > 1 else 0
 
-        self.max_device_id = self.tp_size * self.dp_size * self.pcp_size * self.pp_size
+        devices_per_dp = self.tp_size * self.pp_size * self.pcp_size
+        self.max_device_id = devices_per_dp * self.dp_size
         self.side_channel_host = get_ip()
-        # Use the serving index, which survives dense-engine DP rank reset.
-        self.side_channel_port = (
-            self.kv_transfer_config.kv_port
-            + vllm_config.parallel_config.data_parallel_index * self.tp_size * self.pp_size * self.pcp_size
+        # Each serving replica owns a contiguous block of (devices_per_dp + 1)
+        # ports: [0, devices_per_dp) for worker handshake sockets and
+        # devices_per_dp for the scheduler control socket, so independent dense
+        # DP replicas cannot collide with another replica's scheduler port.
+        self.side_channel_port = self.kv_transfer_config.kv_port + vllm_config.parallel_config.data_parallel_index * (
+            devices_per_dp + 1
         )
         device_index = (self.pp_rank * self.pcp_size + self.pcp_rank) * self.tp_size + self.tp_rank
         self.handshake_port = self.side_channel_port + device_index
