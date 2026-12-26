@@ -1,0 +1,5 @@
+pr: 26889
+entries:
+  - category: bugfix
+    text: >-
+      Reject non-integer floats for report token-id limits.
