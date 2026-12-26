@@ -6,7 +6,6 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 
 from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend, AscendHiSparseIndexerMetadataBuilder
 from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl, AscendHiSparseMetadataBuilder
-from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.attention.utils import merge_prefill_chunks
 from vllm_ascend.hisparse.c8 import (
     c8_storage_view,
@@ -15,7 +14,7 @@ from vllm_ascend.hisparse.c8 import (
     physical_slot_tables,
     scaled_window_table,
 )
-from vllm_ascend.models.glm54.attention import _Glm54IndexerMixin, _Glm54RoPEMixin, _merge_banks
+from vllm_ascend.models.glm54.attention import Glm54SFABackend, _Glm54IndexerMixin, _Glm54RoPEMixin, _merge_banks
 
 
 class Glm54HiSparseIndexerMetadataBuilder(_Glm54RoPEMixin, AscendHiSparseIndexerMetadataBuilder):
@@ -32,7 +31,7 @@ class Glm54HiSparseMetadataBuilder(_Glm54RoPEMixin, AscendHiSparseMetadataBuilde
     pass
 
 
-class Glm54HiSparseSFABackend(AscendSFABackend):
+class Glm54HiSparseSFABackend(Glm54SFABackend):
     @staticmethod
     def get_builder_cls():
         return Glm54HiSparseMetadataBuilder

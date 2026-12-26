@@ -16,6 +16,10 @@ GLM54_INDEX_TOPK = 2048
 GLM54_MTP_TYPE = "glm_loop_mtp"
 
 
+def is_hisparse_enabled(vllm_config) -> bool:
+    return vllm_config is not None and vllm_config.attention_config.hisparse_config is not None
+
+
 def _validate_loop_config(config) -> Glm54Layout:
     layout = Glm54Layout.from_config(config)
     coda = getattr(config, "loop_coda_layers", None)
@@ -75,8 +79,7 @@ class GlmLoopTextConfig(GlmMoeDsaConfig):
     def get_ascend_mla_backends():
         from vllm.config import get_current_vllm_config_or_none
 
-        current = get_current_vllm_config_or_none()
-        if getattr(getattr(current, "attention_config", None), "hisparse_config", None) is not None:
+        if is_hisparse_enabled(get_current_vllm_config_or_none()):
             from vllm_ascend.models.glm54.hisparse import Glm54HiSparseIndexerBackend, Glm54HiSparseSFABackend
 
             return Glm54HiSparseSFABackend, Glm54HiSparseIndexerBackend
@@ -287,7 +290,7 @@ def validate_glm54_config(vllm_config):
     local_hisparse = (
         transfer is not None and transfer.kv_connector == "HiSparseConnector" and transfer.kv_role == "kv_both"
     )
-    if local_hisparse or getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None:
+    if local_hisparse or is_hisparse_enabled(vllm_config):
         if transfer is not None and not transfer.has_connector("HiSparseConnector"):
             raise ValueError("GLM-5.4 supports only local HiSparse KV transfer")
         if cache_dtype not in ("int8", "fp8"):

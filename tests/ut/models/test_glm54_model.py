@@ -56,6 +56,7 @@ def standard_device_profile(monkeypatch):
 
 def config():
     return SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None),
         model_config=SimpleNamespace(
             hf_config=glm54_config.GlmLoopTextConfig(
                 first_k_dense_replace=2,

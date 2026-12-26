@@ -104,6 +104,7 @@ def test_hisparse_preserves_glm54_indexer_math(monkeypatch, model_type):
     source = Mock(config=NS(index_rope_dim=64), head_dim=128)
     source.k_cache.get_attn_backend.return_value = indexer.AscendHiSparseIndexerBackend
     sfa, backend = value.model_config.hf_config.get_ascend_mla_backends()
+    assert sfa.is_mla()
     assert sfa.get_impl_cls() is AscendHiSparseImpl
     impl = IndexerWrapper(source, 64, backend).impl
     assert isinstance(impl, indexer.AscendHiSparseIndexerBackend)

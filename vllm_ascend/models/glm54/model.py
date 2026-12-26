@@ -14,7 +14,7 @@ from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilde
 
 from vllm_ascend.models.deepseek_mtp import AscendGlmMoeDsaForCausalLM
 from vllm_ascend.models.glm54.attention import use_loop_indices
-from vllm_ascend.models.glm54.config import validate_glm54_config
+from vllm_ascend.models.glm54.config import is_hisparse_enabled, validate_glm54_config
 from vllm_ascend.models.glm54.layout import expand_glm54_config, normalize_glm54_weight_name, remap_glm54_weight_name
 from vllm_ascend.models.glm54.loop import DampGate, LoopAttention, register_mrope, use_model_rope
 
@@ -93,7 +93,7 @@ class Glm54Model(DeepseekV2Model):
             raise ValueError("GLM-5.4 loop layers require a preceding full indexer")
         sources: dict[int, DeepseekV2DecoderLayer] = {}
         current_buffer = buffer
-        hisparse = getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None
+        hisparse = is_hisparse_enabled(vllm_config)
         index_group_builder = None
 
         def build_slot(prefix):
