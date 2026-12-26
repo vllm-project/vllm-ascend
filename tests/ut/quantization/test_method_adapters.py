@@ -27,20 +27,27 @@ def _make_layer(tp_rank=0, tp_size=1):
     return layer
 
 
-@pytest.mark.parametrize("scheme_cls", [AscendW4A4MXFP4DynamicLinearMethod, AscendW8A8MXFP8DynamicLinearMethod])
-@pytest.mark.parametrize(
-    "width, tp_size, rank, first, end",
-    [
-        (528, 4, 3, 49, 66),  # The shard ends on a group boundary.
-        (536, 8, 1, 16, 34),  # Both boundary groups are shared with neighboring ranks.
-    ],
-)
-def test_mx_scale_allocation_and_loading(scheme_cls, width, tp_size, rank, first, end):
+def _make_mx_row_layer(width, tp_size, rank):
     layer = RowParallelLinear.__new__(RowParallelLinear)
     torch.nn.Module.__init__(layer)
     layer.tp_rank, layer.tp_size = rank, tp_size
     layer.input_size_per_partition = width
     layer.skip_weight_nz_conversion = True
+    return layer
+
+
+@pytest.mark.parametrize("scheme_cls", [AscendW4A4MXFP4DynamicLinearMethod, AscendW8A8MXFP8DynamicLinearMethod])
+@pytest.mark.parametrize(
+    "width, tp_size, rank, first, end",
+    [
+        (528, 4, 3, 49, 66),  # The shard ends on a group boundary.
+        (536, 8, 0, 0, 17),  # A zero start still needs a slice of the full checkpoint.
+        (536, 8, 1, 16, 34),  # Both boundary groups are shared with neighboring ranks.
+        (536, 8, 7, 117, 134),  # The last shard reads through the final checkpoint scale.
+    ],
+)
+def test_mx_scale_allocation_and_loading(scheme_cls, width, tp_size, rank, first, end):
+    layer = _make_mx_row_layer(width, tp_size, rank)
     scheme = scheme_cls.__new__(scheme_cls)
     scheme.group_size = 32
     method = AscendLinearMethod(scheme)
@@ -50,6 +57,8 @@ def test_mx_scale_allocation_and_loading(scheme_cls, width, tp_size, rank, first
         return_value=False,
     ):
         method.create_weights(layer, width, [2], width * tp_size, 2, torch.bfloat16, weight_loader=weight_loader)
+    if scheme_cls is AscendW4A4MXFP4DynamicLinearMethod:
+        assert layer.weight.shape == (2, width // 2)
     scales = torch.arange(1, width * tp_size // 32 + 1, dtype=torch.uint8).repeat(2, 1)
     layer.weight_scale.weight_loader(layer.weight_scale, scales)
 
@@ -61,11 +70,22 @@ def test_mx_scale_allocation_and_loading(scheme_cls, width, tp_size, rank, first
     torch.testing.assert_close(restored[:, : end - first], scales[:, first:end])
 
 
+@pytest.mark.parametrize("group_size", [None, 0, -1])
+def test_mx_scale_rejects_invalid_group_size(group_size):
+    layer = _make_mx_row_layer(536, 8, 1)
+    scheme = AscendW8A8MXFP8DynamicLinearMethod.__new__(AscendW8A8MXFP8DynamicLinearMethod)
+    if group_size is not None:
+        scheme.group_size = group_size
+
+    with pytest.raises(ValueError, match="group_size"):
+        AscendLinearMethod(scheme).create_weights(layer, 536, [2], 4288, 2, torch.bfloat16)
+
+
 @pytest.mark.parametrize("pre_sharded", [False, True])
 @pytest.mark.parametrize("checkpoint_dtype", [torch.float32, torch.uint8, torch.float8_e8m0fnu])
 def test_mx_scale_weight_loader_preserves_group_phase(pre_sharded, checkpoint_dtype):
     fallback = MagicMock()
-    loader = _make_mx_scale_weight_loader(fallback, tp_rank=3, input_size_per_partition=528, group_size=32)
+    loader = _make_mx_scale_weight_loader(fallback, scale_start=49)
     # Rank 3 starts halfway through group 49 and needs groups 49..65. Cover all 256 byte values.
     storage_dtype = torch.uint8 if checkpoint_dtype == torch.float8_e8m0fnu else checkpoint_dtype
     expected = torch.arange(16 * 17).reshape(16, 17).to(storage_dtype)
