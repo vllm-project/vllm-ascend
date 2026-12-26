@@ -95,6 +95,9 @@ class LayerwiseKeyBuilder:
     def _uses_dcp_keys(self, group_id: int) -> bool:
         return self.dcp_size > 1 and (self.dcp_sharded_group_ids is None or group_id in self.dcp_sharded_group_ids)
 
+    def get_dcp_key_count(self, group_id: int) -> int:
+        return self.dcp_size if self._uses_dcp_keys(group_id) else 1
+
     def _add_shard_coordinates(self, key: str, group_id: int, pcp_rank: int, dcp_rank: int | None) -> str:
         if self.namespace:
             key = f"{key}@layout:{self.namespace}"
@@ -110,7 +113,7 @@ class LayerwiseKeyBuilder:
     def make_hit_check_keys(self, group_id: int, block_hash: str, num_ranks: int) -> list[str]:
         """Require every distinct shard on every PP stage."""
         pcp_size = self.pcp_size if group_id in self.pcp_sharded_group_ids else 1
-        dcp_size = self.dcp_size if self._uses_dcp_keys(group_id) else 1
+        dcp_size = self.get_dcp_key_count(group_id)
         stages = self.owner_stages.get(group_id, range(self.pp_size))
         return [
             self.make_full_key(group_id, block_hash, rank, stage, pcp_rank, dcp_rank)

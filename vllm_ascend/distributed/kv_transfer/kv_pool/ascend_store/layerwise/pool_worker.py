@@ -814,6 +814,12 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if group_id in self.sharded_mamba_group_ids:
             return True
 
+        # Replicated SWA shares one key across DCP ranks. Keep only DCP rank 0's elected writer.
+        if self.use_block_key_layerwise and self.dcp_rank != 0:
+            assert self.layerwise_keys is not None
+            if self.layerwise_keys.get_dcp_key_count(group_id) == 1:
+                return False
+
         return self._is_layerwise_save_leader() or self.group_uses_align_state[group_id]
 
     def _layerwise_save_mask(self, keys: Iterable[str], group_id: int = 0) -> list[bool] | None:
