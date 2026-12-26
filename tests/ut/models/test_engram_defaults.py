@@ -345,6 +345,7 @@ def test_unified_engram_is_resolved_before_upstream_defaults(cpu_offload):
     "options,message",
     [
         ({"unknown": True}, "unexpected_keyword_argument"),
+        ({"host_encoding": "int6"}, "pair79"),
         ({"embedded_pool": {}}, "Field required"),
         ({"standalone_pool": {"endpoints": []}}, "must not be empty"),
         ({"standalone_pool": {"endpoints": ["owner:0"]}}, "host:port"),
@@ -408,3 +409,55 @@ def test_unified_engram_rejects_multiple_pools(pools):
     vc = SimpleNamespace(additional_config=additional, engram_config=None)
     with pytest.raises(ValueError, match="only one shared pool"):
         normalize_engram_config(vc)
+
+
+def test_pair79_unified_config_is_opt_in():
+    vc = SimpleNamespace(
+        additional_config={"engram_config": {"cpu_offload": True, "host_encoding": "pair79"}},
+        engram_config=None,
+    )
+    normalize_engram_config(vc)
+    assert vc.engram_config.cpu_offload
+    assert vc.additional_config == {"engram_host_encoding": "pair79"}
+
+    # Do not silently enable compression when the caller explicitly requested plain.
+    vc.additional_config["engram_config"] = {"host_encoding": "plain"}
+    with pytest.raises(ValueError, match="host_encoding"):
+        normalize_engram_config(vc)
+
+
+@pytest.mark.parametrize(
+    "case,reason",
+    [
+        ("chip", "Atlas A3"),
+        ("hbm", "cpu_offload"),
+        ("pool", "without a pool"),
+        ("sleep", "sleep mode"),
+        ("dummy", "indexed safetensors"),
+        ("transfer", "weight transfer"),
+    ],
+)
+def test_pair79_rejects_incompatible_storage_before_loading(monkeypatch, case, reason):
+    from vllm.config.engram import EngramConfig
+    from vllm.config.weight_transfer import WeightTransferConfig
+
+    device = AscendDeviceType.A5 if case == "chip" else AscendDeviceType.A3
+    monkeypatch.setattr("vllm_ascend.ascend_config.get_ascend_device_type", lambda: device)
+    vc = SimpleNamespace(
+        model_config=SimpleNamespace(
+            architecture="DeepseekV41ForCausalLM",
+            hf_text_config=SimpleNamespace(engram_layer_ids=[1]),
+            enable_sleep_mode=case == "sleep",
+        ),
+        speculative_config=None,
+        engram_config=EngramConfig(cpu_offload=case != "hbm"),
+        weight_transfer_config=WeightTransferConfig(backend="ipc") if case == "transfer" else None,
+        load_config=SimpleNamespace(load_format="dummy" if case == "dummy" else "auto"),
+    )
+    config = AscendConfig(
+        engram_host_encoding="pair79",
+        shared_engram={"backend": "a3", "endpoints": ["owner:29500"]} if case == "pool" else None,
+        sparse_kv_offload_config=SimpleNamespace(enabled=False),
+    )
+    with pytest.raises(ValueError, match=reason):
+        config.derive_and_validate(vc)

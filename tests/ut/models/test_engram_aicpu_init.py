@@ -1,36 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
 """AICPU startup must complete before any foreign BM mapping is constructed."""
 
-import ast
-import importlib.util
 import sys
-from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import Any
 from unittest.mock import Mock
 
 import pytest
 import torch
 
-SOURCE = Path(__file__).resolve().parents[3] / "vllm_ascend/models/deepseek_v41/engram"
+from vllm_ascend.models.deepseek_v41.engram import common, embedding, shared_pool
 
 
 @pytest.fixture
 def helper(monkeypatch):
-    spec = importlib.util.spec_from_file_location("_aicpu_common_test", SOURCE / "common.py")
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
     backend = ModuleType("vllm_ascend.attention.mixed_quant_sparse_flash_mla")
     op = Mock()
     monkeypatch.setattr(backend, "_get_mixed_quant_sparse_flash_mla_ops", lambda: (None, op), raising=False)
     monkeypatch.setitem(sys.modules, backend.__name__, backend)
     tensor = torch.tensor
-    monkeypatch.setattr(module.torch, "tensor", lambda values, **kwargs: tensor(values, dtype=kwargs["dtype"]))
+    monkeypatch.setattr(torch, "tensor", lambda values, **kwargs: tensor(values, dtype=kwargs["dtype"]))
     synchronize = Mock()
-    monkeypatch.setattr(torch, "npu", SimpleNamespace(synchronize=synchronize), raising=False)
-    yield module.warmup_shared_engram_aicpu, op, synchronize
-    module.warmup_shared_engram_aicpu.cache_clear()
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_device=lambda: 0, synchronize=synchronize), raising=False)
+    common.warmup_shared_engram_aicpu.cache_clear()
+    yield common.warmup_shared_engram_aicpu, op, synchronize
+    common.warmup_shared_engram_aicpu.cache_clear()
 
 
 def test_scheduler_is_synchronized_once_before_reuse(helper):
@@ -59,15 +52,12 @@ def test_failed_startup_is_not_cached(helper):
 
 @pytest.mark.parametrize("failed", [False, True])
 @pytest.mark.parametrize("sharded", [False, True])
-def test_real_allocator_orders_startup_before_client_creation(monkeypatch, failed, sharded):
+def test_real_allocator_orders_startup_before_client_creation(monkeypatch, helper, failed, sharded):
+    _, op, synchronize = helper
     calls = []
-    package = ModuleType("_allocator_order_test")
-    package.__path__ = []
-    monkeypatch.setitem(sys.modules, package.__name__, package)
-    common, pool = ModuleType(package.__name__ + ".common"), ModuleType(package.__name__ + ".shared_pool")
 
-    def warm():
-        calls.append("aicpu")
+    def start(*args, **kwargs):
+        calls.append("metadata")
         if failed:
             raise RuntimeError("scheduler startup failed")
 
@@ -77,57 +67,52 @@ def test_real_allocator_orders_startup_before_client_creation(monkeypatch, faile
         def __init__(self, *args, **kwargs):
             calls.append("client")
 
-        def view(self, key, *args, **kwargs):
+        def view(self, key, start, end, *, rows, width, dtype):
             calls.append(key)
-            return SimpleNamespace(tensor=object())
+            return SimpleNamespace(tensor=torch.empty((end - start, width), dtype=dtype))
 
         def close(self):
             calls.append("close")
 
-    class ShardedClient:
+    class ShardedClient(Client):
         def __init__(self, *args, **kwargs):
             calls.append("sharded-client")
 
-        view = Client.view
-        close = Client.close
+    op.side_effect = start
+    synchronize.side_effect = lambda: calls.append("synchronize")
+    monkeypatch.setattr(shared_pool, "SharedPoolClient", Client)
+    monkeypatch.setattr(shared_pool, "ShardedPoolClient", ShardedClient)
+    monkeypatch.setattr(embedding, "get_tp_group", lambda: SimpleNamespace(cpu_group=object()))
+    monkeypatch.setattr(embedding, "in_the_same_node_as", lambda group: [True])
+    monkeypatch.setattr(embedding, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(embedding, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(embedding, "get_engram_dp_group", lambda: None)
+    monkeypatch.setattr(embedding, "get_engram_dp_size", lambda: 1)
+    cpu = torch.device("cpu")
+    monkeypatch.setattr(torch, "device", lambda *_: cpu)
 
-    monkeypatch.setattr(common, "warmup_shared_engram_aicpu", warm, raising=False)
-    monkeypatch.setattr(pool, "SharedPoolClient", Client, raising=False)
-    monkeypatch.setattr(pool, "ShardedPoolClient", ShardedClient, raising=False)
-    monkeypatch.setitem(sys.modules, common.__name__, common)
-    monkeypatch.setitem(sys.modules, pool.__name__, pool)
-    owner = next(
-        n
-        for n in ast.parse((SOURCE / "embedding.py").read_text()).body
-        if isinstance(n, ast.ClassDef) and n.name == "AscendParallelEngramEmbedding"
-    )
-    method = next(n for n in owner.body if isinstance(n, ast.FunctionDef) and n.name == "_allocate_weights")
-    tree = ast.Module(body=[ast.parse("from __future__ import annotations").body[0], method], type_ignores=[])
-    fake_torch = SimpleNamespace(
-        device=lambda *args: "cpu",
-        npu=SimpleNamespace(current_device=lambda: 0),
-        bfloat16=torch.bfloat16,
-        int8=torch.int8,
-        float32=torch.float32,
-    )
-    namespace: dict[str, Any] = dict(__package__=package.__name__, torch=fake_torch)
-    exec(compile(ast.fix_missing_locations(tree), "embedding.py", "exec"), namespace)
-    embedding = SimpleNamespace(
-        part_num_embeddings=16,
-        num_embeddings=16,
-        vocab_start_idx=0,
-        vocab_end_idx=16,
-        dim=256,
-        block_size=32,
-        storage_dtype=torch.int8,
-        _offload_pool=None,
-        _shared_pool_spec=(["pool0", "pool1"] if sharded else ["pool"], "identity", "table"),
-        _shared_pool_timeout=None,
-    )
+    def create_table():
+        return embedding.AscendParallelEngramEmbedding(
+            16,
+            256,
+            (16,),
+            0,
+            cpu_offload=True,
+            shared_pool_endpoint=["pool0", "pool1"] if sharded else ["pool"],
+            shared_pool_identity="identity",
+            shared_pool_key="table",
+        )
+
     if failed:
         with pytest.raises(RuntimeError, match="scheduler startup"):
-            namespace["_allocate_weights"](embedding)
-        assert calls == ["aicpu"]
+            create_table()
+        assert calls == ["metadata"]
     else:
-        namespace["_allocate_weights"](embedding)
-        assert calls == ["aicpu", "sharded-client" if sharded else "client", "table.weight", "table.scale"]
+        create_table()
+        assert calls == [
+            "metadata",
+            "synchronize",
+            "sharded-client" if sharded else "client",
+            "table.weight",
+            "table.scale",
+        ]

@@ -175,6 +175,35 @@ reuse vLLM's `EngramConfig` defaults and validation. For example,
 `{"engram_config":{"cpu_offload":true}}` retains Host UVA, while
 `cpu_offload=false` selects HBM. Neither form creates a shared pool.
 
+For a local A3 host table, choose the row encoding with `host_encoding`.
+
+| Key | Type | Default | Behavior |
+| --- | --- | --- | --- |
+| `engram_config.host_encoding` | `"plain"` or `"pair79"` | `"plain"` | Keep the existing layout or pack compatible INT8 rows losslessly on Atlas A3. |
+
+```bash
+--additional-config '{"engram_config":{"cpu_offload":true,"host_encoding":"pair79"}}'
+```
+
+`pair79` targets DeepSeek V4.1 indexed safetensors with 256 INT8 values and
+eight E8M0 scales per row. Each consecutive pair of codes uses 13 bits.
+The 128 pairs and eight exact FP16 scales occupy 224 bytes per registered
+host row, down from 288 bytes with INT8 and FP32 scales (22.2% less).
+Each layer also uses a 24,992-byte lookup table per rank on the NPU.
+The fused lookup returns BF16. End-to-end performance depends on the workload.
+
+The supported code magnitudes are 0–15, even values from 16–30, multiples of
+4 from 32–60, and multiples of 8 from 64–120. Raw E8M0 exponents must be
+113–136 inclusive. Loading fails for unsupported values. Select `"plain"`
+to use the original table. Native MXFP8 checkpoints are unsupported.
+
+Build the A3 custom operators and use local Host UVA with an indexed checkpoint
+(`auto` or `safetensors`). Use a private table when DP and PCP are both 1.
+If either is greater than 1, enable node-local sharing with `dp_shared_memory=true`.
+Disable sleep mode and omit both pool options when using `pair79`.
+To change checkpoints, restart the model. In-place reload and online weight transfer
+are unsupported.
+
 Choose at most one pool, with `cpu_offload=true`:
 
 - `embedded_pool`: serving workers contribute table shards directly. Its fields

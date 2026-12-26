@@ -174,18 +174,60 @@ def test_engram_rejects_multiple_scaleup_domains_before_buffer_allocation(monkey
     allocator.assert_not_called()
 
 
-@pytest.mark.parametrize("is_checkpoint_format", [True, False])
-def test_hbm_engram_rejects_weight_reload_before_consuming_weights(is_checkpoint_format):
+@pytest.mark.parametrize("encoding,is_checkpoint_format", [("plain", True), ("plain", False), ("pair79", True)])
+def test_engram_rejects_unsafe_weight_reload_before_consuming_weights(monkeypatch, encoding, is_checkpoint_format):
+    from vllm.config import CompilationMode
     from vllm.model_executor.model_loader.reload.inplace import reload_weights
 
-    model = make_model()
-    model.validate_weight_reload()
-    model._engram_edp_buffer = object()
-    checkpoint = Mock()
-    reload_args = dict(weights_iterator=checkpoint, weights_path=None, is_checkpoint_format=is_checkpoint_format)
-    with pytest.raises(RuntimeError, match="Cross-DP Engram does not support weight reload"):
-        reload_weights(SimpleNamespace(), model, **reload_args)
-    assert not checkpoint.mock_calls
+    # A PP stage with no local Engram rows must still reject a pair79 reload
+    # before it replaces dense weights while other stages keep the old table.
+    hf = SimpleNamespace(
+        num_hidden_layers=3,
+        vocab_size=8,
+        hc_mult=1,
+        engram_layer_ids=[0],
+        index_topk=1,
+        compress_ratios=[0, 0, 0],
+        kv_source_layer_ids=[],
+        index_source_layer_ids=[],
+        candidate_source_layer_id=0,
+        candidate_topk_blocks=1,
+        candidate_block_size=1,
+    )
+    vc = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=hf, model="original"),
+        engram_config=SimpleNamespace(cpu_offload=True, dp_shared_memory=False),
+        parallel_config=SimpleNamespace(
+            use_sequence_parallel_moe=False, use_ubatching=False, tensor_parallel_size=1, pipeline_parallel_size=3
+        ),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=1),
+        compilation_config=SimpleNamespace(max_cudagraph_capture_size=0, mode=CompilationMode.NONE),
+        quant_config=None,
+        speculative_config=None,
+        additional_config={},
+        cache_config=None,
+    )
+    config = ascend_config.AscendConfig(
+        engram_host_encoding=encoding, sparse_kv_offload_config=SimpleNamespace(enabled=False)
+    )
+    monkeypatch.setattr(model_mod, "get_ascend_config", lambda: config)
+    monkeypatch.setattr(model_mod, "current_platform", SimpleNamespace(device_type="cpu"))
+    monkeypatch.setattr(model_mod, "get_pp_group", lambda: SimpleNamespace(is_first_rank=False, is_last_rank=False))
+    layers = torch.nn.ModuleList([model_mod.PPMissingLayer(), torch.nn.Identity(), model_mod.PPMissingLayer()])
+    monkeypatch.setattr(model_mod, "make_layers", lambda *args, **kwargs: (1, 2, layers))
+    monkeypatch.setattr(model_mod, "make_pp_cache_transport", lambda *args: None)
+    monkeypatch.setattr(model_mod, "select_moe_comm_method", lambda *args: model_mod.MoECommType.MC2)
+    model = model_mod.DeepseekV41Model(vllm_config=vc)
+    if encoding == "plain":
+        model.validate_weight_reload()
+        model._engram_edp_buffer = object()
+    checkpoint = iter([("unused", torch.empty(0))])
+    reason = "pair79" if encoding == "pair79" else "Cross-DP Engram"
+    with pytest.raises(RuntimeError, match=f"{reason} does not support weight reload"):
+        reload_weights(
+            vc, model, weights_iterator=checkpoint, weights_path=None, is_checkpoint_format=is_checkpoint_format
+        )
+    assert next(checkpoint)[0] == "unused"
 
 
 @pytest.mark.parametrize("mode", [CUDAGraphMode.FULL, CUDAGraphMode.NONE])
