@@ -89,13 +89,14 @@ def _check_cann17_w13(layer) -> None:
     if min(experts, k, n) <= 0 or k % _INT4_NZ_INPUT_ALIGNMENT or n % _INT4_NZ_OUTPUT_ALIGNMENT:
         raise ValueError(f"invalid w13 shard E={experts}, K={k}, N={n}, require K % 16 == 0 and N % 64 == 0")
     for name, dtype in (("w13_weight_scale", torch.int64), ("w13_scale_bias", torch.float32)):
-        t = getattr(layer, name, None)
-        valid = isinstance(t, torch.Tensor) and t.is_contiguous() and t.device == weight.device
-        if not valid or t.dtype != dtype or t.shape != (experts, n):
-            raise ValueError(
-                f"Unsupported A8W4 input: expected contiguous {dtype} {name} [E, N]. "
-                "The legacy operator may also reject missing or invalid assist at execution."
-            )
+        tensor = getattr(layer, name, None)
+        if isinstance(tensor, torch.Tensor) and tensor.device == weight.device:
+            if tensor.is_contiguous() and tensor.dtype == dtype and tensor.shape == (experts, n):
+                continue
+        raise ValueError(
+            f"Unsupported A8W4 input: expected contiguous {dtype} {name} [E, N]. "
+            "The legacy operator may also reject missing or invalid assist at execution."
+        )
 
 
 @register_scheme("W4A8_DYNAMIC", "moe")
