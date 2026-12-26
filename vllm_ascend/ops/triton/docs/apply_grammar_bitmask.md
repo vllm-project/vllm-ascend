@@ -193,3 +193,12 @@ apply_grammar_bitmask_npu(
 pytest -sv --noconftest \
   tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_apply_grammar_bitmask_triton.py
 ```
+
+## Grouped vocabulary tiles on Ascend A2
+
+For BF16 or FP32 logits and at least 512 grammar mask rows, the launcher can group four adjacent
+vocabulary tiles per task. It selects this schedule when the vocabulary has at least four
+tiles and the mask has at least four rows per three available logit rows. The kernel
+resolves the request and verification position once per group and skips the group when
+that position is inactive. Mixed allowed and blocked tokens use contiguous load,
+select and store.
