@@ -63,9 +63,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_trans
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     LayerwiseCacheConfig,
-    get_layerwise_cache_indices,
     get_layerwise_kv_cache_specs,
     get_layerwise_reuse_layout,
+    get_loop_layer_indices,
     has_shared_kv_sources,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
@@ -144,12 +144,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self.use_layerwise_transfer = self.layerwise_data_plane == "gva"
         self.layerwise_max_transfer_blocks = int(extra_config.get("layerwise_max_transfer_blocks", 0))
         self.has_shared_kv = has_shared_kv_sources(vllm_config)
-        self._execution_index_by_cache_name: dict[str, int] = {}
-        checkpoint_layers = getattr(self.hf_config, "loop_physical_num_hidden_layers", None)
-        if checkpoint_layers is not None and kv_cache_config is not None:
-            self._execution_index_by_cache_name = get_layerwise_cache_indices(
-                get_layerwise_kv_cache_specs(kv_cache_config), self.total_layers, checkpoint_layers
-            )
         # Limit early submission to eager forward with independent KV sources.
         self._enable_early_tail_save = (
             use_layerwise
@@ -287,6 +281,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
 
         draft_names = getattr(self, "_dspark_draft_layer_names", ())
         layer_specs = get_layerwise_kv_cache_specs(self.kv_cache_config)
+        if reuse_layout is not None:
+            self._execution_index_by_cache_name = reuse_layout.cache_layer_indices
+        else:
+            self._execution_index_by_cache_name = get_loop_layer_indices(layer_specs, self.total_layers, self.hf_config)
         target_specs = {name: spec for name, spec in layer_specs.items() if name not in draft_names}
         if draft_names and reuse_layout is None and getattr(self, "_dspark_prefix_keys", None) is None:
             # Draft KV stays in the pool and must be saved after the speculator writes it.

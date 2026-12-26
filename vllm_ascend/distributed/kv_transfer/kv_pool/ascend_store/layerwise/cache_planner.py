@@ -21,8 +21,8 @@ from .layerwise_cache_layout import (
     LayerwiseReuseLayout,
     SpecReuseRules,
     cache_view_alignment,
+    get_cache_layer_indices,
     get_cache_views,
-    get_layerwise_cache_indices,
     get_layerwise_kv_cache_specs,
 )
 
@@ -123,9 +123,9 @@ class LayerwiseCachePlanner:
         }
         model_config = vllm_config.model_config
         self.total_layers = model_config.get_total_num_hidden_layers()
-        text_config = getattr(model_config, "hf_text_config", None)
-        checkpoint_layers = getattr(text_config, "loop_physical_num_hidden_layers", None)
-        self.layer_id_by_entry = get_layerwise_cache_indices(self.spec_by_entry, self.total_layers, checkpoint_layers)
+        self.layer_id_by_entry = get_cache_layer_indices(
+            self.spec_by_entry, self.total_layers, getattr(model_config, "hf_text_config", None)
+        )
         self.draft_names = {
             name
             for name, spec in self.spec_by_entry.items()
