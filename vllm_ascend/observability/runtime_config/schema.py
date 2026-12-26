@@ -68,7 +68,11 @@ def coerce_bool_inplace(container: dict[str, Any], key: str, field: str) -> None
 
 
 def coerce_int(value: Any, field: str, *, min_value: int | None = None) -> int:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or (isinstance(value, float) and not math.isfinite(value))
+    ):
         raise ValueError(f"{field} must be a finite number, got {value!r}")
     if isinstance(value, float) and not value.is_integer():
         raise ValueError(f"{field} must be an integer, got {value!r}")

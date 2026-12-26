@@ -56,3 +56,8 @@ def test_coerce_finite_values_still_succeed() -> None:
     assert coerce_float(0, "f", min_value=0.0) == 0.0
     assert coerce_int(3.0, "i", min_value=1) == 3
     assert coerce_int(5, "i", min_value=1) == 5
+
+
+def test_coerce_int_accepts_large_int_without_overflow() -> None:
+    large = 10**400
+    assert coerce_int(large, "detector.token_repeat.window", min_value=1) == large
