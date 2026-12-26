@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+"""Check AscendC dispatch, reference accuracy and batch invariance in isolated processes."""
+
 from itertools import accumulate
 from unittest.mock import patch
 
@@ -22,6 +24,7 @@ def _assert_exact(actual: torch.Tensor, expected: torch.Tensor):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+# ReduceSum and the reduction inside Softmax
 class _ReduceSumProbe(TorchDispatchMode):
     """Observe the registered op below the Python wrapper without replacing its kernel."""
 
@@ -81,6 +84,7 @@ def _check_reductions(_rank):
     _check_reduction_fallback(generator)
 
 
+# Matrix multiplication
 def _check_matmul_case(op, probe, shape, dtype, generator):
     x = torch.randn(shape, generator=generator).to(dtype)
     weight = torch.randn((shape[-1], 128), generator=generator).to(dtype)
@@ -118,7 +122,9 @@ def _check_matmuls(_rank):
         _check_matmul_case(torch.matmul, matmul, (8, 16, 256), dtype, generator)
 
 
+# Fused inference attention (FIA) - layout-specific metadata
 def _bnsd_kwargs(inputs):
+    """Dense [batch, heads, sequence, dim] tensors carry each request on a separate row."""
     query, key, _ = inputs
     batch, heads, query_len, head_dim = query.shape
     return {
@@ -133,6 +139,43 @@ def _bnsd_kwargs(inputs):
     }
 
 
+def _tnd_prefill_kwargs(inputs, lengths, mask):
+    """Packed [tokens, heads, dim] uses cumulative ends for both Q and KV."""
+    query, key, _ = inputs
+    _, heads, head_dim = query.shape
+    # A(17) + B(65) -> [17, 82]. Repacking B + A -> [65, 82].
+    ends = list(accumulate(lengths))
+    return {
+        "input_layout": "TND",
+        "num_heads": heads,
+        "num_key_value_heads": key.shape[1],
+        "scale": head_dim**-0.5,
+        "actual_seq_lengths": ends,
+        "actual_seq_lengths_kv": ends,
+        "atten_mask": mask,
+        "sparse_mode": 3,
+    }
+
+
+def _tnd_decode_kwargs(inputs, kv_lengths, block_table):
+    """Each request contributes one query token and reads its own paged KV cache."""
+    query, key_cache, _ = inputs
+    batch, heads, head_dim = query.shape
+    # Q ends stay [1, 2]. KV lengths [129, 201] and block-table rows move together.
+    return {
+        "input_layout": "TND",
+        "num_heads": heads,
+        "num_key_value_heads": key_cache.shape[-1] // head_dim,
+        "scale": head_dim**-0.5,
+        "actual_seq_lengths": list(range(1, batch + 1)),
+        "actual_seq_lengths_kv": kv_lengths,
+        "block_table": block_table,
+        "block_size": key_cache.shape[1],
+        "sparse_mode": 0,
+    }
+
+
+# Shared FIA checks
 def _run_fia_with_workspace(inputs, kwargs, result, lse):
     # Exercise the same workspace query and out overload as full_graph_fia.
     get_workspace = torch_npu._npu_fused_infer_attention_score_get_max_workspace
@@ -146,13 +189,13 @@ def _run_fia_with_workspace(inputs, kwargs, result, lse):
     return out.cpu()
 
 
-def _check_fia_batches(pack, expected, output_sizes):
+def _check_fia_batches(pack, expected, output_sizes, *, phase):
     """Rebuild the layout-specific inputs for each request order, keeping the same logical tokens."""
     inputs, kwargs = pack([0, 1])
     result, lse = torch_npu.npu_fused_infer_attention_score(*inputs, **kwargs)
     assert result.dtype == inputs[0].dtype
     batched = result.cpu()
-    case = f"FIA {kwargs['input_layout']} {result.dtype} query={tuple(inputs[0].shape)}"
+    case = f"FIA {kwargs['input_layout']} {phase} {result.dtype} query={tuple(inputs[0].shape)}"
     # Short causal prefixes expose BF16 rounding near zero. Batch and workspace comparisons stay exact.
     atol = 0.005 if result.dtype == torch.bfloat16 else 0.001
     torch.testing.assert_close(
@@ -164,15 +207,17 @@ def _check_fia_batches(pack, expected, output_sizes):
     )
     _assert_exact(_run_fia_with_workspace(inputs, kwargs, result, lse), batched)
 
-    # Only TND prefill has multiple output rows per request.
+    # Compare complete requests. Reversing the token axis would also reverse tokens within each request.
     parts = batched.split(output_sizes)
     for order in ([0], [1], [1, 0]):
         inputs, kwargs = pack(order)
         actual, _ = torch_npu.npu_fused_infer_attention_score(*inputs, **kwargs)
         _assert_exact(actual.cpu(), torch.cat([parts[i] for i in order]))
-    print(f"{case} max_abs_error={(batched.float() - expected).abs().max():.6f} workspace and batch checks passed")
+    max_error = (batched.float() - expected).abs().max()
+    print(f"{case} max_abs_error={max_error:.6f} workspace and batch checks passed")
 
 
+# FIA inputs and independent CPU references
 def _check_bnsd_fia(dtype, query_len, generator):
     q, k, v = [torch.randn((2, 8, length, 128), generator=generator).to(dtype) for length in (query_len, 512, 512)]
     expected = torch.nn.functional.scaled_dot_product_attention(q.float(), k.float(), v.float())
@@ -181,7 +226,8 @@ def _check_bnsd_fia(dtype, query_len, generator):
         inputs = tuple(x[order].npu() for x in (q, k, v))
         return inputs, _bnsd_kwargs(inputs)
 
-    _check_fia_batches(pack, expected, output_sizes=(1, 1))
+    phase = "decode" if query_len == 1 else "prefill"
+    _check_fia_batches(pack, expected, output_sizes=(1, 1), phase=phase)
 
 
 def _tnd_reference(q, k, v, *, causal):
@@ -201,22 +247,11 @@ def _check_tnd_prefill(dtype, generator):
 
     def pack(order):
         batch = [requests[i] for i in order]
-        # With contiguous KV, both length lists contain cumulative token offsets.
-        ends = list(accumulate(len(q) for q, _, _ in batch))
         inputs = tuple(torch.cat(parts).npu() for parts in zip(*batch))
-        kwargs = dict(
-            input_layout="TND",
-            num_heads=heads,
-            num_key_value_heads=heads,
-            scale=dim**-0.5,
-            actual_seq_lengths=ends,
-            actual_seq_lengths_kv=ends,
-            atten_mask=mask,
-            sparse_mode=3,
-        )
-        return inputs, kwargs
+        ordered_lengths = [len(q) for q, _, _ in batch]
+        return inputs, _tnd_prefill_kwargs(inputs, ordered_lengths, mask)
 
-    _check_fia_batches(pack, expected, output_sizes=lengths)
+    _check_fia_batches(pack, expected, output_sizes=lengths, phase="prefill")
 
 
 def _check_tnd_decode(dtype, generator):
@@ -231,22 +266,12 @@ def _check_tnd_decode(dtype, generator):
     blocks = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
 
     def pack(order):
-        # Paged decode keeps KV lengths per request and reorders the block table, not the cache.
+        # Keep physical pages fixed while selecting the logical requests.
         inputs = (q[order].npu(), *cache)
-        kwargs = dict(
-            input_layout="TND",
-            num_heads=heads,
-            num_key_value_heads=heads,
-            scale=dim**-0.5,
-            actual_seq_lengths=list(range(1, len(order) + 1)),
-            actual_seq_lengths_kv=[lengths[i] for i in order],
-            block_table=blocks[order].npu(),
-            block_size=block_size,
-            sparse_mode=0,
-        )
-        return inputs, kwargs
+        kv_lengths = [lengths[i] for i in order]
+        return inputs, _tnd_decode_kwargs(inputs, kv_lengths, blocks[order].npu())
 
-    _check_fia_batches(pack, expected, output_sizes=(1, 1))
+    _check_fia_batches(pack, expected, output_sizes=(1, 1), phase="decode")
 
 
 def _check_fia(_rank):
