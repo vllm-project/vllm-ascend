@@ -179,6 +179,7 @@ class RequestIoSnapshotManager:
     _instance_lock = threading.Lock()
 
     def __init__(self) -> None:
+        self._cache_lock = threading.Lock()
         self._cache: dict[str, RequestIoSnapshot] = {}
         RequestGuardStore.get().register_on_clear(self.clear_req_cache)
 
@@ -186,18 +187,19 @@ class RequestIoSnapshotManager:
     def get(cls) -> RequestIoSnapshotManager:
         # B11: double-checked lock — first get() from two threads must not
         # build two managers (and register the hook twice).
-        if cls._instance is None:
-            with cls._instance_lock:
-                if cls._instance is None:
-                    cls._instance = cls()
-                    return cls._instance
+        with cls._instance_lock:
+            if cls._instance is None:
+                cls._instance = cls()
+                return cls._instance
+            inst = cls._instance
         # Store may have been reset_for_tests while this singleton survived.
-        RequestGuardStore.get().register_on_clear(cls._instance.clear_req_cache)
-        return cls._instance
+        RequestGuardStore.get().register_on_clear(inst.clear_req_cache)
+        return inst
 
     @classmethod
     def reset_for_tests(cls) -> None:
-        cls._instance = None
+        with cls._instance_lock:
+            cls._instance = None
         RequestGuardStore.reset_for_tests()
 
     def clear_wave_cache(self) -> None:
@@ -205,15 +207,17 @@ class RequestIoSnapshotManager:
 
         Called at the start of each ``begin_wave`` / ``wave_head_sync`` wave.
         """
-        self._cache.clear()
+        with self._cache_lock:
+            self._cache.clear()
 
     def clear_req_cache(self, req_id: str) -> None:
         """Drop wave snapshot cache entries for ``req_id`` (Store on_clear hook)."""
         if not req_id:
             return
         # Keys are only ``{req_id}|0`` / ``{req_id}|1`` (see snapshot).
-        self._cache.pop(f"{req_id}|0", None)
-        self._cache.pop(f"{req_id}|1", None)
+        with self._cache_lock:
+            self._cache.pop(f"{req_id}|0", None)
+            self._cache.pop(f"{req_id}|1", None)
 
     def cumulative_output_since(self, req_id: str, consumed: int, end: int | None = None) -> tuple[int, list[int]]:
         """Read the cumulative output tail up to the supplied sample boundary.
@@ -285,8 +289,11 @@ class RequestIoSnapshotManager:
         # wave after the first snapshot() call.
         cacheable = use_cache and include_token_ids
         cache_key = f"{req_id}|{int(bool(include_token_ids))}"
-        if cacheable and cache_key in self._cache:
-            return self._cache[cache_key]
+        if cacheable:
+            with self._cache_lock:
+                cached = self._cache.get(cache_key)
+            if cached is not None:
+                return cached
 
         prompt_ids: list[int] | None = None
         output_ids: list[int] | None = None
@@ -325,7 +332,8 @@ class RequestIoSnapshotManager:
             output_token_ids=output_ids if include_token_ids else None,
         )
         if cacheable:
-            self._cache[cache_key] = snap
+            with self._cache_lock:
+                self._cache[cache_key] = snap
         return snap
 
     def merge_into_detail(
