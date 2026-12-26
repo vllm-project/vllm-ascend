@@ -6,6 +6,7 @@ from collections.abc import Iterable, Sequence
 import numpy as np
 import numpy.typing as npt
 import torch
+from vllm.utils.platform_utils import is_uva_available
 from vllm.v1.worker.gpu.buffer_utils import UvaBackedTensor, UvaBuffer
 
 from vllm_ascend.worker.v2.states import AscendRequestState
@@ -30,16 +31,31 @@ class Ascend310PStagedWriteTensor:
         self.device = device
         self.uva_instead_of_gpu = uva_instead_of_gpu
         self._dirty_indices: set[int] = set()
-        if uva_instead_of_gpu:
+        self._uva_buffer: UvaBuffer | None = None
+        if uva_instead_of_gpu and is_uva_available():
             self._uva_buffer = UvaBuffer(size, dtype)
             self.cpu = self._uva_buffer.cpu
             self.np = self._uva_buffer.np
             # vLLM main (#56908) turned UvaBuffer.uva into a method.
             self.gpu = self._uva_buffer.uva()
+        elif uva_instead_of_gpu:
+            self.cpu = torch.zeros(size, dtype=dtype, device="cpu", pin_memory=True)
+            self.np = self.cpu.numpy()
+            self.gpu = self._zeros_on_device(size, dtype, device)
         else:
             self.cpu = torch.zeros(size, dtype=dtype, device="cpu")
             self.np = self.cpu.numpy()
             self.gpu = torch.zeros(size, dtype=dtype, device=device)
+
+    @staticmethod
+    def _zeros_on_device(
+        size: int | Sequence[int],
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> torch.Tensor:
+        if dtype == torch.uint64:
+            return torch.zeros(size, dtype=torch.int64, device=device).view(torch.uint64)
+        return torch.zeros(size, dtype=dtype, device=device)
 
     def stage_write(
         self,
@@ -60,12 +76,32 @@ class Ascend310PStagedWriteTensor:
         if not self._dirty_indices:
             return
         if self.uva_instead_of_gpu:
-            self.gpu = self._uva_buffer.uva()
-            self._dirty_indices.clear()
+            if self._uva_buffer is not None:
+                self.gpu = self._uva_buffer.uva()
+                self._dirty_indices.clear()
+                return
+            self._sync_dirty_rows()
             return
         # Small request vectors favor one bulk H2D.
         self.gpu.copy_(self.cpu, non_blocking=True)
         self._dirty_indices.clear()
+
+    def _sync_dirty_rows(self) -> None:
+        rows = sorted(self._dirty_indices)
+        self._dirty_indices.clear()
+        if rows[-1] - rows[0] == len(rows) - 1:
+            src = self.cpu[rows[0] : rows[-1] + 1]
+            dst = self.gpu[rows[0] : rows[-1] + 1]
+            if src.dtype == torch.uint64:
+                src = src.view(torch.int64)
+                dst = dst.view(torch.int64)
+            dst.copy_(src, non_blocking=True)
+            return
+        src = self.cpu[rows].pin_memory()
+        if src.dtype == torch.uint64:
+            self.gpu.view(torch.int64)[rows] = src.view(torch.int64).to(device=self.device, non_blocking=True)
+        else:
+            self.gpu[rows] = src.to(device=self.device, non_blocking=True)
 
 
 class Ascend310PRequestState(AscendRequestState):

@@ -13,8 +13,7 @@ from vllm_ascend.patch.worker import patch_uva
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64, torch.uint64])
 @pytest.mark.parametrize("source", ["numpy", "tensor", "list"])
 def test_uva_prefix_pool_reuse(monkeypatch, dtype, source):
-    monkeypatch.setattr(patch_uva, "is_uva_available", lambda: False)
-    monkeypatch.setattr(buffer_utils, "is_uva_available", lambda: True)
+    monkeypatch.setattr(buffer_utils, "is_uva_available", lambda: False)
     pool = buffer_utils.UvaBufferPool(4, dtype, max_concurrency=2)
     for n in [16, 3, 8, 2, 393216, 7]:
         values: np.ndarray = np.arange(n, dtype=np.int64)
@@ -30,32 +29,14 @@ def test_uva_prefix_pool_reuse(monkeypatch, dtype, source):
         torch.npu.synchronize()
         assert saved.cpu().tolist() == cpu.tolist()
         buf = pool._uva_bufs[pool._curr]
-        assert buf._cpu.is_pinned()
-        assert not buf._modified_indices
-        assert buf._dirty_prefix_end == 0
+        assert isinstance(buf, patch_uva.AscendNonUvaBuffer)
+        assert buf.cpu.is_pinned()
 
 
-def test_uva_prefix_and_sparse_npu(monkeypatch):
-    monkeypatch.setattr(patch_uva, "is_uva_available", lambda: False)
-    buf = patch_uva.UvaBufferWrapper((16, 3), torch.int64)
-    buf.np[12] = 8
-    buf.np[:5] = 2
-    buf.cpu[9:15:2] = 7
-    output = buf.uva().clone()
+def test_ascend_non_uva_buffer_copies_prefix():
+    buf = patch_uva.AscendNonUvaBuffer((4, 2), torch.int32)
+    buf.np[:2] = np.array([[1, 2], [3, 4]], dtype=np.int32)
+
+    output = buf.uva(2).clone()
     torch.npu.synchronize()
-    torch.testing.assert_close(output.cpu(), buf._cpu)
-
-
-@pytest.mark.parametrize("source", ["numpy", "tensor"])
-@pytest.mark.parametrize("column", [slice(None), 0])
-def test_uva_multidimensional_prefix_and_contiguous_range(monkeypatch, source, column):
-    monkeypatch.setattr(patch_uva, "is_uva_available", lambda: False)
-    buf = patch_uva.UvaBufferWrapper((16, 3), torch.int64)
-    view = buf.np if source == "numpy" else buf.cpu
-    view[:5, column] = 2
-    view[9:13, :] = 7
-    output = buf.uva().clone()
-    torch.npu.synchronize()
-    torch.testing.assert_close(output.cpu(), buf._cpu)
-    assert not buf._modified_indices
-    assert buf._dirty_prefix_end == 0
+    torch.testing.assert_close(output.cpu(), torch.tensor([[1, 2], [3, 4]], dtype=torch.int32))

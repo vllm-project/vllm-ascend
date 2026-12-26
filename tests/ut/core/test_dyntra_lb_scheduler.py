@@ -1873,7 +1873,7 @@ def test_dyntra_resumable_output_preserves_session(scheduler_cls, buffered_input
 
 
 class _CpuUvaBuffer:
-    """CPU-only stand-in for patch_uva.UvaBufferWrapper when NPU hooks are absent."""
+    """CPU-only stand-in for upstream UVA buffer classes when NPU hooks are absent."""
 
     def __init__(self, size: int | tuple[int, ...], dtype: torch.dtype):
         self.cpu = torch.zeros(size, dtype=dtype, device="cpu")

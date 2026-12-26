@@ -975,31 +975,15 @@
 #
 # ** 29. File: worker/patch_uva.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.v1.worker.gpu.buffer_utils.UvaBuffer`
+#   1. `vllm.v1.worker.gpu.buffer_utils.NonUvaBuffer`
 #    Why:
-#       ASCEND NPUs do not support UVA in general. The default UVA buffer must be
-#       replaced with a wrapper that keeps CPU and NPU views of the same buffer.
+#       NPU zero/copy kernels reject `uint64`, while upstream `NonUvaBuffer`
+#       uses it for the prompt-embeds pointer tables.
 #    How：
-#       Bind `UvaBuffer` to `UvaBufferWrapper`, which allocates a pinned CPU
-#       tensor and either maps it for real NPU UVA (when
-#       `pinned_mem_register:True` and a compatible triton-ascend is installed)
-#       or falls back to an independent NPU tensor with explicit dirty-row
-#       copying. It exposes `.cpu` / `.np` / `.uva()` to mimic the upstream
-#       `UvaBuffer` interface.
+#       Bind `NonUvaBuffer` to `AscendNonUvaBuffer`, which allocates and
+#       copies uint64 storage through an int64 view.
 #    Future Plan:
-#       Remove this patch when NPU supports UVA natively.
-#
-#   2. `vllm.v1.worker.gpu.model_states.prompt_embeds.PromptEmbedsState._device_readable`
-#    Why:
-#       The prompt kernel dereferences raw embedding and mask pointers. A pinned
-#       host address can differ from its NPU address.
-#    How:
-#       Return a mapped NPU view when available, falling back to async H2D
-#       for each tensor that cannot be mapped.
-#    Related PR: https://github.com/vllm-project/vllm/pull/72685
-#    Future Plan:
-#       Remove this override when upstream uses platform-specific device views
-#       and supports an explicit copy if mapping fails.
+#       Remove this patch when torch_npu supports uint64 zero/copy.
 #
 # ** 30. File: worker/patch_dspark.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

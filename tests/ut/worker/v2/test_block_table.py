@@ -4,38 +4,29 @@
 
 from __future__ import annotations
 
-import sys
-from types import ModuleType
-
 import torch
+from vllm.v1.worker.gpu import buffer_utils
 
-from vllm_ascend.patch.worker import patch_uva
 from vllm_ascend.worker.v2.block_table import AscendBlockTables
+
+
+class _CpuUvaBuffer:
+    """CPU-only stand-in for upstream UVA buffer classes on CPU CI."""
+
+    def __init__(self, size: int | tuple[int, ...], dtype: torch.dtype):
+        self.cpu = torch.zeros(size, dtype=dtype, device="cpu")
+        self.np = self.cpu.numpy()
+
+    def uva(self, n: int | None = None) -> torch.Tensor:
+        return self.cpu if n is None else self.cpu[:n]
 
 
 def test_encoder_only_zero_cache_groups_initialize_and_compute(monkeypatch) -> None:
     """Exercise the real block-table construction used by an encoder producer."""
-    original_zeros = torch.zeros
-
-    def zeros_without_pinning(*args, **kwargs):
-        kwargs.pop("pin_memory", None)
-        return original_zeros(*args, **kwargs)
-
-    # CPU CI cannot allocate Ascend pinned memory. Only substitute that device
-    # facility; the production AscendBlockTables constructor remains real.
-    monkeypatch.setattr(torch, "zeros", zeros_without_pinning)
-    monkeypatch.setattr(patch_uva, "is_uva_available", lambda: True)
-    monkeypatch.setitem(
-        sys.modules,
-        "vllm_ascend.vllm_ascend_C",
-        ModuleType("vllm_ascend.vllm_ascend_C"),
-    )
-    monkeypatch.setattr(
-        torch.ops._C_ascend,
-        "get_npu_view_from_cpu_tensor",
-        lambda tensor: tensor,
-        raising=False,
-    )
+    # CPU CI cannot allocate Ascend pinned memory or NPU tensors. Only substitute
+    # the UVA buffer classes; the production AscendBlockTables constructor remains real.
+    monkeypatch.setattr(buffer_utils, "UvaBuffer", _CpuUvaBuffer)
+    monkeypatch.setattr(buffer_utils, "NonUvaBuffer", _CpuUvaBuffer)
 
     block_tables = AscendBlockTables(
         block_sizes=[],
