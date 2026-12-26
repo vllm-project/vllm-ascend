@@ -4,6 +4,7 @@ import json
 import os
 import threading
 from dataclasses import dataclass
+from numbers import Integral
 from typing import Any, NamedTuple
 
 import regex as re
@@ -29,6 +30,13 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
     require_aligned_batch_results,
     set_scheduler_device,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.circuit_breaker import (
+    CallToken,
+    CircuitOperation,
+    StoreCircuitBreaker,
+    parse_circuit_breaker_config,
+    parse_rpc_timeout_ms,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import LayerwiseKeyBuilder
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     BufferDescriptor,
@@ -53,6 +61,70 @@ MOONCAKE_LAYERWISE_CLIENT_METHODS = (
     "batch_get_session_end",
 )
 _KVPOOL_RANGE_DEBUG_PREFIX = "[KVPOOL_RANGE_DEBUG]"
+# Mooncake ErrorCode values indicating master/peer unreachability or transport
+# failure (mooncake-store/include/types.h). Per-key misses (-704
+# OBJECT_NOT_FOUND, -710 REPLICA_NOT_FOUND, -712 REPLICA_IS_GONE), capacity
+# exhaustion (-200 NO_AVAILABLE_HANDLE), and parameter mismatches (-600
+# INVALID_PARAMS) are excluded so normal eviction or a full pool never trips
+# the circuit breaker.
+_MOONCAKE_RPC_FAIL_CODE = -900
+_MOONCAKE_OUTAGE_ERROR_CODES = frozenset(
+    {
+        -800,  # TRANSFER_FAIL
+        _MOONCAKE_RPC_FAIL_CODE,  # RPC_FAIL
+        -901,  # RPC_TIMEOUT
+        -1010,  # UNAVAILABLE_IN_CURRENT_STATUS
+        -1011,  # UNAVAILABLE_IN_CURRENT_MODE
+        -1600,  # DFS_NETWORK_TIMEOUT
+        -1601,  # DFS_SERVICE_UNAVAILABLE
+    }
+)
+_CIRCUIT_BROKEN_LAYERWISE_OPS: dict[str, CircuitOperation] = {
+    "batch_put_session_start": "session_start",
+    "batch_put_from_multi_buffer_ranges": "transfer",
+    "batch_get_session_start": "session_start",
+    "batch_get_into_multi_buffer_ranges": "transfer",
+}
+
+
+def _record_transfer_result(
+    breaker: StoreCircuitBreaker,
+    token: CallToken,
+    codes: list[int],
+) -> None:
+    if any(code in _MOONCAKE_OUTAGE_ERROR_CODES for code in codes):
+        breaker.record_failure(token)
+    elif any(code >= 0 for code in codes):
+        breaker.record_success(token)
+    else:
+        breaker.record_neutral(token)
+
+
+def _inject_store_rpc_timeout(extra_config: dict[str, Any] | None) -> None:
+    """Inject ``rpc_timeout_ms`` from ``kv_connector_extra_config`` into
+    Mooncake's ``MC_RPC_TIMEOUT_MS`` and ``MC_RPC_CONNECT_TIMEOUT_MS``.
+
+    No-op when ``rpc_timeout_ms`` is unset. Explicit extra-config values
+    override existing environment variables, matching ``qos_priority``.
+    """
+    timeout_ms = parse_rpc_timeout_ms(extra_config)
+    if timeout_ms is None:
+        return
+    timeout_str = str(timeout_ms)
+    for env_var in ("MC_RPC_TIMEOUT_MS", "MC_RPC_CONNECT_TIMEOUT_MS"):
+        existing = os.getenv(env_var)
+        if existing is not None and existing.strip() and existing.strip() != timeout_str:
+            logger.warning(
+                "Overriding %s=%s with rpc_timeout_ms=%s from kv_connector_extra_config.",
+                env_var,
+                existing.strip(),
+                timeout_str,
+            )
+        os.environ[env_var] = timeout_str
+    logger.info(
+        "Injected MC_RPC_TIMEOUT_MS and MC_RPC_CONNECT_TIMEOUT_MS=%dms from kv_connector_extra_config.",
+        timeout_ms,
+    )
 
 
 def _emit_whole_key_debug_event(direction: str, key_count: int) -> None:
@@ -307,6 +379,7 @@ def _inject_store_qos(extra_config: dict[str, Any] | None) -> None:
 class MooncakeBackend(Backend):
     layerwise_data_plane: str | None = "block_key"
     LAYERWISE_SEND_FENCE_BACKLOG = 8
+    _circuit_breaker: StoreCircuitBreaker | None = None
 
     @classmethod
     def bind_layerwise_keys(
@@ -430,6 +503,7 @@ class MooncakeBackend(Backend):
         self._store_initialized = False
         self._store_init_lock = threading.Lock()
         self._prefetch_conf = SsdPrefetchConf.disabled()
+        self._circuit_breaker = StoreCircuitBreaker(parse_circuit_breaker_config(extra_config))
 
         if not self._lazy_init:
             self.store = self._setup_store()
@@ -450,10 +524,14 @@ class MooncakeBackend(Backend):
                 self._uses_global_te = False
                 self._registered_regions.clear()
                 self._released_regions.clear()
+                breaker = getattr(self, "_circuit_breaker", None)
+                if breaker is not None:
+                    breaker.reset()
 
     def _configure_transfer_engine(self, extra_config: dict[str, Any] | None) -> None:
         _inject_store_qos(extra_config)
         _validate_store_qos()
+        _inject_store_rpc_timeout(extra_config)
         self._use_fabric_mem = os.getenv("ASCEND_ENABLE_USE_FABRIC_MEM", "0") == "1"
         self._use_store_independent_te = bool(os.getenv("ASCEND_GLOBAL_RESOURCE_CONFIG")) and not self._use_fabric_mem
 
@@ -624,9 +702,13 @@ class MooncakeBackend(Backend):
         )
 
     @classmethod
-    def create_scheduler_client(cls, parallel_config: ParallelConfig):
+    def create_scheduler_client(
+        cls,
+        parallel_config: ParallelConfig,
+        extra_config: dict[str, Any] | None = None,
+    ):
         set_scheduler_device(parallel_config)
-        return cls(parallel_config, contribute_memory=False)
+        return cls(parallel_config, contribute_memory=False, extra_config=extra_config)
 
     def set_device(self):
         torch.npu.set_device(self.device_id)
@@ -712,12 +794,48 @@ class MooncakeBackend(Backend):
                 len(keys),
             )
             return [0] * len(keys)
-        with self._store_init_lock:
-            if self.store is None:
+        breaker = getattr(self, "_circuit_breaker", None)
+        token: CallToken | None = None
+        if breaker is not None:
+            token = breaker.acquire("metadata")
+            if token is None:
+                logger.debug(
+                    "Short-circuiting MooncakeBackend.exists for %d keys (circuit breaker open).",
+                    len(keys),
+                )
                 return [0] * len(keys)
-            if self._prefetch_conf.enabled and self._prefetch_conf.options is not None:
-                return self.store.batch_is_exist(keys, self._prefetch_conf.options)
-            return self.store.batch_is_exist(keys)
+
+        completed = False
+        try:
+            with self._store_init_lock:
+                store = self.store
+                prefetch_options = self._prefetch_conf.options if self._prefetch_conf.enabled else None
+            if store is None:
+                if breaker is not None and token is not None:
+                    breaker.record_neutral(token)
+                completed = True
+                return [0] * len(keys)
+            if prefetch_options is not None:
+                res = store.batch_is_exist(keys, prefetch_options)
+            else:
+                res = store.batch_is_exist(keys)
+            if breaker is not None and token is not None:
+                if any(isinstance(value, Integral) and not isinstance(value, bool) and int(value) < 0 for value in res):
+                    breaker.record_failure(token)
+                elif res:
+                    breaker.record_success(token)
+                else:
+                    breaker.record_neutral(token)
+            completed = True
+            return res
+        except Exception:
+            if breaker is not None and token is not None:
+                breaker.record_failure(token)
+            completed = True
+            raise
+        finally:
+            if not completed and breaker is not None and token is not None:
+                breaker.record_neutral(token)
 
     def remove_all(self) -> None:
         """Delete every object on the Mooncake master. The client stays open."""
@@ -762,7 +880,33 @@ class MooncakeBackend(Backend):
         method = getattr(self.store, operation, None)
         if not callable(method):
             raise RuntimeError(f"Mooncake client does not support {operation}")
-        return require_aligned_batch_results(operation, keys, method(*args))
+        circuit_op = _CIRCUIT_BROKEN_LAYERWISE_OPS.get(operation)
+        breaker = getattr(self, "_circuit_breaker", None) if circuit_op is not None else None
+        token: CallToken | None = None
+        if breaker is not None and circuit_op is not None:
+            token = breaker.acquire(circuit_op)
+            if token is None:
+                logger.debug(
+                    "Short-circuiting MooncakeBackend.%s for %d keys (circuit breaker open).",
+                    operation,
+                    len(keys),
+                )
+                return [_MOONCAKE_RPC_FAIL_CODE] * len(keys)
+        completed = False
+        try:
+            values = require_aligned_batch_results(operation, keys, method(*args))
+            if breaker is not None and token is not None:
+                _record_transfer_result(breaker, token, values)
+            completed = True
+            return values
+        except Exception:
+            if breaker is not None and token is not None:
+                breaker.record_failure(token)
+            completed = True
+            raise
+        finally:
+            if not completed and breaker is not None and token is not None:
+                breaker.record_neutral(token)
 
     def batch_put_start(self, keys: list[str], sizes: list[int]) -> list[int]:
         return self._call_layerwise_batch(
@@ -836,11 +980,26 @@ class MooncakeBackend(Backend):
         # hint; mooncake placement is governed by its own replicate config.
         self.ensure_initialized()
         assert self.store is not None
+        breaker = getattr(self, "_circuit_breaker", None)
+        token: CallToken | None = None
+        if breaker is not None:
+            token = breaker.acquire("transfer")
+            if token is None:
+                logger.debug(
+                    "Short-circuiting MooncakeBackend.put for %d keys (circuit breaker open).",
+                    len(keys),
+                )
+                return False
+        completed = False
         try:
             config = self._build_replicate_config()
             _emit_whole_key_debug_event("put", len(keys))
             res = self.store.batch_put_from_multi_buffers(keys, addrs, sizes, config)
-            failed_codes = [int(value) for value in res if value < 0]
+            res_codes = [int(value) for value in res]
+            if breaker is not None and token is not None:
+                _record_transfer_result(breaker, token, res_codes)
+            completed = True
+            failed_codes = [code for code in res_codes if code < 0]
             failed_count = len(failed_codes)
             if failed_count:
                 error_codes = sorted(set(failed_codes))
@@ -853,8 +1012,11 @@ class MooncakeBackend(Backend):
                 logger.debug("Failed to put key details. keys=%s, result=%s", keys, res)
                 if self._lazy_init:
                     logger.warning("First DSV4(compress) request failure is expected. This is normal behavior.")
-            return [int(value) >= 0 for value in res]
+            return [code >= 0 for code in res_codes]
         except Exception as e:
+            if breaker is not None and token is not None:
+                breaker.record_failure(token)
+            completed = True
             logger.error(
                 "Failed to put %d keys out of %d. type=%s, error=%s. Check store state and memory.",
                 len(keys),
@@ -866,6 +1028,9 @@ class MooncakeBackend(Backend):
             if self._lazy_init:
                 logger.warning("First DSV4(compress) request failure is expected. This is normal behavior.")
             return False
+        finally:
+            if not completed and breaker is not None and token is not None:
+                breaker.record_neutral(token)
 
     def get(
         self,
@@ -885,16 +1050,31 @@ class MooncakeBackend(Backend):
             logger.debug("Failed to get key details. keys=%s", keys)
             return
         assert self.store is not None
+        breaker = getattr(self, "_circuit_breaker", None)
+        token: CallToken | None = None
+        if breaker is not None:
+            token = breaker.acquire("transfer")
+            if token is None:
+                logger.debug(
+                    "Short-circuiting MooncakeBackend.get for %d keys (circuit breaker open).",
+                    len(keys),
+                )
+                return None
         logger.debug(
             "MooncakeBackend.get enter keys=%d sample_keys=%s",
             len(keys),
             keys[:3],
         )
+        completed = False
         try:
             _emit_whole_key_debug_event("get", len(keys))
             res = self.store.batch_get_into_multi_buffers(keys, addrs, sizes)
             res_list = list(res)
-            failed_codes = [int(value) for value in res_list if value < 0]
+            res_codes = [int(value) for value in res_list]
+            if breaker is not None and token is not None:
+                _record_transfer_result(breaker, token, res_codes)
+            completed = True
+            failed_codes = [code for code in res_codes if code < 0]
             failed_count = len(failed_codes)
             error_codes = sorted(set(failed_codes))
             if failed_count:
@@ -910,6 +1090,9 @@ class MooncakeBackend(Backend):
                     res_list[i] = 0
             return res_list
         except Exception as e:
+            if breaker is not None and token is not None:
+                breaker.record_failure(token)
+            completed = True
             logger.error(
                 "Failed to get %d keys out of %d. type=%s, error=%s. Check store state and network.",
                 len(keys),
@@ -919,6 +1102,9 @@ class MooncakeBackend(Backend):
             )
             logger.debug("Failed to get key details. keys=%s", keys)
             return None
+        finally:
+            if not completed and breaker is not None and token is not None:
+                breaker.record_neutral(token)
 
 
 @dataclass
