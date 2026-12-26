@@ -282,24 +282,43 @@ def overlap_target_host_mirror(runner):
         return connector
     hisparse_connector = connector.kv_connector
     pd_connector = None
+    is_push = False
     finish_order: tuple[object, ...] = (None,)
     if type(hisparse_connector) is AscendMultiConnector:
         from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
             _HiSparseMooncakePullConnector,
+            _HiSparseMooncakePushConnector,
             _HiSparsePDWorker,
+            _HiSparsePushWorker,
         )
 
         children = hisparse_connector._connectors
         host_children = [child for child in children if type(child) is HiSparseConnector]
-        pd_children = [child for child in children if type(child) is _HiSparseMooncakePullConnector]
+        pd_types = (_HiSparseMooncakePullConnector, _HiSparseMooncakePushConnector)
+        pd_children = [child for child in children if type(child) in pd_types]
         if len(host_children) != 1 or len(pd_children) != 1:
             return connector
         hisparse_connector, pd_connector = host_children[0], pd_children[0]
-        if (
-            children.index(hisparse_connector) > children.index(pd_connector)
-            or type(pd_connector.connector_worker) is not _HiSparsePDWorker
-            or not pd_connector.connector_worker.kv_transfer_config.is_kv_consumer
-        ):
+        if children.index(hisparse_connector) > children.index(pd_connector):
+            return connector
+        pd_worker = pd_connector.connector_worker
+        is_push = type(pd_connector) is _HiSparseMooncakePushConnector
+        if is_push:
+            from vllm_ascend.models.qwen4_exp.cache_config import is_qsa_hisparse_enabled
+
+            # Only the receive-only pair has no outgoing layer saves to coordinate.
+            # QSA also transfers recurrent state outside the direct mirror plan.
+            if (
+                len(children) != 2
+                or not runner.ascend_config.enable_hisparse_push_mirror_overlap
+                or type(pd_worker) is not _HiSparsePushWorker
+                or pd_connector.is_producer
+                or pd_worker.kv_transfer_config.is_kv_producer
+                or not pd_worker.kv_transfer_config.is_kv_consumer
+                or is_qsa_hisparse_enabled(runner.vllm_config)
+            ):
+                return connector
+        elif type(pd_worker) is not _HiSparsePDWorker or not pd_worker.kv_transfer_config.is_kv_consumer:
             return connector
         # None replaces HiSparse's finish_forward at its original position.
         finish_order = tuple(None if child is hisparse_connector else child for child in children)
@@ -316,7 +335,10 @@ def overlap_target_host_mirror(runner):
     shared = worker.shared_host_region is not None
     if shared != (pd_connector is not None):
         return connector
-    device = worker.cache_handles[0].runtime.device
+    runtime = worker.cache_handles[0].runtime
+    if is_push and not runtime.eager_host_mirror:
+        return connector
+    device = runtime.device
     if device.type != "npu":
         return connector
     sources = _DirectMirrorSources.bind(worker, runner.speculator)
