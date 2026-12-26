@@ -7,37 +7,43 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 from vllm_ascend.attention.context_parallel.dsa_v41_dcp import DCPReadLayout
+from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend, DeepseekV41CacheLayer
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.models.deepseek_v41.cache_config import make_folded_index_cache_spec
 
 
 @pytest.mark.parametrize("dcp", [1, 2])
 def test_cache_spec_follows_producer_dcp_path(dcp):
-    from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheLayer
-    from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
-    from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
-    from vllm_ascend.models.deepseek_v41.cache_config import make_folded_index_cache_spec
-
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(prefill_context_parallel_size=2, decode_context_parallel_size=dcp),
         compilation_config=SimpleNamespace(static_forward_context={}),
     )
     fields = dict(block_size=128, num_kv_heads=1, head_size=2, dtype=torch.float32)
-    specs = {
-        "long_kv": AscendMLAAttentionSpec(**fields),
-        "index_k": AscendMLAAttentionSpec(**fields, scale_dim=1),
-        "index_k_folded": make_folded_index_cache_spec(block_size=128),
-        "swa": AscendSlidingWindowMLASpec(**fields, sliding_window=4),
-        "compressor_state": CircularBufferSpec(**fields, tokens_per_state=2),
+    layer_configs = {
+        "long_kv": FullAttentionManager.layer_config(AscendMLAAttentionSpec(**fields)),
+        "index_k": FullAttentionManager.layer_config(AscendMLAAttentionSpec(**fields, scale_dim=1)),
+        "index_k_folded": FullAttentionManager.layer_config(make_folded_index_cache_spec(block_size=128)),
+        "swa": SlidingWindowManager.layer_config(AscendMLAAttentionSpec(**fields), sliding_window=4),
+        "compressor_state": CircularBufferManager.layer_config(
+            AttentionSpec(**fields, head_size_v=0, tokens_per_state=2)
+        ),
     }
-    for name, spec in specs.items():
-        layer = DeepseekV41CacheLayer(config, name, spec)
+    for name, layer_config in layer_configs.items():
+        layer = DeepseekV41CacheLayer(config, name, layer_config, DeepseekV41CacheBackend)
         assert config.compilation_config.static_forward_context[name] is layer
         assert layer.supports_dcp is (dcp > 1 and name in {"long_kv", "index_k", "index_k_folded"})
         if dcp > 1:
             assert layer.spec.dcp_sharded is layer.supports_dcp
         else:
-            assert layer.spec is spec
+            assert layer.spec is layer_config.spec
 
 
 def test_ragged_rank_major_pages():

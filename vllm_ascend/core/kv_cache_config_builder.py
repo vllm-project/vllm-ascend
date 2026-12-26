@@ -76,7 +76,6 @@ from vllm_ascend.models.deepseek_v4.cache_config import (
     is_deepseek_v4_groups as _is_deepseek_v4_groups,
 )
 from vllm_ascend.models.deepseek_v41.cache_config import (
-    get_deepseek_v41_kv_cache_config,
     get_deepseek_v41_pool_bytes_per_block,
     group_layer_configs,
     is_deepseek_v41_cache,
@@ -284,7 +283,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                     )
             return _apply_hisparse_ascendstore_admission(vllm_config, hisparse_groups)
         specs = {name: config.spec for name, config in configs.items()}
-        if is_deepseek_v41_cache(specs):
+        if is_deepseek_v41_cache(configs):
             return group_layer_configs(configs)
 
         def default_groups(config, layouts):
@@ -418,8 +417,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             return get_step5_pool_bytes_per_block(kv_cache_groups)
         if (pools := _get_native_replicated_draft_pools(native_groups)) is not None:
             return sum(_upstream_pool_bytes_per_block(vllm_config, pool) for pool in pools)
-        if is_deepseek_v41_cache(kv_cache_groups):
-            return get_deepseek_v41_pool_bytes_per_block(kv_cache_groups)
+        if is_deepseek_v41_cache(native_groups):
+            return get_deepseek_v41_pool_bytes_per_block(native_groups)
         if _get_glm5_next_cache_layout(kv_cache_groups) is not None:
             return get_glm5_next_pool_bytes_per_block(kv_cache_groups)
         if tq_cache.uses_turboquant_groups(kv_cache_groups):
@@ -669,8 +668,6 @@ def get_ascend_kv_cache_config_from_groups(
             kv_cache_groups=kv_cache_groups,
             prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
         )
-    elif is_deepseek_v41_cache(kv_cache_groups):
-        kv_cache_config = get_deepseek_v41_kv_cache_config(vllm_config, kv_cache_groups, num_blocks)
     elif _get_glm5_next_cache_layout(kv_cache_groups) is not None:
         kv_cache_config = get_glm5_next_kv_cache_config(vllm_config, kv_cache_groups, num_blocks)
     elif not _is_deepseek_v4_groups(kv_cache_groups):

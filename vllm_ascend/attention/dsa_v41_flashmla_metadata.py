@@ -3,6 +3,7 @@
 """Build the physical KV metadata used by the native V4.1 FlashMLA backend."""
 
 from math import prod
+from typing import ClassVar
 
 import torch
 
@@ -157,6 +158,8 @@ class FlashMLALongMetadataBuilder(_FlashMLAQueryMetadata, AscendDSAV41AttentionM
 
 
 class FlashMLADraftMetadataBuilder(_FlashMLASWAMetadata):
+    _default_cache_kind: ClassVar[str | None] = "swa"
+
     def build_req_metadata(
         self, common, num_actual_reqs: int, *, build_query: bool = True, update_cache: bool = True, **kwargs
     ):

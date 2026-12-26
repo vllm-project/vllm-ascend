@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Framework-side V4.1 cache placements within a shared allocation."""
 
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from itertools import chain, zip_longest
 
@@ -12,25 +13,21 @@ from vllm.config.cache import _layout_from_name
 from vllm.config.utils import hash_config
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
-
-# Both supported versions expose planning helpers in kv_cache_planning.
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
+    KVCacheLayerConfig,
     KVCacheTensor,
+    MLAAttentionSpec,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.core.kv_cache_compat import (
-    CircularBufferSpec,
-    KVCacheGroupSpec,
-    UniformTypeKVCacheSpecs,
-)
-from vllm_ascend.core.kv_cache_interface import (
-    AscendMLAAttentionSpec,
-    AscendSlidingWindowMLASpec,
-    declared_kwarg,
-)
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
@@ -104,7 +101,7 @@ def prepare_pool_model_identity(config: VllmConfig) -> None:
 
 def make_swa_cache_spec(
     *, block_size, window_size, head_size, dtype, cache_dtype, bounded_replay=False, use_flashmla=False
-):
+) -> KVCacheLayerConfig:
     if uses_a5_packed_cache():
         if head_size != MLA_HEAD_DIM:
             raise ValueError(f"A5 DeepSeek V4.1 requires head size {MLA_HEAD_DIM}, got {head_size}")
@@ -115,17 +112,16 @@ def make_swa_cache_spec(
         if use_flashmla:
             head_size = FLASHMLA_SWA_BYTES
             cache_dtype = "dsv41_flashmla_swa_fp8_e8m0"
-    return AscendSlidingWindowMLASpec(
+    spec = AscendMLAAttentionSpec(
         block_size=block_size,
         num_kv_heads=1,
         head_size=head_size,
         dtype=dtype,
-        sliding_window=window_size,
         cache_dtype_str=cache_dtype,
         model_version="deepseek_v41",
         alignment=None,
-        **declared_kwarg(AscendSlidingWindowMLASpec, "bounded_replay", bounded_replay),
     )
+    return SlidingWindowManager.layer_config(spec, sliding_window=window_size, bounded_replay=bounded_replay)
 
 
 def make_mla_cache_spec(*, block_size, head_size, compress_ratio, use_flashmla=False):
@@ -191,21 +187,26 @@ def make_folded_index_cache_spec(*, block_size):
     )
 
 
-def is_deepseek_v41_cache(specs_or_groups):
-    if isinstance(specs_or_groups, dict):
-        specs = list(specs_or_groups.values())
+def _is_full_mla(layer_config: KVCacheLayerConfig) -> bool:
+    return issubclass(layer_config.manager_cls, FullAttentionManager) and isinstance(
+        layer_config.spec, AscendMLAAttentionSpec
+    )
+
+
+def is_deepseek_v41_cache(
+    configs_or_groups: Mapping[str, KVCacheLayerConfig] | Sequence[KVCacheGroup],
+) -> bool:
+    if isinstance(configs_or_groups, Mapping):
+        specs = (lc.spec for lc in configs_or_groups.values())
     else:
-        specs = []
-        for item in specs_or_groups:
-            if isinstance(item, KVCacheGroup):
-                specs.extend(item.kv_cache_specs.values())
-                continue
-            spec = getattr(item, "kv_cache_spec", item)
-            if isinstance(spec, UniformTypeKVCacheSpecs):
-                specs.extend(spec.kv_cache_specs.values())
-            else:
-                specs.append(spec)
-    return any(getattr(spec, "model_version", None) == "deepseek_v41" for spec in specs)
+        # vLLM v0.35.0 exposes `distinct_specs` (preserving `unprojected_specs`
+        # on empty projected PP stages); vLLM main reads `kv_cache_specs`.
+        specs = (
+            spec
+            for group in configs_or_groups
+            for spec in (getattr(group, "distinct_specs", None) or group.kv_cache_specs.values())
+        )
+    return any(isinstance(spec, MLAAttentionSpec) and spec.model_version == "deepseek_v41" for spec in specs)
 
 
 def _layer_number(name):
@@ -216,11 +217,16 @@ def _draft_layer_number(name):
     return int(("." + name).rsplit(".mtp.", 1)[1].split(".", 1)[0])
 
 
-def get_layer_tuples(specs):
+def get_layer_tuples(
+    layer_configs: Mapping[str, KVCacheLayerConfig],
+) -> tuple[list[int], list[tuple[str, ...]]]:
     """Return DSV4-style ordered layer tuples and their physical page sizes."""
-    mla = {name for name, spec in specs.items() if isinstance(spec, AscendMLAAttentionSpec)}
-    state = sorted((name for name, spec in specs.items() if isinstance(spec, CircularBufferSpec)), key=_layer_number)
-    swa = {name for name, spec in specs.items() if isinstance(spec, AscendSlidingWindowMLASpec)}
+    mla = {name for name, lc in layer_configs.items() if _is_full_mla(lc)}
+    state = sorted(
+        (name for name, lc in layer_configs.items() if issubclass(lc.manager_cls, CircularBufferManager)),
+        key=_layer_number,
+    )
+    swa = {name for name, lc in layer_configs.items() if issubclass(lc.manager_cls, SlidingWindowManager)}
 
     full = sorted((name for name in mla if name.endswith(".long_kv_cache")), key=_layer_number)
     target_swa = sorted((name for name in swa if ".mtp." not in f".{name}"), key=_layer_number)
@@ -228,9 +234,9 @@ def get_layer_tuples(specs):
 
     # A reduced backbone may contain only the initial SWA layers. Without
     # full-context source slots, each SWA layer needs its own physical slot.
-    if not full and len(swa) == len(specs):
+    if not full and len(swa) == len(layer_configs):
         names = target_swa + draft_swa
-        return [specs[name].unpadded_page_size_bytes for name in names], [(name,) for name in names]
+        return [layer_configs[name].spec.unpadded_page_size_bytes for name in names], [(name,) for name in names]
 
     layer_tuples: list[tuple[str, ...]] = []
     page_sizes: list[int] = []
@@ -238,49 +244,63 @@ def get_layer_tuples(specs):
         prefix = kv_name.rsplit(".", 1)[0]
         index_name = prefix + ".indexer.k_cache"
         folded_name = index_name + "_folded"
-        folded_spec = specs.get(folded_name)
-        index_spec = specs[index_name]
-        kv_spec = specs[kv_name]
+        folded_lc = layer_configs.get(folded_name)
+        index_spec = layer_configs[index_name].spec
+        kv_spec = layer_configs[kv_name].spec
         aliases = ([state[slot_idx]] if slot_idx < len(state) else []) + target_swa[slot_idx :: len(full)]
         kv_bytes = kv_spec.unpadded_page_size_bytes
         index_bytes = index_spec.unpadded_page_size_bytes
-        folded_bytes = folded_spec.unpadded_page_size_bytes if folded_spec is not None else 0
+        folded_bytes = folded_lc.spec.unpadded_page_size_bytes if folded_lc is not None else 0
         if slot_idx < len(draft_swa):
             aliases.append(draft_swa[slot_idx])
         capacity = max(
             kv_bytes + index_bytes + folded_bytes,
-            *(specs[name].unpadded_page_size_bytes for name in aliases),
+            *(layer_configs[name].spec.unpadded_page_size_bytes for name in aliases),
         )
-        layer_tuples.append((kv_name, index_name, *((folded_name,) if folded_spec is not None else ()), *aliases))
+        layer_tuples.append((kv_name, index_name, *((folded_name,) if folded_lc is not None else ()), *aliases))
         page_sizes.append(capacity)
     return page_sizes, layer_tuples
 
 
-def _group_layer_specs(specs):
-    """Merge full-context resources and pad layer tuples without mutating inputs."""
-    if specs and all(isinstance(spec, AscendSlidingWindowMLASpec) for spec in specs.values()):
-        return [{name: spec} for name, spec in specs.items()]
-    page_sizes, layer_tuples = get_layer_tuples(specs)
-    padded = {}
+def group_layer_configs(layer_configs: Mapping[str, KVCacheLayerConfig]) -> list[KVCacheGroup]:
+    """Merge full-context resources and pad layer tuples into native groups."""
+    if layer_configs and all(issubclass(lc.manager_cls, SlidingWindowManager) for lc in layer_configs.values()):
+        return [KVCacheGroup.from_layers({name: lc}) for name, lc in layer_configs.items()]
+    page_sizes, layer_tuples = get_layer_tuples(layer_configs)
+    padded: dict[str, KVCacheLayerConfig] = {}
     for page_size, layer_tuple in zip(page_sizes, layer_tuples):
         kv_name, index_name, *rest = layer_tuple
         folded_name = index_name + "_folded"
         has_folded = folded_name in rest
         aliases = rest[1:] if has_folded else rest
-        kv_bytes = specs[kv_name].unpadded_page_size_bytes
-        index_bytes = specs[index_name].unpadded_page_size_bytes
-        padded[kv_name] = replace(specs[kv_name], page_size_padded=kv_bytes)
+        kv_bytes = layer_configs[kv_name].spec.unpadded_page_size_bytes
+        index_bytes = layer_configs[index_name].spec.unpadded_page_size_bytes
+        padded[kv_name] = replace(
+            layer_configs[kv_name],
+            spec=replace(layer_configs[kv_name].spec, page_size_padded=kv_bytes),
+        )
         padded[index_name] = replace(
-            specs[index_name], page_size_padded=index_bytes if has_folded else page_size - kv_bytes
+            layer_configs[index_name],
+            spec=replace(
+                layer_configs[index_name].spec,
+                page_size_padded=index_bytes if has_folded else page_size - kv_bytes,
+            ),
         )
         if has_folded:
-            padded[folded_name] = replace(specs[folded_name], page_size_padded=page_size - kv_bytes - index_bytes)
-        padded.update((name, replace(specs[name], page_size_padded=page_size)) for name in aliases)
+            padded[folded_name] = replace(
+                layer_configs[folded_name],
+                spec=replace(layer_configs[folded_name].spec, page_size_padded=page_size - kv_bytes - index_bytes),
+            )
+        for name in aliases:
+            padded[name] = replace(
+                layer_configs[name],
+                spec=replace(layer_configs[name].spec, page_size_padded=page_size),
+            )
 
-    mla_names = [name for name, spec in padded.items() if isinstance(spec, AscendMLAAttentionSpec)]
-    state_names = [name for name, spec in padded.items() if isinstance(spec, CircularBufferSpec)]
+    mla_names = [name for name, lc in padded.items() if _is_full_mla(lc)]
+    state_names = [name for name, lc in padded.items() if issubclass(lc.manager_cls, CircularBufferManager)]
     # A decoder-only PP stage has no compression state buffers.
-    groups = [{name: padded[name] for name in names} for names in (mla_names, state_names) if names]
+    grouped_configs = [{name: padded[name] for name in names} for names in (mla_names, state_names) if names]
 
     # Transpose the physical tuples. Each scheduler SWA group takes one layer
     # from every tuple, so its members use distinct slots at the same block ID.
@@ -288,100 +308,70 @@ def _group_layer_specs(specs):
         [
             name
             for name in layer_tuple
-            if isinstance(padded[name], AscendSlidingWindowMLASpec) and ".mtp." not in f".{name}"
+            if issubclass(padded[name].manager_cls, SlidingWindowManager) and ".mtp." not in f".{name}"
         ]
         for layer_tuple in layer_tuples
     ]
     # Stage-local SWA counts need not be divisible by the number of KV sources.
     for names in zip_longest(*swa_columns):
-        groups.append({name: padded[name] for name in names if name is not None})
+        column = {name: padded[name] for name in names if name is not None}
+        if column:
+            grouped_configs.append(column)
 
     draft_names = [
         name
         for layer_tuple in layer_tuples
         for name in layer_tuple
-        if isinstance(padded[name], AscendSlidingWindowMLASpec) and ".mtp." in f".{name}"
+        if issubclass(padded[name].manager_cls, SlidingWindowManager) and ".mtp." in f".{name}"
     ]
     if draft_names:
-        groups.append({name: padded[name] for name in draft_names})
-    return groups
+        grouped_configs.append({name: padded[name] for name in draft_names})
+
+    return [KVCacheGroup.from_layers(group) for group in grouped_configs if group]
 
 
-def group_cache_specs(specs):
-    return [UniformTypeKVCacheSpecs.from_specs(group) for group in _group_layer_specs(specs)]
-
-
-def group_layer_configs(layer_configs):
-    """Reuse the V4.1 slot topology with native block-table groups."""
-    specs = {name: config.spec for name, config in layer_configs.items()}
-    return [
-        KVCacheGroup.from_layers({name: replace(layer_configs[name], spec=spec) for name, spec in group.items()})
-        for group in _group_layer_specs(specs)
-        if group
-    ]
-
-
-def make_cache_groups(grouped_specs):
-    return [KVCacheGroupSpec(layer_names=list(s.kv_cache_specs), kv_cache_spec=s) for s in grouped_specs]
-
-
-def _specs_from_groups(groups):
-    specs = {}
-    for group in groups:
-        if not isinstance(group, KVCacheGroupSpec):
-            specs.update(group.kv_cache_specs)
-            continue
-        for name in group.layer_names:
-            group_spec = group.kv_cache_spec
-            specs[name] = (
-                group_spec.kv_cache_specs[name] if isinstance(group_spec, UniformTypeKVCacheSpecs) else group_spec
-            )
-    return specs
-
-
-def _get_worker_layer_tuples(groups):
-    """Pack scheduler groups whose width may exceed the stage's KV source count."""
-    specs = _specs_from_groups(groups)
-    if specs and all(isinstance(spec, AscendSlidingWindowMLASpec) for spec in specs.values()):
-        # Preserve main's independent slots for SWA-only backbones and drafts.
-        _, slots = get_layer_tuples(specs)
-        return [max(specs[name].page_size_bytes for name in names) for names in slots], slots
-    _, source_tuples = get_layer_tuples(specs)
-    # A column's entries need distinct slots; different columns may alias.
-    columns = [
-        [tuple(name for name in names if isinstance(specs[name], AscendMLAAttentionSpec)) for names in source_tuples]
-    ]
-    columns.extend(
-        [(name,) for name in group.layer_names if not isinstance(specs[name], AscendMLAAttentionSpec)]
+def _layer_configs_from_groups(groups: Sequence[KVCacheGroup]) -> dict[str, KVCacheLayerConfig]:
+    return {
+        name: KVCacheLayerConfig(group.manager_config, spec)
         for group in groups
-    )
+        for name, spec in group.kv_cache_specs.items()
+    }
+
+
+def _get_worker_layer_tuples(groups: Sequence[KVCacheGroup]) -> tuple[list[int], list[tuple[str, ...]]]:
+    """Pack scheduler groups whose width may exceed the stage's KV source count."""
+    configs = _layer_configs_from_groups(groups)
+    if configs and all(issubclass(lc.manager_cls, SlidingWindowManager) for lc in configs.values()):
+        # Preserve main's independent slots for SWA-only backbones and drafts.
+        _, slots = get_layer_tuples(configs)
+        return [max(configs[name].spec.page_size_bytes for name in names) for names in slots], slots
+    _, source_tuples = get_layer_tuples(configs)
+    # A column's entries need distinct slots; different columns may alias.
+    columns = [[tuple(name for name in names if _is_full_mla(configs[name])) for names in source_tuples]]
+    columns.extend([(name,) for name in group.layer_names if not _is_full_mla(configs[name])] for group in groups)
     slots = [tuple(chain.from_iterable(parts)) for parts in zip_longest(*columns, fillvalue=())]
     page_sizes = [
         max(
-            sum(specs[name].page_size_bytes for name in names if isinstance(specs[name], AscendMLAAttentionSpec)),
-            *(specs[name].page_size_bytes for name in names),
+            sum(configs[name].spec.page_size_bytes for name in names if _is_full_mla(configs[name])),
+            *(configs[name].spec.page_size_bytes for name in names),
         )
         for names in slots
     ]
     return page_sizes, slots
 
 
-def get_deepseek_v41_pool_bytes_per_block(groups):
+def get_deepseek_v41_pool_bytes_per_block(groups: Sequence[KVCacheGroup]) -> int:
     page_sizes, _ = _get_worker_layer_tuples(groups)
     return sum(page_sizes)
 
 
-def get_deepseek_v41_kv_cache_config(
+def place_deepseek_v41_cache(
     vllm_config: VllmConfig,
-    groups: list[KVCacheGroupSpec],
+    groups: list[KVCacheGroup],
     num_blocks: int,
 ) -> KVCacheConfig:
-    return place_deepseek_v41_cache(vllm_config, groups, num_blocks)
-
-
-def place_deepseek_v41_cache(vllm_config: VllmConfig, groups, num_blocks: int) -> KVCacheConfig:
     """Place stage-local resource pages within one shared backing pool."""
-    specs = _specs_from_groups(groups)
+    configs = _layer_configs_from_groups(groups)
     page_sizes, layer_tuples = _get_worker_layer_tuples(groups)
     backing_size = num_blocks * sum(page_sizes)
     tensors: list[KVCacheTensor] = []
@@ -391,8 +381,8 @@ def place_deepseek_v41_cache(vllm_config: VllmConfig, groups, num_blocks: int) -
         # within a page. State/SWA groups reuse that page from its beginning.
         component_offset = 0
         for name in layer_names:
-            spec = specs[name]
-            is_mla = isinstance(spec, AscendMLAAttentionSpec)
+            lc = configs[name]
+            is_mla = _is_full_mla(lc)
             tensors.append(
                 KVCacheTensor(
                     size=backing_size,
@@ -403,7 +393,7 @@ def place_deepseek_v41_cache(vllm_config: VllmConfig, groups, num_blocks: int) -
                 )
             )
             if is_mla:
-                component_offset += spec.unpadded_page_size_bytes
+                component_offset += lc.spec.unpadded_page_size_bytes
         slot_offset += num_blocks * page_size
     return KVCacheConfig(
         num_blocks=num_blocks,
