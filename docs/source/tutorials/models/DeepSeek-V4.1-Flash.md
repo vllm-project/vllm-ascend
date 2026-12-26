@@ -187,9 +187,8 @@ separate images.
 
     !!! note
 
-        For systems with **28 Cube cores per NPU** (`cube_core_num`), set `IMAGE`
-        to the openEuler preview image for your host architecture before running
-        `docker pull`:
+        On systems with **28 Cube cores per NPU** (`cube_core_num`), use the
+        openEuler preview image instead of the standard A5 image above:
 
         - **ARM64**: `swr.cn-north-12.myhuaweicloud.com/atlas_inference/vllm-ascend:dsv4.1-650e-p2-w4a4-aot-a5-openeuler-arm64`
         - **x86_64**: `swr.cn-north-12.myhuaweicloud.com/atlas_inference/vllm-ascend:dsv4.1-650e-p2-w4a4-aot-a5-openeuler-amd64`
@@ -255,17 +254,18 @@ For normal serving and accuracy evaluation, use the original deployment commands
 
 #### 5.1.2 Hardware Compatibility for Ascend 950 NPUs {: #950-36-core-patch }
 
-The following requirements apply to the **FlashMLA** DP8 examples for
-DeepSeek-V4.1-Flash-1214 on 950DT&950PR products in [Section 5.3](#53-1p1d-pd-disaggregated-deployment) and
+The following requirements apply to the DeepSeek-V4.1-Flash-1214 DP8 examples for 950DT&950PR
+products in [Section 5.3](#53-1p1d-pd-disaggregated-deployment) and
 [Section 5.4.1](#541-memcache-kv-cache-pool). The core count refers to the
 number of Cube cores per NPU (`cube_core_num`).
 
 !!! note
 
-    For systems with **28 Cube cores per NPU**, select the
-    [openEuler preview image](#41-docker-image-installation) for your host architecture.
+    On systems with **28 Cube cores per NPU**, use the openEuler preview image
+    listed in [Section 4.1](#41-docker-image-installation) instead of the
+    standard `v0.35.0rc1-a5` image.
 
-On systems with **36 Cube cores per NPU**, open a shell in the running `v0.35.0rc1-a5`
+If you use **FlashMLA** on systems with **36 Cube cores per NPU**, open a shell in the running `v0.35.0rc1-a5`
 container on each of the Prefill and Decode nodes. Run the following command
 in each container before starting the workers to install the patched FlashMLA
 and JIT cache packages and update the cache symlink.
