@@ -23,10 +23,14 @@ from vllm_ascend.models.glm5next.processor import Glm5NextImageProcessor, Glm5Ne
 from vllm_ascend.models.glm54 import multimodal as glm54_mm
 from vllm_ascend.models.glm54.config import GlmLoopConfig
 from vllm_ascend.models.glm54.multimodal import Glm54ForConditionalGeneration, Glm54ProcessingInfo
+from vllm_ascend.ops import rotary_embedding
 
 
 @pytest.fixture
-def cpu_vllm_config():
+def cpu_vllm_config(monkeypatch):
+    # Vision RoPE registers process-wide tables. Restore them after each test.
+    for name in ("_cos_sin_cache", "_cos_cache", "_sin_cache", "_cos_sin_flat"):
+        monkeypatch.setattr(rotary_embedding, name, None)
     with patch("vllm_ascend.platform.NPUPlatform.check_and_update_config"):
         config = VllmConfig(device_config=DeviceConfig(device="cpu"))
     with set_current_vllm_config(config), torch.device("cpu"):

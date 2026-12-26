@@ -217,8 +217,14 @@ def test_full_checkpoint_packs_windows_before_indexer_pages(cycles, window_count
         if name.endswith(".indexer"):
             del specs[name]
     for index in range(78):
-        if index < 3 or index % 4 == 2:
-            specs[f"model.layers.{index}.indexer"] = AscendSFAIndexerCacheSpec(
+        leader = index < 3 or index % 4 == 2
+        name = f"model.layers.{index}"
+        spec = replace(specs[f"{name}.attn"], is_index_group_leader=leader, topk_buffer_width=2048)
+        specs[f"{name}.attn"] = spec
+        if f"{name}.loop_kv" in specs:
+            specs[f"{name}.loop_kv"] = spec
+        if leader:
+            specs[f"{name}.indexer"] = AscendSFAIndexerCacheSpec(
                 block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
             )
     layers = make_layer_configs(specs)
@@ -234,12 +240,20 @@ def test_full_checkpoint_packs_windows_before_indexer_pages(cycles, window_count
     cost = (78 * 144 + 21 * 32) * 1024
     assert _pool_bytes_per_block_from_builder(builder, config, groups) == cost
     plan = builder.get_kv_cache_config_from_groups(config, groups, 8)
-    main, indexers, *windows = plan.kv_cache_tensors
-    assert len(main.layers) == 78 and len(indexers.layers) == 21
-    assert main.offset == 0 and main.block_stride == 144 * 1024
-    assert indexers.offset == 78 * main.layer_stride and indexers.block_stride == 32 * 1024
-    assert [len(t.layers) for t in windows] == window_counts
-    assert all(t.offset == 0 and t.block_stride == main.block_stride for t in windows)
+    # Core groups layers by spec, so leaders and followers can occupy separate regions.
+    full, *windows = plan.kv_cache_groups
+    assert full.kv_cache_specs["model.layers.1.attn"].is_index_group_leader
+    assert not windows[0].kv_cache_specs["model.layers.27.loop_kv"].is_index_group_leader
+    assert full.source_layers["model.layers.27.loop_kv"] == "model.layers.27.attn"
+    offsets = layer_offsets(plan)
+    mla_stride = 8 * 144 * 1024
+    indexer_stride = 8 * 32 * 1024
+    assert sorted(offsets[f"model.layers.{i}.attn"] for i in range(78)) == [i * mla_stride for i in range(78)]
+    assert sorted(offsets[name] for name in full.layer_names if name.endswith(".indexer")) == [
+        78 * mla_stride + i * indexer_stride for i in range(21)
+    ]
+    for window, count in zip(windows, window_counts, strict=True):
+        assert sorted(offsets[name] for name in window.layer_names) == [i * mla_stride for i in range(count)]
     for tensor in plan.kv_cache_tensors:
         assert tensor.size == 8 * cost
         assert tensor.layer_stride == plan.num_blocks * tensor.block_stride > 0
