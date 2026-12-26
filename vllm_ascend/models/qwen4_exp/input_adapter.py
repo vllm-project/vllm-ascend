@@ -17,6 +17,7 @@ from typing import Any
 import torch
 
 from vllm_ascend.ops.gbsa import generic_block_sparse_attention_metadata
+from vllm_ascend.ops.triton.qwen4_exp.gbsa_decode import prepare_decode_counts
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import qli_padded_query_heads
 
 from .c8_formats import QSAIndexerFormat, QSAKVCacheFormat, layer_kv_format
@@ -612,9 +613,9 @@ class Qwen4ExpPreparedInputAdapter:
             graph_cu_q.copy_(graph_offsets)
         fused = None
         if full_graph and request_layout and fixed_width:
-            from vllm_ascend.ops.triton.qwen4_exp.gbsa_decode import prepare_decode_counts
-
-            fused = prepare_decode_counts(token_to_req, positions, raw.seq_lens, num_kv_heads, max_groups)
+            fused = prepare_decode_counts(
+                token_to_req, positions, raw.seq_lens, num_kv_heads, max_groups, with_mask=is_int8
+            )
         if fused is None:
             # Match both Python indexing and the Triton preparation kernel: a
             # negative request index addresses from the end, so graph-padding -1
