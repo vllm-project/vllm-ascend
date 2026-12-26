@@ -44,6 +44,11 @@ code plus 300 lines of repetitive unit tests is still one compact change that
 does not need splitting. Avoid over-splitting — fewer, cohesive, balanced
 groups beat many fragmented reviewers that repeatedly read the same core files.
 
+**RL weight reloads.** For changes outside registered RL paths,
+check whether modified loading or post-processing hooks affect
+repeated weight updates. If so, assign the relevant rules from
+`L2/rl/checklist.md`. Cold-start-only changes are out of scope.
+
 **Mandatory checklist pairing for speculative decoding and ReplaySSM.**
 For each path under review matching `speculative-decoding` or `replay-ssm`,
 assign `L2/speculative-decoding-common/checklist.md` first and the full

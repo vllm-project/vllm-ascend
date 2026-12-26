@@ -2387,39 +2387,27 @@ proxy host and port `28000`. For a
 single-node or A2 series colocated deployment, use the API endpoint exposed by its
 vLLM service.
 
+Replace `<service_ip>` and `<service_port>` with the host and port selected above.
+Send a short chat request to the model served as `glm`:
+
 ```shell
-curl http://<service_ip>:<service_port>/v1/completions \
+curl -sS "http://<service_ip>:<service_port>/v1/chat/completions" \
     -H "Content-Type: application/json" \
     -d '{
         "model": "glm",
-        "prompt": "The future of AI is",
-        "max_tokens": 50
+        "messages": [
+            {"role": "user", "content": "What is 2 + 2? Reply with just the number."}
+        ],
+        "temperature": 0,
+        "max_tokens": 1024
     }'
 ```
 
-Expected Result:
-The response is a JSON payload containing the model's generated text in a text_completion format.
-
-```json
-{
-  "id": "cmpl-123abc",
-  "object": "text_completion",
-  "created": 1725444000,
-  "model": "glm",
-  "choices": [
-    {
-      "text": " incredibly promising, with rapid advancements in machine learning and autonomous systems.",
-      "index": 0,
-      "finish_reason": "stop"
-    }
-  ],
-  "usage": {
-    "prompt_tokens": 5,
-    "completion_tokens": 15,
-    "total_tokens": 20
-  }
-}
-```
+Check that `choices[0].message.content` contains the answer `4` and
+`choices[0].finish_reason` is `"stop"`. If the finish reason is `"length"`,
+the response may have been cut off before the final answer. Check
+`usage.completion_tokens` and retry with a larger `max_tokens` value
+within the model's context limit.
 
 ## 7 Accuracy Evaluation
 
