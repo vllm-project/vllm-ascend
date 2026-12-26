@@ -53,6 +53,7 @@ from vllm_ascend.core.kv_cache_interface import (
     get_kv_cache_compression_ratio,
 )
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.models.deepseek_v41.cache_config import (
     STATE_RING_ROWS,
     SUPPORTED_KV_CACHE_LAYOUTS,
@@ -1611,8 +1612,14 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         elif req.ori_topk_length is None and req.ori_sparse_indices is not None and noncausal:
             req.ori_topk_length = (req.ori_sparse_indices >= 0).sum(dim=-1, dtype=torch.int32)
         req.ori_mask_mode = 0 if noncausal else 4
-        req.ori_win_left = max(0, window_size - 1)
-        req.ori_win_right = 0
+        if noncausal and get_current_hardware_profile().smla_quant_mode != 1:
+            # The delivered metadata contract requires -1/-1 whenever
+            # mask_mode != 4; band visibility is carried by ori_topk_length.
+            req.ori_win_left = -1
+            req.ori_win_right = -1
+        else:
+            req.ori_win_left = max(0, window_size - 1)
+            req.ori_win_right = 0
         return max_ori_seq_len
 
 
@@ -1803,6 +1810,10 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
             ratios = kwargs.get("smla_plan_ratios")
             if ratios is None:
                 ratios = tuple(dict.fromkeys((0, *(get_config_value(text_config, "compress_ratios", ()) or ()))))
+            ori_topk = (
+                int(req.ori_sparse_indices.shape[-1]) if req.ori_sparse_indices is not None else self._window_size
+            )
+            quant_mode = get_current_hardware_profile().smla_quant_mode
             noncausal = not bool(getattr(common, "causal", True))
             if noncausal:
                 ratios = (0,)  # DSpark uses noncausal SWA, no compressed KV.
@@ -1810,7 +1821,11 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                 raise ValueError("A5 shared MLA plans support compression ratios 0/1/2")
             candidate_blocks = int(get_config_value(text_config, "candidate_topk_blocks", 0))
             candidate_width = int(get_config_value(text_config, "candidate_block_size", 0))
-            if candidate_blocks and candidate_blocks * candidate_width - (candidate_width - 1) < index_topk:
+            if (
+                DeviceOperator.supports_dsa_candidate_filter()
+                and candidate_blocks
+                and candidate_blocks * candidate_width - (candidate_width - 1) < index_topk
+            ):
                 raise ValueError("A5 shared MLA planning requires candidate coverage >= index_topk")
             req.a5_smla_plans = {}
             # Noncausal/replay masks may differ even at equal Q shapes.
@@ -1847,7 +1862,7 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                     plan_cmp=plan_cmp,
                 ) -> None:
                     nonlocal visible, visible_submission
-                    if metadata_tokens == 0 or req.num_reqs == 0:
+                    if metadata_tokens == 0 or req.num_reqs == 0 or (quant_mode != 1 and req.positions is None):
                         plan_buffer.zero_()
                         return
                     positions = req.positions
@@ -1883,19 +1898,41 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                     else:
                         cmp.zero_()
                     assert self._device_backend is not None
+                    call_kwargs: dict[str, Any] = {
+                        "cu_seqlens_q": common.query_start_loc[: req.num_reqs + 1].int().contiguous(),
+                        "num_heads_q": 64,
+                        "num_heads_kv": 1,
+                        "head_dim": 512,
+                        "quant_mode": quant_mode,
+                        "layout_q": "TND",
+                        "layout_kv": "PA_BBND",
+                        "has_ori_kv": True,
+                        "has_cmp_kv": bool(plan_ratio),
+                    }
+                    if quant_mode != 1:
+                        # Mode-4 reads explicit sparse indices; the delivered
+                        # wrapper supplies mask modes 0 and no residual KV by
+                        # default, so the request geometry is passed explicitly.
+                        seqused_ori = req.replay_seq_lens if req.replay_seq_lens is not None else req.seq_lens
+                        seqused_cmp = torch.div(req.seq_lens, plan_ratio, rounding_mode="floor") if plan_ratio else None
+                        call_kwargs.update(
+                            seqused_ori_kv=seqused_ori,
+                            seqused_cmp_kv=seqused_cmp,
+                            batch_size=req.num_reqs,
+                            max_seqlen_q=int(getattr(common, "max_query_len", 0)),
+                            max_seqlen_ori_kv=max_ori_seq_len,
+                            max_seqlen_cmp_kv=(max(max_ori_seq_len // plan_ratio, 1) if plan_ratio else 0),
+                            ori_topk=ori_topk,
+                            cmp_topk=(index_topk if plan_ratio else 0),
+                            cmp_ratio=(plan_ratio if plan_ratio else 1),
+                        )
                     value = self._device_backend.mixed_quant_sparse_flash_mla_metadata(
                         ori,
                         cmp,
-                        cu_seqlens_q=common.query_start_loc[: req.num_reqs + 1].int().contiguous(),
-                        num_heads_q=64,
-                        num_heads_kv=1,
-                        head_dim=512,
-                        quant_mode=1,
-                        layout_q="TND",
-                        layout_kv="PA_BBND",
-                        has_ori_kv=True,
-                        has_cmp_kv=bool(plan_ratio),
+                        **call_kwargs,
                     )
+                    if quant_mode != 1 and plan_buffer.numel() != value.numel():
+                        plan_buffer.resize_(value.numel())
                     plan_buffer.copy_(value)
 
                 req.a5_smla_plans[plan_ratio] = self._publish_task(
@@ -2027,6 +2064,7 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
     def _build_qli_metadata(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
         text_config = self.vllm_config.model_config.hf_text_config
         index_topk = int(get_config_value(text_config, "index_topk"))
+        quant_mode = get_current_hardware_profile().smla_quant_mode
         if self._supports_device_ops and req.cache_kind == "index_k":
             residual = req.cmp_residual
 
@@ -2034,7 +2072,8 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                 candidate_source = int(get_config_value(text_config, "candidate_source_layer_id", -1))
                 ratios = get_config_value(text_config, "compress_ratios")
                 emits_candidates = (
-                    ratios is not None
+                    DeviceOperator.supports_dsa_candidate_filter()
+                    and ratios is not None
                     and 0 <= candidate_source < len(ratios)
                     and int(ratios[candidate_source]) == req.compress_ratio
                 )
@@ -2070,6 +2109,8 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                         candidate_topk_blocks=candidate_blocks,
                         candidate_block_size=candidate_block_size,
                     )
+                    if quant_mode != 1 and self._qli_metadata.numel() != value.numel():
+                        self._qli_metadata.resize_(value.numel())
                     self._qli_metadata.copy_(value)
             else:
 
@@ -2091,6 +2132,8 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                         mask_mode=3,
                         cmp_ratio=req.compress_ratio,
                     )
+                    if quant_mode != 1 and self._qli_metadata.numel() != value.numel():
+                        self._qli_metadata.resize_(value.numel())
                     self._qli_metadata.copy_(value)
 
             req.qli_metadata = self._publish_task(

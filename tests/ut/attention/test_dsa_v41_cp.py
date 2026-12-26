@@ -29,6 +29,8 @@ from vllm_ascend.attention.dsa_v41_flashmla_metadata import FlashMLADraftMetadat
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, apply_prefill_as_decode_mask
 from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
 from vllm_ascend.models.deepseek_v41.indexer import DeepseekV41Indexer
@@ -1822,6 +1824,56 @@ def test_a5_async_plans_use_real_lengths_and_first_consumption_order(builders, m
         addresses = current
 
 
+def test_mode4_smla_plan_passes_explicit_contract(builders, monkeypatch):
+    owners = builders(rank=0)
+    swa_builder = owners["swa"]
+    for owner in (swa_builder, swa_builder._global_builder):
+        owner._uses_a5_packed_cache = True
+        owner._a5_smla_metadata = torch.empty(dsa_v41.V41_METADATA_BUFFER_SIZE, dtype=torch.int32)
+        owner._a5_smla_length_rows = torch.empty(64, 1, dtype=torch.int32)
+    swa_builder.vllm_config.model_config.hf_text_config.compress_ratios = [0, 0, 2, 2, 1, 1]
+    profile = replace(get_hardware_profile(AscendDeviceType.A5), smla_quant_mode=4)
+    monkeypatch.setattr(dsa_v41, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(
+        dsa_v41,
+        "DeviceOperator",
+        SimpleNamespace(supports_dsa_candidate_filter=lambda: False),
+    )
+    calls = []
+    resized = dsa_v41.V41_METADATA_BUFFER_SIZE + 32
+
+    def plan(ori, cmp, **kwargs):
+        calls.append((ori.clone(), cmp.clone(), kwargs))
+        return torch.ones(resized, dtype=torch.int32)
+
+    for owner in (swa_builder, swa_builder._global_builder):
+        owner._device_backend = SimpleNamespace(mixed_quant_sparse_flash_mla_metadata=plan)
+    batch = _batch(2, 0, "prefill")
+    with swa_builder.defer_device_metadata(in_graph=batch.graph):
+        result = _build_planes(owners, batch)[PREFIXES["swa"]]
+    tasks = swa_builder.take_device_metadata_tasks()
+    assert len(tasks) == 3
+    for ratio in (0, 2, 1):
+        dict(zip((0, 2, 1), tasks))[ratio].run()
+
+    assert len(calls) == 3
+    for ratio, (_, _, kwargs) in zip((0, 2, 1), calls):
+        assert kwargs["quant_mode"] == 4
+        assert kwargs["has_cmp_kv"] is bool(ratio)
+        assert kwargs["ori_topk"] == swa_builder._window_size
+        assert kwargs["cmp_topk"] == (3 if ratio else 0)
+        assert kwargs["cmp_ratio"] == (ratio if ratio else 1)
+        assert kwargs["batch_size"] == result.num_reqs
+        assert kwargs["max_seqlen_q"] >= 0
+        assert kwargs["max_seqlen_ori_kv"] >= 0
+        assert kwargs["max_seqlen_cmp_kv"] == (max(kwargs["max_seqlen_ori_kv"] // ratio, 1) if ratio else 0)
+        assert kwargs["seqused_ori_kv"] is not None
+        assert (kwargs["seqused_cmp_kv"] is None) is (ratio == 0)
+    assert all(result.a5_smla_plans[ratio].numel() == resized for ratio in (0, 2, 1))
+    assert result.smla_metadata is result.a5_smla_plans[0]
+    assert result.smla_metadata.data_ptr() == swa_builder._a5_smla_metadata.data_ptr()
+
+
 @pytest.mark.parametrize("draft", [False, True])
 def test_flashmla_decode_preserves_rows_without_smla_plans(builders, monkeypatch, draft):
     fixture = builders(max_seqs=4)["swa"]
@@ -1857,12 +1909,16 @@ def test_flashmla_decode_preserves_rows_without_smla_plans(builders, monkeypatch
 
 
 @pytest.mark.parametrize("in_graph", [False, True])
-def test_a5_noncausal_draft_plan_keeps_actual_window_lengths(builders, monkeypatch, in_graph):
+@pytest.mark.parametrize("delivered", [False, True], ids=["a5", "mode4"])
+def test_noncausal_draft_plan_keeps_actual_window_lengths(builders, monkeypatch, in_graph, delivered):
     builder = builders()["swa"]
     builder._uses_a5_packed_cache = True
     builder._a5_smla_metadata = torch.empty(dsa_v41.V41_METADATA_BUFFER_SIZE, dtype=torch.int32)
     builder._a5_smla_length_rows = torch.empty(64, 1, dtype=torch.int32)
     builder.vllm_config.model_config.hf_text_config.compress_ratios = [0, 0, 2, 1]
+    if delivered:
+        profile = replace(get_hardware_profile(AscendDeviceType.A5), smla_quant_mode=4)
+        monkeypatch.setattr(dsa_v41, "get_current_hardware_profile", lambda: profile)
     calls = []
 
     def make_indices(*args, **kwargs):
@@ -1889,6 +1945,10 @@ def test_a5_noncausal_draft_plan_keeps_actual_window_lengths(builders, monkeypat
     assert torch.count_nonzero(ori[common.num_actual_tokens :]) == 0
     assert torch.count_nonzero(cmp) == 0
     assert not kw["has_cmp_kv"]
+    if delivered:
+        assert (result.ori_win_left, result.ori_win_right) == (-1, -1)
+    else:
+        assert (result.ori_win_left, result.ori_win_right) == (builder._window_size - 1, 0)
 
 
 @pytest.mark.parametrize(

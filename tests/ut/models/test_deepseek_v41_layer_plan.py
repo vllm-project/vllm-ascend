@@ -12,6 +12,7 @@ pytest.importorskip(
 import torch
 from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
 
+from vllm_ascend.models.deepseek_v41 import model as deepseek_v41_model
 from vllm_ascend.models.deepseek_v41.model import (
     DeepseekV41SharedAttentionState,
     build_layer_plan,
@@ -78,3 +79,18 @@ def test_shared_state_resets_sparse_attention_metadata():
 
     assert state.topk_indices is topk_indices
     assert state.candidates is candidates
+
+
+def test_disabled_candidate_filter_drops_candidate_roles(monkeypatch, text_config: DeepseekV41Config):
+    monkeypatch.setattr(
+        deepseek_v41_model.DeviceOperator,
+        "supports_dsa_candidate_filter",
+        staticmethod(lambda: False),
+    )
+
+    topology = build_layer_plan(text_config)
+
+    assert topology.candidate_source_layer_id == -1
+    assert not any(role.is_candidate_source or role.uses_candidate_filter for role in topology.layers)
+    assert topology.layer(26).index_source_layer == 24
+    assert topology.layer(26).kv_source_layer == 20

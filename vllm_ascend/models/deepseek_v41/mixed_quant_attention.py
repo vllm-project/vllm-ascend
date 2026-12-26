@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import torch
 
+from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.ops import packaged_attention as ops
 from vllm_ascend.ops.triton.build_window_indices import (
     build_window_indices_triton,
@@ -256,21 +257,39 @@ def qsmla(
     compressed_lengths=None,
 ):
     ori_indices, ori_lengths = _resolve_window_indices(q, metadata, window_size)
+    quant_mode = get_current_hardware_profile().smla_quant_mode
+    explicit_contract = quant_mode != 1
+    if explicit_contract:
+        ori_indices = ori_indices.clamp_min(0)
     has_cmp = cmp_kv is not None
     if has_cmp:
-        cmp_indices = compressed_indices[:, None, :].to(torch.int32).contiguous()
-        cmp_lengths = compressed_lengths
+        raw_cmp_indices = compressed_indices[:, None, :]
+        if explicit_contract:
+            # The delivered mode-4 reader rejects negative sparse indices; -1 is
+            # the "no entry" sentinel, so clamp it to a safe slot and bound the
+            # length by the number of real entries when the caller has no mask.
+            cmp_indices = raw_cmp_indices.to(torch.int32).clamp_min(0).contiguous()
+            cmp_lengths = (
+                compressed_lengths
+                if compressed_lengths is not None
+                else (compressed_indices >= 0).sum(dim=-1, keepdim=True).to(torch.int32)
+            )
+        else:
+            cmp_indices = raw_cmp_indices.to(torch.int32).contiguous()
+            cmp_lengths = compressed_lengths
     else:
         cmp_indices = None
         cmp_lengths = None
     ratio = metadata.attention.compress_ratio if has_cmp else 0
     plans = metadata.swa.a5_smla_plans
-    if plans is None or ratio not in plans:
-        raise RuntimeError(f"A5 MLA plan c{ratio} was not prepared by the metadata builder")
-    task_metadata = plans[ratio]
+    if explicit_contract:
+        task_metadata = plans[ratio] if plans is not None and ratio in plans else metadata.swa.smla_metadata
+    else:
+        if plans is None or ratio not in plans:
+            raise RuntimeError(f"A5 MLA plan c{ratio} was not prepared by the metadata builder")
+        task_metadata = plans[ratio]
     wait_for_device_metadata(DeviceMetadataStage.ATTENTION, id(task_metadata))
-    output, _ = ops.mixed_quant_sparse_flash_mla(
-        q,
+    attention_kwargs = dict(
         ori_kv=ori_kv,
         cmp_kv=cmp_kv,
         ori_sparse_indices=ori_indices,
@@ -284,11 +303,17 @@ def qsmla(
         cmp_topk_length=cmp_lengths if has_cmp else None,
         sinks=sinks.detach().float().contiguous(),
         metadata=task_metadata,
-        quant_mode=1,
+        quant_mode=quant_mode,
         softmax_scale=softmax_scale,
         layout_q="TND",
         layout_kv="PA_BBND",
         return_softmax_lse=False,
+    )
+    if explicit_contract:
+        attention_kwargs["cmp_ratio"] = ratio if has_cmp else 1
+    output, _ = ops.mixed_quant_sparse_flash_mla(
+        q,
+        **attention_kwargs,
     )
     return output
 

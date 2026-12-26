@@ -879,3 +879,39 @@ def test_delivered_indexer_quant_scatter_and_warmup(monkeypatch: pytest.MonkeyPa
     A5DeviceAdaptor.warmup_indexer_quant_scatter(kv, slots)
     indexer_quant_cache.assert_called_once()
     assert indexer_quant_cache.call_args.args[3].tolist() == [-1, -1]
+
+
+def test_v41_delivered_mhc_pre_and_post_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    x = torch.randn(3, 4, 8)
+    fn, scale, base = torch.randn(24, 32), torch.randn(3), torch.randn(24)
+    post, pre = torch.ones(3, 4), torch.ones(3, 4)
+    delivered_pre = mock.MagicMock(return_value=(torch.zeros(3, 8), post, torch.zeros(3, 16), pre, None))
+    delivered_post = mock.MagicMock(return_value=x + 1)
+    delivered_ops = {"mhc_pre_sinkhorn": delivered_pre, "mhc_post": delivered_post}
+    monkeypatch.setattr(
+        BaseDeviceAdaptor, "_load_cann_transformer_op", staticmethod(lambda name, **_kw: delivered_ops[name])
+    )
+    profile = _profile_with_capabilities(HardwareCapability.MHC_V41_DELIVERED)
+    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: profile)
+
+    y, actual_post, actual_comb, actual_pre = BaseDeviceAdaptor.mhc_pre_v41(x, fn, scale, base, 4, 20, 1e-6, 1e-5)
+    assert delivered_pre.call_args.args[4:] == (4, 20, 1e-5, 1e-6, True)
+    assert y.shape == (3, 8)
+    assert actual_post is post and actual_pre is pre
+    assert actual_comb.shape == (3, 4, 4)
+
+    residual = x
+    layer_out = torch.randn(3, 8)
+    result = BaseDeviceAdaptor.mhc_post_v41(layer_out, residual, post, actual_comb)
+    assert result is delivered_post.return_value
+    delivered_post.assert_called_once_with(residual, actual_comb, layer_out, post)
+
+    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    with pytest.raises(RuntimeError, match="MHC_V41_DELIVERED"):
+        BaseDeviceAdaptor.mhc_pre_v41(x, fn, scale, base, 4, 20, 1e-6, 1e-5)
+    with pytest.raises(RuntimeError, match="MHC_V41_DELIVERED"):
+        BaseDeviceAdaptor.mhc_post_v41(layer_out, residual, post, actual_comb)
+
+
+def test_dsa_candidate_filter_contract() -> None:
+    assert BaseDeviceAdaptor.supports_dsa_candidate_filter() is True

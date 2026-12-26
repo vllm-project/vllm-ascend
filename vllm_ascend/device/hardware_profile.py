@@ -253,6 +253,9 @@ class HardwareCapability(Enum):
     INPLACE_PARTIAL_ROTARY_MUL_DELIVERED = auto()
     # Route mHC pre/post operators through CANN cann_ops_transformer (mhc_pre_sinkhorn / mhc_post).
     MHC_DELIVERED = auto()
+    # Route DeepSeek-V4.1 mHC pre/post through the delivered mhc_pre_sinkhorn
+    # (outFlag=True) and mhc_post operators.
+    MHC_V41_DELIVERED = auto()
     # Route text-only DeepSeek-V4 hash gating through PyTorch Adapter (PTA)
     # torch_npu.npu_moe_gating_top_k while keeping VL/EPLB on the custom op.
     MOE_GATING_TOP_K_HASH_PTA = auto()
@@ -398,6 +401,10 @@ class HardwareProfile:
     # First row count where the integrated Qwen4Exp HC gate-mix wrapper is
     # faster than the one-row kernel on this hardware family.
     qwen4exp_hc_gate_mix_row_block_min_rows: int = 2048
+    # Quant mode of the packaged mixed-quant SparseFlashMla reader over the
+    # shared DeepSeek-V4.1 packed cache. The row layout is shared; each
+    # generation's operators interpret the same rows with their own mode.
+    smla_quant_mode: int = 1
 
     def supports(self, capability: HardwareCapability) -> bool:
         """Return whether the exact documented ``capability`` contract is available."""

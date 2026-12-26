@@ -76,3 +76,52 @@ def test_attention_requires_its_own_build_plan(monkeypatch, plans):
             sinks=torch.zeros(64),
             softmax_scale=1,
         )
+
+
+def test_mode4_qsmla_clamps_indices_and_uses_fallback_plan(monkeypatch):
+    plans = {0: torch.full((1024,), 7, dtype=torch.int32)}
+    fallback_plan = torch.full((1024,), 9, dtype=torch.int32)
+    metadata = SimpleNamespace(
+        swa=SimpleNamespace(
+            a5_smla_plans=plans,
+            smla_metadata=fallback_plan,
+            ori_sparse_indices=torch.tensor([[[-1, 3, 5]]], dtype=torch.int32),
+            ori_topk_length=torch.full((1, 1), 2, dtype=torch.int32),
+            block_table=torch.zeros((1, 1), dtype=torch.int32),
+            query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+            seq_lens=torch.tensor([6], dtype=torch.int32),
+        ),
+        attention=SimpleNamespace(
+            compress_ratio=2,
+            block_table=None,
+            cache_seq_lens=None,
+        ),
+    )
+    monkeypatch.setattr(mqa, "get_current_hardware_profile", lambda: SimpleNamespace(smla_quant_mode=4))
+    monkeypatch.setattr(mqa, "wait_for_device_metadata", lambda stage, group: None)
+    captured = {}
+
+    def mla(query, **kwargs):
+        captured.update(kwargs)
+        return query, None
+
+    monkeypatch.setattr(mqa.ops, "mixed_quant_sparse_flash_mla", mla)
+    q = torch.zeros((1, 64, 512))
+    result = mqa.qsmla(
+        q,
+        torch.empty(1),
+        torch.empty(1),
+        metadata,
+        torch.tensor([[-1, 4, -1, 6]], dtype=torch.int32),
+        window_size=128,
+        sinks=torch.zeros(64),
+        softmax_scale=1,
+    )
+
+    assert result is q
+    assert captured["metadata"] is fallback_plan
+    assert captured["quant_mode"] == 4
+    assert captured["cmp_ratio"] == 2
+    assert captured["ori_sparse_indices"].min().item() >= 0
+    assert captured["cmp_sparse_indices"].min().item() >= 0
+    assert captured["cmp_topk_length"].tolist() == [[2]]

@@ -253,6 +253,11 @@ class BaseDeviceAdaptor:
         return None
 
     @staticmethod
+    def supports_dsa_candidate_filter() -> bool:
+        """Return whether DeepSeek-V4.1 can use the folded two-level candidate TopK."""
+        return True
+
+    @staticmethod
     def host_register_flags() -> int:
         """ACL host registration flags for all Ascend device families."""
         # PINNED is unnecessary for UVA and can fail on newer HDK versions.
@@ -353,6 +358,65 @@ class BaseDeviceAdaptor:
             comb.unsqueeze(dim=0),
         )
         return y.squeeze(dim=0)
+
+    @staticmethod
+    def mhc_pre_v41(
+        x: torch.Tensor,
+        hc_fn: torch.Tensor,
+        hc_scale: torch.Tensor,
+        hc_base: torch.Tensor,
+        hc_mult: int,
+        sinkhorn_iters: int,
+        norm_eps: float,
+        hc_eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Dispatch DeepSeek-V4.1 mHC pre-layer Sinkhorn to the delivered op.
+
+        Unlike the in-tree ``npu_hc_pre_v3`` operator, the delivered
+        ``mhc_pre_sinkhorn`` returns the full ``(y, post, comb, pre)`` tuple
+        with ``outFlag=True``. ``x`` and ``hc_fn`` are already padded by the
+        caller to a width the operator accepts, and ``sinkhorn_iters`` has the
+        operator's floor applied.
+        """
+        if not get_current_hardware_profile().supports(HardwareCapability.MHC_V41_DELIVERED):
+            raise RuntimeError("DeepSeek-V4.1 delivered mHC requires HardwareCapability.MHC_V41_DELIVERED.")
+        op = BaseDeviceAdaptor._load_cann_transformer_op("mhc_pre_sinkhorn")
+        # CANN mhc_pre_sinkhorn schema: (x, phi, alpha, bias, hcMult,
+        # numIters, hcEps, normEps, outFlag). hcEps precedes normEps, and
+        # outFlag=True returns (y, post, h_res, h_pre, ...).
+        out = op(
+            x,
+            hc_fn,
+            hc_scale,
+            hc_base,
+            hc_mult,
+            sinkhorn_iters,
+            hc_eps,
+            norm_eps,
+            True,
+        )
+        if len(out) < 4:
+            raise RuntimeError(f"mhc_pre_sinkhorn returned {len(out)} values; four are required for DeepSeek-V4.1")
+        y, post, h_res, pre = out[:4]
+        return y, post, h_res.reshape(-1, hc_mult, hc_mult), pre
+
+    @staticmethod
+    def mhc_post_v41(
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor,
+    ) -> torch.Tensor:
+        """Dispatch DeepSeek-V4.1 mHC post-layer residual update to the delivered op.
+
+        ``residual`` is the ``[T, n, D]`` stream, ``comb`` the ``[T, n, n]``
+        Sinkhorn matrix, and ``x``/``post`` the ``[T, D]``/``[T, n]`` sub-layer
+        output and coefficients, matching the delivered ``mhc_post`` schema.
+        """
+        if not get_current_hardware_profile().supports(HardwareCapability.MHC_V41_DELIVERED):
+            raise RuntimeError("DeepSeek-V4.1 delivered mHC requires HardwareCapability.MHC_V41_DELIVERED.")
+        op = BaseDeviceAdaptor._load_cann_transformer_op("mhc_post")
+        return op(residual, comb, x, post)
 
     @staticmethod
     def dsa_compressor(

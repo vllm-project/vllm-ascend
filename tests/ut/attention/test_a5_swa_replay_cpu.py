@@ -22,7 +22,11 @@ def _load_query_inputs():
     prepare = next(n for n in builder.body if isinstance(n, ast.FunctionDef) and n.name == "_prepare_query_inputs")
     future = ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)
     module = ast.fix_missing_locations(ast.Module(body=[future, views_cls, prepare], type_ignores=[]))
-    scope = {"torch": torch, "build_replay_swa_visible_lens": Mock()}
+    scope = {
+        "torch": torch,
+        "build_replay_swa_visible_lens": Mock(),
+        "get_current_hardware_profile": lambda: SimpleNamespace(smla_quant_mode=1),
+    }
     exec(compile(module, str(SOURCE), "exec"), scope)
     return scope["_prepare_query_inputs"], scope
 
