@@ -282,6 +282,9 @@ a5:
 #        size: 2
   single_node:
     test_config:
+      - name: ascendc-batch-invariant-ops-a5
+        os: linux-a5-1
+        tests: tests/e2e/nightly/single_node/ops/singlecard_ops/test_ascendc_batch_invariant_ops.py
       # A5 single-node KV-pool A/B case (mooncake).
       - name: kv-pool-qwen38-27b-w8a8-mxfp8-a5
         os: linux-a5-2

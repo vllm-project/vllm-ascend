@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from unittest.mock import patch
+
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
@@ -67,3 +69,39 @@ def _check_ascendc_reductions(_rank):
 def test_ascendc_batch_invariant_reductions():
     # Registration changes process-wide torch functions and NPU dispatch tables.
     torch.multiprocessing.spawn(_check_ascendc_reductions, nprocs=1)
+
+
+def _run_matmul(op, probe, rhs, lhs):
+    probe.reset_mock()
+    result = op(lhs.npu(), rhs).cpu()
+    probe.assert_called_once()
+    return result
+
+
+def _check_ascendc_matmuls(_rank):
+    assert bi.HAS_ASCENDC_BATCH_INVARIANT, "The nightly image must provide batch_invariant_ops"
+    ops = torch.ops.batch_invariant_ops
+    # ATen captures these callables during registration. Forward every call to the real kernel.
+    with (
+        patch.object(ops, "npu_mm_batch_invariant", wraps=ops.npu_mm_batch_invariant) as mm,
+        patch.object(ops, "npu_matmul_batch_invariant", wraps=ops.npu_matmul_batch_invariant) as matmul,
+    ):
+        bi.enable_batch_invariant_mode()
+
+    generator = torch.Generator().manual_seed(42)
+    for dtype in (torch.float16, torch.bfloat16):
+        for op, probe, shape in ((torch.mm, mm, (32, 256)), (torch.matmul, matmul, (8, 16, 256))):
+            x = torch.randn(shape, generator=generator).to(dtype)
+            weight = torch.randn((256, 128), generator=generator).to(dtype)
+            expected = (x.float() @ weight.float()).to(dtype)
+            rhs = weight.npu()
+
+            batched = _run_matmul(op, probe, rhs, x)
+            torch.testing.assert_close(batched, expected, rtol=0.01, atol=0.001)
+            torch.testing.assert_close(_run_matmul(op, probe, rhs, x[:1]), batched[:1], rtol=0, atol=0)
+            perm = torch.randperm(len(x), generator=generator)
+            torch.testing.assert_close(_run_matmul(op, probe, rhs, x[perm]), batched[perm], rtol=0, atol=0)
+
+
+def test_ascendc_batch_invariant_matmuls():
+    torch.multiprocessing.spawn(_check_ascendc_matmuls, nprocs=1)
