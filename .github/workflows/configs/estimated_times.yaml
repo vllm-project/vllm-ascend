@@ -227,6 +227,7 @@ estimated_times:
   tests/e2e/pull_request/two_card/ops/test_activation.py: 40
   tests/e2e/pull_request/two_card/test_eplb_placement_export.py: 50
   tests/e2e/pull_request/two_card/test_kimi_kda_fused_norm_gate.py: 80
+  tests/e2e/pull_request/two_card/test_vocab_parallel_embedding.py: 60
   tests/e2e/pull_request/one_card/test_linear_quantization.py: 50
   tests/e2e/pull_request/one_card/test_gumbel_sampling.py: 200
   tests/e2e/pull_request/one_card/test_thinking_budget.py: 60
