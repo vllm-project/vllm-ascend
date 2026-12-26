@@ -1,0 +1,8 @@
+pr: 28628
+entries:
+  - category: feature
+    text: >-
+      Qwen3.5 MoE users can set
+      `additional_config.scheduler_config.enable_pp_sequence_parallel` to `true` with
+      FlashComm1 and expert parallelism to shard tokens within each pipeline stage.
+      Stages exchange complete token rows. The option defaults to `false`.
