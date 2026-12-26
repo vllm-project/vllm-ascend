@@ -1,0 +1,6 @@
+pr: 28353
+entries:
+  - category: bugfix
+    text: >-
+      Fixed incorrect BailingMoE Lightning Attention outputs when prefill
+      crosses a 256-token block boundary or resumes from cached state.

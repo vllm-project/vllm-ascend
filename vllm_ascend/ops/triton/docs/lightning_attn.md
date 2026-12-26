@@ -39,8 +39,8 @@ They have no individual entry point — they only ever run as one pipeline dispa
 
     $$
     O_t = \underbrace{\sum_{j \le t,\ \lfloor j/B \rfloor = \lfloor t/B \rfloor} e^{-s (t-j)} (Q_t \cdot K_j) V_j}_{\text{\_fwd\_diag\_kernel}}
-        + \underbrace{\sum_{j < t,\ \lfloor j/B \rfloor \ne \lfloor t/B \rfloor} e^{-s (t-j-1)} (Q_t \cdot K_j) V_j
-        + e^{-s t} \, Q_t \cdot KV_{\text{hist}}}_{\text{\_fwd\_kv\_parallel} \to \text{\_fwd\_kv\_reduce} \to \text{\_fwd\_none\_diag\_kernel}}
+        + \underbrace{\sum_{j < t,\ \lfloor j/B \rfloor \ne \lfloor t/B \rfloor} e^{-s (t-j)} (Q_t \cdot K_j) V_j
+        + e^{-s (t+1)} \, Q_t \cdot KV_{\text{hist}}}_{\text{\_fwd\_kv\_parallel} \to \text{\_fwd\_kv\_reduce} \to \text{\_fwd\_none\_diag\_kernel}}
     $$
 
     The KV state is updated as:
@@ -49,8 +49,8 @@ They have no individual entry point — they only ever run as one pipeline dispa
     KV_{\text{hist}}' = e^{-s n} KV_{\text{hist}} + \sum_{j=0}^{n-1} e^{-s (n-1-j)} K_j \otimes V_j
     $$
 
-    where $B$ is `BLOCK` and $n$ is the sequence length. **Note that the cross-block
-    exponent is $t-j-1$, not $t-j$**; see Constraints.
+    where $B$ is `BLOCK` and $n$ is the sequence length.
+    Token indices start at zero. The first query in each block decays the incoming KV state once.
 
 - **Algorithm flow**:
 
@@ -59,7 +59,7 @@ They have no individual entry point — they only ever run as one pipeline dispa
     | 1 | `_fwd_diag_kernel` | intra-block causal attention, writes `Out` directly |
     | 2 | `_fwd_kv_parallel` | each block independently computes $\sum_j e^{-s(B-1-j)} K_j \otimes V_j$ into `KV[b, h, block]` |
     | 3 | `_fwd_kv_reduce` | **exclusive** prefix scan of `KV` along the block axis: `KV[i]` is overwritten with the state in front of block `i`, and the final state is written back to `KV_HISTORY` |
-    | 4 | `_fwd_none_diag_kernel` | $Q_t \cdot KV[\text{block}] \cdot e^{-s\,t_{\text{local}}}$, **accumulated** onto the `Out` of step 1 |
+    | 4 | `_fwd_none_diag_kernel` | $Q_t \cdot KV[\text{block}] \cdot e^{-s (t_{\text{local}}+1)}$, **accumulated** onto the `Out` of step 1 |
 
 - **Dispatch chain**:
 
@@ -166,14 +166,6 @@ triggers a recompilation.
 
 - Inference forward only. `_attention` subclasses `torch.autograd.Function` and calls
   `save_for_backward`, but **implements no `backward`** — a backward pass raises.
-- **Cross-block decay carries an extra factor of $e^{s}$ relative to the exact recurrence.**
-  The `k_decay` of `_fwd_kv_parallel` decays a block state down to the **last token** of
-  that block (`exp(-s*(BLOCK-1-j))`), while `_fwd_none_diag_kernel` replays it as
-  `exp(-s*t_local)`, so a cross-block token pair is weighted $e^{-s(t-j-1)}$ where an
-  intra-block pair at the same distance is weighted $e^{-s(t-j)}$. This matches the
-  upstream vLLM / MiniMax GPU implementation — it is porting fidelity, not something
-  introduced here — so it is left unchanged, and the reference in the tests is built to
-  the same convention. Sync with upstream before changing the decay convention.
 - **`d` must be ≤ 128.** For `d > 128`, `lightning_attention_npu` chunks `d` with
   `m = 128`, but each iteration passes the **whole** `kv_history` (`[b, h, d, e]`) to the
   kernel, which addresses it as `off_bh * d * e` with `d = 128` — the reads and writes
@@ -184,8 +176,7 @@ triggers a recompilation.
   asserted in the wrapper).
 - **`block_size` is ignored.** Both `jit_linear_forward_prefix` and
   `lightning_attention_npu` accept `block_size`, but `_attention.forward` hardcodes
-  `BLOCK = 256`; passing 64 gives exactly the same result as passing 256. This silent
-  behaviour is worth knowing because block boundaries feed into the decay convention above.
+  `BLOCK = 256`; passing 64 gives exactly the same result as passing 256.
 - `kv_history` / `kv_caches` must be float32 and contiguous; `_fwd_kv_reduce` **writes
   them in place**. A test must `clone()` before dispatching, otherwise the reference is
   handed the already-updated value.
@@ -194,9 +185,6 @@ triggers a recompilation.
 - Prefix semantics: the returned `kv[:, :, i]` is the state **in front of** block `i`
   (exclusive scan), so `kv[:, :, 0]` always equals the incoming `kv_history` and the final
   state is `kv[:, :, -1]`.
-- Segmented prefill is equivalent to one-shot prefill only on a **256-aligned** split.
-  Splitting elsewhere changes which token pairs count as "same block", so the result
-  differs from the one-shot computation (by a factor of order $e^{s}$).
 - For tail-block padding rows, `_fwd_diag_kernel` performs an **extra `tl.where` reset**
   on top of `tl.load(..., other=0.0)` (#10276): on Ascend, the vector-to-cube transfer may
   not clear out-of-bound data, and the residue reaching `tl.dot` produces NaN.
