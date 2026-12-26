@@ -3104,3 +3104,49 @@ def test_spec_padding_keeps_existing_token_limit() -> None:
     builder.decode_cudagraph_max_bs = 4
     assert builder._can_pad_spec_decode(4, 4)
     assert not builder._can_pad_spec_decode(4, 16)
+
+
+def test_pcp_host_chunks_reuse_only_identical_boundaries(monkeypatch):
+    cls = ascend_gdn_attn_builder.AscendGDNPCPMetadataBuilder
+    builder = object.__new__(cls)
+    device = torch.device("cpu")
+    build = Mock(wraps=ascend_gdn_attn_builder._build_non_spec_chunked_prefill_metadata)
+    monkeypatch.setattr(ascend_gdn_attn_builder, "_build_non_spec_chunked_prefill_metadata", build)
+    starts = torch.tensor([0, 64, 128], dtype=torch.int32)
+    first = builder._pcp_host_chunks(starts, device)
+    assert first.head_sharded_pcp
+    assert first.chunk_indices_chunk64_host == (0, 0, 1, 0)
+    assert first.chunk_indices_chunk64 is None and first.chunk_offsets_chunk64 is None
+    first.num_decodes = 1
+    second = builder._pcp_host_chunks(starts.clone(), device)
+    assert second is not first and second.num_decodes == 0
+    assert build.call_count == 1
+
+    starts[1] = 63
+    changed = builder._pcp_host_chunks(starts, device)
+    assert changed.cu_seqlens_host == (0, 63, 128)
+    assert changed.chunk_indices_chunk64_host == (0, 0, 1, 0, 1, 1)
+    assert build.call_count == 2
+    starts[1] = 0
+    compact = builder._pcp_host_chunks(starts, device)
+    assert compact.keep_meta is not None
+    assert builder._pcp_host_chunks(starts, device).keep_meta is not compact.keep_meta
+    assert build.call_count == 4
+
+
+@pytest.mark.parametrize(
+    "device,dtype,checkpoints,available,expected",
+    [
+        ("cpu", torch.bfloat16, False, True, False),
+        ("npu", torch.float16, False, True, False),
+        ("npu", torch.bfloat16, True, True, False),
+        ("npu", torch.bfloat16, False, False, False),
+        ("npu", torch.bfloat16, False, True, True),
+    ],
+)
+def test_pcp_host_chunks_require_fused_prefill(monkeypatch, device, dtype, checkpoints, available, expected):
+    builder = object.__new__(ascend_gdn_attn_builder.AscendGDNPCPMetadataBuilder)
+    builder.vllm_config = SimpleNamespace(model_config=SimpleNamespace(dtype=dtype))
+    builder._ascend_gdn_checkpoints = checkpoints
+    monkeypatch.setattr(AscendGatedDeltaNetAttention, "_supports_host_metadata_prefill", lambda: available)
+    assert builder._can_use_pcp_host_chunks(SimpleNamespace(type=device)) is expected
