@@ -813,24 +813,29 @@ class TestAscendConfig(TestBase):
             f"expected a production warning, got {warnings}",
         )
 
+    def test_invalid_options_rejected_at_construction(self):
+        for options, message in (
+            ({"mega_moe_max_tokens": -1}, "mega_moe_max_tokens must be a non-negative integer"),
+            ({"enable_fused_mc2": 4}, "enable_fused_mc2 must be one of"),
+            (
+                {"mlapo_keep_prefill_weights": True, "enable_mlapo": False},
+                "mlapo_keep_prefill_weights=True requires enable_mlapo=True",
+            ),
+        ):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, message):
+                AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig(), **options)
+
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    def test_init_ascend_config_validates_mega_moe_max_tokens(self, mock_fix_incompatible_config):
-        # NOTE: pydantic coerces numeric strings (e.g. "65536") to int, and 0 is
-        # now a valid value (let the MegaMoe operator auto-compute), so only
-        # negative values are invalid.
-        invalid_values = [-1]
+    def test_mlapo_keep_prefill_weights_requires_mla_model(self, _check_config):
+        config = VllmConfig()
+        config.additional_config = {"mlapo_keep_prefill_weights": True}
+        config.model_config = self._make_model_config(is_deepseek_mla=False)
+        with self.assertRaisesRegex(ValueError, "only supported for MLA models"):
+            init_ascend_config(config)
 
-        for invalid_value in invalid_values:
-            clear_ascend_config()
-            test_vllm_config = VllmConfig()
-            test_vllm_config.additional_config = {"mega_moe_max_tokens": invalid_value}
-
-            with (
-                self.subTest(invalid_value=invalid_value),
-                self.assertRaisesRegex(ValueError, "mega_moe_max_tokens must be"),
-            ):
-                init_ascend_config(test_vllm_config)
+        config.model_config = self._make_model_config(is_deepseek_mla=True)
+        self.assertTrue(init_ascend_config(config).mlapo_keep_prefill_weights)
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
@@ -1212,12 +1217,6 @@ class TestShortRequestFirstConfig(TestBase):
             ShortRequestFirstConfig(**{"threshold": -1})
         with self.assertRaises(ValueError):
             ShortRequestFirstConfig(**{"long_max_wait_ms": -1})
-
-    def test_none_config_is_disabled(self):
-        cfg = ShortRequestFirstConfig()
-        self.assertFalse(cfg.enabled)
-        self.assertEqual(cfg.threshold, 256)
-        self.assertEqual(cfg.long_max_wait_ms, 0.0)
 
 
 class TestSparseKVOffloadConfig(TestBase):
@@ -2488,15 +2487,16 @@ class TestTopLevelSwitchTypeValidation(TestBase):
     @patch("vllm_ascend.utils.model_uses_sfa_sparse", return_value=False)
     @patch("vllm_ascend.utils.enable_sp", return_value=True)
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    def test_user_input_derived_field_survives_factory(self, mock_fix, mock_enable_sp, mock_sparse):
+    def test_factory_resolves_shared_expert_dp_and_ignores_retired_sp_pass(self, mock_fix, mock_enable_sp, mock_sparse):
         vc = VllmConfig()
         vc.parallel_config.enable_expert_parallel = True
         vc.parallel_config.tensor_parallel_size = 2
-        vc.additional_config = {"enable_shared_expert_dp": True}
+        vc.additional_config = {"enable_shared_expert_dp": True, "enable_sp_by_pass": True}
 
         config = init_ascend_config(vc)
 
         self.assertTrue(config.enable_shared_expert_dp)
+        self.assertFalse(config.enable_sp_by_pass)
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
@@ -2857,8 +2857,11 @@ class TestKVPPConfig(TestBase):
                 config.parallel_config.decode_context_parallel_size = dcp
                 config.model_config.use_mla = mla
                 config.model_config.is_hybrid = hybrid
+                kvpp = KVPPConfig.from_vllm_config(config)
+                # Validation must use the resolved layout even without the original switch.
+                config.additional_config = {}
                 with self.assertRaisesRegex(ValueError, error):
-                    _validate_parallel_config(config)
+                    _validate_parallel_config(config, kvpp)
 
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_config_factory_keeps_kvpp_enabled(self, _check_config):

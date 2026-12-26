@@ -86,6 +86,27 @@ def test_hisparse_device_lengths_only_for_target(runner):
     assert not policy.can_skip_qwen_cpu_length_sync(runner)
 
 
+def test_hisparse_target_with_dense_mtp_layout_backend(runner):
+    from vllm_ascend.models.qwen4_exp import hisparse, qsa
+
+    def group(backend):
+        return NS(backend=backend, get_metadata_builder=lambda _: object.__new__(backend.get_builder_cls()))
+
+    target = group(hisparse.AscendQSAHiSparseBackend)
+    draft = group(qsa.AscendQSAHiSparseDraftBackend)
+    indexer = group(qsa.AscendQSAIndexerBackend)
+    runner.attn_groups = [[target, indexer, draft]]
+    runner.speculator.attn_groups = [[draft]]
+    runner.speculator.attn_backend = draft.backend
+    assert policy.can_skip_qwen_cpu_length_sync(runner)
+
+    runner.attn_groups = [[draft, indexer]]
+    assert not policy.can_skip_qwen_cpu_length_sync(runner)
+    runner.attn_groups = [[target, indexer]]
+    draft.get_metadata_builder = target.get_metadata_builder
+    assert not policy.can_skip_qwen_cpu_length_sync(runner)
+
+
 def test_upstream_qsa_builder_remains_supported(runner):
     from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAMetadataBuilder
 
