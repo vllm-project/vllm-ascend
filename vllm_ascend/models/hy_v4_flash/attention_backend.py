@@ -50,6 +50,7 @@ from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import (
     window_candidates,
 )
 from vllm_ascend.ops.triton.hy_v4_flash.build_indexpool_candidates import sparse_candidates
+from vllm_ascend.ops.triton.hy_v4_flash.c8_layout import _LATENT, _ROPE
 from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import (
     empty_packed_c8_rows,
     gather_compact_c8_packed_rows,
@@ -528,6 +529,102 @@ class _SparsePrefillAttention:
         return selected, context
 
 
+# Query chunk sizes and the longest history eligible for a shared read.
+_PREFILL_QUERY_CHUNK = 64
+_WINDOW_PREFILL_QUERY_CHUNK = 128
+_SPARSE_PREFILL_MAX_HISTORY_LEN = 8192
+
+# Reference query length for the dense prefill score limit.
+_DENSE_PREFILL_QUERY_LEN = 2048
+
+
+def _prefill_kv_row_limit(layer, c8_rows):
+    """Scale a length in decoded C8 rows to the actual KV width of this layer."""
+    return c8_rows * (_LATENT + _ROPE) // layer.kv_width
+
+
+def _prefill_gather_chunk(layer, max_queries, keys_per_query, max_rows):
+    rows = _prefill_kv_row_limit(layer, max_rows)
+    return max(1, min(max_queries, rows // max(1, keys_per_query)))
+
+
+def _dense_prefill_chunk(layer, seq_len):
+    _, tp8_candidates = BATCH_VERIFY_SPARSE_SHAPE
+    if layer.indexer is not None:
+        return _PREFILL_QUERY_CHUNK if seq_len <= tp8_candidates else QUERY_CHUNK
+    # Match the width of window_candidates, including short requests.
+    window_keys = min(seq_len, layer.window)
+    limit = _WINDOW_PREFILL_QUERY_CHUNK if window_keys <= tp8_candidates else QUERY_CHUNK
+    # Bound the gather by the existing A5 TP8 shape even for models with wider windows.
+    _, tp8_window = BATCH_VERIFY_SWA_SHAPE
+    max_rows = _WINDOW_PREFILL_QUERY_CHUNK * tp8_window
+    return _prefill_gather_chunk(layer, limit, window_keys, max_rows)
+
+
+def _sparse_prefill_plan(layer, num_queries, seq_len, *, use_c8_indexer):
+    """Decide whether to share KV and bound the candidate gather for each block."""
+    candidates = (layer.indexer.budget + 1) * layer.indexer.ratio
+    # Skip the extra index_select when a full read would fetch as many rows or more.
+    candidate_reads = num_queries * candidates
+    reuse = candidate_reads > seq_len and seq_len <= _prefill_kv_row_limit(layer, _SPARSE_PREFILL_MAX_HISTORY_LEN)
+    # C8 Lightning Indexer dispatch requires a full QUERY_CHUNK tile.
+    if use_c8_indexer:
+        return reuse, QUERY_CHUNK
+    # Direct cache reads also materialize the packed rows and dequantization buffers.
+    max_queries = _PREFILL_QUERY_CHUNK if reuse else QUERY_CHUNK
+    _, tp8_candidates = BATCH_VERIFY_SPARSE_SHAPE
+    max_rows = _PREFILL_QUERY_CHUNK * tp8_candidates
+    chunk = _prefill_gather_chunk(layer, max_queries, candidates, max_rows)
+    return reuse, chunk
+
+
+def _use_dense_prefill_gemm(layer, query, kv):
+    """Check whether the entire query slice can attend to one shared KV matrix."""
+    if query.device.type != "npu" or query.dtype != torch.bfloat16:
+        return False
+    if kv.dtype not in (torch.bfloat16, torch.float32):
+        return False
+    # Sliding-window snapshots store a shifted window per row.
+    if layer.topk_snapshot is not None and layer.indexer is None:
+        return False
+
+    match query.shape, kv.shape:
+        case (num_queries, local_heads, query_width), (num_keys, kv_width):
+            if query_width != layer.kv_width or kv_width < layer.kv_width:
+                return False
+            # Keep the A5 TP8 score limit fixed as the actual head count changes.
+            tp8_heads, tp8_candidates = BATCH_VERIFY_SPARSE_SHAPE
+            max_scores = tp8_heads * _DENSE_PREFILL_QUERY_LEN * tp8_candidates
+            return local_heads * num_queries * num_keys <= max_scores
+        case _:
+            return False
+
+
+def _dense_prefill_context(layer, query, kv, positions, start):
+    """Attend to the gathered history. The final rows correspond to this query slice."""
+    num_queries, _, _ = query.shape
+    query_positions = positions[-num_queries:, None]
+    visible = positions[None, :] <= query_positions
+    if layer.indexer is None:
+        visible &= positions[None, :] >= query_positions - layer.window + 1
+
+    keys = kv[:, : layer.kv_width].float()
+    scores = torch.matmul(query.float().transpose(0, 1).contiguous(), keys.T)
+    scores.mul_(layer.scale).masked_fill_(~visible.unsqueeze(0), -torch.inf)
+    sink = layer.learnable_sink_param.view(-1, 1, 1).expand(-1, num_queries, -1)
+    probs = torch.cat((scores, sink), dim=-1).softmax(dim=-1)[..., :-1]
+    context = torch.matmul(probs, keys[:, : layer.latent_dim])
+
+    snapshot = layer.topk_snapshot
+    if snapshot is not None:
+        _, snapshot_width = snapshot.shape
+        width = min(positions.numel(), snapshot_width)
+        target = snapshot[start : start + num_queries, :width]
+        target.copy_(positions[:width].expand_as(target))
+        target.masked_fill_(~visible[:, :width], -1)
+    return context.to(query.dtype).transpose(0, 1).contiguous()
+
+
 def _attend_eager(
     layer,
     meta,
@@ -636,9 +733,25 @@ def _attend_eager(
         use_cann_sparse = layer.use_cann_prefill and fuse_sparse_prefill
         use_c8_indexer = all_prefill and layer.use_c8_prefill_li and is_prefill and may_score_groups
         history_start = max(0, seq_len - num_queries + 1 - layer.window) if layer.indexer is None else 0
+        # Fused sparse attention reads the packed cache directly. Only the ordinary
+        # gather can consume a shared history after selecting sparse candidates.
+        chunk = 1 if verify else QUERY_CHUNK
+        reuse_sparse = False
+        if is_prefill and may_score_groups and layer.use_fp8_cache and not fuse_sparse_prefill:
+            reuse_sparse, chunk = _sparse_prefill_plan(layer, num_queries, seq_len, use_c8_indexer=use_c8_indexer)
+        dense_prefill = (
+            is_prefill
+            and not may_score_groups
+            and num_queries > QUERY_CHUNK
+            and layer.use_fp8_cache
+            and loop_stop == stop
+            and not batch_early_window
+        )
         shared_kv = None
         if (
             reuse_window
+            or dense_prefill
+            or reuse_sparse
             or verify
             and (not may_score_groups or seq_len <= (stop - start) * layer.indexer.ratio * (layer.indexer.budget + 1))
         ):
@@ -672,6 +785,10 @@ def _attend_eager(
                 shared_kv = triton_ops.gather_c8_rows(cache, block_table, block_size, shared_positions)
             else:
                 shared_kv = layer._gather_attention_rows(cache, block_table, block_size, shared_positions)
+            if dense_prefill and _use_dense_prefill_gemm(layer, query[start:stop], shared_kv):
+                context = _dense_prefill_context(layer, query[start:stop], shared_kv, shared_positions, start)
+                write_output(start, stop, _head_bmm(context, wv))
+                continue
         prefill_query = query[start:loop_stop].float() if reuse_window else None
         first_position = seq_len - num_queries
         end_position = seq_len - (stop - loop_stop)
@@ -727,7 +844,8 @@ def _attend_eager(
                 write_output,
             )
             processed_until = loop_stop
-        chunk = 1 if verify else QUERY_CHUNK
+        if dense_prefill:
+            chunk = _dense_prefill_chunk(layer, seq_len)
         early_fusion = layer.use_eager_prefill_fusions and is_prefill and snapshot is None
         sparse_prefill = None
         if use_cann_sparse:
@@ -746,7 +864,8 @@ def _attend_eager(
             history_len = visible_len if verify else seq_len
             score_groups = may_score_groups and (history_len - 1) // layer.indexer.ratio > layer.indexer.budget
             scores = None
-            if shared_kv is not None and not score_groups and not reuse_window:
+            # Only a single verification query can take this unmasked prefix slice.
+            if verify and shared_kv is not None and not score_groups:
                 first = max(0, visible_len - layer.window) if layer.indexer is None else 0
                 selected_slice = slice(first - history_start, visible_len - history_start)
                 selected = shared_positions[selected_slice].unsqueeze(0)

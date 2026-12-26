@@ -1,0 +1,9 @@
+pr: 26440
+entries:
+  - category: performance
+    model: hy4-flash
+    hardware: [A5]
+    text: >-
+      Hy4-Flash-FP8 serving with an FP8 KV cache can reduce time to first token
+      by reusing KV rows during dense and sparse prefill and processing more
+      sliding-window queries together. Eligible requests need no configuration changes.
