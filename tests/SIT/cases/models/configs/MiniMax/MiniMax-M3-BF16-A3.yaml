@@ -23,7 +23,7 @@ test_cases:
       - "$SERVER_PORT"
       - "--trust-remote-code"
       - "--gpu-memory-utilization"
-      - "0.92"
+      - "0.93"
       - "--max-model-len"
       - "10240"
       - "--enable-expert-parallel"
