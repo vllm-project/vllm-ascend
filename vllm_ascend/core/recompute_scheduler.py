@@ -331,7 +331,7 @@ class RecomputeScheduler(Scheduler):
             external_load_encoder_input: list[int] = []
             duplicate_encoder_inputs: list[int] = []
             encoder_evictions: list[tuple[str, int]] = []
-            new_encoder_compute_budget = encoder_compute_budget
+            encoder_compute_cost = 0
             new_cache_hits: list[int] | None = None
             if request.has_encoder_inputs:
                 if vllm_version_is("0.35.0"):
@@ -366,6 +366,7 @@ class RecomputeScheduler(Scheduler):
                         publication_inputs=publication_inputs,
                         new_cache_hits=new_cache_hits,
                     )
+                    encoder_compute_cost = encoder_compute_budget - new_encoder_compute_budget
 
             if vllm_version_is("0.35.0"):
                 num_new_tokens = self._reserve_prefill_lookahead(request, request.num_computed_tokens, num_new_tokens)
@@ -424,6 +425,8 @@ class RecomputeScheduler(Scheduler):
                     # Check before removing the victim or invoking offload/recompute.
                     if not self._request_blocks_can_be_freed(preempted_req):
                         break
+                    if not vllm_version_is("0.35.0") and not self._connector_allows_preemption(preempted_req):
+                        break
 
                     if self.policy == SchedulingPolicy.PRIORITY:
                         # Record the index of the preemption victim to
@@ -452,6 +455,10 @@ class RecomputeScheduler(Scheduler):
                             input_budget += restored + draft_slots
                             req_to_new_blocks.pop(preempted_req_id)
                             scheduled_spec_decode_tokens.pop(preempted_req_id, None)
+                            if not vllm_version_is("0.35.0"):
+                                self.kv_cache_manager.evict_uncomputed_blocks(
+                                    preempted_req_id, preempted_req.num_computed_tokens
+                                )
                             preempted_encoder_inputs = scheduled_encoder_inputs.pop(preempted_req_id, None)
                             if preempted_encoder_inputs:
                                 # Restore encoder compute budget if the preempted
@@ -530,7 +537,11 @@ class RecomputeScheduler(Scheduler):
                 scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
                 if iteration_details is not None:
                     num_scheduled_encoder_inputs += len(encoder_inputs_to_schedule)
-                encoder_compute_budget = new_encoder_compute_budget
+                if vllm_version_is("0.35.0"):
+                    encoder_compute_budget = new_encoder_compute_budget
+                else:
+                    # Keep refunds from requests preempted during KV allocation.
+                    encoder_compute_budget -= encoder_compute_cost
             if encoder_inputs_to_schedule or external_load_encoder_input:
                 if vllm_version_is("0.35.0"):
                     self._allocate_encoder_inputs(
@@ -592,6 +603,16 @@ class RecomputeScheduler(Scheduler):
                 # try to promote blocked statuses while traversing skipped queue.
                 if not self._handle_blocked_waiting_request(request):
                     skip_request(request_queue)
+                    continue
+
+                if (
+                    not vllm_version_is("0.35.0")
+                    and request_queue is self.kv_holding_waiting
+                    and not self._holds_kv_blocks(request)
+                ):
+                    # Its async KV load failed with no valid prefix, so
+                    # _update_waiting_for_remote_kv freed its blocks.
+                    self.waiting.prepend_request(request_queue.pop_request())
                     continue
 
                 if request.num_stale_output_tokens > 0 and not request.drop_stale_output:
@@ -658,6 +679,8 @@ class RecomputeScheduler(Scheduler):
                         ext_tokens, load_kv_async = self.connector.get_num_new_matched_tokens(
                             request, block_aligned_local
                         )
+                        if not vllm_version_is("0.35.0") and request.skip_reading_external_kv:
+                            ext_tokens, load_kv_async = 0, False
 
                         if ext_tokens is None:
                             # The request cannot be scheduled because
@@ -793,6 +816,7 @@ class RecomputeScheduler(Scheduler):
 
                     # Apply Mamba alignment before encoder caps.
                     if self.need_mamba_block_aligned_split:
+                        tokens_before_split = num_new_tokens
                         num_new_tokens = self._mamba_block_aligned_split(
                             request,
                             num_new_tokens,
@@ -801,15 +825,23 @@ class RecomputeScheduler(Scheduler):
                         )
                         if num_new_tokens == 0:
                             break
-                        if pad_spec_decode and num_new_tokens != 1 + self.num_spec_tokens:
-                            # Alignment clipped the placeholder rows. The split
-                            # aligns prefill chunks, but the padded tail rows are
-                            # speculative positions, not prefill tokens. A padded
-                            # request must keep all 1 + num_spec rows or the
-                            # sampler's row count stops matching its query rows,
-                            # so drop the padding instead of shortening it.
-                            num_new_tokens = 1
-                            pad_spec_decode = False
+                        if pad_spec_decode and num_new_tokens != padded_num_tokens:
+                            # Restore only draft slots clipped by Mamba, never an earlier chunk limit.
+                            only_mamba_clipped = num_new_tokens < tokens_before_split == padded_num_tokens
+                            if (
+                                only_mamba_clipped
+                                and num_computed_tokens > 0
+                                and request.num_tokens == request.num_prompt_tokens
+                                and not request.has_encoder_inputs
+                                and not (
+                                    self.mamba_shared_prefix_checkpoint
+                                    and request.shared_prefix_boundary == request.num_prompt_tokens
+                                )
+                            ):
+                                num_new_tokens = padded_num_tokens
+                            else:
+                                num_new_tokens = 1
+                                pad_spec_decode = False
 
                     # Schedule encoder inputs.
                     if request.has_encoder_inputs:
@@ -882,6 +914,11 @@ class RecomputeScheduler(Scheduler):
                 if self.is_encoder_decoder and request.has_encoder_inputs and encoder_inputs_to_schedule:
                     num_encoder_tokens = sum(request.get_num_encoder_embeds(i) for i in encoder_inputs_to_schedule)
 
+                num_recyclable_hit_blocks = 0
+                if not vllm_version_is("0.35.0"):
+                    num_recyclable_hit_blocks = self.kv_cache_manager.num_recyclable_hit_blocks(  # type: ignore[attr-defined]
+                        new_computed_blocks
+                    )
                 reserved_blocks = 0
                 if load_kv_async:
                     # An async load holds its blocks for the whole transfer with
@@ -889,6 +926,8 @@ class RecomputeScheduler(Scheduler):
                     # only if it fits in (free - other in-flight reservations), to
                     # avoid deadlock and predictable preemptions.
                     reserved_blocks = self._inflight_prefill_reserved_blocks()
+                    if not vllm_version_is("0.35.0"):
+                        reserved_blocks += num_recyclable_hit_blocks
 
                 skip_zeroing_group_ids: tuple[int, ...] = ()
                 if load_kv_async and self.connector is not None:
@@ -898,20 +937,22 @@ class RecomputeScheduler(Scheduler):
                         skip_zeroing_group_ids = self.connector.get_loaded_kv_cache_group_ids_for_prefix(
                             request, num_computed_tokens
                         )
-                new_blocks = self.kv_cache_manager.allocate_slots(
-                    request,
-                    num_new_tokens,
-                    num_new_computed_tokens=num_new_local_computed_tokens,
-                    new_computed_blocks=new_computed_blocks,
-                    num_lookahead_tokens=effective_lookahead_tokens,
-                    num_external_computed_tokens=num_external_computed_tokens,
-                    delay_cache_blocks=load_kv_async,
-                    skip_zeroing_group_ids=skip_zeroing_group_ids,
-                    num_encoder_tokens=num_encoder_tokens,
-                    full_sequence_must_fit=self.scheduler_reserve_full_isl,
-                    reserved_blocks=reserved_blocks,
-                    has_scheduled_reqs=bool(self.running),
-                )
+                allocate_kwargs: dict[str, Any] = {
+                    "num_new_computed_tokens": num_new_local_computed_tokens,
+                    "new_computed_blocks": new_computed_blocks,
+                    "num_lookahead_tokens": effective_lookahead_tokens,
+                    "num_external_computed_tokens": num_external_computed_tokens,
+                    "delay_cache_blocks": load_kv_async,
+                    "skip_zeroing_group_ids": skip_zeroing_group_ids,
+                    "num_encoder_tokens": num_encoder_tokens,
+                    "full_sequence_must_fit": self.scheduler_reserve_full_isl,
+                    "reserved_blocks": reserved_blocks,
+                    "has_scheduled_reqs": bool(self.running),
+                }
+                if not vllm_version_is("0.35.0"):
+                    allocate_kwargs["full_sequence_must_fit"] = self.scheduler_reserve_full_isl or load_kv_async
+                    allocate_kwargs["num_decode_step_tokens"] = self._decode_step_tokens
+                new_blocks = self.kv_cache_manager.allocate_slots(request, num_new_tokens, **allocate_kwargs)
 
                 if new_blocks is None:
                     stopped_on_kv = True
@@ -921,6 +962,10 @@ class RecomputeScheduler(Scheduler):
                     if request.has_encoder_inputs and (not self.is_encoder_decoder or vllm_version_is("0.35.0")):
                         self.encoder_cache_manager.free(request)
                     break
+
+                if num_recyclable_hit_blocks:
+                    for parked in self._parked_reservations:
+                        self._reserve_parked(parked)
 
                 # KVTransfer: the connector uses this info to determine
                 # if a load is needed. Note that
@@ -971,6 +1016,10 @@ class RecomputeScheduler(Scheduler):
                 if num_external_computed_tokens > 0:
                     # load_kv_async is False here
                     has_sync_kv_loads = True
+                    if not vllm_version_is("0.35.0"):
+                        self._sync_kv_load_blocks[request.request_id] = self.kv_cache_manager.get_block_ids_from_token(
+                            request.request_id, num_new_local_computed_tokens
+                        )
                 if self.collect_stats:
                     request.record_event(EngineCoreEventType.SCHEDULED, scheduled_timestamp)
                 if request.status == RequestStatus.WAITING:
@@ -1079,7 +1128,9 @@ class RecomputeScheduler(Scheduler):
         new_reqs_data = [
             NewRequestData.from_request(
                 req,
-                req_to_new_blocks[req.request_id].get_block_ids(),
+                req_to_new_blocks[req.request_id].get_block_ids()
+                if vllm_version_is("0.35.0")
+                else req_to_new_blocks[req.request_id].get_block_ids(packed=True),
                 req._all_token_ids,
                 **new_request_kwargs,
             )
@@ -1112,11 +1163,19 @@ class RecomputeScheduler(Scheduler):
             # new blocks. Resolve its current table only when the connector reads it.
             block_state_req_ids = set(num_scheduled_tokens)
             block_state_req_ids.update(req_id for req_id in boundary_state_offloads if req_id in self.requests)
-            kv_connector_block_state = KVConnectorBlockState(
-                req_ids=block_state_req_ids,
-                resolve_block_ids=self.kv_cache_manager.get_block_ids,
-                boundary_state_offloads=boundary_state_offloads,
-            )
+            if vllm_version_is("0.35.0"):
+                kv_connector_block_state = KVConnectorBlockState(
+                    req_ids=block_state_req_ids,
+                    resolve_block_ids=self.kv_cache_manager.get_block_ids,
+                    boundary_state_offloads=boundary_state_offloads,
+                )
+            else:
+                kv_connector_block_state = KVConnectorBlockState(
+                    req_ids=block_state_req_ids,
+                    resolve_block_ids=self.kv_cache_manager.get_block_ids,
+                    boundary_state_offloads=boundary_state_offloads,
+                    has_inflight_sync_kv_loads=bool(self._sync_kv_load_blocks),
+                )
 
         schedule_metadata.update(take_step_cache_operations(self))
 

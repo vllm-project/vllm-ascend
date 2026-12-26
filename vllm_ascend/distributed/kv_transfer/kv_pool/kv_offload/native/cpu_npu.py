@@ -47,7 +47,19 @@ DIRECTION_D2H = 1
 
 def _unlink_created_region_files(mmap_region: SharedOffloadRegion | None) -> None:
     """Detach creator-owned names on abort/shutdown without unmapping pins."""
-    if mmap_region is None or not getattr(mmap_region, "_creator", False):
+    if mmap_region is None:
+        return
+    if not vllm_version_is("0.35.0"):
+        if mmap_region._created_for_peers:
+            # Use upstream's inode check without closing a still-pinned mapping.
+            try:
+                mmap_region._unlink()
+            except OSError:
+                logger.warning("Failed to unlink shared offload files", exc_info=True)
+            else:
+                mmap_region._created_for_peers = False
+        return
+    if not getattr(mmap_region, "_creator", False):
         return
     segments = getattr(mmap_region, "_segments", None)
     paths = [entry[0] for entry in segments] if segments is not None else [mmap_region.mmap_path]

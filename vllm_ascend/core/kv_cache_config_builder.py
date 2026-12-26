@@ -35,6 +35,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.ascend_config import KVPPConfig
+from vllm_ascend.attention.context_parallel.generic_dcp import adjust_dcp_kv_cache_interleave_size
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
@@ -102,6 +103,7 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     get_qwen4_exp_kv_cache_groups,
     get_qwen4_exp_pool_bytes_per_block,
     is_qsa_hisparse_enabled,
+    is_qwen4_exp_kv_cache_groups,
 )
 from vllm_ascend.models.step5.cache_config import (
     get_step5_kv_cache_config_from_groups,
@@ -110,7 +112,6 @@ from vllm_ascend.models.step5.cache_config import (
     is_step5_groups,
     is_step5_kv_cache_spec,
 )
-from vllm_ascend.platform import adjust_dcp_kv_cache_interleave_size
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
 from vllm_ascend.utils import vllm_version_is
 
@@ -226,6 +227,22 @@ def _plan_shared_backing(
     return groups
 
 
+# Supported multi-group models that still allocate separate per-layer KV buffers
+# instead of sharing one backing pool across groups.
+_PER_LAYER_MULTI_GROUP_MODEL_TYPES = (
+    "cohere_asr",
+    # Exercised by tests/e2e/models/configs/gemma-3-4b-it.yaml.
+    "gemma3_text",
+    "minimax_m3",
+    "minimax_m3_text",
+    "minimax_m3_vl_text",
+    "muse_glimmer",
+    "muse_glimmer_text",
+    # Still exercised by PR E2E tests/e2e/pull_request/one_card/test_vlm.py.
+    "whisper",
+)
+
+
 class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     """Build Ascend cache layouts with vLLM's cross-worker planning flow."""
 
@@ -283,13 +300,13 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         elif any(is_glm5_next_cache_spec(spec) for spec in specs.values()):
             groups = get_glm5_next_kv_cache_groups(vllm_config, specs)
         else:
-            mixed_specs = group_and_unify_kv_cache_specs(specs)
-            if mixed_specs is not None and len(mixed_specs) >= 2:
-                groups = _get_kv_cache_groups_uniform_groups(mixed_specs)
-            else:
-                groups = _get_kimi_k3_dspark_mixed_kv_cache_groups(specs, layer_configs=configs)
-                if groups is None:
-                    groups = get_qwen4_exp_kv_cache_groups(vllm_config, specs, default_groups)
+            groups = get_qwen4_exp_kv_cache_groups(vllm_config, specs, default_groups)
+            if groups is None:
+                mixed_specs = group_and_unify_kv_cache_specs(specs)
+                if mixed_specs is not None and len(mixed_specs) >= 2:
+                    groups = _get_kv_cache_groups_uniform_groups(mixed_specs)
+                else:
+                    groups = _get_kimi_k3_dspark_mixed_kv_cache_groups(specs, layer_configs=configs)
         if groups is None:
             return super().get_kv_cache_groups(vllm_config, configs)
         return [
@@ -305,7 +322,9 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     def get_kv_cache_config_from_groups(self, vllm_config, kv_cache_groups, num_blocks) -> KVCacheConfig:
         if is_qsa_hisparse_enabled(vllm_config):
             # Core places the Host, device and dense MTP groups together.
-            return super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
+            config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
+            config.scheduler_metadata_fields = ()
+            return config
         host_pool_plan: AbstractContextManager[None] = nullcontext()
         hisparse_enabled = _is_hisparse_enabled(vllm_config)
         if hisparse_enabled:
@@ -333,12 +352,12 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 config = get_glm5_next_kv_cache_config(vllm_config, legacy_groups, num_blocks)
             elif is_step5_groups(legacy_groups):
                 config = get_step5_kv_cache_config_from_groups(vllm_config, legacy_groups, num_blocks)
+            elif is_qwen4_exp_kv_cache_groups(kv_cache_groups):
+                config = get_qwen4_exp_kv_cache_config(vllm_config, kv_cache_groups, num_blocks=num_blocks)
             elif (pools := _get_native_replicated_draft_pools(kv_cache_groups)) is not None:
                 config = self._place_native_replicated_draft_pools(vllm_config, kv_cache_groups, pools, num_blocks)
             elif tq_cache.uses_turboquant_groups(legacy_groups) or _has_deepseek_v4_layout(legacy_groups):
                 config = _place_deepseek_v4_cache(vllm_config, kv_cache_groups, legacy_groups, num_blocks)
-            else:
-                config = get_qwen4_exp_kv_cache_config(vllm_config, kv_cache_groups, 0, num_blocks=num_blocks)
             if config is None:
                 config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
             config.kv_cache_groups = kv_cache_groups
@@ -384,12 +403,17 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         kv_cache_groups,
     ) -> int | None:
         """Return the pool cost used to build the native descriptors."""
+        if _is_hisparse_enabled(vllm_config):
+            return super()._get_pool_bytes_per_block(vllm_config, kv_cache_groups)
         if get_shared_backing_layers(kv_cache_groups):
             return _upstream_pool_bytes_per_block(vllm_config, kv_cache_groups[:1])
         native_groups = kv_cache_groups
         kv_cache_groups = [legacy_group_view(group) for group in kv_cache_groups]
         if vllm_config.model_config.hf_config.model_type == "kimi_k31":
             return paired_sfa_pool_bytes(kv_cache_groups)
+        qwen_bytes = get_qwen4_exp_pool_bytes_per_block(native_groups)
+        if qwen_bytes is not None:
+            return qwen_bytes
         if is_step5_groups(kv_cache_groups):
             return get_step5_pool_bytes_per_block(kv_cache_groups)
         if (pools := _get_native_replicated_draft_pools(native_groups)) is not None:
@@ -398,9 +422,6 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             return get_deepseek_v41_pool_bytes_per_block(kv_cache_groups)
         if _get_glm5_next_cache_layout(kv_cache_groups) is not None:
             return get_glm5_next_pool_bytes_per_block(kv_cache_groups)
-        qwen_bytes = get_qwen4_exp_pool_bytes_per_block(native_groups)
-        if qwen_bytes is not None:
-            return qwen_bytes
         if tq_cache.uses_turboquant_groups(kv_cache_groups):
             return tq_cache.pool_bytes_per_block(kv_cache_groups)
         if _is_deepseek_v4_groups(kv_cache_groups) or _has_deepseek_v4_layout(kv_cache_groups):
@@ -408,6 +429,29 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         hy4_bytes = get_hy4_kv_cache_bytes_per_block(vllm_config, native_groups)
         if hy4_bytes is not None:
             return hy4_bytes
+        device_groups = [group for group in native_groups if not getattr(group, "host_resident", False)]
+        if len(device_groups) > 1:
+            needs_per_layer_sum = False
+            if not get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES):
+                from vllm_ascend._310p.kv_cache_sharing import get_310p_shared_cache_slots
+
+                layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+                needs_per_layer_sum = not get_310p_shared_cache_slots(device_groups, layout)
+            else:
+                model_type = vllm_config.model_config.hf_text_config.model_type
+                if model_type in _PER_LAYER_MULTI_GROUP_MODEL_TYPES:
+                    needs_per_layer_sum = True
+                elif model_type == "gemma4_text":
+                    from vllm_ascend.worker.v2.attn_utils import can_share_full_and_sliding_kv_cache
+
+                    per_layer_specs = [
+                        spec for group in device_groups for spec in get_group_layer_layouts(group).values()
+                    ]
+                    needs_per_layer_sum = not can_share_full_and_sliding_kv_cache(vllm_config, per_layer_specs)
+            if needs_per_layer_sum:
+                return sum(
+                    spec.page_size_bytes for group in device_groups for spec in get_group_layer_layouts(group).values()
+                )
         return super()._get_pool_bytes_per_block(vllm_config, native_groups)
 
 
@@ -599,6 +643,9 @@ def get_ascend_kv_cache_config_from_groups(
         kv_cache_config = paired_sfa_cache_config(vllm_config, kv_cache_groups, num_blocks)
     elif is_step5_groups(kv_cache_groups):
         kv_cache_config = get_step5_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
+    elif is_qwen4_exp_kv_cache_groups(kv_cache_groups):
+        kv_cache_config = get_qwen4_exp_kv_cache_config(vllm_config, kv_cache_groups, num_blocks=num_blocks)
+        assert kv_cache_config is not None
     elif pools is not None:
         # Preserve #21345's independent-pool override and placement behavior;
         # this path is separate from the model-planner API migration.
@@ -626,9 +673,6 @@ def get_ascend_kv_cache_config_from_groups(
         kv_cache_config = get_deepseek_v41_kv_cache_config(vllm_config, kv_cache_groups, num_blocks)
     elif _get_glm5_next_cache_layout(kv_cache_groups) is not None:
         kv_cache_config = get_glm5_next_kv_cache_config(vllm_config, kv_cache_groups, num_blocks)
-    elif (qwen_pool_bytes := get_qwen4_exp_pool_bytes_per_block(kv_cache_groups)) is not None:
-        kv_cache_config = get_qwen4_exp_kv_cache_config(vllm_config, kv_cache_groups, num_blocks * qwen_pool_bytes)
-        assert kv_cache_config is not None
     elif not _is_deepseek_v4_groups(kv_cache_groups):
         kv_cache_config = DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(
             vllm_config, kv_cache_groups, num_blocks
@@ -649,14 +693,16 @@ def _attach_transfer_and_speculation_metadata(
     coordinator (see ``patch_kv_cache_coordinator.py``) must ride on the config
     object - the coordinator factory receives ``KVCacheConfig`` but not
     ``VllmConfig``. Release copies the worker config. Main builds
-    the scheduler config separately, so patch_engine_core forwards these
-    fields after planning. The hybrid cache coordinator treats a config
+    the scheduler config separately, so patch_kv_cache_owner_map forwards
+    the declared fields after planning. The hybrid cache coordinator treats a config
     without the role as standalone and would skip the EAGLE replay block drop
     used for external cache loads, so the upstream default materializer's
     result carries it too.
     """
     kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
     kv_cache_config.kv_transfer_config = kv_transfer_config
+    # Declare names so the scheduler reads the final transfer config after reuse planning.
+    kv_cache_config.scheduler_metadata_fields = ("kv_transfer_config",)
     speculative_config = getattr(vllm_config, "speculative_config", None)
     if speculative_config is not None and speculative_config.method == "dspark":
         groups = kv_cache_config.kv_cache_groups
@@ -664,6 +710,7 @@ def _attach_transfer_and_speculation_metadata(
         kv_cache_config.dspark_draft_only_group_ids = tuple(
             i for i, group in enumerate(groups) if group.draft_prefix_only
         )
+        kv_cache_config.scheduler_metadata_fields += ("dspark_context_group_ids", "dspark_draft_only_group_ids")
     reuse_layout = plan_layerwise_cache_reuse(kv_cache_config, vllm_config)
     if reuse_layout is not None:
         assert kv_transfer_config is not None

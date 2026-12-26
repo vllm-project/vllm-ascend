@@ -21,7 +21,6 @@ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -42,6 +41,7 @@ from vllm_ascend.attention.dsa_v1 import (
 )
 from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,
+    is_dcp_enabled,
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
@@ -98,29 +98,9 @@ def dsa_v41_forward(
         attn.v41_impl.forward(attn, None, hidden_states, output, packed_input=(activation, gemm_scale))
 
 
-def dsa_v41_forward_fake(
-    hidden_states: torch.Tensor,
-    output: torch.Tensor,
-    layer_name: str,
-    activation: torch.Tensor | None = None,
-    gemm_scale: torch.Tensor | None = None,
-) -> None:
-    return None
-
-
-direct_register_custom_op(
-    op_name="dsa_v41_forward",
-    op_func=dsa_v41_forward,
-    mutates_args=["output"],
-    fake_impl=dsa_v41_forward_fake,
-    dispatch_key="PrivateUse1",
-)
-
-
 @eager_break_during_capture
 def dsa_v41_write_kv(
     hidden_states: torch.Tensor,
-    output: torch.Tensor,
     layer_name: str,
 ) -> None:
     """Write a V4.1 layer's KV caches without running attention or its MLP."""
@@ -132,23 +112,6 @@ def dsa_v41_write_kv(
     attn.v41_impl._update_caches(attn, hidden_states, metadata)
     # The following cut-layer forward writes retained rows again. Its normal
     # save hook records the final-write event without advancing twice here.
-
-
-def dsa_v41_write_kv_fake(
-    hidden_states: torch.Tensor,
-    output: torch.Tensor,
-    layer_name: str,
-) -> None:
-    return None
-
-
-direct_register_custom_op(
-    op_name="dsa_v41_write_kv",
-    op_func=dsa_v41_write_kv,
-    mutates_args=["output"],
-    fake_impl=dsa_v41_write_kv_fake,
-    dispatch_key="PrivateUse1",
-)
 
 
 def build_replay_swa_visible_lens(
@@ -796,8 +759,7 @@ class AscendDSAV41Impl:
             return False
         swa = metadata.swa
         return self._mqa_decode_batch(swa) or (
-            swa.num_prefills == swa.num_actual_reqs > 0
-            and swa.num_decodes == 0
+            swa.num_prefills > 0
             and swa.causal is True
             and prepared_indexer.quantized_query.shape[0] == swa.num_actual_tokens
             and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
@@ -817,8 +779,9 @@ class AscendDSAV41Impl:
         if prepared_indexer.quantize_done is not None:
             torch.npu.current_stream().wait_event(prepared_indexer.quantize_done)
         if self._can_use_mqa(prepared_indexer, metadata):
-            # All eager prefill queries are live, including those without a
-            # retained SWA slot. Decode still uses slots to mask graph padding.
+            # Eager prefill and mixed batches use per-query causal bounds,
+            # since live queries can lack retained SWA slots. Decode-only
+            # batches still use slots to mask graph padding.
             slots = None if metadata.swa.num_prefills else metadata.swa.flat_slot_mapping
             plans = metadata.swa.flashmla_mqa_plans
             plan = plans.get(self.index_k_source_prefix) if plans else None
@@ -2260,7 +2223,7 @@ class DeepseekV41CacheLayer(nn.Module, AttentionLayerBase):
     def __init__(self, vllm_config, prefix, spec):
         super().__init__()
         self.prefix = prefix
-        if vllm_config.parallel_config.decode_context_parallel_size > 1:
+        if is_dcp_enabled(vllm_config):
             self.supports_dcp = isinstance(spec, AscendMLAAttentionSpec)
             spec = replace(spec, dcp_sharded=self.supports_dcp)
         self.spec = spec

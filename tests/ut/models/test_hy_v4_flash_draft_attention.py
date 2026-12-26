@@ -13,6 +13,7 @@ pytestmark = pytest.mark.skipif(vllm_version_is("0.34.0"), reason="HY4 DFly mode
 if not vllm_version_is("0.34.0"):
     from vllm_ascend.models.hy_v4_flash import dfly
     from vllm_ascend.models.hy_v4_flash.dfly import DFlyAttention
+    from vllm_ascend.worker.v2.spec_decode.dfly.attention_metadata import DFlyAttentionMetadata
 
 
 def test_draft_attention_substitutes_causal_query_rows():
@@ -28,14 +29,22 @@ def test_draft_attention_substitutes_causal_query_rows():
     original_cache = cache.clone()
     positions = torch.tensor(history_lengths)[:, None] + torch.arange(width)
     selected = torch.full((batch, width, 1 + max_history + width), -1, dtype=torch.long)
+    shared_history = torch.full((batch, 1 + max_history), -1, dtype=torch.long)
     for request, history in enumerate(history_lengths):
         candidates = torch.arange(history + width)
         selected[request, :, 1 : 1 + candidates.numel()] = candidates
+        shared_history[request, 1 : 1 + history] = candidates[:history]
     selected.masked_fill_(selected > positions[..., None], -1)
 
     layer = DFlyAttention.__new__(DFlyAttention)
     torch.nn.Module.__init__(layer)
-    layer.context = (page_size, pages, selected, positions)
+    layer.context = DFlyAttentionMetadata(
+        block_size=page_size,
+        block_table=pages,
+        indices=selected,
+        query_positions=positions,
+        shared_history=shared_history,
+    )
     target = torch.nn.Module()
     target.kv_cache = cache
     target.cache_width = target.kv_storage_width = latent + rope

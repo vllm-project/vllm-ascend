@@ -20,16 +20,14 @@ from __future__ import annotations
 
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Any, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 
 import regex as re
 import torch
 import torch.nn as nn
-import torch_npu
 from transformers import PretrainedConfig
 from vllm.config import VllmConfig
 from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
@@ -54,34 +52,33 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec, get_kv_cache_compression_ratio
 from vllm_ascend.ops.rotary_embedding import AscendRotaryEmbedding
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.xlite.utils import (
-    _DUMMY_TENSOR,
+    DeqReplay,
+    MatmulSlot,
     WeightGetterConfig,
+    WeightUtils,
     XModel,
     XModelConfig,
     _TensorRepr,
-    as_cache_tuple,
+    as_str_tuple,
     get_dotted_attr,
+    get_layer_attrs,
     get_layer_weights,
-    has_real_tensor,
-    is_dummy_tensor,
-    set_dummy_tensor,
-    transform_weights,
+    get_sliced_weights,
 )
 
 if TYPE_CHECKING:
-    from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
-    from vllm_ascend.xlite.xlite_model_runner import XliteModelRunnerV2
+    from vllm.v1.attention.backend import AttentionBackend
 
-    XliteModelRunner: TypeAlias = XliteModelRunnerV2
+    from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
+    from vllm_ascend.xlite.xlite_model_runner import XliteModelRunner
 
 
 XliteForwardResult: TypeAlias = torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]
 XliteLayerCaches: TypeAlias = Mapping[int, Mapping[str, Any]]
 """Per-layer runner cache views, keyed by layer index then cache name (see
-:meth:`XliteModelRunnerV2._xlite_kv_caches` for how the runner builds it)."""
-_INDEXER_CACHE_TAG = ".indexer."
-"""Family tag of DSA indexer cache names; the model registers them as ``self_attn.indexer.k_cache``."""
+:meth:`XliteModelRunner._xlite_kv_caches` for how the runner builds it)."""
 
 
 _architecture_strategy_map: dict[str, type[XliteModelBase]] = {}
@@ -111,6 +108,9 @@ class XliteModelBase(ABC):
     _supported_architectures: Sequence[str] | str
     """The list of model architecture names (from HuggingFace `config.json` "architectures" field) supported by this
     adapter. Used for automatic adapter selection and registration."""
+    _nope_architectures: Sequence[str] | str = ()
+    """Architectures (subset of :attr:`_supported_architectures`) that legitimately lack a rotary embedding
+    (NoPE, e.g. Glm5Next): :meth:`_get_rope` warns instead of raising for them when ``raises`` is left unset."""
     _decoder_layer_mlp_module: str = "mlp"
     """The module name used to identify MLP modules (including MoE) in the decoder layers (nn.Module) of the runnable
     model: e.g., in `Glm4MoeForCausalLM`, the MLP modules need to be accessed via `.model.layers[i].mlp`, thus `mlp`."""
@@ -120,9 +120,7 @@ class XliteModelBase(ABC):
         arcs = getattr(cls, "_supported_architectures", None)
         if arcs is None:
             raise ValueError(f"XliteModel subclass {cls.__name__} must define _supported_architectures attribute.")
-        if isinstance(arcs, str):
-            arcs = [arcs]
-        for arc in arcs:
+        for arc in as_str_tuple(arcs):
             if arc in _architecture_strategy_map:
                 raise ValueError(f"Duplicate xlite adapter for architecture {arc}: {_architecture_strategy_map[arc]}")
             _architecture_strategy_map[arc] = cls
@@ -147,16 +145,10 @@ class XliteModelBase(ABC):
         # full mode: xlite handle all mixed and decode batches; otherwise, xlite only handle decode batches (roughly)
         self.full_mode: bool = get_ascend_config().xlite_graph_config.full_mode
         self.rotary_embed: AscendRotaryEmbedding | None = self._get_rope()
-        if self.rotary_embed:
-            logger.info_once(
-                "xlite: found rotary embedding module `%s` in the NPU runnable.",
-                re.sub(r"\s+", " ", repr(self.rotary_embed).replace("\n", "").strip()),
-            )
-        else:
-            logger.warning_once("xlite: no rotary embedding module found in `%s`", self.npu_runnable)
 
         self.xlite_config = XModelConfig()
         self.xlite_model = XModel()
+        self._deq_replay: dict[int | Literal[""], list[DeqReplay]] = {}
         self._build_model_config()
         self._build_model()
         self.xlite_model.init(self.xlite_config, torch.distributed.get_rank())
@@ -227,21 +219,41 @@ class XliteModelBase(ABC):
             prefix = ""
         return layers, prefix
 
-    def _get_rope(self, layer_idx: int = 0) -> AscendRotaryEmbedding | None:
-        """Extract the rotary embedding module from the NPU runnable model :data:`npu_runnable`.
+    def _get_rope(
+        self,
+        start: int | None = None,
+        stop: int | None = None,
+        /,
+        *,
+        raises: bool | None = None,
+    ) -> AscendRotaryEmbedding | None:
+        """Find the rotary embedding module, screening ``layers[start:stop]`` in order (slice semantics, no step).
 
         Args:
-            layer_idx (int): The index of the transformer layer to extract the rotary embedding from. Defaults to 0.
+            start (int | None, positional-only, default=None): First layer to screen; negative counts from the end.
+            stop (int | None, positional-only, default=None): One past the last layer to screen; negative counts
+                from the end.
+            raises (bool | None, keyword-only, default=None): Whether to raise when no screened layer carries a
+                rotary embedding; ``None`` (default) raises unless the served architecture is declared in
+                :attr:`_nope_architectures` (NoPE), in which case it warns.
 
         Returns:
-            AscendRotaryEmbedding | None: The rotary embedding module found in the specified transformer layer, or None
-            if not found.
+            AscendRotaryEmbedding | None: The first rotary embedding module found in screening order, or None when
+                no raise is requested and nothing was found.
         """
+        if raises is None:
+            raises = self.vllm_config.model_config.architectures[0] not in as_str_tuple(self._nope_architectures)
         layers, _ = self._get_layers_and_model_prefix()
-        rotary_embed: AscendRotaryEmbedding | None = get_dotted_attr(layers, f"{layer_idx}.self_attn.rotary_emb")
-        if not rotary_embed:
-            logger.warning_once("xlite adapter: Rotary embedding not found in the model layers. RoPE will be disabled.")
-        return rotary_embed
+        screened = range(len(layers))[start:stop]
+        for layer_idx in screened:
+            if (rotary_embed := get_dotted_attr(layers[layer_idx], "self_attn.rotary_emb")) is not None:
+                _rope_repr = re.sub(r"\s+", " ", repr(rotary_embed).replace("\n", "").strip())
+                logger.info_once("xlite: found RoPE module `%s` in layer %d.", _rope_repr, layer_idx)
+                return rotary_embed
+        if raises:
+            raise ValueError(f"xlite: no RoPE module found in layers {screened.start}:{screened.stop}.")
+        logger.warning_once("xlite: NoPE enabled: no RoPE module found in layers %d:%d.", screened.start, screened.stop)
+        return None
 
     def _precompute_rope_cache(self) -> torch.Tensor:
         """Precomputes frequency-based complex exponential values for rotary positional embeddings (RoPE).
@@ -263,69 +275,9 @@ class XliteModelBase(ABC):
             cossin_cache = self.rotary_embed._compute_cos_sin_cache()
         return cossin_cache.to(dtype=torch.float32, device=self.device)
 
-    @staticmethod
-    def is_tensor_nz(t: torch.Tensor) -> bool:
-        """Check if a tensor is in NZ format.
-
-        Args:
-            t (torch.Tensor): The tensor to check.
-
-        Returns:
-            bool: True if the tensor is in NZ format, False otherwise.
-        """
-        format = torch_npu.get_npu_format(t)  # type: ignore[attr-defined]
-        return format == torch_npu.Format.FRACTAL_NZ  # type: ignore[attr-defined]
-
-    @classmethod
-    def probe_nz(cls, tensors: Sequence[torch.Tensor] | None) -> bool:
-        """Whether a bound per-layer slot is NZ, sampled from its first real entry.
-
-        Masked-out layers hold the 1-D `_DUMMY_TENSOR` placeholder, so the leading entry is not
-        necessarily a weight; the format check must skip those.
-        """
-        if not tensors:
-            return False
-        first_real = next((t for t in tensors if t.ndim >= 2), None)
-        return first_real is not None and cls.is_tensor_nz(first_real)
-
-    @staticmethod
-    def all_tensors_zero(tensors: torch.Tensor | list[torch.Tensor] | tuple[torch.Tensor, ...] | None) -> bool:
-        """Check if all tensors in the list/tuple are zero tensors (dummies ignored).
-
-        Args:
-            tensors (torch.Tensor | list[torch.Tensor] | tuple[torch.Tensor, ...] | None): The tensors to check.
-
-        Returns:
-            bool: True if all tensors are zero tensors (or empty), False otherwise.
-        """
-        if tensors is None:
-            return True
-        if not isinstance(tensors, (list, tuple)):
-            tensors = [tensors]
-        tensors = [t for t in tensors if not is_dummy_tensor(t)]
-        if len(tensors) == 0:
-            return True
-        return all(torch.allclose(t, t.new_zeros(1)) for t in tensors)
-
-    @staticmethod
-    def _transform_deq_scale(deq_scale: torch.Tensor) -> torch.Tensor:
-        """Repack a dequantization scale into the fixpipe hardware's expected format.
-
-        Data is stored in ``uint64_t``: the upper 32 bits are 0 and the lower 32 bits hold an FP32 value whose lower 10
-        bits are not involved in computation, making the effective data format TF32.
-
-        Args:
-            deq_scale (torch.Tensor): The original dequantization scale tensor.
-
-        Returns:
-            torch.Tensor: The repacked scale tensor for fixpipe computation.
-        """
-        if deq_scale.dtype == torch.int64:
-            return deq_scale
-        deq_scale_fp32 = deq_scale.to(torch.float32)
-        scale = deq_scale_fp32.new_zeros(deq_scale.shape[0] * 2)
-        scale[0::2] = deq_scale_fp32[0::1]
-        return scale
+    def _xlite_eplb_refresh(self, layer_idx: int | Literal[""] | None = None) -> None:
+        """Replay recorded deq packs after EPLB migrated their sources; ``None`` replays all layers."""
+        WeightUtils.replay(self._deq_replay, layer=layer_idx)
 
     @property
     def hf_text_config(self) -> PretrainedConfig:
@@ -371,7 +323,7 @@ class StandardXliteModel(XliteModelBase):
     only if the architecture has unique configuration needs.
     """
 
-    _supported_architectures = [
+    _supported_architectures: Sequence[str] | str = [
         "LlamaForCausalLM",
         "Qwen2ForCausalLM",
         "Qwen3ForCausalLM",
@@ -382,17 +334,17 @@ class StandardXliteModel(XliteModelBase):
     """Module name of the shared-expert MLP inside the decoder-layer MLP."""
     _quant_attn_probe_slot: str = "mha_qkv"
     """Slot probed for the quantized full-attention weight layout (MLA adapters probe mla_qkv_a)."""
+    _re_name_tails: Sequence[str] | str = ("_fp32_list", "_list", "")
+    """Routed-expert name tails in first-hit order (the migrated ``*_list`` clones win); a bare ``str`` is one tail."""
 
-    @dataclass(frozen=True)
-    class _MatmulSlot:
-        """One matmul binding: source path plus its row/dtype/quant contract."""
-
-        xlite: str
-        source: str
-        row_window: tuple[int, int] | None = None
-        row_repack: Callable[[torch.Tensor], torch.Tensor] | None = None
-        weight_dtype: torch.dtype | None = None
-        allow_quant: bool = True
+    def _re_names(self, attr: str, tails: Sequence[str] | str | None = None) -> tuple[str, ...]:
+        """Routed-expert weight-name candidates: ``attr`` under the routed-experts prefix, one per tail."""
+        if tails is None:
+            tails = self._re_name_tails
+        if isinstance(tails, str):
+            tails = (tails,)
+        re_prefix = f"{self._decoder_layer_mlp_module}.experts.routed_experts"
+        return tuple(f"{re_prefix}.{attr}{tail}" for tail in tails)
 
     def _build_model_config(self) -> None:
         xlite_config, vllm_config, hf_config = self.xlite_config, self.vllm_config, self.hf_text_config
@@ -470,7 +422,7 @@ class StandardXliteModel(XliteModelBase):
         self._bind_moe_common(layers)
         # Norm bias terms stay inline: only Standard-family architectures carry optional
         # layernorm biases, and the raises=True probe must not run for hybrid adapters.
-        with self.xlite_model.condition(lambda tensors: not self.all_tensors_zero(tensors)):
+        with self.xlite_model.condition(lambda tensors: not WeightUtils.all_tensors_zero(tensors)):
             xlite_model = self.xlite_model
             xlite_model.norm_bias = get_dotted_attr(self.npu_runnable, f"{model_prefix}model.norm.bias", raises=True)
             xlite_model.attn_norm_bias = get_layer_weights(layers, "input_layernorm.bias")
@@ -500,10 +452,9 @@ class StandardXliteModel(XliteModelBase):
 
     def _bind_layer_norms(self, layers: Sequence[nn.Module]) -> None:
         """Bind per-layer input/post-attention norms."""
-        self.xlite_model.attn_norm = [self._apply_norm(w) for w in get_layer_weights(layers, "input_layernorm.weight")]
-        self.xlite_model.mlp_norm = [
-            self._apply_norm(w) for w in get_layer_weights(layers, "post_attention_layernorm.weight")
-        ]
+        weight_cfg: WeightGetterConfig = {"post_fn": self._apply_norm}
+        self.xlite_model.attn_norm = get_layer_weights(layers, "input_layernorm.weight", **weight_cfg)
+        self.xlite_model.mlp_norm = get_layer_weights(layers, "post_attention_layernorm.weight", **weight_cfg)
 
     def _bind_dense_mlp(self, layers: Sequence[nn.Module]) -> None:
         """Bind the dense MLP slots (MoE layers carry no gate_up_proj and are skipped)."""
@@ -516,46 +467,88 @@ class StandardXliteModel(XliteModelBase):
         xlite_model, xlite_config = self.xlite_model, self.xlite_config
         mlp_prefix = self._decoder_layer_mlp_module
         xlite_model.gate = get_layer_weights(layers, f"{mlp_prefix}.gate.weight")
-        xlite_config.gate_captured = self.probe_nz(xlite_model.gate)
+        xlite_config.gate_captured = WeightUtils.probe_nz(xlite_model.gate)
         xlite_model.gate_bias = get_layer_weights(
             layers,
             f"{mlp_prefix}.gate.e_score_correction_bias",
             f"{mlp_prefix}.e_score_correction_bias",  # for MiniMax-2.x compatibility
-            post_processor=lambda b: b.to(torch.float32),  # numerical stability in the xlite backend
+            post_fn=lambda b: b.to(torch.float32),  # numerical stability in the xlite backend
         )
         se = f"{mlp_prefix}.{self._shared_experts_module}"
         self.init_matmul_weights(layers, "se_up_gate", f"{se}.gate_up_proj")
         self.init_matmul_weights(layers, "se_down", f"{se}.down_proj")
-        # Shared-expert gating is a per-model module (absent in most Standard-family
-        # architectures); missing modules filter out to an empty list.
+        # Shared-expert gating is a per-model module (absent in most Standard-family architectures);
+        # missing modules filter out to an empty list.
         xlite_model.se_gate = get_layer_weights(layers, f"{mlp_prefix}.shared_expert_gate.weight")
         re_prefix = f"{mlp_prefix}.experts.routed_experts"
         re_kwargs: WeightGetterConfig = {"secondary_flattening": f"{re_prefix}.local_num_experts"}
-        xlite_model.re_up_gate = get_layer_weights(layers, f"{re_prefix}.w13_weight", **re_kwargs)
-        xlite_model.re_down = get_layer_weights(layers, f"{re_prefix}.w2_weight", **re_kwargs)
-        xlite_config.experts_weight_nz = self.probe_nz(xlite_model.re_up_gate)
+        # EPLB migrates the per-expert `*_list` clones in place; int4 scales re-view int32 zero-copy.
+        xlite_model.re_up_gate_scale_bias = get_layer_weights(layers, *self._re_names("w13_scale_bias"), **re_kwargs)
+        xlite_model.re_down_scale_bias = get_layer_weights(layers, *self._re_names("w2_scale_bias"), **re_kwargs)
+        is_int4_packed = bool(xlite_model.re_up_gate_scale_bias)
+        re_kwargs["post_fn"] = lambda w: w.view(torch.int32) if is_int4_packed and w.dtype == torch.int8 else w
+        xlite_model.re_up_gate = get_layer_weights(layers, *self._re_names("w13_weight"), **re_kwargs)
+        xlite_model.re_down = get_layer_weights(layers, *self._re_names("w2_weight"), **re_kwargs)
+        xlite_config.experts_weight_nz = WeightUtils.probe_nz(xlite_model.re_up_gate)
+        self._bind_eplb(layers, re_prefix)
+
+    def _bind_eplb(self, layers: Sequence[nn.Module], re_prefix: str) -> None:
+        """Bind the upstream EPLB state (MRV2, ``--enable-eplb``) zero-copy across rebalances."""
+        xlite_config, xlite_model = self.xlite_config, self.xlite_model
+        # Dense-prefix archs (e.g. GLM) pad non-MoE layers with None; the sub-walks skip them.
+        routed_layers = get_layer_attrs(layers, re_prefix, return_list=True, default=None)
+        if not (moe_configs := get_layer_attrs(routed_layers, "moe_config")):
+            return
+        xlite_config.num_redundant_experts = (
+            next(iter(moe_configs.values())).num_experts - next(iter(moe_configs.values())).num_logical_experts
+        )
+        states = get_layer_attrs(routed_layers, "router.eplb_state", return_list=True, default=None)
+        tables = [t for s in states if s is not None and (t := s.expert_replica_routing_table) is not None]
+        loads = [v for s in states if s is not None and (v := s.expert_load_view) is not None]
+        flags = get_layer_attrs(states, "should_record_tensor")
+        if not tables and not loads:
+            return
+        _contract = ("expert_replica_routing_table", "expert_load", "record_expert_load")
+        if not all(hasattr(xlite_model, attr) for attr in _contract):
+            raise ValueError("xlite: the linked xlite backend predates the EPLB binding contract")
+        xlite_model.expert_replica_routing_table = tables
+        xlite_model.expert_load = loads
+        if flags:  # vLLM #37234: int8 re-views the shared bool byte storage zero-copy
+            flag = flag.view(torch.int8) if (flag := next(iter(flags.values()))).dtype == torch.bool else flag
+            xlite_model.record_expert_load = flag.reshape(1)
+        logger.info_once("xlite: EPLB active (%d redundant experts)", xlite_config.num_redundant_experts)
 
     def _bind_expert_scales(self, layers: Sequence[nn.Module]) -> None:
-        """W8A8 deq-scale tables for the routed experts (quantized adapters)."""
+        """Deq-scale tables for the routed experts, recorded per MoE layer for scoped replay."""
         re_prefix = f"{self._decoder_layer_mlp_module}.experts.routed_experts"
-        re_kwargs: WeightGetterConfig = {"secondary_flattening": f"{re_prefix}.local_num_experts"}
+        # EPLB's commit path indexes model.moe_layers (MoE layers only); map walk positions onto it.
+        moe_index = {
+            global_layer_idx: moe_layer_idx
+            for moe_layer_idx, global_layer_idx in enumerate(
+                layer_idx for layer_idx, layer in enumerate(layers) if get_dotted_attr(layer, re_prefix) is not None
+            )
+        }
+
+        def deq(scale: torch.Tensor, pos: int) -> torch.Tensor:
+            return WeightUtils.deq_scale(scale, registry=self._deq_replay, layer=moe_index[pos])
+
+        re_kwargs: WeightGetterConfig = {"secondary_flattening": f"{re_prefix}.local_num_experts", "post_layer_fn": deq}
         xlite_model = self.xlite_model
-        xlite_model.re_up_gate_scale_bias = get_layer_weights(layers, f"{re_prefix}.w13_scale_bias", **re_kwargs)
-        xlite_model.re_down_scale_bias = get_layer_weights(layers, f"{re_prefix}.w2_scale_bias", **re_kwargs)
-        re_kwargs["post_processor"] = self._transform_deq_scale
-        xlite_model.re_up_gate_scale = get_layer_weights(layers, f"{re_prefix}.w13_weight_scale", **re_kwargs)
-        xlite_model.re_down_scale = get_layer_weights(layers, f"{re_prefix}.w2_weight_scale", **re_kwargs)
+        xlite_model.re_up_gate_scale = get_layer_weights(layers, *self._re_names("w13_weight_scale"), **re_kwargs)
+        xlite_model.re_down_scale = get_layer_weights(layers, *self._re_names("w2_weight_scale"), **re_kwargs)
 
     def _bind_quant_scales(self, layers: Sequence[nn.Module]) -> None:
         """Quant flags plus routed-expert deq-scale tables (quantized adapters)."""
         xlite_config = self.xlite_config
-        xlite_config.quant_attn_weight_nz = self.probe_nz(getattr(self.xlite_model, self._quant_attn_probe_slot))
+        xlite_config.quant_attn_weight_nz = WeightUtils.probe_nz(getattr(self.xlite_model, self._quant_attn_probe_slot))
         xlite_config.quant_attn_weight_transpose = True
         self._bind_expert_scales(layers)
 
     def _bind_mha_attn(
         self,
         layers: Sequence[nn.Module],
+        /,
+        *,
         mask: Sequence[bool] | None = None,
         row_repack: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> None:
@@ -568,45 +561,19 @@ class StandardXliteModel(XliteModelBase):
         self.init_matmul_weights(layers, "mha_qkv", "self_attn.qkv_proj", mask=mask, row_repack=row_repack)
         self.init_matmul_weights(layers, "attn_out", "self_attn.o_proj", mask=mask)
         # With a mask, list length no longer means "exists" — probe for real tensors.
-        with xlite_model.condition(has_real_tensor):
-            xlite_model.mha_q_norm = get_layer_weights(
-                layers, "self_attn.q_norm.weight", mask=mask, post_processor=self._apply_norm
-            )
-            xlite_model.mha_k_norm = get_layer_weights(
-                layers, "self_attn.k_norm.weight", mask=mask, post_processor=self._apply_norm
-            )
-            xlite_config.qk_norm = has_real_tensor(xlite_model.mha_q_norm) and has_real_tensor(xlite_model.mha_k_norm)
-        with xlite_model.condition(lambda tensors: not self.all_tensors_zero(tensors)):
+        norm_kwargs: WeightGetterConfig = {"mask": mask, "post_fn": self._apply_norm}
+        with xlite_model.condition(WeightUtils.has_real):
+            xlite_model.mha_q_norm = get_layer_weights(layers, "self_attn.q_norm.weight", **norm_kwargs)
+            xlite_model.mha_k_norm = get_layer_weights(layers, "self_attn.k_norm.weight", **norm_kwargs)
+            xlite_config.qk_norm = WeightUtils.has_real(xlite_model.mha_q_norm, xlite_model.mha_k_norm)
+        with xlite_model.condition(lambda tensors: not WeightUtils.all_tensors_zero(tensors)):
             xlite_model.mha_qkv_bias = get_layer_weights(
-                layers, "self_attn.qkv_proj.bias", mask=mask, post_processor=row_repack
+                layers, "self_attn.qkv_proj.bias", mask=mask, post_fn=row_repack
             )
-            xlite_config.qkv_bias = has_real_tensor(xlite_model.mha_qkv_bias)
+            xlite_config.qkv_bias = WeightUtils.has_real(xlite_model.mha_qkv_bias)
             if xlite_config.qk_norm:
                 xlite_model.mha_q_norm_bias = get_layer_weights(layers, "self_attn.q_norm.bias", mask=mask)
                 xlite_model.mha_k_norm_bias = get_layer_weights(layers, "self_attn.k_norm.bias", mask=mask)
-
-    def _ensure_nd(self, tensor: torch.Tensor) -> torch.Tensor:
-        """Return ``tensor`` in ND layout (row ops on FRACTAL_NZ tensors would corrupt data)."""
-        if torch_npu.get_npu_format(tensor) == torch_npu.Format.FRACTAL_NZ:  # type: ignore[attr-defined]
-            return torch_npu.npu_format_cast(tensor, torch_npu.Format.ND)  # type: ignore[attr-defined]
-        return tensor
-
-    def _slot_transform(self, slot: _MatmulSlot, tensor: torch.Tensor) -> torch.Tensor:
-        """Apply the slot's row contract to one real weight/side tensor."""
-        if tensor.ndim == 0 or tensor.numel() == 0:
-            return tensor
-        if slot.row_window is not None:
-            start, length = slot.row_window
-            tensor = self._ensure_nd(tensor)[start : start + length].contiguous()
-        if slot.row_repack is not None:
-            tensor = slot.row_repack(tensor)
-        if slot.weight_dtype is not None:
-            tensor = self._ensure_nd(tensor).to(slot.weight_dtype)
-        return tensor
-
-    def _slot_deq_transform(self, slot: _MatmulSlot, tensor: torch.Tensor) -> torch.Tensor:
-        """Slot row contract followed by the fixpipe repack, for deq_scale-like side tensors."""
-        return self._transform_deq_scale(self._slot_transform(slot, tensor))
 
     def init_matmul_weights(
         self,
@@ -623,7 +590,7 @@ class StandardXliteModel(XliteModelBase):
     ) -> None:
         """Bind one matmul slot: main weight plus quant side tensors when the model is quantized."""
         quantized = self.quantization if quantized is None else quantized
-        slot = self._MatmulSlot(
+        slot = MatmulSlot(
             xlite_prefix,
             model_prefix,
             row_window=row_window,
@@ -632,46 +599,35 @@ class StandardXliteModel(XliteModelBase):
             allow_quant=allow_quant,
         )
         source = slot.source
-        row_contract = partial(self._slot_transform, slot)
-        deq_contract = partial(self._slot_deq_transform, slot)
-        setattr(
-            self.xlite_model,
-            slot.xlite,
-            get_layer_weights(layers, f"{source}.weight", mask=mask, post_processor=row_contract),
-        )
+        # Dense slots never migrate under EPLB — no replay registration.
+        row_contract = partial(WeightUtils.slot_contract, slot)
+        deq_contract = partial(WeightUtils.slot_contract, slot, deq=True)
+        weights = get_layer_weights(layers, f"{source}.weight", mask=mask, post_fn=row_contract)
+        setattr(self.xlite_model, slot.xlite, weights)
         if not quantized:
             return
 
-        # DSA's indexer has shared layers (no own weights), so `mask` pads them with `_DUMMY_TENSOR`; the list is
-        # thus never empty and a naive `len() > 0` check would misclassify dynamic-quant matmuls as static. Static
-        # quant is when `aclnn_input_scale_reciprocal` exists and at least one entry is a real (non-dummy) tensor.
+        # Shared indexer layers hold dummies; static quant is `aclnn_input_scale_reciprocal` with a real entry.
         input_scale = get_layer_weights(layers, f"{source}.aclnn_input_scale_reciprocal", mask=mask)
         if not slot.allow_quant:
             scale_path = f"{source}.weight_scale"
-            scales = input_scale if has_real_tensor(input_scale) else get_layer_weights(layers, scale_path, mask=mask)
-            if has_real_tensor(scales):
+            scales = (
+                input_scale if WeightUtils.has_real(input_scale) else get_layer_weights(layers, scale_path, mask=mask)
+            )
+            if WeightUtils.has_real(scales):
                 raise ValueError(
                     f"xlite: {source} is quantized in this checkpoint, but only native-dtype weights are supported"
                 )
-        static = has_real_tensor(input_scale)
+        static = WeightUtils.has_real(input_scale)
         if static:
             setattr(self.xlite_model, f"{slot.xlite}_input_scale", input_scale)
-            setattr(
-                self.xlite_model,
-                f"{slot.xlite}_input_offset",
-                get_layer_weights(layers, f"{source}.aclnn_input_offset", mask=mask),
-            )
-            setattr(
-                self.xlite_model,
-                f"{slot.xlite}_quant_bias",
-                get_layer_weights(layers, f"{source}.quant_bias", mask=mask, post_processor=row_contract),
-            )
+            weights = get_layer_weights(layers, f"{source}.aclnn_input_offset", mask=mask)
+            setattr(self.xlite_model, f"{slot.xlite}_input_offset", weights)
+            weights = get_layer_weights(layers, f"{source}.quant_bias", mask=mask, post_fn=row_contract)
+            setattr(self.xlite_model, f"{slot.xlite}_quant_bias", weights)
         deq_source = f"{source}.deq_scale" if static else f"{source}.weight_scale"
-        setattr(
-            self.xlite_model,
-            f"{slot.xlite}_deq_scale",
-            get_layer_weights(layers, deq_source, mask=mask, post_processor=deq_contract),
-        )
+        weights = get_layer_weights(layers, deq_source, mask=mask, post_fn=deq_contract)
+        setattr(self.xlite_model, f"{slot.xlite}_deq_scale", weights)
 
     def _precompute_rope_cache(self) -> torch.Tensor:
         # TODO: remove the type conversion once `xlite` accepts and defaults the cache in FP32 format
@@ -683,10 +639,9 @@ class StandardXliteModel(XliteModelBase):
             entries = kv_caches.get(layer, {})
             if len(entries) != 1:
                 raise ValueError(
-                    f"xlite: layer {layer} has {len(entries)} cache entries ({', '.join(entries)}), "
-                    "expected one attention entry"
+                    f"xlite: layer {layer} has {len(entries)} cache entries ({', '.join(entries)}), instead of one."
                 )
-            result.append(as_cache_tuple(next(iter(entries.values()))))
+            result.append(WeightUtils.as_tuple(*entries.values()))  # exactly one, checked above
         return result
 
     def _resolve_aux_layer_ids(self) -> list[int]:
@@ -698,21 +653,18 @@ class StandardXliteModel(XliteModelBase):
         if not layers:
             model = self.npu_runner.model
             get_default_layers = getattr(model, "get_eagle3_default_aux_hidden_state_layers", None)
-            if get_default_layers is None:
+            if not callable(get_default_layers) or not (layers := cast("Iterable[int]", get_default_layers())):
                 raise RuntimeError(
                     f"{type(model).__name__} provides no aux hidden-state layers; set "
                     "eagle_aux_hidden_state_layer_ids in the speculative config."
                 )
-            layers = get_default_layers()
-        # sorted(set(...)): parity with the native `set_aux_hidden_state_layers`,
-        # which feeds the drafter ascending, deduplicated layer ids.
-        return sorted(set(layers))
+        return sorted(set(layers))  # must be ascending, deduplicated layer ids
 
 
 class QwenMoeXliteModel(StandardXliteModel):
     """xlite adapter for Qwen MoE architectures."""
 
-    _supported_architectures = ["Qwen3MoeForCausalLM", "Qwen3VLMoeForConditionalGeneration"]
+    _supported_architectures: Sequence[str] | str = ["Qwen3MoeForCausalLM", "Qwen3VLMoeForConditionalGeneration"]
 
     def _build_model_config(self) -> None:
         super()._build_model_config()
@@ -729,7 +681,7 @@ class QwenMoeXliteModel(StandardXliteModel):
 class Glm4MoeXliteModel(StandardXliteModel):
     """xlite adapter for GLM4 MoE architectures."""
 
-    _supported_architectures = ["Glm4MoeForCausalLM"]
+    _supported_architectures: Sequence[str] | str = ["Glm4MoeForCausalLM"]
 
     def _build_model_config(self) -> None:
         super()._build_model_config()
@@ -755,13 +707,13 @@ class HybridXliteBase(StandardXliteModel):
     MLP, MoE, quant scales) comes from :class:`StandardXliteModel`.
     """
 
-    _supported_architectures: list[str] = []  # abstract base: not a concrete adapter
+    _supported_architectures: Sequence[str] | str = []  # abstract base: not a concrete adapter
     _kda_attn_module: str = "self_attn"
     """Module name of the KDA (linear-attention) module inside the decoder layer (`linear_attn` in Qwen3.5)."""
     _kda_layer_type: str = "linear_attention"
     """Decoder-layer marker classifying the KDA (linear-attention) family."""
 
-    def _pin_cache_geometry(self, backends: Sequence[type]) -> int:
+    def _pin_cache_geometry(self, backends: list[type[AttentionBackend]]) -> int:
         """Pin kernel page geometry before Model.init() copies the config.
 
         ``cache_config.block_size`` is only final after the platform's
@@ -790,15 +742,6 @@ class HybridXliteBase(StandardXliteModel):
 
     # ---- model loading ---------------------------------------------------------------------
 
-    def _get_rope(self, layer_idx: int = 0) -> AscendRotaryEmbedding | None:
-        """Scan forward: hybrid models may start with a KDA layer that has no ``rotary_emb``."""
-        layers, _ = self._get_layers_and_model_prefix()
-        for i in range(layer_idx, len(layers)):
-            if (rotary_embed := get_dotted_attr(layers, f"{i}.self_attn.rotary_emb")) is not None:
-                return rotary_embed
-        logger.warning_once("xlite adapter: Rotary embedding not found in the model layers. RoPE will be disabled.")
-        return None
-
     def _init_hybrid_layers(self, layers: Sequence[nn.Module]) -> list[int]:
         """KDA layer indices: the runnable modules' ``layer_type`` when present on every layer,
         else the HF config's ``layer_types`` padded (e.g. the MTP tail layer) as full attention."""
@@ -811,12 +754,12 @@ class HybridXliteBase(StandardXliteModel):
             types += ["full_attention"] * (len(layers) - len(types))
         return [i for i, t in enumerate(types) if t == self._kda_layer_type]
 
-    def _bind_kda_layer_weights(self, layers: Sequence[nn.Module], kda_mask: Sequence[bool]) -> None:
-        """Bind the KDA/linear-attention slots (``kda_mask`` marks KDA layers)."""
+    def _bind_kda_layer_weights(self, layers: Sequence[nn.Module], /, *, mask: Sequence[bool]) -> None:
+        """Bind the KDA/linear-attention slots (``mask`` marks KDA layers)."""
         raise NotImplementedError
 
-    def _bind_full_layer_weights(self, layers: Sequence[nn.Module], full_mask: Sequence[bool]) -> None:
-        """Bind the full-attention slots (``full_mask`` marks full-attention layers)."""
+    def _bind_full_layer_weights(self, layers: Sequence[nn.Module], /, *, mask: Sequence[bool]) -> None:
+        """Bind the full-attention slots (``mask`` marks full-attention layers)."""
         raise NotImplementedError
 
     def _bind_shared_weights(self, layers: Sequence[nn.Module]) -> None:
@@ -837,9 +780,8 @@ class HybridXliteBase(StandardXliteModel):
         self.xlite_config.kda_layers = list(self.kda_layers)
         self.xlite_config.full_attn_layers = list(self.full_attn_layers)
         kda_mask = [i in kda_set for i in range(len(layers))]
-        full_mask = [not m for m in kda_mask]
-        self._bind_kda_layer_weights(layers, kda_mask)
-        self._bind_full_layer_weights(layers, full_mask)
+        self._bind_kda_layer_weights(layers, mask=kda_mask)
+        self._bind_full_layer_weights(layers, mask=[not m for m in kda_mask])
         self._bind_shared_weights(layers)
 
     # ---- attention metadata ----------------------------------------------------------------
@@ -872,7 +814,7 @@ class HybridXliteBase(StandardXliteModel):
 
     def _make_full_layer_cache(self, layer: int, entries: Sequence[Any]) -> tuple[torch.Tensor, ...]:
         """One full-attention layer's cache tuple; Glm5Next overrides for its sparse-MLA family."""
-        return as_cache_tuple(entries[0])
+        return WeightUtils.as_tuple(entries[0])
 
     def _make_kda_layer_cache(self, layer: int, entries: Sequence[Any]) -> tuple[torch.Tensor, ...]:
         """Build the linear-attention (KDA/GDN) state tuple for one layer (adapter-specific)."""
@@ -941,14 +883,14 @@ class Qwen35XliteModel(HybridXliteBase):
     # "Qwen3_5*ForConditionalGeneration": the open-weight checkpoints are the VLM-wrapped
     # architectures (text_config + vision tower); text layers resolve via the shared
     # language_model.* prefix path and the ViT stays on the native inputs_embeds route.
-    _supported_architectures = [
+    _supported_architectures: Sequence[str] | str = [
         "Qwen3_5ForCausalLM",
         "Qwen3_5MoeForCausalLM",
         "Qwen3_5ForConditionalGeneration",
         "Qwen3_5MoeForConditionalGeneration",
     ]
-    _shared_experts_module = "shared_expert"
-    _kda_attn_module = "linear_attn"
+    _shared_experts_module: str = "shared_expert"
+    _kda_attn_module: str = "linear_attn"
 
     def _build_model_config(self) -> None:
         # Qwen3.5 MoE text configs carry only moe_intermediate_size (no dense FFN field); fill
@@ -1007,7 +949,7 @@ class Qwen35XliteModel(HybridXliteBase):
         # All Qwen3.5 RMSNorms are Gemma-style: convert x*(1+w) -> x*w.
         return self._gemma_norm
 
-    def _bind_full_layer_weights(self, layers: Sequence[nn.Module], full_mask: Sequence[bool]) -> None:
+    def _bind_full_layer_weights(self, layers: Sequence[nn.Module], /, *, mask: Sequence[bool]) -> None:
         """GQA weights: repack qkv_proj ``[q|gate interleaved, k, v]`` to ``[Q|K|V|Gate]``."""
         xlite_config = self.xlite_config
         full_attn = layers[self.full_attn_layers[0]].self_attn
@@ -1024,7 +966,7 @@ class Qwen35XliteModel(HybridXliteBase):
             """Repack ``[q|gate interleaved, k, v]`` rows; also used for 1-D quant side tensors."""
             if w.numel() == 0 or not xlite_config.attn_output_gate:
                 return w  # native [Q|K|V] is already the C++ layout.
-            w = self._ensure_nd(w)  # split/reshape/cat need the ND row-major view
+            w = WeightUtils.ensure_nd(w)  # split/reshape/cat need the ND row-major view
             rows = w.shape[0]
             # Derive the local q rows from the tensor itself so a global/local q_size mismatch
             # cannot silently skip the repack.
@@ -1040,9 +982,9 @@ class Qwen35XliteModel(HybridXliteBase):
                 [qg[:, 0].reshape(local_q_rows, *tail), k_w, v_w, qg[:, 1].reshape(local_q_rows, *tail)], dim=0
             ).contiguous()
 
-        self._bind_mha_attn(layers, mask=full_mask, row_repack=_repack_qkv)
+        self._bind_mha_attn(layers, mask=mask, row_repack=_repack_qkv)
 
-    def _bind_kda_layer_weights(self, layers: Sequence[nn.Module], kda_mask: Sequence[bool]) -> None:
+    def _bind_kda_layer_weights(self, layers: Sequence[nn.Module], /, *, mask: Sequence[bool]) -> None:
         """KDA weights: in_proj_qkvz -> [q|k|v] + z, in_proj_ba -> b + a, plus conv/gate/out."""
         xlite_model = self.xlite_model
         hf_config = self.hf_text_config
@@ -1062,12 +1004,12 @@ class Qwen35XliteModel(HybridXliteBase):
             ("linear_out_proj", "linear_attn.out_proj", None),
         ]
         for xlite_prefix, source, row_window in kda_slots:
-            self.init_matmul_weights(layers, xlite_prefix, source, mask=kda_mask, row_window=row_window)
-        xlite_model.linear_conv1d = get_layer_weights(layers, "linear_attn.conv1d.weight", mask=kda_mask)
-        xlite_model.linear_a_log = get_layer_weights(layers, "linear_attn.A_log", mask=kda_mask)
-        xlite_model.linear_dt_bias = get_layer_weights(layers, "linear_attn.dt_bias", mask=kda_mask)
+            self.init_matmul_weights(layers, xlite_prefix, source, mask=mask, row_window=row_window)
+        xlite_model.linear_conv1d = get_layer_weights(layers, "linear_attn.conv1d.weight", mask=mask)
+        xlite_model.linear_a_log = get_layer_weights(layers, "linear_attn.A_log", mask=mask)
+        xlite_model.linear_dt_bias = get_layer_weights(layers, "linear_attn.dt_bias", mask=mask)
         # KDA gated RMSNorm is standard x*w already.
-        xlite_model.linear_norm = get_layer_weights(layers, "linear_attn.norm.weight", mask=kda_mask)
+        xlite_model.linear_norm = get_layer_weights(layers, "linear_attn.norm.weight", mask=mask)
 
     # ---- KV cache -----------------------------------------------------------------------
 
@@ -1082,7 +1024,7 @@ class Qwen35XliteModel(HybridXliteBase):
 class DeepseekV3XliteModel(Glm4MoeXliteModel):
     """xlite adapter for DeepseekV3 MoE architectures with MLA attention."""
 
-    _supported_architectures = ["DeepseekV3ForCausalLM", "Glm4MoeLiteForCausalLM"]
+    _supported_architectures: Sequence[str] | str = ["DeepseekV3ForCausalLM", "Glm4MoeLiteForCausalLM"]
 
     def _build_model_config(self) -> None:
         super()._build_model_config()
@@ -1121,13 +1063,13 @@ class DeepseekV3XliteModel(Glm4MoeXliteModel):
         if not self.quantization:
             return
 
-        self.xlite_config.quant_attn_weight_nz = self.probe_nz(xlite_model.mla_qkv_a)
+        self.xlite_config.quant_attn_weight_nz = WeightUtils.probe_nz(xlite_model.mla_qkv_a)
         self.xlite_config.quant_attn_weight_transpose = True
-        with xlite_model.condition(lambda tensors: not self.all_tensors_zero(tensors)):
+        with xlite_model.condition(lambda tensors: not WeightUtils.all_tensors_zero(tensors)):
             xlite_model.mla_q_norm_bias = get_layer_weights(layers, "self_attn.q_a_layernorm.bias")
             xlite_model.mla_kv_norm_bias = get_layer_weights(layers, "self_attn.kv_a_layernorm.bias")
 
-    def _bind_mla_weights(self, layers: Sequence[nn.Module], mask: Sequence[bool] | None = None) -> None:
+    def _bind_mla_weights(self, layers: Sequence[nn.Module], /, *, mask: Sequence[bool] | None = None) -> None:
         """Bind the MLA latent projections, q/kv norms and per-head W_UV / W_UK_T slots.
 
         Shared with the hybrid sparse-MLA adapters, which pass ``mask`` to keep every slot
@@ -1140,8 +1082,8 @@ class DeepseekV3XliteModel(Glm4MoeXliteModel):
         xlite_model.mla_kv_norm = get_layer_weights(layers, "self_attn.kv_a_layernorm.weight", mask=mask)
         xlite_model.mla_wuv = get_layer_weights(layers, "self_attn.mla_attn.mla_attn.impl.W_UV", mask=mask)
         xlite_model.mla_wuk_t = get_layer_weights(layers, "self_attn.mla_attn.mla_attn.impl.W_UK_T", mask=mask)
-        xlite_config.mla_wuv_weight_nz = self.probe_nz(xlite_model.mla_wuv)
-        xlite_config.mla_wukt_weight_nz = self.probe_nz(xlite_model.mla_wuk_t)
+        xlite_config.mla_wuv_weight_nz = WeightUtils.probe_nz(xlite_model.mla_wuv)
+        xlite_config.mla_wukt_weight_nz = WeightUtils.probe_nz(xlite_model.mla_wuk_t)
 
     def _precompute_rope_cache(self) -> torch.Tensor:
         # TODO: remove this method once `xlite` no longer requires complex64 format
@@ -1163,7 +1105,9 @@ class DeepseekV3XliteModel(Glm4MoeXliteModel):
 class DeepseekV32XliteModel(DeepseekV3XliteModel):
     """xlite adapter for Deepseek-V3.2/GLM-5.x architectures with Deepseek sparse attention (DSA)."""
 
-    _supported_architectures = ["DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM"]
+    _supported_architectures: Sequence[str] | str = ["DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM"]
+    _indexer_cache_tag: str = ".indexer."
+    """Family tag of DSA indexer cache names; the model registers them as ``self_attn.indexer.k_cache``."""
 
     def _build_model_config(self) -> None:
         super()._build_model_config()
@@ -1174,8 +1118,12 @@ class DeepseekV32XliteModel(DeepseekV3XliteModel):
         xlite_config.index_n_heads = hf_config.index_n_heads
         xlite_config.index_topk = hf_config.index_topk
         xlite_config.index_rope_interleaved = getattr(hf_config, "indexer_rope_interleave", False)
-        index_types: list[str] = list(map(lambda x: str(x).lower(), getattr(hf_config, "indexer_types", []) or []))
-        xlite_config.index_full_mask = list(map(lambda x: x.startswith("full"), index_types))[: xlite_config.n_layers]
+        # Tensor pool sizing reads these masks; XModelConfig silently drops fields missing on older xlite builds.
+        layers, _ = self._get_layers_and_model_prefix()
+        impls = get_layer_attrs(layers, "self_attn.mla_attn.mla_attn.impl", return_list=True)[: xlite_config.n_layers]
+        xlite_config.index_full_mask = full_mask = [impl.runtime_has_indexer for impl in impls]
+        xlite_config.index_c8_mask = [ind and impl.indexer.enable_sparse_li_c8 for ind, impl in zip(full_mask, impls)]
+        xlite_config.sfa_c8_mask = [impl.enable_sparse_sfa_c8 for impl in impls]
 
     def _build_model(self) -> None:
         super()._build_model()
@@ -1192,26 +1140,32 @@ class DeepseekV32XliteModel(DeepseekV3XliteModel):
         xlite_model.index_k_norm_bias = get_layer_weights(layers, "self_attn.indexer.k_norm.bias", mask=mask)
 
     def extract_kv_cache(self, kv_caches: XliteLayerCaches, /) -> list[tuple[torch.Tensor, ...]]:
-        # Full-indexer layers own an attention entry plus their indexer entry; the runner drops
-        # the shared-indexer aliases, so masked layers carry no indexer entry at all.
-        # TODO: consider the compatibility with `enable_sparse_sfa_c8` and `enable_sparse_li_c8`
+        # Full-indexer layers own an attention entry plus their indexer entry; masked layers carry none.
         xcfg = self.xlite_config
         if xcfg.index_head_dim in (xcfg.kv_lora_rank, xcfg.rope_head_dim):
             raise RuntimeError("xlite does not support `index_head_dim == kv_lora_rank or rope_head_dim` for DSA.")
         index_mask: list[bool] = (getattr(xcfg, "index_full_mask", None) or [True] * xcfg.n_layers)[: xcfg.n_layers]
+        li_c8_mask: list[bool] = (getattr(xcfg, "index_c8_mask", None) or [False] * xcfg.n_layers)[: xcfg.n_layers]
+        sfa_c8_mask: list[bool] = (getattr(xcfg, "sfa_c8_mask", None) or [False] * xcfg.n_layers)[: xcfg.n_layers]
         result: list[tuple[torch.Tensor, ...]] = []
         for layer in range(xcfg.n_layers):
             entries = kv_caches.get(layer, {})
-            attn = next((c for name, c in entries.items() if _INDEXER_CACHE_TAG not in name), None)
+            attn = next((c for name, c in entries.items() if self._indexer_cache_tag not in name), None)
             if attn is None:
                 raise ValueError(f"xlite: no attention cache registered for layer {layer}")
-            index = _DUMMY_TENSOR
+            index: tuple[torch.Tensor, ...] = (WeightUtils.dummy,)
             if index_mask[layer]:
-                indexer = next((c for name, c in entries.items() if _INDEXER_CACHE_TAG in name), None)
+                indexer = next((c for name, c in entries.items() if self._indexer_cache_tag in name), None)
                 if indexer is None:
                     raise ValueError(f"xlite: no index_k_cache registered for full-indexer layer {layer}")
-                index = as_cache_tuple(indexer)[0]
-            result.append((*as_cache_tuple(attn), index))
+                components = WeightUtils.as_tuple(indexer)
+                if li_c8_mask[layer] and len(components) != 2:
+                    raise ValueError(f"xlite: missing indexer K scale at layer {layer}")
+                index = components if li_c8_mask[layer] else components[:1]
+            main = WeightUtils.as_tuple(attn)
+            # RoPE and scales are inside the packed row; the empty PE slot marks them absent.
+            main = (main[0], main[0].new_empty((0,), dtype=self.dtype)) if sfa_c8_mask[layer] else main
+            result.append((*main, *index))
         return result
 
 
@@ -1227,7 +1181,9 @@ class Glm5NextXliteModel(HybridXliteBase, DeepseekV32XliteModel):
     entries and a KDA layer owns one ``(conv, ssm)`` entry.
     """
 
-    _supported_architectures = ["Glm5NextForCausalLM", "Glm5NextForConditionalGeneration"]
+    _supported_architectures: Sequence[str] | str = ["Glm5NextForCausalLM", "Glm5NextForConditionalGeneration"]
+    # Glm5NextTextConfig is NoPE-only: Glm5NextMLAAttention leaves rotary_emb None (NoPE sparse MLA).
+    _nope_architectures: Sequence[str] | str = ["Glm5NextForCausalLM", "Glm5NextForConditionalGeneration"]
     # Attention quant applies to the sparse-MLA latent projections (KDA stays BF16).
     _quant_attn_probe_slot: str = "mla_qkv_a"
 
@@ -1330,51 +1286,32 @@ class Glm5NextXliteModel(HybridXliteBase, DeepseekV32XliteModel):
         xlite_config.route_scale = getattr(hf_config, "routed_scaling_factor", 1.0)
         xlite_config.swiglu_limit = getattr(hf_config, "swiglu_limit", 0.0) or 0.0
 
-    def _bind_full_layer_weights(self, layers: Sequence[nn.Module], full_mask: Sequence[bool]) -> None:
-        """Sparse-MLA + kpool indexer slots (non-KDA layers, i.e. ``full_mask``)."""
-        self._bind_mla_weights(layers, full_mask)
-        self.init_matmul_weights(layers, "attn_out", "self_attn.o_proj", mask=full_mask)
-        self._bind_indexer_weights(layers, full_mask)
+    def _bind_full_layer_weights(self, layers: Sequence[nn.Module], /, *, mask: Sequence[bool]) -> None:
+        """Sparse-MLA + kpool indexer slots (non-KDA layers, i.e. ``mask``)."""
+        self._bind_mla_weights(layers, mask=mask)
+        self.init_matmul_weights(layers, "attn_out", "self_attn.o_proj", mask=mask)
+        self._bind_indexer_weights(layers, mask=mask)
 
     def _bind_plain_slots(
         self,
         layers: Sequence[nn.Module],
+        /,
+        *,
         mask: Sequence[bool] | None,
         slots: Mapping[str, str],
-        post: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        post_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> None:
         """Bind plain (non-matmul) per-layer slots in one pass: ``{xlite_slot: dotted source path}``."""
         for slot, path in slots.items():
-            setattr(self.xlite_model, slot, get_layer_weights(layers, path, mask=mask, post_processor=post))
+            setattr(self.xlite_model, slot, get_layer_weights(layers, path, mask=mask, post_fn=post_fn))
 
-    def get_sliced_weights(
-        self,
-        layers: Sequence[nn.Module],
-        source: str,
-        mask: Sequence[bool] | None,
-        slices: Mapping[str, tuple[int, int]],
-        post: Callable[[torch.Tensor], torch.Tensor] | None = None,
-    ) -> dict[str, list[torch.Tensor]]:
-        """Split one plain fused source into per-slot row windows in one layer walk; apply ``post`` to real slices."""
-        fused = get_layer_weights(layers, source, mask=mask)
-
-        def _slice(t: torch.Tensor, start: int, length: int) -> torch.Tensor:
-            t = self._ensure_nd(t)[start : start + length].contiguous()
-            return post(t) if post is not None else t
-
-        return {
-            slot: transform_weights(fused, partial(_slice, start=start, length=length))
-            for slot, (start, length) in slices.items()
-        }
-
-    def _bind_kda_layer_weights(self, layers: Sequence[nn.Module], kda_mask: Sequence[bool]) -> None:
+    def _bind_kda_layer_weights(self, layers: Sequence[nn.Module], /, *, mask: Sequence[bool]) -> None:
         """KDA (BF16) fused projection shards, conv/gate params and output projection."""
         xlite_model = self.xlite_model
         hf_config = self.hf_text_config
         tp_size = self.xlite_config.def_tp_size
-        # Fused in_proj_qkvbfg_a row shards: [q, k, v (proj each), b (heads), f_a, g_a (head_dim,
-        # replicated)]. Extract once and shard per slot — the 2D row slice must no-op on the 1D
-        # _DUMMY_TENSOR for masked-out layers.
+        # in_proj_qkvbfg_a rows: [q|k|v (proj each), b (heads), f_a, g_a (head_dim, replicated)].
+        # Row slicing must no-op on the 1-D dummy of masked layers.
         proj = hf_config.linear_head_dim * hf_config.linear_num_heads
         lp = proj // tp_size  # local projection (q/k/v per rank)
         lh = hf_config.linear_num_heads // tp_size  # local heads (b per rank)
@@ -1387,8 +1324,8 @@ class Glm5NextXliteModel(HybridXliteBase, DeepseekV32XliteModel):
             "linear_in_proj_f_a": (3 * lp + lh, hd),
             "linear_in_proj_g_a": (3 * lp + lh + hd, hd),
         }
-        for slot, weights in self.get_sliced_weights(
-            layers, "self_attn.in_proj_qkvbfg_a.weight", kda_mask, slices
+        for slot, weights in get_sliced_weights(
+            layers, "self_attn.in_proj_qkvbfg_a.weight", slices=slices, mask=mask
         ).items():
             setattr(xlite_model, slot, weights)
         for xlite_prefix, source in (
@@ -1397,35 +1334,33 @@ class Glm5NextXliteModel(HybridXliteBase, DeepseekV32XliteModel):
             ("linear_out_proj", "self_attn.o_proj"),
         ):
             # KDA matmul is non-quantized in xlite; the checkpoint weight_scale has no consumer.
-            self.init_matmul_weights(layers, xlite_prefix, source, mask=kda_mask, quantized=False)
+            self.init_matmul_weights(layers, xlite_prefix, source, mask=mask, quantized=False)
         # KDA conv is a fused [q|k|v] TP-sharded weight in the current model. Split it
         # into the three xlite slots and cast to the activation dtype the kernel requires.
-        conv_slices = {
-            "linear_q_conv1d": (0, lp),
-            "linear_k_conv1d": (lp, lp),
-            "linear_v_conv1d": (2 * lp, lp),
-        }
-        fused_conv = self.get_sliced_weights(
+        conv_slices = {"linear_q_conv1d": (0, lp), "linear_k_conv1d": (lp, lp), "linear_v_conv1d": (2 * lp, lp)}
+        fused_conv = get_sliced_weights(
             layers,
             "self_attn.conv1d.weight",
-            kda_mask,
-            conv_slices,
-            post=lambda w: w.to(self.dtype).contiguous(),
+            slices=conv_slices,
+            mask=mask,
+            post_fn=lambda w: w.to(self.dtype).contiguous(),
         )
         for slot, weights in fused_conv.items():
             setattr(xlite_model, slot, weights)
         # rc2 stores A_log as [1, 1, local_heads, 1]; the C++ reference consumes 1-D [local_heads].
         self._bind_plain_slots(
             layers,
-            kda_mask,
-            {"linear_a_log": "self_attn.A_log"},
-            post=lambda w: w.reshape(-1) if w.ndim > 1 else w,
+            mask=mask,
+            slots={"linear_a_log": "self_attn.A_log"},
+            post_fn=lambda w: w.reshape(-1) if w.ndim > 1 else w,
         )
         self._bind_plain_slots(
-            layers, kda_mask, {"linear_dt_bias": "self_attn.dt_bias", "linear_norm": "self_attn.o_norm.weight"}
+            layers,
+            mask=mask,
+            slots={"linear_dt_bias": "self_attn.dt_bias", "linear_norm": "self_attn.o_norm.weight"},
         )
 
-    def _bind_indexer_weights(self, layers: Sequence[nn.Module], mla_mask: Sequence[bool]) -> None:
+    def _bind_indexer_weights(self, layers: Sequence[nn.Module], /, *, mask: Sequence[bool]) -> None:
         """kpool indexer weights (MLA layers), cast to fp32 as native does after loading."""
         xlite_model = self.xlite_model
         idx_hd = self.hf_text_config.index_head_dim
@@ -1434,7 +1369,7 @@ class Glm5NextXliteModel(HybridXliteBase, DeepseekV32XliteModel):
             layers,
             "index_q_b",
             "self_attn.indexer.wq_b",
-            mask=mla_mask,
+            mask=mask,
             weight_dtype=torch.float32,
             allow_quant=False,
         )
@@ -1443,35 +1378,32 @@ class Glm5NextXliteModel(HybridXliteBase, DeepseekV32XliteModel):
             "index_wk": (0, idx_hd),
             "index_weights_proj": (idx_hd, self.hf_text_config.index_n_heads),
         }
-        for slot, weights in self.get_sliced_weights(
+        for slot, weights in get_sliced_weights(
             layers,
             "self_attn.indexer.wk_weights_proj.weight",
-            mla_mask,
-            index_slices,
-            post=lambda w: w.to(torch.float32),
+            slices=index_slices,
+            mask=mask,
+            post_fn=lambda w: w.to(torch.float32),
         ).items():
             setattr(xlite_model, slot, weights)
         # native validates the APE as fp32 [kpool, head_dim]; all indexer params cast to fp32.
         self._bind_plain_slots(
             layers,
-            mla_mask,
-            {
+            mask=mask,
+            slots={
                 "index_k_norm": "self_attn.indexer.k_norm.weight",
                 "index_k_norm_bias": "self_attn.indexer.k_norm.bias",
                 "index_kpool_gate": "self_attn.indexer.index_kpool_compress_gate",
                 "index_kpool_ape": "self_attn.indexer.index_kpool_compress_ape",
             },
-            post=lambda w: w.to(torch.float32),
+            post_fn=lambda w: w.to(torch.float32),
         )
 
     def _bind_mhc_weights(self, layers: Sequence[nn.Module]) -> None:
         """MHC residual-mixing params (fp32, every layer)."""
         for slot in ("hc_attn_fn", "hc_attn_base", "hc_attn_scale", "hc_ffn_fn", "hc_ffn_base", "hc_ffn_scale"):
-            setattr(
-                self.xlite_model,
-                slot,
-                get_layer_weights(layers, slot, post_processor=lambda w: w.to(torch.float32)),
-            )
+            weights = get_layer_weights(layers, slot, post_fn=lambda w: w.to(torch.float32))
+            setattr(self.xlite_model, slot, weights)
 
     def _bind_shared_weights(self, layers: Sequence[nn.Module]) -> None:
         """MHC residual mixing, then the common dense MLP/MoE/quant binding."""
@@ -1561,8 +1493,8 @@ class Glm5NextXliteModel(HybridXliteBase, DeepseekV32XliteModel):
 class MiniMaxM2XliteModel(StandardXliteModel):
     """xlite adapter for MiniMax M2 architectures."""
 
-    _supported_architectures = ["MiniMaxM2ForCausalLM"]
-    _decoder_layer_mlp_module = "block_sparse_moe"
+    _supported_architectures: Sequence[str] | str = ["MiniMaxM2ForCausalLM"]
+    _decoder_layer_mlp_module: str = "block_sparse_moe"
 
     def _build_model_config(self) -> None:
         super()._build_model_config()
@@ -1626,7 +1558,7 @@ class XliteWrapper:
         self.data_parallel_size = vllm_config.parallel_config.data_parallel_size
         self._is_dummy_batch: bool = False
 
-        set_dummy_tensor(torch.empty(1, device=device, dtype=vllm_config.model_config.dtype))
+        WeightUtils.set_dummy(torch.empty(1, device=device, dtype=vllm_config.model_config.dtype))
         self.adapter_xlite_model = get_adapter_xlite_model(npu_runner, vllm_config)  # python adapter instance
         self.xlite_model = self.adapter_xlite_model.xlite_model  # xlite C++ model instance
         self.freq_cis = self.adapter_xlite_model.rope_cossin_cache
@@ -2000,8 +1932,11 @@ class XliteWrapper:
                 curr_stream=curr_stream,
                 deepstack_input=xlite_deepstack_input_embeds,
             )
-            if deepstack_input_embeds and callable(
-                _clear_stack := getattr(self.npu_runnable, "_clear_deepstack_input_embeds", None)
+            # On main, embed_input_ids clears the previous batch before preparing the next one.
+            if (
+                deepstack_input_embeds
+                and vllm_version_is("0.35.0")
+                and callable(_clear_stack := getattr(self.npu_runnable, "_clear_deepstack_input_embeds", None))
             ):
                 _clear_stack(inputs_embeds.size(0))
         if self.aux_hidden_state_layers:

@@ -16,6 +16,7 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 
+from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -439,7 +440,6 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         def build_metadata(**kwargs):
             if pcp_context is not None and (
                 not getattr(input_batch, "is_dummy", False)
-                or getattr(input_batch, "is_cpp_profile", False)
                 or pcp_context.global_batch is not input_batch
                 or (
                     pcp_manager is not None
@@ -552,7 +552,13 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         num_accepted_tokens = None
         num_decode_draft_tokens_cpu = None
         num_scheduled_spec_tokens = self.vllm_config.num_scheduled_spec_tokens
-        if not for_capture and num_scheduled_spec_tokens > 0:
+        # PCP local SFA rows can repeat or omit requests. Only the global
+        # Mamba pass consumes the per-request draft counts retained by vLLM #75226.
+        if (
+            not for_capture
+            and num_scheduled_spec_tokens > 0
+            and (pcp_context is None or input_batch is pcp_context.global_batch)
+        ):
             num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
             num_accepted_tokens[: input_batch.num_reqs] = self.num_accepted_tokens_gpu[
                 input_batch.idx_mapping[: input_batch.num_reqs]
@@ -615,13 +621,15 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
 
             def bind_gdn_followers(metadata: dict[str, Any]) -> None:
                 # Complete the layer map and graph state writes before step hooks run.
-                graph_updates: dict[GDNGraphStateUpdater, list] = {}
+                graph_updates: dict[GDNGraphStateUpdater, list] = defaultdict(list)
+                conv_updates: dict[GDNGraphStateUpdater, list] = defaultdict(list)
                 for group_id, group, builder, (first_layer, updater) in followers:
                     updated = builder.update_block_table(
                         metadata[first_layer],
                         group.map_to_kernel_block_table(block_tables[group_id]),
                         slot_mappings[group_id],
-                        graph_state_updates=graph_updates.setdefault(updater, []),
+                        graph_state_updates=graph_updates[updater],
+                        conv_index_updates=conv_updates[updater],
                     )
                     for layer_name in group.layer_names:
                         metadata[layer_name] = updated

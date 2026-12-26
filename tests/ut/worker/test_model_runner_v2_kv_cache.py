@@ -155,7 +155,7 @@ def test_initialize_hisparse_slab_padding_survives_both_runner_copies():
     runner.ascend_config.sparse_kv_offload_config.enabled = False
     host = torch.empty(3 * page, dtype=torch.int8)
     backing = torch.empty(size + alignment - 1, dtype=torch.int8)
-    host_pool = SimpleNamespace(allocate=MagicMock(return_value=host))
+    host_pool = SimpleNamespace(allocate=MagicMock(return_value=host), registered=host)
     allocate = MagicMock(return_value=backing)
 
     def init_cache(
@@ -209,6 +209,8 @@ def test_initialize_hisparse_slab_padding_survives_both_runner_copies():
     assert [tensor.size for tensor in runner.kv_cache_config.kv_cache_tensors] == [3 * page, size]
     views = register.call_args.args[1 if vllm_version_is("0.35.0") else 2]
     assert views["source"].data_ptr() == host.data_ptr()
+    if not vllm_version_is("0.35.0"):
+        assert views.memory.registration_tensors[1][0] is host
     assert views["source"].shape == (3, 1, 128, 128)
     (view,) = views["indexer"]
     base = backing.data_ptr() + (-backing.data_ptr() % alignment)

@@ -1,7 +1,7 @@
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Any, TypeVar
+from typing import TypeVar
 
 import torch
 from vllm.config import VllmConfig
@@ -352,7 +352,7 @@ class AscendSFADCPMetadataBuilder(
         # DCP-local table and owner-masked write slots in this case.
         use_replicated_view = (
             not model_uses_kpool_indexer(self.vllm_config.model_config)
-            or self.use_pcp
+            or common_attn_metadata.pcp_partitioned
             or self.vllm_config.kv_transfer_config is not None
         )
         if use_replicated_view:
@@ -468,10 +468,12 @@ class AscendSFAPCPDCPMetadataBuilder(AscendSFADCPMetadataBuilder):
     def _build_pcp_ordered_indexer_slot_mapping(
         self,
         common_attn_metadata: AscendCommonAttentionMetadata,
-        pcp_context: Any,
-        pcp_cache_group_idx: int,
     ) -> torch.Tensor:
         """Build this receiver's Indexer addresses in PCP token order."""
+        pcp_context = common_attn_metadata.pcp_context
+        pcp_cache_group_idx = common_attn_metadata.pcp_cache_group_idx
+        if pcp_cache_group_idx is None:
+            raise RuntimeError("PCP+DCP prefill requires the PCP cache-group index.")
         global_common_attn_metadata = get_sfa_pcp_global_metadata(
             common_attn_metadata,
             pcp_context,
@@ -503,24 +505,19 @@ class AscendSFAPCPDCPMetadataBuilder(AscendSFADCPMetadataBuilder):
         fast_build: bool = False,
         **kwargs,
     ) -> AscendSFAMetadata:
-        pcp_context = common_attn_metadata.pcp_context
-        pcp_cache_group_idx = common_attn_metadata.pcp_cache_group_idx
-        if pcp_context is None:
-            # Decode-only graph capture builds dummy metadata without running
-            # PCP's prefill gather, so no PCP context is available or needed.
+        if not common_attn_metadata.pcp_partitioned:
             return super().build(
                 common_prefix_len,
                 common_attn_metadata,
                 fast_build,
                 **kwargs,
             )
+        pcp_context = common_attn_metadata.pcp_context
+        assert pcp_context is not None
+        pcp_cache_group_idx = common_attn_metadata.pcp_cache_group_idx
         pcp_ordered_indexer_slot_mapping = None
         if has_requests_to_run_as_prefill(pcp_context.global_batch):
-            if pcp_cache_group_idx is None:
-                raise RuntimeError("PCP+DCP prefill requires the PCP cache-group index.")
-            pcp_ordered_indexer_slot_mapping = self._build_pcp_ordered_indexer_slot_mapping(
-                common_attn_metadata, pcp_context, pcp_cache_group_idx
-            )
+            pcp_ordered_indexer_slot_mapping = self._build_pcp_ordered_indexer_slot_mapping(common_attn_metadata)
         global_dcp_block_table = None
         global_dcp_num_blocks = None
         if pcp_cache_group_idx is not None:
@@ -532,7 +529,7 @@ class AscendSFAPCPDCPMetadataBuilder(AscendSFADCPMetadataBuilder):
                 global_dcp_num_blocks = pcp_context.global_block_table_num_blocks[pcp_cache_group_idx]
         metadata = self._build_with_metadata_view(
             common_attn_metadata,
-            lambda: self._build(common_attn_metadata, draft_index=None, pcp_context=pcp_context),
+            lambda: self._build(common_attn_metadata),
             global_dcp_block_table=global_dcp_block_table,
             global_dcp_num_blocks=global_dcp_num_blocks,
         )
@@ -583,7 +580,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
 
     def _fused_preprocess_type(self) -> PreprocessType | None:
         # K3.1 without PCP writes owner-masked DCP slots directly through PROLOG_V3.
-        if self.is_kimi_k31 and not self.pcp_enabled:
+        if self.is_kimi_k31 and not self.use_pcp:
             return super()._fused_preprocess_type()
         return None
 
@@ -598,7 +595,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         *,
         defer_wait: bool = False,
     ) -> tuple | Callable[[], tuple]:
-        if self.pcp_enabled and self._has_prefill(attn_metadata):
+        if attn_metadata.pcp_partitioned and self._has_prefill(attn_metadata):
             assert isinstance(attn_metadata, AscendSFADCPMetadata)
             assert attn_metadata.dcp_context is not None
             slots = attn_metadata.dcp_context.slot_mapping
@@ -608,7 +605,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         assert isinstance(attn_metadata, AscendSFADCPMetadata)
         assert attn_metadata.dcp_context is not None
         slots = attn_metadata.dcp_context.slot_mapping
-        if self.pcp_enabled and self._has_prefill(attn_metadata):
+        if attn_metadata.pcp_partitioned and self._has_prefill(attn_metadata):
             return attn_metadata.slot_mapping
         return slots[: attn_metadata.num_input_tokens]
 
@@ -655,7 +652,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         assert isinstance(attn_metadata, AscendSFADCPMetadata)
         context = attn_metadata.dcp_context
         assert context is not None
-        if not self.pcp_enabled or context.gather_context is None:
+        if not attn_metadata.pcp_partitioned or context.gather_context is None:
             return
         if context.kv_gather_block_ids is not None or self._sharded_indexer:
             context.gather_context.wait()

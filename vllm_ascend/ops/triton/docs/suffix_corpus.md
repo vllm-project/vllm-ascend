@@ -31,7 +31,7 @@ The caller copies ingestion cursor outputs back and owns request lifecycle.
 ## Origin and Differences
 
 - **Origin**: [vLLM #60339](https://github.com/vllm-project/vllm/pull/60339).
-- **Differences**: Count later-document overlaps before stores for deterministic ingestion. Find the first continuation separator with a minimum reduction to avoid the A5 narrow-row cumsum issue.
+- **Differences**: Count later-document overlaps before stores for deterministic ingestion. Find the first continuation separator with a minimum reduction to avoid the A5 narrow-row cumsum issue. Keep continuation tokens and candidate chains in `int32` during voting to avoid a vector store compilation error on A5. Vote scores still use `int64` arithmetic.
 
 ## Test Cases
 
@@ -39,6 +39,7 @@ Corpus/index state and draft tokens require exact equality against CPU reference
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_suffix_corpus.py
+pytest -sv 'tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_suffix_finalize.py::test_kernel_feature_combinations[8-24-2048-True-True]'
 ```
 
 ## Example

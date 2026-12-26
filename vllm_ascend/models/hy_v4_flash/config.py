@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 from vllm.triton_utils import HAS_TRITON
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
-from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec, get_group_layer_layouts
+from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import INDEX_DIM
 
@@ -107,11 +107,7 @@ def get_hy4_kv_cache_bytes_per_block(vllm_config, kv_cache_groups) -> int | None
     """Return the device bytes per block for HY4's overlaid pool and decode pages."""
     if not kv_cache_groups:
         return None
-    groups = [
-        (group, get_group_layer_layouts(group))
-        for group in kv_cache_groups
-        if not getattr(group, "host_resident", False)
-    ]
+    groups = [(group, group.kv_cache_specs) for group in kv_cache_groups if not group.host_resident]
     if not groups or not all(is_hy4_packed_cache(spec) for _, layouts in groups for spec in layouts.values()):
         return None
     # HY4 overlays equally sized groups on one shared backing; the largest

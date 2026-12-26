@@ -2,12 +2,193 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from contextlib import contextmanager
+from dataclasses import make_dataclass
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 
-from vllm_ascend.models.qwen4_exp import qsa
+from vllm_ascend.models.qwen4_exp import mtp, qsa
+
+
+def test_mtp_binds_live_rows_only_on_a_supported_producer(monkeypatch):
+    monkeypatch.setattr(mtp, "get_pp_group", lambda: SimpleNamespace(is_last_rank=True))
+    attn = qsa.AscendQwen4ExpQSAAttention.__new__(qsa.AscendQwen4ExpQSAAttention)
+    torch.nn.Module.__init__(attn)
+    attn.is_mtp_qsa = True
+    attn.hisparse_cache = None
+    parallel = SimpleNamespace(
+        tensor_parallel_size=1, data_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=1
+    )
+    attn.vllm_config = SimpleNamespace(parallel_config=parallel, attention_config=SimpleNamespace(hisparse_config=None))
+    rows = torch.arange(3)
+
+    def bind(role, layer_type="indexed_attention", sp=False):
+        attn.vllm_config.kv_transfer_config = SimpleNamespace(kv_role=role) if role else None
+        layer = SimpleNamespace(self_attn=attn, layer_type=layer_type, ple=None, use_sequence_parallel=sp)
+        model = SimpleNamespace(num_mtp_layers=1, use_hc_sequence_parallel=sp, layers=[layer], _prefill_rows=None)
+        mtp.AscendQwen4ExpMultiTokenPredictor.set_prefill_rows(model, rows)
+        return model._prefill_rows
+
+    for layer_type in ("indexed_attention", "qwen_sparse_attention"):
+        assert bind("kv_producer", layer_type) is rows
+    with monkeypatch.context() as patch:
+        patch.setattr(parallel, "tensor_parallel_size", 2)
+        assert bind("kv_producer", sp=True) is rows
+        assert bind("kv_consumer", sp=True) is None
+    for role in (None, "kv_consumer", "kv_both"):
+        assert bind(role) is None
+    for attr in vars(parallel):
+        with monkeypatch.context() as patch:
+            patch.setattr(parallel, attr, 4 if attr == "tensor_parallel_size" else 2)
+            assert bind("kv_producer") is None, attr
+
+
+def test_mtp_prefill_uses_live_rows_only_outside_graphs(monkeypatch):
+    main = SimpleNamespace(num_actual_tokens=7, block_table=torch.zeros(2, 1), mtp_prefill_reqs=2)
+    ctx = SimpleNamespace(attn_metadata={"main": main}, cudagraph_runtime_mode=qsa.CUDAGraphMode.NONE)
+    owner = SimpleNamespace(layer_name="main", indexer=SimpleNamespace(skip_topk=False))
+    monkeypatch.setattr(qsa, "get_forward_context", lambda: ctx)
+    monkeypatch.setattr(qsa, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
+    select = qsa.AscendQwen4ExpQSAAttention.mtp_prefill_rows
+    rows = torch.tensor([2, 6, -999], dtype=torch.int32)
+    assert select(owner, rows, 7).tolist() == [2, 6]
+    rows[0] = 1
+    assert select(owner, rows, 7).tolist() == [1, 6]
+    assert select(owner, rows[:1], 7) is None
+    assert select(owner, rows, 8) is None
+    owner.indexer.skip_topk = True
+    assert select(owner, rows, 7) is None
+    owner.indexer.skip_topk = False
+    ctx.cudagraph_runtime_mode = qsa.CUDAGraphMode.FULL
+    assert select(owner, rows, 7) is None
+    ctx.cudagraph_runtime_mode = qsa.CUDAGraphMode.NONE
+    del main.mtp_prefill_reqs
+    assert select(owner, rows, 7) is None
+    del ctx.attn_metadata["main"]
+    assert select(owner, rows, 7) is None
+
+
+def test_mtp_prefill_writes_full_cache_and_selects_request_tails(monkeypatch):
+    def metadata(**fields):
+        # Match dataclasses.replace(): per-batch plans are not copied into the tail view.
+        return make_dataclass("Metadata", list(fields))(**fields)
+
+    rows = torch.tensor([1, 4])
+    x = torch.arange(1, 6, dtype=torch.float32).view(5, 1)
+    positions = torch.tensor([6, 7, 40, 41, 42])
+    slots = torch.arange(4, -1, -1)
+    main = metadata(num_actual_tokens=5, max_query_len=3, slot_mapping=slots)
+    main.qsa_request_plan = object()
+    side = metadata(
+        num_actual_tokens=5,
+        num_prefills=2,
+        num_prefill_tokens=5,
+        num_decodes=0,
+        num_decode_tokens=0,
+        max_query_len=3,
+        decode_query_len=0,
+        token_to_req=torch.tensor([0, 0, 1, 1, 1]),
+        logical_positions=positions,
+        visible_blocks=positions // 4,
+        query_start_loc=torch.tensor([0, 2, 5]),
+        seq_lens=torch.tensor([8, 43]),
+    )
+    side.qsa_c8_qli_inputs = object()
+    ctx = SimpleNamespace(attn_metadata={"main": main, "raw": side, "compressed": side})
+    monkeypatch.setattr(qsa, "get_forward_context", lambda: ctx)
+    monkeypatch.setattr(qsa, "wait_for_kv_layer_from_connector", lambda name: None)
+    saved = []
+    monkeypatch.setattr(qsa, "maybe_save_kv_layer_to_connector", lambda name, cache: saved.append(torch.cat(cache, 1)))
+
+    def select(query, meta, out):
+        assert meta.query_start_loc.tolist() == [0, 1, 2]
+        assert meta.token_to_req.tolist() == [0, 1]
+        assert meta.logical_positions.tolist() == [7, 42]
+        assert meta.visible_blocks.tolist() == [1, 10]
+        assert not hasattr(meta, "qsa_c8_qli_inputs")
+        return out.copy_(query.int())
+
+    def update(layer, k, v, cache, mapping):
+        cache[0][mapping], cache[1][mapping] = k, v
+
+    def attend(layer, query, cache, meta, output, **kwargs):
+        assert not hasattr(meta, "qsa_request_plan")
+        assert meta.num_actual_tokens == 2 and meta.max_query_len == 1
+        assert kwargs["seq_lens"].tolist() == [8, 43]
+        output.copy_(query)
+
+    indexer = Mock(output_width=1, _select=select)
+    indexer.raw_key_cache.prefix = "raw"
+    indexer.compressed_key_cache.prefix = "compressed"
+    indexer.project_qk.return_value = (x, x)
+    owner = SimpleNamespace(
+        layer_name="main",
+        hisparse_cache=None,
+        kv_cache=(torch.zeros_like(x), torch.zeros_like(x)),
+        topk_indices_buffer=torch.full((5, 1), -999, dtype=torch.int32),
+        impl=SimpleNamespace(do_kv_cache_update=update, forward=attend),
+        indexer=indexer,
+    )
+    output = torch.empty_like(x[rows])
+    qsa.AscendQwen4ExpQSAAttention._run_qsa(owner, x, positions, x, x, -x, output, select_rows=rows)
+    indexer._update_and_compress.assert_called_once_with(x, positions, side, side)
+    (cache,) = saved
+    torch.testing.assert_close(cache[slots], torch.cat((x, -x), 1))
+    torch.testing.assert_close(output, x[rows])
+    torch.testing.assert_close(owner.topk_indices_buffer[rows], x[rows].int())
+    assert side.query_start_loc.tolist() == [0, 2, 5] and main.num_actual_tokens == 5
+
+
+@pytest.mark.parametrize("rank", [None, 0, 1])
+def test_mtp_prefill_selects_residual_and_injection_before_moe(monkeypatch, rank):
+    x = torch.arange(10, dtype=torch.float32).reshape(5, 2)
+    rows = torch.tensor([0, 2, 4])
+    tails = x[rows]
+    sp = rank is not None
+
+    def shard(t):
+        if not sp:
+            return t
+        padded = torch.nn.functional.pad(t, (0, 0, 0, len(t) % 2))
+        return padded.chunk(2)[rank]
+
+    if sp:
+        # Each TP rank contributes half the attention output. The final gather
+        # includes one padded row for this odd number of requests.
+        packed = torch.cat((4 * tails + 11, tails[:, :1] + 1), dim=-1)
+        gathered = iter((x, x + 1, packed))
+
+        def gather(local):
+            full = next(gathered)
+            valid = min(len(local), len(full) - rank * len(local))
+            torch.testing.assert_close(local[:valid], shard(full)[:valid])
+            return torch.nn.functional.pad(full, (0, 0, 0, len(full) % 2))
+
+        monkeypatch.setattr(mtp, "sp_shard", shard)
+        monkeypatch.setattr(mtp, "sp_reduce_scatter", lambda t: shard(t * 2))
+        monkeypatch.setattr(mtp, "sp_all_gather", gather)
+
+    layer = SimpleNamespace(
+        attn_hyper_connection=SimpleNamespace(mix=lambda h: (h, h, h + 1)),
+        self_attn=SimpleNamespace(forward_mtp_prefill=lambda pos, h, r: h[r] / 2 if sp else h[r]),
+        mlp_hyper_connection=SimpleNamespace(combine_and_mix=lambda h, a, i: (h, h + a + i, i)),
+        mlp=Mock(side_effect=lambda inputs, **kwargs: inputs + 10),
+    )
+    model = SimpleNamespace(
+        layers=[layer],
+        hidden_size=1,
+        use_hc_sequence_parallel=sp,
+        hyper_connection_mixer=SimpleNamespace(combine_and_mix=lambda h, b, i: (h + b, i[:, :1], None)),
+    )
+    sample, multi = mtp.AscendQwen4ExpMultiTokenPredictor._forward_prefill_rows(model, x, torch.arange(5), rows)
+    assert layer.mlp.call_args.kwargs.get("already_sequence_parallel", False) is sp
+    torch.testing.assert_close(layer.mlp.call_args.args[0], shard(3 * tails + 1))
+    torch.testing.assert_close(sample[rows], x[rows, :1] + 1)
+    torch.testing.assert_close(multi[rows], 4 * x[rows] + 11)
+    assert not sample[[1, 3]].any() and not multi[[1, 3]].any()
 
 
 @pytest.mark.parametrize("fused", [False, True])
@@ -340,8 +521,6 @@ def test_joint_store_view_leaves_hnd_on_fallback(monkeypatch, heads):
 
 
 def test_idle_pcp_rank_writes_gathered_global_kv(monkeypatch):
-    from unittest.mock import Mock
-
     monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: True)
     monkeypatch.setattr(qsa, "_allow_qsa_source_row_map", lambda _: False)
     slots = torch.tensor([3, 7])
@@ -389,8 +568,6 @@ def test_idle_pcp_rank_writes_gathered_global_kv(monkeypatch):
 @pytest.mark.parametrize("position_dims", [1, 2])
 @pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.int8])
 def test_standalone_compression_retains_existing_fused_store(monkeypatch, position_dims, cache_dtype):
-    from unittest.mock import Mock
-
     layer = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
     torch.nn.Module.__init__(layer)
     layer.compress_ratio, layer.index_head_dim = 4, 128
@@ -440,7 +617,6 @@ def test_standalone_compression_retains_existing_fused_store(monkeypatch, positi
 def test_step_metadata_prepares_new_union_contract_with_shared_lengths(monkeypatch, selection_width):
     import sys
     from types import ModuleType
-    from unittest.mock import Mock
 
     from vllm_ascend.models.qwen4_exp.attention_dispatch import build_qsa_request_plan
 

@@ -14,7 +14,7 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.models.qwen4_exp.recoverssm_config import is_qwen4_exp_gdn_model
 
 if TYPE_CHECKING:
-    from vllm.config import VllmConfig
+    from vllm.config import KVTransferConfig, VllmConfig
 
 
 _GDN_MODEL_TYPES = frozenset(
@@ -62,6 +62,44 @@ def _uses_gdn_recoverssm(vllm_config: "VllmConfig") -> bool:
     return vllm_config.cache_config.use_replayssm and is_gdn_model(vllm_config) and (num_spec or 0) > 0
 
 
+_GDN_PD_CONNECTORS = frozenset({"MooncakeConnectorV2", "MooncakePullConnector"})
+_GDN_POOL_CONNECTORS = frozenset({"AscendStoreConnector"})
+
+
+def _validate_gdn_multi_connector(transfer: "KVTransferConfig") -> None:
+    """Check the composite P/D state-transfer contract; children own their own options."""
+    role = getattr(transfer, "kv_role", None)
+    if getattr(transfer, "kv_connector_module_path", None) or role not in ("kv_producer", "kv_consumer"):
+        raise ValueError("Qwen GDN RecoverSSM MultiConnector requires a built-in connector with a P/D role")
+
+    extra = getattr(transfer, "kv_connector_extra_config", None)
+    children = extra.get("connectors") if isinstance(extra, dict) else None
+    if not isinstance(children, list) or not children:
+        raise ValueError("Qwen GDN RecoverSSM MultiConnector requires a non-empty connectors list")
+
+    seen_pd = False
+    seen_pool = False
+    for index, child in enumerate(children):
+        if not isinstance(child, dict):
+            raise ValueError(f"connectors[{index}] must be a dictionary")
+        if child.get("kv_role") != role:
+            raise ValueError(f"connectors[{index}].kv_role must match the parent role {role!r}")
+        if child.get("kv_connector_module_path"):
+            raise ValueError(f"connectors[{index}].kv_connector_module_path must be unset for built-in connectors")
+        name = child.get("kv_connector")
+        if not isinstance(name, str):
+            raise ValueError(f"connectors[{index}].kv_connector must be a string")
+        if name in _GDN_PD_CONNECTORS and not seen_pd:
+            seen_pd = True
+        elif name in _GDN_POOL_CONNECTORS and not seen_pool:
+            seen_pool = True
+        else:
+            raise ValueError(f"Unexpected or duplicate Qwen GDN RecoverSSM connector: {name!r}")
+
+    if not seen_pd:
+        raise ValueError("Qwen GDN RecoverSSM MultiConnector P/D requires a Mooncake P/D child connector")
+
+
 def validate_qwen_gdn_recoverssm(config: "VllmConfig") -> None:
     if get_current_hardware_profile().supports(HardwareCapability.GDN_COMPATIBILITY):
         raise ValueError("Qwen GDN RecoverSSM (--use-replayssm) is not supported on Ascend 310P")
@@ -87,7 +125,9 @@ def validate_qwen_gdn_recoverssm(config: "VllmConfig") -> None:
     ) != (1, 1, 1):
         raise ValueError("Qwen GDN RecoverSSM requires PP=PCP=DCP=1")
     transfer = config.kv_transfer_config
-    if transfer is not None and transfer.kv_connector not in ("MooncakeConnectorV2", "MooncakePullConnector"):
+    if transfer is not None and transfer.kv_connector == "MultiConnector" and is_qwen4_exp_gdn_model(config):
+        _validate_gdn_multi_connector(transfer)
+    elif transfer is not None and transfer.kv_connector not in _GDN_PD_CONNECTORS:
         raise ValueError("Qwen GDN RecoverSSM KV transfer requires MooncakeConnectorV2 or MooncakePullConnector")
     hf = config.model_config.hf_text_config
     if (

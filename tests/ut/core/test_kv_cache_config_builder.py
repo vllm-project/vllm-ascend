@@ -44,11 +44,7 @@ from vllm_ascend.core.kv_cache_compat import (
     register_all_kvcache_specs,
 )
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-from vllm_ascend.core.kv_cache_interface import (
-    AscendSFAIndexerCacheSpec,
-    AscendSlidingWindowMLASpec,
-    register_ascend_kv_cache_specs,
-)
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, AscendSlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import cache_planner
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     LAYERWISE_REUSE_BACKING_BYTES,
@@ -65,12 +61,16 @@ from vllm_ascend.utils import vllm_version_is
 @pytest.fixture(autouse=True)
 def registered_specs():
     register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
 
 
 def make_runtime():
+    hf_config = SimpleNamespace(model_type="qwen3")
     return SimpleNamespace(
-        model_config=SimpleNamespace(supports_kv_cache_grouping=False, hf_config=SimpleNamespace(model_type="qwen3")),
+        model_config=SimpleNamespace(
+            supports_kv_cache_grouping=False,
+            hf_config=hf_config,
+            hf_text_config=hf_config,
+        ),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
         attention_config=SimpleNamespace(hisparse_config=None),
     )
@@ -80,7 +80,6 @@ def make_hisparse_runtime(model_type="mixed_sparse_model", layout=None):
     runtime = make_runtime()
     runtime.model_config.hf_config.model_type = model_type
     runtime.model_config.hf_config.index_topk = 2048
-    runtime.model_config.hf_text_config = SimpleNamespace(index_topk=2048)
     runtime.model_config.max_model_len = 2048
     runtime.attention_config.hisparse_config = SimpleNamespace(
         device_buffer_size=None, eager_host_mirror=True, auto_total_host_mem_gib=None
@@ -639,6 +638,7 @@ def test_turboquant_groups_use_packed_pool_bytes():
 
     # A PP rank with only identical SWA layers has a single distinct layout and no MLA group.
     native_groups = [KVCacheGroup.from_layers(make_layer_cache_configs(uniform.kv_cache_specs))]
+    assert tq_cache.uses_turboquant_groups(native_groups)
     assert builder._get_pool_bytes_per_block(runtime, native_groups) == pool_bytes
     native_config = builder.get_kv_cache_config_from_groups(runtime, native_groups, num_blocks=3)
     assert native_config.kv_cache_tensors == config.kv_cache_tensors
@@ -685,3 +685,49 @@ def test_core_applies_capacity_and_converges_worker_layouts(monkeypatch, overrid
     replanned = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=3)
     assert replanned.num_blocks == 3
     assert {tensor.size for tensor in replanned.kv_cache_tensors} == {3 * p}
+
+
+def test_multi_group_pool_bytes_follow_hardware_and_model_type(monkeypatch):
+    from vllm.v1.kv_cache_interface import KVCacheGroup
+
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
+
+    attn_spec = FullAttentionSpec(block_size=2, num_kv_heads=1, head_size=4, head_size_v=4, dtype=torch.float16)
+    uniform_mamba = MambaSpec(block_size=2, shapes=((2, 4),), dtypes=(torch.float32,))
+    mismatched_mamba = MambaSpec(block_size=2, shapes=((4, 4),), dtypes=(torch.float32,))
+    assert attn_spec.page_size_bytes == uniform_mamba.page_size_bytes
+
+    def _groups(first_name, first_spec, second_name, second_spec):
+        return [
+            KVCacheGroup.from_layers(make_layer_cache_configs({first_name: first_spec})),
+            KVCacheGroup.from_layers(make_layer_cache_configs({second_name: second_spec})),
+        ]
+
+    uniform_groups = _groups("attn", attn_spec, "linear_attn", uniform_mamba)
+    mismatched_groups = _groups("attn", attn_spec, "linear_attn", mismatched_mamba)
+    legacy_groups = _groups("encoder_attn", attn_spec, "decoder_attn", attn_spec)
+
+    runtime = make_runtime()
+    runtime.cache_config = SimpleNamespace(get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC)
+    runtime.kv_transfer_config = None
+    builder = AscendKVCacheConfigBuilder()
+
+    for device_type, model_type, groups, expected in (
+        (AscendDeviceType.A3, "qwen3_5_text", mismatched_groups, None),
+        (AscendDeviceType.A3, "cohere_asr", legacy_groups, 2 * attn_spec.page_size_bytes),
+        (AscendDeviceType._310P, "qwen3_5_text", uniform_groups, None),
+        (
+            AscendDeviceType._310P,
+            "qwen3_5_text",
+            mismatched_groups,
+            attn_spec.page_size_bytes + mismatched_mamba.page_size_bytes,
+        ),
+    ):
+        runtime.model_config.hf_text_config = SimpleNamespace(model_type=model_type)
+        monkeypatch.setattr(
+            builder_module,
+            "get_current_hardware_profile",
+            lambda dt=device_type: get_hardware_profile(dt),
+        )
+        assert builder._get_pool_bytes_per_block(runtime, groups) == expected

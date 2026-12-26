@@ -33,6 +33,7 @@ def _spec(replicated, worker_index, engine_id="population-test"):
     spec.eviction_policy = "lru"
     spec.cache_policy_module_path = None
     spec.kv_events_config = SimpleNamespace(enable_kv_cache_events=False)
+    spec.default_retention_ttl_s = 300.0
     spec.secondary_tier_configs = []
     if hasattr(npu_mod.cpu_spec, "CPUOffloadingInfo"):
         spec.cpu_info = None
@@ -259,7 +260,13 @@ def test_scheduler_shares_the_primary_buffer_with_secondary_tiers(monkeypatch):
     spec = _spec(True, 0)
     spec.secondary_tier_configs = [{"type": "first"}, {"type": "second"}]
 
-    assert spec.get_manager() is manager_factory.return_value
+    if vllm_version_is("0.35.0"):
+        assert spec.get_manager() is manager_factory.return_value
+        assert "offloading_parent" not in manager_factory.call_args.kwargs
+    else:
+        parent = Mock()
+        assert spec.get_manager(parent) is manager_factory.return_value
+        assert manager_factory.call_args.kwargs["offloading_parent"] is parent
 
     first_context = secondary_factory.call_args_list[0].args[1]
     assert secondary_factory.call_args_list[1].args[1] is first_context
