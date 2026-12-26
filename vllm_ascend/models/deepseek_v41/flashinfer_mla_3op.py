@@ -362,8 +362,6 @@ def project_decode_qkv(impl, attn, hidden_states, cos, sin, swa_metadata, *, pac
     sin_c = _get_rope_f32(sin, tokens, (tokens, 1, 1, 64), step_cache, "rope_sin")
     cos_c = _get_rope_f32(cos, tokens, (tokens, 1, 1, 64), step_cache, "rope_cos")
 
-    is_idx = bool(impl.role.is_index_source)
-    fused_indexer = is_idx and attn.indexer.fused_prologue_qw is not None
     q, qr, _ = prolog_kernels.run(
         x_fp8,
         descale_x,
@@ -380,8 +378,6 @@ def project_decode_qkv(impl, attn, hidden_states, cos, sin, swa_metadata, *, pac
         index,
         cache,
         norm_eps=getattr(attn, "_fi3op_norm_eps", 1e-6),
-        skip_qr_bf16=not is_idx,
-        return_qr_quant=fused_indexer,
     )
     return q, qr
 
