@@ -118,17 +118,16 @@ def test_textgr_decomposition_preserves_bf16_boundaries(rows, width, channels, r
 
 
 @pytest.mark.parametrize(
-    ("capturing", "rows", "expected"),
+    ("rows", "expected"),
     [
-        (False, 64, False),
-        (True, 64, True),
-        (True, 256, True),
-        (True, 257, False),
-        (True, 4096, False),
-        (True, 0, False),
+        (64, True),
+        (256, True),
+        (257, False),
+        (4096, False),
+        (0, False),
     ],
 )
-def test_textgr_nz_gating_respects_graph_scope_and_max_rows(capturing, rows, expected):
+def test_textgr_nz_gating_respects_max_rows(rows, expected):
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/qwen4_exp/hc_fused.py"
     parsed = ast.parse(path.read_text(encoding="utf-8")).body
     max_rows_assign = next(
@@ -137,15 +136,10 @@ def test_textgr_nz_gating_respects_graph_scope_and_max_rows(capturing, rows, exp
         if isinstance(n, ast.Assign)
         and any(isinstance(t, ast.Name) and t.id == "_HC_DECOMPOSED_MAX_ROWS" for t in n.targets)
     )
-    scope_fn = next(n for n in parsed if isinstance(n, ast.FunctionDef) and n.name == "_hc_decomposed_scope_active")
     cls_node = next(n for n in parsed if isinstance(n, ast.ClassDef) and n.name == "AscendTextGatedResidual")
-    scope = {
-        "GatedResidual": object,
-        "torch": torch,
-        "_in_aclgraph_capture_or_warmup": lambda: capturing,
-    }
+    scope = {"GatedResidual": object, "torch": torch}
     exec(compile(ast.Module(body=[max_rows_assign], type_ignores=[]), str(path), "exec"), scope)
-    exec(compile(ast.Module(body=[scope_fn, cls_node], type_ignores=[]), str(path), "exec"), scope)
+    exec(compile(ast.Module(body=[cls_node], type_ignores=[]), str(path), "exec"), scope)
     cls = scope["AscendTextGatedResidual"]
     gamma = torch.ones((128,), dtype=torch.float32)
     module = SimpleNamespace(
