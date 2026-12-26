@@ -1,0 +1,6 @@
+pr: 28536
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a first-request KeyError on Ascend 310P for models that combine
+      gated delta networks with bidirectional full attention, such as d3-flash.
