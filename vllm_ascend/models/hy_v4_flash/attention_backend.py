@@ -32,6 +32,8 @@ from vllm_ascend.models.hy_v4_flash.hy4_keypool import (
 )
 from vllm_ascend.ops.triton.hy_v4_flash import attention_ops as triton_ops
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import (
+    BATCH_VERIFY_COMPACT_QUERIES,
+    BATCH_VERIFY_FIXED_QUERIES,
     BATCH_VERIFY_MAX_QUERIES,
     BATCH_VERIFY_SPARSE_SHAPE,
     BATCH_VERIFY_SWA_SHAPE,
@@ -131,7 +133,7 @@ _COMPACT_C8_REQUEST_TILE = 8
 
 
 # Validated paged QLI width, independent of the compact attention verification shape.
-PAGED_C8_MAX_QUERIES = 7
+PAGED_C8_MAX_QUERIES = 8
 
 
 def _compact_request_tiles(batch):
@@ -1147,7 +1149,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
     if (
         layer.share_swa_c8_reads
         and layer.indexer is None
-        and num_queries == BATCH_VERIFY_MAX_QUERIES
+        and num_queries == BATCH_VERIFY_FIXED_QUERIES
         and window == BATCH_VERIFY_SWA_SHAPE[1]
         and (layer.use_pd_decode or layer.local_heads == BATCH_VERIFY_SWA_SHAPE[0])
         and cache.shape[-1] % torch.int32.itemsize == 0
@@ -1167,7 +1169,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         and layer.native_decode_attention
         and layer.use_fp8_cache
         and layer.indexer is None
-        and num_queries == BATCH_VERIFY_MAX_QUERIES
+        and num_queries == BATCH_VERIFY_FIXED_QUERIES
         and window == 512
         and layer.local_heads == 64
         and query.dtype == torch.bfloat16
@@ -1283,7 +1285,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         and layer.ops is triton_ops
         and cache.shape[-1] % torch.int32.itemsize == 0
         and layer.local_heads == 32
-        and (num_queries == BATCH_VERIFY_MAX_QUERIES or single_query_compact)
+        and (num_queries in BATCH_VERIFY_COMPACT_QUERIES or single_query_compact)
         and query.shape[-1] == 576
         and (layer.indexer.budget + 1) * layer.indexer.ratio == 2048
     )
@@ -1588,7 +1590,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             and layer.indexer is not None
             and query.dtype == torch.bfloat16
             and layer.local_heads == 32
-            and (num_queries == BATCH_VERIFY_MAX_QUERIES or single_query_compact)
+            and (num_queries in BATCH_VERIFY_COMPACT_QUERIES or single_query_compact)
             and selected.shape[-1] == 2048
         ):
             from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import attend_compact_c8

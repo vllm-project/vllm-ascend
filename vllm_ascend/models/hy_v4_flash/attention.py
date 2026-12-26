@@ -53,6 +53,7 @@ from vllm_ascend.ops.triton.hy_v4_flash import encode_indexpool_fp8 as encode_in
 from vllm_ascend.ops.triton.hy_v4_flash import pool_norm as pool_norm_ops
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import (
     ACL_FORMAT_ND,
+    BATCH_VERIFY_COMPACT_QUERIES,
     BATCH_VERIFY_MAX_QUERIES,
     BF16_QUERY_PROJECTION_LAYER,
     BUDGET,
@@ -1494,7 +1495,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             return None
         batch, slots, width = selected.shape
         if not (
-            slots in (1, 6)
+            (slots == 1 or slots in BATCH_VERIFY_COMPACT_QUERIES)
             and 0 < batch * slots <= 768
             and width == 2048
             and query.shape == (batch * slots, 32, 576)

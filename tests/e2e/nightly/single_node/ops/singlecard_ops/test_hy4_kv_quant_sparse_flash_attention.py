@@ -262,7 +262,7 @@ def test_hy4_decode_routes_and_outputs(paged):
     torch.testing.assert_close(actual.float(), expected, atol=2e-3, rtol=2e-2)
 
 
-@pytest.mark.parametrize("slots", [1, 6])
+@pytest.mark.parametrize("slots", [1, 6, 8])
 @pytest.mark.parametrize(
     "block,columns", [(64, 37), (64, 16384), (192, 8192), (192, 16383), (320, 33), (4032, 5), (4096, 1)]
 )
