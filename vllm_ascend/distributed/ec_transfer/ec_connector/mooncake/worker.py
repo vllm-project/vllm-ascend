@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import math
 import os
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterable
@@ -36,6 +38,7 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.worker import (
     ECMooncakeWorker,
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (
+    build_embedding_namespace,
     make_embedding_key,
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import (
@@ -50,6 +53,7 @@ from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.async_store_get i
     AscendECMooncakeWorkerMetadata,
     AsyncStoreGetExecutor,
 )
+from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.lazy_control import init_with_lazy_control
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.memory import (
     AscendConsumerMemoryPool,
     AscendContiguousAllocator,
@@ -148,9 +152,13 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
     """Reuse upstream orchestration with Ascend-specific primitives."""
 
     _shutdown: bool
+    _store_transport = False
 
     def __init__(self, vllm_config: VllmConfig) -> None:
         """Install Ascend pools, transport, and GET executors around upstream control."""
+        from .scheduler import store_transport
+
+        self._store_transport = store_transport(vllm_config)
         config = _resolve_ascend_config(vllm_config)
         self._async_store_get = AsyncStoreGetExecutor(
             enabled=config.cross_encoder_cache,
@@ -163,7 +171,7 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         # dispatcher waits on _push_ready; no producer work is published until
         # this constructor returns. Reuse control/lifecycle initialization and
         # replace device objects before services, registration or native I/O.
-        super().__init__(vllm_config)
+        init_with_lazy_control(super().__init__, vllm_config)
         self._output_store: AscendDeferredStoreBackend | None = None
         self._buffer_device = config.buffer_device
         self._transfer = AscendMooncakeTransfer(get_ip(), device_index)
@@ -190,6 +198,51 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         )
         self._use_store_independent_te = False
         self._control_thread = threading.local()
+        if self._store_transport:
+            from .store_backend import use_store_independent_te
+
+            if not use_store_independent_te():
+                raise ValueError("Store transport requires an independent Store engine")
+            self._producer_memory._allocator.store_only = True
+            self._store_config = (
+                build_embedding_namespace(vllm_config),
+                config.store_max_pending_items,
+                config.store_max_pending_bytes,
+                config.store_read_buffer_bytes,
+            )
+            timeout = vllm_config.ec_transfer_config.get_from_extra_config("store_timeout_s", 10)
+            self._store_timeout = self._validate_store_timeout(timeout)
+
+    @staticmethod
+    def _validate_store_timeout(value: Any) -> float:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or value <= 0
+            or value > sys.float_info.max
+            or not math.isfinite(value)
+        ):
+            raise ValueError("store_timeout_s must be a finite positive number of seconds")
+        return float(value)
+
+    def start_load_caches(self, metadata: Any, encoder_cache: dict[str, torch.Tensor], **kwargs: Any) -> None:
+        if not self._store_transport:
+            return super().start_load_caches(metadata, encoder_cache, **kwargs)
+        self._resolve_consumer_rank()
+        if not self.is_consumer or not self._is_receiving_rank:
+            return
+        store = self._output_store
+        assert store is not None
+        remaining = {k: v for k, v in metadata.store_candidates.items() if k not in encoder_cache}
+        deadline = time.monotonic() + self._store_timeout
+        while remaining:
+            loaded = store.resolve_inputs(remaining, encoder_cache, self._buffer_device)
+            for key in loaded:
+                logger.debug("EC Store loaded %s (%d bytes)", key, remaining.pop(key).nbytes)
+            if remaining:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Missing EC Store outputs: {list(remaining)}")
+                time.sleep(0.005)
 
     def start_save_caches(
         self,
@@ -198,6 +251,8 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         **kwargs: Any,
     ) -> None:
         """Route cache preparation through asynchronous GETs or the upstream path."""
+        if self._store_transport:
+            return
         if self.is_producer:
             self._producer_memory.check_healthy()
         store = self._output_store
@@ -313,6 +368,11 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
     def start_services(self) -> None:
         """Prepare Ascend memory and Store dependencies before starting services."""
         self._retain_native_owners()
+        if self._store_transport:
+            if self._output_store is None:
+                self._output_store = self._initialize_output_store()
+                logger.info("EC Store transport ready: %s", self._output_store.namespace)
+            return
         if not self.is_producer or self._store_config is None or self._output_store is not None:
             if self.is_producer:
                 self._producer_memory.ensure_prepared(torch.device(self._buffer_device))
@@ -785,6 +845,11 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         **kwargs: Any,
     ) -> None:
         """Bind a computed output for P2P and admit it for Store publication."""
+        if self._store_transport:
+            if self.is_producer:
+                assert self._output_store is not None
+                self._output_store.publish(mm_hash, encoder_cache[mm_hash])
+            return
         if self._output_store is None:
             super().save_caches(encoder_cache, mm_hash, **kwargs)
             return

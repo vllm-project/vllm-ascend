@@ -616,7 +616,11 @@ class MooncakeBackend(Backend):
             local_hostname=self.local_seg,
             metadata_server=self.config.metadata_server,
             global_segment_size=self.config.global_segment_size if self._contribute_memory else 0,
-            local_buffer_size=0,
+            local_buffer_size=(
+                self.config.local_buffer_size
+                if self._use_store_independent_te and self.config.global_segment_size
+                else 0
+            ),
             protocol=self.config.protocol,
             rdma_devices=self.config.device_name,
             master_server_addr=self.config.master_server_address,
