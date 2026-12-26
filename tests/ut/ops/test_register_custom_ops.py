@@ -302,6 +302,37 @@ def test_dp1_flashcomm_reduce_scatter_pads_sp_tail(monkeypatch):
     assert result.shape == (2, 4)
 
 
+@pytest.mark.parametrize(("num_tokens", "padded_length"), [(10, None), (16, None), (10, 8), (10, 0)])
+def test_dp1_flashcomm_reduce_scatter_falls_back_when_padded_length_invalid(monkeypatch, num_tokens, padded_length):
+    captured = []
+
+    class _RecordingEpGroupDp1(_EpGroupDp1):
+        def reduce_scatter(self, x: torch.Tensor, dim: int) -> torch.Tensor:
+            captured.append(x)
+            return super().reduce_scatter(x, dim)
+
+    _patch_dp_context_without_sp_layout(monkeypatch, [num_tokens], padded_length, _RecordingEpGroupDp1)
+    x = torch.arange(num_tokens * 4).view(num_tokens, 4)
+
+    result = custom_ops._maybe_pad_and_reduce_impl(x)
+
+    assert result.shape == (2, 4)
+    assert len(captured) == 1
+    assert captured[0].shape == (16, 4)
+    assert torch.equal(captured[0][:num_tokens], x)
+    assert torch.equal(captured[0][num_tokens:], torch.zeros((16 - num_tokens, 4), dtype=x.dtype))
+
+
+@pytest.mark.parametrize(("num_tokens", "expected_rows"), [(0, 0), (1, 1), (4, 1), (8, 1), (10, 2), (16, 2)])
+def test_dp1_flashcomm_reduce_scatter_fake_rounds_up(monkeypatch, num_tokens, expected_rows):
+    _patch_dp_context_without_sp_layout(monkeypatch, [num_tokens], None, _EpGroupDp1)
+
+    fake = custom_ops._maybe_pad_and_reduce_fake(torch.empty(num_tokens, 4, dtype=torch.bfloat16))
+
+    assert fake.shape == (expected_rows, 4)
+    assert fake.dtype == torch.bfloat16
+
+
 def test_dp_gather_and_reduce_scatter_without_sp_layout(monkeypatch):
     _patch_dp_context_without_sp_layout(monkeypatch, [10, 12], 16, _EpGroupDp2)
 

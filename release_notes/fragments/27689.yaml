@@ -1,0 +1,8 @@
+pr: 27689
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a `TypeError` crash when running Model Runner V2 with `DP=1` and
+      FlashComm1 MoE sequence parallelism (`enable_flashcomm1=true`), where
+      missing or undersized sequence-parallel padding lengths could fail or
+      truncate tokens during MoE reduce-scatter.

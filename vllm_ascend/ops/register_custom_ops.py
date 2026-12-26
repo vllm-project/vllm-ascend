@@ -140,6 +140,8 @@ def _maybe_pad_and_reduce(x: torch.Tensor) -> torch.Tensor:
         # the same global token count, so only the SP tail needs padding
         # instead of rebuilding the full padded buffer.
         padded_length = _EXTRA_CTX.padded_length
+        if padded_length is None or padded_length < x.shape[0]:
+            padded_length = (x.shape[0] + ep_group.world_size - 1) // ep_group.world_size * ep_group.world_size
         if x.shape[0] != padded_length:
             x = torch.nn.functional.pad(x, (0, 0) * (x.ndim - 1) + (0, padded_length - x.shape[0]))
         return ep_group.reduce_scatter(x, 0)
@@ -233,7 +235,11 @@ def _maybe_pad_and_reduce_fake(x: torch.Tensor) -> torch.Tensor:
             dtype=x.dtype,
         )
 
-    return torch.empty((x.shape[0] // ep_group.world_size, *x.shape[1:]), device=x.device, dtype=x.dtype)
+    return torch.empty(
+        ((x.shape[0] + ep_group.world_size - 1) // ep_group.world_size, *x.shape[1:]),
+        device=x.device,
+        dtype=x.dtype,
+    )
 
 
 # TODO(Angazenn): The reason why we use a custom op to encapsulate npu_quantize

@@ -1983,6 +1983,7 @@ class TestNPUPlatform(TestBase):
             )
 
         self.assertFalse(kwargs["in_profile_run"])
+        self.assertEqual(kwargs["padded_length"], 8)
         self.assertEqual(kwargs["padded_num_tokens"], 8)
         self.assertEqual(kwargs["max_tokens_across_pcp"], 5)
         self.assertIs(kwargs["moe_comm_method"], dummy_comm_method)
@@ -2137,6 +2138,43 @@ class TestNPUPlatform(TestBase):
             )
 
         self.assertTrue(kwargs["in_profile_run"])
+
+    def test_set_additional_forward_context_v2_sets_padded_length(self):
+        vllm_config = TestNPUPlatform.mock_vllm_config()
+        vllm_config.parallel_config.prefill_context_parallel_size = 1
+
+        cases = [
+            (1, 8, 16, None, None, 16),
+            (1, 8, 10, None, None, 16),
+            (1, 8, 4, None, None, 8),
+            (1, 8, 1, None, None, 8),
+            (1, 8, 0, None, None, 0),
+            (1, 8, None, None, None, None),
+            (1, 8, None, {"layer0": SimpleNamespace(num_actual_tokens=13)}, None, 16),
+            (2, 4, 5, None, SimpleNamespace(num_tokens_across_dp_cpu=torch.tensor([5, 9])), 12),
+        ]
+        for dp_size, tp_size, num_tokens, attn_metadata, dp_metadata, expected in cases:
+            with (
+                self.subTest(dp_size=dp_size, tp_size=tp_size, num_tokens=num_tokens),
+                patch("vllm_ascend.platform.is_moe_model", return_value=True),
+                patch("vllm.distributed.get_tensor_model_parallel_world_size", return_value=tp_size),
+                patch("vllm.distributed.get_dp_group", return_value=SimpleNamespace(world_size=dp_size)),
+                patch("vllm_ascend.ascend_forward_context.select_moe_comm_method", return_value=MoECommType.ALLGATHER),
+                patch("vllm_ascend.ascend_forward_context.should_run_megamoe_for_batch", return_value=False),
+                patch("vllm_ascend.ascend_forward_context.get_mc2_mask", return_value=None),
+                patch("vllm_ascend.ascend_forward_context._is_decode_only_node", return_value=False),
+                patch("vllm_ascend.ascend_forward_context.get_mrv2_draft_routing_config", return_value=None),
+                patch("vllm_ascend.ascend_forward_context.get_mrv2_in_profile_run", return_value=False),
+                patch("vllm_ascend.quantization.utils.get_dynamic_mx_quant_scale_alg", return_value=0),
+                patch("vllm_ascend.ops.fused_moe.moe_comm_method.get_moe_comm_method", return_value=object()),
+            ):
+                kwargs = self.platform.set_additional_forward_context(
+                    attn_metadata=attn_metadata,
+                    vllm_config=vllm_config,
+                    dp_metadata=dp_metadata,
+                    num_tokens=num_tokens,
+                )
+            self.assertEqual(kwargs["padded_length"], expected)
 
     @patch("vllm_ascend.quantization.utils.maybe_auto_detect_quantization")
     @patch(
