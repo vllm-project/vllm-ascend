@@ -15,15 +15,14 @@
 # limitations under the License.
 """Fail the job when this PR introduces new CodeQL alerts.
 
-CodeQL always analyzes the full tree (diff-only analysis is not supported and
-would produce unreliable results), so "what did this PR introduce" is decided
-at the alert level: the SARIF reports saved locally by
-``github/codeql-action/analyze`` (its ``output:`` directory) are compared
-against the alerts already open on the base branch, and only findings that
-are new relative to the base ref block the gate. The exclusion key is
-``(rule id, file path)`` - deliberately line-independent, so a pre-existing
-alert whose line moved because of the PR is not re-reported, at the price of
-not flagging a *second* instance of the same rule in the same file.
+CodeQL may use diff-informed queries and incremental overlay analysis.
+The gate reads the raw SARIF files from the output directory of
+``github/codeql-action/analyze`` and compares findings with open alerts on
+the base branch. It does not filter findings by changed lines.
+
+The comparison key is ``(rule ID, file path)``. Ignoring line numbers avoids
+flagging an existing alert when lines move, but can also hide a second
+instance of the same rule in the same file.
 
 Findings are surfaced three ways: a readable line per finding in the job log,
 a ``::error file=...,line=...,title=...::`` annotation on the source file for
@@ -37,11 +36,8 @@ Zero-tolerance policy: any alert that is new relative to the base ref fails
 the job, regardless of severity. ``main`` currently has no open code
 scanning alerts, so a new alert is a regression by definition.
 
-``--all`` skips the base-ref diff and treats every finding in the full
-analysis as new. That also blocks PRs on alerts already open on the base
-branch, which is useful for temporarily forcing existing debt to be cleared
-or for verifying what the full analysis reports; it is not the steady-state
-mode.
+``--all`` skips the base-ref comparison and treats every finding in the
+supplied SARIF files as new, including alerts already open on the base branch.
 
 Fail-open policy: if the base-ref alert list cannot be fetched (transient
 API errors), the job passes with a ``::warning::`` instead of blocking every
@@ -214,8 +210,7 @@ def main():
     results = collect_sarif_results(sarif_dir)
 
     if block_all:
-        # Temporary switch: bypass the base-ref diff so every finding in the
-        # full analysis blocks, including alerts already open on the base.
+        # Block on every reported finding, including alerts open on the base.
         mode = "full scan (--all; base-ref diff disabled)"
         new_results = results
         skipped = 0

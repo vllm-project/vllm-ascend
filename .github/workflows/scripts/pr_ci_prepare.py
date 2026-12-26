@@ -19,9 +19,9 @@
 Runs on a bare CPU runner (stdlib only, no container startup) in two subcommands:
 
 - ``resolve``: maps the triggering event (``pull_request`` or
-  ``repository_dispatch``) to a mode (``basic`` / ``e2e`` / ``a5`` /
+  ``repository_dispatch``) to a mode (``basic`` / ``e2e`` /
   ``main2main``), enforces authorization, eligibility, and the commit-status
-  duplicate guard, writes ``pending`` suite statuses, and fans out ``a5`` /
+  duplicate guard, writes ``pending`` suite statuses, and fans out
   ``main2main`` immediately when ``ci-basic`` is already green.
 - ``context``: validates the PR title prefix, evaluates PR path filters via
   the GitHub Pull Request Files API (works identically on ``pull_request`` and
@@ -59,7 +59,7 @@ VALID_TITLE_TAGS = (
 )
 
 ALLOWED_ROLES = frozenset({"triage", "write", "maintain", "admin"})
-SUITE_CONTEXTS = ("ci-basic", "ci-e2e", "ci-e2e-a5", "ci-e2e-main2main")
+SUITE_CONTEXTS = ("ci-basic", "ci-e2e", "ci-e2e-main2main")
 
 # Path filter definitions matching dorny/paths-filter `some-with-excludes`
 # semantics: a file matches a filter iff it matches at least one positive
@@ -86,7 +86,6 @@ PATH_FILTERS: dict[str, tuple[str, ...]] = {
         "tools/**",
         "!tools/tests/**",
         "CMakeLists.txt",
-        ".github/workflows/scripts/test_selector.py",
         "!**/*.md",
         "!vllm_ascend/patch/__init__.py",
         "!tools/collect_contributors.py",
@@ -110,7 +109,6 @@ PATH_FILTERS: dict[str, tuple[str, ...]] = {
         "!**/*.md",
         "!vllm_ascend/patch/__init__.py",
         "!tools/collect_contributors.py",
-        ".github/workflows/scripts/test_selector.py",
     ),
     "ci_pipeline_logic": (
         ".github/workflows/pr_test.yaml",
@@ -276,8 +274,26 @@ def evaluate_path_filters(changed_files: list[str]) -> dict[str, bool]:
     return results
 
 
+def _is_ascii_digits(part: str) -> bool:
+    """Match [0-9]+ with ASCII digits only (str.isdigit accepts Unicode digits)."""
+    return bool(part) and all(c in "0123456789" for c in part)
+
+
+def _is_patch_with_optional_rc(part: str) -> bool:
+    """Match [0-9]+ optionally followed by a PEP 440 rcN pre-release (0, 0rc0)."""
+    if _is_ascii_digits(part):
+        return True
+    base, sep, rc = part.partition("rc")
+    return bool(sep) and _is_ascii_digits(base) and _is_ascii_digits(rc)
+
+
 def is_valid_release_tag(value: str) -> bool:
-    """Match ^v[0-9]+\\.[0-9]+\\.[0-9]+([.-].*)?$ without third-party regex."""
+    r"""Accept the same grammar as ``resolve_vllm_refs.TAG_PATTERN``, stdlib only.
+
+    Matches ^v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?([.-].*)?$ without importing the
+    third-party ``regex`` module: prepare and the ci-gate evaluator run on a
+    bare runner that only guarantees the standard library.
+    """
     if not value.startswith("v"):
         return False
     rest = value[1:]
@@ -289,7 +305,7 @@ def is_valid_release_tag(value: str) -> bool:
     parts = rest[:sep_idx].split(".")
     if len(parts) < 3:
         return False
-    return all(part.isdigit() for part in parts[:3])
+    return _is_ascii_digits(parts[0]) and _is_ascii_digits(parts[1]) and _is_patch_with_optional_rc(parts[2])
 
 
 def is_valid_commit_sha(value: str) -> bool:
@@ -297,7 +313,8 @@ def is_valid_commit_sha(value: str) -> bool:
     return 7 <= len(value) <= 40 and all(c in "0123456789abcdef" for c in value)
 
 
-LINT_IMAGE_REPO = "swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci"
+LINT_IMAGE_REGISTRY = os.environ.get("CI_IMAGE_REGISTRY", "swr.ap-southeast-1.myhuaweicloud.com")
+LINT_IMAGE_REPO = f"{LINT_IMAGE_REGISTRY}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci"
 
 
 def resolve_lint_image(base_ref: str) -> str:
@@ -306,6 +323,14 @@ def resolve_lint_image(base_ref: str) -> str:
         tag = f"lint-{base_ref.replace('/', '-')}"
         return f"{LINT_IMAGE_REPO}:{tag}"
     return f"{LINT_IMAGE_REPO}:lint-main"
+
+
+def resolve_codeql_image(base_ref: str) -> str:
+    """Resolve the prebuilt CodeQL container image tag from the PR's base_ref."""
+    if base_ref.startswith("releases/"):
+        tag = f"codeql-{base_ref.replace('/', '-')}"
+        return f"{LINT_IMAGE_REPO}:{tag}"
+    return f"{LINT_IMAGE_REPO}:codeql-main"
 
 
 def resolve_vllm_refs(base_ref: str, has_main2main: bool, release_tag: str, main_commit: str) -> dict[str, str]:
@@ -352,7 +377,6 @@ def classify_e2e_guard(
     active_contexts: set[str],
     *,
     has_ready_precise: bool,
-    has_ready_a5: bool,
     has_main2main: bool,
 ) -> str:
     """Decide the /ci run duplicate guard state: busy | already_failed | idle | already_passed."""
@@ -364,8 +388,6 @@ def classify_e2e_guard(
         required_contexts.append("ci-e2e-main2main")
     elif has_ready_precise:
         required_contexts.append("ci-e2e")
-    if has_ready_a5:
-        required_contexts.append("ci-e2e-a5")
 
     required_failed = False
     required_missing = False
@@ -414,7 +436,7 @@ GATE_CHECK_EXTERNAL_ID = "vllm-ascend-ci-gate"
 
 
 def write_gate_pending(repo: str, sha: str, target_url: str, token: str) -> None:
-    """Reset the required ci-gate Check Run to in_progress before new suites run."""
+    """Reset the required ci-gate Check Run to queued before new suites run."""
     output = {
         "title": "Waiting for the required CI suites to finish",
         "summary": "Newly triggered PR CI suite(s) are running; `ci-gate` will re-evaluate when they finish.",
@@ -423,7 +445,7 @@ def write_gate_pending(repo: str, sha: str, target_url: str, token: str) -> None
         f"{API_ROOT}/repos/{repo}/commits/{sha}/check-runs?check_name=ci-gate&per_page=100",
         token,
     )
-    existing_in_progress = None
+    existing_active = None
     if lcode == 200 and isinstance(ldata, dict):
         for cr in sorted(ldata.get("check_runs") or [], key=lambda c: int(c.get("id") or 0), reverse=True):
             if (
@@ -432,23 +454,26 @@ def write_gate_pending(repo: str, sha: str, target_url: str, token: str) -> None
                 and cr.get("external_id") == GATE_CHECK_EXTERNAL_ID
                 and cr.get("status") in ("queued", "in_progress")
             ):
-                existing_in_progress = cr
+                existing_active = cr
                 break
 
+    # "queued" reads as a static "Queued" badge: nothing of this gate is
+    # executing while the suites run, and it is non-terminal for branch
+    # protection exactly like "in_progress".
     payload = {
-        "status": "in_progress",
+        "status": "queued",
         "details_url": target_url,
         "external_id": GATE_CHECK_EXTERNAL_ID,
         "output": output,
     }
-    if existing_in_progress is not None:
+    if existing_active is not None:
         code, _ = gh_request(
-            f"{API_ROOT}/repos/{repo}/check-runs/{existing_in_progress['id']}",
+            f"{API_ROOT}/repos/{repo}/check-runs/{existing_active['id']}",
             token,
             payload,
             method="PATCH",
         )
-        print(f"ci-gate -> in_progress (PATCH HTTP {code})")
+        print(f"ci-gate -> queued (PATCH HTTP {code})")
         if code == 200:
             return
         if code not in (403, 404, 422):
@@ -460,19 +485,22 @@ def write_gate_pending(repo: str, sha: str, target_url: str, token: str) -> None
         {"name": "ci-gate", "head_sha": sha, **payload},
         method="POST",
     )
-    print(f"ci-gate -> in_progress (POST HTTP {code})")
+    print(f"ci-gate -> queued (POST HTTP {code})")
     if code != 201:
         raise RuntimeError(f"Failed to create pending check run for ci-gate (HTTP {code})")
 
 
 def write_pending_status(repo: str, sha: str, context: str, target_url: str, token: str) -> None:
+    # Written by the prepare job of the run that is about to execute the
+    # suite, so "running" (not "queued") is the honest display for the whole
+    # window until publish-suite-status posts the final state.
     code, _ = gh_request(
         f"{API_ROOT}/repos/{repo}/statuses/{sha}",
         token,
         {
             "state": "pending",
             "context": context,
-            "description": "suite queued",
+            "description": "suite running",
             "target_url": target_url,
         },
         method="POST",
@@ -557,7 +585,6 @@ def cmd_resolve(output_path: str) -> int:
     if event_name == "pull_request":
         labels = set(json.loads(env.get("PR_LABELS_JSON") or "[]"))
         has_rp = "ready-precise" in labels
-        has_a5 = "ready-a5" in labels
         has_mm = "main2main" in labels
         emit_outputs(
             {
@@ -571,9 +598,8 @@ def cmd_resolve(output_path: str) -> int:
                 "pr_title": env.get("PR_TITLE_EV", ""),
                 "comment_id": "",
                 "has_ready_precise": str(has_rp).lower(),
-                "has_ready_a5": str(has_a5).lower(),
                 "has_main2main": str(has_mm).lower(),
-                "has_no_run_label": str(not (has_rp or has_a5 or has_mm)).lower(),
+                "has_no_run_label": str(not (has_rp or has_mm)).lower(),
                 "basic_missing": "true",
                 "precise_skip": "false",
             },
@@ -583,7 +609,6 @@ def cmd_resolve(output_path: str) -> int:
 
     mode_map = {
         "pr-ci-run": "e2e",
-        "pr-ci-a5": "a5",
         "pr-ci-main2main": "main2main",
     }
     mode = mode_map.get(event_action, "main2main")
@@ -639,9 +664,8 @@ def cmd_resolve(output_path: str) -> int:
         )
 
     has_rp = "ready-precise" in labels
-    has_a5 = "ready-a5" in labels
     has_mm = "main2main" in labels
-    has_no_label = not (has_rp or has_a5 or has_mm)
+    has_no_label = not (has_rp or has_mm)
 
     base_out.update(
         {
@@ -652,7 +676,6 @@ def cmd_resolve(output_path: str) -> int:
             "base_sha": base_sha,
             "pr_title": pr_title,
             "has_ready_precise": str(has_rp).lower(),
-            "has_ready_a5": str(has_a5).lower(),
             "has_main2main": str(has_mm).lower(),
             "has_no_run_label": str(has_no_label).lower(),
         }
@@ -667,7 +690,6 @@ def cmd_resolve(output_path: str) -> int:
     suites = latest_suite_statuses(sdata.get("statuses") or [])
     basic_state = suites.get("ci-basic", ("", ""))[0]
     e2e_state = suites.get("ci-e2e", ("", ""))[0]
-    a5_state = suites.get("ci-e2e-a5", ("", ""))[0]
     mm_state = suites.get("ci-e2e-main2main", ("", ""))[0]
     basic_missing = basic_state != "success"
     base_out["basic_missing"] = str(basic_missing).lower()
@@ -679,7 +701,7 @@ def cmd_resolve(output_path: str) -> int:
             base_out["proceed"] = "false"
             emit_outputs(base_out, output_path)
             return 0
-        own_ctx = "ci-e2e-a5" if mode == "a5" else "ci-e2e-main2main"
+        own_ctx = "ci-e2e-main2main"
         own_state, own_url = suites.get(own_ctx, ("", ""))
         if own_state == "success":
             print(f"::notice::{own_ctx} already passed on {head_sha}; nothing to do.")
@@ -711,7 +733,6 @@ def cmd_resolve(output_path: str) -> int:
         suites,
         active_contexts,
         has_ready_precise=has_rp,
-        has_ready_a5=has_a5,
         has_main2main=has_mm,
     )
     base_out["guard"] = guard
@@ -728,12 +749,12 @@ def cmd_resolve(output_path: str) -> int:
     if has_rp and not has_mm and not precise_skip:
         write_pending_status(repo, head_sha, "ci-e2e", target_url, gh_app_token)
 
-    # Reset ci-gate to in_progress immediately before dispatching/running new suites
-    # (e.g. adding ready-a5 or main2main after ci-e2e already passed) so the PR
+    # Reset ci-gate to queued immediately before dispatching/running new suites
+    # (e.g. adding main2main after ci-e2e already passed) so the PR
     # cannot be merged while the newly requested suite is in flight.
     write_gate_pending(repo, head_sha, target_url, gh_app_token)
 
-    # When ci-basic is already green, fan out a5 / main2main right away (no extra job).
+    # When ci-basic is already green, fan out main2main right away (no extra job).
     if not basic_missing:
         if has_mm and mm_state != "success":
             dispatch_suite(
@@ -747,21 +768,9 @@ def cmd_resolve(output_path: str) -> int:
                 comment_id=int(comment_id) if str(comment_id).isdigit() else 0,
                 token=token,
             )
-        if has_a5 and a5_state != "success":
-            dispatch_suite(
-                repo,
-                "pr-ci-a5",
-                pr_number=pr_number,
-                head_sha=head_sha,
-                base_ref=base_ref,
-                base_sha=base_sha,
-                actor=actor,
-                comment_id=int(comment_id) if str(comment_id).isdigit() else 0,
-                token=token,
-            )
 
     # If ci-basic is green AND precise is skipped (or not requested) AND we only
-    # fanned out a5/main2main, this e2e run has no remaining work of its own.
+    # fanned out main2main, this e2e run has no remaining work of its own.
     e2e_has_work = basic_missing or (has_rp and not has_mm and not precise_skip)
     base_out["proceed"] = "true" if e2e_has_work else "false"
     base_out["accepted"] = "true"
@@ -855,6 +864,7 @@ def cmd_context(output_path: str) -> int:
     outputs["has_codeql"] = str(bool(codeql_entries)).lower()
     outputs["codeql_matrix"] = json.dumps(codeql_entries, separators=(",", ":"))
     outputs["lint_image"] = resolve_lint_image(base_ref)
+    outputs["codeql_image"] = resolve_codeql_image(base_ref)
     outputs.update(refs)
     emit_outputs(outputs, output_path)
     return 0

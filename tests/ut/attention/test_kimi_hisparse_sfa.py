@@ -111,6 +111,7 @@ def test_cold_mixed_prefill_masks_padded_topk_during_capture():
         return first[:, None, None].expand_as(query)
 
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+    impl.ascend_hisparse_cache_handle = None
     impl.enable_sparse_sfa_c8 = True
     impl.index_group_index = 0
     impl.index_group = SimpleNamespace(

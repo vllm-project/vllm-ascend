@@ -62,6 +62,66 @@ def _flatten_chunks(
     )
 
 
+@pytest.mark.parametrize("heads", [2, 7])
+def test_equal_tp1_nhd_transfers_physical_pages_without_head_slicing(heads):
+    spec = make_full_spec(num_kv_heads=heads)
+    shape = (spec.block_size, heads, spec.head_size)
+    source = np.arange(4 * np.prod(shape), dtype=np.uint16).reshape((4, *shape))
+    destination = np.zeros_like(source)
+    size = source[0].nbytes
+    thread = make_thread()
+    thread.kv_cache_specs = [spec]
+    name = thread.layer_names[0]
+    thread.nhd_layers = (name,)
+    thread.block_shapes = [[shape]]
+    thread.block_lens = thread.block_strides = [[size]]
+    thread.kv_caches_base_addr = [[destination.ctypes.data]]
+    remote = replace(
+        make_pp_metadata(
+            block_shapes=[[shape]],
+            block_lens=[[size]],
+            block_strides=[[size]],
+            tp_base_addrs={0: [[source.ctypes.data]]},
+        ),
+        nhd_layers=(name,),
+    )
+    assert thread._get_layer_remote_tp_rank_groups(0, 0, spec, remote, 1, 1, 1) == [[0]]
+    for local_tp, remote_tp in [(1, heads), (heads, 1)]:
+        thread.tp_size = local_tp
+        with pytest.raises(ValueError, match="unequal TP requires HND"):
+            thread._get_layer_remote_tp_rank_groups(0, 0, spec, remote, 1, remote_tp, 1)
+    thread.tp_size = 1
+    local: list[npt.NDArray[np.uint64]] = []
+    peer: list[npt.NDArray[np.uint64]] = []
+    lengths: list[npt.NDArray[np.uint64]] = []
+    thread._append_spec_transfer_addresses(
+        0, 0, 0, 1, 1, 1, {(0, 0): [("request", [0, 2], [3, 1])]}, remote, local, peer, lengths
+    )
+    dst, src, sizes = _flatten_chunks(local, peer, lengths)
+    assert sizes == [size, size]
+    for target, origin, count in zip(dst, src, sizes, strict=True):
+        ctypes.memmove(target, origin, count)
+    np.testing.assert_array_equal(destination[[0, 2]], source[[3, 1]])
+    assert not destination[[1, 3]].any()
+
+
+def test_nhd_tp1_preserves_context_parallel_rank_groups():
+    thread = make_thread()
+    thread.pcp_size = thread.dcp_size = 2
+    name = thread.layer_names[0]
+    thread.nhd_layers = (name,)
+    spec = make_full_spec(num_kv_heads=7)
+    thread.block_shapes = [[(spec.block_size, spec.num_kv_heads, spec.head_size)]]
+    remote = replace(
+        make_pp_metadata(
+            layer_dcp_sizes=[thread.dcp_size],
+            block_shapes=thread.block_shapes,
+        ),
+        nhd_layers=(name,),
+    )
+    assert thread._get_layer_remote_tp_rank_groups(0, 0, spec, remote, 2, 1, 2) == [[0, 1]]
+
+
 def make_thread(*, thread_cls=MooncakePullRecvingThread, **overrides: object) -> MooncakePullRecvingThread:
     thread = thread_cls.__new__(thread_cls)
     thread.staging_reader = None
@@ -72,10 +132,13 @@ def make_thread(*, thread_cls=MooncakePullRecvingThread, **overrides: object) ->
     thread.pull_transfer_mode = "batch"
     thread.tp_rank = 0
     thread.tp_size = 1
+    thread.pp_rank = 0
     thread.pcp_rank = 0
     thread.pcp_size = 1
     thread.dcp_rank = 0
     thread.dcp_size = 1
+    thread._dp_index = 0
+    thread._replica_selection_counters = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
     thread.num_key_value_heads = 0
     thread.num_speculative_tokens = 0
     thread.layer_names = ["model.layers.0.self_attn"]
@@ -3087,17 +3150,7 @@ def test_pull_modes_preserve_addresses_and_select_read_granularity(mode, read_co
     thread.remote_layer_index_pairs = {"engine-p": {0: [(0, 0)]}}
     thread.engine = MagicMock()
     thread.engine.batch_transfer_sync_read.return_value = 0
-    thread.executor = MagicMock()
-
-    def submit(fn, *args, **kwargs):
-        future: Future[None] = Future()
-        try:
-            future.set_result(fn(*args, **kwargs))
-        except Exception as exc:
-            future.set_exception(exc)
-        return future
-
-    thread.executor.submit.side_effect = submit
+    thread.executor = _make_sync_executor()
     requests = {
         "a": make_req_meta(local=([1, 2],), remote=([3, 4],)),
         "b": make_req_meta(local=([5, 6],), remote=([7, 8],)),
@@ -3419,3 +3472,374 @@ def test_pull_read_arrays_api_and_legacy_fallback(api_mode: str) -> None:
         thread.engine.batch_transfer_sync_read_arrays = MagicMock(return_value=-5)
         with pytest.raises(RuntimeError, match="ret=-5"):
             thread._execute_tp_transfer_bucket(0, 0, 0, 1, 1, 1, remote, entries)
+
+
+def _make_sync_executor() -> MagicMock:
+    executor = MagicMock()
+
+    def submit(fn, *args, **kwargs):
+        future: Future[None] = Future()
+        try:
+            future.set_result(fn(*args, **kwargs))
+        except Exception as exc:
+            future.set_exception(exc)
+        return future
+
+    executor.submit.side_effect = submit
+    return executor
+
+
+@pytest.mark.parametrize("mode", ["request", "batch"])
+def test_replica_round_robin_continues_per_engine_across_queue_items(mode: str) -> None:
+    """Counters persist per engine across queue items, start from worker rank offset, and skip failed lookups."""
+    thread = make_thread(pull_transfer_mode=mode, _dp_index=1, tp_rank=2)
+    thread._get_remote_metadata = MagicMock(side_effect=[None, RuntimeError("unavailable"), None, None, None])
+    indices: dict[str, int] = {}
+
+    def record_indices(_engine, _metadata, requests, selection_index_offset=0):
+        indices.update({rid: i for i, rid in enumerate(requests, start=selection_index_offset)})
+        return {}, None
+
+    thread._submit_transfer_group = MagicMock(side_effect=record_indices)
+    for engine, ids in [("p0", "a"), ("p0", "b"), ("p1", "c"), ("p0", "de"), ("p0", "f")]:
+        thread.add_requests(engine, {rid: make_req_meta(engine_id=engine) for rid in ids})
+        thread._process_next()
+
+    # Initial offset = _dp_index (1) + tp_rank (2) = 3; failed metadata lookup "b" consumes no index.
+    assert indices == {"a": 3, "c": 3, "d": 4, "e": 5, "f": 6}
+    assert thread.get_and_clear_finished_requests().failed_recving == {"b"}
+
+
+@pytest.mark.parametrize("mode", ["request", "batch"])
+def test_persistent_replica_rr_rotates_reads_across_producers(mode: str) -> None:
+    """Consecutive single-request pulls hit distinct producer URLs in both request and batch modes."""
+    thread = make_thread(pull_transfer_mode=mode)
+    remote = make_metadata_groups(
+        engine_id="engine-p",
+        pcp_size=4,
+        pp_metadata=make_pp_metadata(pcp_tp_base_addrs={pcp: {0: [[5000]]} for pcp in range(4)}),
+    )
+    thread._get_remote_metadata = MagicMock(return_value=remote)
+    thread.remote_tp_rank_groups = {"engine-p": {0: {(0, 0): [[0, 1, 2, 3]]}}}
+    thread.remote_layer_index_pairs = {"engine-p": {0: [(0, 0)]}}
+    thread.engine = MagicMock()
+    thread.engine.batch_transfer_sync_read.return_value = 0
+    thread.executor = _make_sync_executor()
+
+    for i in range(4):
+        thread.add_requests("engine-p", {f"r{i}": make_req_meta(engine_id="engine-p")})
+        thread._process_next()
+
+    assert [call.args[0] for call in thread.engine.batch_transfer_sync_read.call_args_list] == [
+        "10.0.0.1:9000",
+        "10.1.0.1:9100",
+        "10.2.0.1:9200",
+        "10.3.0.1:9300",
+    ]
+
+
+@pytest.mark.parametrize(
+    "worker_overrides",
+    [
+        [{"_dp_index": 0}, {"_dp_index": 1}],  # PCP2 -> DP2
+        [{"tp_rank": 0, "tp_size": 2}, {"tp_rank": 1, "tp_size": 2}],  # PCP2 -> TP2 (same-DP TP workers)
+        [{"pp_rank": 0}, {"pp_rank": 1}],  # PP1/PCP2 -> PP2
+        [{"pcp_rank": 0, "pcp_size": 2}, {"pcp_rank": 1, "pcp_size": 2}],  # PCP2 -> PCP2
+    ],
+)
+def test_replica_selection_staggers_concurrent_workers(worker_overrides: list[dict[str, int]]) -> None:
+    """Competing workers start on disjoint replicas (0% intra-request collision) and stay balanced."""
+    remote = make_metadata_groups(
+        engine_id="engine-p",
+        pcp_size=2,
+        pp_metadata=make_pp_metadata(pcp_tp_base_addrs={pcp: {0: [[5000]]} for pcp in range(2)}),
+    )
+    workers = []
+    for overrides in worker_overrides:
+        w = make_thread(pull_transfer_mode="request", **overrides)
+        w._get_remote_metadata = MagicMock(return_value=remote)
+        w.remote_tp_rank_groups = {"engine-p": {0: {(0, 0): [[0, 1]]}}}
+        w.remote_layer_index_pairs = {"engine-p": {0: [(0, 0)]}}
+        w.engine = MagicMock()
+        w.engine.batch_transfer_sync_read.return_value = 0
+        w.executor = _make_sync_executor()
+        workers.append(w)
+
+    for req_idx in range(4):
+        targets = []
+        for w in workers:
+            w.engine.batch_transfer_sync_read.reset_mock()
+            w.add_requests("engine-p", {f"r{req_idx}": make_req_meta(engine_id="engine-p")})
+            w._process_next()
+            targets.append(w.engine.batch_transfer_sync_read.call_args.args[0])
+        assert len(set(targets)) == 2
+
+
+def test_init_uses_data_parallel_index_and_handles_missing_parallel_config() -> None:
+    """__init__ preserves dense data_parallel_index when dp_rank is reset and handles minimal configs."""
+    kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(host_resident=False)])
+
+    dense_config = SimpleNamespace(
+        model_config=SimpleNamespace(is_deepseek_mla=False, hf_text_config=SimpleNamespace()),
+        speculative_config=None,
+        kv_transfer_config=SimpleNamespace(get_from_extra_config=lambda _k, default=None: default),
+        parallel_config=SimpleNamespace(data_parallel_index=3),
+    )
+    dense_thread = MooncakePullRecvingThread(
+        engine=MagicMock(),
+        vllm_config=dense_config,  # type: ignore[arg-type]
+        kv_cache_config=kv_cache_config,  # type: ignore[arg-type]
+        kv_cache_specs=[make_full_spec()],
+        layer_name_to_group_index={"model.layers.0.self_attn": 0},
+        layer_name_to_spec_index={"model.layers.0.self_attn": 0},
+        local_metadata=make_transfer_metadata(engine_id="engine-d"),
+        tp_rank=1,
+        tp_size=2,
+        pp_rank=0,
+        pp_size=1,
+        dp_rank=0,
+        dp_size=1,
+        pcp_rank=0,
+        pcp_size=1,
+        dcp_rank=0,
+        dcp_size=1,
+        device=0,
+        ready_event=threading.Event(),
+    )
+    try:
+        assert dense_thread._dp_index == 3
+        assert dense_thread._allocate_selection_index_offset("engine-p", 1) == 4
+        assert isinstance(dense_thread._replica_selection_counters, LRUCache)
+        assert dense_thread._replica_selection_counters.maxsize == REMOTE_ENGINE_CACHE_MAX_SIZE
+    finally:
+        dense_thread.executor.shutdown(wait=True)
+
+    minimal_config = SimpleNamespace(
+        model_config=SimpleNamespace(is_deepseek_mla=False, hf_text_config=SimpleNamespace()),
+        speculative_config=None,
+        kv_transfer_config=SimpleNamespace(get_from_extra_config=lambda _k, default=None: default),
+    )
+    minimal_thread = MooncakePullRecvingThread(
+        engine=MagicMock(),
+        vllm_config=minimal_config,  # type: ignore[arg-type]
+        kv_cache_config=kv_cache_config,  # type: ignore[arg-type]
+        kv_cache_specs=[make_full_spec()],
+        layer_name_to_group_index={"model.layers.0.self_attn": 0},
+        layer_name_to_spec_index={"model.layers.0.self_attn": 0},
+        local_metadata=make_transfer_metadata(engine_id="engine-sfa"),
+        tp_rank=0,
+        tp_size=1,
+        pp_rank=0,
+        pp_size=1,
+        dp_rank=2,
+        dp_size=4,
+        pcp_rank=0,
+        pcp_size=1,
+        dcp_rank=0,
+        dcp_size=1,
+        device="cpu",
+        ready_event=threading.Event(),
+    )
+    try:
+        assert minimal_thread._dp_index == 2
+        assert minimal_thread._allocate_selection_index_offset("engine-p", 1) == 2
+    finally:
+        minimal_thread.executor.shutdown(wait=True)
+
+
+@pytest.mark.parametrize("tail_padding", [0, 64])
+def test_pull_coalesces_adjacent_packed_full_attention_components_for_equal_tp(tail_padding: int) -> None:
+    # Simulate 4-component block-packed QSA MXFP8 pages: [K | V | K_scale | V_scale].
+    # Equal-TP transfers all heads, so adjacent components merge into one span per page;
+    # when tail_padding == 0, contiguous blocks also coalesce into a single transfer.
+    k_len, v_len, ks_len, vs_len = 512, 512, 32, 32
+    merged_len = k_len + v_len + ks_len + vs_len
+    page_stride = merged_len + tail_padding
+    local_raw = torch.full((4 * page_stride,), 255, dtype=torch.uint8)
+    remote_raw = torch.arange(4 * page_stride, dtype=torch.int64).remainder(251).to(torch.uint8)
+    offsets = (0, k_len, k_len + v_len, k_len + v_len + ks_len)
+    lens = (k_len, v_len, ks_len, vs_len)
+    shapes: list[tuple[int, ...]] = [(2, 16, 16), (2, 16, 16), (2, 16, 1), (2, 2, 8)]
+    local_base = local_raw.data_ptr()
+    remote_base = remote_raw.data_ptr()
+
+    spec = make_full_spec(block_size=16, num_kv_heads=2)
+    thread = make_thread(
+        kv_cache_specs=[spec],
+        kv_caches_base_addr=[[local_base + off for off in offsets]],
+        block_strides=[[page_stride] * 4],
+        block_lens=[list(lens)],
+        block_shapes=[shapes],
+        tp_size=1,
+        tp_rank=0,
+    )
+    remote = make_pp_metadata(
+        block_strides=[[page_stride] * 4],
+        block_lens=[list(lens)],
+        block_shapes=[shapes],
+        tp_base_addrs={0: [[remote_base + off for off in offsets]]},
+    )
+    src_chunks: list[npt.NDArray[np.uint64]] = []
+    dst_chunks: list[npt.NDArray[np.uint64]] = []
+    length_chunks: list[npt.NDArray[np.uint64]] = []
+    thread._append_spec_transfer_addresses(
+        0, 0, 0, 1, 1, 1, {(0, 0): [("req", [2, 3], [0, 1])]}, remote, src_chunks, dst_chunks, length_chunks
+    )
+    src, dst, lengths = _flatten_chunks(src_chunks, dst_chunks, length_chunks)
+    if tail_padding == 0:
+        assert src == [local_base + 2 * page_stride]
+        assert dst == [remote_base]
+        assert lengths == [2 * merged_len]
+    else:
+        assert src == [local_base + 2 * page_stride, local_base + 3 * page_stride]
+        assert dst == [remote_base, remote_base + page_stride]
+        assert lengths == [merged_len, merged_len]
+
+    expected = local_raw.clone()
+    for local_block, remote_block in ((2, 0), (3, 1)):
+        for off, comp_len in zip(offsets, lens):
+            expected[local_block * page_stride + off : local_block * page_stride + off + comp_len].copy_(
+                remote_raw[remote_block * page_stride + off : remote_block * page_stride + off + comp_len]
+            )
+    for local_addr, remote_addr, length in zip(src, dst, lengths):
+        l_off = local_addr - local_base
+        r_off = remote_addr - remote_base
+        local_raw[l_off : l_off + length].copy_(remote_raw[r_off : r_off + length])
+    torch.testing.assert_close(local_raw, expected, atol=0, rtol=0)
+
+
+def test_pull_keeps_unequal_tp_packed_components_separate() -> None:
+    # Unequal TP (remote TP1 with 2 heads -> local TP2 rank 1 with 1 head) must slice
+    # each component by head and must not merge adjacent components across head gaps.
+    local_lens = [256, 256, 16, 16]
+    remote_lens = [512, 512, 32, 32]
+    local_stride = sum(local_lens)
+    remote_stride = sum(remote_lens)
+    local_offsets = [0, 256, 512, 528]
+    remote_offsets = [0, 512, 1024, 1056]
+    local_shapes: list[tuple[int, ...]] = [(1, 16, 16), (1, 16, 16), (1, 16, 1), (1, 2, 8)]
+    remote_shapes: list[tuple[int, ...]] = [(2, 16, 16), (2, 16, 16), (2, 16, 1), (2, 2, 8)]
+
+    spec = make_full_spec(block_size=16, num_kv_heads=1)
+    thread = make_thread(
+        kv_cache_specs=[spec],
+        kv_caches_base_addr=[[10000 + off for off in local_offsets]],
+        block_strides=[[local_stride] * 4],
+        block_lens=[local_lens],
+        block_shapes=[local_shapes],
+        tp_size=2,
+        tp_rank=1,
+    )
+    remote = make_pp_metadata(
+        block_strides=[[remote_stride] * 4],
+        block_lens=[remote_lens],
+        block_shapes=[remote_shapes],
+        tp_base_addrs={0: [[20000 + off for off in remote_offsets]]},
+    )
+    src_chunks: list[npt.NDArray[np.uint64]] = []
+    dst_chunks: list[npt.NDArray[np.uint64]] = []
+    length_chunks: list[npt.NDArray[np.uint64]] = []
+    thread._append_spec_transfer_addresses(
+        0, 0, 0, 1, 1, 1, {(0, 0): [("req", [0], [0])]}, remote, src_chunks, dst_chunks, length_chunks
+    )
+    src, dst, lengths = _flatten_chunks(src_chunks, dst_chunks, length_chunks)
+    assert src == [10000 + off for off in local_offsets]
+    assert dst == [20000 + off + length for off, length in zip(remote_offsets, local_lens)]
+    assert lengths == local_lens
+
+
+def test_pull_unequal_tp_p_tp4_to_d_tp2_packed_components() -> None:
+    # 4 total KV heads: P TP4 (1 head/rank) -> D TP2 rank 0 (2 heads/rank).
+    # P rank 0 has local_head_offset == remote_head_offset == 0, yet transfers only
+    # 1 of D's 2 heads, so all 4 packed components must remain separate and P ranks 0
+    # and 1 must populate disjoint, exact head slices on D rank 0.
+    p_lens = [256, 256, 16, 16]
+    d_lens = [512, 512, 32, 32]
+    p_stride = sum(p_lens)
+    d_stride = sum(d_lens)
+    p_offsets = [0, 256, 512, 528]
+    d_offsets = [0, 512, 1024, 1056]
+    p_shapes: list[tuple[int, ...]] = [(1, 16, 16), (1, 16, 16), (1, 16, 1), (1, 2, 8)]
+    d_shapes: list[tuple[int, ...]] = [(2, 16, 16), (2, 16, 16), (2, 16, 1), (2, 2, 8)]
+
+    d_raw = torch.full((3 * d_stride,), 255, dtype=torch.uint8)
+    p0_raw = torch.arange(2 * p_stride, dtype=torch.int64).remainder(251).to(torch.uint8)
+    p1_raw = (torch.arange(2 * p_stride, dtype=torch.int64) + 73).remainder(251).to(torch.uint8)
+    d_base = d_raw.data_ptr()
+    p0_base = p0_raw.data_ptr()
+    p1_base = p1_raw.data_ptr()
+
+    spec = make_full_spec(block_size=16, num_kv_heads=2)
+    thread = make_thread(
+        kv_cache_specs=[spec],
+        kv_caches_base_addr=[[d_base + off for off in d_offsets]],
+        block_strides=[[d_stride] * 4],
+        block_lens=[d_lens],
+        block_shapes=[d_shapes],
+        tp_size=2,
+        tp_rank=0,
+    )
+    assert thread._get_attention_remote_tp_rank_groups(4, 1, 1, 1, 4) == [[0], [1]]
+
+    remote = make_pp_metadata(
+        block_strides=[[p_stride] * 4],
+        block_lens=[p_lens],
+        block_shapes=[p_shapes],
+        tp_base_addrs={
+            0: [[p0_base + off for off in p_offsets]],
+            1: [[p1_base + off for off in p_offsets]],
+        },
+    )
+
+    written_intervals: list[tuple[int, int]] = []
+    for remote_tp_rank, p_raw, p_base in ((0, p0_raw, p0_base), (1, p1_raw, p1_base)):
+        src_chunks: list[npt.NDArray[np.uint64]] = []
+        dst_chunks: list[npt.NDArray[np.uint64]] = []
+        length_chunks: list[npt.NDArray[np.uint64]] = []
+        thread._append_spec_transfer_addresses(
+            0,
+            0,
+            remote_tp_rank,
+            1,
+            4,
+            1,
+            {(0, 0): [("req", [1, 2], [0, 1])]},
+            remote,
+            src_chunks,
+            dst_chunks,
+            length_chunks,
+        )
+        src, dst, lengths = _flatten_chunks(src_chunks, dst_chunks, length_chunks)
+        assert lengths == [256, 256, 256, 256, 16, 16, 16, 16]
+        expected_src = [
+            d_base + d_blk * d_stride + d_off + remote_tp_rank * p_len
+            for d_off, p_len in zip(d_offsets, p_lens)
+            for d_blk in (1, 2)
+        ]
+        expected_dst = [p_base + p_blk * p_stride + p_off for p_off in p_offsets for p_blk in (0, 1)]
+        assert src == expected_src
+        assert dst == expected_dst
+        for local_addr, remote_addr, length in zip(src, dst, lengths):
+            l_off = local_addr - d_base
+            r_off = remote_addr - p_base
+            written_intervals.append((l_off, l_off + length))
+            d_raw[l_off : l_off + length].copy_(p_raw[r_off : r_off + length])
+
+    written_intervals.sort()
+    assert len(written_intervals) == 16
+    assert written_intervals[0][0] == d_stride
+    assert written_intervals[-1][1] == 3 * d_stride
+    assert all(
+        prev_end == next_start for (_, prev_end), (next_start, _) in zip(written_intervals, written_intervals[1:])
+    )
+
+    expected = torch.full((3 * d_stride,), 255, dtype=torch.uint8)
+    for d_blk, p_blk in ((1, 0), (2, 1)):
+        for d_off, p_off, p_len in zip(d_offsets, p_offsets, p_lens):
+            expected[d_blk * d_stride + d_off : d_blk * d_stride + d_off + p_len].copy_(
+                p0_raw[p_blk * p_stride + p_off : p_blk * p_stride + p_off + p_len]
+            )
+            expected[d_blk * d_stride + d_off + p_len : d_blk * d_stride + d_off + 2 * p_len].copy_(
+                p1_raw[p_blk * p_stride + p_off : p_blk * p_stride + p_off + p_len]
+            )
+    torch.testing.assert_close(d_raw, expected, atol=0, rtol=0)

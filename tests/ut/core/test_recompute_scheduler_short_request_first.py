@@ -72,6 +72,7 @@ class TestRecomputeSchedulerWithoutShortRequestFirst(TestBase):
         model_config.multimodal_config = None
         model_config.served_model_name = MODEL
         model_config.hf_config = MagicMock()
+        model_config.model_arch_config = MagicMock(is_deepseek_mla=False)
         model_config.hf_config.canvas_length = None
         model_config.hf_config.get_text_config.return_value = model_config.hf_config
         model_config.hf_text_config = MagicMock()

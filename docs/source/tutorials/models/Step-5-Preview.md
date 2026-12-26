@@ -26,7 +26,7 @@ This guide covers two deployment scenarios on 950DT products:
 - **Prefill-Decode (PD) separation deployment**: six nodes (2 Prefill + 4
   Decode), with an optional KV cache pool for prefix reuse.
 
-Step-5-Preview is supported in **vLLM Ascend v0.34.0rc1 and later**.
+Step-5-Preview is supported starting from **vLLM Ascend v0.34.0**. This document is written based on **vLLM Ascend v0.34.0**. To use the latest features, it is recommended to use the latest release candidate or official version.
 
 ## 2 Supported Features {: #2-supported-features }
 
@@ -83,7 +83,7 @@ For multi-node deployment, verify the communication environment by following [Ve
 #### Download Docker Image {: #download-docker-image }
 
 ```bash
-docker pull quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0rc1-a5
+docker pull quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a5
 ```
 
 #### Create Docker Container {: #create-docker-container }
@@ -92,7 +92,7 @@ Use the following command to create the container.
 
 ```bash
 # Set the vLLM Ascend image name.
-export IMAGE=quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0rc1-a5
+export IMAGE=quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a5
 export CONTAINER_NAME=step5
 
 # Host directory that holds the KV cache pool configuration files from
@@ -550,6 +550,20 @@ python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balanc
     --decoder-ports 7778
 ```
 
+Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+```bash
+P_IP="<P0_IP>"
+D_IP="<D0_IP>"
+PROXY_PORT="<PROXY_PORT>"
+
+python3 -m coord \
+    --host 0.0.0.0 \
+    --port "${PROXY_PORT}" \
+    --prefill "${P_IP}:7778" \
+    --decode "${D_IP}:7778"
+```
+
 Register only P0 as the Prefill backend and only D0 as the Decode backend; P1 and D1–D3 are headless and expose no HTTP API. Send client requests to the Proxy; it forwards Prefill work to P0 and generation work to the Decode group. The Proxy must forward `kv_transfer_params` unchanged, because the Decode role validates the KV lease duration from that field.
 
 #### 5.2.4 Key PD Settings {: #524-key-pd-settings }
@@ -593,7 +607,8 @@ Every pool-connected engine rank registers its own DRAM slice with the pool, so 
 Before starting the service:
 
 - Start MetaService first, on the Prefill master node (P0 in the reference deployment). Every pool-connected engine needs it reachable.
-- Give Prefill `"lookup_rpc_port": "0"` and Decode `"1"`, and point every node at its own `MMC_LOCAL_CONFIG_PATH`.
+- Give Prefill `"lookup_rpc_port": "0"` and Decode `"1"`, and point every node at the shared `mmc-local.conf` through `MMC_LOCAL_CONFIG_PATH`.
+- Export `PYTHONHASHSEED=0` in every engine shell so all nodes compute identical prefix hashes and match the same pool keys.
 - Keep both roles on the parallelism and scheduler limits from [Section 5.2](#52-multi-node-pd-separation-deployment-2p4d); the pool adds the DRAM tier and changes the KV configuration, not the engine shape.
 
 | Element | Configuration in this deployment |
@@ -623,14 +638,14 @@ export LD_LIBRARY_PATH=${PYLIB}/memfabric_hybrid/lib:${PYLIB}/memcache_hybrid/li
 
 Expected result: the import command exits with status `0`.
 
-#### 5.3.2 Configure the Metadata Service {: #532-configure-the-metadata-service }
+#### 5.3.2 Configure the MetaService {: #532-configure-the-metaservice }
 
 The pool uses two kinds of configuration files, read by different processes:
 
 | File | Read by | Copies | Content |
 | --- | --- | --- | --- |
 | `mmc-meta.conf` | the MetaService process (`MMC_META_CONFIG_PATH`) | one per deployment | where the metadata, config-store, and metrics endpoints are |
-| `mmc-local-<node>.conf` | each engine (`MMC_LOCAL_CONFIG_PATH`) | one per engine node: P0, P1, D0–D3 | the same endpoints plus the client-side pool parameters (`world_size`, `protocol`, `dram.size`, `hcom_url`) |
+| `mmc-local.conf` | each engine (`MMC_LOCAL_CONFIG_PATH`) | one shared copy for all engine nodes: P0, P1, D0–D3 | the same endpoints plus the client-side pool parameters (`world_size`, `protocol`, `dram.size`) |
 
 The standalone-provider topology described in the [KV Cache Pool Deployment Guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md) adds a third file, `mmc-local-standalone.conf`, for the separate MemCache processes. This deployment starts the pool client inside each engine, so it needs only the two files above.
 
@@ -645,7 +660,7 @@ ock.mmc.log_level = info
 
 #### 5.3.3 Configure the Pool Client on Every Engine Host {: #533-configure-the-pool-client-on-every-engine-host }
 
-Create one `mmc-local-<node>.conf` per engine node — six files for this topology: `mmc-local-p0.conf`, `mmc-local-p1.conf`, `mmc-local-d0.conf`, `mmc-local-d1.conf`, `mmc-local-d2.conf`, `mmc-local-d3.conf`. Keep them next to `mmc-meta.conf` in the same `MEMCACHE_CONFIG_DIR` directory. The MetaService and config-store endpoints are the same as in `mmc-meta.conf` (the client does not set `metrics_url`), and the extra lines make the node a pool client; only `<HCCL_IF_IP>` differs between nodes:
+Create one `mmc-local.conf` and use the same file on every engine node. Keep it next to `mmc-meta.conf` in the same `MEMCACHE_CONFIG_DIR` directory. The MetaService and config-store endpoints are the same as in `mmc-meta.conf` (the client does not set `metrics_url`), and the extra lines make the node a pool client:
 
 ```bash
 ock.mmc.meta_service_url = tcp://<POOL_META_HOST>:5000
@@ -654,21 +669,17 @@ ock.mmc.log_level = info
 ock.mmc.local_service.world_size = 256
 ock.mmc.local_service.protocol = device_urma
 ock.mmc.local_service.dram.size = 64GB
-ock.mmc.local_service.hcom_url = tcp://<HCCL_IF_IP>:27000
 ```
-
-!!! note
-
-    `hcom_url` must use the real IP of the node. The default `tcp://127.0.0.1:7000` makes cross-host ranks unreachable and fails with `hybm_transport_connect failed: -6`. The port base plus the local rank selects the port, so eight ranks on one host use `27000–27007`. A single generic file without `hcom_url`, or with one shared `127.0.0.1`, only works for a one-node pool — do not reuse it for a multi-node deployment.
 
 Both roles start the pool client inside the engine through `MMC_LOCAL_CONFIG_PATH`; no separate pool worker process is started.
 
 #### 5.3.4 Extend the Engine Commands {: #534-extend-the-engine-commands }
 
-Starting from the engine templates in [Section 5.2.1](#521-create-the-engine-templates), the pool makes four changes:
+Starting from the engine templates in [Section 5.2.1](#521-create-the-engine-templates), the pool makes five changes:
 
 - `--kv-transfer-config` becomes a `MultiConnector` with two children: `MooncakeConnectorV2` for direct Prefill-to-Decode transfer and `AscendStoreConnector` for the pool.
-- `MMC_LOCAL_CONFIG_PATH` points at that node's pool-client file from [Section 5.3.3](#533-configure-the-pool-client-on-every-engine-host).
+- `MMC_LOCAL_CONFIG_PATH` points at the shared `mmc-local.conf` from [Section 5.3.3](#533-configure-the-pool-client-on-every-engine-host).
+- `PYTHONHASHSEED=0` is exported in every engine shell; every engine must use the same value so those engines compute identical prefix hashes.
 - `--enable-prefix-caching` stays on in both roles: each engine serves prefix hits from its local HBM cache first and only queries the pool for the blocks that miss in HBM, so HBM and the DRAM pool form a two-tier cache.
 - The `LD_LIBRARY_PATH` from [Section 5.3.1](#531-prepare-the-pool-components) must be exported in the same shell that starts the engine, otherwise `AscendStoreConnector` cannot load the bundled MemCache libraries and pool initialization fails.
 
@@ -686,7 +697,7 @@ The `MooncakeConnectorV2` child keeps the `prefill`/`decode` topology block from
     export VLLM_USE_FASTOKENS=1
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
-    # Each Prefill node exports its own IP, NIC, and pool-client file; do not copy one node's values to the other.
+    # Each Prefill node exports its own IP and NIC; do not copy one node's values to the other.
     unset http_proxy https_proxy ftp_proxy all_proxy
     unset HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY
 
@@ -700,7 +711,8 @@ The `MooncakeConnectorV2` child keeps the `prefill`/`decode` topology block from
     PYLIB=$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
     export LD_LIBRARY_PATH=${PYLIB}/memfabric_hybrid/lib:${PYLIB}/memcache_hybrid/lib:${LD_LIBRARY_PATH}
     export GLOO_SOCKET_IFNAME="${NIC_NAME}"
-    export MMC_LOCAL_CONFIG_PATH="${MEMCACHE_CONFIG_DIR}/mmc-local-p0.conf"
+    export PYTHONHASHSEED=0
+    export MMC_LOCAL_CONFIG_PATH="${MEMCACHE_CONFIG_DIR}/mmc-local.conf"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
     vllm serve "${MODEL_PATH}" \
@@ -763,11 +775,10 @@ The `MooncakeConnectorV2` child keeps the `prefill`/`decode` topology block from
         }'
     ```
 
-    On P1, set `LOCAL_IP`, `HCCL_IF_IP`, and `NIC_NAME` to that node, point
-    `MMC_LOCAL_CONFIG_PATH` at `${MEMCACHE_CONFIG_DIR}/mmc-local-p1.conf`,
+    On P1, set `LOCAL_IP`, `HCCL_IF_IP`, and `NIC_NAME` to that node,
     change `--node-rank` to `1`, and add `--headless`. Keep `MASTER_ADDR`
-    pointing at P0. Every other value, including `VLLM_PP_LAYER_PARTITION`, must
-    stay identical.
+    pointing at P0. Every other value, including `MMC_LOCAL_CONFIG_PATH` and
+    `VLLM_PP_LAYER_PARTITION`, must stay identical.
 
 === "Decode"
 
@@ -781,7 +792,7 @@ The `MooncakeConnectorV2` child keeps the `prefill`/`decode` topology block from
     export VLLM_USE_FASTOKENS=1
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
-    # Each Decode node exports its own IP, NIC, and pool-client file; only the DP address is shared.
+    # Each Decode node exports its own IP and NIC; only the DP address and pool-client file are shared.
     unset http_proxy https_proxy ftp_proxy all_proxy
     unset HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY
 
@@ -793,7 +804,8 @@ The `MooncakeConnectorV2` child keeps the `prefill`/`decode` topology block from
     PYLIB=$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
     export LD_LIBRARY_PATH=${PYLIB}/memfabric_hybrid/lib:${PYLIB}/memcache_hybrid/lib:${LD_LIBRARY_PATH}
     export GLOO_SOCKET_IFNAME="${NIC_NAME}"
-    export MMC_LOCAL_CONFIG_PATH="${MEMCACHE_CONFIG_DIR}/mmc-local-d0.conf"
+    export PYTHONHASHSEED=0
+    export MMC_LOCAL_CONFIG_PATH="${MEMCACHE_CONFIG_DIR}/mmc-local.conf"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
     vllm serve "${MODEL_PATH}" \
@@ -855,12 +867,10 @@ The `MooncakeConnectorV2` child keeps the `prefill`/`decode` topology block from
         }'
     ```
 
-    On D1–D3, set `LOCAL_IP`, `HCCL_IF_IP`, and `NIC_NAME` to that node, point
-    `MMC_LOCAL_CONFIG_PATH` at the matching
-    `${MEMCACHE_CONFIG_DIR}/mmc-local-d1.conf`…`mmc-local-d3.conf`,
+    On D1–D3, set `LOCAL_IP`, `HCCL_IF_IP`, and `NIC_NAME` to that node,
     add `--data-parallel-start-rank` `2`, `4`, or `6`, and add `--headless`. Keep
-    `DP_ADDRESS`, the DP RPC port, `kv_port`, and `lookup_rpc_port` identical on
-    every Decode node. If a Decode node reports
+    `DP_ADDRESS`, the DP RPC port, `kv_port`, `lookup_rpc_port`, and
+    `MMC_LOCAL_CONFIG_PATH` identical on every Decode node. If a Decode node reports
     `No available memory for the cache blocks` with `--data-parallel-size-local 2`,
     keep the four-node DP8 × TP4 group and lower `--max-model-len` first, then
     `--max-num-batched-tokens`, until the KV cache allocation succeeds.
@@ -906,7 +916,7 @@ Expected: lines of the form below, where the hit count is close to the total for
 Total tokens 131087, kvpool hit tokens: 117888
 ```
 
-The ratio of the two numbers is the pool hit rate for that request (`117888 / 131087` ≈ 90% here). A hit rate of `0.00%` means the requests never reach the pool: check the `lookup_rpc_port` values (`"0"` on Prefill, `"1"` on Decode), the shared MetaService address, and each node's `MMC_LOCAL_CONFIG_PATH`.
+The ratio of the two numbers is the pool hit rate for that request (`117888 / 131087` ≈ 90% here). A hit rate of `0.00%` means the requests never reach the pool: check the `lookup_rpc_port` values (`"0"` on Prefill, `"1"` on Decode), the shared MetaService address, and the shared `MMC_LOCAL_CONFIG_PATH`.
 
 !!! note
 
@@ -1070,6 +1080,6 @@ A: Shared prefixes must be block-aligned (the reference runs use multiples of 40
 - **Q: The Proxy hangs or stops forwarding.**
 A: A single-worker Proxy is blocked by one unfinished streaming handler. Restart the Proxy after any engine restart, and use non-streaming requests for load tests. A `JSONDecodeError` in the Proxy log means a backend returned an empty body or an HTML error page.
 
-### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
