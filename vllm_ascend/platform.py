@@ -407,10 +407,12 @@ class NPUPlatform(Platform):
         adapt_patch(is_global_patch=True)
         apply_ascend_breakable_cudagraph_allowlist()
 
-        # Register the per-architecture model config hooks (the downstream
-        # counterpart of ``vllm/model_executor/models/config.py``) before
-        # ``VllmConfig.__post_init__`` dispatches them.
-        from vllm_ascend.models.config import register_model_config_hooks
+        # Register the per-architecture model config hooks before
+        # ``VllmConfig.__post_init__`` dispatches them. Import lazily: the hook
+        # module imports vLLM's model-config registry, which accesses
+        # ``current_platform`` and must not run while this platform is being
+        # imported.
+        from vllm_ascend.models.kimi_k3.config import register_model_config_hooks
 
         register_model_config_hooks()
 

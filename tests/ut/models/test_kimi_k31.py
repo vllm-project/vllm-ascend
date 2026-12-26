@@ -18,9 +18,11 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, PreprocessType
 from vllm_ascend.models import register_model
-from vllm_ascend.models.config import (
+from vllm_ascend.models.kimi_k3.config import (
     KIMI_MODEL_CONFIG_ARCHITECTURES,
+    KIMI_TEXT_MODEL_CONFIG_ARCHITECTURES,
     AscendKimiModelConfig,
+    AscendKimiTextModelConfig,
     register_model_config_hooks,
 )
 from vllm_ascend.models.kimi_k3.kimi_k3 import AscendKimiMLAAttention
@@ -54,13 +56,13 @@ def text_config(**changes):
     return config
 
 
-def _apply_model_hook(config):
+def _apply_model_hook(config, hook=AscendKimiModelConfig):
     model = SimpleNamespace(
         hf_config=config,
         hf_text_config=config.text_config,
         model_arch_config=SimpleNamespace(),
     )
-    AscendKimiModelConfig.verify_and_update_model_config(model)
+    hook.verify_and_update_model_config(model)
     return model
 
 
@@ -85,9 +87,12 @@ def test_nested_dsa_config_roundtrip_and_layer_numbering():
 def test_kimi_architectures_use_the_ascend_config_hook():
     for architecture in KIMI_MODEL_CONFIG_ARCHITECTURES:
         assert MODELS_CONFIG_MAP[architecture] is AscendKimiModelConfig
+    for architecture in KIMI_TEXT_MODEL_CONFIG_ARCHITECTURES:
+        assert MODELS_CONFIG_MAP[architecture] is AscendKimiTextModelConfig
 
 
-def test_kimi_k3_config_with_dsa_schema_is_not_marked_k31():
+@pytest.mark.parametrize("hook", [AscendKimiModelConfig, AscendKimiTextModelConfig])
+def test_kimi_k3_config_with_dsa_schema_is_not_marked_k31(hook):
     values = text_config()
     values["dsa_config"]["dsa_layers"] = [0, 4]  # Invalid for K3.1, ignored for K3.
     config = KimiK3Config(text_config=values)
@@ -96,10 +101,30 @@ def test_kimi_k3_config_with_dsa_schema_is_not_marked_k31():
         hf_text_config=config.text_config,
         model_arch_config=SimpleNamespace(),
     )
-    AscendKimiModelConfig.verify_and_update_model_config(model)
+    hook.verify_and_update_model_config(model)
     assert config.model_type == "kimi_k3"
     assert not getattr(config, "is_kimi_k31", False)
     assert not getattr(config.text_config, "is_kimi_k31", False)
+
+
+@pytest.mark.parametrize("architecture", KIMI_TEXT_MODEL_CONFIG_ARCHITECTURES)
+def test_kimi_text_architecture_hook_applies_k31_dsa_fields(architecture):
+    config = KimiK31Config(text_config=text_config())
+    _apply_model_hook(config, MODELS_CONFIG_MAP[architecture])
+    text = config.text_config
+    assert text.is_kimi_k31 is True
+    assert text.index_topk == 2048
+    assert text.index_n_heads == 32
+    assert text.index_head_dim == 128
+    assert text.index_rope_dim == 0
+    assert text.index_topk_freq == 1
+    assert text.index_skip_topk_offset == 1
+
+    values = text_config()
+    values["dsa_config"]["dsa_layers"] = [0, 4]
+    config = KimiK31Config(text_config=values)
+    with pytest.raises(ValueError):
+        _apply_model_hook(config, MODELS_CONFIG_MAP[architecture])
 
 
 @pytest.mark.parametrize("method", ["dspark", "eagle3", "mtp"])

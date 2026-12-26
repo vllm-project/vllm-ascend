@@ -1187,7 +1187,7 @@
 #       Register the K3.1 config subclass once. Native vLLM #66030 consumes
 #       the KimiLinearDSAConfig; DSA validation and the index fields used by
 #       the shared sparse path are applied by the model-config hook in
-#       `vllm_ascend/models/config.py`.
+#       `vllm_ascend/models/kimi_k3/config.py`.
 #    Related PR:
 #       https://github.com/vllm-project/vllm/pull/66030
 #    Future Plan:
