@@ -885,8 +885,10 @@ def test_packed_cache_uses_shared_views_and_preserves_overlays(monkeypatch, dtyp
     # Retain the Ascend allocator's nonzero aligned slice offset.
     storage = torch.zeros(4 * region + 16, dtype=torch.int8)
     monkeypatch.setattr("vllm.v1.worker.utils._allocate_kv_cache_buffer", lambda size, device: storage[16 : 16 + size])
+    from vllm.v1.worker.utils import AttentionGroup
+
     runtime_groups = [
-        SimpleNamespace(
+        AttentionGroup(
             kv_cache_spec=spec,
             backend=attention_backend.FlashAttentionBackend,
             layer_names=names,
@@ -919,14 +921,14 @@ def test_packed_cache_uses_shared_views_and_preserves_overlays(monkeypatch, dtyp
     layers["c"].kv_cache[1].fill_(2)
     assert torch.all(layers["a"].kv_cache[1] == 2) and not torch.any(layers["b"].kv_cache)
 
-    # The common contiguous-component contract rejects a padded physical stride.
+    # Core permits gaps between whole blocks, but cannot split those blocks.
     for descriptor in descriptors:
         descriptor.size = 4 * region
     descriptors[0].block_stride = 2 * page
-    with pytest.raises(
-        ValueError, match="require dense unpadded layer blocks|does not store blocks as contiguous pages"
-    ):
-        allocate_cache(
+    descriptors[0].layer_stride = 2 * region
+
+    def allocate_padded():
+        return allocate_cache(
             config,
             torch.device("cpu"),
             KVCacheLayout.LBHNC,
@@ -934,6 +936,15 @@ def test_packed_cache_uses_shared_views_and_preserves_overlays(monkeypatch, dtyp
             attn_groups=runtime_groups,
             shared_layers={"alias": "a"},
         )
+
+    if kernel_size != full.block_size:
+        with pytest.raises(ValueError, match="does not store blocks as contiguous pages"):
+            allocate_padded()
+    else:
+        padded = allocate_padded()
+        assert padded["a"].stride(0) * padded["a"].element_size() == 2 * page
+        padded["a"][1].fill_(7)
+        assert not padded["b"].any() and padded["a"][1].eq(7).all()
 
 
 @pytest.mark.parametrize("model_class", [AscendHYV4FlashForCausalLM, AscendHYV4FlashVLForConditionalGeneration])
@@ -1199,8 +1210,8 @@ def test_decode_index_pages_are_shared_by_physical_cache(c8):
     state.initialize_kv_cache(
         SimpleNamespace(
             kv_cache_groups=[
-                SimpleNamespace(layer_names=["a", "b"]),
-                SimpleNamespace(layer_names=["c", "d"]),
+                SimpleNamespace(layer_names=["a", "b"], kv_cache_specs={}),
+                SimpleNamespace(layer_names=["c", "d"], kv_cache_specs={}),
             ]
         ),
         None,

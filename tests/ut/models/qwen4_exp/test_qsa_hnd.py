@@ -56,7 +56,7 @@ def test_unified_qsa_runtime_views_respect_kv_layout(layout_name: str, expected_
         kv_cache_groups=[make_cache_group([layer_name], main_spec)],
     )
     attn_groups = [
-        SimpleNamespace(
+        cache_storage.AttentionGroup(
             kernel_block_size=kernel_size,
             kv_cache_group_id=0,
             kv_cache_spec=main_spec,
@@ -282,8 +282,8 @@ def test_unified_allocate_kv_cache_uses_connector_resolved_hnd_without_env_overr
     )
 
     key_cache, value_cache = caches[qsa_layer]
-    (raw_cache,) = caches[raw_layer]
-    (compressed_cache,) = caches[compressed_layer]
+    raw_cache = caches[raw_layer]
+    compressed_cache = caches[compressed_layer]
     expected_pages = kv_cache_config.num_blocks * (main_spec.block_size // 128)
     assert tuple(key_cache.shape) == (expected_pages, 2, 128, main_spec.head_size)
     assert tuple(value_cache.shape) == (expected_pages, 2, 128, main_spec.head_size_v)
