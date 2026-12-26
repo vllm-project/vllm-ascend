@@ -67,6 +67,7 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.utils import all_gather_async
+from vllm_ascend.ops.gbsa import check_gbsa_bindings
 from vllm_ascend.ops.linear import AscendMergedColumnParallelLinear
 
 try:
@@ -2363,6 +2364,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         if use_pcp and (use_int8_c8 or indexer_format is QSAIndexerFormat.INT8_DYNAMIC):
             raise NotImplementedError("Qwen4Exp QSA INT8 C8 requires prefill context parallel size 1")
 
+        check_gbsa_bindings()
         construction_config = copy(vllm_config) if kv_format.is_mx or use_pcp else vllm_config
         if use_pcp:
             construction_config.parallel_config = copy(vllm_config.parallel_config)

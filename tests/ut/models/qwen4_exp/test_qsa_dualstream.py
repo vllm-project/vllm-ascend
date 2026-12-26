@@ -228,6 +228,7 @@ def test_constructed_merged_projection_fallback_matches_separate_weights(
         query, gate = q_gate.view(-1, 2, 4).chunk(2, -1)
         return query.flatten(1), key, value, gate.flatten(1)
 
+    monkeypatch.setattr(qsa, "check_gbsa_bindings", lambda: None)
     monkeypatch.setattr(qsa.upstream_qsa.Qwen4ExpQSAAttention, "__init__", init_attention)
     monkeypatch.setattr(qsa.upstream_qsa.Qwen4ExpQSAAttention, "_project_qkv_gate", project_main)
     monkeypatch.setattr(qsa, "AscendQwen4ExpQSAQKVIndexerLinear", merged_projection)

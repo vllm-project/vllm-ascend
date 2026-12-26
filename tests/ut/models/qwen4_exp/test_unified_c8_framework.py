@@ -117,6 +117,7 @@ def _make_qsa(monkeypatch, *, cache_dtype="mxfp8", draft=False, heads=1, dcp_siz
         self.indexer = qsa.upstream_qsa.QSAIndexer(prefix=f"{prefix}.indexer", quant_config=quant_config)
 
     monkeypatch.setattr(qsa.upstream_indexer.QSAIndexer, "__init__", init_indexer)
+    monkeypatch.setattr(qsa, "check_gbsa_bindings", lambda: None)
     monkeypatch.setattr(qsa.upstream_qsa.Qwen4ExpQSAAttention, "__init__", init_attention)
     monkeypatch.setattr(qsa, "validate_qsa_format_hardware_support", lambda *args: None)
     layer = qsa.AscendQwen4ExpQSAAttention(vllm_config=config, prefix=prefix, quant_config=quant)
