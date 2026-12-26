@@ -168,7 +168,7 @@ def test_get_encoder_timing_stats_delegates_to_runner_and_drains_stats(monkeypat
     monkeypatch.setattr(
         ascend_model_state_module,
         "get_ascend_config",
-        lambda: SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False)),
+        lambda: SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False), expert_pool_config=None),
     )
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(

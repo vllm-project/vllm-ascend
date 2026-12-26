@@ -265,6 +265,7 @@
 /vllm_ascend/worker/v2/aclgraph_utils.py @yiz-liu @drslark
 /vllm_ascend/worker/v2/attn_utils.py @Angazenn @zzzzwwjj @zhenwenqi2024 @drslark
 /vllm_ascend/worker/v2/block_table.py @Tflowers-0129 @zzzzwwjj
+/vllm_ascend/worker/v2/center_expert_pool.py @pb19834141522-a11y @jiemeng6
 /vllm_ascend/worker/v2/eplb.py @freyfwt
 /vllm_ascend/worker/v2/input_batch.py @yiz-liu @zzzzwwjj
 /vllm_ascend/worker/v2/kv_connector.py @yzeyu71
