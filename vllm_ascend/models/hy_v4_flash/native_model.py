@@ -25,6 +25,7 @@ from vllm_ascend.ascend_forward_context import use_cann_megamoe
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
+from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import BATCH_VERIFY_MAX_QUERIES
 from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import is_prefill_batch
 
 from .attention_backend import get_flash_attention_metadata
@@ -75,13 +76,16 @@ def _supports_pipeline_decode_graph(vllm_config: VllmConfig) -> bool:
     spec = vllm_config.speculative_config
     return (
         is_decode_consumer(vllm_config)
+        # TODO: Revisit PP3+ when V2 warmup posts all deferred receives before device synchronization.
         and parallel.pipeline_parallel_size == 2
         and parallel.tensor_parallel_size == parallel.data_parallel_size == 1
         and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
         and vllm_config.model_config.quantization == "ascend"
         and spec is not None
         and (getattr(spec, "custom_method", None) or spec.method) == "dfly"
-        and spec.num_speculative_tokens == 5
+        # Verification needs one query for the sampled token in addition to the drafts.
+        and type(spec.num_speculative_tokens) is int
+        and 1 <= spec.num_speculative_tokens < BATCH_VERIFY_MAX_QUERIES
     )
 
 
@@ -117,7 +121,8 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
         if not config.enable_ihc or (not model.enforce_eager and not _supports_pipeline_decode_graph(vllm_config)):
             raise ValueError(
                 "HYV4 Flash Ascend pipeline parallelism requires eager iHC or a dedicated "
-                "TP1 DP1 PP2 iHC consumer with ModelSlim, DFly5 and FULL_DECODE_ONLY"
+                "TP1 DP1 PP2 iHC consumer with ModelSlim, FULL_DECODE_ONLY and DFly "
+                f"(num_speculative_tokens from 1 to {BATCH_VERIFY_MAX_QUERIES - 1})"
             )
         if transfer is not None and transfer.kv_role == "kv_both":
             raise ValueError("HYV4 Flash PP requires separate KV producer and consumer roles")
