@@ -40,7 +40,8 @@ from vllm_ascend.distributed.weight_transfer.packed_tensor import (
 try:
     from vllm.distributed.weight_transfer.nccl_common import build_manifest, check_manifest, parse_metadata
 except ImportError:
-    # vLLM 0.35.0 kept the manifest helpers and inline decoder in nccl_engine.
+    # TODO: Drop the private helpers and local decoder once the oldest supported
+    # vLLM exposes the manifest API in nccl_common (missing in v0.35.0).
     from vllm.distributed.weight_transfer.nccl_engine import _check_manifest as check_manifest
     from vllm.distributed.weight_transfer.nccl_engine import _manifest as build_manifest
 
@@ -49,6 +50,8 @@ except ImportError:
 
 
 if TYPE_CHECKING:
+    from vllm.model_executor.model_loader.reload.plan import LoadPlan
+
     from vllm_ascend.distributed.device_communicators.pyhccl import PyHcclCommunicator
 
 
@@ -82,10 +85,12 @@ class HCCLWeightTransferEngine(NCCLWeightTransferEngine):
     """Inherit the reload lifecycle; adapt the rendezvous and the NPU data plane."""
 
     if TYPE_CHECKING:
+        _plan: LoadPlan | None
         model_update_group: PyHcclCommunicator | None  # type: ignore[assignment]
 
     init_info_cls = HCCLWeightTransferInitInfo
     update_info_cls = HCCLWeightTransferUpdateInfo
+    _plan_targets: tuple[tuple[torch.nn.Module, str, int], ...] = ()
 
     def init_transfer_engine(self, init_info: HCCLWeightTransferInitInfo) -> None:  # type: ignore[override]
         """Open the trainer<->worker HCCL group and remember the wire params.
@@ -124,6 +129,27 @@ class HCCLWeightTransferEngine(NCCLWeightTransferEngine):
             except Exception:
                 self.shutdown()
                 raise
+
+    def start_weight_update(self) -> None:
+        # TODO: Remove this guard when upstream invalidates stale destinations.
+        # Post-load transforms can rebind Parameter.data while the plan's views
+        # still point at the old storage. Invalidate before the parent decides
+        # whether to trace, so replanning still happens inside direct reload.
+        target = self.model is self._default_model
+        if target and self._plan is not None:
+            if any(getattr(module, name).data_ptr() != ptr for module, name, ptr in self._plan_targets):
+                self._plan = None
+                self._plan_targets = ()
+
+        previous = self._plan
+        super().start_weight_update()
+        if target and self._plan is not None and self._plan is not previous:
+            # Several checkpoint names can write slices of one fused parameter.
+            writes = {(w.module, w.tensor) for entry in self._plan.entries.values() for w in entry.writes or ()}
+            modules = dict(self.model.named_modules())
+            self._plan_targets = tuple(
+                (modules[path], name, getattr(modules[path], name).data_ptr()) for path, name in writes
+            )
 
     def _wire_params(self, update: HCCLWeightTransferUpdateInfo) -> dict[str, Any]:
         """Resolve the packed wire params for one update.
@@ -203,6 +229,7 @@ class HCCLWeightTransferEngine(NCCLWeightTransferEngine):
     def shutdown(self) -> None:
         # Plans retain views of live model storage. Never carry them across sessions.
         self._plan = self._plan_metadata = self._plan_manifest = None
+        self._plan_targets = ()
         self._last_update_info.clear()
         # PyHcclCommunicator releases its comm through `close()`, not `destroy()`.
         group, self.model_update_group = getattr(self, "model_update_group", None), None

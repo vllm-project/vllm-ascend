@@ -246,6 +246,10 @@ for that request. Reuse the same engine for later updates. The worker copies
 weights directly to the planned destinations and calls the regular loader for
 weights that vLLM cannot plan. Draft updates always use the regular loader.
 
+If post-load processing moves a planned parameter to a new address, the worker
+rebuilds the plan at the next target update. Models that move weights on every
+update pay the tracing cost each time.
+
 Use direct reload without EPLB or online quantization. Reinitialize the engine
 if the checkpoint names, dtypes or shapes change.
 

@@ -99,8 +99,7 @@ def test_reinit_closes_previous_session_before_creating_next(_mock_device):
 def test_inherits_upstream_orchestration():
     assert issubclass(HCCLWeightTransferEngine, NCCLWeightTransferEngine)
     assert issubclass(HCCLTrainerWeightTransferEngine, NCCLTrainerWeightTransferEngine)
-    for name in ("start_weight_update", "finish_weight_update"):
-        assert getattr(HCCLWeightTransferEngine, name) is getattr(NCCLWeightTransferEngine, name)
+    assert HCCLWeightTransferEngine.finish_weight_update is NCCLWeightTransferEngine.finish_weight_update
     assert HCCLTrainerWeightTransferEngine._checked_iter is NCCLTrainerWeightTransferEngine._checked_iter
 
 
@@ -586,6 +585,28 @@ def test_worker_reuses_target_plan_across_draft_and_cached_updates(plan_worker, 
     assert target.visits == ["w", "new_w"]
     engine.shutdown()
     assert engine._plan is engine._plan_metadata is engine._plan_manifest is None
+    assert not engine._plan_targets
+
+
+def test_worker_replans_after_post_load_moves_parameter_storage(plan_worker, plan_info):
+    engine = plan_worker
+    engine.init_transfer_engine(plan_info)
+    param = engine.model.w
+    info = HCCLWeightTransferUpdateInfo(names=["w"], dtype_names=["float32"], shapes=[[2]])
+
+    def repack(model, *args, **kwargs):
+        # A post-load transform can rebind .data without replacing the Parameter.
+        model.w.data = model.w.data.clone()
+
+    with patch("vllm.model_executor.model_loader.utils.process_weights_after_loading", side_effect=repack):
+        for value in (1, 2):
+            engine.model_update_group.broadcast.side_effect = lambda tensor, v=value, **kwargs: tensor.fill_(v)
+            engine.start_weight_update()
+            engine.receive_weights(info)
+            engine.finish_weight_update()
+            assert engine.model.w is param
+            torch.testing.assert_close(param, torch.full_like(param, value))
+            info = HCCLWeightTransferUpdateInfo()
 
 
 @pytest.mark.parametrize(
