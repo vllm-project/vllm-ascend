@@ -1,41 +1,51 @@
 # Source: https://docs.vllm.ai/projects/ascend/en/v0.34.0/tutorials/models/Qwen3.6-35B-A3B.html#51-single-node-online-deployment
 meta:
   default_variant:
+    ascend_910b: ascend_w8a8_a2
     ascend_910c: ascend_w8a8_a3
     ascend_950dt: ascend_w8a8_mxfp8_a5
   date_updated: 2026-12-22
   hardware:
+    ascend_910b: verified
     ascend_910c: supported
     ascend_950dt: verified
 
-# The A3 example uses only two devices with EP. TEP takes the full host.
+# The A2 and A3 examples use only two devices with EP. TEP takes the full host.
 strategy_hardware:
   pd_cluster:
     ascend_910c: supported
     ascend_950dt: supported
   single_node_tp:
+    ascend_910b: supported
     ascend_910c: supported
     ascend_950dt: supported
   single_node_tep:
+    ascend_910b: unsupported
     ascend_910c: unsupported
     ascend_950dt: unsupported
   single_node_dep:
+    ascend_910b: unsupported
     ascend_910c: unsupported
     ascend_950dt: unsupported
   multi_node_tp:
+    ascend_910b: unsupported
     ascend_910c: unsupported
     ascend_950dt: unsupported
   multi_node_tp_pp:
+    ascend_910b: unsupported
     ascend_910c: unsupported
     ascend_950dt: unsupported
   multi_node_dep:
+    ascend_910b: unsupported
     ascend_910c: unsupported
     ascend_950dt: unsupported
   multi_node_tep:
+    ascend_910b: unsupported
     ascend_910c: unsupported
     ascend_950dt: unsupported
 
 hardware_opt_in_features:
+  ascend_910b: [reasoning, tool_calling, encoder_parallel]
   ascend_910c: [reasoning, tool_calling, encoder_parallel]
   ascend_950dt: [reasoning, tool_calling, encoder_parallel]
 
@@ -44,22 +54,28 @@ features:
     modes:
       mtp:
         hardware_overrides:
-          ascend_910c: &mtp
+          ascend_910b: &mtp
             args:
               - '--speculative-config'
               - '{"method":"mtp","num_speculative_tokens":3}'
+          ascend_910c: *mtp
           ascend_950dt: *mtp
 
 variants:
   default:
     hardware_overrides: &core_images
-      ascend_910c: &a3_image
-        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
+      ascend_910b: &a2_image
+        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1
         docker_serve_command: vllm serve
         docker_shm_size: 1g
         install: &install
           pip: false
           docker: { vllm_version: '0.34.0' }
+      ascend_910c: &a3_image
+        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
+        docker_serve_command: vllm serve
+        docker_shm_size: 1g
+        install: *install
       ascend_950dt: &a5_image
         docker_ub: true
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
@@ -84,13 +100,13 @@ variants:
   redhat_fp8_plain:
     hardware_overrides: *core_images
 
-  ascend_w8a8_a3:
+  ascend_w8a8_a2:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.6-35B-A3B-w8a8
     precision: int8
-    label: W8A8 (Ascend A3)
+    label: W8A8 (Ascend A2)
     vram_minimum_gb: 42
-    supported_hardware: [ascend_910c]
+    supported_hardware: [ascend_910b]
     supported_frontends: [python]
     tp: 2
     min_vllm_version: 0.34.0
@@ -98,7 +114,7 @@ variants:
       spec_decoding: mtp
     extra_args: &w8a8_args
       - '--host'
-      - 0.0.0.0
+      - '0.0.0.0'
       - '--port'
       - '8000'
       - '--distributed-executor-backend'
@@ -125,15 +141,34 @@ variants:
       - '{"cudagraph_mode":"FULL_AND_PIECEWISE"}'
       - '--additional-config'
       - '{"enable_cpu_binding":true,"multistream_overlap_shared_expert":true}'
-    extra_env: &w8a8_env
-      VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
-      HCCL_BUFFSIZE: '1024'
-      HCCL_OP_EXPANSION_MODE: AIV
-      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
-      OMP_PROC_BIND: 'false'
-      OMP_NUM_THREADS: '1'
-      OPENBLAS_NUM_THREADS: '1'
-      TASK_QUEUE_ENABLE: '1'
+    extra_env:
+      ASCEND_RT_VISIBLE_DEVICES: '0,1'
+      <<: &w8a8_env
+        VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
+        HCCL_BUFFSIZE: '1024'
+        HCCL_OP_EXPANSION_MODE: AIV
+        PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+        OMP_PROC_BIND: 'false'
+        OMP_NUM_THREADS: '1'
+        OPENBLAS_NUM_THREADS: '1'
+        TASK_QUEUE_ENABLE: '1'
+    hardware_overrides:
+      ascend_910b: *a2_image
+
+  ascend_w8a8_a3:
+    hub: modelscope
+    model_id: Eco-Tech/Qwen3.6-35B-A3B-w8a8
+    precision: int8
+    label: W8A8 (Ascend A3)
+    vram_minimum_gb: 42
+    supported_hardware: [ascend_910c]
+    supported_frontends: [python]
+    tp: 2
+    min_vllm_version: 0.34.0
+    default_modes:
+      spec_decoding: mtp
+    extra_args: *w8a8_args
+    extra_env: *w8a8_env
     hardware_overrides:
       ascend_910c: *a3_image
 
@@ -969,6 +1004,58 @@ presets:
       the pool for the prefix lengths under test and the total host memory
       available after reserving memory for both serving processes.
 
+  ascend_910b_measured:
+    label: Measured config - single-node TP2 + EP (MTP)
+    description: >-
+      Measured round: script collected 2026-12-18 09:47:12 on an internal 0.34.0
+      A2 CI build (cann9.3.0, r213) aligned to the v0.34.0rc1 release.
+    hardware: ascend_910b
+    strategy: single_node_tp
+    default: true
+    variants: [ascend_w8a8_a2]
+    image: quay.io/ascend/vllm-ascend:v0.34.0rc1
+    tp: 2
+    select:
+      frontend: python
+      features:
+        spec_decoding: true
+    args:
+      - '--distributed-executor-backend'
+      - mp
+      - '--enable-expert-parallel'
+      - '--quantization'
+      - ascend
+      - '--served-model-name'
+      - qwen3.6
+      - '--max-num-seqs'
+      - '128'
+      - '--max-model-len'
+      - '135168'
+      - '--max-num-batched-tokens'
+      - '4096'
+      - '--trust-remote-code'
+      - '--safetensors-load-strategy'
+      - lazy
+      - '--gpu-memory-utilization'
+      - '0.90'
+      - '--enable-prefix-caching'
+      - '--compilation-config'
+      - '{"cudagraph_mode":"FULL_AND_PIECEWISE"}'
+      - '--additional-config'
+      - '{"enable_cpu_binding":true,"multistream_overlap_shared_expert":true}'
+    remove_args: ['--dtype']
+    env:
+      VLLM_USE_V2_MODEL_RUNNER: '1'
+      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+      HCCL_BUFFSIZE: '1024'
+      HCCL_OP_EXPANSION_MODE: AIV
+      OMP_PROC_BIND: 'false'
+      TASK_QUEUE_ENABLE: '1'
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
+      VLLM_USE_MODELSCOPE: 'True'
+
 notes:
   - title: Choose the A3 W4A8C8 layout for one host
     when:
@@ -1004,13 +1091,53 @@ guide_sections:
     targets v0.34.0 and shows v0.34.0rc1 images. Check accuracy and capacity on the target hardware
     before adopting these settings.
 
-    - A3 uses two NPUs for [W8A8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w8a8)
+    - A2 and A3 use two NPUs for [W8A8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w8a8)
       with TP2, EP and three MTP tokens. Set the visible IDs to the selected pair.
     - 950DT uses one NPU for [W8A8 MXFP8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8).
       Only the [C8 checkpoint](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w8a8c8-mxfp8)
       uses MXFP8 KV storage.
     - Send requests to port 8000 with model name `qwen3.6` for these quantized
       configurations. Tool calling, reasoning and encoder parallelism are opt-in.
+
+    ### Huawei Atlas 800I A2 (Ascend 910B) w8a8 measured (vLLM Ascend)
+
+    Measured on an internal 0.34.0 A2 CI build (cann9.3.0, r213) aligned to the
+    v0.34.0rc1 release, on Atlas 800I A2 (Ascend 910B), TP2.
+
+    Served W8A8 checkpoint: [Eco-Tech/Qwen3.6-35B-A3B-w8a8](https://modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w8a8).
+
+    Weights are published on ModelScope (not Hugging Face): either set `VLLM_USE_MODELSCOPE=true`
+    (as exported below), or pre-download the checkpoint and pass a local model path to `vllm serve`.
+
+    ```bash
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export HCCL_BUFFSIZE=1024
+    export HCCL_OP_EXPANSION_MODE=AIV
+    export OMP_PROC_BIND=false
+    export TASK_QUEUE_ENABLE=1
+    export OMP_NUM_THREADS=1
+    export OPENBLAS_NUM_THREADS=1
+    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+    export VLLM_USE_MODELSCOPE=true
+    vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8 \
+      --distributed-executor-backend mp \
+      --data-parallel-size 1 \
+      --tensor-parallel-size 2 \
+      --enable-expert-parallel \
+      --quantization ascend \
+      --served-model-name qwen3.6 \
+      --max-num-seqs 128 \
+      --max-model-len 135168 \
+      --max-num-batched-tokens 4096 \
+      --trust-remote-code \
+      --safetensors-load-strategy lazy \
+      --gpu-memory-utilization 0.90 \
+      --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
+      --enable-prefix-caching \
+      --compilation-config '{"cudagraph_mode": "FULL_AND_PIECEWISE"}' \
+      --additional-config '{"enable_cpu_binding": true, "multistream_overlap_shared_expert": true}'
+    ```
 
     ### Ascend A3 W4A8C8
 
