@@ -15,6 +15,19 @@ from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.utils import super_kernel_scope, vllm_version_is, weak_ref_tensor, weak_ref_tensors
 
 
+def _hisparse_manager_view(cache: Any, stride: int, num_blocks: int) -> Any:
+    """Recover one row per manager block without touching adjacent layer pages."""
+    if isinstance(cache, (list, tuple)):
+        return type(cache)(_hisparse_manager_view(part, stride, num_blocks) for part in cache)
+    if not isinstance(cache, torch.Tensor) or cache.shape[0] == num_blocks:
+        return cache
+    expected = (num_blocks - 1) * stride + 1
+    if cache.shape[0] != expected:
+        raise ValueError(f"HiSparse dense cache has {cache.shape[0]} physical pages, expected {expected}")
+    # A basic slice preserves storage_offset and multiplies only the leading stride.
+    return cache[::stride]
+
+
 class AscendV2KVBlockZeroer(KVBlockZeroer):
     """Zero V2 caches whose forward-context binding is a tensor tuple/list.
 
@@ -49,7 +62,11 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
                 if layer_name in runner_only_attn_layers:
                     continue
                 layer_obj = static_forward_context[layer_name]
-                layer_caches[layer_name] = layer_obj.kv_cache
+                cache = layer_obj.kv_cache
+                stride = getattr(layer_obj, "hisparse_block_stride", 1) or 1
+                if stride > 1:
+                    cache = _hisparse_manager_view(cache, stride, num_blocks)
+                layer_caches[layer_name] = cache
                 excluded_cache_components.update(
                     (layer_name, i) for i in getattr(layer_obj, "static_kv_cache_components", ())
                 )

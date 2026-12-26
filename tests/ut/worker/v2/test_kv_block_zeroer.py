@@ -148,6 +148,54 @@ def test_topk_exclusion_preserves_paged_components(monkeypatch, container, keep_
     assert len(zeroer._zeroers) == (2 if keep_device_kv else 1)
 
 
+@pytest.mark.parametrize("container", [lambda tensor: tensor, lambda tensor: (tensor,), lambda tensor: [tensor]])
+def test_hisparse_dense_view_is_collapsed_to_manager_blocks(monkeypatch, container):
+    class PagedZeroer:
+        def __init__(self, device, *, static_forward_context, num_blocks, **kwargs):
+            self.caches = [binding.kv_cache for binding in static_forward_context.values()]
+            assert all(cache.shape[0] % num_blocks == 0 for cache in self.caches)
+
+        def zero_block_ids(self, block_ids):
+            for cache in self.caches:
+                cache[block_ids] = 0
+
+        def warmup(self, num_kv_blocks):
+            pass
+
+    monkeypatch.setattr(v2_utils, "KVBlockZeroer", PagedZeroer)
+    num_blocks, stride, page = 4, 3, 8
+    # BLHNC slab: each manager block holds `stride` layer pages; the dense
+    # HiSparse view spans every page from the layer's offset in block 0.
+    slab = torch.ones(num_blocks * stride * page, dtype=torch.int8)
+    dense = torch.as_strided(
+        slab,
+        size=((num_blocks - 1) * stride + 1, 1, 1, page),
+        stride=(page, page, page, 1),
+        storage_offset=page,
+    )
+    layer = SimpleNamespace(kv_cache=container(dense), hisparse_block_stride=stride)
+    zeroer = v2_utils.AscendV2KVBlockZeroer(
+        torch.device("cpu"), [_group(["indexer"])], [128], {"indexer": layer}, num_blocks
+    )
+    zeroer.zero_block_ids([1, 3])
+
+    slab = slab.view(num_blocks, stride, page)
+    assert torch.all(slab[[1, 3], 1] == 0)
+    assert torch.all(slab[[1, 3], 0] == 1)
+    assert torch.all(slab[[1, 3], 2] == 1)
+    assert torch.all(slab[[0, 2]] == 1)
+
+
+def test_hisparse_dense_view_page_count_mismatch_is_rejected(zeroer_factory):
+    cls, parent = zeroer_factory
+    num_blocks, stride, page = 4, 3, 8
+    dense = torch.ones((num_blocks - 1) * stride + 2, 1, 1, page)
+    layer = SimpleNamespace(kv_cache=(dense,), hisparse_block_stride=stride)
+    with pytest.raises(ValueError, match="physical pages"):
+        cls(torch.device("cpu"), [_group(["indexer"])], [128], {"indexer": layer}, num_blocks)
+    parent.assert_not_called()
+
+
 def _group(names):
     @dataclass
     class Group:
