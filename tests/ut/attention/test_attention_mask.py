@@ -42,6 +42,27 @@ class TestAttentionMaskBuilder(TestBase):
             attention_mask_builder.attn_mask_cache[0][-1], torch.tensor(float("-inf"), dtype=torch.float16)
         )
 
+    def test_get_attn_mask_dtype_switch_regenerates_mask_values(self):
+        attention_mask_builder = AttentionMaskBuilder(torch.device("cpu"))
+
+        mask_bool = attention_mask_builder.get_attn_mask(max_seq_len=64, dtype=torch.bool)
+        self.assertEqual(mask_bool.dtype, torch.bool)
+        self.assertTrue(bool(mask_bool[0][-1]))
+
+        # Switching from bool (upper triangle = 1) to float16 must regenerate -inf, not cast 1 -> 1.0.
+        mask_fp16 = attention_mask_builder.get_attn_mask(max_seq_len=32, dtype=torch.float16)
+        self.assertEqual(mask_fp16.dtype, torch.float16)
+        self.assertEqual(mask_fp16[0][-1], torch.tensor(float("-inf"), dtype=torch.float16))
+        self.assertEqual(mask_fp16[0][0], torch.tensor(0.0, dtype=torch.float16))
+        self.assertEqual(attention_mask_builder._seq_len_cached, 64)
+
+        # Switching from float16 (upper triangle = -inf) to bfloat16 must regenerate 1, not cast -inf.
+        mask_bf16 = attention_mask_builder.get_attn_mask(max_seq_len=32, dtype=torch.bfloat16)
+        self.assertEqual(mask_bf16.dtype, torch.bfloat16)
+        self.assertEqual(mask_bf16[0][-1], torch.tensor(1.0, dtype=torch.bfloat16))
+        self.assertEqual(mask_bf16[0][0], torch.tensor(0.0, dtype=torch.bfloat16))
+        self.assertEqual(attention_mask_builder._seq_len_cached, 64)
+
     def test_get_splitfuse_attn_mask(self):
         attention_mask_builder = AttentionMaskBuilder(torch.device("cpu"))
         attn_mask = attention_mask_builder.get_splitfuse_attn_mask()
