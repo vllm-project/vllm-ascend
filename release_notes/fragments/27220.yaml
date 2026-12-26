@@ -1,0 +1,5 @@
+pr: 27220
+entries:
+  - category: config
+    text: Added startup guidance in `NPUPlatform.check_and_update_config` when CANN's `ACLNN_CACHE_LIMIT` is unset (`info_once`) or set outside `[1024, 4096]` (`warning_once`), recommending `ACLNN_CACHE_LIMIT=2048` for long-running dynamic-shape serving.
+    hardware: [A2, A3]

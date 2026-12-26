@@ -29,6 +29,8 @@ import vllm.envs as envs_vllm
 from vllm.logger import logger
 from vllm.platforms import Platform, PlatformEnum
 
+import vllm_ascend.envs as envs_ascend
+
 # todo: please remove it when solve cuda hard code in vllm
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
@@ -638,6 +640,7 @@ class NPUPlatform(Platform):
         # 3. Validate static feature and model constraints
         validate_features(vllm_config, ascend_config)
         validate_model_constraints(vllm_config, ascend_config)
+        _warn_aclnn_cache_limit()
 
         # 4. Apply platform, model, and component configurations
         _normalize_sleep_backend(vllm_config.model_config)
@@ -1871,3 +1874,77 @@ def _get_reduced_cg_cap(vllm_config: VllmConfig) -> int | None:
         decode_query_len += speculative_config.num_speculative_tokens
 
     return min(max_num_seqs * decode_query_len, 512)
+
+
+_ACLNN_CACHE_LIMIT_ENV = "ACLNN_CACHE_LIMIT"
+_ACLNN_CACHE_LIMIT_LOW_THRESHOLD = 1024
+_ACLNN_CACHE_LIMIT_HIGH_THRESHOLD = 4096
+_ACLNN_CACHE_LIMIT_RECOMMENDED = 2048
+
+
+def _warn_aclnn_cache_limit(raw_limit: str | None = None) -> str | None:
+    """Emit startup guidance when CANN's ACLNN_CACHE_LIMIT is unset or out of range.
+
+    Under long-running dynamic-shape serving, CANN's default cache limit (10000)
+    can grow host C++ RSS across aclOpExecutor entries, while very small values
+    (<1024, e.g. 512) can evict an active chunked-prefill working set and cause
+    TTFT/TPOT thrashing. Values in [1024, 4096] (recommended: 2048) stay silent.
+    """
+    raw = envs_ascend.ACLNN_CACHE_LIMIT if raw_limit is None else raw_limit
+    if raw is None or not raw.strip():
+        logger.info_once(
+            "%s is not set (CANN defaults to 10000). For long-running dynamic-shape "
+            "serving, setting %s=%d (and MALLOC_ARENA_MAX=4) is recommended to prevent "
+            "unbounded host C++ RSS growth without chunked-prefill cache thrashing.",
+            _ACLNN_CACHE_LIMIT_ENV,
+            _ACLNN_CACHE_LIMIT_ENV,
+            _ACLNN_CACHE_LIMIT_RECOMMENDED,
+        )
+        return "unset"
+
+    stripped = raw.strip()
+    try:
+        limit = int(stripped)
+    except ValueError:
+        logger.warning_once(
+            "%s=%r is not a valid positive integer; CANN may fall back to its default "
+            "limit (10000). Recommended value for long-running serving: %d.",
+            _ACLNN_CACHE_LIMIT_ENV,
+            raw,
+            _ACLNN_CACHE_LIMIT_RECOMMENDED,
+        )
+        return "invalid"
+
+    if limit <= 0:
+        logger.warning_once(
+            "%s=%d disables or invalidates ACLNN executor cache bounding. "
+            "Recommended value for long-running serving: %d.",
+            _ACLNN_CACHE_LIMIT_ENV,
+            limit,
+            _ACLNN_CACHE_LIMIT_RECOMMENDED,
+        )
+        return "invalid"
+
+    if limit < _ACLNN_CACHE_LIMIT_LOW_THRESHOLD:
+        logger.warning_once(
+            "%s=%d is below %d and may evict active chunked-prefill aclOpExecutor "
+            "working sets, causing latency thrashing. Recommended value: %d.",
+            _ACLNN_CACHE_LIMIT_ENV,
+            limit,
+            _ACLNN_CACHE_LIMIT_LOW_THRESHOLD,
+            _ACLNN_CACHE_LIMIT_RECOMMENDED,
+        )
+        return "too_low"
+
+    if limit > _ACLNN_CACHE_LIMIT_HIGH_THRESHOLD:
+        logger.warning_once(
+            "%s=%d exceeds %d and can accumulate host C++ RSS under dynamic input "
+            "shapes. Recommended value for long-running serving: %d.",
+            _ACLNN_CACHE_LIMIT_ENV,
+            limit,
+            _ACLNN_CACHE_LIMIT_HIGH_THRESHOLD,
+            _ACLNN_CACHE_LIMIT_RECOMMENDED,
+        )
+        return "too_high"
+
+    return None
