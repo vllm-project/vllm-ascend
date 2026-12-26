@@ -1222,6 +1222,7 @@ def test_kimi_chunk_metadata_uses_linear_attention_head_count() -> None:
         device=torch.device("cpu"),
         num_heads=128,
         num_speculative_tokens=0,
+        builder_cls=KimiKDAHostMetadataBuilder,
     )
     builder.vllm_config.model_config.hf_text_config = SimpleNamespace(
         linear_attn_config={"num_heads": 32},
@@ -1234,6 +1235,7 @@ def test_kimi_chunk_metadata_uses_linear_attention_head_count() -> None:
         torch.device("cpu"),
     )
 
+    assert not chunk_meta.head_sharded_pcp
     _assert_chunk_meta_matches_runtime(builder, chunk_meta, cu_seqlens)
 
 
@@ -1312,10 +1314,22 @@ def test_fused_backend_selects_host_metadata_only_when_supported(monkeypatch):
 def test_pcp_backend_selects_host_metadata_only_when_supported(monkeypatch):
     from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
 
+    tp = SimpleNamespace(world_size=2)
+    pcp = SimpleNamespace(world_size=2)
+    monkeypatch.setattr(ascend_gdn_attn_builder, "get_tp_group", lambda: tp)
+    monkeypatch.setattr(ascend_gdn_attn_builder, "get_pcp_group", lambda: pcp)
     monkeypatch.setattr(AscendGatedDeltaNetAttention, "_supports_host_metadata_prefill", lambda: True)
+    assert AscendGDNPCPBackend.get_builder_cls() is AscendGDNPCPMetadataBuilder
+
+    tp.world_size = 1
+    pcp.world_size = 1
+    assert AscendGDNPCPBackend.get_builder_cls() is AscendGDNPCPMetadataBuilder
+
+    pcp.world_size = 2
     builder_cls = AscendGDNPCPBackend.get_builder_cls()
     assert builder_cls is AscendGDNPCPHostMetadataBuilder
-    assert issubclass(builder_cls, (PCPRecurrentMetadataBuilderMixin, AscendGDNHostMetadataBuilder))
+    assert issubclass(builder_cls, PCPRecurrentMetadataBuilderMixin)
+    assert issubclass(builder_cls, AscendGDNHostMetadataBuilder)
     assert builder_cls.build_device_chunk_metadata is False
 
     chunk_meta = ascend_gdn_attn_builder._build_non_spec_chunked_prefill_metadata(
@@ -1325,6 +1339,7 @@ def test_pcp_backend_selects_host_metadata_only_when_supported(monkeypatch):
         build_device_metadata=False,
     )
     assert chunk_meta.chunk_indices_chunk64 is None and chunk_meta.block_indices_cumsum is None
+    assert chunk_meta.head_sharded_pcp
 
     monkeypatch.setattr(AscendGatedDeltaNetAttention, "_supports_host_metadata_prefill", lambda: False)
     assert AscendGDNPCPBackend.get_builder_cls() is AscendGDNPCPMetadataBuilder

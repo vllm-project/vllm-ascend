@@ -33,6 +33,32 @@ def prepare_recurrent_pcp_config(vllm_config: "VllmConfig") -> "VllmConfig":
     return vllm_config
 
 
+def _has_unique_pcp_rows(context, local_tokens: int) -> bool:
+    segments = getattr(context, "segments_by_rank", None)
+    if segments is not None:
+        # Each scheduled token must have exactly one owner for the inverse map.
+        return sum(seg.num_tokens for chunks in segments for seg in chunks) == context.global_batch.num_tokens
+    if getattr(context.global_batch, "is_dummy", False):
+        # Replicated dummies may share global rows or use rank-private slices.
+        return (
+            getattr(context, "local_to_global_req_indices", None) is None
+            and context.global_batch.num_tokens > local_tokens
+        )
+    return True
+
+
+def can_scatter_pcp_rows(metadata, num_rows: int) -> bool:
+    """Use the same rank-major layout for GDN normalization and PCP reduction."""
+    indices = getattr(metadata, "pcp_scatter_idx", None)
+    mask = getattr(metadata, "pcp_scatter_mask", None)
+    return (
+        getattr(metadata, "pcp_has_unique_rows", True)
+        and indices is not None
+        and mask is not None
+        and indices.shape == mask.shape == (num_rows,)
+    )
+
+
 class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
     decode_cudagraph_max_bs: int
 
@@ -79,12 +105,8 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
         restore_idx[: restore.numel()].copy_(restore)
         restore_mask.zero_()
         restore_mask[: restore.numel()].fill_(True)
-        # Invert logical->rank-major restoration once per step. Splitting this
-        # vector first by PCP and then TP matches the combined group's rank order.
-        # The decoder already pads an unaligned SP extent before its TP
-        # reduce-scatter. Materialize the same zero rows here so GDN can use
-        # one TP x PCP reduce-scatter for every extent instead of falling back
-        # to PCP all-reduce, local permutation, and a second TP collective.
+        # Invert the restore map once per step. With TP=1 each PCP rank owns
+        # local_tokens consecutive slots, including its masked padding.
         scatter_idx = self._pcp_scatter_idx[:scatter_tokens]
         scatter_mask = self._pcp_scatter_mask[:scatter_tokens]
         scatter_idx.zero_()
@@ -104,27 +126,14 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
             indices = torch.arange(start, start + local_tokens, device=local_idx.device)
         local_idx[: indices.numel()].copy_(indices)
         local_mask[: indices.numel()].fill_(True)
-        segments = getattr(context, "segments_by_rank", None)
-        if segments is not None:
-            # Every scheduled token appears once across ranks iff no token is replicated.
-            total_assigned = sum(seg.num_tokens for chunks in segments for seg in chunks)
-            has_unique_rows = total_assigned == context.global_batch.num_tokens
-        elif getattr(context.global_batch, "is_dummy", False):
-            # Replicated dummy batches either share global rows or index a rank-private
-            # slice, so one inverse scatter map cannot distribute partial sums across peers.
-            has_unique_rows = (
-                getattr(context, "local_to_global_req_indices", None) is None
-                and context.global_batch.num_tokens > local_tokens
-            )
-        else:
-            has_unique_rows = True
         metadata.pcp_restore_idx = restore_idx
         metadata.pcp_restore_mask = restore_mask
         metadata.pcp_local_idx = local_idx
         metadata.pcp_local_mask = local_mask
         metadata.pcp_scatter_idx = scatter_idx
         metadata.pcp_scatter_mask = scatter_mask
-        metadata.pcp_has_unique_rows = has_unique_rows
+        if self.pcp_size > 1 and self.head_parallel_size == self.pcp_size:
+            metadata.pcp_has_unique_rows = _has_unique_pcp_rows(context, local_tokens)
         return metadata
 
     def build(self, common_prefix_len, common_attn_metadata, *args, **kwargs):
@@ -160,26 +169,14 @@ def pcp_scatter_tokens_fake(output: torch.Tensor, pcp_size: int, layer_name: str
 
 
 def pcp_reduce_scatter_or_select(output: torch.Tensor, pcp_size: int, layer_name: str) -> torch.Tensor:
-    """Reduce-scatter rank-ordered PCP rows or fall back to AllReduce + local selection."""
-    context = get_forward_context()
-    metadata = (context.attn_metadata or {}).get(layer_name)
+    """Finish a TP=1 projection using the layout selected by the packed GDN core."""
+    metadata = (get_forward_context().attn_metadata or {}).get(layer_name)
     if metadata is None:
         return output[: output.shape[0] // pcp_size].clone()
-    layer = context.no_compile_layers.get(layer_name)
-    out_proj = getattr(layer, "out_proj", None)
-    pcp_group = getattr(out_proj, "pcp_group", None) or get_pcp_group()
-    tp_group = (
-        out_proj.tp_group
-        if out_proj is not None and out_proj.reduce_results and out_proj.tp_group.world_size > 1
-        else None
-    )
-    if getattr(metadata, "pcp_has_unique_rows", True) and output.shape[0] % pcp_group.world_size == 0:
-        reduced = pcp_group.reduce_scatter(output.contiguous(), dim=0)
-        return tp_group.all_reduce(reduced) if tp_group is not None else reduced
-    reduced = pcp_group.all_reduce(output)
-    if tp_group is not None:
-        reduced = tp_group.all_reduce(reduced)
-    return pcp_index_mask(reduced, metadata.pcp_local_idx, metadata.pcp_local_mask)
+    pcp_group = get_pcp_group()
+    if can_scatter_pcp_rows(metadata, output.shape[0]):
+        return pcp_group.reduce_scatter(output.contiguous(), dim=0)
+    return pcp_index_mask(pcp_group.all_reduce(output), metadata.pcp_local_idx, metadata.pcp_local_mask)
 
 
 def pcp_reduce_scatter_or_select_fake(output: torch.Tensor, pcp_size: int, layer_name: str) -> torch.Tensor:

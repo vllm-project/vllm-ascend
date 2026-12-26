@@ -8,6 +8,8 @@ from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_
 
 _ACTIVATION_SWISH = 0
 _ACTIVATION_SIGMOID = 1
+# A5 overflows the unified buffer with eight rows of 16 x 128 PCP features.
+_PCP_NORM_TILE_ELEMENTS = 4096
 
 
 def _activation_id(activation: str) -> int:
@@ -165,7 +167,11 @@ def gdn_layer_norm_scatter_npu(
         return out
 
     init_device_properties_triton()
+    block_h = triton.next_power_of_2(x.shape[1])
+    block_n = triton.next_power_of_2(x.shape[-1])
     block_t = 8 if output_rows >= 512 else 1
+    if restore_idx is not None:
+        block_t = min(block_t, max(1, _PCP_NORM_TILE_ELEMENTS // (block_h * block_n)))
     grid = (min(get_vectorcore_num(), triton.cdiv(output_rows, block_t)),)
     _gdn_layer_norm_scatter_kernel[grid](
         x,
@@ -186,8 +192,8 @@ def gdn_layer_norm_scatter_npu(
         HEADS=x.shape[1],
         N=x.shape[2],
         BLOCK_T=block_t,
-        BLOCK_H=triton.next_power_of_2(x.shape[1]),
-        BLOCK_N=triton.next_power_of_2(x.shape[-1]),
+        BLOCK_H=block_h,
+        BLOCK_N=block_n,
         ACTIVATION=_activation_id(activation),
     )
     return out

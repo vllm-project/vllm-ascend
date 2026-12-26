@@ -55,6 +55,7 @@ from vllm_ascend.device.hardware_profile import (
     get_current_hardware_profile,
 )
 from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_gdn_checkpoint_prefill
+from vllm_ascend.ops.recurrent_pcp import can_scatter_pcp_rows
 from vllm_ascend.ops.tilelang.gdn_recoverssm_adapter import gdn_recoverssm_verify, uses_tilelang_gdn_recovery
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import fused_gdn_prepare as fla_fused_gdn_prepare
@@ -375,7 +376,8 @@ def shard_gdn_heads_over_pcp(
         reduce_results=layer.out_proj.reduce_results,
         quant_config=layer.quant_config,
         prefix=f"{prefix}.out_proj",
-        head_parallel_group=head_parallel_group,
+        # At TP=1 the PCP group already contains every GDN head shard.
+        head_parallel_group=get_pcp_group() if parallel_config.tensor_parallel_size == 1 else head_parallel_group,
     )
 
 
@@ -703,76 +705,45 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         pcp_group = getattr(self.out_proj, "pcp_group", None)
         metadata = (get_forward_context().attn_metadata or {}).get(self.prefix)
         input_dtype, input_device = hidden_states.dtype, hidden_states.device
-        pcp_local_idx = getattr(metadata, "pcp_local_idx", None)
-        pcp_scatter_idx = getattr(metadata, "pcp_scatter_idx", None)
-        pcp_scatter_mask = getattr(metadata, "pcp_scatter_mask", None)
-        pcp_restore_idx = getattr(metadata, "pcp_restore_idx", None)
-        use_combined_scatter = False
-        use_pcp_scatter = False
-        scatter_idx: torch.Tensor | None = None
-        scatter_mask: torch.Tensor | None = None
-        if (
-            pcp_group is not None
-            and metadata is not None
-            and getattr(metadata, "pcp_has_unique_rows", True)
-            and pcp_local_idx is not None
-            and pcp_scatter_idx is not None
-            and pcp_scatter_mask is not None
-        ):
-            # Qwen4Exp sets reduce_results=False when the decoder expects HC sequence shards.
-            use_combined_scatter = (
-                not self.out_proj.reduce_results
-                and pcp_local_idx.numel() % self.out_proj.tp_group.world_size == 0
-                and self.out_proj.can_reduce_scatter_rows(pcp_scatter_idx.numel())
-            )
-            pcp_scatter_rows = pcp_local_idx.numel() * pcp_group.world_size
-            can_reduce_scatter_pcp = getattr(self.out_proj, "can_reduce_scatter_pcp_rows", None)
-            use_pcp_scatter = (
-                not use_combined_scatter
-                and pcp_group.world_size > 1
-                and pcp_scatter_idx.numel() >= pcp_scatter_rows
-                and callable(can_reduce_scatter_pcp)
-                and can_reduce_scatter_pcp(pcp_scatter_rows)
-            )
-            if use_combined_scatter:
-                scatter_idx, scatter_mask = pcp_scatter_idx, pcp_scatter_mask
-            elif use_pcp_scatter:
-                scatter_idx = pcp_scatter_idx[:pcp_scatter_rows]
-                scatter_mask = pcp_scatter_mask[:pcp_scatter_rows]
-        use_scatter = use_combined_scatter or use_pcp_scatter
+        # self.tp_size counts head shards across both groups after PCP sharding.
+        pure_pcp = pcp_group is not None and pcp_group.world_size > 1 and self.out_proj.tp_group.world_size == 1
+        use_scatter = False
+        if pcp_group is not None and metadata is not None:
+            if pure_pcp:
+                use_scatter = can_scatter_pcp_rows(metadata, hidden_states.shape[0] * pcp_group.world_size)
+            elif not self.out_proj.reduce_results:
+                # Keep the existing HC sequence-sharded output contract for TP.
+                use_scatter = (
+                    metadata.pcp_local_idx.numel() % self.out_proj.tp_group.world_size == 0
+                    and self.out_proj.can_reduce_scatter_rows(metadata.pcp_scatter_idx.numel())
+                )
 
         is_packed_pcp_gdn = (
-            pcp_group is not None
-            and pcp_group.world_size > 1
+            pure_pcp
             and getattr(self, "use_packed_gdn", False)
             and not self.gqa_interleaved_layout
             and not hasattr(self, "in_proj_qkv")
         )
-        # During VLLM_COMPILE tracing, attn_metadata is None; defer PCP restore and
-        # reduce-scatter selection into custom ops so compiled prefill takes the fast path.
-        use_dynamic_pcp_scatter = (
-            metadata is None
-            and is_packed_pcp_gdn
-            and callable(getattr(self.out_proj, "can_reduce_scatter_pcp_rows", None))
-        )
-        use_fused_input_restore = is_packed_pcp_gdn and (
-            metadata is None
-            or (
-                pcp_group is not None
-                and pcp_restore_idx is not None
-                and pcp_restore_idx.dtype == torch.int64
-                and pcp_restore_idx.is_contiguous()
-                and hidden_states.shape[0] * pcp_group.world_size == pcp_restore_idx.numel()
-            )
-        )
+        # Tracing has no request metadata. Select the row layout inside the custom ops at runtime.
+        use_dynamic_pcp = is_packed_pcp_gdn and metadata is None
         restore_idx: torch.Tensor | None = None
+        if is_packed_pcp_gdn and metadata is not None:
+            assert pcp_group is not None
+            indices = getattr(metadata, "pcp_restore_idx", None)
+            if (
+                indices is not None
+                and indices.dtype == torch.int64
+                and indices.is_contiguous()
+                and indices.shape == (hidden_states.shape[0] * pcp_group.world_size,)
+            ):
+                restore_idx = indices
+
         core_attn_out = None
         input_is_scatter_ordered = False
         packed_qkvz = None
         packed_ba = None
-        if use_fused_input_restore:
+        if use_dynamic_pcp or restore_idx is not None:
             assert pcp_group is not None
-            restore_idx = pcp_restore_idx
             proj_input: torch.Tensor | PreparedLinearInput | None = None
             if _can_prequant_pcp_gdn_projections(self.in_proj_qkvz, self.in_proj_ba, hidden_states):
                 proj_input = _prequant_pcp_all_gather(self.in_proj_qkvz, hidden_states, pcp_group)
@@ -844,11 +815,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 dtype=input_dtype,
                 device=input_device,
             )
-            restore_args = (restore_idx,) if restore_idx is not None else ()
             if use_scatter:
-                assert scatter_idx is not None and scatter_mask is not None
+                assert metadata is not None
                 scattered_core_attn_out = torch.empty(
-                    (scatter_idx.numel(), self.num_v_heads // self.tp_size, self.head_v_dim),
+                    (metadata.pcp_scatter_idx.numel(), self.num_v_heads // self.tp_size, self.head_v_dim),
                     dtype=input_dtype,
                     device=input_device,
                 )
@@ -857,35 +827,24 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     packed_ba,
                     core_attn_out,
                     scattered_core_attn_out,
-                    scatter_idx,
-                    scatter_mask,
+                    metadata.pcp_scatter_idx,
+                    metadata.pcp_scatter_mask,
                     self.prefix,
                     False,
-                    *restore_args,
+                    restore_idx,
                 )
                 core_attn_out = scattered_core_attn_out
                 input_is_scatter_ordered = True
             else:
-                if use_dynamic_pcp_scatter or (use_fused_input_restore and restore_idx is None):
-                    torch.ops.vllm.qwen_gdn_packed_attention_core_norm_with_output(
-                        packed_qkvz,
-                        packed_ba,
-                        core_attn_out,
-                        self.prefix,
-                        False,
-                        None,
-                        use_fused_input_restore,
-                        use_dynamic_pcp_scatter,
-                    )
-                else:
-                    torch.ops.vllm.qwen_gdn_packed_attention_core_norm_with_output(
-                        packed_qkvz,
-                        packed_ba,
-                        core_attn_out,
-                        self.prefix,
-                        False,
-                        *restore_args,
-                    )
+                torch.ops.vllm.qwen_gdn_packed_attention_core_norm_with_output(
+                    packed_qkvz,
+                    packed_ba,
+                    core_attn_out,
+                    self.prefix,
+                    False,
+                    restore_idx,
+                    use_dynamic_pcp,
+                )
         else:
             if core_attn_out is None:
                 core_attn_out = torch.zeros(
@@ -912,22 +871,18 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             self.head_v_dim,
         )
         core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
-        if use_dynamic_pcp_scatter:
+        if use_dynamic_pcp:
             assert pcp_group is not None
             out, _ = self.out_proj(core_attn_out, skip_reduce=True)
             out = torch.ops.vllm.pcp_reduce_scatter_or_select(out, pcp_group.world_size, self.prefix)
         elif input_is_scatter_ordered:
-            out, _ = self.out_proj(
-                core_attn_out,
-                input_is_scatter_ordered=True,
-                pcp_only_scatter=use_pcp_scatter,
-            )
+            out, _ = self.out_proj(core_attn_out, input_is_scatter_ordered=True)
         elif use_scatter:
+            assert metadata is not None
             out, _ = self.out_proj(
                 core_attn_out,
-                scatter_idx=scatter_idx,
-                scatter_mask=scatter_mask,
-                pcp_only_scatter=use_pcp_scatter,
+                scatter_idx=metadata.pcp_scatter_idx,
+                scatter_mask=metadata.pcp_scatter_mask,
             )
         else:
             out, _ = self.out_proj(core_attn_out)
@@ -1714,16 +1669,13 @@ def qwen_gdn_packed_attention_core_norm_with_output(
     layer_name: str,
     is_prefill: bool,
     restore_idx: torch.Tensor | None = None,
-    use_pcp_restore: bool = False,
-    scatter_in_place: bool = False,
+    use_dynamic_pcp: bool = False,
 ) -> None:
     context = get_forward_context()
     layer = context.no_compile_layers[layer_name]
-    metadata = (context.attn_metadata or {}).get(layer_name) if (use_pcp_restore or scatter_in_place) else None
-    if restore_idx is None and use_pcp_restore and metadata is not None:
-        pcp_restore_idx = getattr(metadata, "pcp_restore_idx", None)
-        if pcp_restore_idx is not None and pcp_restore_idx.numel() == mixed_qkvz.shape[0]:
-            restore_idx = pcp_restore_idx
+    metadata = (context.attn_metadata or {}).get(layer_name) if use_dynamic_pcp else None
+    if metadata is not None:
+        restore_idx = metadata.pcp_restore_idx
     qkv_width = (layer.key_dim * 2 + layer.value_dim) // layer.tp_size
     restore_kwargs: dict[str, torch.Tensor] = {"restore_idx": restore_idx} if restore_idx is not None else {}
     mixed_qkv, z, b, a, _ = fused_gdn_prepare(
@@ -1735,23 +1687,19 @@ def qwen_gdn_packed_attention_core_norm_with_output(
         core_attn_out=core_attn_out,
         **restore_kwargs,
     )
-    if scatter_in_place and metadata is not None and getattr(metadata, "pcp_has_unique_rows", True):
-        pcp_scatter_idx = getattr(metadata, "pcp_scatter_idx", None)
-        pcp_scatter_mask = getattr(metadata, "pcp_scatter_mask", None)
-        num_rows = core_attn_out.shape[0]
-        if pcp_scatter_idx is not None and pcp_scatter_mask is not None and pcp_scatter_idx.numel() >= num_rows:
-            layer._forward_core(
-                mixed_qkv,
-                b,
-                a,
-                core_attn_out,
-                z=z,
-                norm_scatter_out=core_attn_out,
-                norm_scatter_idx=pcp_scatter_idx[:num_rows],
-                norm_scatter_mask=pcp_scatter_mask[:num_rows],
-                **restore_kwargs,
-            )
-            return
+    if metadata is not None and can_scatter_pcp_rows(metadata, core_attn_out.shape[0]):
+        layer._forward_core(
+            mixed_qkv,
+            b,
+            a,
+            core_attn_out,
+            z=z,
+            norm_scatter_out=core_attn_out,
+            norm_scatter_idx=metadata.pcp_scatter_idx,
+            norm_scatter_mask=metadata.pcp_scatter_mask,
+            **restore_kwargs,
+        )
+        return
     layer._forward_core(mixed_qkv, b, a, core_attn_out, z=z, **restore_kwargs)
 
 
@@ -1762,8 +1710,7 @@ def qwen_gdn_packed_attention_core_norm_with_output_fake(
     layer_name: str,
     is_prefill: bool,
     restore_idx: torch.Tensor | None = None,
-    use_pcp_restore: bool = False,
-    scatter_in_place: bool = False,
+    use_dynamic_pcp: bool = False,
 ) -> None:
     return None
 

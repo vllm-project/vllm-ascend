@@ -87,7 +87,7 @@ from .qsa import AscendQwen4ExpQSAAttention  # noqa: E402
 upstream_model.sp_all_gather = sp_all_gather
 
 
-_GDN_COMBINED_SCATTER_DEVICES = (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5)
+_GDN_COMBINED_SCATTER_DEVICES = (AscendDeviceType.A2, AscendDeviceType.A3)
 
 
 def _qwen4_exp_sp_reduce_scatter(x: torch.Tensor) -> torch.Tensor:

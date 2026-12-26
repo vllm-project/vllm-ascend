@@ -96,6 +96,29 @@ def test_gdn_layer_norm_scatter(dtype, tol, activation):
     torch.testing.assert_close(actual.cpu(), expected, rtol=tol, atol=tol)
 
 
+@pytest.mark.parametrize("scatter_output", [True, False])
+def test_gdn_layer_norm_long_pure_pcp_prefill(scatter_output):
+    # Qwen4-35B-A3B with PCP2 and TP1 has 16 local V heads. Test the large-row
+    # launch on a strided gate view, including a partial final tile.
+    torch.manual_seed(4)
+    tokens, heads, dim = 513, 16, 128
+    x = torch.randn(tokens, heads, dim, dtype=torch.bfloat16, device="npu")
+    packed = torch.randn(tokens, 6144, dtype=x.dtype, device=x.device)
+    z = packed[:, 4096:].view_as(x)
+    weight = torch.randn(dim, dtype=x.dtype, device=x.device)
+    restore = torch.randperm(tokens, dtype=torch.int64).to(x.device)
+    indices = restore.cpu().argsort().to(x.device) if scatter_output else None
+    mask = torch.ones_like(indices, dtype=torch.bool) if indices is not None else None
+    actual = gdn_layer_norm_scatter_npu(x, z, weight, 1e-6, indices, mask, restore_idx=restore)
+
+    xf = x.cpu().float()
+    norm = xf * (xf.square().mean(dim=-1, keepdim=True) + 1e-6).rsqrt() * weight.cpu().float()
+    expected = norm * torch.nn.functional.silu(z.cpu().float()[restore.cpu()])
+    if indices is not None:
+        expected = expected[indices.cpu()]
+    torch.testing.assert_close(actual.cpu(), expected.to(x.dtype), rtol=2**-6, atol=2**-6)
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_fused_gdn_prepare_with_pcp_restore_idx(dtype):
     torch.manual_seed(2)
