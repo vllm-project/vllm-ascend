@@ -272,6 +272,11 @@ class CatCCOSCommImpl(MoECommMethod):
         self,
         fused_experts_input: MoEFusedExpertsInput,
     ) -> FusedExpertsResult:
+        if fused_experts_input.hidden_states.shape[0] == 0:
+            return FusedExpertsResult(
+                routed_out=torch.empty_like(fused_experts_input.hidden_states),
+                swiglu_limit=fused_experts_input.swiglu_limit,
+            )
         w1, w2 = validate_catccos_fused_input(
             fused_experts_input,
             self.moe_config,

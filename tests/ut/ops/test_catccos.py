@@ -419,6 +419,18 @@ def test_comm_impl_dispatches_padded_inputs_and_slices_output(monkeypatch):
     assert stream.record_event.call_count == 2
 
 
+def test_comm_impl_returns_empty_output_without_dispatch():
+    comm = CatCCOSCommImpl.__new__(CatCCOSCommImpl)
+    comm.runtime = MagicMock()
+    fused_input = _make_fused_input(m=0)
+
+    result = comm.fused_experts(fused_input)
+
+    assert result.routed_out.shape == fused_input.hidden_states.shape
+    assert result.swiglu_limit == fused_input.swiglu_limit
+    comm.runtime.dispatch.assert_not_called()
+
+
 def test_comm_impl_propagates_dispatch_failure(monkeypatch):
     comm = CatCCOSCommImpl.__new__(CatCCOSCommImpl)
     comm.moe_config = _make_moe_config()
