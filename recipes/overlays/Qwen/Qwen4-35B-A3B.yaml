@@ -10,6 +10,10 @@ meta:
     ascend_910b: ascend_w4a8
     ascend_910c: ascend_w4a8c8
     ascend_950dt: ascend_a5_w4a8c8_mxfp
+  supported_variants:
+    ascend_910b: [bf16, ascend_w4a8]
+    ascend_910c: [bf16, ascend_w4a8c8]
+    ascend_950dt: [bf16, ascend_a5_w4a8c8_mxfp]
 strategy_hardware:
   pd_cluster:
     ascend_910c: supported

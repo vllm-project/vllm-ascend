@@ -1,5 +1,9 @@
 # Base: https://github.com/vllm-project/vllm/blob/65e3fb3084bb90f48282fb451ad2c28285c79b9d/recipes/models/zai-org/GLM-5.4.yaml
 meta:
+  supported_variants:
+    ascend_950dt: [default]
+    ascend_910c: [ascend_w8a8]
+    ascend_910b: [ascend_w8a8]
   hardware:
     ascend_950dt: supported
     ascend_910c: supported
