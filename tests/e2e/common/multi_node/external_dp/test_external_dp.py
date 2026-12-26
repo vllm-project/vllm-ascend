@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import os
@@ -6,13 +7,20 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any
 
+import httpx
+import pytest
 import requests
 
 from tests.e2e.common.multi_node.external_dp.external_dp_config import (
+    PROXY_BACKEND_MOTOR,
+    TEST_CONTENT_CHAT_COMPLETION,
+    TEST_CONTENT_MESSAGES,
+    TEST_CONTENT_RESPONSES,
+    TEST_CONTENT_SPEC_DECODE_ACCEPTANCE,
     ExternalDPConfig,
     ExternalDPConfigLoader,
     RankInfo,
@@ -36,6 +44,17 @@ from tests.e2e.common.multi_node.external_dp.utils import (
     write_benchmark_results_json,
 )
 from tests.e2e.common.multi_node.utils import ProxyServer
+from tests.SIT.cases.features.openai_api_compatibility.anthropic_api_compatibility.messages_checks import (
+    MESSAGES_HEADERS,
+    MESSAGES_PATH,
+    messages_cases,
+)
+from tests.SIT.cases.features.openai_api_compatibility.responses_checks import RESPONSES_PATH, responses_cases
+from tests.SIT.cases.features.openai_api_compatibility.utility.api_test_client import (
+    API_CONNECT_TIMEOUT_SECONDS,
+    API_REQUEST_TIMEOUT_SECONDS,
+    capture_request,
+)
 from tools.aisbench import run_aisbench_cases
 from tools.profiling.capture import ProfileSpec, ServeManifest, profile_root
 
@@ -217,7 +236,51 @@ def _run_spec_decode_acceptance_ext(
     validate_acceptance_rates(all_rates, baseline_val, float(tolerance))
 
 
-def test_external_dp() -> None:
+async def _run_api_checks(config: ExternalDPConfig, target: str, log_dir: Path) -> None:
+    checks = (
+        (TEST_CONTENT_RESPONSES, RESPONSES_PATH, responses_cases, None),
+        (TEST_CONTENT_MESSAGES, MESSAGES_PATH, messages_cases, MESSAGES_HEADERS),
+    )
+    selected = [check for check in checks if check[0] in config.test_content]
+    if not selected:
+        return
+    timeout = httpx.Timeout(API_REQUEST_TIMEOUT_SECONDS, connect=API_CONNECT_TIMEOUT_SECONDS)
+    failures = []
+    async with httpx.AsyncClient(base_url=target, timeout=timeout, trust_env=False) as client:
+        models = await asyncio.wait_for(client.get("/v1/models"), timeout=API_REQUEST_TIMEOUT_SECONDS)
+        models.raise_for_status()
+        model = models.json()["data"][0]["id"]
+        for name, path, build_cases, headers in selected:
+            for case in build_cases(model):
+                case_dir = log_dir / name / case.name
+                try:
+                    raw, content_type = await capture_request(
+                        client, path, case.payload, case_dir, headers=headers, expected_statuses=case.expected_statuses
+                    )
+                    if case.check is not None:
+                        case.check(raw, content_type)
+                    if case.follow_up is not None:
+                        follow_up = case.follow_up(raw, content_type)
+                        raw, content_type = await capture_request(
+                            client,
+                            path,
+                            follow_up.payload,
+                            case_dir / follow_up.name,
+                            headers=headers,
+                            expected_statuses=follow_up.expected_statuses,
+                        )
+                        if follow_up.check is not None:
+                            follow_up.check(raw, content_type)
+                except (AssertionError, httpx.HTTPError, LookupError, TimeoutError, TypeError, ValueError) as exc:
+                    logger.exception("%s %s FAILED. Artifacts: %s", path, case.name, case_dir)
+                    failures.append(f"{path} {case.name}: {type(exc).__name__}: {exc}")
+                else:
+                    logger.info("%s %s PASSED. Artifacts: %s", path, case.name, case_dir)
+    assert not failures, "\n".join(failures)
+
+
+@pytest.mark.asyncio
+async def test_external_dp() -> None:
     config = ExternalDPConfigLoader.from_yaml()
     _install_special_dependencies(config)
     ranks = RankResolver(config).resolve()
@@ -225,6 +288,7 @@ def test_external_dp() -> None:
     log_root = Path(os.environ.get("EXTERNAL_DP_LOG_DIR", str(DEFAULT_LOG_ROOT)))
     max_wait_seconds = int(os.environ.get("EXTERNAL_DP_MAX_WAIT_SECONDS", "9000"))
     is_master = current_node_index == 0
+    use_motor = config.routing.backend == PROXY_BACKEND_MOTOR
     profile_spec = ProfileSpec.from_env()
     if is_master and profile_spec.enabled:
         ServeManifest(tuple(profile_instance_for_rank(rank) for rank in ranks)).write(
@@ -253,22 +317,28 @@ def test_external_dp() -> None:
                 log_root=log_root,
                 extra_envs=kv_pool_manager.server_envs,
             ),
-            proxy_launcher,
+            ExitStack() as proxy_stack,
         ):
+            if not use_motor:
+                proxy_stack.enter_context(proxy_launcher)
             if is_master:
                 wait_ranks_ready(ranks, timeout=max_wait_seconds)
+                if use_motor:
+                    proxy_stack.enter_context(proxy_launcher)
                 proxy_launcher.wait_ready()
+                target = f"http://{config.routing.proxy_host}:{config.routing.proxy_port}"
+                await _run_api_checks(config, target, log_root / f"node-{current_node_index}" / "api")
 
                 all_commands = build_all_server_commands(config, ranks)
                 first_server_cmd = _get_first_server_cmd(config, ranks, all_commands)
                 completion_server, tokenize_server, metrics_server = _build_external_dp_servers(config, ranks)
 
-                if "chat_completion" in config.test_content:
+                if TEST_CONTENT_CHAT_COMPLETION in config.test_content:
                     logger.info("Running chat_completion tests")
                     _run_chat_completion_ext(config, completion_server, tokenize_server, first_server_cmd)
 
                 spec_baseline = None
-                if "spec_decode_acceptance" in config.test_content:
+                if TEST_CONTENT_SPEC_DECODE_ACCEPTANCE in config.test_content:
                     from tools.spec_decode_metrics import capture_baseline
 
                     spec_cfg = _parse_json_flag_ext(first_server_cmd, "--speculative-config")
@@ -288,32 +358,32 @@ def test_external_dp() -> None:
                     logger.info("Capturing spec_decode baseline")
                     spec_baseline = capture_baseline(metrics_server, num_spec_tokens, warmup_fn)
 
-                target = f"http://{config.routing.proxy_host}:{config.routing.proxy_port}"
-                logger.info(
-                    "Running AISBench cases: model=%s target=%s cases=[%s]",
-                    config.model,
-                    target,
-                    _format_benchmark_cases(config),
-                )
-                with _heartbeat(
-                    "Running AISBench",
-                    status_fn=lambda: format_http_status("proxy", proxy_server_health_url(config)),
-                ):
-                    results = run_aisbench_cases(
-                        model=config.model,
-                        port=config.routing.proxy_port,
-                        aisbench_cases=config.benchmark_cases,
-                        host_ip=config.routing.proxy_host,
+                if config.benchmark_cases:
+                    logger.info(
+                        "Running AISBench cases: model=%s target=%s cases=[%s]",
+                        config.model,
+                        target,
+                        _format_benchmark_cases(config),
                     )
-                logger.info("AISBench completed: results=%d", len(results or []))
-                write_benchmark_results_json(
-                    config=config,
-                    ranks=ranks,
-                    commands=all_commands,
-                    results=results,
-                )
+                    with _heartbeat(
+                        "Running AISBench",
+                        status_fn=lambda: format_http_status("proxy", proxy_server_health_url(config)),
+                    ):
+                        results = run_aisbench_cases(
+                            model=config.model,
+                            port=config.routing.proxy_port,
+                            aisbench_cases=config.benchmark_cases,
+                            host_ip=config.routing.proxy_host,
+                        )
+                    logger.info("AISBench completed: results=%d", len(results or []))
+                    write_benchmark_results_json(
+                        config=config,
+                        ranks=ranks,
+                        commands=all_commands,
+                        results=results,
+                    )
 
-                if "spec_decode_acceptance" in config.test_content:
+                if TEST_CONTENT_SPEC_DECODE_ACCEPTANCE in config.test_content:
                     logger.info("Validating spec_decode acceptance rate")
                     _run_spec_decode_acceptance_ext(config, metrics_server, first_server_cmd, spec_baseline)
 
