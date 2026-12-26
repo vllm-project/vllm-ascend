@@ -238,6 +238,7 @@ def _warmup_token_budget(free_bytes: int, headroom: int, max_num_tokens: int) ->
 class NPUWorker(GPUWorker):
     # A weights-only wake can leave bound KV views pointing at unmapped memory.
     _kv_cache_suspended = False
+    _enable_mega_gdn_decode = False
 
     def __init__(
         self,
@@ -273,6 +274,7 @@ class NPUWorker(GPUWorker):
         register_ascend_customop(vllm_config)
         # init ascend config and soc version
         ascend_config = init_ascend_config(vllm_config)
+        self._enable_mega_gdn_decode = ascend_config.enable_mega_gdn_decode
         from vllm_ascend.logger import configure_ascend_file_logging
 
         configure_ascend_file_logging(ascend_config.ascend_log_path)
@@ -624,6 +626,11 @@ class NPUWorker(GPUWorker):
         device = torch.device(f"{current_platform.device_type}:{visible_device_index}")
 
         torch.npu.set_device(device)
+
+        if self._enable_mega_gdn_decode:
+            from vllm_ascend.attention.mega_gdn import load_mega_gdn
+
+            load_mega_gdn()
 
         # TODO: remove once the Step-3.7-Flash performance regression caused by
         # the torch/torch_npu upgrade is fixed upstream. It only reproduces on
@@ -1665,6 +1672,12 @@ class NPUWorker(GPUWorker):
 
     def _refresh_after_weight_update(self) -> None:
         self._refresh_recurrent_gate_biases()
+        if self._enable_mega_gdn_decode:
+            from vllm_ascend.attention.mega_gdn import pack_mega_gdn_weights
+
+            for layer in self.model_runner.get_model().modules():
+                if hasattr(layer, "_mega_gdn_weights"):
+                    pack_mega_gdn_weights(layer)
         refresh_mxfp_v_scales(self._forward_context_layers(), kv_resident=not self._kv_cache_suspended)
 
     def reload_weights(self, *args, **kwargs) -> None:

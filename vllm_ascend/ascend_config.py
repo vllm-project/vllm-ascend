@@ -712,6 +712,7 @@ class AscendConfig:
             "multistream_dsv4_dsa_overlap": true,
             "multistream_engram_overlap": true,
             "enable_prefill_mc2": false,
+            "enable_mega_gdn_decode": false,
             "multistream_overlap_shared_expert": false,
             "enable_kv_nz": false,
             "kv_pool_range_debug": false,
@@ -850,6 +851,8 @@ class AscendConfig:
         )
     )
     enable_prefill_mc2: bool = False
+    enable_mega_gdn_decode: bool = False
+    """Fuse speculative GDN decode with FlashInfer on compatible RecoverSSM layers."""
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
     kv_pool_range_debug: bool = False
@@ -992,6 +995,15 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
+        if self.enable_mega_gdn_decode and not is_draft_config_context():
+            from vllm_ascend.models.qwen_gdn_recoverssm import _uses_gdn_recoverssm
+
+            if not get_current_hardware_profile().supports(HardwareCapability.MEGA_GDN_DECODE):
+                raise ValueError("MegaGDN decode requires Ascend A3")
+            if vc.parallel_config.tensor_parallel_size != 1 or not _uses_gdn_recoverssm(vc):
+                raise ValueError("MegaGDN decode requires TP1 and speculative GDN with --use-replayssm")
+            if vc.lora_config is not None:
+                raise ValueError("MegaGDN decode cannot apply LoRA adapters to fused projections")
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None

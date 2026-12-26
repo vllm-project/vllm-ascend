@@ -649,6 +649,7 @@ class NPUPlatform(Platform):
             vllm_config,
             compile_backend=cls.get_compile_backend(),
             enable_shared_expert_dp=ascend_config.enable_shared_expert_dp,
+            enable_mega_gdn_decode=ascend_config.enable_mega_gdn_decode,
         )
         _setup_worker_and_scheduler(vllm_config, ascend_config)
 
@@ -1628,6 +1629,7 @@ def _setup_compile_backend(
     compile_backend: str,
     *,
     enable_shared_expert_dp: bool = False,
+    enable_mega_gdn_decode: bool = False,
 ) -> None:
     """Recompute cudagraph sizes and setup the compile backend.
 
@@ -1745,6 +1747,8 @@ def _setup_compile_backend(
                 "vllm::step5_sparse_attention_forward",
             ]
         )
+        if enable_mega_gdn_decode:
+            compilation_config.splitting_ops.append("vllm::mega_gdn_decode_with_output")
         # npugraph_ex compiles each piece (force_eager) and runs the static/
         # super kernel passes per piece; keep the user's
         # ascend_compilation_config flags untouched for PIECEWISE.

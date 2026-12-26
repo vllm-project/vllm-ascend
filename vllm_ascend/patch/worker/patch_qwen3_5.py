@@ -19,6 +19,7 @@
 
 import os
 from functools import wraps
+from types import MethodType
 
 import torch
 from vllm.config import VllmConfig
@@ -37,6 +38,7 @@ except ImportError:
     IntermediateTensors = None
 from vllm.model_executor.models.qwen3_next import Qwen3NextForCausalLM
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, initialize_packed_conv_weight
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_add_norm_quant
@@ -457,6 +459,11 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
             self.use_replayssm = False
         initialize_packed_conv_weight(self)
         initialize_gdn_checkpoints(self)
+        if self.use_gdn_recoverssm and get_ascend_config().enable_mega_gdn_decode:
+            from vllm_ascend.attention.mega_gdn import mega_gdn_forward, supports_mega_gdn
+
+            if supports_mega_gdn(self):
+                self.forward = MethodType(mega_gdn_forward, self)
 
     _GDN_PATCH_TARGET.__init__ = _gdn_init_with_packed_weight
     _GDN_PATCH_TARGET.forward = AscendGatedDeltaNetAttention.forward
