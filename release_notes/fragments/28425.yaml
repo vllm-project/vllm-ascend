@@ -1,0 +1,7 @@
+pr: 28425
+entries:
+  - category: performance
+    text: >-
+      AscendStore now skips per-request tracking on capacity-only Decode nodes.
+      In a CPU microbenchmark with 128 active requests, median time to build
+      AscendStore metadata per cached step fell from 5.222 µs to 0.185 µs.

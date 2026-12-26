@@ -360,6 +360,10 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
         For SharedStorageConnector, update _request_needs_load
         if the CacheManager this allocated blocks for us.
         """
+        if self.capacity_only:
+            # No request KV will be loaded or saved, so there is nothing to track.
+            return
+
         local_block_ids: list[list[int]] = [[] for _ in self.kv_cache_group_ids]
         if num_external_tokens > 0:
             local_block_ids = normalize_block_ids_by_group(blocks.get_block_ids())
@@ -656,6 +660,11 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
         except the `kv_connector_metadata` field.
         Also, calling this function will reset the state of the connector.
         """
+        if self.capacity_only:
+            # Keep the connector's slot in MultiConnector without tracking requests.
+            preempted_req_ids = scheduler_output.preempted_req_ids
+            return AscendConnectorMetadata(set() if preempted_req_ids is None else preempted_req_ids)
+
         force_skip_save = self.kv_role == "kv_consumer"
 
         cancelled_load_req_ids = set()
