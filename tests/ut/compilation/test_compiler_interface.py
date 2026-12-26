@@ -38,12 +38,13 @@ for _name in _installed_stub_names:
     sys.modules.pop(_name, None)
 
 
-def _run_configure_backend(mode, capture_sizes, enable_super_kernel=False):
+def _run_configure_backend(mode, capture_sizes, enable_super_kernel=False, data_parallel_size=1):
     vllm_config = SimpleNamespace(
         compilation_config=SimpleNamespace(
             cudagraph_mode=mode,
             cudagraph_capture_sizes=capture_sizes,
         ),
+        parallel_config=SimpleNamespace(data_parallel_size=data_parallel_size),
     )
     ascend_compilation_config = SimpleNamespace(
         enable_static_kernel=True,
@@ -110,6 +111,7 @@ def test_sym_range_covers_split_prefill_and_decode_grids():
             prefill_cudagraph_capture_token_sizes=[1024, 2048],
             decode_cudagraph_capture_request_sizes=[16, 2048],
         ),
+        parallel_config=SimpleNamespace(data_parallel_size=1),
     )
     ascend_compilation_config = SimpleNamespace(enable_static_kernel=True, enable_super_kernel=False)
     captured = {}
@@ -125,6 +127,19 @@ def test_super_kernel_options_enabled():
     options = _run_configure_backend(CUDAGraphMode.PIECEWISE, [16], enable_super_kernel=True)
 
     assert options["super_kernel_optimize"] is True
+
+
+def test_static_kernel_compile_group_uses_tp_subgroup_with_dp():
+    """With DP replicas the static compile collective must cover only the TP
+    group, since DP replicas enter lazy compilation at different times."""
+    options = _run_configure_backend(CUDAGraphMode.FULL_DECODE_ONLY, [4], data_parallel_size=1)
+    assert "static_kernel_compile_group" not in options
+
+    tp_group = SimpleNamespace(cpu_group=SimpleNamespace(group_name="tp_group_0"))
+    with patch("vllm_ascend.compilation.compiler_interface.get_tp_group", return_value=tp_group):
+        options = _run_configure_backend(CUDAGraphMode.FULL_DECODE_ONLY, [4], data_parallel_size=2)
+
+    assert options["static_kernel_compile_group"] == "tp_group_0"
 
 
 @pytest.mark.parametrize("cache_dir", ["cache", None])
