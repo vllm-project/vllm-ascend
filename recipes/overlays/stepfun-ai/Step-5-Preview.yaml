@@ -89,16 +89,15 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_shm_size: 60g
         docker_ub: true
+        docker_volumes: [/etc/hccn.conf, /usr/local/Ascend/firmware, /var/log/npu, /lib64]
         docker_serve_command: vllm serve
         install:
           pip: false
           docker:
             vllm_version: '0.34.0'
             note: >-
-              For co-located and direct PD, add `-v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro
-              -v /etc/hccn.conf:/etc/hccn.conf:ro -v /var/log/npu:/usr/slog -v /lib64:/lib64:ro`
-              before the image as in section 4.1. The pool template includes these mounts.
-              Verify the host libraries match the image before mounting /lib64.
+              Check that the host libraries in /lib64 are compatible with the image.
+              Docker mounts /lib64 read-only and writes NPU logs to /var/log/npu on the host.
 presets:
   ascend_950dt_w8a8_mxfp8_colocated:
     label: 950DT co-located (DP4 x TP4, 2 nodes)
@@ -268,8 +267,12 @@ presets:
           - /etc/hccn.conf:/etc/hccn.conf:ro
           - /var/log/npu:/usr/slog
           - /lib64:/lib64:ro
-        host_prep: mkdir -p "${MEMCACHE_CONFIG_DIR}"
-        reuse_host_prep: test -d "${MEMCACHE_CONFIG_DIR}"
+        host_prep: |
+          test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
+          mkdir -p "${MEMCACHE_CONFIG_DIR}"
+        reuse_host_prep: |
+          test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
+          test -d "${MEMCACHE_CONFIG_DIR}"
         passthrough_env: [MEMCACHE_CONFIG_DIR]
       pool_config:
         - id: meta
@@ -418,6 +421,7 @@ hardware_notes:
   ascend_950dt_8x:
     title: Atlas 950DT runs W8A8-MXFP8 on two or six nodes
     body: >-
+      Run `test -f /etc/hccn.conf` on each 950DT host before starting Docker.
       Use Atlas 950DT nodes (8 NPUs, 96 GB HBM each) with
       quay.io/ascend/vllm-ascend:v0.34.0rc1-a5, fastokens >= 0.2.0 and the
       ModelScope checkpoint Eco-Tech/Step-5-Preview-w8a8-mxfp8. Pick the
@@ -453,7 +457,7 @@ guide_sections:
     and `python -c "import fastokens"` before enabling `VLLM_USE_FASTOKENS=1`.
     Prepare the host-specific HIXL files and UB route before Docker mounts
     them read-only. With Ascend Docker Runtime, follow section 4.1 and
-    replace `--privileged` and the device list with `-e ASCEND_VISIBLE_DEVICES=0-7`.
+    use `-e ASCEND_VISIBLE_DEVICES=0-7` in place of the Davinci device list.
     Verify that all eight NPUs and the UB devices are visible in the container.
 
     The example allows local media under `/`. Before exposing the API, remove

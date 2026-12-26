@@ -48,6 +48,7 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:hy4.1-flash-a5
         docker_ipc: host
         docker_ub: true
+        docker_volumes: [/usr/local/Ascend/firmware, /etc/hccn.conf]
         docker_serve_command: vllm serve
         extra_env:
           HCCL_BUFFSIZE: '1024'
@@ -246,8 +247,12 @@ presets:
         note: >-
           Use a HY4.1 runtime with memcache_hybrid, MemFabric and device URMA
           on both hosts. Include the vision encoder and processor in both checkpoints.
-        host_prep: mkdir -p "${MEMCACHE_CONFIG_DIR}"
-        reuse_host_prep: test -d "${MEMCACHE_CONFIG_DIR}" || exit 1
+        host_prep: |
+          test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
+          mkdir -p "${MEMCACHE_CONFIG_DIR}"
+        reuse_host_prep: |
+          test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
+          test -d "${MEMCACHE_CONFIG_DIR}" || exit 1
         volumes:
           - /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro
           - /etc/hccn.conf:/etc/hccn.conf:ro
@@ -479,6 +484,7 @@ hardware_notes:
   ascend_950dt:
     title: HY4.1 Flash colocated and PD serving on Ascend 950DT
     body: >-
+      Run `test -f /etc/hccn.conf` on each 950DT host before starting Docker.
       For colocated serving, use W4A8 on eight NPUs with DP8 and expert
       parallelism. For PD, use four NPUs for W4A4 Prefill and eight NPUs for W4A8 Decode on separate
       hosts. Prepare the matching quantized checkpoints, Engram tables and

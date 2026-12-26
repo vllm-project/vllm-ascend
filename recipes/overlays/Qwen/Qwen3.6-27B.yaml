@@ -55,6 +55,7 @@ variants:
         docker_serve_command: vllm serve
         docker_shm_size: 1g
         docker_ub: true
+        docker_volumes: [/usr/lib64]
         install:
           pip: false
           docker:
@@ -63,7 +64,8 @@ variants:
               Check the UB devices /dev/ummu and /dev/uburma and host files
               /usr/bin/urma_admin and /lib/route.conf before launch. The UB
               profile mounts /etc/hccl_rootinfo.json, /etc/hixlep and
-              /usr/local/sbin. Add -v /usr/lib64:/usr/lib64 per section 4.1.
+              /usr/local/sbin. The section 4.1 mount hides the image's /usr/lib64.
+              Verify that the host libraries are compatible with the image before launch.
 
   ascend_w8a8:
     hub: modelscope

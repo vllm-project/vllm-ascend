@@ -42,6 +42,7 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:nightly-main-a5
         docker_ipc: host
         docker_ub: true
+        docker_volumes: [/etc/hccn.conf, /usr/local/Ascend/firmware]
         docker_serve_command: vllm serve
         extra_env:
           VLLM_USE_V2_MODEL_RUNNER: '1'
@@ -209,6 +210,7 @@ hardware_notes:
   ascend_950dt:
     title: HY4 Flash colocated and PD serving on Ascend 950DT
     body: >-
+      Run `test -f /etc/hccn.conf` on each 950DT host before starting Docker.
       For colocated serving, use W4A8 on eight NPUs with DP8 and expert
       parallelism. For PD, use four NPUs for W4A4 Prefill and eight NPUs for W4A8 Decode on separate
       hosts. Prepare the matching quantized checkpoints, Engram tables and

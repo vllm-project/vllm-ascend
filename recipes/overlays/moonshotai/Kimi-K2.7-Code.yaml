@@ -16,8 +16,7 @@ hardware_notes:
       Requires two prefill and two decode nodes, each with 8 x 64 GB NPUs.
       Provide the model cache or weights path on every node, set
       `MOONCAKE_CONFIG_PATH`, and start `mooncake_master` before the engines.
-      When using the rendered Docker command, add
-      `-v /etc/hccn.conf:/etc/hccn.conf:ro`; the default mount set omits it.
+      Check that `/etc/hccn.conf` exists on every host before starting Docker.
 
       Simple KV Offload and the Baseline preset are not supported on this
       hardware: keep KV Offload at Off and the Ascend A2 W4A8 PD preset
@@ -308,10 +307,8 @@ presets:
       ```
 
       Start `mooncake_master --rpc_port=50088` on the first prefill node before
-      the engines. When using the rendered Docker command, add
-      `-v /etc/hccn.conf:/etc/hccn.conf:ro` so the Ascend Mooncake backend can
-      read the host RoCE configuration; the renderer's default Ascend mount set
-      omits it.
+      the engines. The generated PD commands mount `/etc/hccn.conf` read-only
+      so the Ascend Mooncake backend can read each host's RoCE configuration.
 
 notes:
   - title: "Use the Ascend PD preset"

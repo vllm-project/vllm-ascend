@@ -137,6 +137,7 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: "vllm serve"
         docker_shm_size: 60g
+        docker_volumes: [/etc/hccn.conf, /usr/local/Ascend/firmware, /var/log/npu]
         install:
           pip: false
 meta:
@@ -176,9 +177,8 @@ guide_sections:
     Follow [section 4.1](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#41-docker-image-installation)
     to set up Ascend Docker Runtime. Use its container launch command with
     `ASCEND_VISIBLE_DEVICES=0-15` and 100g shared memory on A3, or
-    `ASCEND_VISIBLE_DEVICES=0-7` and 60g on 950DT. The generated Docker
-    command uses privileged device mounts. For the tutorial setup, run the
-    generated shell command inside the tutorial container.
+    `ASCEND_VISIBLE_DEVICES=0-7` and 60g on 950DT. Run the generated
+    shell command inside the tutorial container.
     The [installation guide](https://docs.vllm.ai/projects/ascend/en/latest/getting_started/installation.html#installation-prebuilt-image)
     uses the following release candidate images for A3 and 950DT.
 
@@ -312,7 +312,9 @@ hardware_notes:
       label: MiniMax-M3 on vLLM-Ascend
   ascend_950dt_8x:
     title: vLLM Ascend A5 image required
-    body: Choose the 128K preset (TP4 + DP2) or a point in the 1M preset (TP8 or TP4 + PP2). Use quay.io/ascend/vllm-ascend:v0.34.0rc1-a5 with --quantization mxfp8 and --kv-cache-dtype fp8. Both 1M layouts skip KV layers 0-2. Single-node HCCL_BUFFSIZE is 256 for 1M and 512 for 128K.
+    body: >-
+      Run `test -f /etc/hccn.conf` on each 950DT host before starting Docker.
+      Choose the 128K preset (TP4 + DP2) or a point in the 1M preset (TP8 or TP4 + PP2). Use quay.io/ascend/vllm-ascend:v0.34.0rc1-a5 with --quantization mxfp8 and --kv-cache-dtype fp8. Both 1M layouts skip KV layers 0-2. Single-node HCCL_BUFFSIZE is 256 for 1M and 512 for 128K.
     link:
       href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html
       label: MiniMax-M3 on vLLM-Ascend
@@ -904,6 +906,8 @@ presets:
       unset_env: [ASCEND_GLOBAL_RESOURCE_CONFIG]
       container:
         note: *ascend_pool_note
+        host_prep: |
+          test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
         volumes: [*ascend_hccn, *ascend_pool_ssd, "/etc/hixlep:/etc/hixlep:ro"]
       pool_config:
         - id: prefill_file

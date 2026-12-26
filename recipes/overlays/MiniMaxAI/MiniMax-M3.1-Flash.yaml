@@ -100,6 +100,8 @@ variants:
       ascend_910c:
         docker_image: quay.io/ascend/vllm-ascend:v0.35.0rc1-a3-openeuler
         docker_shm_size: 100g
+        docker_memlock: unlimited
+        docker_volumes: [/etc/hccn.conf, /usr/local/Ascend/firmware, /usr/local/sbin]
         docker_serve_command: vllm serve
         install: {pip: false}
   ascend_w4a4:
@@ -122,6 +124,7 @@ variants:
       ascend_950dt_8x:
         docker_image: quay.io/ascend/vllm-ascend:minimax-m3.1-flash-a5-openeuler
         docker_ipc: host
+        docker_volumes: [/etc/hccn.conf, /usr/local/Ascend/firmware, /etc/hixlep]
         docker_serve_command: vllm serve
         install: {pip: false}
   ascend_w4a8_a2:
@@ -180,6 +183,7 @@ variants:
       ascend_910b:
         docker_image: quay.io/ascend/vllm-ascend:minimax-m3.1-flash
         docker_shm_size: 100g
+        docker_volumes: [/etc/hccn.conf, /usr/local/Ascend/firmware, /usr/local/sbin]
         docker_serve_command: "vllm serve"
         install:
           pip: false
@@ -687,6 +691,10 @@ presets:
       label: MiniMax-M3.1-Flash 5.5 (A3)
       href: https://github.com/vllm-project/vllm-ascend/blob/9c03c106a77848d01c42ac461d162c5c139d126e/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L2515
     runbook: |
+      The generated A3 commands set `--ulimit memlock=-1:-1` for Prefill and both Decode hosts.
+      After startup, verify that `ulimit -l` reports `unlimited` in each container.
+      Decode needs pinned host memory to offload weights to the CPU.
+
       **Generated commands.** Both Decode hosts receive `kv_port=21000`.
       The HTTP ports match the tutorial. To assign the tutorial's per-rank KV
       bases, use [launch_online_dp.py and the A3 templates](https://github.com/vllm-project/vllm-ascend/blob/9c03c106a77848d01c42ac461d162c5c139d126e/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L2565-L2578)
@@ -982,6 +990,7 @@ presets:
         passthrough_env: [SSD_DEVICE]
         host_prep: |
           set -eu
+          test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
           test -b "$SSD_DEVICE"
           test "$(blockdev --getsize64 "$SSD_DEVICE")" = 85899345920
           test "$(lsblk -nr -o TYPE "$SSD_DEVICE")" = part || test "$(lsblk -nr -o TYPE "$SSD_DEVICE")" = loop
@@ -996,6 +1005,7 @@ presets:
           mkdir -p "$MEMCACHE_CONFIG_DIR"
         reuse_host_prep: |
           set -eu
+          test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
           test -b "$SSD_DEVICE"
           test "$(blockdev --getsize64 "$SSD_DEVICE")" = 85899345920
           test -r "$MEMCACHE_CONFIG_DIR/mmc-local.conf"
@@ -1607,7 +1617,10 @@ hardware_notes:
       href: '#ascend-deployment'
   ascend_950dt_8x:
     title: 950DT uses eight NPUs per host
-    body: Use W4A4 with FP8 target KV and BF16 draft KV for PD. Mount each host's own /etc/hixlep directory read-only on every 950DT host.
+    body: >-
+      Use W4A4 with FP8 target KV and BF16 draft KV for PD.
+      Run `test -f /etc/hccn.conf` on each 950DT host before starting Docker.
+      Verify that each host has its own /etc/hixlep directory.
     link:
       label: Ascend deployment
       href: '#ascend-deployment'
@@ -1657,7 +1670,7 @@ guide_sections:
     | A3 | `0-15` | `/models/MiniMax-M3.1-Flash-W4A8` |
     | 950DT | `0-7` | `/models/MiniMax-M3.1-Flash-W4A4` |
 
-    Mount each 950DT host's own `/etc/hixlep` read-only, including for
+    The generated commands mount each 950DT host's own `/etc/hixlep` read-only, including for
     single-node serving. For MemCache, check the additional device and
     configuration mounts below before creating containers.
 
@@ -1760,6 +1773,8 @@ guide_sections:
 
     ##### A3 1M PD
 
+    The A3 W4A8 Docker commands set `--ulimit memlock=-1:-1` so Decode can pin host memory for CPU weight offload.
+
     The [1M context](https://github.com/vllm-project/vllm-ascend/blob/9c03c106a77848d01c42ac461d162c5c139d126e/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L2511-L2536) includes 1,047,552 formatted input tokens
     and reserves 1,024 tokens for output. Both roles use BF16 KV and eager
     execution without DSpark, asynchronous scheduling or prefix caching.
@@ -1804,8 +1819,8 @@ guide_sections:
 
     One Prefill host and two Decode hosts form one 1P1D deployment. Set
     IFACE_NAME on each host. Use the host's own HCCL interface address.
-    Bind-mount /etc/hixlep read-only on every host and unset inherited proxy
-    variables for cluster traffic. For [1M](https://github.com/vllm-project/vllm-ascend/blob/9c03c106a77848d01c42ac461d162c5c139d126e/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L2579-L2589), omit the
+    Unset inherited proxy variables for cluster traffic.
+    For [1M](https://github.com/vllm-project/vllm-ascend/blob/9c03c106a77848d01c42ac461d162c5c139d126e/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L2579-L2589), omit the
     /etc/hccl_rootinfo.json mount, leave `ascend_local_comm_res_path` unset
     and clear VLLM_PP_LAYER_PARTITION on Decode. Use automatic resource
     discovery and verify NPU transfers between all three hosts. Add extra

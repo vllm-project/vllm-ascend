@@ -109,16 +109,15 @@ variants:
       ascend_910b: &a2
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1
         docker_shm_size: 500g
+        docker_volumes: [/etc/hccn.conf, /usr/local/Ascend/firmware, /usr/local/sbin]
         docker_serve_command: vllm serve
         install:
           pip: false
           docker:
             vllm_version: '0.34.0'
             note: >-
-              For non-pooled A2 runs, add `-v /etc/hccn.conf:/etc/hccn.conf:ro
-              -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro
-              -v /usr/local/sbin:/usr/local/sbin:ro` before the image name.
-              The MemCache preset includes these mounts.
+              Check that /etc/hccn.conf, /usr/local/Ascend/firmware and /usr/local/sbin
+              exist on each host.
       ascend_910c: &a3
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
         docker_shm_size: 1g
@@ -1279,6 +1278,12 @@ presets:
       setup_url: *950dt_pool_url
       container:
         <<: *glm_pool_1g
+        host_prep: |
+          test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
+          mkdir -p "${MEMCACHE_CONFIG_DIR}"
+        reuse_host_prep: |
+          test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
+          test -d "${MEMCACHE_CONFIG_DIR}"
         note: >-
           Prepare /etc/hccl_rootinfo.json, /etc/hixlep and /lib/route.conf. On the proxy
           host skip the NPU container and run the proxy in a matching environment.
@@ -1319,9 +1324,11 @@ presets:
             devices: ['${SSD_DEVICE_PATH}:${SSD_DEVICE_PATH}']
             passthrough_env: [MEMCACHE_CONFIG_DIR, SSD_DEVICE_PATH]
             host_prep: |
+              test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
               test -b "${SSD_DEVICE_PATH}" || { echo "SSD_DEVICE_PATH must be a block device" >&2; exit 1; }
               mkdir -p "${MEMCACHE_CONFIG_DIR}"
             reuse_host_prep: |
+              test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
               test -b "${SSD_DEVICE_PATH}" && test -d "${MEMCACHE_CONFIG_DIR}" || exit 1
           pool_config:
             - &a5_ssd_meta

@@ -1,0 +1,7 @@
+pr: 27629
+entries:
+  - category: documentation
+    text: >-
+      Ascend Docker recipes now map the devices and host files needed by each deployment
+      without `--privileged`. Before launching, check that the listed paths exist on
+      each host and apply any optional kernel tuning on the host.

@@ -43,60 +43,66 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1
         docker_serve_command: vllm serve
         docker_shm_size: 64g
+        docker_memlock: unlimited
         install:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
+            note: Verify that `ulimit -l` reports `unlimited` inside the container.
       ascend_910c:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
         docker_serve_command: vllm serve
         docker_shm_size: 64g
+        docker_memlock: unlimited
         install:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
+            note: Verify that `ulimit -l` reports `unlimited` inside the container.
       ascend_950dt:
         docker_ub: true
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 64g
+        docker_memlock: unlimited
         install:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
+            note: Verify that `ulimit -l` reports `unlimited` inside the container.
   fp8:
     hardware_overrides:
       ascend_910b:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1
         docker_serve_command: vllm serve
         docker_shm_size: 64g
+        docker_memlock: unlimited
         install:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
+            note: Verify that `ulimit -l` reports `unlimited` inside the container.
       ascend_910c:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
         docker_serve_command: vllm serve
         docker_shm_size: 64g
+        docker_memlock: unlimited
         install:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
+            note: Verify that `ulimit -l` reports `unlimited` inside the container.
       ascend_950dt:
         docker_ub: true
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 64g
+        docker_memlock: unlimited
         install:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
+            note: Verify that `ulimit -l` reports `unlimited` inside the container.
   ascend_w8a8_mtp:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.5-397B-A17B-w8a8-mtp
@@ -138,11 +144,12 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1
         docker_serve_command: vllm serve
         docker_shm_size: 64g
+        docker_memlock: unlimited
         install:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
+            note: Verify that `ulimit -l` reports `unlimited` inside the container.
         extra_args:
         - --max-model-len
         - '32768'
@@ -157,11 +164,12 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
         docker_serve_command: vllm serve
         docker_shm_size: 64g
+        docker_memlock: unlimited
         install:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
+            note: Verify that `ulimit -l` reports `unlimited` inside the container.
         extra_args:
         - --data-parallel-size
         - '1'
@@ -182,11 +190,12 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 64g
+        docker_memlock: unlimited
         install:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
+            note: Verify that `ulimit -l` reports `unlimited` inside the container.
         extra_args:
         - --distributed-executor-backend
         - mp
@@ -227,11 +236,12 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 64g
+        docker_memlock: unlimited
         install:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
+            note: Verify that `ulimit -l` reports `unlimited` inside the container.
         extra_args:
         - --host
         - 0.0.0.0
@@ -293,11 +303,12 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 64g
+        docker_memlock: unlimited
         install:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
+            note: Verify that `ulimit -l` reports `unlimited` inside the container.
         extra_args:
         - --host
         - 0.0.0.0
@@ -373,20 +384,22 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1
         docker_serve_command: vllm serve
         docker_shm_size: 64g
+        docker_memlock: unlimited
         install:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
+            note: Verify that `ulimit -l` reports `unlimited` inside the container.
       ascend_910c:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
         docker_serve_command: vllm serve
         docker_shm_size: 64g
+        docker_memlock: unlimited
         install:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
+            note: Verify that `ulimit -l` reports `unlimited` inside the container.
   ascend_w4a8c8:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.5-397B-A17B-w4a8c8
@@ -453,11 +466,12 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
         docker_serve_command: vllm serve
         docker_shm_size: 64g
+        docker_memlock: unlimited
         install:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
+            note: Verify that `ulimit -l` reports `unlimited` inside the container.
       ascend_910b:
         vram_minimum_gb: 286
         extra_args:
@@ -510,6 +524,8 @@ variants:
           VLLM_USE_MODELSCOPE: 'True'
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1
         docker_serve_command: vllm serve
+        docker_shm_size: 64g
+        docker_memlock: unlimited
         install:
           pip: false
     description: 'ModelSlim INT4 W4A8C8 checkpoint measured on a 2-node Ascend 910B, prefill/decode cluster: prefill DP1 + TP8 across 1 nodes, decode DP4 + TP2 across 1 nodes. A3 PD reuses the same checkpoint with the fixed MTP3 args restored on ascend_910c. Requires --quantization ascend.'
@@ -539,11 +555,12 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 64g
+        docker_memlock: unlimited
         install:
           pip: false
           docker:
             vllm_version: 0.34.0
-            note: Add `--ulimit memlock=-1` before the image name on each host. Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
+            note: Verify that `ulimit -l` reports `unlimited` inside the container.
         extra_args:
         - --kv-cache-dtype
         - mxfp8
@@ -909,7 +926,6 @@ presets:
               decode:
                 pp_size: null
     runbook: |
-      Add `--ulimit memlock=-1` before the image name on both hosts.
       Prepare each host's own `/etc/hccl_rootinfo.json` and
       `/lib/route.conf` before launching the containers with read-only UB mounts.
       Use the same W4A8C8 checkpoint revision and tokenizer
@@ -1036,8 +1052,8 @@ presets:
       The preset sets `ASCEND_GLOBAL_RESOURCE_CONFIG` and
       `ASCEND_LOCAL_COMM_RES` to the validated A3 values.
       Use each host's service IP for `PREFILL_NODE_1` / `DECODE_NODE_1` and the
-      owning NIC for `IFACE_NAME`. Add `-v /etc/hccn.conf:/etc/hccn.conf:ro`
-      before the image name on both hosts.
+      owning NIC for `IFACE_NAME`. Verify that `/etc/hccn.conf` exists on both
+      hosts before starting the containers.
   ascend_a3_memcache_pd:
     label: A3 W4A8 MTP 1P1D MemCache (validation only)
     hardware: ascend_910c
@@ -1104,7 +1120,7 @@ presets:
         reuse_host_prep: |
           test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
           test -d "${MEMCACHE_CONFIG_DIR}"
-        note: Set MODEL_PATH to the local checkpoint directory. Add --ulimit memlock=-1 before the image name.
+        note: Set MODEL_PATH to the local checkpoint directory.
       stages:
       - start:
         - p
@@ -1374,7 +1390,7 @@ presets:
           test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
           test -d "${MEMCACHE_CONFIG_DIR}" || { echo "Missing ${MEMCACHE_CONFIG_DIR}" >&2; exit 1; }
           test -r "${MEMCACHE_CONFIG_DIR}/mmc-local.conf" || { echo "Cannot read ${MEMCACHE_CONFIG_DIR}/mmc-local.conf" >&2; exit 1; }
-        note: Set MODEL_PATH to the local checkpoint directory. Add --ulimit memlock=-1 before the image name.
+        note: Set MODEL_PATH to the local checkpoint directory.
       pool_config:
       - id: meta
         label: mmc-meta.conf
@@ -1674,7 +1690,7 @@ presets:
         reuse_host_prep: |
           test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
           test -d "${MEMCACHE_CONFIG_DIR}"
-        note: Set MODEL_PATH to the local checkpoint directory. Add --ulimit memlock=-1 before the image name.
+        note: Set MODEL_PATH to the local checkpoint directory.
       stages:
       - start:
         - p
@@ -2142,10 +2158,10 @@ guide_sections:
     launch settings.
 
     Use the [v0.34.0rc tutorial](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.5-397B-A17B.html)
-    for host preparation. Add `--ulimit memlock=-1` to the Docker options
-    before the image name on each host and check that 64 GB of shared memory
-    is available. Use the Python frontend and the alias `qwen3.5` for the
-    quantized configurations below.
+    for host preparation. The Docker commands request unlimited locked memory
+    and 64 GiB of shared memory. Check that the container runtime permits
+    these settings on each host. Use the Python frontend and the alias
+    `qwen3.5` for the quantized configurations below.
 
     - A3 runs W8A8 MTP on one 16-device host.
     - 950DT uses [W4A4 MXFP4](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a4-mxfp4)
