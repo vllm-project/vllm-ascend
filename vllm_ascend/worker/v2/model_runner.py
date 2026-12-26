@@ -198,7 +198,9 @@ class NPUModelRunner(GPUModelRunner):
         self.sparse_kv_offload_manager = None
         self.kvpp = KVPPRuntime()
         self._cow_page_views: dict[int, tuple[tuple[int, ...], list[torch.Tensor]]] = {}
-        self.needs_adaptive_host_lengths = False
+        # This flag also covers FlashMLA when adaptive verification needs host lengths.
+        # TODO: Rename use_fia when FIA is retired.
+        self.use_fia = False
         self._target_uses_flashmla = False
         # #56492: inherited dummy runs inspect this even on non-VMM platforms.
         self.extensible_kv_cache = None
@@ -675,7 +677,7 @@ class NPUModelRunner(GPUModelRunner):
         # layers. Building them with target lengths submits unused schedules.
         if draft_layer_names:
             self.attn_groups = target_attn_groups_without_draft_flashmla(self.attn_groups, draft_layer_names)
-        self.needs_adaptive_host_lengths = self._target_needs_adaptive_host_lengths(draft_layer_names)
+        self.use_fia = self._target_needs_adaptive_host_lengths(draft_layer_names)
 
         self.kvpp = KVPPRuntime.create_from_kv_cache(
             vllm_config=self.vllm_config,
@@ -1191,7 +1193,7 @@ class NPUModelRunner(GPUModelRunner):
                 batch_desc.cg_mode,
             )
 
-            if self.needs_adaptive_host_lengths:
+            if self.use_fia:
                 self._sync_adaptive_query_start_loc(
                     query_start_loc_np,
                     query_start_loc,
@@ -1200,7 +1202,7 @@ class NPUModelRunner(GPUModelRunner):
                     total_num_draft_tokens,
                 )
 
-        if self.needs_adaptive_host_lengths and adaptive_verification_manager:
+        if self.use_fia and adaptive_verification_manager:
             if batch_desc.cg_mode == CUDAGraphMode.FULL:
                 query_start_loc_np, num_reqs_padded = self._pad_adaptive_query_start_loc(
                     num_tokens_after_padding,
@@ -1245,7 +1247,7 @@ class NPUModelRunner(GPUModelRunner):
             self.input_buffers.seq_lens,
         )
         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
-        if adaptive_verification_active and self.needs_adaptive_host_lengths:
+        if adaptive_verification_active and self.use_fia:
             self.input_buffers.seq_lens_np[:num_reqs] = seq_lens[:num_reqs].cpu().numpy()
 
         # Pad for full CUDA graph mode.

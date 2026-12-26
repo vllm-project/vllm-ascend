@@ -94,7 +94,7 @@ def _make_runner(*args, **kwargs):
     runner.adaptive_verification = None
     runner.input_buffers = SimpleNamespace(dummy_num_tokens=None)  # type: ignore[assignment]
     runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE)
-    runner.needs_adaptive_host_lengths = False
+    runner.use_fia = False
     runner.sync_spec_pp_cpu_counts = False
     runner.speculative_config = None
     runner.speculator = None
@@ -3193,7 +3193,7 @@ def _m3_device_length_runner():
         enable_adaptive_verification=False,
         enforce_eager=False,
     )
-    runner.needs_adaptive_host_lengths = True
+    runner.use_fia = True
     return runner, output, batch
 
 

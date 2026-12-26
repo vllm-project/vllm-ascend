@@ -43,11 +43,9 @@ def _snapshot_query_start_loc(
     if input_batch is None:
         input_batch = getattr(runner, "input_batch", None)
     if input_batch is not None:
-        if getattr(runner, "adaptive_verification", None) is not None and not getattr(
-            runner, "needs_adaptive_host_lengths", False
-        ):
-            # Without a host sync only the device reflects redistributed drafts.
-            # The next wave can overwrite the device view.
+        if getattr(runner, "adaptive_verification", None) is not None and not getattr(runner, "use_fia", False):
+            # Non-FIA keeps the host's even budget split after the device
+            # redistributes drafts. The next wave can overwrite the device view.
             actual = getattr(input_batch, "query_start_loc", None)
             return actual[: num_reqs + 1].detach().clone() if isinstance(actual, torch.Tensor) else None
         # V2 AscendInputBatch / community InputBatch often expose numpy directly.

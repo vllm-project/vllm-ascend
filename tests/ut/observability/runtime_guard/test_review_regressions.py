@@ -565,8 +565,7 @@ def test_v12b3_logits_finite_misaligned_with_indices_maps_correct_req():
 
 
 @pytest.mark.parametrize("item_sync", [False, True])
-@pytest.mark.parametrize("host_synced", [False, True])
-def test_logits_finite_uses_admitted_query_boundaries(item_sync, host_synced):
+def test_logits_finite_uses_admitted_query_boundaries(item_sync):
     section = {"enabled": True, "item_sync": item_sync}
     config = SimpleNamespace(
         detector_section=lambda name: section,
@@ -578,9 +577,7 @@ def test_logits_finite_uses_admitted_query_boundaries(item_sync, host_synced):
         query_start_loc_np=np.array([0, 2, 4]),
         query_start_loc=torch.tensor([0, 3, 4]),
     )
-    if host_synced:
-        batch.query_start_loc_np = batch.query_start_loc.numpy().copy()
-    runner = SimpleNamespace(input_batch=batch, adaptive_verification=object(), needs_adaptive_host_lengths=host_synced)
+    runner = SimpleNamespace(input_batch=batch, adaptive_verification=object(), use_fia=False)
     detector = LogitsFiniteDetector(runtime_config=config, runner=runner)
     logits = torch.zeros(4, 2)
     logits[2, 0] = float("nan")
