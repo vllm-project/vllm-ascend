@@ -1297,7 +1297,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                         )
 
             mask[window] = True
-            masks[group] = cast(Sequence[bool], mask)
+            masks[group] = mask.tolist() if include_checkpoint else cast(Sequence[bool], mask)
 
     def _compute_reachable_store_masks(
         self,
