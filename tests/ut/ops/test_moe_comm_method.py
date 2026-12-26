@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -194,6 +195,124 @@ class TestMoECommMethod(TestBase):
         self.assertEqual(captured["glu_alpha"], 1.0)
         self.assertEqual(captured["glu_bias"], 0.0)
         self.assertIsNone(captured["activation_clamp"])
+
+    def _apply_mega_moe_for_padding_test(self, device_type, topo_type, mc2_mask, *, with_shared=False):
+        captured = {}
+        num_tokens = 4
+
+        def mega_moe(*args, **kwargs):
+            captured["topk_ids"] = args[1]
+            captured["topk_weights"] = args[2]
+            captured["x_active_mask"] = kwargs.get("x_active_mask")
+            return torch.zeros(num_tokens, 8), torch.zeros(num_tokens, dtype=torch.int32)
+
+        comm_impl = object.__new__(FusedMC2CommImpl)
+        comm_impl.mega_moe = mega_moe
+        comm_impl.mega_moe_activation_kwargs = {}
+        comm_impl.mega_moe_symm_buffer = SimpleNamespace(
+            topo_type=topo_type,
+            dispatch_quant_mode=None,
+            dispatch_quant_out_dtype=None,
+        )
+        comm_impl.token_dispatcher = object.__new__(TokenDispatcherWithMC2)
+        comm_impl.token_dispatcher.max_num_tokens_per_rank = 128
+        comm_impl.token_dispatcher.global_bs = 0
+        comm_impl._mega_moe_supported_kwargs = frozenset(
+            {
+                "shared_l1_weights",
+                "shared_l2_weights",
+                "shared_l1_weights_sf",
+                "shared_l2_weights_sf",
+                "shared_expert_quant_out_dtype",
+                "shared_weight1_type",
+                "shared_weight2_type",
+            }
+        )
+
+        fused_input = MagicMock()
+        fused_input.hidden_states = torch.zeros(num_tokens, 8)
+        fused_input.topk_ids = torch.arange(num_tokens * 2, dtype=torch.int32).reshape(num_tokens, 2)
+        fused_input.topk_weights = torch.full((num_tokens, 2), 1.5)
+        fused_input.quant.quant_type = QuantType.NONE
+        fused_input.routing.mc2_mask = mc2_mask
+        fused_input.layer.mega_moe_activation_kwargs = None
+        if with_shared:
+            fused_input.layer.ascend_megamoe_shared_fusion = SimpleNamespace(quant_out_dtype=None, weight_type=None)
+            fused_input.layer.ascend_megamoe_fold_scale = 2.0
+            weights = MoEWeights(
+                w1=[torch.zeros(8, 16)],
+                w2=[torch.zeros(16, 8)],
+                shared_w1=[torch.zeros(8, 16)],
+                shared_w2=[torch.zeros(16, 8)],
+                shared_w1_scale=[torch.zeros(8, 1)],
+                shared_w2_scale=[torch.zeros(16, 1)],
+            )
+        else:
+            weights = MoEWeights(w1=[torch.zeros(8, 16)], w2=[torch.zeros(16, 8)])
+
+        with (
+            patch(
+                "vllm_ascend.ops.fused_moe.moe_comm_method.moe_utils._get_cann_mega_moe_quant_settings",
+                return_value=(0, None, None),
+            ),
+            patch(
+                "vllm_ascend.ops.fused_moe.moe_comm_method.get_current_hardware_profile",
+                return_value=get_hardware_profile(device_type),
+            ),
+        ):
+            comm_impl._apply_cann_mega_moe(fused_input, weights, is_decode_only_node=True)
+        return fused_input, captured
+
+    def test_apply_cann_mega_moe_skips_padding_tokens_on_a5_mte(self):
+        mask = torch.tensor([True, False, True, False])
+        fused_input, captured = self._apply_mega_moe_for_padding_test(AscendDeviceType.A5, 0, mask)
+        expected_ids = torch.tensor([[0, 1], [-1, -1], [4, 5], [-1, -1]], dtype=torch.int32)
+        expected_weights = torch.tensor([[1.5, 1.5], [0.0, 0.0], [1.5, 1.5], [0.0, 0.0]])
+        self.assertTrue(torch.equal(captured["topk_ids"], expected_ids))
+        self.assertTrue(torch.equal(captured["topk_weights"], expected_weights))
+        self.assertEqual(captured["topk_ids"].dtype, torch.int32)
+        self.assertEqual(captured["topk_weights"].dtype, torch.float32)
+        self.assertIsNone(captured["x_active_mask"])
+        # Caller-owned tensors must stay untouched (out-of-place where only).
+        self.assertEqual(fused_input.topk_ids.tolist(), [[0, 1], [2, 3], [4, 5], [6, 7]])
+        self.assertEqual(fused_input.topk_weights.tolist(), [[1.5, 1.5]] * 4)
+
+    def test_apply_cann_mega_moe_padding_injection_is_gated(self):
+        mask = torch.tensor([True, False, True, False])
+        expected_ids = torch.arange(8, dtype=torch.int32).reshape(4, 2)
+        expected_weights = torch.full((4, 2), 1.5)
+        # Layered/untyped MegaMoe topology does not support topk_ids=-1.
+        for topo_type in (1, 2, 3, None):
+            with self.subTest(case=f"a5_topo_{topo_type}"):
+                _, captured = self._apply_mega_moe_for_padding_test(AscendDeviceType.A5, topo_type, mask)
+                self.assertTrue(torch.equal(captured["topk_ids"], expected_ids))
+                self.assertTrue(torch.equal(captured["topk_weights"], expected_weights))
+                self.assertIsNone(captured["x_active_mask"])
+        # A2/A3 keep using the int8 x_active_mask and never inject -1 ids.
+        for device_type in (AscendDeviceType.A2, AscendDeviceType.A3):
+            with self.subTest(case=f"{device_type}_topo_0"):
+                _, captured = self._apply_mega_moe_for_padding_test(device_type, 0, mask)
+                self.assertTrue(torch.equal(captured["topk_ids"], expected_ids))
+                self.assertTrue(torch.equal(captured["topk_weights"], expected_weights))
+                self.assertTrue(torch.equal(captured["x_active_mask"], mask.to(torch.int8)))
+        # Missing or mismatched mask falls back to the original ids/weights.
+        for name, bad_mask in (
+            ("none", None),
+            ("wrong_rows", torch.tensor([True, False])),
+            ("wrong_ndim", mask.unsqueeze(1)),
+        ):
+            with self.subTest(case=f"a5_bad_mask_{name}"):
+                _, captured = self._apply_mega_moe_for_padding_test(AscendDeviceType.A5, 0, bad_mask)
+                self.assertTrue(torch.equal(captured["topk_ids"], expected_ids))
+                self.assertTrue(torch.equal(captured["topk_weights"], expected_weights))
+                self.assertIsNone(captured["x_active_mask"])
+
+    def test_apply_cann_mega_moe_skips_padding_tokens_after_shared_scale(self):
+        mask = torch.tensor([True, False, True, False])
+        _, captured = self._apply_mega_moe_for_padding_test(AscendDeviceType.A5, 0, mask, with_shared=True)
+        expected_weights = torch.tensor([[3.0, 3.0], [0.0, 0.0], [3.0, 3.0], [0.0, 0.0]])
+        self.assertTrue(torch.equal(captured["topk_weights"], expected_weights))
+        self.assertEqual(captured["topk_ids"].tolist(), [[0, 1], [-1, -1], [4, 5], [-1, -1]])
 
     def test_situ_activation_is_bound_at_initialization(self):
         self.mock_ascend_config.enable_fused_mc2 = 1

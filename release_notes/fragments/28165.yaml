@@ -1,0 +1,11 @@
+pr: 28165
+entries:
+  - category: performance
+    text: >-
+      On Ascend 950 (A5), fused MoE deployments with expert parallelism and
+      `enable_fused_mc2` set to `2` or `3` now skip padded tokens in graph
+      buckets and DP/SP alignment, avoiding routing, expert compute, and
+      combine work for tokens whose outputs are discarded. No configuration
+      change is required; other hardware, non-expert-parallel deployments,
+      and layered topologies keep the existing behavior.
+    hardware: [A5]

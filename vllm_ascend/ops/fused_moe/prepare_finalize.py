@@ -35,8 +35,7 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 # Registers torch.ops.vllm.ascend_sp_padding_mask_impl.
 import vllm_ascend.models.common.ops.sequence_parallel  # noqa: F401
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.lora.fused_moe import prepare_lora_indices
 from vllm_ascend.ops.fused_moe.dataclass.prepare_finalize import MoEPrepareOutput
 from vllm_ascend.ops.fused_moe.moe_utils import _pad_and_split_tokens, _pad_tokens_with_cat
@@ -265,24 +264,14 @@ class PrepareAndFinalizeWithMC2(PrepareAndFinalizeWithAll2All):
         ``mc2_mask`` is built from the token count after graph padding, so it
         only masks SP and DP-alignment padding. The result is computed once per
         forward and shared by every MoE layer. It stays a 1D mask, and the AND
-        keeps it no more permissive than ``mc2_mask``.
+        keeps it no more permissive than ``mc2_mask``. A5 MegaMoe consumes it
+        to mark padding rows unrouted (``topk_ids=-1``).
         """
         if not vllm_envs.VLLM_MOE_SKIP_PADDING or not is_forward_context_available():
             return mc2_mask
         forward_context = get_forward_context()
         is_padding = forward_context.is_padding
         if is_padding is None or _EXTRA_CTX.in_profile_run or self.moe_config.pcp_size > 1:
-            return mc2_mask
-
-        # Ascend 950 (A5) MegaMoe takes x_active_mask=None, so a fused-MC2
-        # step would compute this mask only for the operator call to drop it.
-        # A2/A3 MegaMoe and the plain dispatch_ffn_combine path still consume
-        # the mask, so the skip is limited to the A5 fused-MC2 combination.
-        if (
-            _EXTRA_CTX.moe_comm_type is MoECommType.FUSED_MC2
-            and _EXTRA_CTX.use_mega_moe
-            and get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP)
-        ):
             return mc2_mask
 
         cache = forward_context.additional_kwargs.setdefault(_MC2_RUNNER_PADDING_MASK_KEY, {})
@@ -299,12 +288,16 @@ class PrepareAndFinalizeWithMC2(PrepareAndFinalizeWithAll2All):
                 local = torch.ops.vllm.ascend_sp_padding_mask_impl(is_padding)
             if local.shape[0] != self.num_tokens:
                 return mc2_mask
-            valid = nn.functional.pad(~local, (0, mask_len - self.num_tokens), value=True)
+            valid = (
+                ~local
+                if mask_len == self.num_tokens
+                else nn.functional.pad(~local, (0, mask_len - self.num_tokens), value=True)
+            )
         else:
             if is_padding.shape[0] != self.num_tokens:
                 return mc2_mask
             pad_size = _EXTRA_CTX.padded_num_tokens - self.num_tokens
-            valid = nn.functional.pad(~is_padding, (0, pad_size), value=True)
+            valid = ~is_padding if pad_size == 0 else nn.functional.pad(~is_padding, (0, pad_size), value=True)
             if self.tp_size > 1:
                 valid = torch.tensor_split(valid, self.tp_size, dim=0)[self.tp_rank]
             if valid.shape[0] != mask_len:
