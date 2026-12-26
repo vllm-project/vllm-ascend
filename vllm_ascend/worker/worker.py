@@ -118,7 +118,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     plan_sparse_kv_offload_memory,
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
-from vllm_ascend.distributed.parallel_state import BatchedPPTransport, init_ascend_model_parallel
+from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
@@ -146,6 +146,8 @@ else:
 
 if TYPE_CHECKING:
     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
+
+    from vllm_ascend.worker.v2.pp_transport import BatchedPPTransport
 
 
 _STATIC_KERNEL_SHUTDOWN_TIMEOUT = timedelta(seconds=3)
@@ -236,7 +238,7 @@ def _warmup_token_budget(free_bytes: int, headroom: int, max_num_tokens: int) ->
 
 
 class NPUWorker(GPUWorker):
-    _pp_batch: BatchedPPTransport | None = None
+    _pp_batch: "BatchedPPTransport | None" = None
 
     # A weights-only wake can leave bound KV views pointing at unmapped memory.
     _kv_cache_suspended = False
@@ -480,7 +482,7 @@ class NPUWorker(GPUWorker):
             # the KV-cache wake, so the restore is complete only then.
             if wake_kv:
                 if self._pp_batch is not None:
-                    self._pp_batch.warmup()
+                    self._init_pp_transport()
                 self._extra_cleanup_pending = False
         self.synchronize_device()
 
@@ -1659,9 +1661,14 @@ class NPUWorker(GPUWorker):
                 self.parallel_config.decode_context_parallel_size,
             )
         init_ascend_model_parallel(self.parallel_config, self.vllm_config.engram_config)
-        if self.parallel_config.pipeline_parallel_size > 1 and is_950():
-            self._pp_batch = BatchedPPTransport(get_pp_group())
+        self._init_pp_transport()
         ensure_ec_transfer_initialized(self.vllm_config)
+
+    def _init_pp_transport(self) -> None:
+        if self.parallel_config.pipeline_parallel_size > 1 and is_950():
+            from vllm_ascend.worker.v2.pp_transport import BatchedPPTransport
+
+            self._pp_batch = BatchedPPTransport(get_pp_group())
 
     def _refresh_recurrent_gate_biases(self) -> None:
         # TODO: Once recurrentGDN supports BF16 self.dt_bias and GDN uses it directly,

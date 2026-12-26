@@ -308,32 +308,18 @@ class TestNPUWorkerV2(TestBase):
             )
             self.assertIsNone(result)
 
-    def test_pp_batch_initialization(self):
-        from vllm_ascend.worker import worker as worker_module
-
-        for pp_size, on_950 in ((1, True), (2, False), (3, True)):
-            with self.subTest(pp_size=pp_size, on_950=on_950):
+    @patch("vllm_ascend.worker.worker.get_pp_group")
+    @patch("vllm_ascend.worker.worker.is_950")
+    def test_pp_batch_initialization(self, is_950, get_pp_group):
+        for size, on_950 in ((1, True), (2, False), (3, True)):
+            with self.subTest(size=size, on_950=on_950), patch("torch.distributed.barrier") as barrier:
                 worker = self._make_worker_for_lifecycle_test()
-                worker.parallel_config = worker.vllm_config.parallel_config
-                worker.parallel_config.pipeline_parallel_size = pp_size
-                worker.vllm_config.engram_config = None
-                worker.rank = worker.local_rank = 0
-                worker.distributed_init_method = "env://"
-                with (
-                    patch.object(worker_module, "init_batch_invariance"),
-                    patch.object(worker_module, "init_distributed_environment"),
-                    patch.object(worker_module, "set_current_vllm_config"),
-                    patch.object(worker_module, "ensure_model_parallel_initialized"),
-                    patch.object(worker_module, "init_ascend_model_parallel"),
-                    patch.object(worker_module, "ensure_ec_transfer_initialized"),
-                    patch.object(worker_module, "is_950", return_value=on_950),
-                    patch.object(worker_module, "get_pp_group") as pp,
-                    patch("torch.distributed.barrier") as barrier,
-                ):
-                    worker._init_worker_distributed_environment()
-                if on_950 and pp_size > 1:
-                    barrier.assert_called_once_with(group=pp.return_value.device_group)
-                    self.assertIs(worker._pp_batch.pp, pp.return_value)
+                worker.parallel_config = SimpleNamespace(pipeline_parallel_size=size)
+                is_950.return_value = on_950
+                worker._init_pp_transport()
+                if on_950 and size > 1:
+                    barrier.assert_called_once_with(group=get_pp_group.return_value.device_group)
+                    self.assertIs(worker._pp_batch.pp, get_pp_group.return_value)
                 else:
                     barrier.assert_not_called()
                     self.assertIsNone(worker._pp_batch)
