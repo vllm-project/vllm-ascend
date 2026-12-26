@@ -1,0 +1,11 @@
+pr: 27982
+entries:
+  - category: performance
+    hardware: [A2]
+    text: >-
+      Accelerated GDN interleaved-GQA projection splitting on Ascend NPUs by
+      distributing per-head work across vector cores and avoiding redundant
+      copies on row-strided inputs. Under batched graph replay on Ascend 910B4
+      (BF16, 16 Q/K heads, 128 V heads, head dim 512), operator latency improved
+      by 2.11x at batch size 1 (8.41 us to 3.99 us) and 1.05-1.24x across batch
+      sizes 4-64, with 1.00x parity at prefill batch sizes 512-2048.
