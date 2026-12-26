@@ -263,11 +263,41 @@ def expand_minimax_m3_params(name: str, shape: tuple[int, ...]) -> list[tuple[st
     return expand_fused_expert_params(name, shape)
 
 
+def build_glm53_flash_meta_model(config: Any) -> torch.nn.Module:
+    # Transformers exposes the text backbone without an AutoModelForCausalLM entry.
+    from transformers import Glm5NextTextModel
+
+    model = torch.nn.Module()
+    model.model = Glm5NextTextModel(config)
+    model.lm_head = torch.nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+    for layer in model.model.layers:
+        attn = layer.self_attn
+        if hasattr(attn, "conv1d"):
+            # HF fuses the KDA convolution; checkpoint loaders expect q/k/v.
+            for projection, weight in zip(("q", "k", "v"), attn.conv1d.weight.chunk(3, dim=0)):
+                conv = torch.nn.Module()
+                conv.register_parameter("weight", torch.nn.Parameter(weight))
+                setattr(attn, f"{projection}_conv1d", conv)
+            del attn.conv1d
+    return model
+
+
+def glm53_flash_checkpoint_name(name: str) -> str:
+    for source, target in (
+        (".attn_hc.", ".hc_attn_"),
+        (".ffn_hc.", ".hc_ffn_"),
+        (".forget_gate.", "."),
+    ):
+        name = name.replace(source, target)
+    return name
+
+
 def _kimi_k3_attention_shapes(config: Any, layer: int, attention: str) -> Iterator[tuple[str, tuple[int, ...]]]:
     hidden = config.hidden_size
     linear = config.linear_attn_config
-    projection = linear["num_heads"] * linear["head_dim"]
     if layer in linear["kda_layers"]:
+        projection = linear["num_heads"] * linear["head_dim"]
+        assert linear["use_full_rank_gate"], "The reduced Kimi-K3 case uses g_proj"
         yield attention + "A_log", (linear["num_heads"],)
         yield attention + "dt_bias", (projection,)
         for name in ("q_proj", "k_proj", "v_proj"):
@@ -277,11 +307,7 @@ def _kimi_k3_attention_shapes(config: Any, layer: int, attention: str) -> Iterat
         yield attention + "f_a_proj.weight", (linear["head_dim"], hidden)
         yield attention + "f_b_proj.weight", (projection, linear["head_dim"])
         yield attention + "b_proj.weight", (linear["num_heads"], hidden)
-        if linear["use_full_rank_gate"]:
-            yield attention + "g_proj.weight", (projection, hidden)
-        else:
-            yield attention + "g_a_proj.weight", (linear["head_dim"], hidden)
-            yield attention + "g_b_proj.weight", (projection, linear["head_dim"])
+        yield attention + "g_proj.weight", (projection, hidden)
         yield attention + "o_norm.weight", (linear["head_dim"],)
         yield attention + "o_proj.weight", (hidden, projection)
     else:
@@ -292,26 +318,59 @@ def _kimi_k3_attention_shapes(config: Any, layer: int, attention: str) -> Iterat
         yield attention + "q_b_proj.weight", (config.num_attention_heads * q_head, config.q_lora_rank)
         yield attention + "kv_a_proj_with_mqa.weight", (config.kv_lora_rank + config.qk_rope_head_dim, hidden)
         yield attention + "kv_a_layernorm.weight", (config.kv_lora_rank,)
-        yield (
-            attention + "kv_b_proj.weight",
-            (
-                config.num_attention_heads * (config.qk_nope_head_dim + config.v_head_dim),
-                config.kv_lora_rank,
-            ),
-        )
-        yield attention + "o_proj.weight", (hidden, config.num_attention_heads * config.v_head_dim)
+        kv_dim = config.num_attention_heads * (config.qk_nope_head_dim + config.v_head_dim)
+        output_dim = config.num_attention_heads * config.v_head_dim
+        yield attention + "kv_b_proj.weight", (kv_dim, config.kv_lora_rank)
+        yield attention + "o_proj.weight", (hidden, output_dim)
         if config.mla_use_output_gate:
-            yield attention + "g_proj.weight", (config.num_attention_heads * config.v_head_dim, hidden)
+            yield attention + "g_proj.weight", (output_dim, hidden)
+
+        dsa = getattr(config, "dsa_config", None)
+        if dsa and layer in dsa["dsa_layers"]:
+            heads, dim = dsa["index_num_heads"], dsa["index_head_dim"]
+            yield attention + "indexer.wq_b.weight", (heads * dim, config.q_lora_rank)
+            yield attention + "indexer.wk.weight", (dim, hidden)
+            yield attention + "indexer.k_norm.weight", (dim,)
+            yield attention + "indexer.k_norm.bias", (dim,)
+            yield attention + "indexer.weights_proj.weight", (heads, hidden)
+
+
+def _kimi_k3_mlp_shapes(config: Any, index: int, prefix: str) -> Iterator[tuple[str, tuple[int, ...]]]:
+    hidden = config.hidden_size
+    if index < config.first_k_dense_replace or index % config.moe_layer_freq != 0:
+        yield prefix + "mlp.gate_proj.weight", (config.intermediate_size, hidden)
+        yield prefix + "mlp.up_proj.weight", (config.intermediate_size, hidden)
+        yield prefix + "mlp.down_proj.weight", (hidden, config.intermediate_size)
+        return
+
+    moe = prefix + "block_sparse_moe."
+    routed_hidden = config.routed_expert_hidden_size
+    yield moe + "gate.weight", (config.num_experts, hidden)
+    yield moe + "gate.e_score_correction_bias", (config.num_experts,)
+    for expert in range(config.num_experts):
+        base = moe + f"experts.{expert}."
+        yield base + "w1.weight", (config.moe_intermediate_size, routed_hidden)
+        yield base + "w2.weight", (routed_hidden, config.moe_intermediate_size)
+        yield base + "w3.weight", (config.moe_intermediate_size, routed_hidden)
+    shared = config.moe_intermediate_size * config.num_shared_experts
+    yield moe + "shared_experts.gate_proj.weight", (shared, hidden)
+    yield moe + "shared_experts.up_proj.weight", (shared, hidden)
+    yield moe + "shared_experts.down_proj.weight", (hidden, shared)
+    yield moe + "routed_expert_down_proj.weight", (routed_hidden, hidden)
+    yield moe + "routed_expert_up_proj.weight", (hidden, routed_hidden)
+    if config.latent_moe_use_norm:
+        yield moe + "routed_expert_norm.weight", (routed_hidden,)
+
+
+def language_model_checkpoint_name(name: str) -> str:
+    """Prefix text model and LM head weights with ``language_model.``."""
+    if name.startswith(("model.", "lm_head.")):
+        return f"language_model.{name}"
+    return name
 
 
 def kimi_k3_parameter_shapes(config: Any) -> Iterator[tuple[str, tuple[int, ...]]]:
-    """Enumerate Kimi-K3 text checkpoint shapes from modeling_kimi_linear.py.
-
-    Text-only loading uses model.* and lm_head.* names. Keep the three source
-    convolutions separate so the serving loader performs its normal packing.
-    Match the former meta model's traversal: direct parameters before children,
-    and all model.* parameters before lm_head.
-    """
+    """Match the reduced Kimi-K3 text checkpoint order without importing training kernels."""
     hidden = config.hidden_size
     yield "model.embed_tokens.weight", (config.vocab_size, hidden)
     yield "model.norm.weight", (hidden,)
@@ -321,32 +380,9 @@ def kimi_k3_parameter_shapes(config: Any) -> Iterator[tuple[str, tuple[int, ...]
 
     for index in range(config.num_hidden_layers):
         prefix = f"model.layers.{index}."
+        # Attention layer IDs start at 1, while checkpoint names start at 0.
         yield from _kimi_k3_attention_shapes(config, index + 1, prefix + "self_attn.")
-
-        if index >= config.first_k_dense_replace and index % config.moe_layer_freq == 0:
-            moe = prefix + "block_sparse_moe."
-            routed_hidden = config.routed_expert_hidden_size
-            yield moe + "gate.weight", (config.num_experts, hidden)
-            yield moe + "gate.e_score_correction_bias", (config.num_experts,)
-            for expert in range(config.num_experts):
-                for name, shape in (
-                    ("w1", (config.moe_intermediate_size, routed_hidden)),
-                    ("w2", (routed_hidden, config.moe_intermediate_size)),
-                    ("w3", (config.moe_intermediate_size, routed_hidden)),
-                ):
-                    yield moe + f"experts.{expert}.{name}.weight", shape
-            shared = config.moe_intermediate_size * config.num_shared_experts
-            yield moe + "shared_experts.gate_proj.weight", (shared, hidden)
-            yield moe + "shared_experts.up_proj.weight", (shared, hidden)
-            yield moe + "shared_experts.down_proj.weight", (hidden, shared)
-            yield moe + "routed_expert_down_proj.weight", (routed_hidden, hidden)
-            yield moe + "routed_expert_up_proj.weight", (hidden, routed_hidden)
-            if config.latent_moe_use_norm:
-                yield moe + "routed_expert_norm.weight", (routed_hidden,)
-        else:
-            yield prefix + "mlp.gate_proj.weight", (config.intermediate_size, hidden)
-            yield prefix + "mlp.up_proj.weight", (config.intermediate_size, hidden)
-            yield prefix + "mlp.down_proj.weight", (hidden, config.intermediate_size)
+        yield from _kimi_k3_mlp_shapes(config, index, prefix)
 
         for name in ("input_layernorm", "post_attention_layernorm"):
             yield prefix + name + ".weight", (hidden,)

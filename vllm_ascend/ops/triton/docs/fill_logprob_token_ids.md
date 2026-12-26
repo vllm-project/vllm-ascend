@@ -60,9 +60,11 @@
         \qquad out\_valid\_mask[b, 1 + col] = \mathbb{1}[valid]
         $$
 
-    `PADDED_COLS = next_power_of_2(num_cols)` sets the total scan width. Each
-    iteration processes at most `min(PADDED_COLS, COL_BLOCK_SIZE)` columns.
-    The validity mask prevents stores beyond `num_cols`.
+    Each branch loops only up to its own active column count, capped at
+    `PADDED_COLS` (`min(num_custom, PADDED_COLS)` for custom rows and
+    `min(NUM_TOPK, PADDED_COLS)` for default top-k rows), processing at most
+    `min(PADDED_COLS, COL_BLOCK_SIZE)` columns per iteration. Rows with
+    `num_custom == 0` and `NUM_TOPK == 0` skip the candidate loop entirely.
 
 - **Algorithm flow.** The kernel uses a single pass, with `tl.program_id(0)`
   selecting the batch row.
@@ -70,18 +72,25 @@
     1. Load the sampled token ID, store it in column 0, and mark it valid.
     2. Use `expanded_idx_mapping` to find the request state, then read its custom
        token count `num_custom`.
-    3. Loop over blocks of up to 4096 columns. Use `num_custom` to select the
-       candidate source and form the validity mask for each block.
-    4. Store the valid IDs as INT64 in `[b, 1 : 1 + num_cols]` and set the
-       corresponding entries in `out_valid_mask` to 1.
+    3. Branch on `num_custom > 0` versus `NUM_TOPK > 0` before entering the
+       column loop, bounding each branch loop to its own valid column count
+       (`min(num_custom, PADDED_COLS)` or `min(NUM_TOPK, PADDED_COLS)`).
+    4. Inside the active branch, stream blocks of up to 4096 columns with a
+       direct prefix mask (`col < limit`), store valid IDs as INT64 in
+       `[b, 1 : 1 + limit]`, and set the corresponding entries in
+       `out_valid_mask` to 1.
 
 ## Origin and Differences
 
 - The upstream vLLM kernel selects `src` and `valid` in an `if / else` and
   issues a single `tl.load(src + col, ...)` after the branches.
-- Ascend issues `tl.load` inside each branch to work around compilation and
-  execution issues with pointers selected at runtime. The output semantics
-  match upstream.
+- Ascend hoists the `num_custom > 0` / `NUM_TOPK > 0` dispatch outside the
+  block loop and keeps both `tl.load` and `tl.store` inside each branch with
+  branch-local loop bounds. This avoids runtime-selected pointers and ensures
+  Triton-Ascend sees a direct prefix mask (`col < limit`) at each `tl.store`,
+  lowering to bounded subview stores instead of fallback paths (such as
+  full-block read-modify-write on A2/A3 or masked indirect stores on A5 under
+  Triton-Ascend 3.6.0.post2). The output semantics match upstream.
 - The kernel processes candidate columns in blocks to limit Unified Buffer (UB)
   use. Blocks of 8192 columns overflowed UB in the A5 large-candidate tests.
   Blocks of 4096 passed on both A3 and A5, so `COL_BLOCK_SIZE` defaults to 4096.
@@ -104,7 +113,7 @@
 | per_req_token_ids_ptr | Input | Custom token IDs of shape `[max_num_reqs, MAX_LOGPROB_TOKEN_IDS]`, stored from column 0 in each row. | INT32 | ND |
 | per_req_token_ids_stride | Attribute | Row stride of `per_req_token_ids`. | INT | - |
 | NUM_TOPK | Compile-time attribute | Number of top-k candidate columns, typically equal to `num_logprobs`. | INT | - |
-| PADDED_COLS | Compile-time attribute | Scan width, given by `next_power_of_2(num_cols)` with `num_cols = max(num_logprobs, max_per_req_token_ids)`. | INT | - |
+| PADDED_COLS | Compile-time attribute | Power-of-two column bound, given by `next_power_of_2(num_cols)` with `num_cols = max(num_logprobs, max_per_req_token_ids)`. Sets the tile width cap `min(PADDED_COLS, COL_BLOCK_SIZE)` and defensively caps branch loops. | INT | - |
 | COL_BLOCK_SIZE | Compile-time attribute | Maximum candidate columns processed per iteration. Defaults to 4096. The actual width is capped at `PADDED_COLS`. | INT | - |
 
 ## Constraints
@@ -149,9 +158,10 @@
 - A compile-time `NUM_TOPK` eliminates loads from `topk_indices` when there
   are zero default candidates. Different top-k counts can produce different
   specializations within the same `PADDED_COLS` bucket.
-- `PADDED_COLS` rounds the scan limit up to a power of two. The production launch
-  uses `COL_BLOCK_SIZE = 4096`, so `min(PADDED_COLS, COL_BLOCK_SIZE)` sets the
-  width of each vector load.
+- `PADDED_COLS` rounds `num_cols` up to a power of two for block sizing. The
+  production launch uses `COL_BLOCK_SIZE = 4096`, so
+  `min(PADDED_COLS, COL_BLOCK_SIZE)` sets the width of each vector load and
+  store, while each branch iterates only over its active columns.
 - The launch grid follows the batch size. Tensor dtypes, row strides, and
   alignment can also affect Triton specialization.
 

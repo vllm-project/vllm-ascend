@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from contextlib import contextmanager
-from inspect import signature
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -10,7 +9,6 @@ import pytest
 import torch
 from torch import nn
 from vllm.model_executor.layers.attention import is_deferred_attention_layer
-from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.reload.layerwise import (
     finalize_layerwise_reload,
     initialize_layerwise_reload,
@@ -21,7 +19,6 @@ import vllm_ascend.ops.kimi_kda as projection_module
 from vllm_ascend.ascend_forward_context import override_mrv2_in_profile_run
 from vllm_ascend.models.glm5next import kda_input_projection_tp as common_projection
 from vllm_ascend.ops.kimi_kda import (
-    _PACKED_CONV_WEIGHT_NAME,
     AscendKimiK3DeltaAttention,
     KimiKDAHostMetadataBackend,
     KimiKDARecoverSSMMetadataBackend,
@@ -34,7 +31,6 @@ from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
     AscendW8A8MXFP8DynamicLinearMethod,
 )
-from vllm_ascend.utils import vllm_version_is
 
 
 def test_fused_bfg_head_parallel_keeps_unpadded_checkpoint_layout():
@@ -53,14 +49,12 @@ def test_fused_bfg_head_parallel_keeps_unpadded_checkpoint_layout():
             head_parallel=True,
         )
     assert tuple(linear.weight.shape) == (10, 6)
-    if not vllm_version_is("0.34.0"):
-        # The inherited loader queries this property even on the custom
-        # head-parallel path that bypasses the merged-layer constructor.
-        assert linear._checkpoint_output_sizes == [4, 8, 8]
-        assert linear.padding_fill_params() == []
-        linear.weight.data.fill_(3)
-        linear._zero_output_padding(linear.weight)
-        torch.testing.assert_close(linear.weight, torch.full_like(linear.weight, 3))
+    # The head-parallel path bypasses the merged-layer constructor.
+    assert linear._checkpoint_output_sizes == [4, 8, 8]
+    assert not getattr(linear.weight, "fill_on_reload", False)
+    linear.weight.data.fill_(3)
+    linear._zero_output_padding(linear.weight)
+    torch.testing.assert_close(linear.weight, torch.full_like(linear.weight, 3))
 
 
 class _RecordingLinear(nn.Module):
@@ -70,6 +64,21 @@ class _RecordingLinear(nn.Module):
 
     def forward(self, _input: torch.Tensor):
         return self.output, None
+
+
+@pytest.mark.parametrize("backend", ["triton", "flashkda", "flashinfer"])
+def test_ascend_kda_does_not_advertise_internal_prefill_checkpoints(backend):
+    from vllm.model_executor.layers.mamba.abstract import get_kv_cache_checkpoint_alignment
+
+    attention = AscendKimiK3DeltaAttention.__new__(AscendKimiK3DeltaAttention)
+    nn.Module.__init__(attention)
+    attention.kda_prefill_backend = backend
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_prefix_caching=True),
+        compilation_config=SimpleNamespace(static_forward_context={"kda": attention}),
+    )
+    assert attention.get_cache_checkpoint_alignment() is None
+    assert get_kv_cache_checkpoint_alignment(config) is None
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -119,26 +128,29 @@ class _RecordingStreamSwitch:
         self.trace.append(f"exit:{self.stream.name}")
 
 
-@pytest.fixture
-def kda_attention():
-    def fake_upstream_init(attention, _config, _vllm_config, _prefix):
+def _make_kda_attention(*, replay_ssm: bool):
+    def fake_upstream_init(attention, _config, vllm_config, _prefix):
         nn.Module.__init__(attention)
-        attention.recoverssm_records = None
+        attention.recoverssm_records = object() if replay_ssm else None
+        attention.local_num_heads = 1
+        attention.head_dim = 128
+        attention.spec_query_len = 4
         attention.o_norm = SimpleNamespace(eps=1e-5)
-        attention.conv_size = 4
-        attention.local_projection_size = 2
-        attention.model_config = SimpleNamespace(dtype=torch.bfloat16)
+        attention.model_config = vllm_config.model_config
+        attention.A_log = nn.Parameter(torch.zeros(attention.local_num_heads))
         attention.conv1d = nn.Module()
-        attention.A_log = nn.Parameter(torch.zeros(2))
-        attention.conv1d.weight = nn.Parameter(torch.arange(24, dtype=torch.float32).reshape(6, 1, 4))
-        attention.conv1d.quant_method = SimpleNamespace(process_weights_after_loading=lambda: None)
+        attention.conv1d.weight = nn.Parameter(torch.arange(384 * 4, dtype=torch.float32).reshape(384, 1, 4))
 
     config = SimpleNamespace(rms_norm_eps=1e-6)
     vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=2),
         model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            quantization=None,
+            word_embeddings_untied_by_checkpoint=False,
             multimodal_config=None,
             enable_prompt_embeds=False,
-        )
+        ),
     )
     with patch(
         "vllm_ascend.ops.kimi_kda.KimiK3DeltaAttention.__init__",
@@ -147,8 +159,15 @@ def kda_attention():
         return AscendKimiK3DeltaAttention(config, vllm_config)
 
 
-def test_kda_output_norm_uses_checkpoint_epsilon(kda_attention):
-    assert kda_attention.o_norm.eps == 1e-6
+def test_kda_output_norm_uses_checkpoint_epsilon():
+    attention = _make_kda_attention(replay_ssm=False)
+    assert attention.o_norm.eps == 1e-6
+
+
+def test_kda_replay_preserves_fp32_verify_records():
+    records = _make_kda_attention(replay_ssm=True).recoverssm_records
+    assert records.decay_cache.dtype == torch.float32
+    assert records.normalized_key_cache.dtype == torch.float32
 
 
 def test_prepare_beta_slices_and_applies_sigmoid_in_fp32():
@@ -555,46 +574,36 @@ def test_kda_empty_forward_context_clears_preallocated_output():
     assert torch.equal(core_attn_out, torch.zeros_like(core_attn_out))
 
 
-def test_kda_conv_weight_is_packed_once_in_kernel_layout(kda_attention):
-    source = kda_attention.conv1d.weight
-    kda_attention.process_weights_after_loading()
-    packed = kda_attention.get_buffer(_PACKED_CONV_WEIGHT_NAME)
-    assert packed.is_contiguous()
-    torch.testing.assert_close(packed, source[:, 0, :].T.to(torch.bfloat16), rtol=0, atol=0)
-
-
-@pytest.mark.parametrize(
-    "defer_processing",
-    [False, True] if "defer_processing" in signature(initialize_layerwise_reload).parameters else [False],
-)
-def test_kda_conv_weight_is_repacked_by_post_load_hook(kda_attention, defer_processing):
+def test_kda_conv_weight_is_repacked_on_layerwise_reload():
+    attention = _make_kda_attention(replay_ssm=False)
     model = nn.Module()
-    model.kda = kda_attention
-    config = SimpleNamespace(dtype=torch.bfloat16, quantization=None, word_embeddings_untied_by_checkpoint=False)
-    assert is_deferred_attention_layer(kda_attention)
-    # Only source weights exist in the checkpoint. The packed kernel tensor is derived.
-    loader = DefaultModelLoader.__new__(DefaultModelLoader)
-    loader.track_weights_loading(model, {"kda.A_log", "kda.conv1d.weight"})
-    assert "kda." + _PACKED_CONV_WEIGHT_NAME not in model.state_dict()
+    model.kda = attention
+    assert is_deferred_attention_layer(attention)
+    initial_weight = attention.ascend_conv1d_weight
+    assert initial_weight is None
     record_metadata_for_reloading(model)
-    source = kda_attention.conv1d.weight.detach().clone()
-    with torch.inference_mode():
-        kda_attention.process_weights_after_loading(config.dtype)
-    packed = kda_attention.get_buffer(_PACKED_CONV_WEIGHT_NAME)
+
+    source = attention.conv1d.weight.detach().clone()
+    attention.process_weights_after_loading()
+    packed = attention.ascend_conv1d_weight
     pointer = packed.data_ptr()
-    torch.testing.assert_close(packed, source[:, 0, :].T.to(config.dtype), rtol=0, atol=0)
+    assert "ascend_conv1d_weight" not in dict(attention.named_parameters())
+    assert "ascend_conv1d_weight" not in dict(attention.named_buffers())
+    assert packed.is_contiguous()
+    torch.testing.assert_close(packed, source[:, 0, :].T.bfloat16(), rtol=0, atol=0)
 
     for offset in (1, 2):
-        if defer_processing:
-            initialize_layerwise_reload(model, defer_processing=True)
-        else:
-            initialize_layerwise_reload(model)
-        for name, param in list(model.named_parameters()):
-            value = source + offset if name.endswith("conv1d.weight") else torch.full(param.shape, offset)
-            param.weight_loader(param, value)
-        finalize_layerwise_reload(model, config)
-        assert kda_attention.get_buffer(_PACKED_CONV_WEIGHT_NAME).data_ptr() == pointer
-        torch.testing.assert_close(packed, (source[:, 0, :] + offset).T.to(config.dtype), rtol=0, atol=0)
+        initialize_layerwise_reload(model)
+        # Load the attention parameter before its child convolution.
+        a_log = attention.A_log
+        a_log.weight_loader(a_log, torch.full(a_log.shape, offset))
+        conv = attention.conv1d.weight
+        updated = source + offset
+        conv.weight_loader(conv, updated)
+        finalize_layerwise_reload(model, attention.model_config)
+
+        assert attention.ascend_conv1d_weight.data_ptr() == pointer
+        torch.testing.assert_close(packed, updated[:, 0, :].T.bfloat16(), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
@@ -660,7 +669,7 @@ def test_kda_forward_preserves_live_rows_with_nan_padding(mode, source_layout):
         num_spec=3,
         use_recoverssm=False,
         kv_cache=(torch.zeros(1), state),
-        get_buffer=lambda name: torch.empty(1),
+        ascend_conv1d_weight=torch.empty(1),
         _run_causal_conv1d=lambda x, *args, **kwargs: x,
         _run_recurrent=recurrent,
         o_norm=SimpleNamespace(forward_oot=norm_into),
@@ -725,7 +734,6 @@ def test_recoverssm_dispatches_without_spec_mask_and_sigmoids_beta_once(mixed):
     )
 
     def verify(*args, **kwargs):
-        assert kwargs["store_raw_gate"] is True
         expected_beta = raw_beta if spec_tokens is None else raw_beta.index_select(1, spec_tokens)
         torch.testing.assert_close(args[4], expected_beta)
         torch.testing.assert_close(args[12], torch.tensor([7], dtype=torch.int32))
@@ -749,7 +757,7 @@ def test_recoverssm_dispatches_without_spec_mask_and_sigmoids_beta_once(mixed):
         dt_bias=torch.zeros(dim),
         gate_lower_bound=-5.0,
         kv_cache=(torch.empty(1), torch.empty(1)),
-        get_buffer=lambda _name: torch.empty(1),
+        ascend_conv1d_weight=torch.empty(1),
         _run_causal_conv1d=lambda x, *_args, **_kwargs: x,
         _run_recurrent=native,
         o_norm=SimpleNamespace(forward_oot=norm_into),
@@ -814,7 +822,7 @@ def test_kda_prefill_direct_norm_and_idle_output(mode, recover):
         use_recoverssm=recover,
         head_dim=dim,
         kv_cache=(torch.empty(1), torch.empty(1)),
-        get_buffer=lambda name: torch.empty(1),
+        ascend_conv1d_weight=torch.empty(1),
         _run_causal_conv1d=lambda x, *args, **kwargs: x,
         _run_prefill=MagicMock(return_value=core),
         o_norm=SimpleNamespace(forward_oot=norm),
@@ -849,11 +857,35 @@ def test_kda_prefill_direct_norm_and_idle_output(mode, recover):
         torch.testing.assert_close(core, before)
 
 
-@pytest.mark.parametrize("groups", ["shared", "distinct", "qkv_only", "gate_only"])
+def test_packed_kda_requires_conv_state_for_active_tokens(monkeypatch):
+    metadata = SimpleNamespace(num_actual_tokens=1)
+    monkeypatch.setattr(projection_module, "GDNAttentionMetadata", SimpleNamespace)
+    monkeypatch.setattr(
+        projection_module, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"layer": metadata})
+    )
+    monkeypatch.setattr(projection_module, "wait_for_kv_layer_from_connector", MagicMock())
+    layer = SimpleNamespace(prefix="layer", use_recoverssm=True, kv_cache=(None, None))
+    forward_core = AscendKimiK3DeltaAttention._forward_core.__get__(layer)
+    with pytest.raises(RuntimeError, match="KDA convolution state"):
+        forward_core(None, None, None, torch.empty(1, 1, 1, 2), packed_qkv_beta=torch.empty(1, 1, 7))
+
+
+@pytest.mark.parametrize(
+    "groups,packed_eligible",
+    [
+        ("shared", False),
+        ("shared", True),
+        ("distinct", False),
+        ("distinct", True),
+        ("qkv_only", False),
+        ("qkv_only", True),
+        ("gate_only", False),
+    ],
+)
 @pytest.mark.parametrize("mode", ["decode", "verify", "mixed", "idle", "no_metadata"])
 @pytest.mark.parametrize("comm_mode", ["CCU_SCHED", "AIV", "AIV_ONLY"])
 @pytest.mark.parametrize("in_profile_run", [False, True])
-def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, in_profile_run):
+def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, in_profile_run, packed_eligible):
     """Trace stream submissions through the real KDA dispatch, including owners with no recurrent work."""
     trace = []
     main, aux = MagicMock(), MagicMock()
@@ -873,23 +905,37 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
 
     main.wait_stream.side_effect = lambda stream: mark("join")
     aux.wait_stream.side_effect = lambda stream: mark("fork")
-    pack_ready = object()
+    gathered_ready, beta_ready, pack_ready = object(), object(), object()
+    main_events = iter((("gathered_ready", gathered_ready), ("pack_ready", pack_ready)))
 
     def record_event():
-        mark("pack_ready")
-        return pack_ready
+        name, event = next(main_events)
+        mark(name)
+        return event
 
     def wait_event(event):
-        assert event is pack_ready
-        mark("wait_pack")
+        mark({gathered_ready: "wait_gathered", pack_ready: "wait_pack"}[event])
+
+    def record_beta():
+        mark("beta_ready")
+        return beta_ready
+
+    def wait_beta(event):
+        assert event is beta_ready
+        mark("wait_beta")
 
     main.record_event.side_effect = record_event
     aux.wait_event.side_effect = wait_event
+    aux.record_event.side_effect = record_beta
+    main.wait_event.side_effect = wait_beta
     monkeypatch.setenv("HCCL_OP_EXPANSION_MODE", comm_mode)
     monkeypatch.setattr(torch.npu, "current_stream", lambda: active)
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda *args: None)
     monkeypatch.setattr(projection_module, "_kda_bfg_stream", lambda: aux)
     monkeypatch.setattr(projection_module, "npu_stream_switch", switch)
+    monkeypatch.setattr(
+        projection_module, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: False)
+    )
     monkeypatch.setattr(common_projection, "_EXTRA_CTX", SimpleNamespace(max_tokens_across_dp=2))
 
     def gather(hidden, dim):
@@ -900,8 +946,12 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
         mark("AG_submit")
         return torch.cat([hidden, hidden]), SimpleNamespace(wait=lambda: mark("AG_wait"))
 
-    def exchange(out, src, group):
-        mark("QKV_A2A" if src.shape[-1] == 3 * q_layout.width + q_layout.heads else "G_A2A")
+    def exchange(out, src, group, async_op=False):
+        is_qkv = src.shape[-1] == 3 * q_layout.width + q_layout.heads
+        assert not async_op
+        mark("QKV_A2A" if is_qkv else "G_A2A")
+        if is_qkv:
+            assert q_group is not None and group is q_group.device_group
         out.copy_(src)
 
     monkeypatch.setattr(projection_module, "all_gather_async", gather_async)
@@ -914,6 +964,13 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
     layout = common_projection.KDAInputProjectionTPLayout
     q_layout, g_layout = layout(q_group, 2, 2), layout(g_group, 2, 2)
     restore_gate = g_layout.restore_gate
+    restore_qkv_beta = q_layout.restore_qkv_beta
+
+    def restore_inputs(received, capacity):
+        torch.testing.assert_close(received, torch.ones_like(received))
+        return restore_qkv_beta(received, capacity)
+
+    monkeypatch.setattr(q_layout, "restore_qkv_beta", restore_inputs)
 
     def restore(received, capacity):
         mark("restore_G")
@@ -941,7 +998,6 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
         return v.contiguous()
 
     def verify(q, k, v, *args, **kwargs):
-        assert kwargs["store_raw_gate"] is False
         mark("verify")
         return v.contiguous()
 
@@ -981,7 +1037,6 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
     for name in (
         "maybe_save_kv_layer_to_connector",
         "wait_for_kv_layer_from_connector",
-        "record_attention_compute_start",
     ):
         monkeypatch.setattr(projection_module, name, MagicMock())
     layer = SimpleNamespace(
@@ -992,15 +1047,16 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
         head_dim=2,
         prefix="layer",
         use_recoverssm=speculative,
+        _packed_conv_eligible=packed_eligible,
         num_spec=1,
-        kv_cache=(None, None),
+        kv_cache=(None if mode in ("idle", "no_metadata") else torch.empty(0), None),
         A_log=torch.zeros(2),
         dt_bias=None,
         gate_lower_bound=-5.0,
         recoverssm_records=SimpleNamespace(
             correction=None, key_gate=None, decay_cache=torch.empty(1), normalized_key_cache=torch.empty(1)
         ),
-        get_buffer=lambda name: torch.empty(1),
+        ascend_conv1d_weight=torch.empty(1),
         _run_causal_conv1d=conv,
         _run_recurrent=recurrent,
         f_a_proj=linear("F_a", 2),
@@ -1026,12 +1082,24 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
     assert trace.count(("QKV_A2A", qkv_exchange_stream)) == int(q_group is not None)
     assert trace.count(("G_A2A", "aux")) == int(g_group is not None)
     quant_index = trace.index(("quant", "main"))
-    assert trace[quant_index : quant_index + 3] == [("quant", "main"), ("QKV", "main"), ("beta", "main")]
+    assert trace[quant_index - 4 : quant_index + 3] == [
+        ("gathered_ready", "main"),
+        ("wait_gathered", "aux"),
+        ("beta", "aux"),
+        ("beta_ready", "aux"),
+        ("quant", "main"),
+        ("wait_beta", "main"),
+        ("QKV", "main"),
+    ]
     gate_index = trace.index(("G", "main"))
     assert trace.index(("F_a", "main")) < trace.index(("F_b", "main")) < quant_index < gate_index
     if q_group is not None:
         qkv_exchange_index = trace.index(("QKV_A2A", qkv_exchange_stream))
-        assert gate_index < qkv_exchange_index
+        if comm_mode == "CCU_SCHED":
+            assert trace.index(("pack_ready", "main")) < trace.index(("wait_pack", "aux")) < qkv_exchange_index
+            assert qkv_exchange_index < gate_index < trace.index(("join", "main"))
+        else:
+            assert gate_index < qkv_exchange_index
         if in_profile_run:
             assert trace.index(("AG", "main")) < trace.index(("F_a", "main"))
         else:
@@ -1040,11 +1108,8 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
                 < trace.index(("F_a", "main"))
                 < trace.index(("F_b", "main"))
                 < trace.index(("AG_wait", "main"))
-                < quant_index
+                < trace.index(("gathered_ready", "main"))
             )
-        if comm_mode == "CCU_SCHED":
-            assert trace.index(("pack_ready", "main")) < gate_index < trace.index(("wait_pack", "aux"))
-            assert trace[qkv_exchange_index + 1] == ("join", "main")
     if g_group is not None:
         gate_exchange_index = trace.index(("G_A2A", "aux"))
         assert gate_index < gate_exchange_index
@@ -1057,6 +1122,11 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
     else:
         first_kernel = "verify" if speculative else "recurrent"
         assert gate_index < trace.index(("conv", "main")) < trace.index((first_kernel, "main"))
+        assert ("conv", "aux") not in trace
+        if q_group is not None:
+            assert qkv_exchange_index < trace.index(("conv", "main"))
+            if comm_mode == "CCU_SCHED":
+                assert trace.index(("join", "main")) < trace.index(("conv", "main"))
         if g_group is not None:
             assert trace.index(("conv", "main")) < gate_exchange_index < trace.index((first_kernel, "main"))
             assert trace[-3] == ("join", "main")

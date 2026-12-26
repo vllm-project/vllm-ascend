@@ -73,3 +73,25 @@ BF16 activations, FP32 residuals, and equivalent norm weights. The
 baseline's effective scale is precomputed outside the timed region.
 The test uses the Step-5-Preview hidden size of 4096 and epsilon of `1e-5`,
 and reports median NPU event time per call over warmed-up graph replays.
+
+## Rounded residual entry
+
+`rounded_add_rms_norm(x, residual, weight, eps)` reuses the same kernel for
+HY4 DFly. It accepts matching strided `[T,H]` inputs and a contiguous weight
+`[H]`. Both results own fresh contiguous storage in `x.dtype`; inputs are
+read-only. The sum is explicitly rounded to `x.dtype` before FP32 RMSNorm,
+matching separate addition and normalization. FP fusion is disabled for this
+entry only. The existing Step5 entry and eligibility checks retain their
+original behavior. Empty row batches do not launch a kernel.
+
+The new entry adds a rounded-residual constexpr, four stride constexprs, and
+compile-time width/epsilon matching the previous HY4 kernel. The rounded entry
+retains HY4's 1D reduction order on both contiguous and strided columns; the
+Step5 entry keeps its original singleton-row reduction.
+Existing calls use the original contiguous, unrounded specialization; dtype,
+strides and rounded-mode changes require a new compiled artifact. Runtime and
+graph capture use the same public wrapper.
+
+```bash
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_dfly_rounded_add_rms_norm.py
+```

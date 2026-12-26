@@ -8,11 +8,10 @@ from unittest.mock import MagicMock, Mock, patch
 import pytest
 import torch
 
-from vllm_ascend.attention.attention_c8_mxfp import (
-    AscendC8MXFPAttentionBackendImpl,
-    fill_mxfp_v_scale_cache,
-    mxfp_paged_cache_views,
-)
+from tests.ut.worker.mxfp_utils import make_mxfp_layer
+from vllm_ascend.attention.attention_c8_mxfp import mxfp_paged_cache_views
+from vllm_ascend.attention.mxfp_v_scale import fill_mxfp_v_scale_cache
+from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.worker.v2.kv_connector import C8VScaleKVConnector
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
@@ -23,9 +22,8 @@ def _packet(ratio: int = 3):
     pitch = heads * block * (2 * dim + 2 * dim // 32) + 256
     raw = torch.full((128 + num_blocks * ratio * pitch + 128,), 37, dtype=torch.int8)
     views = mxfp_paged_cache_views(raw[128:-128], num_blocks * ratio, heads, dim, dim, block, page_stride_bytes=pitch)
-    scale = torch.arange(heads * dim, dtype=torch.int32).remainder(251).to(torch.uint8)
-    impl = object.__new__(AscendC8MXFPAttentionBackendImpl)
-    layer = SimpleNamespace(impl=impl, kv_cache=views, v_cache_scale=scale)
+    layer = make_mxfp_layer(heads, dim)
+    scale = layer.v_cache_scale
     runner = NPUModelRunner.__new__(NPUModelRunner)
     group = SimpleNamespace(layer_names=["attn"])
     runner.kv_cache_config = SimpleNamespace(num_blocks=num_blocks, kv_cache_groups=[group])
@@ -33,7 +31,7 @@ def _packet(ratio: int = 3):
     runner.vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(cache_dtype="mxfp8"), compilation_config=runner.compilation_config
     )
-    runner._fill_c8_mxfp_v_scale_caches()
+    bind_kv_cache_to_layers({"attn": views}, runner.compilation_config.static_forward_context)
     runner.kv_connector = C8VScaleKVConnector(
         MagicMock(), runner.kv_cache_config, runner.compilation_config.static_forward_context
     )
@@ -61,8 +59,13 @@ def test_worker_wraps_nested_pull_consumer_after_cache_initialization(is_consume
 
     runner.initialize_kv_cache = Mock(side_effect=initialize)
     runner.kv_cache_config.needs_kv_cache_zeroing = False
+    runner.kv_cache_config.hash_block_size = 128
+    runner.kv_cache_config.cache_hit_alignment_tokens = 128
+    runner.kv_cache_config.kv_cache_layout = None
     worker = NPUWorker.__new__(NPUWorker)
+    worker._kvpp_cache_allocation_plan = None
     worker.model_runner = runner
+    worker.cache_config = SimpleNamespace(enable_extensible_kv_cache=False)
     worker.vllm_config = SimpleNamespace(
         speculative_config=None, kv_transfer_config=SimpleNamespace(is_kv_consumer=is_consumer)
     )
@@ -71,10 +74,12 @@ def test_worker_wraps_nested_pull_consumer_after_cache_initialization(is_consume
     class Pull:
         pass
 
-    group = SimpleNamespace(sub_connectors=[Pull()])
+    group = SimpleNamespace(sub_connectors=[Pull()], get_mem_pool_context=lambda: None)
     with (
         patch("vllm_ascend.worker.worker.plan_layerwise_cache_reuse", return_value=None),
-        patch("vllm_ascend.worker.worker.ensure_kv_transfer_initialized"),
+        patch("vllm.v1.worker.gpu_worker.ensure_kv_transfer_initialized"),
+        patch("vllm.v1.worker.gpu_worker.has_kv_transfer_group", return_value=True),
+        patch("vllm.v1.worker.gpu_worker.get_kv_transfer_group", return_value=group),
         patch("vllm.distributed.kv_transfer.has_kv_transfer_group", return_value=True),
         patch("vllm.distributed.kv_transfer.get_kv_transfer_group", return_value=group),
         patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector.MooncakePullConnector", Pull),
@@ -107,14 +112,22 @@ def test_pull_restores_only_admitted_nonzeroed_group_page(ratio, sync):
     assert torch.equal(raw, expected)
 
 
-def test_connector_restores_after_delegate():
-    _, _, _, runner, _ = _packet()
-    connector = runner.kv_connector
-    delegate = connector._connector
-    calls: list[object] = []
-    delegate.pre_forward.side_effect = lambda *_args, **_kwargs: calls.append("delegate")
-    connector._restore = lambda output: calls.append(("restore", output))
-    output = _output()
+def test_pull_refills_shared_pages_with_owner_calibration():
+    _, views, _, runner, _ = _packet(ratio=1)
+    expected = views[3][1].clone()
+    layers = runner.compilation_config.static_forward_context
+    alias = make_mxfp_layer()
+    alias.v_cache_scale.fill_(42)
+    alias.kv_sharing_target_layer_name = "attn"
+    layers["alias"] = alias
+    bind_kv_cache_to_layers({"alias": views}, layers)
+    runner.kv_cache_config.kv_cache_groups[0].layer_names.append("alias")
 
+    delegate = MagicMock()
+    delegate.pre_forward.side_effect = lambda output: views[3][1].zero_()
+    connector = C8VScaleKVConnector(delegate, runner.kv_cache_config, layers)
+    output = _output(([1],))
     connector.pre_forward(output)
-    assert calls == ["delegate", ("restore", output)]
+
+    delegate.pre_forward.assert_called_once_with(output)
+    assert torch.equal(views[3][1], expected)

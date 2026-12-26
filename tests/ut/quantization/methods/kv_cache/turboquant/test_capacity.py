@@ -13,15 +13,12 @@ import pytest
 import torch
 from vllm.v1.core import kv_cache_planning as planning
 from vllm.v1.core.kv_cache_utils import get_max_concurrency_for_kv_cache_config
-from vllm.v1.kv_cache_interface import (
-    KVCacheGroupSpec,
-    MLAAttentionSpec,
-    SlidingWindowMLASpec,
-    UniformTypeKVCacheSpecs,
-)
+from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
+from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, SlidingWindowMLASpec, UniformTypeKVCacheSpecs
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache
+from vllm_ascend.utils import vllm_version_is
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -130,11 +127,26 @@ def test_tq_planner_detects_pipeline_rank_without_c4():
 
 
 def test_tq_planner_ignores_unmaterialized_groups():
-    c128_group = cache.group_specs([mixed_specs(tq=True)[1]])[0]
-    baseline_group = cache.group_specs([mixed_specs(tq=False)[1]])[0]
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import KVCacheGroup
+
+    tq_uniform, base_uniform = mixed_specs(tq=True)[1], mixed_specs(tq=False)[1]
+    c128_spec = next(iter(tq_uniform.kv_cache_specs.values()))
+    base_spec = next(iter(base_uniform.kv_cache_specs.values()))
+    c128_group = cache.group_specs([tq_uniform])[0]
+    baseline_group = cache.group_specs([base_uniform])[0]
+    native_tq = KVCacheGroup.from_layers({"l1": FullAttentionManager.layer_config(c128_spec)})
+    native_base = KVCacheGroup.from_layers({"l0": FullAttentionManager.layer_config(base_spec)})
 
     assert cache.uses_turboquant_groups([None, c128_group, None])
     assert not cache.uses_turboquant_groups([None, baseline_group, None])
+    assert cache.uses_turboquant_groups([None, native_tq])
+    assert not cache.uses_turboquant_groups([None, native_base])
+    if vllm_version_is("0.35.0"):
+        pp_tq = KVCacheGroup({}, FullAttentionManager.config(), c128_spec.block_size, unprojected_specs=(c128_spec,))
+        assert cache.uses_turboquant_groups([native_base, pp_tq])
+    else:
+        assert not cache.uses_turboquant_groups([native_base, native_tq.for_layers(set())])
 
 
 def test_c4_grouping_preserves_nonquantized_specs_and_state_padding():

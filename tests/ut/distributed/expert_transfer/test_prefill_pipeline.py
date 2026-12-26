@@ -96,7 +96,7 @@ def make_pool(monkeypatch, layers=4):
 
 
 def submit_compute(pool, binding, state):
-    weights = pool.load_layer(binding)
+    weights, _ = pool.load_layer(binding)
 
     def read():
         assert weights["layer"] == binding.adapter, "buffer overwritten before computation finished"
@@ -146,7 +146,10 @@ def test_decode_drains_once_before_resident_updates(monkeypatch, captured_graph)
         manager.has_prefill = True
     submit_compute(pool, bindings[0], state)
     assert not state.copies[1].done
-    runner = SimpleNamespace(model=SimpleNamespace(_expert_offload_manager=manager))
+    runner = SimpleNamespace(
+        model=SimpleNamespace(_expert_offload_manager=manager),
+        model_state=SimpleNamespace(kvpp_is_dummy_run=False),
+    )
     for _ in range(3):
         prepare_batch(runner, SimpleNamespace(has_prefill=False))
         for binding in bindings:
@@ -161,7 +164,10 @@ def test_decode_drains_once_before_resident_updates(monkeypatch, captured_graph)
 def test_prompt_tail_full_replay_drains_and_fences_before_pool_miss(monkeypatch):
     manager, pool, bindings, state, load, calls = make_pool(monkeypatch)
     manager.graph_streams.add(object())
-    runner = SimpleNamespace(model=SimpleNamespace(_expert_offload_manager=manager))
+    runner = SimpleNamespace(
+        model=SimpleNamespace(_expert_offload_manager=manager),
+        model_state=SimpleNamespace(kvpp_is_dummy_run=False),
+    )
     prepare_batch(runner, SimpleNamespace(has_prefill=True, decode_graph_eligible=True))
     submit_compute(pool, bindings[0], state)
     assert not state.copies[1].done

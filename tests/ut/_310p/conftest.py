@@ -8,6 +8,7 @@ import pytest
 from vllm.triton_utils import dispatcher, triton
 
 from vllm_ascend._310p.worker.v2.sample.dispatch import register_sampling_kernel_overrides
+from vllm_ascend.worker.v2.sample.apply_top_k_top_p import _apply_top_k_top_p_pytorch
 
 
 @pytest.fixture(scope="module")
@@ -43,3 +44,12 @@ def sampling_kernel_overrides():
         else:
             del triton.next_power_of_2
         register_sampling_kernel_overrides.cache_clear()
+
+
+@pytest.fixture
+def cpu_top_k_top_p(monkeypatch):
+    """Run CPU sampler assertions with the reference filtering implementation."""
+    monkeypatch.setattr(
+        "vllm_ascend._310p.worker.v2.sampler.apply_top_k_top_p",
+        _apply_top_k_top_p_pytorch,
+    )

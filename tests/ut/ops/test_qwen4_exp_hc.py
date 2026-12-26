@@ -130,3 +130,143 @@ def test_hc_gate_mix_passes_wide_offset_flag(monkeypatch: pytest.MonkeyPatch) ->
 
     _, _, kwargs = row_block.launches[0]
     assert kwargs["WIDE_OFFSETS"] is True
+
+
+@pytest.mark.parametrize(
+    ("rows", "weight_shared", "expected_streams_per_program"),
+    (
+        (511, False, 1),
+        (512, False, 4),
+        (4096, True, 1),
+    ),
+)
+def test_hc_combine_norm_streams_per_program_dispatch(
+    rows: int,
+    weight_shared: bool,
+    expected_streams_per_program: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kernel = _KernelRecorder()
+    monkeypatch.setattr(hc, "_hc_combine_norm_kernel", kernel)
+
+    residual = torch.empty((rows, 40), dtype=torch.bfloat16)
+    block_output = torch.empty((rows, 10), dtype=torch.bfloat16)
+    injection = torch.empty((rows, 4), dtype=torch.bfloat16)
+    norm_weight = torch.empty(10 if weight_shared else 40, dtype=torch.bfloat16)
+    combined, normalized = hc._hc_combine_norm(residual, block_output, injection, norm_weight, 1e-6, 4)
+
+    assert combined.shape == residual.shape
+    assert normalized.shape == residual.shape
+    assert len(kernel.launches) == 1
+    grid, args, kwargs = kernel.launches[0]
+    expected_stream_groups = 4 // expected_streams_per_program
+    assert grid == (rows * expected_stream_groups,)
+    assert args[2] is injection
+    assert kwargs["HAS_INJECTION"] is True
+    assert kwargs["WEIGHT_SHARED"] is weight_shared
+    assert kwargs["STREAMS_PER_PROGRAM"] == expected_streams_per_program
+    assert kwargs["WIDE_OFFSETS"] is False
+
+
+@pytest.mark.parametrize("wide_tensor", ("residual", "block", "injection", "combined", "normalized"))
+def test_hc_combine_norm_detects_wide_offsets_for_all_tensors(wide_tensor: str) -> None:
+    strides = {
+        "residual": 40,
+        "block": 10,
+        "injection": 4,
+        "combined": 40,
+        "normalized": 40,
+    }
+    strides[wide_tensor] = hc._INT32_MAX
+
+    assert hc._hc_combine_norm_needs_wide_offsets(
+        2,
+        40,
+        10,
+        4,
+        strides["residual"],
+        strides["block"],
+        strides["injection"],
+        strides["combined"],
+        strides["normalized"],
+        True,
+    )
+
+
+def test_hc_combine_norm_passes_wide_offset_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    kernel = _KernelRecorder()
+    monkeypatch.setattr(hc, "_hc_combine_norm_kernel", kernel)
+    monkeypatch.setattr(hc, "_hc_combine_norm_needs_wide_offsets", lambda *_: True)
+
+    residual = torch.empty((512, 40), dtype=torch.bfloat16)
+    block_output = torch.empty((512, 10), dtype=torch.bfloat16)
+    injection = torch.empty((512, 4), dtype=torch.bfloat16)
+    norm_weight = torch.empty(40, dtype=torch.bfloat16)
+    hc._hc_combine_norm(residual, block_output, injection, norm_weight, 1e-6, 4)
+
+    _, _, kwargs = kernel.launches[0]
+    assert kwargs["STREAMS_PER_PROGRAM"] == 4
+    assert kwargs["WIDE_OFFSETS"] is True
+
+
+def test_segmented_final_norm_passes_wide_offset_flag(monkeypatch):
+    kernel = _KernelRecorder()
+    monkeypatch.setattr(hc, "_hc_combine_final_norm_segmented_kernel", kernel)
+    monkeypatch.setattr(hc, "_hc_combine_norm_needs_wide_offsets", lambda *_: True)
+    residual = torch.empty((2, 40), dtype=torch.bfloat16)
+    block = torch.empty((2, 10), dtype=torch.bfloat16)
+    injection = torch.empty((2, 4), dtype=torch.bfloat16)
+    hc._hc_combine_final_norm_segmented(residual, block, injection, torch.ones(40), 1e-6, 4)
+    assert len(kernel.launches) == 1
+    assert kernel.launches[0][2]["WIDE_OFFSETS"] is True
+
+
+@pytest.mark.parametrize(
+    "rows,block_rows,enabled,strided,expect_pair",
+    [
+        (15, 15, True, False, False),
+        (16, 15, True, False, False),
+        (16, 16, True, False, True),
+        (17, 17, True, False, True),
+        (16, 16, True, True, True),
+        (16, 16, False, False, False),
+    ],
+)
+def test_final_combine_dispatch(monkeypatch, rows, block_rows, enabled, strided, expect_pair):
+    masked, pair = _KernelRecorder(), _KernelRecorder()
+    monkeypatch.setattr(hc, "_textgr_decomposed_nz_supported", lambda: enabled)
+    monkeypatch.setattr(hc, "_hc_combine_final_kernel", masked)
+    monkeypatch.setattr(hc, "_hc_combine_final_rowpair_kernel", pair)
+    residual = torch.empty(rows, 10256 if strided else 10240, dtype=torch.bfloat16)[:, :10240]
+    block = torch.empty(block_rows, 2560, dtype=residual.dtype)
+    injection = torch.empty(rows, 4, dtype=residual.dtype)
+    assert hc._hc_combine_final(residual, block, injection, 4).shape == residual.shape
+    assert len(pair.launches) == int(expect_pair)
+    assert len(masked.launches) == int(not expect_pair)
+
+
+def test_empty_final_combine_skips_launch(monkeypatch):
+    kernel = _KernelRecorder()
+    monkeypatch.setattr(hc, "_hc_combine_final_kernel", kernel)
+    monkeypatch.setattr(hc, "_hc_combine_final_rowpair_kernel", kernel)
+    residual = torch.empty(0, 32)
+    assert hc._hc_combine_final(residual, torch.empty(0, 8), None, 4).shape == residual.shape
+    assert not kernel.launches
+
+
+@pytest.mark.parametrize("wrapper", [hc._hc_combine_final_norm, hc._hc_combine_final_norm_segmented])
+@pytest.mark.parametrize("rows,block_rows", [(0, 0), (4, 4), (4, 2)])
+def test_final_norm_validates_block_rows_before_launch(monkeypatch, wrapper, rows, block_rows):
+    kernel = _KernelRecorder()
+    monkeypatch.setattr(hc, "_hc_combine_norm_kernel", kernel)
+    monkeypatch.setattr(hc, "_hc_combine_final_norm_segmented_kernel", kernel)
+    residual = torch.empty(rows, 32)
+    block = torch.empty(block_rows, 8)
+    if block_rows < rows:
+        with pytest.raises(ValueError, match="one block-output row per residual row"):
+            wrapper(residual, block, None, torch.ones(8), 1e-6, 4)
+        assert not kernel.launches
+        return
+    combined, normalized = wrapper(residual, block, None, torch.ones(8), 1e-6, 4)
+    assert combined.shape == normalized.shape == residual.shape
+    assert len(kernel.launches) == int(rows > 0)

@@ -20,12 +20,14 @@ import numpy as np
 import pytest
 import torch
 import vllm.distributed as vllm_distributed
-from vllm.config import CUDAGraphMode
-from vllm.v1.kv_cache_interface import CircularBufferSpec
+from vllm.config import CUDAGraphMode, KVTransferConfig
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.attention.context_parallel import dsa_cp, dsa_v41_cp
-from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
+from vllm_ascend.attention.dsa_v41_flashmla_metadata import FlashMLADraftMetadataBuilder, FlashMLASWAMetadataBuilder
+from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, apply_prefill_as_decode_mask
+from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
@@ -39,13 +41,40 @@ from vllm_ascend.quantization.methods.w4a8.w4a8 import AscendW4A8DynamicLinearMe
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DSDynamicLinearMethod
 from vllm_ascend.weight_switch import ParallelOProjection, WeightSwitchConfig
 from vllm_ascend.worker.device_metadata import DeviceMetadataExecutor
-from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
+from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext, AscendPCPManager
+
+
+@pytest.mark.parametrize("actual,padded", [(4, 4), (3, 4), (0, 4), (0, 0)])
+@pytest.mark.parametrize("strided", [False, True])
+def test_cache_row_gather_keeps_padding_and_restore_order(monkeypatch, actual, padded, strided):
+    rows = torch.arange(actual * 6, dtype=torch.float32).reshape(actual, 6)
+    if strided:
+        rows = rows[:, ::2]
+    restore = torch.arange(padded * 2 - 1, -1, -1)
+    metadata = SimpleNamespace(local_num_tokens_after_padding=padded, hidden_restore_idx=restore)
+    inputs = []
+
+    def gather(value, dim):
+        assert dim == 0 and value.is_contiguous()
+        inputs.append(value)
+        return torch.cat((value, value + 10))
+
+    monkeypatch.setattr(dsa_v41_cp, "get_pcp_group", lambda: SimpleNamespace(all_gather=gather))
+    result = dsa_v41_cp.AscendDSAV41PCPImpl._gather_cache_rows(rows, metadata)
+    reference = rows.new_zeros((padded, rows.shape[1]))
+    reference[:actual].copy_(rows)
+    expected = torch.cat((reference, reference + 10)).index_select(0, restore)
+    assert torch.equal(result, expected)
+    if actual == padded and rows.is_contiguous() and actual:
+        assert inputs[0].data_ptr() == rows.data_ptr()
 
 
 @pytest.mark.parametrize("pcp", [False, True])
 def test_backend_selection_follows_current_target_or_draft_config(monkeypatch, pcp):
-    config = {"pcp": pcp}
-    monkeypatch.setattr(dsa_v41_cp, "is_pcp_enabled", lambda: config["pcp"])
+    from vllm.compilation.backends import set_model_tag
+
+    config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=8 if pcp else 1))
+    monkeypatch.setattr("vllm_ascend.attention.utils.get_current_vllm_config", lambda: config)
     expected = (
         (dsa_v41_cp.AscendDSAV41PCPMetadataBuilder, dsa_v41_cp.AscendDSAV41PCPImpl)
         if pcp
@@ -54,8 +83,9 @@ def test_backend_selection_follows_current_target_or_draft_config(monkeypatch, p
     assert dsa_v41_cp.get_v41_cp_classes() == expected
     assert dsa_v41.DeepseekV41CacheBackend.get_builder_cls() is expected[0]
     assert dsa_v41.DeepseekV41CacheBackend.supports_pcp()
-    config["pcp"] = False
-    assert dsa_v41_cp.get_v41_cp_classes() == (dsa_v41.AscendDSAV41MetadataBuilder, dsa_v41.AscendDSAV41Impl)
+    with set_model_tag("dspark_head"):
+        assert dsa_v41_cp.get_v41_cp_classes() == (dsa_v41.AscendDSAV41MetadataBuilder, dsa_v41.AscendDSAV41Impl)
+    assert dsa_v41_cp.get_v41_cp_classes() == expected
 
 
 LAYER = "model.layers.0.attn"
@@ -65,6 +95,32 @@ PREFIXES = {
     "index_k": "model.layers.0.indexer.k_cache",
     "compressor_state": "model.layers.0.compressor.state_cache",
 }
+
+
+def _rank_segments(batch, world, *, decode_sharded=False, dcp=1):
+    if batch.is_dummy:
+        return None
+    manager = AscendPCPManager(world, 0, torch.device("cpu"), shard_decode_requests=decode_sharded, dcp_world_size=dcp)
+    prefilling = apply_prefill_as_decode_mask(batch.is_prefilling_np, getattr(batch, "prefill_runs_as_decode_np", None))
+    segments, _ = manager._build_batch_layout(
+        batch.num_scheduled_tokens, batch.num_computed_tokens_np, prefilling, batch.query_start_loc_np
+    )
+    return segments
+
+
+def _c2_metadata(batch, rank_segments, rank):
+    return dsa_v41_cp.build_v41_pcp_c2_metadata(
+        batch,
+        len(rank_segments),
+        rank,
+        torch.device("cpu"),
+        rank_segments=rank_segments,
+        min_send_rows=0,
+        num_local_reqs=len(rank_segments[rank]),
+        num_ring_rows=0,
+        buffers=None,
+        buffer_capacity=0,
+    )
 
 
 @pytest.mark.parametrize("world", [2, 4, 8, 16])
@@ -84,6 +140,7 @@ def test_local_compressor_boundaries_preserve_request_tails_and_predecessors(wor
     positions = np.asarray(positions, dtype=np.int32)
     actual_tokens = int(starts[-1]) - drop_tail
     batch = SimpleNamespace(
+        is_dummy=False,
         num_reqs=len(lengths),
         num_tokens=actual_tokens,
         num_scheduled_tokens=lengths,
@@ -91,6 +148,8 @@ def test_local_compressor_boundaries_preserve_request_tails_and_predecessors(wor
         num_computed_tokens_np=positions,
         is_prefilling_np=np.ones(len(lengths), dtype=np.bool_),
     )
+    rank_segments = _rank_segments(batch, world)
+    optimistic_batch = SimpleNamespace(**(vars(batch) | {"num_computed_tokens_np": positions + 1}))
     rank_c2_metadata, rank_rows, gathered = [], [], []
     for rank in range(world):
         rows: list[int] = []
@@ -102,30 +161,8 @@ def test_local_compressor_boundaries_preserve_request_tails_and_predecessors(wor
                 if offset < length:
                     segment_starts.append((req, int(starts[req]) + offset))
                     rows.extend(range(int(starts[req]) + offset, int(starts[req]) + min(offset + chunk, length)))
-        c2_metadata = dsa_v41_cp.build_v41_pcp_c2_metadata(
-            batch,
-            world,
-            rank,
-            torch.device("cpu"),
-            decode_sharded=False,
-            min_send_rows=0,
-            num_local_reqs=len(segment_starts),
-            num_ring_rows=0,
-            buffers=None,
-            buffer_capacity=0,
-        )
-        optimistic = dsa_v41_cp.build_v41_pcp_c2_metadata(
-            SimpleNamespace(**(vars(batch) | {"num_computed_tokens_np": positions + 1})),
-            world,
-            rank,
-            torch.device("cpu"),
-            decode_sharded=False,
-            min_send_rows=0,
-            num_local_reqs=len(segment_starts),
-            num_ring_rows=0,
-            buffers=None,
-            buffer_capacity=0,
-        )
+        c2_metadata = _c2_metadata(batch, rank_segments, rank)
+        optimistic = _c2_metadata(optimistic_batch, rank_segments, rank)
         for field in fields(c2_metadata):
             torch.testing.assert_close(getattr(c2_metadata, field.name), getattr(optimistic, field.name))
         send_rows = torch.full_like(c2_metadata.send_token_indices, -1)
@@ -161,34 +198,62 @@ def test_local_compressor_boundaries_preserve_request_tails_and_predecessors(wor
                 assert predecessor == -1
 
 
+@pytest.mark.parametrize(
+    "dcp,segments",
+    [
+        (1, [[(0, 2)], [(2, 4), (4, 6)]]),
+        (2, [[(0, 2), (5, 6)], [(2, 4), (4, 5)]]),
+        (2, [[(0, 3), (8, 9)], [(3, 6), (6, 8)]]),
+    ],
+)
+def test_c2_indices_follow_runtime_tail_ownership(dcp, segments):
+    length = max(end for rank in segments for _, end in rank)
+    batch = SimpleNamespace(
+        is_dummy=False,
+        num_reqs=1,
+        num_tokens=length,
+        num_computed_tokens_np=np.array([0]),
+        num_scheduled_tokens=np.array([length]),
+        query_start_loc_np=np.array([0, length]),
+        is_prefilling_np=np.array([True]),
+    )
+    rank_segments = _rank_segments(batch, 2, decode_sharded=True, dcp=dcp)
+    metadata, sent = [], []
+    for rank, chunks in enumerate(segments):
+        rows = torch.tensor([row for start, end in chunks for row in range(start, end)], dtype=torch.long)
+        plan = _c2_metadata(batch, rank_segments, rank)
+        payload = torch.full_like(plan.send_token_indices, -1)
+        payload[plan.send_valid_mask] = rows[plan.send_token_indices[plan.send_valid_mask]]
+        sent.append(payload)
+        metadata.append(plan)
+
+    gathered = torch.cat(sent)
+    for plan, chunks in zip(metadata, segments):
+        assert gathered[plan.ring_source_row_indices].tolist() == list(range(length))
+        predecessors = [int(gathered[i]) if i >= 0 else -1 for i in plan.prev_token_row_indices]
+        assert predecessors == [start - 1 for start, _ in chunks]
+
+
 @pytest.mark.parametrize("world", [2, 4, 8])
 @pytest.mark.parametrize("query_len", [1, 4])
 def test_c2_metadata_uses_cached_short_prefill_decode_ownership(world, query_len):
     """Gather cached prompt tails from their decode owner, including draft tokens."""
     batch = SimpleNamespace(
+        is_dummy=False,
         num_reqs=2,
         num_tokens=1 + query_len,
+        num_computed_tokens_np=np.array([4, 127]),
         num_scheduled_tokens=np.array([1, query_len], dtype=np.int32),
         query_start_loc_np=np.array([0, 1, 1 + query_len], dtype=np.int32),
         is_prefilling_np=np.array([False, True]),
         prefill_runs_as_decode_np=np.array([False, True]),
     )
     # Decode requests are owned round-robin. Each rank's local rows start at zero.
+    rank_segments = _rank_segments(batch, world, decode_sharded=True)
     rank_rows = [[0], list(range(1, batch.num_tokens))] + [[] for _ in range(world - 2)]
     rank_metadata, gathered_rows = [], []
     for rank, rows in enumerate(rank_rows):
-        metadata = dsa_v41_cp.build_v41_pcp_c2_metadata(
-            batch,
-            world,
-            rank,
-            torch.device("cpu"),
-            decode_sharded=True,
-            min_send_rows=0,
-            num_local_reqs=int(bool(rows)),
-            num_ring_rows=0,
-            buffers=None,
-            buffer_capacity=0,
-        )
+        metadata = _c2_metadata(batch, rank_segments, rank)
         assert int(metadata.send_valid_mask.sum()) == len(rows)
         assert metadata.prev_token_row_indices.tolist() == ([-1] if rows else [])
         sent_rows = torch.full_like(metadata.send_token_indices, -1)
@@ -365,7 +430,7 @@ def builders(monkeypatch):
     for module in (dsa_v41, dsa_v41_cp):
         monkeypatch.setattr(module, "get_full_cos_and_sin_dsa_for_layer", lambda name: (full_cos, full_sin))
 
-    def make(world=2, rank=0, *, max_seqs=2, graph_sizes=(12, 24), dcp=1, decode_sharded=False):
+    def make(world=2, rank=0, *, max_seqs=2, graph_sizes=(12, 24), dcp=1, decode_sharded=False, role="kv_producer"):
         config = SimpleNamespace(
             parallel_config=SimpleNamespace(
                 tensor_parallel_size=1,
@@ -374,6 +439,22 @@ def builders(monkeypatch):
                 pcp_shard_decode_requests=decode_sharded,
             ),
             scheduler_config=SimpleNamespace(max_num_seqs=max_seqs, max_num_batched_tokens=64),
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="MultiConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config={
+                    "connectors": [
+                        {"kv_connector": "MooncakeConnectorV2", "kv_role": role},
+                        {
+                            "kv_connector": "AscendStoreConnector",
+                            "kv_role": role,
+                            "kv_connector_extra_config": {"use_layerwise": True},
+                        },
+                    ],
+                },
+            )
+            if role
+            else None,
             speculative_config=None if decode_sharded else SimpleNamespace(num_speculative_tokens=5),
             compilation_config=SimpleNamespace(
                 cudagraph_capture_sizes=graph_sizes,
@@ -381,13 +462,14 @@ def builders(monkeypatch):
             ),
             cache_config=SimpleNamespace(block_size=8),
             model_config=SimpleNamespace(
+                architecture="DeepseekV41ForCausalLM",
                 hf_text_config=SimpleNamespace(
                     sliding_window=4,
                     num_attention_heads=2,
                     head_dim=2,
                     qk_rope_head_dim=2,
                     index_topk=3,
-                )
+                ),
             ),
         )
         common = dict(block_size=8, num_kv_heads=1, head_size=2, dtype=torch.float32)
@@ -474,7 +556,10 @@ def _batch(world, rank, scenario, *, decode_sharded=False):
         [start + length for start, length in zip(computed, lengths)] + [0] * (global_reqs - num_reqs), dtype=torch.int32
     )
     padded_positions = torch.cat([positions, torch.zeros(global_padded - num_tokens, dtype=torch.int64)])
-    tables = torch.tensor([[2 + 2 * req, 3 + 2 * req] for req in range(global_reqs)], dtype=torch.int32)
+    if scenario == "dummy":
+        tables = torch.zeros((global_reqs, 2), dtype=torch.int32)
+    else:
+        tables = torch.tensor([[2 + 2 * req, 3 + 2 * req] for req in range(global_reqs)], dtype=torch.int32)
     slots = torch.cat(
         [
             16 * (req + 1) + torch.arange(start, start + length)
@@ -513,7 +598,8 @@ def _batch(world, rank, scenario, *, decode_sharded=False):
         gathered_slots[peer, : len(ids)] = slots[ids]
     context = AscendPCPAttentionContext(
         global_batch=global_batch,
-        global_block_tables=(tables, tables + 16),
+        segments_by_rank=_rank_segments(global_batch, world, decode_sharded=decode_sharded),
+        global_block_tables=(tables, tables if scenario == "dummy" else tables + 16),
         global_slot_mappings=torch.stack([global_slots, torch.where(global_slots >= 0, global_slots + 128, -1)]),
         hidden_restore_idx=restore,
     )
@@ -553,11 +639,9 @@ def _batch(world, rank, scenario, *, decode_sharded=False):
         positions=local_positions,
         is_prefilling=torch.tensor(local_flags),
         attn_state=scenario,
+        pcp_context=context,
+        pcp_cache_group_idx=0,
     )
-    # Populate the new common-metadata interface while retaining keyword
-    # arguments at call sites for compatibility with the branch's runner.
-    local.pcp_context = context
-    local.pcp_cache_group_idx = 0
     return SimpleNamespace(
         local=local,
         context=context,
@@ -595,11 +679,20 @@ def _build_planes(builders, batch):
 
 
 class TestPCPMetadata:
-    def test_sharded_decode_graph_reuses_c2_buffers_and_masks_padding(self, builders):
-        owners = builders(2, 1, specialized=True, decode_sharded=True)
+    def test_compact_replay_skips_c2_metadata(self, builders):
+        batch = _batch(2, 0, "prefill")
+        common = batch.local.replace(pcp_context=replace(batch.context, segments_by_rank=None))
+        swa = builders(specialized=True)["swa"]
+        metadata = swa.build(0, common, build_compressor_metadata=False)
+        assert metadata.c2_metadata is None
+        assert metadata.global_metadata.num_actual_tokens == len(batch.positions)
+
+    @pytest.mark.parametrize("rank", [0, 1])
+    def test_sharded_decode_graph_reuses_c2_buffers_and_masks_padding(self, builders, rank):
+        owners = builders(2, rank, specialized=True, decode_sharded=True)
         addresses = None
         for scenario in ("decode", "dummy", "decode"):
-            batch = _batch(2, 1, scenario, decode_sharded=True)
+            batch = _batch(2, rank, scenario, decode_sharded=True)
             batch.graph = True
             metadata = _build_planes(owners, batch)
             c2_metadata = metadata[PREFIXES["swa"]].c2_metadata
@@ -608,7 +701,10 @@ class TestPCPMetadata:
                 addresses = current
             assert current == addresses
             assert c2_metadata.send_token_indices.numel() == batch.local.num_input_tokens
-            assert torch.all(c2_metadata.ring_request_indices[len(batch.positions) :] == -1)
+            live = 0 if scenario == "dummy" else len(batch.positions)
+            assert torch.all(c2_metadata.ring_request_indices[live:] == -1)
+            assert c2_metadata.send_valid_mask.sum() == int(scenario != "dummy")
+            assert c2_metadata.ring_request_indices[:live].tolist() == list(range(live))
 
     @pytest.mark.parametrize("graph_width", [1, 8])
     @pytest.mark.parametrize("packed_cache", [False, True])
@@ -846,16 +942,57 @@ class TestPCPMetadata:
             assert swa_builder._a5_smla_metadata.data_ptr() == address
             assert torch.count_nonzero(swa_builder._global_builder._a5_smla_metadata) == 0
 
-    def test_rejects_unsupported_context(self, builders):
-        with pytest.raises(NotImplementedError, match="DCP=1"):
-            builders(dcp=2)
+    @pytest.mark.parametrize("rank", [0, 1])
+    @pytest.mark.parametrize("dcp", [2, 4])
+    def test_dcp_gathers_global_pages_for_local_fragments(self, builders, rank, dcp, monkeypatch):
+        build_layout = Mock(wraps=dsa_v41_cp.DCPReadLayout.build)
+        monkeypatch.setattr(dsa_v41_cp.DCPReadLayout, "build", build_layout)
+        owners = builders(rank=rank, dcp=dcp)
+        batch = _batch(2, rank, "prefill")
+        rows = (0, 0, 1, 1)
+        batch.context = replace(batch.context, local_to_global_req_indices=rows)
+        planes = _build_planes(owners, batch)
+        sharded = [plane for plane in planes.values() if getattr(plane, "dcp_read_layout", None) is not None]
+        assert sharded
+        assert build_layout.call_count == len(sharded)
+        for plane, call in zip(sharded, build_layout.call_args_list):
+            # C2 compresses cache lengths, but DCP stripes the original sequence.
+            _, lengths, max_length, block_size, world_size = call.args
+            torch.testing.assert_close(lengths, plane.global_metadata.seq_lens)
+            assert max_length == int(lengths.max())
+            assert block_size == plane.logical_block_size
+            assert world_size == dcp
+            layout = plane.dcp_read_layout
+            global_layout = plane.global_metadata.dcp_read_layout
+            assert layout.local_page_ids is global_layout.local_page_ids
+            torch.testing.assert_close(layout.block_table, global_layout.block_table[list(rows)])
+
+    @pytest.mark.parametrize("role", [None, "kv_consumer", "kv_both"])
+    def test_replicated_pcp_keeps_ordinary_metadata(self, builders, role):
+        for builder in builders(dcp=1, role=role).values():
+            assert builder.dcp_size == 1
+
+    def test_dcp_without_pcp_keeps_ordinary_read_metadata(self, builders):
+        common = _batch(2, 0, "decode").local
+        common = common.replace(slot_mapping=common.slot_mapping[: common.num_input_tokens])
+        for owner in builders(world=1, max_seqs=common.num_reqs).values():
+            config = owner.vllm_config
+            config.parallel_config.decode_context_parallel_size = 2
+            builder = dsa_v41.AscendDSAV41MetadataBuilder(
+                owner.kv_cache_spec, owner.layer_names, config, torch.device("cpu")
+            )
+            builder.prepare_source_rope()
+            metadata = builder.build(0, common)
+            assert metadata.dcp_read_layout is None
 
     def test_builds_ordinary_metadata_without_pcp_context(self, builders):
         # A replicated draft decode builds through PCP builders without a
         # PCP context and must get the ordinary, PCP=1-shaped metadata.
         common = _batch(2, 0, "decode").local
         # Replicated drafts keep rank-local slots, unlike target PCP batches.
-        common = common.replace(slot_mapping=common.slot_mapping[: common.num_input_tokens])
+        common = common.replace(
+            slot_mapping=common.slot_mapping[: common.num_input_tokens], pcp_context=None, pcp_cache_group_idx=None
+        )
         for builder in builders().values():
             metadata = builder.build(0, common)
             assert not isinstance(metadata, dsa_v41_cp.AscendDSAV41PCPMetadata)
@@ -940,6 +1077,12 @@ def runtime(builders, monkeypatch):
                 return torch.cat(rank_send_rows, dim=dim)
 
             monkeypatch.setattr(dsa_v41_cp, "get_pcp_group", lambda: SimpleNamespace(all_gather=gather))
+            monkeypatch.setattr(
+                dsa_v41_cp,
+                "all_gather_async",
+                lambda value, group: (group.all_gather(value, dim=0), None),
+            )
+            monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: None)
             projector.reference_input = torch.zeros_like(peers[rank])
             projector.reference_input[: len(batch.local_ids)] = canonical[batch.local_ids]
             projector.peer_inputs = [peer.masked_fill((peer == 9999.0), 0) for peer in peers]
@@ -1196,6 +1339,8 @@ class TestPCPBatchLifecycle:
 
         def scatter(cache, slots, values):
             block_size = 8 if cache.data_ptr() == attn.dsa_attn.swa_cache_layer.kv_cache.data_ptr() else 4
+            if block_size == 8:
+                state.events.append("write_swa")
             valid = slots[:, 0] >= 0
             stores.append(int(valid.sum()))
             indices = slots[valid, 0].long() * block_size + slots[valid, 1]
@@ -1236,6 +1381,7 @@ class TestPCPBatchLifecycle:
         for scenario in ("prefill", "decode", "dummy", "mixed", "empty", "decode"):
             stores.clear()
             ring_steps.clear()
+            state.events.clear()
             batch, metadata = state.run(scenario)
             expected_live = 0 if scenario == "dummy" else len(batch.positions)
             expected_completed = 0 if scenario == "dummy" else int((batch.positions % 2 == 1).sum())
@@ -1245,6 +1391,10 @@ class TestPCPBatchLifecycle:
             )
             assert ring_steps == ([expected_local] if batch.local_ids else [])
             assert stores == [expected_live, expected_completed, expected_completed, expected_completed]
+            if scenario == "prefill" and overlap and not packed:
+                gather_positions = [i for i, event in enumerate(state.events) if event == "cache_gather"]
+                assert len(gather_positions) == 3
+                assert gather_positions[0] < state.events.index("write_swa") < gather_positions[1]
             assert compressor._ring_pooled.shape == (64, 2)
 
 
@@ -1670,6 +1820,40 @@ def test_a5_async_plans_use_real_lengths_and_first_consumption_order(builders, m
         if addresses is not None:
             assert current == addresses
         addresses = current
+
+
+@pytest.mark.parametrize("draft", [False, True])
+def test_flashmla_decode_preserves_rows_without_smla_plans(builders, monkeypatch, draft):
+    fixture = builders(max_seqs=4)["swa"]
+    config = fixture.vllm_config
+    config.attention_config = SimpleNamespace(backend=AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41)
+    config.model_config.hf_text_config.compress_ratios = [0, 2, 1]
+    cls = FlashMLADraftMetadataBuilder if draft else FlashMLASWAMetadataBuilder
+    builder = cls(fixture.kv_cache_spec, fixture.layer_names, config, torch.device("cpu"))
+    builder._uses_a5_packed_cache = True
+    builder._a5_smla_metadata = torch.empty(dsa_v41.V41_METADATA_BUFFER_SIZE, dtype=torch.int32)
+    builder._a5_smla_length_rows = torch.empty(64, 1, dtype=torch.int32)
+    build_rows = Mock()
+    monkeypatch.setattr(builder, "_build_flashmla_decode_rows", build_rows)
+    monkeypatch.setattr(
+        dsa_v41,
+        "build_dspark_swa_indices",
+        lambda *args, **kwargs: (
+            torch.zeros((args[6], 1, 4), dtype=torch.int32),
+            torch.full((args[6], 1), 4, dtype=torch.int32),
+        ),
+    )
+
+    common = _batch(2, 0, "decode").local.replace(causal=not draft, pcp_context=None)
+    with builder.defer_device_metadata(in_graph=True):
+        result = builder.build(0, common, full_graph_mode=True)
+    assert result.a5_smla_plans is None
+    assert result.smla_metadata is None
+    assert not builder.take_device_metadata_tasks()
+    assert result.flat_slot_mapping is not None
+    build_rows.assert_called_once()
+    assert build_rows.call_args.args == (result,)
+    assert build_rows.call_args.kwargs["full_graph"] is True
 
 
 @pytest.mark.parametrize("in_graph", [False, True])

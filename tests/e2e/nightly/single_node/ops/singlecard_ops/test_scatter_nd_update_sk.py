@@ -8,6 +8,7 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
+from vllm_ascend.attention import indexer as indexer_module
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAIndexerMetadataBuilder
 from vllm_ascend.device.device_config import check_ascend_device_type
 from vllm_ascend.device.device_op import DeviceOperator
@@ -320,6 +321,7 @@ def test_indexer_cache_dispatch_for_keys_and_scales(key_dtype, scale_dtype, page
         patch.object(
             torch_npu, "npu_scatter_pa_cache", wraps=getattr(torch_npu, "npu_scatter_pa_cache", None), create=True
         ) as pa,
+        patch.object(indexer_module, "store_indexer_key_scale", wraps=indexer_module.store_indexer_key_scale) as store,
     ):
         AscendSFAIndexerBackend.write_cache(
             indexer,
@@ -332,8 +334,13 @@ def test_indexer_cache_dispatch_for_keys_and_scales(key_dtype, scale_dtype, page
         a5 = get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.FP8_OPTIMIZED
         expected_sk = not a5 and not page_gap
         expected_pa = a5 and not page_gap
+        # Page-strided FP8 keys and FP32 scales use one fused Triton store.
+        expected_store = (
+            indexer_module.HAS_TRITON and page_gap and (key_dtype, scale_dtype) == (torch.float8_e4m3fn, torch.float32)
+        )
+        assert store.call_count == int(expected_store)
         assert sk.call_count == (len(caches) if expected_sk else 0)
-        assert generic.call_count == (0 if expected_sk or expected_pa else len(caches))
+        assert generic.call_count == (0 if expected_sk or expected_pa or expected_store else len(caches))
         assert pa.call_count == (len(caches) if expected_pa else 0)
     for backing, reference in zip(backings, expected):
         torch.testing.assert_close(backing.view(torch.uint8).cpu(), reference, rtol=0, atol=0)

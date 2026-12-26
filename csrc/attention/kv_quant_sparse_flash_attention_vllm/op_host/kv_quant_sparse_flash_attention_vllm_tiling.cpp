@@ -33,6 +33,16 @@ using namespace ge;
 using namespace AscendC;
 namespace optiling {
 
+namespace {
+constexpr uint64_t KV_WORKSPACE_LIMIT_BYTES = 256ULL * 1024 * 1024;
+constexpr uint64_t MIN_KV_ROW_REUSE = 8;
+
+constexpr uint64_t PreparedKvRowBytes(uint32_t ropeHeadDim)
+{
+    return (512 + ropeHeadDim) * sizeof(uint16_t);
+}
+} // namespace
+
 inline std::string QSFAShapeToString(const gert::Shape &shape)
 {
     std::ostringstream oss;
@@ -470,6 +480,24 @@ void QSFAMlaTiling::Split()
 
 void QSFAMlaTiling::FillTilingBaseParamsMla()
 {
+    const auto &info = *qsfaInfo_;
+    const uint64_t physicalRows = static_cast<uint64_t>(info.totalBlockNum) * info.blockSize;
+    const uint64_t sparseReads = static_cast<uint64_t>(info.s1Size) * info.sparseBlockCount;
+    const uint64_t minSparseReads = MIN_KV_ROW_REUSE * physicalRows;
+    // Only prepare packed INT8 KV when reuse can amortize the extra GM traffic.
+    const bool prepareKv = info.npuArch == NpuArch::DAV_2201 &&
+        info.qLayout == QSFALayout::TND && info.kvLayout == QSFALayout::PA_BSND &&
+        info.inputQType == ge::DT_BF16 && info.inputKvType == ge::DT_INT8 &&
+        (info.ropeHeadDim == 0 || info.ropeHeadDim == 64) &&
+        info.n2Size == 1 && info.gSize == 64 && info.quantScaleRepoMode == 1 && info.keyQuantMode == 2 &&
+        info.tileSize == 128 && info.blockSize == 128 && info.sparseBlockSize == 1 &&
+        info.maxBlockNumPerBatch <= 256 && info.sparseBlockCount <= 2560 && sInnerSize_ == 512 &&
+        perfMode_ == QSFAPerfMode::V_TEMPLATE_MODE && physicalRows > 0 &&
+        physicalRows <= KV_WORKSPACE_LIMIT_BYTES / PreparedKvRowBytes(info.ropeHeadDim) &&
+        sparseReads >= minSparseReads;
+    tilingData_.baseParams.set_kvWorkspacePages(prepareKv ? info.totalBlockNum : 0U);
+    tilingData_.baseParams.set_kvWorkspaceMinReads(prepareKv ? static_cast<uint32_t>(minSparseReads) : 0U);
+
     tilingData_.baseParams.set_batchSize(qsfaInfo_->bSize);
     tilingData_.baseParams.set_seqSize(qsfaInfo_->s2Size);
     tilingData_.baseParams.set_qSeqSize(qsfaInfo_->s1Size);
@@ -601,6 +629,8 @@ void QSFAMlaTiling::GetWorkspaceSize()
         workspaceSize_ += 4 * 128 * 4 * (2 * actCoreNum); // 4:缓存有效mte2 size的长度 128:份数  4:512B对齐的长度  2:aiv核数
     }
 
+    workspaceSize_ += static_cast<uint64_t>(tilingData_.baseParams.get_kvWorkspacePages()) *
+                      qsfaInfo_->blockSize * PreparedKvRowBytes(qsfaInfo_->ropeHeadDim);
     CalcFDWorkSpace(actCoreNum);
 }
 

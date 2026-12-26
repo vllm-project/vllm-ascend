@@ -15,6 +15,7 @@ from vllm_ascend.weight_switch import (
     WeightSwitchGatherSpec,
     WeightSwitchMixin,
     WeightSwitchRepeatSpec,
+    WeightSwitchState,
 )
 
 
@@ -136,6 +137,59 @@ def test_prepare_layer_for_parallel_weight_load_uses_one_composed_checkpoint_sli
     assert state.gather_parts["weight"].full_tensor.shape == (3, 4)
 
 
+@pytest.mark.parametrize("shard_dim", [1, 0], ids=["input", "output"])
+@pytest.mark.parametrize("checkpoint", ["full", "outer", "local"])
+@pytest.mark.parametrize("rank", range(4))
+def test_prepare_layer_for_parallel_weight_load_preserves_mxfp4_bytes(
+    shard_dim: int, checkpoint: str, rank: int
+) -> None:
+    # Two outer TP ranks, each split across two weight-switch ranks.
+    config = WeightSwitchConfig(group=object(), world_size=2, rank=rank % 2)
+    partition = WeightLoadPartition(world_size=4, rank=rank)
+    layer = torch.nn.Module()
+    layer.input_size = 512
+    layer.output_size = 64
+    layer.input_size_per_partition = layer.input_size // 2 if shard_dim == 1 else layer.input_size
+    layer.output_size_per_partition = layer.output_size // 2 if shard_dim == 0 else layer.output_size
+    layer.output_partition_sizes = [layer.output_size_per_partition]
+
+    # Each byte holds two FP4 weights or the E8M0 scale for 32 weights.
+    formats = (("weight", torch.float4_e2m1fn_x2, 2), ("weight_scale", torch.float8_e8m0fnu, 32))
+    for name, _, group_size in formats:
+        shape = (layer.output_size_per_partition, layer.input_size_per_partition // group_size)
+        param = torch.nn.Parameter(torch.empty(shape, dtype=torch.uint8), requires_grad=False)
+        param.input_dim = 1
+        param.output_dim = 0
+        param.is_sharded_weight = checkpoint != "full"
+        param.weight_loader = MagicMock(side_effect=AssertionError("unexpected fallback to the TP loader"))
+        layer.register_parameter(name, param)
+
+    method = _TestLinearMethod()
+    if shard_dim == 1:
+        method.prepare_layer_for_parallel_weight_load(layer, config, partition)
+    else:
+        method.prepare_layer_for_parallel_output_weight_load(layer, config, partition)
+
+    for name, dtype, group_size in formats:
+        shard_shape = [layer.output_size, layer.input_size // group_size]
+        shard_shape[shard_dim] //= partition.world_size
+        # All 256 encodings per shard, with distinct offsets even when a row is exactly 256 bytes.
+        pattern = torch.arange(shard_shape[0] * shard_shape[1]).reshape(shard_shape).to(torch.uint8)
+        shards = [pattern + i for i in range(partition.world_size)]
+        full = torch.cat(shards, dim=shard_dim)
+        if checkpoint == "outer":
+            source = full.chunk(2, dim=shard_dim)[rank // 2]
+        elif checkpoint == "local":
+            source = shards[rank].clone()
+        else:
+            source = full
+        param = getattr(layer, name)
+        ptr = param.data_ptr()
+        param.weight_loader(param, source.view(dtype))
+        assert torch.equal(param, shards[rank])
+        assert param.data_ptr() == ptr
+
+
 def test_parallel_projection_prepares_pcp_load_shard_before_runtime_switching() -> None:
     class _LoadLayer(torch.nn.Module):
         def __init__(self) -> None:
@@ -248,6 +302,25 @@ def test_all_gather_wait_and_switch_restore_local_storage() -> None:
     method.switch_weight(layer, state, use_full_weight=False)
     for name, ptr in original_ptrs.items():
         assert getattr(layer, name).data_ptr() == ptr
+
+
+def test_wait_weight_all_gather_drains_later_handles_after_failure() -> None:
+    first_error = RuntimeError("weight all-gather failed")
+    weight = MagicMock()
+    weight.wait.side_effect = first_error
+    scale = MagicMock()
+    scale.wait.side_effect = RuntimeError("scale all-gather failed")
+    metadata = MagicMock()
+    handles = [weight, scale, metadata]
+    state = WeightSwitchState(handles=handles.copy())
+
+    with pytest.raises(RuntimeError, match="weight all-gather failed") as error:
+        WeightSwitchMixin.wait_weight_all_gather(state)
+
+    assert error.value is first_error
+    for handle in handles:
+        handle.wait.assert_called_once_with()
+    assert not state.handles
 
 
 @pytest.mark.parametrize(

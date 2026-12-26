@@ -17,11 +17,8 @@ from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import get_ip, make_zmq_path
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import (
-    MambaSpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
-)
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, MambaManager, SlidingWindowManager
+from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.outputs import KVConnectorOutput
 from zmq.constants import SocketOption, SocketType
 from zmq.error import Again
@@ -30,7 +27,6 @@ from vllm_ascend.ascend_config import (
     get_ascend_config,
     init_ascend_config,
 )
-from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakePCPTransferMetadata,
     MooncakePPTransferMetadata,
@@ -38,8 +34,13 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeTransferMetadata,
     MooncakeTransferMetadataGroups,
 )
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import zmq_ctx
-from vllm_ascend.distributed.kv_transfer.utils.utils import truncate_block_hashes_fallback
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
+    get_global_kv_cache_groups,
+    get_group_distinct_specs,
+    get_spec_dcp_size,
+    truncate_request_for_prefill,
+    zmq_ctx,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -68,7 +69,6 @@ class MooncakeMetadataThread(threading.Thread):
         ready_event: threading.Event,
     ) -> None:
         super().__init__(daemon=True, name=type(self).__name__)
-        encoder = msgspec.msgpack.Encoder()
         self.host = host
         self.port = port
         self.tp_size = tp_size
@@ -79,27 +79,14 @@ class MooncakeMetadataThread(threading.Thread):
         self.use_kv_pp = use_kv_pp
         if self.use_kv_pp and self.dcp_size != 1:
             raise ValueError(f"Mooncake KVPP cannot be combined with DCP, got dcp_size={self.dcp_size}")
-        metadata_by_pp_rank = self._merge_metadata_by_pp_rank(metadata)
-        self.encoded_metadata = encoder.encode(
-            MooncakeTransferMetadataGroups(
-                engine_id=engine_id,
-                scheduler_host=host,
-                scheduler_port=port,
-                pp_size=pp_size,
-                pcp_size=pcp_size,
-                dcp_size=dcp_size,
-                tp_size=tp_size,
-                use_kv_pp=self.use_kv_pp,
-                metadata_by_pp_rank=metadata_by_pp_rank,
-            )
-        )
+        self.update_metadata(metadata)
         logger.info(
             "Initialized Mooncake scheduler handshake metadata: engine_id=%s, "
             "worker_count=%d, pp_ranks=%s, tp_size=%d, pp_size=%d, "
             "pcp_size=%d, dcp_size=%d, use_kv_pp=%s",
             engine_id,
             len(metadata),
-            sorted(metadata_by_pp_rank),
+            list(range(pp_size)),
             tp_size,
             pp_size,
             pcp_size,
@@ -110,6 +97,24 @@ class MooncakeMetadataThread(threading.Thread):
         self.stop_event = threading.Event()
         self.error: Exception | None = None
         self.address = make_zmq_path("tcp", host, port)
+
+    def update_metadata(self, metadata: Mapping[int | tuple[int, ...], KVConnectorHandshakeMetadata]) -> None:
+        """Publish a complete new snapshot after worker transfer engines recover."""
+        encoder = msgspec.msgpack.Encoder()
+        metadata_by_pp_rank = self._merge_metadata_by_pp_rank(metadata)
+        self.encoded_metadata = encoder.encode(
+            MooncakeTransferMetadataGroups(
+                engine_id=self.engine_id,
+                scheduler_host=self.host,
+                scheduler_port=self.port,
+                pp_size=self.pp_size,
+                pcp_size=self.pcp_size,
+                dcp_size=self.dcp_size,
+                tp_size=self.tp_size,
+                use_kv_pp=self.use_kv_pp,
+                metadata_by_pp_rank=metadata_by_pp_rank,
+            )
+        )
 
     def _merge_metadata_by_pp_rank(
         self,
@@ -189,7 +194,13 @@ class MooncakeMetadataThread(threading.Thread):
                 for tp_rank, worker_metadata in workers_by_tp_rank.items():
                     mismatched_fields = [
                         field_name
-                        for field_name in ("block_size", "num_blocks", "cp_kv_cache_interleave_size")
+                        for field_name in (
+                            "block_size",
+                            "num_blocks",
+                            "cp_kv_cache_interleave_size",
+                            "hisparse_host_layers",
+                            "hisparse_shared_host",
+                        )
                         if getattr(worker_metadata, field_name) != getattr(reference, field_name)
                     ]
                     if mismatched_fields:
@@ -217,33 +228,43 @@ class MooncakeMetadataThread(threading.Thread):
                         )
                     if reference_layer_names is None:
                         reference_layer_names = worker_layer_names
-                    elif not self.use_kv_pp and worker_layer_names != reference_layer_names:
-                        raise ValueError(
-                            "Mooncake workers expose different KV-cache layers while KVPP is disabled: "
-                            f"PP rank {pp_rank}, PCP/TP rank {pcp_rank}/{tp_rank}"
-                        )
+                    elif not self.use_kv_pp:
+                        expected = reference_layer_names
+                        if reference.hisparse_shared_host and tp_rank != 0:
+                            expected = expected.difference(reference.hisparse_host_layers)
+                        if worker_layer_names != expected:
+                            raise ValueError(
+                                "Mooncake workers expose different KV-cache layers while KVPP is disabled: "
+                                f"PP rank {pp_rank}, PCP/TP rank {pcp_rank}/{tp_rank}"
+                            )
                     for local_layer_index, layer_name in enumerate(worker_metadata.layer_names):
+                        if self.use_kv_pp and worker_metadata.layer_dcp_sizes[local_layer_index] > 1:
+                            raise ValueError("Mooncake KVPP cannot be combined with per-layer sequence sharding")
                         layer_signature = (
                             worker_metadata.group_indices[local_layer_index],
                             worker_metadata.dcp_sharded[local_layer_index],
+                            worker_metadata.layer_dcp_sizes[local_layer_index],
                             worker_metadata.layer_block_sizes[local_layer_index],
                             worker_metadata.block_strides[local_layer_index],
                             worker_metadata.block_lens[local_layer_index],
                             worker_metadata.block_shapes[local_layer_index],
                             worker_metadata.block_size_scales[local_layer_index],
                             worker_metadata.indexer_replication_sizes[local_layer_index],
+                            layer_name in worker_metadata.nhd_layers,
                         )
                         previous_signature = layer_signature_by_name.get(layer_name)
                         if previous_signature is not None and previous_signature != layer_signature:
                             layer_field_names = (
                                 "group_indices",
                                 "dcp_sharded",
+                                "layer_dcp_sizes",
                                 "layer_block_sizes",
                                 "block_strides",
                                 "block_lens",
                                 "block_shapes",
                                 "block_size_scales",
                                 "indexer_replication_sizes",
+                                "nhd_layers",
                             )
                             mismatched_layer_fields = [
                                 field_name
@@ -260,6 +281,7 @@ class MooncakeMetadataThread(threading.Thread):
                             layer_source_by_name[layer_name] = (worker_metadata, local_layer_index)
                             layer_signature_by_name[layer_name] = layer_signature
             layer_names = sorted(layer_source_by_name)
+            layer_dcp_sizes: list[int] = []
             layer_block_sizes: list[int] = []
             group_indices: list[int] = []
             dcp_sharded: list[bool] = []
@@ -270,6 +292,7 @@ class MooncakeMetadataThread(threading.Thread):
             indexer_replication_sizes: list[int] = []
             for layer_name in layer_names:
                 worker_metadata, local_layer_index = layer_source_by_name[layer_name]
+                layer_dcp_sizes.append(worker_metadata.layer_dcp_sizes[local_layer_index])
                 layer_block_sizes.append(worker_metadata.layer_block_sizes[local_layer_index])
                 group_indices.append(worker_metadata.group_indices[local_layer_index])
                 dcp_sharded.append(worker_metadata.dcp_sharded[local_layer_index])
@@ -303,10 +326,13 @@ class MooncakeMetadataThread(threading.Thread):
                 metadata_by_pcp_rank[pcp_rank] = MooncakePCPTransferMetadata(metadata_by_tp_rank=metadata_by_tp_rank)
 
             merged[pp_rank] = MooncakePPTransferMetadata(
+                hisparse_host_layers=reference.hisparse_host_layers,
+                nhd_layers=tuple(name for name in layer_names if name in layer_source_by_name[name][0].nhd_layers),
                 block_size=reference.block_size,
                 cp_kv_cache_interleave_size=reference.cp_kv_cache_interleave_size,
                 num_blocks=reference.num_blocks,
                 layer_names=layer_names,
+                layer_dcp_sizes=layer_dcp_sizes,
                 layer_block_sizes=layer_block_sizes,
                 group_indices=group_indices,
                 dcp_sharded=dcp_sharded,
@@ -395,6 +421,7 @@ class MooncakeBaseConnectorScheduler:
         self.pp_size = vllm_config.parallel_config.pipeline_parallel_size
         self.tp_size = vllm_config.parallel_config.tensor_parallel_size
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
+        # Scheduler token spans use ordinary DCP; transfer sharding is per spec.
         self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
         self.max_device_id = (
             self.tp_size
@@ -413,9 +440,14 @@ class MooncakeBaseConnectorScheduler:
             self.kv_transfer_config.kv_port + self.max_device_id + vllm_config.parallel_config.data_parallel_index
         )
 
-        self.kv_cache_groups = kv_cache_config.kv_cache_groups
-        self.group_block_size = [group.kv_cache_spec.block_size for group in self.kv_cache_groups]
-        self.group_unique_specs = [self._get_group_unique_specs(group) for group in self.kv_cache_groups]
+        self.kv_cache_groups = list(get_global_kv_cache_groups(kv_cache_config))
+        self.group_block_size = [group.block_size for group in self.kv_cache_groups]
+        if self.ascend_config.kvpp_config.size > 1 and any(
+            get_spec_dcp_size(spec, self.dcp_size, is_circular=issubclass(group.manager_cls, CircularBufferManager)) > 1
+            for group in self.kv_cache_groups
+            for spec in get_group_distinct_specs(group)
+        ):
+            raise ValueError("Mooncake KVPP cannot be combined with per-layer sequence sharding")
         self.need_truncate = self._needs_prefill_token_truncation()
         self._logged_mamba_allocation = False
 
@@ -424,8 +456,11 @@ class MooncakeBaseConnectorScheduler:
     def _log_mamba_request_allocation(self, request_id: str, blocks: "KVCacheBlocks") -> None:
         if self._logged_mamba_allocation:
             return
-        for group_id, group_specs in enumerate(self.group_unique_specs):
-            for spec in group_specs:
+        for group_id, group in enumerate(self.kv_cache_groups):
+            params = group.manager_config.params
+            if not isinstance(params, MambaManager.Params):
+                continue
+            for spec in get_group_distinct_specs(group):
                 if not isinstance(spec, MambaSpec):
                     continue
                 block_ids = [block.block_id for block in blocks.blocks[group_id] if not block.is_null]
@@ -436,7 +471,7 @@ class MooncakeBaseConnectorScheduler:
                     self.engine_id,
                     request_id,
                     group_id,
-                    spec.num_speculative_blocks,
+                    params.num_speculative_blocks,
                     len(block_ids),
                     block_ids,
                     spec.page_size_bytes,
@@ -451,61 +486,48 @@ class MooncakeBaseConnectorScheduler:
         hf_config = getattr(self.vllm_config.model_config, "hf_config", None)
         compress_ratios = getattr(hf_config, "compress_ratios", None)
         uses_compressed_cache = isinstance(compress_ratios, (list, tuple, dict))
-        has_state_group = any(
-            isinstance(spec, MambaSpec) for group_specs in self.group_unique_specs for spec in group_specs
-        )
-        has_sliding_window_group = any(
-            isinstance(spec, SlidingWindowSpec) for group_specs in self.group_unique_specs for spec in group_specs
-        )
+        has_state_group = any(issubclass(group.manager_cls, MambaManager) for group in self.kv_cache_groups)
+        has_sliding_window_group = any(group.sliding_window_reach > 0 for group in self.kv_cache_groups)
         # D replays the final prompt token. P must retain SWA pages for that
         # same position rather than retire them for the next token's window.
         return uses_compressed_cache or has_state_group or has_sliding_window_group
 
-    @staticmethod
-    def _get_group_unique_specs(group: Any) -> list[Any]:
-        if not isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs):
-            return [group.kv_cache_spec]
-
-        specs = []
-        for layer_name in group.layer_names:
-            layer_spec = group.kv_cache_spec.kv_cache_specs[layer_name]
-            if layer_spec not in specs:
-                specs.append(layer_spec)
-        return specs
-
     def _get_transfer_block_ids(self, block_ids: BlockIds, prompt_len: int) -> BlockIds:
-        """Return prompt blocks while retaining evicted-block padding.
+        """Return transfer blocks clipped to the specified token endpoint.
 
-        Attention groups are clipped by their block size. Circular groups keep
-        their single state page. Mamba groups are not prompt-block aligned, so
-        only their speculative tail blocks are removed.
+        SWA groups retain only their window suffix, including null slots and an
+        unaligned boundary page. Circular groups keep their single state page.
+        Mamba groups only remove speculative tail blocks.
         """
         if not block_ids:
             return block_ids
 
-        assert len(block_ids) == len(self.group_unique_specs), "Number of KV cache groups must match"
+        assert len(block_ids) == len(self.kv_cache_groups), "Number of KV cache groups must match"
 
         transfer_block_ids: list[list[int]] = []
-        for blocks, block_size, group_specs in zip(
-            block_ids,
-            self.group_block_size,
-            self.group_unique_specs,
-        ):
-            if all(is_circular_kv_cache_spec(spec) for spec in group_specs):
+        for blocks, group in zip(block_ids, self.kv_cache_groups):
+            params = group.manager_config.params
+            if issubclass(group.manager_cls, CircularBufferManager):
                 # Circular caches own one request-lifetime ring block. It is
                 # state, not a prompt-aligned attention-block sequence.
                 transfer_block_ids.append(blocks)
-            elif any(isinstance(spec, MambaSpec) for spec in group_specs):
+            elif isinstance(params, MambaManager.Params):
                 # RecoverSSM stores its whole verify window in one state page,
                 # so draft tokens do not imply extra checkpoint blocks.
-                num_speculative_blocks = max(
-                    spec.num_speculative_blocks for spec in group_specs if isinstance(spec, MambaSpec)
-                )
+                num_speculative_blocks = params.num_speculative_blocks
                 transfer_block_ids.append(blocks[:-num_speculative_blocks] if num_speculative_blocks else blocks)
             else:
-                cp_size = max(1, self.dcp_size) if any(spec.dcp_sharded for spec in group_specs) else 1
-                num_prompt_blocks = cdiv(prompt_len, block_size * cp_size)
-                transfer_block_ids.append(blocks[:num_prompt_blocks])
+                # Indexer CP shards storage within a logical block. Only
+                # ordinary DCP multiplies the scheduler block's token span.
+                block_size = group.block_size * (self.dcp_size if group.dcp_sharded else 1)
+                end = min(len(blocks), cdiv(prompt_len, block_size))
+                start = 0
+                if isinstance(params, SlidingWindowManager.Params):
+                    # Include replay history and one extra page for an unaligned boundary.
+                    window = params.sliding_window + params.extra_retained_tokens
+                    keep = cdiv(window, block_size) + 1
+                    start = max(0, end - keep)
+                transfer_block_ids.append(blocks[start:end])
         return tuple(transfer_block_ids)
 
     def _state_prefill_token_count(self, num_prompt_tokens: int) -> int:
@@ -514,43 +536,16 @@ class MooncakeBaseConnectorScheduler:
             return num_prompt_tokens - 1
         return num_prompt_tokens
 
-    def _truncate_request_for_prefill(self, request: "Request") -> None:
-        """Drop the last P-side prompt token for stateful model transfer."""
-        params = request.kv_transfer_params
-        if (
-            params is None
-            or not self.need_truncate
-            or params.get("_p_side_truncated")
-            or request.num_prompt_tokens <= 1
-        ):
-            return
-
-        if request.prompt_token_ids is not None:
-            request.prompt_token_ids.pop()
-        elif request.prompt_embeds is not None:
-            request.prompt_embeds = request.prompt_embeds[:-1]
-        else:
-            return
-
-        request._all_token_ids.pop()
-        request.num_prompt_tokens -= 1
-        request.max_tokens = 1
-        hash_block_size = self.kv_cache_config.hash_block_size
-        assert hash_block_size is not None
-        lookahead = self.vllm_config.num_hash_lookahead_tokens
-        truncate_hashes = getattr(request, "truncate_block_hashes", None)
-        if callable(truncate_hashes):
-            truncate_hashes(hash_block_size, lookahead)
-        else:
-            truncate_block_hashes_fallback(request, hash_block_size, lookahead)
-        params["_p_side_truncated"] = True
-
     def on_new_request(self, request: "Request") -> None:
         # Truncate before local prefix-cache lookup so its hit count stays
         # consistent with the prompt length used by the scheduler.
         params = request.kv_transfer_params
         if params is not None and params.get("do_remote_decode") and self.need_truncate:
-            self._truncate_request_for_prefill(request)
+            truncate_request_for_prefill(
+                request,
+                hash_block_size=self.kv_cache_config.hash_block_size,
+                lookahead=self.vllm_config.num_hash_lookahead_tokens,
+            )
 
     def shutdown(self) -> None:
         """Release scheduler-side resources when the engine shuts down."""

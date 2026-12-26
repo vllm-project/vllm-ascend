@@ -77,7 +77,7 @@ DeepSeek-V3.2 是一种稀疏注意力模型。其主要架构与 DeepSeek-V3.1 
 | `DeepSeek-V3.2-Exp-W8A8` |  1 台 Atlas 800 A3（64GB × 16）节点或 2 台 Atlas 800 A2（64GB × 8）节点 | [ModelScope](https://www.modelscope.cn/models/vllm-ascend/DeepSeek-V3.2-Exp-W8A8) \| [Hugging Face](https://huggingface.co/deepseek-ai/DeepSeek-V3.2) |
 | `DeepSeek-V3.2-W8A8` | 1 台 Atlas 800 A3（64GB × 16）节点或 2 台 Atlas 800 A2（64GB × 8）节点 | [ModelScope](https://www.modelscope.cn/models/vllm-ascend/DeepSeek-V3.2-W8A8/) \|    [Hugging Face](https://huggingface.co/deepseek-ai/DeepSeek-V3.2) |
 
-> **路径说明：** 请将模型权重下载至您指定的目录，并记录该路径。例如：`/root/.cache/modelscope/hub/models/vllm-ascend/DeepSeek-V3.2-W8A8`，后续部署命令中将使用 `<YOUR_MODEL_PATH>` 占位符，请替换为此处记录的路径。
+> **路径说明：** 请将模型权重下载至用户指定的目录，并记录该路径。例如：`/root/.cache/modelscope/hub/models/vllm-ascend/DeepSeek-V3.2-W8A8`，后续部署命令中将使用 `<YOUR_MODEL_PATH>` 占位符，请替换为此处记录的路径。
 
 ### 3.2 验证多节点通信（可选）
 
@@ -92,11 +92,11 @@ DeepSeek-V3.2 是一种稀疏注意力模型。其主要架构与 DeepSeek-V3.1 
 - 提供具体的安装步骤与命令（参数需解释含义、取值范围、单位等）。
 - 版本号书写规范：优先使用占位符（值统一配置）；若使用固定值且该值与文档验证版本不一致，须加注释“请按实际版本替换”。
 - 提供验证命令及预期状态：指导用户通过执行命令（如 docker ps）检查安装结果，说明成功时的状态码或输出特征，**并提供完整的回显信息示例**。
-- 若模型仅支持单一硬件系列（如仅支持Atlas 300I DUO），须在安装章节开头明确说明；若支持多硬件系列（如 A3/A2 系列），须使用标签页语法将它们分开展示，并按新机型优先的顺序排列。关于 MkDocs 与 Sphinx 框架在标签页语法上的具体差异，请参阅 [语法补充](template-supplement.md#3-tabs)。
+- 若模型仅支持单一硬件系列（如仅支持Atlas 300I Duo），须在安装章节开头明确说明；若支持多硬件系列（如 A3/A2 系列），须使用标签页语法将它们分开展示，并按新机型优先的顺序排列。关于 MkDocs 与 Sphinx 框架在标签页语法上的具体差异，请参阅 [语法补充](template-supplement.zh.md#4-标签页)。
 
 ### 4.1 Docker镜像安装
 
-**示例：（关于 MkDocs + Material 标签语法（`=== "label"`）和 Sphinx + MyST-Parser 标签语法（`::::{tab-item}`），请参阅[语法补充](template-supplement.md#3-tabs)。**
+**示例：（关于 MkDocs + Material 标签语法（`=== "label"`）和 Sphinx + MyST-Parser 标签语法（`::::{tab-item}`），请参阅[语法补充](template-supplement.zh.md#4-标签页)）。**
 
 === "A3 series"
 
@@ -114,7 +114,7 @@ DeepSeek-V3.2 是一种稀疏注意力模型。其主要架构与 DeepSeek-V3.1 
 
 ### 4.2 源码安装
 
-**示例：**  略
+**示例：** 略
 
 ## 5 在线服务化部署 {: #5-online-service-deployment }
 
@@ -123,7 +123,7 @@ DeepSeek-V3.2 是一种稀疏注意力模型。其主要架构与 DeepSeek-V3.1 
 - 在启动命令下方提供常见问题指引，如公共FAQ中已有描述可直接链接呈现。
 - 模型路径规范：部署命令中，模型路径须使用变量占位符 `<YOUR_MODEL_PATH>`，并注释提示用户根据3.1章节记录的路径替换该占位符。
 - **商发模型**的配置脚本需要和版本出口某个场景下最优性能保持一致（禁止使用未经验证调优的通用启动脚本）。
-- 若模型仅支持单一硬件系列（如仅支持Atlas 300I DUO），须在安装章节开头明确说明；若支持多硬件系列（如 A3/A2 系列），须使用标签页语法将它们分开展示，并按新机型优先的顺序排列。关于 MkDocs 与 Sphinx 框架在标签页语法上的具体差异，请参阅 [语法补充](template-supplement.md#3-tabs)。
+- 若模型仅支持单一硬件系列（如仅支持Atlas 300I Duo），须在安装章节开头明确说明；若支持多硬件系列（如 A3/A2 系列），须使用标签页语法将它们分开展示，并按新机型优先的顺序排列。关于 MkDocs 与 Sphinx 框架在标签页语法上的具体差异，请参阅 [语法补充](template-supplement.zh.md#4-标签页)。
 - 提供成功启动时的输出样例
 
 ### 5.1 单机在线部署
@@ -260,7 +260,7 @@ lm_eval \
 
 ### 9.2 调优思路
 
-#### 9.2.1  模型特有优化
+#### 9.2.1 模型特有优化
 
 **资料写作要求：**
 
@@ -289,5 +289,5 @@ lm_eval \
 
 **资料写作要求：**
 
-- 在章节开头添加说明：常见环境、安装、通用参数问题请参考[公共FAQs](../faqs.md)；本章仅收录本模型特有疑难问题。
-- 针对**本模型特有疑难问题** ，提供以下要素：问题现象描述、原因分析、解决措施。
+- 在章节开头添加说明：常见环境、安装、通用参数问题请参考[公共FAQ](../faqs.md)；本章仅收录本模型特有疑难问题。
+- 针对**本模型特有疑难问题**，提供以下要素：问题现象描述、原因分析、解决措施。

@@ -1,0 +1,314 @@
+#
+# Copyright (c) 2026 vLLM Ascend contributors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# This file is a part of the vllm-ascend project.
+#
+
+name: Main2Main PR Maintenance
+
+run-name: >-
+  Main2Main · ${{
+    github.event_name == 'workflow_dispatch' &&
+      format('fix-retry PR #{0}', github.event.inputs.pr) ||
+    (github.event.action == 'main2main-patrol' &&
+      'patrol' ||
+      format('{0} PR #{1}',
+             github.event.client_payload.slash_command.args.all,
+             github.event.client_payload.pull_request.number))
+  }}
+
+# One entry point for the maintenance of the open main2main PRs:
+#
+#   repository_dispatch: main2main-patrol (external scheduler)
+#     The patrol inspects the newest open main2main PR that submitter-dev
+#     opened and comments at most one slash command (it never runs rebase/fix
+#     itself).  Busy PRs (pending CI/AI-review statuses, active PR CI or
+#     main2main command runs, recent pushes) are skipped; each command carries
+#     a hidden marker so the same head + action is not requested twice:
+#       open AI-review finding  -> /pr main2main --resolve-review
+#       conflict (dirty)        -> /pr main2main --rebase
+#       ci-e2e-main2main failed -> /ci rerun (infra only) or
+#                                  /pr main2main --fix (content) or
+#                                  /pr main2main --rebase (rebase/csrc)
+#       AI review cleared       -> /ci run
+#     Older open PRs are never considered.  Personal main2main PRs are never
+#     touched.  The project's external scheduler pings the repository every
+#     two hours:
+#
+#       POST https://api.github.com/repos/vllm-project/vllm-ascend/dispatches
+#       Authorization: Bearer <token with Contents read/write>
+#       {"event_type": "main2main-patrol"}
+#
+#     The client payload is ignored — PR selection happens server-side in the
+#     patrol job — and, like a native cron, the dispatch only runs this
+#     workflow from the default branch.
+#
+#   repository_dispatch: main2main-command
+#     /pr main2main --rebase                     rebase that PR onto latest main
+#     /pr main2main --fix                        repair failing CI through a
+#                                                verified fix chain (scan -> apply
+#                                                -> targeted verify -> write-back;
+#                                                the PR head only moves after the
+#                                                targeted verification passes)
+#     /pr main2main --resolve-review [F001 ...]  address AI review findings / human threads
+#
+#     The command only acts on the PR it is commented on, refuses personal
+#     main2main PRs authored by anyone else, and only a user listed in the
+#     MAIN2MAIN_OPERATORS repository variable or a triage+ member may run
+#     it (no PR-author exception).  All commands execute through the shared
+#     _main2main_pr_job.yaml reusable workflow; --fix additionally passes its
+#     round and source-run-id through on the retry path below.
+#
+#   workflow_dispatch (fix retry)
+#     The --fix chain's write-back job dispatches this automatically when the
+#     targeted verification failed: pr selects the PR, round the chain round
+#     (2), and source-run-id the run whose verification failed, so the retry
+#     scans exactly those failed jobs.  It can also be triggered manually for
+#     an operator-driven retry.
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: 'Pull request number to repair'
+        required: true
+        type: string
+      round:
+        description: 'Fix chain round (1-2)'
+        required: false
+        type: string
+        default: '1'
+      source-run-id:
+        description: 'Round 2+: the run whose verification failed (empty scans the PR head)'
+        required: false
+        type: string
+        default: ''
+  repository_dispatch:
+    types: [main2main-command, main2main-patrol]
+
+# Container jobs default to sh, whose lack of `pipefail` breaks the inline
+# `set -euo pipefail` scripts; run every step under bash like
+# _main2main_pr_job.yaml does.
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  contents: read
+  # Ceiling for _main2main_pr_job.yaml and, through it, _selected_tests.yaml
+  # (the fix chain's verify job): those callees request pull-requests: read,
+  # and a callee may not request a scope the caller does not grant or the
+  # whole workflow fails to parse. Nothing here writes with the GITHUB_TOKEN
+  # — comments, reactions and pushes all run on PAT_TOKEN / DEV_SUBMITTER_TOKEN.
+  pull-requests: read
+
+jobs:
+  patrol:
+    if: github.event_name == 'repository_dispatch' && github.event.action == 'main2main-patrol'
+    runs-on: linux-cpu-2
+    timeout-minutes: 30
+    concurrency:
+      group: main2main-patrol
+      cancel-in-progress: false
+    container:
+      image: quay.io/ascend-ci/vllm-ascend:ai-review
+    env:
+      GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+    steps:
+      - name: Checkout the install script
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/workflows/scripts/install_main2main_flow.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Install main2main_flow
+        run: bash .github/workflows/scripts/install_main2main_flow.sh
+
+      - name: Triage the newest open main2main PR
+        run: |
+          set -euo pipefail
+          python3 -m main2main_flow.pr_maintenance patrol
+
+  authorize:
+    if: github.event_name == 'repository_dispatch' && github.event.action == 'main2main-command'
+    runs-on: linux-cpu-2
+    timeout-minutes: 10
+    container:
+      image: quay.io/ascend-ci/vllm-ascend:ai-review
+    outputs:
+      authorized: ${{ steps.auth.outputs.authorized }}
+      action: ${{ steps.auth.outputs.action }}
+      findings: ${{ steps.auth.outputs.findings }}
+      pr: ${{ steps.auth.outputs.pr }}
+    env:
+      GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+      PR_NUMBER: ${{ github.event.client_payload.pull_request.number }}
+      ACTOR: ${{ github.event.client_payload.github.payload.comment.user.login }}
+      ARGS: ${{ github.event.client_payload.slash_command.args.all }}
+      # Comma/space/newline separated GitHub logins allowed to run
+      # /main2main regardless of their repository role, so outside
+      # collaborators do not need triage. Repository variable
+      # MAIN2MAIN_OPERATORS (Settings -> Secrets and variables -> Actions ->
+      # Variables); unset means the list authorizes nobody.
+      MAIN2MAIN_OPERATORS: ${{ vars.MAIN2MAIN_OPERATORS }}
+    steps:
+      - name: Checkout the install script
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/workflows/scripts/install_main2main_flow.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Install main2main_flow
+        run: bash .github/workflows/scripts/install_main2main_flow.sh
+
+      - name: Authorize and validate
+        id: auth
+        run: |
+          set -euo pipefail
+          PR="${PR_NUMBER:-}"
+          if [ -z "$PR" ] || [ "$PR" = "null" ]; then
+            echo "authorized=false" >> "$GITHUB_OUTPUT"
+            echo "reason=/main2main must be commented on a pull request." >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "pr=$PR" >> "$GITHUB_OUTPUT"
+
+          PARSE=$(python3 -m main2main_flow.pr_maintenance parse --args="$ARGS")
+          if [ "$(printf '%s' "$PARSE" | jq -r '.ok')" != "true" ]; then
+            REASON=$(printf '%s' "$PARSE" | jq -r '.reason')
+            echo "authorized=false" >> "$GITHUB_OUTPUT"
+            echo "reason=$REASON" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "action=$(printf '%s' "$PARSE" | jq -r '.action')" >> "$GITHUB_OUTPUT"
+          echo "findings=$(printf '%s' "$PARSE" | jq -r '(.findings // []) | join(" ")')" >> "$GITHUB_OUTPUT"
+
+          PERMISSION_JSON=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$ACTOR/permission" 2>/dev/null || echo '{}')
+          ROLE=$(echo "$PERMISSION_JSON" | jq -r '.role_name // empty')
+          LEGACY_PERM=$(echo "$PERMISSION_JSON" | jq -r '.permission // empty')
+
+          # Operator allowlist. Logins are case-insensitive, like GitHub
+          # logins; a comma in the variable is just another separator, and an
+          # empty or unset list matches nobody.
+          IS_OPERATOR=false
+          ACTOR_LC=$(printf '%s' "$ACTOR" | tr '[:upper:]' '[:lower:]')
+          for LOGIN in $(printf '%s' "${MAIN2MAIN_OPERATORS:-}" | tr ',' ' '); do
+            if [ "$(printf '%s' "$LOGIN" | tr '[:upper:]' '[:lower:]')" = "$ACTOR_LC" ]; then
+              IS_OPERATOR=true
+              break
+            fi
+          done
+
+          ALLOWED=false
+          case "$ACTOR:$ROLE" in
+            *:triage|*:write|*:maintain|*:admin) ALLOWED=true ;;
+          esac
+          # The legacy `permission` field also accepts a custom repository
+          # role that grants push (its role_name is the custom role's name
+          # and its `permission` reports write).
+          case "$ACTOR:$LEGACY_PERM" in
+            *:write|*:admin) ALLOWED=true ;;
+          esac
+          if [ "$IS_OPERATOR" = true ]; then
+            ALLOWED=true
+            echo "authorized via MAIN2MAIN_OPERATORS"
+          fi
+          if [ "$ALLOWED" != true ]; then
+            echo "authorized=false" >> "$GITHUB_OUTPUT"
+            echo "reason=Only a listed MAIN2MAIN_OPERATORS member or users with triage+ permission can run /main2main." >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          GUARD=$(python3 -m main2main_flow.pr_maintenance guard --pr "$PR")
+          if [ "$(printf '%s' "$GUARD" | jq -r '.ok')" != "true" ]; then
+            REASON=$(printf '%s' "$GUARD" | jq -r '.reason')
+            echo "authorized=false" >> "$GITHUB_OUTPUT"
+            echo "reason=This command only runs on submitter-dev main2main PRs ($REASON)." >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "authorized=true" >> "$GITHUB_OUTPUT"
+
+      - name: Explain rejection
+        if: steps.auth.outcome == 'success' && steps.auth.outputs.authorized != 'true'
+        env:
+          PR: ${{ steps.auth.outputs.pr }}
+          REASON: ${{ steps.auth.outputs.reason }}
+        run: |
+          set -euo pipefail
+          if [ -n "${PR:-}" ] && [ "$PR" != "null" ]; then
+            ALERT_BODY=$(printf -- "***\n> [!CAUTION]\n> **🤖 vLLM Ascend Bot** · \`/pr main2main\` rejected\n> %s" "$REASON")
+            jq -n --arg body "$ALERT_BODY" '{body: $body}' \
+              | gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --input -
+          fi
+
+      - name: Fail on rejection
+        if: steps.auth.outcome == 'success' && steps.auth.outputs.authorized != 'true'
+        run: exit 1
+
+  run:
+    needs: authorize
+    if: >-
+      ${{
+        github.event_name == 'repository_dispatch' &&
+        github.event.action == 'main2main-command' &&
+        needs.authorize.outputs.authorized == 'true'
+      }}
+    # All commands share this executor; mode 'fix' routes inside the reusable
+    # workflow to the scan/apply/verify/write-back chain.
+    uses: ./.github/workflows/_main2main_pr_job.yaml
+    with:
+      pr: ${{ needs.authorize.outputs.pr }}
+      mode: ${{ needs.authorize.outputs.action }}
+      findings: ${{ needs.authorize.outputs.findings }}
+      actor: ${{ github.event.client_payload.github.payload.comment.user.login }}
+      force: ${{ needs.authorize.outputs.action == 'rebase' }}
+    secrets: inherit
+
+  fix-retry:
+    if: github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/_main2main_pr_job.yaml
+    with:
+      pr: ${{ inputs.pr }}
+      mode: 'fix'
+      round: ${{ inputs.round }}
+      source-run-id: ${{ inputs.source-run-id }}
+    secrets: inherit
+
+  react:
+    needs: [authorize, run]
+    if: >-
+      ${{
+        always() &&
+        github.event_name == 'repository_dispatch' &&
+        github.event.action == 'main2main-command' &&
+        needs.authorize.outputs.authorized == 'true'
+      }}
+    runs-on: linux-cpu-1
+    steps:
+      - name: React to the triggering comment
+        uses: peter-evans/create-or-update-comment@v5
+        with:
+          token: ${{ secrets.PAT_TOKEN }}
+          repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
+          comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
+          # A fix chain that ends green (including a deliberate no-op such as
+          # "CI still running") is a success; the reaction follows the
+          # executor's single outcome.
+          reactions: ${{ needs.run.result == 'success' && 'hooray' || 'confused' }}

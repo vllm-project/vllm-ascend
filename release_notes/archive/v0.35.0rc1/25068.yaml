@@ -1,0 +1,16 @@
+pr: 25068
+entries:
+  - category: breaking
+    hardware: [A3]
+    text: >-
+      On Ascend A3, MemCache KV pools configured through AscendStoreConnector
+      previously accepted capacity from each worker's embedded LocalService.
+      Before upgrading, start a standalone LocalService on each node and
+      move the required pool DRAM and any SSD cache settings to its
+      configuration. In the separate worker configuration, set
+      `ock.mmc.local_service.dram.size` and `ock.mmc.local_service.hbm.size`
+      to `0GB` and `ock.mmc.local_service.storage.enabled` to `false`;
+      workers that contribute pool memory or enable local SSD offload now fail
+      at startup. Verify that the provider has registered capacity before
+      starting vLLM. See the KV Cache Pool guide's
+      [separated deployment procedure](https://docs.vllm.ai/projects/ascend/en/main/user_guide/feature_guide/kv_cache_pool_ascend_store.html#Memcache-and-vLLM-Separated-Deployment).

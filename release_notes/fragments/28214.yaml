@@ -1,0 +1,18 @@
+pr: 28214
+entries:
+  - category: breaking
+    text: >-
+      Sparse KV offload (`additional_config.sparse_kv_offload_config`) is deprecated and
+      will be removed in the next vLLM Ascend release. Migrate to HiSparse via
+      `hisparse_config` in `--attention-config` with `HiSparseConnector`.
+  - category: breaking
+    text: >-
+      GQA INT8 C8 pseudo-quantization is deprecated and will be removed in the next vLLM
+      Ascend release as FIA-based attention is retired. Use the A8C8 INT8 full-quantization
+      path (`QK_INT8_DYNAMIC_V_INT8` with `--kv-cache-dtype int8`) instead.
+  - category: breaking
+    text: >-
+      Legacy MLA INT8 C8 (FAKQuant) KV-cache quantization is deprecated and will be removed
+      in the next vLLM Ascend release because vLLM main no longer maintains the DeepSeek
+      V3/R1 series models and FIA-based attention is retired. The FP8 QuantFlashMLA path
+      used by Kimi DSpark C8 is not affected.

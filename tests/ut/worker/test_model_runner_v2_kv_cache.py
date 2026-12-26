@@ -12,14 +12,104 @@ from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import model_runner as upstream
 
-from vllm_ascend.patch.worker import patch_model_runner  # noqa: F401
+from vllm_ascend.patch.worker import patch_model_runner
+from vllm_ascend.utils import vllm_version_is
+
+
+@pytest.mark.parametrize("mode", ["no-draft", "decode", "context-only", "skip-verify"])
+def test_initialize_kv_cache_preserves_target_mapping(mode):
+    from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+    from vllm.v1.attention.backend import AttentionBackend, AttentionMetadataBuilder
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import KVCacheGroup
+
+    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+    from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
+
+    if mode == "skip-verify" and vllm_version_is("0.35.0"):
+        pytest.skip("prefill_skip_draft_verification requires vLLM main")
+
+    class Builder(AttentionMetadataBuilder):
+        def __init__(self, *args):
+            super().__init__(*args)
+
+        def build(self, common_prefix_len, common_attn_metadata, **kwargs):
+            return common_attn_metadata.block_table_tensor.item(), common_attn_metadata.slot_mapping.item()
+
+    class Backend(AttentionBackend):
+        get_builder_cls = staticmethod(lambda: Builder)
+        get_impl_cls = staticmethod(lambda: object)
+
+    context_only = mode == "context-only"
+    spec = speculator = None
+    names = ["target"]
+    if mode != "no-draft":
+        spec = SimpleNamespace(
+            num_speculative_tokens=3,
+            prefill_context_kv_only=context_only,
+            prefill_skip_draft_verification=mode == "skip-verify",
+        )
+        speculator = MagicMock(
+            spec=upstream.DraftModelSpeculator, draft_attn_layer_names={"draft"}, speculative_config=spec
+        )
+        names.insert(0, "draft")
+
+    runner = MagicMock(is_encoder_decoder=False, max_model_len=64, speculator=speculator, device=torch.device("cpu"))
+    runner.parallel_config = SimpleNamespace(
+        cp_kv_cache_interleave_size=1, use_ubatching=False, decode_context_parallel_size=1
+    )
+    runner.vllm_config.parallel_config = runner.parallel_config
+    runner.vllm_config.speculative_config = spec
+    runner.vllm_config.cache_config = runner.cache_config
+    runner.vllm_config.compilation_config.static_forward_context = {
+        name: MagicMock(
+            spec=AttentionLayerBase, get_attn_backend=lambda: Backend, num_heads=1, kv_sharing_target_layer_name=None
+        )
+        for name in names
+    }
+    cache_spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.float16)
+    groups = [KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(cache_spec)}) for name in names]
+    cache = KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=groups)
+    # Stop after the real builder setup, before device allocation.
+    runner.model_state.get_additional_cg_support.side_effect = StopIteration("built attention groups")
+    with (
+        patch.object(upstream, "init_attn_backend", wraps=upstream.init_attn_backend) as init,
+        pytest.raises(StopIteration, match="built attention groups"),
+    ):
+        patch_model_runner.initialize_kv_cache(runner, cache)
+    assert init.call_args.kwargs["draft_layer_names"] == ({"draft"} if speculator else None)
+    assert init.call_args.kwargs["no_attn_metadata_layer_names"] == ({"draft"} if context_only else set())
+    expected_counts = [int(not context_only), 1] if speculator else [1]
+    assert [len(group.metadata_builders) for groups in runner.attn_groups for group in groups] == expected_counts
+
+    # Filtering group 0 must preserve the target block table and slot mapping.
+    offsets = torch.tensor([0, 1], dtype=torch.int32)
+    blocks = torch.tensor([[[10]], [[20]]], dtype=torch.int32)
+    slots = torch.tensor([[3], [7]], dtype=torch.int32)
+    metadata = build_attn_metadata(
+        attn_groups=runner.attn_groups,
+        num_reqs=1,
+        num_tokens=1,
+        query_start_loc_gpu=offsets,
+        query_start_loc_cpu=offsets,
+        max_query_len=1,
+        seq_lens=offsets[1:],
+        max_seq_len=1,
+        block_tables=tuple(blocks[-len(names) :]),
+        slot_mappings=slots[-len(names) :],
+        kv_cache_config=runner.kv_cache_config,
+    )
+    expected = {"target": (20, 7)}
+    if mode in ("decode", "skip-verify"):
+        expected["draft"] = (10, 3)
+    assert metadata == expected
 
 
 def test_initialize_hisparse_slab_padding_survives_both_runner_copies():
     pytest.importorskip("vllm.v1.hisparse.backend")
     pytest.importorskip("vllm.v1.hisparse.binding")
     from vllm.v1.hisparse import binding
-    from vllm.v1.kv_cache_interface import KVCacheGroupSpec, KVCacheLayout, KVCacheTensor, SparseCacheRole
+    from vllm.v1.kv_cache_interface import KVCacheLayout, KVCacheTensor, SparseCacheRole
 
     from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
     from vllm_ascend.hisparse.backend import AscendHiSparseBackend
@@ -33,9 +123,14 @@ def test_initialize_hisparse_slab_padding_survives_both_runner_copies():
     indexer = AscendSFAIndexerCacheSpec(
         block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, cache_role=SparseCacheRole.INDEXER
     )
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheGroupRole
+
     groups = [
-        KVCacheGroupSpec(["source"], source, host_resident=True),
-        KVCacheGroupSpec(["indexer"], indexer),
+        KVCacheGroup.from_layers({"source": FullAttentionManager.layer_config(source)}, host_resident=True),
+        KVCacheGroup.from_layers(
+            {"indexer": FullAttentionManager.layer_config(indexer)}, role=KVCacheGroupRole.HISPARSE_INDEXER
+        ),
     ]
     tensors = [
         KVCacheTensor(3 * page, ["source"], page, page, host_resident=True),
@@ -58,10 +153,9 @@ def test_initialize_hisparse_slab_padding_survives_both_runner_copies():
     runner.vllm_config.attention_config.hisparse_config = None
     runner.vllm_config.kv_transfer_config.has_connector = lambda name: name == "AscendStoreConnector"
     runner.ascend_config.sparse_kv_offload_config.enabled = False
-    runner._kv_trace = None
     host = torch.empty(3 * page, dtype=torch.int8)
     backing = torch.empty(size + alignment - 1, dtype=torch.int8)
-    host_pool = SimpleNamespace(allocate=MagicMock(return_value=host))
+    host_pool = SimpleNamespace(allocate=MagicMock(return_value=host), registered=host)
     allocate = MagicMock(return_value=backing)
 
     def init_cache(
@@ -113,8 +207,10 @@ def test_initialize_hisparse_slab_padding_survives_both_runner_copies():
     host_pool.allocate.assert_called_once_with(3 * page)
     assert config.kv_cache_tensors is tensors
     assert [tensor.size for tensor in runner.kv_cache_config.kv_cache_tensors] == [3 * page, size]
-    views = register.call_args.args[1]
+    views = register.call_args.args[1 if vllm_version_is("0.35.0") else 2]
     assert views["source"].data_ptr() == host.data_ptr()
+    if not vllm_version_is("0.35.0"):
+        assert views.memory.registration_tensors[1][0] is host
     assert views["source"].shape == (3, 1, 128, 128)
     (view,) = views["indexer"]
     base = backing.data_ptr() + (-backing.data_ptr() % alignment)
@@ -184,7 +280,11 @@ def test_dispatch_preserves_sharded_pcp_request_count():
 def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_profiling, has_trackers):
     k, v, conv, ssm, single = [torch.empty(3, 4) for _ in range(5)]
     other = torch.empty(3, 4, device="meta")
-    caches = {"attention": (k, None, v), "mamba": [conv, ssm], "single": single, "other": other}
+    mamba_states = [conv, ssm]
+    if has_trackers and not vllm_version_is("0.35.0"):
+        mamba_states.append(torch.zeros((3, 2), dtype=torch.int32))
+    caches = {"attention": (k, None, v), "mamba": mamba_states, "single": single, "other": other}
+    expected_runner_cache_ids = [id(tensor) for tensor in (k, v, *mamba_states, single)]
     runner = MagicMock()
     runner.device = torch.device("cpu")
     runner.is_encoder_decoder = False
@@ -196,8 +296,8 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
     # the test exercises the KV-connector path only (main-only branch).
     runner.vllm_config.aux_output_config.enabled = False
     runner.jit_warmup_registry.activate.side_effect = nullcontext
-    stale_trackers = [torch.empty(3, dtype=torch.int32)]
-    runner.replayssm_block_copy_tensors = stale_trackers
+    if vllm_version_is("0.35.0"):
+        runner.replayssm_block_copy_tensors = [torch.empty(3, dtype=torch.int32)]
     trackers = [torch.zeros(3, dtype=torch.int32), torch.ones(3, dtype=torch.int32)] if has_trackers else []
     config = KVCacheConfig(num_blocks=3, kv_cache_tensors=[], kv_cache_groups=[])
     persistent_tables = MagicMock(name="persistent_block_tables")
@@ -215,7 +315,7 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
         assert resolved_config is runner.kv_cache_config
         assert block_tables is persistent_tables
         assert block_tables is not persistent_tables.input_block_tables
-        assert [id(tensor) for tensor in runner.kv_caches] == [id(tensor) for tensor in (k, v, conv, ssm, single)]
+        assert [id(tensor) for tensor in runner.kv_caches] == expected_runner_cache_ids
         registration_order.append("model_state")
 
     runner.model_state.initialize_kv_cache.side_effect = initialize_model_state
@@ -229,7 +329,10 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
         return trackers
 
     tracker_context = patch.object(
-        upstream, "get_replayssm_block_copy_tensors", side_effect=collect_initialized_trackers
+        upstream,
+        "get_replayssm_block_copy_tensors",
+        side_effect=collect_initialized_trackers,
+        create=not vllm_version_is("0.35.0"),
     )
     with (
         patch.object(upstream, "init_attn_backend", return_value=([], MagicMock(), [])),
@@ -247,10 +350,14 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
     ):
         upstream.GPUModelRunner.initialize_kv_cache(runner, config, is_profiling=is_profiling)
 
-    assert [id(tensor) for tensor in runner.kv_caches] == [id(tensor) for tensor in (k, v, conv, ssm, single)]
-    collect_trackers.assert_called_once_with(runner.compilation_config.static_forward_context)
-    assert runner.replayssm_block_copy_tensors is trackers
-    assert type(runner.replayssm_block_copy_tensors) is list
+    assert [id(tensor) for tensor in runner.kv_caches] == expected_runner_cache_ids
+    if vllm_version_is("0.35.0"):
+        collect_trackers.assert_called_once_with(runner.compilation_config.static_forward_context)
+        assert runner.replayssm_block_copy_tensors is trackers
+        assert type(runner.replayssm_block_copy_tensors) is list
+    else:
+        collect_trackers.assert_not_called()
+        assert "replayssm_block_copy_tensors" not in vars(runner)
     runner._register_sparse_kv_caches.assert_called_once_with(caches)
     runner.model_state.initialize_kv_cache.assert_called_once_with(runner.kv_cache_config, persistent_tables)
     if is_profiling:
@@ -259,7 +366,13 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
         assert runner.kv_connector is upstream.NO_OP_KV_CONNECTOR
     else:
         assert registration_order == ["allocate", "offload", "model_state", "connector"]
-        assert connector.call_args.args[1] is caches
+        if vllm_version_is("0.35.0"):
+            connector.assert_called_once_with(runner.vllm_config, caches)
+        else:
+            connector.assert_called_once_with(
+                runner.vllm_config, runner.kv_cache_config, caches, runner.output_copy_stream
+            )
+        assert connector.call_args.args[1 if vllm_version_is("0.35.0") else 2] is caches
         assert type(caches["attention"]) is tuple
         assert type(caches["mamba"]) is list
         assert caches["attention"][2] is v
@@ -325,3 +438,111 @@ def test_mrv2_block_copy_preserves_segmented_mamba_storage():
     torch.testing.assert_close(ssm[:2], before_ssm[:2])
     torch.testing.assert_close(ring_start, torch.tensor([10, 20, 10], dtype=torch.int32))
     torch.testing.assert_close(num_committed, torch.tensor([1, 2, 1], dtype=torch.int32))
+
+
+@pytest.fixture
+def grouped_copy_runner():
+    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+    runner = object.__new__(NPUModelRunner)
+    runner.kv_cache_config = SimpleNamespace(
+        num_blocks=4,
+        kv_cache_groups=[SimpleNamespace(layer_names=["gdn"]), SimpleNamespace(layer_names=["attention"])],
+    )
+    runner.kv_caches_by_layer = {
+        "gdn": torch.arange(32).reshape(4, 8),
+        "attention": torch.arange(32, 64).reshape(4, 8),
+    }
+    runner._cow_page_views = {}
+    return runner
+
+
+def _make_grouped_copy_output(copies, new_tables=(), cached_tables=()):
+    return SimpleNamespace(
+        kv_cache_block_copies=copies,
+        scheduled_new_reqs=[SimpleNamespace(block_ids=tables) for tables in new_tables],
+        scheduled_cached_reqs=SimpleNamespace(new_block_ids=list(cached_tables)),
+    )
+
+
+def test_grouped_copy_only_writes_selected_pages(grouped_copy_runner, monkeypatch):
+    runner = grouped_copy_runner
+    copies = [KVCacheBlockCopy(0, 2), KVCacheBlockCopy(0, 3)]
+    checkpoint = object()
+    out = _make_grouped_copy_output(copies, new_tables=[([2], [])], cached_tables=[None, ([3], [])])
+    out.mamba_prefill_checkpoints = checkpoint
+    gdn = runner.kv_caches_by_layer["gdn"]
+    attention = runner.kv_caches_by_layer["attention"]
+    untouched = attention.clone()
+
+    def prepare_requests(self, output):
+        assert output.kv_cache_block_copies is None
+        assert output.mamba_prefill_checkpoints is checkpoint
+        gdn[2:].zero_()
+
+    def unexpected_stack(*args, **kwargs):
+        pytest.fail("grouped copies should not stage a stack")
+
+    monkeypatch.setattr(upstream.GPUModelRunner, "update_requests", prepare_requests)
+    monkeypatch.setattr(torch, "stack", unexpected_stack)
+    runner.update_requests(out)
+
+    assert out.kv_cache_block_copies is copies
+    assert torch.equal(gdn[2], gdn[0])
+    assert torch.equal(gdn[3], gdn[0])
+    assert torch.equal(attention, untouched)
+
+
+@pytest.mark.parametrize(
+    ("pairs", "tables", "has_replay"),
+    [
+        pytest.param([(0, 2)], [([0], [])], False, id="reverse-cow"),
+        pytest.param([(0, 2)], [([2], [2])], False, id="ambiguous-group"),
+        pytest.param([(0, 2)], [([], [], [2])], False, id="unknown-group"),
+        pytest.param([(0, 2), (1, 2)], [([2], [])], False, id="duplicate-destination"),
+        pytest.param([(0, 1), (1, 0)], [([0, 1], [])], False, id="dependent-copies"),
+        pytest.param([(0, 2)], [([2], [])], True, id="replay-tracker"),
+    ],
+)
+def test_grouped_copy_falls_back(grouped_copy_runner, monkeypatch, pairs, tables, has_replay):
+    runner = grouped_copy_runner
+    copies = [KVCacheBlockCopy(*pair) for pair in pairs]
+    if has_replay:
+        runner.replayssm_block_copy_tensors = torch.ones(2)
+    original = list(runner.kv_caches_by_layer.values())
+    output = _make_grouped_copy_output(copies, new_tables=tables)
+    seen = []
+
+    def prepare_requests(self, output):
+        seen.append(output.kv_cache_block_copies)
+
+    monkeypatch.setattr(upstream.GPUModelRunner, "update_requests", prepare_requests)
+    runner.update_requests(output)
+    assert len(seen) == 1 and seen[0] is copies
+    assert not runner._cow_page_views
+    assert all(a is b for a, b in zip(original, runner.kv_caches_by_layer.values()))
+
+
+@pytest.mark.parametrize("components", [list, tuple])
+def test_grouped_copy_refreshes_views_when_component_changes(grouped_copy_runner, monkeypatch, components):
+    runner = grouped_copy_runner
+    copies = [KVCacheBlockCopy(0, 2)]
+    output = _make_grouped_copy_output(copies, new_tables=[([2], [])])
+    conv_state = runner.kv_caches_by_layer["gdn"]
+    old_ssm_state = torch.arange(32, 64).reshape(4, 8)
+    runner.kv_caches_by_layer["gdn"] = components([conv_state, old_ssm_state])
+
+    monkeypatch.setattr(upstream.GPUModelRunner, "update_requests", lambda self, output: None)
+    runner.update_requests(output)
+    assert torch.equal(conv_state[2], conv_state[0])
+    assert torch.equal(old_ssm_state[2], old_ssm_state[0])
+
+    conv_state[2].fill_(-2)
+    old_ssm_state[2].fill_(-1)
+    new_ssm_state = torch.arange(64, 96).reshape(4, 8)
+    runner.kv_caches_by_layer["gdn"] = components([conv_state, new_ssm_state])
+    runner.update_requests(output)
+
+    assert torch.equal(conv_state[2], conv_state[0])
+    assert torch.equal(new_ssm_state[2], new_ssm_state[0])
+    assert (old_ssm_state[2] == -1).all()

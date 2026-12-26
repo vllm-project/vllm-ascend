@@ -48,7 +48,11 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
         # test init rejects tp>16 when use modelslim weights
         mock_vllm_config.quant_config = Mock(quant_description={})
         mock_vllm_config.quant_config.get_name.return_value = ASCEND_QUANTIZATION_METHOD
-        mock_vllm_config.parallel_config = Mock(enable_expert_parallel=False)
+        mock_vllm_config.parallel_config = Mock(
+            enable_expert_parallel=False,
+            data_parallel_size=1,
+            prefill_context_parallel_size=1,
+        )
         mock_tp_size.return_value = 32
         with self.assertRaisesRegex(ValueError, "tp>16"):
             AscendW4A8DynamicFusedMoEMethod()
@@ -231,6 +235,37 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
         self.assertEqual(list_layer.w13_weight_list[0].dtype, torch.int8)
         self.assertTrue(all(weight.storage_offset() == 0 for weight in list_layer.w13_weight_list))
 
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_current_vllm_config", new=lambda: None)
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8.use_cann_megamoe", new=lambda _: False)
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8.torch_npu.npu_format_cast", side_effect=identity)
+    @patch("torch.Tensor.npu", new=lambda self: self, create=True)
+    def test_process_weights_compressed_tensors_reuses_scale_bias_on_reload(self, _mock_format_cast):
+        self.quant_method.quant_method = COMPRESSED_TENSORS_METHOD
+        layer = self.build_layer_compressed_tensors()
+        layer.w13_weight.data.fill_(1)
+        layer.w2_weight.data.fill_(1)
+
+        self.quant_method.process_weights_after_loading(layer)
+        orig_w13_bias = layer.w13_scale_bias
+        orig_w2_bias = layer.w2_scale_bias
+        orig_w13_ptr = orig_w13_bias.data_ptr()
+        orig_w2_ptr = orig_w2_bias.data_ptr()
+        first_w13_bias = orig_w13_bias.data.clone()
+        first_w2_bias = orig_w2_bias.data.clone()
+
+        layer.w13_weight.data = torch.full((self.experts, 2 * self.input_size, self.output_size), 2, dtype=torch.int8)
+        layer.w2_weight.data = torch.full((self.experts, self.output_size, self.input_size), 2, dtype=torch.int8)
+        layer.w13_weight_scale.data = torch.ones((self.experts, 2 * self.input_size, 1), dtype=torch.bfloat16)
+        layer.w2_weight_scale.data = torch.ones((self.experts, self.output_size, 1), dtype=torch.bfloat16)
+        self.quant_method.process_weights_after_loading(layer)
+
+        self.assertIs(layer.w13_scale_bias, orig_w13_bias)
+        self.assertIs(layer.w2_scale_bias, orig_w2_bias)
+        self.assertEqual(layer.w13_scale_bias.data_ptr(), orig_w13_ptr)
+        self.assertEqual(layer.w2_scale_bias.data_ptr(), orig_w2_ptr)
+        torch.testing.assert_close(layer.w13_scale_bias.data, first_w13_bias * 2)
+        torch.testing.assert_close(layer.w2_scale_bias.data, first_w2_bias * 2)
+
     def test_pack_to_int32_asserts_packed_dim(self):
         weight = torch.zeros((self.experts, self.output_size, 10), dtype=torch.int8)
         expected_message = f"the last dim of weight needs to be divided by 4 but got shape {weight.shape}"
@@ -405,3 +440,68 @@ class TestAscendW4A8DynamicLinearMethod(unittest.TestCase):
                 output = self.method.apply(layer, prepared, bias=torch.ones(64, dtype=torch.bfloat16))
                 torch.testing.assert_close(output, torch.full((2, 64), 2.0, dtype=torch.bfloat16))
                 torch.testing.assert_close(prepared.quantized, original)
+
+
+class TestAscendW4A8DynamicFusedMoEEpFalseDpTp(TestBase):
+    def _build_method(
+        self,
+        *,
+        enable_expert_parallel: bool,
+        tp_size: int = 1,
+        dp_size: int = 1,
+        pcp_size: int = 1,
+    ) -> AscendW4A8DynamicFusedMoEMethod:
+        mock_vllm_config = Mock()
+        mock_vllm_config.quant_config = Mock(quant_description={"group_size": 0})
+        mock_vllm_config.quant_config.get_name.return_value = ASCEND_QUANTIZATION_METHOD
+        mock_vllm_config.parallel_config = Mock(
+            enable_expert_parallel=enable_expert_parallel,
+            enable_eplb=False,
+            data_parallel_size=dp_size,
+            prefill_context_parallel_size=pcp_size,
+        )
+        with (
+            patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_current_vllm_config", return_value=mock_vllm_config),
+            patch(
+                "vllm_ascend.quantization.methods.w4a8.w4a8.get_tensor_model_parallel_world_size",
+                return_value=tp_size,
+            ),
+            patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_mc2_group"),
+            patch("torch.distributed.get_rank", return_value=0),
+        ):
+            return AscendW4A8DynamicFusedMoEMethod()
+
+    def test_tp_size_flattens_dp_and_pcp_when_ep_disabled(self):
+        ep_true = self._build_method(enable_expert_parallel=True, tp_size=2, dp_size=4, pcp_size=2)
+        self.assertEqual(ep_true.tp_size, 1)
+
+        ep_false_dp2 = self._build_method(enable_expert_parallel=False, tp_size=1, dp_size=2, pcp_size=1)
+        self.assertEqual(ep_false_dp2.tp_size, 2)
+        params = ep_false_dp2.get_dynamic_quant_param(8, 56, 16, torch.bfloat16)
+        self.assertEqual(params["w2_scale_bias"].shape, (8, 16, 8))
+
+        ep_false_dp_tp_pcp = self._build_method(enable_expert_parallel=False, tp_size=2, dp_size=2, pcp_size=2)
+        self.assertEqual(ep_false_dp_tp_pcp.tp_size, 8)
+
+        with self.assertRaisesRegex(ValueError, "moe part tp>16"):
+            self._build_method(enable_expert_parallel=False, tp_size=2, dp_size=16, pcp_size=1)
+
+        with self.assertRaisesRegex(ValueError, "must divide 16"):
+            self._build_method(enable_expert_parallel=False, tp_size=1, dp_size=3, pcp_size=1)
+
+    def test_supports_fused_activation_disables_fused_silu_when_moe_tp_gt_1(self):
+        from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+
+        with patch(
+            "vllm_ascend.quantization.methods.w4a8.w4a8.enable_fusion_gmmswigluquant",
+            return_value=True,
+        ):
+            ep_true = self._build_method(enable_expert_parallel=True, tp_size=2, dp_size=2)
+            self.assertTrue(ep_true.supports_fused_activation(MoEActivation.SILU))
+
+            dp1_ep_false = self._build_method(enable_expert_parallel=False, tp_size=1, dp_size=1)
+            self.assertTrue(dp1_ep_false.supports_fused_activation(MoEActivation.SILU))
+
+            dp2_ep_false = self._build_method(enable_expert_parallel=False, tp_size=1, dp_size=2)
+            self.assertFalse(dp2_ep_false.supports_fused_activation(MoEActivation.SILU))
+            self.assertFalse(dp2_ep_false.supports_fused_activation("silu"))

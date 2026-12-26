@@ -39,6 +39,7 @@ resolve_op_dir() {
         "${ROOT_DIR}/csrc/moe/${op_name}" \
         "${ROOT_DIR}/csrc/gmm/${op_name}" \
         "${ROOT_DIR}/csrc/attention/${op_name}" \
+        "${ROOT_DIR}/csrc/attention/fused_sparse_attention_overlap/arch35/${op_name}" \
         "${ROOT_DIR}/csrc/mc2/${op_name}" \
         "${ROOT_DIR}/csrc/ffn/${op_name}" \
         "${ROOT_DIR}/csrc/posembedding/${op_name}"; do
@@ -85,6 +86,7 @@ if [[ "$SOC_VERSION" =~ ^ascend310 ]]; then
         "causal_conv1d_v310"
         "recurrent_gated_delta_rule_v310"
         "chunk_fwd_o_vllm"
+        "chunk_gated_delta_rule_compute_wy"
         "chunk_gated_delta_rule_fwd_h_vllm"
     )
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
@@ -96,7 +98,6 @@ elif [[ "$SOC_VERSION" =~ ^ascend910b ]]; then
     setup_catlass_dependency
 
     CUSTOM_OPS_ARRAY=(
-        "qsa_union_inputs"
         "chunk_gated_delta_rule_fwd_h_vllm"
         "scatter_nd_update_sk"
         "grouped_matmul_swiglu_quant_weight_nz_tensor_list"
@@ -111,8 +112,8 @@ elif [[ "$SOC_VERSION" =~ ^ascend910b ]]; then
         "quant_lightning_indexer_v2"
         "quant_lightning_indexer_v2_metadata"
         "quant_sparse_lightning_indexer_metadata"
-        "sparse_flash_mla"
-        "sparse_flash_mla_metadata"
+        "sparse_flash_mla_vllm"
+        "sparse_flash_mla_metadata_vllm"
         "sparse_attn_sharedkv"
         "sparse_attn_sharedkv_metadata"
         "hc_pre"
@@ -125,9 +126,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend910b ]]; then
         "grouped_matmul_swiglu_quant_v2"
         "attn_res_fwd"
         "chunk_fwd_o_vllm"
-        "k2q_csr"
         "hisparse_resolve_residency"
-        "mla_preprocess"
         "fused_sparse_attention_overlap"
         "fused_lightning_indexer_manage"
         "fused_quant_lightning_indexer_manage"
@@ -143,7 +142,8 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
     setup_catlass_dependency
 
     CUSTOM_OPS_ARRAY=(
-        "qsa_union_inputs"
+        "fused_transpose_gated_rmsnorm"
+        "fast_concat_qkv_beta"
         "chunk_gated_delta_rule_fwd_h_vllm"
         "scatter_nd_update_sk"
         "grouped_matmul_swiglu_quant_weight_nz_tensor_list"
@@ -154,6 +154,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "dispatch_ffn_combine_bf16"
         "moe_gating_top_k_hash"
         "add_rms_norm_bias"
+        "mega_post_sfa_gate"
         "rms_norm_cast"
         "transpose_kv_cache_by_block"
         "compressor"
@@ -161,8 +162,8 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "quant_lightning_indexer_v2"
         "quant_lightning_indexer_v2_metadata"
         "quant_sparse_lightning_indexer_metadata"
-        "sparse_flash_mla"
-        "sparse_flash_mla_metadata"
+        "sparse_flash_mla_vllm"
+        "sparse_flash_mla_metadata_vllm"
         "sparse_attn_sharedkv"
         "sparse_attn_sharedkv_metadata"
         "hc_pre"
@@ -175,10 +176,10 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "grouped_matmul_swiglu_quant"
         "grouped_matmul_swiglu_quant_v2"
         "attn_res_fwd"
+        "causal_conv1d_update_packed_qkv_beta"
+        "attn_res_fwd_with_expert_add"
         "chunk_fwd_o_vllm"
-        "k2q_csr"
         "hisparse_resolve_residency"
-        "mla_preprocess"
         "fused_sparse_attention_overlap"
         "fused_lightning_indexer_manage"
         "fused_quant_lightning_indexer_manage"
@@ -195,9 +196,12 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
 
     CUSTOM_OPS_ARRAY=(
         "sparse_flash_attention_vllm"
+        "fast_concat_qkv_beta"
         "chunk_gated_delta_rule_fwd_h_vllm"
         "scatter_nd_update_sk"
+        "fused_transpose_gated_rmsnorm"
         "add_rms_norm_bias"
+        "mega_post_sfa_gate"
         "moe_gating_top_k_hash"
         "inplace_partial_rotary_mul"
         "indexer_region_score"
@@ -208,17 +212,18 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "quant_lightning_indexer_v2_metadata"
         "kv_quant_sparse_attn_sharedkv"
         "kv_quant_sparse_flash_attention_vllm"
+        "fused_sparse_attention_overlap_c8"
+        "hy4_kv_quant_sparse_flash_attention"
         "kv_quant_sparse_attn_sharedkv_metadata"
         "hc_post"
         "hc_pre"
         "swiglu_group_quant"
-        "situ_mx_quant"
+        "gmm_swiglu_oai_mx_quant"
         "grouped_matmul_situ_quant"
         "indexer_compress_epilog_v2"
         "attn_res_fwd"
+        "attn_res_fwd_with_expert_add"
         "chunk_fwd_o_vllm"
-        "k2q_csr"
-        "qsa_union_inputs"
         "hisparse_resolve_residency"
     )
 

@@ -10,6 +10,10 @@ from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_
 
 # Bound the paired-sort live set to the Kimi Top-K shape.
 MAX_FUSED_TOPK = 2048
+# Match M3 TopK16 to avoid masked work in the generic 256-column tile.
+TOPK16_PACK_COL_BLOCK = 16
+# Amortize indexing and DMA setup over multiple rows of short candidates.
+TOPK16_PACK_ROWS_PER_PROGRAM = 16
 PACK_ROWS_PER_PROGRAM = 8
 PACK_COL_BLOCK = 256
 MERGE_RANKS_PER_GROUP = 4
@@ -24,7 +28,7 @@ def _candidate_row_valid(visible_lengths_ptr, row, rows):
     return row < rows
 
 
-@triton.jit(do_not_specialize=["rows"])
+@triton.jit(do_not_specialize=["rows", "tokens"])
 def _pack_candidates(
     indices_ptr,
     scores_ptr,
@@ -41,6 +45,9 @@ def _pack_candidates(
     BLOCK: tl.constexpr,
     ROWS_PER_PROGRAM: tl.constexpr,
     visible_lengths_ptr,
+    page_limits_ptr=None,
+    tokens=0,
+    INIT_BLOCKS: tl.constexpr = 0,
 ):
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)[None, :]
     lanes = tl.program_id(1) * (2 * BLOCK) + tl.arange(0, 2 * BLOCK)[None, :]
@@ -54,6 +61,11 @@ def _pack_candidates(
     # Recover the remainder algebraically so mapping needs only one division.
     local_block = local // INTERLEAVE
     global_id = local + (local_block * (WORLD - 1) + RANK) * INTERLEAVE
+    if page_limits_ptr is not None:
+        limit = tl.load(page_limits_ptr + row % tokens)
+        valid = valid & (local < limit)
+    if INIT_BLOCKS > 0:
+        valid = valid & (global_id >= INIT_BLOCKS)
     global_id = tl.where(valid, global_id, -1)
     score = tl.where(valid, score, -float("inf"))
     pair = tl.reshape(tl.join(global_id, score.to(tl.int32, bitcast=True)), (ROWS_PER_PROGRAM, 2 * BLOCK))
@@ -262,6 +274,12 @@ def _merge_owner_prefix(
         peer_id = tl.load(packed + (peer_rank * ROWS + row) * K * 2, head_mask, -1).to(tl.float32)
         peer_score = tl.load(packed + (peer_rank * ROWS + row) * K * 2 + 1, head_mask, 0).to(tl.float32, bitcast=True)
         peer_valid = (peer_id >= 0) & (tl.abs(peer_score) < float("inf"))
+        if WORLD <= 24:
+            # A sorted peer with an invalid head has no valid candidates.
+            # Bits 0 through 23 sum to at most 2**24 - 1, so FP32 is exact.
+            # Bit 24 plus bit 0 would round, so larger groups scan all peers.
+            peer_bits = tl.where(peer_valid, 1 << ranks, 0)
+            active_peers = tl.sum(peer_bits.to(tl.float32), 0).to(tl.int32)
         before_tail = peer_valid & ((peer_score > tail_score) | ((peer_score == tail_score) & (peer_id < tail_id)))
         # If even the worst own candidate precedes every peer head, all own
         # valid entries are winners. Other rows search their exact cutoff.
@@ -280,7 +298,10 @@ def _merge_owner_prefix(
             pivot_valid = (pivot_id >= 0) & (tl.abs(pivot_score) < float("inf"))
             count = pivot.to(tl.float32)
             for rank in range(WORLD):
-                if rank != OWNER:
+                visit_peer = rank != OWNER
+                if WORLD <= 24:
+                    visit_peer = (active_peers & (1 << rank)) != 0
+                if visit_peer:
                     start = tl.full((), 0, tl.int32)
                     amount = tl.full((), TILE, tl.float32)
                     # Sorted peers cannot have a better candidate after
@@ -499,6 +520,8 @@ def pack_local_candidates(
     sort_candidates=False,
     fuse_sort=False,
     visible_lengths=None,
+    page_limits=None,
+    init_blocks=0,
 ):
     """Pack local candidates as global INT32 IDs and FP32 score-bit pairs.
 
@@ -514,7 +537,13 @@ def pack_local_candidates(
     Zero denotes padding or an empty local prefix. Pack masks those rows
     before reading either candidate buffer. Positive lengths leave candidate
     filtering to the ID and score checks. Candidate inputs are read-only.
+    MiniMax passes head-major rows with rows = heads * tokens. Its read-only
+    contiguous INT32 page_limits[tokens] gives the exclusive local page bound
+    for each token. init_blocks excludes the forced global prefix. Both
+    filters require unsorted packing and are disabled by default.
     """
+    if sort_candidates and (page_limits is not None or init_blocks):
+        raise ValueError("Page filtering requires unsorted candidate packing")
     rows, _, topk = indices.shape
     if visible_lengths is not None and (
         visible_lengths.shape not in ((rows,), (rows, 1))
@@ -560,8 +589,9 @@ def pack_local_candidates(
         if sort_candidates:
             indices, scores = _sort_local_candidates(indices, scores, visible_lengths)
             visible_lengths = None  # Sort inputs already contain sentinels.
-        block = PACK_COL_BLOCK
-        rows_per_program = PACK_ROWS_PER_PROGRAM
+        use_topk16_tile = page_limits is not None and topk == TOPK16_PACK_COL_BLOCK
+        block = topk if use_topk16_tile else PACK_COL_BLOCK
+        rows_per_program = TOPK16_PACK_ROWS_PER_PROGRAM if use_topk16_tile else PACK_ROWS_PER_PROGRAM
         _pack_candidates[(triton.cdiv(rows, rows_per_program), triton.cdiv(topk, block))](
             indices,
             scores,
@@ -578,6 +608,9 @@ def pack_local_candidates(
             block,
             rows_per_program,
             visible_lengths,
+            page_limits,
+            page_limits.numel() if page_limits is not None else 0,
+            init_blocks,
         )
     return packed
 
@@ -603,8 +636,6 @@ def merge_packed_candidates(
     output = torch.empty((rows, 1, topk), dtype=torch.int32, device=packed.device) if out is None else out
     if rows == 0:
         return output
-    # Smaller K can trigger consolidateToTail in the A5 VF compiler.
-    # Keep the existing fallback outside the validated Kimi Top-K shape.
     if topk == MAX_FUSED_TOPK:
         init_device_properties_triton()
         cores = get_vectorcore_num()

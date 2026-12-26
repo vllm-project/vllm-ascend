@@ -6,10 +6,20 @@ C8 PCP prefill and request-sharded decode, including full graphs.
 Core retains residency scheduling, DMA and the Host write completion fence.
 """
 
+from dataclasses import replace
+
 import torch
 from vllm.forward_context import get_forward_context, is_forward_context_available
-from vllm.v1.kv_cache_interface import HiSparseHotSpec, HiSparseResidentSpec
+from vllm.v1.core.single_type_kv_cache_manager import HiSparseHotManager
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
+
+from vllm_ascend.utils import vllm_version_is
+
+if vllm_version_is("0.35.0"):
+    from vllm.v1.core.single_type_kv_cache_manager import HiSparseResidentManager as HiSparseDeviceManager
+else:
+    from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager
+    from vllm.v1.hisparse.runtime import _ubatch_key
 
 
 def prepare_pcp_query_metadata(metadata, states, local_states, world_size):
@@ -38,7 +48,12 @@ def prepare_pcp_query_states(cache, metadata):
     if states is not None:
         for member in cache.index_group_caches:
             member.runtime.request_state_indices = states
-            member.host_mirror_required = metadata.pcp_has_global_prefill or member.runtime.eager_host_mirror
+            mirror = metadata.pcp_has_global_prefill or member.runtime.eager_host_mirror
+            if vllm_version_is("0.35.0"):
+                member.host_mirror_required = mirror
+            elif member.forward.host_mirror_required != mirror:
+                # Core stores an immutable state for each active microbatch.
+                member._forwards[_ubatch_key()] = replace(member.forward, host_mirror_required=mirror)
 
 
 def hisparse_write_target(cache, metadata, num_input_rows, num_slot_rows):
@@ -74,16 +89,19 @@ class PCPHiSparseConnector(ActiveKVConnector):
         self._pcp_write_request_ids = None
         self._global_block_tables = block_tables
         groups = hisparse_worker.kv_cache_config.kv_cache_groups
-        resident_groups = [i for i, group in enumerate(groups) if isinstance(group.kv_cache_spec, HiSparseResidentSpec)]
+        resident_groups = [i for i, group in enumerate(groups) if issubclass(group.manager_cls, HiSparseDeviceManager)]
         hot_groups = [
             i
             for i, group in enumerate(groups)
-            if isinstance(group.kv_cache_spec, HiSparseHotSpec)
+            if issubclass(group.manager_cls, HiSparseHotManager)
             for _ in group.layer_names
         ]
         self._pcp_bindings = []
         for cache, hot_group in zip(hisparse_worker.cache_handles, hot_groups, strict=True):
-            self._pcp_bindings.append((cache, resident_groups[cache.runtime.resident_source_index], hot_group))
+            group_index = (
+                cache.runtime.resident_source_index if vllm_version_is("0.35.0") else cache.runtime.device_group_index
+            )
+            self._pcp_bindings.append((cache, resident_groups[group_index], hot_group))
         self._pcp_host_group_id = host_group_id
         # Bind before graph capture, which bypasses connector.pre_forward.
         slots = manager._gathered_kv_slot_mappings
@@ -96,7 +114,10 @@ class PCPHiSparseConnector(ActiveKVConnector):
         cache.slot_mapping = slots[group_id]
         cache.mirror_slot_mapping = slots[self._pcp_host_group_id]
         # Resident keeps its persistent state table; Source/Hot use query rows.
-        cache.source_block_table = tables[self._pcp_host_group_id]
+        if vllm_version_is("0.35.0"):
+            cache.source_block_table = tables[self._pcp_host_group_id]
+        else:
+            cache.host_block_table = tables[self._pcp_host_group_id]
         cache.runtime.hot_block_table = tables[hot_group_id]
 
     def prepare_draft_prefill(self):
@@ -127,7 +148,7 @@ class PCPHiSparseConnector(ActiveKVConnector):
         manager = self._pcp_manager
         global_batch = manager.global_batch
         write_request_ids = None
-        if manager.is_decode_sharded or global_batch.is_prefilling_np.any():
+        if manager.shard_decode_requests or global_batch.is_prefilling_np.any():
             write_request_ids = get_pcp_write_request_ids(
                 global_batch, manager._padded_gather_idx, manager._gathered_kv_write_mask
             )
@@ -158,11 +179,21 @@ class PCPHiSparseConnector(ActiveKVConnector):
     def prepare_host_mirror(self):
         for leader, metadata in self._pcp_group_metadata:
             for cache in leader.index_group_caches:
-                cache.num_actual_tokens = metadata.hisparse_num_write_tokens
-                cache.req_id_per_token = (
+                request_ids = (
                     metadata.req_id_per_token if self._pcp_write_request_ids is None else self._pcp_write_request_ids
                 )
-                cache.host_mirror_required = metadata.pcp_has_global_prefill or cache.runtime.eager_host_mirror
+                mirror = metadata.pcp_has_global_prefill or cache.runtime.eager_host_mirror
+                if vllm_version_is("0.35.0"):
+                    cache.num_actual_tokens = metadata.hisparse_num_write_tokens
+                    cache.req_id_per_token = request_ids
+                    cache.host_mirror_required = mirror
+                else:
+                    cache._forwards[_ubatch_key()] = replace(
+                        cache.forward,
+                        num_actual_tokens=metadata.hisparse_num_write_tokens,
+                        req_id_per_token=request_ids,
+                        host_mirror_required=mirror,
+                    )
 
     def finish_forward(self):
         if not self._disabled:

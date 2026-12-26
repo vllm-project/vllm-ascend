@@ -1,0 +1,43 @@
+pr: 23117
+entries:
+  - category: feature
+    text: >-
+      Added opt-in MemFabric-backed Engram offload for DeepSeek-V4.1 on A2, A3, and A5.
+      A2 and A5 use AICPU-driven RDMA and URMA, respectively.
+      Configure `engram_config.embedded_pool` with `store_url`, `world_size`, and
+      `contribute` in `--additional-config` to share Host DRAM
+      tables between contributor and consumer ranks, or keep a complete replica
+      on each node with independent per-host engines and pools.
+      Pool members must use the same immutable checkpoint revision;
+      for local checkpoints, declare it with `--revision`.
+      Real weights require lazy indexed safetensors loading. Sleep mode is not
+      supported. Initialization failures release attached pools.
+      The unified `--additional-config` key `engram_config` accepts generic
+      storage options and mutually exclusive `embedded_pool` (serving-worker
+      contributions) or `standalone_pool` (independent owners). Generic options
+      inherit the upstream configuration, with explicitly supplied values taking
+      precedence. Only simultaneous shared-pool selections are treated as
+      configuration conflicts. Without a pool, `cpu_offload=false` keeps Engram
+      in HBM and `cpu_offload=true` uses HostRegister UVA, including local DP/PCP
+      sharing on A3 as described in the breaking-change entry below.
+    model: DeepSeek-V4.1
+    hardware: [A2, A3, A5]
+  - category: performance
+    text: >-
+      On A3, DeepSeek-V4.1 with a MemFabric worker pool uses fused lookup and
+      dequantization when mapped pool addresses are available, removing
+      intermediate row staging. With `multistream_engram_overlap` enabled,
+      supported configurations can capture the Engram producer for decode
+      graph replay.
+    model: DeepSeek-V4.1
+    hardware: [A3]
+  - category: breaking
+    text: >-
+      DeepSeek-V4.1 Engram CPU offload now uses HostRegister UVA when
+      no shared pool is explicitly configured, including local DP/PCP
+      sharing. Eligible A3 INT8 runs previously selected local Host VMM
+      automatically. Configure a pool backend explicitly to use mapped pool
+      storage; existing no-pool configurations now use UVA without additional
+      settings.
+    model: DeepSeek-V4.1
+    hardware: [A3]

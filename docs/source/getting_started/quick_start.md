@@ -35,6 +35,10 @@ docker info --format 'default={{.DefaultRuntime}}'
 
 The output must be `default=ascend`. If it prints `runc`, install or repair the runtime as described in [Use Ascend Docker Runtime](installation.md#installation-ascend-docker-runtime); a container started without it has no NPU inside. If the host cannot install it, use the device and driver flags in [Manual device mapping without Ascend Docker Runtime](installation.md#installation-container-without-runtime).
 
+If the container exits during startup with a Glibc version error, the host Glibc is newer than the one in the image. See [Why does the container fail to start with a Glibc version error?](../faqs.md#faq-glibc-version-error) for the two workarounds.
+
+The container commands below mount the model cache from `${HOME}/.cache` on the host instead of `/root/.cache`, so they work when `docker` is run by a non-root host user: the `-v` source is resolved on the host by the user running `docker`, while the process inside the container still runs as root and writes to `/root/.cache`. No `--user` flag is needed for that to work. If you want the container process to run as your own user, add `--user "$(id -u):$(id -g)"` and point both the cache mount and `HF_HOME` at a directory that user can write.
+
 {% include "getting_started/quick_start/ascend_image/atlas-a2.inc.md" %}
 
 {% filter indent(4, true) %}{% include "getting_started/quick_start/ascend_image/verify_container.inc.md" %}{% endfilter %}

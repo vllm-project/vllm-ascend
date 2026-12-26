@@ -1,0 +1,5 @@
+pr: 24247
+entries:
+  - category: documentation
+    text: >-
+      Documented experimental structured decision validation for Elephant-1, Mammoth-1, and Gemma 4 31B MXFP4 on patched Ascend 950DT configurations.

@@ -27,6 +27,24 @@ class TestAscendW8A8LinearMethod310(TestBase):
     def setUp(self):
         self.method = AscendW8A8LinearMethod310()
 
+    def test_load_fp32_deq_scale(self):
+        loader = MagicMock()
+        param = torch.empty(2, dtype=torch.int64)
+        scales = torch.tensor([3.5762787e-7, 0.014404297], dtype=torch.float32)
+        self.method.wrap_deq_scale_loader(loader)(param, scales, "q")
+        loaded = loader.call_args.args[1]
+        self.assertEqual(loaded.dtype, torch.int64)
+        self.assertTrue(torch.equal(loaded.to(torch.int32).view(torch.float32), scales))
+        self.assertTrue(torch.all(loaded >> 32 == 0))
+        loader.assert_called_once_with(param, loaded, "q")
+
+    def test_load_packed_deq_scale(self):
+        loader = MagicMock()
+        packed = torch.tensor([0x1234567812345678], dtype=torch.int64)
+        self.method.wrap_deq_scale_loader(loader)(None, packed, shard_id=1)
+        loader.assert_called_once_with(None, packed, shard_id=1)
+        self.assertIs(loader.call_args.args[1], packed)
+
     def test_get_weight_310(self):
         weight = self.method.get_weight(10, 20)
         self.assertEqual(weight["weight"].dtype, torch.int8)
@@ -151,3 +169,40 @@ class TestAscendW8A8LinearMethod310(TestBase):
         self.method.process_weights_after_loading(layer)
 
         mock_npu_format_cast.assert_called_once()
+
+    @patch("vllm_ascend._310p.quantization.methods.w8a8_static.maybe_trans_nz", side_effect=lambda x: x)
+    def test_process_weights_preserves_derived_storage_on_reload(self, _mock_trans_nz):
+        layer = torch.nn.Module()
+        layer.weight = torch.nn.Parameter(torch.ones(3, 4, dtype=torch.int8), requires_grad=False)
+        layer.input_scale = torch.nn.Parameter(torch.tensor([0.25], dtype=torch.float16), requires_grad=False)
+        layer.input_offset = torch.nn.Parameter(torch.tensor([2], dtype=torch.int8), requires_grad=False)
+        layer.weight_scale = torch.nn.Parameter(torch.ones(3, 1, dtype=torch.float16), requires_grad=False)
+        layer.weight_offset = torch.nn.Parameter(torch.zeros(3, 1, dtype=torch.float16), requires_grad=False)
+
+        self.method.process_weights_after_loading(layer)
+
+        self.assertIsInstance(layer.aclnn_input_scale, torch.nn.Parameter)
+        self.assertIsInstance(layer.aclnn_input_scale_reciprocal, torch.nn.Parameter)
+        self.assertNotIsInstance(layer.aclnn_input_offset, torch.nn.Parameter)
+        self.assertNotIn("aclnn_input_offset", dict(layer.named_parameters()))
+        orig_scale = layer.aclnn_input_scale
+        orig_recip = layer.aclnn_input_scale_reciprocal
+        orig_scale_ptr = orig_scale.data_ptr()
+        orig_recip_ptr = orig_recip.data_ptr()
+        orig_offset_ptr = layer.aclnn_input_offset.data_ptr()
+
+        layer.weight.data = torch.ones(3, 4, dtype=torch.int8)
+        layer.input_scale.data.fill_(0.5)
+        layer.input_offset.data.fill_(5)
+        layer.weight_scale.data = torch.ones(3, 1, dtype=torch.float16)
+        layer.weight_offset.data = torch.zeros(3, 1, dtype=torch.float16)
+        self.method.process_weights_after_loading(layer)
+
+        self.assertIs(layer.aclnn_input_scale, orig_scale)
+        self.assertIs(layer.aclnn_input_scale_reciprocal, orig_recip)
+        self.assertEqual(layer.aclnn_input_scale.data_ptr(), orig_scale_ptr)
+        self.assertEqual(layer.aclnn_input_scale_reciprocal.data_ptr(), orig_recip_ptr)
+        self.assertEqual(layer.aclnn_input_offset.data_ptr(), orig_offset_ptr)
+        torch.testing.assert_close(layer.aclnn_input_scale.data, torch.full((4,), 0.5, dtype=torch.float16))
+        torch.testing.assert_close(layer.aclnn_input_scale_reciprocal.data, torch.full((4,), 2.0, dtype=torch.float16))
+        torch.testing.assert_close(layer.aclnn_input_offset, torch.full((4,), 5.0, dtype=torch.float16))

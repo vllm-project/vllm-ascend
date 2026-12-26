@@ -1,0 +1,14 @@
+pr: 23986
+entries:
+  - category: performance
+    text: >-
+      Eager inference with MemCache layerwise KV offloading can overlap the
+      final layer's KV save with attention when all its cache writes are ready.
+  - category: performance
+    text: >-
+      GLM-5.3-Flash prefill with tensor-parallel Indexer row sharding can prepare
+      the next step while the NPU finishes the previous step's queued work.
+  - category: performance
+    text: >-
+      Reduced host work before layerwise MemCache transfers by preparing cache-block selections
+      while other ranks finish the previous step's writes.

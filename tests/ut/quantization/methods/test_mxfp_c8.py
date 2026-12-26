@@ -1,14 +1,22 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
+from vllm.distributed.weight_transfer.base import ParamMeta
+from vllm.model_executor.model_loader.reload import load_planned, plan_loads
+from vllm.model_executor.model_loader.reload.direct import (
+    begin_direct_reload,
+    finish_direct_reload,
+    record_checkpoint_layout,
+)
 
 import vllm_ascend.attention.attention_c8_mxfp as mxfp_kv_cache
+import vllm_ascend.quantization.method_adapters as method_adapters
 from tests.ut.base import TestBase
 from vllm_ascend.attention.attention_c8_mxfp import (
     MXFP8_GROUP_SIZE,
-    fill_mxfp_v_scale_cache,
     mxfp_k_scale_cache_shape,
     mxfp_k_scale_page_bytes,
     mxfp_k_scale_slot_index,
@@ -18,6 +26,7 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     mxfp_v_scale_page_bytes,
     scatter_mxfp_pa_nz_kv_cache,
 )
+from vllm_ascend.attention.mxfp_v_scale import MXFPVScale, fill_mxfp_v_scale_cache
 from vllm_ascend.quantization.methods.kv_cache.mxfp_c8 import (
     AscendC8MXFPKVCacheAttentionMethod,
     _quant_weight_loader,
@@ -90,7 +99,7 @@ class TestScatterMXFPPaNzKvCache(TestBase):
             * (mxfp_packet_size_bytes(self.NUM_KV_HEADS, self.BLOCK_SIZE, self.HEAD_DIM, self.HEAD_DIM)),
             dtype=torch.int8,
         )
-        self.key_cache, self.value_cache, _, _ = mxfp_paged_cache_views(
+        self.key_cache, _, self.value_cache, _ = mxfp_paged_cache_views(
             raw,
             self.NUM_BLOCKS,
             self.NUM_KV_HEADS,
@@ -266,65 +275,6 @@ class TestAscendC8MXFPKVCacheAttentionMethod(TestBase):
         method.create_weights(layer)
         self.assertTrue(torch.equal(layer.v_cache_scale, torch.full((8,), 127, dtype=torch.uint8)))
 
-    def test_weight_loader_accepts_column_vector_checkpoint_layout(self):
-        """ModelSlim exports v_scale as [hidden, 1]; the parameter is 1-D.
-        The loader must squeeze the trailing size-1 dims before comparing."""
-        from vllm_ascend.quantization.methods.kv_cache.mxfp_c8 import _quant_weight_loader
-
-        param = torch.full((512,), 127, dtype=torch.uint8)
-        column_vector_weight = torch.full((512, 1), 119, dtype=torch.uint8)
-
-        _quant_weight_loader(param, column_vector_weight)
-
-        self.assertTrue(torch.equal(param, torch.full((512,), 119, dtype=torch.uint8)))
-
-    def test_weight_loader_slices_replicated_heads_under_tp(self):
-        """The loader delivers the FULL-width scale on every rank (attention
-        params bypass ColumnParallelLinear sharding). Under GQA TP with
-        num_kv_heads < tp_size, vLLM replicates each KV head across
-        tp_size // num_kv_heads ranks; rank r owns the head-dim slice of
-        head r // (tp_size // num_kv_heads). TP4 over 2 heads: ranks 0/1 ->
-        head 0, ranks 2/3 -> head 1. When num_kv_heads == tp_size it
-        degenerates to the plain contiguous narrow (TP2: rank 0 -> [0,256),
-        rank 1 -> [256,512))."""
-        from unittest.mock import patch
-
-        import torch as _torch
-
-        from vllm_ascend.quantization.methods.kv_cache.mxfp_c8 import _quant_weight_loader
-
-        loader_mod = "vllm_ascend.quantization.methods.kv_cache.mxfp_c8"
-
-        def _head_val(head: int) -> int:
-            return 100 + head  # head 0 -> 100s, head 1 -> 101s...
-
-        full = _torch.cat([_torch.full((256,), _head_val(h), dtype=_torch.uint8) for h in range(2)])
-        param = _torch.zeros(256, dtype=_torch.uint8)
-
-        # TP4 rank 3 -> head 1
-        with (
-            patch(f"{loader_mod}.get_tensor_model_parallel_rank", return_value=3),
-            patch(f"{loader_mod}.get_tensor_model_parallel_world_size", return_value=4),
-        ):
-            _quant_weight_loader(param, full)
-        self.assertTrue(_torch.equal(param, _torch.full((256,), 101, dtype=_torch.uint8)))
-
-        # TP2 rank 1 -> head 1 (plain narrow case)
-        with (
-            patch(f"{loader_mod}.get_tensor_model_parallel_rank", return_value=1),
-            patch(f"{loader_mod}.get_tensor_model_parallel_world_size", return_value=2),
-        ):
-            _quant_weight_loader(param, full)
-        self.assertTrue(_torch.equal(param, _torch.full((256,), 101, dtype=_torch.uint8)))
-
-        # TP4 rank 0 -> head 0
-        with (
-            patch(f"{loader_mod}.get_tensor_model_parallel_rank", return_value=0),
-            patch(f"{loader_mod}.get_tensor_model_parallel_world_size", return_value=4),
-        ):
-            _quant_weight_loader(param, full)
-        self.assertTrue(_torch.equal(param, _torch.full((256,), 100, dtype=_torch.uint8)))
-
     def test_loaded_v_scale_produces_expected_reciprocal(self):
         method = AscendC8MXFPKVCacheAttentionMethod.__new__(AscendC8MXFPKVCacheAttentionMethod)
         layer = torch.nn.Module()
@@ -347,6 +297,33 @@ class TestAscendC8MXFPKVCacheAttentionMethod(TestBase):
         # E8M0 128 represents 2.0, whose reciprocal is 0.5.
         self.assertTrue(torch.equal(layer.v_cache_scale_float_reciprocal, torch.full((8,), 0.5, dtype=torch.bfloat16)))
 
+    def test_process_weights_reuses_reciprocal_parameter_on_reload(self):
+        method = AscendC8MXFPKVCacheAttentionMethod.__new__(AscendC8MXFPKVCacheAttentionMethod)
+        layer = torch.nn.Module()
+        layer.num_kv_heads = 2
+        layer.head_size_v = 4
+        method.create_weights(layer)
+        layer.v_cache_scale.weight_loader(layer.v_cache_scale, torch.full((8,), 128, dtype=torch.uint8))
+
+        vllm_config = SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16))
+        with patch(
+            "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_current_vllm_config",
+            return_value=vllm_config,
+        ):
+            method.process_weights_after_loading(layer)
+            orig_param = layer.v_cache_scale_float_reciprocal
+            orig_ptr = orig_param.data_ptr()
+
+            layer.v_cache_scale.weight_loader(layer.v_cache_scale, torch.full((8,), 129, dtype=torch.uint8))
+            method.process_weights_after_loading(layer)
+
+        self.assertIs(layer.v_cache_scale_float_reciprocal, orig_param)
+        self.assertEqual(layer.v_cache_scale_float_reciprocal.data_ptr(), orig_ptr)
+        # E8M0 129 represents 4.0, whose reciprocal is 0.25.
+        self.assertTrue(
+            torch.equal(layer.v_cache_scale_float_reciprocal.data, torch.full((8,), 0.25, dtype=torch.bfloat16))
+        )
+
     def test_installs_c8_backend_with_512_token_blocks(self):
         from vllm_ascend.attention.attention_c8_mxfp import (
             AscendC8MXFPAttentionBackend,
@@ -361,6 +338,9 @@ class TestAscendC8MXFPKVCacheAttentionMethod(TestBase):
 
         self.assertIs(layer.attn_backend, AscendC8MXFPAttentionBackend)
         self.assertIsInstance(layer.impl, AscendC8MXFPAttentionBackendImpl)
+        self.assertEqual(layer.kv_cache_adapter, MXFPVScale.bind)
+        self.assertNotIn("bind_kv_cache", vars(layer))
+        self.assertNotIn("binds_materialized_kv_cache", vars(layer))
         self.assertFalse(layer.impl.enable_hamming_sparse)
         self.assertEqual(AscendAttentionBackend.get_supported_kernel_block_sizes(), [128])
         self.assertEqual(AscendC8MXFPAttentionBackend.get_supported_kernel_block_sizes(), [512])
@@ -415,18 +395,59 @@ class TestQuantWeightLoader(TestBase):
             [self._load(param_heads=1, ckpt_heads=2, tp_rank=r, tp_size=4)[0] for r in range(4)], [0, 0, 1, 1]
         )
 
-    def test_trailing_axis_from_modelslim_is_accepted(self):
-        param = torch.full((8,), 127, dtype=torch.uint8)
-        loaded = torch.full((8, 1), 130, dtype=torch.uint8)
-        with (
-            patch(
-                "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_tensor_model_parallel_rank",
-                return_value=0,
-            ),
-            patch(
-                "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_tensor_model_parallel_world_size",
-                return_value=1,
-            ),
-        ):
-            _quant_weight_loader(param, loaded)
-        self.assertTrue(torch.equal(param, torch.full((8,), 130, dtype=torch.uint8)))
+    def test_quant_weight_loader_preserves_scale_bytes(self):
+        # ModelSlim exports a column vector. Include every encoding, even the E8M0 NaN byte.
+        for raw in (torch.tensor(128, dtype=torch.uint8), torch.arange(256, dtype=torch.uint8).reshape(-1, 1)):
+            for dtype in (torch.uint8, torch.float8_e8m0fnu):
+                with self.subTest(shape=raw.shape, dtype=dtype):
+                    param = torch.full((raw.numel(),), 127, dtype=torch.uint8)
+                    _quant_weight_loader(param, raw.view(dtype))
+                    self.assertTrue(torch.equal(param, raw.flatten()))
+
+
+@pytest.mark.parametrize("shape, local_width", [((), 1), ((256,), 256), ((512, 1), 256)])
+def test_c8_e8m0_load_plan_reuses_direct_copies(monkeypatch, shape, local_width):
+    class ScaleLayer(torch.nn.Module):
+        def load_weights(self, weights):
+            for name, weight in weights:
+                assert name == "v_cache_scale"
+                self.v_cache_scale.weight_loader(self.v_cache_scale, weight)
+            return {"v_cache_scale"}
+
+    module = "vllm_ascend.quantization.methods.kv_cache.mxfp_c8"
+    monkeypatch.setattr(f"{module}.get_tensor_model_parallel_rank", lambda: 1)
+    monkeypatch.setattr(f"{module}.get_tensor_model_parallel_world_size", lambda: 2)
+    config = SimpleNamespace(word_embeddings_untied_by_checkpoint=False, quantization=None, dtype=torch.bfloat16)
+    monkeypatch.setattr(f"{module}.get_current_vllm_config", lambda: SimpleNamespace(model_config=config))
+    layer = ScaleLayer()
+    layer.num_kv_heads = 1
+    layer.head_size_v = local_width
+    layer.quant_method = method_adapters.AscendKVCacheMethod(AscendC8MXFPKVCacheAttentionMethod({}, prefix="attn"))
+    layer.quant_method.create_weights(layer)
+    record_checkpoint_layout(layer)
+    layer.quant_method.process_weights_after_loading(layer)
+    reciprocal = layer.v_cache_scale_float_reciprocal
+    reciprocal_ptr = reciprocal.data_ptr()
+
+    meta = ParamMeta("v_cache_scale", torch.float8_e8m0fnu, shape)
+    plan = None
+    for offset in (128, 129):
+        begin_direct_reload(layer)
+        if plan is None:
+            plan = plan_loads(layer, [meta])
+            # A fallback also copies correct bytes but would fetch the full scale on every rank.
+            assert plan.get_dest(meta.name)
+        raw = torch.full(shape, 127, dtype=torch.uint8)
+        # Exercise every finite E8M0 encoding, including zero-absmax channels. 0xFF is NaN.
+        expected = ((torch.arange(local_width) + offset) % 0xFF).to(torch.uint8)
+        raw.reshape(-1)[-local_width:] = expected
+        load_planned(layer, plan, [(meta.name, raw.view(meta.dtype))])
+        assert torch.equal(layer.v_cache_scale, expected)
+
+        finish_direct_reload(layer, config, torch.device("cpu"))
+        normalized = expected.masked_fill(expected == 0, 127)
+        assert torch.equal(layer.v_cache_scale, normalized)
+        assert layer.v_cache_scale_float_reciprocal is reciprocal
+        assert reciprocal.data_ptr() == reciprocal_ptr
+        expected_inverse = normalized.view(meta.dtype).float().reciprocal().to(config.dtype)
+        torch.testing.assert_close(reciprocal, expected_inverse, rtol=0, atol=0)

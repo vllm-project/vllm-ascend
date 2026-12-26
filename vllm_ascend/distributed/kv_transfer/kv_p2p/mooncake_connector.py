@@ -13,7 +13,7 @@ import time
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from typing import TYPE_CHECKING, Any, TypedDict
 
 import msgspec
@@ -25,7 +25,7 @@ import zmq
 from mooncake.engine import TransferEngine  # type: ignore
 from vllm import envs
 from vllm.config import VllmConfig
-from vllm.distributed import get_pcp_group
+from vllm.distributed import get_dcp_group, get_pcp_group
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
@@ -46,14 +46,18 @@ from vllm.logger import logger
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import get_ip, make_zmq_path, make_zmq_socket
+from vllm.v1.core.kv_cache_utils import is_mamba_group
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
     KVCacheConfig,
+    KVCacheGroup,
     MambaSpec,
     MLAAttentionSpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
 )
 from vllm.v1.request import RequestStatus
 
@@ -62,7 +66,16 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
     AscendSlidingWindowMLASpec,
 )
-from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
+    get_global_kv_cache_groups,
+    get_group_distinct_specs,
+)
+from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
+    MOONCAKE_RECEIVE_MAX_WORKERS,
+    MooncakeKVCacheMixin,
+    global_te,
+    invalidate_cached_metadata,
+)
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     RegisterRegions,
     collect_storage_merged_register_regions,
@@ -72,14 +85,11 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
     truncate_block_hashes_fallback,
     validate_register_region_count,
 )
-from vllm_ascend.distributed.utils import (
-    get_decode_context_model_parallel_rank,
-    get_decode_context_model_parallel_world_size,
-)
 from vllm_ascend.utils import (
     enable_custom_op,
     enable_sfa_dcp_replicated_indexer,
     get_kv_cache_tensor_layers,
+    get_mamba_cache_mode,
     model_uses_sfa_sparse,
 )
 
@@ -140,6 +150,8 @@ class ReqMeta:
     remote_block_size: int
     local_full_block_ids: BlockIds = tuple()
     do_virtual: bool = False
+    remote_group_page_tokens: list[int] | None = None
+    remote_group_first_pages: list[int] | None = None
 
 
 @dataclass(frozen=True)
@@ -294,6 +306,7 @@ class KVCacheSendingThread(threading.Thread):
         self.port_send_num: dict[str, int] = {}
 
         self.task_tracker = KVCacheTaskTracker()
+        self.recovery_lock = threading.Lock()
 
     def get_and_clear_finished_requests(self) -> set[str]:
         """
@@ -379,22 +392,23 @@ class KVCacheSendingThread(threading.Thread):
 
                 msg = decoder.decode(payload[0])
                 if msg[0] == GET_META_MSG:
-                    sock.send_multipart((identity, b"", encoded_data))
+                    sock.send_multipart((identity, b"", encoder.encode(self.metadata)))
                 elif msg[0] == DONE_RECVING_MSG:
                     logger.debug("Got DONE_RECVING_MSG for request %s", msg[1])
-                    request_id = msg[1]
-                    remote_port_send_num = msg[2]
-                    if remote_port_send_num:
-                        if request_id not in self.port_send_num:
-                            self.port_send_num[request_id] = 0
-                        self.port_send_num[request_id] += 1
-                        device_index = (self.pp_rank * self.pcp_size + self.pcp_rank) * self.tp_size + self.tp_rank
-                        handshake_port = self.side_channel_port + device_index
-                        if self.port_send_num[request_id] >= remote_port_send_num[handshake_port]["num"]:
+                    with self.recovery_lock:
+                        request_id = msg[1]
+                        remote_port_send_num = msg[2]
+                        if remote_port_send_num and request_id in self.task_tracker.reqs_to_process:
+                            if request_id not in self.port_send_num:
+                                self.port_send_num[request_id] = 0
+                            self.port_send_num[request_id] += 1
+                            device_index = (self.pp_rank * self.pcp_size + self.pcp_rank) * self.tp_size + self.tp_rank
+                            handshake_port = self.side_channel_port + device_index
+                            if self.port_send_num[request_id] >= remote_port_send_num[handshake_port]["num"]:
+                                self.task_tracker.update_done_task_count(request_id)
+                                del self.port_send_num[request_id]
+                        else:
                             self.task_tracker.update_done_task_count(request_id)
-                            del self.port_send_num[request_id]
-                    else:
-                        self.task_tracker.update_done_task_count(request_id)
                     # Acknowledge the request completion.
                     while True:
                         try:
@@ -500,7 +514,7 @@ class KVCacheRecvingThread(threading.Thread):
         # use device 0 on their first NPU operation.
         kv_cache_device = first_kv_cache[0].device
         self.executor = ThreadPoolExecutor(
-            max_workers=32,
+            max_workers=MOONCAKE_RECEIVE_MAX_WORKERS,
             initializer=torch.npu.set_device,
             initargs=(kv_cache_device,),
         )
@@ -526,7 +540,7 @@ class KVCacheRecvingThread(threading.Thread):
         assert vllm_config is not None
         self.vllm_config: VllmConfig = vllm_config
         self.model_config = self.vllm_config.model_config
-        self.mamba_cache_mode = getattr(self.vllm_config.cache_config, "mamba_cache_mode", None)
+        self.mamba_cache_mode = get_mamba_cache_mode(self.vllm_config.cache_config)
         self.num_speculative_tokens = (
             self.vllm_config.speculative_config.num_speculative_tokens
             if self.vllm_config.speculative_config is not None
@@ -1063,6 +1077,13 @@ class KVCacheRecvingThread(threading.Thread):
         )
         ret = self.engine.batch_transfer_sync_read(session_id, src_list, dst_list, length_list)
         if ret < 0:
+            if self.vllm_config.parallel_config.enable_fault_tolerance:
+                invalidate_cached_metadata(
+                    self.kv_caches_base_addr[remote_engine_id],
+                    remote_handshake_port,
+                    remote_kv_caches_base_addrs,
+                    self.remote_metadata_lock,
+                )
             logger.error(
                 "Mooncake transfer failed for request. remote_request_id=%s, ret=%d. ",
                 req_meta["remote_request_id"],
@@ -1621,10 +1642,12 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
             remote_block_size=kv_transfer_params.get("remote_block_size", 0),
             local_full_block_ids=local_full_block_ids or tuple(),
             do_virtual=kv_transfer_params.get("do_virtual", False),
+            remote_group_page_tokens=kv_transfer_params.get("remote_group_page_tokens"),
+            remote_group_first_pages=kv_transfer_params.get("remote_group_first_pages"),
         )
 
 
-class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
+class MooncakeConnector(MooncakeKVCacheMixin, KVConnectorBase_V1, SupportsHMA):
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
         return True
@@ -1800,9 +1823,9 @@ class MooncakeConnectorScheduler:
 
         # master-slave meta information for cross-nodes
         self.multi_nodes_meta_mapping: dict[str, dict[str, Any]] = {}
-        self.kv_cache_groups = kv_cache_config.kv_cache_groups
+        self.kv_cache_groups = list(get_global_kv_cache_groups(kv_cache_config))
         self.use_compress = self._model_uses_compress()
-        self.group_transfer_info = [self._get_group_transfer_info(group) for group in kv_cache_config.kv_cache_groups]
+        self.group_transfer_info = [self._get_group_transfer_info(group) for group in self.kv_cache_groups]
         self.need_truncate = self.use_compress or any(info.is_state_group for info in self.group_transfer_info)
 
     def _model_uses_compress(self) -> bool:
@@ -1810,36 +1833,23 @@ class MooncakeConnectorScheduler:
         compress_ratios = getattr(hf_config, "compress_ratios", None)
         return isinstance(compress_ratios, (list, tuple, dict))
 
-    def _get_group_transfer_info(self, group: Any) -> GroupTransferInfo:
-        specs = self._get_group_unique_specs(group)
-        first_spec = specs[0] if specs else group.kv_cache_spec
-        block_size = getattr(group.kv_cache_spec, "block_size", getattr(first_spec, "block_size", self.block_size))
-        is_state_group = any(isinstance(spec, MambaSpec) for spec in specs)
-        sliding_window = 0
+    def _get_group_transfer_info(self, group: KVCacheGroup) -> GroupTransferInfo:
+        block_size = group.block_size
+        is_state_group = is_mamba_group(group)
+        params = group.manager_config.params
+        sliding_window = params.sliding_window if isinstance(params, SlidingWindowManager.Params) else 0
         compress_ratio = 1
-        for spec in specs:
-            if isinstance(spec, SlidingWindowSpec):
-                sliding_window = spec.sliding_window
-            elif hasattr(spec, "compress_ratio"):
-                compress_ratio = spec.compress_ratio
+        if not sliding_window:
+            for spec in get_group_distinct_specs(group):
+                if hasattr(spec, "compress_ratio"):
+                    compress_ratio = spec.compress_ratio
 
         return GroupTransferInfo(
             tokens_per_block=block_size * max(1, int(compress_ratio)),
             blocks_per_window=cdiv(sliding_window, block_size) + 1 if sliding_window else 0,
             is_state_group=is_state_group,
-            dcp_sharded=first_spec.dcp_sharded,
+            dcp_sharded=group.dcp_sharded,
         )
-
-    def _get_group_unique_specs(self, group: Any) -> list[Any]:
-        if not isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs):
-            return [group.kv_cache_spec]
-
-        specs = []
-        for layer_name in group.layer_names:
-            layer_spec = group.kv_cache_spec.kv_cache_specs[layer_name]
-            if layer_spec not in specs:
-                specs.append(layer_spec)
-        return specs
 
     def _get_transfer_block_ids(self, block_ids: BlockIds, prompt_len: int) -> BlockIds:
         """Return blocks that contain prompt KV, dropping MTP extra blocks.
@@ -1858,7 +1868,7 @@ class MooncakeConnectorScheduler:
         transfer_block_ids = []
         for blocks, group_info in zip(block_ids, self.group_transfer_info):
             is_aligned_state_group = group_info.is_state_group and (
-                getattr(self.vllm_config.cache_config, "mamba_cache_mode", None) == "align"
+                get_mamba_cache_mode(self.vllm_config.cache_config) == "align"
             )
             if group_info.is_state_group and not is_aligned_state_group:
                 transfer_block_ids.append(blocks)
@@ -2083,8 +2093,12 @@ class MooncakeConnectorScheduler:
             return False, None
 
         num_prompt_blocks = math.ceil(len(request.prompt_token_ids) / self.block_size)
-        computed_block_ids = self._get_transfer_block_ids(block_ids, len(request.prompt_token_ids))
-        computed_block_ids = self._get_swa_transfer_block_ids(computed_block_ids)
+        prompt_block_ids = self._get_transfer_block_ids(block_ids, len(request.prompt_token_ids))
+        computed_block_ids = self._get_swa_transfer_block_ids(prompt_block_ids)
+        group_first_pages = [
+            len(prompt_blocks) - len(sent_blocks) if info.blocks_per_window and not info.is_state_group else 0
+            for prompt_blocks, sent_blocks, info in zip(prompt_block_ids, computed_block_ids, self.group_transfer_info)
+        ]
         computed_block_lens = [len(block_id_list) for block_id_list in computed_block_ids]
         delay_free_blocks = sum(computed_block_lens) > 0
         if delay_free_blocks:
@@ -2106,6 +2120,8 @@ class MooncakeConnectorScheduler:
             remote_multi_nodes_meta_mapping=self.multi_nodes_meta_mapping,
             num_prompt_blocks=num_prompt_blocks,
             remote_block_size=self.block_size,
+            remote_group_page_tokens=[info.tokens_per_block for info in self.group_transfer_info],
+            remote_group_first_pages=group_first_pages,
         )
 
     def _port_offset_from_handshake_metadata(
@@ -2185,8 +2201,9 @@ class MooncakeConnectorWorker:
         # Assert that pp_size and pcp_size cannot both be greater than 1
         assert not (self.pp_size > 1 and self.pcp_size > 1), "pp and pcp cannot open in same time"
         self.pcp_rank = get_pcp_group().rank_in_group if self.pcp_size > 1 else 0
-        self.dcp_size = get_decode_context_model_parallel_world_size()
-        self.dcp_rank = get_decode_context_model_parallel_rank() if self.dcp_size > 1 else 0
+        dcp_group = get_dcp_group()
+        self.dcp_size = dcp_group.world_size
+        self.dcp_rank = dcp_group.rank_in_group if self.dcp_size > 1 else 0
 
         self.max_device_id = self.tp_size * self.dp_size * self.pcp_size * self.pp_size
         self.kv_role = vllm_config.kv_transfer_config.kv_role
@@ -2201,16 +2218,9 @@ class MooncakeConnectorWorker:
         self.kv_cache_config = kv_cache_config
         self.num_blocks: int = kv_cache_config.num_blocks
         self.kv_group2layeridx: dict[int, tuple[dict[str, Any], list[int]]] = {}
-        _is_fullattn_group = []
-        for g in self.kv_cache_config.kv_cache_groups:
-            if isinstance(g.kv_cache_spec, UniformTypeKVCacheSpecs):
-                is_fullattn_spec = []
-                for layer_name in g.layer_names:
-                    layer_spec = g.kv_cache_spec.kv_cache_specs[layer_name]
-                    is_fullattn_spec.append(isinstance(layer_spec, FullAttentionSpec))
-                _is_fullattn_group.append(all(is_fullattn_spec))
-            else:
-                _is_fullattn_group.append(isinstance(g.kv_cache_spec, FullAttentionSpec))
+        _is_fullattn_group = [
+            issubclass(g.manager_cls, FullAttentionManager) for g in self.kv_cache_config.kv_cache_groups
+        ]
         self.use_hybrid = (
             not self.vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
             and not all(_is_fullattn_group)
@@ -2290,7 +2300,7 @@ class MooncakeConnectorWorker:
 
     @staticmethod
     def _serialize_kv_group_spec(
-        group_spec: Any,
+        group: KVCacheGroup,
         layer_names: list[str] | None = None,
         kv_cache_spec: Any | None = None,
         kv_cache_group_id: int | None = None,
@@ -2303,6 +2313,8 @@ class MooncakeConnectorWorker:
                 return {str(k): to_msgpackable(v) for k, v in value.items()}
             if isinstance(value, (list, tuple)):
                 return [to_msgpackable(item) for item in value]
+            if is_dataclass(value) and not isinstance(value, type):
+                return {field.name: to_msgpackable(getattr(value, field.name)) for field in fields(value)}
             try:
                 builtins_value = msgspec.to_builtins(value)
                 if builtins_value is value:
@@ -2312,12 +2324,17 @@ class MooncakeConnectorWorker:
                 return repr(value)
 
         if layer_names is None:
-            layer_names = list(group_spec.layer_names)
+            layer_names = list(group.layer_names)
         if kv_cache_spec is None:
-            kv_cache_spec = group_spec.kv_cache_spec
-        spec = kv_cache_spec
-        if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
-            spec = {layer_name: kv_cache_spec.kv_cache_specs[layer_name] for layer_name in layer_names}
+            distinct_specs = get_group_distinct_specs(group)
+            kv_cache_spec = distinct_specs[0]
+            spec: Any = (
+                {layer_name: group.kv_cache_specs[layer_name] for layer_name in layer_names}
+                if len(distinct_specs) > 1
+                else kv_cache_spec
+            )
+        else:
+            spec = kv_cache_spec
         serialized_kv_cache_spec = to_msgpackable(spec)
         if not isinstance(serialized_kv_cache_spec, dict):
             serialized_kv_cache_spec = {"repr": serialized_kv_cache_spec}
@@ -2328,13 +2345,18 @@ class MooncakeConnectorWorker:
         if total_num_kv_heads is not None:
             serialized_kv_cache_spec["total_num_kv_heads"] = total_num_kv_heads
 
-        serialized = {
+        serialized: dict[str, Any] = {
             "layer_names": layer_names,
             "kv_cache_spec_type": type(kv_cache_spec).__name__,
             "kv_cache_spec": serialized_kv_cache_spec,
+            "manager_cls": group.manager_cls.__name__,
+            "is_circular": issubclass(group.manager_cls, CircularBufferManager),
+            "dcp_sharded": group.dcp_sharded,
+            "block_size": group.block_size,
         }
-        serialized["dcp_sharded"] = kv_cache_spec.dcp_sharded
-        serialized["block_size"] = kv_cache_spec.block_size
+        params = group.manager_config.params
+        if isinstance(params, SlidingWindowManager.Params):
+            serialized["sliding_window"] = params.sliding_window
         if kv_cache_group_id is not None:
             serialized["kv_cache_group_id"] = kv_cache_group_id
         if isinstance(kv_cache_spec, MambaSpec):
@@ -2359,16 +2381,11 @@ class MooncakeConnectorWorker:
         kv_cache_config: KVCacheConfig,
     ) -> dict[str, Any]:
         """Return the real per-layer specs retained by the KV cache config."""
-        layer_specs: dict[str, Any] = {}
-        for group in kv_cache_config.kv_cache_groups:
-            group_kv_spec = group.kv_cache_spec
-            if isinstance(group_kv_spec, UniformTypeKVCacheSpecs):
-                for layer_name in group.layer_names:
-                    layer_specs[layer_name] = group_kv_spec.kv_cache_specs[layer_name]
-                continue
-            for layer_name in group.layer_names:
-                layer_specs[layer_name] = group_kv_spec
-        return layer_specs
+        return {
+            layer_name: spec
+            for group in kv_cache_config.kv_cache_groups
+            for layer_name, spec in group.kv_cache_specs.items()
+        }
 
     @staticmethod
     def _get_spec_num_key_value_heads(spec: Any) -> int | None:
@@ -2506,10 +2523,7 @@ class MooncakeConnectorWorker:
         return [kv_cache_tuple]
 
     def _get_layer_spec(self, layer_name: str) -> Any:
-        layer_spec = self._layer_specs[layer_name]
-        if isinstance(layer_spec, UniformTypeKVCacheSpecs):
-            layer_spec = layer_spec.kv_cache_specs[layer_name]
-        return layer_spec
+        return self._layer_specs[layer_name]
 
     @staticmethod
     def _recover_aligned_kv_tensor_base(
@@ -2714,7 +2728,9 @@ class MooncakeConnectorWorker:
                 self.block_size_scale[layer_idx].append(block_size_scale)
                 self.kv_caches_base_addr[layer_idx].append(single_kv_cache.data_ptr())
 
-        if has_mamba_group:
+        if has_mamba_group or self.use_hybrid:
+            # Native group descriptors can put a layer view at an offset from
+            # the aligned backing buffer, including hybrid groups without Mamba.
             ptrs, lengths = self._get_registered_kv_tensor_buffers(kv_caches)
             register_regions = RegisterRegions(ptrs=ptrs, lengths=lengths)
         elif self.use_hybrid:
@@ -2923,9 +2939,14 @@ class MooncakeConnectorWorker:
         compress_ratio = 1
         kv_cache_spec = group_spec.get("kv_cache_spec")
         if isinstance(kv_cache_spec, dict):
-            for spec in kv_cache_spec.values():
-                if isinstance(spec, dict) and isinstance(spec.get("compress_ratio"), int):
-                    compress_ratio = max(1, spec["compress_ratio"])
+            specs = [kv_cache_spec, *(spec for spec in kv_cache_spec.values() if isinstance(spec, dict))]
+            for spec in specs:
+                # Legacy compress_ratio expands a physical page's token
+                # coverage. Native tokens_per_state instead reduces rows
+                # within block_size, which already counts original tokens.
+                ratio = spec.get("compress_ratio")
+                if isinstance(ratio, int):
+                    compress_ratio = max(1, ratio)
                     break
         return compress_ratio
 
@@ -2951,7 +2972,7 @@ class MooncakeConnectorWorker:
     ) -> tuple[list[int], list[int]]:
         """Map sequence token offsets to physical pages when the group has DCP=1."""
         group_id = self._get_kv_cache_group_id(group_idx, group_spec)
-        if group_spec["kv_cache_spec_type"] == "MambaSpec":
+        if group_spec.get("kv_cache_spec_type") == "MambaSpec" or group_spec.get("is_circular", False):
             return list(meta.local_block_ids[group_id]), list(meta.remote_block_ids[group_id])
         local_ids = meta.local_block_ids[group_id]
         if not local_ids or meta.num_external_tokens <= 0:
@@ -2963,7 +2984,11 @@ class MooncakeConnectorWorker:
             raise ValueError("KV cache page size must be divisible by its physical block scale.")
         kernel_size = local_page_tokens // local_scale
         remote_page_tokens = (meta.remote_block_size or self.block_size) * compress_ratio
-        if remote_page_tokens % kernel_size:
+        # Group pages can be smaller than the global cache block size.
+        remote_group_page_tokens = getattr(meta, "remote_group_page_tokens", None)
+        if remote_group_page_tokens is not None:
+            remote_page_tokens = remote_group_page_tokens[group_id]
+        if remote_page_tokens <= 0 or remote_page_tokens % kernel_size:
             raise ValueError("KV cache P/D pages must use the same kernel block granularity.")
         remote_scale = remote_page_tokens // kernel_size
         if not getattr(meta, "local_full_block_ids", ()):
@@ -2979,6 +3004,17 @@ class MooncakeConnectorWorker:
             raise ValueError("KV cache local block suffix exceeds the full block table.")
         end_token = meta.num_computed_tokens + meta.num_external_tokens
         remote_ids = meta.remote_block_ids[group_id]
+        remote_first_page = 0
+        remote_group_first_pages = getattr(meta, "remote_group_first_pages", None)
+        sliding_window = group_spec.get("sliding_window")
+        if remote_group_first_pages is not None:
+            remote_first_page = remote_group_first_pages[group_id]
+        elif isinstance(sliding_window, int) and sliding_window > 0:
+            # The sender exports only the non-null SWA window tail. Its
+            # first entry therefore need not be prompt page zero. Keep the
+            # absolute positions used by the receiver's full block table.
+            remote_prompt_tokens = meta.num_prompt_blocks * (meta.remote_block_size or self.block_size)
+            remote_first_page = max(0, cdiv(remote_prompt_tokens, remote_page_tokens) - len(remote_ids))
         local_kernel_ids, remote_kernel_ids = [], []
         for offset, block_id in enumerate(local_ids):
             page_start = (first_block + offset) * local_page_tokens
@@ -2989,7 +3025,8 @@ class MooncakeConnectorWorker:
                 if token_start >= end_token:
                     break
                 remote_page, remote_offset = divmod(token_start, remote_page_tokens)
-                if remote_page >= len(remote_ids):
+                remote_page -= remote_first_page
+                if remote_page < 0 or remote_page >= len(remote_ids):
                     raise ValueError("Insufficient remote KV blocks for PD transfer.")
                 local_kernel_ids.append(block_id * local_scale + kernel_offset)
                 remote_kernel_ids.append(remote_ids[remote_page] * remote_scale + remote_offset // kernel_size)

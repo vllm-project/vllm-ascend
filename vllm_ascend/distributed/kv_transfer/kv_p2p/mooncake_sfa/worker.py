@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from concurrent.futures import Future
@@ -11,15 +12,11 @@ from typing import Any
 
 import torch
 from vllm.logger import logger
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    MambaSpec,
-    MLAAttentionSpec,
-    SlidingWindowMLASpec,
-    SlidingWindowSpec,
-)
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec, MLAAttentionSpec
 
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
+from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakePPTransferMetadata,
     MooncakeTransferMetadata,
@@ -30,7 +27,10 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import (
     MooncakePullConnectorWorker,
     MooncakePullRecvingThread,
 )
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import group_concurrent_contiguous
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
+    as_kv_cache_tensors,
+    group_concurrent_contiguous,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.adapter import MooncakeSFAPDState
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.host_partition import partition_shared_block_groups
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.metadata import (
@@ -38,6 +38,8 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.metadata import (
     MooncakeSFAReqMeta,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.staging import MooncakeSFAStagingReader
+from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
+from vllm_ascend.distributed.kv_transfer.utils.utils import RegisterRegions, validate_register_region_count
 
 _STAGING_DRAIN_RETRY_INTERVAL_SECONDS = 10
 
@@ -195,7 +197,7 @@ class MooncakeSFAPullRecvingThread(MooncakePullRecvingThread):
                 assert local_target is not None
                 transfer_targets.append(local_target)
 
-    def _append_spec_transfer_addresses(
+    def _append_sfa_spec_transfer_addresses(
         self,
         spec_index: int,
         remote_pcp_rank: int,
@@ -249,7 +251,9 @@ class MooncakeSFAPullRecvingThread(MooncakePullRecvingThread):
         append_addresses = self._append_sfa_block_transfer_addresses
 
         remote_tp_metadata = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
-        transfer_whole_block = is_circular_kv_cache_spec(spec) or isinstance(
+        first_local_layer_index, first_remote_layer_index = next(iter(transfer_entries_by_layer))
+        is_circular = self._is_circular_layer(first_local_layer_index)
+        transfer_whole_block = is_circular or isinstance(
             spec,
             (MLAAttentionSpec, SlidingWindowMLASpec, AscendSFAIndexerCacheSpec),
         )
@@ -265,7 +269,7 @@ class MooncakeSFAPullRecvingThread(MooncakePullRecvingThread):
                 for cache_index, (local_base_addr, remote_base_addr) in enumerate(
                     zip(local_base_addrs, remote_base_addrs)
                 ):
-                    if is_circular_kv_cache_spec(spec):
+                    if is_circular:
                         local_shape = self.block_shapes[local_layer_index][cache_index]
                         remote_shape = remote_metadata.block_shapes[remote_layer_index][cache_index]
                         if local_shape != remote_shape:
@@ -311,14 +315,13 @@ class MooncakeSFAPullRecvingThread(MooncakePullRecvingThread):
                         )
             return
 
-        if not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)):
+        if not isinstance(spec, AttentionSpec):
             raise NotImplementedError(f"Mooncake transfer address calculation does not support {type(spec).__name__}")
 
-        first_local_layer_index, first_remote_layer_index = next(iter(transfer_entries_by_layer))
         local_num_heads = self.block_shapes[first_local_layer_index][0][0]
         remote_num_heads = remote_metadata.block_shapes[first_remote_layer_index][0][0]
         local_attention_dcp_size, remote_attention_dcp_size = self._get_attention_dcp_sizes(
-            spec, first_remote_layer_index, remote_metadata, remote_dcp_size
+            spec, first_remote_layer_index, remote_metadata
         )
         total_num_kv_heads = self._infer_total_num_kv_heads(
             local_num_kv_heads=local_num_heads,
@@ -450,6 +453,7 @@ class MooncakeSFAPullRecvingThread(MooncakePullRecvingThread):
             int,
             dict[tuple[int, int], list[tuple[str, list[int], list[int]]]],
         ],
+        metadata_snapshot: MooncakeTransferMetadataGroups | None = None,
         *,
         requests: dict[str, ReqMeta] | None = None,
     ) -> None:
@@ -465,20 +469,26 @@ class MooncakeSFAPullRecvingThread(MooncakePullRecvingThread):
         # Mamba's distinct state-copy layout keeps its existing generic path.
         transfer_targets = self._create_transfer_targets(transfer_entries_by_spec)
         for spec_index, transfer_entries_by_layer in transfer_entries_by_spec.items():
-            self._append_spec_transfer_addresses(
-                spec_index=spec_index,
-                remote_pcp_rank=remote_pcp_rank,
-                remote_tp_rank=remote_tp_rank,
-                remote_pcp_size=remote_pcp_size,
-                remote_tp_size=remote_tp_size,
-                remote_dcp_size=remote_dcp_size,
-                transfer_entries_by_layer=transfer_entries_by_layer,
-                remote_metadata=remote_metadata,
-                src_list=src_list,
-                dst_list=dst_list,
-                length_list=length_list,
-                transfer_targets=transfer_targets,
-            )
+            # Match the base pull worker: isolate block/address caches by remote layer DCP size.
+            entries_by_dcp_size: dict[int, dict[tuple[int, int], list[tuple[str, list[int], list[int]]]]] = {}
+            for layer_pair, entries in transfer_entries_by_layer.items():
+                layer_dcp_size = remote_metadata.layer_dcp_sizes[layer_pair[1]]
+                entries_by_dcp_size.setdefault(layer_dcp_size, {})[layer_pair] = entries
+            for grouped_entries in entries_by_dcp_size.values():
+                self._append_sfa_spec_transfer_addresses(
+                    spec_index=spec_index,
+                    remote_pcp_rank=remote_pcp_rank,
+                    remote_tp_rank=remote_tp_rank,
+                    remote_pcp_size=remote_pcp_size,
+                    remote_tp_size=remote_tp_size,
+                    remote_dcp_size=remote_dcp_size,
+                    transfer_entries_by_layer=grouped_entries,
+                    remote_metadata=remote_metadata,
+                    src_list=src_list,
+                    dst_list=dst_list,
+                    length_list=length_list,
+                    transfer_targets=transfer_targets,
+                )
 
         self._append_additional_reads(
             remote_metadata,
@@ -619,8 +629,44 @@ class MooncakeSFAConnectorWorker(MooncakePullConnectorWorker):
             kv_caches = self._sfa_host_kv.transfer_caches
         return kv_caches
 
+    def _get_sfa_staging_block_lens(self) -> list[list[int]]:
+        """Size the SFA allocation using existing layout helpers before registration."""
+        block_lens: list[list[int]] = []
+        rank = self.pcp_rank * self.tp_size + self.tp_rank
+        for name, spec_index in self.layer_name_to_spec_index.items():
+            if self.kvpp_layer_owners.get(name) not in (None, rank):
+                continue
+            spec = self.kv_cache_specs[spec_index]
+            group = self.kv_cache_config.kv_cache_groups[self.layer_name_to_group_index[name]]
+            is_circular = issubclass(group.manager_cls, CircularBufferManager)
+            caches = as_kv_cache_tensors(self.kv_caches[name])
+            shared = (
+                self._get_shared_page_metadata(caches)
+                if isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
+                and not isinstance(spec, AscendSFAIndexerCacheSpec)
+                else None
+            )
+            block_lens.append(
+                [shared[2]]
+                if shared is not None
+                else [
+                    math.prod(self._get_transfer_block_shape(spec, cache, is_circular=is_circular))
+                    * cache.element_size()
+                    for cache in caches
+                ]
+            )
+        return block_lens
+
     def _register_transfer_buffers(self, ptrs: list[int], lengths: list[int]) -> None:
         """Select physical regions to register without changing wire metadata."""
+        if self._sfa_host_kv is not None:
+            if getattr(self, "_sfa_staging_reader", None) is not None:
+                raise RuntimeError("Mooncake SFA buffers are already initialized; restart the worker to replace them")
+            if global_te.registered_buffers:
+                raise RuntimeError("Mooncake SFA buffers require the first engine registration")
+            self._sfa_staging_reader = MooncakeSFAStagingReader(
+                self.engine, self._sfa_host_kv, self._get_sfa_staging_block_lens()
+            )
         # Manager-owned Host KV is not an HBM READ destination. Keep its
         # addresses in metadata, but register only device storage with the transfer engine.
         device_regions = [
@@ -630,7 +676,23 @@ class MooncakeSFAConnectorWorker(MooncakePullConnectorWorker):
         ]
         if self._sfa_host_kv is not None:
             device_regions = list(dict.fromkeys([*device_regions, *self._sfa_host_kv.device_register_regions()]))
+            reader = self._sfa_staging_reader
+            device_regions.append(reader.get_register_region())
+            device_regions = list(dict.fromkeys(device_regions))
+            # A complete SFA plan must be disjoint before it reaches the native engine.
+            ordered = sorted(device_regions)
+            if any(ptr + length > following for (ptr, length), (following, _) in zip(ordered, ordered[1:])):
+                raise ValueError("Mooncake SFA physical registration regions overlap")
+            validate_register_region_count(
+                RegisterRegions([ptr for ptr, _ in device_regions], [length for _, length in device_regions])
+            )
         super()._register_transfer_buffers([ptr for ptr, _ in device_regions], [length for _, length in device_regions])
+        if self._sfa_host_kv is not None and not set(device_regions).issubset(set(global_te.registered_buffers)):
+            # The shared engine intentionally ignores calls after its first batch.
+            # Fail before publishing metadata if another caller registered first.
+            raise RuntimeError("Mooncake SFA KV and staging buffers must be included in the first engine registration")
+        if self._sfa_host_kv is not None:
+            self._sfa_buffers_registered = True
 
     def _create_recving_thread(self, ready_event: threading.Event) -> MooncakeSFAPullRecvingThread:
         host_kv = self._sfa_host_kv
@@ -639,11 +701,13 @@ class MooncakeSFAConnectorWorker(MooncakePullConnectorWorker):
         metadata = self.xfer_handshake_metadata
         if not isinstance(metadata, MooncakeTransferMetadata):
             raise RuntimeError("Mooncake KV caches were registered without transfer metadata")
-        reader = MooncakeSFAStagingReader(
-            self.engine,
-            host_kv,
-            metadata.block_lens,
-        )
+        if not getattr(self, "_sfa_buffers_registered", False):
+            raise RuntimeError("Mooncake SFA buffers must be registered before creating the receiving thread")
+        reader = self._sfa_staging_reader
+        # The published layout is authoritative. A future common-layout change
+        # must fail before receive work if it outgrows the private allocation plan.
+        reader.block_len_per_addr = metadata.block_lens
+        reader._ensure_dsa_pd_mooncake_staging_tensor()
         self._sfa_pd_state = MooncakeSFAPDState(host_kv.main_group_id)
         return self._build_recving_thread(MooncakeSFAPullRecvingThread, ready_event, staging_reader=reader)
 

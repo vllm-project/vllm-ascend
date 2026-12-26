@@ -56,6 +56,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import (
     MooncakeKVConnectorStats,
     MooncakePromMetrics,
 )
+from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import MooncakeKVCacheMixin
 
 if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
@@ -65,7 +66,12 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 
-class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
+def _uses_memfabric(transfer: KVTransferConfig) -> bool:
+    extra_config = transfer.kv_connector_extra_config or {}
+    return transfer.kv_connector == "MooncakeConnectorV2" and extra_config.get("transfer_backend") == "memfabric"
+
+
+class MooncakeBaseConnector(MooncakeKVCacheMixin, KVConnectorBase_V1, SupportsHMA):
     """Common facade for the Mooncake scheduler and worker implementations."""
 
     @property
@@ -87,6 +93,17 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
         self.kv_transfer_config = vllm_config.kv_transfer_config
         self.connector_scheduler: MooncakeBaseConnectorScheduler | None = None
         self.connector_worker: MooncakeBaseConnectorWorker | None = None
+        self._local_decode_benchmark = self.kv_transfer_config.get_from_extra_config("local_decode_benchmark", False)
+        if not isinstance(self._local_decode_benchmark, bool):
+            raise ValueError("Mooncake local_decode_benchmark must be a boolean")
+        if self._local_decode_benchmark:
+            if self.kv_transfer_config.kv_role != "kv_consumer":
+                raise ValueError("Mooncake local_decode_benchmark requires kv_role='kv_consumer'")
+            if role == KVConnectorRole.SCHEDULER:
+                logger.warning(
+                    "Mooncake local_decode_benchmark is enabled. All requests use virtual prefill. "
+                    "No prompt KV is transferred from a producer. Generated text is not valid for inference."
+                )
 
     def shutdown(self) -> None:
         if self.connector_scheduler is not None:
@@ -94,7 +111,7 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
 
     @classmethod
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str | None:
-        """Use HND to avoid reformatting KV cache before D2D transfer."""
+        """Keep the backend layout for declared TP1 peers; use HND for head sharding."""
         if vllm_config.model_config is None:
             logger.warning_once(
                 "Unable to detect the current vLLM model config; falling back to the default KV cache layout."
@@ -106,13 +123,23 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
             # affect its transfer layout.
             return None
 
+        transfer = vllm_config.kv_transfer_config
+        if transfer is not None and vllm_config.parallel_config.tensor_parallel_size == 1:
+            topology = transfer.kv_connector_extra_config or {}
+            if all(topology.get(side, {}).get("tp_size") == 1 for side in ("prefill", "decode")):
+                # Equal TP1 peers transfer whole pages; keep the backend's default layout.
+                return None
+
         logger.info_once("MooncakeConnector is setting the KV cache layout to HND for direct D2D transfer.")
         return "HND"
 
     def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
-        # vLLM main's scheduler uses this for skip_zeroing_group_ids and for
-        # the DSV4.1 SWA replay-window check; a P/D transfer restores the
-        # request's own blocks, i.e. every transfer group.
+        # A virtual receive writes no KV. Reporting a restored group would
+        # skip zeroing recycled blocks and incorrectly mark its SWA window as loaded.
+        params = request.kv_transfer_params
+        if params is not None and params.get("do_virtual", False):
+            return ()
+        # Real P/D transfers restore every transfer group.
         return self._kv_cache_config.transfer_group_ids
 
     def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int | None, bool]:
@@ -134,6 +161,21 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
 
     def on_new_request(self, request: "Request") -> None:
         assert self.connector_scheduler is not None
+        if self._local_decode_benchmark:
+            # Replace routing before lease validation or proxy dispatch. The scheduler
+            # mutates these fields, so never share them across requests in a batch.
+            request.kv_transfer_params = {
+                "do_remote_prefill": True,
+                "do_virtual": True,
+                # Pull metadata requires a block table and peer fields even for
+                # virtual receives. The worker completes them before any lookup.
+                "remote_block_ids": tuple([0] for _ in self.kv_cache_config.kv_cache_groups),
+                "remote_engine_id": self.engine_id,
+                "remote_request_id": request.request_id,
+                "remote_num_prompt_tokens": request.num_prompt_tokens,
+                "remote_host": "",
+                "remote_port": 0,
+            }
         self.connector_scheduler.on_new_request(request)
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
@@ -265,9 +307,7 @@ class MooncakePullConnector(MooncakeBaseConnector):
     def _create_worker(self, vllm_config: VllmConfig, kv_cache_config: "KVCacheConfig") -> MooncakePullConnectorWorker:
         transfer = vllm_config.kv_transfer_config
         assert transfer is not None
-        if transfer.kv_connector == "MooncakeConnectorV2" and (
-            transfer.kv_connector_extra_config.get("transfer_backend") == "memfabric"
-        ):
+        if _uses_memfabric(transfer):
             return _MemFabricPullWorker(vllm_config, str(self.engine_id), kv_cache_config)
         return MooncakePullConnectorWorker(vllm_config, str(self.engine_id), kv_cache_config)
 
@@ -292,9 +332,24 @@ class MooncakePushConnector(MooncakeBaseConnector):
         if role == KVConnectorRole.SCHEDULER:
             self.connector_scheduler = MooncakePushConnectorScheduler(vllm_config, str(self.engine_id), kv_cache_config)
         elif role == KVConnectorRole.WORKER:
-            self.connector_worker = MooncakePushConnectorWorker(vllm_config, str(self.engine_id), kv_cache_config)
+            self.connector_worker = self._create_worker(vllm_config, kv_cache_config)
         else:
             raise ValueError(f"Unsupported KVConnectorRole: {role}")
+
+    def _create_worker(self, vllm_config: VllmConfig, kv_cache_config: "KVCacheConfig") -> MooncakePushConnectorWorker:
+        transfer = vllm_config.kv_transfer_config
+        assert transfer is not None
+        if not _uses_memfabric(transfer):
+            return MooncakePushConnectorWorker(vllm_config, str(self.engine_id), kv_cache_config)
+
+        from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
+            _HiSparsePushWorker,
+            _MemFabricPushWorker,
+        )
+
+        if transfer.is_kv_consumer and kv_cache_config.hisparse_host_num_blocks is not None:
+            return _HiSparsePushWorker(vllm_config, str(self.engine_id), kv_cache_config)
+        return _MemFabricPushWorker(vllm_config, str(self.engine_id), kv_cache_config)
 
     @property
     def supports_layerwise_buffer_reuse(self) -> bool:
@@ -340,13 +395,15 @@ class MooncakeConnectorV2(MooncakeBaseConnector):
     @staticmethod
     def _get_connector_cls(transfer: KVTransferConfig, *, use_hisparse: bool = False) -> type[MooncakeBaseConnector]:
         extra_config = transfer.kv_connector_extra_config or {}
-        if extra_config.get("use_layerwise", False):
-            return MooncakePushConnector
+        layerwise = extra_config.get("use_layerwise", False)
         if use_hisparse:
-            from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import _HiSparseMooncakePullConnector
+            from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
+                _HiSparseMooncakePullConnector,
+                _HiSparseMooncakePushConnector,
+            )
 
-            return _HiSparseMooncakePullConnector
-        return MooncakePullConnector
+            return _HiSparseMooncakePushConnector if layerwise else _HiSparseMooncakePullConnector
+        return MooncakePushConnector if layerwise else MooncakePullConnector
 
 
 # Backward compatibility: MooncakeConnector is the pull-based connector.
