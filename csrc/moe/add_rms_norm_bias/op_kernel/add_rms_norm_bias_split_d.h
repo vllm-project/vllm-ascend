@@ -47,15 +47,17 @@ public:
         } else {
         }
         // get start index for current core, core parallel
-        x1Gm.SetGlobalBuffer((__gm__ T*)x1 + blockIdx_ * blockFactor * numCol, rowWork * numCol);
-        x2Gm.SetGlobalBuffer((__gm__ T*)x2 + blockIdx_ * blockFactor * numCol, rowWork * numCol);
+        uint64_t coreOffset = static_cast<uint64_t>(blockIdx_) * blockFactor * numCol;
+        uint64_t rstdOffset = static_cast<uint64_t>(blockIdx_) * blockFactor;
+        x1Gm.SetGlobalBuffer((__gm__ T*)x1 + coreOffset, static_cast<uint64_t>(rowWork) * numCol);
+        x2Gm.SetGlobalBuffer((__gm__ T*)x2 + coreOffset, static_cast<uint64_t>(rowWork) * numCol);
         gammaGm.SetGlobalBuffer((__gm__ T*)gamma, numCol);
         if (!this->nullptrBeta) {
             betaGm.SetGlobalBuffer((__gm__ T*)beta, numCol);
         }
-        yGm.SetGlobalBuffer((__gm__ T*)y + blockIdx_ * blockFactor * numCol, rowWork * numCol);
-        rstdGm.SetGlobalBuffer((__gm__ float*)rstd + blockIdx_ * blockFactor, blockFactor);
-        xGm.SetGlobalBuffer((__gm__ T*)x + blockIdx_ * blockFactor * numCol, rowWork * numCol);
+        yGm.SetGlobalBuffer((__gm__ T*)y + coreOffset, static_cast<uint64_t>(rowWork) * numCol);
+        rstdGm.SetGlobalBuffer((__gm__ float*)rstd + rstdOffset, blockFactor);
+        xGm.SetGlobalBuffer((__gm__ T*)x + coreOffset, static_cast<uint64_t>(rowWork) * numCol);
 
         // pipe alloc memory to queue, the unit is Bytes.
         // We need 2 buffers here for both x1 and x2.
@@ -115,8 +117,9 @@ private:
         LocalTensor<T> x1x2_in = inQueueX.AllocTensor<T>();
         LocalTensor<T> x1_in = x1x2_in[0];
         LocalTensor<T> x2_in = x1x2_in[ubFactor];
-        DataCopyCustom<T>(x1_in, x1Gm[i_idx * numCol + j_idx * ubFactor], num);
-        DataCopyCustom<T>(x2_in, x2Gm[i_idx * numCol + j_idx * ubFactor], num);
+        uint64_t gmOffset = static_cast<uint64_t>(i_idx) * numCol + static_cast<uint64_t>(j_idx) * ubFactor;
+        DataCopyCustom<T>(x1_in, x1Gm[gmOffset], num);
+        DataCopyCustom<T>(x2_in, x2Gm[gmOffset], num);
         inQueueX.EnQue(x1x2_in);
         LocalTensor<T> x1x2Local = inQueueX.DeQue<T>();
 
@@ -158,7 +161,7 @@ private:
         // copy out to workspace && x_out
         outQueueY.EnQue(xLocal);
         auto x_out = outQueueY.DeQue<T>();
-        DataCopyCustom<T>(xGm[i_idx * numCol + j_idx * ubFactor], x_out, num);
+        DataCopyCustom<T>(xGm[gmOffset], x_out, num);
         outQueueY.FreeTensor(x_out);
     }
 
@@ -243,7 +246,7 @@ private:
     __aicore__ inline void CopyInX(uint32_t i_idx, uint32_t j_idx, uint32_t num)
     {
         LocalTensor<T> xLocal = inQueueX.AllocTensor<T>();
-        DataCopyCustom<T>(xLocal, xGm[i_idx * numCol + j_idx * ubFactor], num);
+        DataCopyCustom<T>(xLocal, xGm[static_cast<uint64_t>(i_idx) * numCol + static_cast<uint64_t>(j_idx) * ubFactor], num);
         inQueueX.EnQue<T>(xLocal);
         if constexpr (is_same<T, half>::value || is_same<T, bfloat16_t>::value) {
             LocalTensor<float> x_fp32 = xFp32Buf.Get<float>();
@@ -344,7 +347,7 @@ private:
     __aicore__ inline void CopyOutY(uint32_t i_idx, uint32_t j_idx, uint32_t num)
     {
         LocalTensor<T> yLocal = outQueueY.DeQue<T>();
-        DataCopyCustom<T>(yGm[i_idx * numCol + j_idx * ubFactor], yLocal, num);
+        DataCopyCustom<T>(yGm[static_cast<uint64_t>(i_idx) * numCol + static_cast<uint64_t>(j_idx) * ubFactor], yLocal, num);
         outQueueY.FreeTensor(yLocal);
     }
 

@@ -46,15 +46,17 @@ public:
             this->rowWork = numRow - (GetBlockNum() - 1) * blockFactor;
         }
         // get start index for current core, core parallel
-        x1Gm.SetGlobalBuffer((__gm__ T*)x1 + blockIdx_ * blockFactor * numCol, rowWork * numCol);
-        x2Gm.SetGlobalBuffer((__gm__ T*)x2 + blockIdx_ * blockFactor * numCol, rowWork * numCol);
+        uint64_t coreOffset = static_cast<uint64_t>(blockIdx_) * blockFactor * numCol;
+        uint64_t rstdOffset = static_cast<uint64_t>(blockIdx_) * blockFactor;
+        x1Gm.SetGlobalBuffer((__gm__ T*)x1 + coreOffset, static_cast<uint64_t>(rowWork) * numCol);
+        x2Gm.SetGlobalBuffer((__gm__ T*)x2 + coreOffset, static_cast<uint64_t>(rowWork) * numCol);
         gammaGm.SetGlobalBuffer((__gm__ T*)gamma, numCol);
         if (!this->nullptrBeta) {
             betaGm.SetGlobalBuffer((__gm__ T*)beta, numCol);
         }
-        yGm.SetGlobalBuffer((__gm__ T*)y + blockIdx_ * blockFactor * numCol, rowWork * numCol);
-        rstdGm.SetGlobalBuffer((__gm__ float*)rstd + blockIdx_ * blockFactor, blockFactor);
-        xGm.SetGlobalBuffer((__gm__ T*)x + blockIdx_ * blockFactor * numCol, rowWork * numCol);
+        yGm.SetGlobalBuffer((__gm__ T*)y + coreOffset, static_cast<uint64_t>(rowWork) * numCol);
+        rstdGm.SetGlobalBuffer((__gm__ float*)rstd + rstdOffset, blockFactor);
+        xGm.SetGlobalBuffer((__gm__ T*)x + coreOffset, static_cast<uint64_t>(rowWork) * numCol);
 
         // pipe alloc memory to queue, the unit is Bytes
         Ppipe->InitBuffer(inQueueX, BUFFER_NUM, ubFactor * sizeof(T));
@@ -97,7 +99,7 @@ public:
     {
         LocalTensor<float> rstdLocal = outQueueRstd.AllocTensor<float>();
         for (uint32_t i_i = 0; i_i < calc_row_num; i_i++) {
-            uint32_t gm_bias = (i_o * rowFactor + i_i) * numCol;
+            uint64_t gm_bias = (static_cast<uint64_t>(i_o) * rowFactor + i_i) * numCol;
             CopyIn(gm_bias);
             Compute(i_i, gammaLocal, betaLocal, rstdLocal);
             CopyOutY(gm_bias);
@@ -107,7 +109,7 @@ public:
     }
 
 private:
-    __aicore__ inline void CopyIn(uint32_t gm_bias)
+    __aicore__ inline void CopyIn(uint64_t gm_bias)
     {
         LocalTensor<T> x1Local_in = inQueueX.AllocTensor<T>();
         LocalTensor<T> x2Local = sqxBuf.Get<T>();
@@ -317,7 +319,7 @@ private:
         outQueueY.EnQue<half>(yLocal);
     }
 
-    __aicore__ inline void CopyOutY(uint32_t progress)
+    __aicore__ inline void CopyOutY(uint64_t progress)
     {
         LocalTensor<T> yLocal = outQueueY.DeQue<T>();
         DataCopyCustom<T>(yGm[progress], yLocal, numCol);
