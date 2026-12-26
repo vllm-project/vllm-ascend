@@ -3284,10 +3284,43 @@ def test_m3_dspark_device_length_policy_falls_back(m3_device_length_runner, unsu
 def _glm_mla_device_length_runner():
     runner, output, batch = _m3_device_length_runner()
     runner.model_config.architecture = "GlmMoeDsaForCausalLM"
+    runner.model_config.use_mla = True
+    runner.model_config.hf_config = SimpleNamespace(model_type="glm_moe_dsa", index_topk=2048)
+    runner.model_config.hf_text_config = runner.model_config.hf_config
+    runner.vllm_config.model_config = runner.model_config
+    runner.vllm_config.parallel_config = runner.parallel_config
     runner.speculator.use_flashmla = True
     runner.speculator.attn_backends = {"draft.0": AscendMLABackend}
     runner.speculative_config.draft_model_config.architectures = ["Glm5DSparkForCausalLM"]
     return runner, output, batch
+
+
+@pytest.mark.parametrize(
+    "case,skip",
+    [("sfa", True), ("kv_consumer", True), ("dense_mla", False), ("mla_disabled", False), ("draft_fia", False)],
+)
+def test_glm_dcp_length_snapshot(case, skip):
+    runner, output, batch = _glm_mla_device_length_runner()
+    runner.parallel_config.decode_context_parallel_size = 2
+    if case == "kv_consumer":
+        runner.vllm_config.kv_transfer_config = SimpleNamespace(kv_role="kv_consumer")
+    elif case == "dense_mla":
+        del runner.model_config.hf_text_config.index_topk
+    elif case == "mla_disabled":
+        runner.model_config.use_mla = False
+    elif case == "draft_fia":
+        runner.speculator.use_flashmla = False
+
+    # Rejection crosses a KV block boundary. Only host consumers need the corrected count.
+    runner.req_states.num_computed_tokens_np[0] = 129
+    runner.req_states.num_computed_tokens.gpu[0] = 124
+    runner.num_computed_tokens_stream = Mock()
+    with patch("torch.cuda.current_stream"), patch("torch.npu.stream", return_value=nullcontext()):
+        runner._copy_num_computed_tokens_to_cpu()
+    runner._update_seq_lens_cpu(output, batch)
+    assert runner.num_computed_tokens_event.record.call_count == int(not skip)
+    assert runner.num_computed_tokens_event.synchronize.call_count == int(not skip)
+    assert runner.input_buffers.seq_lens_cpu[0] == (131 if skip else 126)
 
 
 @pytest.mark.parametrize(
@@ -3314,9 +3347,9 @@ def test_glm_mla_dspark_flashmla_can_skip_cpu_length_sync(architecture, eager, k
         "no_draft_config",
         "no_backends",
         "draft_fia",
+        "minimax_dcp",
         "pipeline_parallel_size",
         "prefill_context_parallel_size",
-        "decode_context_parallel_size",
         "sparse_offload",
         "adaptive",
         "pp_exact_counts",
@@ -3341,6 +3374,9 @@ def test_glm_mla_dspark_requires_cpu_length_sync(unsupported):
         runner.speculator.attn_backends = {}
     elif unsupported == "draft_fia":
         runner.speculator.use_flashmla = False
+    elif unsupported == "minimax_dcp":
+        runner.model_config.architecture = "MiniMaxM3SparseForCausalLM"
+        runner.parallel_config.decode_context_parallel_size = 2
     elif unsupported.endswith("parallel_size"):
         setattr(runner.parallel_config, unsupported, 2)
     elif unsupported == "sparse_offload":

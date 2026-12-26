@@ -121,6 +121,7 @@ from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.utils import (
     create_hccl_pg_options,
+    enable_sfa_dcp_replicated_indexer,
     enable_sfa_dcp_sharded_indexer,
     get_mamba_cache_mode,
     get_pcp_profile_num_tokens,
@@ -174,6 +175,26 @@ def _should_skip_dp_metadata_sync(config: VllmConfig, collective_draft: bool) ->
     if not should_skip_allreduce_across_dp_group(config, require_fused_mc2_for_decode=collective_draft):
         return False
     return not requires_lmhead_dp_sync(config)
+
+
+def _glm_dcp_uses_device_lengths(runner: "NPUModelRunner") -> bool:
+    # GLM SFA reads rank-local device lengths and its replicated indexer reads global device lengths.
+    return enable_sfa_dcp_replicated_indexer(runner.vllm_config) and runner.model_config.use_mla
+
+
+def _kimi_k31_uses_device_lengths(runner: "NPUModelRunner") -> bool:
+    # Sharded SFA needs its device metadata producer.
+    if getattr(runner.model_state, "device_metadata", None) is not None:
+        return True
+    # In local-TP decode, FP8 SFA/LI and KDA read corrected lengths directly on device.
+    return (
+        runner.parallel_config.decode_context_parallel_size == 1
+        and runner._finegrained_tp_requires_graph
+        and runner.cache_config.cache_dtype == "fp8"
+        and runner.ascend_config.enable_sparse_li_c8
+        and runner.vllm_config.attention_config.indexer_kv_dtype == "fp8"
+        and runner.vllm_config.attention_config.hisparse_config is None
+    )
 
 
 class NPUModelRunner(GPUModelRunner):
@@ -1590,54 +1611,43 @@ class NPUModelRunner(GPUModelRunner):
         if spec is None or self.speculator is None or spec.method != "dspark" or spec.draft_model_config is None:
             return False
 
+        parallel_config = self.parallel_config
+        target = self.model_config.architecture
         draft_architectures = spec.draft_model_config.architectures or ()
         use_flashmla = getattr(self.speculator, "use_flashmla", False)
-        # Sharded SFA needs its device metadata producer. Unsharded FP8 SFA/LI
-        # and KDA in local-TP decode read corrected lengths directly on device.
-        kimi_k31_device_lengths = (
-            self.model_config.architecture == "KimiK31ForConditionalGeneration"
-            and "K3DSparkModel" in draft_architectures
-            and use_flashmla
-            and (
-                getattr(self.model_state, "device_metadata", None) is not None
-                or (
-                    self.parallel_config.decode_context_parallel_size == 1
-                    and self._finegrained_tp_requires_graph
-                    and self.cache_config.cache_dtype == "fp8"
-                    and self.ascend_config.enable_sparse_li_c8
-                    and self.vllm_config.attention_config.indexer_kv_dtype == "fp8"
-                    and self.vllm_config.attention_config.hisparse_config is None
-                )
-            )
-        )
-        if not kimi_k31_device_lengths and (
-            self.model_config.architecture
-            not in (
+        glm_mla_draft = "Glm5DSparkForCausalLM" in draft_architectures and use_flashmla
+        local_pair = (
+            parallel_config.decode_context_parallel_size == 1
+            and target
+            in (
                 "MiniMaxM3SparseForCausalLM",
                 "MiniMaxM3SparseForConditionalGeneration",
                 "GlmMoeDsaForCausalLM",
             )
+            and ("Qwen3DSparkModel" in draft_architectures or glm_mla_draft)
+        )
+        supported_pair = (
+            local_pair
+            or (target == "GlmMoeDsaForCausalLM" and glm_mla_draft and _glm_dcp_uses_device_lengths(self))
             or (
-                "Qwen3DSparkModel" not in draft_architectures
-                and ("Glm5DSparkForCausalLM" not in draft_architectures or not use_flashmla)
+                target == "KimiK31ForConditionalGeneration"
+                and "K3DSparkModel" in draft_architectures
+                and use_flashmla
+                and _kimi_k31_uses_device_lengths(self)
             )
-        ):
+        )
+        if not supported_pair:
             return False
 
         # Inspect the initialized draft backends instead of repeating selection
         # rules for hardware, Q dtype and KV dtype. Before set_attn, keep syncing.
         draft_backends = getattr(self.speculator, "attn_backends", {})
-        parallel_config = self.parallel_config
         # Keep unverified parallel, offload and adaptive paths on host counts.
         return (
             bool(draft_backends)
-            and (
-                all(backend is AscendFlashAttentionBackend for backend in draft_backends.values())
-                or getattr(self.speculator, "use_flashmla", False)
-            )
+            and (all(backend is AscendFlashAttentionBackend for backend in draft_backends.values()) or use_flashmla)
             and parallel_config.pipeline_parallel_size == 1
             and parallel_config.prefill_context_parallel_size == 1
-            and (parallel_config.decode_context_parallel_size == 1 or kimi_k31_device_lengths)
             and not self.ascend_config.sparse_kv_offload_config.enabled
             and not spec.enable_adaptive_verification
         )
