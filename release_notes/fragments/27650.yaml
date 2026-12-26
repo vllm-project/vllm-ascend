@@ -1,0 +1,10 @@
+pr: 27650
+entries:
+  - category: performance
+    text: >-
+      Improved Qwen3.8-Flash-Next and Qwen4Exp INT8 C8 QSA prefill and decode
+      latency on Atlas A2 and A3 by fusing pre-indexer QKV, MRoPE, Indexer K
+      compression, QLIv2 query quantization, and main INT8 C8 KV cache writes
+      into one AIV kernel, fusing multi-KV-head Union sparse input replication,
+      and eliminating redundant Union zero-fills and output-gate copies.
+    hardware: [A2, A3]

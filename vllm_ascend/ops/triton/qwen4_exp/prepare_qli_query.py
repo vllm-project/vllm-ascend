@@ -10,68 +10,64 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (
     INT8_C8_QUANT_MAX,
     INT8_C8_SCALE_MIN,
 )
-from vllm_ascend.ops.triton.qwen4_exp.c8_utils import round_c8_symmetric
-from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
+from vllm_ascend.ops.triton.qwen4_exp.c8_utils import get_qsa_vectorcore_num, round_c8_symmetric
 
 QLI_V2_HEAD_TILES = (4, 8, 16, 32, 64)
 QLI_V2_MAX_QUERY_HEADS = 64
-_MAX_HEAD_BLOCK = 16
+_QLI_QUERY_BLOCK_ROWS = 32
 
 
-@triton.jit(do_not_specialize=("num_tokens", "rows_per_core"))
-def _quantize_and_pad_qli_query(
-    query,
-    padded_codes,
-    padded_scales,
-    weights,
-    num_tokens,
-    rows_per_core,
-    active_tiles,
+@triton.jit(do_not_specialize=("total_rows",))
+def _quantize_qli_query_blocked(
+    query_ptr,
+    padded_codes_ptr,
+    padded_scales_ptr,
+    weights_ptr,
+    total_rows,
     HEADS: tl.constexpr,
-    DIM: tl.constexpr,
     PADDED_HEADS: tl.constexpr,
-    HEAD_BLOCK: tl.constexpr,
+    DIM: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
     HEAD_WEIGHT: tl.constexpr,
     QUANT_MAX: tl.constexpr,
     SCALE_MIN: tl.constexpr,
 ):
     channels = tl.arange(0, DIM)
-    all_heads = tl.arange(0, PADDED_HEADS)
-    init_weights = tl.where(all_heads < HEADS, HEAD_WEIGHT, 0.0).to(tl.float16)
-    for offset in range(rows_per_core):
-        token = tl.program_id(0) + offset * tl.num_programs(0)
-        if token < num_tokens:
-            dest_base = token * PADDED_HEADS
-            if HEADS < PADDED_HEADS:
-                tl.store(
-                    padded_codes + (dest_base + all_heads)[:, None] * DIM + channels[None, :],
-                    tl.zeros((PADDED_HEADS, DIM), dtype=tl.int8),
-                )
-                tl.store(
-                    padded_scales + dest_base + all_heads,
-                    tl.full((PADDED_HEADS,), 1.0, dtype=tl.float16),
-                )
-            tl.store(weights + dest_base + all_heads, init_weights)
-            for tile in range(active_tiles):
-                heads = tile * HEAD_BLOCK + tl.arange(0, HEAD_BLOCK)
-                active = heads < HEADS
-                src_rows = token * HEADS + heads
-                values = tl.load(
-                    query + src_rows[:, None] * DIM + channels[None, :],
-                    active[:, None],
-                    other=0.0,
-                ).to(tl.float32)
-                # Round against the FP32 scale before packing it as FP16.
-                scale = tl.maximum(tl.div_rn(tl.max(tl.abs(values), axis=1), QUANT_MAX), SCALE_MIN)
-                rounded = round_c8_symmetric(values, scale[:, None])
-                codes_i8 = tl.minimum(tl.maximum(rounded, -QUANT_MAX), QUANT_MAX).to(tl.int8)
-                dest_rows = dest_base + heads
-                tl.store(
-                    padded_codes + dest_rows[:, None] * DIM + channels[None, :],
-                    codes_i8,
-                    active[:, None],
-                )
-                tl.store(padded_scales + dest_rows, scale.to(tl.float16), active)
+    row_offsets = tl.arange(0, BLOCK_ROWS)
+    zero64 = tl.full((), 0, tl.int64)
+    total_rows64 = total_rows.to(tl.int64)
+    num_tiles = tl.cdiv(total_rows, BLOCK_ROWS)
+    for tile_id in range(tl.program_id(0), num_tiles, tl.num_programs(0)):
+        dst_rows = (tile_id + zero64) * BLOCK_ROWS + row_offsets
+        active = dst_rows < total_rows64
+        if HEADS == PADDED_HEADS:
+            src_rows = dst_rows
+            valid_head = active
+            row_weights = tl.full((BLOCK_ROWS,), HEAD_WEIGHT, dtype=tl.float16)
+        else:
+            token = dst_rows // PADDED_HEADS
+            head = dst_rows % PADDED_HEADS
+            valid_head = active & (head < HEADS)
+            src_rows = token * HEADS + tl.minimum(head, HEADS - 1)
+            row_weights = tl.where(head < HEADS, HEAD_WEIGHT, 0.0).to(tl.float16)
+        values = tl.load(
+            query_ptr + src_rows[:, None] * DIM + channels[None, :],
+            mask=valid_head[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        # Round against the FP32 scale before packing it as FP16.
+        scale = tl.maximum(tl.div_rn(tl.max(tl.abs(values), axis=1), QUANT_MAX), SCALE_MIN)
+        if HEADS < PADDED_HEADS:
+            scale = tl.where(valid_head, scale, 1.0)
+        rounded = round_c8_symmetric(values, scale[:, None])
+        codes_i8 = tl.minimum(tl.maximum(rounded, -QUANT_MAX), QUANT_MAX).to(tl.int8)
+        tl.store(
+            padded_codes_ptr + dst_rows[:, None] * DIM + channels[None, :],
+            codes_i8,
+            mask=active[:, None],
+        )
+        tl.store(padded_scales_ptr + dst_rows, scale.to(tl.float16), mask=active)
+        tl.store(weights_ptr + dst_rows, row_weights, mask=active)
 
 
 def qli_padded_query_heads(heads: int) -> int:
@@ -92,23 +88,21 @@ def prepare_qli_query(query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, 
     weights = torch.empty_like(padded_scales)
     if tokens == 0:
         return padded_codes, padded_scales, weights
-    weight = 1.0 / math.sqrt(dim)
-    cores = min(tokens, get_vectorcore_num())
-    head_block = min(triton.next_power_of_2(max(heads, 2)), _MAX_HEAD_BLOCK)
-    # Inactive heads receive zero weight so padding cannot change scores.
-    _quantize_and_pad_qli_query[(cores,)](
+    total_rows = tokens * padded_heads
+    num_tiles = triton.cdiv(total_rows, _QLI_QUERY_BLOCK_ROWS)
+    cores = min(num_tiles, get_qsa_vectorcore_num())
+    # Inactive padded heads receive zero weight so padding cannot change scores.
+    _quantize_qli_query_blocked[(cores,)](
         query.contiguous(),
         padded_codes,
         padded_scales,
         weights,
-        tokens,
-        triton.cdiv(tokens, cores),
-        triton.cdiv(heads, head_block),
+        total_rows,
         HEADS=heads,
-        DIM=dim,
         PADDED_HEADS=padded_heads,
-        HEAD_BLOCK=head_block,
-        HEAD_WEIGHT=weight,
+        DIM=dim,
+        BLOCK_ROWS=_QLI_QUERY_BLOCK_ROWS,
+        HEAD_WEIGHT=1.0 / math.sqrt(dim),
         QUANT_MAX=float(INT8_C8_QUANT_MAX),
         SCALE_MIN=INT8_C8_SCALE_MIN,
     )

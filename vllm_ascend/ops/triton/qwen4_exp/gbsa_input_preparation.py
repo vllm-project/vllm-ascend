@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Integer-only preparation for the Qwen4Exp GBSA input contract."""
+"""Integer-only preparation (with optional INT8 C8 query quantization) for Qwen4Exp GBSA."""
 
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.ops.triton.qwen4_exp.c8_utils import round_c8_symmetric
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_COMPRESS_RATIO, GBSA_RESIDUAL_TOKENS
+
+_C8_QUANT_MAX = 127.0
+_C8_SCALE_MIN = torch.finfo(torch.float32).eps
 
 
 @triton.jit
@@ -29,6 +33,9 @@ def _prepare_qsa_gbsa_rows_kernel(
     cu_query,
     used_q,
     row_table,
+    query_ptr,
+    q_codes_ptr,
+    q_scales_ptr,
     indices_row_stride,
     indices_column_stride,
     table_row_stride,
@@ -48,6 +55,13 @@ def _prepare_qsa_gbsa_rows_kernel(
     SORT_COMPLETE_GROUPS: tl.constexpr,
     SAVED_ROW_LENGTHS: tl.constexpr,
     WRITE_USED_Q: tl.constexpr,
+    FUSE_C8_QUERY: tl.constexpr = False,
+    Q_HEADS: tl.constexpr = 1,
+    Q_HEAD_BLOCK: tl.constexpr = 1,
+    Q_DIM: tl.constexpr = 1,
+    Q_DIM_BLOCK: tl.constexpr = 1,
+    QUANT_MAX: tl.constexpr = 127.0,
+    SCALE_MIN: tl.constexpr = 1e-7,
 ):
     row = tl.program_id(0)
     columns = tl.arange(0, GROUP_BLOCK)
@@ -128,6 +142,18 @@ def _prepare_qsa_gbsa_rows_kernel(
             other=-1,
         )
         tl.store(row_table + row * table_columns + page_columns, stored_page, page_columns < table_columns)
+    if FUSE_C8_QUERY:
+        q_h = tl.arange(0, Q_HEAD_BLOCK)[:, None]
+        q_d = tl.arange(0, Q_DIM_BLOCK)[None, :]
+        q_mask = (q_h < Q_HEADS) & (q_d < Q_DIM)
+        q_off = row.to(tl.int64) * (Q_HEADS * Q_DIM) + q_h * Q_DIM + q_d
+        q_vals = tl.load(query_ptr + q_off, mask=q_mask, other=0.0).to(tl.float32)
+        q_sc = tl.maximum(tl.div_rn(tl.max(tl.abs(q_vals), axis=1), QUANT_MAX), SCALE_MIN)
+        q_rnd = round_c8_symmetric(q_vals, q_sc[:, None])
+        q_i8 = tl.minimum(tl.maximum(q_rnd, -QUANT_MAX), QUANT_MAX).to(tl.int8)
+        tl.store(q_codes_ptr + q_off, q_i8, mask=q_mask)
+        h_lanes = tl.arange(0, Q_HEAD_BLOCK)
+        tl.store(q_scales_ptr + row.to(tl.int64) * Q_HEADS + h_lanes, q_sc, mask=h_lanes < Q_HEADS)
 
 
 def prepare_qsa_gbsa_inputs(
@@ -142,6 +168,9 @@ def prepare_qsa_gbsa_inputs(
     sort_complete_groups: bool = True,
     saved_row_lengths: bool = False,
     used_q_out: torch.Tensor | None = None,
+    c8_query: torch.Tensor | None = None,
+    q_codes_out: torch.Tensor | None = None,
+    q_scales_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Prepare full-group indices for GBSA implicit residual mode.
 
@@ -167,6 +196,16 @@ def prepare_qsa_gbsa_inputs(
         raise ValueError("Invalid packed query length output")
     if saved_row_lengths and (query_start_loc is None or rows != seq_lens.shape[0]):
         raise ValueError("saved GBSA row lengths require one packed query per request")
+    fuse_c8_q = c8_query is not None
+    if c8_query is not None and (
+        q_codes_out is None
+        or q_scales_out is None
+        or c8_query.ndim != 3
+        or c8_query.shape[0] != rows
+        or q_codes_out.shape != c8_query.shape
+        or q_scales_out.shape != c8_query.shape[:2]
+    ):
+        raise ValueError("Invalid fused INT8 C8 query quantization outputs")
     groups = compact_indices.shape[1] - GBSA_RESIDUAL_TOKENS
     columns = block_table.shape[1]
     sparse_idx = torch.empty((num_kv_heads, rows, groups), dtype=torch.int32, device=compact_indices.device)
@@ -200,6 +239,9 @@ def prepare_qsa_gbsa_inputs(
             num_warps=1,
         )
         compact_indices = contiguous
+    q_heads = c8_query.shape[1] if c8_query is not None else 1
+    q_dim = c8_query.shape[2] if c8_query is not None else 1
+    query_arg = c8_query.contiguous() if c8_query is not None else visible
     _prepare_qsa_gbsa_rows_kernel[(rows,)](
         compact_indices,
         logical_positions,
@@ -212,6 +254,9 @@ def prepare_qsa_gbsa_inputs(
         cu_query,
         used_q_out if used_q_out is not None else visible,
         row_table,
+        query_arg,
+        q_codes_out if q_codes_out is not None else visible,
+        q_scales_out if q_scales_out is not None else visible,
         compact_indices.stride(0),
         compact_indices.stride(1),
         block_table.stride(0),
@@ -231,6 +276,13 @@ def prepare_qsa_gbsa_inputs(
         SORT_COMPLETE_GROUPS=sort_complete_groups,
         SAVED_ROW_LENGTHS=saved_row_lengths,
         WRITE_USED_Q=used_q_out is not None,
+        FUSE_C8_QUERY=fuse_c8_q,
+        Q_HEADS=q_heads,
+        Q_HEAD_BLOCK=triton.next_power_of_2(max(q_heads, 1)),
+        Q_DIM=q_dim,
+        Q_DIM_BLOCK=triton.next_power_of_2(max(q_dim, 1)),
+        QUANT_MAX=_C8_QUANT_MAX,
+        SCALE_MIN=_C8_SCALE_MIN,
         num_warps=1,
     )
     return sparse_idx, sparse_count, visible, cu_query, row_table
