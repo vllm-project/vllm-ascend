@@ -9,7 +9,7 @@ The documentation site is built with MkDocs Material from the Markdown files und
 | User guides, tutorials, developer guides | `docs/source/` | Yes |
 | Triton operator reference | `vllm_ascend/ops/triton/docs/` | No. GitHub only. |
 | TileLang operator reference | `vllm_ascend/ops/tilelang/docs/` | No. GitHub only. |
-| Repository readme and contributor rules | `README.md`, `CONTRIBUTING.md`, `AGENTS.md` in the repository root | No |
+| Repository readme and contributor rules | `README.md` and `CONTRIBUTING.md` in the repository root, and `AGENTS.md` in the root and module directories | No |
 | Release notes | `release_notes/` | No. The published notes are generated from it. |
 | CI internals | `.github/TEST_README.md` | No |
 

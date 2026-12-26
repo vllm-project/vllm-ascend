@@ -18,6 +18,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 from vllm_ascend.attention import utils as attention_utils
 from vllm_ascend.attention.utils import (
@@ -28,7 +29,6 @@ from vllm_ascend.attention.utils import (
     get_or_register_attention_buffer,
     get_quant_flashmla_ops,
 )
-from vllm_ascend.core.kv_cache_compat import CrossAttentionSpec
 
 NUM_REQS = 2
 # Distinct values so the selected source (CPU mirror vs NPU tensor) is identifiable.
@@ -210,12 +210,11 @@ def test_select_seq_lens_reads_the_speculator_capability(
 
 
 def test_select_seq_lens_cross_attention_uses_npu_seq_lens() -> None:
-    kv_cache_spec = CrossAttentionSpec(block_size=16, num_kv_heads=8, head_size=128, dtype=torch.float16)
+    kv_cache_spec = AttentionSpec(block_size=16, num_kv_heads=8, head_size=128, dtype=torch.float16)
+    common = _common_attn_metadata().replace(encoder_seq_lens=NPU_SEQ_LENS)
 
     # Cross-attention wins even under dspark + GLM5.2.
-    seq_lens = _select_seq_lens(
-        _common_attn_metadata(), kv_cache_spec, _spec_config("dspark", True), _vllm_config("glm5_next")
-    )
+    seq_lens = _select_seq_lens(common, kv_cache_spec, _spec_config("dspark", True), _vllm_config("glm5_next"))
 
     assert seq_lens is NPU_SEQ_LENS
 
@@ -276,3 +275,15 @@ def test_is_dcp_enabled_tracks_active_target_and_draft_config(monkeypatch):
     for config, expected in [(target, True), (draft, False), (target, True)]:
         monkeypatch.setattr(attention_utils, "get_current_vllm_config", lambda config=config: config)
         assert attention_utils.is_dcp_enabled() is expected
+        assert attention_utils.is_dcp_enabled(draft) is False
+
+
+@pytest.mark.parametrize("tag", ["dflash_head", "dspark_head"])
+def test_pcp_draft_override_is_scoped_to_model_tag(monkeypatch, tag):
+    from vllm.compilation.backends import set_model_tag
+
+    config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=2))
+    monkeypatch.setattr(attention_utils, "get_current_vllm_config", lambda: config)
+    with set_model_tag(tag):
+        assert not attention_utils.is_pcp_enabled(config)
+    assert attention_utils.is_pcp_enabled()

@@ -70,3 +70,5 @@ def validate_registered_detectors(detector: dict[str, Any]) -> None:
         if not isinstance(sec, dict):
             raise ValueError(f"detector.{name} must be an object")
         validate_detector_section(schema, sec)
+        if schema.cross_field_validate is not None:
+            schema.cross_field_validate(sec)

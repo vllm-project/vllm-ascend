@@ -28,3 +28,10 @@ foreach(SUB_DIR ${CURRENT_DIRS})
         endif()
     endif()
 endforeach()
+
+# Separate A5 target, even when the legacy overlap operator is excluded.
+if ("ascend950" IN_LIST ASCEND_COMPUTE_UNIT AND
+    (NOT ASCEND_OP_NAME OR ASCEND_OP_NAME STREQUAL "all" OR ASCEND_OP_NAME STREQUAL "ALL" OR
+     "fused_sparse_attention_overlap_c8" IN_LIST ASCEND_OP_NAME))
+    add_subdirectory(fused_sparse_attention_overlap/arch35/fused_sparse_attention_overlap_c8/op_host)
+endif()

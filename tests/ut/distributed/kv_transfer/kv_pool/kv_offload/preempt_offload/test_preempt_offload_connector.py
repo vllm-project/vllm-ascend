@@ -11,16 +11,25 @@ import pytest
 import torch
 from vllm.config import ParallelConfig
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheConfig,
+    KVCacheGroup,
+    KVCacheSpec,
+    MambaSpec,
+    ManagerConfig,
+)
 from vllm.v1.outputs import KVConnectorOutput
 
 from tests.ut.core.test_dyntra_lb_scheduler import make_dyntra_test_config
-from vllm_ascend.core.kv_cache_compat import (
-    CircularBufferSpec,
-    FullAttentionSpec,
-    KVCacheGroupSpec,
-    UniformTypeKVCacheSpecs,
-)
+from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
+from vllm_ascend.utils import vllm_version_is
 
 # Clean up stale mock modules installed by other kv offload tests that replace
 # real kv_transfer packages with fake modules, breaking imports of this package.
@@ -34,7 +43,6 @@ for _module_name in list(sys.modules):
 for _module_name in _to_remove:
     _saved_modules[_module_name] = sys.modules.pop(_module_name)
 
-from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec  # noqa: E402
 from vllm_ascend.core.recompute_scheduler import RecomputeScheduler  # noqa: E402
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload import (  # noqa: E402
     manager as preempt_manager,
@@ -60,6 +68,30 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.work
 
 for _module_name, _module in _saved_modules.items():
     sys.modules[_module_name] = _module
+
+
+def _make_group(
+    spec: KVCacheSpec | None = None,
+    *,
+    manager_config: ManagerConfig | None = None,
+    layer_names: list[str] | tuple[str, ...] = ("layer.0",),
+    block_size: int = 16,
+    dcp_sharded: bool = False,
+) -> KVCacheGroup:
+    if spec is None:
+        spec = AttentionSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=8,
+            dtype=torch.float16,
+            dcp_sharded=dcp_sharded,
+        )
+    return KVCacheGroup(
+        kv_cache_specs=dict.fromkeys(layer_names, spec),
+        manager_config=manager_config or FullAttentionManager.config(),
+        block_size=spec.block_size,
+        dcp_sharded=spec.dcp_sharded,
+    )
 
 
 def test_preempt_offload_connector_worker_metadata_aggregate():
@@ -235,6 +267,26 @@ def test_preempt_offload_connector_scheduler_aligns_sliding_window_blocks():
     assert scheduler._align_group_block_ids(0, [7, 8], 0) == []
 
 
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Core plans PP stages on main")
+@pytest.mark.parametrize(("capacity", "blocks"), [(512, 4), (None, 12)])
+def test_preempt_offload_scheduler_sizes_tensor_free_pipeline_plan(capacity, blocks):
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheStage
+
+    plan = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_groups=[],
+        kv_cache_tensors=[],
+        pipeline_stages=(
+            KVCacheStage(bytes_per_block=64, layers=frozenset({"first"})),
+            KVCacheStage(bytes_per_block=128, layers=frozenset({"last"})),
+        ),
+    )
+    cpu = PreemptOffloadScheduler._derive_cpu_config(plan, capacity, offload_host_memory_ratio=1.5)
+    assert cpu.num_blocks == blocks
+    assert cpu.kv_cache_tensors == []
+    assert plan.num_blocks == 8
+
+
 def test_preempt_offload_connector_cpu_config_uses_single_layer_tensor_layout():
     gpu_tensor = SimpleNamespace(
         size=1024,
@@ -246,6 +298,7 @@ def test_preempt_offload_connector_cpu_config_uses_single_layer_tensor_layout():
     gpu_config = SimpleNamespace(
         num_blocks=8,
         kv_cache_tensors=[gpu_tensor],
+        max_stage_bytes_per_block=128,
         kv_cache_groups=["group"],
     )
 
@@ -290,6 +343,7 @@ def test_preempt_offload_connector_cpu_config_preserves_layer_stride():
     gpu_config = SimpleNamespace(
         num_blocks=8,
         kv_cache_tensors=[gpu_tensor],
+        max_stage_bytes_per_block=128,
         kv_cache_groups=["group"],
     )
 
@@ -333,6 +387,7 @@ def test_preempt_offload_connector_cpu_config_uses_host_memory_ratio():
     gpu_config = SimpleNamespace(
         num_blocks=8,
         kv_cache_tensors=[gpu_tensor],
+        max_stage_bytes_per_block=128,
         kv_cache_groups=["group"],
     )
 
@@ -366,7 +421,7 @@ def test_preempt_offload_connector_scheduler_d2h_keeps_sliding_window_offsets():
     scheduler._group_is_sliding_window = [True]
     scheduler._group_is_mamba = [False]
     scheduler.cpu_kv_cache_config = SimpleNamespace(
-        kv_cache_groups=[SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=16, dcp_sharded=False))]
+        kv_cache_groups=[_make_group(manager_config=SlidingWindowManager.config(sliding_window=32))]
     )
     scheduler.enable_offload_prefix_caching = False
     scheduler._pending_hash_blocks = {}
@@ -402,7 +457,7 @@ def test_preempt_offload_connector_scheduler_h2d_skips_sliding_window_null_block
     scheduler._group_is_sliding_window = [True]
     scheduler._group_is_mamba = [False]
     scheduler.cpu_kv_cache_config = SimpleNamespace(
-        kv_cache_groups=[SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=16, dcp_sharded=False))]
+        kv_cache_groups=[_make_group(manager_config=SlidingWindowManager.config(sliding_window=32))]
     )
     scheduler._gpu_block_pool = SimpleNamespace(blocks={30: "gpu30", 31: "gpu31"}, touch=MagicMock())
     scheduler._preempted_req_states = {
@@ -434,9 +489,7 @@ def test_preempt_offload_connector_scheduler_h2d_clips_mtp_tail_blocks():
     scheduler.dcp_world_size = 1
     scheduler._group_is_sliding_window = [False]
     scheduler._group_is_mamba = [False]
-    scheduler.cpu_kv_cache_config = SimpleNamespace(
-        kv_cache_groups=[SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=16, dcp_sharded=False))]
-    )
+    scheduler.cpu_kv_cache_config = SimpleNamespace(kv_cache_groups=[_make_group()])
     scheduler._gpu_block_pool = SimpleNamespace(
         blocks={10: "gpu10", 11: "gpu11", 12: "gpu12"},
         touch=MagicMock(),
@@ -486,13 +539,7 @@ def _make_ready_mamba_scheduler() -> PreemptOffloadScheduler:
         blocks={50: "gpu50"},
         touch=MagicMock(),
     )
-    scheduler.cpu_kv_cache_config = SimpleNamespace(
-        kv_cache_groups=[
-            SimpleNamespace(
-                kv_cache_spec=SimpleNamespace(block_size=16, dcp_sharded=False),
-            )
-        ]
-    )
+    scheduler.cpu_kv_cache_config = SimpleNamespace(kv_cache_groups=[_make_group(manager_config=MambaManager.config())])
     return scheduler
 
 
@@ -511,15 +558,17 @@ def test_preempt_offload_connector_scheduler_classifies_mamba_conv_groups():
     )
     kv_cache_config = SimpleNamespace(
         kv_cache_groups=[
-            SimpleNamespace(kv_cache_spec=linear_spec),
-            SimpleNamespace(kv_cache_spec=gdn_spec),
+            _make_group(),
+            _make_group(manager_config=SlidingWindowManager.config(sliding_window=64)),
+            _make_group(manager_config=CircularBufferManager.config()),
+            _make_group(linear_spec, manager_config=MambaManager.config()),
+            _make_group(gdn_spec, manager_config=MambaManager.config()),
         ]
     )
 
-    assert PreemptOffloadScheduler._get_group_has_mamba_conv(kv_cache_config) == [
-        False,
-        True,
-    ]
+    assert PreemptOffloadScheduler._get_group_is_sliding_window(kv_cache_config) == [False, True, False, False, False]
+    assert PreemptOffloadScheduler._get_group_is_mamba(kv_cache_config) == [False, False, False, True, True]
+    assert PreemptOffloadScheduler._get_group_has_mamba_conv(kv_cache_config) == [False, False, False, False, True]
 
 
 def test_preempt_offload_connector_scheduler_h2d_mamba_align_target():
@@ -1055,7 +1104,7 @@ def test_worker_registers_largest_same_pointer_view(reverse, large_scale):
     config = SimpleNamespace(
         num_blocks=3,
         kv_cache_tensors=[SimpleNamespace(size=48, layers=list(caches))],
-        kv_cache_groups=[SimpleNamespace(layer_names=list(caches), kv_cache_spec=SimpleNamespace())],
+        kv_cache_groups=[_make_group(layer_names=list(caches))],
     )
     worker = PreemptOffloadWorker(SimpleNamespace(speculative_config=None), config, None)
     zeros = torch.zeros
@@ -1112,7 +1161,7 @@ def test_worker_keeps_mamba_views_separate_from_attention(reverse, attention_sca
     config = SimpleNamespace(
         num_blocks=n,
         kv_cache_tensors=[SimpleNamespace(size=n * page, layers=list(caches))],
-        kv_cache_groups=[SimpleNamespace(layer_names=mamba_names, kv_cache_spec=spec)],
+        kv_cache_groups=[_make_group(spec, manager_config=MambaManager.config(), layer_names=mamba_names)],
     )
     worker = PreemptOffloadWorker(SimpleNamespace(speculative_config=None), config, None)
     zeros = torch.zeros
@@ -1150,31 +1199,20 @@ def test_worker_keeps_mamba_views_separate_from_attention(reverse, attention_sca
         torch.testing.assert_close(ssm[0], ssm_before)
 
 
-@pytest.mark.parametrize("glm_tail", [False, True])
-@pytest.mark.parametrize("uniform", [False, True])
+@pytest.mark.parametrize("manager_cls", [CircularBufferManager, AscendCircularBufferManager])
 @pytest.mark.parametrize("load_start", [0, 48])
-def test_preempt_offload_ring_uses_single_private_block(glm_tail, uniform, load_start):
-    if glm_tail:
-        spec = AscendIndexerKPoolTailSpec(
-            block_size=4,
-            ring_capacity=16,
-            num_kv_heads=1,
-            head_size=8,
-            dtype=torch.float32,
-            sliding_window=4,
-            compress_ratio=4,
-        )
-    else:
-        spec = CircularBufferSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float32)
-    if uniform:
-        spec = UniformTypeKVCacheSpecs.from_specs({"ring": spec})
-        assert spec is not None
-    config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)])
+def test_preempt_offload_ring_uses_single_private_block(manager_cls, load_start):
+    spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float32)
+    config = SimpleNamespace(
+        kv_cache_groups=[_make_group(spec, manager_config=manager_cls.config(), layer_names=["ring"])]
+    )
     scheduler = PreemptOffloadScheduler.__new__(PreemptOffloadScheduler)
     scheduler.dcp_world_size = 1
     scheduler.cpu_kv_cache_config = config
     scheduler._group_is_sliding_window = scheduler._get_group_is_sliding_window(config)
-    scheduler._group_is_mamba = [False]
+    scheduler._group_is_mamba = scheduler._get_group_is_mamba(config)
+    assert scheduler._group_is_sliding_window == [False]
+    assert scheduler._group_is_mamba == [False]
     scheduler.enable_offload_prefix_caching = True
     scheduler._pending_hash_blocks = {}
     scheduler._preempted_req_states = {}
@@ -1222,21 +1260,17 @@ def test_worker_only_deduplicates_identical_mamba_state_views(difference):
     caches = {"first": (first,), "second": (second,)}
     groups = []
     for name, (tensor,) in caches.items():
-        groups.append(
-            SimpleNamespace(
-                layer_names=[name],
-                kv_cache_spec=MambaSpec(
-                    block_size=16,
-                    shapes=(tuple(tensor.shape[1:]),),
-                    dtypes=(tensor.dtype,),
-                    mamba_type=(
-                        MambaAttentionBackendEnum.SHORT_CONV
-                        if difference == "role" and name == "first"
-                        else MambaAttentionBackendEnum.LINEAR
-                    ),
-                ),
-            )
+        mamba_spec = MambaSpec(
+            block_size=16,
+            shapes=(tuple(tensor.shape[1:]),),
+            dtypes=(tensor.dtype,),
+            mamba_type=(
+                MambaAttentionBackendEnum.SHORT_CONV
+                if difference == "role" and name == "first"
+                else MambaAttentionBackendEnum.LINEAR
+            ),
         )
+        groups.append(_make_group(mamba_spec, manager_config=MambaManager.config(), layer_names=[name]))
     config = SimpleNamespace(
         num_blocks=3,
         kv_cache_tensors=[SimpleNamespace(size=backing.numel() * backing.element_size(), layers=list(caches))],
@@ -1271,9 +1305,7 @@ def test_preempt_offload_dcp_partial_block_round_trip(dcp_size, sharded, compute
     scheduler.dcp_world_size = dcp_size
     scheduler._group_is_sliding_window = [False]
     scheduler._group_is_mamba = [False]
-    scheduler.cpu_kv_cache_config = SimpleNamespace(
-        kv_cache_groups=[SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=384, dcp_sharded=sharded))]
-    )
+    scheduler.cpu_kv_cache_config = SimpleNamespace(kv_cache_groups=[_make_group(block_size=384, dcp_sharded=sharded)])
     scheduler.enable_offload_prefix_caching = False
     scheduler._pending_hash_blocks = {}
     scheduler._preempted_req_states = {}
@@ -1315,18 +1347,22 @@ def test_pcp_offload_local_round_trip_waits_for_all_workers(pcp, tp, pp, dcp, sh
         num_blocks=8,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
-                ["layer"],
-                FullAttentionSpec(
+            _make_group(
+                AttentionSpec(
                     block_size=384,
                     num_kv_heads=1,
                     head_size=1,
                     dtype=torch.float16,
                     dcp_sharded=sharded,
                 ),
+                layer_names=["layer"],
             )
         ],
     )
+    if not vllm_version_is("0.35.0"):
+        from vllm.v1.kv_cache_interface import KVCacheStage
+
+        kv_config.pipeline_stages = (KVCacheStage(bytes_per_block=1536, layers=frozenset({"layer"})),)
     # Keep the real CPU coordinator and block pool; avoid host-capacity probing.
     with (
         patch.object(PreemptOffloadScheduler, "_derive_cpu_config", return_value=kv_config),

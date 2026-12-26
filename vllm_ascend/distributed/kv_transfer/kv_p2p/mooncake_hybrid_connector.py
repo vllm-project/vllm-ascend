@@ -43,6 +43,7 @@ from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import get_ip, make_zmq_path, make_zmq_socket
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     MambaSpec,
@@ -50,10 +51,11 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.request import RequestStatus
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
-from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
     collect_configured_register_regions,
+    get_global_kv_cache_groups,
+    get_group_distinct_specs,
     split_if_not_byte_contiguous,
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
@@ -564,7 +566,9 @@ class KVCacheRecvingThread(threading.Thread):
         self.use_compress = hasattr(self.vllm_config.model_config.hf_config, "compress_ratios")
         self.use_hybrid = use_hybrid
         self.has_mamba = has_mamba
-        self.kv_cache_specs = [next(iter(group.distinct_specs), None) for group in kv_cache_config.kv_cache_groups]
+        self.kv_cache_specs = [
+            next(iter(group.kv_cache_specs.values()), None) for group in kv_cache_config.kv_cache_groups
+        ]
         self.block_size = self.vllm_config.cache_config.block_size
         self.num_layers = self.model_config.hf_text_config.num_hidden_layers
         self.pp_layer_indices = {
@@ -1296,6 +1300,10 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         self._connector_metadata = MooncakeConnectorMetadata()
 
         if role == KVConnectorRole.SCHEDULER:
+            logger.warning_once(
+                "MooncakeHybridConnector is deprecated. Migrate both Prefill and Decode to "
+                "MooncakeConnectorV2 with kv_connector_extra_config.use_layerwise=false (the default)."
+            )
             self.connector_scheduler: MooncakeConnectorScheduler | None = MooncakeConnectorScheduler(
                 vllm_config, str(self.engine_id), kv_cache_config
             )
@@ -1438,18 +1446,19 @@ class MooncakeConnectorScheduler:
         self.multi_nodes_meta_mapping: dict[str, dict[str, Any]] = {}
 
         # hybrid model config
-        self.use_hybrid = _uses_hybrid_cache(vllm_config, kv_cache_config.kv_cache_groups)
+        groups = get_global_kv_cache_groups(kv_cache_config)
+        self.use_hybrid = _uses_hybrid_cache(vllm_config, groups)
         self.use_compress = hasattr(self.vllm_config.model_config.hf_config, "compress_ratios")
 
-        self.kv_cache_specs = []
+        self.is_circular_group: list[bool] = []
         self.need_truncate = self.use_compress
         sw_sizes_tokens: list[tuple[int, int]] = []
         self.group_block_size = []
-        for group in kv_cache_config.kv_cache_groups:
-            specs = list(group.distinct_specs)
+        for group in groups:
+            specs = get_group_distinct_specs(group)
             block_size = group.block_size
             window = group.sliding_window_reach
-            self.kv_cache_specs.append(specs)
+            self.is_circular_group.append(issubclass(group.manager_cls, CircularBufferManager))
             self.group_block_size.append(block_size)
             sw_sizes_tokens.append((window, block_size))
             self.need_truncate |= any(isinstance(spec, MambaSpec) for spec in specs)
@@ -1521,9 +1530,8 @@ class MooncakeConnectorScheduler:
 
     def _compute_transfer_block_ids(self, block_ids: BlockIds, prompt_len: int) -> BlockIds:
         transfer_block_ids = []
-        kv_cache_specs = getattr(self, "kv_cache_specs", ())
         for i, blocks in enumerate(block_ids):
-            if i < len(kv_cache_specs) and all(is_circular_kv_cache_spec(spec) for spec in kv_cache_specs[i]):
+            if self.is_circular_group[i]:
                 transfer_block_ids.append(blocks)
                 continue
             group_token_len = prompt_len

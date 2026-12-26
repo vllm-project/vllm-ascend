@@ -69,6 +69,45 @@ def test_paged_mqa_rows_match_reference(ratio, with_lengths, split, use_slots):
         assert lengths.tolist() == [min(topk, length) for length in expected_visible]
 
 
+def test_paged_mqa_rows_warmup_covers_unseen_chunks():
+    from vllm_ascend.ops.triton.paged_mqa_rows import _ROWS, _paged_mqa_rows_kernel, build_mqa_rows
+
+    table = torch.arange(17 * 12, device="npu", dtype=torch.int32).view(17, 12)[:, :9]
+    positions = torch.arange(17 * 8, device="npu", dtype=torch.int64)
+    lengths = torch.empty_like(positions, dtype=torch.int32)
+    metadata = SimpleNamespace(
+        block_table=table,
+        query_start_loc=torch.arange(18, device="npu", dtype=torch.int32) * 8,
+        cache_seq_lens=torch.full((17,), 17, device="npu", dtype=torch.int32),
+    )
+    for ratio in (1, 2):
+        _ROWS.warmup(max_reqs=17, pages=9, stride=12, topk=32, ratio=ratio, page_rows=128 // ratio)
+    # A disk hit can still hide an unprimed in-process specialization.
+    cache = _paged_mqa_rows_kernel.device_caches[torch.npu.current_device()][0]
+    before = set(cache)
+    assert before
+    for requests in (1, 2, 3, 4, 5, 6, 7, 15, 16, 17):
+        metadata.num_reqs = requests
+        modes = ((1, False, True), (1, False, False), (2, False, True), (1, True, True), (2, True, True))
+        for ratio, use_slots, write_lengths in modes:
+            start = 8 if requests > 1 else 0
+            stop = 8 * requests - 1
+            pos = positions[start:stop]
+            visible, owners, _ = build_mqa_rows(
+                pos,
+                pos if use_slots else None,
+                metadata,
+                32,
+                lengths[start:stop] if write_lengths else None,
+                ratio,
+                128 // ratio,
+                row_offset=start,
+            )
+            assert owners.tolist() == [i // 8 if (i + 1) // ratio else requests + i for i in range(start, stop)]
+            assert visible.tolist() == [min((i + 1) // ratio, 17) for i in range(start, stop)]
+    assert set(cache) == before
+
+
 @pytest.mark.parametrize(("page_rows", "pitch"), [(64, 512), (128, 512), (64, 6144)])
 def test_gather_c2_prefill_padded_pages(page_rows, pitch):
     pytest.importorskip("vllm_ascend.models.deepseek_v41.flashmla_kv.cache")

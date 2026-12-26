@@ -32,6 +32,7 @@ default per-query outputs. The optional packed layout reuses request metadata.
 | token-to-request map | input | `[query_rows]` | int32/int64 |
 | block table | input | `[requests, pages]` | int32, arbitrary positive row/column stride |
 | `query_start_loc` | optional input | `[requests + 1]` | int64 cumulative offsets for packed queries |
+| `used_q_out` | optional in-place output | `[requests]` | contiguous int32 on the same NPU |
 | `saved_row_lengths` | optional attribute | scalar | bool, defaults to False |
 | GBSA sparse indices | output | `[kv_heads, query_rows, groups]` | int32, valid prefix defined by sparse counts |
 | GBSA sparse counts | output | `[kv_heads, query_rows]` | int32, complete-group counts only |
@@ -46,6 +47,20 @@ draft path can set `saved_row_lengths=True` to keep the request table and
 write effective lengths to a separate vector of the same dtype as the input.
 This requires one query per request in request order. The caller must treat
 aliased outputs as read-only.
+
+For packed MXFP8 queries without a supplied `seqused_q`, the model can
+provide a separate writable `used_q_out` vector. This requires contiguous
+query offsets, INT32 sequence lengths, at least one physical row per
+request on average, and `saved_row_lengths=False`. The first `requests`
+programs each write one element, independent of token ownership, including
+zero spans. The exact reference is
+`torch.minimum(query_start_loc.diff().int(), seq_lens)`. Existing supplied
+lengths are preserved. Short batches and strided offsets use the existing
+fallback. Union prefill does not invoke this packed path.
+
+`WRITE_USED_Q` adds a boolean specialization, not a variant for each
+request count. The caller allocates one INT32 per request in place of the
+unfused length result. No additional persistent workspace is required.
 
 The Qwen3.8 LightningIndexer ABI fixes `token_topk=2048`, `compress_ratio=4`, and therefore `groups=512`. Each page holds 128 tokens.
 Group IDs, tail positions, query positions and sequence lengths must fit INT32 even when their input tensors use INT64. Request IDs must address an existing request; negative indexing follows Torch semantics.
@@ -162,13 +177,13 @@ Run CPU semantic coverage with:
 pytest -q tests/ut/models/qwen4_exp/test_attention_dispatch.py tests/ut/models/qwen4_exp/test_gbsa_preparation.py
 ```
 
-Run the native kernel and integration tests on A3 or A5 with:
+Run the native kernel and integration tests on A2, A3 or A5 with:
 
 ```bash
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py
 ```
 
-The file includes independent PyTorch expectations for packing and GBSA preparation, covering residual boundaries, invalid holes, ragged requests, and a non-contiguous block table. Sorting regressions cover shuffled selections at widths 31/128/511/512, both ordering modes, strided columns, and exact INT32/INT64 group IDs above `2^24`; these tests apply to A3 and A5. Packing-width and ragged-table tests marked `Requires Ascend A3` skip on A5. Integer indices, counts, and effective visible lengths require exact equality. Local A3 evidence does not establish A5 execution coverage.
+The file includes independent PyTorch expectations for packing and GBSA preparation, covering residual boundaries, invalid holes, ragged requests, and a non-contiguous block table. Sorting regressions cover shuffled selections at widths 31/128/511/512, both ordering modes, strided columns, and exact INT32/INT64 group IDs above `2^24`; these tests apply to A2, A3 and A5. Incomplete KV-store and ragged-table tests marked `Requires Ascend A2/A3` skip on A5. Integer indices, counts, and effective visible lengths require exact equality. Local A3 evidence does not establish A5 execution coverage.
 
 Run the saved-tail MTP regression separately with:
 
@@ -177,6 +192,15 @@ pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp
 ```
 
 The test checks that complete-group indices, sparse counts, and effective visible lengths follow the saved compact selection during MTP reuse.
+
+The CPU adapter test checks buffer selection, supplied lengths and fallbacks.
+The NPU test replays different offsets and length limits against the exact
+integer reference above.
+
+```bash
+pytest -q tests/ut/models/qwen4_exp/test_gbsa_adapter.py -k mxfp8_packed_query_length_dispatch
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py -k packed_used_q_replay_with_padding
+```
 
 The production QSA-to-CANN GBSA integration path is covered by:
 

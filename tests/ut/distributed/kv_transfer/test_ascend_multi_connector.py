@@ -1,5 +1,6 @@
 """Tests for Ascend-specific MultiConnector allocation fan-out."""
 
+import sys
 from contextlib import nullcontext
 from threading import Event, Thread
 from types import SimpleNamespace
@@ -130,6 +131,79 @@ def test_ordinary_store_connector_creation(store_name):
     (store,) = connector._connectors
     assert isinstance(store, ascend_store_connector.AscendStoreConnector)
     assert store.connector_scheduler is create_scheduler.return_value
+
+
+def _mock_mooncake_engine(monkeypatch, connector):
+    # Collection can reload the transfer module. Patch the instance used by this hook.
+    global_te = connector.unregister_kv_caches.__globals__["global_te"]
+    engine = MagicMock()
+    engine.register_memory.return_value = engine.unregister_memory.return_value = 0
+    monkeypatch.setattr(global_te, "transfer_engine", engine)
+    monkeypatch.setattr(global_te, "registered_buffers", [(0x1000, 64)])
+    monkeypatch.setattr(global_te, "_unregistered_ptrs", set())
+    return engine
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "MooncakeConnectorV1",
+        "MooncakeD2RHConnectorV1",
+        "MooncakeConnectorV2",
+        "MooncakePullConnector",
+        "MooncakePushConnector",
+    ],
+)
+def test_mooncake_remaps_only_shared_engine_buffers(monkeypatch, name):
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+    from vllm.v1.kv_offload.factory import OffloadingSpecFactory
+
+    from vllm_ascend.distributed.kv_transfer import register_connector
+
+    with patch.object(KVConnectorFactory, "_registry", {}), patch.dict(OffloadingSpecFactory._registry):
+        register_connector()
+        cls = KVConnectorFactory.get_connector_class_by_name(name)
+
+    connector = object.__new__(cls)
+    engine = _mock_mooncake_engine(monkeypatch, connector)
+    connector.connector_worker = SimpleNamespace(engine=engine)
+    connector.unregister_kv_caches()
+    connector.restore_kv_caches()
+    assert engine.mock_calls == [call.unregister_memory(0x1000), call.register_memory(0x1000, 64)]
+
+    # A MemFabric worker must leave another connector's registrations alone.
+    engine.reset_mock()
+    connector.connector_worker.engine = object()
+    connector.unregister_kv_caches()
+    connector.restore_kv_caches()
+    assert engine.mock_calls == []
+
+
+@pytest.mark.parametrize("store_first", [True, False])
+def test_pd_and_store_share_one_registration_across_kv_remap(monkeypatch, store_first, mocker):
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePullConnector
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
+
+    with patch.dict(sys.modules, {"mooncake.store": SimpleNamespace(ReplicateConfig=MagicMock())}):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
+
+    pd = object.__new__(MooncakePullConnector)
+    engine = _mock_mooncake_engine(monkeypatch, pd)
+    pd.connector_worker = SimpleNamespace(engine=engine)
+    backend = object.__new__(MooncakeBackend)
+    backend._uses_global_te = True
+    store = object.__new__(AscendStoreConnector)
+    store.connector_worker = SimpleNamespace(m_store=backend)
+    multi = object.__new__(AscendMultiConnector)
+    multi._connectors = [store, pd] if store_first else [pd, store]
+
+    for hook in ("unregister_kv_caches", "restore_kv_caches"):
+        pd_hook = mocker.spy(pd, hook)
+        store_hook = mocker.spy(store, hook)
+        for count in (1, 2):
+            getattr(multi, hook)()
+            assert pd_hook.call_count == store_hook.call_count == count
+    assert engine.mock_calls == [call.unregister_memory(0x1000), call.register_memory(0x1000, 64)]
 
 
 @pytest.mark.parametrize("source_first", [True, False])

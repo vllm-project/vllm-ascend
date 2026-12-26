@@ -17,6 +17,7 @@ import torch.nn.functional as F
 from torch import nn
 from vllm.config import set_current_vllm_config
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
+from vllm.model_executor.layers.linear import ColumnParallelLinear, LinearBase
 from vllm.model_executor.models.qwen3_dflash import (
     DFlashQwen3Attention,
     DFlashQwen3DecoderLayer,
@@ -28,6 +29,7 @@ from vllm.models.minimax_m3.common.dspark import MiniMaxM3DSparkForCausalLM
 
 from vllm_ascend.models.minimax_m3.minimax_m3 import MiniMaxM3MLP
 from vllm_ascend.models.qwen3_dspark import AscendQwen3DSparkForCausalLM
+from vllm_ascend.utils import maybe_trans_nz
 
 PREFIX = "language_model.model.dspark."
 MXFP8_GROUP_SIZE = 32
@@ -179,6 +181,18 @@ class MiniMaxFlashDSparkModel(Qwen3DSparkModel):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         config = self.config
+        if self.use_aux_hidden_state:
+            # Keep DFlash's input width and checkpoint prefix, but shard the FC output across TP.
+            self.fc: LinearBase = ColumnParallelLinear(
+                self.fc.input_size,
+                self.fc.output_size,
+                bias=False,
+                return_bias=False,
+                params_dtype=self.fc.params_dtype,
+                quant_config=self.quant_config,
+                prefix=self.fc.prefix,
+                gather_output=True,
+            )
         for name, choice in (
             ("hidden_norm", getattr(config, "dspark_hidden_norm_type", "gemma")),
             ("norm", getattr(config, "dspark_final_norm_type", "gemma")),
@@ -242,6 +256,11 @@ class MiniMaxFlashDSparkForCausalLM(AscendQwen3DSparkForCausalLM):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         if config.vocab_size != self.target_vocab_size:
             raise ValueError("The unembedded Flash draft must match target vocabulary")
+
+    def process_weights_after_loading(self) -> None:
+        super().process_weights_after_loading()
+        weight = self.model.markov_head.markov_w2.weight
+        weight.data = maybe_trans_nz(weight.data)
 
     def load_weights(self, weights):
         normalized = iter_draft_weights(weights, self.config.to_dict())

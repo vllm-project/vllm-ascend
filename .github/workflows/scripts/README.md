@@ -13,7 +13,6 @@ they are not wired into any CI lane.
 | `ci_gate.py` | Gate verdict: aggregates every check into the required `ci-gate` result and the failure comment reasons. Includes the revert-waiver re-verification, the `non_ut_src` label axis, and the live `nightly-failure` label read. |
 | `selection_mode.py` | Decides the select-tests mode: all / smoke / recommended / none. |
 | `select_tests.py` | Collects, skips, routes and partitions tests into runner groups (`test_groups`). |
-| `test_selector.py` | Coverage/AST precision testing: recommends which tests a PR needs. |
 | `coverage.py` | Validates the coverage config (`estimated_times` entries, CPU-UT exclusions). |
 | `merge_extra_recommended_tests.py` | Merges the OBS extra-recommendation list into the recommendation. |
 | `run_selected_tests.sh` | Runs one selected test group on a runner. |
@@ -26,12 +25,46 @@ they are not wired into any CI lane.
 | `nightly_result_label.py` | Applies/removes the `nightly-failure` label; used by `bot_nightly_result_label.yaml`. |
 | `ai_review.py` | AI code review agent runner; used by `ai_review.yml`. |
 
+## PR triage
+
+| Workflow | [`pr_labeler.py`](pr_labeler.py) command | What it does |
+| --- | --- | --- |
+| [`bot_pr_create.yaml`](../bot_pr_create.yaml) | `label-first-timer` | On PR open, adds `first-time-contributor` if the author is human and has no merged PRs in this repository. |
+| [`bot_pr_labeler.yaml`](../bot_pr_labeler.yaml) | `sync` | Syncs path and conflict labels. Removes `fast-track` on a new commit or a confirmed conflict. |
+| [`bot_ci_gate_status.yaml`](../bot_ci_gate_status.yaml) | `update-fast-track` | Adds `fast-track` to eligible PRs when all tests selected for the current commit pass. Removes it if any fail. |
+
+On PR open, reopen or push, `sync` reads [`.github/labeler.yml`](../../labeler.yml)
+from the PR's base branch. The script runs directly on the CPU runner with
+only the Python standard library. Keep the file's block indentation and use
+one `changed-files` / `any-glob-to-any-file` rule per label with single-quoted
+globs. If a rule is unsupported, the bot skips all path label changes but
+still handles `merge-conflicts` and `fast-track`.
+
+A single `*` matches within a path segment and `**` spans directories.
+The bot adds matching labels and removes only configured path labels that no
+longer match. Branch scans and conflict retries skip path matching.
+
+The repository must already have `merge-conflicts` and the configured path
+labels. The bot creates `first-time-contributor` and `fast-track` on first use.
+A manual change to either review label stops the bot from managing that label
+for the rest of the PR.
+
+In `pr_labeler.py`, `FAST_TRACK_ALLOWLIST` and `FAST_TRACK_DENYLIST`
+start empty and accept lowercase author logins. They apply only to `fast-track`.
+The denylist takes precedence. The allowlist waives only the need for five
+merged PRs or a follow-up commit.
+
+The head commit counts as a follow-up when its `committedDate` is later than
+the latest `submittedAt` from another human reviewer. The check ignores who
+pushed the commit. It excludes reviews by the PR author and accounts with
+GitHub's `Bot` type or a `[bot]` suffix.
+
 ## Nightly, upstream and scheduled suites
 
 | File | Purpose |
 | --- | --- |
 | `run_suite.py` | Executes a suite for the upstream lane; used by `_selected_tests_upstream.yaml` and `schedule_e2e_upstream_test.yaml`. |
-| `resolve_daily_tests.py` / `resolve_nightly_tests.py` | Resolve the daily/nightly suites from the configs; used by the schedule workflows. |
+| `resolve_daily_tests.py` / `resolve_nightly_tests.py` | Resolve the daily/nightly suites from the configs; used by the schedule workflows. `resolve_nightly_tests.py` validates base-config runner labels against the checkout's `.github/actionlint.yaml` and PR-derived labels against the trusted base-checkout allowlist (dispatch-box and CPU/build pools are rejected). |
 | `resolve_latest_release_branch.py` | Picks the release branch a coverage run targets; used by `schedule_test_coverage.yaml`. |
 | `collect_build_info.py` | Collects build metadata; used by `_collect_build_info.yaml`. |
 | `collect_download.py` | Collects download artifacts for nightly runs. |
@@ -68,6 +101,6 @@ they are not wired into any CI lane.
   used by `schedule_release_code_and_wheel.yml`.
 - Scripts that decide the gate verdict or the test selection
   (`ci_gate.py`, `selection_mode.py`, `select_tests.py`, `coverage.py`,
-  `test_selector.py`, `run_selected_tests.sh`, `resolve_vllm_refs.py`) are
+  `run_selected_tests.sh`, `resolve_vllm_refs.py`) are
   pinned by unit tests and listed in `pr_test.yaml`'s `ci_pipeline_logic`
   path filter: a PR touching them selects more of the suite.

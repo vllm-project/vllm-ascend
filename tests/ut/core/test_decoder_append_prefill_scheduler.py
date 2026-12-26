@@ -7,6 +7,7 @@ These tests do not establish NPU or API support.
 """
 
 import time
+from array import array
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any, ClassVar
@@ -28,10 +29,10 @@ from vllm.v1.request import RequestStatus
 from vllm_ascend import platform
 from vllm_ascend.core import decoder_append_prefill_scheduler as append_sched_mod
 from vllm_ascend.core import recompute_scheduler as recompute_sched_mod
-from vllm_ascend.core.kv_cache_interface import FullAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.manager import (
     PreemptOffloadScheduler,
 )
+from vllm_ascend.utils import vllm_version_is
 
 
 class Output(SimpleNamespace):
@@ -46,6 +47,9 @@ class Output(SimpleNamespace):
 class TestRequest(SimpleNamespace):
     __test__ = False
     __hash__: ClassVar[Any] = object.__hash__
+    prefill_remaining_token_num: int | None = None
+    prefill_progress_report_interval: int = 0
+    has_failed_kv_load: bool = False
 
     def is_finished(self):
         return self.status.is_finished(self.status)
@@ -72,7 +76,13 @@ def scheduler_dependencies(monkeypatch):
     monkeypatch.setattr(
         sched_base_mod,
         "KVCacheManager",
-        lambda **kwargs: Mock(coordinator=Mock(single_type_managers=[])),
+        lambda **kwargs: Mock(
+            coordinator=Mock(single_type_managers=[]),
+            kv_cache_config=kwargs["kv_cache_config"],
+            group_block_sizes=(16,),
+            enable_partial_hash_hits=False,
+            num_recyclable_hit_blocks=Mock(return_value=0),
+        ),
     )
     monkeypatch.setattr(sched_base_mod, "EventPublisherFactory", SimpleNamespace(create=lambda *args: Mock()))
     monkeypatch.setattr(
@@ -135,6 +145,7 @@ def make_scheduler(cls):
             scheduler_reserve_full_isl=False,
             cache_aware_admission_window=0,
             cache_aware_admission_threshold=0.5,
+            enable_prefill_progress=False,
         ),
         cache_config=SimpleNamespace(
             num_gpu_blocks=128,
@@ -185,6 +196,7 @@ def make_scheduler(cls):
                 SimpleNamespace(
                     prefix_replay_tokens=0,
                     kv_cache_spec=SimpleNamespace(prefix_replay_tokens=0),
+                    manager_cls=FullAttentionManager,
                     manager_config=SimpleNamespace(params=None),
                 )
             ],
@@ -196,7 +208,9 @@ def make_scheduler(cls):
         block_size=16,
         include_finished_set=True,
     )
-    empty_blocks = SimpleNamespace(get_block_ids=lambda: ([],), blocks=([],))
+    empty_blocks = SimpleNamespace(
+        get_block_ids=lambda *, packed=False: (array("i"),) if packed else ([],), blocks=([],)
+    )
     manager = scheduler.kv_cache_manager
     manager.get_blocks.return_value = empty_blocks
     manager.get_block_ids.return_value = ([],)
@@ -205,7 +219,10 @@ def make_scheduler(cls):
     manager.get_computed_blocks.return_value = (empty_blocks, 0, 0)
     manager.defers_hit.return_value = False
     manager.allocate_slots.return_value = empty_blocks
-    manager.coordinator.get_num_blocks_to_allocate.return_value = 0
+    if vllm_version_is("0.35.0"):
+        manager.coordinator.get_num_blocks_to_allocate.return_value = 0
+    else:
+        manager.get_request_remaining_blocks.return_value = 0
     manager.get_num_common_prefix_blocks.return_value = [0]
     manager.take_boundary_state_offloads.return_value = {}
     manager.take_kv_cache_block_copies.return_value = ([], [])
@@ -488,7 +505,6 @@ def test_combined_mixed_batch_preserves_recompute_padding_in_either_order(combin
 @pytest.fixture
 def platform_runtime(monkeypatch):
     monkeypatch.setattr(platform, "logger", Mock())
-    monkeypatch.setattr(platform, "_validate_kv_load_failure_policy", lambda config: None)
     monkeypatch.setattr(platform, "refresh_block_size", Mock())
     monkeypatch.setattr(platform, "_downgrade_swa_bounded_replay", Mock())
     monkeypatch.setattr(platform, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: False))
@@ -538,18 +554,19 @@ def test_restored_a_finishes_and_b_reuses_new_npu_blocks(combined, evict_before_
     old = pool.get_new_blocks(2)
     pool.cache_full_blocks(req, old, 0, 2, 16, 0)
     manager = PreemptOffloadScheduler.__new__(PreemptOffloadScheduler)
-    spec = FullAttentionSpec(
+    spec = kv_cache_interface.AttentionSpec(
         block_size=16,
         num_kv_heads=1,
         head_size=16,
         dtype=torch.bfloat16,
         dcp_sharded=False,
     )
+    group = kv_cache_interface.KVCacheGroup.from_layers({"layer.0": FullAttentionManager.layer_config(spec)})
     manager.__dict__.update(
         _gpu_block_pool=pool,
         cpu_block_pool=cpu_pool,
         enable_offload_prefix_caching=True,
-        cpu_kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]),
+        cpu_kv_cache_config=SimpleNamespace(kv_cache_groups=[group]),
         _group_is_mamba=[False],
         _group_is_sliding_window=[False],
         _group_has_mamba_conv=[False],
@@ -668,7 +685,7 @@ def test_restored_a_finishes_and_b_reuses_new_npu_blocks(combined, evict_before_
 @pytest.mark.parametrize("recompute", [False, True])
 def test_append_prefill_selects_decoder_scheduler(platform_runtime, async_enabled, recompute):
     config, ascend_config = make_platform_config(async_enabled=async_enabled, recompute=recompute)
-    platform_runtime._check_ascend_config(config, ascend_config)
+    platform_runtime._configure_scheduler(config, ascend_config)
     platform_runtime._setup_worker_and_scheduler(config, ascend_config)
     name = "DecoderAppendPrefillRecomputeScheduler" if recompute else "DecoderAppendPrefillScheduler"
     if async_enabled:
@@ -679,7 +696,7 @@ def test_append_prefill_selects_decoder_scheduler(platform_runtime, async_enable
 def test_append_prefill_rejects_prefiller(platform_runtime):
     config, ascend_config = make_platform_config(role="kv_producer")
     with pytest.raises(ValueError, match="Decoder append-prefill is only supported on PD-disaggregated D nodes"):
-        platform_runtime._check_ascend_config(config, ascend_config)
+        platform_runtime._configure_scheduler(config, ascend_config)
 
 
 @pytest.mark.parametrize(
@@ -715,10 +732,14 @@ def test_recompute_builds_auxiliary_metadata_for_local_hit(combined):
     req.sampling_params.routed_experts_prompt_start = 0
     req.block_hashes = [b"a", b"b", b"c", b"d"]
     manager = combined.kv_cache_manager
-    manager.block_pool.hash_block_size = 8
-    manager.block_pool.get_cached_block.side_effect = [[object()], None]
-    manager.coordinator.full_attention_group_id = 0
-    manager.coordinator.single_type_managers = [SimpleNamespace(block_size=16, block_pool=manager.block_pool)]
+    if vllm_version_is("0.35.0"):
+        manager.block_pool.hash_block_size = 8
+        manager.block_pool.get_cached_block.side_effect = [[object()], None]
+        manager.coordinator.full_attention_group_id = 0
+        manager.coordinator.single_type_managers = [SimpleNamespace(block_size=16, block_pool=manager.block_pool)]
+    else:
+        manager.hash_block_size = 8
+        manager.has_cached_block.side_effect = [True, False]
     connector_cls = getattr(
         aux_connector, "InlineAuxOutputSchedulerConnector", aux_connector.AuxOutputSchedulerConnector
     )

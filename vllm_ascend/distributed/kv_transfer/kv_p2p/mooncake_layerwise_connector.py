@@ -759,6 +759,10 @@ class MooncakeLayerwiseConnector(KVConnectorBase_V1, SupportsHMA):
         self._connector_metadata = MooncakeLayerwiseConnectorMetadata()
 
         if role == KVConnectorRole.SCHEDULER:
+            logger.warning_once(
+                "MooncakeLayerwiseConnector is deprecated. Migrate both Prefill and Decode to "
+                "MooncakeConnectorV2 with kv_connector_extra_config.use_layerwise=true."
+            )
             self.connector_scheduler: MooncakeLayerwiseConnectorScheduler | None = MooncakeLayerwiseConnectorScheduler(
                 vllm_config, kv_cache_config, str(self.engine_id)
             )
