@@ -1,40 +1,70 @@
 # Overlay for Qwen/Qwen3-ASR-1.7B on Huawei Ascend.
-# Verified end-to-end on Atlas 300I DUO (310P). The recipes renderer has no
-# dedicated 310P hardware profile yet, so the structured variant targets the
-# closest public Ascend profile (ascend_910b) for command-builder coverage
-# while guide_sections.ascend keeps the verified 310P serve recipe.
+# Hardware-specific launch settings from the v0.23.0 Ascend tutorial.
 meta:
   date_updated: 2026-11-27
+  supported_variants:
+    ascend_910b: [ascend_a2]
+    ascend_310p3: [ascend_fp16]
   hardware:
     ascend_910b: supported
+    ascend_310p3: supported
 
 hardware_notes:
   ascend_910b:
-    title: Structural proxy for Atlas 300I DUO (310P)
+    title: Atlas 800I A2 (910B)
     body: >-
-      End-to-end validation was on Atlas 300I DUO (310P3). ascend_910b is only a
-      command-builder proxy until a dedicated 310P profile exists; use the
-      guide_sections.ascend recipe for the verified 310P serve flags and image.
+      Use eager mode on one A2 device. For the former 910B + ascend_fp16 link,
+      select the dedicated 310P3 profile.
+    link:
+      href: '?hardware=ascend_310p3&variant=ascend_fp16'
+      label: Open the Atlas 300I DUO configuration
+  ascend_310p3:
+    title: Atlas 300I DUO (310P3)
+    body: >-
+      Use the 310P image and FP16 decode graphs on one die. Keep the explicit
+      context limit to avoid an oversized attention mask.
 
 strategy_hardware:
   multi_node_tp:
     ascend_910b: unsupported
+    ascend_310p3: unsupported
 
 variants:
-  ascend_fp16:
-    precision: fp16
-    label: FP16 (Ascend)
+  ascend_a2:
+    precision: bf16
+    label: BF16 (Ascend A2)
     vram_minimum_gb: 8
-    description: >-
-      Single-die FP16 ASR serve. Verified on Atlas 300I DUO (310P); structured
-      variant uses ascend_910b until a dedicated 310P profile exists.
-    supported_hardware:
-      - ascend_910b
+    supported_hardware: [ascend_910b]
+    supported_frontends: [python]
     tp: 1
     min_vllm_version: 0.23.0
     extra_args:
       - '--served-model-name'
       - 'qwen3-asr'
+      - 'Qwen/Qwen3-ASR-1.7B'
+      - '--max-model-len'
+      - '4096'
+      - '--gpu-memory-utilization'
+      - '0.9'
+      - '--enforce-eager'
+    hardware_overrides:
+      ascend_910b:
+        docker_image: quay.io/ascend/vllm-ascend:v0.23.0
+        docker_serve_command: vllm serve
+        install: {pip: false}
+
+  ascend_fp16:
+    precision: fp16
+    label: FP16 (Ascend 310P3)
+    vram_minimum_gb: 8
+    supported_hardware: [ascend_310p3]
+    supported_frontends: [python]
+    tp: 1
+    min_vllm_version: 0.23.0
+    extra_args:
+      - '--served-model-name'
+      - 'qwen3-asr'
+      - 'Qwen/Qwen3-ASR-1.7B'
       - '--dtype'
       - 'float16'
       - '--max-model-len'
@@ -42,48 +72,50 @@ variants:
       - '--gpu-memory-utilization'
       - '0.9'
       - '--additional-config'
-      - '{"ascend_compilation_config": {"fuse_norm_quant": false,"enable_npu_graph_ex":false}}'
+      - '{"ascend_compilation_config": {"fuse_norm_quant": false, "enable_npugraph_ex": false}}'
       - '--compilation-config'
       - '{"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1,4]}'
     extra_env:
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
     hardware_overrides:
-      ascend_910b:
-        docker_image: quay.io/ascend/vllm-ascend:v0.23.0
+      ascend_310p3:
+        docker_image: quay.io/ascend/vllm-ascend:v0.23.0-310p
         docker_serve_command: vllm serve
+        install: {pip: false}
 
 dependencies:
-  - note: "Audio extras — required for ASR input pre-processing (av, soundfile)"
-    command: 'pip install av soundfile'
+  - note: If missing, install the audio decoders inside the serving image before launch.
+    command: python -m pip install av soundfile
     brand: Huawei
+    install_modes: [docker]
+    position: end
 
 guide_sections:
   ascend: |
-    ### Ascend Atlas 300I DUO (310P)
+    ### Ascend speech recognition
 
-    Verified end-to-end on one Atlas 300I DUO die (310P3, about 44 GB HBM) with
-    vLLM 0.23.0 and vLLM Ascend 0.23.0 (`quay.io/ascend/vllm-ascend:v0.23.0-310p`
-    or the matching 310P wheel). Install audio extras (`pip install av soundfile`)
-    before serving. The structured `ascend_fp16` variant below mirrors these
-    flags on `ascend_910b` until the renderer adds a 310P profile.
+    Select [Atlas 800I A2](?hardware=ascend_910b) for eager execution or
+    [Atlas 300I DUO](?hardware=ascend_310p3) for FP16 decode graphs.
+    Both use one device, a 4096-token context and the matching v0.23.0 image.
+    See the [versioned tutorial](https://github.com/vllm-project/vllm-ascend/blob/v0.23.0/docs/source/tutorials/models/Qwen3-ASR-1.7B.md#L124-L151)
+    for the original launch settings.
+
+    Both commands register `qwen3-asr` and `Qwen/Qwen3-ASR-1.7B` so the shared
+    client examples work with either name. Check that `av` and `soundfile` are
+    installed in the serving environment before starting the server.
 
     ```bash
-    export ASCEND_RT_VISIBLE_DEVICES=0
-    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    vllm serve Qwen/Qwen3-ASR-1.7B \
-      --served-model-name qwen3-asr \
-      --tensor-parallel-size 1 \
-      --dtype float16 \
-      --max-model-len 4096 \
-      --gpu-memory-utilization 0.9 \
-      --additional-config '{"ascend_compilation_config": {"fuse_norm_quant": false,"enable_npu_graph_ex":false}}' \
-      --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1,4]}' \
-      --port 8000
+    curl http://localhost:8000/v1/chat/completions \
+      -H 'Content-Type: application/json' \
+      -d '{
+        "model": "qwen3-asr",
+        "messages": [{"role": "user", "content": [{
+          "type": "audio_url",
+          "audio_url": {"url": "https://qianwen-res.oss-cn-beijing.aliyuncs.com/Qwen3-ASR-Repo/asr_en.wav"}
+        }]}]
+      }'
     ```
 
-    The tutorial sample `asr_en.wav` returned HTTP 200 with an English transcription
-    and `finish_reason: stop`. On 310P, `No module named 'triton'` is expected.
-    Always set `--max-model-len` explicitly to avoid an oversized attention mask.
-
-    Downstream Ascend recipes mirror (merged):
-    https://github.com/vllm-ascend/vllm-ascend-recipes/pull/116
+    The [original 310P3 test](https://github.com/vllm-ascend/vllm-ascend-recipes/pull/116)
+    returned HTTP 200, an English transcription and `finish_reason: stop`.
+    The A2 configuration follows the tutorial and needs separate validation.

@@ -7,6 +7,19 @@ from vllm.distributed.utils import StatelessProcessGroup
 
 from tests.ut.base import TestBase
 from vllm_ascend.distributed.device_communicators.pyhccl import PyHcclCommunicator
+from vllm_ascend.distributed.device_communicators.pyhccl_wrapper import hcclDataTypeEnum
+
+_FP8_DTYPES = tuple(
+    dtype
+    for dtype in (
+        torch.float8_e4m3fn,
+        torch.float8_e5m2,
+        getattr(torch, "float8_e4m3fnuz", None),
+        getattr(torch, "float8_e5m2fnuz", None),
+        getattr(torch, "float8_e8m0fnu", None),
+    )
+    if dtype is not None
+)
 
 
 class MockHcclLib:
@@ -116,7 +129,49 @@ class TestPyHcclCommunicator(TestBase):
                 tensor.numel.return_value = 1
                 comm.broadcast(tensor, src=0, stream=stream)
                 npu.Stream.assert_called_with(stream_id=stream_id, device_index=device_index, device_type=20)
+                self.assertEqual(comm.hccl.hcclBroadcast.call_args.args[2], hcclDataTypeEnum.hcclFloat32)
                 self.assertEqual(comm.hccl.hcclBroadcast.call_args.args[-1].value, 5678)
+
+    @staticmethod
+    def _make_cpu_communicator():
+        comm = PyHcclCommunicator.__new__(PyHcclCommunicator)
+        comm.available = True
+        comm.disabled = False
+        comm.device = torch.device("cpu")
+        comm.hccl = MagicMock()
+        comm.comm = MagicMock()
+        return comm
+
+    def test_broadcast_fp8_as_bytes(self):
+        comm = self._make_cpu_communicator()
+        stream = SimpleNamespace(npu_stream=1234)
+        cases: list[tuple[torch.dtype, tuple[int, ...]]] = [(dtype, (4, 8)) for dtype in _FP8_DTYPES]
+        cases.append((torch.float8_e4m3fn, (0,)))
+        for dtype, shape in cases:
+            with self.subTest(dtype=dtype, shape=shape):
+                tensor = torch.empty(shape, dtype=dtype, device=comm.device)
+                original_ptr = tensor.data_ptr()
+                numel = tensor.numel()
+                comm.hccl.hcclBroadcast.reset_mock()
+                comm.broadcast(tensor, src=0, stream=stream)
+
+                self.assertEqual(tensor.dtype, dtype)
+                self.assertEqual(tensor.data_ptr(), original_ptr)
+                comm.hccl.hcclBroadcast.assert_called_once()
+                args = comm.hccl.hcclBroadcast.call_args.args
+                self.assertEqual(args[0].value, original_ptr or None)
+                self.assertEqual(args[1], numel)
+                self.assertEqual(args[2], hcclDataTypeEnum.hcclUint8)
+
+    def test_all_reduce_rejects_fp8_before_calling_hccl(self):
+        comm = self._make_cpu_communicator()
+        stream = SimpleNamespace(npu_stream=1234)
+        for dtype in _FP8_DTYPES:
+            with self.subTest(dtype=dtype):
+                tensor = torch.empty(1, dtype=dtype, device=comm.device)
+                with self.assertRaisesRegex(ValueError, "Unsupported dtype"):
+                    comm.all_reduce(tensor, stream=stream)
+                comm.hccl.hcclAllReduce.assert_not_called()
 
     def test_close_disabled_communicator(self):
         comm = PyHcclCommunicator(group=StatelessProcessGroup(0, 1, None, None), device="npu:0")

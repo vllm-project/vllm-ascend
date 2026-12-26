@@ -393,8 +393,8 @@ class LayerwiseMemoryBackend(MemoryBackend):
     def validate_layerwise_support(self):
         pass
 
-    def batch_is_readable(self, keys):
-        return [key in self.committed for key in keys]
+    def exists(self, keys):
+        return [int(key in self.committed) for key in keys]
 
     def batch_put_start(self, keys, sizes):
         for key, size in zip(keys, sizes, strict=True):

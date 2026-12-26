@@ -797,6 +797,8 @@ def test_mooncake_asymmetric_kvpp_prefill_to_unified_decode(monkeypatch, li_c4, 
     dst_block = decode_blocks - 1
     thread = MooncakePullRecvingThread.__new__(MooncakePullRecvingThread)
     thread.kv_cache_specs = [spec]
+    thread.kv_cache_config = decode_config
+    thread.group_indices = decode.group_indices
     thread.layer_names = decode.layer_names
     thread.kv_caches_base_addr = decode.kv_caches_base_addr
     thread.block_lens = decode.block_lens
@@ -862,10 +864,18 @@ def test_sfa_indexer_dsa_backends_accept_explicit_hnd_layout(monkeypatch):
     for backend in (
         AscendDSABackend,
         DeepseekV41CacheBackend,
+    ):
+        assert backend.supported_kv_cache_layouts() == (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
+
+    for backend in (
         AscendIndexerKPoolBackend,
         AscendIndexerKPoolTailBackend,
     ):
-        assert backend.supported_kv_cache_layouts() == (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
+        assert backend.supported_kv_cache_layouts() == (
+            KVCacheLayout.LBNHC,
+            KVCacheLayout.LBHNC,
+            KVCacheLayout.BLHNC,
+        )
 
     main_spec = AscendMLAAttentionSpec(
         block_size=4,
@@ -960,11 +970,10 @@ def test_sfa_indexer_dsa_backends_accept_explicit_hnd_layout(monkeypatch):
             )
         ]
     ]
-    assert kpool_worker_layouts == [["LBNHC", "LBHNC"]]
-    for unsupported_layout in ("BLNHC", "BLHNC"):
-        monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", unsupported_layout)
-        with pytest.raises(ValueError, match="does not satisfy every supported set"):
-            resolve_kv_cache_layout(_make_glm_runtime(model_type="glm5_next_text"), kpool_worker_layouts, ())
+    assert kpool_worker_layouts == [["LBNHC", "LBHNC", "BLHNC"]]
+    monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", "BLNHC")
+    with pytest.raises(ValueError, match="does not satisfy every supported set"):
+        resolve_kv_cache_layout(_make_glm_runtime(model_type="glm5_next_text"), kpool_worker_layouts, ())
 
 
 def test_ascend_store_asymmetric_kvpp_prefill_matches_unified_decode_segments():
@@ -1272,7 +1281,7 @@ def test_glm_kvpp_unified_allocation_binds_runtime_mooncake_and_ascend_store(mon
 
     num_blocks = 3
     logical_config = _build_glm_plan(runtime, specs, num_blocks=num_blocks)
-    plan = create_kvpp_cache_allocation_plan(runtime, specs, kvpp_rank=kvpp_rank)
+    plan = create_kvpp_cache_allocation_plan(runtime, make_layer_cache_configs(specs), kvpp_rank=kvpp_rank)
     worker_config = apply_kvpp_kv_cache_plan(logical_config, plan)
     backing_size = worker_config.kv_cache_tensors[0].size
     expected_bundle_bytes = num_blocks * (main_spec.page_size_bytes + indexer_spec.page_size_bytes)
@@ -1366,6 +1375,8 @@ def test_glm_kvpp_unified_allocation_binds_runtime_mooncake_and_ascend_store(mon
     decode_specs_by_name = {owned_main: main_spec, owned_indexer: indexer_spec}
     thread = MooncakePullRecvingThread.__new__(MooncakePullRecvingThread)
     thread.kv_cache_specs = [decode_specs_by_name[name] for name in decode_meta.layer_names]
+    thread.kv_cache_config = decode_config
+    thread.group_indices = decode_meta.group_indices
     thread.layer_names = decode_meta.layer_names
     thread.kv_caches_base_addr = decode_meta.kv_caches_base_addr
     thread.block_lens = decode_meta.block_lens

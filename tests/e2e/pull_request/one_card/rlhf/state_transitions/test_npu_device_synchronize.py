@@ -19,12 +19,9 @@
 
 """Ascend guards for the device barrier on the RL pause / wake path.
 
-vLLM #52914 makes a completed pause promise an *idle device* and mirrors the
-contract on the wake transition: ``wake_up`` now ends with a device barrier, so
-an RL caller may start same-device work (e.g. weight sync) as soon as it
-returns. The engine reaches that barrier through
-``collective_rpc("synchronize_device")``, which on Ascend waits with
-``torch.npu.synchronize()``.
+vLLM #52914 requires an idle device after pause and wake-up. Ascend can
+queue scale restoration after the upstream wake-up barrier, so the worker
+must wait for that work before an RL caller starts syncing weights.
 
 These tests run on real hardware and assert the observable half of that
 contract -- the NPU stream owns no queued work once the barrier has run -- using
@@ -77,18 +74,18 @@ def test_wake_up_does_not_return_before_npu_work_is_done():
         rl_config=SimpleNamespace(enabled=False, sleep_mode_extra_cleanup=False),
     )
 
-    with (
-        patch("vllm_ascend.worker.worker.get_ascend_config", return_value=ascend_config),
-        patch("vllm_ascend.worker.worker.CaMemAllocator"),
-    ):
+    with patch("vllm_ascend.worker.worker.get_ascend_config", return_value=ascend_config):
         worker = NPUWorker.__new__(NPUWorker)
+        worker.vllm_config = SimpleNamespace(model_config=SimpleNamespace(enable_nccl_comm_suspend=False))
         worker.model_runner = SimpleNamespace(model=MagicMock())
         worker._extra_cleanup_pending = False
         worker._sleep_mode_backend = MagicMock()
 
-        enqueue_npu_busy_work()
-        assert not npu_stream_idle(), "helper failed to leave device work in flight"
+        def restore_scales(*_args):
+            enqueue_npu_busy_work()
+            assert not npu_stream_idle(), "helper failed to leave device work in flight"
 
-        worker.wake_up(tags=["weights"])
-
-        assert npu_stream_idle(), "wake_up() returned while NPU work was still in flight"
+        with patch("vllm_ascend.worker.worker.restore_mxfp_v_scales", side_effect=restore_scales) as restore:
+            worker.wake_up(tags=["weights"])
+            assert npu_stream_idle(), "wake_up() returned while NPU work was still in flight"
+        restore.assert_called_once()

@@ -25,7 +25,6 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
         from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAMetadataBuilder
 
         QSAIndexerMetadataBuilder = qsa_indexer.QSAIndexerMetadataBuilder
-        QSAIndexerBackend = qsa_indexer.QSAIndexerBackend
         from vllm.v1.attention.backends.short_conv_attn import (
             PleShortConvAttentionBackend,
             PleShortConvAttentionMetadataBuilder,
@@ -83,7 +82,7 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
                 Qwen4ExpQSAMetadataBuilder,
                 AscendQSAMetadataBuilder,
             ),
-            QSAIndexerBackend: qsa_state_builders,
+            ascend_qsa.AscendQSAIndexerBackend: qsa_state_builders,
             ascend_qsa.AscendQSACompressedKeyBackend: qsa_state_builders,
             AscendGDNAttentionBackend: (AscendGDNAttentionMetadataBuilder,),
             AscendGDNHostMetadataBackend: (AscendGDNHostMetadataBuilder,),
@@ -111,10 +110,14 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
                 allowed_builders[AscendGDNRecoverSSMAttentionBackend] = (AscendGDNRecoverSSMMetadataBuilder,)
                 allowed_builders[AscendPLEBackend] = (AscendPLEMetadataBuilder,)
                 allowed_builders[PleShortConvAttentionBackend] += (AscendPLEMetadataBuilder,)
+            # The dense MTP backend changes layout negotiation only. Its
+            # metadata builder is shared with dense QSA, unlike the HiSparse target.
+            draft_qsa_backends = (AscendQSABackend, ascend_qsa.AscendQSAHiSparseDraftBackend)
+            allowed_builders[ascend_qsa.AscendQSAHiSparseDraftBackend] = (AscendQSAMetadataBuilder,)
             draft_supported = (
-                any(backend is AscendQSABackend for backend, _ in draft_pairs)
+                any(backend in draft_qsa_backends for backend, _ in draft_pairs)
                 and runner.speculator.attn_architecture == "QSA"
-                and runner.speculator.attn_backend is AscendQSABackend
+                and runner.speculator.attn_backend in draft_qsa_backends
             )
         else:
             from vllm_ascend.attention import fa_v1

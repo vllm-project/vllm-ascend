@@ -34,8 +34,9 @@ def test_reasoning_effort_enables_thinking_unless_user_overrides():
             return request.build_chat_params(None, "auto")
 
         from vllm.renderers.base import BaseRenderer
+        from vllm.renderers.types import ChatTemplateConfig
 
-        renderer = MagicMock(chat_template_config=None)
+        renderer = MagicMock(chat_template_config=ChatTemplateConfig())
         return BaseRenderer.resolve_chat_params(renderer, request.build_chat_params())
 
     request = ChatCompletionRequest(

@@ -44,6 +44,8 @@ variants:
         docker_serve_command: vllm serve
 
 meta:
+  supported_variants:
+    ascend_910c: [ascend_bf16]
   hardware:
     ascend_910c: verified
 

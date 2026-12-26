@@ -230,19 +230,32 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7 
         with:
+          persist-credentials: false
           ref: ${{ inputs.vllm_ascend_branch }}
+          sparse-checkout: .github
 
-      - name: Checkout PR code
+      - name: Fetch PR test config
         if: github.event_name == 'workflow_dispatch' && inputs.vllm_ascend_ref != ''
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.vllm_ascend_ref }}
-          sparse-checkout: .github/workflows/configs/
-          path: ./pr
+        env:
+          PR_REF: ${{ inputs.vllm_ascend_ref }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Fetch only the PR config via the GitHub API without checking out PR code.
+          # The resolver checks PR entries against the runner allowlist in the trusted
+          # base checkout's .github/actionlint.yaml. Unknown, dispatch-box and CPU-pool
+          # labels fail the run. Entries with unsafe shell characters are dropped.
+          mkdir -p ./pr/.github/workflows/configs
+          curl -fsSL --retry 3 --retry-delay 5 \
+            -H "Accept: application/vnd.github.raw+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/contents/.github/workflows/configs/nightly_config.yaml?ref=${PR_REF}" \
+            -o ./pr/.github/workflows/configs/nightly_config.yaml
 
       - name: Checkout profiling tools
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ github.sha }}
           path: profile-source
           sparse-checkout: tools/profiling
@@ -462,14 +475,27 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
-
-      - name: Checkout PR code
-        if: github.event_name == 'workflow_dispatch' && inputs.vllm_ascend_ref != ''
-        uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.vllm_ascend_ref }}
-          sparse-checkout: .github/workflows/configs/
-          path: ./pr
+          sparse-checkout: .github
+          persist-credentials: false
+
+      - name: Fetch PR test config
+        if: github.event_name == 'workflow_dispatch' && inputs.vllm_ascend_ref != ''
+        env:
+          PR_REF: ${{ inputs.vllm_ascend_ref }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Fetch only the PR config via the GitHub API without checking out PR code.
+          # The resolver checks PR entries against the runner allowlist in the trusted
+          # base checkout's .github/actionlint.yaml. Unknown, dispatch-box and CPU-pool
+          # labels fail the run. Entries with unsafe shell characters are dropped.
+          mkdir -p ./pr/.github/workflows/configs
+          curl -fsSL --retry 3 --retry-delay 5 \
+            -H "Accept: application/vnd.github.raw+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/contents/.github/workflows/configs/nightly_config.yaml?ref=${PR_REF}" \
+            -o ./pr/.github/workflows/configs/nightly_config.yaml
 
       - name: Read accuracy group config
         id: set-matrix

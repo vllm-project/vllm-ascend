@@ -2,6 +2,8 @@
 # Verified single-node TP4 BF16 on Atlas 800 A3 (Ascend 910C).
 meta:
   date_updated: 2026-11-27
+  supported_variants:
+    ascend_910c: [ascend_bf16]
   hardware:
     ascend_910c: verified
 

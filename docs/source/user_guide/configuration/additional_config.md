@@ -39,16 +39,16 @@ The following table lists additional configuration options available in vLLM Asc
 | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |
 | `ascend_warmup_config`              | dict | `{}`    | Configuration options for startup warmup that overlaps weight loading                                     |
-| `sparse_kv_offload_config` | dict | `{}` (offload disabled) | Sparse Decode KV offload. Enable only on D; 950 DT&950PR products are not supported. See [Mooncake V2 with SFA KV Offload](../feature_guide/mooncake_sfa_v2.md#sparse-kv-offload-settings) for the Mooncake configuration and parameter defaults. |
+| `sparse_kv_offload_config` | dict | `{}` (offload disabled) | Sparse Decode KV offload. Enable only on D; 950DT&950PR products are not supported. See [Mooncake V2 with SFA KV Offload](../feature_guide/mooncake_sfa_v2.md#sparse-kv-offload-settings) for the Mooncake configuration and parameter defaults. |
 | `eplb_config`                       | dict | `{}`    | Ascend extensions for upstream EPLB. See [Expert Parallelism Load Balancer](../feature_guide/expert_parallelism_load_balancer.md). |
-| `scheduler_config`                  | dict | `{}`    | Configuration options for Ascend scheduler extensions, including balance scheduling, recompute scheduling, Decoder Append-Prefill, DyntraLB, ShortRequestFirst, and dynamic chunked pipeline parallel. |
+| `scheduler_config`                  | dict | `{}`    | Configuration options for Ascend scheduler extensions, including balance scheduling, recompute scheduling, Decoder Append-Prefill, DyntraLB, and ShortRequestFirst. |
 | `refresh`                           | bool | `False` | Whether to refresh global Ascend configuration content. This is usually used by RLHF or UT/E2E test case. |
 | `runtime_config_path`               | str  | `None`  | Path to Runtime Guard JSON config. Default: `<cwd>/runtime/config/runtime_config.json`. See [Runtime Guard](../feature_guide/runtime_guard.md). |
 | `runtime_config_hot_reload`         | bool | `False` | Enable hot-reload of `runtime_config.json` (startup-only; not a JSON field). |
 | `runtime_config`                    | dict | `None`  | Startup overlay merged into runtime config defaults (detectors, dump quota, report flags). |
 | `runtime_report_dir`                | str  | `None`  | Override report root directory. Default: `<cwd>/runtime/report`. |
 | `runtime_dump_dir`                 | str  | `None`  | Seed KV dump root (`dump.dump_dir`). Default derived from report root. |
-| `dump_config`                       | dict | `None`  | Inline msprobe dump configuration. vLLM Ascend will materialize it to a temporary JSON file and pass that file to the debugger. |
+| `dump_config`                       | dict | `None`  | Inline msProbe dump configuration. vLLM Ascend will materialize it to a temporary JSON file and pass that file to the debugger. |
 | `dump_config_path`                  | str  | `None`  | Configuration file path for msprobe dump (compatible legacy option).                                      |
 | `enable_shared_expert_dp`           | bool | `False` | Replicate shared-expert weights across TP ranks and run the shared expert with data parallelism. This option is independent of upstream MoE sequence parallelism; either feature or both can be enabled. It improves performance but consumes more memory. |
 | `enable_force_eplb`                 | bool | `False` | Use synthetic MoE routing for performance analysis. The default target gives round-robin routing. Model outputs are invalid for accuracy evaluation. |
@@ -61,7 +61,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `mc2_comm_alg`                      | str  | `""`    | Set dispatch/combine op's `comm_alg` param, only supports `""/"fullmesh"/"hierarchy"/"fullmesh_v2"`. `"hierarchy"` is supported by A2/A3/A5, and `"fullmesh_v2"` is only supported by A3 now. For `"hierarchy"`, keep fused MC2 disabled (the default). |
 | `enable_prefill_mc2`                | bool | `False` | Whether to reserve mc2_token_capacity for prefill batches. When enabled, `max_num_batched_tokens` is used to calculate the mc2_token_capacity instead of the decode-only capacity. In this scenario, the recommended maximum value of `max_num_batched_tokens` is `tp_size * 512`. This is a temporary switch; once MC2 operators are complete for all scenarios, this switch will be removed and MC2 will be enabled by default. |
 | `mega_moe_max_tokens`               | int  | `65536` | Reference per-rank token capacity after dispatch in the fused MC2/MegaMoe path. It is passed as `dispatch_ffn_combine`'s `max_output_size` and CANN MegaMoe buffer's `max_recv_token_num`. If a rank's actual MoE load exceeds this value, precision degradation may occur. The absolute safe upper bound is `num_max_tokens_per_rank * int(self.token_dispatcher.ep_world_size) * min(num_topk, expert_per_rank)`, but using it directly can consume very large device memory. Tune this value based on actual expert load distribution. |
-| `msmonitor_use_daemon`              | bool | `False` | Whether to use daemon mode for msmonitor. The legacy `MSMONITOR_USE_DAEMON` environment variable is no longer supported. |
+| `msmonitor_use_daemon`              | bool | `False` | Whether to use daemon mode for msMonitor. The legacy `MSMONITOR_USE_DAEMON` environment variable is no longer supported. |
 | `torch_npu_profiler_with_stack`     | bool | `False` | Enables operator-level call stacks by default when `torch_profiler_with_stack` is true in `--profiler-config`. For one session, set `profiler_kwargs.with_stack` in the `/start_profile` request. Call stack collection adds overhead. |
 | `enable_mlapo`                      | bool | `True`  | Whether to enable fused preprocessing on eligible dense MLA layers. Sparse Flash Attention (SFA) selects its preprocessing path independently. The legacy `VLLM_ASCEND_ENABLE_MLAPO` environment variable is no longer supported. |
 | `mlapo_keep_prefill_weights`        | bool | `False` | When True, keep MLAPO prefill weights on NPU instead of freeing them on kv_consumer (decode-only D) nodes. D nodes have normal local-prefill paths (recompute / fallback / preempt) that crash when the weights are freed (issue #11882). Enable this to trade NPU memory for stability. |
@@ -79,8 +79,45 @@ The following table lists additional configuration options available in vLLM Asc
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
 | `expert_offload_config` | dict | `{}` | Single-device MoE expert offload and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
+| `ascend_log_path`                   | str  | `"~/ascend/log/vllm_ascend"` | Deprecated: use `ascend_log_config` with `config_enabled: true` instead; this option will be removed in a future release. Directory for vLLM-Ascend service log files when `ascend_log_config.config_enabled` is `false` (the default). Files are named `vllm_ascend_{YYYYmmdd_HHMMSS}_{pid}.log`. Keep this path on local disk. See [Unified output directory](unified_output_directory.md#unified-output-directory) for the full logging layout and examples. |
+| `ascend_log_config`                 | dict | `{}`    | Ascend service file-log writer selection and settings. `config_enabled` selects the legacy writer or the configurable writer; the optional `file` object controls `enable`, `path`, `level`, `max_bytes`, and `backup_count`. See <a href="#ascend_log_config">ascend_log_config</a>. |
 
 The details of each configuration option are as follows:
+
+<span id="ascend_log_config"></span>**ascend_log_config**
+
+!!! warning "Deprecated `ascend_log_path`"
+    `ascend_log_path` is deprecated and will be removed in a future release. Use `ascend_log_config` with `config_enabled: true` instead.
+
+Controls the vLLM-Ascend service log file writer. The default
+`config_enabled: false` keeps the legacy writer: files are written to
+`ascend_log_path` as `vllm_ascend_{YYYYmmdd_HHMMSS}_{pid}.log`, the sink
+is always enabled, the file inherits the console level, and the file
+rotates at 20 MiB into `_002`, `_003`, and later segments. When
+`config_enabled` is `false`, the `file` object is ignored and
+`ascend_log_path` remains effective.
+
+Set `config_enabled: true` to configure file logging through the `file`
+object:
+`--additional-config '{"ascend_log_config":{"config_enabled":true,"file":{...}}}'`.
+The configurable writer also names files
+`vllm_ascend_{YYYYmmdd_HHMMSS}_{pid}.log` and rotates them with standard
+`.1`, `.2`, and later backups. When `config_enabled` is `true`,
+`ascend_log_path` no longer applies. Keep the log path on local disk, and
+disable the sink before any file is created with
+`{"config_enabled":true,"file":{"enable":false}}`.
+
+| Name | Type | Default | Description |
+| ---- | ---- | ------- | ----------- |
+| `config_enabled` | bool | `false` | Selects the file-log writer. `false` writes to `ascend_log_path` and ignores `file`; `true` uses every field under `file` and makes `ascend_log_path` ineffective. |
+| `file.enable` | bool | `true` | Enable the configurable file sink. Only applies when `config_enabled` is `true`. |
+| `file.path` | str | `"~/ascend/log/vllm_ascend"` | Directory for log files when `config_enabled` is `true`. An empty value falls back to the default. |
+| `file.level` | str | `""` | File-only log level, for example `"INFO"` or `"DEBUG"`. An empty value inherits `VLLM_LOGGING_LEVEL`. The file level is independent of the console handler level. Only applies when `config_enabled` is `true`. |
+| `file.max_bytes` | int | `20971520` (20 MiB) | Size threshold that rotates the current file. Must be non-negative; `0` falls back to the default. Only applies when `config_enabled` is `true`. |
+| `file.backup_count` | int | `10` | Number of rotated backups to keep. Must be non-negative; `0` falls back to the default. Only applies when `config_enabled` is `true`. |
+
+For a complete example and interaction with other output paths, see
+[Unified output directory](unified_output_directory.md#unified-output-directory).
 
 <span id="expert_offload_config"></span>**expert_offload_config**
 
@@ -323,7 +360,7 @@ for the advanced STAIR fields and their defaults.
 
 <span id="scheduler_config"></span>**scheduler_config**
 
-The legacy top-level `enable_balance_scheduling`, `recompute_scheduler_enable`, `short_request_first_config` keys remain supported during the migration period, but are deprecated. If both formats provide the same field, the value in `scheduler_config` takes precedence.
+The legacy top-level keys `enable_balance_scheduling`, `recompute_scheduler_enable`, and `short_request_first_config` remain supported during the migration period, but are deprecated. If both formats provide the same field, the value in `scheduler_config` takes precedence.
 
 !!! warning "Balance scheduling deprecated in v0.33.0"
 
@@ -384,7 +421,7 @@ Setting the legacy `enable_block_verify` flag to `true` fails at startup. To use
 
 **scheduler_config.short_request_first_config**
 
-ShortRequestFirst is a waiting-queue policy for FCFS synchronous or asynchronous scheduling on prefill and PD-mixed paths. It can be combined with profiling-chunk scheduling, but it does not support batch-job-aware or PD-disaggregated D-node scheduling. See [ShortRequestFirst Prefill Scheduling](../feature_guide/short_request_first.md) for usage, behavior, and tuning guidance.
+ShortRequestFirst is a waiting-queue policy for FCFS synchronous or asynchronous scheduling on prefill and PD-mixed paths. It does not support batch-job-aware or PD-disaggregated D-node scheduling. See [ShortRequestFirst Prefill Scheduling](../feature_guide/short_request_first.md) for usage, behavior, and tuning guidance.
 
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
@@ -566,7 +603,7 @@ lookahead hashes fall back to existing prefill scheduling: the scheduler and
 worker cannot safely assume the same internal checkpoint boundary in these modes.
 
 Checkpoint-bearing prefill uses the existing Triton recurrence instead of the
-AscendC FwdH implementation to export only selected FP32 chunk-start states.
+Ascend C FwdH implementation to export only selected FP32 chunk-start states.
 Convolution history and recurrent state are written through the shared upstream
 checkpoint exporter. Enabled layers use the same Triton recurrence for cold
 prefills and cache-hit tails, including tails without a new checkpoint. At an

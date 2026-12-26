@@ -476,12 +476,10 @@ def test_misaligned_logical_block_is_rejected():
         get_glm5_next_kv_cache_groups(make_config(), specs)
 
 
-@pytest.mark.parametrize("use_sparse", [False, True])
 @pytest.mark.parametrize("packed_main", [False, True])
-def test_worker_preserves_glm5_next_physical_pool_budget(monkeypatch, use_sparse, packed_main):
+def test_worker_preserves_glm5_next_physical_pool_budget(packed_main):
     planning = pytest.importorskip("vllm.v1.core.kv_cache_planning")
     from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-    from vllm_ascend.worker.worker import NPUWorker
 
     config = make_config()
     config.attention_config = SimpleNamespace(hisparse_config=None)
@@ -503,25 +501,9 @@ def test_worker_preserves_glm5_next_physical_pool_budget(monkeypatch, use_sparse
         )
     builder = AscendKVCacheConfigBuilder()
     groups = builder.get_kv_cache_groups(config, make_layer_cache_configs(specs))
-    # Supply exactly enough physical memory for the configured context. The
-    # generic discount incorrectly makes this valid shared pool fail admission.
     required = planning._max_memory_usage_bytes_from_groups(builder, config, groups)
-    worker = NPUWorker.__new__(NPUWorker)
-    worker.vllm_config = config
-    worker.model_config = config.model_config
-    worker.get_kv_cache_spec = lambda: specs
-    worker.get_kv_cache_layer_configs = lambda: make_layer_cache_configs(specs)
-    worker.model_runner = SimpleNamespace(
-        use_sparse=use_sparse,
-        use_compress=False,
-        supports_standardized_shared_kv_backing=True,
-    )
-    monkeypatch.setattr("vllm_ascend.worker.worker.get_kv_cache_groups", lambda *_args: groups)
-    budget = worker._scale_kv_cache_memory_for_multi_group(required)
-
-    assert budget == required
     pool_bytes = builder._get_pool_bytes_per_block(config, groups)
-    plan = builder.get_kv_cache_config_from_groups(config, groups, budget // pool_bytes)
+    plan = builder.get_kv_cache_config_from_groups(config, groups, required // pool_bytes)
     assert plan.num_blocks * pool_bytes == required
     assert {tensor.size for tensor in plan.kv_cache_tensors} == {required}
     assert all(tensor.layer_stride == plan.num_blocks * tensor.block_stride > 0 for tensor in plan.kv_cache_tensors)

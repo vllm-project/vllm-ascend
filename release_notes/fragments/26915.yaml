@@ -1,0 +1,6 @@
+pr: 26915
+entries:
+  - category: bugfix
+    text: >-
+      Qwen4Exp now shards input embeddings correctly when PCP embedding
+      weight sharding or fine-grained embedding tensor parallelism is enabled.

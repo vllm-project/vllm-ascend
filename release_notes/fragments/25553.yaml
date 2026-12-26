@@ -1,0 +1,10 @@
+pr: 25553
+entries:
+  - category: feature
+    text: >-
+      Ascend service file logging now supports a configurable writer selected
+      with `--additional-config '{"ascend_log_config":{"config_enabled":true}}'`,
+      where the directory, enable switch, file-only level, rotation size, and
+      backup count are set under `file`. The default `config_enabled` value
+      `false` keeps the existing `ascend_log_path` behavior, so no action is
+      required.

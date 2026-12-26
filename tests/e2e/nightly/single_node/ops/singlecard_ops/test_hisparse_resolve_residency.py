@@ -2108,9 +2108,14 @@ def test_hisparse_resolve_residency_coop_max_union_rows_overflow_preserves_state
 @_arch22_only
 @pytest.mark.parametrize("group_count", [3, 5])
 @pytest.mark.parametrize("compact", [False, True])
-def test_hisparse_resolve_residency_coop_multigroup_matches_reference(group_count, compact):
-    """Multi-group TilingKey=1 cooperative waves (including remainder idle AIVs) match the torch oracle."""
-    block, topk, hot, cols = 128, 512, 2048, 32
+@pytest.mark.parametrize("topk,hot", [(512, 2048), (2176, 4096)])
+def test_hisparse_resolve_residency_coop_multigroup_matches_reference(group_count, compact, topk, hot):
+    """Multi-group TilingKey=1 cooperative waves (including remainder idle AIVs) match the torch oracle.
+
+    top-k 2176 (GLM-5.3-Flash) leaves a partial last 512-wide tile in every row. The hot size grows with it so
+    that the random three-row group stays within the per-group union limit, which is ``hot``.
+    """
+    block, cols = 128, 32
     row_counts = [1 + (g % 3) for g in range(group_count)]
     active_rows = sum(row_counts)
     padded_rows = active_rows + 2

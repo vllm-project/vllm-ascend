@@ -45,6 +45,7 @@ self-hosted-runner:
     - linux-aarch64-a3-800t-16
     # A5 generic pool
     - linux-a5-0
+    - linux-a5-1
     - linux-a5-2
     - linux-a5-4
     - linux-a5-8

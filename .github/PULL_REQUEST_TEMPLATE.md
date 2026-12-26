@@ -10,6 +10,9 @@ If possible, please consider writing useful notes for better and faster reviews 
 
 - Please clarify why the changes are needed. For instance, the use case and bug description.
 
+- Present the three-step reasoning from AGENTS.md (purpose, implementation,
+  architecture). If a step does not apply, say so in one line.
+
 - Fixes #
 -->
 

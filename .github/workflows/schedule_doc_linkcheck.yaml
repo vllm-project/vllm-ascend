@@ -46,6 +46,13 @@ jobs:
 
       - name: Checkout vllm-project/vllm-ascend repo
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            docs/**
+            .github/lychee.toml
+            .github/workflows/scripts/check_md_links.py
+          sparse-checkout-cone-mode: false
 
       - name: Collect changed files
         id: changed

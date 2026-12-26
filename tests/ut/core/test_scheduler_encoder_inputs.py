@@ -242,6 +242,10 @@ def _mooncake_consumer() -> tuple[AscendECMooncakeConnector, AscendECMooncakeSch
     consumer._needed_by = {}
     consumer._needs = {}
     consumer._dropped = []
+    if not vllm_version_is("0.35.0"):
+        consumer._released = {}
+        consumer._request_users = {}
+        consumer._push_users = {}
     consumer._failed_saves = set()
     consumer._store_candidates = []
     consumer._cross_encoder_cache = False
@@ -647,7 +651,7 @@ def test_running_request_reloads_evicted_encoder_output(scheduler_cls):
 
 
 @pytest.mark.parametrize("scheduler_cls", SCHEDULER_CLASSES)
-def test_resumed_waiting_request_loads_encoder_output_first(scheduler_cls):
+def test_resumed_waiting_request_loads_encoder_output_first(scheduler_cls, monkeypatch):
     """A waiting request with computed tokens, as after a streaming-input chunk."""
     scheduler = _make_scheduler(scheduler_cls)
     connector, consumer = _mooncake_consumer()
@@ -657,7 +661,17 @@ def test_resumed_waiting_request_loads_encoder_output_first(scheduler_cls):
     scheduler.add_request(request)
     request.num_computed_tokens = 2
 
+    if not vllm_version_is("0.35.0"):
+        # A completed request left an unused image while this one waits on a load.
+        earlier = _image_request([("stale", 2)], request_id="earlier-request")
+        scheduler.encoder_cache_manager.allocate(earlier, 0)
+        scheduler.encoder_cache_manager.free(earlier)
+        monkeypatch.setattr(consumer, "take_evictable_items", lambda: ["stale"])
+
     deferred = scheduler.schedule()
+    if not vllm_version_is("0.35.0"):
+        assert deferred.free_encoder_mm_hashes == ["stale"]
+        assert "stale" not in scheduler.encoder_cache_manager.cached
     assert request.request_id not in deferred.num_scheduled_tokens
     assert request.status == RequestStatus.WAITING
     assert _loads(deferred) == ["second"]

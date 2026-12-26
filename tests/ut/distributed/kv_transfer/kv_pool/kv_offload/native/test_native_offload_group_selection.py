@@ -11,17 +11,18 @@ with misaligned block ids.
 """
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     get_offloading_group_ids,
 )
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupRole
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, KVCacheGroupRole
 from vllm.v1.kv_offload.base import CanonicalKVCaches
 
 import vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_connector as connector_mod
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_connector import (
     AscendOffloadingConnectorWorker,
@@ -34,8 +35,8 @@ HEAD_SIZE = 3
 DTYPE = torch.bfloat16
 
 
-def _attention_spec() -> FullAttentionSpec:
-    return FullAttentionSpec(
+def _attention_spec() -> AttentionSpec:
+    return AttentionSpec(
         block_size=BLOCK_SIZE,
         num_kv_heads=1,
         head_size=HEAD_SIZE,
@@ -47,13 +48,15 @@ def _group(
     layer_name: str,
     *,
     enable_kv_transfer: bool = True,
-    spec: object | None = None,
+    spec: Any = None,
     role: KVCacheGroupRole = KVCacheGroupRole.DEFAULT,
     **placement,
-) -> KVCacheGroupSpec:
-    return KVCacheGroupSpec(
-        layer_names=[layer_name],
-        kv_cache_spec=_attention_spec() if spec is None else spec,
+) -> KVCacheGroup:
+    resolved_spec = _attention_spec() if spec is None else spec
+    return KVCacheGroup(
+        kv_cache_specs={layer_name: resolved_spec},
+        manager_config=FullAttentionManager.config(),
+        block_size=BLOCK_SIZE,
         enable_kv_transfer=enable_kv_transfer,
         role=role,
         **placement,
@@ -61,7 +64,7 @@ def _group(
 
 
 def _config(
-    groups: list[KVCacheGroupSpec],
+    groups: list[KVCacheGroup],
     *,
     hisparse_host_num_blocks: int | None = None,
 ) -> KVCacheConfig:
@@ -138,7 +141,10 @@ def test_hisparse_bf16_offloading_preserves_shared_slab_stride(
         head_size=HEAD_SIZE,
         dtype=DTYPE,
     )
-    group = KVCacheGroupSpec(names, spec, role=KVCacheGroupRole.HISPARSE_INDEXER)
+    group = KVCacheGroup.from_layers(
+        {name: FullAttentionManager.layer_config(spec) for name in names},
+        role=KVCacheGroupRole.HISPARSE_INDEXER,
+    )
     worker, captured = _prepare_worker(monkeypatch, _config([group], hisparse_host_num_blocks=8))
     forward_context = {name: SimpleNamespace() for name in names}
     worker.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=forward_context))

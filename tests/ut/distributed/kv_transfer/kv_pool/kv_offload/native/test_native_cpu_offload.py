@@ -11,7 +11,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
 from vllm.utils.math_utils import round_up
-from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MambaSpec
 from vllm.v1.kv_offload.base import CanonicalKVCaches, OffloadingWorker
 from vllm.v1.kv_offload.config import (
     OffloadingCacheConfig,
@@ -24,7 +25,6 @@ from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 
 import vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_connector as connector_mod
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.cpu_npu import (
     NPUOffloadingWorker,
 )
@@ -253,7 +253,7 @@ def test_ascend_connector_worker_accepts_separate_kv_tensors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     layer_name = "model.layers.0.self_attn"
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=2,
         num_kv_heads=1,
         head_size=3,
@@ -261,7 +261,7 @@ def test_ascend_connector_worker_accepts_separate_kv_tensors(
     )
     kv_cache_config = SimpleNamespace(
         num_blocks=4,
-        kv_cache_groups=[KVCacheGroupSpec([layer_name], spec)],
+        kv_cache_groups=[KVCacheGroup.from_layers({layer_name: FullAttentionManager.layer_config(spec)})],
         kv_cache_tensors=[],
         # The connector offloads the groups vLLM selects, not all of them.
         prefix_cacheable_group_ids=(0,),
@@ -308,7 +308,7 @@ def test_ascend_connector_worker_accepts_aligned_mamba_states(
     )
     kv_cache_config = SimpleNamespace(
         num_blocks=4,
-        kv_cache_groups=[SimpleNamespace(layer_names=[layer_name], kv_cache_spec=spec)],
+        kv_cache_groups=[KVCacheGroup.from_layers({layer_name: MambaManager.layer_config(spec)})],
         kv_cache_tensors=[],
         # The connector offloads the groups vLLM selects, not all of them.
         prefix_cacheable_group_ids=(0,),

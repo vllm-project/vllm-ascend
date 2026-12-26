@@ -11,6 +11,7 @@ from vllm.model_executor.layers.linear import MergedColumnParallelLinear, Replic
 from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.device.device_op import DeviceOperator
 
 _KV_WIDTH = 512
 _INDEX_WIDTH = 128
@@ -24,9 +25,7 @@ def validate_sparse_operators() -> None:
     if not all(
         callable(getattr(torch_npu, name, None)) for name in ("npu_lightning_indexer", "npu_sparse_flash_attention")
     ):
-        raise RuntimeError(
-            "Sparse Mistral 5 Nano requires the CANN LightningIndexer and SparseFlashAttention operators"
-        )
+        raise RuntimeError("Sparse Mistral 5 requires the CANN LightningIndexer and SparseFlashAttention operators")
 
 
 def round_index(x, floor):
@@ -140,13 +139,28 @@ def page_maps(table, slots, block):
     return kv_table, index_table, kv_slots, index_slots
 
 
+def _page_maps_for_forward(context, meta, table, slots, block):
+    if meta is None:
+        return page_maps(table, slots, block)
+
+    # Keep one graph-captured mapping per metadata object and cache block size.
+    cache = context.additional_kwargs.setdefault("mistral5_sparse_page_maps", {})
+    key = (id(meta), block)
+    if key not in cache:
+        cache[key] = (meta, page_maps(table, slots, block))
+    return cache[key][1]
+
+
 def native_attention(q, iq, weights, packed, index, kv_table, index_table, cu_q, lens, topk):
-    # LightningIndexer requires at least eight heads. Zero weights exclude
-    # padded heads from the signed sum. Keep the four-head normalization.
+    # LightningIndexer requires eight heads. Only Nano needs zero-weight padding.
+    padding = 8 - iq.size(1)
+    if padding:
+        iq = nn.functional.pad(iq, (0, 0, 0, padding))
+        weights = nn.functional.pad(weights, (0, padding))
     ids, _ = torch_npu.npu_lightning_indexer(
-        query=nn.functional.pad(iq, (0, 0, 0, 4)),
+        query=iq,
         key=index,
-        weights=nn.functional.pad(weights.to(iq.dtype), (0, 4)),
+        weights=weights.to(iq.dtype),
         actual_seq_lengths_query=cu_q,
         actual_seq_lengths_key=lens,
         block_table=index_table,
@@ -176,10 +190,9 @@ def native_attention(q, iq, weights, packed, index, kv_table, index_table, cu_q,
 
 
 def sparse_mqa(layer, indexer, x, q, k, v):
-    from vllm_ascend.device.device_op import DeviceOperator
-
     iq, ik, w = indexer(x)
-    metadata = get_forward_context().attn_metadata
+    context = get_forward_context()
+    metadata = context.attn_metadata
     meta = None if metadata is None else metadata[layer.layer_name]
     n = len(q) if meta is None else meta.num_actual_tokens
     if not n:
@@ -196,7 +209,7 @@ def sparse_mqa(layer, indexer, x, q, k, v):
         (cache,) = layer.kv_cache
         block = cache.size(1)
         slots = meta.slot_mapping[:n]
-        if not meta.num_prefills:
+        if not meta.num_prefills and meta.num_decodes == n:
             cu_q = torch.arange(1, n + 1, device=q.device, dtype=torch.int32)
             lens = meta.seq_lens_gpu[:n].clamp_min(1)
         else:
@@ -206,7 +219,8 @@ def sparse_mqa(layer, indexer, x, q, k, v):
         table = meta.block_tables[: len(lens)]
     packed = cache.view(-1, block // _KV_SUBBLOCKS, 1, _KV_WIDTH)
     index = cache.view(-1, block, 1, _INDEX_WIDTH)
-    kv_table, index_table, kv_slots, index_slots = page_maps(table, slots, block)
+    maps = _page_maps_for_forward(context, meta, table, slots, block)
+    kv_table, index_table, kv_slots, index_slots = maps
     DeviceOperator.scatter_cache(packed.view(-1, _KV_WIDTH), kv_slots.view(-1, 1), torch.cat((k[:n], v[:n]), -1))
     DeviceOperator.scatter_cache(index.view(-1, _INDEX_WIDTH), index_slots.view(-1, 1), ik[:n])
     out = native_attention(

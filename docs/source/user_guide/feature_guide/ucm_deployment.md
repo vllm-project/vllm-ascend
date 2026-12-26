@@ -1,887 +1,441 @@
-# UCM Store Deployment Guide
+# UCM Deployment
 
-This document introduces UCM (Unified Cache Manager), the external KV-cache storage layer for vLLM/vLLM-Ascend prefix caching, covering the three-tier cache architecture, key capabilities, and PD disaggregation and PD-Mixed deployment steps; it is intended for engineers who deploy UCM on Ascend NPU clusters.
+## Feature Introduction
 
-## Why Use UCM
+[Unified Cache Manager (UCM)](https://github.com/ModelEngine-Group/unified-cache-management) is a unified external KV cache and multimodal encoder cache layer between inference engines and external storage. By offloading and reusing KV blocks across a three-tier hierarchy (`HBM -> DRAM -> Storage Backend`) and caching multimodal encoder outputs, UCM breaks device memory capacity limits, persists cache across restarts, and significantly reduces Time To First Token (TTFT) on repeated-prefix and repeated-media workloads.
 
-Unified Cache Manager (UCM) provides an external KV-cache storage layer designed for prefix-caching scenarios in vLLM/vLLM-Ascend. Unlike KV Pooling, which expands prefix-cache capacity only by aggregating device memory and therefore remains limited by HBM/DRAM size and lacks persistence, UCM decouples compute from storage and adopts a tiered design. Each node uses local DRAM as a fast cache, while a shared backend—such as NFS, 3FS, or enterprise-grade storage—serves as the persistent KV store.
+!!! info "Document Baseline"
+    - **UCM Version**: `v0.11.0`
+    - **vLLM Ascend Version**: `release/0.34.0`
 
-**Key benefits of using UCM:**
+| Core Function | Description |
+| --- | --- |
+| **KV Cache Prefix Caching** | Persists and reuses KV cache blocks across requests, instances, and restarts via `UCMConnector` and `UcmPipelineStore` (`Cache\|Posix`). |
+| **Multimodal Encoder Cache Reuse** | Offloads and reuses multimodal encoder (ViT) outputs via `UCMECConnector` to skip redundant media encoding in single-instance (`ec_both`) or EPD disaggregated deployments. |
 
-1. **Breaks Device Memory Capacity Limits**: Traditional prefix caching is constrained by HBM/DRAM size. UCM removes this ceiling by offloading KV cache to external storage, enabling cache capacity to scale with the storage system rather than with compute resources.
+### Usage Scenarios
 
-2. **Persistent and Reliable KV Cache**: UCM provides durable KV cache storage, ensuring that cached prefix blocks survive across service restarts, instance failures, or scheduling migrations. This is critical for production-grade inference systems.
+| Scenario | Deployment Mode | Applicable Conditions |
+| --- | --- | --- |
+| **PD-Mixed Deployment** | Single-node colocated (`UCMConnector`, `kv_role: kv_both`) | Standard serving workloads with shared prefixes or multi-turn dialogue requiring external KV cache capacity and persistence. |
+| **PD Disaggregation Deployment** | Disaggregated 1P1D (`MultiConnector` chaining `MooncakeConnectorV2` + `UCMConnector` on Prefill) | Prefill-Decode disaggregated clusters where Prefill reuses external prefix cache while Decode receives KV directly over Mooncake. |
+| **Multimodal Encoder Cache Reuse** | `UCMECConnector` (`ec_role: ec_both`, standalone or alongside `UCMConnector`, or EPD) | Multimodal workloads repeatedly referencing the same images or videos (multi-turn visual Q&A, repeated asset review). |
 
-3. **Multi-Scenario Acceleration**: UCM not only supports prefix caching but also offers training-free sparse attention methods (e.g., GSA, CacheBlend) for handling extremely long sequence inference tasks. Additionally, UCM provides PD disaggregation solutions based on storage-compute separation architecture, enabling flexible management of heterogeneous computing resources.
+### Constraints and Limitations
 
-4. **Significant Performance Improvement**: When integrated with vLLM, UCM achieves **3-10x reduction** in inference latency across various scenarios, including multi-turn dialogue and long-context reasoning tasks. Benchmarks show up to **8x improvement in TTFT** for prefix caching scenarios.
+| Category | Description |
+| --- | --- |
+| **Hardware** | UCM supports Ascend NPUs (Atlas A2, A3, and A5 / 950DT & 950PR) and NVIDIA GPUs (e.g., H100, H20, L40, L20). The examples on this page target Ascend A5 (950DT); see the [UCM Support Matrix](https://ucm.readthedocs.io/en/latest/user-guide/support-matrix/) for the complete hardware and platform matrix. |
+| **Deployment Scenario** | Supports PD-Mixed, PD Disaggregation (Prefill-side UCM prefix caching), and Multimodal Encoder Cache Reuse (`ec_both` and EPD). |
+| **Model** | Demonstrated with `GLM-5.3-Flash` (`GLM-5.3-Flash-w8a8-mxfp8` on A5). For other verified models and hardware combinations, see the [UCM Model Tour](https://ucm.readthedocs.io/en/latest/user-guide/model-tour/vllm/) and [UCM Support Matrix](https://ucm.readthedocs.io/en/latest/user-guide/support-matrix/). |
+| **Software Dependencies** | Refer to the [UCM Support Matrix](https://ucm.readthedocs.io/en/latest/user-guide/support-matrix/). |
+| **Other Limitations** | When running `UCMConnector` and `UCMECConnector` together, use two separate YAML files and separate `storage_backends` directories. Set `posix_capacity_gb` within the usable capacity of the mounted filesystem. |
 
-## How UCM Works
+## Feature Usage
 
-### Architecture
+### Environment Preparation
 
-UCM adopts a **centralized architecture** for KV cache management, constructing a three-tier cache hierarchy:
-
-```text
-HBM (GPU Memory) → DRAM (Local Cache) → Storage Backend (SSD/NFS/3FS)
-```
-
-This three-tier design enables:
-
-- **HBM (Tier 1)**: Fastest access for active inference computation
-- **DRAM (Tier 2)**: High-speed local cache for frequently accessed KV blocks
-- **Storage Backend (Tier 3)**: Persistent storage layer including local SSD, NFS-mounted storage, or dedicated systems like 3FS for unlimited capacity scaling
-
-UCM chose the centralized approach (similar to DeepSeek's 3FS) over decentralized designs for several reasons:
-
-1. **Simplicity**: Avoids complex affinity scheduling required in decentralized architectures
-2. **Decoupling**: Keeps inference instances independent without reporting KV cache status to schedulers
-3. **No Data Silos**: Centralized storage prevents redundant KV cache accumulation across isolated instances
-4. **Better Compatibility**: Superior compatibility with PD disaggregation and large-scale deployment
-
-### Capabilities
-
-UCM currently provides the following capabilities:
-
-| Capability | Description |
-|------------|-------------|
-| **Prefix Cache** | Persistent KV cache storage with support for NFS Store, 3FS Store, and PipelineStore |
-| **Sparse Attention** | Training-free sparse attention methods including GSA (Geometry Sparse Attention) and CacheBlend for long-context acceleration |
-| **PD Disaggregation** | Prefill-Decode disaggregation with multiple modes: P2P, Centralized PD, NPGD, and xPYD |
-| **ReRoPE** | Support for Rotary Position Embedding extensions |
-
-**Supported Platforms:**
-
-- CUDA (NVIDIA H100, H20, L40, L20)
-- CANN (Atlas A2 inference products, Atlas A3 inference products)
-- MUSA (Moore Threads S5000)
-- MACA (MetaX C500)
-
-**Supported Frameworks:**
-
-- vLLM (main branch)
-- vLLM-Ascend (main branch)
-- SGLang (main branch)
-
-> **Note**: For the complete and latest support matrix, refer to [UCM Support Matrix](https://ucm.readthedocs.io/en/latest/user-guide/support-matrix/).
-
-## Deployment Guide
-
-### Prerequisites
-
-- OS: Linux
-- Hardware with Ascend NPUs. It is typically the Atlas 800 A2 or Atlas 800T A2 series.
-- vLLM: main branch
-- vLLM-Ascend: main branch
-
-### UCM Installation
-
-**Please refer to the [official UCM installation guide for Ascend NPU](https://ucm.readthedocs.io/en/latest/user-guide/quick_start/#vllm-ascend).**
-
-### PD Disaggregation Scenario
-
-UCM supports two types of PD disaggregation architectures:
-
-| Type | KV Transfer Method | Characteristics |
-|------|-------------------|-----------------|
-| **Centralized PD** | Via unified storage backend (NFS/3FS) | Simple architecture, complete decoupling, stateless instances |
-| **Distributed PD (P2P)** | Direct transfer via Mooncake + UCM prefix cache | Lower latency, suitable for homogeneous P/D nodes |
-
-#### Centralized PD Disaggregation
-
-In centralized PD disaggregation, KV cache is transmitted via a unified storage pool. The Prefill node offloads KV cache to the storage backend, and the Decode node retrieves it with high prefix cache hit rates. This approach achieves the highest degree of decoupling and simplifies scheduling logic.
-
-> **Important**: For cross-node deployment, all Prefill and Decode nodes must have access to a **shared storage backend** (e.g., NFS-mounted directory or 3FS). Ensure the storage path is accessible from all nodes before proceeding.
-
-**Example: 2P2D Setup**
-
-Assume 2 Prefill instances on node 192.168.10.1 (ports 7800, 7801) and 2 Decode instances on node 192.168.10.2 (ports 7802, 7803), with a shared NFS storage at `/mnt/test1`.
-
-**Step 1: Prepare UCM Configuration File**
-
-Create a configuration file (e.g., `ucm_config_example.yaml`) with PipelineStore:
+1. **Install UCM or pull a prebuilt UCM image**: Follow the [UCM Quickstart for vLLM-Ascend](https://ucm.readthedocs.io/en/latest/user-guide/quick_start/#vllm-ascend) to select a prebuilt UCM image or install the UCM wheel inside a standard vLLM Ascend `release/0.34.0` container.
+2. **Prepare model weights and start the A5 container**: Download `GLM-5.3-Flash-w8a8-mxfp8` and start the Ascend A5 (950DT) container as described in the [GLM-5.3-Flash Tutorial](../../tutorials/models/GLM5.3-Flash.md). Mount the model directory to `/data/weights/GLM-5.3-Flash-w8a8-mxfp8` and a writable storage directory (local SSD or shared filesystem) to `/data/ucm`.
+3. **Prepare the UCM KV configuration file**: Inside the container, ensure the cache and log directories exist (for example, `/data/ucm/cache` and `/data/ucm/log`) and save the following configuration to `/workspace/ucm_config_example.yaml` (used in Scenario 1, Scenario 2, and the KV path of Scenario 3):
 
 ```yaml
 ucm_connectors:
   - ucm_connector_name: "UcmPipelineStore"
     ucm_connector_config:
       store_pipeline: "Cache|Posix"
-      storage_backends: "/mnt/test1"
-      cache_buffer_capacity_gb: 64
-enable_event_sync: true
-use_layerwise: false
+      storage_backends: "/data/ucm/cache"
+      posix_capacity_gb: 10240
+      posix_io_engine: "psync"
+      posix_data_trans_concurrency: 32
 ```
 
-Key configuration parameters:
+!!! note
+    `posix_capacity_gb` must fit within the actual usable capacity of the filesystem mounted at `storage_backends` (garbage collection starts at roughly 70% usage). For advanced store pipelines and tuning options, refer to the [UCM Pipeline Store Guide](https://ucm.readthedocs.io/en/latest/developer-guide/cache-configuration/pipeline/) and [UCM Configuration Parameters](https://ucm.readthedocs.io/en/latest/reference/config-parameters/).
 
-- **storage_backends**: The shared storage directory accessible from all nodes (e.g., NFS-mounted path or 3FS). For cross-node PD disaggregation, this must be a shared storage path.
+### Usage Example
 
-> **Note**: PipelineStore is the recommended connector for UCM. It chains Cache Store (Device ↔ Host) and Posix Store (Host ↔ Storage backend) for optimal transfer performance. For more configuration options, refer to [UCM PipelineStore Documentation](https://ucm.readthedocs.io/en/latest/developer-guide/cache-configuration/pipeline/#pipeline-store).
+The deployment scripts below follow the upstream [GLM-5.3-Flash Tutorial](../../tutorials/models/GLM5.3-Flash.md) and the [UCM GLM-5.3-Flash Guide (A5 / 0.34.0rc1)](https://ucm.readthedocs.io/en/latest/user-guide/model-tour/vllm/glm/glm-5.3-flash/?device=a5&version=0.34.0rc1).
 
-**Step 2: Run Prefill Servers**
+#### Scenario 1: PD-Mixed Deployment
+
+Deploy `GLM-5.3-Flash-w8a8-mxfp8` with UCM KV cache on a single Ascend A5 (950DT) node (`TP8`). Run inside the container:
 
 ```bash
-export PYTHONHASHSEED=123456
-export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
-vllm serve /models/QwQ-32B \
-    --host 0.0.0.0 \
-    --port 7800 \
-    --gpu-memory-utilization 0.92 \
-    --data-parallel-size 1 \
-    --tensor-parallel-size 4 \
-    --seed 1024 \
-    --max-model-len 40960 \
-    --max-num-batched-tokens 8000 \
-    --max-num-seqs 20 \
-    --trust-remote-code \
-    --enforce-eager \
-    --kv-transfer-config \
-    '{
-        "kv_connector": "UCMConnector",
-        "kv_role": "kv_both",
-        "kv_connector_extra_config": {"UCM_CONFIG_FILE": "/path/to/ucm_config_example.yaml"}
-    }'
+export ENABLE_UCM_PATCH=1
+export UCM_LOG_PATH=/data/ucm/log
+export UC_LOGGER_LEVEL=info
+
+MODEL_PATH=/data/weights/GLM-5.3-Flash-w8a8-mxfp8
+export VLLM_USE_V2_MODEL_RUNNER=1
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export HCCL_BUFFSIZE=1024
+export HCCL_OP_EXPANSION_MODE="AIV"
+
+vllm serve "$MODEL_PATH" \
+  --host 0.0.0.0 \
+  --port 7800 \
+  --data-parallel-size 1 \
+  --tensor-parallel-size 8 \
+  --enable-expert-parallel \
+  --seed 1024 \
+  --quantization ascend \
+  --kv-cache-dtype fp8 \
+  --attention-config.indexer_kv_dtype fp8 \
+  --served-model-name glm \
+  --max-num-seqs 32 \
+  --max-model-len 133120 \
+  --max-num-batched-tokens 8192 \
+  --trust-remote-code \
+  --gpu-memory-utilization 0.9 \
+  --enable-prefix-caching \
+  --enable-chunked-prefill \
+  --tool-call-parser glm47 \
+  --reasoning-parser glm47 \
+  --enable-auto-tool-choice \
+  --limit-mm-per-prompt '{"image":1,"video":0}' \
+  --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
+  --speculative-config '{"num_speculative_tokens": 5, "method": "deepseek_mtp", "enforce_eager": true}' \
+  --kv-transfer-config '{
+      "kv_connector": "UCMConnector",
+      "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
+      "kv_role": "kv_both",
+      "kv_connector_extra_config": {
+        "UCM_CONFIG_FILE": "/workspace/ucm_config_example.yaml"
+      }
+  }'
 ```
 
-To start the second Prefill instance on the same node, modify `--port` (e.g., port 7801) and `ASCEND_RT_VISIBLE_DEVICES` accordingly.
+Expected startup log contains `create UcmPipelineStore with config:` with the configured storage path.
 
-**Step 3: Run Decode Servers**
+#### Scenario 2: PD Disaggregation Deployment
+
+Deploy `GLM-5.3-Flash-w8a8-mxfp8` in 1P1D mode across two Ascend A5 (950DT) nodes: Prefill (`TP1/PCP8/DP1`) and Decode (`TP1/PCP1/DP8`). UCM is chained with `MooncakeConnectorV2` via `MultiConnector` on the **Prefill** node only; the Decode node remains unaware of UCM.
+
+1. Prepare `launch_online_dp.py` on both nodes following the [GLM-5.3-Flash PD Disaggregation Tutorial](../../tutorials/models/GLM5.3-Flash.md#53-1p1d-pd-disaggregated-deployment).
+2. Save the **Prefill** template as `run_dp_template.sh` on the Prefill node (replace `<P0_IP>` and `<NETWORK_INTERFACE>`):
 
 ```bash
-export PYTHONHASHSEED=123456
-export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
-vllm serve /models/QwQ-32B \
-    --host 0.0.0.0 \
-    --port 7802 \
-    --gpu-memory-utilization 0.92 \
-    --data-parallel-size 1 \
-    --tensor-parallel-size 4 \
-    --seed 1024 \
-    --max-model-len 40960 \
-    --max-num-batched-tokens 8000 \
-    --max-num-seqs 20 \
-    --trust-remote-code \
-    --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-    --kv-transfer-config \
-    '{
-        "kv_connector": "UCMConnector",
-        "kv_role": "kv_both",
-        "kv_connector_extra_config": {"UCM_CONFIG_FILE": "/path/to/ucm_config_example.yaml"}
-    }'
-```
+#!/usr/bin/env bash
 
-To start the second Decode instance on the same node, modify `--port` (e.g., port 7803) and `ASCEND_RT_VISIBLE_DEVICES` accordingly.
+local_ip="<P0_IP>"
+nic_name="<NETWORK_INTERFACE>"
+MODEL_PATH=/data/weights/GLM-5.3-Flash-w8a8-mxfp8
 
-**Step 4: Run Load Balancing Service**
-
-```bash
-python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
-    --port 7805 \
-    --host 0.0.0.0 \
-    --prefiller-hosts 192.168.10.1 192.168.10.1 \
-    --prefiller-ports 7800 7801 \
-    --decoder-hosts 192.168.10.2 192.168.10.2 \
-    --decoder-ports 7802 7803
-```
-
-**Step 5: Performance Testing**
-
-```bash
-vllm bench serve \
-    --backend vllm \
-    --model /models/QwQ-32B \
-    --host 192.168.10.1 \
-    --port 7805 \
-    --seed 123456 \
-    --dataset-name random \
-    --num-prompts 10 \
-    --random-input-len 8000 \
-    --random-output-len 1000 \
-    --request-rate inf \
-    --ignore-eos
-```
-
-#### Distributed PD Disaggregation (P2P)
-
-In P2P distributed PD disaggregation, Mooncake handles direct KV cache transfer from Prefill to Decode nodes via high-speed network, while UCM provides prefix cache on Prefill nodes for KV cache reuse. This mode is suitable for scenarios with homogeneous P/D nodes and lower latency requirements.
-
-> **Note**: From vLLM-Ascend 0.11.0, the official image includes pre-installed Mooncake. For installation details, refer to [kvcache-ai/Mooncake](https://github.com/kvcache-ai/Mooncake).
-
-**Example: 2P2D Setup**
-
-Assume 2 Prefill instances on node 192.168.10.1 (ports 9000, 9001) and 2 Decode instances on node 192.168.10.2 (ports 9000, 9001).
-
-**Step 1: Run Mooncake Master Service**
-
-Run Mooncake master on any node (e.g., 192.168.10.1):
-
-```bash
-export LD_LIBRARY_PATH=/usr/local/lib:$LD_LIBRARY_PATH
-mooncake_master --port 50088 \
-    --eviction_high_watermark_ratio 0.9 \
-    --eviction_ratio 0.1 \
-    --default_kv_lease_ttl 11000
-```
-
-Prepare `mooncake.json` on each node:
-
-```json
-{
-    "metadata_server": "P2PHANDSHAKE",
-    "protocol": "ascend",
-    "device_name": "",
-    "master_server_address": "192.168.10.1:50088",
-    "global_segment_size": "1GB"
-}
-```
-
-Also prepare a UCM configuration file (`ucm_config_example.yaml`) for prefix cache on Prefill nodes:
-
-```yaml
-ucm_connectors:
-  - ucm_connector_name: "UcmPipelineStore"
-    ucm_connector_config:
-      store_pipeline: "Cache|Posix"
-      storage_backends: "/mnt/test1"
-      cache_buffer_capacity_gb: 64
-enable_event_sync: true
-use_layerwise: true
-```
-
-> **Note**: For more configuration options, refer to [UCM PipelineStore Documentation](https://ucm.readthedocs.io/en/latest/developer-guide/cache-configuration/pipeline/#pipeline-store).
-
-**Step 2: Run Prefill Service**
-
-```bash
-export LD_LIBRARY_PATH=/usr/local/lib:/usr/local/Ascend/ascend-toolkit/latest/python/site-packages:$LD_LIBRARY_PATH
-export PYTHONHASHSEED=0
-export PYTHONPATH=$PYTHONPATH:/vllm-workspace/vllm
-export MOONCAKE_CONFIG_PATH="./mooncake.json"
-export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
-
-vllm serve /models/QwQ-32B \
-    --host 0.0.0.0 \
-    --port 9000 \
-    --gpu-memory-utilization 0.92 \
-    --data-parallel-size 1 \
-    --tensor-parallel-size 4 \
-    --seed 1024 \
-    --max-model-len 40960 \
-    --max-num-batched-tokens 8000 \
-    --max-num-seqs 20 \
-    --trust-remote-code \
-    --enforce-eager \
-    --kv-transfer-config \
-    '{
-        "kv_connector": "MultiConnector",
-        "kv_role": "kv_producer",
-        "kv_connector_extra_config": {
-            "connectors": [
-                {
-                    "kv_connector": "MooncakeConnectorV1",
-                    "kv_role": "kv_producer",
-                    "kv_port": 20001,
-                    "kv_connector_extra_config": {
-                        "prefill": {"dp_size": 1, "tp_size": 4},
-                        "decode": {"dp_size": 1, "tp_size": 4}
-                    }
-                },
-                {
-                    "kv_connector": "UCMConnector",
-                    "kv_role": "kv_both",
-                    "kv_connector_extra_config": {"UCM_CONFIG_FILE": "/vllm-workspace/unified-cache-management/examples/ucm_config_example.yaml"}
-                }
-            ]
-        }
-    }'
-```
-
-To start multiple Prefill instances on the same node, modify `--port`, `kv_port`, and `ASCEND_RT_VISIBLE_DEVICES` for each instance (e.g., port 9001 with kv_port 20002 for the second instance).
-
-**Step 3: Run Decode Service**
-
-```bash
-export LD_LIBRARY_PATH=/usr/local/lib:/usr/local/Ascend/ascend-toolkit/latest/python/site-packages:$LD_LIBRARY_PATH
-export PYTHONHASHSEED=0
-export PYTHONPATH=$PYTHONPATH:/vllm-workspace/vllm
-export MOONCAKE_CONFIG_PATH="./mooncake.json"
-export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
-
-vllm serve /models/QwQ-32B \
-    --host 0.0.0.0 \
-    --port 9000 \
-    --data-parallel-size 1 \
-    --tensor-parallel-size 4 \
-    --seed 1024 \
-    --max-model-len 40960 \
-    --max-num-batched-tokens 8000 \
-    --trust-remote-code \
-    --max-num-seqs 4 \
-    --gpu-memory-utilization 0.92 \
-    --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-    --kv-transfer-config \
-    '{
-        "kv_connector": "MooncakeConnectorV1",
-        "kv_role": "kv_consumer",
-        "kv_port": 20001,
-        "kv_connector_extra_config": {
-            "prefill": {"dp_size": 1, "tp_size": 4},
-            "decode": {"dp_size": 1, "tp_size": 4}
-        }
-    }'
-```
-
-To start multiple Decode instances on the same node, modify `--port`, `kv_port`, and `ASCEND_RT_VISIBLE_DEVICES` for each instance (e.g., port 9001 with kv_port 20002 for the second instance).
-
-**Step 4: Run Load Balancing Service**
-
-```bash
-python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
-    --port 7850 \
-    --host 0.0.0.0 \
-    --prefiller-hosts 192.168.10.1 192.168.10.1 \
-    --prefiller-ports 9000 9001 \
-    --decoder-hosts 192.168.10.2 192.168.10.2 \
-    --decoder-ports 9000 9001
-```
-
-**Step 5: Performance Testing**
-
-```bash
-vllm bench serve \
-    --backend vllm \
-    --model /models/QwQ-32B \
-    --host 192.168.10.1 \
-    --port 7850 \
-    --seed 123456 \
-    --dataset-name random \
-    --num-prompts 10 \
-    --random-input-len 8000 \
-    --random-output-len 1000 \
-    --request-rate inf \
-    --ignore-eos
-```
-
-### PD-Mixed Inference
-
-PD-Mixed Inference refers to the standard vLLM serving mode where Prefill and Decode phases for different requests are processed concurrently within the same instance. Unlike PD Disaggregation which physically separates Prefill and Decode into dedicated instances, PD-Mixed handles both phases in a unified scheduler, allowing interleaved execution: while one request is in Decode phase, another request can simultaneously undergo Prefill.
-
-UCM enhances PD-Mixed by providing persistent KV cache storage, enabling:
-
-- Prefix cache reuse across requests with shared prefixes
-- KV cache persistence across service restarts
-- Offloading KV cache to external storage to reduce GPU memory pressure
-
-**Step 1: Prepare UCM Configuration File**
-
-Create a configuration file (e.g., `ucm_config_example.yaml`) with PipelineStore:
-
-```yaml
-ucm_connectors:
-  - ucm_connector_name: "UcmPipelineStore"
-    ucm_connector_config:
-      store_pipeline: "Cache|Posix"
-      storage_backends: "/mnt/test1"
-      cache_buffer_capacity_gb: 64
-enable_event_sync: true
-use_layerwise: true
-```
-
-Key configuration parameters:
-
-- **storage_backends**: Directory for KV cache storage. Can be local SSD or NFS-mounted path.
-
-> **Note**: For more configuration options, refer to [UCM PipelineStore Documentation](https://ucm.readthedocs.io/en/latest/developer-guide/cache-configuration/pipeline/#pipeline-store).
-
-**Step 2: Run PD-Mixed Service**
-
-```bash
-export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-vllm serve /models/QwQ-32B \
-    --host 0.0.0.0 \
-    --port 7800 \
-    --gpu-memory-utilization 0.92 \
-    --data-parallel-size 2 \
-    --tensor-parallel-size 4 \
-    --seed 1024 \
-    --max-model-len 40960 \
-    --max-num-batched-tokens 8000 \
-    --max-num-seqs 20 \
-    --trust-remote-code \
-    --enforce-eager \
-    --block-size 128 \
-    --kv-transfer-config \
-    '{
-        "kv_connector": "UCMConnector",
-        "kv_role": "kv_both",
-        "kv_connector_extra_config": {"UCM_CONFIG_FILE": "/path/to/ucm_config_example.yaml"}
-    }'
-```
-
-**Step 3: Performance Testing**
-
-Run the benchmark twice to observe the prefix cache effect:
-
-```bash
-# First run - no cache hit
-vllm bench serve \
-    --backend vllm \
-    --model /models/QwQ-32B \
-    --host localhost \
-    --port 7800 \
-    --seed 123456 \
-    --dataset-name random \
-    --num-prompts 10 \
-    --random-input-len 8000 \
-    --random-output-len 1000 \
-    --request-rate inf \
-    --ignore-eos
-
-# Second run - observe cache hit improvement
-vllm bench serve \
-    --backend vllm \
-    --model /models/QwQ-32B \
-    --host localhost \
-    --port 7800 \
-    --seed 123456 \
-    --dataset-name random \
-    --num-prompts 10 \
-    --random-input-len 8000 \
-    --random-output-len 1000 \
-    --request-rate inf \
-    --ignore-eos
-```
-
-After the second run, a significant reduction in TTFT should be observed due to UCM prefix cache hits. Review the vLLM logs for cache hit information:
-
-```output
-INFO ucm_connector.py:xxx: request_id: xxx, total_blocks_num: xxx, hit hbm: 0, hit external: xxx
-```
-
-## Example: PD Disaggregation with Large Scale Expert Parallelism
-
-This section demonstrates PD disaggregation for MoE models with large-scale Expert Parallelism. MoE models require enabling data parallelism to distribute expert weights across multiple nodes.
-
-**Deployment Configuration:**
-
-- **Prefill Instance**: 4 nodes (192.168.10.1-4), DP4TP8 (4 DP processes, each with TP8)
-- **Decode Instance**: 4 nodes (192.168.10.5-8), DP8TP4 (8 DP processes, each with TP4)
-- **Total**: 8 Atlas 800T A2 servers with 8 Ascend 910B3 NPU cards each
-- **Storage**: 8 servers connected to AI storage device A800 via CE8875 switch
-
-> **Note**: For external load balancing data parallelism, refer to the vLLM official documentation: [Data Parallel Deployment of external Load Balancing](https://docs.vllm.ai/en/latest/serving/data_parallel_deployment/#external-load-balancing).
-
-### Deployment Steps
-
-**Step 1: Run Mooncake Master Service**
-
-Run Mooncake master on any node (e.g., 192.168.10.1):
-
-```bash
-export LD_LIBRARY_PATH=/usr/local/lib:$LD_LIBRARY_PATH
-mooncake_master --port 50088 \
-    --eviction_high_watermark_ratio 0.9 \
-    --eviction_ratio 0.1 \
-    --default_kv_lease_ttl 11000
-```
-
-Prepare `mooncake.json` on all 8 nodes:
-
-```json
-{
-    "metadata_server": "P2PHANDSHAKE",
-    "protocol": "ascend",
-    "device_name": "",
-    "master_server_address": "192.168.10.1:50088",
-    "global_segment_size": "1GB"
-}
-```
-
-**Step 2: Run Prefill Service (DP4TP8)**
-
-First, prepare a UCM configuration file (`ucm_config_example.yaml`) for prefix cache on Prefill nodes (192.168.10.1-4):
-
-```yaml
-ucm_connectors:
-  - ucm_connector_name: "UcmPipelineStore"
-    ucm_connector_config:
-      store_pipeline: "Cache|Posix"
-      storage_backends: "/mnt/test1"
-      cache_buffer_capacity_gb: 64
-enable_event_sync: true
-use_layerwise: true
-```
-
-Key configuration parameters:
-
-- **storage_backends**: The shared storage directory accessible from all nodes (e.g., NFS-mounted path or 3FS).
-
-> **Note**: For more configuration options, refer to [UCM PipelineStore Documentation](https://ucm.readthedocs.io/en/latest/developer-guide/cache-configuration/pipeline/#pipeline-store).
-
-Prepare `prefill.sh` on Prefill nodes (192.168.10.1-4):
-
-```bash
-#!/bin/sh
-
-export LD_LIBRARY_PATH=/usr/local/lib:/usr/local/Ascend/ascend-toolkit/latest/python/site-packages:$LD_LIBRARY_PATH
-export PYTHONHASHSEED=0
-export PYTHONPATH=$PYTHONPATH:/vllm-workspace/vllm
-export MOONCAKE_CONFIG_PATH="./mooncake.json"
-
-device_list=$1
-local_ip=$2
-nic_name=$3
-server_port=$4
-tp_size=$5
-dp_size=$6
-dp_rank=$7
-dp_address=$8
-dp_rpc_port=$9
-mooncake_port=${10}
-
+export VLLM_USE_V2_MODEL_RUNNER=1
 export HCCL_IF_IP=$local_ip
 export GLOO_SOCKET_IFNAME=$nic_name
 export TP_SOCKET_IFNAME=$nic_name
 export HCCL_SOCKET_IFNAME=$nic_name
-export OMP_PROC_BIND=false
-export OMP_NUM_THREADS=10
-export HCCL_BUFFSIZE=256
-export ASCEND_RT_VISIBLE_DEVICES=$device_list
-
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-export TASK_QUEUE_ENABLE=1
-export VLLM_USE_MODELSCOPE="True"
+export HCCL_BUFFSIZE=3072
+export HCCL_OP_EXPANSION_MODE="AIV"
+export ASCEND_RT_VISIBLE_DEVICES="$1"
+export ENABLE_UCM_PATCH=1
+export UCM_LOG_PATH=/data/ucm/log
+export UC_LOGGER_LEVEL=info
 
-vllm serve /models/GLM-5.1-w4a8 \
-    --host 0.0.0.0 \
-    --port $server_port \
-    --data-parallel-size $dp_size \
-    --data-parallel-address $dp_address \
-    --data-parallel-rpc-port $dp_rpc_port \
-    --data-parallel-rank $dp_rank \
-    --tensor-parallel-size $tp_size \
-    --enable-expert-parallel \
-    --seed 1024 \
-    --max-model-len 202752 \
-    --max-num-batched-tokens 8000 \
-    --trust-remote-code \
-    --max-num-seqs 4 \
-    --gpu-memory-utilization 0.92 \
-    --quantization ascend \
-    --enforce-eager \
-    --additional-config '{"enable_weight_nz_layout":true,"enable_prefill_optimizations":true}' \
-    --kv-transfer-config \
-    '{
-        "kv_connector": "MultiConnector",
-        "kv_role": "kv_producer",
-        "kv_connector_extra_config": {
-            "connectors": [
-                {
-                    "kv_connector": "MooncakeConnectorV1",
-                    "kv_role": "kv_producer",
-                    "kv_port": '$mooncake_port',
-                    "kv_connector_extra_config": {
-                        "prefill": {"dp_size": '$dp_size', "tp_size": '$tp_size'},
-                        "decode": {"dp_size": 8, "tp_size": 4}
-                    }
-                },
-                {
-                    "kv_connector": "UCMConnector",
-                    "kv_role": "kv_both",
-                    "kv_connector_extra_config": {"UCM_CONFIG_FILE": "/path/to/ucm_config_example.yaml"}
-                }
-            ]
-        }
-    }' 2>&1 | tee "prefiller_dp_$dp_rank.log"
+vllm serve "$MODEL_PATH" \
+  --host 0.0.0.0 \
+  --port $2 \
+  --data-parallel-size $3 \
+  --data-parallel-rank $4 \
+  --data-parallel-address $5 \
+  --data-parallel-rpc-port $6 \
+  --tensor-parallel-size $7 \
+  --prefill-context-parallel-size 8 \
+  --enable-expert-parallel \
+  --seed 1024 \
+  --served-model-name glm \
+  --safetensors-load-strategy prefetch \
+  --kv-cache-dtype fp8 \
+  --attention-config.indexer_kv_dtype fp8 \
+  --max-num-seqs 32 \
+  --max-model-len 1048576 \
+  --max-num-batched-tokens 32768 \
+  --trust-remote-code \
+  --quantization ascend \
+  --tool-call-parser glm47 \
+  --enable-auto-tool-choice \
+  --reasoning-parser glm47 \
+  --enable-prefix-caching \
+  --limit-mm-per-prompt '{"image": 7, "video": 0}' \
+  --gpu-memory-utilization 0.95 \
+  --enforce-eager \
+  --use-replayssm \
+  --speculative-config '{"num_speculative_tokens": 5, "method": "deepseek_mtp"}' \
+  --additional-config '{
+    "enable_cpu_binding": true,
+    "enable_flashcomm1": true,
+    "enable_fused_mc2": 2,
+    "enable_shared_expert_dp": true
+  }' \
+  --kv-transfer-config '{
+      "kv_connector": "MultiConnector",
+      "kv_role": "kv_producer",
+      "engine_id": "0",
+      "kv_connector_extra_config": {
+        "connectors": [
+          {
+            "kv_connector": "MooncakeConnectorV2",
+            "kv_role": "kv_producer",
+            "engine_id": "0",
+            "kv_port": "30100",
+            "kv_connector_extra_config": {
+              "prefill": {
+                "dp_size": 1,
+                "tp_size": 1,
+                "pcp_size": 8
+              },
+              "decode": {
+                "dp_size": 8,
+                "tp_size": 1,
+                "pcp_size": 1
+              }
+            }
+          },
+          {
+            "kv_connector": "UCMConnector",
+            "kv_role": "kv_both",
+            "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
+            "kv_connector_extra_config": {
+              "UCM_CONFIG_FILE": "/workspace/ucm_config_example.yaml"
+            }
+          }
+        ]
+      }
+  }'
 ```
 
-Prepare `run_multi_dp.sh` for Prefill nodes:
+3. Save the **Decode** template as `run_dp_template.sh` on the Decode node (replace `<D0_IP>` and `<NETWORK_INTERFACE>`):
 
 ```bash
-#!/bin/bash
+#!/usr/bin/env bash
 
-local_ip="xxxx"           # IP of current node (192.168.10.1/2/3/4)
-nic_name="xxxx"           # Network interface name corresponding to local_ip
-tp_size=8
-dp_size=4                 # Total DP engines for Prefill
-dp_size_local=1           # 1 DP process per node (TP8 uses all 8 cards)
-dp_rank_start=xxxx        # 0 for node1, 1 for node2, 2 for node3, 3 for node4
-dp_address="192.168.10.1" # Master node for DP communication
-dp_rpc_port=13395
-server_port=9000
-mooncake_port=20001
-template_path="./prefill.sh"
-cards_per_node=8
+local_ip="<D0_IP>"
+nic_name="<NETWORK_INTERFACE>"
+MODEL_PATH=/data/weights/GLM-5.3-Flash-w8a8-mxfp8
 
-cards_per_process=$((cards_per_node / dp_size_local))
-
-for ((i=0; i<dp_size_local; i++)); do
-  dp_rank=$((dp_rank_start + i))
-  server_port=$((server_port + i))
-  mooncake_port=$((mooncake_port + i * tp_size))
-
-  start_card=$((i * cards_per_process))
-  device_list=$(seq -s, $start_card $((start_card + cards_per_process - 1)))
-
-  bash $template_path $device_list $local_ip $nic_name $server_port $tp_size $dp_size $dp_rank $dp_address $dp_rpc_port $mooncake_port &
-done
-
-wait
-```
-
-Execute `run_multi_dp.sh` on each Prefill node (192.168.10.1-4) with appropriate `local_ip` and `dp_rank_start`:
-
-- 192.168.10.1: `dp_rank_start=0`
-- 192.168.10.2: `dp_rank_start=1`
-- 192.168.10.3: `dp_rank_start=2`
-- 192.168.10.4: `dp_rank_start=3`
-
-**Step 3: Run Decode Service (DP8TP4)**
-
-Prepare `decode.sh` on Decode nodes (192.168.10.5-8):
-
-```bash
-#!/bin/sh
-
-export LD_LIBRARY_PATH=/usr/local/lib:/usr/local/Ascend/ascend-toolkit/latest/python/site-packages:$LD_LIBRARY_PATH
-export PYTHONHASHSEED=0
-export PYTHONPATH=$PYTHONPATH:/vllm-workspace/vllm
-export MOONCAKE_CONFIG_PATH="./mooncake.json"
-
-device_list=$1
-local_ip=$2
-nic_name=$3
-server_port=$4
-tp_size=$5
-dp_size=$6
-dp_rank=$7
-dp_address=$8
-dp_rpc_port=$9
-mooncake_port=${10}
-
+export VLLM_USE_V2_MODEL_RUNNER=1
 export HCCL_IF_IP=$local_ip
 export GLOO_SOCKET_IFNAME=$nic_name
 export TP_SOCKET_IFNAME=$nic_name
 export HCCL_SOCKET_IFNAME=$nic_name
-export OMP_PROC_BIND=false
-export OMP_NUM_THREADS=10
-export HCCL_BUFFSIZE=256
-export ASCEND_RT_VISIBLE_DEVICES=$device_list
-
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-export TASK_QUEUE_ENABLE=1
-export VLLM_USE_MODELSCOPE="True"
+export HCCL_BUFFSIZE=2048
+export HCCL_OP_EXPANSION_MODE="AIV"
+export ASCEND_RT_VISIBLE_DEVICES="$1"
 
-vllm serve /models/GLM-5.1-w4a8 \
-    --host 0.0.0.0 \
-    --port $server_port \
-    --data-parallel-size $dp_size \
-    --data-parallel-address $dp_address \
-    --data-parallel-rpc-port $dp_rpc_port \
-    --data-parallel-rank $dp_rank \
-    --tensor-parallel-size $tp_size \
-    --enable-expert-parallel \
-    --seed 1024 \
-    --max-model-len 202752 \
-    --max-num-batched-tokens 8000 \
-    --trust-remote-code \
-    --max-num-seqs 4 \
-    --gpu-memory-utilization 0.92 \
-    --quantization ascend \
-    --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-    --kv-transfer-config \
-    '{
-        "kv_connector": "MooncakeConnectorV1",
-        "kv_role": "kv_consumer",
-        "kv_port": '$mooncake_port',
-        "kv_connector_extra_config": {
-            "prefill": {"dp_size": 4, "tp_size": 8},
-            "decode": {"dp_size": '$dp_size', "tp_size": '$tp_size'}
-        }
-    }' 2>&1 | tee "decoder_dp_$dp_rank.log"
+vllm serve "$MODEL_PATH" \
+  --host 0.0.0.0 \
+  --port $2 \
+  --data-parallel-size $3 \
+  --data-parallel-rank $4 \
+  --data-parallel-address $5 \
+  --data-parallel-rpc-port $6 \
+  --tensor-parallel-size $7 \
+  --prefill-context-parallel-size 1 \
+  --enable-expert-parallel \
+  --seed 1024 \
+  --served-model-name glm \
+  --safetensors-load-strategy prefetch \
+  --kv-cache-dtype fp8 \
+  --attention-config.indexer_kv_dtype fp8 \
+  --max-num-seqs 60 \
+  --max-model-len 1048576 \
+  --max-num-batched-tokens 360 \
+  --trust-remote-code \
+  --quantization ascend \
+  --tool-call-parser glm47 \
+  --enable-auto-tool-choice \
+  --reasoning-parser glm47 \
+  --enable-prefix-caching \
+  --limit-mm-per-prompt '{"image": 7, "video": 0}' \
+  --gpu-memory-utilization 0.95 \
+  --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
+  --use-replayssm \
+  --speculative-config '{"num_speculative_tokens": 5, "method": "deepseek_mtp"}' \
+  --additional-config '{
+    "enable_fused_mc2": 0,
+    "multistream_overlap_shared_expert": true,
+    "scheduler_config": {"recompute_scheduler_enable": true},
+    "ascend_compilation_config": {
+      "enable_npugraph_ex": true,
+      "enable_static_kernel": false,
+      "enable_super_kernel": false
+    }
+  }' \
+  --kv-transfer-config '{
+    "kv_connector": "MooncakeConnectorV2",
+    "kv_role": "kv_consumer",
+    "engine_id": "1",
+    "kv_port": "30800",
+    "kv_connector_extra_config": {
+      "prefill": {"dp_size": 1, "tp_size": 1, "pcp_size": 8},
+      "decode": {"dp_size": 8, "tp_size": 1, "pcp_size": 1}
+    }
+  }'
 ```
 
-Prepare `run_multi_dp.sh` for Decode nodes:
+4. Start the Prefill engine on the Prefill node, then start the Decode engines on the Decode node:
 
 ```bash
-#!/bin/bash
-
-local_ip="xxxx"           # IP of current node (192.168.10.5/6/7/8)
-nic_name="xxxx"           # Network interface name corresponding to local_ip
-tp_size=4
-dp_size=8                 # Total DP engines for Decode
-dp_size_local=2           # 2 DP processes per node (TP4 uses 4 cards each)
-dp_rank_start=xxxx        # 0 for node5, 2 for node6, 4 for node7, 6 for node8
-dp_address="192.168.10.5" # Master node for DP communication
-dp_rpc_port=13395
-server_port=9000
-mooncake_port=20001
-template_path="./decode.sh"
-cards_per_node=8
-
-cards_per_process=$((cards_per_node / dp_size_local))
-
-for ((i=0; i<dp_size_local; i++)); do
-  dp_rank=$((dp_rank_start + i))
-  server_port=$((server_port + i))
-  mooncake_port=$((mooncake_port + i * tp_size))
-
-  start_card=$((i * cards_per_process))
-  device_list=$(seq -s, $start_card $((start_card + cards_per_process - 1)))
-
-  bash $template_path $device_list $local_ip $nic_name $server_port $tp_size $dp_size $dp_rank $dp_address $dp_rpc_port $mooncake_port &
-done
-
-wait
+# On the Prefill node
+P0_IP="<P0_IP>"
+python3 launch_online_dp.py --template ./run_dp_template.sh \
+    --dp-size 1 --tp-size 1 --pcp-size 8 --dp-size-local 1 \
+    --dp-rank-start 0 --dp-address "$P0_IP" --dp-rpc-port 12325 \
+    --vllm-start-port 8000
 ```
-
-Execute `run_multi_dp.sh` on each Decode node (192.168.10.5-8) with appropriate `local_ip` and `dp_rank_start`:
-
-- 192.168.10.5: `dp_rank_start=0`
-- 192.168.10.6: `dp_rank_start=2`
-- 192.168.10.7: `dp_rank_start=4`
-- 192.168.10.8: `dp_rank_start=6`
-
-**Step 4: Run Load Balancing Service**
 
 ```bash
-python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
-    --port 7850 \
-    --host 0.0.0.0 \
-    --prefiller-hosts 192.168.10.1 192.168.10.2 192.168.10.3 192.168.10.4 \
-    --prefiller-ports 9000 9000 9000 9000 \
-    --decoder-hosts 192.168.10.5 192.168.10.5 192.168.10.6 192.168.10.6 192.168.10.7 192.168.10.7 192.168.10.8 192.168.10.8 \
-    --decoder-ports 9000 9001 9000 9001 9000 9001 9000 9001
+# On the Decode node
+D0_IP="<D0_IP>"
+python3 launch_online_dp.py --template ./run_dp_template.sh \
+    --dp-size 8 --tp-size 1 --dp-size-local 8 \
+    --dp-rank-start 0 --dp-address "$D0_IP" --dp-rpc-port 12325 \
+    --vllm-start-port 8000
 ```
 
-### Benchmark Results
-
-The following benchmark demonstrates UCM prefix cache effectiveness in large-scale Expert Parallelism PD disaggregation scenarios.
-
-**Test Configuration:**
-
-- Total requests: 128
-- Request concurrency: 128
-- Constraint: Total requests kept within Prefill instance's available HBM capacity for KV cache storage
-
-**KV Cache Pre-seeding Procedure:**
-
-Before each test, KV cache must be pre-seeded with a prefix ratio of **0.8**:
-
-1. **Pre-seed Phase**: Send 128 requests with input length = `target_input_length × 0.8` and output length = 1 to establish the KV cache prefix
-2. **Test Phase**: Send 128 requests with full target input length and output length = 1000
-
-Example for 32k input scenario:
-
-- Pre-seed: 128 requests with 25600 (32000 × 0.8) input tokens + 1 output token
-- Test: 128 requests with 32000 input tokens + 1000 output tokens
-
-This procedure ensures the prefix portion (80% of input) is cached before measuring performance, simulating real-world prefix reuse scenarios.
-
-**Test Commands:**
+5. On a separate host other than the Prefill and Decode nodes (their API ports `8000`-`8007` are already in use), once all Prefill and Decode endpoints are healthy, start the load-balancing proxy:
 
 ```bash
-# Step 1: Pre-seed KV cache (25600 = 32000 * 0.8)
-vllm bench serve \
-    --backend vllm \
-    --model /models/GLM-5.1-w4a8 \
-    --host 192.168.10.1 \
-    --port 7850 \
-    --seed 123456 \
-    --dataset-name random \
-    --num-prompts 128 \
-    --random-input-len 25600 \
-    --random-output-len 1 \
-    --request-rate inf \
-    --ignore-eos
+P0_IP="<P0_IP>"
+D0_IP="<D0_IP>"
 
-# Step 2: Run performance test
-vllm bench serve \
-    --backend vllm \
-    --model /models/GLM-5.1-w4a8 \
-    --host 192.168.10.1 \
-    --port 7850 \
-    --seed 123456 \
-    --dataset-name random \
-    --num-prompts 128 \
-    --random-input-len 32000 \
-    --random-output-len 1000 \
-    --request-rate inf \
-    --ignore-eos
+python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+    --host 0.0.0.0 --port 8000 \
+    --prefiller-hosts "$P0_IP" --prefiller-ports 8000 \
+    --decoder-hosts "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" \
+        "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" \
+    --decoder-ports 8000 8001 8002 8003 8004 8005 8006 8007
 ```
 
-**Test Scenarios:**
+For general PD topology details and alternative proxy options (such as MindIE Motor), refer to the [GLM-5.3-Flash PD Disaggregation Tutorial](../../tutorials/models/GLM5.3-Flash.md#glm53-flash-5-3-950dt) and [UCM PD Disaggregation Guide](https://ucm.readthedocs.io/en/latest/user-guide/capabilities/pd-disaggregation/).
 
-| Scenario | Description |
-|----------|-------------|
-| **Recalculation** | Baseline without UCM, HBM prefix cache disabled (full recomputation) |
-| **HBM PC** | Without UCM, HBM prefix cache enabled |
-| **UCM PC** | With UCM prefix cache enabled |
+#### Scenario 3: Multimodal Encoder Cache Reuse (UCM EC Connector)
 
-**Performance Results:**
+`UCMECConnector` stores and reuses multimodal encoder outputs (e.g., ViT embeddings) in UCM's tiered storage (`Cache|Posix`). It can run standalone or alongside `UCMConnector` on the same instance, and also supports EPD disaggregated deployment.
 
-<table>
-  <thead>
-    <tr>
-      <th rowspan="2">Input Length</th>
-      <th rowspan="2">Output Length</th>
-      <th colspan="3">Recalculation</th>
-      <th colspan="3">HBM PC</th>
-      <th colspan="3">UCM PC</th>
-    </tr>
-    <tr>
-      <th>TTFT (ms)</th>
-      <th>TPOT (ms)</th>
-      <th>E2EL (ms)</th>
-      <th>TTFT (ms)</th>
-      <th>TPOT (ms)</th>
-      <th>E2EL (ms)</th>
-      <th>TTFT (ms)</th>
-      <th>TPOT (ms)</th>
-      <th>E2EL (ms)</th>
-    </tr>
-  </thead>
-  <tbody>
-    <tr>
-      <td><strong>32k</strong></td>
-      <td><strong>1k</strong></td>
-      <td>140730</td>
-      <td>64</td>
-      <td>173820</td>
-      <td>108879</td>
-      <td>65</td>
-      <td>142228</td>
-      <td>51861</td>
-      <td>66</td>
-      <td>85615</td>
-    </tr>
-    <tr>
-      <td><strong>64k</strong></td>
-      <td><strong>1k</strong></td>
-      <td>181864</td>
-      <td>64</td>
-      <td>214988</td>
-      <td>144444</td>
-      <td>65</td>
-      <td>177561</td>
-      <td>69718</td>
-      <td>66</td>
-      <td>103752</td>
-    </tr>
-    <tr>
-      <td><strong>128k</strong></td>
-      <td><strong>1k</strong></td>
-      <td>268016</td>
-      <td>65</td>
-      <td>301648</td>
-      <td>267680</td>
-      <td>65</td>
-      <td>301135</td>
-      <td>105083</td>
-      <td>66</td>
-      <td>138946</td>
-    </tr>
-  </tbody>
-</table>
+1. Ensure a dedicated cold-tier directory exists (for example, `/data/ucm/ec_cache`, separate from the KV cache directory) and save the following EC configuration to `/workspace/ucm_ec_config.yaml` (cannot reuse the KV YAML, as EC uses the top-level `ucm_ec_connector` section):
 
-> **Note**: Due to data parallelism, requests during the test phase may not be routed to the same DP process that was used for KV cache pre-seeding. As a result, HBM PC achieves an actual cache hit rate lower than the intended 0.8. UCM addresses this limitation by storing all KV cache in shared external storage, ensuring that requests can hit cached data regardless of which DP process handles them. This guarantees a true cache hit rate equal to the pre-seeding ratio of 0.8, significantly reducing TTFT compared to HBM PC. The improved TTFT effectively increases Prefill instance throughput, thereby boosting the overall system throughput.
+```yaml
+ucm_ec_connector:
+  ucm_connector_name: "UcmPipelineStore"
+  ucm_connector_config:
+    store_pipeline: "Cache|Posix"
+    storage_backends: "/data/ucm/ec_cache"
+    posix_capacity_gb: 10240
+    posix_io_engine: "psync"
+    posix_data_trans_concurrency: 128
+  encoder_cache_config:
+    chunk_bytes_kb: 512
+```
+
+2. Launch `GLM-5.3-Flash-w8a8-mxfp8` on an Ascend A5 node with both `UCMConnector` and `UCMECConnector` enabled:
+
+```bash
+export ENABLE_UCM_PATCH=1
+export VLLM_SERVER_DEV_MODE=1
+export VLLM_USE_V2_MODEL_RUNNER=1
+export PYTHONHASHSEED=0
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export HCCL_BUFFSIZE=1024
+export HCCL_OP_EXPANSION_MODE="AIV"
+
+MODEL_PATH=/data/weights/GLM-5.3-Flash-w8a8-mxfp8
+
+vllm serve "$MODEL_PATH" \
+  --host 0.0.0.0 \
+  --port 7800 \
+  --data-parallel-size 1 \
+  --tensor-parallel-size 8 \
+  --enable-expert-parallel \
+  --seed 1024 \
+  --quantization ascend \
+  --kv-cache-dtype fp8 \
+  --attention-config.indexer_kv_dtype fp8 \
+  --served-model-name glm \
+  --max-num-seqs 32 \
+  --max-model-len 133120 \
+  --max-num-batched-tokens 8192 \
+  --trust-remote-code \
+  --gpu-memory-utilization 0.9 \
+  --enable-prefix-caching \
+  --enable-chunked-prefill \
+  --tool-call-parser glm47 \
+  --reasoning-parser glm47 \
+  --enable-auto-tool-choice \
+  --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
+  --speculative-config '{"num_speculative_tokens": 5, "method": "deepseek_mtp", "enforce_eager": true}' \
+  --kv-transfer-config '{
+      "kv_connector": "UCMConnector",
+      "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
+      "kv_role": "kv_both",
+      "kv_connector_extra_config": {
+        "UCM_CONFIG_FILE": "/workspace/ucm_config_example.yaml"
+      }
+  }' \
+  --ec-transfer-config '{
+      "ec_connector": "UCMECConnector",
+      "ec_connector_module_path": "ucm.integration.vllm.ucm_ec_connector",
+      "ec_role": "ec_both",
+      "ec_connector_extra_config": {
+        "UCM_CONFIG_FILE": "/workspace/ucm_ec_config.yaml"
+      }
+  }'
+```
+
+!!! note
+    On vLLM `v0.34.0`, setting a fixed `PYTHONHASHSEED` (such as `PYTHONHASHSEED=0`) ensures all TP workers probe multimodal encoder output widths in the same modality order during startup. For EPD disaggregated deployment, video pruning, and detailed EC configuration options, refer to the [UCM Encoder Cache Reuse Guide](https://ucm.readthedocs.io/en/latest/developer-guide/features/ec-connector/).
+
+Expected startup logs include `Initialized UCMECConnector` (once for `SCHEDULER` and once for `WORKER`) alongside `Creating UCM EC store UcmPipelineStore`.
+
+### Verifying the Feature
+
+Once the service is ready, send a request from a second terminal (use `<NODE_IP>:7800` for Scenarios 1 & 3, or `<PROXY_IP>:8000` for Scenario 2):
+
+```bash
+export SERVICE_URL="http://<HOST>:<PORT>"
+
+curl --fail "$SERVICE_URL/v1/models"
+
+curl --fail-with-body "$SERVICE_URL/v1/chat/completions" \
+    -H 'Content-Type: application/json' \
+    -d '{
+        "model": "glm",
+        "messages": [
+            {
+                "role": "user",
+                "content": "Explain the role of KV cache in large language model inference."
+            }
+        ],
+        "max_completion_tokens": 256,
+        "temperature": 0
+    }'
+```
+
+Expected output: HTTP 200 with `glm` listed in `/v1/models` and a valid `choices` payload from `/v1/chat/completions`.
+
+- **KV cache verification**: Replay the same prompt after clearing local prefix cache or restarting the engine and check `/metrics` (`ucm:` prefix) or logs; see [UCM Verify External Cache](https://ucm.readthedocs.io/en/latest/user-guide/observability/verify-cache/).
+- **EC cache verification**: Send the same image request twice (clearing `/reset_prefix_cache`, `/reset_mm_cache`, and `/reset_encoder_cache` between rounds with `VLLM_SERVER_DEV_MODE=1`) and confirm `ucm_hits` in `EC request summary` logs; see [UCM EC Connector Verification](https://ucm.readthedocs.io/en/latest/developer-guide/features/ec-connector/#verify-the-effect).
+
+## Configuration Parameters
+
+For the full reference of UCM KV cache, store pipeline, and multimodal encoder cache configuration parameters, refer to:
+
+- [UCM Configuration Parameters](https://ucm.readthedocs.io/en/latest/reference/config-parameters/)
+- [UCM Encoder Cache Reuse Guide](https://ucm.readthedocs.io/en/latest/developer-guide/features/ec-connector/)
+
+## Benchmark and References
+
+For standardized prefix-cache performance and accuracy evaluation methodology with UCM, refer to the [UCM AISBench Benchmark Guide](https://ucm.readthedocs.io/en/latest/benchmark/aisbench/).
+
+Additional official UCM documentation:
+
+- [UCM Quickstart (vLLM-Ascend)](https://ucm.readthedocs.io/en/latest/user-guide/quick_start/#vllm-ascend)
+- [UCM Support Matrix](https://ucm.readthedocs.io/en/latest/user-guide/support-matrix/)
+- [UCM GLM-5.3-Flash Model Tour (A5 / 0.34.0rc1)](https://ucm.readthedocs.io/en/latest/user-guide/model-tour/vllm/glm/glm-5.3-flash/?device=a5&version=0.34.0rc1)
+- [UCM Pipeline Store Configuration](https://ucm.readthedocs.io/en/latest/developer-guide/cache-configuration/pipeline/)
+- [UCM Encoder Cache Reuse (EC Connector & EPD)](https://ucm.readthedocs.io/en/latest/developer-guide/features/ec-connector/)
+- [UCM Troubleshooting](https://ucm.readthedocs.io/en/latest/reference/troubleshooting/)

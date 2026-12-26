@@ -157,6 +157,9 @@ variants:
         extra_env:
           ASCEND_RT_VISIBLE_DEVICES: '0,1,2,3'
 meta:
+  supported_variants:
+    ascend_910c: [ascend_w8a8]
+    ascend_910b: [ascend_w8a8_0731]
   hardware:
     ascend_950dt_8x: verified
     ascend_950pr_8x: verified

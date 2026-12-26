@@ -87,7 +87,11 @@ def test_gbsa_optional_output_abi(python_out, native_out):
 def test_union_gbsa_optional_output_abi(python_out, native_out):
     source = Path(__file__).resolve().parents[3] / "vllm_ascend/models/qwen4_exp/gbsa_union.py"
     module = ast.parse(source.read_text())
-    module.body = [node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "_run_union_gbsa"]
+    module.body = [
+        node
+        for node in module.body
+        if isinstance(node, ast.FunctionDef) and node.name in {"_run_union_gbsa", "_build_union_gbsa_kwargs"}
+    ]
     calls = []
 
     def legacy(query, *args, **kwargs):

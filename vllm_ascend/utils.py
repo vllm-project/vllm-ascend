@@ -40,7 +40,7 @@ from vllm.logger import logger
 from vllm.sequence import IntermediateTensors
 
 import vllm_ascend.envs as envs_ascend
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
 from vllm_ascend.attention.context_parallel.generic_dcp import get_producer_dcp_validator
 from vllm_ascend.device.device_config import (  # noqa: F401
     AscendDeviceType,
@@ -1735,6 +1735,8 @@ def should_skip_allreduce_across_dp_group(
 
     Returns False when hierarchy comm is enabled because hierarchy requires
     global_bs=0 (uniform tokens), which is incompatible with skipping allreduce.
+    MegaMoE profiles that require uniform batches also keep DP synchronization
+    for the target and drafter, with or without shared-expert fusion.
     FT-enabled MoE consumers also retain coordination across recovery batches.
 
     Recomputed per call (no memoization): potential_max_tokens is a set/get global
@@ -1743,6 +1745,16 @@ def should_skip_allreduce_across_dp_group(
     """
     ascend_config = get_ascend_config()
     if ascend_config.get_mc2_comm_alg() == "hierarchy":
+        return False
+
+    # Check the worker's active MegaMoE setting before the dense drafter fast path.
+    # Requiring enable_fused_mc2 prevents downgraded or non-MegaMoE configs from
+    # inheriting a stale package-presence probe.
+    if (
+        get_current_hardware_profile().megamoe_requires_dp_sync
+        and getattr(ascend_config, "enable_fused_mc2", False)
+        and is_mega_moe_supported()
+    ):
         return False
 
     # For dense models, since we don't actually need dp communication, we simply skip it.

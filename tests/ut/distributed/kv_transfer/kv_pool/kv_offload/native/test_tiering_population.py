@@ -33,6 +33,7 @@ def _spec(replicated, worker_index, engine_id="population-test"):
     spec.eviction_policy = "lru"
     spec.cache_policy_module_path = None
     spec.kv_events_config = SimpleNamespace(enable_kv_cache_events=False)
+    spec.default_retention_ttl_s = 300.0
     spec.secondary_tier_configs = []
     if hasattr(npu_mod.cpu_spec, "CPUOffloadingInfo"):
         spec.cpu_info = None

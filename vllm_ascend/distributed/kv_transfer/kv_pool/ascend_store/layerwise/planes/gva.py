@@ -7,15 +7,18 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import chain
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from vllm.logger import logger
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_utils import BlockHash
 
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import (
+    memcache_meta_prefetch_configured,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LAYERWISE_READ_LEASE_TTL_MS,
     MEMCACHE_SSD_HIT_GVA,
@@ -24,13 +27,20 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.base import (
     LayerwiseDataPlane,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import LayerwiseKVPoolScheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
+    AscendConnectorMetadata,
+    LoadSpec,
     ReqMeta,
     block_hash_to_str,
     get_block_hashes,
 )
 
 if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.request import Request
+
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import (
         LayerwiseKVPoolWorker,
     )
@@ -64,6 +74,135 @@ def _select_block_indices(start: int, end: int, mask: Sequence[bool] | None) -> 
     return selected
 
 
+_SSD_WAIT_SECONDS = 30.0
+_SSD_RETRY_SECONDS = 0.02
+
+
+@dataclass
+class _ProbeState:
+    prefix: tuple[int, tuple[BlockHash, ...]] | None
+    spec: LoadSpec
+    result: tuple[int | None, bool]
+    deadline: float
+    probe_keys: list[str]
+    retry_at: float = 0.0
+
+
+class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
+    """Defer layerwise requests while Meta is populating their SSD-backed keys."""
+
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        use_layerwise: bool,
+        kv_cache_config: KVCacheConfig,
+    ) -> None:
+        super().__init__(vllm_config, use_layerwise, kv_cache_config)
+        self._wait_for_ssd_prefetch = self.use_scheduler_lookup and memcache_meta_prefetch_configured()
+        self._ssd_pending: dict[str, _ProbeState] = {}
+        if self._wait_for_ssd_prefetch:
+            self.store_scheduler.resident_only = True
+
+    def _ssd_prefetch_pending(self, state: _ProbeState, keys: list[str]) -> bool:
+        infos = self.store_scheduler.batch_get_key_info(keys)
+        if infos is None or len(infos) != len(keys):
+            return False
+        ssd_media_type = 2
+        ssd_keys = []
+        ssd_only = set()
+        for key, info in zip(keys, infos, strict=True):
+            if info is None or info.size() <= 0:
+                # A missing public key invalidates the cached prefix, even if all other keys are ready.
+                state.prefix = None
+                return True
+            media = info.type_list()
+            if ssd_media_type in media:
+                ssd_keys.append(key)
+                if len(media) == 1:
+                    ssd_only.add(key)
+        if not ssd_keys:
+            return False
+
+        results = self.store_scheduler.batch_add_lease(ssd_keys, LAYERWISE_READ_LEASE_TTL_MS)
+        if results is None or len(results) != len(ssd_keys):
+            return False
+        acquired = []
+        has_error = need_refetch = False
+        for key, status in zip(ssd_keys, results, strict=True):
+            if status == 0:
+                acquired.append(key)
+            elif status != MEMCACHE_UNMATCHED_STATE:
+                has_error = True
+            elif state.retry_at > 0 and key in ssd_only:
+                need_refetch = True
+
+        if acquired:
+            self._release_scheduler_read_keys(acquired)
+        if len(acquired) == len(ssd_keys) or has_error:
+            return False
+        if need_refetch:
+            # Recompute the prefix and restart prefetch next round without resetting the deadline.
+            state.prefix = None
+        return True
+
+    def get_num_new_matched_tokens(self, request: Request, num_computed_tokens: int) -> tuple[int | None, bool]:
+        if not self._wait_for_ssd_prefetch or not self.enable_lookup:
+            return super().get_num_new_matched_tokens(request, num_computed_tokens)
+
+        request_id = request.request_id
+        block_hashes = tuple(request.block_hashes)
+        now = time.monotonic()
+        state = self._ssd_pending.get(request_id)
+        prefix = (num_computed_tokens, block_hashes)
+        if state is None or state.prefix != prefix:
+            self._ssd_pending.pop(request_id, None)
+            result = super().get_num_new_matched_tokens(request, num_computed_tokens)
+            spec = self.load_specs.get(request_id)
+            if spec is None or not (result[0] or spec.can_load):
+                return result
+            deadline = state.deadline if state else time.monotonic() + _SSD_WAIT_SECONDS
+            # Allocation sets can_load later. Only the probe may plan reads now.
+            metadata = AscendConnectorMetadata(set())
+            metadata.add_request(
+                ReqMeta(request_id, block_hashes=request.block_hashes, load_spec=replace(spec, can_load=True))
+            )
+            state = _ProbeState(prefix, spec, result, deadline, sorted(self._scheduler_read_keys(metadata)))
+        elif now < min(state.retry_at, state.deadline):
+            return None, False
+
+        if time.monotonic() < state.deadline:
+            keys = state.probe_keys
+            try:
+                wait_for_prefetch = bool(keys) and self._ssd_prefetch_pending(state, keys)
+            except Exception:
+                logger.warning("MemCache prefetch readiness probe failed; using worker lookup", exc_info=True)
+                wait_for_prefetch = False
+            now = time.monotonic()
+            if wait_for_prefetch and (state.prefix is None or now < state.deadline):
+                state.retry_at = now + _SSD_RETRY_SECONDS
+                self._ssd_pending[request_id] = state
+                self.load_specs.pop(request_id, None)
+                return None, False
+
+        if time.monotonic() >= state.deadline:
+            # Keep the admission decision if allocation is retried before dispatch.
+            self._ssd_pending[request_id] = state
+        else:
+            self._ssd_pending.pop(request_id, None)
+        self.load_specs[request_id] = state.spec
+        return state.result
+
+    def request_finished(self, request: Request, block_ids: list[int]) -> tuple[bool, dict[str, Any] | None]:
+        self._ssd_pending.pop(request.request_id, None)
+        return super().request_finished(request, block_ids)
+
+    def request_finished_all_groups(
+        self, request: Request, block_ids: tuple[list[int], ...]
+    ) -> tuple[bool, dict[str, Any] | None]:
+        self._ssd_pending.pop(request.request_id, None)
+        return super().request_finished_all_groups(request, block_ids)
+
+
 class GvaDataPlane(LayerwiseDataPlane):
     """GVA-addressed pooling: allocate write targets and lease readable GVAs.
 
@@ -83,31 +222,10 @@ class GvaDataPlane(LayerwiseDataPlane):
         gbl = worker.group_block_len.get(group_id) or []
         if not gbl:
             return worker.page_size_bytes, 0
-        # Backward compatibility: when total_layers is not set (unit tests,
-        # partial init), fall back to the LOCAL sum (pre-PP behavior).
-        total_layers = getattr(worker, "total_layers", None)
-        if not total_layers or not isinstance(total_layers, int):
-            return sum(gbl), 0
-        n_local = int(worker.group_num_layers.get(group_id, 0))
-        if n_local <= 0:
-            return sum(gbl), 0
+
         shard_bytes = sum(gbl)
-        # Layout and byte offsets within each GVA object:
-        #   PP: stages have distinct keys, so no PP byte offset is added.
-        #   DCP (shard-major): ranks sharing head_or_tp_rank (put_step>1,
-        #       e.g. MLA) hold different context shards of the same logical block
-        #       and share ONE region, so the region must cover all shards.
-        #       Shard d's payload starts at d * shard_stride within
-        #       [d * shard_stride, (d+1) * shard_stride), where the stride covers
-        #       the stage-local group payload aligned up to the GVA hugepage size.
-        #       Hybrid DSA groups have non-uniform per-layer bytes, and an
-        #       unaligned stride yields GVA addresses that SDMA rejects.
-        #       With put_step == 1 every rank owns a distinct region key and no
-        #       shard separation is needed.
         if worker.put_step > 1 and worker.dcp_size > 1:
-            gva_align = 2 * 1024 * 1024
-            shard_stride = (shard_bytes + gva_align - 1) // gva_align * gva_align
-            return shard_stride * worker.dcp_size, worker.dcp_rank * shard_stride
+            return shard_bytes * worker.dcp_size, shard_bytes * worker.dcp_rank
         return shard_bytes, 0
 
     def prepare_sessions(self, requests: list[ReqMeta]) -> dict[int, list[ReqMeta]]:

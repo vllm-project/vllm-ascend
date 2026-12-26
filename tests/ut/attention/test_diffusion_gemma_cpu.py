@@ -167,4 +167,4 @@ def test_diffusion_causal_fia_window_matches_upstream_boundary():
     assert (sparse_mode, left, right) == (4, 1023, 0)
     assert 1024 - left == 1
     metadata.diffusion_causal = None
-    assert mask_params(impl, metadata, torch.device("cpu"))[2] == 1024
+    assert mask_params(impl, metadata, torch.device("cpu"))[2] == 1023

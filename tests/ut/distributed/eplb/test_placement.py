@@ -96,8 +96,8 @@ def test_pp_listener_survives_probes_write_errors_and_ipv6(tmp_path: Path):
                 {"pp_rank": 0, "target": None, "draft": None, "endpoint": endpoint},
                 {"pp_rank": 1, "target": entry, "draft": None, "endpoint": None},
             ]
-            writer.configure_pp_stages(gathered, same_node_as_writer=True)
-            sender.configure_pp_stages(gathered, same_node_as_writer=True)
+            writer.configure_pp_stages(gathered)
+            sender.configure_pp_stages(gathered)
 
             # Empty probe + invalid auth payload must not kill the accept loop.
             with socket.create_connection((host, endpoint[1]), timeout=2.0):

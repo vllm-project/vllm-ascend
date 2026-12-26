@@ -50,6 +50,7 @@ def test_int8_prolog_writes_match_sfa(capture, hisparse, pcp, monkeypatch):
         impl.q_lora_rank = 2048
         impl.kv_lora_rank = 512
         impl.qk_rope_head_dim = 64
+        impl.sfa_qsfa_packed_kv_head_dim = 656
         impl._kv_staging_capacity = 128
         impl.q_a_layernorm = NS(weight=torch.ones(2048, device="npu", dtype=torch.bfloat16), variance_epsilon=1e-6)
         impl.kv_a_layernorm = NS(weight=torch.ones(512, device="npu", dtype=torch.bfloat16), variance_epsilon=1e-6)

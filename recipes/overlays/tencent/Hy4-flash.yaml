@@ -1,5 +1,7 @@
 # Source: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/HY4-Flash.html
 meta:
+  supported_variants:
+    ascend_950dt: [ascend_w4a4_w4a8_950dt]
   hardware:
     ascend_950dt: supported
   default_variant:

@@ -648,8 +648,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 and not is_qfa_int8_kv_quant(self.vllm_config)
             ):
                 raise ValueError(
-                    "The current GQA‑related models adopt static quantization. "
-                    "KV quantization is configured via `--kv‑cache‑dtype` upon service startup, "
+                    "The current GQA-related models adopt static quantization. "
+                    "KV quantization is configured via `--kv-cache-dtype` upon service startup, "
                     "and the corresponding quantized weights are required. Expected one of: "
                     "QK_INT8_DYNAMIC_V_INT8 (per-layer quant_type, QFA INT8) or C8 "
                     "(kv_cache_type), or run with --kv-cache-dtype mxfp8."
@@ -699,10 +699,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
         # updates lengths/block tables), so capture-time parameters must stay
         # valid for every replay shape. The mask is only skipped on the eager
         # path, where the metadata describes the real batch.
-        pre_tokens = self.sliding_window or SWA_INT_MAX
-        is_diffusion = isinstance(getattr(attn_metadata, "diffusion_causal", None), torch.Tensor)
-        if self.sliding_window is not None and is_diffusion:
-            pre_tokens = self.sliding_window - 1
+        # FIA counts preceding keys. The causal window also includes the current token.
+        pre_tokens = self.sliding_window - 1 if self.sliding_window is not None else SWA_INT_MAX
         return (
             attn_metadata.attn_mask,
             4 if self.sliding_window else 3,
@@ -840,6 +838,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
             value = value.contiguous()
 
         use_max_workspace = self._use_max_workspace_for_fia_graph
+        pre_tokens = self.sliding_window - 1 if self.sliding_window is not None else SWA_INT_MAX
         workspace = get_capture_resource(
             _FIA_V2_WORKSPACE_KEY,
             lambda: torch_npu._npu_fused_infer_attention_score_v2_get_max_workspace(
@@ -856,7 +855,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 softmax_scale=self.scale,
                 num_query_heads=self.num_heads,
                 sparse_mode=4 if self.sliding_window is not None else 3,
-                pre_tokens=self.sliding_window if self.sliding_window is not None else SWA_INT_MAX,
+                pre_tokens=pre_tokens,
                 next_tokens=0,
                 learnable_sink=self.sinks,
             ),
@@ -877,7 +876,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 "num_key_value_heads": self.num_kv_heads,
                 "num_query_heads": self.num_heads,
                 "sparse_mode": 4 if self.sliding_window is not None else 3,
-                "pre_tokens": self.sliding_window if self.sliding_window is not None else SWA_INT_MAX,
+                "pre_tokens": pre_tokens,
                 "next_tokens": 0,
                 "softmax_scale": self.scale,
                 "learnable_sink": self.sinks,
@@ -1040,7 +1039,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 num_query_heads=self.num_heads,
                 num_key_value_heads=self.num_kv_heads,
                 input_layout="TND",
-                pre_tokens=self.sliding_window if self.sliding_window is not None else SWA_INT_MAX,
+                pre_tokens=self.sliding_window - 1 if self.sliding_window is not None else SWA_INT_MAX,
                 next_tokens=0,
                 atten_mask=attn_metadata.attn_mask,
                 sparse_mode=sparse_mode,

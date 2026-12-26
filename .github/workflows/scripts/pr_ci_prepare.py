@@ -372,6 +372,25 @@ def latest_suite_statuses(statuses: list[dict[str, Any]]) -> dict[str, tuple[str
     return latest
 
 
+def test_scope(*, has_ready_precise: bool, has_main2main: bool) -> str:
+    """Tests requested by the PR's labels, independent of merge requirements."""
+    if has_main2main:
+        return "main2main"
+    return "precise" if has_ready_precise else "basic"
+
+
+def scoped_test_result(scope: str, suite_states: dict[str, str]) -> str | None:
+    """A missing or pending suite cannot establish a pass. A known failure takes precedence."""
+    states = {suite_states.get("ci-basic")}
+    if scope == "main2main":
+        states.add(suite_states.get("ci-e2e-main2main"))
+    elif scope == "precise":
+        states.add(suite_states.get("ci-e2e"))
+    if states & {"failure", "error"}:
+        return "failed"
+    return "passed" if states == {"success"} else None
+
+
 def classify_e2e_guard(
     statuses: dict[str, tuple[str, str]],
     active_contexts: set[str],
@@ -382,28 +401,9 @@ def classify_e2e_guard(
     """Decide the /ci run duplicate guard state: busy | already_failed | idle | already_passed."""
     if active_contexts:
         return "busy"
-
-    required_contexts = ["ci-basic"]
-    if has_main2main:
-        required_contexts.append("ci-e2e-main2main")
-    elif has_ready_precise:
-        required_contexts.append("ci-e2e")
-
-    required_failed = False
-    required_missing = False
-    for ctx in required_contexts:
-        state = statuses.get(ctx, ("", ""))[0]
-        if state in ("failure", "error"):
-            required_failed = True
-        elif state != "success":
-            # Empty or stale pending (not in active_contexts) means new work.
-            required_missing = True
-
-    if required_failed:
-        return "already_failed"
-    if required_missing:
-        return "idle"
-    return "already_passed"
+    scope = test_scope(has_ready_precise=has_ready_precise, has_main2main=has_main2main)
+    result = scoped_test_result(scope, {ctx: state for ctx, (state, _) in statuses.items()})
+    return f"already_{result}" if result else "idle"
 
 
 def is_run_in_flight(repo: str, run_id: int | None, current_run_id: int, token: str) -> bool:

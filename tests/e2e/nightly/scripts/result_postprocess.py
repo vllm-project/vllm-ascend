@@ -92,6 +92,9 @@ def _extract_dataset_name(case_config: dict[str, Any]) -> str:
     dataset_path = str(case_config.get("dataset_path", "") or "")
     if dataset_path.startswith(_DATASET_PREFIX):
         return dataset_path[len(_DATASET_PREFIX) :]
+    dataset_conf = str(case_config.get("dataset_conf", "") or "")
+    if dataset_conf.startswith("synthetic/"):
+        return "synthetic"
     return ""
 
 

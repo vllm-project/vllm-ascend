@@ -58,6 +58,13 @@ jobs:
             release_tag: ${{ steps.vllm.outputs.release_tag }}
         steps:
           - uses: actions/checkout@v7
+            with:
+              persist-credentials: false
+              sparse-checkout: |
+                .github/actions/read-vllm-release-tag/**
+                .github/vllm-release-tag.commit
+                .github/vllm-main-verified.commit
+              sparse-checkout-cone-mode: false
           - name: Read vLLM release tag
             id: vllm
             uses: ./.github/actions/read-vllm-release-tag
@@ -91,6 +98,7 @@ jobs:
           - name: Checkout vllm-project/vllm-ascend repo
             uses: actions/checkout@v7
             with:
+              persist-credentials: false
               submodules: recursive
           - name: Check npu and CANN info
             run: |
@@ -114,6 +122,7 @@ jobs:
           - name: Checkout vllm-project/vllm repo
             uses: actions/checkout@v7
             with:
+              persist-credentials: false
               repository: vllm-project/vllm
               ref: ${{ needs.resolve-tag.outputs.release_tag }}
               path: ./vllm-empty
@@ -219,6 +228,7 @@ jobs:
           - name: Checkout vllm-project/vllm-ascend repo
             uses: actions/checkout@v7
             with:
+              persist-credentials: false
               submodules: recursive
           - name: Check npu and CANN info
             run: |
@@ -242,6 +252,7 @@ jobs:
           - name: Checkout vllm-project/vllm repo
             uses: actions/checkout@v7
             with:
+              persist-credentials: false
               repository: vllm-project/vllm
               ref: ${{ needs.resolve-tag.outputs.release_tag }}
               path: ./vllm-empty
@@ -329,6 +340,7 @@ jobs:
           - name: Checkout vllm-project/vllm-ascend repo
             uses: actions/checkout@v7
             with:
+              persist-credentials: false
               submodules: recursive
           - name: Check npu and CANN info
             run: |
@@ -352,6 +364,7 @@ jobs:
           - name: Checkout vllm-project/vllm repo
             uses: actions/checkout@v7
             with:
+              persist-credentials: false
               repository: vllm-project/vllm
               ref: ${{ needs.resolve-tag.outputs.release_tag }}
               path: ./vllm-empty

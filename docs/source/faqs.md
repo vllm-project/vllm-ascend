@@ -49,7 +49,7 @@ docker pull m.daocloud.io/quay.io/ascend/vllm-ascend:$TAG
 docker pull quay.nju.edu.cn/ascend/vllm-ascend:$TAG
 ```
 
-#### Load Docker Images for offline environment
+#### Load Docker Images for offline environment {: #load-docker-images-for-offline-environment }
 
 If you want to use container image for offline environments (no internet connection), you need to download container image in an environment with internet access:
 
@@ -192,9 +192,11 @@ You may encounter the problem of C/C++ compilation failure when reinstalling vll
 
 ### 15. How to generate deterministic results when using vllm-ascend?
 
-There are several factors that affect output determinism:
+**Setting `temperature=0` alone does not guarantee identical outputs.** Greedy decoding selects the highest-scoring token at each step. When the scheduler groups a prompt with different requests, small floating-point differences can change which token wins a close comparison. Later tokens then depend on that choice.
 
-1. Sampler method: using **greedy sampling** by setting `temperature=0` in `SamplingParams`, e.g.:
+If results vary with batch size or request order, check the [Batch Invariance guide](user_guide/feature_guide/batch_invariance.md) for tested models, required operators, and scheduling limitations. This feature is in beta.
+
+1. To use greedy decoding, set `temperature=0` in `SamplingParams`.
 
     ```python
     from vllm import LLM, SamplingParams

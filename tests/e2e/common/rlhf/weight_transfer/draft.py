@@ -9,7 +9,7 @@ import json
 from collections.abc import Callable
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeAlias
+from typing import TYPE_CHECKING, TypeAlias
 
 import requests
 import torch
@@ -27,6 +27,8 @@ from tests.e2e.common.rlhf.common import (
 )
 from tests.e2e.common.rlhf.weight_transfer.case import DraftWeightUpdateCase, WeightUpdateModelCase
 from tests.e2e.common.rlhf.weight_transfer.reference_check import (
+    _worker_results,
+    assert_graph_execution_reused,
     draft_serve_args,
     generation_signature,
     parameter_addresses,
@@ -70,23 +72,6 @@ def draft_metrics(server: RemoteOpenAIServer) -> dict[str, float]:
                 counters[sample.name] = counters.get(sample.name, 0.0) + sample.value
     assert all(name in counters for name in names), f"Missing speculative decoding counters: {counters}"
     return counters
-
-
-def _worker_results(server: RemoteOpenAIServer, method: str, tensor_parallel_size: int) -> list[Any]:
-    results = post_control(server, "collective_rpc", json={"method": method}).json()["results"]
-    assert len(results) == tensor_parallel_size, f"{method}: expected {tensor_parallel_size} worker results"
-    return results
-
-
-def assert_graph_execution_reused(before, after, *, tensor_parallel_size: int = 1) -> None:
-    assert len(before) == len(after) == tensor_parallel_size, "Missing worker graph execution records"
-    for rank, (previous, current) in enumerate(zip(before, after)):
-        assert current["graphs"] == previous["graphs"], f"Worker {rank}: captured graphs or managers changed"
-        assert current["captures"] == previous["captures"], f"Worker {rank}: unexpected graph recapture"
-        for role in ("target", "draft"):
-            previous_replays = sum(n for name, n in previous["replays"].items() if name.startswith(f"{role}."))
-            current_replays = sum(n for name, n in current["replays"].items() if name.startswith(f"{role}."))
-            assert current_replays > previous_replays, f"Worker {rank}: {role} executed no full graph replay"
 
 
 def collect_draft_observation(

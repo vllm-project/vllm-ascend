@@ -1,0 +1,6 @@
+pr: 28083
+entries:
+  - category: feature
+    text: >-
+      HY4 Flash can now reuse cached prefixes layer by layer with
+      AscendStoreConnector. Set use_layerwise to true on the store connector.

@@ -6,6 +6,8 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_d2rh_connector import (
@@ -26,9 +28,8 @@ def make_scheduler(compress_ratio):
     scheduler = object.__new__(MooncakeConnectorScheduler)
     scheduler.block_size = 32
     scheduler.pcp_size = scheduler.dcp_size = 1
-    scheduler.group_transfer_info = [
-        scheduler._get_group_transfer_info(SimpleNamespace(kv_cache_spec=spec, layer_names=["attention"]))
-    ]
+    group = KVCacheGroup.from_layers({"attention": FullAttentionManager.layer_config(spec)})
+    scheduler.group_transfer_info = [scheduler._get_group_transfer_info(group)]
     scheduler.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(hash_block_size=32))
     return scheduler
 
@@ -68,7 +69,8 @@ def test_context_parallelism_counts_logical_tokens_once():
 
 def test_other_cache_specs_keep_base_transfer_policy():
     scheduler = object.__new__(MooncakeConnectorScheduler)
-    group = SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=32), layer_names=["attention"])
+    spec = AttentionSpec(block_size=32, num_kv_heads=1, head_size=16, dtype=torch.float16)
+    group = KVCacheGroup.from_layers({"attention": FullAttentionManager.layer_config(spec)})
     sentinel = object()
     with patch.object(BaseMooncakeConnectorScheduler, "_get_group_transfer_info", return_value=sentinel) as base:
         assert scheduler._get_group_transfer_info(group) is sentinel

@@ -317,8 +317,13 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
     // device-table proof lets every AIV translate its own row independently;
     // a mixed request still uses the original leader-owned union/LRU path.
     // The row loop handles dynamic topk, but page translation below assumes 128 tokens.
+    // main generalizes resident translation to any compact 128-token layout (#23997).
+    // Flash's KPool tail expands top-k to 2176 (a multiple of 8, not of 512); it also
+    // translates resident rows in non-compact mode on the same 128-token pages, so keep
+    // that case alongside the compact generalization rather than dropping it.
     const bool compact_pages_128 = compact && d[42] == 128 && d[46] == 128 && d[48] == 128;
-    if (((kBlock128 && kTopk == 2048) || compact_pages_128) && src_row && res_row && requests && attention &&
+    const bool flash_2176_pages_128 = topk == 2176 && d[42] == 128 && d[46] == 128 && d[48] == 128;
+    if (((kBlock128 && kTopk == 2048) || compact_pages_128 || flash_2176_pages_128) && src_row && res_row && requests && attention &&
         num_valid_rows && attn_stride == topk && src_cols > 0 && res_cols > 0) {
         const int host0 = src_row[0];
         const int page0 = res_row[0];

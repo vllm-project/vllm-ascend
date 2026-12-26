@@ -27,6 +27,67 @@ def _require_mapped_host_device():
     AscendHiSparseBackend().check_available()
 
 
+def test_urma_triton_descriptors_replay_across_batch_boundary():
+    from vllm_ascend.hisparse.urma_copy import UrmaDescriptorFrame, allocate_descriptor_bank
+    from vllm_ascend.hisparse.urma_prefetch import _device_builder
+
+    build = _device_builder()
+
+    # Synthetic addresses only. No transfer or MemFabric connection is required.
+    rows, topk, width, page = 33, 2048, 656, 128
+    zero = 0x70000000000
+    bindings = [(None, (i + 1) << 36, (i + 4) << 36, zero) for i in range(3)]
+    layouts = [(8, 256, width, page, page * width + 64 * i) for i in range(3)]
+    bank = allocate_descriptor_bank("npu", 64 * topk)
+    src = torch.zeros((rows, topk), dtype=torch.int32, device="npu")
+    dst = torch.zeros_like(src)
+    counts = torch.zeros(rows, dtype=torch.int32, device="npu")
+    graph = torch.npu.NPUGraph()
+    torch.npu.synchronize()
+    try:
+        with torch.npu.graph(graph):
+            build(src, dst, counts, bank, bindings, layouts)
+
+        # Replay across exact 65535 / 65536 / 65537 / 1 / 0 totals on the same captured graph.
+        src[0, 0], src[0, 1] = 8, -1
+        dst[-1, 0] = 129
+        replay_cases = [
+            # (row0..row31 counts, row32 count, expected batches, check_slot, last_src)
+            (topk, 0, [65535, 0], 65534, 2),  # row31 adjusted to topk - 1 below
+            (topk, 0, [65536, 0], 65535, 4),
+            (topk + 1, 1, [65536, 1], 65536, 3),
+            (-1, 1, [1, 0], 0, 5),
+            (0, 0, [0, 0], None, 6),
+        ]
+        for idx_case, (prefix_count, last_count, used, check_slot, last_src) in enumerate(replay_cases):
+            counts.fill_(prefix_count)
+            if idx_case == 0:
+                counts[31] = topk - 1
+                src[31, topk - 2] = last_src
+                dst[31, topk - 2] = 129
+            elif idx_case == 1:
+                src[31, topk - 1] = last_src
+                dst[31, topk - 1] = 129
+            counts[-1] = last_count
+            src[-1, 0] = last_src
+            graph.replay()
+            torch.npu.synchronize()
+            for packet, (_, host, hot, _), layout in zip(bank.cpu(), bindings, layouts, strict=True):
+                frame = UrmaDescriptorFrame(packet, rows * topk)
+                sources, targets, sizes, batches = frame.columns(frame.npu)
+                assert batches.tolist() == used
+                if check_slot is not None:
+                    assert sizes[check_slot].item() == width
+                    assert sources[check_slot].item() == host + last_src * width
+                    assert targets[check_slot].item() == hot + layout[-1] + width
+                if sum(used) >= 2:
+                    assert sources[0].item() == zero
+                    assert sizes[:2].tolist() == [width, 0]
+    finally:
+        torch.npu.synchronize()
+        graph.reset()
+
+
 def test_native_resolver_validates_ub_before_allocating_workspace():
     # This is the same validator called by workspace construction and launch.
     validate = torch.ops._C_ascend.hisparse_resolver_validate_scratch
@@ -652,6 +713,8 @@ def test_direct_target_mirror_survives_legal_draft_writes(
     host_rows = host_blocks * block
     max_num_reqs = sum(count for _, count in spans)
     worker_config = SimpleNamespace(
+        # Exercise pinned Host mirror DMA independently of optional follower prefetch.
+        attention_config=SimpleNamespace(hisparse_config=None),
         kv_transfer_config=None,
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
         num_lookahead_tokens=1,

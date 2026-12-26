@@ -7,7 +7,10 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import msgspec
+import numpy as np
 import pytest
+import torch
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from zmq.constants import SocketOption, SocketType
 from zmq.error import Again
 from zmq.sugar.context import Context
@@ -15,6 +18,8 @@ from zmq.sugar.context import Context
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import push_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeConnectorMetadata
+
+from .helpers import make_circular_spec, make_full_spec, make_group, make_metadata_groups, make_pp_metadata
 
 
 @pytest.mark.parametrize("options,expected", [({}, 64), ({"transfer_max_workers": 32}, 32)])
@@ -330,3 +335,199 @@ def test_uncertain_metaserver_failure_waits_for_all_writes(worker, done_queued):
     send(worker, dict(first, producer_rank=[0, 0, 1]))
     result = finish(worker)
     assert result.finished_recving == result.failed_recving == {"d-request"}
+
+
+def test_push_build_attention_transfer_arrays_coalesces_packed_components() -> None:
+    lens = [512, 512, 32, 32]
+    stride = sum(lens)
+    offsets = [0, 512, 1024, 1056]
+    shapes: list[tuple[int, ...]] = [(2, 16, 16), (2, 16, 16), (2, 16, 1), (2, 2, 8)]
+    worker = push_worker.MooncakePushConnectorWorker.__new__(push_worker.MooncakePushConnectorWorker)
+    worker.transfer_metadata = SimpleNamespace(
+        group_indices=[0],
+        kv_caches_base_addr=[[10000 + off for off in offsets]],
+        block_strides=[[stride] * 4],
+        block_lens=[lens],
+        block_shapes=[shapes],
+    )
+    pp = SimpleNamespace(
+        block_strides=[[stride] * 4],
+        block_lens=[lens],
+        block_shapes=[shapes],
+    )
+    remote_worker = SimpleNamespace(kv_caches_base_addr=[[20000 + off for off in offsets]])
+    req = push_worker.LayerTransferRequest(
+        "d-req",
+        np.array([1, 2], dtype=np.uint64),
+        np.array([4, 5], dtype=np.uint64),
+        0,
+        32,
+    )
+    spec = make_full_spec(block_size=16, num_kv_heads=2)
+    worker.kv_cache_config = SimpleNamespace(kv_cache_groups=[make_group(spec)])
+
+    remote_meta = make_metadata_groups()
+
+    # All 2 heads transferred: 4 packed components merge into 1 span and coalesce 2 contiguous blocks.
+    equal_batch = push_worker.LayerTransferBatch(
+        layer_name="layer.0",
+        remote_rank=(0, 0, 0),
+        remote_metadata=remote_meta,
+        requests=(req,),
+        event=None,
+        partition=(0, 0, 2),
+    )
+    src, dst, lengths = worker._build_attention_transfer_arrays(equal_batch, 0, 0, pp, remote_worker, spec)
+    assert src.tolist() == [10000 + stride]
+    assert dst.tolist() == [20000 + 4 * stride]
+    assert lengths.tolist() == [2 * stride]
+
+    # Whole-block specs (MLA / circular) keep their existing per-entry path untouched.
+    whole_batch = push_worker.LayerTransferBatch(
+        layer_name="layer.0",
+        remote_rank=(0, 0, 0),
+        remote_metadata=remote_meta,
+        requests=(req,),
+        event=None,
+        partition=(0, 0, 1),
+    )
+    circular_spec = make_circular_spec(block_size=16)
+    worker.kv_cache_config.kv_cache_groups = [make_group(circular_spec, CircularBufferManager.config())]
+    src_w, dst_w, lengths_w = worker._build_attention_transfer_arrays(
+        whole_batch, 0, 0, pp, remote_worker, circular_spec
+    )
+    assert len(lengths_w) == 8
+    assert lengths_w.tolist() == [512, 512, 512, 512, 32, 32, 32, 32]
+    assert src_w[0] == 10000 + stride
+    assert dst_w[0] == 20000 + 4 * stride
+
+    # Unequal-TP (1 of 2 heads): must stay per-component and slice head 1 only.
+    worker.kv_cache_config.kv_cache_groups = [make_group(spec)]
+    unequal_batch = push_worker.LayerTransferBatch(
+        layer_name="layer.0",
+        remote_rank=(0, 0, 0),
+        remote_metadata=remote_meta,
+        requests=(req,),
+        event=None,
+        partition=(1, 1, 1),
+    )
+    src_u, dst_u, lengths_u = worker._build_attention_transfer_arrays(unequal_batch, 0, 0, pp, remote_worker, spec)
+    assert len(lengths_u) == 8
+    assert lengths_u.tolist() == [256, 256, 256, 256, 16, 16, 16, 16]
+    assert src_u[0] == 10000 + 256 + stride
+    assert dst_u[0] == 20000 + 256 + 4 * stride
+
+
+def test_push_unequal_tp_p_tp4_to_d_tp2_packed_components() -> None:
+    # 4 total KV heads: P TP4 (1 head/rank) -> D TP2 rank 0 (2 heads/rank).
+    # P rank 0 gets partition (0, 0, 1): both offsets are 0, yet D holds 2 heads so all
+    # 4 packed components must stay separate and P ranks 0 and 1 must write disjoint,
+    # exact head slices into D rank 0.
+    p_lens = [256, 256, 16, 16]
+    d_lens = [512, 512, 32, 32]
+    p_stride = sum(p_lens)
+    d_stride = sum(d_lens)
+    p_offsets = [0, 256, 512, 528]
+    d_offsets = [0, 512, 1024, 1056]
+    p_shapes: list[tuple[int, ...]] = [(1, 16, 16), (1, 16, 16), (1, 16, 1), (1, 2, 8)]
+    d_shapes: list[tuple[int, ...]] = [(2, 16, 16), (2, 16, 16), (2, 16, 1), (2, 2, 8)]
+
+    d_raw = torch.full((4 * d_stride,), 255, dtype=torch.uint8)
+    p0_raw = torch.arange(2 * p_stride, dtype=torch.int64).remainder(251).to(torch.uint8)
+    p1_raw = (torch.arange(2 * p_stride, dtype=torch.int64) + 73).remainder(251).to(torch.uint8)
+    d_base = d_raw.data_ptr()
+    p0_base = p0_raw.data_ptr()
+    p1_base = p1_raw.data_ptr()
+
+    d_pp = make_pp_metadata(
+        layer_names=["layer.0"],
+        block_strides=[[d_stride] * 4],
+        block_lens=[d_lens],
+        block_shapes=[d_shapes],
+        tp_base_addrs={0: [[d_base + off for off in d_offsets]]},
+    )
+    remote_meta = make_metadata_groups(engine_id="engine-d", tp_size=2, pp_metadata=d_pp)
+    d_worker = d_pp.metadata_by_pcp_rank[0].metadata_by_tp_rank[0]
+    spec = make_full_spec(block_size=16, num_kv_heads=1)
+    req = push_worker.LayerTransferRequest(
+        "d-req",
+        np.array([0, 1], dtype=np.uint64),
+        np.array([2, 3], dtype=np.uint64),
+        0,
+        32,
+    )
+
+    def make_p_worker(tp_rank: int, base_addr: int) -> push_worker.MooncakePushConnectorWorker:
+        worker = push_worker.MooncakePushConnectorWorker.__new__(push_worker.MooncakePushConnectorWorker)
+        worker.tp_size = 4
+        worker.tp_rank = tp_rank
+        worker.pcp_size = 1
+        worker.pcp_rank = 0
+        worker.dcp_size = 1
+        worker.dcp_rank = 0
+        worker._layer_indices = {"layer.0": 0}
+        worker.layer_name_to_spec_index = {"layer.0": 0}
+        worker.kv_cache_specs = [spec]
+        worker.kv_cache_config = SimpleNamespace(kv_cache_groups=[make_group(spec)])
+        worker.transfer_metadata = SimpleNamespace(
+            group_indices=[0],
+            kv_caches_base_addr=[[base_addr + off for off in p_offsets]],
+            block_strides=[[p_stride] * 4],
+            block_lens=[p_lens],
+            block_shapes=[p_shapes],
+        )
+        return worker
+
+    assert make_p_worker(2, p0_base)._compute_transfer_partition("layer.0", remote_meta, (0, 0, 0)) is None
+    assert make_p_worker(3, p0_base)._compute_transfer_partition("layer.0", remote_meta, (0, 0, 0)) is None
+
+    written_intervals: list[tuple[int, int]] = []
+    for p_rank, p_raw, p_base, expected_partition in (
+        (0, p0_raw, p0_base, (0, 0, 1)),
+        (1, p1_raw, p1_base, (0, 1, 1)),
+    ):
+        worker = make_p_worker(p_rank, p_base)
+        partition = worker._compute_transfer_partition("layer.0", remote_meta, (0, 0, 0))
+        assert partition == expected_partition
+        batch = push_worker.LayerTransferBatch(
+            layer_name="layer.0",
+            remote_rank=(0, 0, 0),
+            remote_metadata=remote_meta,
+            requests=(req,),
+            event=None,
+            partition=partition,
+        )
+        src, dst, lengths = worker._build_attention_transfer_arrays(batch, 0, 0, d_pp, d_worker, spec)
+        assert lengths.tolist() == [256, 256, 256, 256, 16, 16, 16, 16]
+        expected_src = [p_base + p_blk * p_stride + p_off for p_off in p_offsets for p_blk in (0, 1)]
+        expected_dst = [
+            d_base + d_blk * d_stride + d_off + p_rank * p_len
+            for d_off, p_len in zip(d_offsets, p_lens)
+            for d_blk in (2, 3)
+        ]
+        assert src.tolist() == expected_src
+        assert dst.tolist() == expected_dst
+        for src_addr, dst_addr, length in zip(src.tolist(), dst.tolist(), lengths.tolist()):
+            s_off = src_addr - p_base
+            d_off = dst_addr - d_base
+            written_intervals.append((d_off, d_off + length))
+            d_raw[d_off : d_off + length].copy_(p_raw[s_off : s_off + length])
+
+    written_intervals.sort()
+    assert len(written_intervals) == 16
+    assert written_intervals[0][0] == 2 * d_stride
+    assert written_intervals[-1][1] == 4 * d_stride
+    assert all(
+        prev_end == next_start for (_, prev_end), (next_start, _) in zip(written_intervals, written_intervals[1:])
+    )
+
+    expected = torch.full((4 * d_stride,), 255, dtype=torch.uint8)
+    for p_blk, d_blk in ((0, 2), (1, 3)):
+        for d_off, p_off, p_len in zip(d_offsets, p_offsets, p_lens):
+            expected[d_blk * d_stride + d_off : d_blk * d_stride + d_off + p_len].copy_(
+                p0_raw[p_blk * p_stride + p_off : p_blk * p_stride + p_off + p_len]
+            )
+            expected[d_blk * d_stride + d_off + p_len : d_blk * d_stride + d_off + 2 * p_len].copy_(
+                p1_raw[p_blk * p_stride + p_off : p_blk * p_stride + p_off + p_len]
+            )
+    torch.testing.assert_close(d_raw, expected, atol=0, rtol=0)

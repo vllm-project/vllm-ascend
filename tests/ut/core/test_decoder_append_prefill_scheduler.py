@@ -29,7 +29,6 @@ from vllm.v1.request import RequestStatus
 from vllm_ascend import platform
 from vllm_ascend.core import decoder_append_prefill_scheduler as append_sched_mod
 from vllm_ascend.core import recompute_scheduler as recompute_sched_mod
-from vllm_ascend.core.kv_cache_interface import FullAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.manager import (
     PreemptOffloadScheduler,
 )
@@ -555,18 +554,19 @@ def test_restored_a_finishes_and_b_reuses_new_npu_blocks(combined, evict_before_
     old = pool.get_new_blocks(2)
     pool.cache_full_blocks(req, old, 0, 2, 16, 0)
     manager = PreemptOffloadScheduler.__new__(PreemptOffloadScheduler)
-    spec = FullAttentionSpec(
+    spec = kv_cache_interface.AttentionSpec(
         block_size=16,
         num_kv_heads=1,
         head_size=16,
         dtype=torch.bfloat16,
         dcp_sharded=False,
     )
+    group = kv_cache_interface.KVCacheGroup.from_layers({"layer.0": FullAttentionManager.layer_config(spec)})
     manager.__dict__.update(
         _gpu_block_pool=pool,
         cpu_block_pool=cpu_pool,
         enable_offload_prefix_caching=True,
-        cpu_kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]),
+        cpu_kv_cache_config=SimpleNamespace(kv_cache_groups=[group]),
         _group_is_mamba=[False],
         _group_is_sliding_window=[False],
         _group_has_mamba_conv=[False],

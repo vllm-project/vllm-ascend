@@ -103,6 +103,9 @@ variants:
     description: ModelSlim MXFP with QuaRot for Ascend 950DT (A5). Requires --quantization ascend. The checkpoint is available on ModelScope.
 
 meta:
+  supported_variants:
+    ascend_910c: [ascend_w4a8]
+    ascend_950dt: [ascend_mxfp]
   hardware:
     ascend_910c: verified
     ascend_950dt: supported

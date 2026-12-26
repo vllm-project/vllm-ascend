@@ -165,7 +165,11 @@ defaults:
 # and ignore the lint / 1 card / 4 cards test type
 concurrency:
   group: ascend-nightly-${{ github.workflow_ref }}-${{ github.ref }}-${{ inputs.vllm_ascend_branch }}-${{ inputs.config_file_path || inputs.tests }}${{ inputs.request_id && format('-{0}', inputs.request_id) || '' }}
-  cancel-in-progress: true
+  # Only cancel in-progress runs for PR-triggered / manual rerun requests (which
+  # carry a request_id). Scheduled nightly runs must not be preempted by a newer
+  # scheduled run of the same case: the older queued request wins the runner and
+  # would otherwise cancel a run that already started.
+  cancel-in-progress: ${{ inputs.request_id != '' }}
 
 permissions:
   contents: read
@@ -242,6 +246,7 @@ jobs:
         if: ${{ inputs.request_id != '' }}
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ inputs.vllm_ascend_ref }}
           path: ./temp-vllm-ascend
           fetch-depth: 1
