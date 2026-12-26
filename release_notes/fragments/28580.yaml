@@ -2,8 +2,10 @@ pr: 28580
 entries:
   - category: breaking
     text: >-
-      Removed the `additional_config.enable_kv_nz` option for MLA KV-cache NZ
-      layout; MLA decode and Mooncake PD transfer now always use standard non-NZ
-      KV-cache layouts. Deployments that still pass `enable_kv_nz` in
-      `--additional-config` will fail startup with a configuration validation
-      error. Remove `enable_kv_nz` from `additional_config` when upgrading.
+      Removed internal MLA KV-cache NZ layout support; MLA decode and Mooncake
+      PD transfer now always use standard non-NZ KV-cache layouts. The
+      `additional_config.enable_kv_nz` option is now a deprecated no-op that
+      emits a startup warning and is scheduled for removal in 27Q1 (2027 Q1).
+      Existing deployments that pass `enable_kv_nz` will continue to start on
+      non-NZ layouts, but should remove `enable_kv_nz` from `additional_config`
+      before 27Q1.
