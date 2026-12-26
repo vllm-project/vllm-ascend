@@ -345,6 +345,50 @@ install_aisbench() {
 
 }
 
+prepare_dependencies() {
+    if [[ "$IS_PR_TEST" != "true" && -z "${VLLM_REF:-}" ]]; then
+        check_and_config
+        return
+    fi
+
+    # Keep Squid local to setup so probes and benchmarks talk directly to the other pods.
+    local proxy=http://squid-cache.squid.svc.cluster.local:3128
+    local squid_ca=/etc/squid-ca/squid-ca.pem
+    local bundle=/etc/ca-bundle/squid-bundle.pem
+    local system_ca
+    for system_ca in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
+        if [[ -s "$system_ca" ]]; then
+            break
+        fi
+    done
+    # A namespace may have the CA even when the proxy is unavailable.
+    if [[ -s "$squid_ca" && -s "$system_ca" ]] &&
+        { cat "$system_ca" && printf '\n' && cat "$squid_ca"; } > "$bundle" &&
+        curl -fsSI --max-time 8 --proxy "$proxy" --noproxy "" --cacert "$bundle" \
+            https://mirrors.huaweicloud.com/repository/pypi/simple/pip/ >/dev/null; then
+        local -x HTTP_PROXY="$proxy" HTTPS_PROXY="$proxy" http_proxy="$proxy" https_proxy="$proxy"
+        # Always keep the in-cluster Git CDN and loopback off the proxy.
+        local bypass="${SQUID_NO_PROXY:-0.0.0.0,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.buildkitd,api.github.com}"
+        local -x NO_PROXY="$bypass,localhost,127.0.0.1,.svc.cluster.local,.cluster.local"
+        local -x no_proxy="$NO_PROXY"
+        local -x SSL_CERT_FILE="$bundle" CURL_CA_BUNDLE="$bundle" REQUESTS_CA_BUNDLE="$bundle"
+        local -x GIT_SSL_CAINFO="$bundle" PIP_CERT="$bundle" NODE_EXTRA_CA_CERTS="$squid_ca"
+        echo "====> Squid enabled for dependency setup"
+    else
+        echo "WARNING: Squid CA or proxy unavailable, keeping the existing network settings" >&2
+    fi
+
+    check_and_config
+    if [ -n "${VLLM_REF:-}" ]; then
+        checkout_and_install_vllm
+    fi
+    if [[ "$IS_PR_TEST" == "true" ]]; then
+        checkout_src
+        install_vllm_ascend
+        install_aisbench
+    fi
+}
+
 show_triton_ascend_info() {
     echo "====> Check triton ascend info"
     clang -v
@@ -721,15 +765,7 @@ main() {
     fi
     check_npu_info
     clear_logs
-    check_and_config
-    if [ -n "${VLLM_REF:-}" ]; then
-        checkout_and_install_vllm
-    fi
-    if [[ "$IS_PR_TEST" == "true" ]]; then
-        checkout_src
-        install_vllm_ascend
-        install_aisbench
-    fi
+    prepare_dependencies
     show_vllm_info
     show_triton_ascend_info
     cd "$WORKSPACE/vllm-ascend"

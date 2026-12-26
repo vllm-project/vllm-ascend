@@ -33,6 +33,12 @@ spec:
             imagePullPolicy: Always
             image: {{ image | default("swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend:nightly-a3") }}
             env:
+{% set needs_install = is_pr_test | default("false") == "true" or vllm_ref | default("") %}
+{% if needs_install %}
+              - &squid-no-proxy
+                name: SQUID_NO_PROXY
+                value: {{ runner_no_proxy | default("") | tojson }}
+{% endif %}
               - name: CONFIG_YAML_PATH
                 value: {{ config_file_path | default("DeepSeek-V3.yaml") }}
               - name: CONFIG_BASE_PATH
@@ -131,6 +137,15 @@ spec:
             ports:
               - containerPort: 8080
             volumeMounts:
+{% if needs_install %}
+              - &squid-ca-mount
+                name: squid-ca
+                mountPath: /etc/squid-ca
+                readOnly: true
+              - &ca-bundle-mount
+                name: ca-bundle
+                mountPath: /etc/ca-bundle
+{% endif %}
               - mountPath: /root/.cache
                 name: shared-volume
 {% if recipe_configmap | default("") %}
@@ -148,6 +163,19 @@ spec:
               - mountPath: /dev/shm
                 name: dshm
         volumes:
+{% if needs_install %}
+        - &squid-ca-volume
+          name: squid-ca
+          secret:
+            secretName: squid-ca-cert
+            optional: true
+            items:
+              - key: squid-ca.pem
+                path: squid-ca.pem
+        - &ca-bundle-volume
+          name: ca-bundle
+          emptyDir: {}
+{% endif %}
         - name: dshm
           emptyDir:
             medium: Memory
@@ -210,6 +238,9 @@ spec:
             imagePullPolicy: Always
             image: {{ image | default("swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend:nightly-a3") }}
             env:
+{% if needs_install %}
+              - *squid-no-proxy
+{% endif %}
               - name: CONFIG_YAML_PATH
                 value: {{ config_file_path | default("DeepSeek-V3.yaml") }}
               - name: CONFIG_BASE_PATH
@@ -300,6 +331,10 @@ spec:
                 cpu: 125
 {% endif %}
             volumeMounts:
+{% if needs_install %}
+              - *squid-ca-mount
+              - *ca-bundle-mount
+{% endif %}
               - mountPath: /root/.cache
                 name: shared-volume
 {% if recipe_configmap | default("") %}
@@ -311,6 +346,10 @@ spec:
               - mountPath: /dev/shm
                 name: dshm
         volumes:
+{% if needs_install %}
+        - *squid-ca-volume
+        - *ca-bundle-volume
+{% endif %}
         - name: dshm
           emptyDir:
             medium: Memory

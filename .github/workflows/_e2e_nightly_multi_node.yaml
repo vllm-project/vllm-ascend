@@ -404,6 +404,7 @@ jobs:
 
           jinja2 tests/e2e/common/multi_node/lws.yaml.jinja2 "$RUNNER_TEMP/profile-env.json" \
             -D lws_name="$LWS_NAME" \
+            -D runner_no_proxy="${NO_PROXY:-${no_proxy:-}}" \
             -D script_dir="${SCRIPT_DIR:?}" \
             -D log_prefix="$LOG_PREFIX" \
             -D download_spec="$DOWNLOAD_SPEC" \
