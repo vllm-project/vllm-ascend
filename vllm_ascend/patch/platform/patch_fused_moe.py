@@ -29,7 +29,7 @@
 import sys
 from collections.abc import Callable
 from functools import cache
-from inspect import signature
+from inspect import Parameter, signature
 from types import MethodType
 from typing import Any
 
@@ -46,6 +46,11 @@ _EPLB_ROUTER_ADAPTED = "_vllm_ascend_eplb_router_adapted"
 
 # Capture the real original before fused_moe.py's module-level code runs.
 _original_FusedMoE = _fused_moe_layer.FusedMoEFactory
+_FACTORY_POSITIONAL_NAMES = tuple(
+    name
+    for name, param in signature(_original_FusedMoE).parameters.items()
+    if param.kind in (Parameter.POSITIONAL_ONLY, Parameter.POSITIONAL_OR_KEYWORD)
+)
 
 
 @cache
@@ -137,6 +142,11 @@ def _ascend_FusedMoE(
     image_sentinel_lo: int = 129257,
     **kwargs,
 ):
+    # The wrapper makes renormalize keyword-only, but upstream also accepts it
+    # positionally. The router must see the same value as the upstream factory.
+    positional_values = dict(zip(_FACTORY_POSITIONAL_NAMES[2:], args))
+    renormalize = positional_values.get("renormalize", renormalize)
+
     # Ascend-owned model callers retain the release booleans; native main
     # callers pass the enum introduced by vLLM #66859. Normalize before
     # constructing either the router or the native factory to scale once.
@@ -172,29 +182,35 @@ def _ascend_FusedMoE(
     routed_experts_cls = _adapt_routed_experts_cls(routed_experts_cls)
     routed_experts_args = dict(routed_experts_args) if routed_experts_args is not None else {}
     routed_experts_args["n_shared_experts"] = n_shared_experts
-    runner = _original_FusedMoE(
-        *args,
-        num_experts=num_experts,
-        top_k=top_k,
-        renormalize=renormalize,
-        use_grouped_topk=use_grouped_topk,
-        num_expert_group=num_expert_group,
-        topk_group=topk_group,
-        custom_routing_function=custom_routing_function,
-        router=router,
-        scoring_func=scoring_func,
-        routed_scaling_factor=routed_scaling_factor,
-        e_score_correction_bias=e_score_correction_bias,
-        enable_eplb=enable_eplb,
-        num_redundant_experts=num_redundant_experts,
-        n_shared_experts=n_shared_experts,
-        routed_scale_mode=routed_scale_mode,
-        hash_indices_table=hash_indices_table,
-        runner_cls=runner_cls,
-        runner_args=runner_args,
-        routed_experts_cls=routed_experts_cls,
-        routed_experts_args=routed_experts_args,
+    forward_kwargs = {
+        "renormalize": renormalize,
+        "use_grouped_topk": use_grouped_topk,
+        "num_expert_group": num_expert_group,
+        "topk_group": topk_group,
+        "custom_routing_function": custom_routing_function,
+        "router": router,
+        "scoring_func": scoring_func,
+        "routed_scaling_factor": routed_scaling_factor,
+        "e_score_correction_bias": e_score_correction_bias,
+        "enable_eplb": enable_eplb,
+        "num_redundant_experts": num_redundant_experts,
+        "n_shared_experts": n_shared_experts,
+        "routed_scale_mode": routed_scale_mode,
+        "hash_indices_table": hash_indices_table,
+        "runner_cls": runner_cls,
+        "runner_args": runner_args,
+        "routed_experts_cls": routed_experts_cls,
+        "routed_experts_args": routed_experts_args,
         **kwargs,
+    }
+    # Drop keyword arguments already supplied by num_experts, top_k, and *args so
+    # callers forwarding positional parameters never bind them twice.
+    positional_names = _FACTORY_POSITIONAL_NAMES[: 2 + len(args)]
+    runner = _original_FusedMoE(
+        num_experts,
+        top_k,
+        *args,
+        **{k: v for k, v in forward_kwargs.items() if k not in positional_names},
     )
     _adapt_eplb_router(runner.router, enable_eplb)
     if enable_eplb:

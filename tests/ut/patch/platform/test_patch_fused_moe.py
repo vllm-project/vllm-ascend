@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+from inspect import signature
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -206,6 +207,86 @@ def test_factory_preserves_native_scaling_modes(mode_name):
     assert kwargs["routed_scale_mode"] is scaling["routed_scale_mode"]
     assert "apply_routed_scale_to_output" not in kwargs
     assert router_factory.call_args.kwargs["routed_scaling_factor"] == (2.0 if mode_name == "ROUTER" else 1.0)
+
+
+@pytest.mark.parametrize(
+    "positional_args",
+    [
+        (8, 2, 64, 128),
+        (8, 2, 64, 128, None, torch.float16, False),
+    ],
+)
+def test_factory_forwards_positional_args_without_keyword_collision(positional_args):
+    router = _Router()
+    runner = SimpleNamespace(router=router)
+    received: dict[str, Any] = {}
+
+    def strict_factory(
+        num_experts,
+        top_k,
+        hidden_size,
+        intermediate_size,
+        intermediate_pad=None,
+        params_dtype=None,
+        renormalize=True,
+        **kwargs,
+    ):
+        received.update(
+            num_experts=num_experts,
+            top_k=top_k,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            intermediate_pad=intermediate_pad,
+            params_dtype=params_dtype,
+            renormalize=renormalize,
+            kwargs=kwargs,
+        )
+        return runner
+
+    original_factory = MagicMock(side_effect=strict_factory)
+
+    with patch.object(patch_fused_moe, "_original_FusedMoE", original_factory):
+        result = patch_fused_moe._ascend_FusedMoE(*positional_args, router=router)
+
+    assert result is runner
+    assert received["num_experts"] == 8
+    assert received["top_k"] == 2
+    assert received["hidden_size"] == 64
+    assert received["intermediate_size"] == 128
+    assert received["intermediate_pad"] is None
+    expected_dtype = positional_args[5] if len(positional_args) > 5 else None
+    expected_renormalize = positional_args[6] if len(positional_args) > 6 else True
+    assert received["params_dtype"] is expected_dtype
+    assert received["renormalize"] is expected_renormalize
+    assert received["kwargs"]["router"] is router
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "extra_kwargs", "expected"),
+    [
+        ((), {}, True),
+        ((), {"renormalize": False}, False),
+        ((None, torch.float16, False), {"hidden_size": 999}, False),
+    ],
+)
+def test_factory_uses_effective_renormalize_for_router(extra_args, extra_kwargs, expected):
+    router = _Router()
+    runner = SimpleNamespace(router=router)
+    factory_signature = signature(patch_fused_moe._original_FusedMoE)
+
+    def strict_factory(*args, **kwargs):
+        factory_signature.bind(*args, **kwargs)
+        return runner
+
+    with (
+        patch.object(patch_fused_moe, "_original_FusedMoE", side_effect=strict_factory) as original_factory,
+        patch.object(patch_fused_moe, "create_ascend_fused_moe_router", return_value=router) as router_factory,
+    ):
+        result = patch_fused_moe._ascend_FusedMoE(8, 2, 64, 128, *extra_args, **extra_kwargs)
+
+    assert result is runner
+    assert router_factory.call_args.kwargs["renormalize"] is expected
+    assert original_factory.call_args.kwargs["router"] is router
 
 
 def test_ling_routed_experts_use_swiglustep_only_for_a_configured_limit():
