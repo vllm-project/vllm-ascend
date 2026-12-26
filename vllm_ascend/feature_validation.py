@@ -285,6 +285,10 @@ def validate_features(vllm_config: VllmConfig, ascend_config: AscendConfig) -> N
     _validate_sparse_kv_offload_config(vllm_config, ascend_config)
     _validate_finegrained_tp_config(vllm_config, ascend_config)
 
+    from vllm_ascend.hisparse.config import validate_hisparse_auto_host_mem_config
+
+    validate_hisparse_auto_host_mem_config(vllm_config)
+
     from vllm_ascend.quantization.methods.kv_cache.turboquant.config import validate_turboquant
 
     validate_turboquant(vllm_config)

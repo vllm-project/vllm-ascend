@@ -240,7 +240,7 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
             source.filter_restoring_requests(connector_output, child_meta)
 
     def get_hisparse_child(self) -> "HiSparseConnector":
-        """Return the HiSparse child of the exact pair while the parent owns its lifecycle."""
+        """Return the HiSparse child when MultiConnector wraps an allowed PCP topology."""
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import (
             AscendStoreConnector,
         )
@@ -251,7 +251,12 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
             source, store = self._connectors[source_index], self._connectors[store_index]
             if type(source) is HiSparseConnector and type(store) is AscendStoreConnector:
                 return source
-        raise ValueError("HiSparse PCP requires the exact HiSparseConnector and AscendStoreConnector pair.")
+        if len(self._connectors) == 1 and type(self._connectors[0]) is HiSparseConnector:
+            return self._connectors[0]
+        raise ValueError(
+            "HiSparse PCP requires the exact standalone HiSparseConnector or "
+            "HiSparseConnector and AscendStoreConnector pair."
+        )
 
     def _configure_draft_host_mirror_save_hook(self) -> None:
         from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import HiSparseConnector
