@@ -5,9 +5,8 @@ from unittest import TestCase
 from unittest.mock import Mock
 
 import torch
-from vllm.config import CacheConfig, KVTransferConfig, set_current_vllm_config
-from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
-from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionLayer
+from vllm.config import KVTransferConfig
+from vllm.v1.kv_cache_interface import AttentionSpec, HiddenStateCacheSpec
 
 from tests.ut.kvpp_utils import (
     indexer_name,
@@ -72,22 +71,20 @@ class TestKVPPLayout(TestCase):
                 self.assertEqual(offsets, dict(zip(pair, layout)))
                 self.assertEqual(nbytes, total)
 
-    def test_mla_dimensions_follow_the_registered_layer_type(self):
-        config, specs, layers = make_attention_cache_case(False)
-        config.compilation_config.static_forward_context = layers
-        config.cache_config = CacheConfig(block_size=16, cache_dtype="bfloat16")
-        main = layer_name(9)
-        spec = specs[main]
-        with set_current_vllm_config(config):
-            CacheOnlyAttentionLayer(1, spec.head_size, prefix="hidden")
-            DeepseekV32IndexerCache(spec.head_size, spec.dtype, "indexer", config.cache_config)
-        for name, expected in ((main, (8, 4)), ("hidden", (12, 12)), ("indexer", None)):
-            with self.subTest(name=name):
-                if expected is None:
-                    with self.assertRaisesRegex(TypeError, "Unsupported KVPP attention layer: indexer"):
-                        placement.get_kvpp_attention_kv_dims(config, name, spec)
-                else:
-                    self.assertEqual(placement.get_kvpp_attention_kv_dims(config, name, spec), expected)
+    def test_buffer_sizes_use_specs_without_registered_layers(self):
+        config, specs, _ = make_attention_cache_case(False)
+        config.compilation_config.static_forward_context = {}
+        mla = specs[layer_name(9)]
+        caches = {
+            "mla": mla,
+            "no_rope": replace(mla, head_size=8, qk_rope_head_dim=0),
+            "hidden": HiddenStateCacheSpec(block_size=2, num_kv_heads=1, head_size=12, dtype=torch.bfloat16),
+            "dense": AttentionSpec(block_size=2, num_kv_heads=1, head_size=8, head_size_v=4, dtype=torch.bfloat16),
+        }
+        self.assertEqual(
+            placement.build_kvpp_buffer_sizes(config, caches),
+            {"mla": (32, 16), "no_rope": (32,), "hidden": (48,), "dense": (32, 16)},
+        )
 
     def test_quantized_mla_uses_recipe_and_unquantized_indexer_has_no_scale(self):
         config, specs, layers = make_attention_cache_case(False)

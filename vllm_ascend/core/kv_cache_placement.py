@@ -4,10 +4,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from vllm.config import VllmConfig, get_layers_from_vllm_config
-from vllm.model_executor.layers.attention import MLAAttention
-from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionLayer
+from vllm.config import VllmConfig
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.kv_cache_interface import (
@@ -73,38 +70,34 @@ def build_layer_cache_bundles(
     return bundles
 
 
-def get_kvpp_attention_kv_dims(vllm_config: VllmConfig, layer_name: str, spec: KVCacheSpec) -> tuple[int, int]:
-    if isinstance(spec, AscendMLAAttentionSpec):
-        layer = get_layers_from_vllm_config(vllm_config, AttentionLayerBase, [layer_name])[layer_name]
-        if isinstance(layer, MLAAttention):
-            return layer.kv_lora_rank, layer.qk_rope_head_dim
-        if isinstance(layer, CacheOnlyAttentionLayer):
-            return spec.head_size, spec.head_size
-        raise TypeError(f"Unsupported KVPP attention layer: {layer_name} ({type(layer).__name__}).")
-    return spec.head_size, spec.head_size_v
-
-
 def build_kvpp_buffer_sizes(
     vllm_config: VllmConfig, logical_spec: dict[str, KVCacheSpec]
 ) -> dict[str, tuple[int, ...]]:
     result = {}
     for name, spec in logical_spec.items():
-        sizes = []
+        if not isinstance(spec, AttentionSpec):
+            raise TypeError(f"Unsupported KVPP cache spec for {name}: {type(spec).__name__}.")
         if isinstance(spec, AscendSFAIndexerCacheSpec):
             elements = spec.sfa_dcp_replicated_indexer_size * spec.block_size * spec.num_kv_heads
-            sizes.append(elements * spec.head_size * get_dtype_size(spec.dtype))
+            sizes = [elements * spec.head_size * get_dtype_size(spec.dtype)]
             if spec.scale_dim:
                 sizes.append(elements * spec.scale_dim * get_dtype_size(spec.scale_dtype))
-        elif isinstance(spec, AscendMLAAttentionSpec) and kv_cache_spec_uses_packed_sfa_main_cache(spec):
-            sizes.append(spec.page_size_bytes)
+            result[name] = tuple(sizes)
+            continue
+        if kv_cache_spec_uses_packed_sfa_main_cache(spec):
+            result[name] = (spec.page_size_bytes,)
+            continue
+
+        dims = list(spec.split_dims) if isinstance(spec, AscendMLAAttentionSpec) else [spec.head_size, spec.head_size_v]
+        if dims[1] == 0:
+            # Hidden states and MLA without RoPE occupy a single buffer.
+            result[name] = (spec.page_size_bytes,)
+            continue
+        if not enable_sfa(vllm_config) and enable_fa_quant(vllm_config):
+            factors = vllm_config.quant_config.get_kv_quant_split_factor(name, dims)
         else:
-            dims = list(get_kvpp_attention_kv_dims(vllm_config, name, spec))
-            if not enable_sfa(vllm_config) and enable_fa_quant(vllm_config):
-                factors = vllm_config.quant_config.get_kv_quant_split_factor(name, dims)
-            else:
-                factors = calc_split_factor(dims)
-            sizes.extend(int(spec.page_size_bytes // factor) for factor in factors)
-        result[name] = tuple(sizes)
+            factors = calc_split_factor(dims)
+        result[name] = tuple(int(spec.page_size_bytes // factor) for factor in factors)
     return result
 
 

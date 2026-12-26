@@ -297,29 +297,17 @@ def test_main_allocator_attention_layout(
     assert torch.count_nonzero(second_value) == 0
 
 
-def test_attention_kv_cache_dims_use_logical_widths():
-    spec = AttentionSpec(block_size=128, num_kv_heads=1, head_size=128, head_size_v=64, dtype=torch.bfloat16)
-    assert attn_utils._get_attention_kv_cache_dims(spec) == (128, 64)
-
-    quantized = AscendMLAAttentionSpec(
-        block_size=128, num_kv_heads=1, head_size=640, kv_lora_rank=512, qk_rope_head_dim=64, dtype=torch.int8
-    )
-    assert attn_utils._get_attention_kv_cache_dims(quantized) == (512, 64)
-    for incomplete in (replace(quantized, kv_lora_rank=None), replace(quantized, qk_rope_head_dim=None)):
-        with pytest.raises(ValueError, match="kv_lora_rank and qk_rope_head_dim"):
-            attn_utils._get_attention_kv_cache_dims(incomplete)
-
-
-def test_sparse_offload_allocator_uses_host_main_cache_and_device_resident_buffer(monkeypatch):
+@pytest.mark.parametrize("rope_dim", [2, 0])
+def test_sparse_offload_allocator_uses_host_main_cache_and_device_resident_buffer(monkeypatch, rope_dim):
     # This placement test uses miniature pages rather than a real kernel size.
     monkeypatch.setattr(SparseAttentionBackend, "get_supported_kernel_block_sizes", staticmethod(lambda spec=None: [2]))
     name = "model.layers.0.self_attn.attn"
     spec = AscendMLAAttentionSpec(
         block_size=2,
         num_kv_heads=1,
-        head_size=6,
+        head_size=4 + rope_dim,
         kv_lora_rank=4,
-        qk_rope_head_dim=2,
+        qk_rope_head_dim=rope_dim,
         dtype=torch.bfloat16,
         store_on_host=True,
     )
@@ -366,6 +354,10 @@ def test_sparse_offload_allocator_uses_host_main_cache_and_device_resident_buffe
     monkeypatch.setattr(attn_utils, "allocate_kv_cache_tensors_for_sparse_kv_offload", allocate)
     monkeypatch.setattr(attn_utils, "reshape_kv_cache_tensors_for_sparse_kv_offload", reshape)
 
+    if rope_dim == 0:
+        with pytest.raises(ValueError, match="non-empty RoPE"):
+            attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, [2])
+        return
     assert attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, [2])[name] is marker
     assert calls == [(48, 24, 2 * 1024 * 1024, 0, False)]
 
@@ -2735,7 +2727,6 @@ def test_main_entry_allocates_and_reshapes_kvpp_views(monkeypatch, packed):
     monkeypatch.setattr(attn_utils, "select_common_block_size", lambda size, backends, specs, **kwargs: size)
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args, **_kwargs: layers)
-    monkeypatch.setattr(kv_cache_placement, "get_layers_from_vllm_config", lambda *_args: layers)
     for module in (attn_utils, kv_cache_placement):
         monkeypatch.setattr(module, "enable_sfa", lambda _: packed)
         monkeypatch.setattr(module, "enable_fa_quant", lambda _: False)

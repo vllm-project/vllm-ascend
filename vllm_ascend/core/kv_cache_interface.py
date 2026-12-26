@@ -281,6 +281,13 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
         )
 
     @property
+    def split_dims(self) -> tuple[int, int]:
+        """Logical NoPE and RoPE widths. Quantized storage can be wider than their sum."""
+        if self.kv_lora_rank is None or self.qk_rope_head_dim is None:
+            raise ValueError("Split MLA KV cache requires kv_lora_rank and qk_rope_head_dim on AscendMLAAttentionSpec.")
+        return self.kv_lora_rank, self.qk_rope_head_dim
+
+    @property
     def uses_packed_sfa_main_cache(self) -> bool:
         """Whether the SFA main cache is stored in one packed tensor."""
         return self.cache_sparse_sfa_c8 or self.cache_sparse_sfa_turboquant

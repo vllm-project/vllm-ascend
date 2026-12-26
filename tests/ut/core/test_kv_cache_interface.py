@@ -50,6 +50,16 @@ def _mla_spec():
     )
 
 
+def test_mla_split_dims_use_logical_widths():
+    spec = AscendMLAAttentionSpec(
+        block_size=128, num_kv_heads=1, head_size=640, kv_lora_rank=512, qk_rope_head_dim=64, dtype=torch.int8
+    )
+    assert spec.split_dims == (512, 64)
+    for incomplete in (replace(spec, kv_lora_rank=None), replace(spec, qk_rope_head_dim=None)):
+        with pytest.raises(ValueError, match="kv_lora_rank and qk_rope_head_dim"):
+            _ = incomplete.split_dims
+
+
 @pytest.mark.parametrize("indexer_first", [False, True])
 def test_mixed_mla_indexer_specs_are_not_uniform(indexer_first):
     main_spec = _mla_spec()
