@@ -41,7 +41,13 @@ def compile_fx(graph: GraphModule, example_inputs: list, inner_compile: Callable
 
     if not graph_returns_tuple(graph):
         return make_graph_return_tuple(graph, example_inputs, recursive_compile_fx)
-    return aot_autograd(fw_compiler=inner_compile)(graph, example_inputs)
+    # torch 2.11 build: vLLM compiles with torch's bundled autograd cache on, and in that
+    # mode torch >= 2.11 requires the backend to return an OutputCode object, which this
+    # backend does not produce. vLLM's own backends turn the option off for the compile
+    # (see vllm/compilation/compiler_interface.py); do the same here. Only the caching of
+    # the compiled graph changes, not the computation.
+    with torch._functorch.config.patch("bundled_autograd_cache", False):
+        return aot_autograd(fw_compiler=inner_compile)(graph, example_inputs)
 
 
 def fusion_pass_compile(
