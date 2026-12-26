@@ -544,8 +544,10 @@ def store_mla_draft_context_kv(
     cos: torch.Tensor,
     sin: torch.Tensor,
     slot_mapping: torch.Tensor | list[torch.Tensor | None] | tuple[torch.Tensor | None, ...] | None,
+    *,
+    kv_by_layer: tuple[torch.Tensor, ...] | None = None,
 ) -> None:
-    """Project draft context during profiling and write the selected layers once KV cache is bound."""
+    """Use preprojected KV when available and share the per-layer cache writer."""
     for layer_idx, layer in enumerate(layers):
         if isinstance(slot_mapping, (list, tuple)):
             slots = slot_mapping[layer_idx]
@@ -564,9 +566,12 @@ def store_mla_draft_context_kv(
                 attn.impl.exec_context_kv_prolog_v3(context_states, cos, sin, cache, slots)
                 continue
 
-        assert attn.fused_qkv_a_proj is not None and attn.q_lora_rank is not None
-        qkv_lora = attn.fused_qkv_a_proj(context_states)[0]
-        kv_no_split = qkv_lora[..., attn.q_lora_rank :].contiguous()
+        if kv_by_layer is None:
+            assert attn.fused_qkv_a_proj is not None and attn.q_lora_rank is not None
+            qkv_lora = attn.fused_qkv_a_proj(context_states)[0]
+            kv_no_split = qkv_lora[..., attn.q_lora_rank :].contiguous()
+        else:
+            kv_no_split = kv_by_layer[layer_idx].contiguous()
         if slots is not None:
             attn.impl.exec_kv_prefill(kv_no_split, cos, sin, cache, slots, return_bf16_kv=False)
 
