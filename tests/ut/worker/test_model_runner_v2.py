@@ -55,12 +55,11 @@ from vllm_ascend.worker.v2.spec_decode.dflash import speculator as ascend_dflash
 from vllm_ascend.worker.v2.spec_decode.dspark import speculator as ascend_dspark
 
 
-def _make_runner(*args, **kwargs):
+def _make_runner():
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner.model = torch.nn.Module()
     runner._is_diffusion_gemma = False
     runner.ascend_config = SimpleNamespace(
-        scheduler_config=SimpleNamespace(),
         sparse_kv_offload_config=SimpleNamespace(enabled=False),
         kvpp_config=SimpleNamespace(size=1),
     )
@@ -125,7 +124,7 @@ _SKIP_SCOPES_FULL_TUPLES = [
 
 
 def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_tp, dcp_size, base_can_skip):
-    runner = _make_runner(need_timing=False)
+    runner = _make_runner()
     runner.dcp_size = dcp_size
     runner.vllm_config.speculative_config = SimpleNamespace(
         method="dspark", uses_dynamic_speculative_decoding=lambda: False
@@ -614,10 +613,8 @@ def test_pd_recompute_preserves_decode_graph_eligible_prefill(prefill_runs_as_de
 
 
 def test_execute_model_skips_dp_coordination_when_safe():
-    runner = _make_runner(need_timing=False)
-    scheduler_output = SimpleNamespace(
-        disable_profiling_timing=True, total_num_scheduled_tokens=0, num_scheduled_tokens={}
-    )
+    runner = _make_runner()
+    scheduler_output = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
     coordination_context = MagicMock()
 
     with (
@@ -752,7 +749,7 @@ def test_prepare_inputs_preserves_pcp_tokens_and_forwards_graph_padding():
 
 
 def _make_dump_runner(debugger=None):
-    runner = _make_runner(need_timing=False)
+    runner = _make_runner()
     runner.debugger = debugger
     runner.model = Mock()
     runner.prompt_logprobs_worker = None
@@ -826,7 +823,6 @@ def test_execute_model_opens_dump_window_for_real_step(stub_dp_skip_gate):
     debugger = Mock(spec=["start", "step"])
     runner = _make_dump_runner(debugger)
     scheduler_output = SimpleNamespace(
-        disable_profiling_timing=False,
         total_num_scheduled_tokens=4,
         num_scheduled_tokens={0: 4},
     )
@@ -844,7 +840,6 @@ def test_execute_model_skips_dump_when_no_tokens_scheduled(stub_dp_skip_gate):
     debugger = Mock(spec=["start", "step"])
     runner = _make_dump_runner(debugger)
     scheduler_output = SimpleNamespace(
-        disable_profiling_timing=False,
         total_num_scheduled_tokens=0,
         num_scheduled_tokens={},
     )
@@ -860,7 +855,6 @@ def test_execute_model_skips_eager_dump_for_dummy_run(stub_dp_skip_gate):
     debugger = Mock(spec=["start", "stop", "step"])
     runner = _make_dump_runner(debugger)
     scheduler_output = SimpleNamespace(
-        disable_profiling_timing=False,
         total_num_scheduled_tokens=4,
         num_scheduled_tokens={"_dummy_req_0": 4},
     )
@@ -878,7 +872,6 @@ def test_execute_model_closes_graph_dummy_run_without_writing(stub_dp_skip_gate)
     # Graph dumping starts in load_model() before capture/profile dummy runs.
     runner._debugger_started = True
     scheduler_output = SimpleNamespace(
-        disable_profiling_timing=False,
         total_num_scheduled_tokens=4,
         num_scheduled_tokens={"_dummy_req_0": 4},
     )
@@ -897,7 +890,6 @@ def test_pp_decoding_dump_finalizes_once_per_sampled_step(graph_dump, stub_dp_sk
     runner.pcp_manager = None
     runner._debugger_started = graph_dump
     scheduler_output = SimpleNamespace(
-        disable_profiling_timing=False,
         total_num_scheduled_tokens=4,
         num_scheduled_tokens={0: 4},
     )
@@ -923,7 +915,6 @@ def test_execute_model_finalizes_dump_for_pooling_pp_non_last_rank(stub_dp_skip_
     runner = _make_dump_runner(debugger)
     runner.is_pooling_model = True
     scheduler_output = SimpleNamespace(
-        disable_profiling_timing=False,
         total_num_scheduled_tokens=4,
         num_scheduled_tokens={0: 4},
     )
@@ -1008,7 +999,7 @@ def test_load_model_skips_dump_in_eager_mode():
 def test_load_model_joins_warmups_when_weight_loading_fails():
     # The background warmup threads touch the NPU device, so a failed load must
     # not leave them running.
-    runner = _make_runner(need_timing=False)
+    runner = _make_runner()
 
     with (
         patch.object(GPUModelRunner, "load_model", side_effect=RuntimeError("OOM")),
@@ -1025,7 +1016,7 @@ def test_load_model_joins_warmups_when_weight_loading_fails():
 
 @pytest.mark.parametrize("with_draft", [False, True])
 def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with_draft):
-    runner = _make_runner(need_timing=False)
+    runner = _make_runner()
     runner.device = torch.device("cpu")
     runner.load_config = SimpleNamespace(load_format="auto")
     runner.pp_handler = None
@@ -1407,7 +1398,7 @@ def test_kvpp_history_ignores_padding_and_dummy_work(
 ):
     from vllm_ascend.worker.v2.model_states import default
 
-    runner = _make_runner(need_timing=False)
+    runner = _make_runner()
     events: list[object] = []
     runner.kvpp = SimpleNamespace(
         scheduler=object() if enabled else None,
@@ -3578,7 +3569,7 @@ def test_lmhead_padding_reads_versioned_dp_sync_state(dcp_size, tokens, expected
 @pytest.mark.parametrize("lmhead_tp", [False, True])
 @pytest.mark.parametrize("first_call_fails", [False, True])
 def test_sample_tokens_refreshes_lmhead_padding_each_step(monkeypatch, lmhead_tp, first_call_fails):
-    runner = _make_runner(need_timing=False)
+    runner = _make_runner()
     runner.pcp_manager = None
     runner.max_num_reqs = 16
     runner.decode_query_len = 1

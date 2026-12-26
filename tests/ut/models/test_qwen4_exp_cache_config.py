@@ -1887,7 +1887,9 @@ def test_qsa_indexer_uses_contiguous_components_only_for_quantized_compressed() 
         ),
     }
     attn_groups = attn_utils_v2._get_cache_attention_groups(kv_cache_config, layers, {})
-    assert not attn_utils_v2._has_contiguous_cache_in_cross_group_slot(kv_cache_config, attn_groups)
+    assert not attn_utils_v2._has_contiguous_cache_in_cross_group_slot(
+        kv_cache_config, attn_groups, KVCacheLayout.LBNHC
+    )
 
 
 def test_unified_allocation_materializes_three_state_gdn_views_without_aliasing(monkeypatch) -> None:

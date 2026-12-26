@@ -986,8 +986,8 @@ class AscendConfig:
         return self
 
     # ---- derivations + cross-config downgrades/mutex ----
-    # Business validation: invoked explicitly by init_ascend_config (NOT a
-    # pydantic after-validator). Preserves the original __init__ ordering —
+    # This is not a Pydantic after-validator. init_ascend_config calls it
+    # explicitly to preserve validation order across dependent configuration updates.
     def derive_and_validate(self, vllm_config: VllmConfig) -> AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
