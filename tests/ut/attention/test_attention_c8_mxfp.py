@@ -119,6 +119,20 @@ class TestC8TransferConnector(TestBase):
         self.assertEqual(write.call_args.args[1].shape, (0, 2, 64))
         self.assertEqual(write.call_args.args[-1].numel(), 0)
 
+    def test_pcp_rejects_short_kv_input(self):
+        impl = object.__new__(AscendC8MXFPAttentionBackendImpl)
+        impl.vllm_config = SimpleNamespace(kv_transfer_config=None)
+        impl.kv_sharing_target_layer_name = None
+        x = torch.ones(2, 1, 64)
+        metadata = SimpleNamespace(num_actual_tokens=2, pcp_partitioned=True, pcp_local_num_input_tokens=4)
+
+        with (
+            patch("vllm_ascend.attention.attention_c8_mxfp.wait_for_kv_layer_from_connector"),
+            patch("torch_npu.npu_dynamic_mx_quant", return_value=(x, x), create=True),
+            self.assertRaisesRegex(RuntimeError, "PCP key input too short: 2 < 4"),
+        ):
+            impl.forward(SimpleNamespace(layer_name="attn"), x, x, x, (x,) * 4, metadata, output=x)
+
     def test_pcp_gathers_kv_before_mxfp8_quantization(self):
         impl = object.__new__(AscendC8MXFPAttentionBackendImpl)
         impl.vllm_config = SimpleNamespace(kv_transfer_config=None)

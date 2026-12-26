@@ -927,6 +927,8 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             if attn_metadata.pcp_partitioned:
                 local_tokens = attn_metadata.pcp_local_num_input_tokens
                 assert local_tokens is not None
+                if key.shape[0] < local_tokens:
+                    raise RuntimeError(f"PCP key input too short: {key.shape[0]} < {local_tokens} local tokens")
                 (key, value), slot_mapping = _gather_prefill_cache_inputs(
                     (key[:local_tokens], value[:local_tokens]),
                     attn_metadata.slot_mapping,
