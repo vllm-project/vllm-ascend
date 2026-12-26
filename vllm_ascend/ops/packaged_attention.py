@@ -580,11 +580,14 @@ def _mixed_quant_sparse_flash_mla_metadata_impl(
         has_ori_kv=has_ori_kv,
         has_cmp_kv=has_cmp_kv,
     )
+
+
 torch.library.impl(
     "vllm_ascend::mixed_quant_sparse_flash_mla_metadata",
     "CompositeExplicitAutograd",
     _mixed_quant_sparse_flash_mla_metadata_impl,
 )
+
 
 def _mixed_quant_sparse_flash_mla_impl(
     q,
