@@ -8,7 +8,7 @@ meta:
   default_variant:
     ascend_910b: ascend_w4a8
     ascend_910c: ascend_w4a8_mtp
-  date_updated: "2026-12-23"
+  date_updated: "2026-12-26"
   hardware:
     # verified: the four-node DP4/TP8 pool came up completely, /health returned
     # 200, and both a single request and 8 concurrent requests returned 200.
@@ -469,6 +469,7 @@ presets:
       - '--data-parallel-hybrid-lb'
       # The validated W4A8 PD commands omit the KV cache dtype flag.
       - '--kv-cache-dtype'
+    remove_env: [PYTORCH_NPU_ALLOC_CONF]
     workload: 'Prefill/decode separation (4P+4D), 4+4 Atlas 800I A2 (64GB x 8) nodes, Mooncake'
     source:
       label: "DeepSeek-V4-Pro tutorial, section 5.2 (A2 series tab)"
@@ -493,6 +494,10 @@ presets:
         against the official builder
 
       ## Transcription notes
+
+      This preset omits the W4A8 variant's `PYTORCH_NPU_ALLOC_CONF` because
+      v0.32.0rc1 rejects `expandable_segments:True` with `--enable-sleep-mode`
+      on both Prefill and Decode nodes.
 
       Flags and env injected by the builder's strategy/base layers (and the
       variant's own extra_env) are builder defaults, not part of the
@@ -561,7 +566,6 @@ presets:
           HCCL_CONNECT_TIMEOUT: '6000'
           OMP_PROC_BIND: 'false'
           OMP_NUM_THREADS: '10'
-          PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
           HCCL_BUFFSIZE: '1024'
           HCCL_IF_IP: $PREFILL_NODE_1
           GLOO_SOCKET_IFNAME: $IFACE_NAME
@@ -625,7 +629,6 @@ presets:
           HCCL_CONNECT_TIMEOUT: '1200'
           OMP_PROC_BIND: 'false'
           OMP_NUM_THREADS: '10'
-          PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
           HCCL_BUFFSIZE: '1800'
           HCCL_IF_IP: $DECODE_NODE_1
           GLOO_SOCKET_IFNAME: $IFACE_NAME
