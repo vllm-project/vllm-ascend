@@ -46,7 +46,7 @@ def test_window_cache_merge_preserves_packed_layout(packed):
         sliding_window=128,
         uses_packed_sfa_main_cache=packed,
     )
-    merged = Glm54WindowCacheSpec.merge([spec, replace(spec, source_layer_index=1)])
+    merged = Glm54WindowCacheSpec.merge([spec, replace(spec, source_layer_name="model.layers.1.attn")])
     assert merged.uses_packed_sfa_main_cache is packed
 
 
@@ -200,9 +200,14 @@ def test_expanded_window_slots_alias_only_their_first_cycle_owners():
     assert owners["model.layers.4.attn"] == owners["model.layers.2.attn"]
     assert owners["model.layers.5.attn"] == owners["model.layers.3.attn"]
     assert len({owners[name] for name in groups[0].layer_names}) == len(groups[0].layer_names)
-    specs["model.layers.4.attn"] = replace(specs["model.layers.4.attn"], source_layer_index=99)
-    with pytest.raises(ValueError, match="no physical attention owner"):
-        make_groups(config, specs)
+    # An exact read dependency must not silently fall back to a matching numeric index.
+    first_window = specs["model.layers.4.attn"]
+    for invalid in (
+        replace(first_window, source_layer_index=99),
+        replace(first_window, source_layer_name="other.layers.2.attn"),
+    ):
+        with pytest.raises(ValueError, match="no physical attention owner"):
+            make_groups(config, {**specs, "model.layers.4.attn": invalid})
 
 
 def test_full_checkpoint_uses_two_retention_groups_with_native_page_sizes():
@@ -253,10 +258,14 @@ def test_projected_groups_reuse_the_selected_layout_policy(monkeypatch):
 def test_later_cycles_in_one_group_do_not_share_an_allocation():
     specs = make_specs(layers=3, loop_layers=(2,))
     window_spec = specs.pop("model.layers.2.loop_kv")
-    for slot in (3, 4):
-        specs[f"model.layers.{slot}.attn"] = replace(window_spec, source_layer_index=2)
+    source = "model.layers.2.attn"
+    windows = ("model.layers.3.attn", "model.layers.4.attn")
+    for name in windows:
+        specs[name] = replace(window_spec, source_layer_name=source)
     config = make_config()
     groups = make_groups(config, specs)
+    assert groups[1].source_layers == dict.fromkeys(windows, source)
+    assert groups[1].backing_layers == {windows[0]: source}
     builder = make_builder(config)
     cost = sum(spec.page_size_bytes for spec in specs.values()) - window_spec.page_size_bytes
     assert _pool_bytes_per_block_from_builder(builder, config, groups) == cost
@@ -264,8 +273,8 @@ def test_later_cycles_in_one_group_do_not_share_an_allocation():
     assert {tensor.size for tensor in plan.kv_cache_tensors} == {8 * cost}
 
     owners = {name: index for index, tensor in enumerate(plan.kv_cache_tensors) for name in tensor.layers}
-    assert owners["model.layers.3.attn"] == owners["model.layers.2.attn"]
-    assert owners["model.layers.3.attn"] != owners["model.layers.4.attn"]
+    assert owners[windows[0]] == owners[source]
+    assert owners[windows[1]] != owners[source]
 
 
 @pytest.mark.parametrize(

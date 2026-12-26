@@ -80,7 +80,7 @@ def config():
             use_sequence_parallel_moe=False,
         ),
         cache_config=SimpleNamespace(cache_dtype="auto", enable_prefix_caching=False),
-        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE, static_forward_context={}),
         quant_config=None,
         speculative_config=None,
         kv_transfer_config=None,
@@ -181,7 +181,7 @@ def test_loop_cache_owns_no_weights_and_has_a_separate_allocation_identity():
             self.impl = Glm54SFAImpl.__new__(Glm54SFAImpl)
             self.kv_lora_rank = 512
             self.qk_rope_head_dim = 64
-            self.layer_name = "model.layers.2.attn"
+            self.layer_name = "language_model.model.layers.2.self_attn.attn"
 
         def get_kv_cache_spec(self, config):
             return AscendMLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16)
@@ -190,8 +190,10 @@ def test_loop_cache_owns_no_weights_and_has_a_separate_allocation_identity():
             return "physical-backend"
 
     source = Source()
+    source.impl.use_index_cache = False
     value = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
     cache = LoopKVCache(source, "model.layers.2.loop_kv", 128, value)
+    assert not source.impl.use_index_cache
     assert list(cache.parameters()) == []
     spec = cache.get_kv_cache_config(value).spec
     assert isinstance(spec, Glm54WindowCacheSpec)
@@ -202,6 +204,7 @@ def test_loop_cache_owns_no_weights_and_has_a_separate_allocation_identity():
     work_buffer = torch.tensor([[1, 7]])
     source.impl.topk_indices_buffer = work_buffer
     assert cache.impl.source.impl.topk_indices_buffer is work_buffer
+    assert spec.source_layer_name == source.layer_name
     assert spec.source_layer_index == 2
 
 
@@ -456,8 +459,19 @@ def test_interleaved_rope_uses_checkpoint_axis_order(multimodal):
 def test_model_rope_shares_group_metadata_without_overwriting_runner_buffers():
     main, indexer = make_metadata(2)
     window, _ = make_metadata(3)
-    unrelated = object()
-    original = {"first": main, "second": main, "window": window, "indexer": indexer, "other": unrelated}
+    unrelated, other_indexer = make_metadata(1)
+    old_cos, old_sin = torch.ones(1), torch.zeros(1)
+    unrelated.cos, unrelated.sin = old_cos, old_sin
+    original = {
+        "first": main,
+        "second": main,
+        "window": window,
+        "indexer": indexer,
+        "other": unrelated,
+        "other_indexer": other_indexer,
+        "other_alias": main,
+    }
+    owned = ("first", "second", "window", "indexer", "absent")
     ctx = SimpleNamespace(attn_metadata=original, moe_layer_index=0)
     axes = torch.tensor([0, 1, 2])
     freq = torch.tensor([1.0, 0.1, 0.01])
@@ -465,10 +479,14 @@ def test_model_rope_shares_group_metadata_without_overwriting_runner_buffers():
         for offset in (0, 5):
             positions = torch.arange(12).reshape(3, 4) + offset
             cos, sin = interleaved_rope(positions, freq, axes, torch.bfloat16)
-            with use_model_rope(positions, freq, axes, torch.bfloat16):
+            with use_model_rope(positions, freq, axes, torch.bfloat16, owned):
                 step = ctx.attn_metadata
                 assert step["first"] is step["second"] and step["first"] is not main
                 assert step["other"] is unrelated
+                assert unrelated.cos is old_cos and unrelated.sin is old_sin
+                assert step["other_indexer"] is other_indexer
+                assert step["other_alias"] is main
+                assert "absent" not in step
                 for name, count in (("first", 2), ("window", 3), ("indexer", 2)):
                     assert step[name].slot_mapping is original[name].slot_mapping
                     torch.testing.assert_close(step[name].cos, cos[:count])
@@ -513,17 +531,18 @@ def test_single_token_sequence_parallel_restores_live_row_between_layers(monkeyp
 
 
 @pytest.mark.parametrize("cycles", [2, 3])
-def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkeypatch, cycles):
+@pytest.mark.parametrize("anchor", [1, 2])
+def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkeypatch, cycles, anchor):
     value = config()
     text = value.model_config.hf_config
     text.loop_cycles = cycles
     text.hidden_size, text.vocab_size = 4, 8
     text.rms_norm_eps = 1e-5
-    text.indexer_types = ["full", "shared"] * 3
+    text.indexer_types = ["full" if i in (0, anchor, 4) else "shared" for i in range(6)]
     value.scheduler_config = SimpleNamespace(max_num_batched_tokens=8, max_num_seqs=2)
     value.parallel_config.enable_eplb = False
     value.parallel_config.eplb_config = SimpleNamespace(num_redundant_experts=0)
-    value.compilation_config.static_forward_context = {}
+    value.compilation_config.static_forward_context = {"unrelated.attn": object()}
     value.compilation_config.static_all_moe_layers = []
 
     class PhysicalLayer(nn.Module):
@@ -541,6 +560,7 @@ def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkey
             attention.kv_lora_rank, attention.qk_rope_head_dim = 512, 64
             attention.layer_name = f"{prefix}.self_attn.attn"
             attention.impl = Glm54SFAImpl.__new__(Glm54SFAImpl)
+            attention.impl.use_index_cache = False
             attention.impl.topk_indices_buffer = topk_indices_buffer
             attention.impl.index_group_builder = index_group_builder
             wrapper.mla_attn = attention
@@ -557,6 +577,7 @@ def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkey
     monkeypatch.setattr(deepseek_v2, "get_fused_shared_expert_layers", lambda *args, **kwargs: [])
     monkeypatch.setattr(deepseek_v2, "RMSNorm", lambda *args, **kwargs: nn.Identity())
     model = Glm54Model(vllm_config=value, prefix="model")
+    assert set(model.rope_layer_names) == set(value.compilation_config.static_forward_context) - {"unrelated.attn"}
     assert len(model.layers) == 4 + 2 * cycles
     assert model.layers[4].mlp is model.layers[2].mlp
     assert model.layers[5].mlp is model.layers[3].mlp
@@ -568,14 +589,21 @@ def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkey
     assert window.impl.source is model.layers[2].self_attn.mla_attn.mla_attn
     assert implementations[2].topk_indices_buffer is implementations[3].topk_indices_buffer
     assert model.layers[5].self_attn.mla_attn.impl.source.impl is implementations[3]
-    assert implementations[2].use_index_cache
+    assert [i for i, impl in enumerate(implementations) if impl.use_index_cache] == [anchor]
     if cycles == 3:
         third = model.layers[6].self_attn.mla_attn
         assert third.impl.source is window.impl.source
         assert third.layer_name != window.layer_name and third.kv_cache is not window.kv_cache
-    implementations[2].topk_indices_buffer.fill_(2)
+    retained = torch.tensor([[2, -1, 1, 7]], dtype=torch.int32)
+    implementations[anchor].topk_indices_buffer.fill_(-1)
+    implementations[anchor]._update_indexcache_topk_indices(retained)
     implementations[4].topk_indices_buffer.fill_(9)
-    assert torch.all(window.impl.source.impl.topk_indices_buffer == 2)
+    for slot in range(model.loop_layout.first_loop_end, model.loop_layout.coda_start):
+        source = model.layers[slot].self_attn.mla_attn.impl.source.impl
+        assert source.topk_indices_buffer is implementations[anchor].topk_indices_buffer
+        selected = source.get_loop_topk(torch.tensor([3]))
+        assert selected[0, :4].tolist() == [2, 1, -1, -1]
+    torch.testing.assert_close(implementations[anchor].topk_indices_buffer[:1, :4], retained)
     coda = model.loop_layout.coda_start
     order = [0, 1] + [2, 3] * cycles + [coda, coda + 1]
     assert value.compilation_config.static_all_moe_layers == [f"model.layers.{index}.mlp.experts" for index in order]
@@ -591,6 +619,7 @@ def test_loop_reuses_layers_materializes_residuals_and_clears_step_state(fail_se
     original = {"layer": metadata}
     ctx = SimpleNamespace(attn_metadata=original)
     model.rope_axes = torch.tensor([0, 1])
+    model.rope_layer_names = ("layer",)
     model.rope_frequency = torch.tensor([1.0, 0.01])
     calls = []
 
@@ -638,6 +667,7 @@ def test_cycle_input_is_preserved_when_decoder_updates_its_input_in_place():
     model = Glm54Model.__new__(Glm54Model)
     nn.Module.__init__(model)
     model.rope_frequency = model.rope_axes = None
+    model.rope_layer_names = ()
     model.loop_layout = Glm54Layout(0, 1, 2, 1)
     model.end_layer = 2
 
