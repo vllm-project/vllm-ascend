@@ -599,6 +599,112 @@ def _fused_sample_kernel(
         tl.store(sampled_ptr + token_idx, sampled_token)
 
 
+@triton.jit(
+    do_not_specialize=[
+        "logits_cache_stride_0",
+        "logits_cache_stride_1",
+        "logits_stride",
+        "num_tokens",
+        "vocab_size",
+        "num_blocks",
+    ]
+)
+def _fused_sample_greedy_kernel(
+    sampled_ptr,
+    logits_ptr,
+    logits_stride,
+    expanded_idx_mapping_ptr,
+    temp_ptr,
+    seeds_ptr,
+    pos_ptr,
+    logits_cache_ptr,
+    logits_cache_stride_0,
+    logits_cache_stride_1,
+    logits_cache_col_ptr,
+    num_tokens,
+    vocab_size,
+    num_blocks,
+    COARSE_BLOCK_SIZE: tl.constexpr,
+    FINE_BLOCK_SIZE: tl.constexpr,
+    NUM_FINE_BLOCKS: tl.constexpr,
+    NUM_SUB_BLOCKS: tl.constexpr,
+    SUB_BLOCK_SIZE: tl.constexpr,
+    NUM_BLOCKS: tl.constexpr,
+    APPLY_TEMPERATURE: tl.constexpr,
+    IS_DRAFTING: tl.constexpr,
+    PER_TOKEN_COL: tl.constexpr,
+):
+    # One program owns one row. Random rows reuse the existing fused sampler.
+    token_idx = tl.program_id(0).to(tl.int64)
+    req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx).to(tl.int64)
+    is_valid_req = req_state_idx >= 0
+    temp = tl.load(temp_ptr + req_state_idx, mask=is_valid_req, other=0.0).to(tl.float32)
+
+    if temp != 0.0:
+        _fused_sample_kernel(
+            sampled_ptr,
+            logits_ptr,
+            logits_stride,
+            expanded_idx_mapping_ptr,
+            temp_ptr,
+            seeds_ptr,
+            pos_ptr,
+            logits_cache_ptr,
+            logits_cache_stride_0,
+            logits_cache_stride_1,
+            logits_cache_col_ptr,
+            num_tokens,
+            vocab_size,
+            num_blocks,
+            COARSE_BLOCK_SIZE,
+            FINE_BLOCK_SIZE,
+            NUM_FINE_BLOCKS,
+            NUM_SUB_BLOCKS,
+            SUB_BLOCK_SIZE,
+            NUM_BLOCKS,
+            APPLY_TEMPERATURE,
+            IS_DRAFTING,
+            PER_TOKEN_COL,
+        )
+    else:
+        cache_col = 0
+        if logits_cache_ptr is not None:
+            if logits_cache_col_ptr is not None:
+                if PER_TOKEN_COL:
+                    cache_col = tl.load(logits_cache_col_ptr + token_idx).to(tl.int64)
+                else:
+                    cache_col = tl.load(logits_cache_col_ptr).to(tl.int64)
+        block_ids = tl.arange(0, NUM_BLOCKS)
+        block_max_v = tl.full((NUM_BLOCKS,), float("-inf"), tl.float32)
+        block_argmax_v = tl.zeros((NUM_BLOCKS,), tl.int64)
+        chunk_ids = tl.arange(0, COARSE_BLOCK_SIZE)
+        for b in tl.range(0, num_blocks.to(tl.int64)):
+            base = b * COARSE_BLOCK_SIZE
+            offsets = base + chunk_ids
+            mask = offsets < vocab_size
+            logits = tl.load(
+                logits_ptr + token_idx * logits_stride + offsets,
+                mask=mask,
+                other=float("-inf"),
+            ).to(tl.float32)
+            if logits_cache_ptr is not None:
+                tl.store(
+                    logits_cache_ptr
+                    + req_state_idx * logits_cache_stride_0
+                    + cache_col * logits_cache_stride_1
+                    + offsets,
+                    logits,
+                    mask=mask & is_valid_req,
+                )
+            block_max, block_argmax = tl.max(logits, axis=0, return_indices=True)
+            sel = block_ids == b
+            block_max_v = tl.where(sel, block_max, block_max_v)
+            block_argmax_v = tl.where(sel, (base + block_argmax).to(tl.int64), block_argmax_v)
+        greedy_block = tl.argmax(block_max_v, axis=0)
+        greedy_token = tl.sum(tl.where(block_ids == greedy_block, block_argmax_v, 0), axis=0)
+        tl.store(sampled_ptr + token_idx, greedy_token)
+
+
 def _categorical_sample(
     logits: torch.Tensor,
     expanded_idx_mapping: torch.Tensor,
@@ -640,17 +746,24 @@ def _categorical_sample(
     # Fusion is enabled only on validated hardware profiles. The vocabulary
     # bound limits compile-time per-token state; batch size does not restrict dispatch.
     vectorcore_num = _get_vectorcore_num()
-    if (
-        get_current_hardware_profile().supports(HardwareCapability.FUSED_CATEGORICAL_SAMPLING)
-        and padded_f <= _FUSED_MAX_NUM_BLOCKS
-    ):
+    profile = get_current_hardware_profile()
+    if profile.supports(HardwareCapability.FUSED_CATEGORICAL_SAMPLING) and padded_f <= _FUSED_MAX_NUM_BLOCKS:
         sampled = torch.empty(num_tokens, dtype=torch.int64, device=logits.device)
         grid = (min(vectorcore_num, num_tokens),)
+        kernel = _fused_sample_kernel
+        if (
+            profile.supports(HardwareCapability.FUSED_CATEGORICAL_SKIP_GREEDY_MASS)
+            and num_tokens <= vectorcore_num
+            and logits.dtype == torch.float32
+            and (logits_cache is None or logits_cache.dtype == torch.float32)
+        ):
+            kernel = _fused_sample_greedy_kernel
+            grid = (num_tokens,)
         # Mirror the two-kernel dispatch: the draft step is bound only when
         # the logits cache is present, so sampling is invariant to batch
         # size and path selection for cache-absent calls.
         draft_step = logits_cache_col if logits_cache is not None else None
-        _fused_sample_kernel[grid](
+        kernel[grid](
             sampled,
             logits,
             logits.stride(0),

@@ -144,6 +144,8 @@ class HardwareCapability(Enum):
     # TODO: A5 performance is pending validation because A5 hardware is unavailable;
     # add A5 performance results and enable this capability once hardware is available.
     FUSED_CATEGORICAL_SAMPLING = auto()
+    # Skip probability-mass work for zero-temperature rows inside the fused sampler.
+    FUSED_CATEGORICAL_SKIP_GREEDY_MASS = auto()
     # Use npu_rotary_mul with adjacent pairs (rotary_mode="interleave").
     FUSED_ROTARY_MUL_INTERLEAVE = auto()
     # Pass ``glu_alpha`` and ``glu_bias`` to the fused dequant-SwiGLU-quant operator.
@@ -486,6 +488,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
                 HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
                 HardwareCapability.FUSED_CATEGORICAL_SAMPLING,
+                HardwareCapability.FUSED_CATEGORICAL_SKIP_GREEDY_MASS,
                 HardwareCapability.MM_REDUCE_SCATTER_BF16,
                 HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
                 HardwareCapability.RMS_NORM_CAST,
