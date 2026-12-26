@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -12,6 +13,7 @@ from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm_ascend.models.deepseek_v4.vl_model import (
     AscendDeepseekV4ForConditionalGeneration,
 )
+from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 
 def test_vision_wrapper_exposes_dspark_aux_hidden_state_interface():
@@ -102,8 +104,14 @@ def test_embed_input_ids_without_image_params_is_passthrough(vision_wrapper):
 
 
 def test_vision_wrapper_exposes_mm_prefix_attributes_for_mrv2():
-    state = object.__new__(DefaultModelState)
-    state.model = AscendDeepseekV4ForConditionalGeneration.__new__(AscendDeepseekV4ForConditionalGeneration)
+    model = AscendDeepseekV4ForConditionalGeneration.__new__(AscendDeepseekV4ForConditionalGeneration)
+    if hasattr(model, "get_model_state_cls"):
+        state_cls = model.get_model_state_cls()
+        assert issubclass(state_cls, AscendModelState)
+    else:
+        state_cls = DefaultModelState
+    state: Any = object.__new__(state_cls)
+    state.model = model
     state.model_config = SimpleNamespace(hf_text_config=SimpleNamespace(), get_sliding_window=lambda: 2)
     state.mm_prefix_ranges = {}
     state.rope_state = state.prompt_embeds_state = None

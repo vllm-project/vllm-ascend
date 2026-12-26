@@ -554,8 +554,15 @@ class NPUModelRunner(GPUModelRunner):
         )
 
     def _has_target_vision_dsa_attention(self) -> bool:
-        # Only DeepSeek-V4 Vision on AscendDSABackend builds dynamic
-        # vision_swa_indices; other mm_prefix_lm models keep decode graph dispatch.
+        # An APC hit ending one token before an image boundary leaves a 1-token
+        # in-image tail that upstream GPUModelRunner.gather_batch_req_state marks
+        # as decode-graph eligible, while narrow-window vision DSA (like upstream
+        # sparse_swa.py) requires bidirectional image SWA indices unavailable in
+        # captured decode graphs. Gate this opt-out to DeepSeek-V4 Vision on
+        # AscendDSABackend so other models keep decode-graph dispatch.
+        # TODO: Upstream the 1-token in-image APC tail fix to vLLM
+        # (GPUModelRunner / sparse_swa) and remove this runner-side gate once
+        # upstream handles it natively.
         model_config = getattr(self, "model_config", None)
         hf_config = getattr(model_config, "hf_config", None)
         if not (

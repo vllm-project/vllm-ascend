@@ -4879,7 +4879,7 @@ def test_ascend_model_state_forwards_mm_prefix_ranges_across_pp_stages(monkeypat
             multimodal_config=None,
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=32),
-        compilation_config=SimpleNamespace(cudagraph_mm_encoder=False),
+        compilation_config=SimpleNamespace(cudagraph_mm_encoder=False, static_forward_context={}),
         observability_config=SimpleNamespace(enable_mm_processor_stats=False),
         parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
     )
