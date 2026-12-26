@@ -491,10 +491,10 @@ class TestIndexerOps:
 
     def test_mxfp4_select_topk_routes_to_packed_operator(self):
         indexer_ops = AscendIndexerOps(index_topk=5, indexer_k_dtype=torch.uint8)
-        query = torch.zeros((2, 2, 64), dtype=torch.uint8)
+        query = torch.zeros((2, 2, 64), dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
         key_cache = torch.zeros((1, 1, 1, 64), dtype=torch.uint8)
         scale_cache = torch.zeros((1, 1, 1, 4), dtype=torch.uint8)
-        query_scale = torch.zeros((2, 2, 4), dtype=torch.uint8)
+        query_scale = torch.zeros((2, 2, 2, 2), dtype=torch.uint8).view(torch.float8_e8m0fnu)
         weights = torch.ones((2, 2))
         topk_indices = torch.tensor([[[1, 2]]], dtype=torch.int32)
         metadata = SimpleNamespace(
@@ -520,6 +520,7 @@ class TestIndexerOps:
         assert actual is topk_indices
         packaged_op.assert_called_once()
         kwargs = packaged_op.call_args.kwargs
+        assert kwargs["query"] is query
         assert kwargs["key"] is key_cache
         assert kwargs["quant_mode"] == 5
         assert kwargs["query_dequant_scale"] is query_scale
