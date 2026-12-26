@@ -379,57 +379,107 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         if self._shutdown:
             return
         self._shutdown = True
+        first_error: BaseException | None = None
+
+        def _record_error(error: BaseException) -> None:
+            nonlocal first_error
+            if first_error is None:
+                first_error = error
+
         dispatcher = getattr(self, "_dispatcher", None)
         if dispatcher is not None:
             self._dispatch_stop.set()
             self._push_ready.set()
-            dispatcher.join()
+            try:
+                dispatcher.join()
+            except BaseException as error:
+                _record_error(error)
         if self._control_server is not None:
-            self._reservations.begin_shutdown()
-        self._flush_pending_pushes()
-        for record in self._producer_pushes.cancel_requests(None):
-            self._producer_pushes.submit_cancel(
-                record,
-                self._io_executor,
-                self._cancel_orphaned_reservation,
-            )
+            try:
+                self._reservations.begin_shutdown()
+            except BaseException as error:
+                _record_error(error)
+        try:
+            self._flush_pending_pushes()
+        except BaseException as error:
+            _record_error(error)
+        try:
+            for record in self._producer_pushes.cancel_requests(None):
+                self._producer_pushes.submit_cancel(
+                    record,
+                    self._io_executor,
+                    self._cancel_orphaned_reservation,
+                )
+        except BaseException as error:
+            _record_error(error)
         # Async GETs may still submit direct P2P readers. Keep their send,
         # reservation and fanout dependencies alive until every GET settles.
         async_store_get = getattr(self, "_async_store_get", None)
-        async_error: BaseException | None = None
         if async_store_get is not None:
             try:
                 async_store_get.close()
             except BaseException as error:
                 # Still join possible native readers before propagating fatal.
-                async_error = error
-        self._control_executor.shutdown(wait=True)
+                _record_error(error)
+        try:
+            self._control_executor.shutdown(wait=True)
+        except BaseException as error:
+            _record_error(error)
         get_executor = getattr(self, "_get_executor", None)
         if get_executor is not None:
-            get_executor.shutdown(wait=True)
-        self._producer_pushes.submit_batches(
-            self._io_executor,
-            self._push_batch,
-            wait=True,
-        )
-        self._io_executor.shutdown(wait=True)
+            try:
+                get_executor.shutdown(wait=True)
+            except BaseException as error:
+                _record_error(error)
+        try:
+            self._producer_pushes.submit_batches(
+                self._io_executor,
+                self._push_batch,
+                wait=True,
+            )
+        except BaseException as error:
+            _record_error(error)
+        try:
+            self._io_executor.shutdown(wait=True)
+        except BaseException as error:
+            _record_error(error)
         if self._shard_pool is not None:
-            self._shard_pool.shutdown(wait=True)
-        self._control_client.close()
+            try:
+                self._shard_pool.shutdown(wait=True)
+            except BaseException as error:
+                _record_error(error)
+        try:
+            self._control_client.close()
+        except BaseException as error:
+            _record_error(error)
         if self._output_store is not None:
             # No producer task can choose or submit a Store path after this
             # point. Drain Store before releasing its arena or shared engine.
-            self._output_store.shutdown()
-            self._output_store = None
+            try:
+                self._output_store.shutdown()
+            except BaseException as error:
+                _record_error(error)
+            finally:
+                self._output_store = None
         drained = True
         if self._control_server is not None:
-            drained = self._reservations.wait_for_writers(self._shutdown_drain_timeout_s)
-            self._control_server.close()
+            try:
+                drained = self._reservations.wait_for_writers(self._shutdown_drain_timeout_s)
+            except BaseException as error:
+                drained = False
+                _record_error(error)
+            try:
+                self._control_server.close()
+            except BaseException as error:
+                _record_error(error)
         if not drained:
             logger.error("Timed out waiting for Mooncake EC writers; keeping the consumer receive pool registered")
-        self._retain_native_owners()
-        if async_error is not None:
-            raise async_error
+        try:
+            self._retain_native_owners()
+        except BaseException as error:
+            _record_error(error)
+        if first_error is not None:
+            raise first_error
 
     def _reserve_push_destination(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Set the control-thread NPU device before reserving receive memory."""
