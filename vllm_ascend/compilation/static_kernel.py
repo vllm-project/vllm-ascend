@@ -6,6 +6,7 @@ import logging
 import os
 import signal
 from collections.abc import Callable
+from enum import Enum
 
 import torch
 from vllm import envs
@@ -28,16 +29,51 @@ STATIC_KERNEL_BLACKLIST = (
 )
 
 
+class StaticKernelMode(Enum):
+    DISABLED = "disabled"
+    FX = "enabled through single-worker model compilation"
+    WARMUP = "enabled during graph warmup"
+
+
+def _capture_topology_error(vllm_config: VllmConfig) -> str | None:
+    parallel = vllm_config.parallel_config
+    if parallel.pipeline_parallel_size > 1:
+        return "Static kernel compilation during graph warmup requires PP=1"
+    spec = vllm_config.speculative_config
+    if spec is not None and not spec.enforce_eager:
+        draft_parallel = spec.draft_parallel_config
+        if draft_parallel is not None and draft_parallel.tensor_parallel_size != parallel.tensor_parallel_size:
+            return "Static kernel compilation requires target and draft to use the same TP ranks"
+    return None
+
+
+def static_kernel_mode(vllm_config: VllmConfig, config: AscendCompilationConfig) -> StaticKernelMode:
+    """Choose the owner of static compilation before constructing or loading an FX graph."""
+    if not config.enable_static_kernel:
+        return StaticKernelMode.DISABLED
+    if not config.enable_npugraph_ex:
+        return StaticKernelMode.WARMUP  # The existing explicit capture path validates its topology at startup.
+    world = vllm_config.parallel_config.world_size_across_dp
+    actual = torch.distributed.get_world_size() if torch.distributed.is_initialized() else world
+    if actual == world == 1:
+        return StaticKernelMode.FX
+    # TorchNPU uses the default world for new_group, not the TP group of the
+    # FX graph. Never turn local shape misses into collective operations.
+    if (
+        actual != world
+        or _capture_topology_error(vllm_config) is not None
+        or vllm_config.parallel_config.use_ubatching
+        or vllm_config.is_mm_encoder_only
+        or getattr(envs, "VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME", False)
+    ):
+        return StaticKernelMode.DISABLED
+    return StaticKernelMode.WARMUP
+
+
 def initialize_static_kernel_runtime(vllm_config: VllmConfig, *, capture: bool = False) -> None:
     if capture:
-        parallel = vllm_config.parallel_config
-        if parallel.pipeline_parallel_size > 1:
-            raise RuntimeError("Static kernel compilation during graph warmup requires PP=1")
-        spec = vllm_config.speculative_config
-        if spec is not None and not spec.enforce_eager:
-            draft_parallel = spec.draft_parallel_config
-            if draft_parallel is not None and draft_parallel.tensor_parallel_size != parallel.tensor_parallel_size:
-                raise RuntimeError("Static kernel compilation requires target and draft to use the same TP ranks")
+        if error := _capture_topology_error(vllm_config):
+            raise RuntimeError(error)
 
         handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
         try:
@@ -82,7 +118,9 @@ def prepare_static_kernels(forward_fn: Callable[[CUDAGraphMode], None], config: 
         nonlocal forward_started
         forward_started = True
         forward_fn(CUDAGraphMode.NONE)
-        torch.npu.synchronize()
+        # The vendor collector may itself be recording a temporary ACL graph.
+        if not torch.npu.is_current_stream_capturing():
+            torch.npu.synchronize()
 
     compile_static_kernel(collect, config=options)
     if not forward_started:
