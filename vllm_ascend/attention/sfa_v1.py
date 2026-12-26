@@ -1034,7 +1034,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.layer_name = kwargs.get("layer_name")
         hf_config = self.vllm_config.model_config.hf_config
         hf_text_config = getattr(self.vllm_config.model_config, "hf_text_config", None)
-        self.is_kimi_k31 = hf_config.model_type == "kimi_k31" or getattr(type(hf_config), "is_kimi_k31", False)
+        self.is_kimi_k31 = hf_config.model_type == "kimi_k31" or getattr(hf_config, "is_kimi_k31", False)
         self._decode_o_proj_out = (
             self.is_kimi_k31
             and not self.use_pcp

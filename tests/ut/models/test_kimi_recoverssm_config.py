@@ -11,7 +11,6 @@ from vllm_ascend.models.kimi_k3.recoverssm_config import (
     validate_request_indexed_kda_recoverssm,
 )
 from vllm_ascend.patch.platform import patch_replayssm_config
-from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31TextConfig
 
 
 def make_config(text_config=None):
@@ -33,13 +32,9 @@ def make_config(text_config=None):
     )
 
 
-@pytest.mark.parametrize(
-    "text_config_cls",
-    [KimiLinearConfig, KimiK31TextConfig],
-)
 @pytest.mark.parametrize("prefix_caching", [False, True])
-def test_text_config_contract_selects_recoverssm(text_config_cls, prefix_caching):
-    text_config = text_config_cls(linear_attn_config={"kda_layers": [1], "full_attn_layers": []})
+def test_text_config_contract_selects_recoverssm(prefix_caching):
+    text_config = KimiLinearConfig(linear_attn_config={"kda_layers": [1], "full_attn_layers": []})
     config = make_config(text_config)
     config.cache_config.enable_prefix_caching = prefix_caching
     assert supports_request_indexed_kda_recoverssm(config)
@@ -133,10 +128,9 @@ def test_recoverssm_accepts_additional_kv_connectors(connector, monkeypatch):
     validate_request_indexed_kda_recoverssm(config)
 
 
-@pytest.mark.parametrize("text_config_cls", [KimiLinearConfig, KimiK31TextConfig])
 @pytest.mark.parametrize("use_ascend_store", [False, True], ids=["local", "ascend-store"])
-def test_platform_validator_derives_kda_flag(text_config_cls, use_ascend_store):
-    config = make_config(text_config_cls(linear_attn_config={"kda_layers": [1], "full_attn_layers": []}))
+def test_platform_validator_derives_kda_flag(use_ascend_store):
+    config = make_config(KimiLinearConfig(linear_attn_config={"kda_layers": [1], "full_attn_layers": []}))
     if use_ascend_store:
         config.kv_transfer_config = SimpleNamespace(kv_connector="AscendStoreConnector")
 

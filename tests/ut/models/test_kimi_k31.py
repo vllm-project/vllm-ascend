@@ -11,17 +11,32 @@ from vllm.config import ModelConfig, VllmConfig, get_current_vllm_config, set_cu
 from vllm.model_executor.model_loader import utils as loader_utils
 from vllm.model_executor.models.config import MODELS_CONFIG_MAP, VerifyAndUpdateConfig
 from vllm.model_executor.models.utils import init_vllm_registered_model
+from vllm.transformers_utils.configs.kimi_k3 import KimiK3Config
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, PreprocessType
 from vllm_ascend.models import register_model
+from vllm_ascend.models.kimi_k3.config import (
+    KIMI_MODEL_CONFIG_ARCHITECTURES,
+    KIMI_TEXT_MODEL_CONFIG_ARCHITECTURES,
+    AscendKimiModelConfig,
+    register_model_config_hooks,
+)
 from vllm_ascend.models.kimi_k3.kimi_k3 import AscendKimiMLAAttention
 from vllm_ascend.ops import rotary_embedding
-from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31Config, KimiK31TextConfig
+from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31Config
 from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.quantization.methods import AscendW8A8MXFP8DynamicLinearMethod
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _register_ascend_model_config_hooks():
+    # The hook registration used to be an import side effect of the patch
+    # module; it now runs from NPUPlatform.pre_register_and_update, which this
+    # CPU test never reaches.
+    register_model_config_hooks()
 
 
 def text_config(**changes):
@@ -41,13 +56,24 @@ def text_config(**changes):
     return config
 
 
+def _apply_model_hook(config, hook=AscendKimiModelConfig):
+    model = SimpleNamespace(
+        hf_config=config,
+        hf_text_config=config.text_config,
+        model_arch_config=SimpleNamespace(),
+    )
+    hook.verify_and_update_model_config(model)
+    return model
+
+
 def test_nested_dsa_config_roundtrip_and_layer_numbering():
     config = KimiK31Config(text_config=text_config())
     text = config.text_config
-    assert isinstance(text, KimiK31TextConfig)
+    _apply_model_hook(config)
     assert text.index_n_heads == 32
     assert text.index_topk == 2048
     assert text.index_rope_dim == 0
+    assert text.is_kimi_k31 is True
     assert text.is_kda_layer(0)
     assert not text.is_dsa_layer(0)
     assert text.is_dsa_layer(3)
@@ -56,6 +82,46 @@ def test_nested_dsa_config_roundtrip_and_layer_numbering():
     assert restored.supports_dspark_device_length_flash_attn is True
     assert restored.text_config.dsa_config == text.dsa_config
     assert restored.text_config.is_dsa_layer(4)
+
+
+def test_kimi_architectures_use_the_ascend_config_hook():
+    for architecture in (*KIMI_MODEL_CONFIG_ARCHITECTURES, *KIMI_TEXT_MODEL_CONFIG_ARCHITECTURES):
+        assert MODELS_CONFIG_MAP[architecture] is AscendKimiModelConfig
+
+
+def test_kimi_k3_config_with_dsa_schema_is_not_marked_k31():
+    values = text_config()
+    values["dsa_config"]["dsa_layers"] = [0, 4]  # Invalid for K3.1, ignored for K3.
+    config = KimiK3Config(text_config=values)
+    model = SimpleNamespace(
+        hf_config=config,
+        hf_text_config=config.text_config,
+        model_arch_config=SimpleNamespace(),
+    )
+    AscendKimiModelConfig.verify_and_update_model_config(model)
+    assert config.model_type == "kimi_k3"
+    assert not getattr(config, "is_kimi_k31", False)
+    assert not getattr(config.text_config, "is_kimi_k31", False)
+
+
+@pytest.mark.parametrize("architecture", KIMI_TEXT_MODEL_CONFIG_ARCHITECTURES)
+def test_kimi_text_architecture_hook_applies_k31_dsa_fields(architecture):
+    config = KimiK31Config(text_config=text_config())
+    _apply_model_hook(config, MODELS_CONFIG_MAP[architecture])
+    text = config.text_config
+    assert text.is_kimi_k31 is True
+    assert text.index_topk == 2048
+    assert text.index_n_heads == 32
+    assert text.index_head_dim == 128
+    assert text.index_rope_dim == 0
+    assert text.index_topk_freq == 1
+    assert text.index_skip_topk_offset == 1
+
+    values = text_config()
+    values["dsa_config"]["dsa_layers"] = [0, 4]
+    config = KimiK31Config(text_config=values)
+    with pytest.raises(ValueError):
+        _apply_model_hook(config, MODELS_CONFIG_MAP[architecture])
 
 
 @pytest.mark.parametrize("method", ["dspark", "eagle3", "mtp"])
@@ -124,6 +190,7 @@ def test_sfa_k31_identity_in_registered_inner_model_context(tmp_path, monkeypatc
         )
     )
     assert outer.model_config.hf_config.supports_dspark_device_length_flash_attn is True
+    assert outer.model_config.hf_text_config.is_kimi_k31 is True
     ascend_config = SimpleNamespace(
         enable_sparse_sfa_c8=False,
         enable_sparse_sfa_turboquant=False,
@@ -177,9 +244,8 @@ def test_sfa_k31_identity_in_registered_inner_model_context(tmp_path, monkeypatc
     inner_hf = outer.model_config.hf_config.text_config
     architectures = ["KimiLinearForCausalLM"]
     if inner_kind == "kimi_linear":
-        inner_hf = KimiLinearConfig(**inner_hf.to_dict())
-        # An instance field must not impersonate the dedicated config class.
-        inner_hf.is_kimi_k31 = True
+        # A plain KimiLinearConfig with the same nested dsa_config is not K3.1.
+        inner_hf = KimiLinearConfig(**text_config(mla_use_nope=True))
     elif inner_kind == "llama":
         from vllm.model_executor.models import llama
 
@@ -217,8 +283,9 @@ def test_sfa_k31_identity_in_registered_inner_model_context(tmp_path, monkeypatc
 def test_invalid_dsa_layer_layout_is_rejected(layers):
     values = text_config()
     values["dsa_config"]["dsa_layers"] = layers
+    config = KimiK31Config(text_config=values)
     with pytest.raises(ValueError):
-        KimiK31TextConfig(**values)
+        _apply_model_hook(config)
 
 
 class TupleLinear(nn.Linear):

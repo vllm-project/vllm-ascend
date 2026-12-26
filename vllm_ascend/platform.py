@@ -406,6 +406,16 @@ class NPUPlatform(Platform):
 
         adapt_patch(is_global_patch=True)
         apply_ascend_breakable_cudagraph_allowlist()
+
+        # Register the per-architecture model config hooks before
+        # ``VllmConfig.__post_init__`` dispatches them. Import lazily: the hook
+        # module imports vLLM's model-config registry, which accesses
+        # ``current_platform`` and must not run while this platform is being
+        # imported.
+        from vllm_ascend.models.kimi_k3.config import register_model_config_hooks
+
+        register_model_config_hooks()
+
         # Eager side-effect import: registers the Ascend KV-cache dtype
         # handlers (fp8 -> torch.float8_e4m3fn, int8, mxfp8) via vLLM's
         # register_kv_cache_dtype mechanism. This runs in the launcher
