@@ -62,7 +62,11 @@ from vllm.v1.worker.utils import AttentionGroup, select_common_block_size
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_views_for_spec
 from vllm_ascend.attention.attention_int8_gqa import qfa_int8_cache_spec, qfa_int8_paged_cache_views
-from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.attention_v1 import (
+    AscendAttentionBackend,
+    AscendAttentionState,
+    AscendC8AttentionBackendImpl,
+)
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
@@ -1318,6 +1322,13 @@ def _uses_contiguous_cache_components(backend: Any, layer_spec: KVCacheSpec) -> 
     return bool(hook(layer_spec)) if callable(hook) else bool(hook)
 
 
+def _uses_static_c8_int8_kv_cache(vllm_config: VllmConfig) -> bool:
+    if not getattr(getattr(vllm_config, "quant_config", None), "enable_c8_quant", False):
+        return False
+    cache_dtype = getattr(getattr(vllm_config, "cache_config", None), "cache_dtype", "auto")
+    return cache_dtype not in ("auto", "float16", "bfloat16", "float32")
+
+
 def _supports_kv_cache_runtime_views(backend: Any, layer_spec: KVCacheSpec) -> bool:
     return (
         hasattr(backend, "get_runtime_shapes_and_dtypes")
@@ -1571,6 +1582,7 @@ def unified_allocate_kv_cache(
     return KVCacheViews(caches, memory, group_sizes)
 
 
+_GEMMA4_MODEL_TYPES = ("gemma4", "gemma4_mtp", "gemma4_text")
 _UNIFIED_KV_CACHE_MODEL_TYPES = (
     "deepseek_v4",
     "deepseek_v41",
@@ -1594,17 +1606,89 @@ _UNIFIED_KV_CACHE_MODEL_TYPES = (
 )
 
 
+def _is_gemma4_model(vllm_config: VllmConfig) -> bool:
+    model_config = getattr(vllm_config, "model_config", None)
+    hf_text_config = getattr(model_config, "hf_text_config", None)
+    text_model_type = getattr(hf_text_config, "model_type", None)
+    if text_model_type is not None:
+        return text_model_type in _GEMMA4_MODEL_TYPES
+    hf_config = getattr(model_config, "hf_config", None)
+    text_config = getattr(hf_config, "text_config", None)
+    return any(getattr(cfg, "model_type", None) in _GEMMA4_MODEL_TYPES for cfg in (hf_config, text_config))
+
+
+def _can_use_gemma4_unified_kv_cache(
+    vllm_config: VllmConfig,
+    kv_cache_groups: Sequence["KVCacheGroup"],
+    attn_layers: Mapping[str, AttentionLayerBase],
+) -> bool:
+    """Check the same physical cache owners for budgeting and allocation."""
+    shared_layers = get_shared_kv_cache_layers(vllm_config)
+    static_c8_int8 = _uses_static_c8_int8_kv_cache(vllm_config)
+    has_owner = False
+    for group in kv_cache_groups:
+        for name, spec in get_group_layer_layouts(group, excluded_layers=shared_layers).items():
+            layer = attn_layers.get(name)
+            if layer is None or isinstance(getattr(layer, "impl", None), AscendC8AttentionBackendImpl):
+                return False
+            has_owner = True
+            backend = layer.get_attn_backend()
+            if backend is AscendAttentionBackend:
+                if static_c8_int8:
+                    return False
+                if isinstance(spec, AttentionSpec) and requires_contiguous_pa_kv_cache(layer, vllm_config, spec):
+                    return False
+                continue
+            # Match FA3 without importing its optional operator package.
+            if backend.full_cls_name() != (
+                "vllm_ascend.attention.flash_attention_v3",
+                "AscendFlashAttentionBackend",
+            ):
+                return False
+    return has_owner
+
+
+def _can_use_gemma4_unified_kv_cache_for_groups(
+    vllm_config: VllmConfig,
+    kv_cache_groups: Sequence["KVCacheGroup"],
+) -> bool:
+    """Check whether Gemma 4 multi-group pool sizing can use the unified pool."""
+    layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+    if not (
+        layout.is_layer_compact
+        and layout.is_block_compact
+        and not any(
+            getattr(spec, "store_on_host", False)
+            for group in kv_cache_groups
+            for spec in get_group_layer_layouts(group).values()
+        )
+    ):
+        return False
+    if getattr(getattr(vllm_config, "compilation_config", None), "static_forward_context", None) is None:
+        return False
+    attn_layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
+    return bool(attn_layers) and _can_use_gemma4_unified_kv_cache(vllm_config, kv_cache_groups, attn_layers)
+
+
 def _can_use_unified_kv_cache(
     vllm_config: VllmConfig,
     kv_cache_config: KVCacheConfig,
     layout: KVCacheLayout,
     attn_groups: Sequence[AttentionGroup],
+    *,
+    attn_layers: Mapping[str, AttentionLayerBase] | None = None,
 ) -> bool:
     """Return whether ``allocate_kv_cache_main`` should route through ``unified_allocate_kv_cache``."""
-    model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
-    if model_type not in _UNIFIED_KV_CACHE_MODEL_TYPES and get_kvpp_allocation_plan(kv_cache_config) is None:
+    is_gemma4 = _is_gemma4_model(vllm_config)
+    model_config = getattr(vllm_config, "model_config", None)
+    model_type = getattr(getattr(model_config, "hf_text_config", None), "model_type", None)
+    if (
+        not is_gemma4
+        and model_type not in _UNIFIED_KV_CACHE_MODEL_TYPES
+        and get_kvpp_allocation_plan(kv_cache_config) is None
+    ):
         return False
-    return (
+    if not (
         layout.is_layer_compact
         and layout.is_block_compact
         and not any(
@@ -1612,13 +1696,26 @@ def _can_use_unified_kv_cache(
             for group in kv_cache_config.kv_cache_groups
             for spec in get_group_layer_layouts(group).values()
         )
-        and all(
-            _supports_kv_cache_runtime_views(group.backend, _get_layer_kv_cache_spec(group.kv_cache_spec, name))
-            for group in attn_groups
-            for name in group.layer_names
-        )
-        and not _has_contiguous_cache_in_cross_group_slot(kv_cache_config, attn_groups, layout)
-    )
+    ):
+        return False
+    if is_gemma4:
+        if not attn_groups:
+            return False
+        if attn_layers is None:
+            if getattr(getattr(vllm_config, "compilation_config", None), "static_forward_context", None) is None:
+                return False
+            attn_layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
+        if not attn_layers or not _can_use_gemma4_unified_kv_cache(
+            vllm_config, kv_cache_config.kv_cache_groups, attn_layers
+        ):
+            return False
+    elif not all(
+        _supports_kv_cache_runtime_views(group.backend, _get_layer_kv_cache_spec(group.kv_cache_spec, name))
+        for group in attn_groups
+        for name in group.layer_names
+    ):
+        return False
+    return not _has_contiguous_cache_in_cross_group_slot(kv_cache_config, attn_groups, layout)
 
 
 def allocate_kv_cache_main(
@@ -1639,8 +1736,10 @@ def allocate_kv_cache_main(
     if allocate is not None:
         raise NotImplementedError("Extensible KV cache allocation is not supported on Ascend.")
     vllm_config = get_current_vllm_config()
-    _, shared_layers, attn_groups = _resolve_cache_attention_groups(vllm_config, kv_cache_config, kernel_block_sizes)
-    if _can_use_unified_kv_cache(vllm_config, kv_cache_config, layout, attn_groups):
+    attn_layers, shared_layers, attn_groups = _resolve_cache_attention_groups(
+        vllm_config, kv_cache_config, kernel_block_sizes
+    )
+    if _can_use_unified_kv_cache(vllm_config, kv_cache_config, layout, attn_groups, attn_layers=attn_layers):
         return unified_allocate_kv_cache(
             kv_cache_config,
             device,

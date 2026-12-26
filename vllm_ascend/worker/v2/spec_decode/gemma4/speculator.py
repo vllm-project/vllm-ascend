@@ -26,7 +26,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import logger
 from vllm.v1.worker.gpu.spec_decode.gemma4.speculator import Gemma4Speculator
 
-from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import (
     AscendTargetDependentARSpeculator,
@@ -35,6 +35,40 @@ from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import (
 
 class AscendGemma4Speculator(AscendTargetDependentARSpeculator, Gemma4Speculator):
     """Recombines the two methods both bases define (draft config, draft load)."""
+
+    _mixed_fia_layers: frozenset[str] = frozenset()
+
+    def set_attn(self, *args, **kwargs) -> None:
+        super().set_attn(*args, **kwargs)
+        # FA3 manages its own device metadata. Keep the host update path active
+        # for sliding-window FIA even when the first draft group uses FA3.
+        fia_layers = {
+            name
+            for groups in self.attn_groups
+            for group in groups
+            if group.backend is AscendAttentionBackend
+            for name in group.layer_names
+        }
+        self._mixed_fia_layers = frozenset(fia_layers) if fia_layers < self.draft_attn_layer_names else frozenset()
+        if self._mixed_fia_layers:
+            self.attn_architecture = "GQA"
+
+    def _update_decode_attn_metadata(self, attn_metadata, step, num_reqs=None):
+        if self._mixed_fia_layers and attn_metadata is not None:
+            attn_metadata = {name: meta for name, meta in attn_metadata.items() if name in self._mixed_fia_layers}
+            # Gemma4 drafts are query-only and never append to the target KV.
+            step = 0
+        super()._update_decode_attn_metadata(attn_metadata, step, num_reqs)
+
+    def build_fia_params(self, num_reqs_padded, draft_attn_metadata, is_draft_model_prefill, *, num_tokens=None):
+        if not self._mixed_fia_layers:
+            return super().build_fia_params(
+                num_reqs_padded, draft_attn_metadata, is_draft_model_prefill, num_tokens=num_tokens
+            )
+        # Each captured draft step reads the same target lengths and block tables.
+        fia_metadata = {name: meta for name, meta in draft_attn_metadata.items() if name in self._mixed_fia_layers}
+        params = super().build_fia_params(num_reqs_padded, fia_metadata, True, num_tokens=num_tokens)
+        return params if is_draft_model_prefill else params * (self.num_speculative_steps - 1)
 
     def _prefill(
         self,
@@ -48,14 +82,14 @@ class AscendGemma4Speculator(AscendTargetDependentARSpeculator, Gemma4Speculator
         skip_sample: bool = False,
     ):
         if attn_metadata and any(
-            metadata is not None and metadata.attn_state == AscendAttentionState.PrefillNoCache
+            getattr(metadata, "attn_state", None) == AscendAttentionState.PrefillNoCache
             for metadata in attn_metadata.values()
         ):
             attn_metadata = {
                 name: copy(metadata) if metadata is not None else None for name, metadata in attn_metadata.items()
             }
             for metadata in attn_metadata.values():
-                if metadata is not None and metadata.attn_state == AscendAttentionState.PrefillNoCache:
+                if getattr(metadata, "attn_state", None) == AscendAttentionState.PrefillNoCache:
                     metadata.attn_state = AscendAttentionState.PrefillCacheHit
         super()._prefill(
             num_reqs,
