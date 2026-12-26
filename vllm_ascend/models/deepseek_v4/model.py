@@ -87,11 +87,11 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekV4SWACache as VllmDeepseekV4SWACache
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
-from vllm.v1.kv_cache_interface import KVCacheSpec
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
-from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.lora.custom_layer import AscendCompressorLinearWithLoRA, AscendDeepseekV4GroupedWoAWithLoRA
 from vllm_ascend.lora.utils import register_lora_wrappers
 from vllm_ascend.models.common.ops.sequence_parallel import (
@@ -141,24 +141,21 @@ class AscendDeepseekV4SWACache(VllmDeepseekV4SWACache):
 
         self.block_size = DSV4_BLOCK_SIZES[cache_config.block_size][0][1]
 
-    def get_kv_cache_config(self, vllm_config: VllmConfig):
-        spec = self.get_kv_cache_spec(vllm_config)
-        return SlidingWindowManager.layer_config(spec, sliding_window=spec.sliding_window)
-
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        del vllm_config
         # FP8 SWA cache row: quantMode=1 layout = 608 B/token (rope 128 +
         # nope 448 + bf16 scale 14 + pad 18), i.e. head_dim + 96.
         cached_head_size = self.head_dim + 96 if self.dtype == torch.float8_e4m3fn else self.head_dim
-        return AscendSlidingWindowMLASpec(
+        spec = AscendMLAAttentionSpec(
             block_size=self.block_size,
             num_kv_heads=1,
             head_size=cached_head_size,
             dtype=self.dtype,
-            sliding_window=self.window_size,
             cache_dtype_str=self.cache_config.cache_dtype,
             model_version="deepseek_v4",
             alignment=None,
         )
+        return SlidingWindowManager.layer_config(spec, sliding_window=self.window_size)
 
     def forward(self): ...
 

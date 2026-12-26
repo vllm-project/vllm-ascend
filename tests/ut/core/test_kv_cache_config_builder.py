@@ -29,7 +29,15 @@ from vllm.v1.core.kv_cache_planning import (
     _max_memory_usage_bytes_from_groups,
     _pool_bytes_per_block_from_builder,
 )
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupRole, MambaSpec, MLAAttentionSpec, SparseCacheRole
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
+    KVCacheGroup,
+    KVCacheGroupRole,
+    MambaSpec,
+    MLAAttentionSpec,
+    SparseCacheRole,
+)
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
@@ -38,18 +46,18 @@ from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMLAAttentionSpec,
-    UniformTypeKVCacheSpecs,
     get_group_layer_layouts,
     get_group_layout,
     register_all_kvcache_specs,
 )
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, AscendSlidingWindowMLASpec
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import cache_planner
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     LAYERWISE_REUSE_BACKING_BYTES,
     get_layerwise_reuse_backing_bytes,
 )
+from vllm_ascend.models.deepseek_v4.cache_config import place_deepseek_v4_cache
 from vllm_ascend.quantization.methods.kv_cache.turboquant import (
     SLOT_BYTES,
     TURBOQUANT_CACHE_DTYPE,
@@ -612,37 +620,30 @@ def test_ascend_layout_takes_precedence_over_kimi_dspark(monkeypatch):
 
 
 def test_turboquant_groups_use_packed_pool_bytes():
-    from vllm.v1.kv_cache_interface import KVCacheGroup
-
-    tq_spec = AscendSlidingWindowMLASpec(
+    tq_spec = AscendMLAAttentionSpec(
         block_size=16,
         num_kv_heads=1,
         head_size=SLOT_BYTES,
         dtype=torch.uint8,
-        sliding_window=128,
         cache_dtype_str=TURBOQUANT_CACHE_DTYPE,
         model_version="deepseek_v4",
     )
-    uniform = UniformTypeKVCacheSpecs.from_specs({"l0": tq_spec, "l1": tq_spec})
-    groups = [KVCacheGroupSpec(layer_names=["l0", "l1"], kv_cache_spec=uniform)]
+    lc = SlidingWindowManager.layer_config(tq_spec, sliding_window=128)
+    # A PP rank with only identical SWA layers has a single distinct layout and no MLA group.
+    groups = [KVCacheGroup.from_layers({"l0": lc, "l1": lc})]
     builder = AscendKVCacheConfigBuilder()
     assert tq_cache.uses_turboquant_groups(groups)
     pool_bytes = builder._get_pool_bytes_per_block(make_runtime(), groups)
     assert pool_bytes == tq_cache.pool_bytes_per_block(groups)
-    assert pool_bytes >= sum(spec.page_size_bytes for spec in uniform.kv_cache_specs.values())
+    assert pool_bytes >= sum(spec.page_size_bytes for spec in groups[0].kv_cache_specs.values())
     runtime = make_runtime()
     runtime.cache_config = SimpleNamespace(prefix_cache_retention_interval=4096)
-    config = builder_module._get_kv_cache_config_deepseek_v4_main(runtime, groups, num_blocks=3)
+    config = place_deepseek_v4_cache(runtime, groups, num_blocks=3)
     assert config.num_blocks == 3 and config.prefix_cache_retention_interval == 4096
     assert config.kv_cache_tensors == tq_cache.cache_config(groups, num_blocks=3)[1]
-
-    # A PP rank with only identical SWA layers has a single distinct layout and no MLA group.
-    native_groups = [KVCacheGroup.from_layers(make_layer_cache_configs(uniform.kv_cache_specs))]
-    assert tq_cache.uses_turboquant_groups(native_groups)
-    assert builder._get_pool_bytes_per_block(runtime, native_groups) == pool_bytes
-    native_config = builder.get_kv_cache_config_from_groups(runtime, native_groups, num_blocks=3)
+    native_config = builder.get_kv_cache_config_from_groups(runtime, groups, num_blocks=3)
     assert native_config.kv_cache_tensors == config.kv_cache_tensors
-    assert native_config.kv_cache_groups == native_groups
+    assert native_config.kv_cache_groups == groups
 
 
 @pytest.mark.parametrize("override", [None, 11])

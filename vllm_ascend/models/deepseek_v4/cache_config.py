@@ -18,19 +18,29 @@ uses its own mixed-group layout (``vllm_ascend.models.kimi_k3``) and never
 constructs or consumes a ``DeepseekV4CacheLayout``.
 """
 
-from collections import defaultdict
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections import Counter, defaultdict
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 
+from vllm.config import VllmConfig
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_planning import _approximate_gcd
-from vllm.v1.kv_cache_interface import KVCacheSpec, KVCacheTensor, MLAAttentionSpec
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
+    KVCacheGroup,
+    KVCacheLayerConfig,
+    KVCacheSpec,
+    KVCacheTensor,
+    ManagerConfig,
+    MLAAttentionSpec,
+)
 
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, SlidingWindowMLASpec, UniformTypeKVCacheSpecs
 from vllm_ascend.models.deepseek_v41.cache_config import is_deepseek_v41_cache
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
+from vllm_ascend.utils import vllm_version_is
 
 
 @dataclass(frozen=True)
@@ -77,139 +87,122 @@ class DeepseekV4CacheLayout:
         return self.bytes_per_tuple * self.num_layer_tuples
 
 
-def _page_sizes(spec: UniformTypeKVCacheSpecs) -> set[int]:
-    """Distinct page sizes across a group's cache specs."""
-    return {s.page_size_bytes for s in spec.kv_cache_specs.values()}
+def _is_swa_mla(layer_config: KVCacheLayerConfig) -> bool:
+    return issubclass(layer_config.manager_cls, SlidingWindowManager) and isinstance(
+        layer_config.spec, MLAAttentionSpec
+    )
+
+
+def _group_distinct_specs(group: KVCacheGroup) -> tuple[KVCacheSpec, ...]:
+    if vllm_version_is("0.35.0"):
+        return group.distinct_specs
+    return tuple(dict.fromkeys(group.kv_cache_specs.values()))
 
 
 def group_and_unify_kv_cache_specs(
-    kv_cache_spec: dict[str, KVCacheSpec],
-) -> list[UniformTypeKVCacheSpecs] | None:
-    """Group the KV cache specs and unify each group into one
-    UniformTypeKVCacheSpecs. Currently, this is only used for DeepseekV4.
-    """
-    if not any(isinstance(spec, SlidingWindowMLASpec) for spec in kv_cache_spec.values()):
+    layer_configs: Mapping[str, KVCacheLayerConfig],
+) -> list[dict[str, KVCacheLayerConfig]] | None:
+    """Group DeepSeek-V4 layer configs by block size and allocation policy."""
+    if not any(_is_swa_mla(lc) for lc in layer_configs.values()):
+        return None
+    if not any(
+        isinstance(lc.spec, MLAAttentionSpec) and lc.spec.model_version == "deepseek_v4"
+        for lc in layer_configs.values()
+    ):
         return None
 
-    logical_block_specs: dict[int, dict[str, KVCacheSpec]] = defaultdict(dict)
-    grouped_swa_mla_specs: dict[int, dict[str, KVCacheSpec]] = defaultdict(dict)
-    for name, spec in kv_cache_spec.items():
-        if isinstance(spec, SlidingWindowMLASpec):
-            grouped_swa_mla_specs[spec.block_size][name] = spec
-        elif isinstance(spec, MLAAttentionSpec):
-            logical_block_specs[spec.block_size][name] = spec
+    logical_block_configs: dict[int, dict[str, KVCacheLayerConfig]] = defaultdict(dict)
+    grouped_swa_mla_configs: dict[tuple[int, ManagerConfig, bool], dict[str, KVCacheLayerConfig]] = defaultdict(dict)
+    for name, lc in layer_configs.items():
+        if _is_swa_mla(lc):
+            grouped_swa_mla_configs[(lc.spec.block_size, lc.manager_config, lc.spec.dcp_sharded)][name] = lc
+        elif isinstance(lc.spec, MLAAttentionSpec):
+            logical_block_configs[lc.spec.block_size][name] = lc
 
-    mla_uniform_specs = []
-    for block_size in sorted(logical_block_specs):
-        spec_dict = logical_block_specs[block_size]
-        assert len(spec_dict) > 0
-        mla_uniform_specs.append(UniformTypeKVCacheSpecs.from_specs(spec_dict))
-    assert mla_uniform_specs is not None
-
-    swa_uniform_specs: list[UniformTypeKVCacheSpecs] = []
-    for spec_dict in grouped_swa_mla_specs.values():
-        uniform_spec = UniformTypeKVCacheSpecs.from_specs(spec_dict)
-        assert uniform_spec is not None
-        swa_uniform_specs.append(uniform_spec)
-
-    return [*mla_uniform_specs, *swa_uniform_specs]
+    mla_groups = [logical_block_configs[block_size] for block_size in sorted(logical_block_configs)]
+    swa_groups = list(grouped_swa_mla_configs.values())
+    return [*mla_groups, *swa_groups]
 
 
 def _get_kv_cache_groups_uniform_groups(
-    grouped_specs: list[UniformTypeKVCacheSpecs],
-) -> list[KVCacheGroupSpec]:
-    """Generate the KV cache groups from the grouped specs."""
-    assert len(grouped_specs) > 0 and all(isinstance(spec, UniformTypeKVCacheSpecs) for spec in grouped_specs)
+    grouped_configs: list[dict[str, KVCacheLayerConfig]],
+) -> list[KVCacheGroup]:
+    """Generate the KV cache groups from the grouped layer configs."""
+    assert len(grouped_configs) > 0
     if any(
-        getattr(spec, "cache_dtype_str", None) == TURBOQUANT_CACHE_DTYPE
-        for group in grouped_specs
-        for spec in group.kv_cache_specs.values()
+        getattr(lc.spec, "cache_dtype_str", None) == TURBOQUANT_CACHE_DTYPE
+        for group in grouped_configs
+        for lc in group.values()
     ):
-        return tq_cache.group_specs(grouped_specs)
-    # For now, we restrict the first grouped_spec to be UniformTypeKVCacheSpecs
-    # containing only MLAAttentionSpec.
-    full_mla_spec = grouped_specs[0]
-    full_mla_c128_spec = grouped_specs[1]
+        return tq_cache.group_specs(grouped_configs)
+    # For now, we restrict the first group to contain only full MLAAttentionSpec.
+    full_mla_configs = grouped_configs[0]
+    full_mla_c128_configs = grouped_configs[1]
 
-    assert all(isinstance(spec, MLAAttentionSpec) for spec in full_mla_spec.kv_cache_specs.values())
-    full_mla_group = KVCacheGroupSpec(
-        layer_names=list(full_mla_spec.kv_cache_specs.keys()),
-        kv_cache_spec=full_mla_spec,
-    )
-    full_mla_c128_group = KVCacheGroupSpec(
-        layer_names=list(full_mla_c128_spec.kv_cache_specs.keys()),
-        kv_cache_spec=full_mla_c128_spec,
-    )
+    assert all(isinstance(lc.spec, MLAAttentionSpec) for lc in full_mla_configs.values())
+    full_mla_group = KVCacheGroup.from_layers(full_mla_configs)
+    full_mla_c128_group = KVCacheGroup.from_layers(full_mla_c128_configs)
 
     # We define a layer tuple as a group of layers with different page sizes, and
-    # one UniformTypeKVCacheSpecs contains a list of layer tuples.
+    # each group contains a list of layer tuples.
     # For example, if we have 11 C4 layers and 10 C128 layers, we can define a layer
     # tuple as [C4I, C4A, C128], and the full_mla_group will contain "11" layer tuples.
-    # The other uniform KV cache specs will be similarly partitioned into layer tuples.
+    # The other KV cache groups will be similarly partitioned into layer tuples.
     # Say we have 21 SWA layers, all with the same page size, then we will have "21"
     # layer tuples.
-    num_layer_tuples_per_group: list[int] = [g_spec.get_max_layers_per_page_size() for g_spec in grouped_specs]
+    num_layer_tuples_per_group: list[int] = [
+        Counter(lc.spec.page_size_bytes for lc in group.values()).most_common(1)[0][1] for group in grouped_configs
+    ]
     # Choose `num_layer_tuples` to minimize total padding across groups.
     num_layer_tuples = _approximate_gcd(num_layer_tuples_per_group, lower_bound=num_layer_tuples_per_group[0])
 
     # TODO(cmq): this is not general enough
-    swa_mla_specs = grouped_specs[2:]
+    swa_mla_configs = grouped_configs[2:]
 
-    assert all(
-        isinstance(spec, SlidingWindowMLASpec) for group in swa_mla_specs for spec in group.kv_cache_specs.values()
-    )
+    assert all(_is_swa_mla(lc) for group in swa_mla_configs for lc in group.values())
 
-    # Split each SWA UniformKV group into smaller groups to align their #(layer tuples)
+    # Split each SWA group into smaller groups to align their #(layer tuples)
     # Possibly padding layer tuples for this.
     # Additionally, we also pad KV blocks in each SWA layer, to align the page size
     # with the corresponding layer in the full-MLA group.
-    all_page_sizes = _page_sizes(full_mla_spec)
-    swa_mla_groups = []
-    for sm_spec in swa_mla_specs:
-        sm_page_sizes = _page_sizes(sm_spec)
+    all_page_sizes = {lc.spec.page_size_bytes for lc in full_mla_configs.values()}
+    swa_mla_groups: list[KVCacheGroup] = []
+    for sm_configs in swa_mla_configs:
+        sm_page_sizes = {lc.spec.page_size_bytes for lc in sm_configs.values()}
         layers_per_size: dict[int, list[str]] = defaultdict(list)
         assert max(sm_page_sizes) <= max(all_page_sizes)
 
         # Unify page size by padding layers' page_size to the nearest larger page_size.
         # Compute candidate (nearest larger page_size) for each unique page size.
-        size_to_candidate: dict[int, int] = {}
-        for ps in sm_page_sizes:
-            size_to_candidate[ps] = min(x for x in all_page_sizes if x >= ps)
+        size_to_candidate: dict[int, int] = {ps: min(x for x in all_page_sizes if x >= ps) for ps in sm_page_sizes}
         # Pad and collect layer names per page size.
-        for layer_name, layer_spec in sm_spec.kv_cache_specs.items():
-            current_size = layer_spec.page_size_bytes
+        padded_configs: dict[str, KVCacheLayerConfig] = {}
+        for layer_name, lc in sm_configs.items():
+            current_size = lc.spec.page_size_bytes
             candidate = size_to_candidate[current_size]
             if current_size < candidate:
-                object.__setattr__(layer_spec, "page_size_padded", candidate)
+                lc = replace(lc, spec=replace(lc.spec, page_size_padded=candidate))
+            padded_configs[layer_name] = lc
             layers_per_size[candidate].append(layer_name)
-        # NOTE(yifan): for now, inside a UniformKV group, each page_size should
+        # NOTE(yifan): for now, inside a group, each page_size should
         # have the same number of layers. This also means we don't need to pad layers
         # inside a partial-full layer tuple.
         assert len(set(len(layers) for layers in layers_per_size.values())) == 1
         num_layers_per_size = len(next(iter(layers_per_size.values())))
 
-        # Split layers inside each UniformKV group for aligned #(layers).
+        # Split layers inside each SWA group for aligned #(layers).
         num_tuple_groups = cdiv(num_layers_per_size, num_layer_tuples)
         layer_tuples = list(zip(*layers_per_size.values()))
         for i in range(num_tuple_groups):
             group_layer_tuples = layer_tuples[i::num_tuple_groups]
-            # Flatten tuples and build dict for from_specs
             group_layer_names = [name for layer_tuple in group_layer_tuples for name in layer_tuple]
-            group_layer_specs = {name: sm_spec.kv_cache_specs[name] for name in group_layer_names}
-            sub_sm_spec = UniformTypeKVCacheSpecs.from_specs(group_layer_specs)
-            assert sub_sm_spec is not None
-            swa_mla_groups.append(
-                KVCacheGroupSpec(
-                    layer_names=group_layer_names,
-                    kv_cache_spec=sub_sm_spec,
-                )
-            )
+            swa_mla_groups.append(KVCacheGroup.from_layers({name: padded_configs[name] for name in group_layer_names}))
 
     return [full_mla_group, full_mla_c128_group, *swa_mla_groups]
 
 
 def get_deepseek_v4_cache_layout(
-    kv_cache_groups: list[KVCacheGroupSpec],
+    kv_cache_groups: Sequence[KVCacheGroup],
 ) -> DeepseekV4CacheLayout:
     """Return the geometry shared by DSV4 planning and memory accounting.
 
@@ -223,9 +216,7 @@ def get_deepseek_v4_cache_layout(
     For each group, bucket its layers by page_size_bytes and place each layer
     at tuple_idx = position-within-bucket.
     """
-    full_mla_spec = kv_cache_groups[0].kv_cache_spec
-    assert isinstance(full_mla_spec, UniformTypeKVCacheSpecs)
-    sorted_page_sizes = sorted(_page_sizes(full_mla_spec))
+    sorted_page_sizes = sorted({spec.page_size_bytes for spec in _group_distinct_specs(kv_cache_groups[0])})
 
     # Pre-bucket each group's layers by page_size (registration order within
     # bucket). bucketed[g_idx][page_size] = [layer_name, ...].
@@ -233,26 +224,22 @@ def get_deepseek_v4_cache_layout(
     mtp_page_sizes: set[int] = set()
     bucketed: list[Mapping[int, tuple[str, ...]]] = []
     for group in kv_cache_groups:
-        assert isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
-        specs = group.kv_cache_spec.kv_cache_specs
         b: dict[int, list[str]] = defaultdict(list)
-        for name in group.layer_names:
-            padded = getattr(specs[name], "page_size_padded", None)
-            page_size = padded if padded is not None else specs[name].page_size_bytes
+        for name, spec in group.kv_cache_specs.items():
+            page_size = spec.page_size_bytes
             if page_size not in sorted_page_sizes:
                 raise ValueError(f"DeepSeek V4 layer {name!r} has page size {page_size} outside the full-MLA buckets")
             if "mtp" not in name:
                 b[page_size].append(name)
             else:
                 mtp_layer_names.append(name)
-                mtp_page_sizes.add(specs[name].page_size_bytes)
+                mtp_page_sizes.add(page_size)
         bucketed.append(MappingProxyType({page_size: tuple(names) for page_size, names in b.items()}))
 
     # num_layer_tuples = longest bucket list across all groups. For the
     # full-MLA group this equals the count of layers in the largest
-    # per-page-size bucket (= get_max_layers_per_page_size()); for SWA
-    # sub-groups this equals the sub-group size (each has a single
-    # page_size).
+    # per-page-size bucket; for SWA sub-groups this equals the sub-group size
+    # (each has a single page_size).
     ordinary_slots = max((len(layers) for b in bucketed for layers in b.values()), default=0)
     num_layer_tuples = ordinary_slots + len(mtp_layer_names)
 
@@ -316,23 +303,17 @@ def materialize_deepseek_v4_tensors(layout: DeepseekV4CacheLayout, num_blocks: i
     return tensors
 
 
-def is_deepseek_v4_groups(kv_cache_groups: list[KVCacheGroupSpec]) -> bool:
-    if (
-        is_deepseek_v41_cache(kv_cache_groups)
-        or not kv_cache_groups
-        or not all(isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs) for group in kv_cache_groups)
-    ):
+def is_deepseek_v4_groups(kv_cache_groups: Sequence[KVCacheGroup]) -> bool:
+    if is_deepseek_v41_cache(kv_cache_groups) or not kv_cache_groups:
         return False
-    for group in kv_cache_groups:
-        group_spec = group.kv_cache_spec
-        assert isinstance(group_spec, UniformTypeKVCacheSpecs)
-        specs = group_spec.kv_cache_specs.values()
-        if any(getattr(spec, "model_version", None) == "deepseek_v4" for spec in specs):
-            return True
-    return False
+    return any(
+        isinstance(spec, MLAAttentionSpec) and spec.model_version == "deepseek_v4"
+        for group in kv_cache_groups
+        for spec in _group_distinct_specs(group)
+    )
 
 
-def deepseek_v4_pool_bytes_per_block(kv_cache_groups: list[KVCacheGroupSpec]) -> int:
+def deepseek_v4_pool_bytes_per_block(kv_cache_groups: Sequence[KVCacheGroup]) -> int:
     """Bytes one global block ID consumes across the shared tuple slots.
 
     vLLM re-plans the ranks with more KV memory against this value. The
@@ -341,3 +322,22 @@ def deepseek_v4_pool_bytes_per_block(kv_cache_groups: list[KVCacheGroupSpec]) ->
     rank's ``num_blocks`` consistent.
     """
     return get_deepseek_v4_cache_layout(kv_cache_groups).pool_bytes_per_block
+
+
+def place_deepseek_v4_cache(
+    vllm_config: VllmConfig,
+    kv_cache_groups: list[KVCacheGroup],
+    num_blocks: int,
+) -> KVCacheConfig:
+    """Materialize shared-tuple or TurboQuant descriptors for DeepSeek V4."""
+    if tq_cache.uses_turboquant_groups(kv_cache_groups):
+        _, tensors = tq_cache.cache_config(kv_cache_groups, num_blocks)
+    else:
+        layout = get_deepseek_v4_cache_layout(kv_cache_groups)
+        tensors = materialize_deepseek_v4_tensors(layout, num_blocks)
+    return KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=tensors,
+        kv_cache_groups=kv_cache_groups,
+        prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
+    )
