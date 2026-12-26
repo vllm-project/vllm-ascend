@@ -3166,7 +3166,7 @@ def test_glm_hisparse_finalizes_follower_conv_after_state_writes(queue_indices):
 
     updates: list = []
     tables = [common.block_table_tensor + 1000 * i for i in range(1, len(names))]
-    conv_indices = [] if queue_indices else None
+    conv_indices: list | None = [] if queue_indices else None
     results = [
         f.update_block_table(
             source, tbl, graph_state_updates=updates, conv_index_updates=conv_indices, defer_finalize=True
