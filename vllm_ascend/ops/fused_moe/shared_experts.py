@@ -1007,6 +1007,23 @@ class AscendSharedExperts:
         on the default stream can deadlock HCCL when ranks make different
         progress across the two process groups.
         """
+        if (
+            self.parallel_mode() is SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY
+            and getattr(self.layer, "expert_gate", None) is None
+            and self._select_mlp_path() is SharedExpertMLPPath.A8_INT_FUSED
+        ):
+            # Dynamic quantization is row-local. Gather INT8 rows and their
+            # FP32 scales in the same TP order as the original BF16 gather.
+            # Trim SP padding before Gate-Up, matching _gather_sp_input.
+            x, scale = torch_npu.npu_dynamic_quant(hidden_states)
+            full_x = tensor_model_parallel_all_gather(x, dim=0)[: _EXTRA_CTX.num_tokens]
+            full_scale = tensor_model_parallel_all_gather(scale.reshape(-1, 1), dim=0)[: _EXTRA_CTX.num_tokens]
+            return PreparedSharedExpertInput(
+                hidden_states=hidden_states,
+                is_gathered=True,
+                gathered_int8=(full_x, full_scale.flatten()),
+            )
+
         if not (
             self.multistream_overlap
             and self.parallel_mode()
@@ -1075,11 +1092,12 @@ class AscendSharedExperts:
             mode
             in (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL)
             and not prepared_input.is_gathered
+            and prepared_input.gathered_int8 is None
         ):
             # TP-sharded weights require full activations. Multistream starts
             # this gather before the routed path; the serial path does it here.
             hidden_states = self._gather_sp_input(hidden_states)
-        elif mode is SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY:
+        elif mode is SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY and prepared_input.gathered_int8 is None:
             # An early gather keeps padding across the custom-op boundary so
             # tracing sees the explicit gathered dependency. The MLP consumes
             # only the original tokens.
@@ -1114,7 +1132,7 @@ class AscendSharedExperts:
                 milestones,
                 mode,
             )
-            gate_up_input = self._prepare_gate_up_input(hidden_states)
+            gate_up_input = prepared_input.gathered_int8 or self._prepare_gate_up_input(hidden_states)
         return PreparedSharedExpertExecution(
             hidden_states=hidden_states,
             gate_up_input=gate_up_input,
@@ -1561,7 +1579,7 @@ class AscendSharedExperts:
                     milestones,
                     mode,
                 )
-                gate_up_input = self._prepare_gate_up_input(hidden_states)
+                gate_up_input = prepared_input.gathered_int8 or self._prepare_gate_up_input(hidden_states)
             prepared_execution = PreparedSharedExpertExecution(
                 hidden_states=hidden_states,
                 gate_up_input=gate_up_input,
