@@ -245,7 +245,9 @@ def test_tiering_chooses_pinning_scope_from_layout(monkeypatch, replicated, extr
     monkeypatch.setattr(npu_mod, "SharedOffloadRegion", Mock(return_value=region))
     monkeypatch.setattr(npu_mod, "NPUOffloadingWorker", worker_factory)
     spec = npu_mod.NPUTieringOffloadingSpec.__new__(npu_mod.NPUTieringOffloadingSpec)
-    spec.config = SimpleNamespace(parallel=SimpleNamespace(world_size=2, rank=1))
+    spec.config = SimpleNamespace(
+        parallel=SimpleNamespace(world_size=2, local_world_size=2, rank=1, tp_size=2, pp_size=1, pcp_size=1)
+    )
     spec.extra_config = extra
     spec.replicated_layout = replicated
     spec._engine_id = "pin-options"

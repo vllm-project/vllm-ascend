@@ -90,7 +90,7 @@ kv_transfer_config = KVTransferConfig(
 - `cpu_bytes_to_use`: Total bytes reserved for the CPU tier across all workers. This is required by the vLLM offloading specs.
 - `blocks_per_chunk`: Number of NPU KV-cache blocks in one offloaded chunk. It must be greater than zero. Alternatively, `block_size` can specify the chunk size in tokens when all KV-cache groups use the same block size; the two options are mutually exclusive.
 - `spec_name`: Use the upstream names `"CPUOffloadingSpec"` for CPU-only offload or `"TieringOffloadingSpec"` for multi-tier offload. vLLM Ascend transparently maps them to the NPU implementations.
-- `pin_shared_mmap`: Boolean, defaults to `false`. Applies to `TieringOffloadingSpec`; set to `true` to register its shared CPU mapping as pinned host memory.
+- `pin_shared_mmap`: Boolean, defaults to `false`. Applies to `TieringOffloadingSpec` and to certified replicated TP `CPUOffloadingSpec` deployments backed by a shared `/dev/shm` mapping; set to `true` to register the shared CPU mapping as pinned host memory.
 - `secondary_tiers`: Optional list of vLLM tiering backends used by `TieringOffloadingSpec`. Each entry is a dict; common keys:
     - `type`: Backend type. Use `"fs"` for filesystem storage.
     - `root_dir`: Directory the tier writes block files into.
@@ -98,10 +98,12 @@ kv_transfer_config = KVTransferConfig(
 
 ### Pinning the shared CPU tier
 
-`pin_shared_mmap` defaults to `false` for `TieringOffloadingSpec`. To enable
-registration on supported Ascend runtimes, set `pin_shared_mmap` to `true` in
-`kv_connector_extra_config`. This registers the existing shared CPU mapping as
-page-locked host memory for direct batched NPU transfers:
+`pin_shared_mmap` defaults to `false` for shared `/dev/shm` CPU mappings
+(`TieringOffloadingSpec`, as well as `CPUOffloadingSpec` on certified replicated
+TP deployments). To enable registration on supported Ascend runtimes, set
+`pin_shared_mmap` to `true` in `kv_connector_extra_config`. This registers the
+existing shared CPU mapping as page-locked host memory for direct batched NPU
+transfers:
 
 ```json
 {
@@ -135,8 +137,13 @@ supported vLLM versions, segmented mappings and disjoint MLA population shards
 reduce this cost. Population is required even when `pin_shared_mmap` is
 `false`; benchmark startup time separately from KV-transfer bandwidth.
 
-`CPUOffloadingSpec` uses PyTorch's pinned tensor allocator and does not use this
-option.
+For non-replicated layouts, `CPUOffloadingSpec` uses PyTorch's pinned tensor
+allocator and does not use `pin_shared_mmap`. For certified replicated TP
+deployments (such as pure-MLA models like DeepSeek-V3/R1 and HiSparse indexer
+caches), `CPUOffloadingSpec` automatically backs the CPU tier with a single
+`/dev/shm` `SharedOffloadRegion` per node and honors `pin_shared_mmap` (default
+`false`); ensure `/dev/shm` in containerized environments is sized to fit
+`cpu_bytes_to_use` per node.
 
 ### Tuning the filesystem (SSD / 3FS) secondary tier
 
@@ -180,6 +187,6 @@ llm = LLM(
 
 - This feature requires vLLM v1 engine.
 - Adjust `cpu_bytes_to_use` based on available CPU memory. Reserving too much may cause out-of-memory errors on the host.
-- `CPUOffloadingSpec` uses pinned (page-locked) tensors when available. `TieringOffloadingSpec` uses a shared mmap primary tier and attempts host registration when `pin_shared_mmap` is enabled. Benchmark offload bandwidth on the target host and CANN version.
+- For non-replicated layouts, `CPUOffloadingSpec` uses pinned (page-locked) tensors when available. For certified replicated TP layouts (e.g., pure-MLA models and HiSparse indexer caches), `CPUOffloadingSpec` shares a single `/dev/shm` mapping per node (size `/dev/shm` to at least `cpu_bytes_to_use` per node) and, like `TieringOffloadingSpec`, defaults to `pin_shared_mmap=false` and attempts host registration when `pin_shared_mmap` is enabled. Benchmark offload bandwidth on the target host and CANN version.
 - The `gpu_memory_utilization` parameter controls how much NPU memory is reserved for KV cache. Lower values leave less NPU memory for KV cache, making offloading more active.
 - For production workloads, benchmark with realistic request patterns to find the optimal `cpu_bytes_to_use` and `blocks_per_chunk` settings.

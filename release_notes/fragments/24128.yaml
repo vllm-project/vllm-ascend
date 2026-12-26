@@ -1,0 +1,18 @@
+pr: 24128
+entries:
+  - category: performance
+    text: >-
+      Enabled shared `/dev/shm` CPU offloading per node across TP ranks for all
+      certified replicated TP deployments using native `OffloadingConnector`
+      (`CPUOffloadingSpec`), including pure-MLA models (such as DeepSeek-V3/R1)
+      and HiSparse indexer caches. Ranks holding identical offloaded pages now
+      share one host mapping per node with a single elected store writer,
+      scaling effective CPU offload capacity with TP replication and eliminating
+      duplicate D2H writes while keeping multi-node rejection active for
+      secondary-tier deployments. Because replicated TP `CPUOffloadingSpec`
+      deployments now use `/dev/shm` with `pin_shared_mmap=false` by default
+      (instead of anonymous pinned host memory), containerized environments with
+      small default `/dev/shm` (e.g., 64 MiB) must size `/dev/shm` to fit
+      `cpu_bytes_to_use` per node, and may set `"pin_shared_mmap": true` in
+      `kv_connector_extra_config` to register the shared mapping as pinned host
+      memory.
