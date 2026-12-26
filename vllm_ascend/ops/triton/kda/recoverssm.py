@@ -6,6 +6,7 @@ Adapted from vLLM c4df37dfcc. Preserve its paged-cache strides and public
 verify/commit contracts. Nonzero Q/K vectors are normalized to unit L2 norm.
 """
 
+import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -16,6 +17,7 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace, launch_kda_chunked_verify
 from vllm_ascend.ops.triton.mamba.compact_conv_state import compact_conv_state
 from vllm_ascend.ops.triton.mamba.prepare_commit_plan import prepare_commit_plan
@@ -31,6 +33,27 @@ RECOVERSSM_COMMIT_UB_HEADROOM_ROWS = 2
 RECOVERSSM_VALUE_TILE = 64
 RECOVERSSM_VALUE_TILE_LARGE = 128
 RECOVERSSM_LARGE_TILE_MIN_PROGRAMS = 96
+# Defer the commit into the fused verify only where it wins: enough state rows and a window of two to four tokens.
+DEFER_MIN_TASKS = 192
+DEFER_MIN_SPEC_QUERY_LEN = 2
+DEFER_MAX_SPEC_QUERY_LEN = 4
+
+
+# Live commit contexts; the fused verify finds its step's plan through the checkpoint a layer passes it.
+_commit_contexts: list["KDARecoverSSMCommitContext"] = []
+
+
+def defer_gate_open(window: int, tasks: int) -> bool:
+    """Whether a step with this window and batch x heads may defer its commit."""
+    return DEFER_MIN_SPEC_QUERY_LEN <= window <= DEFER_MAX_SPEC_QUERY_LEN and tasks >= DEFER_MIN_TASKS
+
+
+def _layer_ref(layer: Any) -> Any:
+    """Weak ref for the layer registry, or the layer itself when it cannot be weakly referenced (unit tests)."""
+    try:
+        return weakref.ref(layer)
+    except TypeError:
+        return layer
 
 
 @triton.jit
@@ -390,6 +413,8 @@ def _commit_kda_state_kernel(
     normalized_key_base_addrs_ptr,
     VERIFY_RECORD_DTYPE: tl.constexpr,
     batch=None,
+    record_rows_ptr=None,
+    HAS_RECORD_ROWS: tl.constexpr = False,
 ):
     program = tl.program_id(0)
     value_tiles = tl.cdiv(V, BV)
@@ -409,6 +434,10 @@ def _commit_kda_state_kernel(
         pid_b = request_layer // num_layers
         pid_l = request_layer % num_layers
         pid_h = pid_lh % NUM_HEADS
+        # Records sit at the batch row (stock) or the verify's request slot.
+        record_row = pid_b
+        if HAS_RECORD_ROWS:
+            record_row = tl.load(record_rows_ptr + pid_b).to(tl.int64)
 
         commit_len = tl.load(commit_lens_ptr + pid_b)
         source_state_idx = tl.load(state_indices_ptr + pid_b * stride_state_indices).to(tl.int64)
@@ -426,7 +455,7 @@ def _commit_kda_state_kernel(
             correction_cache_ptr = correction_cache_base_addr.to(
                 tl.pointer_type(correction_cache_ref_ptr.dtype.element_ty)
             )
-            correction_cache_ptr += pid_b * correction_cache_block_stride + pid_h * stride_correction_cache_head
+            correction_cache_ptr += record_row * correction_cache_block_stride + pid_h * stride_correction_cache_head
 
             offs_k = tl.arange(0, BK)
             offs_v = pid_v * BV + tl.arange(0, BV)
@@ -442,14 +471,14 @@ def _commit_kda_state_kernel(
                 mask_state = (offs_v < V)[:, None] & (offs_k < K)[None, :]
             state_ptrs = source_state_ptr + offs_v[:, None] * stride_state_v + offs_k[None, :] * stride_state_k
             decay_base_addr = tl.load(decay_base_addrs_ptr + pid_l).to(tl.pointer_type(VERIFY_RECORD_DTYPE))
-            decay_ptr = decay_base_addr + (pid_b * NUM_HEADS + pid_h) * SPEC_QUERY_LEN * K
+            decay_ptr = decay_base_addr + (record_row * NUM_HEADS + pid_h) * SPEC_QUERY_LEN * K
             final_decay = tl.full([BK], 1.0, tl.float32)
             final_correction = tl.zeros([BV, BK], tl.float32)
             boundary_decay = tl.full([BK], 1.0, tl.float32)
             boundary_correction = tl.zeros([BV, BK], tl.float32)
 
             key_base_addr = tl.load(normalized_key_base_addrs_ptr + pid_l).to(tl.pointer_type(VERIFY_RECORD_DTYPE))
-            normalized_key_ptr = key_base_addr + (pid_b * NUM_HEADS + pid_h) * SPEC_QUERY_LEN * K
+            normalized_key_ptr = key_base_addr + (record_row * NUM_HEADS + pid_h) * SPEC_QUERY_LEN * K
             if batch is not None and not ALIGN_MODE:
                 for reverse_offset in tl.static_range(SPEC_QUERY_LEN):
                     if reverse_offset < commit_len:
@@ -558,7 +587,7 @@ def kda_recoverssm_verify(
     normalized_key_cache: torch.Tensor,
     chunked_workspace: KDAChunkedVerifyWorkspace | None = None,
 ) -> torch.Tensor:
-    """Verify a KDA speculative window without modifying its checkpoint."""
+    """Verify a KDA speculative window without modifying its checkpoint; record routing and the fold are TileLang's."""
     if q.ndim != 4 or q.shape[0] != 1:
         raise ValueError("KDA RecoverSSM q must have shape [1, tokens, heads, dim]")
     _, total_tokens, num_heads, key_dim = q.shape
@@ -743,6 +772,8 @@ class KDARecoverSSMCommitContext:
     conv_state_token_strides: torch.Tensor
     conv_history_len: int
     checkpoints: tuple[torch.Tensor, ...]
+    # The checkpoints tuple keeps these objects alive, so their ids stay unique for the context's lifetime.
+    checkpoint_ids: frozenset[int]
     state_base_addrs: torch.Tensor
     state_block_strides: torch.Tensor
     correction_caches: tuple[torch.Tensor, ...]
@@ -762,6 +793,10 @@ class KDARecoverSSMCommitContext:
     spec_query_len: int
     conv_dim_stride: int | None
     cache_bindings: tuple[tuple[torch.Tensor, ...], ...]
+    # Weak refs to the bound layers, so a context whose layers are gone is dropped instead of pinning them.
+    layer_refs: tuple[Any, ...]
+    # The TileLang fused verify's deferral plan, or None without TileLang.
+    deferred_replay: Any | None = None
 
     def is_bound_to(self, layers: Sequence[Any]) -> bool:
         """Detect cache or scratch-buffer replacement between worker bindings."""
@@ -779,6 +814,26 @@ class KDARecoverSSMCommitContext:
             ):
                 return False
         return True
+
+    @classmethod
+    def find_for_checkpoint(cls, checkpoint_state: torch.Tensor) -> "KDARecoverSSMCommitContext | None":
+        """The live context whose layers own ``checkpoint_state``, if any."""
+        key = id(checkpoint_state)
+        for context in _commit_contexts:
+            if key in context.checkpoint_ids:
+                return context
+        return None
+
+    def superseded_by(self, new_refs: Sequence[Any]) -> bool:
+        """True when a context built for ``new_refs`` replaces this one: its bound layers are gone or identical."""
+        bound = [self._deref(ref) for ref in self.layer_refs]
+        if any(layer is None for layer in bound):
+            return True
+        return len(bound) == len(new_refs) and all(old is self._deref(ref) for old, ref in zip(bound, new_refs))
+
+    @staticmethod
+    def _deref(ref: Any) -> Any:
+        return ref() if callable(ref) else ref
 
     @classmethod
     def create(
@@ -903,7 +958,7 @@ class KDARecoverSSMCommitContext:
         decay_base_addrs = _base_addrs(decay_caches)
         normalized_key_base_addrs = _base_addrs(normalized_key_caches)
 
-        return cls(
+        context = cls(
             decay_caches=decay_caches,
             decay_base_addrs=decay_base_addrs,
             normalized_key_caches=normalized_key_caches,
@@ -923,6 +978,7 @@ class KDARecoverSSMCommitContext:
             ),
             conv_history_len=conv_history_len,
             checkpoints=tuple(checkpoints),
+            checkpoint_ids=frozenset(id(checkpoint) for checkpoint in checkpoints),
             state_base_addrs=_base_addrs(checkpoints),
             state_block_strides=_block_strides(checkpoints),
             correction_caches=tuple(correction_caches),
@@ -940,7 +996,16 @@ class KDARecoverSSMCommitContext:
                 conv_ref.stride(1) if all(state.stride(1) == conv_ref.stride(1) for state in conv_states) else None
             ),
             cache_bindings=tuple(tuple(layer.kv_cache) for layer in layers),
+            layer_refs=tuple(_layer_ref(layer) for layer in layers),
         )
+        if HAS_TILELANG:
+            # The fused verify owns the plan; the context only applies it.
+            from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import KDADeferredReplay
+
+            context.deferred_replay = KDADeferredReplay(context)
+        _commit_contexts[:] = [old for old in _commit_contexts if not old.superseded_by(context.layer_refs)]
+        _commit_contexts.append(context)
+        return context
 
     def commit(
         self,
@@ -1002,6 +1067,11 @@ class KDARecoverSSMCommitContext:
             num_computed_tokens=num_computed_tokens,
             mamba_block_size=mamba_block_size,
         )
+        align_mode = block_table is not None
+        # A staged plan defers its rows; the commit reads their records from the routed rows.
+        replay = self.deferred_replay
+        staged = replay is not None and replay.staged
+        record_rows = replay.rows[:batch] if staged else None
         compact_conv_state(
             self.conv_states[0],
             self.conv_state_base_addrs,
@@ -1018,7 +1088,9 @@ class KDARecoverSSMCommitContext:
             dim_stride=self.conv_dim_stride,
             null_block_id=NULL_BLOCK_ID,
         )
-
+        # The convolution must consume the ungated lens first.
+        if staged:
+            replay.gate_commit(batch, state_indices, align_mode)
         num_layers = len(self.checkpoints)
         state_ref = self.checkpoints[0]
         correction_ref = self.correction_caches[0]
@@ -1027,7 +1099,6 @@ class KDARecoverSSMCommitContext:
         block_k = triton.next_power_of_2(key_dim)
         matrix_element_size = correction_ref.element_size()
         is_a5 = is_950()
-        align_mode = block_table is not None
         # Most aligned decode steps do not cross a cache-block boundary. Recover
         # them without boundary matrices; only crossing requests use the full path.
         # Both kernels select requests on-device, without synchronizing graph replay.
@@ -1079,12 +1150,15 @@ class KDARecoverSSMCommitContext:
             grid = (get_vectorcore_num(),)
             ordinary_options = {"batch": batch}
             ordinary_meta = {**commit_meta, "num_stages": 1}
+        fold_lens = self.state_commit_lens if align_mode else self.commit_lens
         _commit_kda_state_kernel[grid](
             *commit_prefix_args,
-            self.state_commit_lens if align_mode else self.commit_lens,
+            fold_lens,
             *commit_suffix_args,
             **ordinary_meta,
             ALIGN_MODE=False,
+            record_rows_ptr=record_rows,
+            HAS_RECORD_ROWS=record_rows is not None,
             **ordinary_options,
         )
         if align_mode:
@@ -1103,8 +1177,12 @@ class KDARecoverSSMCommitContext:
                 *commit_suffix_args,
                 **boundary_meta,
                 ALIGN_MODE=True,
+                record_rows_ptr=record_rows,
+                HAS_RECORD_ROWS=record_rows is not None,
                 **ordinary_options,
             )
+        if staged:
+            replay.staged = False
 
 
 __all__ = [
