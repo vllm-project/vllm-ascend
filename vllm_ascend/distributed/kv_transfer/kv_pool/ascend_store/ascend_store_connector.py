@@ -75,7 +75,7 @@ if TYPE_CHECKING:
 
 
 def create_kv_pool_scheduler(
-    vllm_config: VllmConfig, use_layerwise: bool, kv_cache_config: KVCacheConfig | None = None
+    vllm_config: VllmConfig, use_layerwise: bool, kv_cache_config: KVCacheConfig
 ) -> BaseKVPoolScheduler:
     if "store_tp_size" in vllm_config.kv_transfer_config.kv_connector_extra_config:
         # Shared objects have ordinary block ownership even when their copies
@@ -92,7 +92,7 @@ def create_kv_pool_scheduler(
 def create_kv_pool_worker(
     vllm_config: VllmConfig,
     use_layerwise: bool,
-    kv_cache_config: KVCacheConfig | None = None,
+    kv_cache_config: KVCacheConfig,
 ) -> BaseKVPoolWorker:
     if "store_tp_size" in vllm_config.kv_transfer_config.kv_connector_extra_config:
         return KVPoolWorker(vllm_config, False, kv_cache_config)
@@ -194,7 +194,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         """
         return extra_config.get("use_layerwise", False)
 
-    def __init__(self, vllm_config: VllmConfig, role: KVConnectorRole, kv_cache_config: KVCacheConfig | None = None):
+    def __init__(self, vllm_config: VllmConfig, role: KVConnectorRole, kv_cache_config: KVCacheConfig):
         super().__init__(vllm_config=vllm_config, role=role, kv_cache_config=kv_cache_config)
         self.kv_role = vllm_config.kv_transfer_config.kv_role
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
@@ -277,7 +277,6 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self.dspark_prefix_cache_enabled = False
 
         if role == KVConnectorRole.SCHEDULER:
-            assert kv_cache_config is not None
             self.connector_scheduler = create_kv_pool_scheduler(vllm_config, self.use_layerwise, kv_cache_config)
         else:
             if self.backend_name.strip() == "memcache" and get_current_hardware_profile().memcache_requires_standalone:
