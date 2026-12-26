@@ -249,6 +249,69 @@ def test_split_kv_cache_rejects_noncontiguous_block_payload() -> None:
         )
 
 
+@pytest.mark.parametrize("layout", ["single-page", "qsa-13-pages", "partial-block", "wrong-size", "strided"])
+def test_packed_cache_manager_block_stride(monkeypatch: pytest.MonkeyPatch, layout: str) -> None:
+    """Packed QSA cache rows must address whole manager blocks during offload and restore."""
+    packed = "model.layers.0.self_attn.indexer.compressed_key_cache"
+    split = "model.layers.1.self_attn"
+    num_blocks = 3
+    pages_per_block = 1 if layout == "single-page" else 13
+    page_bytes = 8 * 1024
+    block_bytes = pages_per_block * page_bytes
+    # Reproduce the byte layout with a minimal attention spec and a nonzero storage offset.
+    spec = FullAttentionSpec(
+        block_size=16 * pages_per_block,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.bfloat16,
+    )
+    assert spec.page_size_bytes == block_bytes
+    backing = torch.full((num_blocks + 1, block_bytes), -1, dtype=torch.int8, device="cpu")
+    blocks = backing[1:]
+    for idx, block in enumerate(blocks):
+        block.fill_(idx + 1)
+    pages = blocks.view(-1, page_bytes)
+    if layout == "partial-block":
+        pages = pages[:-1]
+    elif layout == "wrong-size":
+        pages = pages[:-num_blocks]
+    elif layout == "strided":
+        pages = pages.view(-1, 2, page_bytes // 2).transpose(1, 2)
+
+    worker = AscendOffloadingConnectorWorker.__new__(AscendOffloadingConnectorWorker)
+    worker.kv_cache_config = SimpleNamespace(
+        num_blocks=num_blocks,
+        kv_cache_groups=[KVCacheGroupSpec([packed, split], spec)],
+        kv_cache_tensors=[SimpleNamespace(layers=[packed], block_stride=block_bytes)],
+        prefix_cacheable_group_ids=(0,),
+        hisparse_host_num_blocks=None,
+    )
+    worker.vllm_config = object()
+    captured: list[CanonicalKVCaches] = []
+    worker._init_worker = captured.append
+    monkeypatch.setattr(connector_mod, "derive_canonical_mappings", lambda *args: {})
+    # A separate split K/V layer selects the Ascend layout adapter.
+    shape = (num_blocks, spec.block_size, 1, spec.head_size)
+    kv = tuple(torch.empty(shape, dtype=spec.dtype, device="cpu") for _ in range(2))
+    if layout in ("partial-block", "wrong-size", "strided"):
+        with pytest.raises(ValueError, match="Unexpected QSA compressed-key layout"):
+            worker.register_kv_caches({packed: pages, split: kv})
+        return
+    worker.register_kv_caches({packed: pages, split: kv})
+    (canonical,) = captured
+    ref = canonical.group_data_refs[0][0]
+    view = canonical.tensors[ref.tensor_idx].tensor
+    assert ref.page_size_bytes == block_bytes
+    assert view.stride(0) == block_bytes
+    assert torch.equal(view[:, :block_bytes], blocks)
+
+    # Restoring the middle block must leave both neighbors and the prefix untouched.
+    expected = backing.clone()
+    expected[2].fill_(42)
+    view[1, :block_bytes].copy_(torch.full_like(blocks[1], 42))
+    assert torch.equal(backing, expected)
+
+
 def test_ascend_connector_worker_accepts_separate_kv_tensors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
