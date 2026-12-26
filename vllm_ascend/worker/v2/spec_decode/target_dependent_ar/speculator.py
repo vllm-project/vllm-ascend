@@ -60,7 +60,10 @@ from vllm_ascend.worker.v2.attn_utils import (
 )
 from vllm_ascend.worker.v2.input_batch import AscendInputBuffers
 from vllm_ascend.worker.v2.spec_decode.draft_metadata import active_draft_request_count, draft_metadata_request_count
-from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
+from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import (
+    LmheadTPDraftSamplingMixin,
+    validate_local_argmax_lm_head_mode,
+)
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.sparse_kv_offload import SparseKVOffloadMetadata
 
 if TYPE_CHECKING:
@@ -191,6 +194,10 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
 
     def load_model(self, target_model: torch.nn.Module) -> None:
         super().load_model(target_model)
+        validate_local_argmax_lm_head_mode(
+            getattr(self, "model", None),
+            bool(getattr(self, "use_local_argmax_reduction", False)),
+        )
         if self.vllm_config.parallel_config.pipeline_parallel_size > 1:
             # The draft runs on the last PP stage without an encoder cache.
             # Set this before profiling so compiled inputs stay consistent.

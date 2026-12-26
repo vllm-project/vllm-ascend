@@ -33,6 +33,7 @@ from vllm_ascend.worker.v2.attn_utils import (
     build_attn_metadata_wrapper,
 )
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
+from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import validate_local_argmax_lm_head_mode
 from vllm_ascend.worker.v2.spec_decode.mtp import get_mtp_draft_parallel_config
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph import (
     AutoRegressiveAclGraphManager,
@@ -90,6 +91,10 @@ class AscendMultiModuleMTPSpeculator(MultiModuleMTPSpeculator):
     def load_model(self, target_model: torch.nn.Module) -> None:
         self._fixup_draft_model_config()
         super().load_model(target_model)
+        validate_local_argmax_lm_head_mode(
+            getattr(self, "model", None),
+            bool(getattr(self, "use_local_argmax_reduction", False)),
+        )
 
     def _create_draft_vllm_config(self) -> VllmConfig:
         parallel_config = get_mtp_draft_parallel_config(self.vllm_config)
