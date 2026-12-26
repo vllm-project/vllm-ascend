@@ -396,6 +396,8 @@ class MooncakeSchedulerRecvingThread(threading.Thread):
 class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
     """Scheduler-side Mooncake pull connector implementation."""
 
+    _local_decode_benchmark: bool = False
+
     def __init__(
         self,
         vllm_config: "VllmConfig",
@@ -437,7 +439,10 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             self._kv_lease_duration // 6,
         )
 
-        if self.kv_transfer_config.is_kv_consumer:
+        self._local_decode_benchmark = bool(
+            self.kv_transfer_config.get_from_extra_config("local_decode_benchmark", False)
+        )
+        if self.kv_transfer_config.is_kv_consumer and not self._local_decode_benchmark:
             recving_ready_event = threading.Event()
             self._recving_thread = MooncakeSchedulerRecvingThread(recving_ready_event)
             self._recving_thread.start()
@@ -548,6 +553,17 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         if params is None or not params.get("do_remote_prefill"):
             return
 
+        if self._local_decode_benchmark:
+            if num_external_tokens > 0:
+                self._reqs_need_recv[request.request_id] = (
+                    request,
+                    blocks.get_unhashed_block_ids_all_groups(),
+                    blocks.get_block_ids(),
+                    num_external_tokens,
+                )
+            params["do_remote_prefill"] = False
+            return
+
         if params.get("remote_block_ids"):
             required_remote_fields = (
                 "remote_engine_id",
@@ -592,13 +608,24 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             (req, block_ids, full_block_ids, num_external_tokens),
         ) in self._reqs_need_recv.items():
             assert req.kv_transfer_params is not None
+            kv_params = req.kv_transfer_params
+            if self._local_decode_benchmark:
+                kv_params = {
+                    "remote_block_ids": (),
+                    "remote_host": "",
+                    "remote_port": 0,
+                    "remote_engine_id": "",
+                    "remote_request_id": req_id,
+                    "remote_num_prompt_tokens": req.num_prompt_tokens,
+                    **kv_params,
+                }
             meta.add_new_req(
                 request_id=req_id,
                 local_block_ids=block_ids,
                 local_full_block_ids=full_block_ids,
                 local_num_prompt_tokens=req.num_prompt_tokens,
                 num_external_tokens=num_external_tokens,
-                kv_transfer_params=req.kv_transfer_params,
+                kv_transfer_params=kv_params,
             )
 
         self._reqs_need_recv.clear()
@@ -613,7 +640,11 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
     ) -> tuple[bool, dict[str, Any] | None]:
         """Release unstarted consumer transfers or expose completed producer blocks."""
         params = request.kv_transfer_params
-        if params is not None and params.get("do_virtual", False) and self.kv_transfer_config.is_kv_consumer:
+        if (
+            params is not None
+            and (self._local_decode_benchmark or params.get("do_virtual", False))
+            and self.kv_transfer_config.is_kv_consumer
+        ):
             # Health probes never own remote KV blocks or a producer lease.
             self._reqs_need_recv.pop(request.request_id, None)
             self._reqs_recv_info.pop(request.request_id, None)
