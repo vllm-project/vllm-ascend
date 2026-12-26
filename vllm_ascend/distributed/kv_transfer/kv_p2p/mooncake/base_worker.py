@@ -390,7 +390,16 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         device_index = (self.pp_rank * self.pcp_size + self.pcp_rank) * self.tp_size + self.tp_rank
         self.handshake_port = self.side_channel_port + device_index
 
-        device_name = str(torch.npu.current_device()) if self.pp_size > 1 else None
+        protocol = self._resolve_transfer_protocol()
+        if protocol == "rdma":
+            # RDMA transport expects an RDMA NIC name (e.g. mlx5_0) or "" for
+            # auto-discovery, never a numeric NPU ordinal from PP initialization.
+            rdma_device = self.kv_transfer_config.get_from_extra_config("rdma_device_name", None)
+            if rdma_device is not None and not isinstance(rdma_device, str):
+                raise ValueError(f"kv_connector_extra_config.rdma_device_name must be a string, got {rdma_device!r}")
+            device_name = rdma_device or ""
+        else:
+            device_name = str(torch.npu.current_device()) if self.pp_size > 1 else None
         inject_qos(self.kv_transfer_config.kv_connector_extra_config)
         self.engine = self._get_transfer_engine(device_name)
         self.te_rpc_port = self.engine.get_rpc_port()
@@ -399,9 +408,20 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
 
         logger.info("Initializing Mooncake worker %s", engine_id)
 
+    def _resolve_transfer_protocol(self) -> str:
+        protocol = self.kv_transfer_config.get_from_extra_config("mooncake_protocol", "ascend")
+        if not isinstance(protocol, str) or not protocol:
+            raise ValueError(
+                f"kv_connector_extra_config.mooncake_protocol must be a non-empty string, got {protocol!r}"
+            )
+        return protocol
+
     def _get_transfer_engine(self, device_name: str | None) -> Any:
         """Initialize the default engine; subclasses may select another transport."""
-        return global_te.get_transfer_engine(self.side_channel_host, device_name=device_name)
+        protocol = self._resolve_transfer_protocol()
+        if protocol == "ascend":
+            return global_te.get_transfer_engine(self.side_channel_host, device_name=device_name)
+        return global_te.get_transfer_engine(self.side_channel_host, device_name=device_name, protocol=protocol)
 
     def _register_transfer_buffers(self, ptrs: list[int], lengths: list[int]) -> None:
         """Register the memory ranges collected for KV transfer."""
