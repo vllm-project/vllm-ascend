@@ -23,7 +23,8 @@ class LaunchSpec(NamedTuple):
 
 # Empirical performance caps, independent of the resource estimate below.
 # Short workloads favor smaller BASE tiles; HOIST reuses parameters across row tiles.
-BASE_BM_CAP = 16
+GROUPED_BASE_BM_CAP = 16
+BASE_BM_CAP = 32
 HOIST_BM_CAP = 32
 
 # Resource estimates are calibrated against B3 evidence, independently of P.
@@ -48,11 +49,12 @@ CALIBRATED_UB_BYTES = 192 * 1024
 # reserve, not a measured fixed compiler overhead or a uniquely fitted value.
 UB_RESERVE_BYTES = 8 * 1024
 
-# Shared empirical performance cutoff: S = ceil(M / HOIST_BM) / P >= 0.25.
-# B3 comparisons and boundary probes favor one rule over per-width exceptions.
-# This accepts local tradeoffs; it is neither a UB limit nor universal optimality.
-# Below one wave, S is a wave fraction, not iterations per active program.
-HOIST_QUARTER_WAVE_DIVISOR = 4
+# Empirical B3 tuning. Scale BASE tiles with K = ceil(P/4): BM8 improves
+# short workloads, BM32 amortizes per-tile overhead. UB may require BM < 8.
+BASE_CORE_DIVISOR = 4
+# Packed N128 at P=40 showed a clear same-BM HOIST gain at five tiles
+# per core on average (M=6400), but no clear gain at M=4096.
+HOIST_MIN_TILES_PER_CORE = 5
 _MAX_I32_OFFSET = (1 << 31) - 1
 
 
@@ -134,7 +136,7 @@ def _offsets_fit(M, bn, bm, row_strides, *, group_size, ngroups):
 
 
 def _select_full_tile_launch(M: int, runtime_p: int, base_bm: int, hoist_bm: int | None) -> LaunchSpec:
-    if hoist_bm is not None and HOIST_QUARTER_WAVE_DIVISOR * ((M + hoist_bm - 1) // hoist_bm) >= runtime_p:
+    if hoist_bm is not None and (M + hoist_bm - 1) // hoist_bm >= runtime_p * HOIST_MIN_TILES_PER_CORE:
         return LaunchSpec("FT_PERSIST_HOIST", hoist_bm)
     return LaunchSpec("FT_BASE", base_bm)
 
@@ -175,8 +177,21 @@ def _select_layernorm_launch(
         if hoist_eligible and ngroups == 1
         else None
     )
-    if not _offsets_fit(M, bn, base_bm, strides, group_size=N_group, ngroups=ngroups):
+    if base_bm is None:
         return fallback
+    # Preserve the original padded-offset eligibility, including for grouped BASE.
+    legacy_bm = min(base_bm, GROUPED_BASE_BM_CAP)
+    if not _offsets_fit(M, bn, legacy_bm, strides, group_size=N_group, ngroups=ngroups):
+        return fallback
+    if ngroups > 1:
+        return LaunchSpec("FT_BASE", legacy_bm)
+
+    scale = (runtime_p + BASE_CORE_DIVISOR - 1) // BASE_CORE_DIVISOR
+    work_bm = 8 if M <= 8 * scale else 16 if M <= 16 * scale else BASE_BM_CAP
+    base_bm = min(base_bm, work_bm)
+    # A larger tile can overflow int32 in masked rows even when BM16 fits.
+    if base_bm > legacy_bm and not _offsets_fit(M, bn, base_bm, strides, group_size=N_group, ngroups=ngroups):
+        base_bm = legacy_bm
     if not _offsets_fit(M, bn, hoist_bm, strides, group_size=N_group, ngroups=ngroups):
         hoist_bm = None
     return _select_full_tile_launch(M, runtime_p, base_bm, hoist_bm)
@@ -254,7 +269,9 @@ def _layer_norm_fwd_tile(
 
 
 @triton.jit
-def _gate_row_offsets(rows, stride_z_row, stride_z_token, Z_HEADS: tl.constexpr):
+def _gate_row_offsets(rows, tile_id, stride_z_row, stride_z_token, Z_HEADS: tl.constexpr, BLOCK_M: tl.constexpr):
+    if Z_HEADS == BLOCK_M:
+        return tile_id * stride_z_token + tl.arange(0, BLOCK_M) * stride_z_row
     if Z_HEADS:
         return (rows // Z_HEADS) * stride_z_token + (rows % Z_HEADS) * stride_z_row
     else:
@@ -319,7 +336,7 @@ def _layer_norm_fwd_1pass_kernel_npu(
 
     # Load Z if needed
     if HAS_Z:
-        z_offsets = _gate_row_offsets(rows, stride_z_row, stride_z_token, Z_HEADS)
+        z_offsets = _gate_row_offsets(rows, pid_m, stride_z_row, stride_z_token, Z_HEADS, BLOCK_M)
         z_ptrs = Z + z_offsets[:, None] + cols[None, :] + group * N
         z = tl.load(z_ptrs, mask=row_mask[:, None] & col_mask[None, :]).to(tl.float32)
     else:
@@ -404,7 +421,7 @@ def _layer_norm_fwd_persistent_hoist_kernel_npu(
         x_ptrs = input_ptr + rows[:, None] * stride_x_row + cols[None, :]
         x = tl.load(x_ptrs, mask=row_mask[:, None] & col_mask[None, :]).to(tl.float32)
         if HAS_Z:
-            z_offsets = _gate_row_offsets(rows, stride_z_row, stride_z_token, Z_HEADS)
+            z_offsets = _gate_row_offsets(rows, tile_id, stride_z_row, stride_z_token, Z_HEADS, BLOCK_M)
             z_ptrs = gate_ptr + z_offsets[:, None] + cols[None, :]
             z = tl.load(z_ptrs, mask=row_mask[:, None] & col_mask[None, :]).to(tl.float32)
         else:

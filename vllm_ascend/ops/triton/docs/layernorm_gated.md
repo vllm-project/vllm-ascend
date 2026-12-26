@@ -45,8 +45,9 @@
 
 - **Origin**: Adapted from Flash Linear Attention's gated LayerNorm and the Triton LayerNorm tutorial; see the source header.
 - **Differences**:
-    - Independently selects the largest power-of-two row tile fitting the fixed 192 KiB budget using an empirical working-set estimate. The BASE/BM16 and HOIST/BM32 caps apply to adaptive candidates; the original fallback remains BASE/BM64. The coefficients and 8 KiB reserve are empirical, not compiler allocation measurements; larger reported capacities do not enlarge the budget. See the constants and formulas in `layernorm_gated.py`.
-    - Uses adaptive BASE for one or more groups. For one group, HOIST is selected when available and `ceil(M / HOIST_BM) / P >= 0.25`, launching `min(P, ceil(M / HOIST_BM))` programs. The caps and shared cutoff are empirical performance choices, not per-shape optima.
+    - Independently selects the largest power-of-two row tile fitting the fixed 192 KiB budget using an empirical working-set estimate. Single-group tiles are capped at BM32 and grouped BASE at BM16; the original fallback remains BASE/BM64. The coefficients and 8 KiB reserve are empirical, not compiler allocation measurements; larger reported capacities do not enlarge the budget. See the constants and formulas in `layernorm_gated.py`.
+    - For single-group BASE, let `K = ceil(P / 4)`. Target BM8 for `M <= 8*K`, BM16 through `16*K`, then BM32, subject to the resource and offset limits. Grouped inputs use resource-limited BASE. For one group, HOIST is selected when available and `ceil(M / HOIST_BM) / P >= 5`, launching `min(P, ceil(M / HOIST_BM))` programs. The caps and shared cutoff are empirical performance choices, not per-shape optima.
+    - When a packed token has exactly one row tile of heads, both kernels address the token directly using the tile index. Other head counts use per-row token and head indices.
     - Uses the existing cached device initializer and getters, preserving the public signature, activation aliases and statistics layout.
     - Both LayerNorm kernels explicitly clear padded columns before the mean reduction, including after pre-gating.
 

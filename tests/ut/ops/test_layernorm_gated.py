@@ -35,13 +35,13 @@ class SelectorTests(unittest.TestCase):
     def test_row_tiles_and_workload_cutpoints(self):
         # One padded-width representative per resource tier, plus narrow/full N128.
         for width, base, hoist, first_hoist in (
-            (1, 16, 32, 289),
-            (128, 16, 32, 289),
-            (129, 16, 16, 145),
-            (257, 16, 8, 73),
-            (513, 8, 4, 37),
-            (1025, 4, 2, 19),
-            (2049, 2, 1, 10),
+            (1, 32, 32, 6369),
+            (128, 32, 32, 6369),
+            (129, 32, 16, 3185),
+            (257, 16, 8, 1593),
+            (513, 8, 4, 797),
+            (1025, 4, 2, 399),
+            (2049, 2, 1, 200),
         ):
             with self.subTest(width=width):
                 self.assertEqual(self.select(first_hoist - 1, width), ("FT_BASE", base))
@@ -50,9 +50,13 @@ class SelectorTests(unittest.TestCase):
 
     def test_runtime_cores_and_groups_control_execution(self):
         for rows, cores, groups, expected in (
-            (352, 48, 1, ("FT_BASE", 16)),
-            (353, 48, 1, ("FT_PERSIST_HOIST", 32)),
-            (1, 1, 1, ("FT_PERSIST_HOIST", 32)),
+            (80, 40, 1, ("FT_BASE", 8)),
+            (81, 40, 1, ("FT_BASE", 16)),
+            (160, 40, 1, ("FT_BASE", 16)),
+            (161, 40, 1, ("FT_BASE", 32)),
+            (7648, 48, 1, ("FT_BASE", 32)),
+            (7649, 48, 1, ("FT_PERSIST_HOIST", 32)),
+            (1, 1, 1, ("FT_BASE", 8)),
             (65536, 40, 2, ("FT_BASE", 16)),
         ):
             with self.subTest(rows=rows, cores=cores, groups=groups):
@@ -68,7 +72,7 @@ class SelectorTests(unittest.TestCase):
         ):
             with self.subTest(options=options):
                 self.assertEqual(self.select(639, **options), ("FT_BASE", 64))
-        self.assertEqual(self.select(639, hoist_eligible=False), ("FT_BASE", 16))
+        self.assertEqual(self.select(6400, hoist_eligible=False), ("FT_BASE", 32))
         self.assertEqual(self.select(639, 512, ub_bytes=393216), self.select(639, 512))
 
     def test_mathematical_modes_and_activation_conversion(self):
@@ -81,7 +85,7 @@ class SelectorTests(unittest.TestCase):
             (1024, dict(norm_before_gate=False), 4),
             (512, dict(has_gate=False, has_bias=True), 8),
         ):
-            self.assertEqual(self.select(639, width, **options), ("FT_PERSIST_HOIST", bm))
+            self.assertEqual(self.select(6400, width, **options), ("FT_PERSIST_HOIST", bm))
 
     def test_resource_negatives_and_light_wide_mode(self):
         for bm, bn, post, hoist in (
@@ -96,23 +100,22 @@ class SelectorTests(unittest.TestCase):
         self.assertIsNone(self.mod._select_block_m(8192, 2, True, True, False, hoist=False))
         self.assertEqual(self.select(639, 8192, has_bias=True, norm_before_gate=False), ("FT_BASE", 64))
         # No BM1 clamp and no blanket BN8192 exclusion: light HOIST1 is feasible.
-        self.assertEqual(self.select(9, 8192, has_gate=False), ("FT_BASE", 1))
-        self.assertEqual(self.select(10, 8192, has_gate=False), ("FT_PERSIST_HOIST", 1))
+        self.assertEqual(self.select(199, 8192, has_gate=False), ("FT_BASE", 1))
+        self.assertEqual(self.select(200, 8192, has_gate=False), ("FT_PERSIST_HOIST", 1))
         self.assertEqual(self.select(639, 8193, has_gate=False), ("FT_BASE", 64))
 
     def test_real_row_strides_and_each_candidates_padded_lanes(self):
         m = self.mod
-        # BASE16's padded last row303 fits; HOIST32's319 does not. Reject only
-        # HOIST, proving that qualification uses each candidate's own BM.
-        stride = ((1 << 31) - 1 - 127) // 319 + 1
-        self.assertEqual(self.select(289, row_strides=(128, stride, 128)), m.LaunchSpec("FT_BASE", 16))
-        self.assertEqual(self.select(289, row_strides=(128, 128, stride)), m.LaunchSpec("FT_BASE", 16))
-        self.assertEqual(self.select(289, row_strides=(stride, 128, 128)), m.LaunchSpec("FT_BASE", 16))
+        # BM16 ends at row 6415 but BM32 pads through 6431. Reject both BM32 routes.
+        stride = ((1 << 31) - 1 - 127) // 6431 + 1
+        self.assertEqual(self.select(6401, row_strides=(128, stride, 128)), m.LaunchSpec("FT_BASE", 16))
+        self.assertEqual(self.select(6401, row_strides=(128, 128, stride)), m.LaunchSpec("FT_BASE", 16))
+        self.assertEqual(self.select(6401, row_strides=(stride, 128, 128)), m.LaunchSpec("FT_BASE", 16))
         self.assertEqual(self.select(1, row_strides=(1 << 30, 128, 128)), m.LaunchSpec("FT_BASE", 64))
         self.assertEqual(self.select(639, row_strides=(-1, 128, 128)), m.LaunchSpec("FT_BASE", 64))
-        self.assertEqual(self.select(639, has_gate=False, row_strides=(128, 128)), m.LaunchSpec("FT_PERSIST_HOIST", 32))
+        self.assertEqual(self.select(6400, has_gate=False, row_strides=(128, 128)), ("FT_PERSIST_HOIST", 32))
         with self.assertRaises(m.DispatchConfigError):
-            self.select(639, has_gate=False, row_strides=(128, 128, 0))
+            self.select(6400, has_gate=False, row_strides=(128, 128, 0))
 
     def test_i32_statistics_weights_and_wide_limit(self):
         m = self.mod
@@ -331,9 +334,9 @@ class WrapperRouteTests(unittest.TestCase):
                 return (self.row_stride, 128, 1)[dim]
 
         for tokens, heads, stride, bm, grid in (
-            (3, 24, 8192, 16, (5, 1)),
-            (16, 32, 12288, 32, (16,)),
-            (128, 32, 12288, 32, (40,)),
+            (3, 24, 8192, 8, (9, 1)),
+            (16, 32, 12288, 32, (16, 1)),
+            (200, 32, 12288, 32, (40,)),
             (16, 32, 1 << 28, 64, (8, 1)),
         ):
             x = _FakeTensor((tokens * heads, 128), "bfloat16")
@@ -342,13 +345,13 @@ class WrapperRouteTests(unittest.TestCase):
             self.layer.layer_norm_fwd_npu(x, _FakeTensor((128,), x.dtype), None, 1e-6, z=z, out=out)
             name, actual_grid, args, kw = self.launches[-1]
             self.assertEqual((actual_grid, kw["BLOCK_M"], kw["Z_HEADS"]), (grid, bm, heads))
-            self.assertEqual("hoist" in name, bm == 32)
+            self.assertEqual("hoist" in name, len(grid) == 1)
             self.assertEqual(args[7:14], (128, 128, 128, stride, tokens * heads, 128, 1e-6))
             self.assertIs(args[4], z)
             self.assertIs(args[1], out)
 
     def test_hoist_forwards_strides_parameters_and_caller_output(self):
-        x = _FakeTensor((639, 127), "float32", row_stride=144)
+        x = _FakeTensor((6400, 127), "float32", row_stride=144)
         out = _FakeTensor(x.shape, x.dtype, row_stride=160)
         z = _FakeTensor(x.shape, x.dtype, row_stride=176)
         weight = _FakeTensor((127,), x.dtype)
@@ -356,12 +359,12 @@ class WrapperRouteTests(unittest.TestCase):
             result = self.layer.layer_norm_fwd_npu(x, weight, weight, 1e-6, z=gate, out=out)
             name, grid, args, _ = self.launches[-1]
             self.assertEqual(name, "_layer_norm_fwd_persistent_hoist_kernel_npu")
-            self.assertEqual(grid, (20,))
+            self.assertEqual(grid, (40,))
             self.assertEqual(args[7:10], (144, 160, stride))
             self.assertIs(args[2], weight)
             self.assertIs(args[3], weight)
             self.assertIs(result[0], out)
-            self.assertEqual(result[1].shape, (639,))
+            self.assertEqual(result[1].shape, (6400,))
 
     def test_parameter_precision_uses_activation_resource_size(self):
         for dtype, w_dtype, b_dtype in (
@@ -386,7 +389,7 @@ class WrapperRouteTests(unittest.TestCase):
         # FP32 weight must not push a BF16 BN512 tile back to BASE64.
         x = _FakeTensor((65, 512), "bfloat16")
         self.layer.layer_norm_fwd_npu(x, _FakeTensor((512,), "float32"), None, 1e-6, z=x)
-        self.assertEqual(self.launches[-1][3]["BLOCK_M"], 16)
+        self.assertEqual(self.launches[-1][3]["BLOCK_M"], 8)
 
     def test_ineligible_interface_uses_upstream_fallback(self):
         x = _FakeTensor((639, 128), "bfloat16")
@@ -398,7 +401,7 @@ class WrapperRouteTests(unittest.TestCase):
         self.assertEqual(self.launches[-1][3]["BLOCK_M"], 64)
 
     def test_public_grid_is_capped_by_runtime_cores_and_available_tiles(self):
-        for cores, rows, width, grid in ((48, 65, 128, (5, 1)), (48, 639, 128, (20,)), (80, 4096, 512, (80,))):
+        for cores, rows, width, grid in ((48, 65, 128, (9, 1)), (48, 7649, 128, (48,)), (80, 4096, 512, (80,))):
             self.state["vector_cores"] = cores
             x = _FakeTensor((rows, width), "bfloat16")
             self.layer.layer_norm_fwd_npu(x, _FakeTensor((width,), x.dtype), None, 1e-6, z=x, is_rms_norm=True)
@@ -452,7 +455,7 @@ class DevicePropertyTests(unittest.TestCase):
         for _ in range(2):
             layer.layer_norm_fwd_npu(x, _FakeTensor((192,), x.dtype), None, 1e-6, z=x, is_rms_norm=True)
         self.assertEqual(len(launches), 2)
-        self.assertEqual(launches[-1][3]["BLOCK_M"], 16)
+        self.assertEqual(launches[-1][3]["BLOCK_M"], 8)
         self.assertEqual(state["property_queries"], 1)
         self.assertEqual(utils.get_vectorcore_num(), 40)
         self.assertEqual(utils.get_ub_size_bytes(), 192 * 1024)

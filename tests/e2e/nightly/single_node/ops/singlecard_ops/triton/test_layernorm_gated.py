@@ -62,7 +62,7 @@ A2_A3_ONLY = pytest.mark.skipif(
 )
 
 
-@pytest.mark.parametrize("tokens,heads,qkv_width", [(3, 24, 5120), (17, 24, 5120), (128, 32, 8192)])
+@pytest.mark.parametrize("tokens,heads,qkv_width", [(3, 24, 5120), (17, 24, 5120), (128, 32, 8192), (320, 32, 8192)])
 @pytest.mark.parametrize("norm_before_gate", [False, True])
 @torch.inference_mode()
 def test_packed_qkvz_gate_strides(tokens, heads, qkv_width, norm_before_gate):
@@ -290,10 +290,10 @@ def test_persistent_rms_post(monkeypatch):
             id="base-bf16-strided-output",
         ),
         pytest.param(
-            dict(rows=1280, width=512, dtype=torch.float32, bias_dtype=torch.float32, rms=False, post=False),
+            dict(rows=2048, width=512, dtype=torch.float32, bias_dtype=torch.float32, rms=False, post=False),
             id="hoist-fp32-ln-pre",
         ),
-        pytest.param(dict(rows=65, width=513), id="hoist-bn1024-column-tail"),
+        pytest.param(dict(rows=1024, width=513), id="hoist-bn1024-column-tail"),
         pytest.param(
             dict(
                 rows=5,
@@ -306,17 +306,17 @@ def test_persistent_rms_post(monkeypatch):
             id="base-fp16-pre-wide",
         ),
         pytest.param(
-            dict(rows=65, width=1025, dtype=torch.float16, bias_dtype=torch.float32, rms=False, post=False),
+            dict(rows=512, width=1025, dtype=torch.float16, bias_dtype=torch.float32, rms=False, post=False),
             id="hoist-ln-bn2048-column-tail",
         ),
         pytest.param(dict(rows=3, width=2048, dtype=torch.float32, has_gate=False), id="base-fp32-ungated"),
         pytest.param(dict(rows=5, width=2049), id="base-bn4096-small-row-tile"),
         pytest.param(dict(rows=65, width=4097), id="base-bn8192-gated-tail"),
         pytest.param(
-            dict(rows=65, width=8192, dtype=torch.float32, has_gate=False, rms=False), id="hoist-bn8192-ungated-ln"
+            dict(rows=256, width=8192, dtype=torch.float32, has_gate=False, rms=False), id="hoist-bn8192-ungated-ln"
         ),
         pytest.param(
-            dict(rows=65, width=8192, has_gate=False, weight_dtype=torch.float32), id="hoist-bn8192-ungated-mixed-rms"
+            dict(rows=256, width=8192, has_gate=False, weight_dtype=torch.float32), id="hoist-bn8192-ungated-mixed-rms"
         ),
         pytest.param(dict(rows=20449, width=512), id="persistent-wide-rms"),
     ],
