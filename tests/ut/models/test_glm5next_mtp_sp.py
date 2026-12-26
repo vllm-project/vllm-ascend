@@ -105,13 +105,13 @@ def test_mtp_sp_preserves_full_recycled_states(monkeypatch, use_sp, num_tokens, 
         return shard(x * TP_SIZE)
 
     def all_gather(x):
-        if x.shape[-1] == HIDDEN_SIZE:
+        assert x.shape[-1] == HIDDEN_SIZE, "SP collectives should gather [S, H], never [S, 2H]"
+        if collectives and collectives[-1] == "rs":
+            collectives.append("ag_output")
+            full_states = expected
+        else:
             collectives.append("ag_attention")
             full_states = norm(combined)
-        else:
-            assert collectives[-1] == "rs"
-            collectives.append("ag_output")
-            full_states = torch.cat([normalized * 0.5, residual], dim=-1)
         torch.testing.assert_close(x, shard(pad(full_states)))
         return pad(full_states)
 
@@ -143,3 +143,47 @@ def test_mtp_sp_preserves_full_recycled_states(monkeypatch, use_sp, num_tokens, 
     expected_collectives = ["ag_attention", "rs", "ag_output"] * 3 if use_sp else []
     assert collectives == expected_collectives
     torch.testing.assert_close(embeds, original_embeds)
+
+
+def test_compact_topk_indices_reuses_scratch_buffer():
+    """compact_topk_indices sizes scratch to num_slots, reuses within capacity, and grows on demand."""
+    buf1 = torch.arange(12 * 8, dtype=torch.int32).view(12, 8)
+    buf2 = torch.arange(100, 100 + 12 * 8, dtype=torch.int32).view(12, 8)
+    expected1 = buf1.clone()
+    expected2 = buf2.clone()
+    slot_ids = torch.tensor([9, 2, 7, 0], dtype=torch.int64)
+    expected1[:4] = expected1[slot_ids]
+    expected2[:4] = expected2[slot_ids]
+
+    predictor = mtp_module.Glm5NextMultiTokenPredictor.__new__(mtp_module.Glm5NextMultiTokenPredictor)
+    predictor._mtp_mla_attns = [
+        SimpleNamespace(topk_indices_buffer=buf1),
+        SimpleNamespace(topk_indices_buffer=buf2),
+    ]
+    predictor.compact_topk_indices(slot_ids)
+    assert torch.equal(buf1, expected1)
+    assert torch.equal(buf2, expected2)
+    assert predictor._topk_compact_scratch.shape == (4, 8)
+
+    # Smaller request count reuses the existing scratch buffer without reallocating.
+    scratch_ptr = predictor._topk_compact_scratch.data_ptr()
+    slot_ids_small = torch.tensor([3, 1, 2], dtype=torch.int64)
+    expected1_small = buf1.clone()
+    expected2_small = buf2.clone()
+    expected1_small[:3] = expected1_small[slot_ids_small]
+    expected2_small[:3] = expected2_small[slot_ids_small]
+    predictor.compact_topk_indices(slot_ids_small)
+    assert torch.equal(buf1, expected1_small)
+    assert torch.equal(buf2, expected2_small)
+    assert predictor._topk_compact_scratch.data_ptr() == scratch_ptr
+
+    # Larger request count grows scratch on demand to match the new high-water mark.
+    slot_ids_large = torch.tensor([11, 8, 6, 4, 2, 0], dtype=torch.int64)
+    expected1_large = buf1.clone()
+    expected2_large = buf2.clone()
+    expected1_large[:6] = expected1_large[slot_ids_large]
+    expected2_large[:6] = expected2_large[slot_ids_large]
+    predictor.compact_topk_indices(slot_ids_large)
+    assert torch.equal(buf1, expected1_large)
+    assert torch.equal(buf2, expected2_large)
+    assert predictor._topk_compact_scratch.shape == (6, 8)
