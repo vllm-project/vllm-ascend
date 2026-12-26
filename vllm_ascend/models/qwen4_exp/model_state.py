@@ -34,6 +34,7 @@ from vllm_ascend.models.qwen4_exp.cache_config import is_qsa_hisparse_enabled
 from vllm_ascend.models.qwen4_exp.input_adapter import (
     Qwen4ExpPreparedInputAdapter,
 )
+from vllm_ascend.ops.triton.qwen4_exp import qsa_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import (
     AscendMambaHybridModelState,
@@ -193,11 +194,25 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         return True
 
     def _prepare_ngram_context(self, input_batch, req_states):
-        use_pcp = input_batch.pcp is not None and not getattr(input_batch, "is_dummy", False)
+        is_dummy = getattr(input_batch, "is_dummy", False)
+        use_pcp = not is_dummy and input_batch.pcp is not None
         num_reqs = input_batch.num_reqs
         context = self.ngram_context
         if use_pcp:
             context = context[: input_batch.num_reqs_after_padding]
+
+        if not is_dummy and context.device.type == "npu" and qsa_metadata.HAS_TRITON:
+            return qsa_metadata.prepare_ple_ngram_context_ascend(
+                context,
+                input_batch.idx_mapping,
+                req_states.all_token_ids.gpu,
+                num_reqs=num_reqs,
+                eos_token_id=self.ngram_eos_token_id,
+                num_computed_tokens=None if use_pcp else req_states.num_computed_tokens.gpu,
+                seq_lens=input_batch.seq_lens if use_pcp else None,
+                query_start_loc=input_batch.query_start_loc if use_pcp else None,
+            )
+
         context.fill_(self.ngram_eos_token_id)
         if num_reqs == 0:
             return context

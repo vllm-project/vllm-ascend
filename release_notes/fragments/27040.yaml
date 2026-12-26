@@ -1,0 +1,6 @@
+pr: 27040
+entries:
+  - category: performance
+    text: >-
+      Qwen4Exp prepares sparse attention metadata and PLE token history
+      on Ascend to reduce per-step processing during inference.

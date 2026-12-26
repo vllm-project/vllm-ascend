@@ -1,0 +1,201 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU parity tests for Qwen4Exp indexer, PLE and GBSA metadata."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import torch
+
+from vllm_ascend.models.qwen4_exp import qsa
+from vllm_ascend.models.qwen4_exp.input_adapter import Qwen4ExpPreparedInputAdapter
+from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
+from vllm_ascend.ops.triton.qwen4_exp import qsa_metadata
+
+
+def test_indexer_metadata_respects_hisparse_scope_and_device_support(monkeypatch):
+    # A nonuniform batch in the HiSparse scope must still take the Torch fallback.
+    common = SimpleNamespace(num_actual_tokens=4, num_reqs=2, max_query_len=3, query_start_loc=torch.tensor([0, 1, 4]))
+    owners = SimpleNamespace(device=SimpleNamespace(type="npu"))
+    monkeypatch.setattr(qsa_metadata, "HAS_TRITON", True)
+    monkeypatch.setattr(qsa.qsa_indexer, "_build_qsa_metadata_torch", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        qsa_metadata, "build_qsa_metadata_ascend", lambda batch, token_to_req_buffer: token_to_req_buffer
+    )
+    build = qsa.qsa_indexer.build_qsa_metadata
+    with qsa.qsa_metadata_build_scope(full_graph=True, use_triton_indexer=True):
+        assert build(common, owners) is None
+    assert build(common, token_to_req_buffer=owners) is owners
+    assert build(common, owners) is owners
+    assert build(common, torch.empty(4)) is None
+    empty = SimpleNamespace(num_actual_tokens=0, num_reqs=0, query_start_loc=torch.tensor([0]))
+    assert build(empty, owners) is None
+    monkeypatch.setattr(qsa_metadata, "HAS_TRITON", False)
+    assert build(common, owners) is None
+
+
+def test_qsa_launch_keeps_live_boundary_and_private_work_offsets(monkeypatch):
+    class FakeKernel(Mock):
+        def __getitem__(self, grid):
+            return self
+
+    token, scan, work = FakeKernel(), FakeKernel(), FakeKernel()
+    monkeypatch.setattr(qsa_metadata, "_build_qsa_token_metadata_kernel", token)
+    monkeypatch.setattr(qsa_metadata, "_build_qsa_k_start_loc_kernel", scan)
+    monkeypatch.setattr(qsa_metadata, "_build_qsa_k_work_metadata_kernel", work)
+    monkeypatch.setattr(qsa_metadata, "triton", SimpleNamespace(next_power_of_2=lambda n: 1 << (n - 1).bit_length()))
+
+    # The second request exists only in the padded device layout.
+    common = SimpleNamespace(
+        num_actual_tokens=10,
+        query_start_loc_cpu=torch.tensor([0, 5], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 5, 10], dtype=torch.int32),
+        seq_lens=torch.tensor([16, 0], dtype=torch.int32),
+        slot_mapping=torch.full((10,), -1),
+        block_table_tensor=torch.tensor([[1], [0]], dtype=torch.int32),
+        _token_to_req_indices_cache=None,
+    )
+    offsets = []
+    for _ in range(2):
+        buffers = [torch.empty(16, dtype=t) for t in (torch.int32, torch.int64, torch.int32, torch.int64)]
+        outputs = qsa_metadata.build_qsa_metadata_ascend(
+            common,
+            *buffers,
+            storage_block_size=128,
+            compress_ratio=4,
+            k_work_metadata_buffer=torch.empty((4, 2), dtype=torch.int32),
+        )
+        assert all(t.shape == (10,) for t in outputs)
+        assert token.call_args.kwargs["num_mapped_tokens"] == 5
+        assert token.call_args.kwargs["num_tokens"] == 10
+        assert token.call_args.kwargs["num_reqs"] == 2
+        prefix = scan.call_args.args[2]
+        assert prefix.shape == (3,) and work.call_args.args[0] is prefix
+        offsets.append(prefix)
+    assert offsets[0].data_ptr() != offsets[1].data_ptr()
+
+
+@pytest.mark.parametrize("is_dummy,has_triton", [(False, False), (True, True)])
+def test_ple_fallback_keeps_flat_history_gather(monkeypatch, is_dummy, has_triton):
+    class NPUContext(torch.Tensor):
+        @property
+        def device(self):
+            return SimpleNamespace(type="npu")
+
+    monkeypatch.setattr(qsa_metadata, "HAS_TRITON", has_triton)
+    state = object.__new__(AscendQwen4ExpModelState)
+    state.ngram_context = torch.empty((3, 2), dtype=torch.int32).as_subclass(NPUContext)
+    state.ngram_context_offsets = torch.tensor([-2, -1])
+    state.ngram_eos_token_id = 99
+    batch = SimpleNamespace(
+        is_dummy=is_dummy, pcp=object() if is_dummy else None, num_reqs=2, idx_mapping=torch.tensor([2, 0])
+    )
+    tokens = torch.arange(36, dtype=torch.int32).view(3, 12)
+    # Model a pinned history table that supports flat views but not 2D advanced indexing.
+    history = SimpleNamespace(shape=tokens.shape, view=tokens.view)
+    req_states = SimpleNamespace(
+        all_token_ids=SimpleNamespace(gpu=history),
+        num_computed_tokens=SimpleNamespace(gpu=torch.tensor([1, 0, 4])),
+    )
+    context = state._prepare_ngram_context(batch, req_states)
+    assert context.tolist() == [[26, 27], [99, 0], [99, 99]]
+
+
+@pytest.mark.parametrize("use_pcp_segments", [False, True])
+@pytest.mark.parametrize("num_reqs", [0, 1, 13])
+def test_ple_ngram_context_1d_gather_matches_2d_indexing(use_pcp_segments: bool, num_reqs: int):
+    max_reqs = 20
+    context_len = 2
+    eos_id = 248044
+    torch.manual_seed(77 + num_reqs + int(use_pcp_segments))
+    all_token_ids = torch.randint(10, 50000, (32, 256), dtype=torch.int32)
+    idx_mapping = torch.randperm(32, dtype=torch.int64)[:max_reqs]
+    num_computed = torch.randint(0, 100, (32,), dtype=torch.int32)
+    if num_reqs >= 2:
+        # Force boundary cases start == 0 and start == 1 (< context_len).
+        num_computed[idx_mapping[0]] = 0
+        num_computed[idx_mapping[1]] = 1
+
+    q_lens = torch.randint(1, 5, (max_reqs,), dtype=torch.int32)
+    q_start = torch.zeros((max_reqs + 1,), dtype=torch.int32)
+    q_start[1:] = torch.cumsum(q_lens, dim=0)
+    seq_lens = q_lens + torch.tensor([0, 1] + [20] * (max_reqs - 2), dtype=torch.int32)[:max_reqs]
+
+    got_ctx = torch.empty((max_reqs, context_len), dtype=torch.int32)
+    if use_pcp_segments:
+        qsa_metadata.prepare_ple_ngram_context_ascend(
+            got_ctx,
+            idx_mapping,
+            all_token_ids,
+            num_reqs=num_reqs,
+            eos_token_id=eos_id,
+            seq_lens=seq_lens,
+            query_start_loc=q_start,
+        )
+    else:
+        qsa_metadata.prepare_ple_ngram_context_ascend(
+            got_ctx,
+            idx_mapping,
+            all_token_ids,
+            num_reqs=num_reqs,
+            eos_token_id=eos_id,
+            num_computed_tokens=num_computed,
+        )
+
+    ref_ctx = torch.full((max_reqs, context_len), eos_id, dtype=torch.int32)
+    if num_reqs > 0:
+        offsets = torch.arange(-context_len, 0, dtype=torch.int64)
+        reqs = idx_mapping[:num_reqs].long()
+        starts = (
+            (seq_lens[:num_reqs] - q_start[: num_reqs + 1].diff()).long()
+            if use_pcp_segments
+            else num_computed[reqs].long()
+        )
+        tok_idx = starts.unsqueeze(1) + offsets
+        valid = tok_idx >= 0
+        hist = all_token_ids[reqs.unsqueeze(1), tok_idx.clamp_min(0)]
+        ref_ctx[:num_reqs] = torch.where(valid, hist, eos_id)
+
+    assert torch.equal(got_ctx, ref_ctx)
+
+
+@pytest.mark.parametrize("num_kv_heads", [1, 2])
+def test_gbsa_scratch_reuse_and_counts_parity(num_kv_heads: int):
+    adapter = Qwen4ExpPreparedInputAdapter([])
+    generator = torch.Generator().manual_seed(300 + num_kv_heads)
+    requests = 20
+    max_groups = 512
+    compress_ratio = 4
+    seq_lens = torch.randint(0, 4096, (requests,), dtype=torch.int32, generator=generator)
+    previous = None
+    # Shrink, exceed the initial 256-row allocation, then shrink again.
+    for rows in (80, 5, 300, 40):
+        token_to_req = torch.randint(-1, requests, (rows,), dtype=torch.int32, generator=generator)
+        logical_positions = torch.randint(-1, 4096, (rows,), dtype=torch.int64, generator=generator)
+        scratch = adapter._get_gbsa_scratch(seq_lens.device, num_kv_heads, rows, max_groups)
+        vis, cnt, indices, cu_q = scratch
+        if previous is not None and rows < previous[0].numel():
+            assert all(old.data_ptr() == new.data_ptr() for old, new in zip(previous, scratch))
+        previous = scratch
+        assert cnt.is_contiguous() and indices.is_contiguous()
+        assert indices.shape == (num_kv_heads, rows, max_groups)
+        assert indices.count_nonzero() == 0
+        torch.testing.assert_close(cu_q, torch.arange(rows + 1))
+
+        qsa_metadata.prepare_gbsa_visible_and_counts(
+            logical_positions,
+            seq_lens,
+            token_to_req,
+            vis,
+            cnt,
+            rows=rows,
+            max_groups=max_groups,
+            compress_ratio=compress_ratio,
+            num_kv_heads=num_kv_heads,
+        )
+        ref_vis = torch.minimum(logical_positions.add(1).clamp_min(0), seq_lens[token_to_req.long()]).to(torch.int32)
+        ref_cnt = ref_vis.floor_divide(compress_ratio).clamp_max(max_groups).expand(num_kv_heads, -1)
+        torch.testing.assert_close(vis, ref_vis)
+        torch.testing.assert_close(cnt, ref_cnt)
