@@ -5,10 +5,13 @@
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.device.device_config import is_950
+from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 
+# Contiguous copies use wide DMA tiles. Limit the strided gather to leave room for its indices.
 RECOVERSSM_CONV_TILE = 4096
 RECOVERSSM_CONV_STRIDED_TILE = 256
+# Cap the doubled A3 history tile at 64 KiB so the UB still fits the copy temporaries.
+RECOVERSSM_CONV_TILE_BYTES = 64 * 1024
 
 
 @triton.jit
@@ -67,6 +70,7 @@ def _compact_conv_state_kernel(
     ALIGN_MODE: tl.constexpr,
     DIM_STRIDE: tl.constexpr = None,
     USE_1D_CHANNEL_GATHER: tl.constexpr = False,
+    SKIP_IN_PLACE: tl.constexpr = False,
 ):
     pid_d = tl.program_id(0)
     pid_b = tl.program_id(1)
@@ -79,11 +83,13 @@ def _compact_conv_state_kernel(
     if commit_len == 0:
         return
     final_state_idx = tl.load(final_state_indices_ptr + pid_b).to(tl.int64)
-    boundary_state_idx = tl.load(boundary_state_indices_ptr + pid_b).to(tl.int64)
-    boundary_recovery_len = tl.load(boundary_recovery_lens_ptr + pid_b)
-
     if final_state_idx <= null_block_id:
         return
+
+    if SKIP_IN_PLACE:
+        # A single accepted token leaves the in-place history at offset zero.
+        if (commit_len == 1) & (final_state_idx == source_state_idx):
+            return
 
     base_addr = tl.load(conv_state_base_addrs_ptr + pid_l)
     block_stride = tl.load(conv_state_block_strides_ptr + pid_l)
@@ -97,7 +103,12 @@ def _compact_conv_state_kernel(
     final_ptr = conv_state_ptr + final_state_idx * block_stride
 
     boundary_ptr = None
+    boundary_valid = False
+    boundary_recovery_len = 0
     if ALIGN_MODE:
+        boundary_state_idx = tl.load(boundary_state_indices_ptr + pid_b).to(tl.int64)
+        boundary_recovery_len = tl.load(boundary_recovery_lens_ptr + pid_b)
+        boundary_valid = boundary_state_idx > null_block_id
         boundary_ptr = conv_state_ptr + boundary_state_idx * block_stride
 
     if USE_1D_CHANNEL_GATHER and (DIM_STRIDE is not None and DIM_STRIDE != 1):
@@ -115,7 +126,7 @@ def _compact_conv_state_kernel(
                 commit_len,
                 boundary_recovery_len,
                 mask,
-                boundary_state_idx > null_block_id,
+                boundary_valid,
                 ALIGN_MODE,
             )
         return
@@ -132,7 +143,7 @@ def _compact_conv_state_kernel(
         commit_len,
         boundary_recovery_len,
         mask,
-        boundary_state_idx > null_block_id,
+        boundary_valid,
         ALIGN_MODE,
     )
 
@@ -158,9 +169,20 @@ def compact_conv_state(
     batch = state_indices.numel()
     conv_dim = conv_state_ref.shape[1]
     num_layers = conv_state_base_addrs.numel()
-    is_a5 = is_950()
+    device = get_ascend_device_type()
+    is_a5 = device == AscendDeviceType.A5
+    block_history = triton.next_power_of_2(conv_history_len)
     # A3 strided gathers need smaller tiles to fit the UB.
     block_d = RECOVERSSM_CONV_TILE if is_a5 or dim_stride == 1 else RECOVERSSM_CONV_STRIDED_TILE
+    # A3 can double the channel tile when no boundary copy shares the UB.
+    skip_in_place = device == AscendDeviceType.A3 and not align_mode
+    if skip_in_place and dim_stride == 1:
+        wide_tile = 2 * block_d
+        if (
+            conv_dim >= wide_tile
+            and wide_tile * block_history * conv_state_ref.element_size() <= RECOVERSSM_CONV_TILE_BYTES
+        ):
+            block_d = wide_tile
     grid = (triton.cdiv(conv_dim, block_d), batch, num_layers)
     _compact_conv_state_kernel[grid](
         conv_state_ref,
@@ -178,9 +200,10 @@ def compact_conv_state(
         conv_history_len,
         state_indices.stride(0),
         BLOCK_D=block_d,
-        BLOCK_HISTORY=triton.next_power_of_2(conv_history_len),
+        BLOCK_HISTORY=block_history,
         ALIGN_MODE=align_mode,
         DIM_STRIDE=dim_stride,
         USE_1D_CHANNEL_GATHER=not is_a5,
+        SKIP_IN_PLACE=skip_in_place,
         num_warps=4,
     )

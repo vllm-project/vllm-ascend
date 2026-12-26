@@ -2,7 +2,7 @@
 
 ## Description
 
-[`compact_conv_state`](../mamba/compact_conv_state.py#L141) copies the
+[`compact_conv_state`](../mamba/compact_conv_state.py#L151) copies the
 accepted convolution history into the final and optional boundary pages
 selected by the [commit planner](prepare_commit_plan.md). For accepted length
 `c > 0` and retained history `W`, it copies source slots
@@ -12,6 +12,10 @@ uses the boundary recovery length in place of `c`.
 The grid is `(ceil(C / BLOCK_D), B, L)` for `C` channels, `B`
 speculative rows and `L` layers. The wrapper selects a 4096-channel tile on
 Ascend 950 or with a shared unit channel stride, and 256 otherwise.
+For ordinary A3 copies with unit channel stride, the tile can double to 8192
+when there are at least 8192 channels and
+`8192 * next_power_of_2(W) * element_size` fits in 64 KiB. Atlas A3 skips a one-token in-place copy
+in ordinary mode. Only aligned copies read boundary metadata.
 Non-950 launches use the one-dimensional gather path for a known non-unit
 channel stride. With `dim_stride=None`, the kernel loads each layer's
 channel stride from the stride table.
@@ -56,13 +60,15 @@ uses explicit per-layer page and inner strides.
 
 [`test_compact_conv_state_npu.py`](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_compact_conv_state_npu.py) compares full
 backing storage against a PyTorch slice-copy reference with zero tolerance.
-The four cases cover 127 channels and Qwen-derived channel counts
-2048/2560/5120, both physical orientations, align on/off, out-of-place and
+The six cases cover 127 channels and Qwen-derived channel counts
+2048/2560/5120/8192, both physical orientations, shared and per-layer channel strides, align on/off, out-of-place and
 in-place copies, null and zero-acceptance rows, and untouched page padding.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_compact_conv_state_npu.py
 ```
+
+All six cases passed bit for bit on Atlas A3 with CANN 9.3.0.P250 and Triton 3.6.0.
 
 ## Example
 

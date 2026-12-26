@@ -3,6 +3,7 @@
 """Single-operator GDN RecoverSSM verify tests."""
 
 import math
+from itertools import accumulate
 
 import pytest
 import torch
@@ -135,7 +136,8 @@ def test_verify_configured_window_dispatch(
     npu, monkeypatch, record_property, hk, hv, key, value, spec_query_len, state_dtype
 ):
     # Exercise the 128-wide value tiles on 950 using the production shapes.
-    batch = max(3, math.ceil(96 / hv)) if key == value == 128 and hv % 2 == 0 else 3
+    min_large_tile_programs = 96
+    batch = max(3, math.ceil(min_large_tile_programs / hv)) if key == value == 128 and hv % 2 == 0 else 3
     layer, _ = packed_layer(npu, batch + 1, hk, hv, key, value, spec_query_len, state_dtype, True)
     _, state, _ = layer.kv_cache
     pages = list(range(1, batch + 1))
@@ -151,6 +153,140 @@ def test_verify_configured_window_dispatch(
 
     [(selected, grid, args)] = launches
     assert selected == name
-    value_tile = 128 if gdn.is_950() and batch * hv >= 96 else 64
+    a5 = gdn.get_ascend_device_type() == gdn.AscendDeviceType.A5
+    value_tile = 128 if a5 and batch * hv >= min_large_tile_programs else 64
     assert args["BV"] == min(1 << (value - 1).bit_length(), value_tile)
     assert grid == (math.ceil(value / args["BV"]), hv, batch)
+
+
+@pytest.mark.parametrize("hk,hv,window", [(8, 8, 2), (16, 32, 3), (8, 24, 4), (16, 48, 4), (8, 32, 4)])
+def test_verify_strided_gqa(npu, monkeypatch, record_property, hk, hv, window):
+    head_dim = 128
+    layer, _ = packed_layer(npu, 3, hk, hv, head_dim, head_dim, window, torch.bfloat16, False)
+    _, state, replay = layer.kv_cache
+    before = state.clone()
+    # Full window, empty row, null page with a token, and a partial window.
+    offsets = [0, window, window, window + 1, window + 2]
+    pages = [1, 0, 0, 2]
+    a_log, a, b, bias, q, k, v = model_inputs(npu, offsets[-1], hk, hv, head_dim, head_dim)
+    a_log, bias = torch.stack((a_log, bias), dim=1).unbind(1)
+    a3 = gdn.get_ascend_device_type() == gdn.AscendDeviceType.A3
+    if a3:
+        a, b = torch.stack((a.unsqueeze(0), b), dim=-1).unbind(-1)
+    inputs = (a_log, a, b, bias, q, k, v)
+    normalize = hv != hk
+    if (hk, hv) == (8, 24):
+        monkeypatch.setattr(gdn, "extract_slice", None)
+    expected, _, records = cpu_reference(inputs, state, offsets, pages, normalize=normalize, sp_beta=0.5)
+    kernel = "_verify_value_group" if a3 else "_gdn_recoverssm_verify_kernel"
+    launches = trace_launches(monkeypatch, gdn, kernel)
+    actual = verify(
+        inputs,
+        layer,
+        torch.tensor(offsets, device=npu),
+        torch.tensor(pages, device=npu),
+        window,
+        use_qk_l2norm_in_kernel=normalize,
+        softplus_beta=0.5,
+    )
+    assert len(launches) == 1
+    check_accuracy(actual, expected, record_property, "strided_verify")
+    check_records(replay, records, head_dim, record_property, "strided_replay")
+    torch.testing.assert_close(state, before, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "batch,hk,hv,full,expect_mix",
+    [
+        (1, 16, 32, True, False),
+        (8, 16, 48, False, False),
+        (9, 16, 48, True, True),
+        (9, 16, 48, False, True),
+        (15, 8, 16, True, False),
+        (16, 8, 16, False, True),
+        (22, 16, 32, True, True),
+        (32, 8, 24, False, True),
+    ],
+)
+def test_verify_sigmoid_norm(npu, monkeypatch, record_property, batch, hk, hv, full, expect_mix):
+    if gdn.get_ascend_device_type() != gdn.AscendDeviceType.A3:
+        pytest.skip("A3 fused sigmoid RMSNorm")
+
+    window, head_dim = 4, 128
+    # Include empty rows, a null page and all four window lengths.
+    ragged = [(i + 1) % (window + 1) for i in range(batch)]
+    lengths = [window] * batch if full else ragged
+    offsets = list(accumulate(lengths, initial=0))
+    pages = list(range(1, batch + 1))
+    if batch > 1:
+        pages[-1] = 0
+    layer, _ = packed_layer(npu, batch + 1, hk, hv, head_dim, head_dim, window, torch.bfloat16, False)
+    _, state, replay = layer.kv_cache
+    before = state.clone()
+    inputs = model_inputs(npu, offsets[-1], hk, hv, head_dim, head_dim)
+    starts = torch.tensor(offsets, device=npu, dtype=torch.int32)
+    indices = torch.tensor(pages, device=npu, dtype=torch.int32)
+    # Z is the last slice of a packed Q/K/V/Z projection.
+    projection_heads = 2 * hk + 2 * hv
+    z = torch.randn(offsets[-1], projection_heads, head_dim, device=npu, dtype=torch.bfloat16)[:, -hv:]
+    weight = torch.linspace(0.5, 1.5, head_dim, device=npu)
+    eps = 1e-6
+    launches = trace_launches(
+        monkeypatch, gdn, "_gdn_verify_mix_kernel", "_pack_qk_and_gates", "_project_and_gram", "_verify_value_group"
+    )
+    out = torch.empty_like(inputs[-1], memory_format=torch.contiguous_format)
+
+    if hv == 3 * hk and gdn.extract_slice is None:
+        assert not gdn.supports_verify_norm_layout(inputs[4], state, out, z, weight, offsets[-1], hk, window)
+        return
+
+    def launch(gate=z):
+        return verify(inputs, layer, starts, indices, window, out=out, sigmoid_norm=(gate, weight, eps))
+
+    def check(label):
+        raw, _, records = cpu_reference(inputs, state, offsets, pages)
+        x = raw.bfloat16().double()
+        expected = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps) * weight.cpu() * z.cpu().double().sigmoid()
+        check_accuracy(out[:, : offsets[-1]], expected[:, : offsets[-1]], record_property, label)
+        assert out[:, offsets[-1] :].isnan().all()
+        check_records(replay, records, head_dim, record_property, label)
+        torch.testing.assert_close(state, before, atol=0, rtol=0)
+
+    if batch == 1:
+        # Keep the original strides so only the gate shape is invalid.
+        out.fill_(float("nan"))
+        with pytest.raises(ValueError, match="Fused sigmoid RMSNorm"):
+            launch(z[..., :-1])
+        assert replay.isnan().all() and out.isnan().all()
+    assert launch() is out
+    eager = out.clone()
+    split = ["_pack_qk_and_gates", "_project_and_gram", "_verify_value_group"]
+    mix = expect_mix and gdn.scope is not None and gdn.extract_slice is not None
+    assert [name for name, _, _ in launches] == (["_gdn_verify_mix_kernel"] if mix else split)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        launch()
+    for step, live in enumerate((ragged[::-1], lengths)):
+        pages.reverse()
+        offsets = list(accumulate(live, initial=0))
+        starts.copy_(torch.tensor(offsets, device=npu, dtype=torch.int32))
+        indices.copy_(torch.tensor(pages, device=npu, dtype=torch.int32))
+        out.fill_(float("nan"))
+        replay.fill_(float("nan"))
+        graph.replay()
+        check(f"graph_{step}")
+        untouched = torch.ones(batch + 1, window, dtype=torch.bool)
+        for page, length in zip(pages, live):
+            if page > 0:
+                untouched[page, :length] = False
+        assert replay.transpose(1, 2).cpu()[untouched].isnan().all()
+    torch.testing.assert_close(out, eager, atol=0, rtol=0)
+    if full and mix and hv == 2 * hk:
+        # Separate allocations cannot be read as a single packed Cube tile.
+        inputs = (*inputs[:4], *(x.contiguous() for x in inputs[4:]))
+        launches.clear()
+        out.fill_(float("nan"))
+        replay.fill_(float("nan"))
+        launch()
+        assert [name for name, _, _ in launches] == split
+        check("unpacked")

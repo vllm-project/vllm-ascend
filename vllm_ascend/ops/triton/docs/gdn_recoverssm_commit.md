@@ -31,7 +31,7 @@ evaluation order. BF16 checkpoint storage rounds the reconstructed FP32 result.
 Each record contains correction `u`, effective key `k_hat`, and scalar decay
 `d`. The caller prepares accepted lengths and page IDs with
 [prepare_commit_plan](prepare_commit_plan.md). The
-[framework context](../../../attention/recoverssm_gdn.py#L264) can also invoke
+[framework context](../../../attention/recoverssm_gdn.py#L278) can also invoke
 [compact_conv_state](compact_conv_state.md) for convolution history.
 
 ### Kernel launch
@@ -41,8 +41,15 @@ The flat grid has `ceil(V / BV) * L * head_groups * B` programs.
 Ordinary state commit processes one head per program. The Ascend 950 grouped path
 handles two adjacent heads when `K=V=128` and `HV` is even and at least two. Unlike
 the KDA selection policy, this GDN selection is not restricted to FP32 checkpoints
-or `HV=32/64`. The ordinary non-950 path uses a runtime reverse loop; the 950 path
-can statically unroll the window.
+or `HV=32/64`. Atlas A3 statically unrolls windows of up to four tokens
+when both head dimensions are 128 and the state row stride equals K.
+Only these A3 launches distribute heads first and seed the accumulator
+from the last record with scalar decay. Ascend 950 ordinary commits retain
+value-tile-first indexing, a per-key decay vector and static unrolling
+from the first reverse iteration. Other ordinary launches use a runtime
+reverse loop. Grouped launches use the same head count for the grid and
+the kernel tile. Both kernels read the layer count at runtime with
+`do_not_specialize` so changing the layer count alone does not create a new variant.
 
 State value tiles are limited by the reported UB capacity. The budget uses two
 matrix buffers without align and six with align, FP32 element size, key tile
@@ -98,8 +105,9 @@ layer count. The wrapper returns `None` after scheduling the in-place update.
   FP64 recurrence. The direct commit tests supply those records as FP32.
 - The small-norm tests also compare the accepted checkpoints against the
   one-token AscendC recurrence using the same pre-normalized BF16 Q/K.
-- The align test uses zero key and correction and a decay of `0.5`. The
-  expected state after `c` steps is `S_initial * 0.5**c`.
+- The aligned test uses nonzero corrections and compares both destinations
+  with the FP64 prefix states. It checks both a shared page at the exact
+  boundary and distinct pages when the accepted prefix crosses it.
 
 ### Accuracy criteria
 
@@ -126,11 +134,11 @@ The checker records per-comparison metrics as `accuracy/<label>` JUnit propertie
 | [test_commit_preserves_head_padding](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py#L60) | 1 | Padded head strides, strided source indices, and exact checks on replay and untouched checkpoint storage. |
 | [test_commit_ragged_tiles_and_small_norms](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py#L90) | 6 | Ragged K/V tiles and accepted prefixes of one step and the full window. |
 | [test_commit_small_norms_against_ascendc](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py#L117) | 4 | Accepted prefixes of 1, 3, and 5 steps across four input magnitudes. |
-| [test_commit_null_rows](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py#L131) | 2 | Page IDs 0 and -1 leave the cache backing unchanged. |
-| [test_commit_wrapper_writes_boundary_and_final_states](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py#L143) | 2 | Explicit align plan with distinct or coincident final and boundary pages. |
-| [test_commit_configured_window_dispatch](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py#L174) | 6 | Windows 1/2/4/5/9, FP32 and BF16 checkpoints, ordinary/grouped dispatch, grid and UB sizing, eager or graph commit. |
+| [test_commit_inactive_rows](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py#L131) | 3 | Page IDs 0 and -1 or zero accepted tokens leave the cache backing unchanged. |
+| [test_commit_wrapper_writes_boundary_and_final_states](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py#L143) | 2 | Nonzero corrections and decay against the FP64 recurrence, with distinct or coincident final and boundary pages. |
+| [test_commit_configured_window_dispatch](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_commit_npu.py#L178) | 6 | Windows 1/2/4/5/9, FP32 and BF16 checkpoints, ordinary/grouped dispatch, grid and UB sizing, eager or graph commit. |
 
-The 21 parameterized cases include Qwen3.6-35B-A3B TP4 (`HK/HV=4/8`, `Q=5`)
+The 22 cases include Qwen3.6-35B-A3B TP4 (`HK/HV=4/8`, `Q=5`)
 and Qwen3.8-27B TP2 (`HK/HV=8/24`, `Q=9`), both with `K=V=128`.
 The separate [framework tests](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/test_gdn_recoverssm_context_npu.py)
 cover multiple layers, cache binding, sampler mapping, plan generation,
@@ -148,28 +156,12 @@ pytest -sv -o junit_family=xunit1 \
 
 ### Recorded NPU results
 
-These combined-suite reports predate the verify/commit test split. The 39 cases included four
-convolution-compaction cases now maintained in
-[`test_compact_conv_state_npu.py`](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_compact_conv_state_npu.py).
-The standalone planner cases were added after that run.
-
-The JUnit report recorded **6 passed**, **0 failed**, **0 errors**, and **0 skipped** in
-**44.182 s**. The named test container used
-an Ascend A3 OpenEuler image with CANN 9.2.1.
-
-The JUnit report recorded **6 passed**, **0 failed**, **0 errors**, and **0 skipped** in
-**22.357s**. The named test container used
-an Ascend A5 OpenEuler image with CANN 9.2.1.
-
-| Output dtype | Operator comparisons | Minimum mixed-tolerance pass ratio | Maximum absolute error | Absolute error limit |
-| --- | ---: | ---: | ---: | ---: |
-| BF16 | 45 | 100% | `3.3789673e-3` | `1.0` |
-| FP32 | 246 | 100% | `3.1493371e-7` | `0.01` |
+Atlas A3, CANN 9.3.0.P250, Triton 3.6.0. 22 tests passed. All arithmetic comparisons met the elementwise tolerance at 100% of elements. Maximum absolute errors were 0.000976563 or less for BF16 and 1.40e-7 or less for FP32.
 
 ## Example
 
 For source page 1, accepted length 4, final page 3, boundary page 2, and
 boundary recovery length 2, align-mode commit writes the state after two
-steps to page 2 and the state after four steps to page 3. In the decay-only
-test with initial state 8 and decay `0.5`, those pages receive 2 and 0.5
+steps to page 2 and the state after four steps to page 3. For zero correction,
+initial state 8 and decay `0.5`, those pages receive 2 and 0.5
 respectively. Source page 1 remains unchanged.
