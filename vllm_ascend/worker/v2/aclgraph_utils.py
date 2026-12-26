@@ -78,7 +78,9 @@ class AscendGraphManagerMixin:
 
             ensure_hisparse_prefetch_streams(self.vllm_config.compilation_config.static_forward_context)
         config = get_ascend_config().ascend_compilation_config
-        if not config.enable_static_kernel or config.enable_npugraph_ex:
+        if not config.enable_static_kernel or (
+            config.enable_npugraph_ex and not getattr(config, "static_kernel_compile_during_warmup", False)
+        ):
             forward_fn(CUDAGraphMode.NONE)
             return
 

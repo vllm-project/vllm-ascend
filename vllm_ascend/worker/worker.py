@@ -35,6 +35,7 @@ import torch.distributed
 import torch_npu
 from torch_npu.op_plugin.atb._atb_ops import _register_atb_extensions
 from torch_npu.profiler import dynamic_profile as dp
+from vllm import envs as vllm_envs
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.config.profiler import validate_profile_prefix
 from vllm.distributed import ensure_model_parallel_initialized, get_pcp_group, init_distributed_environment
@@ -306,7 +307,11 @@ class NPUWorker(GPUWorker):
         self._kvpp_cache_allocation_plan: KVPPPhysicalCachePlan | None = None
 
         ascend_compilation_config = get_ascend_config().ascend_compilation_config
-        if ascend_compilation_config.enable_npugraph_ex and ascend_compilation_config.enable_static_kernel:
+        if (
+            ascend_compilation_config.enable_npugraph_ex
+            and ascend_compilation_config.enable_static_kernel
+            and not ascend_compilation_config.static_kernel_compile_during_warmup
+        ):
             # Prevent duplicate triggers, execute the exit logic only once
             shutdown_request = False
 
@@ -687,7 +692,9 @@ class NPUWorker(GPUWorker):
         static_kernel_compilation = "disabled"
         if compilation.enable_static_kernel:
             static_kernel_compilation = (
-                "enabled through model compilation" if compilation.enable_npugraph_ex else "enabled during graph warmup"
+                "enabled through model compilation"
+                if compilation.enable_npugraph_ex and not compilation.static_kernel_compile_during_warmup
+                else "enabled during graph warmup"
             )
         logger.info_once(
             "Static kernel compilation is %s. SuperKernel is %s.",
@@ -704,6 +711,14 @@ class NPUWorker(GPUWorker):
         self._init_workspace_and_model_runner()
 
     def _make_model_runner(self):
+        compilation = get_ascend_config().ascend_compilation_config
+        if compilation.enable_static_kernel and compilation.static_kernel_compile_during_warmup:
+            if self.vllm_config.is_mm_encoder_only:
+                raise ValueError("Static kernel warmup is not supported by the encoder-only model runner")
+            if self.vllm_config.parallel_config.use_ubatching:
+                raise ValueError("Static kernel warmup does not yet support microbatch graph capture")
+            if getattr(vllm_envs, "VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME", False):
+                raise ValueError("Static kernel warmup requires eager warmup for every capture shape")
         if self.vllm_config.is_mm_encoder_only:
             from vllm.v1.worker.mm_encoder_model_runner import MMEncoderModelRunner
 
@@ -714,8 +729,9 @@ class NPUWorker(GPUWorker):
         from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
         model_runner = NPUModelRunner(self.vllm_config, self.device)
-        compilation = get_ascend_config().ascend_compilation_config
-        if compilation.enable_static_kernel and not compilation.enable_npugraph_ex:
+        if compilation.enable_static_kernel and (
+            not compilation.enable_npugraph_ex or compilation.static_kernel_compile_during_warmup
+        ):
             initialize_static_kernel_runtime(self.vllm_config, capture=True)
             self._static_kernel_runtime_initialized = True
         return model_runner

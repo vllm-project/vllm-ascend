@@ -82,7 +82,10 @@ def prepare_static_kernels(forward_fn: Callable[[CUDAGraphMode], None], config: 
         nonlocal forward_started
         forward_started = True
         forward_fn(CUDAGraphMode.NONE)
-        torch.npu.synchronize()
+        # The vendor collector may run the callback inside a temporary ACL
+        # capture. Synchronizing the device inside that capture is illegal.
+        if not torch.npu.is_current_stream_capturing():
+            torch.npu.synchronize()
 
     compile_static_kernel(collect, config=options)
     if not forward_started:

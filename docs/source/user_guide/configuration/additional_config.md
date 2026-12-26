@@ -326,6 +326,7 @@ Design / ops (analysis branch): `docs/source/developer_guide/Design_Documents/ru
 | ---- | ---- | ------- | ----------- |
 | `enable_npugraph_ex`               | bool | `True` | Whether to enable npugraph_ex backend.                                                 |
 | `enable_static_kernel` | bool | `False` | Whether to enable static kernel. Suitable for scenarios where shape changes are minimal and some time is available for static kernel compilation. Works under both full-graph and piecewise cudagraph modes. |
+| `static_kernel_compile_during_warmup` | bool | `False` | With static kernels enabled, use Model Runner V2's graph warmup to compile static kernels across the entire forward pass instead of compiling each npugraph_ex FX graph independently. This experimental option retains the npugraph_ex model backend. Requires capture-time static kernel support, PP=1, and eager warmup for every capture shape. Microbatch graph capture and graph memory profiling are unsupported. |
 | `enable_super_kernel` | bool | Inherits `enable_static_kernel` | Whether to enable Super Kernel optimization. When omitted, it follows `enable_static_kernel`; set it explicitly to override that behavior. Super Kernel requires static kernel. |
 | `fuse_norm_quant`  | bool | `True` | Whether to enable fuse_norm_quant pass. |
 | `fuse_qknorm_rope` | bool | `True` | Whether to enable fuse_qknorm_rope pass. If Triton is not in the environment, set it to False. |
