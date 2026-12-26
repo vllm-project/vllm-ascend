@@ -1892,6 +1892,7 @@ def test_sfa_pcp_fused_preprocess_gathers_only_prefill_kv(cache_dtype, pcp_size,
             return_value=output,
         ) as preprocess,
         patch("vllm_ascend.attention.sfa_v1.copy_pcp_kv_cache", return_value=packed) as read,
+        patch("vllm_ascend.attention.sfa_v1.DeviceOperator.scatter_cache") as scatter,
         patch("vllm_ascend.attention.sfa_v1.DeviceOperator.reshape_and_cache") as write,
     ):
         _run_fused_forward(impl, hidden, cache, slots.flatten(), metadata)
@@ -1905,6 +1906,7 @@ def test_sfa_pcp_fused_preprocess_gathers_only_prefill_kv(cache_dtype, pcp_size,
     if not rows:
         read.assert_not_called()
         group.all_gather.assert_not_called()
+        scatter.assert_not_called()
         write.assert_not_called()
         return
     read.assert_called_once()
@@ -1913,18 +1915,22 @@ def test_sfa_pcp_fused_preprocess_gathers_only_prefill_kv(cache_dtype, pcp_size,
     assert main_cache[0] is cache[0]
     torch.testing.assert_close(local_slots, slots[rank, num_decode_tokens:])
     group.all_gather.assert_called_once_with(packed, dim=0)
+    if c8:
+        write.assert_not_called()
+        scatter.assert_called_once()
+        dest, indices, updates = scatter.call_args.args
+        assert dest.data_ptr() == cache[0].data_ptr()
+        assert dest.dtype == torch.int8 and dest.shape == (cache_blocks * 8, width)
+        torch.testing.assert_close(indices, slots[:, num_decode_tokens:].reshape(-1, 1))
+        assert updates is gathered
+        return
+    scatter.assert_not_called()
     write.assert_called_once()
     args = write.call_args.kwargs
     torch.testing.assert_close(args["slot_mapping"], slots[:, num_decode_tokens:].flatten())
-    if c8:
-        assert args["key"] is args["value"] and args["key_cache"] is args["value_cache"]
-        assert args["key_cache"].dtype == torch.int8
-        assert args["key_cache"].data_ptr() == cache[0].data_ptr()
-        torch.testing.assert_close(args["key"], gathered.unsqueeze(1), rtol=0, atol=0)
-    else:
-        assert args["key_cache"] is cache[0] and args["value_cache"] is cache[1]
-        torch.testing.assert_close(args["key"], gathered[:, :3].unsqueeze(1))
-        torch.testing.assert_close(args["value"], gathered[:, 3:].unsqueeze(1))
+    assert args["key_cache"] is cache[0] and args["value_cache"] is cache[1]
+    torch.testing.assert_close(args["key"], gathered[:, :3].unsqueeze(1))
+    torch.testing.assert_close(args["value"], gathered[:, 3:].unsqueeze(1))
 
 
 def _make_sfa_split_builder(threshold: int = 1) -> AscendSFAMetadataBuilder:
