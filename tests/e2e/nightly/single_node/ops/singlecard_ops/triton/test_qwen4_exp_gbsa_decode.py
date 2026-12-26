@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch_npu  # noqa: F401
+import vllm_ascend.vllm_ascend_C  # noqa: F401
 
 from vllm_ascend.models.qwen4_exp import input_adapter
 from vllm_ascend.models.qwen4_exp.c8_formats import QSAKVCacheFormat
@@ -115,3 +116,34 @@ def test_adapter_refreshes_c8_mask_in_place(monkeypatch):
         if pointers is not None:
             assert current == pointers
         pointers = current
+
+
+@pytest.mark.parametrize(
+    "requests,width,length", [(1, 1, 16384), (4, 1, 131072), (1, 4, 16384), (4, 4, 131072), (1, 4096, 131072)]
+)
+def test_bf16_metadata_uses_index_geometry(requests, width, length):
+    rows, groups = requests * width, 512
+    counts = torch.full((1, rows), groups, dtype=torch.int32, device="npu")
+    lengths = torch.full((requests,), length, dtype=torch.int32, device="npu")
+    offsets = torch.arange(0, rows + 1, width, dtype=torch.int64, device="npu")
+    kwargs = dict(
+        cu_seqlens_q=offsets,
+        seqused_kv=lengths,
+        max_seqlen_q=width,
+        max_seqlen_kv=139264,
+        softmax_precision=0,
+        residual_block_mode=1,
+    )
+    shape = (1, rows, groups)
+
+    def metadata(indices):
+        return input_adapter.generic_block_sparse_attention_metadata(indices, counts, 4, 1, 256, [1, 4], **kwargs).cpu()
+
+    reference = metadata(torch.zeros(shape, dtype=torch.int32, device="npu"))
+    torch.testing.assert_close(metadata(torch.zeros(shape, dtype=torch.int32, device="npu")), reference, atol=0, rtol=0)
+    for indices in [
+        torch.randint(0, groups, shape, dtype=torch.int32, device="npu"),
+        torch.full(shape, torch.iinfo(torch.int32).min, dtype=torch.int32, device="npu"),
+        torch.empty(shape, dtype=torch.int32, device="npu"),
+    ]:
+        torch.testing.assert_close(metadata(indices), reference, atol=0, rtol=0)

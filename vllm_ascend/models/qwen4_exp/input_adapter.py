@@ -630,7 +630,9 @@ class Qwen4ExpPreparedInputAdapter:
             sparse_count = counts.unsqueeze(0).expand(num_kv_heads, -1).contiguous()
         else:
             sparse_count, _ = fused
-        sparse_idx = torch.zeros(
+        # BF16 graph metadata consumes index geometry; attention receives the real indices separately.
+        allocate_indices = torch.empty if full_graph and not is_quantized else torch.zeros
+        sparse_idx = allocate_indices(
             (num_kv_heads, rows, max_groups),
             dtype=torch.int32,
             device=positions.device,
