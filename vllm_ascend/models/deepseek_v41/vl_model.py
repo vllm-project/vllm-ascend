@@ -64,6 +64,7 @@ class AscendDeepseekV41ForCausalLM(
 
     # Engram history and vision MoE routing also consume the original token IDs.
     requires_raw_input_tokens = True
+    supports_mm_device_do_normalize = True
     packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
     language_model_cls = AscendDeepseekV41LLMForCausalLM
 
@@ -124,6 +125,8 @@ class AscendDeepseekV41ForCausalLM(
                         nn.Parameter(torch.empty(config.hidden_size, dtype=torch.float32)),
                     )
                 self.vision.to(dtype=model_config.dtype)
+                if self.multimodal_config.mm_device_do_normalize:
+                    self.vision.enable_mm_device_normalize()
                 self.aligner.to(dtype=model_config.dtype)
 
         try:
@@ -203,7 +206,7 @@ class AscendDeepseekV41ForCausalLM(
 
         if len(grids) == 1:
             h, w = grids[0]
-            image_rows = (self._encode_image(patches.to(self.aligner.w1.weight.dtype), h, w),)
+            image_rows = (self._encode_image(patches, h, w),)
         else:
             # Upstream encode_images() gates packing on FLASH_ATTN, but Ascend
             # can report TORCH_SDPA while its custom FIA op supports cu_seqlens.
