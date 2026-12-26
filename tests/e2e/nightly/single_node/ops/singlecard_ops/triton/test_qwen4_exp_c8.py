@@ -160,17 +160,28 @@ def test_qwen4_exp_c8_end_to_end(layout: str) -> None:
         out.float().cpu(), _dense_ref(query, kc_tok, vc_tok, ks, table, init_lens, v_scale), rtol=2e-2, atol=2e-2
     )
 
-    part_k, _ = materialize_prepared_pages(
-        (kc, vc, ks),
-        (k_in[:2], v_in[:2]),
-        torch.tensor([3, 1], device="npu"),
-        torch.tensor([128, -1], dtype=torch.int32, device="npu"),
-        v_scale=v_scale,
-    )
-    part_k_tok = part_k.transpose(1, 2) if hnd else part_k
-    exp_k0 = (kc_tok[3].float() * ks[3, :, :, 0].transpose(0, 1).unsqueeze(-1)).bfloat16()
-    torch.testing.assert_close(part_k_tok[0], exp_k0, rtol=0, atol=0)
-    torch.testing.assert_close(part_k_tok[1, 0], k_in[0], rtol=0, atol=0)
+    # A history-only list excludes page 1. Even when current inputs are
+    # poisoned, both valid output pages must match the committed C8 cache.
+    poison = torch.full_like(k_in[:2], float("nan"))
+    for history in (None, [0], []):
+        part_k, part_v = materialize_prepared_pages(
+            (kc, vc, ks),
+            (poison, poison),
+            torch.tensor([3, 1, -1], dtype=torch.int32, device="npu"),
+            torch.tensor([128, -1], dtype=torch.int32, device="npu"),
+            v_scale=v_scale,
+            restore_indices=None if history is None else torch.tensor(history, dtype=torch.int32, device="npu"),
+        )
+        part_k_tok = part_k.transpose(1, 2) if hnd else part_k
+        part_v_tok = part_v.transpose(1, 2) if hnd else part_v
+        for slot, page in enumerate((3, 1)):
+            scales = ks[page, :, :, 0].cpu().transpose(0, 1).unsqueeze(-1)
+            exp_k = (kc_tok[page].cpu().float() * scales).bfloat16()
+            exp_v = (vc_tok[page].cpu().float() * v_scale.cpu()).bfloat16()
+            torch.testing.assert_close(part_k_tok[slot].cpu(), exp_k, rtol=0, atol=0)
+            torch.testing.assert_close(part_v_tok[slot].cpu(), exp_v, rtol=0, atol=0)
+        for result in (part_k_tok, part_v_tok):
+            assert not result[2].cpu().count_nonzero()
 
 
 @torch.inference_mode()
@@ -225,3 +236,58 @@ def test_c8_fused_indexer_matches_standalone_store() -> None:
     standalone = torch.zeros_like(fused)
     store_qsa_c8_rows(standalone, torch.arange(groups, device="npu"), bf16.view(groups, 1, 128))
     torch.testing.assert_close(fused.cpu(), standalone.cpu(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("count", [519, 520, 768])
+@pytest.mark.parametrize("start", [16381, 16383, 16384])
+@pytest.mark.parametrize("batched", [False, True])
+def test_qli_boundary_rescores_strided_cache(count, start, batched):
+    from vllm_ascend.ops.triton.qwen4_exp.qli_boundary import rerank_boundary
+
+    # Reverse candidates and physical page order. All-zero queries tie,
+    # and a negative head contribution must be removed before reduction.
+    ids = torch.arange(520, dtype=torch.int32).repeat(3, 1)
+    ids[:, 504:] = ids[:, 504:].flip(1)
+    table = torch.arange(5, -1, -1, dtype=torch.int32).repeat(3, 1)
+    q = torch.zeros((3, 4, 128), dtype=torch.int8)
+    q[1:, 0, 0] = 2
+    q[1:, 1, 1] = 3
+    qs = torch.ones((3, 4), dtype=torch.float16)
+    qs[2, 1] = 4
+    weights = torch.ones_like(qs)
+    raw = torch.zeros((6, 128, 1, 132), dtype=torch.int8, device="npu")
+    key, ks = qsa_int8_c8_indexer_cache_views(raw)
+    k = torch.zeros((6, 128, 1, 128), dtype=torch.int8)
+    scales = torch.ones((6, 128, 1), dtype=torch.float16)
+    k[1, 7, 0, :2] = torch.tensor([10, -100])
+    k[2, 120, 0, 1] = 3
+    scales[2, 120, 0] = 2
+    key.copy_(k)
+    ks.copy_(scales)
+    mapping = torch.tensor([1, 0, 1], dtype=torch.int32) if batched else torch.arange(3)
+    if batched:
+        table[0] = torch.arange(6)
+        table = torch.nn.functional.pad(table[:2], (0, 2)).npu()[:, :6]
+    actual = ids.npu()
+    rerank_boundary(
+        actual,
+        q.npu(),
+        qs.npu(),
+        weights.npu(),
+        key,
+        ks,
+        table.npu(),
+        torch.full((table.shape[0],), count, dtype=torch.int32, device="npu"),
+        torch.arange(start, start + 3, dtype=torch.int64, device="npu"),
+        mapping.npu() if batched else None,
+    )
+    table = table.cpu()[mapping.long()]
+    expected = ids.clone()
+    if count >= 520:
+        for row in range(max(0, 16384 - start), 3):
+            candidates = torch.arange(504, 520)
+            pages, offsets = table[row, candidates // 128].long(), candidates % 128
+            dots = k[pages, offsets, 0].double() @ q[row].double().T
+            score = (dots.relu() * qs[row].double()).sum(1) * scales[pages, offsets, 0].double()
+            expected[row, 504:] = candidates[score.argsort(descending=True, stable=True)].int()
+    assert torch.equal(actual.cpu(), expected)

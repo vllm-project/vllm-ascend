@@ -379,7 +379,6 @@ def _scatter_current(
 )
 def _restore_int8_pages(
     pages,
-    restore_indices,
     k,
     v,
     ks,
@@ -399,7 +398,6 @@ def _restore_int8_pages(
     HND: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     ROWS: tl.constexpr,
-    USE_RESTORE_INDICES: tl.constexpr,
 ):
     tiles_per_page: tl.constexpr = PAGE_SIZE // ROWS
     col_tiles: tl.constexpr = (DIM + COL_BLOCK - 1) // COL_BLOCK
@@ -411,8 +409,7 @@ def _restore_int8_pages(
     for tile in range(tl.program_id(0), total_tiles, tl.num_programs(0)):
         head = tile % HEADS
         page_tile = tile // HEADS
-        dest_slot = page_tile // tiles_per_page
-        dest_page = tl.load(restore_indices + dest_slot).to(tl.int64) if USE_RESTORE_INDICES else dest_slot.to(tl.int64)
+        dest_page = (page_tile // tiles_per_page).to(tl.int64)
         if (dest_page >= 0) & (dest_page < num_out_pages):
             src_page = tl.load(pages + dest_page).to(tl.int64)
             if src_page >= 0:
@@ -441,6 +438,17 @@ def _restore_int8_pages(
                         vs_row = tl.load(vs + head * DIM + cols, mask=cmask, other=0.0)[None, :]
                         vc = tl.load(v + v_tile_base + offs_2d, mask=mask_2d, other=0).to(tl.float32)
                         tl.store(out_v + dest_base + offs_2d, (vc * vs_row).to(tl.bfloat16), mask=mask_2d)
+            else:
+                # Invalid/padded pages are zeroed here, avoiding a separate
+                # full-workspace memset for both K and V at every layer.
+                row_start = (page_tile % tiles_per_page) * ROWS
+                dest_base = dest_page * PAGE_SIZE * HEADS * DIM + row_start * row_stride + head * head_stride
+                for ct in range(col_tiles):
+                    cols = ct * COL_BLOCK + col_arange
+                    offs = row_offs[:, None] * row_stride + cols[None, :]
+                    zero = tl.full((ROWS, COL_BLOCK), 0.0, tl.bfloat16)
+                    tl.store(out_k + dest_base + offs, zero, mask=cols[None, :] < DIM)
+                    tl.store(out_v + dest_base + offs, zero, mask=cols[None, :] < DIM)
 
 
 def _mark_pages_vectorized(
@@ -620,7 +628,7 @@ def compact_current_destinations(num_pages, slots, page_map):
 
 
 def materialize_prepared_pages(cache, current_kv, pages, destinations, *, v_scale=None, restore_indices=None):
-    """Restore selected MXFP4, MXFP8 or INT8 pages to BF16 and overlay fresh rows."""
+    """Restore selected pages to BF16. Only MX formats overlay fresh rows."""
     if cache[0].dtype == torch.int8:
         return materialize_int8_union_pages(
             cache,
@@ -709,7 +717,7 @@ def materialize_prepared_pages(cache, current_kv, pages, destinations, *, v_scal
 
 
 def materialize_int8_union_pages(cache, current_kv, pages, destinations, v_scale=None, *, restore_indices=None):
-    """Dequantize selected A2/A3 INT8 history pages to BF16 and overlay fresh BF16 rows."""
+    """Read current and historical rows from the same committed C8 representation."""
     if len(cache) != 3 or cache[0].dtype != torch.int8 or v_scale is None:
         raise ValueError("INT8 Union page materialization requires (K, V, K_scales) INT8 cache and per-channel v_scale")
     k, v, k_scales = cache
@@ -724,7 +732,8 @@ def materialize_int8_union_pages(cache, current_kv, pages, destinations, v_scale
     if not num_pages:
         return current_k.new_zeros(shape), current_v.new_zeros(shape)
 
-    fresh_rows = min(destinations.numel(), current_k.shape[0], current_v.shape[0])
+    # A history-only restore list omits pages previously supplied by the BF16
+    # overlay. C8 stores complete before dispatch, so restore every valid page.
 
     if not k[0].is_contiguous():
         k = k.contiguous()
@@ -735,12 +744,9 @@ def materialize_int8_union_pages(cache, current_kv, pages, destinations, v_scale
     if v_scale.stride(-1) != 1 or v_scale.stride(0) != dim:
         v_scale = v_scale.contiguous()
 
-    if restore_indices is not None:
-        out_k, out_v = current_k.new_zeros(shape), current_v.new_zeros(shape)
-    else:
-        out_k, out_v = current_k.new_empty(shape), current_v.new_empty(shape)
+    out_k, out_v = current_k.new_empty(shape), current_v.new_empty(shape)
     rows = min(_RESTORE_INT8_ROWS, page_size)
-    restore_count = num_pages if restore_indices is None else restore_indices.numel()
+    restore_count = num_pages
     cores = _vector_core_count()
     col_block = _pick_col_block(dim)
     even_dim = dim % col_block == 0
@@ -748,7 +754,6 @@ def materialize_int8_union_pages(cache, current_kv, pages, destinations, v_scale
         total_tiles = restore_count * heads * (page_size // rows)
         _restore_int8_pages[(min(total_tiles, cores),)](
             pages,
-            restore_indices if restore_indices is not None else pages,
             k,
             v,
             k_scales,
@@ -768,28 +773,5 @@ def materialize_int8_union_pages(cache, current_kv, pages, destinations, v_scale
             PAGE_SIZE=page_size,
             ROWS=rows,
             HND=hnd,
-            USE_RESTORE_INDICES=restore_indices is not None,
-        )
-    if fresh_rows:
-        _scatter_current[(min(fresh_rows * heads, cores),)](
-            destinations,
-            current_k,
-            current_v,
-            out_k,
-            out_v,
-            current_k.stride(0),
-            current_v.stride(0),
-            current_k.stride(1),
-            current_v.stride(1),
-            current_k.stride(-1),
-            current_v.stride(-1),
-            fresh_rows,
-            num_pages * page_size,
-            HEADS=heads,
-            HND=hnd,
-            PAGE_SIZE=page_size,
-            DIM=dim,
-            COL_BLOCK=col_block,
-            EVEN_DIM=even_dim,
         )
     return out_k, out_v

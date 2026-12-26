@@ -1118,6 +1118,7 @@ def _prepare_step_union_layout(
         getattr(metadata, "qsa_dense_page_layouts", None),
         step_layouts=getattr(metadata, "qsa_step_union_layouts", None),
         packed_prefill=getattr(metadata, "qsa_packed_prefill", False),
+        committed_c8=getattr(metadata, "qsa_committed_c8", False),
         single_seq_len_bound=getattr(metadata, "qsa_single_seq_len_bound", None),
         active_table_cols=getattr(metadata, "qsa_step_union_active_cols", 0),
         superset_page_budget_ok=getattr(metadata, "qsa_step_union_superset_ok", False),
@@ -1300,7 +1301,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
             return output
         kv_format = layer_kv_format(layer, getattr(self, "kv_cache_dtype", "auto"))
 
-        if request_plan is not None:
+        if request_plan is not None and not getattr(layer.indexer, "skip_topk", False):
             table = attn_metadata.block_table
             if kv_format.is_mx or kv_format is QSAKVCacheFormat.INT8_C8:
                 if current_kv is None:
@@ -1692,6 +1693,20 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         phases = common_attn_metadata.is_prefilling
         if phases is None or phases.device.type != "cpu":
             raise ValueError("QSA phase dispatch requires scheduler CPU is_prefilling metadata")
+        # Dedicated producers can report the final prompt row as decode.
+        # Keep verify spans and shared scheduler metadata unchanged.
+        if (
+            not full_graph_mode
+            and not is_runtime_idle_dp
+            and pcp_context is None
+            and isinstance(self.kv_cache_spec, QSAInt8C8Spec)
+            and self.uses_prefill_union()
+            and common_attn_metadata.num_actual_tokens > 0
+        ):
+            count = common_attn_metadata.num_reqs
+            starts = common_attn_metadata.query_start_loc_cpu[: count + 1]
+            single = (starts.diff() == 1) & (starts[1:] <= common_attn_metadata.num_actual_tokens)
+            phases = phases[:count] | single
         has_prefill = any(phases.tolist())
         metadata.qsa_qli_decode = not has_prefill
         quantized = self.uses_quantized_cache()
@@ -1735,6 +1750,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             ):
                 total_bound = int(lengths_bound[:n].sum())
                 metadata.qsa_packed_prefill = True
+                metadata.qsa_committed_c8 = isinstance(self.kv_cache_spec, QSAInt8C8Spec)
                 if n == 1:
                     metadata.qsa_single_seq_len_bound = total_bound
                 if fits_dense_page_budget(n, metadata.num_actual_tokens, total_bound):
@@ -1841,7 +1857,23 @@ class AscendQSABackend(UpstreamQSABackend):  # type: ignore[valid-type, misc]
         return (KVCacheLayout.BLNHC, KVCacheLayout.BLHNC)
 
 
+class AscendQSACompressedKeyMetadataBuilder(QSAIndexerMetadataBuilder):
+    def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
+        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
+        # MRV2 may report the model capacity as max_seq_len. Use the
+        # scheduler's per-step CPU bound without reading NPU lengths back.
+        bound = getattr(common_attn_metadata, "seq_lens_cpu_upper_bound", None)
+        n = common_attn_metadata.num_reqs
+        if metadata.num_prefills and bound is not None and bound.device.type == "cpu" and 0 < n <= bound.numel():
+            metadata.qsa_qli_seq_bound = int(bound[:n].max())
+        return metadata
+
+
 class AscendQSACompressedKeyBackend(QSAIndexerBackend):
+    @staticmethod
+    def get_builder_cls() -> type[AscendQSACompressedKeyMetadataBuilder]:
+        return AscendQSACompressedKeyMetadataBuilder
+
     selects_kernel_blocks_per_attention_group = True
 
     @staticmethod

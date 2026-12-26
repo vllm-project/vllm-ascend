@@ -101,6 +101,7 @@ def prepare_union_layout(
     active_table_cols: int = 0,
     superset_page_budget_ok: bool = False,
     packed_prefill: bool = False,
+    committed_c8: bool = False,
     single_seq_len_bound: int | None = None,
 ) -> UnionPageLayout:
     """Share request-level page mappings within one attention group's step.
@@ -137,6 +138,22 @@ def prepare_union_layout(
     ):
         request = plan.requests[0]
         query_len = request.query_end - request.query_start
+        if committed_c8 and request.request_index == 0:
+            # No current-row scatter: use logical page order directly. Keep
+            # the original table width for prepared GBSA and mask padding.
+            count = min(_page_count(single_seq_len_bound), table.shape[1])
+            physical = table[0, :count]
+            columns = torch.arange(table.shape[1], dtype=table.dtype, device=table.device)
+            live = (columns[:count] * GBSA_PAGE_SIZE < lengths[:1]) & (physical >= 0) & (physical < num_pages)
+            pages = torch.where(live, physical, -1)
+            logical = columns.clamp_max(max(count - 1, 0)).unsqueeze(0)
+            batches = tuple(replace(batch, block_table=logical) for batch in plan.prepared_union_batches)
+            layout = UnionPageLayout(pages, slots[:0], logical, replace(plan, prepared_union_batches=batches))
+            if dense_layouts is not None and signature is not None:
+                dense_layouts[signature] = layout
+            elif step_layouts is not None and step_signature is not None:
+                step_layouts[step_signature] = layout
+            return layout
         pages, current_destinations, page_map, restore_indices = _single_request_pages(
             num_pages, slots, table, lengths, single_seq_len_bound, query_len
         )

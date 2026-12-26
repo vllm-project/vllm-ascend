@@ -231,3 +231,70 @@ def test_idle_attention_is_scoped_and_never_captured(builder):
     assert builder.build(0, common, is_runtime_idle_dp=True).qsa_idle_eager
     assert not getattr(builder.build(0, common, for_capture=True, is_runtime_idle_dp=True), "qsa_idle_eager", False)
     assert not builder.build(0, common).qsa_idle_eager
+
+
+def test_committed_c8_layout_preserves_order_and_masks_padding():
+    from vllm_ascend.models.qwen4_exp.union_layout import prepare_union_layout
+
+    table = torch.tensor([[4, 0, 5, 3, 7]], dtype=torch.int32)
+    lengths = torch.tensor([257], dtype=torch.int32)
+    plan = attention_dispatch.build_qsa_request_plan(torch.tensor([0, 128]), 128, torch.tensor([True]))
+    plan = attention_dispatch.prepare_qsa_union_batches(plan, lengths, table, candidate_slots=512)
+    cache = {}
+    args = (
+        8,
+        torch.arange(128),
+        torch.empty((128, 515)),
+        torch.arange(129, 257),
+        lengths,
+        torch.zeros(128, dtype=torch.int32),
+        table,
+        plan,
+        cache,
+    )
+    options = dict(packed_prefill=True, single_seq_len_bound=512, committed_c8=True)
+    layout = prepare_union_layout(*args, **options)
+    assert prepare_union_layout(*args, **options) is layout
+    assert layout.pages.tolist() == [4, 0, 5, -1]
+    assert layout.current_destinations.numel() == 0
+    assert layout.restore_indices is None
+    assert layout.block_table[0, :3].tolist() == [0, 1, 2]
+    assert torch.equal(layout.request_plan.prepared_union_batches[0].block_table, layout.block_table)
+    assert plan.prepared_union_batches[0].block_table.tolist() == [[4, 0, 5, 3, 7]]
+
+
+@pytest.mark.parametrize(
+    "bounds, n, prefills, expected",
+    [
+        ([16384, 131072], 1, 1, False),
+        ([4096, 16385], 2, 2, True),
+        ([32768], 1, 0, False),
+        (None, 1, 1, True),
+        ([], 1, 1, True),
+    ],
+)
+def test_qli_prefill_uses_active_cpu_bound(monkeypatch, bounds, n, prefills, expected):
+    from vllm_ascend.models.qwen4_exp.lightning_indexer import _long_prefill
+
+    metadata = SimpleNamespace(max_seq_len=135168, num_prefills=prefills)
+    monkeypatch.setattr(qsa.QSAIndexerMetadataBuilder, "build", lambda *args, **kwargs: metadata)
+    builder_cls = qsa.AscendQSACompressedKeyBackend.get_builder_cls()
+    common = SimpleNamespace(
+        seq_lens_cpu_upper_bound=None if bounds is None else torch.tensor(bounds, dtype=torch.int32),
+        num_reqs=n,
+    )
+    result = builder_cls.__new__(builder_cls).build(0, common)
+    assert _long_prefill(result) is expected
+    assert result.max_seq_len == 135168
+
+
+@pytest.mark.parametrize("bound, prefills, expected", [(16384, 1, 512), (16385, 1, 520), (131072, 0, 512)])
+def test_qli_batched_candidates(bound, prefills, expected):
+    from vllm_ascend.models.qwen4_exp.lightning_indexer import prefill_candidates
+
+    metadata = SimpleNamespace(qsa_qli_seq_bound=bound, num_prefills=prefills)
+    assert prefill_candidates(metadata, 512, 4, 4) == expected
+    assert prefill_candidates(metadata, 512, 8, 4) == 512
+    assert prefill_candidates(metadata, 256, 4, 4) == 256
+    metadata.pcp_context = object()
+    assert prefill_candidates(metadata, 512, 4, 4) == 512
