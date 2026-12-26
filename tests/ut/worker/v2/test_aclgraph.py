@@ -534,19 +534,41 @@ def test_updatable_graph_replay_uses_param_source(use_dcp, architecture, is_pref
     graph.update.assert_called_once_with(manager.update_stream, resolved_tasks)
 
 
-@pytest.mark.parametrize("is_prefill", [False, True])
-def test_updatable_graph_replay_updates_before_replay_for_early_exit(is_prefill):
+def test_collapse_decode_graphs_to_largest_keeps_one_decode_shape():
+    manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
+    manager.max_num_reqs = 4
+    small = cudagraph_utils.BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL, num_tokens=2, num_reqs=2, uniform_token_count=1
+    )
+    large = cudagraph_utils.BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL, num_tokens=4, num_reqs=4, uniform_token_count=1
+    )
+    token_keyed = cudagraph_utils.BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL, num_tokens=8, num_reqs=None, uniform_token_count=None
+    )
+    manager._capture_descs = {CUDAGraphMode.FULL: [small, large, token_keyed]}
+    manager._decode_descs = {(1, 0, 1): [small, small, small, large, large]}
+
+    manager.collapse_decode_graphs_to_largest()
+
+    assert manager._capture_descs[CUDAGraphMode.FULL] == [large, token_keyed]
+    assert manager._decode_descs[(1, 0, 1)] == [large] * 5
+
+
+def test_run_fullgraph_replays_early_exit_with_per_step_updates():
     manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
     manager.update_stream = MagicMock()
-    manager.is_draft_model_prefill = is_prefill
-    desc = MagicMock(num_reqs=2)
+    manager.is_draft_model_prefill = False
+    desc = MagicMock(num_reqs=2, num_tokens=2)
     graph = MagicMock()
-    resolved_tasks = object()
-    graph.resolve_tasks.return_value = resolved_tasks
+    graph.resolve_tasks.side_effect = lambda source: source
     manager.graphs = {desc: graph}
     manager.speculator = SimpleNamespace(
         early_exit=object(),
-        build_param_source=MagicMock(return_value=object()),
+        num_speculative_steps=3,
+        supports_decode_metadata_update=False,
+        build_draft_attn_metadatas=MagicMock(return_value=[object(), object()]),
+        build_param_source=MagicMock(side_effect=lambda *args, **kwargs: kwargs["step"]),
     )
     current_stream = object()
     order = []
@@ -571,11 +593,11 @@ def test_updatable_graph_replay_updates_before_replay_for_early_exit(is_prefill)
             side_effect=replay,
         ),
     ):
-        result = manager._updatable_graph_replay(desc, [object()])
+        result = manager.run_fullgraph(desc)
 
     assert result == "result"
-    expected = ["replay", "update"] if is_prefill else ["update", "replay"]
-    assert order == expected
+    assert order == ["update", "replay", "update", "replay"]
+    assert [call.kwargs["step"] for call in manager.speculator.build_param_source.call_args_list] == [1, 2]
 
 
 @pytest.mark.parametrize(

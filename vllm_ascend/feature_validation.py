@@ -174,7 +174,7 @@ def _validate_speculative_watermarking(vllm_config: VllmConfig) -> None:
 
 
 _EARLY_EXIT_MAX_CAPTURE_BATCH = 512
-_EARLY_EXIT_MAX_SPEC_TOKENS = 16
+_EARLY_EXIT_MAX_SPEC_TOKENS = 15
 
 
 def _next_power_of_two(value: int) -> int:
@@ -220,10 +220,10 @@ def _validate_draft_early_exit_config(vllm_config: VllmConfig) -> None:
             f"max_num_seqs={max_num_reqs} exceeds the verified capacity."
         )
     num_spec_tokens = getattr(spec, "num_speculative_tokens", None)
-    if num_spec_tokens is not None and _next_power_of_two(num_spec_tokens) > _EARLY_EXIT_MAX_SPEC_TOKENS:
+    if num_spec_tokens is not None and num_spec_tokens > _EARLY_EXIT_MAX_SPEC_TOKENS:
         raise ValueError(
             "draft_early_exit on Ascend supports num_speculative_tokens up to "
-            f"{_EARLY_EXIT_MAX_SPEC_TOKENS} (next power of two); got {num_spec_tokens}."
+            f"{_EARLY_EXIT_MAX_SPEC_TOKENS}; got {num_spec_tokens}."
         )
 
 

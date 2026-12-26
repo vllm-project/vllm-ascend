@@ -556,6 +556,7 @@ def _early_exit_config(
 def test_validate_draft_early_exit_accepts_supported_single_device(monkeypatch):
     monkeypatch.setattr("vllm_ascend.feature_validation.has_aclgraph_if_node_binding", lambda: True)
     _validate_draft_early_exit_config(_early_exit_config())
+    _validate_draft_early_exit_config(_early_exit_config(num_speculative_tokens=15))
 
 
 @pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Draft early exit was introduced in vLLM #63030")
@@ -593,7 +594,7 @@ def test_validate_draft_early_exit_rejects_batch_beyond_capacity(monkeypatch):
 def test_validate_draft_early_exit_rejects_k_beyond_capacity(monkeypatch):
     monkeypatch.setattr("vllm_ascend.feature_validation.has_aclgraph_if_node_binding", lambda: True)
     with pytest.raises(ValueError, match="num_speculative_tokens"):
-        _validate_draft_early_exit_config(_early_exit_config(num_speculative_tokens=17))
+        _validate_draft_early_exit_config(_early_exit_config(num_speculative_tokens=16))
 
 
 @pytest.mark.parametrize("pcp_size,dcp_size", [(2, 1), (1, 2)])
