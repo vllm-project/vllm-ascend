@@ -22,7 +22,7 @@
 
 namespace HcPre {
 using namespace AscendC;
-template <typename T>
+template <typename T, bool smallBatch = false>
 class HcPreMembaseKSplitCorePart1 {
 public:
     __aicore__ inline HcPreMembaseKSplitCorePart1()
@@ -232,7 +232,7 @@ private:
     LocalTensor<float> yCastLocal;
     LocalTensor<float> mmOutLocal;
 
-    HcCubeCompute<false> cubeCompute_;
+    HcCubeCompute<smallBatch> cubeCompute_;
     static constexpr uint64_t SYNC_AIV_TO_AIC_FLAG = 8;
     static constexpr uint64_t SYNC_AIC_TO_AIV_FLAG = 9;
     static constexpr uint64_t SYNC_MODE2 = NUM_TWO;
@@ -262,8 +262,12 @@ public:
         yGm.SetGlobalBuffer((__gm__ T *)y);
         postGm.SetGlobalBuffer((__gm__ float *)post);
         combFragGm.SetGlobalBuffer((__gm__ float *)combFrag);
-        preMixGm.SetGlobalBuffer((__gm__ float *)preMix);
-        preGm.SetGlobalBuffer((__gm__ float *)pre);
+        if (tilingData->hasPreMix != 0) {
+            preMixGm.SetGlobalBuffer((__gm__ float *)preMix);
+        }
+        if (tilingData->hasPreOut != 0) {
+            preGm.SetGlobalBuffer((__gm__ float *)pre);
+        }
         workspaceGm.SetGlobalBuffer((__gm__ float *)workspace);
     }
 
@@ -431,13 +435,40 @@ public:
         }
         int64_t stage1UsedCoreNum = tilingData->cubeBlockDimK;
         if constexpr (useOriginal) {
-            InitOriginalBuffers(stage1UsedCoreNum);
+            if (GetBlockIdx() < OriginalWorkerCount()) {
+                InitOriginalBuffers(stage1UsedCoreNum);
+            }
         } else {
             if (GetBlockIdx() < tilingData->prePostCoreNum) {
                 InitPrePostBuffers(stage1UsedCoreNum);
             } else {
                 InitSinkhornBuffers(stage1UsedCoreNum);
             }
+        }
+    }
+
+    // The small-batch workspace is already padded to complete FP32 blocks.
+    // Reduce in split order without issuing a zero-repeat Add for short rows.
+    __aicore__ inline void ReduceSplitK(const LocalTensor<float> &output, const LocalTensor<float> &input,
+        uint32_t splits, uint32_t width)
+    {
+        if (splits == 1) {
+            DataCopy(output, input, width);
+            PipeBarrier<PIPE_V>();
+            return;
+        }
+        // The usual A2/A3 key 1 rows fit one masked vector repeat.
+        // Keep the general reduction for wider rows on smaller core partitions.
+        if (width > REPEAT_SIZE / sizeof(float)) {
+            ReduceSumARAPerf(output, input, 1, splits, width);
+            return;
+        }
+        BinaryRepeatParams params{1, 1, 1, DEFAULT_REPEAT_STRIDE, DEFAULT_REPEAT_STRIDE, DEFAULT_REPEAT_STRIDE};
+        Add(output, input, input[width], width, 1, params);
+        PipeBarrier<PIPE_V>();
+        for (uint32_t i = 2; i < splits; ++i) {
+            Add(output, output, input[i * width], width, 1, params);
+            PipeBarrier<PIPE_V>();
         }
     }
 
@@ -450,8 +481,12 @@ public:
             CeilAlign(tilingData->bs, SQUARE_SUM_SIZE) * SQUARE_SUM_SIZE - curRowFactor * SQUARE_SUM_SIZE);
         squareSumQue.EnQue(squareSumOutLocal);
         squareSumOutLocal = squareSumQue.DeQue<float>();
-        ReduceSumARAPerf(squareReduceLocal, squareSumOutLocal, 1, stage1UsedCoreNum,
-            curRowFactor * SQUARE_SUM_SIZE);
+        if constexpr (useOriginal) {
+            ReduceSplitK(squareReduceLocal, squareSumOutLocal, stage1UsedCoreNum, curRowFactor * SQUARE_SUM_SIZE);
+        } else {
+            ReduceSumARAPerf(squareReduceLocal, squareSumOutLocal, 1, stage1UsedCoreNum,
+                curRowFactor * SQUARE_SUM_SIZE);
+        }
         GatherMaskByDiagonal(rsqrtLocal, squareReduceLocal, maskPatternLocal, curRowFactor,
             globalRowOffset % SQUARE_SUM_SIZE);
         float coeff = 1.0f / static_cast<float>(tilingData->k);
@@ -872,14 +907,152 @@ public:
         }
     }
 
+    // Each MIX_AIC_1_2 block supplies two AIVs. Reuse idle AIVs for
+    // Sinkhorn when a second group fits, without changing the split-K layout.
+    __aicore__ inline int64_t OriginalWorkerCount() const
+    {
+        int64_t rows = tilingData->secondUsedCoreNum;
+        return rows <= tilingData->cubeCoreNum ? rows * CV_RATIO : rows;
+    }
+
+    __aicore__ inline void ProcessOriginalPrePost(int64_t stage1UsedCoreNum, int64_t workspaceSize1,
+        int64_t mmLastAxisSize, int64_t globalRowOffset, int64_t curRowFactor, float hcScale0, float hcScale1)
+    {
+        mixes01Local = mixesQue01.AllocTensor<float>();
+        uint64_t mixBaseOffset = workspaceSize1 + globalRowOffset * mmLastAxisSize;
+        CopyInWithOuterFor(workspaceGm[mixBaseOffset], mixes01Local,
+            stage1UsedCoreNum, curRowFactor, tilingData->hcMult,
+            tilingData->bs, mmLastAxisSize);
+        CopyInWithOuterFor(workspaceGm[mixBaseOffset + tilingData->hcMult],
+            mixes01Local[stage1UsedCoreNum * tilingData->stage2RowFactor * tilingData->hcMultAlign],
+            stage1UsedCoreNum, curRowFactor, tilingData->hcMult,
+            tilingData->bs, mmLastAxisSize);
+        mixesQue01.EnQue(mixes01Local);
+        mixes01Local = mixesQue01.DeQue<float>();
+        const int64_t width = curRowFactor * PADDED_ROW;
+        ReduceSplitK(mixes01ReduceLocal, mixes01Local, stage1UsedCoreNum, width);
+        ReduceSplitK(mixes01ReduceLocal[width],
+            mixes01Local[stage1UsedCoreNum * tilingData->stage2RowFactor * PADDED_ROW], stage1UsedCoreNum, width);
+
+        ProcessPre(mixes01ReduceLocal, mixes01ReduceLocal, hcBase0Local,
+            rsqrtLocal, rowBrcbLocal0, hcBrcbLocal1, hcScale0,
+            tilingData->hcEps, curRowFactor, tilingData->hcMult);
+        CopyOutPreAndLoadPreMix(globalRowOffset, curRowFactor);
+        for (int64_t dLoopIdx = 0; dLoopIdx < tilingData->dLoop; dLoopIdx++) {
+            int64_t curDFactor = dLoopIdx == tilingData->dLoop - 1 ?
+                tilingData->tailDFactor : tilingData->dFactor;
+            xLocal = xQue.template AllocTensor<T>();
+            CopyIn(xGm[globalRowOffset * tilingData->hcMult * tilingData->d +
+                dLoopIdx * tilingData->dFactor], xLocal,
+                curRowFactor * tilingData->hcMult, curDFactor,
+                tilingData->d - curDFactor);
+            xQue.template EnQue(xLocal);
+            xLocal = xQue.template DeQue<T>();
+            yLocal = yQue.template AllocTensor<T>();
+            ProcessY(yLocal, xLocal,
+                tilingData->hasPreMix != 0 ? preMixLocal : mixes01ReduceLocal, hcBrcbLocal1,
+                xCastLocal, yCastLocal, curRowFactor, tilingData->hcMult, curDFactor);
+            xQue.template FreeTensor(xLocal);
+            yQue.template EnQue(yLocal);
+            yLocal = yQue.template DeQue<T>();
+            CopyOut(yLocal,
+                yGm[globalRowOffset * tilingData->d + dLoopIdx * tilingData->dFactor],
+                curRowFactor, curDFactor, tilingData->d - curDFactor);
+            yQue.template FreeTensor(yLocal);
+        }
+
+        postLocal = postQue.AllocTensor<float>();
+        ProcessPost(postLocal,
+            mixes01ReduceLocal[curRowFactor * tilingData->hcMultAlign],
+            hcBase1Local, rsqrtLocal, rowBrcbLocal0, hcBrcbLocal1,
+            hcScale1, curRowFactor, tilingData->hcMult);
+        mixesQue01.template FreeTensor(mixes01Local);
+        postQue.EnQue(postLocal);
+        postLocal = postQue.DeQue<float>();
+        CopyOut(postLocal, postGm[globalRowOffset * tilingData->hcMult],
+            curRowFactor, tilingData->hcMult);
+        postQue.FreeTensor(postLocal);
+    }
+
+    __aicore__ inline void ProcessOriginalSinkhorn(int64_t stage1UsedCoreNum, int64_t workspaceSize1,
+        int64_t mmLastAxisSize, int64_t globalRowOffset, int64_t curRowFactor, float hcScale2)
+    {
+        mixes2Local = mixesQue2.AllocTensor<float>();
+        // Keep each 4x4 matrix padded to a block per row, and gather a
+        // row across all K partitions with one strided DMA.
+        int64_t pitch = tilingData->bs * mmLastAxisSize;
+        int64_t base = workspaceSize1 + globalRowOffset * mmLastAxisSize + COMPACT_HC_MULT * NUM_TWO;
+        int64_t matrixRows = COMPACT_HC_MULT * curRowFactor;
+        for (int64_t r = 0; r < curRowFactor; ++r) {
+            for (int64_t j = 0; j < COMPACT_HC_MULT; ++j) {
+                int64_t gm = base + r * mmLastAxisSize + j * COMPACT_HC_MULT;
+                int64_t ub = (r * COMPACT_HC_MULT + j) * PADDED_ROW;
+                CopyIn(workspaceGm[gm], mixes2Local[ub], stage1UsedCoreNum, COMPACT_HC_MULT,
+                    pitch - COMPACT_HC_MULT, (matrixRows - 1) * PADDED_ROW);
+            }
+        }
+        mixesQue2.EnQue(mixes2Local);
+        mixes2Local = mixesQue2.DeQue<float>();
+        ReduceSplitK(mixes02ReduceLocal, mixes2Local, stage1UsedCoreNum, matrixRows * PADDED_ROW);
+        combFragLocal = combFragQue.AllocTensor<float>();
+
+        MulABLastDimBrcInline<float, false>(mixes02ReduceLocal,
+            mixes02ReduceLocal, rsqrtLocal, rowBrcbLocal0, curRowFactor,
+            COMPACT_HC_MULT * PADDED_ROW);
+        Muls(mixes02ReduceLocal, mixes02ReduceLocal, hcScale2,
+            curRowFactor * COMPACT_HC_MULT * PADDED_ROW);
+        PipeBarrier<PIPE_V>();
+        AddBAFirstDimBrcInline<float>(mixes02ReduceLocal, mixes02ReduceLocal,
+            hcBase2Local, curRowFactor,
+            COMPACT_HC_MULT * PADDED_ROW);
+        SoftmaxFP32Perf(mixes02ReduceLocal, mixes02ReduceLocal, reduceLocal,
+            hcBrcbLocal1, curRowFactor * COMPACT_HC_MULT,
+            COMPACT_HC_MULT, tilingData->hcEps);
+        ReduceSum4x4Perf(reduceLocal, mixes02ReduceLocal, curRowFactor);
+        Adds(reduceLocal, reduceLocal, tilingData->hcEps,
+            curRowFactor * PADDED_ROW);
+        PipeBarrier<PIPE_V>();
+        DivABABrcInline(combFragLocal, mixes02ReduceLocal, reduceLocal,
+            curRowFactor, COMPACT_HC_MULT, COMPACT_HC_MULT);
+        for (int64_t iter = 0; iter < tilingData->iterTimes - 1; iter++) {
+            LastDimReduceSumPerf(reduceLocal, combFragLocal,
+                curRowFactor * COMPACT_HC_MULT, COMPACT_HC_MULT);
+            Adds(reduceLocal, reduceLocal, tilingData->hcEps,
+                curRowFactor * COMPACT_HC_MULT);
+            PipeBarrier<PIPE_V>();
+            DivABLastDimBrcInline<float, true>(combFragLocal, combFragLocal,
+                reduceLocal, hcBrcbLocal1, curRowFactor * COMPACT_HC_MULT,
+                COMPACT_HC_MULT);
+            ReduceSum4x4Perf(reduceLocal, combFragLocal, curRowFactor);
+            Adds(reduceLocal, reduceLocal, tilingData->hcEps,
+                curRowFactor * PADDED_ROW);
+            PipeBarrier<PIPE_V>();
+            DivABABrcInline(combFragLocal, combFragLocal, reduceLocal,
+                curRowFactor, COMPACT_HC_MULT, COMPACT_HC_MULT);
+        }
+        mixesQue2.FreeTensor(mixes2Local);
+
+        combFragQue.EnQue(combFragLocal);
+        combFragLocal = combFragQue.DeQue<float>();
+        CopyOut(combFragLocal,
+            combFragGm[globalRowOffset * COMPACT_HC_MULT * COMPACT_HC_MULT],
+            curRowFactor * COMPACT_HC_MULT, COMPACT_HC_MULT);
+        combFragQue.FreeTensor(combFragLocal);
+    }
+
     __aicore__ inline void ProcessOriginal()
     {
         if ASCEND_IS_AIC {
             return;
         }
         int64_t blockIdx = GetBlockIdx();
-        if (blockIdx >= tilingData->secondUsedCoreNum) {
+        if (blockIdx >= OriginalWorkerCount()) {
             return;
+        }
+        bool paired = OriginalWorkerCount() > tilingData->secondUsedCoreNum;
+        bool sinkhornOnly = blockIdx >= tilingData->secondUsedCoreNum;
+        if (sinkhornOnly) {
+            blockIdx -= tilingData->secondUsedCoreNum;
         }
 
         int64_t stage1UsedCoreNum = tilingData->cubeBlockDimK;
@@ -890,16 +1063,19 @@ public:
         int64_t workspaceSize2 = CeilAlign(stage1UsedCoreNum * tilingData->bs *
             mmLastAxisSize * sizeof(float), WORKSPACE_ALIGN_SIZE) / sizeof(float);
 
-        CopyIn(hcBaseGm, hcBase0Local, 1, tilingData->hcMult);
-        CopyIn(hcBaseGm[tilingData->hcMult], hcBase1Local, 1, tilingData->hcMult);
-        CopyIn(hcBaseGm[tilingData->hcMult * NUM_TWO], hcBase2Local,
-            tilingData->hcMult, tilingData->hcMult);
+        if (!sinkhornOnly) {
+            CopyIn(hcBaseGm, hcBase0Local, 1, COMPACT_HC_MULT);
+            CopyIn(hcBaseGm[COMPACT_HC_MULT], hcBase1Local, 1, COMPACT_HC_MULT);
+        }
+        if (!paired || sinkhornOnly) {
+            CopyIn(hcBaseGm[COMPACT_HC_MULT * NUM_TWO], hcBase2Local, COMPACT_HC_MULT, COMPACT_HC_MULT);
+        }
         event_t eventId = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_V));
         SetFlag<HardEvent::MTE2_V>(eventId);
         WaitFlag<HardEvent::MTE2_V>(eventId);
-        float hcScale0 = hcScaleGm.GetValue(0);
-        float hcScale1 = hcScaleGm.GetValue(1);
-        float hcScale2 = hcScaleGm.GetValue(NUM_TWO);
+        float hcScale0 = sinkhornOnly ? 0.0f : hcScaleGm.GetValue(0);
+        float hcScale1 = sinkhornOnly ? 0.0f : hcScaleGm.GetValue(1);
+        float hcScale2 = paired && !sinkhornOnly ? 0.0f : hcScaleGm.GetValue(NUM_TWO);
 
         int64_t rowOuterLoop = blockIdx == tilingData->secondUsedCoreNum - 1 ?
             tilingData->rowLoopOfTailBlock : tilingData->rowLoopOfFormerBlock;
@@ -914,124 +1090,20 @@ public:
             CalcRsqrt(stage1UsedCoreNum, globalRowOffset, curRowFactor,
                 workspaceSize1, workspaceSize2);
 
-            mixes01Local = mixesQue01.AllocTensor<float>();
-            uint64_t mixBaseOffset = workspaceSize1 + globalRowOffset * mmLastAxisSize;
-            CopyInWithOuterFor(workspaceGm[mixBaseOffset], mixes01Local,
-                stage1UsedCoreNum, curRowFactor, tilingData->hcMult,
-                tilingData->bs, mmLastAxisSize);
-            CopyInWithOuterFor(workspaceGm[mixBaseOffset + tilingData->hcMult],
-                mixes01Local[stage1UsedCoreNum * tilingData->stage2RowFactor * tilingData->hcMultAlign],
-                stage1UsedCoreNum, curRowFactor, tilingData->hcMult,
-                tilingData->bs, mmLastAxisSize);
-            mixesQue01.EnQue(mixes01Local);
-            mixes01Local = mixesQue01.DeQue<float>();
-            ReduceSumARAPerf(mixes01ReduceLocal, mixes01Local, NUM_TWO,
-                stage1UsedCoreNum, curRowFactor * tilingData->hcMultAlign);
-
-            ProcessPre(mixes01ReduceLocal, mixes01ReduceLocal, hcBase0Local,
-                rsqrtLocal, rowBrcbLocal0, hcBrcbLocal1, hcScale0,
-                tilingData->hcEps, curRowFactor, tilingData->hcMult);
-            CopyOutPreAndLoadPreMix(globalRowOffset, curRowFactor);
-            for (int64_t dLoopIdx = 0; dLoopIdx < tilingData->dLoop; dLoopIdx++) {
-                int64_t curDFactor = dLoopIdx == tilingData->dLoop - 1 ?
-                    tilingData->tailDFactor : tilingData->dFactor;
-                xLocal = xQue.template AllocTensor<T>();
-                CopyIn(xGm[globalRowOffset * tilingData->hcMult * tilingData->d +
-                    dLoopIdx * tilingData->dFactor], xLocal,
-                    curRowFactor * tilingData->hcMult, curDFactor,
-                    tilingData->d - curDFactor);
-                xQue.template EnQue(xLocal);
-                xLocal = xQue.template DeQue<T>();
-                yLocal = yQue.template AllocTensor<T>();
-                ProcessY(yLocal, xLocal,
-                    tilingData->hasPreMix != 0 ? preMixLocal : mixes01ReduceLocal, hcBrcbLocal1,
-                    xCastLocal, yCastLocal, curRowFactor, tilingData->hcMult, curDFactor);
-                xQue.template FreeTensor(xLocal);
-                yQue.template EnQue(yLocal);
-                yLocal = yQue.template DeQue<T>();
-                CopyOut(yLocal,
-                    yGm[globalRowOffset * tilingData->d + dLoopIdx * tilingData->dFactor],
-                    curRowFactor, curDFactor, tilingData->d - curDFactor);
-                yQue.template FreeTensor(yLocal);
-            }
-
-            postLocal = postQue.AllocTensor<float>();
-            ProcessPost(postLocal,
-                mixes01ReduceLocal[curRowFactor * tilingData->hcMultAlign],
-                hcBase1Local, rsqrtLocal, rowBrcbLocal0, hcBrcbLocal1,
-                hcScale1, curRowFactor, tilingData->hcMult);
-            mixesQue01.template FreeTensor(mixes01Local);
-            postQue.EnQue(postLocal);
-            postLocal = postQue.DeQue<float>();
-            CopyOut(postLocal, postGm[globalRowOffset * tilingData->hcMult],
-                curRowFactor, tilingData->hcMult);
-            postQue.FreeTensor(postLocal);
-
-            mixes2Local = mixesQue2.AllocTensor<float>();
-            for (int64_t kBlockIdx = 0; kBlockIdx < stage1UsedCoreNum; kBlockIdx++) {
-                for (int64_t rowIdx = 0; rowIdx < curRowFactor; rowIdx++) {
-                    int64_t gmOffset = workspaceSize1 +
-                        kBlockIdx * tilingData->bs * mmLastAxisSize +
-                        (globalRowOffset + rowIdx) * mmLastAxisSize + tilingData->hcMult * NUM_TWO;
-                    int64_t ubOffset = (kBlockIdx * curRowFactor + rowIdx) *
-                        tilingData->hcMult * tilingData->hcMultAlign;
-                    CopyIn(workspaceGm[gmOffset], mixes2Local[ubOffset],
-                        tilingData->hcMult, tilingData->hcMult);
-                }
-            }
-            mixesQue2.EnQue(mixes2Local);
-            mixes2Local = mixesQue2.DeQue<float>();
-            ReduceSumARAPerf(mixes02ReduceLocal, mixes2Local, 1,
-                stage1UsedCoreNum,
-                curRowFactor * tilingData->hcMult * tilingData->hcMultAlign);
-            combFragLocal = combFragQue.AllocTensor<float>();
-
-            MulABLastDimBrcInline<float, false>(mixes02ReduceLocal,
-                mixes02ReduceLocal, rsqrtLocal, rowBrcbLocal0, curRowFactor,
-                tilingData->hcMult * tilingData->hcMultAlign);
-            Muls(mixes02ReduceLocal, mixes02ReduceLocal, hcScale2,
-                curRowFactor * tilingData->hcMult * tilingData->hcMultAlign);
-            PipeBarrier<PIPE_V>();
-            AddBAFirstDimBrcInline<float>(mixes02ReduceLocal, mixes02ReduceLocal,
-                hcBase2Local, curRowFactor,
-                tilingData->hcMult * tilingData->hcMultAlign);
-            SoftmaxFP32Perf(mixes02ReduceLocal, mixes02ReduceLocal, reduceLocal,
-                hcBrcbLocal1, curRowFactor * tilingData->hcMult,
-                tilingData->hcMult, tilingData->hcEps);
-            ReduceSumARAPerf(reduceLocal, mixes02ReduceLocal, curRowFactor,
-                tilingData->hcMult, tilingData->hcMult);
-            Adds(reduceLocal, reduceLocal, tilingData->hcEps,
-                curRowFactor * tilingData->hcMultAlign);
-            PipeBarrier<PIPE_V>();
-            DivABABrcInline(combFragLocal, mixes02ReduceLocal, reduceLocal,
-                curRowFactor, tilingData->hcMult, tilingData->hcMult);
-            for (int64_t iter = 0; iter < tilingData->iterTimes - 1; iter++) {
-                LastDimReduceSumPerf(reduceLocal, combFragLocal,
-                    curRowFactor * tilingData->hcMult, tilingData->hcMult);
-                Adds(reduceLocal, reduceLocal, tilingData->hcEps,
-                    curRowFactor * tilingData->hcMult);
+            if (!sinkhornOnly) {
+                ProcessOriginalPrePost(stage1UsedCoreNum, workspaceSize1, mmLastAxisSize,
+                    globalRowOffset, curRowFactor, hcScale0, hcScale1);
+            } else {
                 PipeBarrier<PIPE_V>();
-                DivABLastDimBrcInline<float, true>(combFragLocal, combFragLocal,
-                    reduceLocal, hcBrcbLocal1, curRowFactor * tilingData->hcMult,
-                    tilingData->hcMult);
-                ReduceSumARAPerf(reduceLocal, combFragLocal, curRowFactor,
-                    tilingData->hcMult, tilingData->hcMult);
-                Adds(reduceLocal, reduceLocal, tilingData->hcEps,
-                    curRowFactor * tilingData->hcMultAlign);
-                PipeBarrier<PIPE_V>();
-                DivABABrcInline(combFragLocal, combFragLocal, reduceLocal,
-                    curRowFactor, tilingData->hcMult, tilingData->hcMult);
+                Brcb(rowBrcbLocal0, rsqrtLocal, CeilDiv(curRowFactor, ONE_REPEAT_BLOCK_NUMS),
+                    {DEFAULT_BLOCK_STRIDE, DEFAULT_REPEAT_STRIDE});
             }
-            mixesQue2.FreeTensor(mixes2Local);
+            if (!paired || sinkhornOnly) {
+                ProcessOriginalSinkhorn(stage1UsedCoreNum, workspaceSize1, mmLastAxisSize,
+                    globalRowOffset, curRowFactor, hcScale2);
+            }
             squareSumQue.template FreeTensor(squareSumOutLocal);
-
-            combFragQue.EnQue(combFragLocal);
-            combFragLocal = combFragQue.DeQue<float>();
-            CopyOut(combFragLocal,
-                combFragGm[globalRowOffset * tilingData->hcMult * tilingData->hcMult],
-                curRowFactor * tilingData->hcMult, tilingData->hcMult);
-            combFragQue.FreeTensor(combFragLocal);
-            if (tilingData->hasPreOut != 0) {
+            if (!sinkhornOnly && tilingData->hasPreOut != 0) {
                 event_t eventId = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE3_V));
                 SetFlag<HardEvent::MTE3_V>(eventId);
                 WaitFlag<HardEvent::MTE3_V>(eventId);
@@ -1064,6 +1136,7 @@ public:
 
 private:
     static constexpr int64_t COMPACT_HC_MULT = 4;
+    static constexpr int64_t PADDED_ROW = BLOCK_SIZE / sizeof(float);
     static constexpr int64_t COMPACT_MATRIX_SIZE = COMPACT_HC_MULT * COMPACT_HC_MULT;
 
     TPipe *pipe;

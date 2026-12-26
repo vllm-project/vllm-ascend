@@ -34,8 +34,17 @@ public:
 
     __aicore__ inline void Process(WorkSpaceSplitConfig &workspaceSplitConfig, int64_t workspaceSplitLoopIdx,
                                    TPipe *pipe);
+    __aicore__ inline void PrepareSingleSlice(WorkSpaceSplitConfig &config, TPipe *pipe)
+    {
+        if ASCEND_IS_AIV {
+            if (blockIdx < config.M) {
+                UpdateVecConfig(blockIdx, singleSliceConfig, config, 0, pipe);
+            }
+        }
+    }
     static constexpr float FLOAT_INF = 3e+99;
 private:
+    VecConfig singleSliceConfig;
     __aicore__ inline void UpdateVecConfig(uint32_t blockIdx, VecConfig &vecConfig,
                                            WorkSpaceSplitConfig &workspaceSplitConfig, int64_t workspaceSplitLoopIdx,
                                            TPipe *pipe);
@@ -297,6 +306,7 @@ __aicore__ inline void GMMA8W4PostProcess::UpdateVecConfig(uint32_t blockIdx, Ve
         if (curStartIdx >= 0 && curStartIdx - tempM < 0) {
             vecConfig.curGroupIdx = groupIdx;
             vecConfig.nextUpdateInterVal = tempM - curStartIdx;
+            break;
         }
         curStartIdx -= tempM;
     }
@@ -376,7 +386,14 @@ __aicore__ inline void GMMA8W4PostProcess::Process(WorkSpaceSplitConfig &workspa
             return;
         }
         VecConfig vecConfig;
-        UpdateVecConfig(blockIdx, vecConfig, workspaceSplitConfig, workspaceSplitLoopIdx, pipe);
+        if (workspaceSplitConfig.loopCount == 1) {
+            if (blockIdx >= workspaceSplitConfig.M) {
+                return;
+            }
+            vecConfig = singleSliceConfig;
+        } else {
+            UpdateVecConfig(blockIdx, vecConfig, workspaceSplitConfig, workspaceSplitLoopIdx, pipe);
+        }
 
         if (blockIdx < vecConfig.usedCoreNum) {
             mmOutGM = (workspaceSplitLoopIdx % 2 == 0 ? mmOutGM1 : mmOutGM2);

@@ -188,3 +188,58 @@ def test_per_token_swiglu_quant(tokens, width, limit, smooth_rank, key):
     expected_codes = (expected / expected_scales[:, None]).round().to(torch.int8)
     torch.testing.assert_close(scales.cpu(), expected_scales, rtol=0.001, atol=1e-6)
     torch.testing.assert_close(codes.cpu(), expected_codes, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("group_list_type", [0, 1], ids=["prefix-sums", "counts"])
+@torch.inference_mode()
+def test_a8w4_replay_expert_counts(group_list_type):
+    # K=2048 and N=2048 give 3276 rows per workspace slice. Reuse the same
+    # graph with empty, single-slice and two-slice routes at fixed capacity.
+    hidden, width = 2048, 1024
+    capacity = 3277
+    rows = torch.arange(capacity)
+    x = ((rows[:, None] + torch.arange(hidden)) % 5 - 2).to(torch.int8)
+    x[rows, (rows * 73 + 11) % width] = (rows % 5 + 3).to(torch.int8)
+    columns = (torch.arange(width) + 13 * torch.arange(4)[:, None]) % width
+    matrix = torch.eye(width, hidden, dtype=torch.int8)[columns].repeat(1, 2, 1).transpose(1, 2)
+    weight = torch_npu.npu_format_cast(pack_int4(matrix).npu(), ACL_FORMAT_FRACTAL_NZ)
+    args = dict(
+        x=x.npu(),
+        weight=[weight.view(torch.int32)],
+        weight_scale=[torch.ones(4, 2 * width).view(torch.int32).long().npu()],
+        x_scale=torch.ones(capacity, device="npu"),
+        weight_assist_matrix=[torch.full((4, 2 * width), 8.0, device="npu")],
+        group_list_type=group_list_type,
+    )
+
+    def route(counts):
+        return counts if group_list_type == 1 else counts.cumsum(0)
+
+    groups = route(torch.tensor([0, 2, 0, 17])).npu()
+    op = torch.ops._C_ascend.grouped_matmul_swiglu_quant_v2
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(stream):
+        op(**args, group_list=groups)
+        stream.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph, stream=stream):
+            codes, scales = op(**args, group_list=groups)
+        assert codes.shape == (capacity, width)
+        assert scales.shape == (capacity,)
+        for counts in ([0, 0, 0, 0], [0, 0, 0, 1], [0, 3276, 0, 0], [1, 0, 3276, 0], [0, 2, 0, 17]):
+            counts = torch.tensor(counts)
+            groups.copy_(route(counts))
+            graph.replay()
+            stream.synchronize()
+            # The unused tail has unspecified contents. Only compare routed rows.
+            expert_ids = torch.repeat_interleave(torch.arange(4), counts)
+            active = expert_ids.numel()
+            if active == 0:
+                continue
+            projected = x[:active].gather(1, columns[expert_ids]).float()
+            expected = torch.nn.functional.silu(projected) * projected
+            expected_scales = expected.abs().amax(dim=1) / 127
+            expected_codes = (expected / expected_scales[:, None]).round().to(torch.int8)
+            torch.testing.assert_close(scales[:active].cpu(), expected_scales, rtol=0.001, atol=1e-6)
+            torch.testing.assert_close(codes[:active].cpu(), expected_codes, rtol=0, atol=0)
