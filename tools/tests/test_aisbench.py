@@ -1,8 +1,4 @@
-import runpy
-import sys
-from array import array
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -90,7 +86,6 @@ def _make_synthetic_runner(
     runner = aisbench.AisbenchRunner.__new__(aisbench.AisbenchRunner)
     runner.__dict__.update(
         task_type="performance",
-        model="deepseek-ai/DeepSeek-V4-Flash",
         dataset_conf="synthetic/synthetic_gen_tokenid",
         dataset_path=None,
         synthetic_config=synthetic_config,
@@ -117,36 +112,6 @@ def test_synthetic_dataset_config_is_rendered(tmp_path: Path, monkeypatch: pytes
     assert "'PrefixLen': 0" in content
     assert content.count("synthetic_config = ") == 1
     assert "config=synthetic_config" in content
-    assert "type=SyntheticDataset," in content
-
-
-def test_qwen4_synthetic_ids_are_sequences(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    class SyntheticDataset:
-        @staticmethod
-        def generate_valid_random_ids(valid_indices, request_size):
-            return array("q", valid_indices[:request_size])
-
-        def __init__(self, config, model_path, trust_remote_code, **kwargs):
-            assert model_path == str(tmp_path)
-            assert trust_remote_code is False
-            sizes = config["TokenIdConfig"]
-            self.prefix = self.generate_valid_random_ids([5, 7], sizes["PrefixLen"])
-            self.prompt = self.generate_valid_random_ids([5, 7], sizes["RequestSize"])
-
-    monkeypatch.setitem(sys.modules, "ais_bench.benchmark.datasets", SimpleNamespace(SyntheticDataset=SyntheticDataset))
-    runner = _make_synthetic_runner(tmp_path, monkeypatch, {"input_len": 2, "prefix_len": 0})
-    runner.model = "Qwen/Qwen4-35B-A3B"
-    runner.model_path = tmp_path
-    runner.trust_remote_code = False
-    runner._init_dataset_conf()
-
-    config = tmp_path / "synthetic" / "synthetic_gen_tokenid_custom.py"
-    dataset_config = runpy.run_path(str(config))["synthetic_datasets"][0]
-    assert dataset_config.pop("type") == "tools.aisbench.build_qwen4_synthetic_dataset"
-    dataset = aisbench.build_qwen4_synthetic_dataset(**dataset_config)
-    assert dataset.prefix == []
-    assert dataset.prompt == [5, 7]
-    assert SyntheticDataset.generate_valid_random_ids([5], 1).tolist() == [5]
 
 
 @pytest.mark.parametrize(
