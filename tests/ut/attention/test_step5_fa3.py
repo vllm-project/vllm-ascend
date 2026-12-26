@@ -95,7 +95,7 @@ def test_step5_mtp_graph_padding_bounds_scheduler_batch(fa3, num_reqs):
     builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
     builder.capture_sizes, builder.capture_query_len = {16}, 4
     builder.max_num_reqs, builder.block_size = 16, 128
-    spec = (16, 1, 128, torch.bfloat16, 0.1, 0.0, None, None)
+    spec = (16, 1, 128, torch.bfloat16, 0.1, 0.0, None)
     builder.scheduler_specs, builder.scheduler_buffers = {spec}, {}
     common = NS(
         pcp_partitioned=False,

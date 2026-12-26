@@ -28,7 +28,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
-from vllm_ascend.attention.backend_selector import is_dflash_fa3_enabled
+from vllm_ascend.attention.backend_selector import get_dflash_fa3_config
 from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs, get_pcp_num_replicated_tokens
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
@@ -62,6 +62,7 @@ def _uses_hnd_kv_cache(config: VllmConfig | None = None) -> bool:
 
 class AscendFlashAttentionBackend(AttentionBackend):
     accept_output_buffer = True
+    requires_uniform_group_causal = True
     # Both model runners use the attention layer's cache-update contract.
     # FA3 writes K/V inside forward, before reading the paged cache.
     forward_includes_kv_cache_update = True
@@ -116,23 +117,7 @@ class AscendFlashAttentionBackend(AttentionBackend):
         return AscendFlashAttentionMetadataBuilder
 
 
-# A layer mask overrides the KV group's causal flag in both tiling and forward.
-_SchedulerSpec = tuple[int, int, int, torch.dtype, float, float, int | None, bool | None]
-# Uniform draft rows use stable read buffers. The runner retains the live KV inputs.
-_PageTables = dict[int | None, torch.Tensor]  # None denotes full attention.
-_ReadInputs = tuple[torch.Tensor, torch.Tensor, torch.Tensor]  # lengths, pages, column indices
-
-
-def _kv_read_views(key: torch.Tensor, value: torch.Tensor, pages: torch.Tensor):
-    # Packed K/V and alignment padding space logical pages apart. Expose the
-    # physical pages without copying or changing the runner's write slots.
-    page = key[0].numel()
-    pitch, remainder = divmod(key.stride(0), page)
-    if remainder or not key[0].is_contiguous() or key.stride() != value.stride():
-        raise ValueError("FA3 requires matching K/V strides in whole pages")
-    shape = (pitch * (key.size(0) - 1) + 1, *key.shape[1:])
-    strides = (page, *key.stride()[1:])
-    return key.as_strided(shape, strides), value.as_strided(shape, strides), pages * pitch
+_SchedulerSpec = tuple[int, int, int, torch.dtype, float, float, int | None]
 
 
 @dataclass
@@ -152,8 +137,6 @@ class AscendFlashAttentionMetadata(AttentionMetadata):
     # aliases the builder's cache dictionary for the current graph_key; eager
     # execution owns a fresh dictionary. This field only references tiling storage.
     scheduler_metadata: dict[_SchedulerSpec, torch.Tensor] = field(default_factory=dict)
-    read_inputs: _ReadInputs | None = None
-    page_tables: _PageTables = field(default_factory=dict)
 
 
 _FA3_WARMUP_KEYS: set[tuple] = set()
@@ -175,7 +158,7 @@ def _initialize_fa3_scheduler(device: torch.device, scheduler_specs: set[_Schedu
     offsets = torch.arange(2, dtype=torch.int32, device=device)
     lengths = torch.ones(1, dtype=torch.int32, device=device)
     warmup_metadata = []
-    for num_heads, num_kv_heads, head_size, dtype, _scale, softcap, sliding_window, _mask in scheduler_specs:
+    for num_heads, num_kv_heads, head_size, dtype, _scale, softcap, sliding_window in scheduler_specs:
         warmup_metadata.append(
             get_scheduler_metadata(
                 batch_size=1,
@@ -204,7 +187,6 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
     # Per-request query offsets let one paged call handle mixed prefill/decode
     # and multi-token verification in the existing request order.
     reorder_batch_threshold: int | None = None
-    _read_views: dict[tuple, tuple[torch.Tensor, torch.Tensor, torch.Tensor, _PageTables]] | None = None
 
     def __init__(
         self,
@@ -221,8 +203,9 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
         self.max_num_reqs = get_cp_max_num_reqs(vllm_config)
         self.capture_sizes = set(vllm_config.compilation_config.cudagraph_capture_sizes or [])
         self.capture_query_len = None
-        if is_dflash_fa3_enabled(vllm_config):
-            self._read_views = {}
+        if (dflash := get_dflash_fa3_config(vllm_config)) is not None:
+            # Anchor-first drafts use K queries per request, other DFlash drafts use K + 1.
+            self.capture_query_len = dflash.num_query_tokens
         elif vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY:
             speculative = vllm_config.speculative_config
             self.capture_query_len = 1 + (speculative.num_speculative_tokens if speculative else 0)
@@ -244,13 +227,13 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
                     impl.scale,
                     impl.logits_soft_cap,
                     impl.sliding_window,
-                    impl.layer_causal,
                 )
             )
         # Two-level cache: scheduler_buffers[graph_key][spec] = tiling_tensor.
         # Outer key: (input-buffer addresses, captured token bound), identifying
         # the graph context. Its value is a dictionary, not a tiling tensor.
-        # Inner key: the layer's operator spec, including its window and mask.
+        # Inner key: the layer's operator spec (heads, head size, dtype, scale,
+        # softcap). Its value is the device tiling tensor shared by matching layers.
         # scheduler_metadata aliases the selected inner dictionary, so writing
         # scheduler_metadata[spec] updates scheduler_buffers[graph_key][spec].
         # Retain these tensors across builds and copy new tiling into them to
@@ -260,18 +243,6 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
     @classmethod
     def get_cudagraph_support(cls, vllm_config: VllmConfig, kv_cache_spec: AttentionSpec) -> AttentionCGSupport:
         return AttentionCGSupport.ALWAYS
-
-    def _update_read_views(self, inputs: _ReadInputs, width: int, seq_lens: torch.Tensor, tables: _PageTables) -> None:
-        lengths, pages, columns = inputs
-        # Padding has no KV writes, but FA3 still reads a full row.
-        torch.clamp_min(lengths, width, out=seq_lens)
-        torch.mul(pages, lengths[:, None] > 0, out=tables[None])
-        for window, table in tables.items():
-            if window is None:
-                continue
-            # A3 can read masked NaNs. Redirect fully retired pages to the first live page.
-            first = ((seq_lens - width - (window - 1)).clamp_min(0) // self.block_size)[:, None]
-            torch.where(columns < first, tables[None].gather(1, first.long()), tables[None], out=table)
 
     def build(
         self,
@@ -307,7 +278,7 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
         # Prefill can share a token bucket but must retain its own query length.
         max_query_len = (
             min(num_input_tokens, self.capture_query_len or num_input_tokens)
-            if is_graph_capture_size and self._read_views is None
+            if is_graph_capture_size
             else common.max_query_len
         )
         if is_graph_capture_size:
@@ -319,26 +290,7 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
             # to scheduler_metadata[spec] also updates scheduler_buffers[graph_key].
             scheduler_metadata = self.scheduler_buffers.setdefault(graph_key, {})
         else:
-            graph_key = None
             scheduler_metadata = {}
-
-        read_inputs = None
-        page_tables: _PageTables = {}
-        if self._read_views is not None:
-            views = self._read_views.get(graph_key) if graph_key is not None else None
-            if views is None:
-                offsets = torch.arange(active_reqs + 1, device=self.device, dtype=torch.int32) * max_query_len
-                windows = {window for *_, window, _ in self.scheduler_specs} | {None}
-                columns = torch.arange(block_tables.size(1), device=self.device, dtype=block_tables.dtype)
-                tables = {w: torch.empty_like(block_tables) for w in windows}
-                views = offsets, torch.empty_like(seq_lens), columns, tables
-                if graph_key is not None:
-                    self._read_views[graph_key] = views
-            query_start_loc, read_lens, columns, page_tables = views
-            read_inputs = (seq_lens, block_tables, columns)
-            self._update_read_views(read_inputs, max_query_len, read_lens, page_tables)
-            seq_lens, block_tables = read_lens, page_tables[None]
-
         for spec in self.scheduler_specs:
             tiling = self._get_scheduler_metadata(
                 spec=spec,
@@ -380,8 +332,6 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
             max_query_len=max_query_len,
             causal=common.causal,
             scheduler_metadata=scheduler_metadata,
-            read_inputs=read_inputs,
-            page_tables=page_tables,
         )
 
     def _get_scheduler_metadata(
@@ -394,9 +344,7 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
         max_query_len: int,
         causal: bool,
     ) -> torch.Tensor:
-        num_heads, num_kv_heads, head_size, dtype, _scale, softcap, sliding_window, mask = spec
-        if mask is not None:
-            causal = mask
+        num_heads, num_kv_heads, head_size, dtype, _scale, softcap, sliding_window = spec
         return get_scheduler_metadata(
             batch_size=seq_lens.shape[0],
             max_seqlen_q=max_query_len,
@@ -419,10 +367,6 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
         return buffer.copy_(tiling)
 
     def update_draft_decode_metadata(self, metadata: AscendFlashAttentionMetadata) -> None:
-        if metadata.read_inputs is not None:
-            self._update_read_views(
-                metadata.read_inputs, metadata.max_query_len, metadata.seq_lens, metadata.page_tables
-            )
         # The upstream loop owns the lengths and slot mappings. Record one
         # scheduler update per distinct layout before FA3 reads this step's KV.
         # build() can resize the view between batches. Within one captured
@@ -477,7 +421,6 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
         self.head_size = head_size
         self.scale = float(scale)
         self.sliding_window = sliding_window
-        self.layer_causal: bool | None = None
         self.kv_cache_dtype = kv_cache_dtype
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
         # FA3 uses softcap=0.0 to disable logit capping. Explicit None from
@@ -500,14 +443,11 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
                 self.scale,
                 self.logits_soft_cap,
                 self.sliding_window,
-                self.layer_causal,
             )
-            # DFlash splits hybrid manager blocks into FA3 kernel pages.
-            block_size = None if is_dflash_fa3_enabled(config) else config.cache_config.block_size
             _initialize_fa3_scheduler(
                 torch.device("npu", torch.npu.current_device()),
                 {spec},
-                block_size or 128,
+                config.cache_config.block_size or 128,
             )
 
     @property
@@ -577,19 +517,12 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
             self.scale,
             self.logits_soft_cap,
             self.sliding_window,
-            self.layer_causal,
         )
-        causal = attn_metadata.causal if self.layer_causal is None else self.layer_causal
         # The A3 ABI expects a logical BBND view:
         # [num_blocks, block_size, num_kv_heads, head_dim]. For HND caches,
         # transpose exposes that view over physical BNBD storage without a
         # copy; the strides and connector-visible storage remain unchanged.
         k_cache, v_cache = kv_cache[0], kv_cache[1]
-        page_table = attn_metadata.block_tables
-        if attn_metadata.page_tables:
-            page_table = attn_metadata.page_tables[self.sliding_window]
-            if not k_cache.is_contiguous():
-                k_cache, v_cache, page_table = _kv_read_views(k_cache, v_cache, page_table)
         if self.use_hnd_kv_cache:
             k_cache = k_cache.transpose(1, 2)
             v_cache = v_cache.transpose(1, 2)
@@ -599,12 +532,12 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
                 k_cache,
                 v_cache,
                 cache_seqlens=attn_metadata.seq_lens,
-                page_table=page_table,
+                page_table=attn_metadata.block_tables,
                 cu_seqlens_q=attn_metadata.query_start_loc,
                 max_seqlen_q=attn_metadata.max_query_len,
                 softmax_scale=self.scale,
-                causal=causal,
-                window_size=_get_window_size(self.sliding_window, causal),
+                causal=attn_metadata.causal,
+                window_size=_get_window_size(self.sliding_window, attn_metadata.causal),
                 softcap=self.logits_soft_cap,
                 scheduler_metadata=attn_metadata.scheduler_metadata[scheduler_key],
                 num_splits=0,

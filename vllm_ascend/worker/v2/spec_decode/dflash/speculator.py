@@ -307,6 +307,13 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
                 else:
                     windowed_fia_layers.append(layer_name)
 
+            # vLLM stores one causal flag per KV group. A merged group would
+            # otherwise silently apply its last layer's mask to every FA3 layer.
+            if len({draft_causal[name] for name in layer_names if name in draft_causal}) > 1 and any(
+                getattr(attn_backends[name], "requires_uniform_group_causal", False) for name in layer_names
+            ):
+                raise ValueError(f"DFlash requires a single causal mode per KV cache group for FA3: {layer_names}")
+
         self.attn_backends = attn_backends
         self._windowed_fia_layers = tuple(windowed_fia_layers)
         self._windowed_flashmla_builders = tuple(
