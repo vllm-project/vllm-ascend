@@ -553,10 +553,17 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             # earlier steps; cummax restores monotonicity, turning the tail
             # into zero-length requests. seq_lens clamp(min=1) matches the
             # dummy-request convention (block 0, one token).
-            lengths = (
-                attn_metadata.query_start_loc_gpu.clamp(min=0, max=num_tokens).cummax(dim=0).values,
-                attn_metadata.seq_lens_gpu.clamp(min=1),
-            )
+            if getattr(self, "use_qwen_c8", False):
+                from vllm_ascend.ops.triton.qwen_c8 import sanitize_qfa_lengths
+
+                lengths = sanitize_qfa_lengths(
+                    attn_metadata.query_start_loc_gpu, attn_metadata.seq_lens_gpu, num_tokens
+                )
+            else:
+                lengths = (
+                    attn_metadata.query_start_loc_gpu.clamp(min=0, max=num_tokens).cummax(dim=0).values,
+                    attn_metadata.seq_lens_gpu.clamp(min=1),
+                )
             cache["lengths"] = lengths
         return lengths
 
@@ -688,6 +695,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         layout_q_descale: str,
         num_tokens: int,
         output: torch.Tensor,
+        gate: torch.Tensor | None = None,
     ) -> torch.Tensor:
         key, key_scale, value, value_scale = kv_cache
         # The K/V caches are already the packet-packed PA_NZ 5-D strided
@@ -740,7 +748,17 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         # cann_ops flavor; tolerate both tuple and single-tensor returns.
         attn_output = result[0] if isinstance(result, tuple) else result
         attn_output = attn_output.view(num_tokens, self.num_heads, self.head_size)
-        output[:num_tokens] = attn_output
+        if gate is None:
+            output[:num_tokens] = attn_output
+        else:
+            from vllm_ascend.ops.triton.qwen_c8 import gate_qfa_output
+
+            if getattr(self, "tiled_prefill_gate", False):
+                from vllm_ascend.ops.triton.prefill_gate import try_gate
+
+                if try_gate(attn_output, gate, output) is not None:
+                    return output
+            gate_qfa_output(attn_output, gate, output)
         return output
 
     def _forward_mxfp8_attention(
@@ -750,6 +768,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         kv_cache: tuple[torch.Tensor, ...],
         attn_metadata: AscendMetadata,
         output: torch.Tensor,
+        gate: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """One QFA call per step for the whole batch (decode + prefill alike).
 
@@ -800,7 +819,11 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
 
         # Both operators have to agree on the q scale layout: it is what
         # picks the kernel, and the metadata plan is computed for that kernel.
-        query_scale, layout_q_descale = self._qfa_query_scale_for_layout(query_scale, max_seqlen_q)
+        if query_scale.ndim == 5:
+            # Fused preparation wrote contiguous N2TGD directly.
+            layout_q_descale = QFA_LAYOUT_N2TGD
+        else:
+            query_scale, layout_q_descale = self._qfa_query_scale_for_layout(query_scale, max_seqlen_q)
 
         qfa_metadata = self._get_qfa_metadata(
             attn_metadata,
@@ -823,6 +846,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             layout_q_descale=layout_q_descale,
             num_tokens=num_tokens,
             output=output,
+            gate=gate,
         )
 
     # KV cache writes happen in reshape_and_cache(), invoked from forward()
@@ -884,6 +908,8 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         output: torch.Tensor | None = None,
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
+        gate: torch.Tensor | None = None,
+        packed: tuple[torch.Tensor, torch.Tensor, torch.Tensor, float] | None = None,
     ) -> torch.Tensor:
         assert output is not None, "Output tensor must be provided."
         if output_scale is not None or output_block_scale is not None:
@@ -914,6 +940,59 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             )
 
         wait_for_kv_layer_from_connector(layer.layer_name)
+
+        if packed is not None:
+            from vllm_ascend.ops.triton.linearnorm.tiled_mrope import tiled
+            from vllm_ascend.ops.triton.qwen_c8_packed import prepare_packed_prefill
+
+            qw, kw, table, eps = packed
+            tokens = attn_metadata.num_actual_tokens
+            max_query = attn_metadata.max_query_len or tokens
+            if (
+                self.kv_sharing_target_layer_name is None
+                and self.num_heads * max_query > self.num_kv_heads * QFA_QSCALE_N2TGD_MAX_G_TIMES_QS
+            ):
+                prepared = prepare_packed_prefill(
+                    query[:tokens],
+                    qw,
+                    kw,
+                    table,
+                    layer.v_cache_scale_float_reciprocal,
+                    attn_metadata.slot_mapping[:tokens],
+                    kv_cache,
+                    self.num_heads,
+                    self.num_kv_heads,
+                    eps,
+                    self._qfa_step_cache(attn_metadata),
+                )
+                if prepared is not None:
+                    q8, scales, gate = prepared
+                    notify_kv_cache_written()
+                    return self._forward_mxfp8_attention(q8, scales, kv_cache, attn_metadata, output, gate)
+            q, k, v, gate = tiled(query, qw, kw, table, self.num_heads, self.num_kv_heads, eps, 16 // self.num_heads)
+            query = q.view(-1, self.num_heads, self.head_size)
+            key = k.view(-1, self.num_kv_heads, self.head_size)
+            value = v.view_as(key)
+
+        if gate is not None and key is not None and value is not None and self.kv_sharing_target_layer_name is None:
+            from vllm_ascend.ops.triton.qwen_c8 import prepare_qfa
+
+            tokens = attn_metadata.num_actual_tokens
+            max_query = attn_metadata.max_query_len or tokens
+            decode = self.num_heads * max_query <= self.num_kv_heads * QFA_QSCALE_N2TGD_MAX_G_TIMES_QS
+            prepared = prepare_qfa(
+                query[:tokens],
+                key[:tokens],
+                value[:tokens],
+                layer.v_cache_scale_float_reciprocal,
+                attn_metadata.slot_mapping[:tokens],
+                kv_cache,
+                decode,
+                step_cache=self._qfa_step_cache(attn_metadata),
+            )
+            if prepared is not None:
+                notify_kv_cache_written()
+                return self._forward_mxfp8_attention(*prepared, kv_cache, attn_metadata, output, gate)
 
         query_mxfp8, query_scale = torch_npu.npu_dynamic_mx_quant(
             query[: attn_metadata.num_actual_tokens],
@@ -960,4 +1039,4 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
 
         # PA_NZ: QFA reads the packet-packed strided cache views directly
         # (built once at allocation) -- no transpose, no storage copy.
-        return self._forward_mxfp8_attention(query_mxfp8, query_scale, kv_cache, attn_metadata, output)
+        return self._forward_mxfp8_attention(query_mxfp8, query_scale, kv_cache, attn_metadata, output, gate)
