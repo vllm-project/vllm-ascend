@@ -52,6 +52,7 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec, get_kv_cache_compression_ratio
 from vllm_ascend.ops.rotary_embedding import AscendRotaryEmbedding
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.xlite.utils import (
     DeqReplay,
     MatmulSlot,
@@ -1931,7 +1932,15 @@ class XliteWrapper:
                 curr_stream=curr_stream,
                 deepstack_input=xlite_deepstack_input_embeds,
             )
-            # embed_input_ids clears the previous batch before preparing the next one.
+            # v0.36.0 clears the previous batch at the end of the regular
+            # qwen3_vl forward, which XLite bypasses here. Main clears inside
+            # embed_input_ids, so the guarded call stays release-only.
+            if (
+                deepstack_input_embeds
+                and vllm_version_is("0.36.0")
+                and callable(_clear_stack := getattr(self.npu_runnable, "_clear_deepstack_input_embeds", None))
+            ):
+                _clear_stack(inputs_embeds.size(0))
         if self.aux_hidden_state_layers:
             return h[:num_padded_input_tokens], [aux[:num_padded_input_tokens] for aux in self.aux_hidden_states]
         return h[:num_padded_input_tokens]
