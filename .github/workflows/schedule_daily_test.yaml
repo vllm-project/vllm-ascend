@@ -84,6 +84,7 @@ jobs:
       - name: Checkout vllm-project/vllm-ascend repo
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: >-
             ${{
               github.event_name == 'workflow_dispatch' && inputs.vllm_ascend_branch || ''
@@ -175,11 +176,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: >-
             ${{
               github.event_name == 'workflow_dispatch' && inputs.vllm_ascend_branch || ''
             }}
           fetch-depth: 1
+          sparse-checkout: .github
 
       - name: Resolve daily config source
         id: daily-config

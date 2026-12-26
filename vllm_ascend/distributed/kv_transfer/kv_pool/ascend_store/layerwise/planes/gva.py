@@ -95,7 +95,7 @@ class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
         self,
         vllm_config: VllmConfig,
         use_layerwise: bool,
-        kv_cache_config: KVCacheConfig | None = None,
+        kv_cache_config: KVCacheConfig,
     ) -> None:
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
         self._wait_for_ssd_prefetch = self.use_scheduler_lookup and memcache_meta_prefetch_configured()
@@ -222,31 +222,10 @@ class GvaDataPlane(LayerwiseDataPlane):
         gbl = worker.group_block_len.get(group_id) or []
         if not gbl:
             return worker.page_size_bytes, 0
-        # Backward compatibility: when total_layers is not set (unit tests,
-        # partial init), fall back to the LOCAL sum (pre-PP behavior).
-        total_layers = getattr(worker, "total_layers", None)
-        if not total_layers or not isinstance(total_layers, int):
-            return sum(gbl), 0
-        n_local = int(worker.group_num_layers.get(group_id, 0))
-        if n_local <= 0:
-            return sum(gbl), 0
+
         shard_bytes = sum(gbl)
-        # Layout and byte offsets within each GVA object:
-        #   PP: stages have distinct keys, so no PP byte offset is added.
-        #   DCP (shard-major): ranks sharing head_or_tp_rank (put_step>1,
-        #       e.g. MLA) hold different context shards of the same logical block
-        #       and share ONE region, so the region must cover all shards.
-        #       Shard d's payload starts at d * shard_stride within
-        #       [d * shard_stride, (d+1) * shard_stride), where the stride covers
-        #       the stage-local group payload aligned up to the GVA hugepage size.
-        #       Hybrid DSA groups have non-uniform per-layer bytes, and an
-        #       unaligned stride yields GVA addresses that SDMA rejects.
-        #       With put_step == 1 every rank owns a distinct region key and no
-        #       shard separation is needed.
         if worker.put_step > 1 and worker.dcp_size > 1:
-            gva_align = 2 * 1024 * 1024
-            shard_stride = (shard_bytes + gva_align - 1) // gva_align * gva_align
-            return shard_stride * worker.dcp_size, worker.dcp_rank * shard_stride
+            return shard_bytes * worker.dcp_size, shard_bytes * worker.dcp_rank
         return shard_bytes, 0
 
     def prepare_sessions(self, requests: list[ReqMeta]) -> dict[int, list[ReqMeta]]:
