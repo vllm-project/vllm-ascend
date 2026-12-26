@@ -70,9 +70,9 @@ base  = total_tasks // num_workers
 extra = total_tasks % num_workers
 ```
 
-The first `extra` workers execute `base + 1` tasks and the rest execute `base` tasks. Every workspace cell has one writer, so atomics are unnecessary.
+The first `extra` workers execute `base + 1` tasks and the rest execute `base` tasks, iterating in a two-level `(req_idx, block_idx)` loop that hoists per-request scalar loads out of the block loop. Every workspace cell has one writer, so atomics are unnecessary.
 
-For residual rows the first stage stores the sum of token masses in each block. For bonus rows it stores:
+For residual rows the first stage stores the sum of token masses in each block (validating `draft_sampled[row + 1]` in `int64` against `[0, vocab_size)` and narrowing to `int32` so one-hot comparisons stay in `int32` on Ascend vector cores, and guarding zero `draft_temperature`). For bonus rows it stores (skipping `block_sumexp` on greedy bonus rows):
 
 ```text
 block_max
@@ -80,7 +80,7 @@ block_argmax
 block_sumexp = sum(exp(logit - block_max))
 ```
 
-The finalize kernel converts bonus block sums to a common global-max scale.
+The finalize kernel returns early for greedy requests. Random requests use the seed indexed by request state and the logical position, with a separate position offset for residual sampling. Skipping a greedy row does not consume or advance another request’s RNG state. Random bonus block sums are converted to a common global-max scale.
 
 For random requests it draws one value
 
@@ -130,7 +130,7 @@ def resample(
 | `draft_rejected_logsumexp` | Input | `[num_reqs]` | fp32 LSE for each rejected draft row. |
 | `cu_num_logits` | Input | `[num_reqs + 1]` | int32 prefix sum of logit rows. Request lengths may be ragged. |
 | `expanded_idx_mapping` | Input | `[num_logits]` | int32 mapping from global logit row to request-state row. |
-| `draft_sampled` | Input | `[num_logits]` | int32 shifted draft-token stream. One-hot rejection reads `draft_sampled[row + 1]`. |
+| `draft_sampled` | Input | `[num_logits]` | int32/int64 shifted draft-token stream. One-hot rejection reads `draft_sampled[row + 1]`, validates `[0, vocab_size)` in `int64`, and narrows to `int32`. |
 | `temperature` | Input | `[max_num_reqs]` | fp32. Zero is the greedy sentinel; non-zero selects random sampling. |
 | `seed` | Input | `[max_num_reqs]` | int64 request-state seed. |
 | `pos` | Input | `[num_logits]` | int64 logical position; currently cast to int32 by the NPU random path. |
@@ -173,7 +173,7 @@ Workspace dtype is independent of the input logits dtype. Target/draft logits ar
   0 <= num_sampled[r] < cu_num_logits[r + 1] - cu_num_logits[r]
   0 <= expanded_idx_mapping[row] < max_num_reqs
   ```
-- For one-hot non-bonus rejection, `draft_sampled[row + 1]` must be valid.
+- A negative rejected ID takes the bonus path. A nonnegative ID outside the vocabulary stays on the residual path and excludes no token. Both stages check the full ID before narrowing it to int32.
 - Inactive branches may leave some workspace cells unwritten. `_categorical_finalize_kernel` masks those loads. Greedy non-bonus rows must never consume those workspace cells.
 
 ## Origin and Differences

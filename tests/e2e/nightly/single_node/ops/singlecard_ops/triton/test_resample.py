@@ -317,6 +317,48 @@ def test_greedy_non_bonus_preserves_verification_result():
     reason="Requires Ascend A2/A3/A5",
 )
 @torch.inference_mode()
+def test_one_hot_rejected_token_is_validated_before_narrowing():
+    """An out-of-vocabulary int64 ID must not exclude its low 32 bits."""
+    vocab_size = 64
+
+    def sample(rejected_id, support, rows):
+        logits = torch.full((2 * rows, vocab_size), -torch.inf, dtype=torch.float32)
+        logits[::2, support] = 0.0
+        lse = torch.logsumexp(logits[::2], dim=-1).to(DEVICE)
+        sampled = torch.full((rows, 2), -1, dtype=torch.int64, device=DEVICE)
+        counts = torch.zeros(rows, dtype=torch.int32, device=DEVICE)
+        resample(
+            sampled,
+            counts,
+            logits.to(DEVICE),
+            lse,
+            None,
+            lse,
+            _cu_num_logits([2] * rows),
+            _expanded_mapping([2] * rows),
+            torch.tensor([0, rejected_id] * rows, dtype=torch.int64, device=DEVICE),
+            torch.ones(rows, device=DEVICE),
+            torch.arange(rows, dtype=torch.int64, device=DEVICE) + 17,
+            _position_tensor(2 * rows),
+        )
+        assert counts.tolist() == [1] * rows
+        return sampled[:, 0].tolist()
+
+    wrapped = 2**32 + 17
+    assert sample(wrapped, [17], 1) == [17]
+    # With only one supported token the zero-mass argmax fallback can hide
+    # a missing guard. Compare two positive masses with identical RNG keys.
+    expected = sample(vocab_size, [17, 33], 64)
+    assert set(expected) == {17, 33}
+    assert sample(wrapped, [17, 33], 64) == expected
+    assert sample(17, [17, 33], 64) == [33] * 64
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@torch.inference_mode()
 def test_one_hot_none_and_dummy_tensor_are_semantically_identical():
     """Support both direct draft_logits=None and the upper-layer dummy-tensor compatibility path."""
     probs = torch.tensor([0.0, 0.8, 0.0, 0.2, 0.0], dtype=torch.float32)

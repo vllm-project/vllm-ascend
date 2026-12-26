@@ -1,0 +1,4 @@
+pr: 25430
+entries:
+  - category: performance
+    text: Reduced vocabulary scans and repeated request metadata reads during speculative decoding on Ascend NPUs. One-hot draft resampling now validates 64-bit token IDs before comparing them with vocabulary indices.
