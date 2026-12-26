@@ -943,7 +943,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             )
 
             original_value_shape = value.shape
-            value = value.view(original_value_shape[0], -1)
+            value = value.flatten(start_dim=1)
             value_mxfp8 = torch_npu.npu_quantize(
                 value,
                 layer.v_cache_scale_float_reciprocal,

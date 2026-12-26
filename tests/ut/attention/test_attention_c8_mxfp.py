@@ -98,6 +98,27 @@ class TestC8TransferConnector(TestBase):
         self.assertEqual(key_scale.data_ptr(), ks.data_ptr())
         self.assertEqual(value_scale.data_ptr(), vs.data_ptr())
 
+    def test_non_partitioned_forward_with_zero_actual_tokens(self):
+        impl = object.__new__(AscendC8MXFPAttentionBackendImpl)
+        impl.vllm_config = SimpleNamespace(kv_transfer_config=None)
+        impl.kv_sharing_target_layer_name = None
+        layer = SimpleNamespace(layer_name="attn", v_cache_scale_float_reciprocal=torch.ones(128))
+        x = torch.ones(1, 2, 64)
+        metadata = SimpleNamespace(num_actual_tokens=0, pcp_partitioned=False, slot_mapping=torch.tensor([-1]))
+
+        with (
+            patch("vllm_ascend.attention.attention_c8_mxfp.wait_for_kv_layer_from_connector"),
+            patch("torch_npu.npu_dynamic_mx_quant", side_effect=lambda t, **kw: (t, t), create=True),
+            patch("torch_npu.npu_quantize", side_effect=lambda t, *a, **kw: t, create=True) as quantize,
+            patch.object(impl, "reshape_and_cache") as write,
+            patch.object(impl, "_forward_mxfp8_attention"),
+        ):
+            impl.forward(layer, x, x, x, (x,) * 4, metadata, output=x)
+
+        self.assertEqual(quantize.call_args.args[0].shape, (0, 128))
+        self.assertEqual(write.call_args.args[1].shape, (0, 2, 64))
+        self.assertEqual(write.call_args.args[-1].numel(), 0)
+
     def test_pcp_gathers_kv_before_mxfp8_quantization(self):
         impl = object.__new__(AscendC8MXFPAttentionBackendImpl)
         impl.vllm_config = SimpleNamespace(kv_transfer_config=None)
