@@ -2,6 +2,6 @@ pr: 28425
 entries:
   - category: performance
     text: >-
-      Decode nodes that only contribute storage to AscendStore now avoid
-      retaining request block IDs and scanning unfinished requests on each
+      In capacity-only mode, the AscendStore scheduler on Decode nodes no
+      longer retains request block IDs or scans unfinished requests on each
       scheduling step. No configuration change is required.

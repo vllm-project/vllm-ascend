@@ -1289,6 +1289,36 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
         meta = self._build_connector_meta(scheduler, sched_output)
         self.assertTrue(len(meta.requests) >= 1)
 
+    def test_decode_request_tracking_depends_on_capacity_only(self):
+        for extra, prefix_caching, track_request in (
+            ({}, False, False),
+            ({"enable_lookup": True}, False, True),
+            ({"save_decode_cache": True}, False, True),
+            ({}, True, True),
+        ):
+            with self.subTest(extra=extra, prefix_caching=prefix_caching):
+                config = make_config("kv_consumer", extra)
+                config.kv_transfer_config.kv_connector = "AscendStoreConnector"
+                config.cache_config.enable_prefix_caching = prefix_caching
+                config.model_config.is_hybrid = False
+                scheduler, request, output = self._new_request_step(config)
+                req_id = request.request_id
+                self.assertEqual(req_id in scheduler._unfinished_requests, track_request)
+                self.assertEqual(req_id in scheduler._newly_allocated_req_ids, track_request)
+
+                self._build_connector_meta(scheduler, output)
+                self.assertEqual(req_id in scheduler._request_trackers, track_request)
+
+                output.scheduled_new_reqs.clear()
+                output.num_scheduled_tokens.clear()
+                output.finished_req_ids = {req_id}
+                if not track_request:
+                    output.preempted_req_ids = None
+                meta = scheduler.build_connector_meta(output)
+                self.assertEqual(meta.preempted_req_ids, set())
+                self.assertNotIn(req_id, scheduler._unfinished_requests)
+                self.assertNotIn(req_id, scheduler._request_trackers)
+
     def _make_async_load_output(self):
         # r1 is waiting for an async remote load, so it is not part of this
         # scheduler step and Core exposes no current block table for it.

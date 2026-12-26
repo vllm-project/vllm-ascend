@@ -361,6 +361,7 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
         if the CacheManager this allocated blocks for us.
         """
         if self.capacity_only:
+            # No request KV will be loaded or saved, so there is nothing to track.
             return
 
         local_block_ids: list[list[int]] = [[] for _ in self.kv_cache_group_ids]
@@ -661,7 +662,8 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
         """
         if self.capacity_only:
             # Keep the connector's slot in MultiConnector without tracking requests.
-            return AscendConnectorMetadata(scheduler_output.preempted_req_ids)
+            preempted_req_ids = scheduler_output.preempted_req_ids
+            return AscendConnectorMetadata(set() if preempted_req_ids is None else preempted_req_ids)
 
         force_skip_save = self.kv_role == "kv_consumer"
 
