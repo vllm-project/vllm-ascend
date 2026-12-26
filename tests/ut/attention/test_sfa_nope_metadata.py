@@ -263,12 +263,15 @@ def test_sparse_mla_rejects_noncontiguous_oversized_storage_pages():
 def test_rope_sfa_keeps_rotary_tables_and_kernel_pages(monkeypatch):
     builder = _builder(384, False, monkeypatch, rope_dim=64)
     common = _common(384)
+    common.positions = common.positions.int()
     common.seq_lens_cpu = common.seq_lens.clone()
     cos, sin = torch.randn(4, 64), torch.randn(4, 64)
     with patch.object(sfa, "get_cos_and_sin_mla", return_value=(cos, sin)) as rotary:
         metadata = builder.build(0, common)
     rotary.assert_called_once()
-    torch.testing.assert_close(rotary.call_args.args[0], common.positions)
+    assert rotary.call_args.args[0].dtype == torch.int64
+    torch.testing.assert_close(rotary.call_args.args[0], common.positions.long())
+    assert metadata.positions.dtype == torch.int64
     assert rotary.call_args.kwargs == {"use_cache": True, "use_rope": True}
     assert metadata.cos.data_ptr() == cos.data_ptr()
     assert metadata.sin.data_ptr() == sin.data_ptr()
@@ -758,3 +761,14 @@ def test_nope_c8_output_returns_kernel_buffer_without_python_mask(monkeypatch):
             torch.empty(4, 2, 8), None, (cache,), None, metadata, None, None
         )
     assert result is dispatch.return_value
+
+
+@pytest.mark.parametrize("a5", [False, True])
+def test_nope_sfa_skips_positions_long_cast(monkeypatch, a5):
+    builder = _builder(128, a5, monkeypatch)
+    common = _common(128)
+    common.positions = torch.tensor([10, 11, 0, 0, 99, 100], dtype=torch.int32)
+    metadata = builder.build(0, common)
+    assert metadata.positions.dtype == torch.int32
+    assert metadata.positions.data_ptr() == common.positions.data_ptr()
+    torch.testing.assert_close(metadata.positions, common.positions[: common.num_input_tokens])
