@@ -6,9 +6,15 @@ from collections.abc import Sequence
 
 import torch
 
+from vllm_ascend.ops.fla_utils import make_missing_fla_op
+
 # KDA operators from the flashserve/flash-linear-attention-npu ecosystem repository.
 # https://github.com/flashserve/flash-linear-attention-npu
-from fla_npu.ops.ascendc import chunk_kda_fwd, recurrent_kda
+try:
+    from fla_npu.ops.ascendc import chunk_kda_fwd, recurrent_kda
+except ImportError as _fla_import_err:
+    chunk_kda_fwd = make_missing_fla_op("chunk_kda_fwd", _fla_import_err)
+    recurrent_kda = make_missing_fla_op("recurrent_kda", _fla_import_err)
 
 KDA_CHUNK_SIZE = 64
 
