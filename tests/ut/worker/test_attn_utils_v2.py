@@ -516,7 +516,7 @@ def test_runner_pages_and_layer_views_share_block_copies(monkeypatch, padding, p
     from vllm_ascend.worker.kv_cache_placement import sync_contiguous_plane_copy_views
 
     context["target"].get_attn_backend = lambda: AscendAttentionBackend
-    copy_views = {}
+    copy_views: dict[int, tuple[torch.Tensor, ...]] = {}
     bound = bind_ascend_kv_caches(result, context, config, record_copy_views=copy_views)
     key, value = bound["target"]
     assert key.untyped_storage().data_ptr() == value.untyped_storage().data_ptr() == storage.data_ptr()
