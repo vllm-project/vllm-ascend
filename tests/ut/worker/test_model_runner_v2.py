@@ -28,7 +28,7 @@ from vllm.v1.worker.gpu.spec_decode.mtp.config import MTPSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.ngram.config import NgramSpeculatorConfig
 
 from tests.ut.worker.mxfp_utils import make_mxfp_layer
-from vllm_ascend.ascend_config import FinegrainedTPConfig
+from vllm_ascend.ascend_config import FinegrainedTPConfig, SharedEngramConfig
 from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.attention.attention_c8_mxfp import (
     mxfp_paged_cache_views,
@@ -1571,6 +1571,32 @@ def test_init_selects_prefetch_offloader(enforce_eager, offload_backend, use_asc
         set_offloader(previous_offloader)
 
 
+def _init_cpu_runner(vllm_config, ascend_config, parent_init=_parent_init):
+    with (
+        patch("vllm_ascend.worker.v2.model_runner.get_ascend_config", return_value=ascend_config),
+        patch("vllm_ascend.worker.v2.model_runner.resolve_spec_pp_support", return_value=None),
+        patch("vllm_ascend.worker.v2.model_runner.torch_cuda_wrapper", return_value=nullcontext()),
+        patch.object(GPUModelRunner, "__init__", parent_init),
+        patch("vllm_ascend.worker.v2.model_runner.AscendEPLBController", return_value="eplb"),
+        patch("vllm_ascend.worker.v2.model_runner.AscendInputBuffers", return_value="buf"),
+        patch("vllm_ascend.worker.v2.model_runner.set_cos_and_sin"),
+        patch("vllm_ascend.worker.v2.model_runner.set_mc2_tokens_capacity"),
+        patch("vllm_ascend.worker.v2.model_runner.set_mc2_mask"),
+        patch(
+            "vllm_ascend.worker.v2.model_runner.breakable_cudagraph.is_breakable_cudagraph_enabled",
+            return_value=False,
+        ),
+        patch("torch.npu.Event", return_value="event"),
+        patch("torch.npu.Stream", return_value="stream"),
+        patch("torch.empty", return_value=torch.zeros(2, dtype=torch.int32)),
+        patch(
+            "vllm_ascend.observability.runtime_guard.processor.RuntimeGuardProcessor.bind",
+            return_value=MagicMock(name="runtime_guard"),
+        ),
+    ):
+        return NPUModelRunner(vllm_config, torch.device("cpu"))
+
+
 @pytest.mark.parametrize(
     ("use_pp", "backend_name", "env_buffer_size"),
     [
@@ -1631,29 +1657,7 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
     monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.get_distributed_timeout_or_none", lambda: timeout)
     monkeypatch.setattr("vllm_ascend.utils.calculate_dp_buffer_size", lambda: 50)
 
-    with (
-        patch("vllm_ascend.worker.v2.model_runner.get_ascend_config", return_value=ascend_config),
-        patch("vllm_ascend.worker.v2.model_runner.resolve_spec_pp_support", return_value=None),
-        patch("vllm_ascend.worker.v2.model_runner.torch_cuda_wrapper", return_value=nullcontext()),
-        patch.object(GPUModelRunner, "__init__", parent_init),
-        patch("vllm_ascend.worker.v2.model_runner.AscendEPLBController", return_value="eplb"),
-        patch("vllm_ascend.worker.v2.model_runner.AscendInputBuffers", return_value="buf"),
-        patch("vllm_ascend.worker.v2.model_runner.set_cos_and_sin"),
-        patch("vllm_ascend.worker.v2.model_runner.set_mc2_tokens_capacity"),
-        patch("vllm_ascend.worker.v2.model_runner.set_mc2_mask"),
-        patch(
-            "vllm_ascend.worker.v2.model_runner.breakable_cudagraph.is_breakable_cudagraph_enabled",
-            return_value=False,
-        ),
-        patch("torch.npu.Event", return_value="event"),
-        patch("torch.npu.Stream", return_value="stream"),
-        patch("torch.empty", return_value=torch.zeros(2, dtype=torch.int32)),
-        patch(
-            "vllm_ascend.observability.runtime_guard.processor.RuntimeGuardProcessor.bind",
-            return_value=MagicMock(name="runtime_guard"),
-        ),
-    ):
-        runner = NPUModelRunner(vllm_config, torch.device("cpu"))
+    runner = _init_cpu_runner(vllm_config, ascend_config, parent_init)
     assert runner.eplb == "eplb"
     assert not hasattr(runner.req_states, "num_computed_tokens_cpu")
     assert runner.input_buffers == "buf"
@@ -3604,6 +3608,27 @@ def test_sample_tokens_refreshes_lmhead_padding_each_step(monkeypatch, lmhead_tp
             assert runner._lmhead_pad_size is None
 
     assert observed == ([4, 8, None] if lmhead_tp else [None, None, None])
+
+
+def test_node_shared_engram_blocks_reload_before_draft():
+    vllm_config = SimpleNamespace(
+        num_scheduled_spec_tokens=0,
+        parallel_config=SimpleNamespace(enable_eplb=False, pipeline_parallel_size=1),
+        offload_config=OffloadConfig(),
+    )
+    ascend_config = SimpleNamespace(
+        finegrained_tp_config=FinegrainedTPConfig(),
+        dump_config_path=None,
+        shared_engram=SharedEngramConfig(backend="a5", endpoints=["/run/owner.sock"]),
+    )
+    runner = _init_cpu_runner(vllm_config, ascend_config)
+    with patch.object(GPUModelRunner, "reload_weights") as reload:
+        with pytest.raises(RuntimeError, match="Node-shared Engram"):
+            runner.reload_weights(weights_path="/replacement")
+        reload.assert_not_called()
+        runner.ascend_config.shared_engram = SharedEngramConfig(backend="a5", endpoints=["host:29500"])
+        runner.reload_weights(weights_path="/replacement")
+        reload.assert_called_once_with(weights_path="/replacement")
 
 
 def test_shutdown_releases_uva_owner_without_shared_pool_client():

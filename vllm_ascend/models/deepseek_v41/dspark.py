@@ -4,6 +4,7 @@
 
 import typing
 from collections.abc import Iterable
+from pathlib import Path
 
 import regex as re
 import torch
@@ -33,10 +34,12 @@ from vllm.model_executor.models.qwen3_dspark import DSparkConfidenceHead, DSpark
 from vllm.model_executor.models.utils import PPMissingLayer, maybe_prefix, process_eagle_weight
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
+from vllm_ascend.ascend_config import SharedEngramConfig, get_ascend_config
 from vllm_ascend.attention.context_parallel.dsa_v41_cp import get_v41_cp_classes
 from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend, DeepseekV41CacheLayer, scatter_cache_sk
 from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.engram_node_shared import node_table_weight_names
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
@@ -461,7 +464,19 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
 
     def __init__(self, *, vllm_config, prefix="") -> None:
         super().__init__()
-        self.config = vllm_config.speculative_config.draft_model_config.hf_text_config
+        spec = vllm_config.speculative_config
+        self.config = spec.draft_model_config.hf_text_config
+        # DSpark opens the target checkpoint through a separate loader. Its
+        # load_weights loop would discard these tensors only after reading them.
+        shared = get_ascend_config().shared_engram
+        if (
+            isinstance(shared, SharedEngramConfig)
+            and shared.is_local_uva
+            and Path(spec.draft_model_config.model).resolve() == Path(spec.target_model_config.model).resolve()
+        ):
+            names = node_table_weight_names(spec.target_model_config.hf_text_config.engram_layer_ids)
+            self.filter_unused_checkpoint_weights = True
+            self.is_unused_checkpoint_weight = names.__contains__
 
         from vllm_ascend.utils import get_rotation_path
 

@@ -72,6 +72,7 @@ curated_tests:
     - tests/e2e/pull_request/one_card/test_qwen4_resident_fp8_ple.py
     - tests/e2e/pull_request/four_card/test_data_parallel_tp2.py
     - tests/e2e/pull_request/four_card/test_engram_registration_performance.py
+    - tests/e2e/pull_request/two_card/test_engram_node_shared.py
     - tests/e2e/pull_request/four_card/test_glm5_3_flash_hif8.py
     - tests/e2e/pull_request/four_card/test_glm5_3_flash_pd.py
     - tests/e2e/pull_request/four_card/test_muse_glimmer.py
@@ -222,6 +223,9 @@ runner_mapping:
   tests/e2e/pull_request/one_card:
     default: a2-1
     310p: 310p-1
+  # Native MXFP8 lookup on shared host pages requires Ascend A5.
+  tests/e2e/pull_request/two_card/test_engram_node_shared\.py$:
+    default: a5-4
   # Single-card operator tests. Longer than the two_card pattern so it
   # wins, and pinned to the generic A3 2-card pool rather than 800i.
   # ``also`` reruns the same selected files on the A5 single-card runner.

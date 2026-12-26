@@ -182,12 +182,15 @@ Choose at most one pool, with `cpu_offload=true`:
   Their semantics are documented below. A2/A3/A5 select their own data paths.
 - `standalone_pool`: connect to independently launched owners. Supply
   `endpoints: ["OWNER_HOST:29500"]`, or multiple endpoints in shard-index order.
-  The installed device selects the existing owner backend. On A2/A5, consumers still require
+  The installed device selects the existing owner backend.
+  For a CPU-only owner on A5, use [one Unix socket path](#node-local-engram-sharing-on-ascend-a5).
+  For network endpoints on A2/A5, consumers still require
   the existing node-local DP/PCP sharing topology. Advanced owner-client options
   (`capacity`, `library_path`, `listen_port`, `local_comm_res`) remain
   available. Optional `timeout_seconds` controls the owner control-socket
-  connection and RPC timeout. When omitted, existing A2/A5 (120 seconds) and
-  A3 (30 seconds) defaults are preserved. It is not a pool readiness deadline.
+  connection and RPC timeout. The default is 120 seconds for A2/A5 network
+  endpoints and 30 seconds for A3 or an A5 Unix socket. Pool readiness has
+  a separate deadline.
 
 ```bash
 # Local Host UVA, without a shared pool:
@@ -530,6 +533,84 @@ An example of additional configuration is as follows:
     "refresh": False
 }
 ```
+
+### Node-local Engram sharing on Ascend A5
+
+A single absolute socket path selects local UVA. A `host:port` endpoint still
+uses [HIXL row transfer](../feature_guide/shared_engram_rdma.md), including
+on the same machine. Do not combine a socket with HIXL options or other endpoints.
+When comparing memory or latency, check the lookup backend in the worker logs.
+Removing the pool can select DeepEP instead of private UVA on A5.
+
+Independent DeepSeek-V4.1-Flash services on the same A5 host can share native
+MXFP8 codes and E8M0 scales through one CPU-only owner. Each worker registers
+the same host pages for UVA lookup. The target and a DSpark draft loaded
+from the same checkpoint skip the shared codes and scales before reading
+the other tensors in a mixed shard. Use TP1/PP1, lazy safetensors and
+node-local DP or PCP groups. Disable sleep mode and elastic expert parallelism.
+The tables are immutable. To change checkpoints, stop the consumers, drain the
+owner and start a new deployment. In-place weight reloads are unsupported.
+
+Start the owner once with a fresh, private directory (mode 0700). Use the same
+UID, checkpoint files, software revision and absolute paths in every container.
+The directory must support Unix sockets, hard links and file locks.
+Substitute your own unique path for
+`/run/engram/run-01` in all commands.
+
+```bash
+mkdir -m 700 /run/engram/run-01
+python -m vllm_ascend.shared_engram --backend a5 \
+    --model /path/to/checkpoint --endpoint /run/engram/run-01/owner.sock
+```
+
+Wait for `POOL_READY` before starting either service. From another shell,
+run `wait` and check its exit code. It waits up to 3600 seconds by default.
+For slower storage, use a positive `--wait-timeout` in seconds on this command.
+
+```bash
+python -m vllm_ascend.shared_engram --backend a5 wait \
+    --endpoint /run/engram/run-01/owner.sock --model /path/to/checkpoint --wait-timeout 5400
+```
+
+A timeout leaves the owner running. Check the owner process and its logs
+before retrying `wait` on the same socket. Use distinct devices and service
+ports for each service. Merge the following configuration into each
+service's existing `--additional-config` object.
+
+```bash
+vllm serve /path/to/checkpoint --data-parallel-size 4 --shutdown-timeout 120 \
+    --additional-config '{"engram_config":{"cpu_offload":true,"dp_shared_memory":true,"standalone_pool":{"endpoints":["/run/engram/run-01/owner.sock"]}}}'
+```
+
+The owner holds `owner.sock.lock` throughout its lifetime and publishes
+`owner.sock.ready` once. The two services pin its generation
+and independently verify the checkpoint fingerprint before attaching.
+Workers allow 3600 seconds for the ready record and 1800 seconds to attach
+each layer. The CLI flag only changes the `wait` command. The optional
+`standalone_pool.timeout_seconds` sets the worker's control socket timeout.
+The engine startup and client request timeouts are independent.
+If the owner exits after taking the lock, waiting clients stop retrying and
+report the recorded error when available. Monitor the owner process as well
+to catch failures before it takes the lock. Keep both files in place.
+Reuse the socket when restarting a service. Use a fresh directory when
+restarting the owner.
+
+Before copying the tables, the owner checks that they fit within 90% of
+available host memory and any visible cgroup memory headroom.
+Use `status` to inspect lease counts.
+The `status` and `drain` commands do not retry connection failures.
+Stop all consumers before draining. The drain command uses the original ready
+record and verifies the specified checkpoint.
+
+```bash
+python -m vllm_ascend.shared_engram --backend a5 drain \
+    --endpoint /run/engram/run-01/owner.sock --model /path/to/checkpoint
+```
+
+On a worker crash the owner retains the lease until a Linux pidfd confirms
+that the worker exited. On kernels without `SO_PEERPIDFD`, the owner must be
+able to see consumer PIDs. If no pidfd is available the lease remains stale
+and prevents graceful drain.
 
 ### KV pipeline parallelism (KVPP)
 
