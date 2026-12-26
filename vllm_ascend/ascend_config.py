@@ -32,7 +32,6 @@ from pydantic_core import ArgsKwargs
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 
-from vllm_ascend import envs
 from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
@@ -229,19 +228,11 @@ class AscendFusionConfig:
     """
 
     fusion_ops_gmmswigluquant: bool = True
-    gmm1_backend: Literal["auto", "cann17", "custom18"] | None = None
-    resolved_gmm1_backend: str = dataclasses.field(init=False)
+    gmm1_backend: Literal["auto", "cann17", "custom18"] = "auto"
 
     def __post_init__(self) -> None:
-        # Always validate the alias, even when the typed setting takes precedence.
-        override = envs.gmm1_backend_override()
-        if self.gmm1_backend is not None and override is not None and self.gmm1_backend != override:
-            logger.warning_once(
-                "ascend_fusion_config.gmm1_backend=%s overrides VLLM_ASCEND_GMM1_BACKEND=%s",
-                self.gmm1_backend,
-                override,
-            )
-        self.resolved_gmm1_backend = self.gmm1_backend or override or "auto"
+        if self.gmm1_backend not in ("auto", "cann17", "custom18"):
+            raise ValueError(f"Invalid gmm1_backend: {self.gmm1_backend!r}")
 
     @classmethod
     def from_vllm_config(cls, vllm_config: VllmConfig) -> AscendFusionConfig:

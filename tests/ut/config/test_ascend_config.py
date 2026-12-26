@@ -620,44 +620,16 @@ class TestAscendConfig(TestBase):
         self.assertFalse(ascend_config.quantized_all_reduce_config.enable)
         self.assertTrue(any("FlashComm1/SP" in str(call) for call in mock_warning.call_args_list))
 
-    @_clean_up_ascend_config
-    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    @patch.dict(os.environ)
-    def test_gmm1_backend_precedence(self, _mock_platform):
-        for typed, alias, expected, conflict in (
-            (None, None, "auto", False),
-            (None, "  ", "auto", False),
-            (None, " cann17 ", "cann17", False),
-            ("cann17", None, "cann17", False),
-            ("custom18", "", "custom18", False),
-            ("auto", "cann17", "auto", True),
-            ("cann17", "auto", "cann17", True),
-            ("custom18", "custom18", "custom18", False),
-        ):
-            if alias is None:
-                os.environ.pop("VLLM_ASCEND_GMM1_BACKEND", None)
-            else:
-                os.environ["VLLM_ASCEND_GMM1_BACKEND"] = alias
-            cfg = VllmConfig()
-            cfg.additional_config = {"ascend_fusion_config": {"gmm1_backend": typed}}
-            with self.subTest(typed=typed, alias=alias), patch("vllm_ascend.ascend_config.logger.warning_once") as log:
-                fusion = init_ascend_config(cfg).ascend_fusion_config
-                self.assertIs(AscendFusionConfig.from_vllm_config(cfg), fusion)
-                self.assertEqual(fusion.gmm1_backend, typed)
-                self.assertEqual(fusion.resolved_gmm1_backend, expected)
-                warnings = [call for call in log.call_args_list if "VLLM_ASCEND_GMM1_BACKEND" in str(call)]
-                self.assertEqual(len(warnings), int(conflict))
-
-    @_clean_up_ascend_config
-    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    @patch.dict(os.environ)
-    def test_invalid_gmm1_backend_fails_during_config_init(self, _mock_platform):
-        for typed, alias in (("", "auto"), (" ", "custom18"), ("CANN17", "auto"), ("auto", "invalid"), (None, "17")):
-            cfg = VllmConfig()
-            cfg.additional_config = {"ascend_fusion_config": {"gmm1_backend": typed}}
-            os.environ["VLLM_ASCEND_GMM1_BACKEND"] = alias
-            with self.subTest(typed=typed, alias=alias), self.assertRaisesRegex(ValueError, "(?i)gmm1_backend"):
-                init_ascend_config(cfg)
+    def test_gmm1_backend(self):
+        self.assertEqual(AscendFusionConfig().gmm1_backend, "auto")
+        for value in ("auto", "custom18", "cann17", None, "", " ", "CANN17", "bad"):
+            with self.subTest(value=value):
+                cfg = SimpleNamespace(additional_config={"ascend_fusion_config": {"gmm1_backend": value}})
+                if value in ("auto", "custom18", "cann17"):
+                    self.assertEqual(AscendFusionConfig.from_vllm_config(cfg).gmm1_backend, value)
+                else:
+                    with self.assertRaisesRegex(ValueError, "gmm1_backend"):
+                        AscendFusionConfig.from_vllm_config(cfg)
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")

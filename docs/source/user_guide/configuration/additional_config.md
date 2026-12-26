@@ -38,7 +38,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `xlite_graph_config`                | dict | `{}`    | Configuration options for Xlite graph mode                                                                |
 | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |
-| `ascend_fusion_config.gmm1_backend` | str or null | `None` | Select the routed W4A8 gate/up projection backend. Use `auto`, `cann17` or `custom18`. See [W4A8 routed experts](#w4a8-routed-experts). |
+| `ascend_fusion_config.gmm1_backend` | str | `auto` | Select the routed W4A8 gate/up projection backend. Use `auto`, `cann17` or `custom18`. See [W4A8 routed experts](#w4a8-routed-experts). |
 | `ascend_warmup_config`              | dict | `{}`    | Configuration options for startup warmup that overlaps weight loading                                     |
 | `sparse_kv_offload_config` | dict | `{}` (offload disabled) | Sparse Decode KV offload. Enable only on D; 950DT&950PR products are not supported. See [Mooncake V2 with SFA KV Offload](../feature_guide/mooncake_sfa_v2.md#sparse-kv-offload-settings) for the Mooncake configuration and parameter defaults. |
 | `eplb_config`                       | dict | `{}`    | Ascend extensions for upstream EPLB. See [Expert Parallelism Load Balancer](../feature_guide/expert_parallelism_load_balancer.md). |
@@ -474,25 +474,14 @@ llm = LLM(
 
 ### W4A8 routed experts
 
-Use `--additional-config '{"ascend_fusion_config":{"gmm1_backend":"auto"}}'` to select the backend for a model.
-An explicit value takes precedence over the compatibility alias `VLLM_ASCEND_GMM1_BACKEND`.
-If the setting is omitted or null, an unset or blank alias defaults to `auto`.
-Conflicting values produce one warning. An invalid value in either setting fails initialization, including an empty string in the typed setting.
+Set `--additional-config '{"ascend_fusion_config":{"gmm1_backend":"auto"}}'` per model. Other values fail at startup.
 
-- `auto` prefers CANN WeightNzV2 for eligible Qwen4 35B A3B and Qwen3.8 Flash-Next routed experts and otherwise keeps existing dispatch.
-- `cann17` requires a compatible routed W4A8 layer and CANN library, including on other models. Incompatible layers fail at weight load.
-- `custom18` keeps the previous dispatch, including unfused execution where required.
+- `auto` selects CANN WeightNzV2 at weight load for compatible Qwen4 35B A3B and Qwen3.8 Flash-Next experts. Otherwise it keeps the previous dispatch.
+- `cann17` requires CANN on any model with routed W4A8 experts. Incompatible layers fail at startup.
+- `custom18` retains the previous dispatch, including unfused execution when fusion is disabled.
 
-The CANN path needs per-channel A8W4 weights with an FP32 assist matrix, unclipped SiLU and effective MoE TP=1.
-Each model's `ascend_fusion_config.fusion_ops_gmmswigluquant` controls both CANN and legacy W4A8 SiLU fusion.
-Disabling fusion selects unfused execution for `auto` and `custom18` and prevents `cann17` from loading.
-
-Missing or invalid A8W4 `w13_scale_bias` (the FP32 assist matrix) is unsupported.
-If this check fails at weight load, `cann17` raises an error and `auto` warns and keeps the previous dispatch.
-The legacy operator can also reject these weights at execution. Use a complete, compatible checkpoint.
-
-Rebuild the bundled custom operators with the extension and restart workers when changing backends.
-Leave `VLLM_ASCEND_WEIGHT_NZ_V2_LIB` unset for the installed CANN library. An override must be an absolute path to a trusted 17-argument library and applies to the entire process.
+CANN requires fused, unclipped SiLU, effective MoE TP=1 and per-channel A8W4 weights with FP32 assist. Missing or invalid assist is unsupported even when `auto` warns and falls back. The legacy operator may also fail.
+Rebuild the extension and bundled operators together. The native loader can run before model configuration and caches the library per process. Leave `VLLM_ASCEND_WEIGHT_NZ_V2_LIB` unset for installed CANN or set an absolute path to a trusted 17-argument library before starting workers.
 
 ### Example
 

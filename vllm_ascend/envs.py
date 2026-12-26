@@ -42,16 +42,6 @@ def _bool_env(name: str, default: bool) -> bool:
     raise ValueError(f"Invalid value for environment variable {name}: {raw!r}. Expected '0' or '1'.")
 
 
-def gmm1_backend_override() -> str | None:
-    """Keep an unset alias distinct from an explicit 'auto' for conflict reporting."""
-    backend = os.getenv("VLLM_ASCEND_GMM1_BACKEND", "").strip()
-    if not backend:
-        return None
-    if backend not in ("auto", "cann17", "custom18"):
-        raise ValueError(f"Invalid VLLM_ASCEND_GMM1_BACKEND={backend!r}. Expected auto, cann17 or custom18.")
-    return backend
-
-
 # The begin-* and end* here are used by the documentation generator
 # to extract the used env vars.
 
@@ -100,15 +90,10 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
-    # Compatibility alias for ascend_fusion_config.gmm1_backend (non-sensitive).
-    # The typed value takes priority. Unset or blank defaults to "auto", which
-    # prefers CANN for eligible Qwen layers. "cann17" requires it for
-    # any model with routed W4A8_DYNAMIC experts, subject to the same operator
-    # and routing constraints. "custom18" retains the existing dispatch.
-    "VLLM_ASCEND_GMM1_BACKEND": lambda: gmm1_backend_override() or "auto",
-    # Optional absolute path to a trusted 17-argument CANN library (non-sensitive).
-    # Unset by default to use the installed CANN library. Never point this
-    # at a legacy 18-argument library with the same symbol names.
+    # Process-level override for the 17-argument CANN WeightNzV2 shared library.
+    # Default: None (unset; resolves libopapi_transformer.so from installed CANN).
+    # Valid range: absolute file path starting with "/" to a trusted 17-argument library.
+    # Sensitive: false (non-sensitive).
     "VLLM_ASCEND_WEIGHT_NZ_V2_LIB": lambda: os.getenv("VLLM_ASCEND_WEIGHT_NZ_V2_LIB"),
 }
 

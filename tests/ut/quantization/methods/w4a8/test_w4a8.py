@@ -492,12 +492,16 @@ class TestAscendW4A8DynamicFusedMoEEpFalseDpTp(TestBase):
     def test_supports_fused_activation_disables_fused_silu_when_moe_tp_gt_1(self):
         from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
-        ep_true = self._build_method(enable_expert_parallel=True, tp_size=2, dp_size=2)
-        self.assertTrue(ep_true.supports_fused_activation(MoEActivation.SILU))
+        with patch(
+            "vllm_ascend.quantization.methods.w4a8.w4a8.AscendFusionConfig.from_vllm_config",
+            return_value=Mock(fusion_ops_gmmswigluquant=True, gmm1_backend="auto"),
+        ):
+            ep_true = self._build_method(enable_expert_parallel=True, tp_size=2, dp_size=2)
+            self.assertTrue(ep_true.supports_fused_activation(MoEActivation.SILU))
 
-        dp1_ep_false = self._build_method(enable_expert_parallel=False, tp_size=1, dp_size=1)
-        self.assertTrue(dp1_ep_false.supports_fused_activation(MoEActivation.SILU))
+            dp1_ep_false = self._build_method(enable_expert_parallel=False, tp_size=1, dp_size=1)
+            self.assertTrue(dp1_ep_false.supports_fused_activation(MoEActivation.SILU))
 
-        dp2_ep_false = self._build_method(enable_expert_parallel=False, tp_size=1, dp_size=2)
-        self.assertFalse(dp2_ep_false.supports_fused_activation(MoEActivation.SILU))
-        self.assertFalse(dp2_ep_false.supports_fused_activation("silu"))
+            dp2_ep_false = self._build_method(enable_expert_parallel=False, tp_size=1, dp_size=2)
+            self.assertFalse(dp2_ep_false.supports_fused_activation(MoEActivation.SILU))
+            self.assertFalse(dp2_ep_false.supports_fused_activation("silu"))

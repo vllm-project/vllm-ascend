@@ -2,12 +2,6 @@ pr: 28612
 entries:
   - category: config
     text: >-
-      The default auto mode prefers CANN for eligible Qwen4 and Qwen3.8 Flash-Next
-      W4A8 routed experts.
-      Set ascend_fusion_config.gmm1_backend to custom18 to retain previous dispatch
-      or cann17 to require CANN, overriding VLLM_ASCEND_GMM1_BACKEND.
-      Rebuild the custom operators with the extension and restart workers.
-  - category: config
-    text: >-
-      VLLM_ASCEND_WEIGHT_NZ_V2_LIB optionally selects a trusted 17-argument CANN
-      library by absolute path. Leave it unset to use the installed CANN library.
+      After rebuilding the extension and custom operators, eligible Qwen4 and Qwen3.8 Flash-Next W4A8 experts use CANN by default.
+      Set ascend_fusion_config.gmm1_backend to custom18 for the previous dispatch or cann17 to require CANN.
+      Before startup, optionally set VLLM_ASCEND_WEIGHT_NZ_V2_LIB to an absolute path to a trusted 17-argument library.

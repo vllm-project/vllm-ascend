@@ -59,33 +59,28 @@ _INT4_NZ_OUTPUT_ALIGNMENT = 64
 _INT4_NZ_INPUT_ALIGNMENT = 16
 
 
+# TODO: Generalize default CANN 17-argument WeightNzV2 dispatch to all
+# W4A8_DYNAMIC MoE models and remove this model-specific allowlist once
+# remaining W4A8 MoE checkpoints are validated and CANN WeightNzV2 supports
+# nonzero swiglu_limit (currently handled by the custom 18-argument operator).
 def _is_cann17_gmm1_model(model_config) -> bool:
     hf = getattr(model_config, "hf_config", None)
-    architectures = getattr(hf, "architectures", None)
-    if not isinstance(architectures, (list, tuple)) or len(architectures) != 1:
+    arch = getattr(hf, "architectures", None)
+    if not isinstance(arch, (list, tuple)) or len(arch) != 1:
         return False
     text = getattr(hf, "text_config", None) or getattr(model_config, "hf_text_config", None)
-    model_types = (getattr(hf, "model_type", None), getattr(text, "model_type", None))
-    dimensions = (
-        getattr(text, "hidden_size", None),
-        getattr(text, "moe_intermediate_size", None),
-        getattr(text, "num_experts", None),
-    )
-    exp_types = ("qwen4_exp", "qwen4_exp_text")
-    if architectures[0] == "Qwen4MoeForConditionalGeneration":
+    types = (getattr(hf, "model_type", None), getattr(text, "model_type", None))
+    dims = tuple(getattr(text, key, None) for key in ("hidden_size", "moe_intermediate_size", "num_experts"))
+    exp = ("qwen4_exp", "qwen4_exp_text")
+    if arch[0] == "Qwen4MoeForConditionalGeneration":
         # The compatibility loader normalizes Qwen4 MoE to Exp but keeps its architecture.
-        return dimensions == (2048, 512, 256) and model_types in (("qwen4_moe", "qwen4_moe_text"), exp_types)
-    # Qwen3.8 Flash-Next uses the Exp architecture, including its SHARED-AWQ checkpoint.
-    return (
-        architectures[0] == "Qwen4ExpForConditionalGeneration"
-        and model_types == exp_types
-        and dimensions == (2560, 640, 512)
-    )
+        return dims == (2048, 512, 256) and types in (("qwen4_moe", "qwen4_moe_text"), exp)
+    return arch[0] == "Qwen4ExpForConditionalGeneration" and types == exp and dims == (2560, 640, 512)
 
 
 def _check_cann17_w13(layer) -> None:
-    weight, scale = layer.w13_weight, layer.w13_weight_scale
-    if weight.dtype != torch.int32 or weight.ndim != 3 or weight.storage_offset() != 0 or not weight.is_contiguous():
+    weight = layer.w13_weight
+    if weight.dtype != torch.int32 or weight.ndim != 3 or weight.storage_offset() or not weight.is_contiguous():
         raise ValueError("expected contiguous packed int32 w13 [E, K, N/8] with zero offset")
     if torch_npu.get_npu_format(weight) != ACL_FORMAT_FRACTAL_NZ:
         raise ValueError("w13 must be FRACTAL_NZ")
@@ -93,28 +88,14 @@ def _check_cann17_w13(layer) -> None:
     n = packed_n * _INT4_VALUES_PER_INT32
     if min(experts, k, n) <= 0 or k % _INT4_NZ_INPUT_ALIGNMENT or n % _INT4_NZ_OUTPUT_ALIGNMENT:
         raise ValueError(f"invalid w13 shard E={experts}, K={k}, N={n}, require K % 16 == 0 and N % 64 == 0")
-    # The C++ adapter reinterprets the int64 scale bits as ACL UINT64.
-    if (
-        scale.device != weight.device
-        or scale.dtype != torch.int64
-        or scale.shape != (experts, n)
-        or not scale.is_contiguous()
-    ):
-        raise ValueError("expected contiguous int64 w13_weight_scale [E, N]")
-    assist = getattr(layer, "w13_scale_bias", None)
-    # Both supported A8W4 loaders provide the MSD correction. An empty first
-    # batch cannot establish that subsequent nonempty calls can omit it.
-    if (
-        not isinstance(assist, torch.Tensor)
-        or assist.device != weight.device
-        or assist.dtype != torch.float32
-        or assist.shape != (experts, n)
-        or not assist.is_contiguous()
-    ):
-        raise ValueError(
-            "Unsupported A8W4 input: weight_assist_matrix requires contiguous float32 w13_scale_bias [E, N]. "
-            "The legacy operator may also reject missing or invalid assist at execution."
-        )
+    for name, dtype in (("w13_weight_scale", torch.int64), ("w13_scale_bias", torch.float32)):
+        t = getattr(layer, name, None)
+        valid = isinstance(t, torch.Tensor) and t.is_contiguous() and t.device == weight.device
+        if not valid or t.dtype != dtype or t.shape != (experts, n):
+            raise ValueError(
+                f"Unsupported A8W4 input: expected contiguous {dtype} {name} [E, N]. "
+                "The legacy operator may also reject missing or invalid assist at execution."
+            )
 
 
 @register_scheme("W4A8_DYNAMIC", "moe")
@@ -199,14 +180,12 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
 
     def __init__(self):
         vllm_config = get_current_vllm_config()
-        # MRV2 loads draft experts under the target VllmConfig. Bind the owner
-        # now so later weight processing and graph capture cannot switch models.
+        # MRV2 loads draft experts under the target config. Bind fusion and routing to the owner.
         owner = get_mrv2_draft_routing_config() or vllm_config
         fusion = AscendFusionConfig.from_vllm_config(owner)
-        self._gmm1_backend = fusion.resolved_gmm1_backend
-        # Selection and SiLU dispatch must agree even when another model populated the global fusion cache.
+        self._gmm1_backend = fusion.gmm1_backend
         self._gmm1_fusion_enabled = fusion.fusion_ops_gmmswigluquant
-        if self._gmm1_backend == "auto" and not _is_cann17_gmm1_model(getattr(owner, "model_config", None)):
+        if fusion.gmm1_backend == "auto" and not _is_cann17_gmm1_model(getattr(owner, "model_config", None)):
             self._gmm1_backend = "custom18"
 
         group_size = vllm_config.quant_config.quant_description.get("group_size", 0)
@@ -420,8 +399,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             "w13_scale_bias",
             "w2_scale_bias",
         )
-        vllm_config = get_current_vllm_config()
-        use_mega_moe = not draft_megamoe_requires_mxfp() and use_cann_megamoe(vllm_config)
+        use_mega_moe = not draft_megamoe_requires_mxfp() and use_cann_megamoe(get_current_vllm_config())
         if self.use_expert_weight_list:
             for tensor_name in tensor_names:
                 tensor = getattr(layer, tensor_name)
@@ -456,20 +434,14 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         self._cann17_gmm1 = self._select_cann17_gmm1(layer)
 
     def _select_cann17_gmm1(self, layer) -> Callable | None:
-        """Resolve once per weight load, before eager execution or ACL graph capture."""
-        backend = self._gmm1_backend
-        if backend == "custom18":
+        if self._gmm1_backend == "custom18":
             return None
-
         try:
             # Keep the sharded SiLU correctness guard in supports_fused_activation (#25901).
             if not self._gmm1_fusion_enabled or self.tp_size != 1:
                 raise ValueError("requires MoE TP=1 and fusion_ops_gmmswigluquant enabled")
-            if self.use_expert_weight_list:
-                raise ValueError("EPLB weight lists are unsupported")
-            # Active LoRA batches return from apply_moe_mlp before the fused activation branch.
-            if getattr(layer.moe_config, "is_lora_enabled", False):
-                raise ValueError("standalone GMM1 requires MoE LoRA disabled")
+            if self.use_expert_weight_list or getattr(layer.moe_config, "is_lora_enabled", False):
+                raise ValueError("standalone GMM1 requires stacked weights without MoE LoRA")
             # Fused MC2 can bypass apply_moe_mlp altogether, depending on the batch.
             if getattr(layer.moe_config, "ep_size", 1) > 1 and get_ascend_config().enable_fused_mc2:
                 raise ValueError("multi-rank EP requires enable_fused_mc2=0 for standalone GMM1")
@@ -477,17 +449,13 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
                 raise ValueError("requires SiLU with swiglu_limit=0")
             _check_cann17_w13(layer)
             op = torch.ops._C_ascend.grouped_matmul_swiglu_quant_weight_nz_v2_cann
-            probe = torch.ops._C_ascend.is_cann17_weight_nz_v2_available
-            if not callable(op) or not callable(probe):
-                raise RuntimeError("CANN 17-argument GMM1 bindings are not callable")
-            if not probe():
+            if not callable(op) or not torch.ops._C_ascend.is_cann17_weight_nz_v2_available():
                 raise RuntimeError("CANN 17-argument WeightNzV2 symbols unavailable")
         except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as exc:
-            if backend == "cann17":
+            if self._gmm1_backend == "cann17":
                 raise RuntimeError(f"gmm1_backend=cann17 cannot be used: {exc}") from exc
             logger.warning_once("W4A8 GMM1 keeping existing dispatch: %s", str(exc))
             return None
-
         logger.info_once("Selected CANN 17-argument WeightNzV2 for W4A8 GMM1")
         return op
 
@@ -678,34 +646,24 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         if self._cann17_gmm1 is not None:
             if group_list_type != 1:
                 raise ValueError("CANN 17-argument GMM1 requires per-expert counts (group_list_type=1)")
-            hidden_states, swiglu_out_scale = self._cann17_gmm1(
-                x=hidden_states,
-                weight=w1,
-                weight_scale=w1_scale,
-                weight_assist_matrix=bias1,
-                bias=None,
-                x_scale=pertoken_scale,
-                smooth_scale=None,
-                group_list=group_list.to(torch.int64),
-                dequant_mode=0,
-                dequant_dtype=0,
-                quant_mode=0,
-                quant_dtype=0,
-                group_list_type=group_list_type,
-                tuning_config=None,
+            counts = group_list.to(torch.int64)
+            result = self._cann17_gmm1(
+                hidden_states, w1, w1_scale, bias1, None, pertoken_scale, None, counts, group_list_type=1
             )
-        else:
-            hidden_states, swiglu_out_scale = torch.ops._C_ascend.grouped_matmul_swiglu_quant_v2(
-                x=hidden_states,
-                weight=w1,
-                weight_scale=w1_scale,
-                x_scale=pertoken_scale,
-                group_list=group_list,
-                weight_assist_matrix=bias1,
-                dequant_mode=0,
-                group_list_type=group_list_type,
-                swiglu_limit=mlp_compute_input.swiglu_limit,
-            )
+            dispose_tensor(mlp_compute_input.hidden_states)
+            return result
+
+        hidden_states, swiglu_out_scale = torch.ops._C_ascend.grouped_matmul_swiglu_quant_v2(
+            x=hidden_states,
+            weight=w1,
+            weight_scale=w1_scale,
+            x_scale=pertoken_scale,
+            group_list=group_list,
+            weight_assist_matrix=bias1,
+            dequant_mode=0,
+            group_list_type=group_list_type,
+            swiglu_limit=mlp_compute_input.swiglu_limit,
+        )
         dispose_tensor(mlp_compute_input.hidden_states)
         return hidden_states, swiglu_out_scale
 

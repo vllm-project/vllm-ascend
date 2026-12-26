@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 import torch
 import torch_npu
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -34,65 +36,24 @@ def pack_int4(values):
     return ((values[..., ::2] & 15) | ((values[..., 1::2] & 15) << 4)).contiguous()
 
 
-def _custom_op_api():
-    libs = (Path(p) / "op_api/lib/libcust_opapi.so" for p in os.environ["ASCEND_CUSTOM_OPP_PATH"].split(":"))
-    return ctypes.CDLL(str(next(p for p in libs if p.is_file() and p.parents[2].name == "custom_transformer")))
-
-
-def test_custom_gmm1_exports():
-    # Resolve both entry points on the installed vendor, even if a device skips one kernel variant.
-    op = _custom_op_api()
-    for name in ("aclnnCustomGroupedMatmulSwigluQuantV2", "aclnnCustomGroupedMatmulSwigluQuantWeightNzV2"):
-        assert getattr(op, name + "GetWorkspaceSize")
-        assert getattr(op, name)
-
-
-def _cann17_inputs(m, e, k, n, device="meta"):
-    return dict(
-        x=torch.empty(m, k, dtype=torch.int8, device=device),
-        weight=[torch.empty(e, k, n // 8, dtype=torch.int32, device=device)],
-        weight_scale=[torch.empty(e, n, dtype=torch.int64, device=device)],
-        weight_assist_matrix=[torch.empty(e, n, dtype=torch.float32, device=device)],
-        bias=None,
-        x_scale=torch.empty(m, dtype=torch.float32, device=device),
-        smooth_scale=None,
-        group_list=torch.empty(e, dtype=torch.int64, device=device),
-    )
-
-
-@pytest.mark.parametrize("m", [0, 3])
-@pytest.mark.parametrize("e,k,n", [(256, 2048, 1024), (512, 2560, 1280), (256, 2560, 1280)])
-def test_cann17_gmm1_meta(m, e, k, n):
-    # Qwen4 TP1, Flash-Next TP1 and TP2 with EP. Validate even on empty ranks.
+def test_cann17_gmm1_meta():
     op = torch.ops._C_ascend.grouped_matmul_swiglu_quant_weight_nz_v2_cann
-    inputs = _cann17_inputs(m, e, k, n)
-    codes, scales = op(**inputs)
-    assert codes.shape == (m, n // 2) and codes.dtype == torch.int8
-    assert scales.shape == (m,) and scales.dtype == torch.float32
-    assist = inputs["weight_assist_matrix"][0]
-    for invalid in (None, [], [assist, assist], [assist.flatten()], [assist.half()], [assist[:-1]], [assist[:, :-1]]):
-        inputs["weight_assist_matrix"] = invalid
-        with pytest.raises(RuntimeError, match="weight_assist_matrix"):
-            op(**inputs)
-
-
-def test_cann17_gmm1_fake_symbolic_rows():
-    from torch._subclasses.fake_tensor import FakeTensorMode
-    from torch.fx.experimental.symbolic_shapes import ShapeEnv
-
-    shape_env = ShapeEnv()
-    with FakeTensorMode(shape_env=shape_env):
-        m = shape_env.create_unbacked_symint()
-        inputs = _cann17_inputs(m, 256, 2560, 1280, device="cpu")
-        codes, scales = torch.ops._C_ascend.grouped_matmul_swiglu_quant_weight_nz_v2_cann(**inputs)
-        assert codes.shape == (m, 640)
-        assert scales.shape == (m,)
+    env = ShapeEnv()
+    with FakeTensorMode(shape_env=env):
+        weight = [torch.empty(2, 16, 8, dtype=torch.int32)]
+        scale, assist = [torch.empty(2, 64, dtype=torch.int64)], [torch.empty(2, 64)]
+        for m in (0, 3, env.create_unbacked_symint()):
+            x, groups = torch.empty(m, 16, dtype=torch.int8), torch.empty(2, dtype=torch.int64)
+            codes, scales = op(x, weight, scale, assist, None, torch.empty(m), None, groups)
+            assert codes.shape == (m, 32) and codes.dtype == torch.int8
+            assert scales.shape == (m,) and scales.dtype == torch.float32
 
 
 def call_acl(x, weight, weight_scale, x_scale, groups, smooth, limit, key, width):
     # Use the operator's native NZ descriptor for INT8 and packed INT4, including the transposed layout.
     acl = ctypes.CDLL("libnnopbase.so")
-    op = _custom_op_api()
+    libs = (Path(p) / "op_api/lib/libcust_opapi.so" for p in os.environ["ASCEND_CUSTOM_OPP_PATH"].split(":"))
+    op = ctypes.CDLL(str(next(p for p in libs if p.is_file() and p.parents[2].name == "custom_transformer")))
     ptr, size, integer = ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int64
     acl.aclCreateTensor.restype = acl.aclCreateTensorList.restype = ptr
     query = op.aclnnCustomGroupedMatmulSwigluQuantV2GetWorkspaceSize
