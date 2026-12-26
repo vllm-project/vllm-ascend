@@ -85,7 +85,9 @@ variants:
     model_id: Eco-Tech/GLM-5.4-w8a8
     hub: modelscope
     label: W8A8 (Ascend)
-    description: Use the ModelScope W8A8 QuaRot checkpoint with INT8 KV and indexer caches.
+    description: >-
+      ModelSlim W8A8 QuaRot checkpoint with INT8 KV and indexer caches for 910C and 910B.
+      https://www.modelscope.cn/models/Eco-Tech/GLM-5.4-w8a8
     precision: int8
     # Estimate for 754B parameters at one byte each plus 20% headroom.
     vram_minimum_gb: 905
@@ -106,17 +108,26 @@ variants:
 
 presets:
   ascend_950dt_mxfp8_1m_pd:
-    label: 950DT MXFP8 1M PD with MemCache and HiSparse
+    label: 4 nodes PD Memcache 1024K
+    description: >-
+      Prefill: 2 hosts, topo TP1 × DP2 × PCP8; Decode: 2 hosts, topo TP1 × DP16 (eight per host). 950DT hosts (96GB ×
+      8 NPUs each) with MemCache; fp8 KV cache, KV offloaded to the DRAM pool.
     hardware: ascend_950dt
     strategy: pd_cluster
     variants: [default]
     workload: Two Prefill and two Decode hosts with 8 NPUs each, plus a separate layerwise proxy.
-    runbook: >-
-      Create or reuse one engine container on each of P0, P1, D0 and D1. Skip the proxy host.
-      For production, use MindIE Motor with vLLM Ascend.
-      Follow the Guide to load the runtime in each shell before starting the DRAM pool.
-      For an existing pool, export MMC_LOCAL_CONFIG_PATH in each Pool Service check shell on P0 and P1.
-      Run one multi-port vLLM command on each Decode host for eight local ranks on ports 8000 to 8007.
+    runbook: |
+      Measured on 950DT with `quay.io/ascend/vllm-ascend:glm5.4-a5`
+
+      ## Deployment
+
+      Two 950DT hosts (P0/P1) run one PCP8 Prefill instance each (P0 serves HTTP on port 8000, P1 headless) and two 950DT hosts (D0/D1) run eight TP1 Decode ranks each on ports 8000-8007; a separate layerwise proxy runs on the proxy host. Prepare the MemCache pool on the participating hosts P0 and P1 first: `mmc-meta.conf` on P0 (`tcp://<HOST_P0>:39100`, config store `:39101`, metrics `:39102`) and `mmc-local.conf` on every Prefill host (`device_urma`, `world_size 256`, 64GB DRAM per worker), export `MMC_META_CONFIG_PATH` on P0 and `MMC_LOCAL_CONFIG_PATH` on every member, then start MetaService on P0. Set `MEMCACHE_CONFIG_DIR` to a local absolute directory on each engine host and wait for the pool endpoints (39100-39102 on P0) before starting engines. Wait for P0:8000 and D0/D1:8000-8007, then run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` on the proxy host before starting the proxy.
+
+      Create or reuse one engine container on each of P0, P1, D0 and D1. Skip the proxy host. For production, use MindIE Motor with vLLM Ascend. Follow the Guide to load the runtime in each shell before starting the DRAM pool. For an existing pool, export MMC_LOCAL_CONFIG_PATH in each Pool Service check shell on P0 and P1. Run one multi-port vLLM command on each Decode host for eight local ranks on ports 8000 to 8007.
+
+      ## Config rationale
+
+      `kv_offload` is set to `ascend_store_memcache`. Prefill: 2 hosts (P0/P1), topo TP1 × DP2 × PCP8 (one instance per host); Decode: 2 hosts (D0/D1), topo TP1 × DP16 (eight ranks per host, 16 instances). Both roles use `--kv-cache-dtype fp8` with `--max-model-len 1048576` and `--block-size 128`. The pool keeps 64GB DRAM per worker on the two Prefill hosts, so Prefill prefixes survive across hosts while Decode receives KV over MooncakeConnectorV2.
     router_port: 8000
     select:
       frontend: python
@@ -414,19 +425,26 @@ presets:
             enable_shared_expert_dp: true
 
   ascend_a3_w8a8_1m_pd:
-    label: A3 W8A8 1M PD with MemCache and HiSparse
+    label: 4 nodes PD Memcache 1024K
+    description: >-
+      Prefill: 2 hosts, topo TP1 × DP2 × PCP16; Decode: 2 hosts, topo TP1 × DP32 (16 per host). 910C hosts (64GB × 16
+      NPUs each) with MemCache; int8 KV cache, KV offloaded to the DRAM pool.
     hardware: ascend_910c
     strategy: pd_cluster
     variants: [ascend_w8a8]
     workload: Two Prefill and two Decode hosts with 16 NPUs each, plus a separate layerwise proxy.
-    runbook: >-
-      Create or reuse one engine container on each of P0, P1, D0 and D1. Skip the proxy host.
-      For production, use MindIE Motor with vLLM Ascend.
-      Follow the Guide to load the runtime in each shell before starting the DRAM pool.
-      For an existing pool, export MMC_LOCAL_CONFIG_PATH in each Pool Service check shell on P0 and P1.
-      Export the same absolute LOCAL_MEDIA_DIR path on all four engine hosts before starting Docker.
-      Start MetaService on P0 and the two standalone providers on P0 and P1 for a new pool.
-      Only P0 and D0 expose HTTP.
+    runbook: |
+      Measured on Atlas 800I A3 with `quay.io/ascend/vllm-ascend:glm5.4-a3`
+
+      ## Deployment
+
+      Two 910C hosts (P0/P1) run one PCP16 Prefill instance each (P0 serves HTTP on port 18056, P1 headless) and two 910C hosts (D0/D1) run 16 TP1 Decode ranks each (D0 serves HTTP on port 18057, D1 headless); a separate layerwise proxy runs on the proxy host. Prepare the MemCache pool on P0 and P1 first: `mmc-meta.conf` on P0 (`tcp://<HOST_P0>:24182`, config store `:24183`, metrics `:24184`), then start MetaService on P0 and the two standalone providers on P0 and P1 (256GB registered per provider, `device_sdma`). The engine hosts are client-only (0GB local capacity): export `MMC_META_CONFIG_PATH` on P0 and `MMC_LOCAL_CONFIG_PATH` on every member, and set `LOCAL_MEDIA_DIR` to the same absolute path on all four engine hosts before starting Docker. Wait for the pool endpoints, then the role ports, then run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` on the proxy host before starting the proxy.
+
+      Create or reuse one engine container on each of P0, P1, D0 and D1. Skip the proxy host. For production, use MindIE Motor with vLLM Ascend. Follow the Guide to load the runtime in each shell before starting the DRAM pool. For an existing pool, export MMC_LOCAL_CONFIG_PATH in each Pool Service check shell on P0 and P1. Export the same absolute LOCAL_MEDIA_DIR path on all four engine hosts before starting Docker. Start MetaService on P0 and the two standalone providers on P0 and P1 for a new pool. Only P0 and D0 expose HTTP.
+
+      ## Config rationale
+
+      `kv_offload` is set to `ascend_store_memcache`. Prefill: 2 hosts (P0/P1), topo TP1 × DP2 × PCP16 (one instance per host); Decode: 2 hosts (D0/D1), topo TP1 × DP32 (16 ranks per host, 32 instances). Both roles use `--kv-cache-dtype int8` with `--max-model-len 1048576` and `--block-size 128`. The engine hosts are client-only: a 256GB standalone DRAM provider on P0 and P1 each supplies the pool, so Prefill prefixes are reused across hosts while Decode receives KV over MooncakeConnectorV2.
     router_port: 8000
     select:
       frontend: python
@@ -750,20 +768,28 @@ presets:
                     decode: {dp_size: 32, pcp_size: 1, tp_size: 1}
 
   ascend_a2_w8a8_1m_pd:
-    label: A2 W8A8 1M text-only PD with MemCache and HiSparse
+    label: 8 nodes PD Memcache 977K
+    description: >-
+      Prefill: 4 hosts, topo TP1 × DP4 × PCP8; Decode: 4 hosts, topo TP4 × DP8 (two per host). 910B hosts (64GB × 8
+      NPUs each) with MemCache; int8 KV cache, KV offloaded to the DRAM + SSD pool.
     hardware: ascend_910b
     strategy: pd_cluster
     variants: [ascend_w8a8]
     workload: Four Prefill and four Decode hosts with 8 NPUs each, plus a separate layerwise proxy.
-    runbook: >-
-      Use an isolated test network. Prefill enables VLLM_SERVER_DEV_MODE=1.
-      Block external access to its debug endpoints.
-      Create or reuse one engine container on each of P0–P3 and D0–D3.
-      Follow the Guide to initialize each shell and verify the dedicated SSD on each host.
-      With force_new_disk=true, MemCache erases the configured device on every LocalService start.
-      For a new pool, prepare the configuration files and start MetaService on P0.
-      For an existing pool, verify force_new_disk=false in each local configuration before starting engines.
-      Wait for all four Prefill and eight Decode endpoints before starting the proxy.
+    runbook: |
+      Measured on Atlas 800I A2 with `quay.io/ascend/vllm-ascend:glm5.4`
+
+      ## Deployment
+
+      Four 910B hosts (P0-P3) run one PCP8 Prefill instance each (P0 serves HTTP on port 8000, P1-P3 headless) and four 910B hosts (D0-D3) run two TP4 Decode ranks each on ports 8000-8001; a separate layerwise proxy runs on the proxy host. Prepare the MemCache pool on the participating hosts P0-P3 and D0-D3 first: `mmc.conf` on P0 (`tcp://<HOST_P0>:5000`, config store `:6000`, metrics `:8009`) and `mmc-local.conf` on every host (`device_rdma`, `world_size 64`, 10GB DRAM per worker, SSD tier enabled through `ubsio.disk.path ${SSD_DEVICE_PATH}` with `ubsio.standalone.device_count 8` and `force_new_disk true`); export `MMC_META_CONFIG_PATH` on P0 and `MMC_LOCAL_CONFIG_PATH` on every member, then start MetaService on P0. Set `MEMCACHE_CONFIG_DIR` and `SSD_DEVICE_PATH` to local absolute paths on each host, verify the SSD device is dedicated and empty, and set `force_new_disk false` before reusing an existing pool. Use an isolated test network: Prefill enables `VLLM_SERVER_DEV_MODE=1`, so block external access to its debug endpoints. Wait for all four Prefill and eight Decode endpoints, then run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` on the proxy host before starting the proxy.
+
+      Use an isolated test network. Prefill enables VLLM_SERVER_DEV_MODE=1. Block external access to its debug endpoints. Create or reuse one engine container on each of P0–P3 and D0–D3. Follow the Guide to initialize each shell and verify the dedicated SSD on each host. With force_new_disk=true, MemCache erases the configured device on every LocalService start. For a new pool, prepare the configuration files and start MetaService on P0. For an existing pool, verify force_new_disk=false in each local configuration before starting engines. Wait for all four Prefill and eight Decode endpoints before starting the proxy.
+
+      Prepare the MemCache pool on the participating hosts P0-P3 and D0-D3 before launch: `mmc.conf` on P0 and `mmc-local.conf` on every host (10GB DRAM per worker, SSD tier enabled) under `${MEMCACHE_CONFIG_DIR}`; export `MMC_META_CONFIG_PATH` on P0 and `MMC_LOCAL_CONFIG_PATH` on every member, and start MetaService on P0 (`tcp://<HOST_P0>:5000`, config store `:6000`).
+
+      ## Config rationale
+
+      `kv_offload` is set to `ascend_store_memcache`. Prefill: 4 hosts (P0-P3), topo TP1 × DP4 × PCP8 (one instance per host); Decode: 4 hosts (D0-D3), topo TP4 × DP8 (two ranks per host, 8 instances). Both roles use `--kv-cache-dtype int8` with `--max-model-len 1000000` and `--block-size 128`. The pool is `ascend_store_memcache` with the SSD tier: KV spills from the 10GB DRAM pool to the dedicated SSD on the eight hosts, so the preset needs `SSD_DEVICE_PATH` and `force_new_disk` handling; Decode receives KV over MooncakeConnectorV2.
     router_port: 8000
     select:
       frontend: python
