@@ -9,7 +9,9 @@ entries:
       ops-transformer build that supports this range.
   - category: performance
     text: >-
-      GLM-5.2 and Kimi-K3.1-Pro can skip a CPU length synchronization during DSpark
-      decoding with FlashMLA and DCP on Ascend A5. In single-node tests with reduced
-      models, four prefill cards and four decode cards at DCP 4, this removed one
-      device-to-host copy and one CPU wait per decode step on each decode rank.
+      DSpark decoding with FlashMLA and DCP on Ascend A5 can now read sequence
+      lengths directly on the device. In reduced-model profiles at TP4/DCP4 and
+      concurrency 1, GLM-5.2 reduced device-to-host copies per decode rank by 20%
+      (105 to 84) and main-thread event waits from 21 to 0. Kimi-K3.1-Pro
+      eliminated all length copies and matching waits per decode rank (7 in
+      eager mode and 6 in graph mode).
