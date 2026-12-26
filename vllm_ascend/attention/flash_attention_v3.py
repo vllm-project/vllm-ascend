@@ -537,5 +537,9 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
                 scheduler_metadata=attn_metadata.scheduler_metadata[scheduler_key],
                 num_splits=0,
             )
-            output.copy_(result)
+            query_num_tokens = query.shape[0]
+            num_tokens = attn_metadata.num_actual_tokens
+            output[:num_tokens].copy_(result[:num_tokens])
+            if num_tokens < query_num_tokens:
+                output[num_tokens:query_num_tokens].zero_()
         return output

@@ -968,4 +968,7 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
                     output=output,
                     token_offset=start,
                 )
+        query_num_tokens = query.shape[0]
+        if num_tokens < query_num_tokens:
+            output[num_tokens:query_num_tokens].zero_()
         return output

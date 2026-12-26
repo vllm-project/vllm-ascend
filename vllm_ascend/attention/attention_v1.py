@@ -1014,7 +1014,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
         key, value, block_size, block_table, actual_seq_lengths_kv = self._get_fia_params(
             key, value, attn_metadata, kv_cache
         )
-        num_tokens = attn_metadata.actual_seq_lengths_q[-1]
+        query_num_tokens = query.shape[0]
+        num_tokens = int(attn_metadata.actual_seq_lengths_q[-1])
         query = query[:num_tokens]
         if prefill_no_cache and self.attn_type != AttentionType.ENCODER_DECODER and not reads_shared_kv:
             key = key[:num_tokens]
@@ -1122,9 +1123,12 @@ class AscendAttentionBackendImpl(AttentionImpl):
                     and attn_metadata.num_decodes > 0
                     and attn_metadata.num_prefills > 0
                 ):
-                    return self._forward_fia_chunked_prefill_split(
+                    output = self._forward_fia_chunked_prefill_split(
                         query, key, value, key, passed_value, block_size, block_table, attn_metadata, output
                     )
+                    if num_tokens < query_num_tokens:
+                        output[num_tokens:query_num_tokens].zero_()
+                    return output
                 # Decode-only eager batches: every query token attends to all
                 # its cached keys, so causal masking is implicit. Skip the
                 # explicit mask and use sparse_mode=0 to avoid redundant mask
@@ -1160,6 +1164,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
 
             attn_output = attn_output.view(num_tokens, self.num_heads, self.head_size)
         output[:num_tokens] = attn_output[:num_tokens]
+        if num_tokens < query_num_tokens:
+            output[num_tokens:query_num_tokens].zero_()
         return output
 
     def _forward_fia_chunked_prefill_split(
@@ -1178,6 +1184,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         separate FIA calls. split_decodes_and_prefills has reordered the batch
         so decodes occupy [0, num_decode_tokens) and prefills the rest
         """
+        query_num_tokens = query.shape[0]
         num_decodes = attn_metadata.num_decodes
         num_decode_tokens = attn_metadata.num_decode_tokens
         actual_seq_qlen = attn_metadata.actual_seq_lengths_q
@@ -1247,6 +1254,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
             )
             n_prefill = num_tokens - num_decode_tokens
             output[num_decode_tokens:num_tokens] = prefill_out.view(n_prefill, self.num_heads, self.head_size)
+        if num_tokens < query_num_tokens:
+            output[num_tokens:query_num_tokens].zero_()
         return output
 
     def forward_paged_attention(

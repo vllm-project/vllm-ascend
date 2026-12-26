@@ -260,6 +260,10 @@ class AscendFlashAttentionImpl(AscendAttentionBackendImpl):
                 return_softmax_lse=False,
                 **attrs,
             )
+            query_num_tokens = query.shape[0]
+            num_tokens = metadata.num_actual_tokens
             # CANN returns a new tensor; vLLM requires its supplied output buffer.
-            output[: query.shape[0]].copy_(result[..., :output_head_size])
+            output[:num_tokens].copy_(result[:num_tokens, ..., :output_head_size])
+            if num_tokens < query_num_tokens:
+                output[num_tokens:query_num_tokens].zero_()
             return output
