@@ -181,6 +181,10 @@ def get_flashmla_ops() -> tuple[Callable, Callable] | None:
     Import failures inside an installed package remain errors rather than
     silently selecting a different cache layout.
     """
+    return _get_cann_attention_ops("flash_mla")
+
+
+def _get_cann_attention_ops(name: str) -> tuple[Callable, Callable] | None:
     if not _has_flashmla_module():
         return None
 
@@ -191,8 +195,8 @@ def get_flashmla_ops() -> tuple[Callable, Callable] | None:
             return None
         raise
 
-    attention_op = getattr(ops, "flash_mla", None)
-    metadata_op = getattr(ops, "flash_mla_metadata", None)
+    attention_op = getattr(ops, name, None)
+    metadata_op = getattr(ops, f"{name}_metadata", None)
     if callable(attention_op) and callable(metadata_op):
         return attention_op, metadata_op
     return None
@@ -204,24 +208,31 @@ def flashmla_supports_band(ops: tuple[Callable, Callable]) -> bool:
     Pre-BAND wheels can export both APIs as well. The CANN PyTorch operator
     packets have generic Python signatures, so use their registered schemas.
     """
-    for op in ops:
-        if isinstance(op, OpOverloadPacket):
-            op = getattr(op, "default", op)
-        if isinstance(op, OpOverload):
-            keywords = {argument.name for argument in op._schema.arguments}
-        else:
-            try:
-                parameters = signature(op).parameters
-            except (TypeError, ValueError):
-                return False
-            keywords = {
-                name
-                for name, parameter in parameters.items()
-                if parameter.kind in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY)
-            }
-        if not {"win_left", "win_right"} <= keywords:
-            return False
-    return True
+    return all({"win_left", "win_right"} <= _op_keywords(op) for op in ops)
+
+
+def _op_keywords(op: Callable) -> set[str]:
+    if isinstance(op, OpOverloadPacket):
+        op = getattr(op, "default", op)
+    if isinstance(op, OpOverload):
+        return {argument.name for argument in op._schema.arguments}
+    try:
+        parameters = signature(op).parameters
+    except (TypeError, ValueError):
+        return set()
+    return {
+        name
+        for name, parameter in parameters.items()
+        if parameter.kind in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY)
+    }
+
+
+def get_mla_prefill_ops(*, require_head_dim_v: bool) -> tuple[Callable, Callable] | None:
+    """Older FlashAttn wheels can schedule only equal QK and V widths."""
+    ops = _get_cann_attention_ops("flash_attn")
+    if ops is None or (require_head_dim_v and "head_dim_v" not in _op_keywords(ops[1])):
+        return None
+    return ops
 
 
 def get_quant_flashmla_ops() -> tuple[Callable, Callable] | None:
@@ -232,21 +243,7 @@ def get_quant_flashmla_ops() -> tuple[Callable, Callable] | None:
     Keep import failures from an installed package visible for the same reason
     as :func:`get_flashmla_ops`.
     """
-    if not _has_flashmla_module():
-        return None
-
-    try:
-        ops = import_module("cann_ops_transformer.ops")
-    except ModuleNotFoundError as exc:
-        if exc.name in ("cann_ops_transformer", "cann_ops_transformer.ops"):
-            return None
-        raise
-
-    attention_op = getattr(ops, "quant_flash_mla", None)
-    metadata_op = getattr(ops, "quant_flash_mla_metadata", None)
-    if callable(attention_op) and callable(metadata_op):
-        return attention_op, metadata_op
-    return None
+    return _get_cann_attention_ops("quant_flash_mla")
 
 
 class PreprocessType(enum.Enum):

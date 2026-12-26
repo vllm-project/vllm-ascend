@@ -15,7 +15,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
-from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLABackend, AscendMLAImpl
+from vllm_ascend.attention.mla_v1 import AscendFlashMLABackend, AscendMLAAttention, AscendMLABackend, AscendMLAImpl
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAImpl
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, LegacyMLAAttentionSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
@@ -71,7 +71,6 @@ def test_mla_owner_preserves_upstream_spec_metadata(monkeypatch, model_type, num
     layer.indexes_kv_by_block_stride = True
     layer.impl = AscendMLAImpl.__new__(AscendMLAImpl)
     layer.impl.fa_quant_layer = False
-    layer.impl.use_flashmla = False
     config = SimpleNamespace(
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type=model_type)),
     )
@@ -82,7 +81,6 @@ def test_mla_owner_preserves_upstream_spec_metadata(monkeypatch, model_type, num
     assert actual.kv_lora_rank == 512
     assert actual.qk_rope_head_dim == 64
     assert actual.real_page_size_bytes == 64 * source.num_kv_heads * 1152
-    assert actual.mla_cache_layout == "component_major"
     assert actual.contiguous_cache_components is (model_type != "kimi_linear")
     assert AscendMLABackend.uses_contiguous_cache_components(actual) is (model_type != "kimi_linear")
     if model_type == "kimi_linear":
@@ -169,28 +167,13 @@ def test_sfa_spec_uses_owner_decisions_and_backend_packing(monkeypatch, format_n
     impl.store_kv_cache_on_host = offload
     layer = _make_owner(impl, AscendSFABackend, rope_dim=0 if format_name == "c8_nope" else 64)
     spec = _get_owner_spec(monkeypatch, layer)
-    assert spec.mla_cache_layout is None
+    assert spec.contiguous_cache_components
     assert spec.head_size == width
     assert spec.dtype == (torch.bfloat16 if format_name == "bf16" else torch.int8)
     assert spec.store_on_host is offload
     assert spec.cache_sparse_sfa_c8 is (format_name in ("c8", "c8_nope"))
     assert spec.cache_sparse_sfa_turboquant is (format_name in ("tq", "tq_both"))
     assert spec.page_size_bytes == 128 * (1152 if format_name == "bf16" else width)
-
-
-@pytest.mark.parametrize("quantized", [False, True])
-def test_fa_quant_decision_stays_with_each_owner(monkeypatch, quantized):
-    impl = AscendMLAImpl.__new__(AscendMLAImpl)
-    impl.fa_quant_layer = quantized
-    impl.head_size = 576
-    impl.dtype = torch.int8
-    layer = _make_owner(impl, AscendMLABackend)
-    spec = _get_owner_spec(monkeypatch, layer)
-    assert spec.head_size == (640 if quantized else 576)
-    assert spec.dtype == (torch.int8 if quantized else torch.bfloat16)
-    assert spec.page_size_bytes == 128 * (640 if quantized else 1152)
-    if quantized:
-        assert spec.cache_dtype_str is None
 
 
 @pytest.mark.parametrize(
@@ -204,21 +187,20 @@ def test_fa_quant_decision_stays_with_each_owner(monkeypatch, quantized):
 )
 @pytest.mark.parametrize("kernel_blocks_per_manager", [1, 2])
 def test_kimi_mla_runtime_views_and_binding(monkeypatch, cache_dtype, fused, kernel_blocks_per_manager):
-    impl = AscendMLAImpl.__new__(AscendMLAImpl)
-    impl.fa_quant_layer = cache_dtype != torch.bfloat16
-    impl.use_flashmla = fused
-    impl.dtype = cache_dtype
-    impl.head_size = 576
-    layer = _make_owner(impl, AscendMLABackend)
+    backend = AscendFlashMLABackend if fused else AscendMLABackend
+    impl = SimpleNamespace(fa_quant_layer=cache_dtype != torch.bfloat16, dtype=cache_dtype, head_size=576)
+    layer = _make_owner(impl, backend)
     layer.kv_sharing_target_layer_name = None
     spec = _get_owner_spec(monkeypatch, layer, model_type="kimi_linear", is_draft=impl.fa_quant_layer)
     spec = replace(spec, block_size=128 * kernel_blocks_per_manager)
     spec = AscendMLAAttentionSpec.merge([spec, spec])
     assert not spec.contiguous_cache_components
     widths = (576,) if fused else (512, 64)
-    # QuantFlashMLA exposes 576 FP8 lanes and retains the existing 640-byte reservation.
-    reserved_bytes = 640 if impl.fa_quant_layer else 1152
-    assert spec.head_size == (640 if impl.fa_quant_layer else 576)
+    reserved_bytes = 576 if impl.fa_quant_layer else 1152
+    assert spec.head_size == 576
+    assert spec.dtype == cache_dtype
+    if impl.fa_quant_layer:
+        assert spec.cache_dtype_str is None
     assert spec.page_size_bytes == spec.block_size * reserved_bytes
 
     name = "model.layers.0.attn"
@@ -248,6 +230,7 @@ def test_kimi_mla_runtime_views_and_binding(monkeypatch, cache_dtype, fused, ker
         assert views[1].data_ptr() == views[0].data_ptr() + views[0][0].nbytes
     bind_kv_cache_to_layers(caches, {name: layer})
     assert layer.kv_cache is (views[0] if fused else views)
+    assert caches[name] is views
 
     # Write the last and first tokens on either side of a manager-page boundary.
     offset = 0
@@ -268,8 +251,8 @@ def test_kimi_mla_runtime_views_and_binding(monkeypatch, cache_dtype, fused, ker
     torch.testing.assert_close(raw, expected)
 
 
-@pytest.mark.parametrize("layout", ["component_major", "token_interleaved"])
-def test_mla_rejects_undersized_cache_head(layout):
+@pytest.mark.parametrize("backend", [AscendMLABackend, AscendFlashMLABackend])
+def test_mla_rejects_undersized_cache_head(backend):
     spec = AscendMLAAttentionSpec(
         block_size=128,
         num_kv_heads=1,
@@ -277,28 +260,67 @@ def test_mla_rejects_undersized_cache_head(layout):
         dtype=torch.bfloat16,
         kv_lora_rank=512,
         qk_rope_head_dim=64,
-        mla_cache_layout=layout,
-        contiguous_cache_components=layout == "component_major",
+        contiguous_cache_components=False,
     )
     with pytest.raises(ValueError, match="component widths"):
-        AscendMLABackend.get_runtime_shapes_and_dtypes(spec, 2)
+        backend.get_runtime_shapes_and_dtypes(spec, 2)
 
 
 @pytest.mark.parametrize("model_type,is_draft", [("kimi_linear", False), ("glm_moe_dsa", True)])
-def test_mla_rejects_nz_runtime_views(monkeypatch, model_type, is_draft):
-    impl = SimpleNamespace(enable_kv_nz=True, use_flashmla=False, fa_quant_layer=False)
+def test_nz_uses_layer_dims_only_for_split_allocation(monkeypatch, model_type, is_draft):
+    impl = SimpleNamespace(enable_kv_nz=True, fa_quant_layer=False)
     layer = _make_owner(impl, AscendMLABackend)
     spec = _get_owner_spec(monkeypatch, layer, model_type=model_type, is_draft=is_draft)
-    assert spec.mla_cache_layout is None
-    with pytest.raises(ValueError, match="mla_cache_layout"):
+    assert spec.kv_lora_rank is None and spec.qk_rope_head_dim is None
+    assert spec.page_size_bytes == 128 * 576 * 2
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: object())
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {"layer": layer})
+    assert attn_utils._get_attention_kv_cache_dims("layer", spec) == (512, 64)
+    with pytest.raises(ValueError, match="NZ cache layout"):
         AscendMLABackend.get_runtime_shapes_and_dtypes(spec, 2)
+
+
+def test_mla_backends_bind_distinct_views_for_the_same_spec():
+    layers = {
+        "fia": _make_owner(SimpleNamespace(), AscendMLABackend),
+        "flash": _make_owner(SimpleNamespace(), AscendFlashMLABackend),
+    }
+    spec = AscendMLAAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.bfloat16,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        contiguous_cache_components=False,
+    )
+    layer_bytes = 2 * spec.page_size_bytes
+    plan = KVCacheConfig(
+        num_blocks=2,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=2 * layer_bytes, layers=list(layers), layer_stride=layer_bytes, block_stride=spec.page_size_bytes
+            )
+        ],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=list(layers), kv_cache_spec=spec)],
+    )
+    groups = attn_utils._get_cache_attention_groups(plan, layers, {}, [128])
+    raw = torch.zeros(2 * layer_bytes, dtype=torch.int8)
+    caches = attn_utils.create_kv_cache_runtime_views(plan, raw, groups, [128], {})
+    bind_kv_cache_to_layers(caches, layers)
+    nope, rope = caches["fia"]
+    (fused,) = caches["flash"]
+    assert layers["fia"].kv_cache is caches["fia"]
+    assert layers["flash"].kv_cache is fused
+    assert rope.data_ptr() == nope.data_ptr() + nope[0].nbytes
+    assert fused.data_ptr() == nope.data_ptr() + layer_bytes
 
 
 def test_mla_binding_keeps_packed_sfa_tuple_and_legacy_flashmla_tensor():
     packed = (torch.empty(2, 128, 1, 656, dtype=torch.int8),)
     fused = torch.empty(2, 128, 1, 576)
     sfa = _make_owner(AscendSFAImpl.__new__(AscendSFAImpl), AscendSFABackend)
-    mla = _make_owner(SimpleNamespace(use_flashmla=True), AscendMLABackend)
+    mla = _make_owner(SimpleNamespace(), AscendFlashMLABackend)
     bind_kv_cache_to_layers({"sfa": packed, "mla": fused}, {"sfa": sfa, "mla": mla})
     assert sfa.kv_cache is packed
     assert mla.kv_cache is fused
@@ -325,7 +347,8 @@ def test_sfa_owner_reuses_execution_width_without_customizing(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "backend", [AscendMLABackend, AscendSFABackend, AscendSFAIndexerBackend, AscendFlashAttentionBackend]
+    "backend",
+    [AscendMLABackend, AscendFlashMLABackend, AscendSFABackend, AscendSFAIndexerBackend, AscendFlashAttentionBackend],
 )
 @pytest.mark.parametrize("alignment", [None, 256])
 def test_worker_customizes_spec_once_without_reading_impl(monkeypatch, backend, alignment):

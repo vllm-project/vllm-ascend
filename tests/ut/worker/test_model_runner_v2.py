@@ -36,7 +36,7 @@ from vllm_ascend.attention.attention_c8_mxfp import (
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
-from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
+from vllm_ascend.attention.mla_v1 import AscendFlashMLABackend, AscendMLABackend, AscendMLAImpl
 from vllm_ascend.attention.mxfp_v_scale import (
     MXFPVScale,
     QSAMXFPVScale,
@@ -448,6 +448,23 @@ def test_gather_pcp_flashmla_keeps_dispatch_mask_in_final_request_order():
     assert manager.get_num_tokens_for_dispatch(gathered.num_scheduled_tokens, gathered.is_prefilling_np) == 10
 
 
+@pytest.mark.parametrize(
+    "backend, expected",
+    [
+        (AscendAttentionBackend, True),
+        (AscendMLABackend, True),
+        (AscendFlashMLABackend, True),
+        (AscendFlashAttentionBackend, False),
+    ],
+)
+def test_adaptive_host_lengths_only_follow_target_layers(backend, expected):
+    runner = _make_runner()
+    runner.attn_groups = [[SimpleNamespace(backend=backend, layer_names=["draft"])]]
+    assert not runner._target_needs_adaptive_host_lengths({"draft"})
+    runner.attn_groups[0][0].layer_names.append("target")
+    assert runner._target_needs_adaptive_host_lengths({"draft"}) is expected
+
+
 def test_flashmla_reorders_adaptive_budget_with_requests():
     runner = _make_runner()
     runner._target_uses_flashmla = True
@@ -699,7 +716,7 @@ def test_full_graph_non_uniform_queries_use_mixed_padding(
     ],
     ids=["spread-padding", "extra-padding-request", "no-padding"],
 )
-def test_adaptive_verification_pads_fia_query_boundaries(
+def test_adaptive_verification_pads_query_boundaries(
     query_lens, num_tokens_padded, num_reqs_padded, expected, expected_num_reqs
 ):
     """Device-reallocated DSpark queries still match the FULL graph shape."""
@@ -708,7 +725,7 @@ def test_adaptive_verification_pads_fia_query_boundaries(
     query_start_loc = np.full(max(num_reqs_padded + 2, 5), sum(query_lens), dtype=np.int32)
     query_start_loc[: num_reqs + 1] = np.cumsum([0, *query_lens])
 
-    actual, actual_num_reqs = runner._pad_adaptive_query_start_loc_for_fia(
+    actual, actual_num_reqs = runner._pad_adaptive_query_start_loc(
         num_tokens_padded,
         num_reqs_padded,
         num_reqs,
@@ -3510,7 +3527,7 @@ def test_device_length_rejected_position_sweep(rejected):
         (8, 4, [0, 3, 6], [0, 1, 6], True),
     ],
 )
-def test_adaptive_fia_syncs_only_partial_budget(scheduled, admitted, host, device, expected_sync):
+def test_adaptive_host_sync_only_for_partial_budget(scheduled, admitted, host, device, expected_sync):
     num_reqs = len(host) - 1
     host_queries: np.ndarray = np.full(num_reqs + 3, -1, dtype=np.int32)
     host_queries[: num_reqs + 1] = host
@@ -3518,7 +3535,7 @@ def test_adaptive_fia_syncs_only_partial_budget(scheduled, admitted, host, devic
     transfer = device_queries.__getitem__.return_value.cpu
     transfer.return_value.numpy.return_value = np.array(device, dtype=np.int32)
 
-    NPUModelRunner._sync_adaptive_fia_query_start_loc(host_queries, device_queries, num_reqs, scheduled, admitted)
+    NPUModelRunner._sync_adaptive_query_start_loc(host_queries, device_queries, num_reqs, scheduled, admitted)
 
     np.testing.assert_array_equal(host_queries, [*device, device[-1], device[-1]])
     if expected_sync:

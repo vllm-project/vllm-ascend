@@ -5,7 +5,7 @@ import inspect
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal
+from typing import Any
 
 import torch
 from typing_extensions import Self
@@ -242,8 +242,6 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
     num_query_heads: int = 1
     kv_lora_rank: int | None = None
     qk_rope_head_dim: int | None = None
-    # TODO(#23913): Remove this field once FIA and FlashMLA have separate backends.
-    mla_cache_layout: Literal["component_major", "token_interleaved"] | None = None
     # True stores each component across all blocks, e.g. [L0 L1][R0 R1].
     # False keeps components within a page or interleaves them per token.
     # TODO: Remove this flag once GLM DSA supports non-contiguous SFA cache components.
@@ -319,7 +317,6 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
                 spec.num_query_heads,
                 spec.kv_lora_rank,
                 spec.qk_rope_head_dim,
-                spec.mla_cache_layout,
                 spec.contiguous_cache_components,
                 spec.scale_dtype,
                 spec.cache_sparse_sfa_c8,

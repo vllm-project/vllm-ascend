@@ -236,11 +236,15 @@ def make_attention_cache_case(packed, *, mla_cache_layout: str | None = None):
     from vllm.model_executor.layers.attention import MLAAttention
 
     from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
-    from vllm_ascend.attention.mla_v1 import AscendMLABackend
+    from vllm_ascend.attention.mla_v1 import AscendFlashMLABackend, AscendMLABackend
     from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 
     dense_mla = mla_cache_layout is not None
-    backend = AscendMLABackend if dense_mla else AscendSFABackend
+    backend = {
+        None: AscendSFABackend,
+        "component_major": AscendMLABackend,
+        "token_interleaved": AscendFlashMLABackend,
+    }[mla_cache_layout]
     specs, layers = {}, {}
     for index, dims, packed_dim in ((9, (8, 4), 16), (10, (4, 4), 24), (11, (8, 4), 16)):
         name = layer_name(index)
@@ -252,7 +256,6 @@ def make_attention_cache_case(packed, *, mla_cache_layout: str | None = None):
             kv_lora_rank=dims[0],
             qk_rope_head_dim=dims[1],
             cache_sparse_sfa_c8=packed,
-            mla_cache_layout=mla_cache_layout,
             contiguous_cache_components=mla_cache_layout != "token_interleaved",
         )
         layer = MLAAttention.__new__(MLAAttention)
