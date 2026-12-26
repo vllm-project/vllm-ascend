@@ -53,6 +53,7 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
+from vllm_ascend.ops.flashqla_gdn import flashqla_gdn_prefill_packed, plan_flashqla_prefill
 from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_gdn_checkpoint_prefill
 from vllm_ascend.ops.tilelang.gdn_recoverssm_adapter import gdn_recoverssm_verify, uses_tilelang_gdn_recovery
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
@@ -846,10 +847,58 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             # Keep the pre-convolution input alive for export; FLA writes a separate output.
             raw_prefill_qkv = mixed_qkv_non_spec[attn_metadata.num_decode_tokens :]
 
+        # A head-sharded layer already sees every request in causal order.
+        pcp_world_size = get_pcp_group().world_size
+        exchange_conv_state = pcp_world_size > 1 and not head_sharded_pcp
+        split_conv = (
+            not has_spec_decode
+            and attn_metadata.num_prefills > 0
+            and attn_metadata.num_decodes > 0
+            and not exchange_conv_state
+        )
+
+        # Plan optional FlashQLA-NPU prefill before causal_conv1d_fn so BSND
+        # FlashQLA uses flat conv1d (head_num=0) while FLA-NPU retains BNSD.
+        # All mutual-exclusion checks run before any conv/ssm state mutation.
+        use_checkpoint_prefill_early = checkpoint is not None or (
+            getattr(self, "_ascend_internal_checkpoint_enabled", False) and self._exports_checkpoints
+        )
+        prefill_chunk_meta = (
+            attn_metadata.non_spec_prefill_metadata.chunk
+            if attn_metadata.num_prefills > 0 and attn_metadata.non_spec_prefill_metadata is not None
+            else None
+        )
+        prefill_tokens = (
+            (mixed_qkv_non_spec.shape[0] - (attn_metadata.num_decode_tokens if split_conv else 0))
+            if (attn_metadata.num_prefills > 0 and mixed_qkv_non_spec is not None)
+            else 0
+        )
+        can_use_bnsd_conv = self.head_k_dim == self.head_v_dim and self.head_k_dim % 16 == 0
+        flashqla_decision = (
+            plan_flashqla_prefill(
+                num_k_heads=self.num_k_heads // self.tp_size,
+                num_v_heads=self.num_v_heads // self.tp_size,
+                head_k_dim=self.head_k_dim,
+                head_v_dim=self.head_v_dim,
+                total_tokens=prefill_tokens,
+                prebuilt_meta=prefill_chunk_meta,
+                dtype=mixed_qkv_non_spec.dtype,
+                device_type=mixed_qkv_non_spec.device.type,
+                can_use_bnsd_conv=can_use_bnsd_conv,
+                has_spec_decode=has_spec_decode,
+                use_recoverssm=use_recoverssm,
+                use_checkpoint_prefill=use_checkpoint_prefill_early,
+                pcp_world_size=pcp_world_size,
+                mixed_decode_prefill_unsplit=(attn_metadata.num_decodes > 0 and not split_conv),
+            )
+            if (attn_metadata.num_prefills > 0 and mixed_qkv_non_spec is not None)
+            else None
+        )
+
         # FLA's head-first convolution requires one common Q/K/V head width.
-        # Other models retain the existing flat-output path.
+        # FlashQLA natively consumes flat BSND mixed_qkv, so keep head_num=0 when selected.
         conv_head_num = 0
-        if self.head_k_dim == self.head_v_dim and self.head_k_dim % 16 == 0:
+        if flashqla_decision is None and can_use_bnsd_conv:
             conv_head_num = (2 * self.num_k_heads + self.num_v_heads) // self.tp_size
 
         # 1.1: Process the multi-query part
@@ -877,14 +926,6 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
             mixed_qkv_spec = output_spec
 
-        # A head-sharded layer already sees every request in causal order.
-        exchange_conv_state = get_pcp_group().world_size > 1 and not head_sharded_pcp
-        split_conv = (
-            not has_spec_decode
-            and attn_metadata.num_prefills > 0
-            and attn_metadata.num_decodes > 0
-            and not exchange_conv_state
-        )
         decode_conv_qkv = None
 
         # 1.2: Process the remaining part
@@ -1029,6 +1070,11 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 self.head_v_dim,
                 allow_strided=fuse_recurrent,
             )
+        elif flashqla_decision is not None and mixed_qkv_non_spec is not None:
+            # FlashQLA packed zero-copy path consumes flat mixed_qkv_non_spec directly.
+            # Mutual-exclusion planning above guarantees decode is either absent or
+            # already split into decode_conv_qkv via split_conv=True.
+            query_non_spec = key_non_spec = value_non_spec = None
         else:
             query_non_spec, key_non_spec, value_non_spec = self.rearrange_mixed_qkv(mixed_qkv_non_spec)
 
@@ -1222,8 +1268,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             use_checkpoint_prefill = (
                 getattr(self, "_ascend_internal_checkpoint_enabled", False) and self._exports_checkpoints
             )
+            _prefill_qkv_ref = query_non_spec if query_non_spec is not None else mixed_qkv_non_spec
             supports_fused_prefill = (
-                query_non_spec.dtype == torch.bfloat16
+                _prefill_qkv_ref.dtype == torch.bfloat16
                 and not use_checkpoint_prefill
                 and (head_sharded_pcp or get_pcp_group().world_size == 1)
             )
@@ -1231,8 +1278,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 HardwareCapability.FLA_GDN_PREFILL
             )
             fla_gdn_prefill_op = _get_fla_gdn_prefill_op() if use_fla_gdn_prefill else None
-            use_chunk32 = fla_gdn_prefill_op is not None and get_current_hardware_profile().supports(
-                HardwareCapability.FLA_GDN_PREFILL_CHUNK32
+            use_chunk32 = (
+                flashqla_decision is None
+                and fla_gdn_prefill_op is not None
+                and get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
             )
             if not use_chunk32 and (use_recoverssm or (split_non_spec and not fuse_recurrent)):
                 # RecoverSSM already prepared the non-spec gates. Without spec
@@ -1254,9 +1303,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             # dispatch on the Triton-compatible path even when its availability
             # probe was cached globally.
             use_fused_chunk = (
-                fla_gdn_prefill_op is None
+                flashqla_decision is None
+                and fla_gdn_prefill_op is None
                 and supports_fused_prefill
-                and query_non_spec.device.type != "cpu"
+                and _prefill_qkv_ref.device.type != "cpu"
                 and AscendGatedDeltaNetAttention._probe_fused_chunk()
             )
             # Keep the same numerical recurrence on cold requests and
@@ -1275,6 +1325,31 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     initial_state,
                 )
                 scatter_ssm_states_(ssm_state, prefill_state_indices, last_recurrent_state.to(ssm_state.dtype))
+            elif flashqla_decision is not None and supports_fused_prefill:
+                assert mixed_qkv_non_spec is not None
+                initial_state = gather_ssm_states(
+                    ssm_state,
+                    prefill_state_indices,
+                    prefill_has_initial_state,
+                )
+                (core_attn_out_non_spec, last_recurrent_state) = flashqla_gdn_prefill_packed(
+                    mixed_qkv=mixed_qkv_non_spec,
+                    num_k_heads=self.num_k_heads // self.tp_size,
+                    num_v_heads=self.num_v_heads // self.tp_size,
+                    head_k_dim=self.head_k_dim,
+                    head_v_dim=self.head_v_dim,
+                    g=g_non_spec,
+                    beta=beta_non_spec,
+                    initial_state=initial_state,
+                    scale=self.head_k_dim**-0.5,
+                    prebuilt_meta=attn_metadata.non_spec_prefill_metadata.chunk,
+                    decision=flashqla_decision,
+                )
+                scatter_ssm_states_(
+                    ssm_state,
+                    prefill_state_indices,
+                    last_recurrent_state.to(ssm_state.dtype).contiguous(),
+                )
             elif fla_gdn_prefill_op is not None:
                 initial_state = gather_ssm_states(
                     ssm_state,
