@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import torch
 from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, FullAttentionManager, MambaManager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MambaSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, KVCacheGroupRole, MambaSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_config import dflash_mxfp8_decode_enabled
@@ -19,6 +19,8 @@ class TestDFlashDecode(unittest.TestCase):
     def setUp(self):
         self.config = SimpleNamespace(
             additional_config={"enable_dflash_mxfp8_decode": True},
+            model_config=SimpleNamespace(max_model_len=131072),
+            max_in_flight_tokens=300,
             speculative_config=SimpleNamespace(method="dflash"),
             kv_transfer_config=SimpleNamespace(
                 kv_connector="MooncakeConnectorV2", is_kv_producer=False, is_kv_consumer=True
@@ -62,6 +64,9 @@ class TestDFlashDecode(unittest.TestCase):
         self.assertTrue(dflash_mxfp8_decode_enabled(cfg))
         for obj, key, value in (
             (cfg, "additional_config", {}),
+            (cfg, "cache_config", None),
+            (cfg, "cache_config", SimpleNamespace(cache_dtype="mxfp8")),
+            (cfg, "kv_transfer_config", None),
             (cfg.speculative_config, "method", "mtp"),
             (cfg.kv_transfer_config, "is_kv_producer", True),
             (cfg.cache_config, "enable_prefix_caching", True),
@@ -83,8 +88,28 @@ class TestDFlashDecode(unittest.TestCase):
         planned = compact_decode_groups(self.config, self.layers, other)
         self.assertEqual([g.block_size for g in planned], [2048, 512, 512, 1024])
 
+    def test_smaller_pages_can_cost_more_per_request(self):
+        # Both full-attention layers fit a single state-sized page each.
+        # Repacking splits them and shortens the draft span to 640 tokens.
+        layers = {}
+        for name, layer in self.layers.items():
+            spec = replace(layer.spec, page_size_padded=1146880)
+            if layer.is_draft:
+                spec = replace(spec, num_kv_heads=1)
+            layers[name] = replace(layer, spec=spec)
+        groups = [KVCacheGroup.from_layers({n: layers[n] for n in g.layer_names}) for g in self.groups]
+        self.assertIs(compact_decode_groups(self.config, layers, groups), groups)
+
     def test_fallback_does_not_partially_repack(self):
-        for groups in (self.groups[:-1], [*self.groups[:-1], replace(self.groups[-1], host_resident=True)]):
+        for groups in (
+            self.groups[:-1],
+            [*self.groups[:-1], replace(self.groups[-1], host_resident=True)],
+            [replace(self.groups[0], role=KVCacheGroupRole.HISPARSE_INDEXER), *self.groups[1:]],
+        ):
+            self.assertIs(compact_decode_groups(self.config, self.layers, groups), groups)
+        if hasattr(self.groups[0], "unprojected_specs"):
+            projected = replace(self.groups[0], unprojected_specs=tuple(self.groups[0].kv_cache_specs.values()))
+            groups = [projected, *self.groups[1:]]
             self.assertIs(compact_decode_groups(self.config, self.layers, groups), groups)
         self.config.parallel_config.decode_context_parallel_size = 2
         self.assertIs(compact_decode_groups(self.config, self.layers, self.groups), self.groups)

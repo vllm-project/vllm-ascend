@@ -7,9 +7,12 @@ from tests.ut.base import TestBase
 from vllm_ascend.attention.attention_c8_mxfp import (
     AscendC8MXFPAttentionBackend,
     AscendC8MXFPAttentionBackendImpl,
+    AscendC8MXFPMetadataBuilder,
     mxfp_packet_size_bytes,
     mxfp_paged_cache_views,
 )
+from vllm_ascend.attention.attention_v1 import AscendAttentionMetadataBuilder, AscendMetadata
+from vllm_ascend.attention.dflash_qfa import DFlashQFAMetadata, verification_shapes
 from vllm_ascend.utils import uses_ascend_store_memcache, uses_mooncake_connector
 
 
@@ -444,25 +447,44 @@ class TestC8MXFPQfaMetadataPlan(TestBase):
             plans = [self.impl._get_qfa_metadata(attn_metadata, **{**defaults, **call}) for call in calls]
         return plans, invocations
 
-    def test_six_row_layout_is_opt_in_and_preserves_scale_bytes(self):
-        self.impl.num_heads, self.impl.num_kv_heads, self.impl.head_size = 16, 1, 256
-        scale = torch.arange(6 * 16 * 4 * 2).to(torch.uint8).view(6, 16, 4, 2)
-        self.assertEqual(self.impl._qfa_query_scale_for_layout(scale, 6)[1], "TND")
-        with patch("vllm_ascend.attention.attention_c8_mxfp.dflash_mxfp8_decode_enabled", return_value=True):
-            direct, layout = self.impl._qfa_query_scale_for_layout(scale, 6)
-            self.assertEqual(layout, "N2TGD")
-            self.assertEqual(direct.shape, (1, 6, 16, 4, 2))
-            torch.testing.assert_close(direct[0], scale)
-            self.assertEqual(self.impl._qfa_query_scale_for_layout(scale, 7)[1], "TND")
+    def test_verify_layout_uses_only_configured_shapes_and_preserves_scale_bytes(self):
+        shapes = ((16, 1, 256, 6), (32, 2, 128, 7), (17, 2, 128, 6))
+        for heads, kv_heads, dim, rows in shapes[:2]:
+            with self.subTest(heads=heads, rows=rows):
+                self.impl.num_heads, self.impl.num_kv_heads, self.impl.head_size = heads, kv_heads, dim
+                scale = torch.arange(rows * heads * (dim // 32)).to(torch.uint8).view(rows, heads, dim // 64, 2)
+                layouts = verification_shapes(shapes, rows - 1)
+                self.assertEqual(layouts, {(heads, kv_heads, dim, rows)})
+                choose = self.impl._qfa_query_scale_for_layout
+                self.assertEqual(choose(scale, rows)[1], "TND")
+                self.assertEqual(choose(scale, rows, decode_shapes=verification_shapes(shapes, 3))[1], "TND")
+                direct, layout = choose(scale, rows, decode_shapes=layouts)
+                self.assertEqual(layout, "N2TGD")
+                reference = scale.unflatten(1, (kv_heads, -1)).transpose(0, 1)
+                torch.testing.assert_close(direct, reference)
+                self.assertEqual(choose(scale, rows + 1, decode_shapes=layouts)[1], "TND")
+                self.impl.head_size = dim * 2
+                self.assertEqual(choose(scale, rows, decode_shapes=layouts)[1], "TND")
 
     def test_sharing_lasts_one_build_and_keeps_slots_local(self):
         starts = torch.tensor([0, 6, 12], dtype=torch.int32)
         seq = torch.tensor([10, 20], dtype=torch.int32)
+        config = SimpleNamespace(speculative_config=SimpleNamespace(num_speculative_tokens=5))
+        with (
+            patch.object(AscendAttentionMetadataBuilder, "__init__", return_value=None),
+            patch(
+                "vllm_ascend.attention.attention_c8_mxfp.get_ascend_config",
+                return_value=SimpleNamespace(dflash_mxfp8_qfa_shapes=((16, 1, 256, 6),)),
+            ),
+            patch("vllm_ascend.attention.attention_c8_mxfp.dflash_mxfp8_decode_enabled", side_effect=[False, True]),
+        ):
+            ordinary = AscendC8MXFPMetadataBuilder(MagicMock(), ["a"], MagicMock(), torch.device("cpu"))
+            builder = AscendC8MXFPMetadataBuilder(MagicMock(), ["a"], config, torch.device("cpu"))
+        self.assertIs(ordinary.metadata_cls, AscendMetadata)
+        self.assertIs(builder.metadata_cls, DFlashQFAMetadata)
 
-        def group(plans):
-            return SimpleNamespace(
-                query_start_loc_gpu=starts, seq_lens_gpu=seq, qfa_metadata_cache={"verify_plans": plans}
-            )
+        def group(q=starts, kv=seq):
+            return builder.metadata_cls(query_start_loc_gpu=q, seq_lens_gpu=kv)
 
         def plan(metadata, tokens):
             q, kv = self.impl._qfa_step_lengths(metadata, tokens)
@@ -470,16 +492,27 @@ class TestC8MXFPQfaMetadataPlan(TestBase):
                 metadata, cu_seqlens_q=q, seqused_kv=kv, max_seqlen_q=6, mask_mode=3, layout_q_descale="N2TGD"
             )
 
-        shared = {}
-        first, second = group(shared), group(shared)
+        first, second = group(), group()
+        batch = {"a": first, "b": second, "c": group(q=starts.clone()), "d": group(kv=seq.clone())}
+        prepared: set[int] = set()
         ops = MagicMock()
         with patch.dict("sys.modules", {"cann_ops_transformer.ops": ops}):
+            builder.prepare_step_metadata(batch, ["a"], 12, prepared)
+            self.assertEqual(first.decode_shapes, {(16, 1, 256, 6)})
             plan(first, 12)
+            builder.prepare_step_metadata(batch, ["b"], 12, prepared)
             plan(second, 12)
             self.assertEqual(ops.quant_flash_attn_metadata.call_count, 1)
             plan(second, 9)
-            plan(group({}), 12)
-            self.assertEqual(ops.quant_flash_attn_metadata.call_count, 3)
+            plan(batch["c"], 12)
+            plan(batch["d"], 12)
+            self.assertEqual(ops.quant_flash_attn_metadata.call_count, 4)
+            # Refresh buffers in place for a new build. Never reuse the old plan.
+            seq.add_(1)
+            builder.prepare_step_metadata(batch, ["a"], 12, set())
+            plan(first, 12)
+            self.assertEqual(ops.quant_flash_attn_metadata.call_count, 5)
+            self.assertEqual(ops.quant_flash_attn_metadata.call_args.kwargs["seqused_kv"].tolist(), [11, 21])
         for metadata, slot in ((first, 0), (second, 512)):
             blocks, _, _ = self.impl._qfa_k_scale_slot_index(metadata, torch.tensor([slot]), 512)
             self.assertEqual(blocks.tolist(), [slot // 512])
