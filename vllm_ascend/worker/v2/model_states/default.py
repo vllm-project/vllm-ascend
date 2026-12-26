@@ -108,10 +108,14 @@ class AscendKVCacheBindingMixin:
         # Upstream runs this hook after filtering raw tensors by cache.device
         # and before creating the KV connector. Keep upstream init first, then
         # bind split component views and record explicit block-copy views.
+        self._ascend_kv_caches_bound = False
         super().initialize_kv_cache(kv_cache_config, block_tables)  # type: ignore[misc]
         self._bind_ascend_kv_caches(kv_cache_config)
 
     def _bind_ascend_kv_caches(self, kv_cache_config: KVCacheConfig) -> None:
+        if getattr(self, "_ascend_kv_caches_bound", False):
+            return
+        self._ascend_kv_caches_bound = True
         layers = self.vllm_config.compilation_config.static_forward_context  # type: ignore[attr-defined]
         self._block_copy_views: dict[int, tuple[torch.Tensor, ...]] = {}
         bind_ascend_kv_caches(
