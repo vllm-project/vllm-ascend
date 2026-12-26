@@ -56,8 +56,9 @@ POOL_THROUGHPUT_RATIO = 0.7
 # Diagnostic only: repeat the throughput waves above the gated concurrency
 # (eight is kept as a low reference). Levels are measured in this order and a
 # leg stops at the first level whose mean wave takes longer than the limit,
-# which bounds the wait of the last request in a wave.
-POOL_DIAGNOSTIC_CONCURRENCIES = (8, 32, 64, 128, 256)
+# which bounds the wait of the last request in a wave. 512 is the ceiling:
+# each DP rank runs at most 64 sequences (max_num_seqs below).
+POOL_DIAGNOSTIC_CONCURRENCIES = (8, 32, 64, 128, 256, 384, 512)
 POOL_DIAGNOSTIC_MAX_WAVE_SECONDS = 10.0
 CASE_NAME = "dsv4_1_dp8_dspark_mooncake"
 
