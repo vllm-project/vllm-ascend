@@ -1,0 +1,5 @@
+pr: 28571
+entries:
+  - category: performance
+    text: Atlas A2 deployments using Model Runner V2 now resolve single-token KV cache slots directly when context parallelism is disabled. Median slot mapping time fell by about 53% in a 256-request graph replay benchmark on Ascend 910B3.
+    hardware: [A2]

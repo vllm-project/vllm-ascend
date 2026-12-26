@@ -144,6 +144,8 @@ class HardwareCapability(Enum):
     # TODO: A5 performance is pending validation because A5 hardware is unavailable;
     # add A5 performance results and enable this capability once hardware is available.
     FUSED_CATEGORICAL_SAMPLING = auto()
+    # Read one manager block directly for single-token MRV2 requests.
+    DIRECT_SINGLE_TOKEN_SLOT_MAPPING = auto()
     # Use npu_rotary_mul with adjacent pairs (rotary_mode="interleave").
     FUSED_ROTARY_MUL_INTERLEAVE = auto()
     # Pass ``glu_alpha`` and ``glu_bias`` to the fused dequant-SwiGLU-quant operator.
@@ -486,6 +488,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
                 HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
                 HardwareCapability.FUSED_CATEGORICAL_SAMPLING,
+                HardwareCapability.DIRECT_SINGLE_TOKEN_SLOT_MAPPING,
                 HardwareCapability.MM_REDUCE_SCATTER_BF16,
                 HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
                 HardwareCapability.RMS_NORM_CAST,
