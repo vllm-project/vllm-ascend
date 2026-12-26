@@ -2,8 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Worker-side handler for Ascend PreemptOffloadConnector."""
 
+import ctypes
+import math
+import sys
+import weakref
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from threading import Lock
+from typing import TYPE_CHECKING, ClassVar
 
 import torch
 from vllm.config import VllmConfig
@@ -30,6 +36,139 @@ class MambaConvCacheBinding:
     state_dtype: torch.dtype
 
 
+@dataclass(frozen=True)
+class _AclHostRuntime:
+    """Thin wrapper around CANN's exact-size host allocation entry points."""
+
+    malloc_host: Callable[[int], int]
+    free_host: Callable[[int], int]
+
+    _lock: ClassVar[Lock] = Lock()
+    _instance: ClassVar["_AclHostRuntime | None"] = None
+    _loaded: ClassVar[bool] = False
+
+
+def _get_acl_host_runtime() -> _AclHostRuntime | None:
+    """Lazily resolve aclrtMallocHost / aclrtFreeHost from libascendcl.so."""
+    with _AclHostRuntime._lock:
+        if _AclHostRuntime._loaded:
+            return _AclHostRuntime._instance
+        _AclHostRuntime._loaded = True
+        try:
+            lib = ctypes.CDLL("libascendcl.so")
+            c_malloc = lib.aclrtMallocHost
+            c_malloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
+            c_malloc.restype = ctypes.c_int
+            c_free = lib.aclrtFreeHost
+            c_free.argtypes = [ctypes.c_void_p]
+            c_free.restype = ctypes.c_int
+        except (OSError, AttributeError):
+            logger.debug(
+                "libascendcl.so aclrtMallocHost/aclrtFreeHost unavailable; "
+                "PreemptOffload will fall back to PyTorch pin_memory",
+                exc_info=True,
+            )
+            _AclHostRuntime._instance = None
+            return None
+
+        def _malloc_host(num_bytes: int) -> int:
+            ptr = ctypes.c_void_p()
+            rc = int(c_malloc(ctypes.byref(ptr), ctypes.c_size_t(num_bytes)))
+            if rc != 0 or not ptr.value:
+                raise RuntimeError(f"aclrtMallocHost(size={num_bytes}) failed with error code {rc}")
+            return int(ptr.value)
+
+        def _free_host(addr: int) -> int:
+            return int(c_free(ctypes.c_void_p(addr)))
+
+        _AclHostRuntime._instance = _AclHostRuntime(malloc_host=_malloc_host, free_host=_free_host)
+        return _AclHostRuntime._instance
+
+
+def _free_exact_pinned_ptr(
+    addr: int,
+    free_host: Callable[[int], int],
+    _is_finalizing: Callable[[], bool] | None = sys.is_finalizing,
+    _logger=logger,
+) -> None:
+    """Release one exact-size ACL pinned host allocation safely."""
+    try:
+        rc = int(free_host(addr))
+    except Exception:
+        if (_is_finalizing is None or not _is_finalizing()) and _logger is not None:
+            _logger.warning("aclrtFreeHost(0x%x) raised during release", addr, exc_info=True)
+        return
+    if rc != 0 and (_is_finalizing is None or not _is_finalizing()) and _logger is not None:
+        _logger.warning("aclrtFreeHost(0x%x) failed with error code %d", addr, rc)
+
+
+class _ExactPinnedHostBuffer:
+    """Own one exact-size aclrtMallocHost allocation backing a CPU tensor."""
+
+    def __init__(
+        self,
+        runtime: _AclHostRuntime,
+        num_bytes: int,
+        shape: tuple[int, ...],
+        dtype: torch.dtype,
+    ):
+        if num_bytes <= 0:
+            raise ValueError(f"Exact pinned host buffer must be non-empty, got {num_bytes}")
+        self._free_host = runtime.free_host
+        self.nbytes = int(num_bytes)
+        self._buffer = None
+        self._finalizer: weakref.finalize | None = None
+        self._released = False
+        self._addr = int(runtime.malloc_host(num_bytes))
+        if self._addr == 0:
+            raise RuntimeError(f"aclrtMallocHost(size={num_bytes}) returned a NULL pointer")
+        self._finalizer = weakref.finalize(self, _free_exact_pinned_ptr, self._addr, self._free_host)
+        self.tensor: torch.Tensor | None = None
+        try:
+            self._buffer = (ctypes.c_char * num_bytes).from_address(self._addr)
+            tensor = torch.frombuffer(self._buffer, dtype=dtype).view(shape)
+            # Keep the backing buffer alive as long as the tensor is alive.
+            tensor._backing_buffer = self  # type: ignore[attr-defined]
+            # Keep the previous torch.zeros() initialization semantics.
+            tensor.zero_()
+            self.tensor = tensor
+        except Exception:
+            try:
+                self.release()
+            except Exception:
+                logger.warning(
+                    "Failed to release an exact pinned host buffer during construction rollback; "
+                    "ownership preserved for finalizer retry.",
+                    exc_info=True,
+                )
+            raise
+
+    def release(self) -> bool:
+        """Free the ACL host buffer once, raising if aclrtFreeHost fails.
+
+        Repeated calls after a successful release are no-ops. On failure the
+        allocation address and ownership references are kept intact so the
+        caller can retry instead of dropping a live pinned allocation.
+        """
+        if self._released:
+            return False
+        try:
+            rc = int(self._free_host(self._addr))
+        except Exception as exc:
+            raise RuntimeError(f"aclrtFreeHost(0x{self._addr:x}) raised during release") from exc
+        if rc != 0:
+            raise RuntimeError(f"aclrtFreeHost(0x{self._addr:x}) failed with error code {rc}")
+        self._released = True
+        finalizer = self._finalizer
+        if finalizer is not None and finalizer.alive:
+            finalizer.detach()
+        self._finalizer = None
+        self.tensor = None
+        self._buffer = None
+        self._addr = 0
+        return True
+
+
 class PreemptOffloadWorker:
     """Worker-side handler for recompute CPU/NPU KV cache transfers."""
 
@@ -53,6 +192,8 @@ class PreemptOffloadWorker:
 
         self.gpu_kv_caches: dict[str, torch.Tensor] | None = None
         self.cpu_kv_caches: dict[str, torch.Tensor] | None = None
+        self._host_buffers: list[_ExactPinnedHostBuffer] = []
+        self._shutdown = False
         self.device: torch.device | None = None
         self.num_cpu_blocks: int = 0
         self.mamba_conv_cache_bindings: dict[str, MambaConvCacheBinding] = {}
@@ -196,17 +337,20 @@ class PreemptOffloadWorker:
             )
             self.num_cpu_blocks = scheduler_num_cpu_blocks
 
+        old_buffers = getattr(self, "_host_buffers", None) or []
+        self._host_buffers = []
+        self.cpu_kv_caches = None
+        self.gpu_kv_caches = None
+        if old_buffers:
+            _, _, failed_buffers = self._release_host_buffers(old_buffers)
+            if failed_buffers:
+                self._host_buffers = failed_buffers
+                raise RuntimeError(
+                    f"Failed to release {len(failed_buffers)}/{len(old_buffers)} previous PreemptOffload "
+                    "exact pinned host buffers; keeping ownership and aborting re-registration."
+                )
         self.gpu_kv_caches = unique_gpu_caches
-        self.cpu_kv_caches = {}
-        for name, gpu_tensor in unique_gpu_caches.items():
-            tensor_block_size_scale = self.block_size_scale[name]
-            cpu_shape = (self.num_cpu_blocks * tensor_block_size_scale,) + gpu_tensor.shape[1:]
-            self.cpu_kv_caches[name] = torch.zeros(
-                cpu_shape,
-                dtype=gpu_tensor.dtype,
-                pin_memory=True,
-                device="cpu",
-            )
+        self.cpu_kv_caches = self._allocate_cpu_kv_caches(unique_gpu_caches)
 
         self.load_stream = torch.npu.Stream()
         self.store_stream = torch.npu.Stream()
@@ -219,6 +363,72 @@ class PreemptOffloadWorker:
             self.num_cpu_blocks,
             (self.num_cpu_blocks * total_bytes_per_block) / (1024**3),
         )
+
+    def _allocate_cpu_kv_caches(
+        self,
+        unique_gpu_caches: dict[str, torch.Tensor],
+    ) -> dict[str, torch.Tensor]:
+        cpu_shapes = {
+            name: (self.num_cpu_blocks * self.block_size_scale[name],) + gpu_tensor.shape[1:]
+            for name, gpu_tensor in unique_gpu_caches.items()
+        }
+        runtime = _get_acl_host_runtime()
+        if runtime is not None:
+            host_buffers: list[_ExactPinnedHostBuffer] = []
+            cpu_kv_caches: dict[str, torch.Tensor] = {}
+            try:
+                for name, gpu_tensor in unique_gpu_caches.items():
+                    cpu_shape = cpu_shapes[name]
+                    num_bytes = math.prod(cpu_shape) * gpu_tensor.element_size()
+                    host_buffer = _ExactPinnedHostBuffer(runtime, num_bytes, cpu_shape, gpu_tensor.dtype)
+                    host_buffers.append(host_buffer)
+                    assert host_buffer.tensor is not None
+                    cpu_kv_caches[name] = host_buffer.tensor
+                self._host_buffers = host_buffers
+                logger.info(
+                    "Allocated %d exact-size pinned host buffers (%.2f GB) for PreemptOffload CPU KV caches.",
+                    len(host_buffers),
+                    sum(buffer.nbytes for buffer in host_buffers) / (1024**3),
+                )
+                return cpu_kv_caches
+            except Exception:
+                logger.warning(
+                    "Exact aclrtMallocHost allocation failed for PreemptOffload CPU KV caches; "
+                    "releasing %d partial allocation(s) and falling back to torch pin_memory.",
+                    len(host_buffers),
+                    exc_info=True,
+                )
+                _, _, failed_buffers = self._release_host_buffers(host_buffers)
+                host_buffers.clear()
+                cpu_kv_caches.clear()
+                if failed_buffers:
+                    self._host_buffers = failed_buffers
+                    logger.warning(
+                        "Retained %d partial exact pinned host buffer(s) after aclrtFreeHost failure; "
+                        "ownership preserved for retry.",
+                        len(failed_buffers),
+                    )
+        else:
+            logger.warning(
+                "aclrtMallocHost/aclrtFreeHost unavailable; "
+                "falling back to torch.zeros(..., pin_memory=True) for PreemptOffload CPU KV caches."
+            )
+        return self._allocate_torch_cpu_kv_caches(unique_gpu_caches, cpu_shapes)
+
+    @staticmethod
+    def _allocate_torch_cpu_kv_caches(
+        unique_gpu_caches: dict[str, torch.Tensor],
+        cpu_shapes: dict[str, tuple[int, ...]],
+    ) -> dict[str, torch.Tensor]:
+        return {
+            name: torch.zeros(
+                cpu_shapes[name],
+                dtype=gpu_tensor.dtype,
+                pin_memory=True,
+                device="cpu",
+            )
+            for name, gpu_tensor in unique_gpu_caches.items()
+        }
 
     @staticmethod
     def _is_conv_state(spec: MambaSpec, state_idx: int) -> bool:
@@ -480,3 +690,90 @@ class PreemptOffloadWorker:
         )
         self._completed_store_events = {}
         return meta
+
+    @staticmethod
+    def _release_host_buffers(
+        host_buffers: list[_ExactPinnedHostBuffer],
+    ) -> tuple[int, int, list[_ExactPinnedHostBuffer]]:
+        """Release buffers, returning success counts and buffers still owned."""
+        released = 0
+        released_bytes = 0
+        failed: list[_ExactPinnedHostBuffer] = []
+        for buffer in reversed(host_buffers):
+            try:
+                if buffer.release():
+                    released += 1
+                    released_bytes += buffer.nbytes
+            except Exception:
+                logger.warning(
+                    "Failed to release an exact pinned host buffer; preserving ownership for retry.",
+                    exc_info=True,
+                )
+                failed.append(buffer)
+        return released, released_bytes, list(reversed(failed))
+
+    def shutdown(self) -> None:
+        """Wait for in-flight transfers and release pinned CPU KV buffers.
+
+        Safe to call repeatedly or after partial initialization. Buffers whose
+        aclrtFreeHost call fails are retained for a later retry or finalizer.
+        """
+        if not getattr(self, "_shutdown", False):
+            self._shutdown = True
+
+            for _event_idx, event in list(getattr(self, "_load_events", None) or ()):
+                try:
+                    event.synchronize()
+                except Exception:
+                    logger.warning("Failed to synchronize PreemptOffload load event during shutdown.", exc_info=True)
+            load_stream = getattr(self, "load_stream", None)
+            store_stream = getattr(self, "store_stream", None)
+            cpu_kv_caches = getattr(self, "cpu_kv_caches", None)
+            if load_stream is not None or store_stream is not None or cpu_kv_caches:
+                npu = getattr(torch, "npu", None)
+                if npu is not None:
+                    try:
+                        npu.synchronize()
+                    except Exception:
+                        logger.warning("torch.npu.synchronize() failed during PreemptOffload shutdown.", exc_info=True)
+
+            for attr in (
+                "_load_events",
+                "_pending_load_event_indices",
+                "_submitted_load_event_indices",
+                "_submitted_store_event_indices",
+                "_completed_store_events",
+            ):
+                value = getattr(self, attr, None)
+                if value is not None:
+                    value.clear()
+            self._load_hwm = -1
+            self._connector_metadata = None
+            self._load_stream_waited = False
+            self.load_stream = None
+            self.store_stream = None
+            self.cpu_kv_caches = None
+            self.gpu_kv_caches = None
+            bindings = getattr(self, "mamba_conv_cache_bindings", None)
+            if bindings is not None:
+                bindings.clear()
+
+        host_buffers = getattr(self, "_host_buffers", None) or []
+        if not host_buffers:
+            return
+        self._host_buffers = []
+        released, released_bytes, failed_buffers = self._release_host_buffers(host_buffers)
+        if failed_buffers:
+            self._host_buffers = failed_buffers
+        logger.info(
+            "PreemptOffloadWorker shutdown released %d/%d exact pinned host buffers (%.2f GB).",
+            released,
+            len(host_buffers),
+            released_bytes / (1024**3),
+        )
+        if failed_buffers:
+            logger.warning(
+                "PreemptOffloadWorker shutdown retained %d/%d exact pinned host buffers after aclrtFreeHost failure.",
+                len(failed_buffers),
+                len(host_buffers),
+            )

@@ -322,8 +322,22 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
             self._connectors[store_index].shutdown()
             self._connectors[hisparse_index].shutdown()
             return
+        # Release host pinned memory before device-resetting children (e.g. Store).
+        release_host_memory = [
+            connector
+            for connector in self._connectors
+            if getattr(connector, "release_host_memory_before_device_reset", False)
+        ]
+        remaining = [
+            connector
+            for connector in self._connectors
+            if not getattr(connector, "release_host_memory_before_device_reset", False)
+        ]
         # Release provider waits before joining the store's receive threads.
-        self._connectors[:] = [*self._layerwise_slot_release_providers, *self._non_slot_release_connectors]
+        provider_ids = {id(provider) for provider in self._layerwise_slot_release_providers}
+        providers = [connector for connector in remaining if id(connector) in provider_ids]
+        non_providers = [connector for connector in remaining if id(connector) not in provider_ids]
+        self._connectors[:] = [*release_host_memory, *providers, *non_providers]
         super().shutdown()
 
     def wait_for_layer_load_ready(self, layer_name: str) -> None:

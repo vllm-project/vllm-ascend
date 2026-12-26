@@ -934,3 +934,29 @@ def test_mamba_state_copy_skipped_without_deferral():
     connector.wait_for_layer_load("model.layers.7.linear_attn")
 
     first.wait_for_layer_load.assert_called_once_with("model.layers.7.linear_attn")
+
+
+def test_shutdown_releases_host_memory_children_before_store_and_keeps_provider_order():
+    call_order: list[str] = []
+
+    class FakeChild:
+        def __init__(self, name: str, *, host_memory: bool = False):
+            self.name = name
+            self.release_host_memory_before_device_reset = host_memory
+
+        def shutdown(self) -> None:
+            call_order.append(self.name)
+
+    store = FakeChild("store")
+    host_memory = FakeChild("preempt-offload", host_memory=True)
+    provider = FakeChild("provider")
+    connector = AscendMultiConnector.__new__(AscendMultiConnector)
+    connector._hisparse_store_shutdown_order = None
+    connector._connectors = [store, host_memory, provider]
+    connector._layerwise_slot_release_providers = [provider]
+    connector._non_slot_release_connectors = [store, host_memory]
+
+    connector.shutdown()
+
+    assert call_order == ["preempt-offload", "provider", "store"]
+    assert connector._connectors == [host_memory, provider, store]

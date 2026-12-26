@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import ctypes
+import gc
 import sys
 import types
 from contextlib import nullcontext
@@ -1115,6 +1117,7 @@ def test_worker_registers_largest_same_pointer_view(reverse, large_scale):
 
     module = "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.worker"
     with (
+        patch(f"{module}._get_acl_host_runtime", return_value=None),
         patch(f"{module}.torch.zeros", side_effect=unpinned_zeros),
         patch(f"{module}.torch.npu.Stream"),
         patch(f"{module}.get_kv_cache_tensor_layers", side_effect=lambda t: t.layers),
@@ -1172,6 +1175,7 @@ def test_worker_keeps_mamba_views_separate_from_attention(reverse, attention_sca
 
     module = "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.worker"
     with (
+        patch(f"{module}._get_acl_host_runtime", return_value=None),
         patch(f"{module}.torch.zeros", side_effect=unpinned_zeros),
         patch(f"{module}.torch.npu.Stream"),
         patch(f"{module}.get_kv_cache_tensor_layers", side_effect=lambda t: t.layers),
@@ -1285,6 +1289,7 @@ def test_worker_only_deduplicates_identical_mamba_state_views(difference):
 
     module = "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.worker"
     with (
+        patch(f"{module}._get_acl_host_runtime", return_value=None),
         patch(f"{module}.torch.zeros", side_effect=unpinned_zeros),
         patch(f"{module}.torch.npu.Stream"),
         patch(f"{module}.get_kv_cache_tensor_layers", side_effect=lambda t: t.layers),
@@ -1412,3 +1417,444 @@ def test_pcp_offload_local_round_trip_waits_for_all_workers(pcp, tp, pp, dcp, sh
     )
     scheduler._process_preempt_store_event.assert_called_once_with(5)
     assert scheduler._store_event_pending_counts == {}
+
+
+class _FakeAclHostRuntime:
+    """In-memory aclrtMallocHost/aclrtFreeHost backed by real aligned ctypes buffers."""
+
+    def __init__(self, fail_at_call: int | None = None):
+        self.fail_at_call = fail_at_call
+        self.alloc_calls: list[int] = []
+        self.free_calls: list[int] = []
+        self.free_rc_by_addr: dict[int, int] = {}
+        self.raise_on_free: set[int] = set()
+        self._buffers: dict[int, ctypes.Array] = {}
+
+    def malloc_host(self, num_bytes: int) -> int:
+        call_index = len(self.alloc_calls)
+        self.alloc_calls.append(num_bytes)
+        if self.fail_at_call is not None and call_index == self.fail_at_call:
+            raise RuntimeError(f"injected aclrtMallocHost failure at call {call_index}")
+        backing = (ctypes.c_char * (num_bytes + 4096))()
+        aligned = (ctypes.addressof(backing) + 4095) & ~4095
+        self._buffers[aligned] = backing
+        return aligned
+
+    def free_host(self, addr: int) -> int:
+        self.free_calls.append(addr)
+        if addr in self.raise_on_free:
+            raise RuntimeError(f"injected aclrtFreeHost exception for 0x{addr:x}")
+        rc = self.free_rc_by_addr.get(addr, 0)
+        if rc != 0:
+            return rc
+        self._buffers.pop(addr, None)
+        return 0
+
+    def runtime(self) -> SimpleNamespace:
+        return SimpleNamespace(malloc_host=self.malloc_host, free_host=self.free_host)
+
+
+def _worker_register_config(layers: list[str], num_blocks: int = 3) -> SimpleNamespace:
+    size = sum(num_blocks * 16 for _ in layers)
+    return SimpleNamespace(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[SimpleNamespace(size=size, layers=layers)],
+        kv_cache_groups=[SimpleNamespace(layer_names=layers, kv_cache_spec=SimpleNamespace())],
+    )
+
+
+def test_worker_exact_pinned_host_allocation_and_shutdown_idempotent():
+    module = "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.worker"
+    gpu_tensor = torch.arange(48, dtype=torch.uint8).view(3, 16)
+    fake = _FakeAclHostRuntime()
+    worker = PreemptOffloadWorker(
+        SimpleNamespace(speculative_config=None),
+        _worker_register_config(["layer.0"]),
+        None,
+    )
+
+    with (
+        patch(f"{module}._get_acl_host_runtime", return_value=fake.runtime()),
+        patch(f"{module}.torch.npu.Stream"),
+        patch(f"{module}.get_kv_cache_tensor_layers", side_effect=lambda t: t.layers),
+    ):
+        worker.register_kv_caches({"layer.0": gpu_tensor})
+
+    assert fake.alloc_calls == [48]
+    assert fake.free_calls == []
+    assert len(worker._host_buffers) == 1
+    cpu_tensor = worker.cpu_kv_caches["layer.0"]
+    assert cpu_tensor.shape == gpu_tensor.shape
+    assert cpu_tensor.dtype == torch.uint8
+    assert cpu_tensor.is_contiguous()
+    assert torch.all(cpu_tensor == 0)
+    cpu_tensor.copy_(gpu_tensor)
+    gpu_tensor.zero_()
+    gpu_tensor.copy_(cpu_tensor)
+    torch.testing.assert_close(gpu_tensor, torch.arange(48, dtype=torch.uint8).view(3, 16))
+
+    with patch(f"{module}.torch.npu.synchronize") as npu_synchronize:
+        worker.shutdown()
+        worker.shutdown()
+    npu_synchronize.assert_called_once_with()
+    assert len(fake.free_calls) == 1
+    assert worker.cpu_kv_caches is None
+    assert worker.gpu_kv_caches is None
+    assert worker.load_stream is None
+    assert worker.store_stream is None
+    assert worker._host_buffers == []
+
+    del worker
+    gc.collect()
+    assert len(fake.free_calls) == 1
+
+
+def test_worker_exact_pinned_allocation_partial_failure_rolls_back_and_falls_back():
+    module = "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.worker"
+    gpu_a = torch.zeros(3, 16, dtype=torch.uint8)
+    gpu_b = torch.zeros(3, 24, dtype=torch.uint8)
+    fake = _FakeAclHostRuntime(fail_at_call=1)
+    worker = PreemptOffloadWorker(
+        SimpleNamespace(speculative_config=None),
+        _worker_register_config(["layer.a", "layer.b"]),
+        None,
+    )
+    real_zeros = torch.zeros
+    zeros_calls: list[tuple[tuple[int, ...], bool]] = []
+    freed_at_zeros_entry: list[int] = []
+
+    def spy_zeros(shape, *, dtype=None, device=None, pin_memory=False):
+        freed_at_zeros_entry.append(len(fake.free_calls))
+        zeros_calls.append((tuple(shape), bool(pin_memory)))
+        return real_zeros(shape, dtype=dtype, device=device, pin_memory=False)
+
+    with (
+        patch(f"{module}._get_acl_host_runtime", return_value=fake.runtime()),
+        patch(f"{module}.torch.zeros", side_effect=spy_zeros),
+        patch(f"{module}.torch.npu.Stream"),
+        patch(f"{module}.get_kv_cache_tensor_layers", side_effect=lambda t: t.layers),
+    ):
+        worker.register_kv_caches({"layer.a": gpu_a, "layer.b": gpu_b})
+
+    assert fake.alloc_calls == [48, 72]
+    # The partial buffer is released before the PyTorch fallback allocates.
+    assert freed_at_zeros_entry == [1, 1]
+    assert len(fake.free_calls) == 1
+    assert zeros_calls == [((3, 16), True), ((3, 24), True)]
+    assert worker._host_buffers == []
+    assert tuple(worker.cpu_kv_caches["layer.a"].shape) == (3, 16)
+    assert tuple(worker.cpu_kv_caches["layer.b"].shape) == (3, 24)
+
+    with patch(f"{module}.torch.npu.synchronize"):
+        worker.shutdown()
+    assert len(fake.free_calls) == 1
+
+
+def test_worker_exact_pinned_frombuffer_failure_releases_once_and_falls_back():
+    module = "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.worker"
+    gpu_tensor = torch.zeros(3, 16, dtype=torch.uint8)
+    fake = _FakeAclHostRuntime()
+    worker = PreemptOffloadWorker(
+        SimpleNamespace(speculative_config=None),
+        _worker_register_config(["layer.0"]),
+        None,
+    )
+    real_zeros = torch.zeros
+
+    def unpinned_zeros(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return real_zeros(*args, **kwargs)
+
+    with (
+        patch(f"{module}._get_acl_host_runtime", return_value=fake.runtime()),
+        patch(f"{module}.torch.frombuffer", side_effect=RuntimeError("frombuffer failed")),
+        patch(f"{module}.torch.zeros", side_effect=unpinned_zeros),
+        patch(f"{module}.torch.npu.Stream"),
+        patch(f"{module}.get_kv_cache_tensor_layers", side_effect=lambda t: t.layers),
+    ):
+        worker.register_kv_caches({"layer.0": gpu_tensor})
+
+    assert fake.alloc_calls == [48]
+    assert len(fake.free_calls) == 1
+    assert worker._host_buffers == []
+    assert tuple(worker.cpu_kv_caches["layer.0"].shape) == (3, 16)
+    del worker
+    gc.collect()
+    assert len(fake.free_calls) == 1
+
+
+def test_worker_exact_pinned_runtime_unavailable_falls_back_to_torch():
+    module = "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.worker"
+    gpu_tensor = torch.zeros(3, 16, dtype=torch.float16)
+    worker = PreemptOffloadWorker(
+        SimpleNamespace(speculative_config=None),
+        _worker_register_config(["layer.0"]),
+        None,
+    )
+    real_zeros = torch.zeros
+    zeros_calls: list[tuple[tuple[int, ...], bool]] = []
+
+    def spy_zeros(shape, *, dtype=None, device=None, pin_memory=False):
+        zeros_calls.append((tuple(shape), bool(pin_memory)))
+        return real_zeros(shape, dtype=dtype, device=device, pin_memory=False)
+
+    with (
+        patch(f"{module}._get_acl_host_runtime", return_value=None),
+        patch(f"{module}.torch.zeros", side_effect=spy_zeros),
+        patch(f"{module}.torch.npu.Stream"),
+        patch(f"{module}.get_kv_cache_tensor_layers", side_effect=lambda t: t.layers),
+    ):
+        worker.register_kv_caches({"layer.0": gpu_tensor})
+
+    assert zeros_calls == [((3, 16), True)]
+    assert worker._host_buffers == []
+    assert worker.cpu_kv_caches["layer.0"].dtype == torch.float16
+    assert tuple(worker.cpu_kv_caches["layer.0"].shape) == (3, 16)
+
+
+def test_preempt_offload_worker_shutdown_synchronizes_and_clears_state():
+    module = "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.worker"
+    worker = PreemptOffloadWorker.__new__(PreemptOffloadWorker)
+    event = MagicMock()
+    worker._shutdown = False
+    worker._load_events = [(2, event)]
+    worker._load_hwm = 2
+    worker._pending_load_event_indices = {2}
+    worker._submitted_load_event_indices = {2}
+    worker._submitted_store_event_indices = {5}
+    worker._completed_store_events = {5: 1}
+    worker._connector_metadata = PreemptOffloadMetadata(preempt_load_event=2)
+    worker._load_stream_waited = True
+    worker.load_stream = MagicMock()
+    worker.store_stream = MagicMock()
+    worker.cpu_kv_caches = {"x": torch.zeros(1)}
+    worker.gpu_kv_caches = {"x": torch.zeros(1)}
+    worker.mamba_conv_cache_bindings = {"x": MambaConvCacheBinding((1, 1), torch.float32)}
+    worker._host_buffers = []
+
+    with patch(f"{module}.torch.npu.synchronize") as npu_synchronize:
+        worker.shutdown()
+        worker.shutdown()
+
+    event.synchronize.assert_called_once_with()
+    npu_synchronize.assert_called_once_with()
+    assert worker._load_events == []
+    assert worker._load_hwm == -1
+    assert worker._pending_load_event_indices == set()
+    assert worker._submitted_load_event_indices == set()
+    assert worker._submitted_store_event_indices == set()
+    assert worker._completed_store_events == {}
+    assert worker._connector_metadata is None
+    assert worker._load_stream_waited is False
+    assert worker.load_stream is None
+    assert worker.store_stream is None
+    assert worker.cpu_kv_caches is None
+    assert worker.gpu_kv_caches is None
+    assert worker.mamba_conv_cache_bindings == {}
+    assert worker._host_buffers == []
+
+
+def test_preempt_offload_connector_shutdown_releases_worker_once():
+    connector = PreemptOffloadConnectorV1.__new__(PreemptOffloadConnectorV1)
+    worker_handler = MagicMock()
+    scheduler_manager = MagicMock()
+    connector.worker_handler = worker_handler
+    connector.scheduler_manager = scheduler_manager
+
+    assert PreemptOffloadConnectorV1.release_host_memory_before_device_reset is True
+    connector.shutdown()
+    connector.shutdown()
+
+    worker_handler.shutdown.assert_called_once_with()
+    assert connector.worker_handler is None
+    assert connector.scheduler_manager is None
+
+
+def test_preempt_offload_connector_shutdown_scheduler_role_is_safe():
+    connector = PreemptOffloadConnectorV1.__new__(PreemptOffloadConnectorV1)
+    connector.worker_handler = None
+    connector.scheduler_manager = MagicMock()
+
+    connector.shutdown()
+    connector.shutdown()
+
+    assert connector.worker_handler is None
+    assert connector.scheduler_manager is None
+
+
+@pytest.mark.parametrize("failure_mode", ["return_code", "exception"])
+def test_exact_pinned_buffer_release_failure_preserves_ownership_and_retries(failure_mode):
+    module = "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.worker"
+    gpu_tensor = torch.zeros(3, 16, dtype=torch.uint8)
+    fake = _FakeAclHostRuntime()
+    worker = PreemptOffloadWorker(
+        SimpleNamespace(speculative_config=None),
+        _worker_register_config(["layer.0"]),
+        None,
+    )
+    with (
+        patch(f"{module}._get_acl_host_runtime", return_value=fake.runtime()),
+        patch(f"{module}.torch.npu.Stream"),
+        patch(f"{module}.get_kv_cache_tensor_layers", side_effect=lambda t: t.layers),
+    ):
+        worker.register_kv_caches({"layer.0": gpu_tensor})
+
+    buffer = worker._host_buffers[0]
+    addr = buffer._addr
+    cpu_tensor = worker.cpu_kv_caches["layer.0"]
+    if failure_mode == "return_code":
+        fake.free_rc_by_addr[addr] = 7
+        match = "failed with error code 7"
+    else:
+        fake.raise_on_free.add(addr)
+        match = "raised during release"
+
+    with pytest.raises(RuntimeError, match=match):
+        buffer.release()
+
+    assert buffer._released is False
+    assert buffer._addr == addr
+    assert buffer._finalizer is not None
+    assert buffer._finalizer.alive
+    assert buffer.tensor is cpu_tensor
+    assert cpu_tensor[0, 0].item() == 0
+
+    fake.free_rc_by_addr.clear()
+    fake.raise_on_free.clear()
+    with patch(f"{module}.torch.npu.synchronize"):
+        worker.shutdown()
+    assert buffer.release() is False
+    assert len(fake.free_calls) == 2
+    assert worker._host_buffers == []
+    assert buffer._released is True
+    assert buffer._addr == 0
+
+
+def test_worker_shutdown_reports_only_successful_releases_and_retries_failures():
+    module = "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.worker"
+    gpu_a = torch.zeros(3, 16, dtype=torch.uint8)
+    gpu_b = torch.zeros(3, 24, dtype=torch.uint8)
+    fake = _FakeAclHostRuntime()
+    worker = PreemptOffloadWorker(
+        SimpleNamespace(speculative_config=None),
+        _worker_register_config(["layer.a", "layer.b"]),
+        None,
+    )
+    with (
+        patch(f"{module}._get_acl_host_runtime", return_value=fake.runtime()),
+        patch(f"{module}.torch.npu.Stream"),
+        patch(f"{module}.get_kv_cache_tensor_layers", side_effect=lambda t: t.layers),
+    ):
+        worker.register_kv_caches({"layer.a": gpu_a, "layer.b": gpu_b})
+
+    failed_buffer = worker._host_buffers[0]
+    failed_addr = failed_buffer._addr
+    fake.free_rc_by_addr[failed_addr] = 5
+
+    with patch(f"{module}.torch.npu.synchronize"), patch(f"{module}.logger") as mock_logger:
+        worker.shutdown()
+    assert len(fake.free_calls) == 2
+    assert worker._host_buffers == [failed_buffer]
+    assert failed_buffer._released is False
+    assert failed_buffer._addr == failed_addr
+    assert failed_buffer._finalizer is not None
+    assert failed_buffer._finalizer.alive
+    info_call = next(call for call in mock_logger.info.call_args_list if "shutdown released" in call.args[0])
+    assert info_call.args[1:] == (1, 2, pytest.approx(72 / (1024**3)))
+    retained_warning = next(call for call in mock_logger.warning.call_args_list if "shutdown retained" in call.args[0])
+    assert retained_warning.args[1:] == (1, 2)
+
+    fake.free_rc_by_addr.clear()
+    with patch(f"{module}.torch.npu.synchronize"), patch(f"{module}.logger") as mock_logger:
+        worker.shutdown()
+    assert len(fake.free_calls) == 3
+    assert worker._host_buffers == []
+    assert failed_buffer._released is True
+    info_call = next(call for call in mock_logger.info.call_args_list if "shutdown released" in call.args[0])
+    assert info_call.args[1:] == (1, 1, pytest.approx(48 / (1024**3)))
+
+
+def test_worker_registration_aborts_and_preserves_old_buffers_when_release_fails():
+    module = "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.worker"
+    gpu_tensor = torch.zeros(3, 16, dtype=torch.uint8)
+    fake = _FakeAclHostRuntime()
+    worker = PreemptOffloadWorker(
+        SimpleNamespace(speculative_config=None),
+        _worker_register_config(["layer.0"]),
+        None,
+    )
+    with (
+        patch(f"{module}._get_acl_host_runtime", return_value=fake.runtime()),
+        patch(f"{module}.torch.npu.Stream"),
+        patch(f"{module}.get_kv_cache_tensor_layers", side_effect=lambda t: t.layers),
+    ):
+        worker.register_kv_caches({"layer.0": gpu_tensor})
+
+    old_buffer = worker._host_buffers[0]
+    old_addr = old_buffer._addr
+    old_tensor = worker.cpu_kv_caches["layer.0"]
+    fake.free_rc_by_addr[old_addr] = 9
+
+    with (
+        patch(f"{module}._get_acl_host_runtime", return_value=fake.runtime()),
+        patch(f"{module}.torch.npu.Stream"),
+        patch(f"{module}.get_kv_cache_tensor_layers", side_effect=lambda t: t.layers),
+        pytest.raises(RuntimeError, match="Failed to release 1/1 previous PreemptOffload"),
+    ):
+        worker.register_kv_caches({"layer.0": gpu_tensor})
+
+    assert fake.alloc_calls == [48]
+    assert fake.free_calls == [old_addr]
+    assert worker._host_buffers == [old_buffer]
+    assert worker.cpu_kv_caches is None
+    assert worker.gpu_kv_caches is None
+    assert old_buffer._released is False
+    assert old_buffer._addr == old_addr
+    assert old_buffer.tensor is old_tensor
+    assert old_tensor[0, 0].item() == 0
+
+    fake.free_rc_by_addr.clear()
+    with (
+        patch(f"{module}._get_acl_host_runtime", return_value=fake.runtime()),
+        patch(f"{module}.torch.npu.Stream"),
+        patch(f"{module}.get_kv_cache_tensor_layers", side_effect=lambda t: t.layers),
+    ):
+        worker.register_kv_caches({"layer.0": gpu_tensor})
+    assert fake.alloc_calls == [48, 48]
+    assert len(fake.free_calls) == 2
+    assert worker._host_buffers != [old_buffer]
+    assert len(worker._host_buffers) == 1
+    with patch(f"{module}.torch.npu.synchronize"):
+        worker.shutdown()
+    assert len(fake.free_calls) == 3
+
+
+def test_worker_exact_pinned_buffers_finalizer_releases_without_shutdown():
+    module = "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.worker"
+    gpu_tensor = torch.zeros(3, 16, dtype=torch.uint8)
+    fake = _FakeAclHostRuntime()
+    worker = PreemptOffloadWorker(
+        SimpleNamespace(speculative_config=None),
+        _worker_register_config(["layer.0"]),
+        None,
+    )
+    with (
+        patch(f"{module}._get_acl_host_runtime", return_value=fake.runtime()),
+        patch(f"{module}.torch.npu.Stream"),
+        patch(f"{module}.get_kv_cache_tensor_layers", side_effect=lambda t: t.layers),
+    ):
+        worker.register_kv_caches({"layer.0": gpu_tensor})
+
+    assert fake.alloc_calls == [48]
+    assert fake.free_calls == []
+    cpu_tensor = worker.cpu_kv_caches["layer.0"]
+    assert cpu_tensor._backing_buffer is worker._host_buffers[0]  # type: ignore[attr-defined]
+    del worker
+    gc.collect()
+    # The tensor still owns the backing buffer, so the host allocation stays alive.
+    assert fake.free_calls == []
+    del cpu_tensor
+    gc.collect()
+    assert len(fake.free_calls) == 1
+    gc.collect()
+    assert len(fake.free_calls) == 1
