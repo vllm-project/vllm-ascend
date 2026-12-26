@@ -125,14 +125,21 @@ class DeviceInfo:
         npu_map_info: dict[str, dict[str, str]] = {}
         npu_info, _ = execute_command(["npu-smi", "info", "-m"])
         npu_map = [line.strip() for line in npu_info.splitlines() if line.strip()]
+        if not npu_map:
+            raise RuntimeError("Failed to get NPU map info from command 'npu-smi info -m'.")
 
         header = DeviceInfo.split_npu_smi_header(npu_map[0])
+        if "NPU ID" not in header:
+            raise RuntimeError("Failed to parse header from command 'npu-smi info -m'.")
         npu_id_idx = header.index("NPU ID")
         chip_id_idx = header.index("Chip ID") if "Chip ID" in header else None
         chip_logic_id_idx = header.index("Chip Logic ID") if "Chip Logic ID" in header else None
+        min_cols = max(idx for idx in (npu_id_idx, chip_id_idx, chip_logic_id_idx) if idx is not None) + 1
 
         for line in npu_map[1:]:
             parts = line.split()
+            if len(parts) < min_cols:
+                continue
             npu_id = parts[npu_id_idx]
 
             chip_id = "0"
@@ -294,7 +301,10 @@ class CpuAlloc:
         if len(nodes) != 1:
             return cpu_list
         node = list(nodes)[0]
-        next_node = (node + 1) % len(self.numa_to_cpu_map)
+        sorted_nodes = sorted(self.numa_to_cpu_map)
+        if node not in self.numa_to_cpu_map:
+            return cpu_list
+        next_node = sorted_nodes[(sorted_nodes.index(node) + 1) % len(sorted_nodes)]
         extended = cpu_list[:]
         for cpu in self.numa_to_cpu_map[next_node]:
             if cpu in self.device_info.allowed_cpus:
