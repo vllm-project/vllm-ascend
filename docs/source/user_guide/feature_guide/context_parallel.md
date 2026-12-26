@@ -38,8 +38,8 @@ PCP support is experimental. The following table shows the basic backend support
 
 KDA PCP requires its head count to be divisible by `TP × PCP`. Qwen3.8-Flash-Next PCP requires `DCP=1`, with GDN key/value head counts divisible by `TP × PCP`.
 
-For Qwen3.5 MoE, set `--prefill-context-parallel-size` and `--tensor-parallel-size` so that their product divides both the GDN key head count and the GDN value head count. Keep `--decode-context-parallel-size` at 1.
-On A2 and A3, INT8 GQA gathers the current K/V rows within each PCP group. Each rank keeps its local query heads and uses the usual TP rules for sharding or replicating KV heads.
+On A2 and A3, INT8 GQA supports PCP with tensor parallelism (TP). Keep `--decode-context-parallel-size` at 1.
+Each rank keeps its local queries and gathers the current K/V rows within its PCP group. KV heads follow the usual TP sharding or replication rules.
 
 !!! note "Legacy DSA-CP"
 

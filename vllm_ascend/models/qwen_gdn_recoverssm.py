@@ -111,25 +111,12 @@ def gdn_mamba_state_dtype_from_config(vllm_config: "VllmConfig") -> tuple[torch.
     return (*dtypes, torch.float32) if _uses_gdn_recoverssm(vllm_config) else dtypes
 
 
-def uses_head_sharded_gdn(config: "VllmConfig") -> bool:
-    """Keep recurrent state allocation, worker metadata and layer sharding in sync."""
-    # TODO: Replace this model check when upstream exposes GDN head sharding
-    # as a model capability shared by the worker and cache planner.
-    hf = getattr(config.model_config, "hf_text_config", None)
-    return (
-        getattr(getattr(config, "parallel_config", None), "prefill_context_parallel_size", 1) > 1
-        and getattr(hf, "model_type", None) == "qwen3_5_moe_text"
-    )
-
-
 def gdn_mamba_state_shape_from_config(vllm_config: "VllmConfig") -> tuple[tuple[int, ...], ...]:
     # Imported only when descriptors are requested, not during selector validation.
     from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
 
     hf = vllm_config.model_config.hf_text_config
     tp_size = vllm_config.parallel_config.tensor_parallel_size
-    if uses_head_sharded_gdn(vllm_config):
-        tp_size *= vllm_config.parallel_config.prefill_context_parallel_size
     spec = vllm_config.speculative_config
     num_spec = (spec.num_speculative_tokens or 0) if spec is not None else 0
     shapes = MambaStateShapeCalculator.gated_delta_net_state_shape(

@@ -49,7 +49,6 @@ from vllm.v1.worker.utils import AttentionGroup, groups_with_metadata_builders
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
-from vllm_ascend.models.qwen_gdn_recoverssm import uses_head_sharded_gdn
 from vllm_ascend.utils import (
     model_uses_kimi_kda,
     model_uses_kpool_indexer,
@@ -413,11 +412,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
 
     def _uses_global_mamba_pcp(self) -> bool:
         model_config = self.vllm_config.model_config
-        return (
-            model_uses_kpool_indexer(model_config)
-            or model_uses_kimi_kda(model_config)
-            or uses_head_sharded_gdn(self.vllm_config)
-        )
+        return model_uses_kpool_indexer(model_config) or model_uses_kimi_kda(model_config)
 
     def prepare_attn(
         self,
