@@ -169,11 +169,10 @@ def test_launcher_grid_strides_and_empty_batch(launch, tokens):
 @pytest.mark.parametrize("tokens,replicated", [(1, False), (4, False), (1024, False), (1025, False), (1024, True)])
 def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, replicated):
     source = (ROOT / "vllm_ascend/attention/gdn.py").read_text()
-    cls = next(
-        n for n in ast.parse(source).body if isinstance(n, ast.ClassDef) and n.name == "AscendGatedDeltaNetAttention"
-    )
-    node = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "forward")
-    node.decorator_list = []
+    nodes = ast.parse(source).body
+    supports_mega = next(n for n in nodes if isinstance(n, ast.FunctionDef) and n.name == "_supports_mega_gdn_prefill")
+    cls = next(n for n in nodes if isinstance(n, ast.ClassDef) and n.name == "AscendGatedDeltaNetAttention")
+    methods = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in ("forward", "_forward_default")]
     x, ba = inputs(tokens=tokens)
     if replicated:
         ba = ba.repeat(1, 2)
@@ -195,13 +194,19 @@ def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, replicated):
     monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_attention_core_norm_with_output", core, raising=False)
     scope = {
         "torch": torch,
+        "GatedDeltaNetAttention": SimpleNamespace,
         "rearrange": rearrange,
         "supports_gdn_prepare": supports,
         "fla_fused_gdn_prepare": fused,
         "get_forward_context": lambda: SimpleNamespace(attn_metadata={}),
     }
-    exec(compile(ast.Module(body=[node], type_ignores=[]), "gdn.py", "exec"), scope)
-    layer = SimpleNamespace(
+    exec(compile(ast.Module(body=[supports_mega, *methods], type_ignores=[]), "gdn.py", "exec"), scope)
+
+    class Layer(SimpleNamespace):
+        forward = scope["forward"]
+        _forward_default = scope["_forward_default"]
+
+    layer = Layer(
         out_proj=lambda x: (x, None),
         in_proj_qkvz=lambda h: (x, None),
         in_proj_ba=lambda h: (ba, None),
@@ -214,7 +219,7 @@ def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, replicated):
         prefix="test",
         _split_ba_for_tp=lambda ba: (ba[:, :32], ba[:, 32:64]),
     )
-    output = scope["forward"](layer, torch.zeros(tokens, 1, dtype=torch.bfloat16))
+    output = layer.forward(torch.zeros(tokens, 1, dtype=torch.bfloat16))
     assert torch.equal(output, 2 * original_x[:, 8192:])
     assert len(launch) == int(not replicated and tokens > 1)
     assert torch.equal(x, original_x) and torch.equal(ba, original_ba)
