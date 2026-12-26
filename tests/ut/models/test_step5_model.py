@@ -8,10 +8,12 @@
 
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest import TestCase
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from vllm.config import CompilationMode
 from vllm.model_executor.models.utils import PPMissingLayer
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec
@@ -516,3 +518,33 @@ def test_update_physical_experts_metadata_updates_moe_layers():
         assert moe.n_local_physical_experts == 16
         assert moe.n_redundant_experts == 4
         moe.experts.update_expert_map.assert_called_once_with()
+
+
+class TestStep5Pipeline(TestCase):
+    def test_middle_stage_preserves_residual_dtype_and_full_rows(self):
+        # Construct through the wrapper: the constructor used to shadow the FP32 factory.
+        pp = SimpleNamespace(is_first_rank=False, is_last_rank=False)
+        config = SimpleNamespace(
+            hidden_size=16, vocab_size=32, num_hidden_layers=3, moe_num_experts=2, tie_word_embeddings=False
+        )
+        with (
+            patch.object(step5_model, "get_pp_group", return_value=pp),
+            patch.object(step5_model, "make_layers", return_value=(1, 2, [])),
+        ):
+            for fp32, expected in ((True, torch.float32), (False, torch.bfloat16)):
+                for sp in (False, True):
+                    with self.subTest(fp32=fp32, sp=sp):
+                        config.fp32_residual_connection = fp32
+                        model = AscendStep5ForCausalLM(
+                            vllm_config=SimpleNamespace(
+                                model_config=SimpleNamespace(hf_config=config),
+                                parallel_config=SimpleNamespace(use_sequence_parallel_moe=sp),
+                                compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
+                            )
+                        )
+                        tensors = model.make_empty_intermediate_tensors(
+                            batch_size=6, dtype=torch.bfloat16, device=torch.device("cpu")
+                        )
+                        self.assertEqual(set(tensors.tensors), {"hidden_states"})
+                        self.assertEqual(tensors["hidden_states"].dtype, expected)
+                        self.assertEqual(tensors["hidden_states"].shape, (6, config.hidden_size))

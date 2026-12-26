@@ -400,6 +400,7 @@ def construct_worker(setup, worker_class=None, cache_dtype="auto", *, is_mm_enco
     assert worker._weight_update_is_draft is False
     assert worker.profiler is None
     assert worker._pp_send_work == []
+    assert worker._pp_recv_specs is None
     assert worker._sleep_mode_backend is None
     assert worker.worker_sentinel is None
     assert worker.profiler_config is config.profiler_config

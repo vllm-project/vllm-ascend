@@ -307,6 +307,9 @@ a5:
       - name: mr-v2-mtp-logprobs-a5
         os: linux-a5-1
         tests: tests/e2e/nightly/single_node/model_runner_v2/test_mtp_logprobs.py
+      - name: mr-v2-step5-pp-a5
+        os: linux-a5-4
+        tests: tests/e2e/nightly/single_node/model_runner_v2/test_step5_pp.py
       - name: glm-5.2-w4a4c8-dspark-gqa-a5-v2
         os: linux-a5-8
         config_file_path: GLM-5.2-W4A4C8-DSpark-GQA-A5-V2.yaml
