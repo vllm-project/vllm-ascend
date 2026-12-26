@@ -465,9 +465,8 @@ class TestAscendStoreConnector(unittest.TestCase):
             # A2 embedded mode also skips the A3 standalone-config requirement
             # when MMC_LOCAL_CONFIG_PATH is unset.
             worker.reset_mock()
-            env = dict(os.environ)
-            env.pop("MMC_LOCAL_CONFIG_PATH", None)
-            with patch.dict(os.environ, env, clear=True):
+            with patch.dict(os.environ):
+                os.environ.pop("MMC_LOCAL_CONFIG_PATH", None)
                 AscendStoreConnector(config, KVConnectorRole.WORKER, cache)
             worker.assert_called_once()
             validate.assert_not_called()
