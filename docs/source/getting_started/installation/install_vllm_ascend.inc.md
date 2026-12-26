@@ -58,6 +58,30 @@ Choose one of the following methods to install `vllm` and `vllm-ascend`. PyTorch
 
         This option tells pip to trust the host even when HTTPS validation fails, which weakens protection against man-in-the-middle attacks. Use it only when you trust the network and cannot fix the certificate configuration.
 
+    ??? tip "If `arctic-inference` is built against the wrong Python"
+
+        `arctic-inference`, a dependency of `vllm-ascend`, compiles a C extension during installation. On a host with more than one Python version, its CMake setup can select the system interpreter instead of the one running pip, and the installation stops with an error like:
+
+        ```text
+        Could NOT find Python (missing: Python_INCLUDE_DIRS Development.Module)
+          (found suitable version "3.10.12", minimum required is "3.10")
+        ```
+
+        Point CMake at the interpreter that runs pip, then retry the installation. In the commands below, use the versioned interpreter when `python3` is not the one running pip, for example `python3.12`:
+
+        ```bash
+        PYTHON_BIN="$(python3 -c 'import sys; print(sys.executable)')"
+        PYTHON_INCLUDE="$("$PYTHON_BIN" -c 'import sysconfig; print(sysconfig.get_path("include"))')"
+        export CMAKE_ARGS="${CMAKE_ARGS:+$CMAKE_ARGS }-DPython_EXECUTABLE=$PYTHON_BIN -DPython_INCLUDE_DIR=$PYTHON_INCLUDE"
+
+        pip install \
+            --extra-index-url https://download.pytorch.org/whl/cpu/ \
+            --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi \
+            "vllm-ascend=={{ release_vllm_ascend_version }}"
+        ```
+
+        The same `CMAKE_ARGS` value applies to the uv and source installation methods. This build failure comes from the dependency itself; see [ArcticInference#280](https://github.com/snowflakedb/ArcticInference/issues/280).
+
     Check the device build type:
 
     <!-- doctest: installation-pip-device-check -->
