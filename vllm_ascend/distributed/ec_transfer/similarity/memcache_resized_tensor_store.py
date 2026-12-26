@@ -604,15 +604,27 @@ class MemcacheResizedTensorStore(CacheStore):
         return regular_requests_batches, oversized_requests_batches
 
     def shutdown(self) -> None:
-        self._similarity_compute_executor.shutdown(wait=True)
+        errors: list[Exception] = []
+        try:
+            self._similarity_compute_executor.shutdown(wait=True)
+        except Exception as error:
+            errors.append(error)
         recv_buffer = self._recv_buffer
-        if recv_buffer is None:
-            return
-        self._synchronize_npu(recv_buffer)
-        if self._recv_buffer_registered:
-            self._backend.unregister_buffer(
-                [recv_buffer.data_ptr()],
-                [recv_buffer.nbytes],
-            )
-            self._recv_buffer_registered = False
-        self._recv_buffer = None
+        if recv_buffer is not None:
+            try:
+                self._synchronize_npu(recv_buffer)
+            except Exception as error:
+                errors.append(error)
+            if self._recv_buffer_registered:
+                try:
+                    self._backend.unregister_buffer(
+                        [recv_buffer.data_ptr()],
+                        [recv_buffer.nbytes],
+                    )
+                    self._recv_buffer_registered = False
+                except Exception as error:
+                    errors.append(error)
+            if not self._recv_buffer_registered:
+                self._recv_buffer = None
+        if errors:
+            raise errors[0]
