@@ -12,8 +12,14 @@ from vllm_ascend.worker.worker import NPUWorker
 
 
 @pytest.mark.parametrize("fails", [False, True])
-def test_idle_dummy_batch_scopes_and_restores_config(fails):
+@pytest.mark.parametrize("cross_dp", [False, True])
+def test_idle_dummy_batch_scopes_and_restores_config(fails, cross_dp):
     config = VllmConfig()
+    if cross_dp:
+        if not hasattr(config.parallel_config, "tensor_parallel_group_sizes"):
+            pytest.skip("Requires vLLM vocabulary groups")
+        config.parallel_config.data_parallel_size = 2
+        config.parallel_config.tensor_parallel_group_sizes = {"lm_head": 2}
     outer_config = VllmConfig()
 
     def dummy(num_tokens, **kwargs):
@@ -28,6 +34,8 @@ def test_idle_dummy_batch_scopes_and_restores_config(fails):
         }
         if not vllm_version_is("0.35.0"):
             expected["allow_skip_drafts"] = True
+        if cross_dp:
+            expected["join_dp_sampling"] = True
         assert kwargs == expected
         if fails:
             raise RuntimeError("dummy failed")

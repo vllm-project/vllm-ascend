@@ -63,6 +63,7 @@ def _make_runner():
         sparse_kv_offload_config=SimpleNamespace(enabled=False),
         kvpp_config=SimpleNamespace(size=1),
     )
+    runner.parallel_config = SimpleNamespace(supports_prompt_logprobs=True)
     runner.vllm_config = SimpleNamespace(
         speculative_config=None,
         kv_transfer_config=None,
@@ -149,7 +150,7 @@ def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_t
         lambda _config, *, require_fused_mc2_for_decode, **kwargs: require_fused_mc2_for_decode and base_can_skip,
     )
     monkeypatch.setattr(module + "lmhead_tp_enable", lambda: lmhead_tp)
-    monkeypatch.setattr(module + "requires_lmhead_dp_sync", lambda _config: lmhead_tp and dcp_size == 1)
+    monkeypatch.setattr(module + "requires_vocab_dp_sync", lambda _config: lmhead_tp and dcp_size == 1)
     monkeypatch.setattr(module + "skip_dp_coordination", lambda: scope("dp_skip"))
     runner.model_state.finish_execution.side_effect = lambda *, failed: events.append(("finish", failed))
 
@@ -1226,6 +1227,7 @@ def test_replicated_draft_profile_keeps_target_sampling_local(
     runner.vllm_config.parallel_config.prefill_context_parallel_size = pcp
     runner.speculative_config = SimpleNamespace(max_num_new_slots_for_drafting=0)
     runner.num_speculative_steps = 3
+    runner._draft_logits_per_request = 3
     runner.input_buffers = InputBuffers(2, 32, runner.device)
     runner.kv_connector = Mock()
     runner.lora_config = None
@@ -3668,6 +3670,7 @@ def test_supports_v2_triton_warmup():
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
     runner = object.__new__(NPUModelRunner)
+    runner.parallel_config = SimpleNamespace(supports_prompt_logprobs=True)
     cases = (
         (False, False, True),
         (True, False, False),

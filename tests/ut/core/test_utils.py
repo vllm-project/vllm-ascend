@@ -947,12 +947,13 @@ def test_recompute_append_prefill_requires_compatible_dp_routes(
 
 @pytest.mark.parametrize("lmhead", [False, True])
 @pytest.mark.parametrize("dcp", [1, 2])
-def test_requires_lmhead_dp_sync_is_scoped_to_v2_reduced_padding(monkeypatch, lmhead, dcp):
+@pytest.mark.parametrize("cross_dp", [False, True])
+def test_requires_vocab_dp_sync(monkeypatch, lmhead, dcp, cross_dp):
     config = SimpleNamespace(
-        parallel_config=SimpleNamespace(decode_context_parallel_size=dcp),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=dcp, has_cross_dp_tp=cross_dp),
     )
     monkeypatch.setattr(utils, "lmhead_tp_enable", lambda: lmhead)
-    assert utils.requires_lmhead_dp_sync(config) is (lmhead and dcp == 1)
+    assert utils.requires_vocab_dp_sync(config) is (cross_dp or (lmhead and dcp == 1))
 
 
 def test_is_hif8_c8_kv_quant_tolerates_missing_cache_config():

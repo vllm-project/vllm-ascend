@@ -255,6 +255,18 @@ def build_compatibility_fingerprint(
             "mix_placement": _canonicalize_fingerprint_value(getattr(ascend_config, "mix_placement", None)),
         },
     }
+    pc = vllm_config.parallel_config
+    sizes = getattr(pc, "tensor_parallel_group_sizes", None)
+    if isinstance(sizes, dict) and sizes:
+        # Equal-shaped legacy and upstream shards can contain different rows.
+        from vllm.distributed import get_pcp_group
+
+        descriptor["vocab_layout"] = (
+            sizes,
+            pc.tensor_parallel_size,
+            pc.prefill_context_parallel_size,
+            get_pcp_group().rank_in_group if pc.prefill_context_parallel_size > 1 else 0,
+        )
     canonical_json = json.dumps(
         _canonicalize_fingerprint_value(descriptor),
         sort_keys=True,

@@ -29,7 +29,7 @@ from vllm_ascend.models.hy_v4_flash.dfly21 import Fuse012DFlyDraft, LocalHeadInp
 from vllm_ascend.models.hy_v4_flash.dfly_config import FUSE012
 from vllm_ascend.ops.vocab_parallel_embedding import AscendLogitsProcessor, requires_draft_vocab_dp_sync
 from vllm_ascend.utils import vllm_version_is
-from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
+from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin, draft_vocab_capacity
 
 from .aclgraph import DFlyAclGraphManager
 from .target_reuse import AscendDFlyTargetReuse
@@ -264,8 +264,10 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
             )
 
     def _run_query_model(self, count, metadata, slots, cg_mode):
+        batch = count // self.num_query_per_req
         with (
-            self._lmhead_pad_size_context(pad_size=count // self.num_query_per_req),
+            draft_vocab_capacity(count, batch, graph=cg_mode != CUDAGraphMode.NONE),
+            self._lmhead_pad_size_context(pad_size=batch),
             self.model.use_attention_metadata(metadata),
         ):
             # The per-layer adapter consumes metadata through its context.
@@ -376,7 +378,7 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
                 return result.fill_(-1)
             # Every rank runs the shared bucket. _prepare_query masks local K=0
             # and idle ranks before the upstream query model reads their inputs.
-            num_reqs = dp_sync_state.num_reqs
+            num_reqs = getattr(dp_sync_state, "draft_num_reqs", dp_sync_state.num_reqs)
             dummy_run, num_speculative_tokens = False, None
         elif not local_reqs:
             return result.fill_(-1)

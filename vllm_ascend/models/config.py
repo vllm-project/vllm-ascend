@@ -263,10 +263,13 @@ def validate_model_config(vllm_config: VllmConfig, ascend_config: AscendConfig) 
                 "DiffusionGemma on Ascend does not support prefill context parallelism. "
                 "Set --prefill-context-parallel-size to 1."
             )
-        if ascend_config.finegrained_tp_config.lmhead_tensor_parallel_size > 1:
+        if (
+            ascend_config.finegrained_tp_config.lmhead_tensor_parallel_size > 1
+            or getattr(vllm_config.parallel_config, "lm_head_dp_size", 1) > 1
+        ):
             raise ValueError(
                 "DiffusionGemma on Ascend does not support fine-grained LM-head tensor parallelism. "
-                "Set finegrained_tp_config.lmhead_tensor_parallel_size to 1 or omit it."
+                "Set finegrained_tp_config.lmhead_tensor_parallel_size to 1 or omit it. Disable tp.lm_head."
             )
         if not is_950():
             raise ValueError("DiffusionGemma on Ascend requires an Ascend 950DT NPU.")

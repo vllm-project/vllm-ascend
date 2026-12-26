@@ -26,6 +26,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
+import pytest
 from pydantic import ValidationError
 from vllm.config import DeviceConfig, KernelConfig, KVTransferConfig
 from vllm.config import VllmConfig as _VllmConfig
@@ -3215,3 +3216,48 @@ class TestEplbConfig(TestBase):
 
         self.assertEqual(ascend_config.eplb_config, EplbConfig(load_collection_phase="prefill"))
         self.assertEqual(test_vllm_config.additional_config, additional_config)
+
+
+def test_vocab_tp_overrides_only_enabled_groups(request):
+    config = VllmConfig()
+    request.addfinalizer(clear_ascend_config)
+    pc = config.parallel_config
+    pc.tensor_parallel_size = pc.prefill_context_parallel_size = 2
+    pc.data_parallel_size = 4
+    original = {"embed_tokens": 4, "lm_head": 8}
+    pc.tensor_parallel_group_sizes = original
+    legacy = {"embedding_tensor_parallel_size": 4, "lmhead_tensor_parallel_size": 0}
+    config.additional_config = {"finegrained_tp_config": legacy}
+    for _ in range(2):  # Driver and worker construct their own AscendConfig.
+        fg = init_ascend_config(config).finegrained_tp_config
+        assert pc.tensor_parallel_group_sizes == {"embed_tokens": 16, "lm_head": 8}
+        assert fg.embedding_tensor_parallel_size == 1
+        assert config.additional_config["finegrained_tp_config"]["embedding_tensor_parallel_size"] == 4
+    assert original == {"embed_tokens": 4, "lm_head": 8}
+
+    draft = FinegrainedTPConfig(lmhead_tensor_parallel_size=4)
+    draft.sync_vocab_tp_to_upstream(pc, is_draft=True)
+    assert pc.tensor_parallel_group_sizes["lm_head"] == 8
+    assert draft.lmhead_tensor_parallel_size == 1
+
+    fg = FinegrainedTPConfig(lmhead_tensor_parallel_size=2)
+    fg.sync_vocab_tp_to_upstream(SimpleNamespace())
+    assert fg.lmhead_tensor_parallel_size == 2
+    pc.prefill_context_parallel_size = 1
+    fg.sync_vocab_tp_to_upstream(pc)
+    assert pc.tensor_parallel_group_sizes["lm_head"] == 4
+    assert fg.lmhead_tensor_parallel_size == 1
+
+
+def test_invalid_vocab_tp_leaves_configuration_intact():
+    pc = SimpleNamespace(
+        tensor_parallel_size=1,
+        prefill_context_parallel_size=1,
+        data_parallel_size=4,
+        tensor_parallel_group_sizes={},
+    )
+    fg = FinegrainedTPConfig(embedding_tensor_parallel_size=2, lmhead_tensor_parallel_size=3)
+    with pytest.raises(ValueError, match="lm_head"):
+        fg.sync_vocab_tp_to_upstream(pc)
+    assert pc.tensor_parallel_group_sizes == {}
+    assert fg.embedding_tensor_parallel_size == 2

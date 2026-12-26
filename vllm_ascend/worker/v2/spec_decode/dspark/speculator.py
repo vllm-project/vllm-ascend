@@ -346,10 +346,9 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         is_profile: bool = False,
         num_speculative_tokens: int | None = None,
     ) -> torch.Tensor:
-        # PCP restores global requests for the replicated draft, whereas the
-        # target DP sync describes its rank-local batch. Negotiate draft
-        # capacity independently for PCP.
-        sync_state = None if self.pcp_manager is not None else dp_sync_state
+        # Newer target syncs include the request count before PCP dispatch.
+        vocab_sync = getattr(dp_sync_state, "vocab_num_reqs", None) is not None
+        sync_state = dp_sync_state if self.pcp_manager is None or vocab_sync else None
         if dummy_run and skip_attn_for_dummy_run:
             # Profiling runs the draft with its own query token count, which
             # can differ from the target batch. Let forward_context coordinate
@@ -365,7 +364,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             # The runner still masks drafts using the local K.
             if self.model_state.force_draft:
                 num_speculative_tokens = None
-            elif sync_state is not None and (lmhead_tp_enable() or embedding_tp_enable()):
+            elif sync_state is not None and (vocab_sync or lmhead_tp_enable() or embedding_tp_enable()):
                 # Vocabulary collectives need the same query pass on active and idle DP peers.
                 num_speculative_tokens = 0 if sync_state.skip_drafts else None
         self.draft_graph_replay_metadata = None
