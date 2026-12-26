@@ -4,6 +4,7 @@
 [Side-Effect Policy] Delegate KV movement to the configured children.
 """
 
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any, cast
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -73,29 +74,6 @@ def _normalize_hisparse_metrics(data: dict[str, Any]) -> None:
         entry = data.pop(connector.__name__, None)
         if entry is not None:
             data[MooncakeConnectorV2.__name__] = entry
-
-
-class _DecodeCapacityShutdown:
-    """Track unfinished cleanup without changing Core's child order."""
-
-    def __init__(self, child_names: list[str]) -> None:
-        self._store_index: int | None = child_names.index("AscendStoreConnector")
-        self._pending = [i for i in range(len(child_names)) if i != self._store_index]
-
-    def shutdown(self, children: list["KVConnectorBaseType"]) -> None:
-        # On construction failure only the successfully built prefix exists.
-        try:
-            if self._store_index is not None and self._store_index < len(children):
-                children[self._store_index].shutdown()
-            self._store_index = None
-        finally:
-            # Store owns no request buffers. PD must stop before HiSparse can
-            # release Host memory. Keep a failing index for the next attempt.
-            while self._pending:
-                index = self._pending[-1]
-                if index < len(children):
-                    children[index].shutdown()
-                self._pending.pop()
 
 
 class AscendMultiConnector(MultiConnector, SupportsHMA):
@@ -191,11 +169,9 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         if "HiSparseConnector" in names and "MooncakeConnectorStoreV1" in names:
             raise ValueError("Use AscendStoreConnector when combining the pool with HiSparseConnector.")
         self._hisparse_store_shutdown_order: tuple[int, int] | None = None
-        self._decode_shutdown: _DecodeCapacityShutdown | None = None
         mode = hisparse_store_mode(transfer)
         if mode is HiSparseStoreMode.DECODE_CAPACITY:
             _validate_hisparse_decode_topology(vllm_config)
-            self._decode_shutdown = _DecodeCapacityShutdown(child_names)
         elif mode is HiSparseStoreMode.COLOCATED:
             colocated_pair = {"HiSparseConnector", "AscendStoreConnector"}
             # Both children share the local Host Source and Indexer import path.
@@ -234,8 +210,10 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
                 kv_cache_config=kv_cache_config,
             )
         except Exception:
-            if self._decode_shutdown is not None:
-                self._decode_shutdown.shutdown(getattr(self, "_connectors", []))
+            if mode is HiSparseStoreMode.DECODE_CAPACITY and getattr(self, "_connectors", None):
+                # Core logs each cleanup failure. Preserve the original construction error.
+                with suppress(Exception):
+                    super().shutdown()
             raise
         # Only standalone Push can keep WRITEs in flight across the step boundary.
         for child in self._connectors:
@@ -381,9 +359,6 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
             provider.wait_for_layer_reuse(layer_idx)
 
     def shutdown(self) -> None:
-        if self._decode_shutdown is not None:
-            self._decode_shutdown.shutdown(self._connectors)
-            return
         if self._hisparse_store_shutdown_order is not None:
             store_index, hisparse_index = self._hisparse_store_shutdown_order
             # Join the Store's transfers before freeing HiSparse Host memory.

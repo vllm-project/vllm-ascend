@@ -1120,7 +1120,7 @@ def test_decode_capacity_selects_children_and_forwards_config(layerwise, backend
     [(2, False), (2, True), (1, True), (0, False)],
     ids=["last-pull", "last-push", "middle-push", "first-pull"],
 )
-def test_decode_capacity_unwinds_pd_before_hisparse(store_position, layerwise, fail_init):
+def test_decode_capacity_shutdown_and_rollback(store_position, layerwise, fail_init):
     from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 
     from vllm_ascend.distributed.kv_transfer.kv_p2p import hisparse_pd
@@ -1142,9 +1142,12 @@ def test_decode_capacity_unwinds_pd_before_hisparse(store_position, layerwise, f
         ],
     )
     source = MagicMock()
+    source.return_value.is_producer = False
     store = MagicMock(return_value=MagicMock(spec=AscendStoreConnector))
     factories = [source, MooncakeConnectorV2]
     factories.insert(store_position, store)
+    expected = ["hisparse", "pd"]
+    expected.insert(store_position, "store")
     calls = []
     source.return_value.shutdown.side_effect = lambda: calls.append("hisparse")
     store.return_value.shutdown.side_effect = lambda: calls.append("store")
@@ -1162,52 +1165,38 @@ def test_decode_capacity_unwinds_pd_before_hisparse(store_position, layerwise, f
             failing.side_effect = RuntimeError("init failed")
             with pytest.raises(RuntimeError, match="init failed"):
                 AscendMultiConnector(config, KVConnectorRole.WORKER, cache)
-            assert calls == (["pd", "hisparse"] if store_position == 2 else ["store", "hisparse"])
+            assert calls == expected[:-1]
         else:
             connector = AscendMultiConnector(config, KVConnectorRole.WORKER, cache)
             configure_hook.assert_not_called()
             connector.shutdown()
-            connector.shutdown()
-            assert calls == ["store", "pd", "hisparse"]
+            assert calls == expected
         worker.assert_called_once()
         if layerwise and (not fail_init or store_position == 2):
             worker.return_value.shutdown.assert_called_once_with()
 
 
-@pytest.mark.parametrize(
-    ("failures", "first", "retry"),
-    [
-        (("pd",), ["store", "pd"], ["pd", "hisparse"]),
-        (("store",), ["store", "pd", "hisparse"], ["store"]),
-        (("store", "pd"), ["store", "pd"], ["store", "pd", "hisparse"]),
-        (("store", "hisparse"), ["store", "pd", "hisparse"], ["store", "hisparse"]),
-    ],
-)
-def test_decode_capacity_retries_shutdown_without_freeing_live_host_memory(failures, first, retry):
-    calls = []
-    pending = set(failures)
-
-    def close(name):
-        calls.append(name)
-        if name in pending:
-            pending.remove(name)
-            raise RuntimeError(name)
+@pytest.mark.parametrize("fail_init", [False, True], ids=["shutdown", "rollback"])
+def test_decode_capacity_store_failure_does_not_skip_other_children(fail_init):
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 
     config = _decode_capacity_config()
-    entries = config.kv_transfer_config.kv_connector_extra_config["connectors"]
-    entries.insert(1, entries.pop())
-    children = [MagicMock() for _ in entries]
-    for child, name in zip(children, ("hisparse", "store", "pd")):
-        child.shutdown.side_effect = lambda name=name: close(name)
-    with patch.object(MultiConnector, "__init__", lambda self, **_: setattr(self, "_connectors", list(children))):
+    children = config.kv_transfer_config.kv_connector_extra_config["connectors"]
+    children.insert(0, children.pop())
+    store, source, pd = [MagicMock(return_value=MagicMock(is_producer=False)) for _ in children]
+    store.return_value.shutdown.side_effect = RuntimeError("store failed")
+    if fail_init:
+        pd.side_effect = RuntimeError("init failed")
+    with (
+        patch.object(KVConnectorFactory, "get_connector_class", side_effect=[store, source, pd]),
+        patch.object(MultiConnector, "all_children_support_hma", return_value=True),
+        pytest.raises(RuntimeError, match="init failed" if fail_init else "store failed"),
+    ):
         connector = AscendMultiConnector(config, KVConnectorRole.SCHEDULER, None)
-    with pytest.raises(RuntimeError, match=failures[-1]) as error:
         connector.shutdown()
-    if len(failures) == 2:
-        assert str(error.value.__context__) == "store"
-    assert calls == first
-    calls.clear()
-    connector.shutdown()
-    connector.shutdown()
-    assert calls == retry
-    assert connector._connectors == children
+    store.return_value.shutdown.assert_called_once_with()
+    source.return_value.shutdown.assert_called_once_with()
+    if fail_init:
+        pd.return_value.shutdown.assert_not_called()
+    else:
+        pd.return_value.shutdown.assert_called_once_with()
