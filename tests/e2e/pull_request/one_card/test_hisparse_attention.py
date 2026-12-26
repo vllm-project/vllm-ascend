@@ -172,6 +172,8 @@ def test_c8_attention_uses_existing_native_operator(strided, capture, index_mode
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
     impl.enable_sparse_sfa_c8 = True
     impl.kv_lora_rank = 512
+    impl.qk_rope_head_dim = 64
+    impl.sfa_qsfa_packed_kv_head_dim = 656
     impl.scale = 1 / math.sqrt(576)
     impl._c8_length_workspace = lambda: (query_end, key_length)
 
@@ -272,6 +274,7 @@ def test_preprocess_writes_hisparse_mapping_once(cache_dtype, capture, monkeypat
     impl.c8_cache_dtype = torch.float8_e4m3fn
     impl.sfa_qsfa_tile_size = 128
     impl.kv_lora_rank, impl.qk_rope_head_dim, impl.num_kv_heads = 512, 64, 1
+    impl.sfa_qsfa_packed_kv_head_dim = width
     impl._kv_staging_capacity = block
     impl._kv_workspace = lambda dtype: scratch
     impl.kv_a_layernorm = SimpleNamespace(weight=gamma, variance_epsilon=1e-5)
@@ -359,6 +362,7 @@ def test_c8_prolog_keeps_parent_outputs_and_hisparse_destination(rows, capture, 
     impl.enable_sparse_sfa_c8 = True
     impl.c8_cache_dtype = torch.float8_e4m3fn
     impl.q_lora_rank, impl.kv_lora_rank, impl.qk_rope_head_dim = 2048, 512, 64
+    impl.sfa_qsfa_packed_kv_head_dim = width
     impl.local_num_heads, impl.has_indexer = 8, True
     impl.is_pcp_decode_sharded = False
     impl.is_kv_consumer, impl.rl_weight_update_enabled = False, False

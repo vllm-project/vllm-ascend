@@ -120,7 +120,7 @@ def test_int8_resolver_refill_attention(capture, clip_capacity):
     query_rope = torch.randn(rows, 4, 64, dtype=torch.bfloat16)
     q, qr = query.npu(), query_rope.npu()
     lengths = tuple(torch.empty(1, dtype=torch.int32, device="npu") for _ in range(2))
-    impl = SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64, scale=576**-0.5)
+    impl = SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64, scale=576**-0.5, sfa_qsfa_packed_kv_head_dim=width)
     impl._c8_length_workspace = lambda: lengths
     runtime = HiSparseRuntime.__new__(HiSparseRuntime)
     runtime._host_cache, runtime.cache_ops = host, ops
