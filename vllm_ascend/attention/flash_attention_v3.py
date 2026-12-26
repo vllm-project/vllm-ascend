@@ -71,7 +71,7 @@ class AscendFlashAttentionBackend(KVCacheViewMixin, AttentionBackend):
     # remain compatible with heterogeneous DCP/DSpark and BLHNC layouts.
     customize_spec = staticmethod(AscendAttentionBackend.customize_spec)
     get_dense_kv_cache_layout = staticmethod(AscendAttentionBackend.get_dense_kv_cache_layout)
-    get_kv_cache_view = staticmethod(AscendAttentionBackend.get_kv_cache_view)
+    bind_kv_cache = staticmethod(AscendAttentionBackend.bind_kv_cache)
 
     @staticmethod
     def get_name() -> str:

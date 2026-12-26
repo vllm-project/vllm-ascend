@@ -132,3 +132,17 @@ def create_kv_cache_runtime_views(config, backing, groups, kernel_block_sizes, s
         shared_layers=shared,
         allocate=lambda size: backing[:size],
     )
+
+
+def bind_kv_cache_views(backend, spec, page, *, layout=None, config=None, size=None):
+    """Bind a Core page through backend.bind_kv_cache and return the bound views."""
+    from types import SimpleNamespace
+
+    holder = SimpleNamespace(layer_name="layer.0", kv_cache=page)
+    holder.bind_kv_cache = lambda value: setattr(holder, "kv_cache", value)
+    if config is None and layout is not None:
+        config = SimpleNamespace(kv_cache_layout=layout, kv_cache_groups=[])
+    elif config is not None and layout is not None and not hasattr(config, "kv_cache_layout"):
+        config = SimpleNamespace(**vars(config), kv_cache_layout=layout)
+    backend.bind_kv_cache(holder, page, spec, config=config, size=size)
+    return holder.kv_cache

@@ -325,10 +325,11 @@ class AscendDSABackend(KVCacheViewMixin, AttentionBackend):
         return (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
 
     @classmethod
-    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, name=None):
-        """Return physical [B, N, H, C] data and optional scale views."""
+    def bind_kv_cache(cls, layer, page, spec, config=None, *, size=None):
+        """Bind physical [B, N, H, C] data and optional scale views."""
+        layer_name = getattr(layer, "layer_name", None) or getattr(layer, "prefix", None)
         _, num_blocks, kernel_block_size, planes = cls._resolve_page_grid(
-            spec, page, layout=layout, config=config, size=size, name=name, cls=cls
+            spec, page, config=config, size=size, name=layer_name, cls=cls
         )
         blocks, heads, states, _ = compute_layer_kv_cache_shape_bytes(spec, num_blocks, kernel_block_size)
         prefix = (blocks, states, heads)
@@ -337,7 +338,9 @@ class AscendDSABackend(KVCacheViewMixin, AttentionBackend):
         if getattr(spec, "scale_dim", 0):
             shapes += ((*prefix, spec.scale_dim),)
             dtypes += (spec.scale_dtype,)
-        return cls._slice_view_from_page(spec, page, shapes, dtypes, blocks=num_blocks, planes=planes, config=config)
+        layer.bind_kv_cache(
+            cls._slice_view_from_page(spec, page, shapes, dtypes, blocks=num_blocks, planes=planes, config=config)
+        )
 
     @staticmethod
     def get_scale_shape(num_blocks: int, block_size: int, scale_size: int) -> tuple[int, ...]:

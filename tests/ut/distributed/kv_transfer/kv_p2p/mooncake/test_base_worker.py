@@ -259,9 +259,11 @@ def test_register_int8_component_layouts(monkeypatch, qsa, layout, heads):
     num_blocks = 2
     raw = torch.empty(num_blocks * spec.page_size_bytes, dtype=torch.int8)
     if qsa:
+        from tests.kv_cache_utils import bind_kv_cache_views
+
         row_bytes = spec.page_size_bytes // spec.num_states
         page = raw.as_strided((num_blocks, 1, spec.num_states, row_bytes), (spec.page_size_bytes, spec.page_size_bytes, row_bytes, 1))
-        caches = AscendQSABackend.get_kv_cache_view(spec, page, layout=layout)
+        caches = bind_kv_cache_views(AscendQSABackend, spec, page, layout=layout)
     else:
         caches = qfa_int8_paged_cache_views(raw, num_blocks, heads, spec.head_size, spec.block_size)
     worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)

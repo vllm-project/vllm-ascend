@@ -23,8 +23,8 @@ from .weights import layer_weights, shared_weights
 
 class AscendInkling2AttentionBackend(AscendAttentionBackend):
     @classmethod
-    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, name=None):
-        return AscendAttentionBackend.get_kv_cache_view(spec, page, layout=layout, config=config, size=size, name=name)
+    def bind_kv_cache(cls, layer, page, spec, config=None, *, size=None):
+        return AscendAttentionBackend.bind_kv_cache(layer, page, spec, config=config, size=size)
 
 
 class AscendInkling2DecoderLayer(nn.Module):

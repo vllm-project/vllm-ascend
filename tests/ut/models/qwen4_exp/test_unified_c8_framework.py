@@ -421,8 +421,8 @@ def test_mx_v_scale_bind_reload_and_wake(monkeypatch, hnd, cache_dtype):
     page = torch.empty(3, 2, 256, width * 2, dtype=torch.uint8, device="meta")
     bind_kv_cache_to_layers(dict.fromkeys(context, page), context)
     backend = owner.get_attn_backend()
-    monkeypatch.setattr(backend, "get_kv_cache_view", Mock(return_value=views))
     spec = owner.get_kv_cache_spec(config)
+    monkeypatch.setattr(type(spec), "split", Mock(return_value=views))
     for layer in context.values():
         assert layer.kv_cache is page
         backend.bind_kv_cache(layer, page, spec)

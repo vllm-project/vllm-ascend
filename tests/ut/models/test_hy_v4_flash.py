@@ -1159,9 +1159,11 @@ def test_flash_backend_runtime_layout_contract():
     from vllm.v1.kv_cache_interface import MLAAttentionSpec
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
+    from tests.kv_cache_utils import bind_kv_cache_views
+
     spec = MLAAttentionSpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
     page = torch.empty(2, 1, 4, 8, dtype=torch.bfloat16)
-    (view,) = attention_backend.FlashAttentionBackend.get_kv_cache_view(spec, page, layout=KVCacheLayout.LBNHC)
+    (view,) = bind_kv_cache_views(attention_backend.FlashAttentionBackend, spec, page, layout=KVCacheLayout.LBNHC)
     assert view.shape == (2, 1, 4, 8)
     assert view.dtype == torch.bfloat16
     assert attention_backend.FlashAttentionBackend.supported_kv_cache_layouts() == (

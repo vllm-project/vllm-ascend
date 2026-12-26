@@ -473,11 +473,12 @@ class AscendSFABackend(SFACacheBackendMixin, AttentionBackend):
     accept_output_buffer: bool = True
 
     @classmethod
-    def get_kv_cache_view(cls, spec, page, **kwargs):
+    def bind_kv_cache(cls, layer, page, spec, config=None, *, size=None):
         """Colocated offload keeps Core's device pages and adds pinned host mirrors."""
-        device_views = super().get_kv_cache_view(spec, page, **kwargs)
+        super().bind_kv_cache(layer, page, spec, config=config, size=size)
         if not getattr(spec, "store_on_host", False):
-            return device_views
+            return
+        device_views = layer.kv_cache
         host: tuple[torch.Tensor | None, ...] = (None,) * len(device_views)
         if get_tp_group().rank_in_group == 0:
             buffers = empty_aligned_int8_cpu_tensors([v.nbytes for v in device_views], KV_CACHE_BUFFER_ALIGNMENT)
@@ -485,7 +486,7 @@ class AscendSFABackend(SFACacheBackendMixin, AttentionBackend):
         topk = allocate_kv_offload_topk_buffer_pair(
             get_current_vllm_config(), get_ascend_config().sparse_kv_offload_config
         )
-        return (*device_views, *host, *topk)
+        layer.bind_kv_cache((*device_views, *host, *topk))
 
     @staticmethod
     def get_name() -> str:

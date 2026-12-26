@@ -815,10 +815,11 @@ class AscendIndexerKPoolBackend(KVCacheViewMixin, AttentionBackend):
         return _SUPPORTED_KV_CACHE_LAYOUTS
 
     @classmethod
-    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, name=None):
-        """Slice compressed indexer keys (and optional per-state scales) in physical [B, N, H, C] order."""
+    def bind_kv_cache(cls, layer, page, spec, config=None, *, size=None):
+        """Bind compressed indexer keys (and optional per-state scales) in physical [B, N, H, C] order."""
+        layer_name = getattr(layer, "layer_name", None) or getattr(layer, "prefix", None)
         layout, num_blocks, kernel_block_size, planes = cls._resolve_page_grid(
-            spec, page, layout=layout, config=config, size=size, name=name, cls=cls
+            spec, page, config=config, size=size, name=layer_name, cls=cls
         )
         if layout not in (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC):
             raise ValueError(f"Indexer KPool cache does not support KV cache layout {layout.name}.")
@@ -841,7 +842,9 @@ class AscendIndexerKPoolBackend(KVCacheViewMixin, AttentionBackend):
             dtypes = (spec.dtype, spec.scale_dtype)
         else:
             shapes, dtypes = (key_shape,), (spec.dtype,)
-        return cls._slice_view_from_page(spec, page, shapes, dtypes, blocks=num_blocks, planes=planes, config=config)
+        layer.bind_kv_cache(
+            cls._slice_view_from_page(spec, page, shapes, dtypes, blocks=num_blocks, planes=planes, config=config)
+        )
 
     @staticmethod
     def get_kv_cache_shape(
@@ -1042,14 +1045,15 @@ class AscendIndexerKPoolTailBackend(KVCacheViewMixin, AttentionBackend):
         return _SUPPORTED_KV_CACHE_LAYOUTS
 
     @classmethod
-    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, name=None):
-        """Slice the per-request FP32 [k | gate] tail ring over shared small pages."""
+    def bind_kv_cache(cls, layer, page, spec, config=None, *, size=None):
+        """Bind the per-request FP32 [k | gate] tail ring over shared small pages."""
+        layer_name = getattr(layer, "layer_name", None) or getattr(layer, "prefix", None)
         resolved_layout, _, _, _ = cls._resolve_page_grid(
-            spec, page, layout=layout, config=config, size=size, name=name, cls=cls
+            spec, page, config=config, size=size, name=layer_name, cls=cls
         )
         if resolved_layout not in (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC):
             raise ValueError(f"Indexer KPool tail cache does not support KV cache layout {resolved_layout.name}.")
-        return super().get_kv_cache_view(spec, page, layout=resolved_layout, config=config, size=size, name=name)
+        super().bind_kv_cache(layer, page, spec, config=config, size=size)
 
     @staticmethod
     def get_kv_cache_shape(

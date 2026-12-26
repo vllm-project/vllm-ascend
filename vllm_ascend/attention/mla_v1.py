@@ -168,11 +168,11 @@ class AscendMLABackend(KVCacheViewMixin, AttentionBackend):
         return spec.contiguous_cache_components
 
     @classmethod
-    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, name=None):
+    def bind_kv_cache(cls, layer, page, spec, config=None, *, size=None):
         """MLA kernels consume physical [B, N, H, C] views in storage dtype elements."""
         if spec.mla_cache_layout is None:
             raise ValueError("MLA runtime views require an explicit mla_cache_layout.")
-        return super().get_kv_cache_view(spec, page, layout=layout, config=config, size=size, name=name)
+        super().bind_kv_cache(layer, page, spec, config=config, size=size)
 
     @staticmethod
     def get_impl_cls() -> type["MLAAttentionImpl"]:

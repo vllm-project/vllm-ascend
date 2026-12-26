@@ -51,7 +51,9 @@ def _make_qsa_kernel_page_cache(
     raw = backing[storage_offset : storage_offset + num_blocks * block_stride]
     page_stride = block_stride // kernel_pages
     page = raw.view(torch.int8).as_strided((num_blocks, 1, manager_block_size, spec.page_size_bytes // manager_block_size), (block_stride, spec.page_size_bytes // manager_block_size, spec.page_size_bytes // manager_block_size, 1))
-    key, value = AscendQSABackend.get_kv_cache_view(spec, page, size=kernel_block_size)
+    from tests.kv_cache_utils import bind_kv_cache_views
+
+    key, value = bind_kv_cache_views(AscendQSABackend, spec, page, size=kernel_block_size)
     return key, value
 
 

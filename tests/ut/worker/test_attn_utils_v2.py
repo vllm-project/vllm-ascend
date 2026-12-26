@@ -110,7 +110,7 @@ from vllm_ascend.worker.v2.utils import AscendV2KVBlockZeroer
 
 
 class SparseAttentionBackend(AscendAttentionBackend):
-    get_kv_cache_view = staticmethod(AscendAttentionBackend.get_kv_cache_view)
+    bind_kv_cache = staticmethod(AscendAttentionBackend.bind_kv_cache)
     uses_contiguous_cache_components = True
 
     @classmethod
@@ -515,7 +515,9 @@ def test_runner_pages_and_layer_views_share_block_copies(monkeypatch, padding, p
         assert layer.bind_kv_cache.call_args.args[0] is layer.kv_cache
     assert context["target"].kv_cache is context["alias"].kv_cache
     assert result["target"] is context["target"].kv_cache is page
-    key, value = AscendAttentionBackend.get_kv_cache_view(spec, page, layout=KVCacheLayout.LBNHC)
+    from tests.kv_cache_utils import bind_kv_cache_views
+
+    key, value = bind_kv_cache_views(AscendAttentionBackend, spec, page, layout=KVCacheLayout.LBNHC)
     assert key.untyped_storage().data_ptr() == value.untyped_storage().data_ptr() == storage.data_ptr()
     key[:2].fill_(3)
     value[:2].fill_(7)
@@ -573,7 +575,11 @@ def test_mla_backend_uses_spec_layout_for_padded_pages(layout):
     )
     raw = torch.zeros(2 * spec.page_size_bytes, dtype=torch.int8)
     page = raw.view(6, -1)
-    views = AscendMLABackend.get_kv_cache_view(spec, page, config=SimpleNamespace(num_blocks=2), size=128)
+    from tests.kv_cache_utils import bind_kv_cache_views
+
+    views = bind_kv_cache_views(
+        AscendMLABackend, spec, page, config=SimpleNamespace(num_blocks=2, kv_cache_groups=[]), size=128
+    )
     widths = (512, 64) if layout == "component_major" else (576,)
     for view, width in zip(views, widths, strict=True):
         assert view.shape == (6, 128, 1, width)
@@ -1414,7 +1420,9 @@ def test_dsv4_indexer_views_preserve_core_page_offset_and_padding(scale_dtype):
     raw = torch.zeros(64 + 3 * pitch, dtype=torch.int8)
     page = raw[64:].view(3, pitch)[:, : 32 * width].view(3, 1, 32, width)
 
-    key, scale = AscendDSAIndexerBackend.get_kv_cache_view(spec, page)
+    from tests.kv_cache_utils import bind_kv_cache_views
+
+    key, scale = bind_kv_cache_views(AscendDSAIndexerBackend, spec, page)
 
     assert key.shape == (3, 32, 1, 128) and key.data_ptr() == page.data_ptr()
     assert scale.shape == (3, 32, 1, 1) and scale.dtype == scale_dtype
@@ -3189,7 +3197,9 @@ def test_quantized_backend_binds_padded_core_pages(mxfp):
         spec = AscendQFAInt8CacheSpec(
             block_size=64, num_kv_heads=1, head_size=64, dtype=torch.int8, state_content_bytes=132
         )
-        views = AscendAttentionBackend.get_kv_cache_view(spec, page)
+        from tests.kv_cache_utils import bind_kv_cache_views
+
+        views = bind_kv_cache_views(AscendAttentionBackend, spec, page)
         offsets = [0, 4096, 4352]
     assert [v.data_ptr() - page.data_ptr() for v in views] == offsets
     for view in views:
@@ -3220,11 +3230,13 @@ def test_qfa_int8_rejects_incompatible_packet_geometry(monkeypatch):
     config.quant_config = SimpleNamespace(enable_qfa_int8_quant=True)
     original = replace(_plain_full_attention_spec(), dtype=torch.int8, kv_quant_mode=KVQuantMode.CUSTOM)
     spec = _run_get_kv_cache_spec(monkeypatch, config, original)["attn"]
+    from tests.kv_cache_utils import bind_kv_cache_views
+
     page = torch.empty(2, 2, spec.block_size, spec.head_size, dtype=spec.dtype)
     with pytest.raises(ValueError, match="equal K and V head sizes"):
-        AscendAttentionBackend.get_kv_cache_view(replace(spec, head_size_v=128), page)
+        bind_kv_cache_views(AscendAttentionBackend, replace(spec, head_size_v=128), page)
     with pytest.raises(ValueError, match="must divide"):
-        AscendAttentionBackend.get_kv_cache_view(spec, page, size=192)
+        bind_kv_cache_views(AscendAttentionBackend, spec, page, size=192)
 
 
 @pytest.mark.parametrize("cache_dtype", ["auto", "mxfp8", "int8"])
@@ -3241,7 +3253,9 @@ def test_get_kv_cache_spec_keeps_plain_spec_for_plain_backend(monkeypatch, cache
     assert spec.state_content_bytes is None
     page = torch.empty(2, spec.num_kv_heads, spec.block_size, spec.head_size + spec.head_size_v, dtype=original.dtype)
     with set_current_vllm_config(config):
-        views = AscendAttentionBackend.get_kv_cache_view(spec, page)
+        from tests.kv_cache_utils import bind_kv_cache_views
+
+        views = bind_kv_cache_views(AscendAttentionBackend, spec, page)
     assert tuple(v.shape for v in views) == ((2, 512, 2, 64),) * 2
     assert tuple(v.dtype for v in views) == (original.dtype,) * 2
 
@@ -3954,7 +3968,7 @@ def test_mla_cache_view_matches_group_kernel_pages(monkeypatch, manager_block_si
 
 def test_main_allocator_preserves_each_backend_kernel_size(monkeypatch):
     class LargerPageBackend(AscendAttentionBackend):
-        get_kv_cache_view = staticmethod(AscendAttentionBackend.get_kv_cache_view)
+        bind_kv_cache = staticmethod(AscendAttentionBackend.bind_kv_cache)
 
         @staticmethod
         def get_supported_kernel_block_sizes(kv_cache_spec=None):

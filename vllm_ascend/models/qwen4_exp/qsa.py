@@ -1853,11 +1853,46 @@ class AscendQSABackend(KVCacheViewMixin, UpstreamQSABackend):  # type: ignore[va
     uses_qsa_page_major_kv_view = True
 
     @classmethod
-    def bind_kv_cache(cls, layer, page, spec, config=None):
+    def bind_kv_cache(cls, layer, page, spec, config=None, *, size=GBSA_PAGE_SIZE):
         if getattr(layer, "hisparse_cache", None) is not None:
             return
-        layout = _resolve_page_layout(page, config)
-        views = cls.get_kv_cache_view(spec, page, layout=layout, config=config, size=GBSA_PAGE_SIZE)
+        layer_name = getattr(layer, "layer_name", None) or getattr(layer, "prefix", None)
+        layout, num_blocks, kernel_block_size, planes = cls._resolve_page_grid(
+            spec, page, config=config, size=size, name=layer_name, cls=cls
+        )
+        block_size = GBSA_PAGE_SIZE if kernel_block_size is None else kernel_block_size
+        if block_size != GBSA_PAGE_SIZE or spec.block_size % block_size:
+            raise ValueError("QSA manager blocks must split into 128-token kernel pages")
+        if spec.head_size != spec.head_size_v:
+            raise ValueError("QSA page-major K/V slots require symmetric head sizes")
+        pages = spec.block_size // block_size
+        runtime_blocks = num_blocks * pages
+        if layout is KVCacheLayout.LBHNC:
+
+            def _view_shape(tokens: int, width: int) -> tuple[int, ...]:
+                return (runtime_blocks, spec.num_kv_heads, tokens, width)
+        elif layout is KVCacheLayout.LBNHC:
+
+            def _view_shape(tokens: int, width: int) -> tuple[int, ...]:
+                return (runtime_blocks, tokens, spec.num_kv_heads, width)
+        else:
+            raise ValueError(f"QWEN4_EXP_QSA_ASCEND does not support KV cache layout {layout.name}.")
+        if isinstance(spec, (QSAMXSpec, QSAInt8C8Spec)):
+            ratio, remainder = divmod(page.shape[0], num_blocks)
+            if remainder or not ratio:
+                raise ValueError("Core views must contain whole manager pages.")
+            pitch = page.stride(0) * page.element_size() * ratio
+            raw_pages = page.view(torch.int8).as_strided((num_blocks, spec.page_size_bytes), (pitch, 1))
+            contiguous = planes and pitch == spec.page_size_bytes and raw_pages.is_contiguous()
+            views = spec.split(raw_pages, block_size, pitch, contiguous=contiguous, min_blocks=num_blocks, layout=layout)
+        else:
+            kv_shape = _view_shape(block_size, spec.head_size)
+            pair_bytes = 2 * block_size * spec.num_kv_heads * spec.head_size * get_dtype_size(spec.dtype)
+            if spec.page_size_bytes != pages * pair_bytes:
+                raise ValueError("QSA manager pages must contain contiguous kernel K/V pairs")
+            views = cls._slice_view_from_page(
+                spec, page, (kv_shape, kv_shape), (spec.dtype, spec.dtype), blocks=num_blocks, planes=planes, config=config
+            )
         if isinstance(spec, QSAMXSpec):
             QSAMXFPVScale.bind(layer, views)
         else:
@@ -1882,45 +1917,6 @@ class AscendQSABackend(KVCacheViewMixin, UpstreamQSABackend):  # type: ignore[va
     @staticmethod
     def get_builder_cls() -> type[AscendQSAMetadataBuilder]:
         return AscendQSAMetadataBuilder
-
-    @classmethod
-    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, name=None):
-        """Slice the physical K/V (and optional MXFP8/INT8 scale) views used by GBSA."""
-        layout, num_blocks, kernel_block_size, planes = cls._resolve_page_grid(
-            spec, page, layout=layout, config=config, size=size, name=name, cls=cls
-        )
-        block_size = GBSA_PAGE_SIZE if kernel_block_size is None else kernel_block_size
-        if block_size != GBSA_PAGE_SIZE or spec.block_size % block_size:
-            raise ValueError("QSA manager blocks must split into 128-token kernel pages")
-        if spec.head_size != spec.head_size_v:
-            raise ValueError("QSA page-major K/V slots require symmetric head sizes")
-        pages = spec.block_size // block_size
-        runtime_blocks = num_blocks * pages
-        if layout is KVCacheLayout.LBHNC:
-
-            def _view_shape(tokens: int, width: int) -> tuple[int, ...]:
-                return (runtime_blocks, spec.num_kv_heads, tokens, width)
-        elif layout is KVCacheLayout.LBNHC:
-
-            def _view_shape(tokens: int, width: int) -> tuple[int, ...]:
-                return (runtime_blocks, tokens, spec.num_kv_heads, width)
-        else:
-            raise ValueError(f"QWEN4_EXP_QSA_ASCEND does not support KV cache layout {layout.name}.")
-        if isinstance(spec, (QSAMXSpec, QSAInt8C8Spec)):
-            ratio, remainder = divmod(page.shape[0], num_blocks)
-            if remainder or not ratio:
-                raise ValueError("Core views must contain whole manager pages.")
-            pitch = page.stride(0) * page.element_size() * ratio
-            pages = page.view(torch.int8).as_strided((num_blocks, spec.page_size_bytes), (pitch, 1))
-            contiguous = planes and pitch == spec.page_size_bytes and pages.is_contiguous()
-            return spec.split(pages, block_size, pitch, contiguous=contiguous, min_blocks=num_blocks, layout=layout)
-        kv_shape = _view_shape(block_size, spec.head_size)
-        pair_bytes = 2 * block_size * spec.num_kv_heads * spec.head_size * get_dtype_size(spec.dtype)
-        if spec.page_size_bytes != pages * pair_bytes:
-            raise ValueError("QSA manager pages must contain contiguous kernel K/V pairs")
-        shapes = (kv_shape, kv_shape)
-        dtypes = (spec.dtype, spec.dtype)
-        return cls._slice_view_from_page(spec, page, shapes, dtypes, blocks=num_blocks, planes=planes, config=config)
 
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
@@ -2001,8 +1997,47 @@ class AscendQSAIndexerBackend(KVCacheViewMixin, QSAIndexerBackend):
     """Describe key-only raw rings and compressed pages for Ascend QSA."""
 
     @classmethod
-    def bind_kv_cache(cls, layer, page, spec, config=None):
-        views = cls.get_kv_cache_view(spec, page, layout=KVCacheLayout.LBNHC, config=config)
+    def bind_kv_cache(cls, layer, page, spec, config=None, *, size=None):
+        layer_name = getattr(layer, "layer_name", None) or getattr(layer, "prefix", None)
+        _, num_blocks, kernel_block_size, planes = cls._resolve_page_grid(
+            spec, page, layout=KVCacheLayout.LBNHC, config=config, size=size, name=layer_name, cls=cls
+        )
+        if isinstance(spec, CircularBufferSpec):
+            # A request owns one full raw ring, independent of GBSA's pages.
+            block_size = spec.block_size
+        else:
+            block_size = GBSA_PAGE_SIZE if kernel_block_size is None else kernel_block_size
+        if block_size <= 0 or spec.block_size % block_size or block_size % spec.tokens_per_state:
+            raise ValueError("QSA indexer block size must divide the manager block and align to compression")
+        runtime_blocks = num_blocks * (spec.block_size // block_size)
+        num_states = spec.get_num_kernel_states(block_size)
+        if not isinstance(spec, CircularBufferSpec) and spec.dtype == torch.uint8:
+            if spec.num_kv_heads != 1:
+                raise ValueError("Quantized QSA indexer requires a single key head")
+            if spec.head_size == INDEXER_MXFP4_PACKET_BYTES:
+                shapes = (
+                    (runtime_blocks, num_states, 1, INDEXER_MXFP4_KEY_BYTES),
+                    (
+                        runtime_blocks,
+                        num_states,
+                        1,
+                        INDEXER_MXFP4_SCALE_BYTES // MX_SCALE_PACK_SIZE,
+                        MX_SCALE_PACK_SIZE,
+                    ),
+                )
+                dtypes = (torch.uint8, torch.float8_e8m0fnu)
+            elif spec.head_size == INDEXER_HEAD_DIM + get_dtype_size(torch.float32):
+                shapes = ((runtime_blocks, num_states, 1, INDEXER_HEAD_DIM), (runtime_blocks, num_states, 1, 1))
+                dtypes = (torch.float8_e4m3fn, torch.float32)
+            else:
+                raise ValueError(f"Unsupported quantized QSA indexer packet width {spec.head_size}")
+        else:
+            # Indexer caches (raw_key_cache / compressed_key_cache) are single-head
+            # and downstream indexer kernels always consume [B, N, H, D] views even
+            # when main QSA negotiates HND (LBHNC / BLHNC).
+            shapes = ((runtime_blocks, num_states, spec.num_kv_heads, spec.head_size),)
+            dtypes = (spec.dtype,)
+        views = cls._slice_view_from_page(spec, page, shapes, dtypes, blocks=num_blocks, planes=planes, config=config)
         layer.kv_cache = views[0] if len(views) == 1 else views
 
     @staticmethod
@@ -2041,48 +2076,6 @@ class AscendQSAIndexerBackend(KVCacheViewMixin, QSAIndexerBackend):
         if isinstance(kv_cache_spec, CircularBufferSpec):
             return [kv_cache_spec.block_size]
         return [GBSA_PAGE_SIZE]
-
-    @classmethod
-    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, name=None):
-        _, num_blocks, kernel_block_size, planes = cls._resolve_page_grid(
-            spec, page, layout=layout, config=config, size=size, name=name, cls=cls
-        )
-        if isinstance(spec, CircularBufferSpec):
-            # A request owns one full raw ring, independent of GBSA's pages.
-            block_size = spec.block_size
-        else:
-            block_size = GBSA_PAGE_SIZE if kernel_block_size is None else kernel_block_size
-        if block_size <= 0 or spec.block_size % block_size or block_size % spec.tokens_per_state:
-            raise ValueError("QSA indexer block size must divide the manager block and align to compression")
-        runtime_blocks = num_blocks * (spec.block_size // block_size)
-        num_states = spec.get_num_kernel_states(block_size)
-        if not isinstance(spec, CircularBufferSpec) and spec.dtype == torch.uint8:
-            if spec.num_kv_heads != 1:
-                raise ValueError("Quantized QSA indexer requires a single key head")
-            if spec.head_size == INDEXER_MXFP4_PACKET_BYTES:
-                shapes = (
-                    (runtime_blocks, num_states, 1, INDEXER_MXFP4_KEY_BYTES),
-                    (
-                        runtime_blocks,
-                        num_states,
-                        1,
-                        INDEXER_MXFP4_SCALE_BYTES // MX_SCALE_PACK_SIZE,
-                        MX_SCALE_PACK_SIZE,
-                    ),
-                )
-                dtypes = (torch.uint8, torch.float8_e8m0fnu)
-            elif spec.head_size == INDEXER_HEAD_DIM + get_dtype_size(torch.float32):
-                shapes = ((runtime_blocks, num_states, 1, INDEXER_HEAD_DIM), (runtime_blocks, num_states, 1, 1))
-                dtypes = (torch.float8_e4m3fn, torch.float32)
-            else:
-                raise ValueError(f"Unsupported quantized QSA indexer packet width {spec.head_size}")
-        else:
-            # Indexer caches (raw_key_cache / compressed_key_cache) are single-head
-            # and downstream indexer kernels always consume [B, N, H, D] views even
-            # when main QSA negotiates HND (LBHNC / BLHNC).
-            shapes = ((runtime_blocks, num_states, spec.num_kv_heads, spec.head_size),)
-            dtypes = (spec.dtype,)
-        return cls._slice_view_from_page(spec, page, shapes, dtypes, blocks=num_blocks, planes=planes, config=config)
 
 
 class AscendQSACompressedKeyBackend(AscendQSAIndexerBackend):
