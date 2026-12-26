@@ -1100,10 +1100,23 @@ class BaseDeviceAdaptor:
         cu_seqlens = prebuilt_meta.cu_seqlens_host
         chunk_indices = prebuilt_meta.chunk_indices_chunk64_host
         keep_meta = prebuilt_meta.keep_meta
-        initial_state_kern = initial_state
         if keep_meta is not None:
             cu_seqlens = prebuilt_meta.cu_seqlens_kern
-            initial_state_kern = initial_state[keep_meta]
+
+        # Use state_v_first=False only when chunk count amortizes the two
+        # boundary transposes (crossover verified on A3: >=8 chunks and >2 chunks/seq).
+        num_seqs = max(len(cu_seqlens) - 1, 0)
+        num_chunks = len(chunk_indices) // 2
+        use_state_v_first = not (num_chunks >= 8 and num_chunks > 2 * num_seqs)
+
+        if use_state_v_first:
+            initial_state_kern = initial_state[keep_meta] if keep_meta is not None else initial_state
+        elif keep_meta is not None:
+            # Advanced indexing on the transposed view preserves the transposed
+            # inner strides (is_contiguous() == False); aclnn handles it directly.
+            initial_state_kern = initial_state.transpose(-2, -1)[keep_meta]
+        else:
+            initial_state_kern = initial_state.transpose(-2, -1).contiguous()
 
         output, final_state, *_ = fused_fwd(
             q,
@@ -1123,12 +1136,16 @@ class BaseDeviceAdaptor:
             use_beta_sigmoid_in_kernel=False,
             allow_neg_eigval=False,
             disable_recompute=False,
-            state_v_first=True,
+            state_v_first=use_state_v_first,
         )
+        if not use_state_v_first:
+            final_state = final_state.transpose(-2, -1)
         if keep_meta is not None:
             full_final_state = initial_state.clone()
             full_final_state[keep_meta] = final_state
             final_state = full_final_state
+        elif not use_state_v_first:
+            final_state = final_state.contiguous()
         return output, final_state
 
     @staticmethod
