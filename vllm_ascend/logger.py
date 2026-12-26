@@ -13,6 +13,7 @@ Provides two logging mechanisms:
 import logging
 import os
 import sys
+import warnings
 from datetime import datetime
 from types import MethodType
 from typing import cast
@@ -278,13 +279,31 @@ _file_logging_configured = False
 _file_handler: logging.Handler | None = None
 
 
+def _warn_file_logging_failure(target_dir: str, exc: OSError) -> None:
+    msg = (
+        f"Failed to configure Ascend file logging in {target_dir!r}: {exc}. "
+        "Continuing without updating the file log handler."
+    )
+    ascend_logger = logging.getLogger("vllm_ascend")
+    if ascend_logger.handlers:
+        ascend_logger.warning(msg)
+    else:
+        warnings.warn(msg, RuntimeWarning, stacklevel=3)
+
+
 def _setup_file_logging(log_dir: str | None = None) -> None:
     global _file_logging_configured, _file_handler
+    target_dir = os.path.expanduser(log_dir) if log_dir else _LOG_DIR
+    norm_target = os.path.abspath(target_dir)
     if _file_logging_configured:
+        if _file_handler is None or os.path.abspath(getattr(_file_handler, "_log_dir", "")) == norm_target:
+            return
+    try:
+        os.makedirs(target_dir, exist_ok=True)
+        file_handler = RotatingAscendFileHandler(target_dir)
+    except OSError as exc:
+        _warn_file_logging_failure(target_dir, exc)
         return
-    target_dir = log_dir or _LOG_DIR
-    os.makedirs(target_dir, exist_ok=True)
-    file_handler = RotatingAscendFileHandler(target_dir)
     vllm_logger = logging.getLogger("vllm")
     ascend_logger = logging.getLogger("vllm_ascend")
     log_level = logging.INFO
@@ -292,6 +311,10 @@ def _setup_file_logging(log_dir: str | None = None) -> None:
         log_level = vllm_logger.handlers[0].level
     file_handler.setLevel(log_level)
     file_handler.setFormatter(AscendFormatter(fmt=_FORMAT, datefmt=_DATE_FORMAT))
+    if _file_handler is not None:
+        vllm_logger.removeHandler(_file_handler)
+        ascend_logger.removeHandler(_file_handler)
+        _file_handler.close()
     vllm_logger.addHandler(file_handler)
     ascend_logger.addHandler(file_handler)
     _file_handler = file_handler
@@ -300,16 +323,6 @@ def _setup_file_logging(log_dir: str | None = None) -> None:
 
 def configure_ascend_file_logging(log_dir: str | None) -> None:
     """Configure file logging in the supplied directory, or the default for None."""
-    global _file_logging_configured, _file_handler
-    if log_dir and log_dir != _LOG_DIR:
-        vllm_logger = logging.getLogger("vllm")
-        ascend_logger = logging.getLogger("vllm_ascend")
-        if _file_handler is not None:
-            vllm_logger.removeHandler(_file_handler)
-            ascend_logger.removeHandler(_file_handler)
-            _file_handler.close()
-            _file_handler = None
-        _file_logging_configured = False
     _setup_file_logging(log_dir)
 
 

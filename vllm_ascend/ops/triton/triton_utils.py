@@ -1,7 +1,14 @@
+import contextlib
+import os
+import tempfile
 from typing import Any
 
 import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
+
+from vllm_ascend.logger import init_logger_ascend
+
+logger = init_logger_ascend(__name__)
 
 _NUM_AICORE = -1
 _NUM_VECTORCORE = -1
@@ -66,8 +73,80 @@ else:
     get_element = None
 
 
+def _is_dir_writable(path: str) -> bool:
+    """Return True iff ``path`` exists (or can be created) and accepts writes."""
+    try:
+        os.makedirs(path, exist_ok=True)
+        with tempfile.TemporaryFile(dir=path):
+            pass
+        return True
+    except OSError:
+        return False
+
+
+def _sync_triton_cache_knob(cache_dir: str) -> None:
+    """Update Triton's in-process cache knob if it exposes ``knobs.cache.dir``."""
+    if not HAS_TRITON:
+        return
+    knobs = getattr(triton, "knobs", None)
+    cache_knobs = getattr(knobs, "cache", None) if knobs is not None else None
+    if cache_knobs is not None and hasattr(cache_knobs, "dir"):
+        with contextlib.suppress(Exception):
+            cache_knobs.dir = cache_dir
+
+
+def ensure_writable_triton_cache_dir() -> str | None:
+    """Ensure Triton has a writable cache directory in non-root/read-only-HOME containers.
+
+    Preserves explicit ``TRITON_CACHE_DIR`` overrides and default
+    ``$TRITON_HOME/.triton/cache`` (or ``~/.triton/cache``) when writable.
+    Falls back to a per-PID directory under ``VLLM_CACHE_ROOT`` or the system
+    temp directory only when the default cache path cannot be written.
+    """
+    explicit = os.environ.get("TRITON_CACHE_DIR", "").strip()
+    if explicit:
+        return explicit
+
+    triton_home = os.path.expanduser(os.environ.get("TRITON_HOME") or "~")
+    default_cache_dir = os.path.join(triton_home, ".triton", "cache")
+    if _is_dir_writable(default_cache_dir):
+        return None
+
+    uid = getattr(os, "getuid", lambda: 0)()
+    pid = os.getpid()
+    candidates: list[str] = []
+    try:
+        from vllm import envs as vllm_envs
+
+        vllm_cache_root = getattr(vllm_envs, "VLLM_CACHE_ROOT", None)
+        if vllm_cache_root:
+            candidates.append(os.path.join(os.fspath(vllm_cache_root), "triton", f"pid_{pid}"))
+    except Exception:
+        pass
+    candidates.append(os.path.join(tempfile.gettempdir(), f"vllm_ascend_triton_cache_{uid}_{pid}"))
+
+    for candidate in candidates:
+        if _is_dir_writable(candidate):
+            os.environ["TRITON_CACHE_DIR"] = candidate
+            _sync_triton_cache_knob(candidate)
+            logger.warning(
+                "Default Triton cache directory %r is not writable; falling back to %r.",
+                default_cache_dir,
+                candidate,
+            )
+            return candidate
+
+    logger.warning(
+        "Default Triton cache directory %r is not writable and no writable fallback was found.",
+        default_cache_dir,
+    )
+    return None
+
+
 def init_device_properties_triton():
     global _NUM_AICORE, _NUM_VECTORCORE, _UB_SIZE_BYTES
+    if HAS_TRITON:
+        ensure_writable_triton_cache_dir()
     if _NUM_AICORE == -1 and HAS_TRITON:
         device_properties: dict[str, Any] = triton.runtime.driver.active.utils.get_device_properties(
             torch.npu.current_device()
