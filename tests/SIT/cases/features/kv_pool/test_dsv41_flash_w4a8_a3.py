@@ -230,9 +230,6 @@ def _pd_kv_pool() -> dict[str, Any]:
         "type": "memcache",
         "meta_service_port": 5007,
         "config_store_port": 6007,
-        # The passing run peaked at 2.8 GiB of the 40 GiB pool (20GB per node
-        # on both nodes). 8GB per node keeps ~5.7x headroom for the 64K hit
-        # workload and leaves 12GB more host DRAM per node for vLLM.
         "standalone_dram_size": "8GB",
         "config": {
             "meta": {"ock.mmc.log_level": "error"},
@@ -251,7 +248,6 @@ def _pd_config_mapping() -> dict[str, Any]:
     """Two-node PD deployment: node 0 prefill (DP2 x TP2 x CP4), node 1 decode (DP8 x TP2)."""
     hosts = os.environ.get("KV_POOL_CLUSTER_HOSTS", "")
     cluster_hosts = [host.strip() for host in hosts.split(",") if host.strip()] or None
-    # A3 PD guidance: HCCL_BUFFSIZE is 1024 on prefill and 4096 on decode.
     prefill_envs = {
         **PD_ENV_COMMON,
         "HCCL_BUFFSIZE": "1024",
@@ -320,11 +316,7 @@ def _run_pd_case(case_name: str) -> None:
         perf_shared_tokens=PD_PERF_SHARED_TOKENS,
         perf_seed_block_tokens=PD_PERF_SEED_BLOCK_TOKENS,
         trim_perf_waves=True,
-        # Start with the no-pool control leg, matching the passing PR #25442
-        # run; a pool-leg startup failure is then isolated from the engine.
         pool_first=False,
-        # Prefix caching is off on both roles, so no local cache reset is
-        # needed; still collect the per-wave external-hit gate on the pool leg.
         perf_wave_hits=True,
     )
     run_pool_ab_case(config, case)

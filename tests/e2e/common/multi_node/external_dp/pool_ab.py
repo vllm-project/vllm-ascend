@@ -133,8 +133,6 @@ class PoolABCase:
     # Collect the per-wave external-hit counters on the pool leg without
     # requiring a local prefix-cache reset.
     perf_wave_hits: bool = False
-    # Start the pool leg first by default; cases can opt into the control leg
-    # first to isolate errors on engines that need no pool to come up.
     pool_first: bool = True
 
 
