@@ -103,8 +103,8 @@ Source: `vllm_ascend/ops/triton/qwen4_exp/hc.py` (public wrapper:
 - **Replacement plan**: This is a permanent performance specialization. A
   temporary replacement or removal plan is N/A.
 - **Production integration**: `vllm_ascend/models/qwen4_exp/model.py` installs
-  this wrapper as `upstream_hc.hc_combine_norm`. The custom op is registered as
-  `qwen4_exp_ascend_hc_combine_norm`. Qwen3.8-Flash-Next constructs its HC
+  this wrapper as `upstream_hc.hc_combine_norm`; on NPU it calls the Triton
+  implementation directly. Qwen3.8-Flash-Next constructs its HC
   modules with `hc_per_branch_norm=True`, selecting the per-stream weight
   layout covered by this optimization.
 

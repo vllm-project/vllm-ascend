@@ -115,7 +115,7 @@ def test_indexer_rotary_passes_full_cache_and_strided_positions(monkeypatch, axe
     tensor = torch.empty((3, 4, 128), dtype=torch.bfloat16)
     norm = SimpleNamespace(weight=torch.ones(128), variance_epsilon=1e-6)
     kernel = Mock(return_value=tensor)
-    monkeypatch.setattr(torch.ops.vllm, "triton_qsa_rmsnorm_mrope", kernel)
+    monkeypatch.setattr(qsa, "triton_qsa_rmsnorm_mrope", kernel)
 
     assert layer._fused_norm_rope(tensor, norm, positions) is tensor
     arguments = kernel.call_args.kwargs
@@ -200,7 +200,7 @@ def test_text_only_indexer_uses_fused_rope_without_mrope_sections(monkeypatch) -
     projection = torch.ones(2, 5 * 128, dtype=torch.bfloat16)
     indexer.index_qk_proj = lambda _: (projection, None)
     fused = Mock(side_effect=lambda **kwargs: kwargs["tensor"])
-    monkeypatch.setattr(torch.ops.vllm, "triton_qsa_rmsnorm_mrope", fused, raising=False)
+    monkeypatch.setattr(qsa, "triton_qsa_rmsnorm_mrope", fused)
     positions = torch.tensor([1, 3])
 
     queries, keys = indexer.project_qk(torch.empty(2, 16), positions)

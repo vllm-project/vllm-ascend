@@ -111,7 +111,7 @@ def test_qsa_rmsnorm_mrope_positions_replay() -> None:
     positions = torch.zeros(3, rows + 7, dtype=torch.int64, device="npu")[:, :rows]
 
     def run():
-        return torch.ops.vllm.triton_qsa_rmsnorm_mrope(query, weight, cache, 1e-6, [11, 11, 10], 64, positions)
+        return triton_qsa_rmsnorm_mrope(query, weight, cache, 1e-6, [11, 11, 10], 64, positions)
 
     for _ in range(3):
         run()

@@ -99,6 +99,10 @@ _ASCEND_BREAKABLE_CUDAGRAPH_ARCHITECTURES: frozenset[str] = frozenset(
         "DeepseekV4ForConditionalGeneration",
         "DeepSeekV4MTPModel",
         "DeepseekV41ForCausalLM",
+        "Qwen4ExpForCausalLM",
+        "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
+        "Qwen4ExpMTP",
     }
 )
 _DEVICE_VISIBILITY_ENV_VAR = "ASCEND_RT_VISIBLE_DEVICES"

@@ -16,7 +16,7 @@
 #
 """Lightweight input contract shared by quantization and MoE modules."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 
@@ -28,3 +28,12 @@ class PreparedLinearInput:
     quantized: torch.Tensor
     scale: torch.Tensor | None
     output_dtype: torch.dtype
+
+    def weak_ref(self) -> "PreparedLinearInput":
+        from vllm_ascend.utils import weak_ref_tensor
+
+        return replace(
+            self,
+            quantized=weak_ref_tensor(self.quantized),
+            scale=None if self.scale is None else weak_ref_tensor(self.scale),
+        )

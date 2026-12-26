@@ -28,7 +28,7 @@ def test_compiled_qsa_gate_uses_physical_rows_not_profiling_metadata(monkeypatch
     class CpuGate(ast.NodeTransformer):
         def visit_Call(self, node):
             self.generic_visit(node)
-            if isinstance(node.func, ast.Attribute) and node.func.attr == "qwen4_exp_ascend_qsa_sigmoid_mul_":
+            if isinstance(node.func, ast.Name) and node.func.id == "qsa_sigmoid_mul_":
                 node.func = ast.Name(id="gate_cpu", ctx=ast.Load())
             return node
 

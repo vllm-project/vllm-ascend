@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -270,3 +271,44 @@ def test_final_norm_validates_block_rows_before_launch(monkeypatch, wrapper, row
     combined, normalized = wrapper(residual, block, None, torch.ones(8), 1e-6, 4)
     assert combined.shape == normalized.shape == residual.shape
     assert len(kernel.launches) == int(rows > 0)
+
+
+@pytest.mark.parametrize("is_npu", [True, False], ids=["npu", "cpu"])
+@pytest.mark.parametrize(
+    ("wrapper_name", "npu_target", "args_factory"),
+    [
+        ("grouped_gemma_rmsnorm", "_grouped_gemma_rmsnorm", lambda t: (t, t, 1e-6, 4)),
+        ("hc_silu", "_hc_silu", lambda t: (t, 4)),
+        ("hc_gate_mix", "_hc_gate_mix", lambda t: (t, t, 4)),
+        ("hc_combine", "_hc_combine", lambda t: (t, t, None, 4)),
+        ("hc_combine_norm", "_hc_combine_norm", lambda t: (t, t, None, t, 1e-6, 4)),
+        ("combine_final", "_hc_combine_final", lambda t: (t, t, None, 4)),
+    ],
+)
+def test_hc_public_wrappers_dispatch_by_device(monkeypatch, wrapper_name, npu_target, args_factory, is_npu):
+    sentinel_npu = torch.ones(1)
+    sentinel_cpu = -torch.ones(1)
+    npu_impl = Mock(return_value=sentinel_npu)
+    monkeypatch.setattr(hc, npu_target, npu_impl)
+    for name in (
+        "_fallback_grouped_gemma_rmsnorm",
+        "_fallback_hc_gate_mix",
+        "_fallback_hc_combine",
+        "_fallback_hc_combine_final",
+    ):
+        monkeypatch.setattr(hc, name, Mock(return_value=sentinel_cpu))
+
+    x = SimpleNamespace(device=SimpleNamespace(type="npu")) if is_npu else torch.ones(8)
+    result = getattr(hc, wrapper_name)(*args_factory(x))
+    if is_npu:
+        assert result is sentinel_npu
+        npu_impl.assert_called_once()
+        return
+
+    npu_impl.assert_not_called()
+    if wrapper_name == "hc_silu":
+        torch.testing.assert_close(result, torch.nn.functional.silu(x / 4))
+    elif wrapper_name == "hc_combine_norm":
+        assert result[0] is sentinel_cpu and result[1] is sentinel_cpu
+    else:
+        assert result is sentinel_cpu

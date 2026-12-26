@@ -145,8 +145,8 @@ the legacy kernel and therefore does not compile the row-block kernel.
   existing operator. A temporary replacement or removal plan is N/A.
 - **Production integration**: `vllm_ascend/models/qwen4_exp/model.py` replaces
   `upstream_hc.hc_gate_mix` with this operator before the upstream Qwen4Exp
-  model classes are imported. The custom op is registered as
-  `qwen4_exp_ascend_hc_gate_mix`.
+  model classes are imported. On NPU the wrapper calls the Triton implementation
+  directly without custom-op registration.
 
 ## Test Cases
 
@@ -171,7 +171,7 @@ pytest -q \
   tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_hc_core.py
 ```
 
-It checks registration and full-graph capture for grouped Gemma RMSNorm, SiLU,
+It checks model binding and full-graph execution for grouped Gemma RMSNorm, SiLU,
 gate mix, combine, and fused combine-plus-normalize. It also covers production
 Qwen4Exp widths, shared and per-branch weights, optional injection logits,
 contiguous and row-strided inputs, and representative row counts. The dedicated
