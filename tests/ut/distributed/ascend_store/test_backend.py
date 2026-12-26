@@ -2474,11 +2474,34 @@ class TestMemcacheBackendMethods(unittest.TestCase):
         self.assertIn("RuntimeError", error_log)
         self.assertIn("backend fail", error_log)
 
+    def test_local_batch_alloc_retries_only_zero_addresses(self):
+        b = self._make_backend()
+        b._prefer_local_allocation = True
+        b.store.get_local_service_id.return_value = 5
+        ssd = (1 << 64) - 1
+        b.store.batch_alloc.side_effect = [[11, 0, ssd, 0], [23, 0]]
+        result = b.batch_alloc(["a", "b", "c", "d"], [1, 2, 3, 4], 5000)
+        self.assertEqual(result, [11, 23, ssd, 0])
+        local, fallback = b.store.batch_alloc.call_args_list
+        self.assertEqual(local.args[-1].preferredLocalServiceIDs, [5])
+        self.assertEqual(fallback.args, (["b", "d"], [2, 4], 1, 5000))
+
+    def test_local_batch_alloc_rejects_incomplete_results(self):
+        for results in ([[1]], [[1, 0], []]):
+            with self.subTest(results=results):
+                b = self._make_backend()
+                b._prefer_local_allocation = True
+                b.store.batch_alloc.side_effect = results
+                with self.assertRaises(backend_base.BatchResultShapeError):
+                    b.batch_alloc(["a", "b"], [1, 2])
+
     def test_batch_alloc_with_session_ids_builds_replicate_config(self):
         b = self._make_backend()
+        b._prefer_local_allocation = True
         b.store.batch_alloc.return_value = [4096, 8192]
 
         self.assertEqual(b.batch_alloc(["k1", "k2"], [64, 64], 500, ["req-1", "req-1"]), [4096, 8192])
+        b.store.get_local_service_id.assert_not_called()
 
         args = b.store.batch_alloc.call_args.args
         self.assertEqual(args[0], ["k1", "k2"])
