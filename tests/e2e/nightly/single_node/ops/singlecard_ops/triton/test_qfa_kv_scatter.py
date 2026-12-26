@@ -9,8 +9,8 @@ import torch
 import torch_npu  # noqa: F401
 
 from vllm_ascend.attention.attention_int8_gqa import (
-    qfa_int8_packet_section_sizes,
-    qfa_int8_paged_cache_views,
+    qfa_int8_packet_shapes_and_dtypes,
+    qfa_int8_page_size_bytes,
 )
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -20,6 +20,7 @@ from vllm_ascend.ops.triton.qfa_kv_scatter import (
     scatter_k_descale,
     scatter_kv_payload,
 )
+from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
 BLOCK_SIZE = 128
 DIM = 256
@@ -31,12 +32,12 @@ ASCEND_ONLY = pytest.mark.skipif(
 
 
 def _pitch(heads, padding=0):
-    k_elems, kd_elems, _ = qfa_int8_packet_section_sizes(heads, BLOCK_SIZE, DIM)
-    return 2 * k_elems + 4 * kd_elems + padding
+    return qfa_int8_page_size_bytes(heads, BLOCK_SIZE, DIM) + padding
 
 
 def _views_on(raw, heads, blocks, padding=0):
-    return qfa_int8_paged_cache_views(raw, blocks, heads, DIM, BLOCK_SIZE, page_stride_bytes=_pitch(heads, padding))
+    shapes, dtypes = qfa_int8_packet_shapes_and_dtypes(blocks, heads, DIM, BLOCK_SIZE)
+    return create_cache_component_views(raw, shapes, dtypes, _pitch(heads, padding))
 
 
 def _payloads(tokens, heads, seed):
