@@ -646,6 +646,55 @@ def test_mla_pcp_metadata_keeps_expanded_slot_mapping() -> None:
     assert metadata.attn_state == AscendAttentionState.ChunkedPrefill
 
 
+def test_k3_head_shape_folds_pcp_once():
+    from vllm_ascend.ops.head_parallel import get_head_sharded_state_shape
+
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=4, prefill_context_parallel_size=2, decode_context_parallel_size=8
+        )
+    )
+    shape_config = get_head_sharded_state_shape(config, lambda cfg: cfg.parallel_config)
+    assert shape_config.tensor_parallel_size == 8
+    assert shape_config.prefill_context_parallel_size == 1
+    assert shape_config.decode_context_parallel_size == 8
+    assert config.parallel_config.tensor_parallel_size == 4
+    assert config.parallel_config.prefill_context_parallel_size == 2
+
+
+def test_external_flashmla_preserves_pcp_prefill_slots() -> None:
+    builder = AscendMLAMetadataBuilder.__new__(AscendMLAMetadataBuilder)
+    builder.pcp_size = 2
+    builder.flashmla_state = object()
+    builder.metadata_cls = AscendMLAMetadata
+    builder.build_prefill_metadata = MagicMock(
+        return_value=_make_pcp_metadata(num_actual_tokens=3, num_decode_tokens=0).prefill
+    )
+    slots = torch.tensor([1, 2, 3, -1, 4, 5, 6, -1])
+    offsets = torch.tensor([0, 3], dtype=torch.int32)
+    common = SimpleNamespace(
+        is_prefilling=torch.tensor([True]),
+        num_actual_tokens=3,
+        num_input_tokens=4,
+        num_reqs=1,
+        query_start_loc_cpu=offsets,
+        query_start_loc=offsets,
+        block_table_tensor=torch.zeros(1, 1, dtype=torch.int32),
+        slot_mapping=slots,
+        seq_lens=offsets[1:],
+        _seq_lens_cpu=offsets[1:],
+        attn_state=AscendAttentionState.PrefillCacheHit,
+        causal=True,
+        pcp_partitioned=True,
+    )
+    common.replace = lambda **kwargs: SimpleNamespace(**{**vars(common), **kwargs})
+    metadata = builder._build_external_flashmla(0, common)
+    assert metadata.pcp_partitioned
+    assert metadata.slot_mapping is slots
+    assert metadata.prefill.pcp_local_num_input_tokens == 4
+    assert metadata.attn_state == AscendAttentionState.ChunkedPrefill
+
+
 def test_mla_replicated_draft_decode_skips_pcp_kv_gather() -> None:
     impl = AscendMLAImpl.__new__(AscendMLAImpl)
     impl.use_pcp = True
@@ -820,13 +869,15 @@ def test_mla_pcp_nope_prefill_trims_gathered_outputs() -> None:
     torch.testing.assert_close(k_nope, gathered_k_nope[3:5])
 
 
-def test_mla_pcp_no_rope_gathers_before_cache_write() -> None:
+@pytest.mark.parametrize("with_tables", [False, True])
+def test_mla_pcp_no_rope_gathers_before_cache_write(with_tables) -> None:
     impl = AscendMLAImpl.__new__(AscendMLAImpl)
     impl.is_pcp_decode_sharded = True
     seen: dict[str, torch.Tensor] = {}
 
     def fake_gather(tensors, slot_mapping, num_decode_tokens):
         assert num_decode_tokens == 0
+        assert len(tensors) == 1
         return (
             tuple(torch.cat((tensor, tensor), dim=0) for tensor in tensors),
             slot_mapping,
@@ -850,8 +901,8 @@ def test_mla_pcp_no_rope_gathers_before_cache_write() -> None:
         impl._exec_kv_no_rope = fake_no_rope
         impl.exec_kv_prefill(
             torch.zeros(2, 4),
-            torch.zeros(2, 1),
-            torch.zeros(2, 1),
+            torch.zeros(2, 1) if with_tables else None,
+            torch.zeros(2, 1) if with_tables else None,
             (torch.empty(0), torch.empty(0)),
             torch.empty(0, dtype=torch.int64),
             attn_metadata=metadata,

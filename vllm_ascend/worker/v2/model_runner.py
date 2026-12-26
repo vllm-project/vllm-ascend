@@ -142,6 +142,7 @@ from vllm_ascend.worker.v2.attn_utils import (
     build_attn_state,
     get_kv_cache_layer_configs,
     initialize_kernel_block_table_buffers,
+    uses_mla_dcp_device_lengths,
 )
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers, mamba_prefill_checkpoint_fields
@@ -656,8 +657,6 @@ class NPUModelRunner(GPUModelRunner):
         ):
             self.kv_connector = MambaCopyKVConnector(self.kv_connector, copy_mamba_state)
 
-        self.initialize_spec_cpu_length_sync()
-
         # Only target-model layers determine whether FIA is in use. This flag
         # is used for adaptive verification handling.
         draft_layer_names: set[str] = getattr(self.speculator, "draft_attn_layer_names", set())
@@ -671,6 +670,7 @@ class NPUModelRunner(GPUModelRunner):
             for groups in self.attn_groups
             for group in groups
         )
+        self.initialize_spec_cpu_length_sync()
 
         self.kvpp = KVPPRuntime.create_from_kv_cache(
             vllm_config=self.vllm_config,
@@ -1502,11 +1502,42 @@ class NPUModelRunner(GPUModelRunner):
             self._zero_null_block()
         return output
 
+    def _mla_dcp_uses_device_lengths(self) -> bool:
+        """Only standalone DCP with device-only target and draft consumers."""
+        spec = self.speculative_config
+        draft = self.speculator
+        if (
+            spec is None
+            or draft is None
+            or self.dcp_size <= 1
+            or self.use_pp
+            or self.pcp_manager is not None
+            or self.vllm_config.kv_transfer_config is not None
+            or self.ascend_config.sparse_kv_offload_config.enabled
+            or not uses_mla_dcp_device_lengths(self.attn_groups)
+        ):
+            return False
+
+        draft_groups = getattr(draft, "attn_groups", [])
+        if spec.method == "ngram_gpu":
+            # The GPU n-gram scan reads token history directly, without a draft model.
+            return not any(draft_groups)
+        return uses_mla_dcp_device_lengths(draft_groups)
+
     def initialize_spec_cpu_length_sync(self) -> None:
         """Initialize model-specific and draft length policies after attention setup."""
         initialize_cpu_lengths = getattr(self.model_state, "initialize_spec_cpu_length_sync", None)
+        self._skip_mla_dcp_cpu_length_sync = False
         if callable(initialize_cpu_lengths):
+            # Hybrid models own their policy, including non-attention state.
             initialize_cpu_lengths(self)
+        elif self._mla_dcp_uses_device_lengths():
+            # Drain any profiling copy before retiring the snapshot and its event.
+            self.num_computed_tokens_stream.synchronize()
+            self._skip_mla_dcp_cpu_length_sync = True
+            # Adaptive verification must keep the reallocated device boundaries.
+            # AscendMLABackend alone does not imply an FIA length consumer.
+            self.use_fia = False
 
         draft_backends = [group.backend for groups in getattr(self.speculator, "attn_groups", []) for group in groups]
         # FA3 consumes corrected device lengths. The full class name distinguishes
@@ -1537,6 +1568,9 @@ class NPUModelRunner(GPUModelRunner):
                 and self.vllm_config.scheduler_config.async_scheduling
                 and colocated
             )
+
+        if getattr(self, "_skip_mla_dcp_cpu_length_sync", False):
+            return True
 
         model_can_skip = getattr(getattr(self, "model_state", None), "can_skip_spec_cpu_length_sync", None)
         if callable(model_can_skip) and model_can_skip() is True:

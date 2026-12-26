@@ -41,6 +41,13 @@ else:
     from vllm.v1.worker.gpu import cp_utils
 
 
+def test_a3_dcp_missing_decode_metadata_does_not_run_fia():
+    impl = object.__new__(AscendMlaDCPImpl)
+    impl.use_a3_mla_sink = True
+    with pytest.raises(RuntimeError, match="external_flashmla"):
+        impl._forward_decode(Mock(), 128, Mock(external_flashmla=None))
+
+
 def test_mla_dcp_extends_v1_backend() -> None:
     assert issubclass(AscendMlaDCPImpl, AscendMLAImpl)
     assert issubclass(

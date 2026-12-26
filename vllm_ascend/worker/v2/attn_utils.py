@@ -195,6 +195,20 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
     return kv_cache_spec, configs
 
 
+def uses_mla_dcp_device_lengths(attn_groups: list[list[AttentionGroup]]) -> bool:
+    """Require an explicit opt-in from every initialized DCP length consumer."""
+    found = False
+    for groups in attn_groups:
+        for group in groups:
+            builders = getattr(group, "metadata_builders", None)
+            if not builders or not getattr(group, "layer_names", None):
+                return False
+            if not all(getattr(builder, "supports_device_lengths", False) is True for builder in builders):
+                return False
+            found = True
+    return found
+
+
 def _get_parallel_config_for_attn_metadata(attn_groups: list[list[AttentionGroup]]) -> ParallelConfig | None:
     """Use the attention builder's KV layout when no config was passed."""
     # Draft graph capture has no current vLLM config, but its attention
@@ -306,7 +320,7 @@ def build_attn_metadata(
     # Ascend FIA also needs a CPU list. Partition the existing CPU view here,
     # once per batch, without introducing a device-to-host synchronization.
     dcp_local_seq_lens_cpu = None
-    if dcp_local_seq_lens is not None:
+    if dcp_local_seq_lens is not None and not uses_mla_dcp_device_lengths(attn_groups):
         if parallel_config is None:
             parallel_config = _get_parallel_config_for_attn_metadata(attn_groups)
         assert parallel_config is not None, "DCP metadata requires an attention builder or vLLM parallel config."

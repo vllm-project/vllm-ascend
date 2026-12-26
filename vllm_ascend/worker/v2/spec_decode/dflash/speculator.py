@@ -44,7 +44,11 @@ def detect_draft_attn_architecture(attn_groups: Any) -> tuple[str | None, bool, 
             for group in groups_with_metadata_builders(groups)
             if issubclass(group.backend, AscendMLABackend)
         ]
-        use_a3 = all(getattr(builder, "use_a3_mla_sink", False) for builder in builders)
+        # A non-MLA group can still need FIA lengths even if every MLA layer
+        # uses A3. Never infer a device-only draft from the first backend.
+        use_a3 = len(builders) == sum(map(len, attn_groups)) and all(
+            getattr(builder, "use_a3_mla_sink", False) for builder in builders
+        )
         use_flashmla = all(
             getattr(builder, "flashmla_state", None) is not None and not getattr(builder, "use_a3_mla_sink", False)
             for builder in builders

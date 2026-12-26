@@ -684,7 +684,7 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             # Mixed eager batches retain the original prefill slot slice.
             if not self.num_prefills:
                 self.slot_mapping = flash.slots
-        return self.metadata_cls(
+        metadata = self.metadata_cls(
             num_actual_tokens=self.num_actual_tokens,
             num_input_tokens=common.num_input_tokens,
             num_decodes=self.num_decodes,
@@ -701,6 +701,9 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             causal=common.causal,
             external_flashmla=flash,
         )
+        if getattr(common, "pcp_partitioned", False):
+            self._finalize_pcp_metadata(metadata, common.slot_mapping)
+        return metadata
 
     @staticmethod
     def determine_chunked_prefill_workspace_size(vllm_config: VllmConfig) -> int:
@@ -3198,10 +3201,11 @@ class AscendMLAImpl(MLAAttentionImpl):
                 attn_metadata.num_decode_tokens, self.is_pcp_decode_sharded
             )
             local_capacity = local_num_input_tokens - num_replicated_tokens
-            if (
-                cos is None
-                or sin is None
-                or not (kv_no_split.shape[0] == cos.shape[0] == sin.shape[0] == local_capacity)
+            # K3 applies rotary embedding outside the MLA cache writer. In
+            # that case the only per-rank input to gather is the projected KV.
+            if kv_no_split.shape[0] != local_capacity or (
+                self.use_mla_rope
+                and (cos is None or sin is None or cos.shape[0] != local_capacity or sin.shape[0] != local_capacity)
             ):
                 raise RuntimeError(
                     "PCP MLA KV input length mismatch: "
@@ -3212,11 +3216,14 @@ class AscendMLAImpl(MLAAttentionImpl):
                 )
 
             rank_slot_mappings = attn_metadata.slot_mapping.view(pcp_group.world_size, local_num_input_tokens)
-            (kv_no_split, cos, sin), slots = _gather_prefill_cache_inputs(
-                (kv_no_split, cos, sin),
+            gathered, slots = _gather_prefill_cache_inputs(
+                (kv_no_split, cos, sin) if self.use_mla_rope else (kv_no_split,),
                 rank_slot_mappings[:, num_replicated_tokens:].flatten(),
                 num_decode_tokens=0,
             )
+            kv_no_split = gathered[0]
+            if self.use_mla_rope:
+                cos, sin = gathered[1:]
             local_start = pcp_group.rank_in_group * local_capacity
             pcp_local_range = (local_start, local_start + attn_metadata.num_actual_tokens - num_replicated_tokens)
 

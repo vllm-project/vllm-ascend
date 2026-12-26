@@ -8,6 +8,7 @@ attention is the independent reference; this is not NPU or ACL graph evidence.
 """
 
 import ast
+import math
 import runpy
 import sys
 from collections.abc import Mapping
@@ -220,11 +221,12 @@ def runtime(monkeypatch):
         pcp_size=1,
         sliding_window=None,
         a3_adapter=None,
+        scale=0.125,
     ):
         impl = SimpleNamespace(
             a3_mla_adapter=a3_adapter,
             num_heads=heads,
-            scale=0.125,
+            scale=scale,
             dtype=dtype,
             use_mla_rope=use_rope,
             rope_metadata_source=rope_source,
@@ -716,6 +718,58 @@ def test_dcp_one_keeps_original_single_attention_contract(runtime, causal):
     assert not flash.adapter.config.return_softmax_lse
 
 
+@pytest.mark.parametrize("rank,expected", [(0, [4, 4, 5]), (1, [0, 1, 4])])
+def test_a3_dcp_ordinary_decode_includes_current_token(runtime, monkeypatch, rank, expected):
+    a3 = sys.modules["vllm_ascend.attention.a3_mla_sink"]
+    monkeypatch.setattr(a3.A3MLAAdapter, "_check_lengths", lambda self, lengths, cu, used: lengths.numel())
+    adapter = a3.A3MLAAdapter(
+        a3.A3MLAConfig(8, 0.125, dtype=torch.float16),
+        None,
+        lambda *args, **kwargs: torch.zeros(32, dtype=torch.uint8),
+    )
+    builder = runtime.builder(size=2, rank=rank, interleave=4, a3_adapter=adapter, speculative=False)
+    data = common([4, 5, 9], [1, 1, 1], causal=True)
+    flash = builder.build(data, 3, 3, False)
+    assert flash.current is None
+    assert flash.adapter.config.mask_mode == 0
+    assert flash.cache_lens[:3].tolist() == expected
+    assert flash.output_mask.tolist() == [length == 0 for length in expected]
+
+
+@pytest.mark.parametrize("causal", [False, True])
+def test_a3_dcp_reuses_only_noncausal_device_lengths(runtime, monkeypatch, causal):
+    a3 = sys.modules["vllm_ascend.attention.a3_mla_sink"]
+    monkeypatch.setattr(a3.A3MLAAdapter, "_check_lengths", lambda self, lengths, cu, used: lengths.numel())
+    adapter = a3.A3MLAAdapter(
+        a3.A3MLAConfig(8, 0.125, dtype=torch.float16),
+        None,
+        lambda *args, **kwargs: torch.zeros(32, dtype=torch.uint8),
+    )
+    builder = runtime.builder(size=2, rank=1, interleave=4, a3_adapter=adapter)
+    data = common([4, 6, 13], [2, 2, 2], tokens=8, causal=causal)
+    partition = Mock(wraps=builder.build.__globals__["get_dcp_local_seq_lens"])
+    monkeypatch.setitem(builder.build.__globals__, "get_dcp_local_seq_lens", partition)
+    # Without a local device view the builder must still partition global lengths.
+    ref = builder.build(data, 3, 6, False, retain_for_graph=True)
+    expected = ref.cache_lens.clone()
+    assert partition.call_count == 1
+    data.dcp_local_seq_lens = torch.tensor([0, 2, 5, 0], dtype=torch.int32)
+    data.seq_lens_cpu_upper_bound = torch.full((4,), 999, dtype=torch.int32)
+    result = builder.build(data, 3, 6, False, retain_for_graph=True)
+    torch.testing.assert_close(result.cache_lens, expected)
+    assert partition.call_count == (2 if causal else 1)
+    if not causal:
+        data.seq_lens[1] = 5
+        data.dcp_local_seq_lens[1] = 1
+        replay = builder.build(data, 3, 6, False)
+        assert replay.cache_lens[:3].tolist() == [0, 1, 5]
+        assert partition.call_count == 1
+        data.dcp_local_seq_lens = torch.full((4,), 999, dtype=torch.int64)
+        replay = builder.build(data, 3, 6, False)
+        assert replay.cache_lens[:3].tolist() == [0, 1, 5]
+        assert partition.call_count == 2
+
+
 def test_noncausal_draft_metadata_ignores_rejected_cpu_upper_bound(runtime):
     builder = runtime.builder(size=1)
     metadata = common([87], [7], causal=False)
@@ -837,6 +891,7 @@ def test_forward_matches_dense_with_strided_history_and_empty_ranks(
                 qk_rope_head_dim=64,
                 num_kv_heads=1,
                 num_heads=local_heads,
+                use_a3_mla_sink=False,
                 use_quant_flashmla=False,
                 dcp_size=size,
                 dcp_rank=rank,
@@ -914,22 +969,27 @@ def test_forward_matches_dense_with_strided_history_and_empty_ranks(
 
 
 @pytest.mark.parametrize("causal", [False, True])
-def test_a3_dcp_defers_normalization_to_matching_consumers(runtime, monkeypatch, causal):
+def test_a3_dcp_normalizes_history_before_exchange(runtime, monkeypatch, causal):
     if not hasattr(runtime.api.FlashMLACurrent, "allocate_split"):
         pytest.skip("requires split-query DCP support")
     a3 = sys.modules["vllm_ascend.attention.a3_mla_sink"]
     monkeypatch.setattr(a3.A3MLAAdapter, "_check_lengths", lambda self, lengths, cu, used: lengths.numel())
 
+    # DSpark applies YaRN after the MLA implementation has created its A3 adapter.
+    initial_scale = 192**-0.5
+    final_scale = initial_scale if causal else initial_scale * (1 + 0.1 * math.log(32)) ** 2
+
     def provider(q, *args, **kwargs):
+        assert kwargs["softmax_scale"] == final_scale
         tokens, heads = q.shape[:2]
         return torch.ones(tokens, heads, 512, dtype=q.dtype), torch.zeros(heads, tokens)
 
     adapter = a3.A3MLAAdapter(
-        a3.A3MLAConfig(8, 0.125, dtype=torch.bfloat16),
+        a3.A3MLAConfig(8, initial_scale, dtype=torch.bfloat16),
         provider,
         lambda *args, **kwargs: torch.zeros(32, dtype=torch.uint8),
     )
-    flash = runtime.builder(size=2, dtype=torch.bfloat16, a3_adapter=adapter).build(
+    flash = runtime.builder(size=2, dtype=torch.bfloat16, a3_adapter=adapter, scale=final_scale).build(
         common([1, 3], [1, 1], tokens=4, causal=causal),
         2,
         2,
@@ -937,27 +997,23 @@ def test_a3_dcp_defers_normalization_to_matching_consumers(runtime, monkeypatch,
     )
     cache = adapter.allocate_cache(8, device="cpu")
     exchanged = object()
+    merged = torch.zeros(4, 8, 512, dtype=torch.bfloat16)
 
-    def exchange(output, lse, *args, output_mask, **kwargs):
-        assert output_mask is flash.output_mask
-        assert torch.all(output == 1) and torch.all(lse == 0)
-        assert kwargs["defer_combine"]
-        return exchanged
+    def exchange(output, lse, *args, output_mask=None, **kwargs):
+        assert output_mask is None
+        mask = flash.output_mask
+        assert torch.all(output[mask] == 0) and torch.isneginf(lse[mask]).all()
+        assert torch.all(output[~mask] == 1) and torch.all(lse[~mask] == 0)
+        assert kwargs["defer_combine"] is causal
+        return exchanged if causal else merged
 
     def combine(recv, *args, local_output, local_lse, local_output_mask=None, **kwargs):
-        assert recv is exchanged
-        if causal:
-            assert local_output_mask is flash.current.output_mask
-            assert torch.all(local_output == 1) and torch.all(local_lse == 0)
-            assert local_output_mask.tolist() == [False, False, True, True]
-        else:
-            assert local_output is local_lse is local_output_mask is None
-        return torch.zeros(4, 8, 512, dtype=torch.bfloat16)
+        assert causal and recv is exchanged
+        assert local_output_mask is flash.current.output_mask
+        assert torch.all(local_output == 1) and torch.all(local_lse == 0)
+        assert local_output_mask.tolist() == [False, False, True, True]
+        return merged
 
-    def forbidden_mask(*args, **kwargs):
-        pytest.fail("DCP attention must not launch standalone output normalization")
-
-    monkeypatch.setattr(torch.Tensor, "masked_fill_", forbidden_mask)
     monkeypatch.setattr(torch.ops.vllm, "dcp_a2a_fused", exchange, raising=False)
     runtime.scope["fused_dcp_lse_combine"] = combine
     impl = runtime.bind(
@@ -984,7 +1040,10 @@ def test_a3_dcp_defers_normalization_to_matching_consumers(runtime, monkeypatch,
         current_k_nope=torch.zeros(4, 1, 512, dtype=torch.bfloat16),
         current_k_pe=torch.zeros(4, 1, 64, dtype=torch.bfloat16),
     )
-    runtime.forward(impl, preprocessed, cache, SimpleNamespace(external_flashmla=flash, decode=SimpleNamespace()))
+    result = runtime.forward(
+        impl, preprocessed, cache, SimpleNamespace(external_flashmla=flash, decode=SimpleNamespace())
+    )
+    assert result is merged
     assert not any(event[0] == "query_copy" for event in runtime.events)
     if causal:
         assert any(t is flash.current.output_mask and stream.name == "attn" for t, stream in runtime.recorded_streams)

@@ -25,7 +25,7 @@ PAGE_SIZE = 128
 OPERATOR_MODULE = "flash_attn_npu_3"
 
 
-def supports_a3_mla_window() -> bool:
+def _supports_split_query() -> bool:
     # Older 910 wheels export the same Python APIs but cannot execute split Q/Qv.
     try:
         return Version(version("flash-attn-npu")) >= Version("0.5.1.post1")
@@ -95,29 +95,43 @@ def supports_a3_mla(
     impl, *, is_a3: bool, is_draft: bool, supports_pd_layout: Callable[[Any], bool], dflash_draft_window: bool = False
 ) -> bool:
     """Static selection before cache allocation; no tensor-content reads."""
-    if not is_a3 or not is_draft:
+    if not is_a3:
         return False
     cfg = impl.vllm_config
-    if cfg.model_config.hf_config.model_type != "kimi_k31":
-        return False
-    spec = cfg.speculative_config
-    if spec is None:
-        return False
-    if spec.method == "dflash":
-        if not dflash_draft_window or impl.use_dcp or not supports_a3_mla_window():
+    if impl.use_pcp or cfg.parallel_config.pipeline_parallel_size != 1:
+        # Only the K3 DSpark DCP path below implements partitioned prefill
+        # and stage-local metadata. Keep existing transfer layouts unchanged.
+        if not impl.use_dcp or cfg.kv_transfer_config is not None:
             return False
-    elif spec.method != "dspark":
-        return False
     if impl.num_kv_heads != 1 or impl.kv_lora_rank != LATENT_DIM or impl.qk_rope_head_dim != ROPE_DIM:
         return False
     if impl.fa_quant_layer or impl.dtype not in (torch.float16, torch.bfloat16) or impl.enable_kv_nz:
         return False
-    # Split DCP must understand the provider's separate Q/KV components and
-    # normalize empty local rows before merging their LSE contributions.
-    if impl.use_dcp and not getattr(impl, "supports_split_query_dcp", False):
-        return False
-    if impl.use_pcp or cfg.parallel_config.pipeline_parallel_size != 1:
-        return False
+    if impl.use_dcp:
+        spec = cfg.speculative_config
+        if spec is None or spec.method != "dspark":
+            return False
+        target_config = getattr(spec, "target_model_config", None) or cfg.model_config
+        if target_config.architecture != "KimiK3ForConditionalGeneration":
+            return False
+        # DCP shards full history, including the current token for ordinary
+        # decode. A window cannot be applied independently on each rank.
+        if impl.sliding_window is not None or dflash_draft_window:
+            return False
+        if not getattr(impl, "supports_split_query_dcp", False) or not _supports_split_query():
+            return False
+    else:
+        # Keep the existing non-DCP draft selection.
+        if not is_draft or cfg.model_config.hf_config.model_type != "kimi_k31":
+            return False
+        spec = cfg.speculative_config
+        if spec is None:
+            return False
+        if spec.method == "dflash":
+            if not dflash_draft_window or not _supports_split_query():
+                return False
+        elif spec.method != "dspark":
+            return False
     # The caller shares A5's component-major cache transfer gate. Keep this
     # provider boundary independent of vLLM's cache/connector imports.
     if not supports_pd_layout(cfg):
@@ -303,8 +317,8 @@ class A3MLAAdapter:
             raise ValueError("A3 provider output must be TND and match Query dtype/device")
         if normalize_output and tokens:
             # The provider's empty/all-masked rows may carry +inf LSE.
-            # Ordinary MLA needs normalized rows before V-up. DCP defers this
-            # to its existing pack/combine kernels using the same output mask.
+            # DCP history needs neutral rows before exchange. The replicated
+            # current chunk uses its own mask in the combine kernel.
             output.masked_fill_(output_mask[:, None, None], 0)
             if lse is not None:
                 lse.masked_fill_(output_mask[None, :], -torch.inf)

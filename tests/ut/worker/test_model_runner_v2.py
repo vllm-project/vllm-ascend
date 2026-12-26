@@ -2922,6 +2922,90 @@ def test_device_only_postprocess_keeps_device_update_without_d2h():
     runner.num_computed_tokens_event.record.assert_not_called()
 
 
+def _mla_dcp_group(name):
+    return SimpleNamespace(
+        backend=AscendMLABackend,
+        layer_names=[name],
+        metadata_builders=[SimpleNamespace(supports_device_lengths=True)],
+    )
+
+
+def _mla_dcp_runner(method):
+    runner, output, batch, desc = _prepare_inputs_runner(draft=True, use_dcp=True, speculator=True)
+    runner.use_fia = True
+    runner.num_computed_tokens_stream = Mock()
+    runner.model_config.hf_text_config = runner.model_config.hf_config
+    runner.speculative_config = SimpleNamespace(method=method, draft_model_config=None)
+    runner.attn_groups = [[_mla_dcp_group("target")]]
+    runner.speculator = SimpleNamespace()
+    if method != "ngram_gpu":
+        runner.speculator.attn_groups = [[_mla_dcp_group("draft")]]
+    return runner, output, batch, desc
+
+
+@pytest.mark.parametrize("method", ["ngram_gpu", "mtp", "eagle3", "dspark", "dflash"])
+def test_mla_dcp_device_lengths_skip_snapshot_and_wait(method):
+    runner, output, batch, _ = _mla_dcp_runner(method)
+    runner.initialize_spec_cpu_length_sync()
+    runner.num_computed_tokens_stream.synchronize.assert_called_once()
+    runner._copy_num_computed_tokens_to_cpu()
+    runner._update_seq_lens_cpu(output, batch)
+    runner.num_computed_tokens_event.synchronize.assert_not_called()
+    runner.num_computed_tokens_event.record.assert_not_called()
+
+    # A second builder in the same group can still require corrected host lengths.
+    runner.attn_groups[0][0].metadata_builders.append(SimpleNamespace(supports_device_lengths=False))
+    runner.initialize_spec_cpu_length_sync()
+    assert not runner._can_skip_spec_cpu_length_sync()
+    runner._update_seq_lens_cpu(output, batch)
+    runner.num_computed_tokens_event.synchronize.assert_called_once()
+
+
+def test_mla_dcp_adaptive_verification_keeps_device_boundaries():
+    runner, output, batch, desc = _mla_dcp_runner("dspark")
+    batch.num_draft_tokens_np = np.array([1, 2], dtype=np.int32)
+    batch.num_scheduled_tokens = np.array([2, 3], dtype=np.int32)
+    runner.initialize_spec_cpu_length_sync()
+    assert not runner.use_fia
+    runner.adaptive_verification = Mock()
+    runner.adaptive_verification.compact_batch.return_value = (np.array([2, 2]), np.array([0, 2, 4]))
+    # The GPU assigned both drafts to the second request, unlike the CPU estimate.
+    boundaries = torch.tensor([0, 1, 4], dtype=torch.int32)
+    runner.adaptive_verification.reallocate_drafts.return_value = (boundaries, boundaries, 2, None)
+    runner._sync_adaptive_fia_query_start_loc = Mock(side_effect=AssertionError("unexpected Q boundary D2H"))
+    with patch.object(torch.Tensor, "cpu", side_effect=AssertionError("unexpected length D2H")):
+        _run_prepare_inputs(runner, output, batch, desc)
+    runner.num_computed_tokens_event.synchronize.assert_not_called()
+
+
+@pytest.mark.parametrize("blocked", ["pp", "pcp", "pd", "offload", "unbound", "mixed", "host_draft", "no_draft"])
+def test_mla_dcp_retains_host_lengths_for_other_consumers(blocked):
+    runner, _, _, _ = _mla_dcp_runner("mtp")
+    if blocked == "pp":
+        runner.use_pp = True
+    elif blocked == "pcp":
+        runner.pcp_manager = Mock()
+    elif blocked == "pd":
+        runner.vllm_config.kv_transfer_config = Mock()
+    elif blocked == "offload":
+        runner.ascend_config.sparse_kv_offload_config.enabled = True
+    elif blocked == "unbound":
+        runner.attn_groups[0][0].metadata_builders = []
+    elif blocked == "mixed":
+        runner.speculator.attn_groups.append(
+            [SimpleNamespace(backend=AscendMLABackend, layer_names=["fia"], metadata_builders=[object()])]
+        )
+    elif blocked == "host_draft":
+        runner.speculator.attn_groups[0][0].metadata_builders.append(
+            SimpleNamespace(supports_device_lengths=False)
+        )
+    else:
+        runner.speculator.attn_groups = []
+    runner.initialize_spec_cpu_length_sync()
+    assert runner.use_fia
+    assert not runner._can_skip_spec_cpu_length_sync()
+
+
 def test_device_only_cpu_lengths_remain_upper_bounds_without_event_wait():
     runner, output, batch, _ = _prepare_inputs_runner(speculator=True)
     runner.model_config.hf_config.model_type = "deepseek_v41"

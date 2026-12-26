@@ -43,6 +43,9 @@ def get_head_sharded_state_shape(vllm_config, upstream_get_shape):
     config = copy(vllm_config)
     config.parallel_config = copy(vllm_config.parallel_config)
     config.parallel_config.tensor_parallel_size = get_head_parallel_size(vllm_config.parallel_config)
+    # Only this shape query folds PCP into TP. A nested with_hf_config()
+    # revalidates the topology and must not count the same PCP ranks twice.
+    config.parallel_config.prefill_context_parallel_size = 1
     return upstream_get_shape(config)
 
 

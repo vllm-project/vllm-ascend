@@ -175,21 +175,92 @@ def test_dflash_window_requires_compatible_provider(monkeypatch, version, eligib
     assert not sink.supports_a3_mla(impl, is_a3=True, is_draft=True, supports_pd_layout=lambda _: True)
 
 
-def test_multi_rank_selection_requires_split_dcp_implementation():
+def dcp_impl():
     impl = selection_impl()
-    impl.use_dcp = True
-    assert not sink.supports_a3_mla(
-        impl, is_a3=True, is_draft=True, supports_pd_layout=use_component_major_mla_pd_layout
+    impl.use_dcp = impl.supports_split_query_dcp = True
+    impl.sliding_window = None
+    impl.vllm_config.model_config.hf_config.model_type = "kimi_linear"
+    impl.vllm_config.model_config.architecture = "KimiK3ForConditionalGeneration"
+    impl.vllm_config.speculative_config = SimpleNamespace(method="dspark")
+    return impl
+
+
+@pytest.mark.parametrize(
+    "architecture,method,is_draft,expected",
+    [
+        ("KimiK3ForConditionalGeneration", "dspark", False, True),
+        ("KimiK3ForConditionalGeneration", "dspark", True, True),
+        ("KimiK3ForConditionalGeneration", None, False, False),
+        ("KimiK3ForConditionalGeneration", "mtp", False, False),
+        ("KimiK31ForConditionalGeneration", "dspark", True, False),
+        ("DeepseekV2ForCausalLM", "dspark", False, False),
+    ],
+)
+def test_dcp_selection_is_scoped_to_kimi_k3_dspark(monkeypatch, architecture, method, is_draft, expected):
+    monkeypatch.setattr(sink, "version", lambda _: "0.6.0.post2")
+    impl = dcp_impl()
+    cfg = impl.vllm_config
+    cfg.model_config.architecture = architecture
+    cfg.speculative_config = SimpleNamespace(method=method) if method else None
+    assert (
+        sink.supports_a3_mla(impl, is_a3=True, is_draft=is_draft, supports_pd_layout=use_component_major_mla_pd_layout)
+        is expected
     )
-    impl.supports_split_query_dcp = True
-    assert sink.supports_a3_mla(impl, is_a3=True, is_draft=True, supports_pd_layout=use_component_major_mla_pd_layout)
+
+
+@pytest.mark.parametrize("pp,pcp", [(1, 2), (2, 1), (2, 2)])
+@pytest.mark.parametrize("draft", [False, True])
+def test_k3_dspark_parallel_decode(monkeypatch, pp, pcp, draft):
+    monkeypatch.setattr(sink, "version", lambda _: "0.6.0.post2")
+    impl = dcp_impl()
+    impl.vllm_config.parallel_config.pipeline_parallel_size = pp
+    impl.vllm_config.parallel_config.prefill_context_parallel_size = pcp
+    impl.use_pcp = pcp > 1
+    assert sink.supports_a3_mla(impl, is_a3=True, is_draft=draft, supports_pd_layout=lambda _: True)
+    impl.vllm_config.speculative_config.method = "mtp"
+    assert not sink.supports_a3_mla(impl, is_a3=True, is_draft=draft, supports_pd_layout=lambda _: True)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"use_dcp": False},
+        {"supports_split_query_dcp": False},
+        {"num_kv_heads": 2},
+        {"kv_lora_rank": 256},
+        {"qk_rope_head_dim": 32},
+        {"sliding_window": 256},
+        {"fa_quant_layer": True},
+        {"dtype": torch.float32},
+        {"enable_kv_nz": True},
+    ],
+)
+def test_dcp_rejects_unsupported_layouts(monkeypatch, override):
+    monkeypatch.setattr(sink, "version", lambda _: "0.6.0.post2")
+    impl = dcp_impl()
+    vars(impl).update(override)
+    assert not sink.supports_a3_mla(
+        impl, is_a3=True, is_draft=False, supports_pd_layout=use_component_major_mla_pd_layout
+    )
+
+
+def test_dcp_requires_a3_split_query_provider_and_compatible_cache(monkeypatch):
+    impl = dcp_impl()
+    kwargs = dict(is_draft=False, supports_pd_layout=use_component_major_mla_pd_layout)
+    monkeypatch.setattr(sink, "version", lambda _: "0.5.0")
+    assert not sink.supports_a3_mla(impl, is_a3=True, **kwargs)
+    monkeypatch.setattr(sink, "version", lambda _: "0.6.0.post2")
+    assert not sink.supports_a3_mla(impl, is_a3=False, **kwargs)
+    impl.vllm_config.cache_config.block_size = 192
+    assert not sink.supports_a3_mla(impl, is_a3=True, **kwargs)
+    impl.vllm_config.cache_config.block_size = 128
+    impl.vllm_config.kv_transfer_config = SimpleNamespace(kv_connector="OtherConnector")
+    assert not sink.supports_a3_mla(impl, is_a3=True, **kwargs)
 
 
 def test_dflash_window_rejects_dcp_with_split_provider(monkeypatch):
-    impl = selection_impl()
-    impl.use_dcp = True
-    impl.supports_split_query_dcp = True
-    impl.vllm_config.speculative_config.method = "dflash"
+    impl = dcp_impl()
+    impl.vllm_config.speculative_config = SimpleNamespace(method="dflash")
     monkeypatch.setattr(sink, "version", lambda _: "0.5.1.post1")
     assert not sink.supports_a3_mla(
         impl, is_a3=True, is_draft=True, dflash_draft_window=True, supports_pd_layout=lambda _: True
@@ -554,9 +625,8 @@ def test_a3_callers_forward_the_matching_output_mask(monkeypatch, path):
             pytest.skip("requires split-query DCP support")
 
         def forbidden(*args, **kwargs):
-            pytest.fail("DCP must defer masking and avoid fused Query copies")
+            pytest.fail("DCP split queries should not require a fused query copy")
 
-        monkeypatch.setattr(torch.Tensor, "masked_fill_", forbidden)
         monkeypatch.setattr(torch.Tensor, "copy_", forbidden)
         kinds = SimpleNamespace(HISTORY=object(), CURRENT=object())
         forward = ast_method(
@@ -575,8 +645,12 @@ def test_a3_callers_forward_the_matching_output_mask(monkeypatch, path):
             None,
             attention_kind=kind,
         )
-        assert torch.all(out == 1)
-        assert torch.all(lse == 0)
+        if path == "history":
+            assert torch.all(out == 0)
+            assert torch.isneginf(lse).all()
+        else:
+            assert torch.all(out == 1)
+            assert torch.all(lse == 0)
 
 
 def test_current_and_persistent_caches_preserve_packed_components():

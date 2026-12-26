@@ -1,0 +1,6 @@
+pr: 27351
+entries:
+  - category: performance
+    text: Kimi K3 users running DSpark with decode context parallelism on A3 can see lower inter-token latency for short requests. Generated tokens may differ from those produced by FIA.
+    model: kimi-k3
+    hardware: [A3]

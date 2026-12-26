@@ -257,6 +257,27 @@ def test_mtp_common_dcp_preparation(monkeypatch, architecture, padded, step):
     assert torch.equal(spec.target_input_buffers.seq_lens_cpu, original_target)
 
 
+def test_mla_dcp_mtp_skips_host_decode_lengths(monkeypatch):
+    spec, _, device_lengths = _speculator(monkeypatch, "mtp", "MLA", 1, 4, 1)
+    spec.use_a3_mla_sink = True
+    spec.attn_groups[0][0].metadata_builders[0].supports_device_lengths = True
+    spec._get_seq_lens_cpu = Mock(side_effect=AssertionError("unexpected draft host length read"))
+    supplied = _local(device_lengths.tolist())
+    with attn_utils.build_attn_metadata_wrapper():
+        result = spec._build_uniform_attn_metadata(
+            batch_desc=BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=4, num_reqs=4),
+            num_reqs=2,
+            num_query_per_req=1,
+            seq_lens_cpu_upper_bound=spec.input_batch.seq_lens_cpu_upper_bound,
+            step=1,
+            dcp_local_seq_lens=supplied,
+        )
+    common = result["draft.layer"].common
+    assert common.dcp_local_seq_lens_cpu is None
+    assert torch.equal(common.dcp_local_seq_lens, supplied)
+    assert spec.build_fia_params_dcp(4, result, False) == []
+
+
 @pytest.mark.parametrize("kind,uniform_entry", [("mtp", False), ("dspark", False), ("dspark", True)])
 @pytest.mark.parametrize("architecture", ["MLA", "SFA"])
 def test_non_dcp_uses_per_request_length_bounds(monkeypatch, kind, architecture, uniform_entry):
@@ -455,15 +476,15 @@ def test_draft_query_metadata_scope(monkeypatch, mode, kind, architecture, use_d
     assert module.build_attn_metadata is original_builder
 
 
-@pytest.mark.parametrize(
-    "flashmla,device_update",
-    [(True, False), (False, False), (False, True)],
-    ids=["all-flashmla", "fia", "flash-attn-device-update"],
-)
-def test_dspark_full_proposal_reuses_built_metadata_for_replay(monkeypatch, flashmla, device_update):
+@pytest.mark.parametrize("backend", ["flashmla", "a3", "fia", "flash-attn-device-update"])
+def test_dspark_full_proposal_reuses_built_metadata_for_replay(monkeypatch, backend):
     width, padded = 3, 4
     spec, target, _ = _speculator(monkeypatch, "dspark", "MLA", width, padded, width)
-    spec.use_flashmla = flashmla
+    spec.use_flashmla = backend == "flashmla"
+    spec.use_a3_mla_sink = backend == "a3"
+    device_update = backend == "flash-attn-device-update"
+    if spec.use_a3_mla_sink:
+        monkeypatch.setattr(spec, "_update_draft_attn_metadata", Mock(side_effect=AssertionError("FIA update")))
     spec.max_num_reqs, spec.max_num_tokens = padded, padded * width
     spec.num_speculative_steps = width - 1
     spec.input_batch.num_tokens = 2
@@ -547,7 +568,7 @@ def test_dspark_full_proposal_reuses_built_metadata_for_replay(monkeypatch, flas
         replay.assert_called_once_with(desc, spec.draft_graph_replay_metadata)
         assert spec.draft_graph_replay_metadata is not None
         assert len(snapshots) == 1
-        if flashmla:
+        if spec.use_flashmla or spec.use_a3_mla_sink:
             assert snapshots == [None] and not copies
         else:
             assert len(copies) == 1

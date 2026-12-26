@@ -584,6 +584,10 @@ class FlashMLAMetadataBuilder:
         self.cp_interleave = impl.vllm_config.parallel_config.cp_kv_cache_interleave_size if self.dcp_size > 1 else 1
         if adapter is None:
             adapter = getattr(impl, "a3_mla_adapter", None)
+            # Kimi DSpark finalizes the YaRN scale after creating the A3 adapter.
+            # Bind it once before deriving the history and current adapters.
+            if adapter is not None and adapter.config.softmax_scale != impl.scale:
+                adapter = replace(adapter, config=replace(adapter.config, softmax_scale=impl.scale))
         if adapter is None:
             window = getattr(impl, "sliding_window", None) if not is_dspark and self.use_spec_decode else None
             adapter = FlashMLAImpl.load(
@@ -830,7 +834,21 @@ class FlashMLAMetadataBuilder:
                 # Remove the query globally before interleave-aware sharding.
                 # Ordinary decode and noncausal draft see the entire local sequence.
                 lengths = (lengths - flash.used_q[:num_decodes]).clamp_min(0)
-            if self.dcp_size > 1:
+            # Noncausal drafts can reuse the full local sequence. Causal
+            # verification must shard history after removing Q.
+            local = getattr(common, "dcp_local_seq_lens", None)
+            if (
+                self.dcp_size > 1
+                and isinstance(flash.adapter, A3MLAAdapter)
+                and not common.causal
+                and local is not None
+                and local.device == lengths.device
+                and local.dtype == lengths.dtype
+                and local.ndim == 1
+                and local.shape[0] >= num_decodes
+            ):
+                lengths = local[:num_decodes]
+            elif self.dcp_size > 1:
                 lengths = get_dcp_local_seq_lens(
                     lengths,
                     dcp_size=self.dcp_size,
