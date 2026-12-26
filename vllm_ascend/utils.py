@@ -1515,9 +1515,15 @@ def should_skip_allreduce_across_dp_group(vllm_config: VllmConfig, is_draft_mode
     ascend_config = get_ascend_config()
     # 1. When mc2_comm_alg == "hierarchy", dispatch/combine op don't support dynamic bs;
     # 2. When use mega_moe, op don't support dynamic global_bs;
+    # 3. GLM-5.3 grouped domain EP rides the flat MC2 path, which requires
+    #    global_bs=0 and mc2_mask;
     # we need to do allreduce and pad token across dp every step.
     # TODO(zzzzwwjj): remove it when op can support dynamic bs.
-    if ascend_config.get_mc2_comm_alg() == "hierarchy" or is_mega_moe_supported():
+    if (
+        ascend_config.enable_glm53_ep16_transport
+        or ascend_config.get_mc2_comm_alg() == "hierarchy"
+        or is_mega_moe_supported()
+    ):
         return False
 
     # For dense models, since we don't actually need dp communication, we simply skip it.
