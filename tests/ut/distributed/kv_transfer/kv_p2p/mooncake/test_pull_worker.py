@@ -1055,12 +1055,13 @@ def test_compute_circular_blocks_rejects_partial_or_mismatched_pages() -> None:
         )
 
 
+@pytest.mark.parametrize("remote_blocks", [[10], [8, 9, 10]])
 @pytest.mark.parametrize(
     "num_speculative_tokens,num_speculative_blocks,local_blocks,checkpoint",
     [(2, 2, [1, 2, 3, 4], 2), (5, 0, [7], 7)],
 )
 def test_compute_mamba_state_selects_pre_speculative_local_block(
-    num_speculative_tokens, num_speculative_blocks, local_blocks, checkpoint
+    num_speculative_tokens, num_speculative_blocks, local_blocks, checkpoint, remote_blocks
 ) -> None:
     thread = make_thread(num_speculative_tokens=num_speculative_tokens)
     spec = make_mamba_spec()
@@ -1077,7 +1078,7 @@ def test_compute_mamba_state_selects_pre_speculative_local_block(
         16,
         local_blocks,
         local_blocks,
-        [8, 9, 10],
+        remote_blocks,
         32,
         31,
         0,

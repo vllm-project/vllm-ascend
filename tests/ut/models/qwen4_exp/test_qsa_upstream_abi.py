@@ -535,6 +535,25 @@ def test_pcp_indexer_row_map_keeps_raw_key_and_position_slots_logical(monkeypatc
     torch.testing.assert_close(compression_args[7][-2:], torch.tensor([-1, -1]))
 
 
+@pytest.mark.parametrize("draft_tokens,expected", [(3, 8), (5, 16)])
+def test_raw_key_ring_covers_drafts_and_divides_cache_block(draft_tokens, expected):
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={}), num_speculative_tokens=draft_tokens
+    )
+    cache = qsa.upstream_indexer.QSARawKeyCache(
+        vllm_config=config,
+        cache_config=SimpleNamespace(block_size=128),
+        head_size=128,
+        dtype=torch.bfloat16,
+        compress_ratio=4,
+        prefix="raw",
+        cache_rope_positions=True,
+    )
+    spec = cache.get_kv_cache_config(config).spec
+    assert spec.block_size == expected
+    assert spec.head_size == cache.head_size
+
+
 def test_pcp_indexer_replaces_registered_cache_owners() -> None:
     static_context: dict[str, object] = {}
     config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=static_context))

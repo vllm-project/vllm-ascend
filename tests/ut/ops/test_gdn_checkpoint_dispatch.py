@@ -8,6 +8,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops import gdn_checkpoint
 from vllm_ascend.ops.triton.fla import chunk
 
@@ -95,45 +97,133 @@ def test_checkpoint_export_uses_metadata_and_cache_dtype(monkeypatch, creates_ch
         assert layer._checkpoint_exporter.export.call_args.kwargs["raw_qkv"] is raw
 
 
-@pytest.mark.parametrize(
-    "transfer,drop,lookahead,expected",
-    [
-        (False, None, 0, True),
-        (False, False, 0, True),
-        (False, True, 1, True),
-        (False, True, 0, False),
-        (True, None, 0, False),
-        (True, True, 1, False),
-    ],
-)
-def test_boundary_policy(transfer, drop, lookahead, expected):
-    config = SimpleNamespace(
-        kv_transfer_config=object() if transfer else None,
-        speculative_config=None if drop is None else SimpleNamespace(use_eagle_block_drop=lambda: drop),
-        num_hash_lookahead_tokens=lookahead,
-    )
-    assert gdn_checkpoint._supports_checkpoint_boundary_policy(config) is not transfer
-
-
-def test_initialize_gdn_checkpoints(monkeypatch):
+@pytest.fixture
+def checkpoint_layer(monkeypatch):
     config = SimpleNamespace(gdn_internal_prefill_checkpoints=True)
     monkeypatch.setattr(gdn_checkpoint, "get_ascend_config", lambda: config)
-    layer = torch.nn.Module()
-    layer.vllm_config = SimpleNamespace(
-        cache_config=SimpleNamespace(enable_prefix_caching=True),
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, use_ubatching=False),
-        model_config=SimpleNamespace(dtype=torch.bfloat16),
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=4096),
-        kv_transfer_config=None,
+    monkeypatch.setattr(
+        gdn_checkpoint, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A2)
     )
+    layer = torch.nn.Module()
     layer.head_k_dim = layer.head_v_dim = 128
     layer.conv_kernel_size = 4
+    layer.vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_prefix_caching=True, prefix_cache_retention_interval=0),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1, decode_context_parallel_size=1, use_ubatching=False
+        ),
+        model_config=SimpleNamespace(dtype=torch.bfloat16, enforce_eager=True),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=4096),
+        kv_transfer_config=SimpleNamespace(
+            kv_connector="MooncakeConnectorV2",
+            kv_role="kv_producer",
+            kv_connector_extra_config={"prefill": {"tp_size": 4}, "decode": {"tp_size": 2}, "kv_lease_duration": 60},
+        ),
+    )
+    return layer
 
-    gdn_checkpoint.initialize_gdn_checkpoints(layer)
 
-    assert layer._ascend_internal_checkpoint_enabled
-    assert layer._checkpoint_alignment == 64
-    assert layer._checkpoint_exporter.state_len == 3
+@pytest.mark.parametrize("producer", [False, True])
+def test_initialize_gdn_checkpoints(checkpoint_layer, producer):
+    if not producer:
+        checkpoint_layer.vllm_config.kv_transfer_config = None
+        checkpoint_layer.vllm_config.cache_config.prefix_cache_retention_interval = None
+
+    gdn_checkpoint.initialize_gdn_checkpoints(checkpoint_layer)
+
+    assert checkpoint_layer._ascend_internal_checkpoint_enabled
+    assert checkpoint_layer._checkpoint_alignment == 64
+    assert checkpoint_layer._checkpoint_exporter.state_len == 3
+
+
+@pytest.mark.parametrize(
+    "section,field,value",
+    [
+        ("kv_transfer_config", "kv_connector", "MultiConnector"),
+        ("kv_transfer_config", "kv_role", "kv_consumer"),
+        ("kv_transfer_config", "kv_role", "kv_both"),
+        ("kv_transfer_config", "kv_connector_extra_config", {"prefill": {}, "decode": {}, "pool": {}}),
+        ("kv_transfer_config", "kv_connector_extra_config", {"prefill": {}, "decode": {}, "use_layerwise": True}),
+        ("kv_transfer_config", "kv_connector_extra_config", {}),
+        ("model_config", "enforce_eager", False),
+        ("cache_config", "enable_prefix_caching", False),
+        ("cache_config", "prefix_cache_retention_interval", None),
+        ("parallel_config", "prefill_context_parallel_size", 2),
+        ("parallel_config", "decode_context_parallel_size", 2),
+        ("parallel_config", "use_ubatching", True),
+    ],
+)
+def test_unsupported_pd_keeps_split_prefill(checkpoint_layer, section, field, value):
+    setattr(getattr(checkpoint_layer.vllm_config, section), field, value)
+    gdn_checkpoint.initialize_gdn_checkpoints(checkpoint_layer)
+    assert not getattr(checkpoint_layer, "_ascend_internal_checkpoint_enabled", False)
+
+
+def test_initialize_gdn_checkpoints_skips_nonstandard_adaptor(checkpoint_layer, monkeypatch):
+    monkeypatch.setattr(
+        gdn_checkpoint, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
+    )
+    checkpoint_layer.vllm_config.kv_transfer_config = None
+    gdn_checkpoint.initialize_gdn_checkpoints(checkpoint_layer)
+    assert not getattr(checkpoint_layer, "_ascend_internal_checkpoint_enabled", False)
+
+
+@pytest.mark.parametrize("offsets", [[64], [64, 0, 128]])
+def test_fla_checkpoint_preserves_row_order_and_cached_precision(offsets):
+    lengths = [73, 5, 141][: len(offsets)]
+    chunk = gdn_checkpoint._segment_metadata(tuple(lengths))
+    tokens = torch.arange(sum(lengths)).reshape(1, -1, 1, 1).to(torch.bfloat16)
+    initial = torch.arange(len(lengths)).float().reshape(-1, 1, 1, 1)
+    states = torch.empty_like(initial)
+    checkpoint = SimpleNamespace(offsets=offsets, checkpoint_offsets=torch.tensor(offsets))
+    calls = []
+
+    def forward(q, k, v, g, beta, *, initial_state, cu_seqlens, disable_recompute, **kwargs):
+        assert disable_recompute
+        calls.append((cu_seqlens, initial_state.clone()))
+        return v.reshape(1, -1, 1, 1), initial_state + 0.333
+
+    output, final = gdn_checkpoint._run_fla_prefill(
+        (tokens,) * 5, initial, chunk, checkpoint, states, torch.bfloat16, forward
+    )
+    active = [i for i, offset in enumerate(offsets) if offset]
+    rounded = (initial + 0.333).bfloat16().float()
+    expected = initial + 0.333
+    expected[active] = rounded[active] + 0.333
+    assert len(calls) == 2
+    assert calls[1][0] == ((0, 9) if len(offsets) == 1 else (0, 9, 22))
+    torch.testing.assert_close(calls[1][1], rounded[active], rtol=0, atol=0)
+    torch.testing.assert_close(states[active], rounded[active], rtol=0, atol=0)
+    torch.testing.assert_close(output, tokens)
+    torch.testing.assert_close(final, expected)
+
+
+def test_fla_checkpoint_keeps_unreserved_fp32_row_unsplit():
+    chunk = gdn_checkpoint._segment_metadata((73, 69))
+    tokens = torch.arange(142).reshape(1, -1, 1, 1).to(torch.bfloat16)
+    initial = torch.zeros(2, 1, 1, 1, dtype=torch.bfloat16)
+    states = torch.empty(2, 1, 1, 1, dtype=torch.float32)
+    checkpoint = SimpleNamespace(
+        offsets=[64, 64],
+        checkpoint_offsets=torch.tensor([64, 0], dtype=torch.int32),
+    )
+    calls = []
+
+    def forward(q, k, v, beta, g, *, initial_state, cu_seqlens, disable_recompute, **kwargs):
+        calls.append(initial_state)
+        return v.reshape(1, -1, 1, 1), initial_state.float() + 0.333
+
+    _, final = gdn_checkpoint._run_fla_prefill(
+        (tokens,) * 5, initial, chunk, checkpoint, states, torch.bfloat16, forward
+    )
+
+    assert len(calls) == 3
+    assert calls[1].dtype == torch.bfloat16
+    assert calls[1].shape[0] == 1
+    assert calls[2].dtype == torch.float32
+    assert calls[2].shape[0] == 1
+    assert states[1].item() == pytest.approx(0.333)
+    assert final[1].item() == pytest.approx(0.666)
 
 
 def test_workspace_sharing_and_fallback():

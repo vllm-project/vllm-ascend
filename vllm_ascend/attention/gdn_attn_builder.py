@@ -1287,7 +1287,9 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 checkpoint = self.checkpoint_builder.build(m, prefill_rows)
                 if checkpoint is not None:
                     # Do not round at a boundary without a reserved cache page.
-                    checkpoint.checkpoint_offsets.masked_fill_(checkpoint.state_indices == NULL_BLOCK_ID, 0)
+                    valid_state_mask = checkpoint.state_indices != NULL_BLOCK_ID
+                    checkpoint.checkpoint_offsets.masked_fill_(~valid_state_mask, 0)
+                    checkpoint.valid_state_mask = valid_state_mask
             if self._USE_COMMON_KERNEL_METADATA:
                 non_spec_chunked_prefill_metadata = _build_non_spec_chunked_prefill_metadata(
                     self,

@@ -764,6 +764,40 @@ def test_request_finished_does_not_ack_prefill_already_queued_for_workers() -> N
     assert scheduler._reqs_need_recv["request-d"][3] == 16
 
 
+@pytest.mark.parametrize(
+    "prompt_len,num_drafts,blocks,expected",
+    [
+        (16, 0, ([10], [42], [52]), ([10], [42], [52])),
+        (17, 2, ([10, 11, 12, 13], [41, 42, 43, 44], [0, 52, 53, 54]), ([10, 11], [42], [52])),
+        (32, 0, ([10, 11], [0, 42], [51, 52]), ([10, 11], [42], [52])),
+    ],
+)
+def test_request_finished_publishes_terminal_mamba_state(prompt_len, num_drafts, blocks, expected):
+    scheduler = make_pull_scheduler()
+    scheduler._sending_thread = MagicMock()
+    policy = MambaManager.config(
+        enable_prefix_caching=True, num_prefill_checkpoint_blocks=1, num_speculative_blocks=num_drafts
+    )
+    scheduler.kv_cache_groups = [
+        make_group(make_full_spec()),
+        make_group(make_mamba_spec(), policy),
+        make_group(make_mamba_spec(), policy),
+    ]
+    request = make_request(
+        prompt_token_ids=None,
+        prompt_embeds=torch.zeros(prompt_len, 4),
+        num_prompt_tokens=prompt_len,
+        status=RequestStatus.FINISHED_LENGTH_CAPPED,
+        kv_transfer_params={"do_remote_decode": True},
+    )
+
+    delay_free, params = scheduler.request_finished(request, blocks)
+
+    assert delay_free and params is not None
+    assert params["remote_num_prompt_tokens"] == prompt_len
+    assert params["remote_block_ids"] == expected
+
+
 def test_request_finished_delays_blocks_and_builds_remote_params() -> None:
     scheduler = make_pull_scheduler()
     scheduler._sending_thread = MagicMock()
