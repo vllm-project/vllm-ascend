@@ -522,7 +522,7 @@ def requires_contiguous_pa_kv_cache(layer, vllm_config: VllmConfig, spec: Attent
         # contiguous K/V components. This cannot ride on
         # using_paged_attention(): speculative decoding turns it off, even
         # though the verify step still runs through the paged path.
-        from vllm_ascend.attention.attention_v2_large_head import AscendLargeHeadAttentionBackendImpl
+        from vllm_ascend.attention.attention_large_head import AscendLargeHeadAttentionBackendImpl
 
         return (
             type(impl) is AscendLargeHeadAttentionBackendImpl
@@ -1014,3 +1014,37 @@ def merge_prefill_chunks(
     relative_lse, anchor = prepare_attention_update(lse_list, lse_anchor)
     output, lse = torch_npu.npu_attention_update(relative_lse, tuple(out_list), int(return_lse))
     return output, lse, anchor
+
+
+def derive_query_lengths(actual_seq_lengths_q: list[int] | None) -> list[int]:
+    """Cumulative query ends -> per-request query lengths."""
+    if not actual_seq_lengths_q:
+        return []
+    lengths: list[int] = []
+    prev = 0
+    for end in actual_seq_lengths_q:
+        lengths.append(int(end) - prev)
+        prev = int(end)
+    return lengths
+
+
+def uniform_query_len(actual_seq_lengths_q: list[int] | None) -> int | None:
+    """Per-request query length when every request has the same value."""
+    if not actual_seq_lengths_q:
+        return None
+    prev = 0
+    query_len = int(actual_seq_lengths_q[0])
+    for end in actual_seq_lengths_q:
+        if int(end) - prev != query_len:
+            return None
+        prev = int(end)
+    return query_len
+
+
+def cumulative_q_lens(actual_seq_lengths_q: list[int], device: torch.device) -> torch.Tensor:
+    """list[int] -> int32 device tensor for a cu_seqlens_q argument."""
+    return torch.tensor([0, *actual_seq_lengths_q], dtype=torch.int32, device=device)
+
+
+def max_query_len(actual_seq_lengths_q: list[int] | None) -> int:
+    return max(derive_query_lengths(actual_seq_lengths_q), default=1)

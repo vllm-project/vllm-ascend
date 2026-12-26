@@ -43,7 +43,7 @@ from vllm.v1.worker.utils import AttentionGroup
 from vllm_ascend.ascend_config import draft_config_context, get_ascend_config
 from vllm_ascend.ascend_forward_context import mrv2_draft_routing_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
-from vllm_ascend.attention.attention_v2_large_head import (
+from vllm_ascend.attention.attention_large_head import (
     AscendLargeHeadMetadata,
     large_head_decode_graph_params,
     large_head_verify_graph_params,

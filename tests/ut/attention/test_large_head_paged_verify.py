@@ -22,7 +22,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-SOURCE = Path(__file__).resolve().parents[3] / "vllm_ascend/attention/attention_v2_large_head.py"
+SOURCE = Path(__file__).resolve().parents[3] / "vllm_ascend/attention/attention_large_head.py"
 UTILS_SOURCE = Path(__file__).resolve().parents[3] / "vllm_ascend/attention/utils.py"
 FA4_SOURCE = Path(__file__).resolve().parents[3] / "vllm_ascend/attention/flash_attention_v4.py"
 SELECTOR_SOURCE = Path(__file__).resolve().parents[3] / "vllm_ascend/attention/backend_selector.py"
@@ -30,12 +30,15 @@ SELECTOR_SOURCE = Path(__file__).resolve().parents[3] / "vllm_ascend/attention/b
 HELPERS = (
     "_pa_graph_tables",
     "_fa4_graph_tensors",
-    "_query_lengths",
-    "_uniform_query_len",
-    "_cumulative_q_lens",
-    "_max_query_len",
     "large_head_verify_graph_params",
     "large_head_decode_graph_params",
+)
+UTILS_HELPERS = (
+    "expand_pa_per_token_rows",
+    "derive_query_lengths",
+    "uniform_query_len",
+    "cumulative_q_lens",
+    "max_query_len",
 )
 PROVIDERS = ("LargeHeadPAParamProvider",)
 BUILDER_METHODS = (
@@ -65,6 +68,13 @@ IMPL_METHODS = (
 PREFILL_NO_CACHE = object()
 
 
+@dataclass(frozen=True, slots=True)
+class _StubPAParamProvider:
+    """Stand-in for attention_v1.PAParamProvider, which the backend subclasses."""
+
+    layer_name: str | None = None
+
+
 def _exec_nodes(nodes, scope):
     future = ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)
     module = ast.fix_missing_locations(ast.Module(body=[future, *nodes], type_ignores=[]))
@@ -92,6 +102,7 @@ def _load_scope():
         "cast": cast,
         "AscendLargeHeadMetadata": object,
         "AscendMetadata": object,
+        "PAParamProvider": _StubPAParamProvider,
         "LARGE_HEAD_STRATEGY_PA": "pa",
         "LARGE_HEAD_STRATEGY_FA4": "fa4",
         "FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE": 512,
@@ -104,7 +115,6 @@ def _load_scope():
         "get_fa4_graph_buffers": Mock(return_value=buffers),
         "lookup_fa4_graph_buffers": Mock(return_value=buffers),
         "update_fa4_graph_buffers": Mock(),
-        "register_task": Mock(),
         "fa4_varlen_paged_attention": Mock(return_value="fa4-output"),
         "fa4_available": Mock(return_value=True),
     }
@@ -134,7 +144,7 @@ def _load_scope():
         [
             node
             for node in utils_tree.body
-            if isinstance(node, ast.FunctionDef) and node.name == "expand_pa_per_token_rows"
+            if isinstance(node, ast.FunctionDef) and node.name in UTILS_HELPERS
         ],
         scope,
     )
@@ -244,11 +254,11 @@ def _load_impl(scope):
 
 
 def test_query_lengths_and_uniform_detection(scope):
-    query_lengths = scope["_query_lengths"]
-    uniform = scope["_uniform_query_len"]
+    derive = scope["derive_query_lengths"]
+    uniform = scope["uniform_query_len"]
 
-    assert query_lengths([1, 3, 3]) == [1, 2, 0]
-    assert query_lengths(None) == []
+    assert derive([1, 3, 3]) == [1, 2, 0]
+    assert derive(None) == []
     assert uniform([1, 2, 3]) == 1
     assert uniform([3, 6]) == 3
     assert uniform([1, 4]) is None
@@ -256,12 +266,12 @@ def test_query_lengths_and_uniform_detection(scope):
 
 
 def test_cumulative_and_max_query_len(scope):
-    cu_seqlens = scope["_cumulative_q_lens"]([1, 3], torch.device("cpu"))
+    cu_seqlens = scope["cumulative_q_lens"]([1, 3], torch.device("cpu"))
 
     assert cu_seqlens.dtype == torch.int32
     assert cu_seqlens.tolist() == [0, 1, 3]
-    assert scope["_max_query_len"]([1, 3]) == 2
-    assert scope["_max_query_len"]([]) == 1
+    assert scope["max_query_len"]([1, 3]) == 2
+    assert scope["max_query_len"]([]) == 1
 
 
 def test_verify_graph_params_pa_rebinds_the_expanded_view(scope):
@@ -1250,7 +1260,6 @@ def test_full_graph_fa4_runs_the_capture_time_buffers_inline(scope):
 
     # No graph task: the kernel keeps the capture-time pointers, and refreshing
     # those buffers is what re-binds the step.
-    scope["register_task"].assert_not_called()
     impl.full_graph_pa.assert_not_called()
     kwargs = scope["fa4_varlen_paged_attention"].call_args.kwargs
     assert kwargs["block_table"] is metadata.fa4_block_table

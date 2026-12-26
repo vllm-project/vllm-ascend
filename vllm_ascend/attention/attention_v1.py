@@ -888,12 +888,15 @@ class AscendAttentionBackendImpl(AttentionImpl):
         )
         return output, num_tokens
 
-    def full_graph_pa(
+    def _launch_paged_attention(
         self,
         query: torch.Tensor,
-        attn_metadata: AscendMetadata,
-        output: torch.Tensor | None = None,
-    ):
+        block_table: torch.Tensor,
+        context_lens: torch.Tensor,
+        output: torch.Tensor | None,
+        param_provider: PAParamProvider,
+    ) -> torch.Tensor:
+        """Capture-time PagedAttention launch shared by the stock and large-head paths."""
         workspace = get_capture_resource(
             _PA_WORKSPACE_KEY,
             lambda: torch_npu._npu_paged_attention_get_workspace(
@@ -903,8 +906,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 num_kv_heads=self.num_kv_heads,
                 num_heads=self.num_heads,
                 scale_value=self.scale,
-                block_table=attn_metadata.block_tables,
-                context_lens=attn_metadata.seq_lens,
+                block_table=block_table,
+                context_lens=context_lens,
                 out=output,
             ),
         )
@@ -917,14 +920,28 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 "num_kv_heads": self.num_kv_heads,
                 "num_heads": self.num_heads,
                 "scale_value": self.scale,
-                "block_table": attn_metadata.block_tables,
-                "context_lens": attn_metadata.seq_lens,
+                "block_table": block_table,
+                "context_lens": context_lens,
                 "out": output,
                 "workspace": workspace,
             },
-            PAParamProvider(self._layer_name),
+            param_provider,
         )
         return output
+
+    def full_graph_pa(
+        self,
+        query: torch.Tensor,
+        attn_metadata: AscendMetadata,
+        output: torch.Tensor | None = None,
+    ):
+        return self._launch_paged_attention(
+            query,
+            attn_metadata.block_tables,
+            attn_metadata.seq_lens,
+            output,
+            PAParamProvider(self._layer_name),
+        )
 
     def _get_kv_cache_block_size(self, cache: torch.Tensor) -> int:
         """Read tokens per page from an NZ, head-major or token-major cache view."""

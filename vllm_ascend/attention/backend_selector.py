@@ -414,7 +414,7 @@ def _select_attn_backend_cls(attn_selector_config) -> str:
     # backend; select it before the shared FA3/FA paths, which cannot
     # capture this geometry.
     if not attn_selector_config.use_pcp and _want_large_head_paged_verify(attn_selector_config):
-        return "vllm_ascend.attention.attention_v2_large_head.AscendLargeHeadAttentionBackend"
+        return "vllm_ascend.attention.attention_large_head.AscendLargeHeadAttentionBackend"
 
     if not attn_selector_config.use_pcp and _validate_fa3_backend(key, attn_selector_config):
         return "vllm_ascend.attention.fa3_v1.AscendFABackend"

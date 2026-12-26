@@ -49,12 +49,12 @@ import torch_npu
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.attention.attention_v1 import (
-    _PA_WORKSPACE_KEY,
     AscendAttentionBackend,
     AscendAttentionBackendImpl,
     AscendAttentionMetadataBuilder,
     AscendAttentionState,
     AscendMetadata,
+    PAParamProvider,
 )
 from vllm_ascend.attention.flash_attention_v4 import (
     fa4_available,
@@ -65,13 +65,13 @@ from vllm_ascend.attention.flash_attention_v4 import (
 )
 from vllm_ascend.attention.utils import (
     FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE,
+    cumulative_q_lens,
+    derive_query_lengths,
     expand_pa_per_token_rows,
     in_full_cudagraph_mode,
     in_full_decode_only_cudagraph_mode,
-)
-from vllm_ascend.compilation.updatable_graph import (
-    get_capture_resource,
-    register_task,
+    max_query_len,
+    uniform_query_len,
 )
 from vllm_ascend.logger import init_logger_ascend
 
@@ -158,40 +158,6 @@ def _fa4_graph_tensors(metadata, layer_name: str | None) -> tuple[torch.Tensor, 
     return block_table, seqused_k, cu_seqlens_q
 
 
-def _query_lengths(actual_seq_lengths_q: list[int] | None) -> list[int]:
-    if not actual_seq_lengths_q:
-        return []
-    lengths: list[int] = []
-    prev = 0
-    for end in actual_seq_lengths_q:
-        lengths.append(int(end) - prev)
-        prev = int(end)
-    return lengths
-
-
-def _uniform_query_len(actual_seq_lengths_q: list[int] | None) -> int | None:
-    """Per-request query length when every request has the same value."""
-    if not actual_seq_lengths_q:
-        return None
-    prev = 0
-    query_len = int(actual_seq_lengths_q[0])
-    for end in actual_seq_lengths_q:
-        if int(end) - prev != query_len:
-            return None
-        prev = int(end)
-    return query_len
-
-
-def _cumulative_q_lens(actual_seq_lengths_q: list[int], device: torch.device) -> torch.Tensor:
-    """list[int] -> int32 device tensor for FA4 cu_seqlens_q."""
-    return torch.tensor([0, *actual_seq_lengths_q], dtype=torch.int32, device=device)
-
-
-def _max_query_len(actual_seq_lengths_q: list[int] | None) -> int:
-    lengths = _query_lengths(actual_seq_lengths_q)
-    return max(lengths, default=1)
-
-
 def large_head_verify_graph_params(
     metadata: AscendLargeHeadMetadata,
 ) -> dict[str, Any]:
@@ -227,15 +193,13 @@ def large_head_decode_graph_params(
 
 
 @dataclass(frozen=True, slots=True)
-class LargeHeadPAParamProvider:
+class LargeHeadPAParamProvider(PAParamProvider):
     """Provider for the PA capture of the large-head group.
 
     The stock ``PAParamProvider`` binds ``block_tables``/``seq_lens``, which
     keep the per-request FIA layout on purpose; the capture itself was built
     from the expanded PA view, so replay rebinds those fields instead.
     """
-
-    layer_name: str | None
 
     def resolve(self, attn_metadata) -> dict[str, Any]:
         metadata = attn_metadata[self.layer_name]
@@ -297,7 +261,7 @@ class AscendLargeHeadAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
             return False
         if metadata.attn_state == AscendAttentionState.PrefillNoCache:
             return False
-        query_len = _uniform_query_len(metadata.actual_seq_lengths_q)
+        query_len = uniform_query_len(metadata.actual_seq_lengths_q)
         if query_len is None:
             return False
         verify_len = self._verify_len()
@@ -312,7 +276,7 @@ class AscendLargeHeadAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
         """
         if getattr(metadata, "num_prefills", 0) > 0:
             return False
-        query_lens = _query_lengths(metadata.actual_seq_lengths_q)
+        query_lens = derive_query_lengths(metadata.actual_seq_lengths_q)
         return bool(query_lens) and max(query_lens) == 1
 
     def _full_fa4_eligible(self, metadata: AscendLargeHeadMetadata, *, for_capture: bool) -> bool:
@@ -415,8 +379,8 @@ class AscendLargeHeadAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
         # the cumulative query list always matches the live request rows.
         metadata.fa4_block_table = block_tables[: len(actual_seq_lengths_q)]
         metadata.fa4_seqused_k = None
-        metadata.fa4_cu_seqlens_q = _cumulative_q_lens(actual_seq_lengths_q, device)
-        metadata.fa4_max_qlen = _max_query_len(actual_seq_lengths_q)
+        metadata.fa4_cu_seqlens_q = cumulative_q_lens(actual_seq_lengths_q, device)
+        metadata.fa4_max_qlen = max_query_len(actual_seq_lengths_q)
         metadata.fa4_static_view = False
         metadata.fa4_max_seqlen_k = max(metadata.seq_lens_list, default=0)
         return True
@@ -522,8 +486,8 @@ class AscendLargeHeadAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
                 metadata.fa4_seqused_k = metadata.seq_lens.to(device=device, dtype=torch.int32)
             # query_start_loc_gpu can be shorter than the padded block-table
             # rows; the cumulative query list always matches the rows.
-            metadata.fa4_cu_seqlens_q = _cumulative_q_lens(metadata.actual_seq_lengths_q, device)
-            metadata.fa4_max_qlen = _max_query_len(metadata.actual_seq_lengths_q)
+            metadata.fa4_cu_seqlens_q = cumulative_q_lens(metadata.actual_seq_lengths_q, device)
+            metadata.fa4_max_qlen = max_query_len(metadata.actual_seq_lengths_q)
             _log_strategy(LARGE_HEAD_STRATEGY_FA4, for_capture)
             return
 
@@ -609,7 +573,7 @@ class AscendLargeHeadAttentionBackendImpl(AscendAttentionBackendImpl):
 
     def _eager_pa_tables(self, metadata: AscendLargeHeadMetadata) -> tuple[torch.Tensor, torch.Tensor]:
         """PA inputs for an eager step, refreshed from the live CPU lengths."""
-        query_lens = _query_lengths(metadata.actual_seq_lengths_q)
+        query_lens = derive_query_lengths(metadata.actual_seq_lengths_q)
         if query_lens and max(query_lens) <= 1:
             # Decode steps keep one query per request (padded rows carry a
             # zero-length query). Keep context_lens on the host like the stock
@@ -701,37 +665,13 @@ class AscendLargeHeadAttentionBackendImpl(AscendAttentionBackendImpl):
     ):
         """Capture the large-head group over the expanded PA view."""
         block_table, context_lens = _pa_graph_tables(attn_metadata)
-        workspace = get_capture_resource(
-            _PA_WORKSPACE_KEY,
-            lambda: torch_npu._npu_paged_attention_get_workspace(
-                query=query,
-                key_cache=self.key_cache,
-                value_cache=self.value_cache,
-                num_kv_heads=self.num_kv_heads,
-                num_heads=self.num_heads,
-                scale_value=self.scale,
-                block_table=block_table,
-                context_lens=context_lens,
-                out=output,
-            ),
-        )
-        register_task(
-            torch_npu._npu_paged_attention,
-            {
-                "query": query,
-                "key_cache": self.key_cache,
-                "value_cache": self.value_cache,
-                "num_kv_heads": self.num_kv_heads,
-                "num_heads": self.num_heads,
-                "scale_value": self.scale,
-                "block_table": block_table,
-                "context_lens": context_lens,
-                "out": output,
-                "workspace": workspace,
-            },
+        return self._launch_paged_attention(
+            query,
+            block_table,
+            context_lens,
+            output,
             LargeHeadPAParamProvider(self._layer_name),
         )
-        return output
 
     def eager_pa(
         self,
