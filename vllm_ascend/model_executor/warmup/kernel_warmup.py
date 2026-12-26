@@ -24,6 +24,7 @@ kernel/key pair once, before ACL graph capture.
 from __future__ import annotations
 
 import time
+from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any
 
 from vllm.logger import logger
@@ -174,6 +175,39 @@ def _register_dcp_warmup(worker: NPUWorker) -> None:
             )
 
 
+def _register_dspark_request_warmup(worker: NPUWorker) -> None:
+    """Precompile DSpark request kernels when the V2 dummy forward is unsupported."""
+    runner = worker.model_runner
+    spec = getattr(runner, "speculative_config", None)
+    if getattr(spec, "method", None) != "dspark" or getattr(spec, "num_speculative_tokens", None) != 15:
+        return
+    hf_config = getattr(getattr(runner, "model_config", None), "hf_config", None)
+    if getattr(hf_config, "model_type", None) != "deepseek_v4":
+        return
+
+    from vllm_ascend.device.device_config import is_950
+
+    if not is_950() or not hasattr(runner, "block_tables"):
+        return
+
+    # The worker runs a generic dummy prefill/decode after registry warmup.
+    # Let that path cover these kernels when the runner supports it.
+    supports_v2 = getattr(runner, "supports_v2_triton_warmup", None)
+    if supports_v2 is None or supports_v2():
+        return
+    try:
+        block_auto = find_spec("triton.backends.ascend.block_auto")
+    except ModuleNotFoundError:
+        return
+    if block_auto is None:
+        return
+
+    from vllm_ascend.ops.triton.dspark_request_warmup import register_dspark_request_kernels
+
+    with runner.jit_warmup_registry.activate():
+        register_dspark_request_kernels(runner)
+
+
 def _prune_unlaunchable_registrations(registry) -> int:
     """Drop registrations whose kernels cannot compile on NPU.
 
@@ -226,6 +260,7 @@ def kernel_warmup(worker: NPUWorker) -> None:
 
         _register_dcp_warmup(worker)
         dspark_registered = _register_dspark_swa_indices_warmup(worker)
+        _register_dspark_request_warmup(worker)
     pruned = _prune_unlaunchable_registrations(registry)
     if dspark_registered or pruned:
         logger.info(
