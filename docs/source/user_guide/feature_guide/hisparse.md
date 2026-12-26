@@ -110,6 +110,21 @@ Set `MODEL_PATH` to a checkpoint that supports 1M tokens (1,048,576 tokens). The
 examples use a 56 GiB host pool as a starting point.
 Adjust `host_pool_gib` for your model, KV cache format, and concurrency.
 
+For hybrid SFA models with recurrent states and a C8 Indexer, HiSparse can pack
+multiple 128-token Indexer pages into one device block to reduce padding.
+With the standalone `HiSparseConnector`, BLHNC layout and `PP=PCP=DCP=1`,
+the planner compares device memory per request with the single-page layout.
+The attention kernels continue to use 128-token pages.
+
+With automatic prefix caching (APC) enabled, the planner can still pack
+Indexer pages. Recurrent blocks keep their original size. vLLM may reuse
+fewer tokens because every cache group must resume at the same position.
+For example, with two pages per Indexer block and 128-token recurrent
+blocks, a request extending a 400-token sequence may reuse 256 tokens
+instead of 384. On vLLM 0.35.0 the same continuation can miss entirely.
+In this example, vLLM hashes every 128 tokens but can only resume at
+multiples of 256 tokens.
+
 === "A3"
 
     Use a model that supports INT8 C8 for both KV caches.

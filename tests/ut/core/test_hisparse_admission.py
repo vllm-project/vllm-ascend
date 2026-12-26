@@ -142,7 +142,7 @@ def _cache_manager(config, cache):
     )
 
 
-def test_hybrid_ascendstore_admission_only_replaces_resident():
+def test_hybrid_ascendstore_admission_replaces_resident_and_keeps_native_indexer():
     from tests.ut.core.test_kv_cache_config_builder import builder_inputs, make_hisparse_runtime, sparse_attention_specs
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.admission import (
         AscendStoreHiSparseResidentManager,
@@ -161,7 +161,9 @@ def test_hybrid_ascendstore_admission_only_replaces_resident():
     store_groups = builder.get_kv_cache_groups(runtime, inputs)
 
     store_source, store_indexer, store_resident, store_hot, store_recurrent = store_groups
-    assert (store_source, store_indexer, store_hot, store_recurrent) == (source, indexer, hot, recurrent)
+    assert (store_source, store_hot, store_recurrent) == (source, hot, recurrent)
+    assert store_indexer.layer_names == indexer.layer_names
+    assert store_indexer.block_size == state.block_size < indexer.block_size
     assert store_resident.layer_names == resident.layer_names
     assert not isinstance(get_group_layout(resident), AscendStoreHiSparseResidentSpec)
     assert isinstance(get_group_layout(store_resident), AscendStoreHiSparseResidentSpec)
