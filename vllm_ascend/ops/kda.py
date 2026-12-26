@@ -63,7 +63,7 @@ def run_chunk_kda(
     v: torch.Tensor,
     raw_gate: torch.Tensor,
     beta: torch.Tensor,
-    initial_state: torch.Tensor,
+    initial_state: torch.Tensor | None,
     cu_seqlens: Sequence[int],
     chunk_indices: Sequence[int],
     a_log: torch.Tensor,
@@ -85,6 +85,12 @@ def run_chunk_kda(
     else:
         q = l2norm_fwd(q.contiguous())
         k = l2norm_fwd(k.contiguous())
+
+    if initial_state is not None:
+        # aclnnChunkKdaFwd requires a contiguous float32 initial_state even
+        # when callers store the recurrent cache in bfloat16 or pass a
+        # non-contiguous float32 view; this is zero-copy for contiguous FP32.
+        initial_state = initial_state.to(dtype=torch.float32).contiguous()
 
     output, final_state, *_ = chunk_kda_fwd(
         q,
