@@ -478,6 +478,8 @@ presets:
         reasoning: false
         tool_calling: false
         spec_decoding: true
+        long_context: false
+        text_only: false
     args:
       - '--served-model-name'
       - 'qwen38-pool-pd-slo'
@@ -496,6 +498,7 @@ presets:
     env:
       PYTHONHASHSEED: '0'
       VLLM_USE_V2_MODEL_RUNNER: '1'
+      VLLM_ASCEND_PLE_BACKEND: torch
       VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
       ACL_OP_INIT_MODE: '1'
       ASCEND_ENABLE_USE_FABRIC_MEM: '1'
@@ -530,8 +533,6 @@ presets:
           - '--master-port'
           - '29450'
           - '--enable-prefix-caching'
-          - '--prefix-match-unit'
-          - '128'
           - '--enforce-eager'
         env:
           VLLM_HOST_IP: '$PREFILL_NODE_1'
@@ -615,7 +616,7 @@ presets:
             ascend_compilation_config:
               fuse_norm_quant: false
               enable_npugraph_ex: true
-              enable_static_kernel: false
+              enable_static_kernel: true
               enable_super_kernel: false
           --speculative-config:
             method: qwen3_5_mtp
@@ -628,6 +629,10 @@ presets:
                 prefill:
                   pcp_size: 1
     runbook: |-
+      For the 16K and 128K baseline, select only **Speculative Decoding** under Features.
+      Verify that both commands use `--max-model-len 143360`. For 16K inputs without
+      a shared prefix, switch Prefill to `--no-enable-prefix-caching` as well.
+
       Run both workers on one A3 host even if the page counts two nodes.
       In Endpoints, set `PREFILL_NODE_1` and `DECODE_NODE_1` to the same
       reachable service IP and `IFACE_NAME` to its data network interface.
@@ -844,12 +849,23 @@ presets:
          ```
 
 notes:
+  - title: A3 direct 1P1D with MTP
+    when:
+      hardware: [ascend_910c]
+      strategies: [pd_cluster]
+      variants: [ascend_w4a8c8]
+      features: [long_context]
+    body: |-
+      Disable **Long Context** for the 16K and 128K preset. It overrides
+      `--max-model-len 143360` with `1000000`. If the MTP draft stays at 262144
+      tokens while Decode prefix caching is off, Decode can fail the
+      `--mamba-block-size` check during startup.
   - title: Optional static kernel for higher decode performance
     when:
       hardware: [ascend_910b, ascend_910c, ascend_950dt]
       variants: [ascend_w4a8, ascend_w4a8c8, ascend_a5_w4a8c8_mxfp]
     body: |-
-      `enable_static_kernel` is set to `false` by default to shorten cold-start compilation time. To further improve decode performance in long-running deployments, set `"enable_static_kernel": true` under `ascend_compilation_config` in `--additional-config` on single-node services or on the PD Decode role (expect longer initial graph capture and static-kernel compilation).
+      The A3 direct 1P1D preset enables static kernels on Decode. Other presets default to `false` to shorten cold-start compilation time. To further improve decode performance in long-running deployments, set `"enable_static_kernel": true` under `ascend_compilation_config` in `--additional-config` on single-node services or on the PD Decode role (expect longer initial graph capture and static-kernel compilation).
 hardware_notes:
   ascend_910b:
     title: Atlas A2 setup (nightly-main and 128g shm)
@@ -899,9 +915,8 @@ guide_sections:
       `quay.io/ascend/vllm-ascend:nightly-main` (`--shm-size=128g`), supporting single-node `TP8`
       and two-node 1P1D (`TP4 x PP2` Prefill on node 1 + `TP2 x DP4` Decode on node 2).
 
-    `enable_static_kernel` is set to `false` across all presets by default to avoid multi-hour
-    cold-start compilation; enable `"enable_static_kernel": true` on Decode or single-node services
-    when tuning steady-state decode throughput.
+    The A3 direct 1P1D preset uses `"enable_static_kernel": true` on Decode for steady-state
+    throughput. Set it to `false` for a faster cold start.
 
     #### Two-node A2 1P1D prerequisites and placeholders
 
