@@ -1,0 +1,8 @@
+pr: 27596
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a full-graph capture failure (CANN error 107028) when serving
+      MoE LoRA with expert parallelism. Full graphs now use AllGather
+      automatically, while eager and piecewise execution retain AlltoAllV.
+      Use `--data-parallel-size 1` for full-graph expert LoRA.

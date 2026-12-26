@@ -937,9 +937,10 @@ class NPUPlatform(Platform):
         # 8.Setup worker class and scheduler (ascend_config -> vllm_config).
         _setup_worker_and_scheduler(vllm_config, ascend_config)
 
-        # 9.Validate DCP KV interleave and sequence parallelism (vllm_config).
+        # 9.Validate parallel layouts after resolving the graph mode.
         _validate_initial_dcp_kv_interleave(vllm_config)
         _validate_sequence_parallelism(vllm_config)
+        _validate_full_graph_ep_lora(vllm_config, ascend_config)
 
         # 10.Set pytorch NPU allocator env (vllm_config)
         _set_pytorch_npu_alloc_env(vllm_config)
@@ -1046,10 +1047,12 @@ class NPUPlatform(Platform):
         draft_routing_config = get_mrv2_draft_routing_config()
         draft_moe_comm_types = None
         if draft_routing_config is None:
-            moe_comm_type = select_moe_comm_method(max_tokens_across_dp, vllm_config)
+            moe_comm_type = select_moe_comm_method(
+                max_tokens_across_dp, vllm_config, cudagraph_runtime_mode=cudagraph_runtime_mode
+            )
         else:
             moe_comm_type, draft_moe_comm_types = select_draft_moe_comm_routes(
-                max_tokens_across_dp, draft_routing_config
+                max_tokens_across_dp, draft_routing_config, cudagraph_runtime_mode=cudagraph_runtime_mode
             )
         moe_comm_method = get_moe_comm_method(moe_comm_type)
 
@@ -2147,6 +2150,39 @@ def _validate_sequence_parallelism(vllm_config: VllmConfig) -> None:
 
         if is_moe_model(vllm_config) and not vllm_config.parallel_config.enable_expert_parallel:
             raise AssertionError("Sequence parallelism requires enable_expert_parallel=True for MoE models.")
+
+
+def _validate_full_graph_ep_lora(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
+    """Check the AllGather layout required by full-graph EP LoRA."""
+    parallel = vllm_config.parallel_config
+    if (
+        vllm_config.lora_config is None
+        or not parallel.enable_expert_parallel
+        or not vllm_config.model_config.is_moe
+        or vllm_config.model_config.enforce_eager
+        or not vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs()
+    ):
+        return
+
+    # The EP group spans TP, DP and PCP and is created later by the worker.
+    ep_size = parallel.tensor_parallel_size * parallel.data_parallel_size * parallel.prefill_context_parallel_size
+    if ep_size == 1:
+        return
+    if parallel.use_sequence_parallel_moe:
+        raise ValueError(
+            "Full-graph LoRA with expert parallelism requires MoE sequence parallelism off. "
+            "Unset additional_config.enable_flashcomm1 and VLLM_ASCEND_ENABLE_FLASHCOMM1 to disable FlashComm1."
+        )
+    if parallel.prefill_context_parallel_size != 1:
+        raise ValueError(
+            "Full-graph LoRA with expert parallelism requires prefill context parallelism size 1. "
+            "Set --prefill-context-parallel-size 1."
+        )
+    if parallel.expert_placement_strategy != "linear" or ascend_config.mix_placement:
+        raise ValueError(
+            "Full-graph LoRA with expert parallelism requires linear expert placement. "
+            "Set --expert-placement-strategy linear and disable additional_config.mix_placement."
+        )
 
 
 def _set_pytorch_npu_alloc_env(vllm_config: VllmConfig) -> None:
