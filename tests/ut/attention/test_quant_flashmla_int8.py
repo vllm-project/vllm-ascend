@@ -168,6 +168,7 @@ def _int8_writer_impl(capacity=257, use_mla_rope=True):
         vllm_config=SimpleNamespace(scheduler_config=SimpleNamespace(max_num_batched_tokens=capacity)),
     )
     AscendMLAImpl._prepare_flashmla_writer_buffers(impl)
+    impl._int8_nope_kv_slices = lambda kv: AscendMLAImpl._int8_nope_kv_slices(impl, kv)
     return impl
 
 

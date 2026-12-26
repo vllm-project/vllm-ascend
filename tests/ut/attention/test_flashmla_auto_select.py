@@ -246,6 +246,7 @@ def test_quant_flashmla_int8_selection_requires_a_decode_d_node(monkeypatch):
     impl = _selector_impl(
         vllm_config=config,
         num_heads=8,
+        num_heads_padded=8,
         num_kv_heads=1,
         kv_lora_rank=512,
         qk_rope_head_dim=64,
