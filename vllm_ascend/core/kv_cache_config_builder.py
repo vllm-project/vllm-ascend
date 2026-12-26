@@ -129,12 +129,12 @@ def _is_hisparse_enabled(vllm_config: VllmConfig) -> bool:
     return getattr(attention, "hisparse_config", None) is not None
 
 
-def _select_layout_policy(specs: dict[str, KVCacheSpec]):
-    """Select one policy for the whole plan, even if only some specs opt in."""
+def _select_layout_policy(configs: dict[str, KVCacheLayerConfig]):
+    """Select one policy for the whole plan, even if only some layers opt in."""
     policies = {
         policy
-        for spec_type in set(map(type, specs.values()))
-        if (policy := getattr(spec_type, "ascend_layout_policy", None)) is not None
+        for layer_type in set(map(type, configs.values()))
+        if (policy := getattr(layer_type, "ascend_layout_policy", None)) is not None
     }
     if len(policies) > 1:
         raise ValueError("Conflicting Ascend KV cache layout policies")
@@ -263,11 +263,6 @@ _PER_LAYER_MULTI_GROUP_MODEL_TYPES = (
 class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     """Build Ascend cache layouts with vLLM's cross-worker planning flow."""
 
-    def filter_kv_cache_layouts(self, vllm_config, candidates, layer_configs):
-        # A layer inheriting its owner's layout imposes no independent restriction.
-        layers = [layer for layer in layer_configs if not getattr(type(layer.spec), "inherits_owner_layout", False)]
-        return super().filter_kv_cache_layouts(vllm_config, candidates, layers)
-
     def get_kv_cache_groups(
         self,
         vllm_config: VllmConfig,
@@ -305,10 +300,10 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                         vllm_config, configs, hisparse_groups, builder=self
                     )
             return _apply_hisparse_ascendstore_admission(vllm_config, hisparse_groups)
-        specs = {name: config.spec for name, config in configs.items()}
-        policy = _select_layout_policy(specs)
+        policy = _select_layout_policy(configs)
         if policy is not None:
             return policy.group_layers(vllm_config, configs)
+        specs = {name: config.spec for name, config in configs.items()}
         if is_deepseek_v41_cache(specs):
             return group_layer_configs(configs)
 

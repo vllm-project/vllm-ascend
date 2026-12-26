@@ -14,6 +14,7 @@ from vllm.distributed import parallel_state
 from vllm.forward_context import override_forward_context
 from vllm.model_executor import offloader
 from vllm.model_executor.models import deepseek_v2
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
 from vllm_ascend.attention import indexer as indexer_module
 from vllm_ascend.attention import sfa_v1
@@ -28,7 +29,6 @@ from vllm_ascend.models.glm54 import attention as glm54_attention
 from vllm_ascend.models.glm54 import config as glm54_config
 from vllm_ascend.models.glm54 import model as glm54_model
 from vllm_ascend.models.glm54.attention import Glm54SFAImpl
-from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 from vllm_ascend.models.glm54.config import validate_glm54_config
 from vllm_ascend.models.glm54.layout import Glm54Layout
 from vllm_ascend.models.glm54.loop import (
@@ -173,7 +173,8 @@ def test_moe_dispatcher_tracks_invocations_without_duplicating_physical_layers()
     assert len(set(compilation.static_all_moe_layers[1:])) == 5
 
 
-def test_loop_cache_owns_no_weights_and_has_a_separate_allocation_identity():
+@pytest.mark.parametrize("packed", [False, True])
+def test_loop_cache_owns_no_weights_and_has_a_separate_allocation_identity(packed):
     class Source(nn.Module):
         def __init__(self):
             super().__init__()
@@ -184,7 +185,13 @@ def test_loop_cache_owns_no_weights_and_has_a_separate_allocation_identity():
             self.layer_name = "language_model.model.layers.2.self_attn.attn"
 
         def get_kv_cache_spec(self, config):
-            return AscendMLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16)
+            return AscendMLAAttentionSpec(
+                block_size=128,
+                num_kv_heads=1,
+                head_size=656 if packed else 576,
+                dtype=torch.float8_e4m3fn if packed else torch.bfloat16,
+                cache_sparse_sfa_c8=packed,
+            )
 
         def get_attn_backend(self):
             return "physical-backend"
@@ -195,17 +202,18 @@ def test_loop_cache_owns_no_weights_and_has_a_separate_allocation_identity():
     cache = LoopKVCache(source, "model.layers.2.loop_kv", 128, value)
     assert not source.impl.use_index_cache
     assert list(cache.parameters()) == []
-    spec = cache.get_kv_cache_config(value).spec
-    assert isinstance(spec, Glm54WindowCacheSpec)
-    assert spec.sliding_window == 128
-    assert spec.page_size_bytes == 128 * 576 * 2
+    layer = cache.get_kv_cache_config(value)
+    assert layer.spec == source.get_kv_cache_spec(value)
+    assert layer.spec.uses_packed_sfa_main_cache is packed
+    assert layer.manager_cls is SlidingWindowManager
+    assert layer.manager_config.params.sliding_window == 128
+    assert layer.spec.page_size_bytes == 128 * (656 if packed else 576 * 2)
     assert cache.qk_rope_head_dim == 64
     assert value.compilation_config.static_forward_context[cache.layer_name] is cache
     work_buffer = torch.tensor([[1, 7]])
     source.impl.topk_indices_buffer = work_buffer
     assert cache.impl.source.impl.topk_indices_buffer is work_buffer
-    assert spec.source_layer_name == source.layer_name
-    assert spec.source_layer_index == 2
+    assert layer.source_layer_name == source.layer_name
 
 
 @pytest.mark.parametrize("model_type", ["glm_loop_text", "glm_moe_dsa", "deepseek_v32"])
