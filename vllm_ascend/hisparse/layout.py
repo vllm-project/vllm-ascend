@@ -13,6 +13,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.core import kv_cache_planning
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.hisparse.layout import (
     HISPARSE_DEVICE_SUFFIX,
     HISPARSE_HOT_SUFFIX,
@@ -21,7 +22,6 @@ from vllm.v1.hisparse.layout import (
     get_hisparse_kv_cache_groups,
     get_hisparse_layers,
 )
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     HiSparsePageSpec,
     KVCacheGroup,
@@ -193,13 +193,17 @@ class Glm54HiSparseLayout(HiSparseLayout):
         return self.adapt_window_retention(vllm_config, result, window_group_ids)
 
     @staticmethod
-    def get_pd_window_alignment(vllm_config, groups) -> int:
-        """Return the prefix alignment of a HiSparse PD consumer."""
-        cache = getattr(vllm_config, "cache_config", None)
-        transfer = getattr(vllm_config, "kv_transfer_config", None)
+    def get_pd_window_alignment(vllm_config: VllmConfig, groups: list[KVCacheGroup]) -> int:
+        """Return the prefix alignment for MemFabric Push and Pull consumers."""
+        from vllm_ascend.hisparse.host_pool import uses_memfabric_pd
+
+        # A colocated HiSparseConnector also reports is_kv_consumer for kv_both.
+        transfer = vllm_config.kv_transfer_config
         if not (
-            getattr(cache, "enable_prefix_caching", False)
-            and getattr(transfer, "is_kv_consumer", False)
+            transfer is not None
+            and transfer.is_kv_consumer
+            and uses_memfabric_pd(transfer)
+            and vllm_config.cache_config.enable_prefix_caching
             and any(group.role is KVCacheGroupRole.HISPARSE_INDEXER for group in groups)
         ):
             return 0
@@ -207,19 +211,16 @@ class Glm54HiSparseLayout(HiSparseLayout):
         sizes = (g.block_size * (dcp if g.dcp_sharded else 1) for g in groups if g.prefix_cacheable)
         return math.lcm(*sizes)
 
-    def adapt_window_retention(self, vllm_config: Any, groups: list[Any], window_group_ids: list[int]) -> list[Any]:
+    def adapt_window_retention(
+        self, vllm_config: VllmConfig, groups: list[KVCacheGroup], window_group_ids: list[int]
+    ) -> list[KVCacheGroup]:
         """Extend retention for builder-selected windows across HiSparse's coarse prefix alignment."""
         from vllm_ascend.core.single_type_kv_cache_manager import HiSparsePushWindowManager
-        from vllm_ascend.hisparse.host_pool import uses_memfabric_pd
 
-        # Both Push and Pull need history at the aligned Decode prefix boundary.
-        # A colocated HiSparseConnector also reports is_kv_consumer for kv_both.
-        if not window_group_ids or not uses_memfabric_pd(getattr(vllm_config, "kv_transfer_config", None)):
-            return groups
-        alignment = self.get_pd_window_alignment(vllm_config, groups)
+        alignment = self.get_pd_window_alignment(vllm_config, groups) if window_group_ids else 0
         if not alignment:
             return groups
-        lookahead = max(0, getattr(vllm_config, "num_hash_lookahead_tokens", 0) - 1)
+        lookahead = max(0, vllm_config.num_hash_lookahead_tokens - 1)
         result = groups.copy()
         for group_id in window_group_ids:
             group = groups[group_id]
