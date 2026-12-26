@@ -7,10 +7,12 @@ from types import SimpleNamespace as NS
 from unittest.mock import MagicMock
 
 import pytest
+import torch
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 
 # isort: split
+from vllm_ascend.attention.kv_cache_interface import AscendSlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import (
     cache_planner,
     layerwise_cache_layout,
@@ -36,7 +38,9 @@ class Spec:
 
 @pytest.fixture
 def make_plan(monkeypatch):
-    policy = layerwise_cache_layout.CacheReusePolicy(spec_reuse_rules={Spec: True}, supported_backends=("mooncake",))
+    policy = layerwise_cache_layout.CacheReusePolicy(
+        spec_reuse_rules={Spec: True, AscendSlidingWindowMLASpec: True}, supported_backends=("mooncake",)
+    )
     monkeypatch.setattr(cache_planner, "resolve_obj_by_qualname", lambda _: policy)
     monkeypatch.setattr(layerwise_cache_layout, "get_dtype_size", lambda dtype: 2)
     monkeypatch.setattr(cache_planner, "round_up", lambda size, alignment: -(-size // alignment) * alignment)
@@ -99,19 +103,29 @@ def configuration():
 def groups():
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 
+    def window_spec(block_size, window):
+        return AscendSlidingWindowMLASpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=8,
+            dtype=torch.bfloat16,
+            sliding_window=window,
+            model_version="deepseek_v4",
+        )
+
     # Full-history group intentionally mixes shared main and resident indexer.
     full, auxiliary = {}, {}
     for layer in range(43):
         prefix = f"model.layers.{layer}.self_attn"
-        auxiliary[prefix + ".swa_cache"] = Spec(16, tokens_per_state=1, sliding_window=128)
+        auxiliary[prefix + ".swa_cache"] = window_spec(16, 128)
         if layer < 2:
             continue
         ratio = 4 if layer % 2 == 0 else 128
         full[prefix] = Spec(32 * ratio, tokens_per_state=ratio)
-        auxiliary[prefix + ".compressor.state_cache"] = Spec(2, tokens_per_state=1, sliding_window=2)
+        auxiliary[prefix + ".compressor.state_cache"] = window_spec(2, 2)
         if ratio == 4:
             full[prefix + ".indexer.k_cache"] = Spec(128, head_size=4)
-            auxiliary[prefix + ".indexer.compressor.state_cache"] = Spec(2, tokens_per_state=1, sliding_window=2)
+            auxiliary[prefix + ".indexer.compressor.state_cache"] = window_spec(2, 2)
     return [
         NS(
             layer_names=list(specs),

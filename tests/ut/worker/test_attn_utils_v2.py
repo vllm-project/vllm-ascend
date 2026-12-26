@@ -1925,8 +1925,13 @@ def test_tq_batched_slots_handles_empty_pp_projection_with_multiple_distinct_spe
     indexer_spec = replace(base_c4, head_size=128, dtype=torch.int8, scale_dim=1, cache_dtype_str="turboquant_4bit_nc")
     c128_group = KVCacheGroup.from_layers({"l1": lc(c128_spec)})
     full = KVCacheGroup.from_layers({"l0": lc(c4_spec), "i0": lc(indexer_spec)})
-    empty = full.for_layers(set())
-    kv_cache_config = KVCacheConfig(2, [], [empty, c128_group], global_kv_cache_groups=(full, c128_group))
+    if hasattr(full, "for_layers"):
+        empty = full.for_layers(set())
+        kv_cache_config = KVCacheConfig(2, [], [empty, c128_group], global_kv_cache_groups=(full, c128_group))
+    else:
+        # v0.35 retains the global specs on the projected group itself.
+        empty = replace(full, kv_cache_specs={}, unprojected_specs=full.distinct_specs)
+        kv_cache_config = KVCacheConfig(2, [], [empty, c128_group])
     config = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="turboquant_4bit_nc"))
     builder = attn_groups[1][0].get_metadata_builder(0)
     builder.vllm_config = config
@@ -4143,7 +4148,6 @@ def test_hisparse_get_kv_cache_spec_end_to_end_characterization(monkeypatch, use
     import math
 
     from vllm.config.attention import HiSparseConfig
-    from vllm.v1.hisparse.layout import HISPARSE_DEVICE_SUFFIX as device_suffix
     from vllm.v1.hisparse.layout import HISPARSE_HOT_SUFFIX
     from vllm.v1.kv_cache_interface import HiSparseHotPageSpec as HiSparseHotSpec
     from vllm.v1.kv_cache_interface import HiSparsePageSpec as HiSparseResidentSpec
@@ -4154,6 +4158,7 @@ def test_hisparse_get_kv_cache_spec_end_to_end_characterization(monkeypatch, use
     from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
     from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
     from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+    from vllm_ascend.hisparse.layout import HISPARSE_DEVICE_SUFFIX as device_suffix
 
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
     impl.enable_sparse_sfa_c8 = use_c8

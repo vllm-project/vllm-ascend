@@ -906,7 +906,10 @@ def test_qsa_unified_allocation_preserves_runtime_views(
     assert ple.shape == (num_blocks, 3, 5) and ple.is_contiguous()
     ple_tensor = next(tensor for tensor in config.kv_cache_tensors if tensor.layers == ["model.ple"])
     assert ple_tensor.block_stride == 3 * 5 * 2
-    hidden_kernel = kernel_sizes[config.group_id_by_layer["model.cache_only_layers.0"]]
+    hidden_group = next(
+        i for i, group in enumerate(config.kv_cache_groups) if "model.cache_only_layers.0" in group.layer_names
+    )
+    hidden_kernel = kernel_sizes[hidden_group]
     assert 128 % hidden_kernel == 0
     assert hidden.shape == (num_blocks * (128 // hidden_kernel), 1, hidden_kernel, 64)
     components = (keys, values, raw, compressed, conv, ssm, ple, hidden)

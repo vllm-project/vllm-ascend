@@ -283,7 +283,14 @@ def build_attn_metadata(
                 # Group geometry is fixed for this builder. Keep one device tensor
                 # so metadata preparation does not add an H2D copy on every step.
                 block_sizes = torch.tensor(
-                    [next(iter(group.kv_cache_specs.values())).num_states for group in tq_groups],
+                    [
+                        (
+                            next(iter(group.kv_cache_specs.values()))
+                            if group.kv_cache_specs
+                            else group.distinct_specs[0]
+                        ).num_states
+                        for group in tq_groups
+                    ],
                     dtype=slot_mappings.dtype,
                     device=slot_mappings.device,
                 ).unsqueeze(1)
