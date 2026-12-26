@@ -30,6 +30,7 @@ _STANDARD_CAPABILITIES = frozenset(
         HardwareCapability.ATB_EXTENSIONS,
         HardwareCapability.ATB_WARMUP,
         HardwareCapability.BGMV_SGMV_META_REGISTRATION,
+        HardwareCapability.DSV41_TP_SHARDED_QUERY_HEADS,
         HardwareCapability.FLA_GDN_PREFILL,
         HardwareCapability.FLA_GDN_RECURRENT_FUSION,
         HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
