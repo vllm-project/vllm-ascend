@@ -19,11 +19,7 @@ from vllm.model_executor.models.utils import is_pp_missing_parameter, maybe_pref
 # Upstream #56741 normalized the V4.1 model package name from deepseek_v4_1
 # to deepseek_v41.
 from vllm.models.deepseek_v41.common.mm_preprocess import (
-    IMAGE,
-    IMAGE_END,
-    IMAGE_NEW_LINE,
     IMAGE_PLACEHOLDER,
-    IMAGE_START,
     DeepseekV4VLDummyInputsBuilder,
     DeepseekV4VLMultiModalProcessor,
     DeepseekV4VLProcessingInfo,
@@ -171,21 +167,6 @@ class AscendDeepseekV41ForCausalLM(
             n_vit_w,
         )
 
-    def _build_image_span(
-        self,
-        image_embeds: torch.Tensor,
-        types: torch.Tensor,
-    ) -> torch.Tensor:
-        assert self.image_start is not None and self.image_end is not None and self.image_newline is not None
-        types = types.to(image_embeds.device)
-        span = image_embeds.new_empty(types.numel(), image_embeds.shape[-1])
-        dtype = image_embeds.dtype
-        span[types == IMAGE_START] = self.image_start.to(dtype)
-        span[types == IMAGE_END] = self.image_end.to(dtype)
-        span[types == IMAGE_NEW_LINE] = self.image_newline.to(dtype)
-        span[types == IMAGE] = image_embeds
-        return span
-
     def _process_image_input(
         self,
         patches: torch.Tensor,
@@ -216,7 +197,7 @@ class AscendDeepseekV41ForCausalLM(
         span_offset = 0
         for image_embeds, (_, (llm_h, llm_w)) in zip(image_rows, image_grids, strict=True):
             span_len = llm_h * (llm_w + 1) + 2
-            # Each cache item owns its storage, independently of the packed batch.
+            # The encoder mixin gathers each span into its own cache allocation.
             embeds.append(self._build_image_span(image_embeds, types[span_offset : span_offset + span_len]))
             span_offset += span_len
         return tuple(embeds)
