@@ -925,6 +925,65 @@ def test_memcache_lazy_initialization_uses_first_protocol_for_regular_store(monk
         assert backend.store is setup_store.return_value
 
 
+@pytest.fixture
+def lazy_memcache_backend(monkeypatch, tmp_path):
+    path = tmp_path / "mmc-local.conf"
+    path.write_text("ock.mmc.local_service.protocol=device_sdma\n", encoding="utf-8")
+    monkeypatch.setenv("MMC_LOCAL_CONFIG_PATH", str(path))
+    with patch.object(MemcacheBackend, "_setup_store") as setup:
+        yield MemcacheBackend(SimpleNamespace(), device_id=0, lazy_init=True), setup
+
+
+@pytest.mark.parametrize(
+    "location, failure",
+    [(MemoryLocation.HOST, -7), (MemoryLocation.DEVICE, RuntimeError("device registration failed"))],
+)
+def test_memcache_lazy_registration_failure_is_not_ready(lazy_memcache_backend, location, failure):
+    backend, setup = lazy_memcache_backend
+    store = setup.return_value
+    store.register_buffer.side_effect = [0, failure]
+    store.unregister_buffer.return_value = 0
+    backend.register_buffer(
+        [
+            BufferDescriptor(address=100, size_bytes=10, memory_location=location),
+            BufferDescriptor(address=200, size_bytes=20),
+        ]
+    )
+
+    with pytest.raises(RuntimeError, match="registration failed"):
+        backend.ensure_initialized()
+    if location is MemoryLocation.HOST:
+        store.unregister_buffer.assert_called_once_with(100, 10)
+
+    with pytest.raises(RuntimeError, match="registration failed"):
+        backend.ensure_initialized()
+    with pytest.raises(RuntimeError, match="registration failed"):
+        backend.init_store()
+    with pytest.raises(RuntimeError, match="registration failed"):
+        backend.register_buffer([BufferDescriptor(address=300, size_bytes=30)])
+    assert backend.exists(["key"]) == [0]
+    setup.assert_called_once_with()
+    backend.close()
+    store.close.assert_called_once_with()
+
+
+def test_memcache_lazy_registration_finishes_before_lookups(lazy_memcache_backend):
+    backend, setup = lazy_memcache_backend
+    store = setup.return_value
+    store.batch_is_exist.return_value = [1]
+
+    def register(ptr, size):
+        assert backend.exists(["key"]) == [0]
+        return 0
+
+    store.register_buffer.side_effect = register
+    backend.register_buffer([BufferDescriptor(address=100, size_bytes=10)])
+    backend.init_store()
+    backend.ensure_initialized()
+    assert backend.exists(["key"]) == [1]
+    store.register_buffer.assert_called_once_with(100, 10)
+
+
 def test_memcache_hisparse_registration_rolls_back_on_sdk_error(memcache_backend):
     backend = memcache_backend
     backend.store.register_buffer.side_effect = [0, -7, 0]
