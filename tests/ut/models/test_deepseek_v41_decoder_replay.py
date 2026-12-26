@@ -79,6 +79,20 @@ def test_decoder_replay_with_parallel_layouts(pcp_size, prefix_caching, dp_size,
     assert model.decoder_replay_start == 1
 
 
+def test_decoder_replay_detects_early_aux_at_capture_time():
+    model, config = _replay_layout(1, 1, False, 1, 1, False)
+    model.aux_hidden_state_layers = (0,)
+    replay = replay_mod.make_decoder_replay(model, config)
+
+    assert replay is not None
+    assert replay.has_early_aux()
+
+    # Aux selection is set after model construction; the predicate must read it
+    # at capture time rather than caching the initial value.
+    model.aux_hidden_state_layers = (1,)
+    assert not replay.has_early_aux()
+
+
 @pytest.mark.parametrize(
     "overrides,reason",
     [

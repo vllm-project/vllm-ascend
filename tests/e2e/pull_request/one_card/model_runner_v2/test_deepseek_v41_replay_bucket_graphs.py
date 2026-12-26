@@ -133,15 +133,18 @@ def test_bucket_graphs_on_real_npu(monkeypatch):
     _wrap_cuda_to_npu(monkeypatch)
 
     try:
-        layers = AscendDecoderReplayLayers(2, _run_layers, [])
+        layers = AscendDecoderReplayLayers(2, _run_layers, [], has_early_aux=lambda: True)
         layers.trim_threshold = 256
         manager = acl_mod.DecoderReplayAclGraphManager(_config(), device, layers, SIZES, ids_dtype=torch.int32)
 
         def outer_layers(hidden_states, pre_mix, positions, input_ids):
+            # This tensor is produced before the break and must stay live while
+            # the inner graphs are captured and replayed.
+            early_aux = hidden_states.mean(dim=1)
             broken_hidden, broken_pre_mix = layers(hidden_states * 1.5, pre_mix + 1.0, positions, input_ids)
             # A graph segment after the break consumes the fixed break buffers.
             positions_f = positions.to(hidden_states.dtype).view(-1, 1, 1)
-            return broken_hidden * 0.5 + positions_f, broken_pre_mix * 3.0
+            return broken_hidden * 0.5 + positions_f, broken_pre_mix * 3.0, early_aux
 
         def prepare(bucket):
             forward_context.batch_descriptor = BatchDescriptor(num_tokens=bucket)
@@ -174,11 +177,13 @@ def test_bucket_graphs_on_real_npu(monkeypatch):
                 forward_context.batch_descriptor = previous
 
         load(0)
-        with _graph_capture(device):
+        outer_stream = torch.npu.Stream(device=device)
+        with _graph_capture(device, outer_stream):
             outer(outer_hidden, outer_pre_mix, outer_positions, outer_input_ids)
         torch.npu.synchronize()
 
-        manager.capture(prepare)
+        manager.capture(prepare, outer_stream)
+        assert manager.capture_stream is not outer_stream
         layers.context_factory = replay_context
         graph_calls = []
 
@@ -199,9 +204,12 @@ def test_bucket_graphs_on_real_npu(monkeypatch):
             layers.num_padded_rows = bucket
             forward_context.batch_descriptor = BatchDescriptor(num_tokens=OUTER_ROWS)
 
-            out_hidden, out_pre_mix = outer(outer_hidden, outer_pre_mix, outer_positions, outer_input_ids)
+            out_hidden, out_pre_mix, out_early_aux = outer(
+                outer_hidden, outer_pre_mix, outer_positions, outer_input_ids
+            )
             torch.npu.synchronize()
             assert graph_calls[-1] == bucket
+            torch.testing.assert_close(out_early_aux, hidden.mean(dim=1))
 
             scaled_hidden = hidden * 1.5
             scaled_pre_mix = pre_mix + 1.0
