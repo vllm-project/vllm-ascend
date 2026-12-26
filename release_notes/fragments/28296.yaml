@@ -1,0 +1,7 @@
+pr: 28296
+entries:
+  - category: performance
+    text: >-
+      Enable in-place QSA draft decode metadata updates for non-DCP/non-PCP,
+      non-HiSparse AscendQSAMetadataBuilder so multi-step speculative decoding
+      stays on the fused multi-step graph without per-step host rebuilds.
