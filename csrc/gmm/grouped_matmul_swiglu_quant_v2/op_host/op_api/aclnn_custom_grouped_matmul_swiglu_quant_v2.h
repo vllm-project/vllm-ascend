@@ -16,7 +16,7 @@ extern "C" {
 #endif
 
 /**
- * @brief aclnnCustomGroupedMatmulSwigluQuantV2 的第一段接口，根据具体的计算流程，计算workspace大小。
+ * @brief First-stage API of aclnnCustomGroupedMatmulSwigluQuantV2, computing workspace size for the execution flow.
  * @domain aclnn_ops_infer
  *
  * @param [in] x: 表示公式中的x，数据类型支持INT8、FLOAT4_E2M1、FLOAT8_E4M3FN、FLOAT8_E5M2、HIFLOAT8数据类型，数据格式支持ND。
@@ -56,10 +56,10 @@ aclnnStatus aclnnCustomGroupedMatmulSwigluQuantV2GetWorkspaceSize(const aclTenso
         uint64_t *workspaceSize, aclOpExecutor **executor);
 
 /**
- * @brief aclnnCustomGroupedMatmulSwigluQuantV2的第二段接口，用于执行计算。
+ * @brief Second-stage API of aclnnCustomGroupedMatmulSwigluQuantV2, executing the computation.
  * @param [in] workspace: 在npu device侧申请的workspace内存起址。
  * @param [in] workspaceSize: 在npu
- * device侧申请的workspace大小，由第一段接口aclnnCustomGroupedMatmulSwigluQuantV2GetWorkspaceSize获取。
+ * device workspace size obtained from the first-stage API aclnnCustomGroupedMatmulSwigluQuantV2GetWorkspaceSize.
  * @param [in] stream: acl stream流。
  * @param [in] executor: op执行器，包含了算子计算流程。
  * @return aclnnStatus: 返回状态码。

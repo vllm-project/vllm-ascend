@@ -22,7 +22,7 @@
 #define GMM_SWIGLU_QUANT_TRANS 1
 
 // 模板参数
-ASCENDC_TPL_ARGS_DECL(CustomGroupedMatmulSwigluQuantV2, // 算子OpType
+ASCENDC_TPL_ARGS_DECL(CustomGroupedMatmulSwigluQuantV2, // Operator OpType
                       ASCENDC_TPL_UINT_DECL(QUANT_B_TRANS, ASCENDC_TPL_2_BW, ASCENDC_TPL_UI_LIST,
                                             GMM_SWIGLU_QUANT_NO_TRANS, GMM_SWIGLU_QUANT_TRANS),
                       ASCENDC_TPL_UINT_DECL(QUANT_A_TRANS, ASCENDC_TPL_2_BW, ASCENDC_TPL_UI_LIST,
