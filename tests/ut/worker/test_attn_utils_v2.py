@@ -211,8 +211,12 @@ def test_main_allocator_attention_layout(
     }.get(cache_kind, AscendAttentionBackendImpl)
     impl = impl_cls.__new__(impl_cls)
     impl.sliding_window = window
+    backend = {
+        "full_sparse": SparseAttentionBackend,
+        "c8": attention_v1.AscendC8AttentionBackend,
+    }.get(cache_kind, AscendAttentionBackend)
     layer = SimpleNamespace(
-        get_attn_backend=lambda: SparseAttentionBackend if cache_kind == "full_sparse" else AscendAttentionBackend,
+        get_attn_backend=lambda: backend,
         kv_sharing_target_layer_name=None,
         num_heads=8,
         impl=impl,
@@ -248,7 +252,7 @@ def test_main_allocator_attention_layout(
     configs = get_kv_cache_layer_configs(vllm_config)
     spec = configs[layer_name].spec
     assert configs[layer_name].manager_config == policy.manager_config
-    assert not spec.contiguous_cache_components
+    assert spec.contiguous_cache_components == (cache_kind == "c8")
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[
@@ -288,7 +292,7 @@ def test_main_allocator_attention_layout(
     assert second_key.shape == expected_shape
     assert second_value.shape == expected_shape
     block_elements = kernel_block_size * spec.num_kv_heads * spec.head_size
-    planes = pa_enabled and cache_kind not in ("c8", "sliding_window")
+    planes = cache_kind == "c8" or (pa_enabled and cache_kind != "sliding_window")
     assert key_cache.is_contiguous() == value_cache.is_contiguous() == planes
     assert key_cache.stride(0) == value_cache.stride(0) == (1 if planes else 2) * block_elements
     assert key_cache.untyped_storage().data_ptr() == value_cache.untyped_storage().data_ptr()
@@ -297,7 +301,11 @@ def test_main_allocator_attention_layout(
     )
     assert len({view.untyped_storage().data_ptr() for view in (key_cache, value_cache, second_key, second_value)}) == 1
     assert second_key.data_ptr() - key_cache.data_ptr() == num_blocks * spec.page_size_bytes
-    assert key_cache.untyped_storage().nbytes() == 2 * num_blocks * spec.page_size_bytes
+    backing = kv_caches.memory.base_tensors[0]
+    assert backing.nbytes == 2 * num_blocks * spec.page_size_bytes
+    assert backing.data_ptr() == key_cache.data_ptr()
+    if kv_transfer:
+        assert backing.data_ptr() % (2 * 1024 * 1024) == 0
 
     key_cache[1].fill_(3)
     value_cache[2].fill_(5)
@@ -364,7 +372,7 @@ def test_hybrid_allocator_keeps_shared_backing_with_pa_configured(monkeypatch, p
         ],
     )
     key, value = caches[attn_name]
-    (state,) = mamba_spec.split_states(caches[mamba_name].view(-1, mamba_spec.page_size_bytes))
+    (state,) = mamba_spec.split_states(caches[mamba_name])
     assert key.untyped_storage().nbytes() == state.untyped_storage().nbytes() == backing_size
     assert key.data_ptr() == state.data_ptr()
     assert value.data_ptr() == key.data_ptr() + key[0].nbytes
@@ -458,7 +466,7 @@ def test_mrv2_mamba_views_skip_physical_page_padding():
     )
     raw = torch.zeros(3 * 32, dtype=torch.int8)
 
-    conv_state, ssm_state = spec.split_states(raw.view(-1, spec.page_size_bytes))
+    conv_state, ssm_state = spec.split_states(raw.view(-1, 1, 1, spec.page_size_bytes))
 
     assert conv_state.shape == (3, 4)
     assert ssm_state.shape == (3, 2)
@@ -3222,8 +3230,8 @@ def test_qfa_int8_runtime_views_without_current_config(monkeypatch):
     config = _c8_mxfp_vllm_config("int8")
     config.quant_config = SimpleNamespace(enable_qfa_int8_quant=True)
     original = replace(_plain_full_attention_spec(), dtype=torch.int8, kv_quant_mode=KVQuantMode.CUSTOM)
-    spec = _run_get_kv_cache_spec(monkeypatch, config, original)["attn"]
-    cache_config, backing, groups, _ = _build_runtime_view_fixture([("attn", spec, AscendAttentionBackend)])
+    spec = _run_get_kv_cache_spec(monkeypatch, config, original, AscendQFAInt8AttentionBackend)["attn"]
+    cache_config, backing, groups, _ = _build_runtime_view_fixture([("attn", spec, AscendQFAInt8AttentionBackend)])
 
     monkeypatch.setattr(attention_v1, "get_current_vllm_config_or_none", lambda: None)
     key, descale, value = create_kv_cache_runtime_views(
@@ -3238,7 +3246,7 @@ def test_qfa_int8_rejects_incompatible_packet_geometry(monkeypatch):
     config = _c8_mxfp_vllm_config("int8")
     config.quant_config = SimpleNamespace(enable_qfa_int8_quant=True)
     original = replace(_plain_full_attention_spec(), dtype=torch.int8, kv_quant_mode=KVQuantMode.CUSTOM)
-    spec = _run_get_kv_cache_spec(monkeypatch, config, original)["attn"]
+    spec = _run_get_kv_cache_spec(monkeypatch, config, original, AscendQFAInt8AttentionBackend)["attn"]
     pages = torch.empty(2, spec.page_size_bytes, dtype=torch.int8)
     with pytest.raises(ValueError, match="equal K and V head sizes"):
         replace(spec, head_size_v=128).split(pages, spec.block_size)
@@ -3274,8 +3282,8 @@ def test_get_kv_cache_spec_keeps_plain_spec_for_plain_backend(monkeypatch, cache
         ("qwen3_5_moe_text", KVCacheLayout.LBHNC, "auto", AscendAttentionBackend, 128, 128),
         ("qwen3_5_moe_text", KVCacheLayout.LBNHC, "mxfp8", AscendC8MXFPAttentionBackend, 512, 128),
         ("qwen3_5_text", KVCacheLayout.LBHNC, "mxfp8", AscendC8MXFPAttentionBackend, 512, 128),
-        ("qwen3_5_text", KVCacheLayout.LBNHC, "int8", AscendAttentionBackend, 128, 256),
-        ("qwen3_5_moe_text", KVCacheLayout.LBHNC, "int8", AscendAttentionBackend, 128, 256),
+        ("qwen3_5_text", KVCacheLayout.LBNHC, "int8", AscendQFAInt8AttentionBackend, 128, 256),
+        ("qwen3_5_moe_text", KVCacheLayout.LBHNC, "int8", AscendQFAInt8AttentionBackend, 128, 256),
     ],
 )
 def test_main_allocator_builds_qwen_gqa_and_gdn_views(
@@ -3329,7 +3337,10 @@ def test_main_allocator_builds_qwen_gqa_and_gdn_views(
     monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_args: layers)
 
     with set_current_vllm_config(config):
-        caches = allocate_cache(cache_config, torch.device("cpu"), layout, [kernel_size, manager_size])
+        overrides = {"gqa": make_mxfp_layer(2, v_dim)} if cache_dtype == "mxfp8" else None
+        caches = allocate_cache(
+            cache_config, torch.device("cpu"), layout, [kernel_size, manager_size], layer_overrides=overrides
+        )
 
     conv, ssm = caches["gdn"]
     assert (conv.shape, ssm.shape) == ((num_blocks, 3, 32), (num_blocks, 4, 8, 8))
@@ -3554,7 +3565,7 @@ def test_hybrid_mla_manager_pages_do_not_alias_other_mamba_blocks(
         ],
         shared_layers={},
     )[mla_name]
-    conv_state, ssm_state = mamba_spec.split_states(mamba_raw.view(-1, mamba_spec.page_size_bytes))
+    conv_state, ssm_state = mamba_spec.split_states(mamba_raw)
 
     kernel_blocks_per_manager = manager_block_size // kernel_block_size
     first_kernel_block = 4 * kernel_blocks_per_manager
@@ -3598,12 +3609,15 @@ def test_hybrid_mla_manager_pages_do_not_alias_other_mamba_blocks(
 
     assert nope.shape == (num_blocks * kernel_blocks_per_manager, kernel_block_size, 1, nope_dim)
     assert rope.shape == (num_blocks * kernel_blocks_per_manager, kernel_block_size, 1, rope_dim)
-    assert nope.stride(0) * dtype_bytes == rope.stride(0) * dtype_bytes == slot_bytes
+    assert nope.stride(0) * dtype_bytes == slot_bytes
     assert nope.storage_offset() * dtype_bytes == raw_offset_bytes
-    assert rope.storage_offset() * dtype_bytes == raw_offset_bytes + nope_block_bytes
-    assert (
-        nope.untyped_storage().data_ptr() == rope.untyped_storage().data_ptr() == backing.untyped_storage().data_ptr()
-    )
+    assert nope.untyped_storage().data_ptr() == backing.untyped_storage().data_ptr()
+    if rope_dim:
+        assert rope.stride(0) * dtype_bytes == slot_bytes
+        assert rope.storage_offset() * dtype_bytes == raw_offset_bytes + nope_block_bytes
+        assert rope.untyped_storage().data_ptr() == backing.untyped_storage().data_ptr()
+    else:
+        assert rope.numel() == 0
 
 
 @pytest.mark.parametrize("num_blocks_per_kv_block", [0, -1])
@@ -3945,6 +3959,15 @@ def test_mla_cache_view_matches_group_kernel_pages(monkeypatch, manager_block_si
     monkeypatch.setattr(attention_v1, "get_current_vllm_config", lambda: vllm_config)
 
     group.kernel_block_size = 128 if manager_block_size != 128 else None
+    if common_size != 128:
+        # Ordinary MLA writes through token slots. Core rejects splitting
+        # the manager page again after allocation for such a cache.
+        with pytest.raises(ValueError, match="cannot be split"):
+            allocate_cache(
+                config, torch.device("cpu"), KVCacheLayout.LBNHC, [common_size], attn_groups=[group], shared_layers={}
+            )
+        (common_size,) = worker_utils.prepare_kernel_block_sizes(config, [[group]])
+        assert common_size == 128
     key, value = allocate_cache(
         config, torch.device("cpu"), KVCacheLayout.LBNHC, [common_size], attn_groups=[group], shared_layers={}
     )[name]
@@ -3976,9 +3999,17 @@ def test_main_allocator_preserves_each_backend_kernel_size(monkeypatch):
             return [512]
 
     names = ["layer.0", "layer.1", "layer.2"]
+
+    # Different kernel sizes within a packed group require caches whose
+    # writers address their own pages without a shared token slot mapping.
+    class SelfAddressedSpec(AscendGQASpec):
+        @property
+        def uses_slot_mapping(self) -> bool:
+            return False
+
     manager_block_size = 1024
     num_blocks = 4
-    spec = AttentionSpec(block_size=manager_block_size, num_kv_heads=1, head_size=8, dtype=torch.float32)
+    spec = SelfAddressedSpec(block_size=manager_block_size, num_kv_heads=1, head_size=8, dtype=torch.float32)
     config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[
@@ -4001,6 +4032,8 @@ def test_main_allocator_preserves_each_backend_kernel_size(monkeypatch):
         AttentionGroup(LargerPageBackend, names[2:], spec, 0, kernel_block_size=512),
     ]
     common_sizes = [manager_block_size]
+    # A singleton head axis cannot distinguish HND from NHD by stride.
+    config.kv_cache_layout = KVCacheLayout.LBNHC
     monkeypatch.setattr(
         cache_storage, "get_layers_from_vllm_config", MagicMock(side_effect=AssertionError("re-grouped"))
     )
@@ -4019,12 +4052,12 @@ def test_main_allocator_preserves_each_backend_kernel_size(monkeypatch):
         table = group.map_to_kernel_block_table(torch.tensor([[2]], dtype=torch.int32))
         for name in group.layer_names:
             for cache in caches[name]:
-                assert cache.shape == (num_blocks * factor, kernel_size, 1, spec.head_size)
+                assert cache.shape == (num_blocks * factor, kernel_size, spec.num_kv_heads, spec.head_size)
                 for position in (0, 127, 512, manager_block_size - 1):
                     slot = 2 * manager_block_size + position
-                    written = cache[slot // kernel_size, slot % kernel_size, 0]
+                    written = cache[slot // kernel_size, slot % kernel_size]
                     written.fill_(position + 1)
-                    read = cache[table[0, position // kernel_size], position % kernel_size, 0]
+                    read = cache[table[0, position // kernel_size], position % kernel_size]
                     assert written.data_ptr() == read.data_ptr()
                     assert torch.all(read == position + 1)
 
@@ -4349,7 +4382,7 @@ def test_create_kv_cache_runtime_views_mamba_and_single_tensor_specs():
         {},
         layout=KVCacheLayout.LBNHC,
     )
-    conv, ssm = mamba_spec.split_states(caches["mamba.0"].view(-1, mamba_spec.page_size_bytes))
+    conv, ssm = caches["mamba.0"]
     ring = caches["ring.0"]
     hidden = caches["hidden.0"]
     assert conv.shape == (2, 4, 16) and conv.dtype == torch.bfloat16
@@ -4442,7 +4475,7 @@ def test_create_kv_cache_runtime_views_padded_hybrid_and_sfa():
         {},
     )
     hk, hv = hybrid_caches["full.0"]
-    (conv,) = mamba_spec.split_states(hybrid_caches["mamba.0"].view(-1, mamba_spec.page_size_bytes))
+    (conv,) = mamba_spec.split_states(hybrid_caches["mamba.0"])
     assert not hk.is_contiguous()
     assert hk[0].is_contiguous() and hv[0].is_contiguous()
     assert hk.stride(0) * hk.element_size() == padded_full_spec.page_size_bytes
@@ -4461,6 +4494,7 @@ def test_create_kv_cache_runtime_views_padded_hybrid_and_sfa():
         qk_rope_head_dim=64,
         dtype=torch.bfloat16,
         page_size_padded=128 * 576 * 2 + 128,
+        contiguous_cache_components=False,
     )
     sfa_cfg, sfa_backing, sfa_groups, _ = _build_runtime_view_fixture([("sfa.0", sfa_padded_spec, AscendSFABackend)])
     nope, rope = create_kv_cache_runtime_views(sfa_cfg, sfa_backing, sfa_groups, [128], {})["sfa.0"]

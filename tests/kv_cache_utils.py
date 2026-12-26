@@ -81,7 +81,16 @@ def patch_cache_allocator(monkeypatch, allocate, *, transfer=False):
 
 
 def allocate_cache(
-    config, device, layout, kernel_block_sizes, *, attn_groups=None, shared_layers=None, context=None, allocate=None
+    config,
+    device,
+    layout,
+    kernel_block_sizes,
+    *,
+    attn_groups=None,
+    shared_layers=None,
+    context=None,
+    allocate=None,
+    layer_overrides=None,
 ):
     runtime = copy(get_current_vllm_config()) if allocate is None else SimpleNamespace(kv_transfer_config=None)
     if shared_layers is None:
@@ -104,6 +113,8 @@ def allocate_cache(
                 layer.bind_kv_cache = AttentionLayerBase.bind_kv_cache.__get__(layer)
                 layer.kv_sharing_target_layer_name = shared_layers.get(name)
                 context[name] = layer
+    if layer_overrides:
+        context.update(layer_overrides)
     groups = list(_selected_groups(attn_groups, kernel_block_sizes))
     # Supply the real backend hooks on the lightweight layer doubles.
     for group in groups:
