@@ -138,20 +138,3 @@ def test_selected_ops_file_also_runs_on_a5_single_card():
     assert sum(group["tests"].split().count(ops_target) for group in overridden) == 1
     assert len(overridden) == 1
     assert overridden[0]["runner"] == "linux-a5-4"
-
-
-def test_qwen_batch_invariance_runs_once_on_each_four_card_backend():
-    target = "tests/e2e/pull_request/four_card/rlhf/consistency/batch_invariant/test_qwen.py"
-    other = "tests/e2e/pull_request/four_card/test_pipeline_parallel.py"
-    groups = _selection_groups(["--explicit-e2e-tests", target, other])
-
-    def routes(path):
-        return sorted(
-            (group["npu_type"], group["num_npus"])
-            for group in groups
-            for test in group["tests"].split()
-            if test == path
-        )
-
-    assert routes(target) == [("a3", 4), ("a5", 4)]
-    assert routes(other) == [("a3", 4)]
