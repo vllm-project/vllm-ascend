@@ -432,7 +432,7 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
     | --- | --- | --- |
     | Attention, linear layers and sparse indexing | Use the default backends | `FLASHMLA_MEGA_ATTN_DSV41`, `deep_gemm` and `deep_select` |
     | MoE | `enable_fused_mc2: 3` with shared-expert fusion | `deep_gemm_mega_moe` |
-    | Requirements | `cann_ops_transformer` and `OMP_NUM_THREADS=10` | FlashMLA, DeepGEMM, DeepSelect and `OMP_NUM_THREADS=1`. Check [hardware compatibility](#950-36-core-patch). |
+    | Dependencies | `cann_ops_transformer` | FlashMLA, DeepGEMM and DeepSelect |
 
     **Shared prerequisites**
 
@@ -627,18 +627,7 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
 
         ##### Default (CANN) {: #950-cann-dp8 }
 
-        Leave the attention, linear and sparse indexing backends at their defaults.
-        Set `OMP_NUM_THREADS=10` on both nodes.
-
-        Both roles use DSpark with five speculative tokens and
-        `enable_fused_mc2: 3` for MegaMoE with shared-expert fusion. This mode requires
-        `cann_ops_transformer` in both containers. The shared expert runs inside
-        MegaMoE, so set `multistream_overlap_shared_expert: false`.
-        Prefill runs the target and draft models in eager mode and keeps
-        `multistream_engram_overlap: false`. Decode uses `FULL_DECODE_ONLY` for the
-        target model and the default draft graph execution, with
-        `combine_quant_mode: 4` and the recompute scheduler. The examples use the
-        A5 defaults for CPU binding, DSA overlap, and Decode Engram overlap.
+        Check that both containers include `cann_ops_transformer`.
 
         ###### Start the CANN Decode Node {: #950-cann-decode }
 
@@ -840,15 +829,7 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
 
         ##### FlashMLA {: #950-flashmla-dp8 }
 
-        Both roles use DSpark with five speculative tokens, FlashMLA for attention,
-        DeepGEMM for linear layers and DeepSelect for sparse indexing. Set
-        `OMP_NUM_THREADS=1` and `multistream_engram_overlap: false` on both nodes.
-        Prefill uses `deep_gemm_mega_moe` and runs the target and draft models in
-        eager mode. Decode defaults to `deep_gemm_mega_moe` for A4W4 routed
-        experts on Atlas 850, Atlas 850E, and Atlas 950 SuperPoD. Decode disables
-        JIT warmup and enables the recompute scheduler. The target model uses
-        `FULL_DECODE_ONLY`. For MC2 combine communication,
-        `combine_quant_mode: 4` selects MXFP (`float8_e4m3`) quantization.
+        Check [hardware compatibility](#950-36-core-patch) on both nodes before starting the engines.
 
         ###### Start the FlashMLA Decode Node {: #start-the-950dt-decode-node }
 
@@ -1113,22 +1094,37 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
     contain `dsv41`. Reuse `SERVICE_URL` for the text request in
     [Section 6.1](#61-text-request). Check the P/D logs for successful KV transfer.
 
-    ##### Shared DP8 Settings {: #950dt-replay-configuration-notes }
+    ##### Key Parameter Descriptions
 
-    `--renderer-num-workers 4` starts four input-rendering workers per API
-    server; it does not configure the PD proxy's worker count.
-    `MooncakeConnectorV2` uses its default non-layerwise pull mode.
+    - **Default (CANN)** uses the default attention, linear and sparse indexing
+      backends with `OMP_NUM_THREADS=10`. On both nodes, `enable_fused_mc2: 3`
+      fuses the shared expert into MegaMoE, so the templates set
+      `multistream_overlap_shared_expert: false`. Prefill disables Engram
+      overlap. Decode uses the default Engram overlap and draft graph settings.
+      Both nodes use the A5 defaults for CPU binding and DSA overlap.
+    - **FlashMLA** selects `FLASHMLA_MEGA_ATTN_DSV41` for attention, DeepGEMM
+      for linear layers and DeepSelect for sparse indexing. Both nodes use
+      `OMP_NUM_THREADS=1` and `multistream_engram_overlap: false`. Both use
+      `deep_gemm_mega_moe` for A4W4 routed experts. Decode disables JIT warmup.
+    - Both configurations use DSpark with five speculative tokens. Prefill
+      runs the target and draft models in eager mode. Decode uses
+      `FULL_DECODE_ONLY` for the target model and enables the recompute
+      scheduler. For MC2 combine communication, `combine_quant_mode: 4`
+      selects MXFP (`float8_e4m3`) quantization.
+    - `--renderer-num-workers 4` starts four input-rendering workers per API
+      server. The PD proxy has its own worker count.
+    - `MooncakeConnectorV2` uses its default non-layerwise pull mode.
+    - Prefill enables EPLB with the `stair` policy and 16 redundant experts across
+      the EP group. Both the 1P1D and Memcache benchmarks use `torch_gloo`,
+      `window_size: 100` and `step_interval: 200` to rebalance more frequently
+      during short runs. For production, start with the defaults
+      (`window_size: 1000` and `step_interval: 3000`) documented in the
+      [EPLB guide](../../user_guide/feature_guide/expert_parallelism_load_balancer.md).
+    - `multistream_engram_overlap` uses an auxiliary NPU stream to overlap Engram
+      preparation (hash calculation, table lookups, and DP/TP exchanges) with
+      model computation.
 
-    Prefill enables EPLB with the `stair` policy and 16 redundant experts across
-    the EP group. Both the 1P1D and Memcache benchmarks use `torch_gloo`,
-    `window_size: 100` and `step_interval: 200` to rebalance more frequently
-    during short runs. For production, start with the defaults
-    (`window_size: 1000` and `step_interval: 3000`) documented in the
-    [EPLB guide](../../user_guide/feature_guide/expert_parallelism_load_balancer.md).
-
-    `multistream_engram_overlap` uses an auxiliary NPU stream to overlap Engram
-    preparation (hash calculation, table lookups, and DP/TP exchanges) with
-    model computation.
+    ##### Replay Configuration Notes {: #950dt-replay-configuration-notes }
 
     - On Prefill, use `--swa-bounded-replay`.
       After a prefix hit, the engine reuses cached non-SWA blocks and
@@ -2141,14 +2137,7 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
     Use the same checkpoint, image, DP8 layout and ports as in
     [Section 5.3](#950dt-dp8-prefill-and-dp8-decode). Select the same operator
     configuration for Prefill and Decode. The storage settings above are
-    template defaults. Both templates keep the local KV cache in vLLM's HBM
-    and set Memcache's `hbm.size` to `0GB`.
-
-    `MultiConnector` combines `MooncakeConnectorV2` for P-to-D transfer with
-    `AscendStoreConnector` for Memcache access. Prefill looks up, loads, and
-    stores reusable prefixes; Decode receives KV from Prefill. Set
-    `use_layerwise` in the `AscendStoreConnector` child to `true` on Prefill
-    and `false` on Decode.
+    template defaults.
 
     ##### 5.4.1.1 Prepare Memcache
 
@@ -2195,20 +2184,6 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
     === "Default (CANN)"
 
         ##### 5.4.1.2 Default (CANN) with Memcache {: #950-cann-pool }
-
-        Use the [Default (CANN) backends](#950-cann-dp8) with `OMP_NUM_THREADS=10`
-        and `enable_fused_mc2: 3`. MegaMoE handles the shared expert, so keep
-        `multistream_overlap_shared_expert: false` on both nodes.
-
-        Both roles retain the MegaMoE, fastokens, and renderer settings from ordinary
-        PD deployment. Prefill uses the same EPLB settings. Keep
-        `--max-num-batched-tokens` at `8192`, enable local prefix caching and
-        `--swa-bounded-replay`, and keep `multistream_engram_overlap: false`.
-        On Decode, set `--max-num-batched-tokens` to `1024` and `--max-num-seqs` to
-        `86`. Keep local prefix caching and the recompute scheduler enabled,
-        and disable SWA bounded replay.
-        Local Prefill hits can bypass the external pool; use the verification
-        procedure below to distinguish them.
 
         For a new pool, create `mmc-local.conf` on both Prefill and Decode nodes, using the same
         MetaService IP:
@@ -2488,19 +2463,7 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
 
         ##### 5.4.1.3 FlashMLA with Memcache {: #950-flashmla-pool }
 
-        Check [hardware compatibility](#950-36-core-patch) before using the
-        [FlashMLA backends](#950-flashmla-dp8). Both roles use `OMP_NUM_THREADS=1`,
-        DeepGEMM for linear layers, DeepSelect for sparse indexing and
-        `deep_gemm_mega_moe` for routed experts. Decode disables JIT warmup.
-
-        Both roles retain the backends and renderer settings from
-        ordinary PD deployment. Prefill uses the same EPLB settings. Keep
-        `--max-num-batched-tokens` at `8192`, use `--swa-bounded-replay`, and
-        keep `multistream_engram_overlap: false`.
-        On Decode, set `--max-num-batched-tokens` to `1024` and `--max-num-seqs` to
-        `86`. Enable the recompute scheduler and disable SWA bounded replay.
-        Local Prefill hits can bypass the external pool; use the verification
-        procedure below to distinguish them.
+        Check [hardware compatibility](#950-36-core-patch) on both nodes before starting the engines.
 
         For a **new SSD pool**, use the following `mmc-local.conf` template on
         both nodes with the same MetaService IP.
@@ -2859,6 +2822,28 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
     Memcache DRAM get hits increase, and that Prefill logs show a successful
     external load. Decode external hits also include P-to-D transfer, so they
     do not identify a DRAM pool hit by themselves.
+
+    **Key pooling parameters**
+
+    - `MultiConnector` combines `MooncakeConnectorV2` for P-to-D transfer with
+      `AscendStoreConnector` for Memcache access. Prefill looks up, loads and
+      stores reusable prefixes. Decode receives KV from Prefill. In the
+      `AscendStoreConnector` child, `use_layerwise` is `true` on Prefill and
+      `false` on Decode.
+    - Both templates keep the local KV cache in vLLM's HBM and set Memcache's
+      `hbm.size` to `0GB`. A local Prefill hit can bypass the external pool.
+    - [Default (CANN)](#950-cann-dp8) retains MegaMoE with shared-expert
+      fusion (`enable_fused_mc2: 3`) and `OMP_NUM_THREADS=10` on both nodes.
+      The template enables local prefix caching on both nodes.
+    - [FlashMLA](#950-flashmla-dp8) retains DeepGEMM, DeepSelect,
+      `deep_gemm_mega_moe` and `OMP_NUM_THREADS=1` on both nodes. Decode
+      disables JIT warmup.
+    - Both configurations retain the fastokens, renderer and Prefill EPLB
+      settings from ordinary PD deployment. Prefill uses
+      `--max-num-batched-tokens 8192`, `--swa-bounded-replay` and
+      `multistream_engram_overlap: false`. Decode uses
+      `--max-num-batched-tokens 1024` and `--max-num-seqs 86`, enables the
+      recompute scheduler and disables SWA bounded replay.
 
 === "A3 series"
 
