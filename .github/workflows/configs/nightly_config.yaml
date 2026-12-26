@@ -124,6 +124,9 @@ a3:
         size: 2
   single_node:
     test_config:
+      - name: ascendc-batch-invariant-ops-a3
+        os: linux-aarch64-a3-800t-2
+        tests: tests/e2e/nightly/single_node/ops/singlecard_ops/test_ascendc_batch_invariant_ops.py
       - name: dsv41-memcache-colocation-64k
         os: linux-aarch64-a3-800t-16
         tests: tests/SIT/cases/features/kv_pool/test_dsv41_flash_w4a8_a3.py::test_dsv41_flash_memcache_colocation
@@ -278,6 +281,9 @@ a5:
 #        size: 2
   single_node:
     test_config:
+      - name: ascendc-batch-invariant-ops-a5
+        os: linux-a5-1
+        tests: tests/e2e/nightly/single_node/ops/singlecard_ops/test_ascendc_batch_invariant_ops.py
       # A5 single-node KV-pool A/B case (mooncake).
       - name: kv-pool-qwen38-27b-w8a8-mxfp8-a5
         os: linux-a5-1
