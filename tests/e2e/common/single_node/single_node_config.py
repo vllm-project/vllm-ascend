@@ -114,7 +114,7 @@ class SingleNodeConfig:
 class SingleNodeConfigLoader:
     """Load SingleNodeConfig from yaml file."""
 
-    DEFAULT_CONFIG_NAME = "Kimi-K2-Thinking.yaml"
+    DEFAULT_CONFIG_NAME = "Kimi-K3-W4A8-E256-A5.yaml"
     STANDARD_CASE_FIELDS = {
         "name",
         "model",

@@ -34,7 +34,7 @@ spec:
             image: {{ image | default("swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend:nightly-a3") }}
             env:
               - name: CONFIG_YAML_PATH
-                value: {{ config_file_path | default("DeepSeek-V3.yaml") }}
+                value: {{ config_file_path | default("GLM5_3-W8A8-A3-dual-nodes.yaml") }}
               - name: CONFIG_BASE_PATH
                 value: "{{ config_base_path | default("") }}"
 {% if tests | default('') %}
@@ -211,7 +211,7 @@ spec:
             image: {{ image | default("swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend:nightly-a3") }}
             env:
               - name: CONFIG_YAML_PATH
-                value: {{ config_file_path | default("DeepSeek-V3.yaml") }}
+                value: {{ config_file_path | default("GLM5_3-W8A8-A3-dual-nodes.yaml") }}
               - name: CONFIG_BASE_PATH
                 value: "{{ config_base_path | default("") }}"
 {% if tests | default('') %}

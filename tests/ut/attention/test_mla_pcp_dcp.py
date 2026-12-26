@@ -43,7 +43,6 @@ def _make_mla_impl(monkeypatch, is_draft, pcp, dcp, *, tp=None, impl_cls=AscendM
         speculative_config=None,
     )
     monkeypatch.setattr(mla_v1, "get_current_vllm_config", lambda: draft)
-    monkeypatch.setattr(mla_v1, "get_ascend_config", lambda: SimpleNamespace(enable_kv_nz=False))
     monkeypatch.setattr(mla_v1, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: False))
     monkeypatch.setattr(mla_v1, "enable_fa_quant", lambda *_args, **_kwargs: False)
     monkeypatch.setattr(mla_v1, "enabling_mlapo", lambda *_: False)

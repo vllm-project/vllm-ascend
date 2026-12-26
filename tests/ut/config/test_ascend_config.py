@@ -627,7 +627,6 @@ class TestAscendConfig(TestBase):
         # No additional config given, check the default value here.
         ascend_config = init_ascend_config(test_vllm_config)
         self.assertFalse(ascend_config.multistream_overlap_shared_expert)
-        self.assertFalse(ascend_config.enable_kv_nz)
         self.assertEqual(ascend_config.weight_nz_mode, 1)
         # 0 = let the MegaMoe operator auto-compute the receive capacity.
         self.assertEqual(ascend_config.mega_moe_max_tokens, 0)
@@ -746,7 +745,6 @@ class TestAscendConfig(TestBase):
             "enable_force_eplb": True,
             "eplb_config": {"load_collection_phase": "decode"},
             "refresh": True,
-            "enable_kv_nz": False,
             "xlite_graph_config": {"enabled": False, "full_mode": True},
             "finegrained_tp_config": {"lmhead_tensor_parallel_size": "0"},
             "mega_moe_max_tokens": 32768,
@@ -759,7 +757,6 @@ class TestAscendConfig(TestBase):
 
         ascend_compilation_config = ascend_config.ascend_compilation_config
         self.assertFalse(ascend_compilation_config.fuse_norm_quant)
-        self.assertFalse(ascend_config.enable_kv_nz)
         self.assertTrue(ascend_compilation_config.enable_npugraph_ex)
         self.assertFalse(ascend_compilation_config.enable_static_kernel)
 
@@ -2657,22 +2654,40 @@ class TestTopLevelSwitchTypeValidation(TestBase):
             init_ascend_config(vc)
 
     @_clean_up
-    @patch("vllm_ascend.utils.model_uses_sfa_sparse", return_value=False)
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    def test_enable_kv_nz_uses_vllm_config_preconditions(self, mock_fix, mock_sparse):
-        vc = VllmConfig()
-        vc.model_config = SimpleNamespace(
-            is_moe=False,
-            is_deepseek_mla=True,
-            architectures=[],
-            enforce_eager=True,
-        )
-        vc.kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_consumer")
-        vc.additional_config = {"enable_kv_nz": "true"}
+    def test_enable_kv_nz_is_deprecated_noop_with_27q1_warning(self, mock_fix):
+        with patch("vllm_ascend.ascend_config.logger.warning_once") as mock_warning:
+            # Omitting enable_kv_nz must not emit a deprecation warning.
+            vc = VllmConfig()
+            vc.additional_config = {}
+            config = init_ascend_config(vc)
+            self.assertFalse(config.enable_kv_nz)
+            self.assertFalse(
+                any("enable_kv_nz" in str(call.args[0]) for call in mock_warning.call_args_list),
+                f"Unexpected enable_kv_nz warning: {mock_warning.call_args_list}",
+            )
 
-        config = init_ascend_config(vc)
+            # Passing enable_kv_nz is accepted as a no-op and warns of 27Q1 removal.
+            for value in (True, False, "true"):
+                with self.subTest(value=value):
+                    clear_ascend_config()
+                    mock_warning.reset_mock()
+                    vc = VllmConfig()
+                    vc.additional_config = {"enable_kv_nz": value}
+                    config = init_ascend_config(vc)
+                    self.assertFalse(config.enable_kv_nz)
+                    kv_nz_warnings = [
+                        str(call.args[0]) for call in mock_warning.call_args_list if "enable_kv_nz" in str(call.args[0])
+                    ]
+                    self.assertEqual(len(kv_nz_warnings), 1)
+                    self.assertIn("27Q1", kv_nz_warnings[0])
 
-        self.assertTrue(config.enable_kv_nz)
+            # Non-boolean values still fail fast.
+            clear_ascend_config()
+            vc = VllmConfig()
+            vc.additional_config = {"enable_kv_nz": "invalid"}
+            with self.assertRaisesRegex(ValueError, "additional_config.enable_kv_nz must be a boolean"):
+                init_ascend_config(vc)
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")

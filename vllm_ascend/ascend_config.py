@@ -713,7 +713,6 @@ class AscendConfig:
             "multistream_engram_overlap": true,
             "enable_prefill_mc2": false,
             "multistream_overlap_shared_expert": false,
-            "enable_kv_nz": false,
             "kv_pool_range_debug": false,
             "kv_pool_get_merge_layers": 1,
             "sfa_dcp_force_tmajor_restore": false,
@@ -833,6 +832,8 @@ class AscendConfig:
       ``batch_job_sched_config``) still resolve,
       but emit deprecation warnings; prefer nesting under
       ``scheduler_config`` as shown above.
+    - ``enable_kv_nz`` is a deprecated no-op scheduled for removal in 27Q1
+      (2027 Q1); passing it emits a startup deprecation warning and is ignored.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -851,7 +852,6 @@ class AscendConfig:
     )
     enable_prefill_mc2: bool = False
     multistream_overlap_shared_expert: bool = False
-    enable_kv_nz: bool = False
     kv_pool_range_debug: bool = False
     kv_pool_get_merge_layers: int = Field(default=1, ge=1, strict=True)
     sfa_dcp_force_tmajor_restore: bool = False
@@ -935,6 +935,10 @@ class AscendConfig:
     enable_shared_expert_dp: bool = False
     # Kept for compatibility after vLLM removed the sequence-parallel compilation pass.
     enable_sp_by_pass: bool = False
+    # TODO(27Q1): Remove enable_kv_nz compatibility field and key strip in 2027 Q1
+    # once existing deployments stop passing it in additional_config. Internal MLA
+    # KV-cache NZ layout support has been removed; this field always stays False.
+    enable_kv_nz: bool = False
     enable_sparse_sfa_turboquant: bool = False
     enable_sparse_sfa_c8: bool = False
     enable_sparse_li_c8: bool = False
@@ -1197,20 +1201,6 @@ class AscendConfig:
                 prefill_tp_size = min(prefill_tp_size, num_kv_head)
                 decode_tp_size = min(decode_tp_size, num_kv_head)
                 self.pd_head_ratio = prefill_tp_size // decode_tp_size
-
-        # enable_kv_nz preconditions
-        if self.enable_kv_nz:
-            if vc.model_config is None:
-                raise RuntimeError("enable_kv_nz requires a valid model_config.")
-            from vllm_ascend.utils import model_uses_sfa_sparse
-
-            use_sparse = model_uses_sfa_sparse(vc.model_config)
-            if not vc.model_config.is_deepseek_mla or use_sparse:
-                raise RuntimeError("enable_kv_nz is only supported for mla currently.")
-            if vc.kv_transfer_config is None or not vc.kv_transfer_config.is_kv_consumer:
-                raise NotImplementedError(
-                    "enable_kv_nz is only supported in pd scenario and can only be used in D node."
-                )
 
         # Sparse C8 derivation. StoreKVBlock can be disabled by users, and is
         # otherwise enabled only for SFA + Lightning Indexer C8 on PD prefill
@@ -2300,6 +2290,16 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
                 _prefill_value,
             )
 
+    # TODO(27Q1): Remove this deprecated no-op warning path and key strip in
+    # 2027 Q1 so extra="forbid" rejects additional_config.enable_kv_nz.
+    if "enable_kv_nz" in additional_config:
+        validate_additional_config_bool(additional_config["enable_kv_nz"], "additional_config.enable_kv_nz")
+        logger.warning_once(
+            "additional_config.enable_kv_nz is deprecated and will be removed in 27Q1 (2027 Q1). "
+            "Internal MLA KV-cache NZ layout support has been removed, so this option now has no effect "
+            "and is ignored. Please remove enable_kv_nz from additional_config."
+        )
+
     refresh = validate_additional_config_bool(additional_config.get("refresh", False), "additional_config.refresh")
     raw_rl_config = additional_config.get("rl_config", {})
     if isinstance(raw_rl_config, dict):
@@ -2373,6 +2373,8 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         *_RUNTIME_CONFIG_STRIP_KEYS,
         # Ignore the retired sequence-parallel pass flag in older configs.
         "enable_sp_by_pass",
+        # TODO(27Q1): Remove this deprecated no-op key strip in 2027 Q1.
+        "enable_kv_nz",
         # pure-derived fields (derive_and_validate computes them; user input would residualize)
         # enable_sparse_li_c4 is selected by attention_config.indexer_kv_dtype
         # and the model's sparse-attention support,not additional config.

@@ -271,7 +271,7 @@ class AscendMLAAttention(MLAAttention):
         query_heads = spec.num_heads if is_kimi else self.num_heads
         # Only dense MLA declares a FlashMLA/FIA choice. Paired SFA sets its own page layout.
         use_flashmla = getattr(self.impl, "use_flashmla", None)
-        if use_flashmla is not None and not getattr(self.impl, "enable_kv_nz", False):
+        if use_flashmla is not None:
             values["mla_cache_layout"] = "token_interleaved" if use_flashmla else "component_major"
             # Kimi FIA splits each page. Other FIA layers use global NoPE/RoPE planes.
             values["contiguous_cache_components"] = not use_flashmla and not is_kimi
@@ -1308,9 +1308,6 @@ class AscendMLAImpl(MLAAttentionImpl):
         self.q_a_layernorm = kwargs.get("q_a_layernorm")
         self.num_queries_per_kv = self.num_heads // self.num_kv_heads
 
-        ascend_config = get_ascend_config()
-        self.enable_kv_nz = ascend_config.enable_kv_nz
-
         self.ring_mla_mask_size = 512
 
         self.speculative_config = self.vllm_config.speculative_config
@@ -1393,7 +1390,6 @@ class AscendMLAImpl(MLAAttentionImpl):
             and self.num_kv_heads == FLASHMLA_NUM_KV_HEADS
             and self.kv_lora_rank == FLASHMLA_V_DIM
             and self.qk_rope_head_dim == FLASHMLA_QK_DIM - FLASHMLA_V_DIM
-            and not self.enable_kv_nz
             and not self.use_pcp
             and use_component_major_mla_pd_layout(self.vllm_config)
         )
@@ -2250,7 +2246,7 @@ class AscendMLAImpl(MLAAttentionImpl):
             if return_current_kv:
                 return kv_cache[1], kv_cache[0], *result
             return result
-        cache_mode = "PA_NZ" if self.enable_kv_nz else "PA"
+        cache_mode = "PA"
         c_kv_scale = None
         if self.support_fp8_attention and self.fa_quant_layer:
             c_kv_scale = self.fak_descale_reciprocal
@@ -2331,7 +2327,6 @@ class AscendMLAImpl(MLAAttentionImpl):
             and self.qk_rope_head_dim > 0
             and self.supports_prolog_v3_dtype()
             and not self.fa_quant_layer
-            and not self.enable_kv_nz
             and self._supports_prolog_v3_ops()
             and self.supports_prolog_v3_quantization()
         )
@@ -3315,17 +3310,6 @@ class AscendMLAImpl(MLAAttentionImpl):
                 k_pe = k_pe.view(
                     -1, self.num_kv_heads, self.qk_rope_head_dim // nz_fmt_last_dim, block_size, nz_fmt_last_dim
                 )
-        elif self.enable_kv_nz:
-            nz_fmt_last_dim = 16
-            k_nope = k_nope.view(
-                -1, self.num_kv_heads, self.kv_lora_rank // nz_fmt_last_dim, block_size, nz_fmt_last_dim
-            )
-            if self.qk_rope_head_dim == 0:
-                k_pe = k_nope.new_empty(k_nope.shape[0], self.num_kv_heads, 0, block_size, nz_fmt_last_dim)
-            else:
-                k_pe = k_pe.view(
-                    -1, self.num_kv_heads, self.qk_rope_head_dim // nz_fmt_last_dim, block_size, nz_fmt_last_dim
-                )
         else:
             k_nope = k_nope.view(-1, self.num_kv_heads, block_size, self.kv_lora_rank)
             # mla_nope_skip_kpe_view: empty rope cache cannot view(-1, ..., 0)
@@ -3418,22 +3402,13 @@ class AscendMLAImpl(MLAAttentionImpl):
         else:
             # The output layout is set to NBSD to eliminate the need for a
             # transpose operation after attention.
-            if self.enable_kv_nz:
-                # Input shape: [num_tokens, seq_len, num_heads, dim]
-                input_layout = "BSND_NBSD"
-                q_nope = q_nope.view(num_tokens, 1, self.num_heads, -1).contiguous()
-                q_pe = q_pe.view(num_tokens, 1, self.num_heads, -1)
-                if self.head_padding > 0:
-                    q_pe = F.pad(q_pe, (0, 0, 0, self.head_padding), "constant", 0)
-                    q_nope = F.pad(q_nope, (0, 0, 0, self.head_padding), "constant", 0)
-            else:
-                # Input shape: [num_tokens, num_heads, seq_len, dim]
-                input_layout = "BNSD_NBSD"
-                q_nope = q_nope.view(num_tokens, self.num_heads, 1, -1).contiguous()
-                q_pe = q_pe.view(num_tokens, self.num_heads, 1, -1)
-                if self.head_padding > 0:
-                    q_pe = F.pad(q_pe, (0, 0, 0, 0, 0, self.head_padding), "constant", 0)
-                    q_nope = F.pad(q_nope, (0, 0, 0, 0, 0, self.head_padding), "constant", 0)
+            # Input shape: [num_tokens, num_heads, seq_len, dim]
+            input_layout = "BNSD_NBSD"
+            q_nope = q_nope.view(num_tokens, self.num_heads, 1, -1).contiguous()
+            q_pe = q_pe.view(num_tokens, self.num_heads, 1, -1)
+            if self.head_padding > 0:
+                q_pe = F.pad(q_pe, (0, 0, 0, 0, 0, self.head_padding), "constant", 0)
+                q_nope = F.pad(q_nope, (0, 0, 0, 0, 0, self.head_padding), "constant", 0)
             # Output shape: [num_heads, num_tokens, seq_len, dim]
             attn_output_shape = (self.num_heads_padded, num_tokens, 1, self.kv_lora_rank)
             sparse_mode = 0
@@ -3657,7 +3632,7 @@ class AscendMLAImpl(MLAAttentionImpl):
             else:
                 cos = None
                 sin = None
-            cache_mode = "PA_NZ" if (self.fa_quant_layer or self.enable_kv_nz) else "PA_BSND"
+            cache_mode = "PA_NZ" if self.fa_quant_layer else "PA_BSND"
             weight_quant_mode = 2
             # v3 full-quant uses a per-tensor kv scale; quant_kscale is one scalar
             # broadcast to (1, Hckv), so slice out the single per-tensor value.
@@ -4112,7 +4087,6 @@ class AscendMLAImpl(MLAAttentionImpl):
             self.enable_mlapo
             and not self.fa_quant_layer
             and not self.use_mla_rope
-            and not self.enable_kv_nz
             and attn_metadata.num_decode_tokens > 0
         )
         quant_prolog_workspace = getattr(self, "_quant_flashmla_prolog_workspace", None)
