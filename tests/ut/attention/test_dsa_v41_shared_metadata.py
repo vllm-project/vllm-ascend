@@ -462,3 +462,146 @@ class TestSharedPCPMetadata:
         for scenario in ("prefill", "decode", "dummy", "empty"):
             _build_planes(owners, _batch(2, 0, scenario))
         forbidden.assert_not_called()
+
+
+class TestCachedSentinelsAndConfig:
+    def test_sentinel_reuses_tensor_per_value_dtype_and_device(self, builders):
+        builder = builders(world=1, max_seqs=4)["swa"]
+        zero_i32 = builder._sentinel(0, torch.int32)
+        assert builder._sentinel(0, torch.int32, torch.device("cpu")) is zero_i32
+        assert zero_i32.shape == ()
+        assert zero_i32.dtype == torch.int32
+        assert zero_i32.item() == 0
+
+        neg_i32 = builder._sentinel(-1, torch.int32)
+        zero_i64 = builder._sentinel(0, torch.int64)
+        assert neg_i32 is not zero_i32
+        assert zero_i64 is not zero_i32
+        assert neg_i32.item() == -1
+        assert zero_i64.dtype == torch.int64
+
+    @pytest.mark.parametrize(
+        "src_dtype,dst_dtype",
+        [(torch.int32, torch.int32), (torch.int64, torch.int64), (torch.int64, torch.int32)],
+    )
+    def test_where_into_matches_torch_where_on_strided_views(self, builders, src_dtype, dst_dtype):
+        builder = builders(world=1, max_seqs=4)["swa"]
+        cond = torch.tensor([True, False, True, False])
+        values = torch.tensor([10, 20, 30, 40], dtype=src_dtype)
+        out_2d = torch.full((4, 2), 99, dtype=dst_dtype)
+        builder._where_into(cond, values, -1, out_2d[:, 0])
+        builder._where_into(~cond, values, 0, out_2d[:, 1])
+        torch.testing.assert_close(out_2d[:, 0], torch.where(cond, values, -1).to(dst_dtype))
+        torch.testing.assert_close(out_2d[:, 1], torch.where(~cond, values, 0).to(dst_dtype))
+
+    @pytest.mark.parametrize("slot_dtype", [torch.int32, torch.int64])
+    def test_build_cache_slots_eager_fallback_matches_reference(self, builders, slot_dtype):
+        builder = builders(world=1, max_seqs=4, ratio=2)["long_kv"]._global_builder
+        builder._supports_device_ops = True
+        builder._uses_a5_packed_cache = False
+        batch = _batch(2, 0, "prefill").local
+        raw_slots = batch.slot_mapping[: batch.num_input_tokens].to(slot_dtype).clone()
+        raw_slots[0] = -1
+        common = batch.replace(slot_mapping=raw_slots)
+        req = dsa_v41.AscendDSAV41Metadata(
+            block_table=common.block_table_tensor[: common.num_reqs],
+            query_start_loc=common.query_start_loc[: common.num_reqs + 1],
+            seq_lens=common.seq_lens[: common.num_reqs],
+            positions=common.positions[: common.num_input_tokens],
+            slot_mapping=builder._empty_slot_mapping,
+            cache_seq_lens=common.seq_lens[: common.num_reqs],
+            cmp_residual=None,
+            max_query_len=int(common.max_query_len),
+            max_cache_seq_len=int(common.max_seq_len),
+            num_reqs=common.num_reqs,
+            num_actual_reqs=common.num_reqs,
+            num_input_tokens=common.num_input_tokens,
+            num_actual_tokens=common.num_input_tokens,
+            num_prefills=common.num_reqs,
+            num_decodes=0,
+            is_compressor_state=False,
+            cache_kind="long_kv",
+            compress_ratio=2,
+            storage_block_size=builder.kv_cache_spec.block_size,
+        )
+        builder.common_v41_metadata = {}
+        builder._build_cache_slots(common, req)
+
+        active = dsa_v41.compressed_slot_mapping(raw_slots, 2)
+        valid_end = common.query_start_loc[common.num_reqs].clamp_max(common.num_input_tokens)
+        valid = (active >= 0) & (torch.arange(common.num_input_tokens) < valid_end) & (req.positions.remainder(2) == 1)
+        physical = active.clamp_min(0)
+        expected_2d = torch.stack(
+            [
+                torch.where(valid, torch.div(physical, req.storage_block_size, rounding_mode="floor"), -1),
+                torch.where(valid, physical.remainder(req.storage_block_size), -1),
+            ],
+            dim=1,
+        ).to(torch.int32)
+        expected_flat = torch.where(valid, active, -1).to(torch.int64)
+        torch.testing.assert_close(req.slot_mapping, expected_2d)
+        torch.testing.assert_close(req.flat_slot_mapping, expected_flat)
+
+    def test_index_const_and_local_heads_memoize_config_reads(self, builders, monkeypatch):
+        templates = builders(world=1, max_seqs=4, ratio=2)
+        for kind in ("swa", "index_k"):
+            config = templates[kind].vllm_config.model_config.hf_text_config
+            config.index_n_heads = 2
+            config.index_head_dim = 2
+        output = torch.zeros(dsa_v41.V41_METADATA_BUFFER_SIZE, dtype=torch.int32)
+        monkeypatch.setattr(
+            torch.ops._C_ascend, "npu_sparse_flash_mla_metadata", Mock(return_value=output), raising=False
+        )
+        monkeypatch.setattr(
+            torch.ops._C_ascend, "npu_quant_lightning_indexer_v2_metadata", Mock(return_value=output), raising=False
+        )
+        spy = Mock(wraps=dsa_v41.get_config_value)
+        monkeypatch.setattr(dsa_v41, "get_config_value", spy)
+        batch = _batch(2, 0, "prefill").local
+
+        for kind, cls in (
+            ("swa", dsa_v41.AscendDSAV41SWAMetadataBuilder),
+            ("index_k", dsa_v41.AscendDSAV41IndexerMetadataBuilder),
+        ):
+            template = templates[kind]
+            owner = cls(template.kv_cache_spec, template.layer_names, template.vllm_config, torch.device("cpu"))
+            owner._supports_device_ops = True
+            owner._uses_a5_packed_cache = False
+            spy.reset_mock()
+            for _ in range(3):
+                owner.build(0, batch, common_v41_metadata={}, common_v41_batch_metadata={})
+            names = [call.args[1] for call in spy.call_args_list]
+            assert len(names) == len(set(names)), f"{kind} re-read config keys across builds: {names}"
+            if kind == "swa":
+                assert "num_attention_heads" in names
+                assert "head_dim" in names
+            else:
+                assert "index_n_heads" in names
+                assert "index_head_dim" in names
+                assert "index_topk" in names
+
+    def test_c2_compressor_metadata_matches_with_cached_sentinels(self, builders):
+        owner = builders(world=1, max_seqs=4, ratio=2)["compressor_state"]._global_builder
+        owner._supports_device_ops = True
+        owner._uses_a5_packed_cache = False
+        batch = _batch(2, 0, "prefill").local
+        block_table = batch.block_table_tensor[: batch.num_reqs].clone()
+        block_table[1, 0] = 0
+        common = batch.replace(
+            block_table_tensor=block_table,
+            slot_mapping=batch.slot_mapping[: batch.num_input_tokens],
+        )
+        meta = owner.build(0, common, common_v41_metadata={}, common_v41_batch_metadata={})
+        starts = common.query_start_loc[: common.num_reqs].int()
+        ends = common.query_start_loc[1 : common.num_reqs + 1].int()
+        first_blocks = block_table[:, 0]
+        live = (torch.arange(common.num_reqs) < common.num_reqs) & (first_blocks > 0)
+        used = torch.where(live, (ends.clamp_max(common.num_input_tokens) - starts).clamp_min(0), 0)
+        expected_ring4 = torch.where(used > 0, first_blocks, 0)
+        expected_src_pos = torch.where(
+            meta.c2_complete_mask,
+            common.positions[: common.num_input_tokens] - 1,
+            torch.zeros_like(common.positions[: common.num_input_tokens]),
+        )
+        torch.testing.assert_close(meta.c2_ring_metadata[4], expected_ring4.to(meta.c2_ring_metadata.dtype))
+        torch.testing.assert_close(meta.c2_source_positions, expected_src_pos)

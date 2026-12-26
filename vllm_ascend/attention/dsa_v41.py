@@ -1149,6 +1149,54 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         # FULL warmup/capture so producers and consumer waits share one graph.
         self._device_metadata_in_graph = False
         self._device_metadata_tasks: tuple[DeviceMetadataTask, ...] = ()
+        # Resolve config constants lazily once per builder to avoid repeated
+        # HF config attribute lookups on every build() call.
+        self._text_config = text_config
+        self._build_consts: dict[tuple[str, int | None], int] = {}
+        # Reuse 0-d sentinel tensors instead of materializing Python scalars
+        # into temporary device tensors inside torch.where on every step.
+        self._sentinel_tensors: dict[tuple[int, torch.dtype, torch.device], torch.Tensor] = {}
+        self._device = device
+
+    def _sentinel(self, value: int, dtype: torch.dtype, device: torch.device | None = None) -> torch.Tensor:
+        cache = getattr(self, "_sentinel_tensors", None)
+        if cache is None:
+            cache = {}
+            self._sentinel_tensors = cache
+        target_device = torch.device(getattr(self, "_device", device) if device is None else device)
+        key = (value, dtype, target_device)
+        tensor = cache.get(key)
+        if tensor is None:
+            tensor = torch.full((), value, dtype=dtype, device=target_device)
+            cache[key] = tensor
+        return tensor
+
+    def _where_into(self, cond: torch.Tensor, x: torch.Tensor, sentinel_value: int, out: torch.Tensor) -> None:
+        sentinel = self._sentinel(sentinel_value, x.dtype, x.device)
+        if x.dtype == out.dtype:
+            torch.where(cond, x, sentinel, out=out)
+        else:
+            out.copy_(torch.where(cond, x, sentinel))
+
+    def _index_const(self, name: str, default: int | None = None) -> int:
+        consts = getattr(self, "_build_consts", None)
+        if consts is None:
+            consts = {}
+            self._build_consts = consts
+        key = (name, default)
+        value = consts.get(key)
+        if value is None:
+            text_config = getattr(self, "_text_config", None)
+            if text_config is None:
+                text_config = self.vllm_config.model_config.hf_text_config
+                self._text_config = text_config
+            raw = get_config_value(text_config, name, default)
+            value = int(raw)
+            consts[key] = value
+        return value
+
+    def _n_local_heads(self) -> int:
+        return self._index_const("num_attention_heads") // self.vllm_config.parallel_config.tensor_parallel_size
 
     @classmethod
     def get_cudagraph_support(
@@ -1442,15 +1490,14 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                         if req.positions is not None:
                             valid &= req.positions.remainder(2) == 1
                     physical = active_slots.clamp_min(0)
-                    prepared_slots[:, 0].copy_(
-                        torch.where(
-                            valid,
-                            torch.div(physical, req.storage_block_size, rounding_mode="floor"),
-                            -1,
-                        )
+                    self._where_into(
+                        valid,
+                        torch.div(physical, req.storage_block_size, rounding_mode="floor"),
+                        -1,
+                        prepared_slots[:, 0],
                     )
-                    prepared_slots[:, 1].copy_(torch.where(valid, physical.remainder(req.storage_block_size), -1))
-                    prepared_flat_slots.copy_(torch.where(valid, active_slots, -1))
+                    self._where_into(valid, physical.remainder(req.storage_block_size), -1, prepared_slots[:, 1])
+                    self._where_into(valid, active_slots, -1, prepared_flat_slots)
                 self.common_v41_metadata[slot_key] = prepared_slots
                 self.common_v41_metadata[flat_slot_key] = prepared_flat_slots
             req.slot_mapping = prepared_slots
@@ -1686,12 +1733,12 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
                 first_blocks = common.block_table_tensor[: req.num_reqs, 0]
                 live = (torch.arange(req.num_reqs, device=starts.device) < req.num_actual_reqs) & (first_blocks > 0)
                 used = (ends.clamp_max(req.num_actual_tokens) - starts).clamp_min(0)
-                used = torch.where(live, used, 0)
+                used = torch.where(live, used, self._sentinel(0, used.dtype, used.device))
                 ring_meta[0].copy_((req.seq_lens - query_lens).clamp_min(0))
                 ring_meta[1].copy_(used)
                 ring_meta[2].copy_(starts)
                 ring_meta[3].copy_(starts)
-                ring_meta[4].copy_(torch.where(used > 0, first_blocks, 0))
+                self._where_into(used > 0, first_blocks, 0, ring_meta[4])
                 valid_end = common.query_start_loc[req.num_actual_reqs].clamp_max(req.num_actual_tokens)
                 token_indices = torch.arange(req.num_input_tokens, device=input_positions.device)
                 valid = token_indices < valid_end
@@ -1704,13 +1751,7 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
                     token_has_ring[: req.num_actual_tokens] = first_blocks[token_req_ids] > 0
                 complete = (input_positions.remainder(2) == 1) & valid & token_has_ring
                 complete_mask.copy_(complete)
-                source_positions.copy_(
-                    torch.where(
-                        complete,
-                        input_positions - 1,
-                        torch.zeros_like(input_positions),
-                    )
-                )
+                self._where_into(complete, input_positions - 1, 0, source_positions)
                 if full_source_cos is not None and full_source_sin is not None:
                     gather_idx = source_positions.reshape(-1, 1, 1, 1).expand(
                         req.num_input_tokens,
@@ -1778,16 +1819,11 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
         max_ori_seq_len: int,
         **kwargs,
     ) -> None:
-        text_config = self.vllm_config.model_config.hf_text_config
-        n_local_heads = int(
-            kwargs.get(
-                "num_query_heads",
-                int(get_config_value(text_config, "num_attention_heads"))
-                // self.vllm_config.parallel_config.tensor_parallel_size,
-            )
-        )
-        head_dim = int(get_config_value(text_config, "head_dim"))
-        index_topk = int(get_config_value(text_config, "index_topk"))
+        num_query_heads = kwargs.get("num_query_heads")
+        n_local_heads = self._n_local_heads() if num_query_heads is None else int(num_query_heads)
+        head_dim = self._index_const("head_dim")
+        index_topk = self._index_const("index_topk")
+        text_config = self._text_config
         operator_ratio = 0 if req.cache_kind == "swa" else req.compress_ratio
         metadata_tokens = req.num_input_tokens if self._device_metadata_in_graph else req.num_actual_tokens
         if (
@@ -1808,8 +1844,8 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                 ratios = (0,)  # DSpark uses noncausal SWA, no compressed KV.
             if any(r not in (0, 1, 2) for r in ratios):
                 raise ValueError("A5 shared MLA plans support compression ratios 0/1/2")
-            candidate_blocks = int(get_config_value(text_config, "candidate_topk_blocks", 0))
-            candidate_width = int(get_config_value(text_config, "candidate_block_size", 0))
+            candidate_blocks = self._index_const("candidate_topk_blocks", 0)
+            candidate_width = self._index_const("candidate_block_size", 0)
             if candidate_blocks and candidate_blocks * candidate_width - (candidate_width - 1) < index_topk:
                 raise ValueError("A5 shared MLA planning requires candidate coverage >= index_topk")
             req.a5_smla_plans = {}
@@ -1874,7 +1910,9 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                             ends = common.query_start_loc[1 : req.num_reqs + 1]
                             owners = (rows[:, None] >= ends[None, :]).sum(-1).clamp_max(req.num_reqs - 1)
                             visible = torch.minimum(positions[:metadata_tokens] + 1, req.seq_lens[owners]).clamp_min(0)
-                            visible = torch.where(rows < ends[-1], visible, 0)
+                            visible = torch.where(
+                                rows < ends[-1], visible, self._sentinel(0, visible.dtype, visible.device)
+                            )
                             visible_submission = submission
                         assert visible is not None
                         cmp.copy_(
@@ -2025,25 +2063,21 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
         self._build_qli_metadata(common, req, **kwargs)
 
     def _build_qli_metadata(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
-        text_config = self.vllm_config.model_config.hf_text_config
-        index_topk = int(get_config_value(text_config, "index_topk"))
+        index_topk = self._index_const("index_topk")
+        text_config = self._text_config
         if self._supports_device_ops and req.cache_kind == "index_k":
             residual = req.cmp_residual
 
             if self._uses_a5_packed_cache:
-                candidate_source = int(get_config_value(text_config, "candidate_source_layer_id", -1))
+                candidate_source = self._index_const("candidate_source_layer_id", -1)
                 ratios = get_config_value(text_config, "compress_ratios")
                 emits_candidates = (
                     ratios is not None
                     and 0 <= candidate_source < len(ratios)
                     and int(ratios[candidate_source]) == req.compress_ratio
                 )
-                candidate_blocks = (
-                    int(get_config_value(text_config, "candidate_topk_blocks")) if emits_candidates else -1
-                )
-                candidate_block_size = (
-                    int(get_config_value(text_config, "candidate_block_size")) if emits_candidates else -1
-                )
+                candidate_blocks = self._index_const("candidate_topk_blocks") if emits_candidates else -1
+                candidate_block_size = self._index_const("candidate_block_size") if emits_candidates else -1
                 # Deferred tasks run after the build context restores the builder's mode.
                 metadata_in_graph = self._device_metadata_in_graph
 
@@ -2059,9 +2093,9 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                         batch_size=req.num_reqs,
                         max_seqlen_q=-1,
                         max_seqlen_k=-1,
-                        num_heads_q=int(get_config_value(text_config, "index_n_heads")),
+                        num_heads_q=self._index_const("index_n_heads"),
                         num_heads_k=1,
-                        head_dim=int(get_config_value(text_config, "index_head_dim")),
+                        head_dim=self._index_const("index_head_dim"),
                         topk=index_topk,
                         mask_mode=3,
                         cmp_ratio=req.compress_ratio,
@@ -2075,9 +2109,9 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
 
                 def build_qli_metadata() -> None:
                     value = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
-                        int(get_config_value(text_config, "index_n_heads")),
+                        self._index_const("index_n_heads"),
                         1,
-                        int(get_config_value(text_config, "index_head_dim")),
+                        self._index_const("index_head_dim"),
                         index_topk,
                         2,
                         cu_seqlens_q=common.query_start_loc[: req.num_reqs + 1].int(),
