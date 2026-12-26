@@ -1427,6 +1427,8 @@ class NPUModelRunner(GPUModelRunner):
                 input_batch,
                 # Draft logits are needed for probabilistic rejection sampling.
                 self.speculator.draft_logits,
+                # v0.36.0's rejection sampler takes no `num_drafts` argument.
+                **({} if vllm_version_is("0.36.0") else {"num_drafts": None}),
             )
 
         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
