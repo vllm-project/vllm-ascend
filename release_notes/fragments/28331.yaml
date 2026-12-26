@@ -1,0 +1,9 @@
+pr: 28331
+entries:
+  - category: bugfix
+    hardware: [A2, A3, 310P]
+    text: >-
+      Users no longer get silently truncated outputs when serving LoRA adapters
+      whose input hidden dimension is not a multiple of 16 on Ascend A2/A3;
+      Atlas 310P now raises an explicit validation error for non-16-aligned
+      input hidden dimensions instead of silently dropping tail elements.

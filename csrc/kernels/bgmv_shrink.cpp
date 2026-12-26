@@ -128,17 +128,40 @@ private:
         reqLoRAIndex_ = indicesGm_.GetValue(idx);
     }
 
+    template <typename T>
+    __aicore__ inline void CopyInTile(AscendC::LocalTensor<T> &dst, const AscendC::GlobalTensor<T> &src,
+                                      uint64_t offset, int32_t numElements)
+    {
+#if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
+        // Plain DataCopy is used on Atlas 310P, where DataCopyPad is not
+        // supported; the host binding enforces 16-element alignment on 310P.
+        DataCopy(dst, src[offset], numElements);
+#else
+        constexpr uint32_t kElementsPerBlock = 32 / sizeof(T);
+        uint32_t tail = static_cast<uint32_t>(numElements) % kElementsPerBlock;
+        uint8_t rightPad = static_cast<uint8_t>((kElementsPerBlock - tail) % kElementsPerBlock);
+        AscendC::DataCopyExtParams copyParams{1, static_cast<uint32_t>(numElements * sizeof(T)), 0, 0, 0};
+        AscendC::DataCopyPadExtParams<T> padParams{rightPad > 0, 0, rightPad, static_cast<T>(0)};
+        DataCopyPad(dst, src[offset], copyParams, padParams);
+#endif
+    }
+
     __aicore__ inline void CopyInX(const int64_t idx, int32_t colIdx, int32_t numElements = TILE_LENGTH)
     {
         AscendC::LocalTensor<X_T> xLocal = inQueueX_.AllocTensor<X_T>();
-        DataCopy(xLocal, xGm_[inputHiddenDim_ * idx + colIdx * TILE_LENGTH], numElements);
+        uint64_t offset = static_cast<uint64_t>(inputHiddenDim_) * static_cast<uint64_t>(idx) +
+                          static_cast<uint64_t>(colIdx) * TILE_LENGTH;
+        CopyInTile(xLocal, xGm_, offset, numElements);
         inQueueX_.EnQue(xLocal);
     }
 
     __aicore__ inline void CopyInW(int32_t rowIdx, int32_t colIdx, int32_t numElements = TILE_LENGTH)
     {
         AscendC::LocalTensor<W_T> wLocal = inQueueW_.AllocTensor<W_T>();
-        DataCopy(wLocal, wGm_[reqLoRAWeightOffset_ + rowIdx * inputHiddenDim_ + colIdx * TILE_LENGTH], numElements);
+        uint64_t offset = reqLoRAWeightOffset_ +
+                          static_cast<uint64_t>(rowIdx) * static_cast<uint64_t>(inputHiddenDim_) +
+                          static_cast<uint64_t>(colIdx) * TILE_LENGTH;
+        CopyInTile(wLocal, wGm_, offset, numElements);
         inQueueW_.EnQue(wLocal);
     }
 
