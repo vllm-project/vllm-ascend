@@ -18,7 +18,6 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import layerwise_cp_layout_digest
-from vllm_ascend.utils import vllm_version_is
 
 
 def make_block_key(
@@ -112,8 +111,6 @@ def get_pp_group_owner_stages(kv_cache_config: KVCacheConfig, pp_size: int) -> d
     """Resolve the same group owners on the scheduler and every PP worker."""
     if pp_size == 1:
         return {}
-    if vllm_version_is("0.35.0"):
-        return getattr(kv_cache_config, "pp_group_owner_stages", None) or {}
 
     owners: dict[int, list[int]] = {}
     for stage_id, stage in enumerate(kv_cache_config.pipeline_stages):

@@ -16,7 +16,6 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGrou
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import infer_group_block_sizes
-from vllm_ascend.utils import vllm_version_is
 
 
 class TestLayerwiseOwnerMapBinding(unittest.TestCase):
@@ -25,37 +24,26 @@ class TestLayerwiseOwnerMapBinding(unittest.TestCase):
         spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.uint8)
         cfg = FullAttentionManager.config()
         owners = {0: (0, 1, 2, 3), 1: (2,)}
-        if vllm_version_is("0.35.0"):
-            caches = [
-                SimpleNamespace(
-                    kv_cache_groups=[
-                        KVCacheGroup({"model.layers.0.kv": spec}, cfg, 16, dcp_sharded=spec.dcp_sharded),
-                        KVCacheGroup({}, cfg, 16, dcp_sharded=spec.dcp_sharded),
-                    ],
-                    pp_group_owner_stages=owners,
-                )
-            ]
-        else:
-            names = [f"model.layers.{i}.kv" for i in (0, 2, 4, 6)]
-            groups = [
-                KVCacheGroup(dict.fromkeys(names, spec), cfg, 16, dcp_sharded=spec.dcp_sharded),
-                KVCacheGroup({"draft": spec}, cfg, 16, dcp_sharded=spec.dcp_sharded),
-            ]
-            stages = tuple(
-                KVCacheStage(bytes_per_block=128, layers=frozenset([name, "draft"] if i == 2 else [name]))
-                for i, name in enumerate(names)
-            )
-            scheduler = KVCacheConfig(
-                num_blocks=1,
-                kv_cache_tensors=[],
-                kv_cache_groups=groups,
-                global_kv_cache_groups=tuple(groups),
-                pipeline_stages=stages,
-            )
-            caches = [
-                scheduler,
-                *(replace(scheduler, kv_cache_groups=scheduler.stage_groups(s.layers)) for s in stages),
-            ]
+        names = [f"model.layers.{i}.kv" for i in (0, 2, 4, 6)]
+        groups = [
+            KVCacheGroup(dict.fromkeys(names, spec), cfg, 16, dcp_sharded=spec.dcp_sharded),
+            KVCacheGroup({"draft": spec}, cfg, 16, dcp_sharded=spec.dcp_sharded),
+        ]
+        stages = tuple(
+            KVCacheStage(bytes_per_block=128, layers=frozenset([name, "draft"] if i == 2 else [name]))
+            for i, name in enumerate(names)
+        )
+        scheduler = KVCacheConfig(
+            num_blocks=1,
+            kv_cache_tensors=[],
+            kv_cache_groups=groups,
+            global_kv_cache_groups=tuple(groups),
+            pipeline_stages=stages,
+        )
+        caches = [
+            scheduler,
+            *(replace(scheduler, kv_cache_groups=scheduler.stage_groups(s.layers)) for s in stages),
+        ]
 
         lookups = []
         for cache in caches:
