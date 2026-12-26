@@ -754,6 +754,70 @@ def test_build_classifies_short_speculative_extends_as_decodes(
         assert torch.equal(shared_metadata["cos"], expected)
 
 
+@pytest.mark.parametrize("for_drafting", [False, True])
+def test_dsa_builder_keeps_short_prefill_under_pcp(for_drafting: bool):
+    builder = _make_builder(compressor_ratio=1)
+    builder.decode_threshold = 8
+    query_start_loc = torch.tensor([0, 7, 14], dtype=torch.int32)
+    seq_lens = torch.tensor([20, 14], dtype=torch.int32)
+    common_attn_metadata = SimpleNamespace(
+        num_reqs=2,
+        num_actual_tokens=14,
+        num_input_tokens=14,
+        max_query_len=7,
+        query_start_loc=query_start_loc,
+        query_start_loc_cpu=query_start_loc,
+        positions=torch.arange(14, dtype=torch.int64),
+        seq_lens=seq_lens,
+        _seq_lens_cpu=seq_lens,
+        seq_lens_cpu=None,
+        is_prefilling=torch.tensor([False, True]),
+        pcp_partitioned=True,
+        slot_mapping=torch.arange(14, dtype=torch.int32),
+        block_table_tensor=torch.tensor([[1, 2], [3, 4]], dtype=torch.int32),
+        causal=True,
+        attn_state=MagicMock(),
+    )
+    builder._build_sas_metadata = MagicMock()
+    builder.build_req_metadata_for_drafting = MagicMock(return_value=MagicMock())
+    builder.spec_slot_mapping = [torch.zeros((16, 2), dtype=torch.int32)]
+    rope_buffer = torch.ones(14)
+    shared_metadata: dict[str, Any] = {}
+
+    with (
+        patch(
+            "vllm_ascend.attention.utils.is_pd_decode_recompute_scheduler_enabled",
+            return_value=False,
+        ),
+        patch(
+            "vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan",
+            return_value=_mock_dsa_kv_plan(
+                format_dsa_slot_mapping=torch.zeros((14, 2), dtype=torch.int32),
+            ),
+        ),
+        patch(
+            "vllm_ascend.attention.dsa_v1.get_cos_and_sin_dsa",
+            return_value=(rope_buffer, torch.zeros_like(rope_buffer)),
+        ),
+    ):
+        if for_drafting:
+            metadata = builder.build_for_drafting(
+                common_attn_metadata=common_attn_metadata,
+                draft_index=1,
+            )
+        else:
+            metadata = builder.build(
+                common_prefix_len=0,
+                common_attn_metadata=common_attn_metadata,
+                common_ratio_to_sas_metadata=shared_metadata,
+            )
+
+    assert metadata.num_decodes == 1
+    assert metadata.num_decode_tokens == 7
+    assert metadata.num_prefills == 1
+    assert builder.num_prefill_tokens == 7
+
+
 @pytest.mark.parametrize("full_graph_mode,expected_num_positions", [(False, 14), (True, 16)])
 def test_build_matches_rope_positions_to_graph_mode(full_graph_mode: bool, expected_num_positions: int):
     """FULL graphs replay fixed shapes, so cos/sin span the padded token
