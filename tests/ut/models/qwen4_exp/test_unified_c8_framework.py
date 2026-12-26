@@ -22,7 +22,7 @@ from vllm_ascend.attention.mxfp_v_scale import refresh_mxfp_v_scales, restore_mx
 from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
-from vllm_ascend.models.qwen4_exp import oscar, qsa, union_layout
+from vllm_ascend.models.qwen4_exp import attention_dispatch, oscar, qsa, union_layout
 from vllm_ascend.models.qwen4_exp.c8_formats import (
     QSAIndexerFormat,
     QSAKVCacheFormat,
@@ -35,6 +35,7 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     get_qwen4_exp_kv_cache_config,
     get_qwen4_exp_pool_bytes_per_block,
 )
+from vllm_ascend.ops.triton.qwen4_exp import union_cache
 from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
 
 
@@ -557,6 +558,35 @@ def test_prefill_reuses_union_layout_only_for_request_supersets(monkeypatch, cac
     assert meta.qsa_dense_page_layouts
 
 
+@pytest.mark.parametrize("width", [512, 515], ids=["direct", "packed"])
+def test_sparse_union_marks_all_candidate_slots(monkeypatch, width):
+    # Keep the real layout and group-count logic, but mark pages on CPU instead of launching Triton.
+    def mark_pages(indices, positions, lengths, requests, table, used, *args, **meta):
+        groups = meta["GROUPS"]
+        assert groups == 512
+        union_cache._mark_pages_vectorized(indices, positions, lengths, requests, table, used, groups, used.numel())
+
+    monkeypatch.setattr(union_cache, "_union_grid", lambda rows: (rows,))
+    monkeypatch.setattr(union_cache, "_mark_pages", {(2,): mark_pages})
+    plan = attention_dispatch.build_qsa_request_plan(torch.tensor([0, 2]), 2, torch.tensor([True]))
+    table = torch.arange(17, dtype=torch.int32)[None, :]
+    lengths = torch.tensor([2050], dtype=torch.int32)
+    prepared = attention_dispatch.prepare_qsa_union_batches(plan, lengths, table, candidate_slots=512)
+    indices = torch.full((2, width), -1, dtype=torch.int32)
+    indices[:, 0] = 0
+    # Only the last three block IDs reference pages 1-3. Packed rows also carry tail token positions.
+    indices[:, 509:512] = torch.tensor([32, 64, 96], dtype=torch.int32)
+    if width == 515:
+        indices[:, 512:] = torch.tensor([[2048, -1, -1], [2048, 2049, -1]], dtype=torch.int32)
+    positions = torch.tensor([2048, 2049])
+    owners = torch.zeros(2, dtype=torch.int32)
+    layout = union_layout.prepare_union_layout(
+        17, positions, indices, positions, lengths, owners, table, prepared, None
+    )
+    assert layout.pages.tolist() == [0, 1, 2, 3, 16]
+    assert layout.current_destinations.tolist() == [512, 513]
+
+
 def test_idle_c8_attention_initializes_output_without_quantizing(monkeypatch):
     layer = SimpleNamespace(
         qsa_kv_format=QSAKVCacheFormat.MXFP8_C8,
@@ -587,7 +617,6 @@ def test_idle_c8_attention_initializes_output_without_quantizing(monkeypatch):
 @pytest.mark.parametrize("hnd", [False, True])
 def test_c4_union_warmup_uses_bound_page_strides(monkeypatch, hnd):
     from tests.ut.model_executor.warmup.helpers import make_registry
-    from vllm_ascend.ops.triton.qwen4_exp import union_cache
 
     heads, dim = 2, 192
     shape = (heads, 128, dim // 2) if hnd else (128, heads, dim // 2)

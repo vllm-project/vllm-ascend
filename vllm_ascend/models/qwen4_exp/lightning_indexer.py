@@ -209,6 +209,8 @@ def _select_paged_tokens_int8_per_row(
     token_topk: int,
     compress_ratio: int,
     out: torch.Tensor,
+    *,
+    union_only: bool,
 ) -> torch.Tensor:
     """Fallback per-row TND INT8 QuantLightningIndexerV2 (`mask_mode=0`) when the
     request-batched decode path is unavailable."""
@@ -283,15 +285,11 @@ def _select_paged_tokens_int8_per_row(
         return_value=0,
         **common,
     )
-    pack_qsa_group_indices_npu(
-        groups.squeeze(1),
-        positions,
-        lengths,
-        token_to_req,
-        compress_ratio,
-        token_topk,
-        out[:rows, : block_topk + compress_ratio - 1],
-    )
+    groups = groups.squeeze(1)
+    if union_only:
+        return groups
+    pack_args = (groups, positions, lengths, token_to_req, compress_ratio, token_topk)
+    pack_qsa_group_indices_npu(*pack_args, out[:rows, : block_topk + compress_ratio - 1])
     return out
 
 
@@ -410,6 +408,7 @@ def qsa_select_paged_tokens_lightning_v2(
     main_value_cache: torch.Tensor | None = None,
     main_slot_mapping: torch.Tensor | None = None,
     main_source_row_map: torch.Tensor | None = None,
+    union_only: bool = False,
 ) -> torch.Tensor:
     """Select QSA groups with native request-batched LightningIndexerV2.
 
@@ -426,6 +425,8 @@ def qsa_select_paged_tokens_lightning_v2(
     requests have zero query length when the caller trims the query tensor.
     Generate the Liv2 schedule from the same boundaries used by the kernel.
 
+    Union-only prefill reuses LI output and leaves out untouched. Keep the
+    original suffix mask when BF16 LI may see no complete group in the batch.
     A3 uses a compact INT32 output buffer. Other profiles preserve the
     established wide layout and clear unused columns before packing. Later MTP
     steps continue to reuse the buffer without invoking selection. DCP can
@@ -453,7 +454,7 @@ def qsa_select_paged_tokens_lightning_v2(
     if int8_quantized and not decode_width:
         assert isinstance(compressed_key_cache, torch.Tensor)
         return _select_paged_tokens_int8_per_row(
-            query, compressed_key_cache, attn_metadata, token_topk, compress_ratio, out
+            query, compressed_key_cache, attn_metadata, token_topk, compress_ratio, out, union_only=union_only
         )
 
     # Register CANN Torch operators lazily in the executing worker.
@@ -524,27 +525,40 @@ def qsa_select_paged_tokens_lightning_v2(
         return_value=0,
         **common,
     )
+    groups = groups.squeeze(1)
+    # BF16 LI may leave the output unwritten when every request has zero
+    # complete groups. More than (ratio - 1) rows per request on average
+    # guarantees at least one full group without reading lengths from device.
+    direct = union_only and (quant_mode != 0 or rows > requests * (compress_ratio - 1))
+    if direct and main_key is None:
+        return groups
     pack_args = (
-        groups.squeeze(1),
+        groups,
         attn_metadata.logical_positions[:rows],
         lengths,
         attn_metadata.token_to_req[:rows],
         compress_ratio,
         token_topk,
-        out[:rows, :packed_width],
     )
     if main_key is None or not hotpath:
-        pack_qsa_group_indices_npu(*pack_args)
+        if union_only:
+            return pack_qsa_group_indices_npu(*pack_args, out=None, mask_groups_inplace=True)
+        pack_qsa_group_indices_npu(*pack_args, out[:rows, :packed_width])
     else:
         # Only the capability-gated companion wrapper accepts main-KV storage.
         joint_pack = cast(Callable[..., torch.Tensor], pack_qsa_group_indices_npu)
         joint_pack(
             *pack_args,
+            out=None if union_only else out[:rows, :packed_width],
             key=main_key,
             value=main_value,
             key_cache=main_key_cache,
             value_cache=main_value_cache,
             slot_mapping=main_slot_mapping,
             source_row_map=main_source_row_map,
+            mask_groups_inplace=union_only and not direct,
+            store_kv_only=direct,
         )
+        if union_only:
+            return groups
     return out
