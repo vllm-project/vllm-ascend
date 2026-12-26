@@ -1,0 +1,6 @@
+pr: 26553
+entries:
+  - category: performance
+    text: >-
+      Qwen3.5 MoE can shard recurrent heads across prefill context and tensor
+      parallel ranks and avoid a second sequence-parallel reduction.

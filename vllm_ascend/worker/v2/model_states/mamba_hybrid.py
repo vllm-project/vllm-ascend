@@ -412,7 +412,11 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
 
     def _uses_global_mamba_pcp(self) -> bool:
         model_config = self.vllm_config.model_config
-        return model_uses_kpool_indexer(model_config) or model_uses_kimi_kda(model_config)
+        return (
+            model_uses_kpool_indexer(model_config)
+            or model_uses_kimi_kda(model_config)
+            or (getattr(getattr(model_config, "hf_text_config", None), "model_type", None) == "qwen3_5_moe_text")
+        )
 
     def prepare_attn(
         self,

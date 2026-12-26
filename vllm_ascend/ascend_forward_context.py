@@ -305,6 +305,14 @@ def set_mc2_tokens_capacity(vllm_config, max_num_reqs, uniform_decode_query_len)
         max_num_tokens = get_pcp_profile_num_tokens(
             vllm_config, vllm_config.scheduler_config.max_num_batched_tokens, max_num_reqs
         )
+        # PP warmup may submit an unsplit scheduler batch on each PCP rank.
+        parallel = vllm_config.parallel_config
+        if (
+            use_mega_moe
+            and getattr(parallel, "pipeline_parallel_size", 1) > 1
+            and getattr(parallel, "prefill_context_parallel_size", 1) > 1
+        ):
+            max_num_tokens = max(max_num_tokens, vllm_config.scheduler_config.max_num_batched_tokens)
     elif vllm_config.compilation_config.cudagraph_capture_sizes:
         max_num_tokens = vllm_config.compilation_config.max_cudagraph_capture_size
         compilation_config = vllm_config.compilation_config
