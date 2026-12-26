@@ -82,7 +82,7 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
 
         # Upstream constructs graph managers without a speculator reference.
         # AscendTargetDependentARSpeculator attaches it after construction so replay
-        # can rebuild draft metadata and update graph parameters.
+        # can consume current draft metadata and update graph parameters.
         self.speculator: Any = None
 
     def _exclude_alltoall_full_graphs(self, vllm_config: VllmConfig) -> None:
@@ -208,22 +208,18 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         )
         if not self.is_draft_model_prefill and self.speculator.supports_decode_metadata_update:
             return super().run_fullgraph(desc)
-        assert self.update_stream is not None
-        draft_attn_metadatas = self.speculator.build_draft_attn_metadatas(
-            desc.num_reqs,
-            desc.num_tokens,
-            self.is_draft_model_prefill,
-        )
-        if not self.graphs[desc].tasks:
-            return super().run_fullgraph(desc)
-        return self._updatable_graph_replay(desc, draft_attn_metadatas)
+        if self.graphs[desc].tasks:
+            metadata = self.speculator.draft_graph_replay_metadata
+            assert metadata is not None, "FIA graph replay requires attention metadata from the draft builder."
+            return self._updatable_graph_replay(desc, metadata)
+        return super().run_fullgraph(desc)
 
-    def _updatable_graph_replay(self, desc, draft_attn_metadatas):
+    def _updatable_graph_replay(self, desc, attn_metadata):
         graph = self.graphs[desc]
         assert isinstance(graph, UpdatableGraph)
         source = self.speculator.build_param_source(
             desc.num_reqs,
-            draft_attn_metadatas[0],
+            attn_metadata,
             self.is_draft_model_prefill,
             num_tokens=desc.num_tokens,
         )

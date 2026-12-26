@@ -52,18 +52,18 @@ if TYPE_CHECKING:
 class AutoRegressiveAclGraphManager310(AutoRegressiveAclGraphManager):
     """310P draft FULL: SpecDecoding prefill + per-step decode graphs."""
 
-    def _updatable_graph_replay(self, desc: BatchExecutionDescriptor, draft_attn_metadatas):
+    def _updatable_graph_replay(self, desc: BatchExecutionDescriptor, attn_metadata):
         """Skip empty update↔compute handshake on 310P draft FULL prefill.
 
         Parent ``AutoRegressiveAclGraphManager.run_fullgraph`` always passes
-        ``draft_attn_metadatas``. Dropping that argument raises TypeError on
+        ``attn_metadata``. Dropping that argument raises TypeError on
         the first MTP draft-prefill FULL replay.
         """
         graph = self.graphs[desc]
         assert isinstance(graph, UpdatableGraph)
         fia_params = self.speculator.build_fia_params(
             desc.num_reqs,
-            draft_attn_metadatas[0],
+            attn_metadata,
             self.is_draft_model_prefill,
         )
         resolved_tasks = graph.resolve_tasks(SharedSource(fia_params))
