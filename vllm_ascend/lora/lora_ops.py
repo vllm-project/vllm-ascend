@@ -146,10 +146,24 @@ def sgmv_expand_slice(
 _LORA_TRITON_RANKS = (8, 16, 32, 64)
 _LORA_TRITON_MAX_TOKENS = 128
 _LORA_TRITON_BLOCK_K = 256
-_LORA_TRITON_K_SPLIT = 4
+_LORA_TRITON_K_SPLIT = 1
 
 
 if _HAS_TRITON:
+
+    @triton.jit
+    def _round_to_bf16(value):
+        """Round an FP32 tensor to BF16 (RNE) and return it as FP32.
+
+        A plain `value.to(tl.bfloat16)` combined with a BF16 add is folded by
+        the compiler, keeping the add in FP32. Explicit bit rounding keeps the
+        intermediate BF16 rounding visible, matching the BF16 arithmetic of
+        the fallback torch.matmul path.
+        """
+        bits = value.to(tl.float32).to(tl.int32, bitcast=True)
+        lsb = (bits >> 16) & 1
+        bits = (bits + 0x7FFF + lsb) & -65536
+        return bits.to(tl.float32, bitcast=True)
 
     @triton.jit
     def _lora_shrink_splitk_kernel(
@@ -229,7 +243,12 @@ if _HAS_TRITON:
             mask=token_mask,
             other=0.0,
         ).to(tl.float32)
-        shrink = shrink * adapter_mask[:, None] * scale
+        # Match fallback BF16 arithmetic step-by-step: the torch path rounds
+        # after the shrink matmul, after mul_(mask), after mul_(scale), after
+        # the expand matmul, and after the final add.
+        shrink = _round_to_bf16(shrink)
+        shrink = _round_to_bf16(shrink * adapter_mask[:, None])
+        shrink = _round_to_bf16(shrink * scale)
         output_offsets = block_n_id * BLOCK_N + tl.arange(0, BLOCK_N)
         output_mask = output_offsets < output_size
         if B_TRANSPOSED:
@@ -244,7 +263,7 @@ if _HAS_TRITON:
                 mask=output_mask[None, :],
                 other=0.0,
             )
-        delta = tl.dot(shrink.to(b.dtype), b)
+        delta = _round_to_bf16(tl.dot(shrink.to(b.dtype), b))
         y_ptrs = y_ptr + token_offsets[:, None] * output_size + output_offsets[None, :]
         store_mask = token_mask[:, None] & output_mask[None, :]
         y = tl.load(y_ptrs, mask=store_mask, other=0.0)
@@ -319,7 +338,9 @@ if _HAS_TRITON:
                 other=0.0,
             ).to(tl.float32)
         adapter_mask = tl.load(adapter_mask_ptr + token_offsets, mask=token_mask, other=0.0)
-        shrink = shrink * adapter_mask[:, None].to(tl.float32) * scale
+        shrink = _round_to_bf16(shrink)
+        shrink = _round_to_bf16(shrink * adapter_mask[:, None].to(tl.float32))
+        shrink = _round_to_bf16(shrink * scale)
         output_offsets = output_start + (block_n_id - tile_start) * BLOCK_N + tl.arange(0, BLOCK_N)
         output_mask = output_offsets < output_end
         b = tl.load(
@@ -327,7 +348,7 @@ if _HAS_TRITON:
             mask=output_mask[None, :],
             other=0.0,
         )
-        delta = tl.dot(shrink.to(b.dtype), b)
+        delta = _round_to_bf16(tl.dot(shrink.to(b.dtype), b))
         y_ptrs = y_ptr + token_offsets[:, None] * output_size + output_offsets[None, :]
         store_mask = token_mask[:, None] & output_mask[None, :]
         y = tl.load(y_ptrs, mask=store_mask, other=0.0)
