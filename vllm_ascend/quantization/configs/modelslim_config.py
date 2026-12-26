@@ -1201,12 +1201,15 @@ class AscendModelSlimConfig(QuantizationConfig):
             revision: Optional revision (branch, tag, or commit hash) for
                 remote repos.
         """
-        from vllm_ascend.quantization.utils import get_model_file
+        if not self.quant_description:
+            self._load_quant_description(model_name, revision)
+        text_config = getattr(hf_config, "text_config", hf_config)
+        get_mapper = getattr(type(text_config), "get_modelslim_mapper", None)
+        if get_mapper is not None and not self._mapper_applied:
+            self.apply_vllm_mapper(get_mapper(text_config))
 
-        # If quant_description is already populated (e.g. from from_config()),
-        # there is nothing to do.
-        if self.quant_description:
-            return
+    def _load_quant_description(self, model_name: str, revision: str | None) -> None:
+        from vllm_ascend.quantization.utils import get_model_file
 
         # Try to get the config file (local or remote)
         config_path = get_model_file(model_name, MODELSLIM_CONFIG_FILENAME, revision=revision)
