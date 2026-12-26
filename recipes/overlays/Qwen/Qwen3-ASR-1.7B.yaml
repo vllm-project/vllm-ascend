@@ -32,7 +32,7 @@ strategy_hardware:
 variants:
   ascend_a2:
     precision: bf16
-    label: BF16 (Ascend A2)
+    label: BF16 (Ascend)
     vram_minimum_gb: 8
     supported_hardware: [ascend_910b]
     supported_frontends: [python]
@@ -55,7 +55,9 @@ variants:
 
   ascend_fp16:
     precision: fp16
-    label: FP16 (Ascend 310P3)
+    label: FP16 (Ascend)
+    description: >-
+      Native FP16 checkpoint for 910B.
     vram_minimum_gb: 8
     supported_hardware: [ascend_310p3]
     supported_frontends: [python]
