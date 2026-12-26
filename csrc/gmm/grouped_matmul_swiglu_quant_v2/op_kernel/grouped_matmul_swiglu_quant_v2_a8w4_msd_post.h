@@ -64,6 +64,7 @@ private:
     const GMMSwigluQuantV2BaseParams *__restrict gmmSwigluQuantV2BaseParams;
     GlobalTensor<float> perTokenScaleGM;
     GlobalTensor<int64_t> groupListGM;
+    const __gm__ int64_t *groupListPtr = nullptr;
     GlobalTensor<int8_t> quantOutputGM;
     GlobalTensor<float> weightAuxiliaryMatrixGM;
     GlobalTensor<float> quantScaleOutputGM;
@@ -95,6 +96,7 @@ GMMA8W4PostProcess::Init(const GMAddrParams gmAddrParams,
         gmmSwigluQuantV2 = gmmSwigluIN;
         weightAuxiliaryMatrixGM.SetGlobalBuffer(GetTensorAddr<float>(0, gmAddrParams.weightAuxiliaryMatrixGM));
         groupListGM.SetGlobalBuffer((__gm__ int64_t *)gmAddrParams.groupListGM, gmmSwigluQuantV2->groupListLen);
+        groupListPtr = reinterpret_cast<const __gm__ int64_t *>(gmAddrParams.groupListGM);
         mmOutGM1.SetGlobalBuffer(
             (__gm__ half *)((__gm__ int8_t *)gmAddrParams.workSpaceGM + gmAddrParams.workSpaceOffset2));
         mmOutGM2.SetGlobalBuffer(
@@ -266,8 +268,11 @@ __aicore__ inline void GMMA8W4PostProcess::UpdateVecConfig(uint32_t blockIdx, Ve
     vecConfig.M = workspaceSplitLoopIdx < workspaceSplitConfig.loopCount - 1 ? workspaceSplitConfig.notLastTaskSize :
                                                                                workspaceSplitConfig.lastLoopTaskSize;
     // 第二步 计算分核
+    vecConfig.usedCoreNum = vecConfig.M >= aivCoreNum ? aivCoreNum : (vecConfig.M > 0 ? vecConfig.M : 0);
+    if (blockIdx >= vecConfig.usedCoreNum) {
+        return;
+    }
     uint32_t eachCoreTaskNum = (vecConfig.M + aivCoreNum - 1) / aivCoreNum;
-    vecConfig.usedCoreNum = vecConfig.M >= aivCoreNum ? aivCoreNum : vecConfig.M;
     uint32_t tailCoreIdx = vecConfig.M - (eachCoreTaskNum - 1) * vecConfig.usedCoreNum;
     vecConfig.taskNum = blockIdx < tailCoreIdx ? eachCoreTaskNum : eachCoreTaskNum - 1;
     vecConfig.startIdx =
@@ -280,25 +285,43 @@ __aicore__ inline void GMMA8W4PostProcess::UpdateVecConfig(uint32_t blockIdx, Ve
     int64_t totalTmp = 0;
     if (gmmSwigluQuantV2BaseParams->groupListType == 1) {
         for (uint32_t i = 0; i < workspaceSplitConfig.rightMatrixExpertStartIndex; i++) {
-            totalTmp += groupListGM.GetValue(i);
+            totalTmp += groupListPtr[i];
         }
     }
+    int64_t availRows = 0;
     for (uint32_t groupIdx = workspaceSplitConfig.rightMatrixExpertStartIndex;
          groupIdx <= workspaceSplitConfig.rightMatrixExpertEndIndex; groupIdx++) {
         int64_t currM = 0;
         if (gmmSwigluQuantV2BaseParams->groupListType == 0) {
-            currM = groupListGM.GetValue(groupIdx);
+            currM = groupListPtr[groupIdx];
         } else {
-            totalTmp += groupListGM.GetValue(groupIdx);
+            totalTmp += groupListPtr[groupIdx];
             currM = totalTmp;
         }
         int64_t tempM = currM - prevM;
         prevM = currM;
-        if (curStartIdx >= 0 && curStartIdx - tempM < 0) {
-            vecConfig.curGroupIdx = groupIdx;
-            vecConfig.nextUpdateInterVal = tempM - curStartIdx;
+        if (availRows == 0) {
+            if (curStartIdx >= 0 && curStartIdx - tempM < 0) {
+                vecConfig.curGroupIdx = groupIdx;
+                vecConfig.nextUpdateInterVal = tempM - curStartIdx;
+                availRows = vecConfig.nextUpdateInterVal;
+            } else {
+                curStartIdx -= tempM;
+                continue;
+            }
+        } else if (tempM > 0) {
+            availRows += tempM;
         }
-        curStartIdx -= tempM;
+        if (availRows >= vecConfig.taskNum) {
+            break;
+        }
+    }
+    if (availRows == 0) {
+        vecConfig.usedCoreNum = 0;
+        return;
+    }
+    if (availRows < vecConfig.taskNum) {
+        vecConfig.taskNum = availRows;
     }
     // 第三步 计算总数据量
     vecConfig.outLoopNum =
@@ -345,19 +368,18 @@ __aicore__ inline void GMMA8W4PostProcess::UpdateAuxiliaryMatrix(uint32_t loopId
 {
     // 更新weightAuxiliaryMatrix
     if (unlikely(vecConfig.nextUpdateInterVal == 0)) {
-        int64_t loop = gmmSwigluQuantV2->groupListLen - vecConfig.curGroupIdx;
-        while (loop--) {
+        while (vecConfig.curGroupIdx + 1 < gmmSwigluQuantV2->groupListLen) {
             if (gmmSwigluQuantV2BaseParams->groupListType == 0) {
-                int64_t curTemp = groupListGM.GetValue(vecConfig.curGroupIdx);
+                int64_t curTemp = groupListPtr[vecConfig.curGroupIdx];
                 vecConfig.curGroupIdx++;
-                int64_t nextTemp = groupListGM.GetValue(vecConfig.curGroupIdx);
+                int64_t nextTemp = groupListPtr[vecConfig.curGroupIdx];
                 if (nextTemp != curTemp) {
                     vecConfig.nextUpdateInterVal = nextTemp - curTemp;
                     break;
                 }
             } else {
                 vecConfig.curGroupIdx++;
-                int64_t nextUpdateInterValTmp = groupListGM.GetValue(vecConfig.curGroupIdx);
+                int64_t nextUpdateInterValTmp = groupListPtr[vecConfig.curGroupIdx];
                 if (nextUpdateInterValTmp != 0) {
                     vecConfig.nextUpdateInterVal = nextUpdateInterValTmp;
                     break;

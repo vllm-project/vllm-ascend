@@ -188,3 +188,77 @@ def test_per_token_swiglu_quant(tokens, width, limit, smooth_rank, key):
     expected_codes = (expected / expected_scales[:, None]).round().to(torch.int8)
     torch.testing.assert_close(scales.cpu(), expected_scales, rtol=0.001, atol=1e-6)
     torch.testing.assert_close(codes.cpu(), expected_codes, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("experts", "m", "width", "gl_type", "modes", "use_graph"),
+    [
+        (16, 16, 256, 1, ("spread", "single"), False),
+        (16, 17, 160, 1, ("spread",), False),
+        (16, 65, 160, 1, ("spread",), False),
+        (16, 32, 256, 0, ("sparse", "zero"), False),
+        (16, 64, 256, 1, ("padded",), False),
+        (16, 0, 256, 1, ("zero",), False),
+        # K=512, N=4096 => mLimit=1985 (single-pass vs multi-pass boundary).
+        (4, 1985, 2048, 1, ("spread",), False),
+        (4, 1986, 2048, 0, ("spread",), False),
+        (4, 1986, 2048, 1, ("spread",), False),
+        (16, 64, 256, 1, ("spread", "single", "padded", "zero", "spread"), True),
+        (16, 64, 256, 0, ("spread", "padded", "zero"), True),
+    ],
+)
+@torch.inference_mode()
+def test_grouped_matmul_swiglu_quant_v2_a8w4_small_m(experts, m, width, gl_type, modes, use_graph):
+    hidden, rows = 512, torch.arange(m)
+    x = ((rows[:, None] + torch.arange(hidden)) % 5 - 2).to(torch.int8)
+    if m > 0:
+        x[rows, (rows * 73 + 11) % min(width, hidden)] = (rows % 5 + 3).to(torch.int8)
+    x_scale = torch.tensor([0.5, 1.0, 2.0])[rows % 3]
+    cols = (torch.arange(width) + 13 * torch.arange(experts)[:, None]) % hidden
+    w_mat = torch.eye(hidden, dtype=torch.int8)[cols].repeat(1, 2, 1).transpose(1, 2)
+    w = torch_npu.npu_format_cast(pack_int4(w_mat).npu(), ACL_FORMAT_FRACTAL_NZ).view(torch.int32)
+    ids = {
+        "spread": rows % experts,
+        "padded": torch.arange(min(31, m)) % max(experts - 3, 1),
+        "single": torch.full((m,), experts // 2, dtype=torch.long),
+        "sparse": torch.tensor([0, 2, 8, 13])[rows % 4],
+        "zero": torch.empty(0, dtype=torch.long),
+    }
+    kwargs = dict(
+        x=x.npu(),
+        weight=[w],
+        weight_scale=[torch.ones(experts, 2 * width).view(torch.int32).long().npu()],
+        x_scale=x_scale.npu(),
+        group_list_type=gl_type,
+        weight_assist_matrix=[torch.full((experts, 2 * width), 8.0, device="npu")],
+    )
+    gl_buf = torch.empty(experts, dtype=torch.int64, device="npu")
+    if use_graph:
+        c0 = torch.bincount(ids[modes[0]], minlength=experts).to(torch.int64)
+        gl_buf.copy_(c0.cumsum(0) if gl_type == 0 else c0)
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            captured = torch.ops._C_ascend.grouped_matmul_swiglu_quant_v2(**kwargs, group_list=gl_buf)
+    prev = None
+    for mode in modes:
+        counts = torch.bincount(ids[mode], minlength=experts).to(torch.int64)
+        gl = (counts.cumsum(0) if gl_type == 0 else counts).npu()
+        if use_graph:
+            gl_buf.copy_(gl)
+            graph.replay()
+            codes, scales = captured
+        else:
+            codes, scales = torch.ops._C_ascend.grouped_matmul_swiglu_quant_v2(**kwargs, group_list=gl)
+        assert codes.shape == (m, width) and scales.shape == (m,)
+        codes_cpu, scales_cpu, valid = codes.cpu(), scales.cpu(), int(counts.sum())
+        if valid > 0:
+            eids = torch.repeat_interleave(torch.arange(experts), counts)
+            proj = x[:valid].gather(1, cols[eids]).float() * x_scale[:valid, None]
+            exp = torch.nn.functional.silu(proj) * proj
+            exp_s = exp.abs().amax(dim=1) / 127
+            torch.testing.assert_close(scales_cpu[:valid], exp_s, rtol=0.001, atol=1e-6)
+            torch.testing.assert_close(codes_cpu[:valid], (exp / exp_s[:, None]).round().to(torch.int8), rtol=0, atol=0)
+        if use_graph and prev is not None and valid < m:
+            torch.testing.assert_close(codes_cpu[valid:], prev[0][valid:], rtol=0, atol=0)
+            torch.testing.assert_close(scales_cpu[valid:], prev[1][valid:], rtol=0, atol=0)
+        prev = (codes_cpu, scales_cpu)

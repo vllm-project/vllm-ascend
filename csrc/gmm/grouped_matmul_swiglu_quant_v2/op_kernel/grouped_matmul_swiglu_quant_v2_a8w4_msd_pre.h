@@ -126,7 +126,16 @@ __aicore__ inline void GMMA8W4PreProcess::Process(WorkSpaceSplitConfig &workspac
                                                   int64_t workspaceSplitLoopIdx, TPipe *pipe)
 {
     if ASCEND_IS_AIV {
-        if (workspaceSplitLoopIdx >= workspaceSplitConfig.loopCount) {
+        if (workspaceSplitLoopIdx >= workspaceSplitConfig.loopCount || workspaceSplitLoopIdx < 0) {
+            return;
+        }
+        totalM = workspaceSplitLoopIdx < workspaceSplitConfig.loopCount - 1 ? workspaceSplitConfig.notLastTaskSize :
+                                                                              workspaceSplitConfig.lastLoopTaskSize;
+        if (totalM == 0) {
+            return;
+        }
+        CalculateTaskInfoEachCore(curCoreTaskNum, curCoreStartOffset);
+        if (curCoreTaskNum == 0) {
             return;
         }
         yGm = (workspaceSplitLoopIdx % 2 == 0 ? yGm1 : yGm2);
@@ -149,11 +158,8 @@ __aicore__ inline void GMMA8W4PreProcess::Process(WorkSpaceSplitConfig &workspac
         // groupList仅支持count
         SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
-        totalM = workspaceSplitLoopIdx < workspaceSplitConfig.loopCount - 1 ? workspaceSplitConfig.notLastTaskSize :
-                                                                              workspaceSplitConfig.lastLoopTaskSize;
         SetFlag<HardEvent::S_MTE2>(EVENT_ID0);
         WaitFlag<HardEvent::S_MTE2>(EVENT_ID0);
-        CalculateTaskInfoEachCore(curCoreTaskNum, curCoreStartOffset);
         SetFlag<HardEvent::V_MTE2>(EVENT_ID0); // 0
         SetFlag<HardEvent::MTE3_V>(EVENT_ID0); // 1
         SetFlag<HardEvent::MTE3_V>(EVENT_ID1); // 2
