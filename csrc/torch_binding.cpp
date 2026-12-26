@@ -504,61 +504,107 @@ void unregister_pinned_host_mmap(const torch::Tensor& host_tensor)
 // Direct kernel wrappers depend on vllm_ascend_kernels, which is skipped on
 // 310P and A5 builds. The LoRA wrappers below are guarded separately because
 // their kernels are built on 310P as well.
-void swap_blocks_impl(torch::Tensor& src, torch::Tensor& dst,
-                 const torch::Tensor& block_mapping, aclrtStream stream)
+static aclrtMemcpyKind resolve_swap_blocks_memcpy_kind(const torch::Device& src_device,
+                                                      const torch::Device& dst_device)
 {
-    torch::Device src_device = src.device();
-    torch::Device dst_device = dst.device();
-    aclrtMemcpyKind memcpy_type;
-
-    if ((!src_device.is_cpu()) && (!dst_device.is_cpu())) {
+    if (src_device.is_privateuseone() && dst_device.is_privateuseone()) {
         TORCH_CHECK(src_device.index() == dst_device.index(),
                     "src and dst must be on the same npu");
-        memcpy_type = ACL_MEMCPY_DEVICE_TO_DEVICE;
-    } else if ((!src_device.is_cpu()) && dst_device.is_cpu()) {
-        memcpy_type = ACL_MEMCPY_DEVICE_TO_HOST;
-    } else if (src_device.is_cpu() && (!dst_device.is_cpu())) {
-        memcpy_type = ACL_MEMCPY_HOST_TO_DEVICE;
-    } else {
-        TORCH_CHECK(false, "Invalid device combination, src tensor device: ", src_device, ", dst tensor device: ", dst_device);
+        return ACL_MEMCPY_DEVICE_TO_DEVICE;
     }
+    if (src_device.is_privateuseone() && dst_device.is_cpu()) {
+        return ACL_MEMCPY_DEVICE_TO_HOST;
+    }
+    if (src_device.is_cpu() && dst_device.is_privateuseone()) {
+        return ACL_MEMCPY_HOST_TO_DEVICE;
+    }
+    TORCH_CHECK(false, "Invalid device combination, src tensor device: ", src_device,
+                ", dst tensor device: ", dst_device);
+}
+
+void swap_blocks_impl(torch::Tensor& src, torch::Tensor& dst,
+                      const torch::Tensor& block_mapping,
+                      const aclrtMemcpyKind memcpy_type, aclrtStream stream)
+{
+    TORCH_CHECK(src.dim() >= 1, "src must have at least one dimension");
+    TORCH_CHECK(dst.dim() >= 1, "dst must have at least one dimension");
+    TORCH_CHECK(src.is_contiguous(), "src must be contiguous");
+    TORCH_CHECK(dst.is_contiguous(), "dst must be contiguous");
+
+    // Derive per-block byte size from dimensions rather than stride(0),
+    // because contiguous size(0) == 1 views can carry an arbitrary stride(0).
+    int64_t src_block_numel = 1;
+    int64_t dst_block_numel = 1;
+    for (int64_t d = 1; d < src.dim(); ++d) {
+        src_block_numel *= src.size(d);
+    }
+    for (int64_t d = 1; d < dst.dim(); ++d) {
+        dst_block_numel *= dst.size(d);
+    }
+    const int64_t block_size_in_bytes = src_block_numel * src.element_size();
+    const int64_t dst_block_size_in_bytes = dst_block_numel * dst.element_size();
+    TORCH_CHECK(block_size_in_bytes == dst_block_size_in_bytes,
+                "src and dst block sizes must match in bytes, got ", block_size_in_bytes,
+                " and ", dst_block_size_in_bytes);
 
     TORCH_CHECK(block_mapping.device().is_cpu(), "block_mapping must be on CPU");
-
-    char* src_ptr = static_cast<char*>(src.data_ptr());
-    char* dst_ptr = static_cast<char*>(dst.data_ptr());
-
-    const int64_t block_size_in_bytes = src.element_size() * src.stride(0);
+    TORCH_CHECK(block_mapping.dim() == 2 && block_mapping.size(1) == 2,
+                "block_mapping must have shape [num_blocks, 2]");
+    TORCH_CHECK(block_mapping.scalar_type() == torch::kInt64, "block_mapping must be int64");
 
     const int64_t num_blocks = block_mapping.size(0);
-    const int64_t max_src_block = src.size(0);
-    const int64_t max_dst_block = dst.size(0);
-    for (size_t i = 0; i < num_blocks; i++) {
-        int64_t src_block_number = block_mapping[i][0].item<int64_t>();
-        int64_t dst_block_number = block_mapping[i][1].item<int64_t>();
-        TORCH_CHECK(src_block_number >= 0 && src_block_number <= max_src_block,
-                    "src block index ", src_block_number, " out of range (max: ", max_src_block, ")");
-        TORCH_CHECK(dst_block_number >= 0 && dst_block_number <= max_dst_block,
-                    "dst block index ", dst_block_number, " out of range (max: ", max_dst_block, ")");
+    if (num_blocks == 0) {
+        return;
+    }
 
-        int64_t src_offset = src_block_number * block_size_in_bytes;
-        int64_t dst_offset = dst_block_number * block_size_in_bytes;
+    const int64_t num_src_blocks = src.size(0);
+    const int64_t num_dst_blocks = dst.size(0);
+    const int64_t* bm_ptr = block_mapping.data_ptr<int64_t>();
+    const int64_t bm_stride0 = block_mapping.stride(0);
+    const int64_t bm_stride1 = block_mapping.stride(1);
+    // Validate every mapping row on CPU before enqueuing any async copy so an
+    // invalid row cannot leave partial writes queued on the stream.
+    for (int64_t i = 0; i < num_blocks; ++i) {
+        const int64_t* row = bm_ptr + i * bm_stride0;
+        const int64_t src_block_number = row[0];
+        const int64_t dst_block_number = row[bm_stride1];
+        TORCH_CHECK(src_block_number >= 0 && src_block_number < num_src_blocks,
+                    "src block index ", src_block_number, " out of range [0, ", num_src_blocks,
+                    ") at mapping row ", i);
+        TORCH_CHECK(dst_block_number >= 0 && dst_block_number < num_dst_blocks,
+                    "dst block index ", dst_block_number, " out of range [0, ", num_dst_blocks,
+                    ") at mapping row ", i);
+    }
 
-        aclrtMemcpyAsync(dst_ptr + dst_offset, block_size_in_bytes,
-                         src_ptr + src_offset, block_size_in_bytes,
-                         memcpy_type, stream);
+    if (block_size_in_bytes == 0) {
+        return;
+    }
+
+    const char* src_ptr = static_cast<const char*>(src.data_ptr());
+    char* dst_ptr = static_cast<char*>(dst.data_ptr());
+    for (int64_t i = 0; i < num_blocks; ++i) {
+        const int64_t* row = bm_ptr + i * bm_stride0;
+        const int64_t src_block_number = row[0];
+        const int64_t dst_block_number = row[bm_stride1];
+        const int64_t src_offset = src_block_number * block_size_in_bytes;
+        const int64_t dst_offset = dst_block_number * block_size_in_bytes;
+        const aclError ret = aclrtMemcpyAsync(dst_ptr + dst_offset, static_cast<size_t>(block_size_in_bytes),
+                                             src_ptr + src_offset, static_cast<size_t>(block_size_in_bytes),
+                                             memcpy_type, stream);
+        TORCH_CHECK(ret == ACL_SUCCESS, "aclrtMemcpyAsync failed at mapping row ", i,
+                    ", ret=", ret, ", src_block_number=", src_block_number,
+                    ", dst_block_number=", dst_block_number, ", block_size_in_bytes=", block_size_in_bytes);
     }
 }
 
 void swap_blocks(torch::Tensor &x, torch::Tensor &y, const torch::Tensor &z)
 {
-
-    const c10_npu::OptionalNPUGuard npuGuard(
-        (!x.device().is_cpu()) ? x.device() : y.device()
-    );
+    // Validate device pairing before constructing OptionalNPUGuard so non-NPU
+    // inputs raise a clear error instead of entering the NPU guard.
+    const aclrtMemcpyKind memcpy_type = resolve_swap_blocks_memcpy_kind(x.device(), y.device());
+    const c10_npu::OptionalNPUGuard npuGuard(x.device().is_privateuseone() ? x.device() : y.device());
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
-    swap_blocks_impl(x, y, z, stream);
-    return;
+    swap_blocks_impl(x, y, z, memcpy_type, stream);
 }
 
 #endif
