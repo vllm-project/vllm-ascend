@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Startup guard coverage for the QFA INT8 backend (review findings)."""
+"""Startup guards and output buffer handling for the QFA INT8 backend."""
 
+import sys
 from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -9,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from vllm_ascend.attention import attention_int8_gqa as qfa
 from vllm_ascend.attention.attention_int8_gqa import (
     AscendQFA3Int8Impl,
     qfa_int8_cache_spec,
@@ -43,6 +45,66 @@ def _config(pcp=1, skip_layers=()):
 def test_supported_config_passes():
     with patch(PROFILE_PATCH, return_value=_profile(True)):
         _impl_with(_config())._validate_supported_config()
+
+
+@pytest.mark.parametrize("mode", ["direct", "strided", "fp16", "legacy"])
+def test_qfa_output_buffer(mode):
+    impl = _impl_with(_config())
+    impl.vllm_config.model_config = SimpleNamespace(max_model_len=128)
+    impl.num_heads, impl.num_kv_heads, impl.head_size = 2, 1, 128
+    impl.attn_type = qfa.AttentionType.DECODER
+    impl.sliding_window = impl._p_scale = None
+    impl.scale = 128**-0.5
+    layer = SimpleNamespace(v_cache_scale=torch.ones(1))
+    meta = SimpleNamespace(
+        num_actual_tokens=2,
+        max_query_len=2,
+        query_start_loc_gpu=torch.tensor([0, 2], dtype=torch.int32),
+        seq_lens_gpu=torch.tensor([2], dtype=torch.int32),
+        block_tables=torch.zeros(1, 1, dtype=torch.int32),
+    )
+    query = torch.zeros(4, 2, 128, dtype=torch.bfloat16)
+    cache = (torch.empty(0), torch.empty(1, 1, 128, 1), torch.empty(0))
+    quantized = (query[:2].to(torch.int8), torch.ones(2, 2))
+    supplied = []
+
+    def attention(q, *args, out=None, **kwargs):
+        supplied.append(out)
+        if out is None:
+            return torch.full_like(q, 7, dtype=torch.bfloat16), torch.empty(0)
+        out[0].fill_(7)
+        return out
+
+    def legacy(*args, **kwargs):
+        assert "out" not in kwargs
+        return attention(*args, **kwargs)
+
+    wheel = SimpleNamespace(
+        quant_flash_attn=legacy if mode == "legacy" else attention,
+        quant_flash_attn_metadata=MagicMock(return_value=torch.empty(0)),
+    )
+    dtype = torch.float16 if mode == "fp16" else torch.bfloat16
+    buffers = [torch.full(query.shape, -1, dtype=dtype) for _ in range(2)]
+    if mode == "strided":
+        buffers = [torch.full((4, 2, 256), -1, dtype=dtype)[:, :, ::2] for _ in buffers]
+
+    with (
+        patch.dict(sys.modules, {"flashinfer": wheel}),
+        patch.object(qfa.torch_npu, "npu_dynamic_quant", return_value=quantized, create=True),
+    ):
+        for output in buffers:
+            assert impl.forward(layer, query, None, None, cache, meta, output) is output
+            assert torch.all(output[:2] == 7)
+            assert torch.all(output[2:] == -1)
+            assert "out" not in meta.qfa_int8_step_cache["qfa_options"]
+    if mode == "direct":
+        for (target, lse), output in zip(supplied, buffers, strict=True):
+            assert target.data_ptr() == output.data_ptr()
+            assert target.shape == (2, 2, 128)
+            assert lse.dtype == torch.float32 and lse.shape == (0,)
+        assert supplied[0][1] is supplied[1][1]
+    else:
+        assert supplied == [None, None]
 
 
 def test_rejects_prefill_context_parallelism():
