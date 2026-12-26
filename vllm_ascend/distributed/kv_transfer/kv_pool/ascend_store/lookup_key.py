@@ -90,14 +90,25 @@ class LookupKeyClient:
         self.encoder = MsgpackEncoder()
         self.decoder = MsgpackDecoder(tuple[int, tuple[TailKeyBoundary, ...]])
         self.ctx = zmq.Context()  # type: ignore[attr-defined]
-        socket_path = get_zmq_rpc_path_lookup(vllm_config)
-        self.socket = make_zmq_socket(
-            self.ctx,
-            socket_path,
-            zmq.REQ,  # type: ignore[attr-defined]
-            bind=False,
-        )
-        self.socket.setsockopt(zmq.RCVTIMEO, 1000)  # type: ignore[attr-defined]
+        self.socket = None
+        try:
+            socket_path = get_zmq_rpc_path_lookup(vllm_config)
+            self.socket = make_zmq_socket(
+                self.ctx,
+                socket_path,
+                zmq.REQ,  # type: ignore[attr-defined]
+                bind=False,
+            )
+            self.socket.setsockopt(zmq.RCVTIMEO, 1000)  # type: ignore[attr-defined]
+        except Exception:
+            if self.socket is not None:
+                try:
+                    self.socket.close(linger=0)
+                finally:
+                    self.ctx.term()
+            else:
+                self.ctx.term()
+            raise
         self._closed = False
 
     def lookup(
@@ -140,8 +151,15 @@ class LookupKeyClient:
 
     def reset(self) -> bool:
         """Ask rank 0 to drain queued puts, then ``remove_all(force=True)``."""
-        self.socket.send(RESET_MSG)
-        resp = self.socket.recv()
+        if self._closed:
+            return False
+        try:
+            self.socket.send(RESET_MSG)
+            resp = self.socket.recv()
+        except zmq.ZMQError:  # type: ignore[attr-defined]
+            logger.exception("KV pool reset RPC failed; closing lookup client")
+            self.close()
+            return False
         return bytes(resp) == RESP_OK
 
     def describe_shared_groups(self, group_count, *, store_tp: int | None = None):
@@ -184,13 +202,17 @@ class LookupKeyServer:
         self.decoder = MsgpackDecoder()
         self.encoder = MsgpackEncoder()
         self.ctx = zmq.Context()  # type: ignore[attr-defined]
-        socket_path = get_zmq_rpc_path_lookup(vllm_config)
-        self.socket = make_zmq_socket(
-            self.ctx,
-            socket_path,
-            zmq.REP,  # type: ignore[attr-defined]
-            bind=True,
-        )
+        try:
+            socket_path = get_zmq_rpc_path_lookup(vllm_config)
+            self.socket = make_zmq_socket(
+                self.ctx,
+                socket_path,
+                zmq.REP,  # type: ignore[attr-defined]
+                bind=True,
+            )
+        except Exception:
+            self.ctx.term()
+            raise
 
         self.pool_worker = pool_worker
         self.running = True
@@ -267,8 +289,10 @@ class LookupKeyServer:
                             logger.exception("Failed to send KV pool lookup response")
                         break
             finally:
-                self.socket.close(linger=0)
-                self.ctx.term()
+                try:
+                    self.socket.close(linger=0)
+                finally:
+                    self.ctx.term()
 
         self.thread = threading.Thread(target=process_request, daemon=True)
         self.thread.start()
