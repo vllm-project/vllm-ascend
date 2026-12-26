@@ -1,0 +1,5 @@
+pr: 27472
+entries:
+  - category: performance
+    text: >-
+      DFlash can reuse validated FIA replay plans on uniform full-graph batches while refreshing request lengths and page tables each step.
