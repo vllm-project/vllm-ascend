@@ -1032,6 +1032,9 @@
 #       to the platform validation hook.
 #
 # ** 32. File: worker/patch_model_runner.py**
+#    With VLLM_ASCEND_FUSED_TOP_P=1 on Ascend 950, use AscendTopPSampler
+#    for the MRV2 runner default sampler. Remove the alias when upstream
+#    exposes a shared target logits transform hook. See Ascend #24574.
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.worker.gpu.model_runner.GPUModelRunner.initialize_kv_cache`
 #    Why:
