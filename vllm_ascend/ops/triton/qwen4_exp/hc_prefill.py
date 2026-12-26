@@ -44,18 +44,31 @@ def _hc_prefill_combine_kernel(
 ) -> None:
     row = tl.program_id(0)
     cols = tl.arange(0, HIDDEN)
-    # Reuse the block row across all streams while keeping UB temporaries one stream wide.
+    # Keep at most 16 KiB of rounded BF16 updates live across the four reductions.
+    DEFER_RMS: tl.constexpr = norm_ptr is not None and gamma_ptr is None and STREAMS == 4 and HIDDEN <= 2048
+    if DEFER_RMS:
+        weights = tl.load(injection_ptr + row * STREAMS + tl.arange(0, STREAMS)).to(tl.float32)
+        even, odd = tl.split(tl.reshape(weights, (2, 2)))
+        w0, w2 = tl.split(even)
+        w1, w3 = tl.split(odd)
+        coefficients = (w0, w1, w2, w3)
+        updates = ()  # type: tuple[tl.tensor, ...]
     block = tl.load(block_ptr + row * HIDDEN + cols).to(tl.float32)
     row_base = row * (STREAMS * HIDDEN)
     for stream in tl.static_range(STREAMS):
         offsets = stream * HIDDEN + cols
         indices = row_base + offsets
         residual = tl.load(residual_ptr + indices).to(tl.float32)
-        weight = tl.load(injection_ptr + row * STREAMS + stream).to(tl.float32)
+        if DEFER_RMS:
+            weight = coefficients[stream]
+        else:
+            weight = tl.load(injection_ptr + row * STREAMS + stream).to(tl.float32)
         combined = (residual + weight * block).to(tl.bfloat16)
         tl.store(combined_ptr + indices, combined)
 
-        if norm_ptr is not None:
+        if DEFER_RMS:
+            updates += (combined,)
+        elif norm_ptr is not None:
             values = combined.to(tl.float32)
             inv_rms = tl.rsqrt(tl.sum(values * values, axis=0) / HIDDEN + EPS)
             if gamma_ptr is None:
@@ -65,6 +78,16 @@ def _hc_prefill_combine_kernel(
                 gamma = tl.load(gamma_ptr + offsets)
                 normalized = (values * inv_rms) * (1.0 + gamma)
                 tl.store(norm_ptr + indices, normalized.to(tl.bfloat16))
+    if DEFER_RMS:
+        # Issue the independent reductions before consuming their scalar results.
+        # A single 2-D reduction changes the summation order on Ascend 950.
+        sums = ()  # type: tuple[tl.tensor, ...]
+        for stream in tl.static_range(STREAMS):
+            values = updates[stream].to(tl.float32)
+            sums += (tl.sum(values * values, axis=0),)
+        for stream in tl.static_range(STREAMS):
+            inv_rms = tl.rsqrt(sums[stream] / HIDDEN + EPS)
+            tl.store(norm_ptr + stream * tl.num_programs(0) + row, inv_rms)
 
 
 @triton.jit
@@ -113,11 +136,16 @@ def _hc_down_project_kernel(
         w = tl.load(down_ptr + n[:, None] * WIDTH + k[None, :])
         features = tl.dot(x, tl.trans(w), features)
         if GATE_COLS:
-            gate_weights = tl.load(
-                down_ptr + (RANK + gates[:, None]) * WIDTH + k[None, :],
-                mask=gates[:, None] < STREAMS,
-                other=0.0,
-            )
+            if inv_ptr is not None and STREAMS == 4:
+                # Fill the Cube tile with copies of the four live rows. Avoid a
+                # masked load on each K step without reading uninitialized padding.
+                gate_weights = tl.load(down_ptr + (RANK + (gates % STREAMS)[:, None]) * WIDTH + k[None, :])
+            else:
+                gate_weights = tl.load(
+                    down_ptr + (RANK + gates[:, None]) * WIDTH + k[None, :],
+                    mask=gates[:, None] < STREAMS,
+                    other=0.0,
+                )
             logits = tl.dot(x, tl.trans(gate_weights), logits)
 
     f = features.to(tl.bfloat16).to(tl.float32) / STREAMS
@@ -227,10 +255,11 @@ def _launch_combine(
     *,
     gamma: torch.Tensor | None = None,
     norm: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
     eps: float = 1e-6,
 ) -> torch.Tensor:
-    """Launch per-row residual combine and optional grouped RMSNorm."""
-    combined = residual.new_empty(residual.shape)
+    """Write the per-row update to out (or a new tensor) and optionally compute RMSNorm."""
+    combined = residual.new_empty(residual.shape) if out is None else out
     _hc_prefill_combine_kernel[(residual.shape[0],)](
         residual,
         block_output,
@@ -264,48 +293,63 @@ def _launch_mix(
 
     profile = get_current_hardware_profile()
     recompute = profile.qwen4exp_hc_recompute_norm
-    norm = gamma.new_empty((streams, rows)) if recompute else residual.new_empty(residual.shape)
-    combined = _launch_combine(
-        residual, block_output, injection, gamma=None if recompute else gamma, norm=norm, eps=eps
-    )
-    # Both projections either reconstruct from (combined, inv_rms, gamma) or read normalized values.
-    norm_args = (combined, norm, gamma) if recompute else (norm, None, None)
-
-    activated = residual.new_empty((rows, rank))
-    # The graph op returns three tensors. A zero-column result has no backing data.
-    next_injection = injection.new_empty((rows, streams if gate_cols else 0))
-    mixed = block_output.new_empty(block_output.shape)
-
     block_m, block_n, block_k = _projection_tile(hidden, profile.qwen4exp_hc_prefill_tile)
-    row_tiles = triton.cdiv(rows, block_m)
+    # In a graph, shorten the reuse distance for combined rows to one Down wave.
+    # In eager execution the extra host launches cost more than the saved reads.
+    chunk = rows
+    if recompute and (streams, hidden, rank) == (4, 2048, 256) and torch.npu.is_current_stream_capturing():
+        # Load Ascend-specific Triton extensions only on the device path.
+        from vllm_ascend.ops.triton.triton_utils import get_aicore_num, init_device_properties_triton
 
-    _hc_down_project_kernel[(row_tiles,)](
-        *norm_args,
-        down,
-        activated,
-        next_injection if gate_cols else None,
-        rows,
-        WIDTH=width,
-        STREAMS=streams,
-        RANK=rank,
-        # At most eight live streams fit in one Cube tile irrespective of weight padding.
-        GATE_COLS=_CUBE_ALIGN if gate_cols else 0,
-        INJECTION_SCALE=INJECTION_SIGMOID_SCALE,
-        BLOCK_M=block_m,
-        BLOCK_K=block_k,
-        enable_fp_fusion=not recompute,
-    )
-    _hc_up_mix_kernel[(row_tiles, hidden // block_n)](
-        activated,
-        up,
-        *norm_args,
-        mixed,
-        rows,
-        STREAMS=streams,
-        HIDDEN=hidden,
-        RANK=rank,
-        BLOCK_M=block_m,
-        BLOCK_N=block_n,
-        enable_fp_fusion=not recompute,
-    )
+        init_device_properties_triton()
+        chunk = min(rows, get_aicore_num() * block_m)
+    combined = residual.new_empty(residual.shape)
+    mixed = block_output.new_empty(block_output.shape)
+    next_injection = injection.new_empty((rows, streams if gate_cols else 0))
+    norm = gamma.new_empty((streams, chunk)) if recompute else residual.new_empty(residual.shape)
+    activated = residual.new_empty((chunk, rank))
+
+    for start in range(0, rows, chunk):
+        count = min(chunk, rows - start)
+        if chunk == rows:
+            x, block, inj = residual, block_output, injection
+            updated, mixed_out, injection_out = combined, mixed, next_injection
+        else:
+            part = slice(start, start + count)
+            x, block, inj = residual[part], block_output[part], injection[part]
+            updated, mixed_out, injection_out = combined[part], mixed[part], next_injection[part]
+        # All three kernels use the live count as the scale stride on the tail.
+        # The next group reuses norm and activated on the same stream.
+        _launch_combine(x, block, inj, gamma=None if recompute else gamma, norm=norm, eps=eps, out=updated)
+        norm_args = (updated, norm, gamma) if recompute else (norm, None, None)
+        row_tiles = triton.cdiv(count, block_m)
+        _hc_down_project_kernel[(row_tiles,)](
+            *norm_args,
+            down,
+            activated,
+            injection_out if gate_cols else None,
+            count,
+            WIDTH=width,
+            STREAMS=streams,
+            RANK=rank,
+            # At most eight live streams fit in one Cube tile irrespective of weight padding.
+            GATE_COLS=_CUBE_ALIGN if gate_cols else 0,
+            INJECTION_SCALE=INJECTION_SIGMOID_SCALE,
+            BLOCK_M=block_m,
+            BLOCK_K=block_k,
+            enable_fp_fusion=not recompute,
+        )
+        _hc_up_mix_kernel[(row_tiles, hidden // block_n)](
+            activated,
+            up,
+            *norm_args,
+            mixed_out,
+            count,
+            STREAMS=streams,
+            HIDDEN=hidden,
+            RANK=rank,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            enable_fp_fusion=not recompute,
+        )
     return combined, mixed, next_injection

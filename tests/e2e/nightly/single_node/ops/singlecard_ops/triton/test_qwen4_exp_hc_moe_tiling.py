@@ -17,6 +17,7 @@ from vllm_ascend.device.device_config import check_ascend_device_type
 from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.models.qwen4_exp.hc_fused import AscendTextGatedResidual
 from vllm_ascend.ops.triton.qwen4_exp import hc, hc_prefill
+from vllm_ascend.ops.triton.triton_utils import get_aicore_num
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
 _STREAMS = 4
@@ -190,7 +191,10 @@ def test_hc_mix_prefill_matches_rowpair_and_textgr(rows, use_combine, hc_prefill
         graph = torch.npu.NPUGraph()
         with torch.npu.graph(graph):
             result = module.combine_and_mix(x, block, weights)
-        assert all(op.call_count == 2 for op in launches)
+        group_rows = tile_rows * get_aicore_num() if profile.qwen4exp_hc_recompute_norm else rows
+        expected_rows = [min(group_rows, rows - start) for start in range(0, rows, group_rows)]
+        assert [call.args[0][0] for call in launches[0].call_args_list[1:]] == expected_rows
+        assert all(op.call_count == 1 + len(expected_rows) for op in launches)
     if profile.qwen4exp_hc_recompute_norm:
         # Compare the same projection tiles with and without recomputation.
         materialized = replace(profile, qwen4exp_hc_recompute_norm=False)

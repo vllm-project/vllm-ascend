@@ -12,7 +12,7 @@ selects the minimum row threshold, projection tile, and normalization storage mo
 | A3 | 2816 | 64 | 128 | 256 | Materialized |
 | A5 | 3072 | 64 | 128 | 256 | Recomputed on-chip |
 
-On A2, A3 and A5, three [Triton kernels](../qwen4_exp/hc_prefill.py)
+On A2, A3 and A5, three [Triton kernels](../qwen4_exp/hc_prefill.py) per row group
 compute the updated residual, the mixed block input and, for intermediate
 mixers, the next injection weights. Stream count, hidden
 width, low-rank projection width, padded gate rows and `eps` are derived from
@@ -88,9 +88,16 @@ mixed = bf16(sum_c(n[c] * scaled_gate[c]))
 
 1. **Residual update and RMSNorm.** Each program reuses the block row across
    all streams in UB, stores the BF16 combined residual, and computes per-stream
-   `rsqrt` inverse RMS in FP32.
+   `rsqrt` inverse RMS in FP32. With four streams of up to 2048 elements on
+   the recompute path, one load fetches all injection weights for a row.
+   The kernel retains the four rounded updates, reduces their squares
+   independently and then computes the inverse RMS values. This preserves
+   the original one-dimensional reduction order for each stream.
 2. **Down projection, SiLU and injection.** Each on-chip input tile `[BLOCK_M, BLOCK_K]`
-   feeds both the low-rank `tl.dot` and the masked gate `tl.dot`.
+   feeds both the low-rank and gate projections. The four-stream recompute
+   path fills the 16-row gate tile by repeating the four live weight rows.
+   Other configurations mask the padded rows. Only live injection columns
+   are written to the output.
 3. **Up projection and on-chip gated mixing.** Each program computes a `[BLOCK_M, BLOCK_N]`
    gate tile per stream, scales its sigmoid in FP32, and multiplies by the
    normalized stream tile immediately on-chip without materializing a full-width
@@ -101,8 +108,19 @@ and reconstructs each BF16 normalized tile in `_load_norm` at both projection
 consumers. At 4096 local rows, four streams and width 2048 per stream,
 the normalization workspace shrinks from 64 MiB to 64 KiB. Both projections
 still read the combined residual on A5. The low-rank activation crosses
-kernel boundaries on all three devices. Cache hits and physical HBM traffic
-require device profiling.
+kernel boundaries on all three devices.
+
+Eager execution processes the entire batch in one group to limit host
+launch overhead. During NPU graph capture, the recompute path with four
+streams, H = 2048 and R = 256 groups rows into one Down tile per Cube
+core. For example, 28 cores and a 64-row tile give groups of 1792 rows.
+Each group runs all three kernels before the next starts, shortening the
+interval between storing the combined residual and reading it in both
+projections. The kernels write directly into slices of the outputs and
+reuse the scale and activation buffers on the same stream. The last group
+uses its actual row count as the stride between streams in the scale
+buffer. Other configurations retain one group. Physical HBM traffic
+depends on cache behavior and requires device profiling.
 
 ## Test Cases
 
