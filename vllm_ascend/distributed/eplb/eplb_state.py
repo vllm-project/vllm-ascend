@@ -322,7 +322,7 @@ class AscendEplbState(_eplb_state.EplbState):
         model_name: str | None = None,
     ) -> None:
         self.static_mode, self.is_async = True, False
-        if not vllm_version_is("0.35.0"):
+        if not vllm_version_is("0.36.0"):
             # Main initializes the dynamic window in __init__. Static logging
             # samples only on log steps and always reuses its single buffer slot.
             self.expert_load_window_size = 0

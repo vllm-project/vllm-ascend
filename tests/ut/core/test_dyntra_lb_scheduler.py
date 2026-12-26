@@ -35,6 +35,7 @@ from vllm_ascend.core.recompute_scheduler import (
     AsyncDyntraLBRecomputeScheduler,
     DyntraLBRecomputeScheduler,
 )
+from vllm_ascend.utils import vllm_version_is
 
 SchedulerT = TypeVar("SchedulerT", bound=Scheduler)
 
@@ -231,12 +232,7 @@ def test_dyntra_lb_invalid_async_load_scans_kv_holding_waiting(monkeypatch):
         _capture_requests,
     )
 
-    from vllm_ascend.utils import vllm_version_is
-
-    if vllm_version_is("0.35.0"):
-        assert scheduler._handle_invalid_blocks({1}, {}) == set()
-    else:
-        assert scheduler._handle_invalid_blocks({1}) == set()
+    assert scheduler._handle_invalid_blocks({1}) == set()
     assert scanned_requests[0] == [request]
 
 
@@ -254,7 +250,17 @@ def test_dyntra_lb_prepare_moves_prefetched_request_to_kv_holding_waiting():
     scheduler.add_request(request)
     scheduler._lb_kv_prefetch_enabled = True
 
-    candidates = scheduler.prepare_dyntra_lb_step()
+    if vllm_version_is("0.36.0"):
+        # The release reserves a separate block for the first speculative decode.
+        scheduler._spec_decode_step_blocks = 1
+    with patch.object(
+        scheduler.kv_cache_manager, "allocate_slots", wraps=scheduler.kv_cache_manager.allocate_slots
+    ) as allocate:
+        candidates = scheduler.prepare_dyntra_lb_step()
+    allocate.assert_called_once()
+    if vllm_version_is("0.36.0"):
+        assert allocate.call_args.kwargs["reserved_blocks"] == 1
+        assert "num_decode_step_tokens" not in allocate.call_args.kwargs
 
     assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     assert request in scheduler.kv_holding_waiting
@@ -265,9 +271,7 @@ def test_dyntra_lb_prepare_moves_prefetched_request_to_kv_holding_waiting():
 
 
 def test_dyntra_lb_prefetch_rejects_full_sequence_exceeding_parked_reservations(monkeypatch):
-    from vllm_ascend.utils import vllm_version_is
-
-    if vllm_version_is("0.35.0"):
+    if vllm_version_is("0.36.0"):
         pytest.skip("Async full-sequence admission gate is vLLM main only")
 
     block_size = 16
@@ -874,11 +878,6 @@ def test_dyntra_lb_prefetch_tracks_allocation_failure(monkeypatch):
 
 @pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, DyntraLBRecomputeScheduler])
 def test_dyntra_lb_failed_kv_load_recomputes_locally(monkeypatch, scheduler_cls):
-    from vllm_ascend.utils import vllm_version_is
-
-    if vllm_version_is("0.35.0"):
-        pytest.skip("Failed-load external KV skip is vLLM main only")
-
     block_size = 16
     vllm_config = make_dyntra_test_config(block_size=block_size)
     scheduler = create_dyntra_lb_scheduler(

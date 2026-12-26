@@ -1935,7 +1935,7 @@ class XliteWrapper:
             # On main, embed_input_ids clears the previous batch before preparing the next one.
             if (
                 deepstack_input_embeds
-                and vllm_version_is("0.35.0")
+                and vllm_version_is("0.36.0")
                 and callable(_clear_stack := getattr(self.npu_runnable, "_clear_deepstack_input_embeds", None))
             ):
                 _clear_stack(inputs_embeds.size(0))

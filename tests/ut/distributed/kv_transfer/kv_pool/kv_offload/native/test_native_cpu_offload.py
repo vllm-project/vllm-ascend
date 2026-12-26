@@ -85,7 +85,7 @@ def test_npu_offloading_spec_uses_upstream_cpu_manager() -> None:
     spec = NPUOffloadingSpec(_make_config({"cpu_bytes_to_use": 10 * aligned_bytes_per_chunk}))
 
     assert spec.num_chunks == 10
-    manager = spec.get_manager() if vllm_version_is("0.35.0") else spec.get_manager(None)
+    manager = spec.get_manager() if vllm_version_is("0.36.0") else spec.get_manager(None)
     assert isinstance(manager, CPUOffloadingManager)
 
 
@@ -100,7 +100,6 @@ def test_npu_offloading_spec_loads_through_vllm_factory() -> None:
     assert spec_cls is NPUOffloadingSpec
 
 
-@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Main validates offloading options before spec construction")
 def test_npu_tiering_validates_shared_mmap_option() -> None:
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import validate_extra_config
 

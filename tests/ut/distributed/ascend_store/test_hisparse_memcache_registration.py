@@ -34,7 +34,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout im
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import get_bulk_by_memory_location
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
 from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
-from vllm_ascend.utils import vllm_version_is
 
 SLAB_ALIGNMENT = 2 * 1024 * 1024
 
@@ -515,10 +514,7 @@ def test_buffer_descriptor_rejects_invalid_geometry(overrides, message):
 
 def test_register_hisparse_views_requires_sized_host_pool():
     spec = AscendMLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
-    if vllm_version_is("0.35.0"):
-        from vllm.v1.core.single_type_kv_cache_manager import HiSparseSourceManager as HiSparseHostManager
-    else:
-        from vllm.v1.core.single_type_kv_cache_manager import HiSparseHostManager
+    from vllm.v1.core.single_type_kv_cache_manager import HiSparseHostManager
 
     source = KVCacheGroup.from_layers({"source": HiSparseHostManager.layer_config(spec)}, host_resident=True)
     worker = KVPoolWorker.__new__(KVPoolWorker)

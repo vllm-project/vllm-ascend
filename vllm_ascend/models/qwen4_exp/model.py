@@ -253,7 +253,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
-        """Use the local DFlash2 capture loop only on vLLM 0.35.0."""
+        """Use the local DFlash2 capture loop only on vLLM 0.36.0."""
         pp_group = get_pp_group()
         if not pp_group.is_first_rank and self.use_hc_sequence_parallel and intermediate_tensors is not None:
             hidden_states = intermediate_tensors["hidden_states"]
@@ -262,7 +262,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                     {**intermediate_tensors.tensors, "hidden_states": sp_shard(hidden_states)}
                 )
 
-        if self.aux_hidden_state_layers and vllm_version_is("0.35.0"):
+        if self.aux_hidden_state_layers and vllm_version_is("0.36.0"):
             # Main selects hc_mean or hc_mix and handles DeepStack in its own loop.
             output = self._forward_with_dflash2_aux(
                 input_ids,

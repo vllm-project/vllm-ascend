@@ -365,7 +365,7 @@
 #
 #   3. `vllm.model_executor.models.config.Qwen4ExpForConditionalGenerationConfig.verify_and_update_config`
 #    Why:
-#       vLLM 0.35.0 rejects every Qwen4Exp speculative method except native MTP
+#       vLLM 0.36.0 rejects every Qwen4Exp speculative method except native MTP
 #       and n-gram, before the Ascend DFlash2 drafter can be initialized.
 #    How:
 #       Suppress only that exact rejection for a DFlash2DraftModel draft using
@@ -374,24 +374,8 @@
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/pull/72364
 #    Future Plan:
-#       Remove this wrapper when support for vLLM 0.35.0 ends. Upstream main
+#       Remove this wrapper when support for vLLM 0.36.0 ends. Upstream main
 #       already accepts DFlash on out-of-tree platforms.
-#
-# ** 22. File: platform/patch_torch_utils.py**
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.utils.torch_utils.get_accelerator_view_from_cpu_tensor`
-#    Why:
-#       The upstream UVA helper supports CUDA, ROCm, and XPU, but not NPU.
-#       Qwen4Exp Engram imports that common helper for its host-resident table.
-#    How:
-#       Replace the common helper during the Ascend platform patch phase with
-#       an NPU implementation backed by `_C_ascend.get_npu_view_from_cpu_tensor`.
-#       Model code then uses the normal upstream import without a model-local
-#       rebinding.
-#    Related PR (if no, explain why):
-#       Pending upstream vLLM support; requested in review of vllm-ascend #20311.
-#    Future Plan:
-#       Remove this patch after the NPU branch is available upstream.
 #
 # * Worker Patch:
 # ========#

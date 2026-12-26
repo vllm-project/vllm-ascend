@@ -247,7 +247,7 @@ class AscendEPLBController(EPLBController):
         state = self.state
         if state is None or not self.parallel_config.enable_eplb:
             return
-        if not vllm_version_is("0.35.0"):
+        if not vllm_version_is("0.36.0"):
             state.set_step_kind(has_prefill)
         supports_allgather = get_current_hardware_profile().moe_comm_policy is MoECommPolicy.CAPACITY_AND_WORLD_SIZE
         if not state.uses_custom_load_stats or supports_allgather:

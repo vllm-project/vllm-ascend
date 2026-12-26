@@ -385,7 +385,7 @@ class UrmaGroup:
 
         leader = cache.runtime
         group = leader.index_group
-        prefetch = cache.prefetch_decode_group if vllm_version_is("0.35.0") else cache.forward.prefetch_decode_group
+        prefetch = cache.prefetch_decode_group if vllm_version_is("0.36.0") else cache.forward.prefetch_decode_group
         if (
             not prefetch
             or metadata.num_prefills

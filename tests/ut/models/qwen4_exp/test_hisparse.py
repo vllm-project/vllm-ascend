@@ -13,7 +13,6 @@ from vllm_ascend.models.qwen4_exp.gbsa import GBSA_COMPRESS_RATIO, GBSA_RESIDUAL
 from vllm_ascend.models.qwen4_exp.model_state import AscendMambaHybridModelState, AscendQwen4ExpModelState
 from vllm_ascend.models.qwen4_exp.qsa import AscendQSAMetadataBuilder, AscendQwen4ExpQSAAttention
 from vllm_ascend.ops.triton.qwen4_exp.qsa_hisparse import expand_qsa_decode_indices
-from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.mark.parametrize(
@@ -222,7 +221,7 @@ def test_bind_uses_layer_views_and_skips_connector_only_allocations(monkeypatch)
     unbound = IndexerCache((2, 1, 32, 8))
     unbound.kv_cache = None
     context = {"indexer": indexer, "recurrent": recurrent, "unbound": unbound}
-    device_layer = "attention.hisparse_resident" if vllm_version_is("0.35.0") else "attention.hisparse_device"
+    device_layer = "attention.hisparse_device"
     hisparse.bind_qsa_hisparse_kv_caches(context, [*context, device_layer])
 
     indexer.bind_kv_cache.assert_called_once_with(indexer.kv_cache)
@@ -285,7 +284,7 @@ def test_mixed_batch_swaps_decode_and_stages_long_prefill(monkeypatch):
     cache.finish_kv_update = Mock()
     physical = torch.tensor([[8, 9, 10, 11, 16, 17, 18]], dtype=torch.int32)
     resolve = Mock(return_value=physical)
-    monkeypatch.setattr(cache, "swap_in" if vllm_version_is("0.35.0") else "resolve_residency", resolve)
+    monkeypatch.setattr(cache, "resolve_residency", resolve)
     group = HiSparseMLAIndexGroup.__new__(HiSparseMLAIndexGroup)
     group.caches = [cache]
     group.logical_topk_indices = torch.empty(1, 7, dtype=torch.int32)
@@ -369,7 +368,7 @@ def test_compact_selection_keeps_token_width_resolver_for_one_decode(monkeypatch
     hisparse.init_qsa_hisparse(layer, object())
     assert layer.index_group.logical_topk_indices.shape == (1, 1027)
     selection = torch.cat((torch.arange(256), torch.tensor([1024, 1025, -1]))).to(torch.int32)[None]
-    resolve = cache.swap_in if vllm_version_is("0.35.0") else cache.resolve_residency
+    resolve = cache.resolve_residency
     resolve.return_value = torch.zeros(1, 1027, dtype=torch.int32)
     metadata = _decode_metadata(1)
     store = Mock()

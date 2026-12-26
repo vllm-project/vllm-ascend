@@ -43,7 +43,7 @@ def _source_layout_valid(worker):
     total = backing.numel() * backing.element_size()
     stride = None
     ranges = []
-    device_caches = worker.resident_caches if vllm_version_is("0.35.0") else worker.device_caches
+    device_caches = worker.device_caches
     for handle, cache in zip(worker.cache_handles, device_caches, strict=True):
         if cache.ndim != 3:
             return False
@@ -53,7 +53,7 @@ def _source_layout_valid(worker):
         page = worker.kernel_block_size * row
         step = cache.stride(0) * item
         offset = cache.data_ptr() - base
-        group = handle.runtime.resident_source_index if vllm_version_is("0.35.0") else handle.runtime.device_group_index
+        group = handle.runtime.device_group_index
         if (
             cache.shape[1] != worker.kernel_block_size
             or cache.stride(1) * item != row
@@ -90,7 +90,7 @@ class _DirectMirrorSources:
     """Retain one canonical worker binding and recognize its complete Target plan."""
 
     def __init__(self, worker, targets):
-        self._sources = worker.resident_caches if vllm_version_is("0.35.0") else worker.device_caches
+        self._sources = worker.device_caches
         self._destinations = worker.host_caches
         self._targets = targets
 
@@ -116,7 +116,7 @@ class _DirectMirrorSources:
         return cls(worker, targets)
 
     def can_defer(self, worker):
-        device_caches = worker.resident_caches if vllm_version_is("0.35.0") else worker.device_caches
+        device_caches = worker.device_caches
         return (
             device_caches is self._sources
             and worker.host_caches is self._destinations
@@ -126,7 +126,7 @@ class _DirectMirrorSources:
             and tuple(
                 index
                 for index, cache in enumerate(worker.cache_handles)
-                if (cache.num_actual_tokens if vllm_version_is("0.35.0") else cache.forward.num_actual_tokens)
+                if (cache.num_actual_tokens if vllm_version_is("0.36.0") else cache.forward.num_actual_tokens)
                 and index not in worker._draft_layers
             )
             == self._targets

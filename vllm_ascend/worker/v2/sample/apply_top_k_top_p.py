@@ -6,7 +6,7 @@ import torch_npu
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.utils import vllm_version_is
 
-if TYPE_CHECKING or not vllm_version_is("0.35.0"):
+if TYPE_CHECKING or not vllm_version_is("0.36.0"):
     from vllm.v1.worker.gpu.sample.topk_topp_sampler import apply_top_k_top_p_pytorch
 else:
     from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch

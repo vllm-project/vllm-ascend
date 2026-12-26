@@ -832,7 +832,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         # PCP+DCP decode can carry rank-local slots. Match the replicated
         # prefix used by _build_cache_scatter_indices before calling the
         # main gather helper, which only accepts rank-expanded mappings.
-        if not vllm_version_is("0.35.0") and slot_mapping.shape[0] <= local_rows and num_replicated_tokens:
+        if not vllm_version_is("0.36.0") and slot_mapping.shape[0] <= local_rows and num_replicated_tokens:
             return (
                 k_li[:num_replicated_tokens],
                 k_li_scale[:num_replicated_tokens] if k_li_scale is not None else None,

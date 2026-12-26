@@ -401,7 +401,7 @@ def test_c8_prolog_keeps_parent_outputs_and_hisparse_destination(rows, capture, 
         slot_mapping=slots,
     )
     # This component test has no Host-mirror connector.
-    if vllm_version_is("0.35.0"):
+    if vllm_version_is("0.36.0"):
         cache.dummy_batch = True
         cache.num_actual_tokens = rows
     else:
@@ -454,7 +454,7 @@ def test_c8_prolog_keeps_parent_outputs_and_hisparse_destination(rows, capture, 
                 )
             )
             if not capture:
-                if vllm_version_is("0.35.0"):
+                if vllm_version_is("0.36.0"):
                     cache.num_actual_tokens = valid
                 else:
                     cache._forwards[None] = HiSparseForwardState(dummy_batch=True, num_actual_tokens=valid)

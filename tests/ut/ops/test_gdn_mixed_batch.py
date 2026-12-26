@@ -29,24 +29,23 @@ from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops.triton.mamba import causal_conv1d
 
 
-@pytest.mark.parametrize("release,pdl_keyword", [(True, "launch_pdl"), (False, "PDL_SUPPORTED")])
-def test_varlen_conv_disables_cuda_pdl_on_both_vllm_lanes(monkeypatch, release, pdl_keyword):
+@pytest.mark.parametrize("max_query_len", [1, 2])
+def test_varlen_conv_disables_cuda_pdl_on_both_vllm_lanes(monkeypatch, max_query_len):
     launch = Mock()
-    monkeypatch.setattr(causal_conv1d, "vllm_version_is", lambda version: release)
     monkeypatch.setattr(causal_conv1d, "_causal_conv1d_update_kernel", {(1, 1): launch})
 
     causal_conv1d.causal_conv1d_update_varlen(
         torch.empty((1, 4)),
-        torch.empty((1, 1, 4)),
+        torch.empty((1, max_query_len, 4)),
         torch.empty((2, 4)),
         conv_state_indices=torch.tensor([0]),
         num_accepted_tokens=torch.tensor([1]),
         query_start_loc=torch.tensor([0, 1]),
-        max_query_len=1,
+        max_query_len=max_query_len,
     )
 
     options = launch.call_args.kwargs
-    assert {key: options[key] for key in ("launch_pdl", "PDL_SUPPORTED") if key in options} == {pdl_keyword: False}
+    assert {key: options[key] for key in ("launch_pdl", "PDL_SUPPORTED") if key in options} == {"PDL_SUPPORTED": False}
 
 
 @pytest.mark.parametrize("batch_kind", ["prefill", "mixed", "spec", "spec_recover"])

@@ -69,6 +69,6 @@ def get_num_blocks_to_allocate(
     return num_blocks
 
 
-if vllm_version_is("0.35.0"):
+if vllm_version_is("0.36.0"):
     SlidingWindowManager.get_num_blocks_to_allocate = get_num_blocks_to_allocate
     ChunkedLocalAttentionManager.get_num_blocks_to_allocate = get_num_blocks_to_allocate

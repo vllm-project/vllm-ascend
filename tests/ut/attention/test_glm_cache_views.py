@@ -633,7 +633,7 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
 
     sizes = [get_group_layout(group).block_size for group in config.kv_cache_groups]
     caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, sizes)
-    if vllm_version_is("0.35.0"):
+    if vllm_version_is("0.36.0"):
         assert caches is legacy.return_value
     else:
         from vllm.v1.kv_cache_interface import KVCacheViews

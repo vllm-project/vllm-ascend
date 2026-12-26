@@ -9,11 +9,9 @@ import torch
 from safetensors.torch import save_file
 from vllm.config import LoadConfig
 
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.sentinel import npu_worker_sentinel as sentinel_module
 
 
-@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Core retires communicators asynchronously on main")
 def test_shutdown_drains_inherited_device_cleanup(monkeypatch):
     monkeypatch.setattr(sentinel_module, "_sentinel", None)
     worker = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=1))
