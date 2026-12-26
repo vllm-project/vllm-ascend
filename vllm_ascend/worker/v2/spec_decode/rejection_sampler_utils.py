@@ -23,16 +23,13 @@ from typing import TYPE_CHECKING
 import torch
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.sample.gumbel import _TL_RAND_MIN, spec_step_seed
+from vllm.v1.worker.gpu.spec_decode.draft_logits import draft_logits_row
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
-    _compute_cumulative_log_p_kernel,
+    _compute_global_logprobs_and_logsumexp,
     _compute_global_residual_mass,
-    _compute_local_residual_mass_kernel,
 )
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
     _compute_global_logsumexp as _compute_global_lse,
-)
-from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
-    _compute_local_logits_stats_kernel as _compute_block_stats_kernel,
 )
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -48,6 +45,311 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 
 _ENTROPY_EPSILON = 1e-10
+
+
+@triton.jit
+def _nan_safe_compute_max_and_sumexp(logits):
+    max = tl.max(logits, axis=0)
+    # Propagate NaN even when tl.max picks a finite/-inf lane (e.g. an
+    # all-NaN tail tile with -inf padding) so global LSE flags invalid
+    # distributions.
+    has_nan = tl.sum((logits != logits).to(tl.int32), axis=0) > 0
+    sumexp = tl.where(
+        has_nan,
+        float("nan"),
+        tl.where(
+            max > float("-inf"),
+            tl.sum(tl.exp(logits - max)),
+            0.0,
+        ),
+    )
+    return max, sumexp
+
+
+@triton.jit
+def _nan_safe_is_bonus_logit(expanded_local_pos_ptr, logit_idx, num_logits):
+    next_local_pos = tl.load(
+        expanded_local_pos_ptr + logit_idx + 1,
+        mask=logit_idx + 1 < num_logits,
+        other=0,
+    )
+    return next_local_pos == 0
+
+
+@triton.jit(do_not_specialize=["num_logits"])
+def _nan_safe_block_stats_kernel(
+    target_local_argmax_ptr,
+    target_local_argmax_stride,
+    target_local_max_ptr,
+    target_local_max_stride,
+    target_local_sumexp_ptr,
+    target_local_sumexp_stride,
+    draft_local_max_ptr,
+    draft_local_max_stride,
+    draft_local_sumexp_ptr,
+    draft_local_sumexp_stride,
+    target_logits_ptr,
+    target_logits_stride,
+    draft_logits_ptr,
+    draft_logits_stride_0,
+    draft_logits_stride_1,
+    draft_vocab_size,
+    draft_logits_row_mapping_ptr,
+    expanded_idx_mapping_ptr,
+    expanded_local_pos_ptr,
+    temp_ptr,
+    vocab_size,
+    num_logits,
+    BLOCK_SIZE: tl.constexpr,
+    HAS_DRAFT_LOGITS: tl.constexpr,
+    draft_temp_ptr,
+):
+    logit_idx = tl.program_id(0).to(tl.int64)
+    if _nan_safe_is_bonus_logit(expanded_local_pos_ptr, logit_idx, num_logits):
+        return
+
+    draft_step_idx = tl.load(expanded_local_pos_ptr + logit_idx)
+    req_state_idx = tl.load(expanded_idx_mapping_ptr + logit_idx).to(tl.int64)
+    temp = tl.load(temp_ptr + req_state_idx).to(tl.float32)
+    draft_temp = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
+
+    block_idx = tl.program_id(1)
+    block_offsets = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    target_mask = block_offsets < vocab_size
+    draft_mask = block_offsets < draft_vocab_size
+
+    if temp == 0.0:
+        target_logits = tl.load(
+            target_logits_ptr + logit_idx * target_logits_stride + block_offsets,
+            mask=target_mask,
+            other=float("-inf"),
+        ).to(tl.float32)
+        value, idx = tl.max(target_logits, axis=0, return_indices=True)
+        token_id = block_idx * BLOCK_SIZE + idx
+        tl.store(
+            target_local_argmax_ptr + logit_idx * target_local_argmax_stride + block_idx,
+            token_id,
+        )
+        tl.store(
+            target_local_max_ptr + logit_idx * target_local_max_stride + block_idx,
+            value,
+        )
+    else:
+        target_logits = tl.load(
+            target_logits_ptr + logit_idx * target_logits_stride + block_offsets,
+            mask=target_mask,
+            other=float("-inf"),
+        ).to(tl.float32)
+        target_max, target_sumexp = _nan_safe_compute_max_and_sumexp(target_logits)
+        tl.store(
+            target_local_max_ptr + logit_idx * target_local_max_stride + block_idx,
+            target_max,
+        )
+        tl.store(
+            target_local_sumexp_ptr + logit_idx * target_local_sumexp_stride + block_idx,
+            target_sumexp,
+        )
+        if HAS_DRAFT_LOGITS:
+            draft_logits = (
+                tl.load(
+                    draft_logits_ptr
+                    + tl.maximum(draft_logits_row(req_state_idx, draft_logits_row_mapping_ptr), 0)
+                    * draft_logits_stride_0
+                    + draft_step_idx * draft_logits_stride_1
+                    + block_offsets,
+                    mask=draft_mask,
+                    other=float("-inf"),
+                ).to(tl.float32)
+                / draft_temp
+            )
+            draft_max, draft_sumexp = _nan_safe_compute_max_and_sumexp(draft_logits)
+            tl.store(
+                draft_local_max_ptr + logit_idx * draft_local_max_stride + block_idx,
+                draft_max,
+            )
+            tl.store(
+                draft_local_sumexp_ptr + logit_idx * draft_local_sumexp_stride + block_idx,
+                draft_sumexp,
+            )
+
+
+@triton.jit
+def _nan_safe_cumulative_log_p_kernel(
+    cumulative_log_p_ptr,
+    target_logits_ptr,
+    target_logits_stride,
+    target_local_max_ptr,
+    target_local_max_stride,
+    target_local_sumexp_ptr,
+    target_local_sumexp_stride,
+    draft_sampled_ptr,
+    draft_logits_ptr,
+    draft_logits_stride_0,
+    draft_logits_stride_1,
+    draft_vocab_size,
+    draft_logits_row_mapping_ptr,
+    draft_local_max_ptr,
+    draft_local_max_stride,
+    draft_local_sumexp_ptr,
+    draft_local_sumexp_stride,
+    cu_num_logits_ptr,
+    idx_mapping_ptr,
+    temp_ptr,
+    vocab_num_blocks,
+    PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
+    HAS_DRAFT_LOGITS: tl.constexpr,
+    draft_temp_ptr,
+):
+    req_idx = tl.program_id(0)
+    req_state_idx = tl.load(idx_mapping_ptr + req_idx).to(tl.int64)
+    start_idx = tl.load(cu_num_logits_ptr + req_idx).to(tl.int64)
+    end_idx = tl.load(cu_num_logits_ptr + req_idx + 1)
+    num_draft_tokens = end_idx - start_idx - 1
+    temp = tl.load(temp_ptr + req_state_idx).to(tl.float32)
+    draft_temp = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
+    if temp == 0.0:
+        return
+
+    log_p = tl.zeros((), tl.float32)
+    for step in range(num_draft_tokens):
+        logit_idx = start_idx + step
+        draft_token = tl.load(draft_sampled_ptr + logit_idx + 1).to(tl.int64)
+        if draft_token >= 0:
+            target_logprob, draft_logprob, _, _ = _compute_global_logprobs_and_logsumexp(
+                draft_token,
+                True,
+                logit_idx,
+                req_state_idx,
+                step,
+                draft_temp,
+                target_logits_ptr,
+                target_logits_stride,
+                target_local_max_ptr,
+                target_local_max_stride,
+                target_local_sumexp_ptr,
+                target_local_sumexp_stride,
+                draft_logits_ptr,
+                draft_logits_stride_0,
+                draft_logits_stride_1,
+                draft_vocab_size,
+                draft_logits_row_mapping_ptr,
+                draft_local_max_ptr,
+                draft_local_max_stride,
+                draft_local_sumexp_ptr,
+                draft_local_sumexp_stride,
+                vocab_num_blocks,
+                PADDED_VOCAB_NUM_BLOCKS,
+                HAS_DRAFT_LOGITS,
+            )
+            log_ratio = log_p + (target_logprob - draft_logprob)
+            # IEEE minNum maps tl.minimum(NaN, 0.0) to 0.0; reject NaN steps.
+            log_p = tl.where(
+                log_ratio == log_ratio,
+                tl.minimum(log_ratio, 0.0),
+                float("-inf"),
+            )
+        tl.store(cumulative_log_p_ptr + logit_idx, log_p)
+
+
+@triton.jit(do_not_specialize=["num_logits"])
+def _nan_safe_local_residual_mass_kernel(
+    local_residual_mass_ptr,
+    local_residual_mass_stride,
+    cumulative_log_p_ptr,
+    target_logits_ptr,
+    target_logits_stride,
+    target_local_max_ptr,
+    target_local_max_stride,
+    target_local_sumexp_ptr,
+    target_local_sumexp_stride,
+    draft_logits_ptr,
+    draft_logits_stride_0,
+    draft_logits_stride_1,
+    draft_vocab_size,
+    draft_logits_row_mapping_ptr,
+    draft_local_max_ptr,
+    draft_local_max_stride,
+    draft_local_sumexp_ptr,
+    draft_local_sumexp_stride,
+    draft_sampled_ptr,
+    expanded_idx_mapping_ptr,
+    expanded_local_pos_ptr,
+    temp_ptr,
+    vocab_size,
+    num_logits,
+    vocab_num_blocks,
+    BLOCK_SIZE: tl.constexpr,
+    PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
+    draft_temp_ptr,
+):
+    logit_idx = tl.program_id(0).to(tl.int64)
+    draft_step_idx = tl.load(expanded_local_pos_ptr + logit_idx)
+    if draft_step_idx == 0 or _nan_safe_is_bonus_logit(expanded_local_pos_ptr, logit_idx, num_logits):
+        return
+    if tl.load(draft_sampled_ptr + logit_idx + 1) < 0:
+        return
+
+    req_state_idx = tl.load(expanded_idx_mapping_ptr + logit_idx).to(tl.int64)
+    temp = tl.load(temp_ptr + req_state_idx).to(tl.float32)
+    if temp == 0.0:
+        return
+    draft_temp = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
+
+    block_idx = tl.program_id(1)
+    block_offsets = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = block_offsets < vocab_size
+    target_log_probs, draft_log_probs, _, _ = _compute_global_logprobs_and_logsumexp(
+        block_offsets,
+        mask,
+        logit_idx,
+        req_state_idx,
+        draft_step_idx,
+        draft_temp,
+        target_logits_ptr,
+        target_logits_stride,
+        target_local_max_ptr,
+        target_local_max_stride,
+        target_local_sumexp_ptr,
+        target_local_sumexp_stride,
+        draft_logits_ptr,
+        draft_logits_stride_0,
+        draft_logits_stride_1,
+        draft_vocab_size,
+        draft_logits_row_mapping_ptr,
+        draft_local_max_ptr,
+        draft_local_max_stride,
+        draft_local_sumexp_ptr,
+        draft_local_sumexp_stride,
+        vocab_num_blocks,
+        PADDED_VOCAB_NUM_BLOCKS,
+        True,
+    )
+    p = tl.exp(tl.load(cumulative_log_p_ptr + logit_idx - 1).to(tl.float32))
+    m_b = tl.exp(target_log_probs)
+    m_s = tl.where(
+        draft_log_probs == draft_log_probs,
+        tl.exp(draft_log_probs),
+        0.0,
+    )
+    partial = tl.sum(tl.maximum(p * m_b - m_s, 0.0), axis=0)
+    tl.store(
+        local_residual_mass_ptr + logit_idx * local_residual_mass_stride + block_idx,
+        partial,
+    )
+
+
+if vllm_version_is("0.35.0"):
+    from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
+        _compute_cumulative_log_p_kernel,
+        _compute_local_residual_mass_kernel,
+    )
+    from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
+        _compute_local_logits_stats_kernel as _compute_block_stats_kernel,
+    )
+else:
+    _compute_block_stats_kernel = _nan_safe_block_stats_kernel
+    _compute_cumulative_log_p_kernel = _nan_safe_cumulative_log_p_kernel
+    _compute_local_residual_mass_kernel = _nan_safe_local_residual_mass_kernel
 
 
 @triton.jit

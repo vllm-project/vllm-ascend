@@ -265,10 +265,12 @@ def test_dyntra_lb_prepare_moves_prefetched_request_to_kv_holding_waiting():
 
 
 def test_dyntra_lb_prefetch_rejects_full_sequence_exceeding_parked_reservations(monkeypatch):
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+
     from vllm_ascend.utils import vllm_version_is
 
-    if vllm_version_is("0.35.0"):
-        pytest.skip("Async full-sequence admission gate is vLLM main only")
+    if vllm_version_is("0.35.0") or not hasattr(KVCacheManager, "num_recyclable_hit_blocks"):
+        pytest.skip("Async full-sequence admission gate requires recycling-aware vLLM admission")
 
     block_size = 16
     vllm_config = make_dyntra_test_config(block_size=block_size)
@@ -476,11 +478,11 @@ def test_dyntra_lb_v026_waits_for_paused_in_flight_output():
     )
 
     assert DyntraLBPolicyMixin._has_pending_deliverable_output(
-        scheduler,
+        scheduler,  # type: ignore[arg-type]
         paused_request,
     )
     assert not DyntraLBPolicyMixin._has_pending_deliverable_output(
-        scheduler,
+        scheduler,  # type: ignore[arg-type]
         normally_preempted_request,
     )
 

@@ -33,7 +33,6 @@ from vllm_ascend.distributed.weight_transfer.sparse_hccl_engine import (
     SparseWeightPatch,
     checkpoint_loader_views,
 )
-from vllm_ascend.utils import vllm_version_is
 
 PATCH_PARTITIONS = 2
 NUM_EXPERTS = 8
@@ -133,10 +132,9 @@ class SparseCheckpointOracle:
         for name, parameter in self.get_model().named_parameters():
             raw = parameter.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes()
             hashes[name] = hashlib.sha256(raw).hexdigest()
-        if not vllm_version_is("0.35.0"):
-            return hashes
-        # The v0.35.0 HTTP utility API broadcasts to all DP engines but returns
-        # only DP0's results. Gather matching TP ranks across DP to verify every owner.
+        # The HTTP utility API broadcasts collective_rpc to all DP engines but
+        # returns only the first engine's results. Gather every DP rank so all
+        # parameter owners are verified.
         group = get_dp_group()
         gathered = [None] * group.world_size
         torch.distributed.all_gather_object(gathered, hashes, group=group.cpu_group)
@@ -167,8 +165,6 @@ def rpc(url, method, args=()):
     response = requests.post(f"{url}/collective_rpc", json={"method": method, "args": list(args)}, timeout=180)
     response.raise_for_status()
     results = response.json()["results"]
-    if not vllm_version_is("0.35.0"):
-        return results
     return [hashes for tp_results in results for hashes in tp_results]
 
 

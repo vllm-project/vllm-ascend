@@ -3,6 +3,7 @@
 
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+from inspect import signature
 from weakref import ref
 
 import torch
@@ -34,6 +35,7 @@ from vllm_ascend.utils import vllm_version_is
 
 CHECKPOINT_PREFIX = DFLY_CHECKPOINT_PREFIX
 MODEL_PREFIX = "dfly"
+_HYV4DFLY_QUERY_MODEL_ACCEPTS_STEPS = "num_speculative_steps" in signature(HYV4DFlyQueryModel.__init__).parameters
 
 
 def dual_rms_concat(a: torch.Tensor, b: torch.Tensor, norm_a: RMSNorm, norm_b: RMSNorm) -> torch.Tensor:
@@ -183,10 +185,13 @@ class FlashDFlyDraft(nn.Module):
 
     def create_query_model(self, target, draft_tokens, sample_fn, confidence=None):
         adapter = FlashDFlyQueryAdapter(self, target)
-        if vllm_version_is("0.35.0"):
-            return HYV4DFlyQueryModel(adapter, draft_tokens, sample_fn)
         num_speculative_steps = self.query_width - (0 if self.sample_from_anchor else 1)
-        return HYV4DFlyQueryModel(adapter, draft_tokens, sample_fn, num_speculative_steps)
+        if _HYV4DFLY_QUERY_MODEL_ACCEPTS_STEPS:
+            return HYV4DFlyQueryModel(adapter, draft_tokens, sample_fn, num_speculative_steps)
+        query_model = HYV4DFlyQueryModel(adapter, draft_tokens, sample_fn)
+        query_model.sample_from_anchor = self.sample_from_anchor  # type: ignore[attr-defined]
+        query_model.num_speculative_steps = num_speculative_steps  # type: ignore[attr-defined]
+        return query_model
 
     @contextmanager
     def use_attention_metadata(self, metadata: dict) -> Iterator[None]:

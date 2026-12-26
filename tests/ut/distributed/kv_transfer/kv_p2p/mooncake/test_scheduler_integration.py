@@ -75,7 +75,7 @@ def _preserve_global_kv_state():
 @pytest.mark.parametrize("block_size", [128, 64])
 @pytest.mark.parametrize("kv_connector", list(CONNECTOR_CLASSES))
 @pytest.mark.parametrize("speculative_method", [None, "mtp", "dspark"])
-def test_prefill_truncation_precedes_local_prefix_lookup(speculative_method, kv_connector, block_size, monkeypatch):
+def test_v2_prefill_truncation_precedes_local_prefix_lookup(speculative_method, kv_connector, block_size, monkeypatch):
     monkeypatch.setattr(KVConnectorFactory, "_registry", KVConnectorFactory._registry.copy())
     # Exercise the Ascend implementation even when vLLM has registered the same name.
     KVConnectorFactory._registry.pop(kv_connector, None)

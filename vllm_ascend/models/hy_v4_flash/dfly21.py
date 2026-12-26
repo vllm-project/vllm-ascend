@@ -21,9 +21,16 @@ from vllm_ascend.ops.vocab_parallel_embedding import (
     gather_lm_head_hidden_states,
     gather_lm_head_outputs,
 )
-from vllm_ascend.utils import lmhead_tp_enable, vllm_version_is
+from vllm_ascend.utils import lmhead_tp_enable
 
-from .dfly import CHECKPOINT_PREFIX, MODEL_PREFIX, FlashDFlyDraft, FlashDFlyQueryAdapter, dual_rms_concat
+from .dfly import (
+    _HYV4DFLY_QUERY_MODEL_ACCEPTS_STEPS,
+    CHECKPOINT_PREFIX,
+    MODEL_PREFIX,
+    FlashDFlyDraft,
+    FlashDFlyQueryAdapter,
+    dual_rms_concat,
+)
 
 
 class DFlyFusion012(HYV4DFlyFusion):
@@ -160,11 +167,13 @@ class Fuse012DFlyQueryModel(HYV4DFlyQueryModel):
         sample_fn: Callable[[int, torch.Tensor | LocalHeadInputs], torch.Tensor],
         confidence: torch.Tensor | None,
     ) -> None:
-        if vllm_version_is("0.35.0"):
-            super().__init__(model, draft_tokens, sample_fn)
-        else:
-            num_speculative_steps = model.model.query_width - (0 if model.model.sample_from_anchor else 1)
+        num_speculative_steps = model.model.query_width - (0 if model.model.sample_from_anchor else 1)
+        if _HYV4DFLY_QUERY_MODEL_ACCEPTS_STEPS:
             super().__init__(model, draft_tokens, sample_fn, num_speculative_steps)
+        else:
+            super().__init__(model, draft_tokens, sample_fn)
+            self.sample_from_anchor = model.model.sample_from_anchor  # type: ignore[attr-defined]
+            self.num_speculative_steps = num_speculative_steps  # type: ignore[attr-defined]
         self.register_buffer("confidence", confidence, persistent=False)
 
     def forward(
@@ -183,6 +192,7 @@ class Fuse012DFlyQueryModel(HYV4DFlyQueryModel):
         correction = draft.logit_correction.out_proj
         local = (
             hidden.device.type == "npu"
+            and head is not None
             and getattr(head, "parallel_mode", None) is VocabParallelMode.STANDARD
             and head.tp_size == 1
             and correction.parallel_mode is VocabParallelMode.STANDARD

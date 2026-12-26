@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from inspect import signature
 from threading import Lock
 from typing import Any
 
@@ -12,6 +13,7 @@ from vllm.logger import logger
 from vllm.v1.kv_offload import base as offload_base
 from vllm.v1.kv_offload.base import CanonicalKVCaches, OffloadingManager, OffloadingWorker
 from vllm.v1.kv_offload.cpu import spec as cpu_spec
+from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec as _CPUOffloadingSpec
 from vllm.v1.kv_offload.tiering import spec as tiering_spec
@@ -24,6 +26,11 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.cpu_npu impor
     NPUOffloadingWorker,
 )
 from vllm_ascend.utils import vllm_version_is
+
+_CPU_PRIMARY_TIER_HAS_RETENTION_TTL = (
+    "default_retention_ttl_s" in signature(tiering_spec.CPUPrimaryTierOffloadingManager.__init__).parameters
+    or "default_retention_ttl_s" in signature(CPUOffloadingManager.__init__).parameters
+)
 
 
 class _NPUWorkerMixin:
@@ -130,7 +137,7 @@ class NPUTieringOffloadingSpec(_NPUWorkerMixin, _TieringOffloadingSpec):
             )
             if hasattr(self, "cpu_info"):
                 primary_kwargs["info"] = self.cpu_info
-            if not vllm_version_is("0.35.0"):
+            if not vllm_version_is("0.35.0") and _CPU_PRIMARY_TIER_HAS_RETENTION_TTL:
                 primary_kwargs["default_retention_ttl_s"] = self.default_retention_ttl_s
             primary_tier = tiering_spec.CPUPrimaryTierOffloadingManager(**primary_kwargs)
 
