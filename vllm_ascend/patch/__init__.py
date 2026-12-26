@@ -1137,7 +1137,7 @@
 # Target: decoder instances with sequence-sharded MoE inputs and a local QKVZ projection.
 # Why: the native decoder gathers the sequence before entering GDN.
 # How: the decoder initializer selects the instance adapter in worker/gdn_agmm.py.
-#      The adapter calls ops/agmm.py for the projection and gathered input.
+#      attention/gdn_agmm.py selects the live group and reuses the gathered input from ops/agmm.py.
 # Related PR: vllm-project/vllm-ascend#28626.
 # Future plan: remove the adapter once the decoder accepts a sharded GDN input.
 #
