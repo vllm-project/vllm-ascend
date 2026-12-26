@@ -205,3 +205,48 @@ presets:
               decode:
                 dp_size: 8
                 tp_size: 2
+
+guide_sections:
+  coordinator: |
+    ## MindIE-Motor Coordinator on Ascend
+
+    Follow the [GLM-5.3-Flash deployment guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.3-Flash.html) to start the workers. Once their HTTP endpoints are healthy, run the matching command in place of the Ascend Router. Use the IP addresses of the API hosts for each role. Commas group ports on one host and semicolons group hosts in one instance.
+
+    ### 950DT
+
+    Set `P0_IP` and `D0_IP` to the Prefill and Decode addresses.
+
+    ```bash
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
+    python3 -m coord --host 0.0.0.0 --port 8000 \
+        --prefill "${P0_IP}:8000" \
+        --decode "${D0_IP}:8000,8001,8002,8003,8004,8005,8006,8007"
+    ```
+
+    ### A3
+
+    Set `P_IP` and `D_IP`. Adjust the first port and count per role if your launch differs from the tutorial.
+
+    ```bash
+    P_PORT0=${P_PORT0:-9081}
+    P_N=${P_N:-1}
+    D_PORT0=${D_PORT0:-9900}
+    D_N=${D_N:-16}
+    P_PORTS=$(seq -s, "$P_PORT0" "$((P_PORT0 + P_N - 1))")
+    D_PORTS=$(seq -s, "$D_PORT0" "$((D_PORT0 + D_N - 1))")
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
+    python3 -m coord --host 0.0.0.0 --port 8081 \
+        --prefill "${P_IP}:${P_PORTS}" \
+        --decode "${D_IP}:${D_PORTS}"
+    ```
+
+    ### A2
+
+    Set `P0_IP` to the Prefill API host and `D0_IP` and `D1_IP` to the two Decode hosts.
+
+    ```bash
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
+    python3 -m coord --host 0.0.0.0 --port 8081 \
+        --prefill "${P0_IP}:9081" \
+        --decode "${D0_IP}:9900,9901,9902,9903;${D1_IP}:9900,9901,9902,9903"
+    ```
