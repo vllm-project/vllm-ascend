@@ -188,7 +188,7 @@ def _save_entries(worker, request, view, group, hashes, snapshots, snapshot_scop
     return entries
 
 
-def _open_puts(worker, slots):
+def _open_puts(worker, slots, *, required_keys: set[str] | frozenset[str] = frozenset()):
     # One metadata RPC per batch across requests and groups, with each group's
     # own object size. Deduplication also prevents duplicate concurrent writers.
     sizes: dict[str, int] = {}
@@ -196,7 +196,11 @@ def _open_puts(worker, slots):
         if key in sizes and sizes[key] != size:
             raise ValueError("Mooncake offload key has inconsistent object sizes")
         sizes[key] = size
-    missing = worker._filter_pool_existing_keys(list(sizes))
+    key_list = list(sizes)
+    if required_keys.intersection(sizes):
+        missing = worker._filter_pool_existing_keys(key_list, raise_on_error=True)
+    else:
+        missing = worker._filter_pool_existing_keys(key_list)
     if not missing:
         return
     started = set()
@@ -210,11 +214,22 @@ def _open_puts(worker, slots):
         # Like the layerwise path, leave an existing PUT to its owner.
         # The competing writer may still be in flight during an existence probe.
         rejected = [key for key, code in zip(missing, codes, strict=True) if code not in (0, _OBJECT_ALREADY_EXISTS)]
-        if rejected and (failed := worker._filter_pool_existing_keys(rejected)):
-            logger.error("Mooncake offload could not open a required PUT session, failed=%d", len(failed))
+        if rejected:
+            if required_keys.intersection(rejected):
+                failed = worker._filter_pool_existing_keys(rejected, raise_on_error=True)
+            else:
+                failed = worker._filter_pool_existing_keys(rejected)
+            if failed:
+                logger.error("Mooncake offload could not open a required PUT session, failed=%d", len(failed))
+                if required_keys.intersection(failed):
+                    raise RuntimeError(
+                        f"Mooncake offload could not open required snapshot PUT session (failed={len(failed)})"
+                    )
     except BatchResultShapeError as exc:
         worker._queue_layerwise_revoke_keys(list(started))
         logger.error("Invalid offload PUT results: %s", exc)
+        if required_keys.intersection(missing):
+            raise
         return
     except Exception:
         worker._queue_layerwise_revoke_keys(list(started))
@@ -248,6 +263,7 @@ def prepare_offload_sessions(
     groups: dict[int, list[ReqMeta]] = {group: [] for group in _local_cache_groups(worker)}
     get_slots = []
     put_slots: list[tuple[ReqMeta, str, int | None, int]] = []
+    required_put_keys: set[str] = set()
     next_snapshots: dict[str, dict[int, dict[int, BlockKeySnapshot]]] = {}
     for request_index, request in enumerate(requests):
         assert snapshot_batch_id is not None
@@ -281,12 +297,14 @@ def prepare_offload_sessions(
                 get_slots.append((view, key, request.block_ids_by_group[group][index], index))
             group_snapshots = snapshots.setdefault(group, previous.get(group, {}).copy())
             saves = _save_entries(worker, request, view, group, hashes, group_snapshots, snapshot_scope)
+            snapshot_keys = {snapshot.key for snapshot in group_snapshots.values()}
+            required_put_keys.update(key for key, _ in saves if key in snapshot_keys)
             put_slots.extend((view, key, slot, sum(worker.group_block_len[group])) for key, slot in saves)
             groups[group].append(view)
     try:
         worker._open_layerwise_get_sessions(get_slots)
         worker._check_hybrid_load_errors()
-        _open_puts(worker, put_slots)
+        _open_puts(worker, put_slots, required_keys=required_put_keys)
         for views in groups.values():
             for view in views:
                 if not any(view.transfer.save_block_keys):
