@@ -63,20 +63,28 @@ def test_background_pd_receive_retains_destination_through_cancel(monkeypatch):
     main_thread = get_ident()
     monkeypatch.setattr(backend, "batch_copy", delayed_copy)
     worker = PoolPDWorker(SimpleNamespace(shared_pool=common, shutdown=lambda: None), background_receive=True)
-    monkeypatch.setattr(worker, "_plans", lambda *a, **kw: [plan(destination)])
-    first, queued = (PoolPDRequest(rid, 2, "prompt", [[1]], []) for rid in ("in-flight", "queued"))
+
+    def plans(request, *, keys_only=False, **kwargs):
+        return ["shared-key"] if keys_only else [plan(destination)]
+
+    monkeypatch.setattr(worker, "_plans", plans)
+    first, queued = (PoolPDRequest(rid, 2, "prompt", [[1]], [], handoff_id=rid) for rid in ("in-flight", "queued"))
+    assert backend.soft_pin_add(["shared-key", "shared-key"], 60000) == [0, 0]
     try:
         worker.start_load(PoolPDMetadata(step(), receives=[first, queued]))
         assert entered.wait(5)
         worker.finish()  # Old decode can finish its step before the native read returns.
         result = worker.take_results({"in-flight", "queued"})
         assert result.finished_recving == {"queued"} and not result.failed_recving
+        # Only the queued handoff can be released while the copy is blocked.
+        assert backend.soft_pins == {"shared-key": 1}
         assert not backend.leases and destination.raw == bytes(8)
         release.set()
         worker.receives["in-flight"].result(timeout=5)
         assert worker.take_results().finished_recving == {"in-flight"}
         assert not worker.take_results().finished_recving
         assert destination.raw == source.raw and not backend.leases
+        assert not backend.soft_pins
     finally:
         release.set()
         worker.shutdown()
