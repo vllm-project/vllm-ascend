@@ -8,6 +8,7 @@ import json
 import httpx
 import pytest
 
+from tests.e2e.common import prefix_cache
 from tests.e2e.common import prefix_cache_performance as perf
 
 _CALIBRATION = {
@@ -43,9 +44,9 @@ def test_truncated_prefill_requires_two_primer_suffix_tokens():
 
 def test_metric_parsing_distinguishes_missing_measurements_and_counter_resets():
     with pytest.raises(AssertionError, match="Missing APC counters"):
-        perf._parse_counters("vllm:prefix_cache_hits_total 0\n", perf._LOCAL_METRICS)
+        prefix_cache.parse_apc_counters("vllm:prefix_cache_hits_total 0\n", prefix_cache.LOCAL_CACHE_METRICS)
     with pytest.raises(AssertionError, match="Counter reset"):
-        perf._counter_deltas(
+        prefix_cache.counter_deltas(
             {"engine": {perf._REQUESTS: 5}}, {"engine": {perf._REQUESTS: 1}}, ("engine",), (perf._REQUESTS,)
         )
 
@@ -111,9 +112,9 @@ def test_calibration_records_both_roles_and_gate_rejects_regression(monkeypatch,
             if request.url.path == "/metrics":
                 counters = {perf._REQUESTS: requests}
                 if request.url.host == "p":
-                    counters.update(zip(perf._LOCAL_METRICS, (queries, hits)))
+                    counters.update(zip(prefix_cache.LOCAL_CACHE_METRICS, (queries, hits)))
                 else:
-                    counters.update(zip(perf._EXTERNAL_METRICS, (external, external)))
+                    counters.update(zip(prefix_cache.EXTERNAL_CACHE_METRICS, (external, external)))
                 return httpx.Response(200, text="".join(f"{key} {value}\n" for key, value in counters.items()))
             payload = json.loads(request.content)
             prefix = tuple(payload["prompt"][:16])

@@ -13,7 +13,14 @@ from time import perf_counter
 from uuid import uuid4
 
 import httpx
-from prometheus_client.parser import text_string_to_metric_families
+
+from tests.e2e.common.prefix_cache import (
+    EXTERNAL_CACHE_METRICS,
+    LOCAL_CACHE_METRICS,
+    cache_hit_stats,
+    counter_deltas,
+    parse_apc_counters,
+)
 
 _TOKEN_SOURCE = (
     "A writer documents an experiment in which the same long passage precedes "
@@ -22,8 +29,6 @@ _TOKEN_SOURCE = (
     "numbers 0 1 2 3 4 5 6 7 8 9. Each question has a separate answer."
 )
 _REQUESTS = "vllm:request_success_total"
-_LOCAL_METRICS = ("vllm:prefix_cache_queries_total", "vllm:prefix_cache_hits_total")
-_EXTERNAL_METRICS = ("vllm:external_prefix_cache_queries_total", "vllm:external_prefix_cache_hits_total")
 _WINDOW_LIMITS = {"ttft_p90_ms_max": "ttft_p90_ms", "tpot_p90_ms_max": "tpot_p90_ms", "output_tps_min": "output_tps"}
 _PAIR_LIMITS = (
     "hot_ttft_on_off_ratio_max",
@@ -209,42 +214,21 @@ async def _burst(
     return [result for result in results if not isinstance(result, BaseException)], elapsed
 
 
-def _parse_counters(content: str, names: tuple[str, ...]) -> dict[str, float]:
-    values: dict[str, float] = {}
-    for family in text_string_to_metric_families(content):
-        for sample in family.samples:
-            if sample.name in names:
-                assert math.isfinite(sample.value) and sample.value >= 0, f"Invalid metric {sample.name}"
-                values[sample.name] = values.get(sample.name, 0.0) + sample.value
-    assert all(name in values for name in names), f"Missing APC counters: {sorted(set(names) - values.keys())}"
-    return values
-
-
 async def _metrics(client: httpx.AsyncClient, urls: dict[str, tuple[str, ...]]) -> dict[str, dict[str, float]]:
     async def collect(url: str, names: tuple[str, ...]) -> dict[str, float]:
         response = await client.get(f"{url}/metrics")
         response.raise_for_status()
-        return _parse_counters(response.text, names)
+        return parse_apc_counters(response.text, names)
 
     values = await asyncio.gather(*(collect(url, names) for url, names in urls.items()))
     return dict(zip(urls, values))
-
-
-def _counter_deltas(before: dict, after: dict, urls: tuple[str, ...], names: tuple[str, ...]) -> dict[str, float]:
-    deltas = dict.fromkeys(names, 0.0)
-    for url in urls:
-        for name in names:
-            change = after[url][name] - before[url][name]
-            assert change >= 0, f"Counter reset at {url}: {name}"
-            deltas[name] += change
-    return deltas
 
 
 async def _wait_for_scrape(client: httpx.AsyncClient, endpoints: dict, roles: list, before: dict, count: int) -> dict:
     deadline = perf_counter() + 15
     while True:
         after = await _metrics(client, endpoints)
-        finished = [_counter_deltas(before, after, urls, (_REQUESTS,))[_REQUESTS] for urls in roles]
+        finished = [counter_deltas(before, after, urls, (_REQUESTS,))[_REQUESTS] for urls in roles]
         assert all(actual <= count for actual in finished), (
             f"APC performance observed other traffic/retries in the measurement window: {finished}, expected {count}"
         )
@@ -260,12 +244,6 @@ def _p90(values: list[float]) -> float:
     low = math.floor(index)
     high = math.ceil(index)
     return ordered[low] + (index - low) * (ordered[high] - ordered[low])
-
-
-def _hit_stats(deltas: dict[str, float], names: tuple[str, str]) -> dict:
-    queried, hit = (deltas[name] for name in names)
-    assert 0 <= hit <= queried, f"Invalid hit/query delta: {deltas}"
-    return {"queried_tokens": queried, "hit_tokens": hit, "hit_ratio": hit / queried if queried else None}
 
 
 async def run_apc_performance_round(
@@ -286,8 +264,8 @@ async def run_apc_performance_round(
     external_urls = tuple(url.rstrip("/") for url in external_metrics_urls)
     all_urls = local_urls + external_urls
     assert local_urls and len(set(all_urls)) == len(all_urls), "APC metric endpoints must be distinct per engine"
-    endpoints: dict[str, tuple[str, ...]] = {url: (_REQUESTS, *_LOCAL_METRICS) for url in local_urls}
-    endpoints.update({url: (_REQUESTS, *_EXTERNAL_METRICS) for url in external_urls})
+    endpoints: dict[str, tuple[str, ...]] = {url: (_REQUESTS, *LOCAL_CACHE_METRICS) for url in local_urls}
+    endpoints.update({url: (_REQUESTS, *EXTERNAL_CACHE_METRICS) for url in external_urls})
     roles = [urls for urls in (local_urls, external_urls) if urls]
     report = {"mode": options["mode"], "apc_enabled": enabled, "model": model, "windows": {}}
     artifact_name = f"apc-perf-{'on' if enabled else 'off'}.json"
@@ -330,9 +308,13 @@ async def run_apc_performance_round(
                 tokens = 1 if phase == "prime" else output_tokens
                 requests, elapsed = await _burst(client, request_url, model, prompts, options, tokens)
                 after = await _wait_for_scrape(client, endpoints, roles, before, len(prompts))
-                local = _hit_stats(_counter_deltas(before, after, local_urls, _LOCAL_METRICS), _LOCAL_METRICS)
+                local = cache_hit_stats(
+                    counter_deltas(before, after, local_urls, LOCAL_CACHE_METRICS), LOCAL_CACHE_METRICS
+                )
                 external = (
-                    _hit_stats(_counter_deltas(before, after, external_urls, _EXTERNAL_METRICS), _EXTERNAL_METRICS)
+                    cache_hit_stats(
+                        counter_deltas(before, after, external_urls, EXTERNAL_CACHE_METRICS), EXTERNAL_CACHE_METRICS
+                    )
                     if external_urls
                     else None
                 )

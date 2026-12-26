@@ -198,10 +198,6 @@ benchmarks:
       - python3 -m tools.kimi31_nightly_helper prepare
 
   # Order 1: 16K_1_0prefix, cold cache.
-  kimi31_s1_r1_cache_before:
-    case_type: curl_cmd
-    cmds:
-      - 'python3 -m tools.kimi31_nightly_helper snapshot s1_r1 before'
   perf_kimi31_s1_r1_formal:
     <<: &kimi31_perf
       case_type: performance
@@ -219,11 +215,11 @@ benchmarks:
     max_out_len: 1
     input_throughput_baseline: 4469
     input_throughput_threshold: 0.95
-    ttft_p90_ms_max: 3700
-  kimi31_s1_r1_cache_after:
-    case_type: curl_cmd
-    cmds:
-      - 'python3 -m tools.kimi31_nightly_helper snapshot s1_r1 after'
+    prefix_cache_validation:
+      report: kimi31-cache/s1_r1.json
+      expect_cold: true
+      require_external_hits: true
+      max_p90_ttft_ms: 3700
 
   # Order 2: 128K_1_90prefix, shared 90% prefix warmed using distinct full prompts.
   perf_kimi31_s2_r1_warmup:
@@ -233,10 +229,6 @@ benchmarks:
     num_prompts: 2
     batch_size: 1
     max_out_len: 1
-  kimi31_s2_r1_cache_before:
-    case_type: curl_cmd
-    cmds:
-      - 'python3 -m tools.kimi31_nightly_helper snapshot s2_r1 before'
   perf_kimi31_s2_r1_formal:
     <<: *kimi31_perf
     request_conf: vllm_api_stream_chat_kimi31_s2_r1
@@ -246,17 +238,13 @@ benchmarks:
     max_out_len: 1
     input_throughput_baseline: 46933
     input_throughput_threshold: 0.95
-    ttft_p90_ms_max: 8500
-  kimi31_s2_r1_cache_after:
-    case_type: curl_cmd
-    cmds:
-      - 'python3 -m tools.kimi31_nightly_helper snapshot s2_r1 after'
+    prefix_cache_validation:
+      report: kimi31-cache/s2_r1.json
+      min_cache_hit_ratio: 0.85
+      require_external_hits: true
+      max_p90_ttft_ms: 8500
 
   # Order 3: 128K_1_0prefix, cold cache on the shared-prefix dataset.
-  kimi31_s3_r1_cache_before:
-    case_type: curl_cmd
-    cmds:
-      - 'python3 -m tools.kimi31_nightly_helper snapshot s3_r1 before'
   perf_kimi31_s3_r1_formal:
     <<: *kimi31_perf
     request_conf: vllm_api_stream_chat_kimi31_cold
@@ -266,11 +254,11 @@ benchmarks:
     max_out_len: 1
     input_throughput_baseline: 5661
     input_throughput_threshold: 0.95
-    ttft_p90_ms_max: 21200
-  kimi31_s3_r1_cache_after:
-    case_type: curl_cmd
-    cmds:
-      - 'python3 -m tools.kimi31_nightly_helper snapshot s3_r1 after'
+    prefix_cache_validation:
+      report: kimi31-cache/s3_r1.json
+      expect_cold: true
+      require_external_hits: true
+      max_p90_ttft_ms: 21200
 
   # Order 4: 16K_1K_near100prefix, warmed with one distinct prompt.
   perf_kimi31_s4_r1_warmup:
@@ -280,10 +268,6 @@ benchmarks:
     num_prompts: 1
     batch_size: 1
     max_out_len: 1
-  kimi31_s4_r1_cache_before:
-    case_type: curl_cmd
-    cmds:
-      - 'python3 -m tools.kimi31_nightly_helper snapshot s4_r1 before'
   perf_kimi31_s4_r1_formal:
     <<: *kimi31_perf
     request_conf: vllm_api_stream_chat_kimi31_s4_r1
@@ -292,14 +276,15 @@ benchmarks:
     batch_size: 12
     max_out_len: 1024
     tpot_threshold: 31
-    ttft_p90_ms_max: 4700
+    prefix_cache_validation:
+      report: kimi31-cache/s4_r1.json
+      min_cache_hit_ratio: 0.90
+      require_external_hits: true
+      check_spec_decode: true
+      max_p90_ttft_ms: 4700
     # Minimum aggregate output throughput in tokens/s (baseline * threshold).
     baseline: 330
     threshold: 1.0
-  kimi31_s4_r1_cache_after:
-    case_type: curl_cmd
-    cmds:
-      - 'python3 -m tools.kimi31_nightly_helper snapshot s4_r1 after'
 
   # Order 5: 128K_1K_near100prefix, warmed with one distinct prompt.
   perf_kimi31_s5_r1_warmup:
@@ -309,10 +294,6 @@ benchmarks:
     num_prompts: 1
     batch_size: 1
     max_out_len: 1
-  kimi31_s5_r1_cache_before:
-    case_type: curl_cmd
-    cmds:
-      - 'python3 -m tools.kimi31_nightly_helper snapshot s5_r1 before'
   perf_kimi31_s5_r1_formal:
     <<: *kimi31_perf
     request_conf: vllm_api_stream_chat_kimi31_s5_r1
@@ -321,13 +302,14 @@ benchmarks:
     batch_size: 6
     max_out_len: 1024
     tpot_threshold: 31
-    ttft_p90_ms_max: 1800
+    prefix_cache_validation:
+      report: kimi31-cache/s5_r1.json
+      min_cache_hit_ratio: 0.95
+      require_external_hits: true
+      check_spec_decode: true
+      max_p90_ttft_ms: 1800
     baseline: 185
     threshold: 1.0
-  kimi31_s5_r1_cache_after:
-    case_type: curl_cmd
-    cmds:
-      - 'python3 -m tools.kimi31_nightly_helper snapshot s5_r1 after'
   acc_gsm8k:
     case_type: accuracy
     dataset_path: /root/.cache/modelscope/hub/datasets/Ares8364/gsm8k
