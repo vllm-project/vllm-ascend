@@ -17,6 +17,7 @@
 #define OP_API_COMMON_ADAPTER
 
 #include <fstream>
+#include <string>
 #include <torch/types.h>
 #include <ATen/Tensor.h>
 #include <acl/acl_base.h>
@@ -398,11 +399,12 @@ inline at::Tensor CopyScalarToDevice(const c10::Scalar &cpu_scalar,
       scalar_to_tensor(cpu_scalar).to(scalar_data_type));
 }
 
-inline void Release(aclTensor *p);
-inline void Release(aclScalar *p);
-inline void Release(aclIntArray *p);
-inline void Release(aclBoolArray *p);
-inline void Release(aclTensorList *p);
+inline void Release(aclTensor *p) noexcept;
+inline void Release(aclScalar *p) noexcept;
+inline void Release(aclIntArray *p) noexcept;
+inline void Release(aclFloatArray *p) noexcept;
+inline void Release(aclBoolArray *p) noexcept;
+inline void Release(aclTensorList *p) noexcept;
 
 inline aclTensor *ConvertType(const at::Tensor &at_tensor) {
   static const auto aclCreateTensor = GET_OP_API_FUNC(aclCreateTensor);
@@ -626,63 +628,157 @@ auto ConvertToOpApiFunc(const Tuple &params, void *opApiAddr) {
                             std::make_index_sequence<size>{});
 }
 
-inline void Release(aclTensor *p) {
-  if (p == nullptr) {
-    return;
+struct OpApiCleanupSymbols {
+  _aclDestroyTensor destroy_tensor = nullptr;
+  _aclDestroyScalar destroy_scalar = nullptr;
+  _aclDestroyIntArray destroy_int_array = nullptr;
+  _aclDestroyFloatArray destroy_float_array = nullptr;
+  _aclDestroyBoolArray destroy_bool_array = nullptr;
+  _aclDestroyTensorList destroy_tensor_list = nullptr;
+  _aclDestroyAclOpExecutor destroy_executor = nullptr;
+};
+
+inline void *ResolveOpApiCleanupSymbolAddr(const char *api_name) noexcept {
+  void *addr = nullptr;
+  try {
+    addr = GetOpApiFuncAddr(api_name);
+  } catch (...) {
+    addr = nullptr;
   }
-  static const auto aclDestroyTensor = GET_OP_API_FUNC(aclDestroyTensor);
-  if (aclDestroyTensor == nullptr) {
-    return;
+  if (addr == nullptr) {
+    addr = dlsym(RTLD_DEFAULT, api_name);
   }
-  aclDestroyTensor(p);
+  return addr;
 }
 
-inline void Release(aclScalar *p) {
-  if (p == nullptr) {
-    return;
-  }
-  static const auto aclDestroyScalar = GET_OP_API_FUNC(aclDestroyScalar);
-  if (aclDestroyScalar == nullptr) {
-    return;
-  }
-  aclDestroyScalar(p);
+inline const OpApiCleanupSymbols &PreResolveOpApiCleanupSymbols() noexcept {
+  static const OpApiCleanupSymbols symbols = []() noexcept {
+    OpApiCleanupSymbols resolved{};
+    resolved.destroy_tensor = reinterpret_cast<_aclDestroyTensor>(
+        ResolveOpApiCleanupSymbolAddr("aclDestroyTensor"));
+    resolved.destroy_scalar = reinterpret_cast<_aclDestroyScalar>(
+        ResolveOpApiCleanupSymbolAddr("aclDestroyScalar"));
+    resolved.destroy_int_array = reinterpret_cast<_aclDestroyIntArray>(
+        ResolveOpApiCleanupSymbolAddr("aclDestroyIntArray"));
+    resolved.destroy_float_array = reinterpret_cast<_aclDestroyFloatArray>(
+        ResolveOpApiCleanupSymbolAddr("aclDestroyFloatArray"));
+    resolved.destroy_bool_array = reinterpret_cast<_aclDestroyBoolArray>(
+        ResolveOpApiCleanupSymbolAddr("aclDestroyBoolArray"));
+    resolved.destroy_tensor_list = reinterpret_cast<_aclDestroyTensorList>(
+        ResolveOpApiCleanupSymbolAddr("aclDestroyTensorList"));
+    resolved.destroy_executor = reinterpret_cast<_aclDestroyAclOpExecutor>(
+        ResolveOpApiCleanupSymbolAddr("aclDestroyAclOpExecutor"));
+    return resolved;
+  }();
+  return symbols;
 }
 
-inline void Release(aclIntArray *p) {
+inline void Release(aclTensor *p) noexcept {
   if (p == nullptr) {
     return;
   }
-  static const auto aclDestroyIntArray = GET_OP_API_FUNC(aclDestroyIntArray);
-  if (aclDestroyIntArray == nullptr) {
-    return;
+  try {
+    const auto &symbols = PreResolveOpApiCleanupSymbols();
+    _aclDestroyTensor fn = symbols.destroy_tensor;
+    if (fn == nullptr) {
+      fn = reinterpret_cast<_aclDestroyTensor>(
+          dlsym(RTLD_DEFAULT, "aclDestroyTensor"));
+    }
+    if (fn != nullptr) {
+      fn(p);
+    }
+  } catch (...) {
   }
-
-  aclDestroyIntArray(p);
 }
 
-inline void Release(aclBoolArray *p) {
+inline void Release(aclScalar *p) noexcept {
   if (p == nullptr) {
     return;
   }
-  static const auto aclDestroyBoolArray = GET_OP_API_FUNC(aclDestroyBoolArray);
-  if (aclDestroyBoolArray == nullptr) {
-    return;
+  try {
+    const auto &symbols = PreResolveOpApiCleanupSymbols();
+    _aclDestroyScalar fn = symbols.destroy_scalar;
+    if (fn == nullptr) {
+      fn = reinterpret_cast<_aclDestroyScalar>(
+          dlsym(RTLD_DEFAULT, "aclDestroyScalar"));
+    }
+    if (fn != nullptr) {
+      fn(p);
+    }
+  } catch (...) {
   }
-
-  aclDestroyBoolArray(p);
 }
 
-inline void Release(aclTensorList *p) {
+inline void Release(aclIntArray *p) noexcept {
   if (p == nullptr) {
     return;
   }
-  static const auto aclDestroyTensorList =
-      GET_OP_API_FUNC(aclDestroyTensorList);
-  if (aclDestroyTensorList == nullptr) {
+  try {
+    const auto &symbols = PreResolveOpApiCleanupSymbols();
+    _aclDestroyIntArray fn = symbols.destroy_int_array;
+    if (fn == nullptr) {
+      fn = reinterpret_cast<_aclDestroyIntArray>(
+          dlsym(RTLD_DEFAULT, "aclDestroyIntArray"));
+    }
+    if (fn != nullptr) {
+      fn(p);
+    }
+  } catch (...) {
+  }
+}
+
+inline void Release(aclFloatArray *p) noexcept {
+  if (p == nullptr) {
     return;
   }
+  try {
+    const auto &symbols = PreResolveOpApiCleanupSymbols();
+    _aclDestroyFloatArray fn = symbols.destroy_float_array;
+    if (fn == nullptr) {
+      fn = reinterpret_cast<_aclDestroyFloatArray>(
+          dlsym(RTLD_DEFAULT, "aclDestroyFloatArray"));
+    }
+    if (fn != nullptr) {
+      fn(p);
+    }
+  } catch (...) {
+  }
+}
 
-  aclDestroyTensorList(p);
+inline void Release(aclBoolArray *p) noexcept {
+  if (p == nullptr) {
+    return;
+  }
+  try {
+    const auto &symbols = PreResolveOpApiCleanupSymbols();
+    _aclDestroyBoolArray fn = symbols.destroy_bool_array;
+    if (fn == nullptr) {
+      fn = reinterpret_cast<_aclDestroyBoolArray>(
+          dlsym(RTLD_DEFAULT, "aclDestroyBoolArray"));
+    }
+    if (fn != nullptr) {
+      fn(p);
+    }
+  } catch (...) {
+  }
+}
+
+inline void Release(aclTensorList *p) noexcept {
+  if (p == nullptr) {
+    return;
+  }
+  try {
+    const auto &symbols = PreResolveOpApiCleanupSymbols();
+    _aclDestroyTensorList fn = symbols.destroy_tensor_list;
+    if (fn == nullptr) {
+      fn = reinterpret_cast<_aclDestroyTensorList>(
+          dlsym(RTLD_DEFAULT, "aclDestroyTensorList"));
+    }
+    if (fn != nullptr) {
+      fn(p);
+    }
+  } catch (...) {
+  }
 }
 
 inline void DestroyAclOpExecutorIfValid(aclOpExecutor *executor) noexcept {
@@ -694,30 +790,32 @@ inline void DestroyAclOpExecutorIfValid(aclOpExecutor *executor) noexcept {
   if (executor == nullptr) {
     return;
   }
-  static const auto destroy_fn = []() -> DestroyExecutorFn {
-    void *addr = GetOpApiFuncAddr("aclDestroyAclOpExecutor");
-    if (addr == nullptr) {
-      addr = dlsym(RTLD_DEFAULT, "aclDestroyAclOpExecutor");
+  try {
+    const auto &symbols = PreResolveOpApiCleanupSymbols();
+    DestroyExecutorFn destroy_fn = symbols.destroy_executor;
+    if (destroy_fn == nullptr) {
+      destroy_fn = reinterpret_cast<DestroyExecutorFn>(
+          dlsym(RTLD_DEFAULT, "aclDestroyAclOpExecutor"));
     }
-    return reinterpret_cast<DestroyExecutorFn>(addr);
-  }();
-  if (destroy_fn != nullptr) {
-    destroy_fn(executor);
+    if (destroy_fn != nullptr) {
+      destroy_fn(executor);
+    }
+  } catch (...) {
   }
 }
 
 template <typename T>
-void Release(T value) {
+void Release(T value) noexcept {
   (void)value;
 }
 
 template <typename Tuple, size_t... I>
-void CallRelease(Tuple t, std::index_sequence<I...>) {
+void CallRelease(Tuple t, std::index_sequence<I...>) noexcept {
   (void)std::initializer_list<int>{(Release(std::get<I>(t)), 0)...};
 }
 
 template <typename Tuple>
-void ReleaseConvertTypes(Tuple &t) {
+void ReleaseConvertTypes(Tuple &t) noexcept {
   static constexpr auto size = std::tuple_size<Tuple>::value;
   CallRelease(t, std::make_index_sequence<size>{});
 }
@@ -729,6 +827,7 @@ constexpr auto ConvertTypes(Ts &... args) {
 
 template <typename... Ts>
 auto ConvertTypesExceptionSafe(Ts &... args) {
+  (void)PreResolveOpApiCleanupSymbols();
   auto release_one = [](auto &val) noexcept { Release(val); };
   std::tuple<vllm_ascend::op_api_detail::OwnedConvertedArg<
       decltype(ConvertType(args)), decltype(release_one)>...>
@@ -857,13 +956,15 @@ typedef void (*ReleaseHugeMem)(void *, bool);
     const char *_api_name = (api_name_str);                                   \
     auto _get_ws_func = (get_ws_func);                                        \
     auto _op_api_func = (op_api_func);                                        \
+    TORCH_CHECK(_get_ws_func != nullptr && _op_api_func != nullptr,           \
+                _api_name, " or ", _api_name, "GetWorkspaceSize is null.");   \
+    (void)PreResolveOpApiCleanupSymbols();                                    \
+    std::string _op_name_str(_api_name);                                      \
     static const auto initMemAddr =                                           \
         GetOpApiFuncAddr("InitHugeMemThreadLocal");                           \
     static const auto unInitMemAddr =                                         \
         GetOpApiFuncAddr("UnInitHugeMemThreadLocal");                         \
     static const auto releaseMemAddr = GetOpApiFuncAddr("ReleaseHugeMem");    \
-    TORCH_CHECK(_get_ws_func != nullptr && _op_api_func != nullptr,           \
-                _api_name, " or ", _api_name, "GetWorkspaceSize is null.");   \
     auto acl_stream = c10_npu::getCurrentNPUStream().stream(false);           \
     uint64_t workspace_size = 0;                                              \
     uint64_t *workspace_size_addr = &workspace_size;                          \
@@ -914,25 +1015,18 @@ typedef void (*ReleaseHugeMem)(void *, bool);
       workspace_addr =                                                        \
           const_cast<void *>(workspace_tensor.storage().data());              \
     }                                                                         \
-    auto _task_owner = vllm_ascend::op_api_detail::MakeExecTaskResourceOwner( \
-        converted_params, executor, std::move(workspace_tensor),              \
-        [](auto &p) noexcept { ReleaseConvertTypes(p); },                     \
-        [](aclOpExecutor *e) noexcept { DestroyAclOpExecutorIfValid(e); },    \
-        [releaseMemFunc]() noexcept {                                         \
-          if (releaseMemFunc) {                                               \
-            releaseMemFunc(nullptr, false);                                   \
-          }                                                                   \
-        });                                                                   \
-    /* Ownership transferred to _task_owner; disarm caller-side guards. */    \
-    _executor_guard.dismiss();                                                \
-    _params_guard.dismiss();                                                  \
-    _huge_mem_release_guard.dismiss();                                        \
+    auto _task_owner =                                                        \
+        vllm_ascend::op_api_detail::MakeDeferredExecTaskResourceOwner(        \
+            converted_params, executor, std::move(workspace_tensor),          \
+            [](auto &p) noexcept { ReleaseConvertTypes(p); },                 \
+            [](aclOpExecutor *e) noexcept { DestroyAclOpExecutorIfValid(e); },\
+            [releaseMemFunc]() noexcept {                                     \
+              if (releaseMemFunc) {                                           \
+                releaseMemFunc(nullptr, false);                               \
+              }                                                               \
+            });                                                               \
     auto _task_slot = vllm_ascend::op_api_detail::MakeTaskOwnerSlot(          \
-        std::move(_task_owner));                                              \
-    auto _pre_enqueue_abort_guard =                                           \
-        vllm_ascend::op_api_detail::MakePreEnqueueAbortGuard(_task_slot);     \
-    auto acl_call = vllm_ascend::op_api_detail::MakeExecTaskCallback(         \
-        _task_slot,                                                           \
+        std::move(_task_owner),                                               \
         [workspace_addr, workspace_size, acl_stream, _op_api_func,            \
          _api_name](auto &owner) -> int {                                     \
           owner.mark_executor_consumed();                                     \
@@ -948,16 +1042,17 @@ typedef void (*ReleaseHugeMem)(void *, bool);
           owner.release_post_exec();                                          \
           return api_ret;                                                     \
         });                                                                   \
-    at_npu::native::OpCommand cmd;                                            \
-    cmd.Name(_api_name);                                                      \
-    cmd.SetCustomHandler(std::move(acl_call));                                \
-    {                                                                         \
-      auto _in_run_guard =                                                    \
-          vllm_ascend::op_api_detail::MakeScopedInRun(_task_slot);            \
-      cmd.Run();                                                              \
-    }                                                                         \
-    _task_slot->commit();                                                     \
-    _pre_enqueue_abort_guard.dismiss();                                       \
+    std::function<int()> acl_call(                                            \
+        vllm_ascend::op_api_detail::MakeExecTaskCallback(_task_slot));        \
+    /* Only after both _task_slot and acl_call succeed: arm slot & disarm     \
+       caller-side guards atomically (all noexcept). */                       \
+    _task_slot->arm();                                                        \
+    _executor_guard.dismiss();                                                \
+    _params_guard.dismiss();                                                  \
+    _huge_mem_release_guard.dismiss();                                        \
+    _task_slot.reset();                                                       \
+    at_npu::native::OpCommand::RunOpApiV2(_op_name_str, acl_call);            \
+    acl_call = nullptr;                                                       \
   } while (false)
 
 #endif
