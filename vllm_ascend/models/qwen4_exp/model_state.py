@@ -78,6 +78,15 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
             and (vllm_config.speculative_config is None or vllm_config.speculative_config.method == "mtp")
             and vllm_config.parallel_config.prefill_context_parallel_size == 1
         )
+        # No-spec FULL-graph decode keeps a fixed per-bucket request layout.
+        # The fused QSA metadata kernel updates the persistent indexer buffers
+        # in place, and the raw/compressed indexer builders share the request
+        # and logical-position intermediates computed from the same contract.
+        self._use_qsa_decode_fastpath = (
+            getattr(vllm_config, "speculative_config", None) is None
+            and getattr(vllm_config.parallel_config, "prefill_context_parallel_size", 1) == 1
+            and getattr(vllm_config.parallel_config, "decode_context_parallel_size", 1) == 1
+        )
         if self.uses_ngram_embedding and vllm_config.parallel_config.prefill_context_parallel_size > 1:
             # DualChunkSwap can put two segments of each request on one rank.
             capacity = 2 * self.max_num_reqs
@@ -158,6 +167,23 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
             mode == CUDAGraphMode.FULL and batch.num_tokens == batch.num_tokens_after_padding
         )
 
+    def _should_use_qsa_decode_fastpath(self, batch: AscendInputBatch, mode: CUDAGraphMode, for_capture: bool) -> bool:
+        if not self._use_qsa_decode_fastpath or for_capture or batch.is_dummy:
+            return False
+        if mode != CUDAGraphMode.FULL:
+            return False
+        if getattr(batch, "has_prefill", False):
+            return False
+        is_prefilling_np = getattr(batch, "is_prefilling_np", None)
+        if is_prefilling_np is not None and bool(is_prefilling_np[: int(batch.num_reqs)].any()):
+            return False
+        num_tokens = int(batch.num_tokens_after_padding)
+        num_reqs = int(batch.num_reqs_after_padding)
+        if num_tokens <= 0 or num_tokens != num_reqs:
+            return False
+        max_query_len = getattr(batch, "max_query_len", None)
+        return max_query_len is None or int(max_query_len) == 1
+
     def prepare_attn(
         self,
         input_batch: AscendInputBatch,
@@ -173,8 +199,15 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         from .qsa import qsa_metadata_build_scope
 
         full_graph = (cudagraph_mode == CUDAGraphMode.FULL) or bool(for_capture)
-        use_triton_indexer = self._should_use_triton_indexer(input_batch, cudagraph_mode, for_capture)
-        with qsa_metadata_build_scope(full_graph=full_graph, use_triton_indexer=use_triton_indexer):
+        use_triton_indexer = self._should_use_triton_indexer(
+            input_batch, cudagraph_mode, for_capture
+        ) or self._should_use_qsa_decode_fastpath(input_batch, cudagraph_mode, for_capture)
+        share_indexer_buffers = self._use_qsa_decode_fastpath and full_graph
+        with qsa_metadata_build_scope(
+            full_graph=full_graph,
+            use_triton_indexer=use_triton_indexer,
+            share_indexer_buffers=share_indexer_buffers,
+        ):
             metadata = super().prepare_attn(
                 input_batch,
                 cudagraph_mode,
