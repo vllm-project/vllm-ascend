@@ -640,7 +640,7 @@ variants:
           - '--max-num-seqs'
           - '32'
           - '--max-model-len'
-          - '1048576'
+          - '262144'
           - '--max-num-batched-tokens'
           - '4096'
           - '--gpu-memory-utilization'
