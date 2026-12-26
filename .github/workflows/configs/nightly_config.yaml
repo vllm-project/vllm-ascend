@@ -98,6 +98,11 @@ a3:
         config_file_path: Kimi-K3-MRV2-A3.yaml
         config_base_path: tests/SIT/cases/models/configs/Kimi
         size: 4
+      - name: DeepSeek-V4.1-Flash-w4a8-128k-PD-2P1D
+        config_file_path: DeepSeek-V4.1-Flash-w4a8-128k-PD-2P1D.yaml
+        config_base_path: tests/SIT/cases/models/configs/DeepSeek
+        size: 3
+        prep_host_pinned_memory: true
   double_node:
     test_config:
       - name: Kimi-K3-W4A8-E256-A3-PD-Accu-First100
