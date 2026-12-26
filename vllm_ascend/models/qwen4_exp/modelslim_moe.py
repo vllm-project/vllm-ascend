@@ -11,11 +11,12 @@ from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.lora.fused_moe import has_lora
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
-from vllm_ascend.ops.qwen_mxfp4 import quantize_qwen_mxfp4
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import MX_GROUP_SIZE
 from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
 from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
 from vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4 import AscendW4A4MXFP4DynamicFusedMoEMethod
+
+from .mxfp4 import quantize_qwen_mxfp4
 
 # (hidden size, expert intermediate size), shared by the target and its MTP layers.
 _QWEN4_35B_MOE_DIMS = (2048, 512)

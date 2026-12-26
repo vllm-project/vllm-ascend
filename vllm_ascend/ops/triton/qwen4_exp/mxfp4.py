@@ -4,7 +4,7 @@
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.ops.qwen_mxfp4 import quantize_qwen_mxfp4
+from vllm_ascend.models.qwen4_exp.mxfp4 import quantize_qwen_mxfp4
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 from .qsa_layout import (
