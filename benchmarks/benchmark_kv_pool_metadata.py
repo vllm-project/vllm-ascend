@@ -91,7 +91,10 @@ class SchedulerCase:
             "_request_trackers": {},
             "_unfinished_requests": {req_id: (None, []) for req_id in unfinished_ids},
             "_preempted_req_ids": set(),
-            "_loading_req_ids": set(),
+            "_newly_allocated_req_ids": set(),
+            "use_layerwise": False,
+            "_finished_partial_tail_metas": {},
+            "load_specs": {req_id: module.LoadSpec(0, 32, can_load=True) for req_id in self.expected_pending},
             "_async_loading_req_ids": set(),
         }.items():
             setattr(self.scheduler, name, value)
@@ -251,6 +254,7 @@ def main() -> None:
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--iterations", type=int, default=3)
+    parser.add_argument("--scheduler-only", action="store_true", help="Measure scheduler metadata without lease cases")
     args = parser.parse_args()
     if min(args.warmup, args.rounds, args.iterations) < 1:
         parser.error("warmup, rounds and iterations must be positive")
@@ -320,7 +324,8 @@ def main() -> None:
                         **measure(cases, args.warmup, args.rounds, args.iterations),
                     }
                 )
-    for count in (128, 512, 2048, 8192):
+    lease_counts = () if args.scheduler_only else (128, 512, 2048, 8192)
+    for count in lease_counts:
         cases = {label: LeaseCase(pair[1], count) for label, pair in modules.items()}
         report["cases"].append(
             {

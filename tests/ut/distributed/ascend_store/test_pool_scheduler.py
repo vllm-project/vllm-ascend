@@ -111,6 +111,7 @@ def test_layerwise_metadata_preserves_request_tables_and_skips_bulk_checkpoints(
     scheduler._async_loading_req_ids = set()
     req = ReqMeta(req_id="r1", token_len_chunk=32, can_save=True, block_hashes=[b"h"], block_ids_by_group=[[4]])
     scheduled = SimpleNamespace(req_id="r1", block_hashes=req.block_hashes)
+    scheduler.load_specs = {}
     scheduler._unfinished_requests = {"r1": (scheduled, [[4]])}
     scheduler._request_trackers = {"r1": SimpleNamespace(prefill_end_tokens=32, num_prompt_tokens=32)}
     scheduler._finished_partial_tail_metas = {}
@@ -1833,6 +1834,7 @@ def test_connector_metadata_preserves_unscheduled_request_order(unfinished_ids, 
     scheduler.kv_role = "kv_both"
     scheduler.can_put = False
     scheduler._request_trackers = {}
+    scheduler.load_specs = {req_id: LoadSpec(0, 32, can_load=True) for req_id in expected_ids}
     scheduler._unfinished_requests = {req_id: (SimpleNamespace(request_id=req_id), []) for req_id in unfinished_ids}
     scheduler._preempted_req_ids = set()
     scheduler._newly_allocated_req_ids = set()
@@ -1856,11 +1858,14 @@ def test_connector_metadata_preserves_unscheduled_request_order(unfinished_ids, 
     assert list(scheduler._unfinished_requests) == unfinished_ids
 
 
-@pytest.mark.parametrize("cleared_by", ["already-empty", "finished", "preempted", "scheduled-new"])
+@pytest.mark.parametrize("cleared_by", ["already-empty", "finished", "preempted", "scheduled-new", "no-load-specs"])
 def test_connector_metadata_without_pending_requests_does_not_scan_cached_ids(cleared_by):
     class UnusedCachedIds(list[str]):
+        def __contains__(self, item):
+            raise AssertionError("No cached-ID lookup is needed without pending loads")
+
         def __iter__(self):
-            raise AssertionError("No cached-ID scan is needed without unfinished requests")
+            raise AssertionError("No cached-ID scan is needed without pending loads")
 
     scheduler = KVPoolScheduler.__new__(KVPoolScheduler)
     scheduler.enable_partial_hash_hits = False
@@ -1869,7 +1874,7 @@ def test_connector_metadata_without_pending_requests_does_not_scan_cached_ids(cl
     scheduler._finished_partial_tail_metas = {}
     scheduler.kv_role = "kv_both"
     scheduler.can_put = False
-    scheduler.load_specs = {}
+    scheduler.load_specs = {} if cleared_by == "no-load-specs" else {"retired": LoadSpec(0, 32, can_load=False)}
     scheduler._request_trackers = {}
     scheduler._unfinished_requests = {} if cleared_by == "already-empty" else {"retired": (None, [])}
     scheduler._preempted_req_ids = set()
@@ -1887,7 +1892,9 @@ def test_connector_metadata_without_pending_requests_does_not_scan_cached_ids(cl
     metadata = scheduler.build_connector_meta(output)
 
     assert metadata.requests == []
-    assert scheduler._unfinished_requests == ({"retired": (None, [])} if cleared_by == "scheduled-new" else {})
+    assert scheduler._unfinished_requests == (
+        {"retired": (None, [])} if cleared_by in ("scheduled-new", "no-load-specs") else {}
+    )
     scheduler._process_async_load_request.assert_not_called()
     assert metadata.preempted_req_ids == output.preempted_req_ids
 
@@ -1917,6 +1924,7 @@ def test_connector_metadata_filter_has_linear_key_lookup_work():
     scheduler.kv_role = "kv_both"
     scheduler.can_put = False
     scheduler._request_trackers = {}
+    scheduler.load_specs = {req_id: LoadSpec(0, 32, can_load=True) for req_id in pending_ids}
     scheduler._unfinished_requests = {req_id: (None, []) for req_id in request_ids + pending_ids}
     scheduler._preempted_req_ids = set()
     scheduler._newly_allocated_req_ids = set()
