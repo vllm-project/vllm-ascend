@@ -61,7 +61,6 @@ def _uses_hnd_kv_cache(config: VllmConfig | None = None) -> bool:
 
 class AscendFlashAttentionBackend(AttentionBackend):
     accept_output_buffer = True
-    requires_uniform_group_causal = True
     # Both model runners use the attention layer's cache-update contract.
     # FA3 writes K/V inside forward, before reading the paged cache.
     forward_includes_kv_cache_update = True

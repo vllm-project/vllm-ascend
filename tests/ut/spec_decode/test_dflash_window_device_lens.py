@@ -56,7 +56,16 @@ def test_windowed_mla_draft_layers(monkeypatch, impl_cls, causal, provider, erro
     full.sliding_window = None
     layers["full"] = SimpleNamespace(impl=full, get_attn_backend=lambda: AscendMLABackend)
 
-    spec, cache = _setup_draft_layers(monkeypatch, layers, [causal, True])
+    spec = _spec([0])
+    spec.context_kv_only = False
+    spec.device = torch.device("cpu")
+    spec.max_num_tokens = 8
+    spec.draft_kv_cache_group_ids = [0]
+    spec.draft_attn_layer_names = set(layers)
+    spec.model = SimpleNamespace(
+        get_draft_kv_cache_layer_names=lambda: list(layers),
+        get_draft_attn_causal=lambda: [causal, True],
+    )
     states = {name: object() for name in layers}
     spec.attn_groups = [
         [
@@ -71,6 +80,9 @@ def test_windowed_mla_draft_layers(monkeypatch, impl_cls, causal, provider, erro
         "detect_draft_attn_architecture",
         lambda _groups, **_kwargs: ("MLA", provider == "flashmla", provider == "a3"),
     )
+    cache = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=[*layers, "target"])])
+    monkeypatch.setattr(DFlashSpeculator, "set_attn", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(dflash_speculator_module, "get_layers_from_vllm_config", lambda *args: layers)
 
     if error:
         with pytest.raises(ValueError, match=error):
@@ -80,31 +92,6 @@ def test_windowed_mla_draft_layers(monkeypatch, impl_cls, causal, provider, erro
         band = provider != "fia"
         assert spec._windowed_fia_layers == (() if band else ("window",))
         assert spec._windowed_flashmla_builders == ((states["window"],) if band else ())
-
-
-def test_dflash_fa3_rejects_mixed_causal_group(monkeypatch):
-    backend = SimpleNamespace(requires_uniform_group_causal=True)
-    layers = {name: SimpleNamespace(get_attn_backend=lambda: backend) for name in ("window", "full")}
-    spec, cache = _setup_draft_layers(monkeypatch, layers, [True, False])
-    with pytest.raises(ValueError, match="single causal mode"):
-        spec.set_attn(None, cache, None, None, None, kernel_block_sizes=[128])
-
-
-def _setup_draft_layers(monkeypatch, layers, causal):
-    spec = _spec([0])
-    spec.context_kv_only = False
-    spec.device = torch.device("cpu")
-    spec.max_num_tokens = 8
-    spec.draft_kv_cache_group_ids = [0]
-    spec.draft_attn_layer_names = set(layers)
-    spec.model = SimpleNamespace(
-        get_draft_kv_cache_layer_names=lambda: list(layers),
-        get_draft_attn_causal=lambda: causal,
-    )
-    cache = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=[*layers, "target"])])
-    monkeypatch.setattr(DFlashSpeculator, "set_attn", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(dflash_speculator_module, "get_layers_from_vllm_config", lambda *args: layers)
-    return spec, cache
 
 
 def _spec(lengths):
