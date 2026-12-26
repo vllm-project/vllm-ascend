@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 import torch
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
+from vllm_ascend.ascend_forward_context import mrv2_draft_routing_context
 from vllm_ascend.ops.fused_moe.moe_mlp import apply_moe_mlp
 from vllm_ascend.quantization.methods.w4a8 import w4a8
 
@@ -31,6 +32,17 @@ def _loaded_shard(k=16, n=64):
         w13_weight_scale=torch.empty(2, n, dtype=torch.int64),
         w13_scale_bias=torch.empty(2, n, dtype=torch.float32),
     )
+
+
+def _checkpoint_shard():
+    layer = _loaded_shard()
+    layer.w13_weight = torch.zeros(2, 32, 16, dtype=torch.int8)
+    layer.w2_weight = torch.zeros(2, 8, 32, dtype=torch.int8)
+    layer.w13_weight_scale = torch.ones(2, 64, 1)
+    layer.w2_weight_scale = torch.ones(2, 16, 1)
+    layer.w13_scale_bias = torch.ones(2, 64, 1)
+    layer.w2_scale_bias = torch.zeros(2, 16, 16)
+    return layer
 
 
 class TestW4A8Gmm1Backend(unittest.TestCase):
@@ -57,6 +69,9 @@ class TestW4A8Gmm1Backend(unittest.TestCase):
         self.config.quant_config.get_name.return_value = w4a8.ASCEND_QUANTIZATION_METHOD
         stack.enter_context(patch.object(w4a8, "get_current_vllm_config", return_value=self.config))
         stack.enter_context(patch.object(w4a8, "get_mc2_group", return_value=None))
+        stack.enter_context(patch.object(w4a8, "use_cann_megamoe", return_value=False))
+        stack.enter_context(patch.object(w4a8, "draft_megamoe_requires_mxfp", return_value=False))
+        stack.enter_context(patch.object(torch.Tensor, "npu", lambda t: t, create=True))
         self.method = w4a8.AscendW4A8DynamicFusedMoEMethod()
 
     def test_model_allowlist_and_forced_boundary(self):
@@ -65,7 +80,9 @@ class TestW4A8Gmm1Backend(unittest.TestCase):
         for model in (_model(), _model(kind="qwen4_exp"), _model(q38, "qwen4_exp", dims)):
             with self.subTest(model=model):
                 k, i = model.hf_text_config.hidden_size, model.hf_text_config.moe_intermediate_size
-                self.assertIs(self.method._select_cann17_gmm1(_loaded_shard(k, 2 * i), model), self.cann)
+                self.config.model_config = model
+                method = w4a8.AscendW4A8DynamicFusedMoEMethod()
+                self.assertIs(method._select_cann17_gmm1(_loaded_shard(k, 2 * i)), self.cann)
         self.probe.reset_mock()
         for model in (
             None,
@@ -75,23 +92,26 @@ class TestW4A8Gmm1Backend(unittest.TestCase):
             _model(q38, "qwen4_exp", (4096, 1024, 512)),
         ):
             with self.subTest(model=model):
-                self.assertIsNone(self.method._select_cann17_gmm1(_loaded_shard(), model))
+                self.config.model_config = model
+                method = w4a8.AscendW4A8DynamicFusedMoEMethod()
+                self.assertIsNone(method._select_cann17_gmm1(_loaded_shard()))
         self.probe.assert_not_called()
-        other = _model("Qwen3NextForCausalLM", "qwen3_next", dims)
+        self.config.model_config = _model("Qwen3NextForCausalLM", "qwen3_next", dims)
         with patch.dict(os.environ, VLLM_ASCEND_GMM1_BACKEND="cann17"):
-            self.assertIs(self.method._select_cann17_gmm1(_loaded_shard(), other), self.cann)
+            method = w4a8.AscendW4A8DynamicFusedMoEMethod()
+            self.assertIs(method._select_cann17_gmm1(_loaded_shard()), self.cann)
             with self.assertRaisesRegex(RuntimeError, "K=15"):
-                self.method._select_cann17_gmm1(_loaded_shard(k=15), other)
+                method._select_cann17_gmm1(_loaded_shard(k=15))
             self.probe.return_value = False
             with self.assertRaisesRegex(RuntimeError, "symbols unavailable"):
-                self.method._select_cann17_gmm1(_loaded_shard(), other)
+                method._select_cann17_gmm1(_loaded_shard())
 
     def _check_fallback(self, layer, reason):
         with patch.object(w4a8.logger, "warning_once") as log:
-            self.assertIsNone(self.method._select_cann17_gmm1(layer, self.config.model_config))
+            self.assertIsNone(self.method._select_cann17_gmm1(layer))
             self.assertIn(reason, str(log.call_args))
-        with patch.dict(os.environ, VLLM_ASCEND_GMM1_BACKEND="cann17"), self.assertRaisesRegex(RuntimeError, reason):
-            self.method._select_cann17_gmm1(layer, self.config.model_config)
+        with patch.object(self.method, "_gmm1_backend", "cann17"), self.assertRaisesRegex(RuntimeError, reason):
+            self.method._select_cann17_gmm1(layer)
 
     def test_missing_bindings_and_unavailable_symbols(self):
         for name in ("is_cann17_weight_nz_v2_available", "grouped_matmul_swiglu_quant_weight_nz_v2_cann"):
@@ -113,6 +133,7 @@ class TestW4A8Gmm1Backend(unittest.TestCase):
             ("w13_weight_scale", torch.empty(2, 1, 64, dtype=torch.int64), "int64"),
             ("w13_scale_bias", torch.empty(2, 64, dtype=torch.bfloat16), "float32"),
             ("w13_scale_bias", torch.empty(2, 63), "float32"),
+            ("w13_scale_bias", torch.empty(0), "weight_assist_matrix"),
             ("moe_config", SimpleNamespace(swiglu_limit=7.0), "swiglu_limit"),
             ("activation", MoEActivation.SITU, "SiLU"),
         ):
@@ -145,17 +166,78 @@ class TestW4A8Gmm1Backend(unittest.TestCase):
         self._check_fallback(_loaded_shard(), "fusion_ops_gmmswigluquant")
         self.probe.assert_not_called()
 
-    @patch.object(w4a8, "use_cann_megamoe", return_value=False)
-    @patch.object(w4a8, "draft_megamoe_requires_mxfp", return_value=False)
-    @patch.object(torch.Tensor, "npu", lambda t: t, create=True)
-    def test_load_and_repeated_mlp_dispatch(self, _draft, _mega):
+    def test_mrv2_nested_weight_load_and_capture(self):
+        # The upstream current config still has the allowlisted target throughout.
+        draft = SimpleNamespace(model_config=_model("Qwen4ExpMTP", "qwen4_exp", (2560, 640, 512)))
+        draft_layer = _checkpoint_shard()
+        with mrv2_draft_routing_context(draft):
+            method = w4a8.AscendW4A8DynamicFusedMoEMethod()
+            method.process_weights_after_loading(draft_layer)
+            self.assertIsNone(method._cann17_gmm1)
+        # Reprocessing outside the loader must retain the same owner.
+        method.process_weights_after_loading(_checkpoint_shard())
+        self.probe.assert_not_called()
+        target_layer = _checkpoint_shard()
+        self.method.process_weights_after_loading(target_layer)
+        with mrv2_draft_routing_context(draft), patch.object(w4a8, "dispose_tensor"):
+            for scheme, layer, op in ((method, draft_layer, self.legacy), (self.method, target_layer, self.cann)):
+                inputs = SimpleNamespace(
+                    hidden_states=torch.zeros(3, 16, dtype=torch.int8),
+                    dynamic_scale=torch.ones(3),
+                    activation=layer.activation,
+                    layer=layer,
+                    swiglu_limit=0.0,
+                    group_list_type=1,
+                    group_list=torch.tensor([1, 2]),
+                )
+                scheme.apply_gmm1_act_quant(inputs)
+                op.assert_called_once()
+                self.assertIs(op.call_args.kwargs["weight"][0], layer.w13_weight)
+            self.probe.assert_called_once_with()
+            # An explicit draft override bypasses only model matching.
+            draft.additional_config = {"ascend_fusion_config": {"gmm1_backend": "cann17"}}
+            forced = w4a8.AscendW4A8DynamicFusedMoEMethod()
+        forced.process_weights_after_loading(_checkpoint_shard())
+        self.assertIs(forced._cann17_gmm1, self.cann)
+
+    def test_missing_assist_is_decided_before_batch_size_is_known(self):
+        for absent in (False, True):
+            layer = _checkpoint_shard()
+            layer.w13_scale_bias = None
+            if absent:
+                del layer.w13_scale_bias
+            with self.subTest(absent=absent), patch.object(w4a8.logger, "warning_once") as log:
+                self.method.process_weights_after_loading(layer)
+                self.assertIsNone(self.method._cann17_gmm1)
+                self.assertIn("weight_assist_matrix", str(log.call_args))
+            self.assertIsNone(getattr(layer, "w13_scale_bias", None))
+        with patch.dict(os.environ, VLLM_ASCEND_GMM1_BACKEND="cann17"):
+            layer = _checkpoint_shard()
+            layer.w13_scale_bias = None
+            with self.assertRaisesRegex(RuntimeError, "weight_assist_matrix"):
+                w4a8.AscendW4A8DynamicFusedMoEMethod().process_weights_after_loading(layer)
+        self.probe.assert_not_called()
+
+    def test_compressed_tensors_uses_derived_assist_at_load(self):
+        layer = _checkpoint_shard()
+        del layer.w13_scale_bias, layer.w2_scale_bias
+        layer.w13_weight = torch.ones(2, 64, 16, dtype=torch.int8)
+        layer.w2_weight = torch.ones(2, 16, 32, dtype=torch.int8)
+        self.config.quant_config.get_name.return_value = w4a8.COMPRESSED_TENSORS_METHOD
+        method = w4a8.AscendW4A8DynamicFusedMoEMethod()
+        method.process_weights_after_loading(layer)
+        torch.testing.assert_close(layer.w13_scale_bias, torch.full((2, 64), 8.0 * 16))
+        self.assertIs(method._cann17_gmm1, self.cann)
+        self.probe.assert_called_once_with()
+
+    def test_load_and_repeated_mlp_dispatch(self):
         other = _model("Qwen3NextForCausalLM", "qwen3_next")
-        for backend, model, assist, limit, use_cann in (
-            ("auto", _model(), True, 0.0, True),
-            ("auto", other, True, 0.0, False),
-            ("cann17", other, False, None, True),
-            ("custom18", _model(), True, 0.0, False),
-            ("auto", _model(), True, 7.0, False),
+        for backend, model, limit, use_cann in (
+            ("auto", _model(), 0.0, True),
+            ("auto", other, 0.0, False),
+            ("cann17", other, None, True),
+            ("custom18", _model(), 0.0, False),
+            ("auto", _model(), 7.0, False),
         ):
             with (
                 self.subTest(backend=backend, model=model, limit=limit),
@@ -163,39 +245,37 @@ class TestW4A8Gmm1Backend(unittest.TestCase):
                 patch.object(w4a8, "get_ascend_config", return_value=SimpleNamespace(enable_fused_mc2=0)),
             ):
                 self.config.model_config = model
-                self._run_mlp(use_cann, assist, limit)
+                self.method = w4a8.AscendW4A8DynamicFusedMoEMethod()
+                self._run_mlp(use_cann, limit)
 
-    def _run_mlp(self, use_cann, assist, limit):
+    def _run_mlp(self, use_cann, limit):
         for mock in (self.cann, self.legacy, self.probe, self.format, self.fusion):
             mock.reset_mock()
-        layer = _loaded_shard()
+        layer = _checkpoint_shard()
         layer.moe_config.ep_size = 2
         layer.moe_config.swiglu_limit = limit
-        layer.w13_weight = torch.zeros(2, 32, 16, dtype=torch.int8)
-        layer.w2_weight = torch.zeros(2, 8, 32, dtype=torch.int8)
-        layer.w13_weight_scale = torch.ones(2, 64, 1)
-        layer.w2_weight_scale = torch.ones(2, 16, 1)
-        layer.w13_scale_bias = torch.zeros(2, 64, 1) if assist else None
-        layer.w2_scale_bias = torch.zeros(2, 16, 16)
         self.method.process_weights_after_loading(layer)
         selected, other = (self.cann, self.legacy) if use_cann else (self.legacy, self.cann)
         inputs = SimpleNamespace(
-            hidden_states=torch.zeros(3, 16, dtype=torch.int8),
-            dynamic_scale=torch.ones(3),
             activation=layer.activation,
             layer=layer,
             swiglu_limit=limit or 0.0,
             quant=SimpleNamespace(is_quant=True),
             lora_context=None,
         )
-        result = torch.empty(3, 16)
         with (
             patch.dict(os.environ, VLLM_ASCEND_GMM1_BACKEND="invalid-after-load"),
             patch.object(w4a8, "dispose_tensor") as dispose,
             patch("vllm_ascend.ops.fused_moe.moe_mlp.maybe_record_event", return_value=None),
-            patch.object(w4a8.torch_npu, "npu_grouped_matmul", return_value=[result], create=True) as gmm2,
+            patch.object(w4a8.torch_npu, "npu_grouped_matmul", create=True) as gmm2,
         ):
-            for group_type, groups in ((0, [1, 3]), (1, [1, 2])):
+            for group_type, groups in ((1, [0, 0]), (0, [1, 3]), (1, [1, 2])):
+                rows = 0 if not any(groups) else 3
+                result = torch.empty(rows, 16)
+                gmm2.return_value = [result]
+                inputs.hidden_states = torch.zeros(rows, 16, dtype=torch.int8)
+                inputs.dynamic_scale = torch.ones(rows)
+                selected.return_value = (torch.empty(rows, 32, dtype=torch.int8), torch.ones(rows))
                 inputs.group_list_type = group_type
                 inputs.group_list = torch.tensor(groups, dtype=torch.int32)
                 self.assertIs(apply_moe_mlp(inputs, self.method)[0], result)
@@ -207,18 +287,18 @@ class TestW4A8Gmm1Backend(unittest.TestCase):
                 self.assertIs(gmm2.call_args.kwargs["per_token_scale"][0], selected.return_value[1])
                 self.assertIs(gmm2.call_args.kwargs["weight"][0], layer.w2_weight)
                 if use_cann:
-                    torch.testing.assert_close(kwargs["group_list"], torch.tensor([1, 2]))
+                    torch.testing.assert_close(kwargs["group_list"], torch.tensor([1, 2] if rows else [0, 0]))
                     self.assertNotIn("swiglu_limit", kwargs)
                     self.assertEqual(kwargs["dequant_dtype"], 0)
                     self.assertIsNone(kwargs["tuning_config"])
-                    self.assertEqual(kwargs["weight_assist_matrix"], [layer.w13_scale_bias] if assist else None)
+                    self.assertIs(kwargs["weight_assist_matrix"][0], layer.w13_scale_bias)
                 else:
                     self.assertEqual(kwargs["swiglu_limit"], limit)
-            self.assertEqual(dispose.call_count, 2)
-            self.assertEqual(gmm2.call_count, 2)
+            self.assertEqual(dispose.call_count, 3)
+            self.assertEqual(gmm2.call_count, 3)
         self.assertEqual(self.probe.call_count, int(use_cann))
         if use_cann:
             self.fusion.assert_called_once_with()
         self.assertEqual(self.format.call_count, int(use_cann))
-        self.assertEqual(selected.call_count, 2)
+        self.assertEqual(selected.call_count, 3)
         other.assert_not_called()

@@ -27,9 +27,13 @@ from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.utils import replace_parameter
 
-from vllm_ascend import envs
-from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX, draft_megamoe_requires_mxfp, use_cann_megamoe
+from vllm_ascend.ascend_config import AscendFusionConfig, get_ascend_config
+from vllm_ascend.ascend_forward_context import (
+    _EXTRA_CTX,
+    draft_megamoe_requires_mxfp,
+    get_mrv2_draft_routing_config,
+    use_cann_megamoe,
+)
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
@@ -99,13 +103,16 @@ def _check_cann17_w13(layer) -> None:
     ):
         raise ValueError("expected contiguous int64 w13_weight_scale [E, N]")
     assist = getattr(layer, "w13_scale_bias", None)
-    if assist is not None and (
-        assist.device != weight.device
+    # Both supported A8W4 loaders provide the MSD correction. An empty first
+    # batch cannot establish that subsequent nonempty calls can omit it.
+    if (
+        not isinstance(assist, torch.Tensor)
+        or assist.device != weight.device
         or assist.dtype != torch.float32
         or assist.shape != (experts, n)
         or not assist.is_contiguous()
     ):
-        raise ValueError("expected contiguous float32 w13_scale_bias [E, N] or None")
+        raise ValueError("A8W4 requires contiguous float32 w13_scale_bias [E, N] as weight_assist_matrix")
 
 
 @register_scheme("W4A8_DYNAMIC", "moe")
@@ -187,6 +194,15 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
 
     def __init__(self):
         vllm_config = get_current_vllm_config()
+        # MRV2 loads draft experts under the target VllmConfig. Bind the owner
+        # now so later weight processing and graph capture cannot switch models.
+        owner = get_mrv2_draft_routing_config() or vllm_config
+        fusion = AscendFusionConfig.from_vllm_config(owner)
+        self._gmm1_backend = fusion.resolved_gmm1_backend
+        self._gmm1_fusion_enabled = fusion.fusion_ops_gmmswigluquant
+        if self._gmm1_backend == "auto" and not _is_cann17_gmm1_model(getattr(owner, "model_config", None)):
+            self._gmm1_backend = "custom18"
+
         group_size = vllm_config.quant_config.quant_description.get("group_size", 0)
         if group_size > 0:
             raise ValueError(
@@ -431,19 +447,17 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             layer.w13_weight.data = self._pack_to_int32(layer.w13_weight.data)
             layer.w2_weight.data = self._pack_to_int32(layer.w2_weight.data)
 
-        self._cann17_gmm1 = self._select_cann17_gmm1(layer, getattr(vllm_config, "model_config", None))
+        self._cann17_gmm1 = self._select_cann17_gmm1(layer)
 
-    def _select_cann17_gmm1(self, layer, model_config) -> Callable | None:
+    def _select_cann17_gmm1(self, layer) -> Callable | None:
         """Resolve once per weight load, before eager execution or ACL graph capture."""
-        backend = envs.VLLM_ASCEND_GMM1_BACKEND
+        backend = self._gmm1_backend
         if backend == "custom18":
-            return None
-        if backend == "auto" and not _is_cann17_gmm1_model(model_config):
             return None
 
         try:
             # Keep the sharded SiLU correctness guard in supports_fused_activation (#25901).
-            if self.tp_size != 1 or not enable_fusion_gmmswigluquant():
+            if self.tp_size != 1 or not self._gmm1_fusion_enabled or not enable_fusion_gmmswigluquant():
                 raise ValueError("requires MoE TP=1 and fusion_ops_gmmswigluquant enabled")
             if self.use_expert_weight_list:
                 raise ValueError("EPLB weight lists are unsupported")
@@ -464,7 +478,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
                 raise RuntimeError("CANN 17-argument WeightNzV2 symbols unavailable")
         except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as exc:
             if backend == "cann17":
-                raise RuntimeError(f"VLLM_ASCEND_GMM1_BACKEND=cann17 cannot be used: {exc}") from exc
+                raise RuntimeError(f"gmm1_backend=cann17 cannot be used: {exc}") from exc
             logger.warning_once("W4A8 GMM1 keeping existing dispatch: %s", str(exc))
             return None
 

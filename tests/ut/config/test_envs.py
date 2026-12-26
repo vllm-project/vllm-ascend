@@ -70,7 +70,10 @@ class TestEnvVariables(TestBase):
     def test_gmm1_backend(self):
         os.environ.pop("VLLM_ASCEND_GMM1_BACKEND", None)
         self.assertEqual(envs_ascend.VLLM_ASCEND_GMM1_BACKEND, "auto")
-        for invalid in ("", "CANN17", "custom", "17"):
+        for value, expected in (("", "auto"), ("   ", "auto"), (" cann17 ", "cann17")):
+            os.environ["VLLM_ASCEND_GMM1_BACKEND"] = value
+            self.assertEqual(envs_ascend.VLLM_ASCEND_GMM1_BACKEND, expected)
+        for invalid in ("CANN17", "custom", "17"):
             with self.subTest(value=invalid), self.assertRaisesRegex(ValueError, "VLLM_ASCEND_GMM1_BACKEND"):
                 os.environ["VLLM_ASCEND_GMM1_BACKEND"] = invalid
                 _ = envs_ascend.VLLM_ASCEND_GMM1_BACKEND

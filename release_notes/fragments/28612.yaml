@@ -2,10 +2,10 @@ pr: 28612
 entries:
   - category: config
     text: >-
-      VLLM_ASCEND_GMM1_BACKEND now defaults to auto, preferring CANN for eligible
-      Qwen4 and Qwen3.8 Flash-Next W4A8 routed experts.
-      Set it to custom18 to keep previous dispatch or cann17 to require CANN for any
-      compatible routed W4A8 model.
+      The default auto mode prefers CANN for eligible Qwen4 and Qwen3.8 Flash-Next
+      W4A8 routed experts.
+      Set ascend_fusion_config.gmm1_backend to custom18 to retain previous dispatch
+      or cann17 to require CANN, overriding VLLM_ASCEND_GMM1_BACKEND.
       Rebuild the custom operators with the extension and restart workers.
   - category: config
     text: >-
