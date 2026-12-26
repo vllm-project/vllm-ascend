@@ -1119,7 +1119,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         logger.info_once("HYV4 Flash uses public FlashMLA BAND attention with a persistent decode cache.")
         return
     geometry = {}
-    if layer.use_pd_decode:
+    if layer.use_pd_decode or getattr(layer, "mixed_c8_decode", False):
         # Cache only read-only tensors within this forward and stream.
         context = get_forward_context()
         stream = torch.npu.current_stream(query.device).npu_stream
@@ -1163,7 +1163,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
 
     batch_size = seq_lens.shape[0]
     if (
-        layer.use_pd_decode
+        (layer.use_pd_decode or getattr(layer, "mixed_c8_decode", False))
         and layer.native_decode_attention
         and layer.use_fp8_cache
         and layer.indexer is None

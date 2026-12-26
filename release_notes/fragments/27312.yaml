@@ -1,0 +1,5 @@
+pr: 27312
+entries:
+  - category: performance
+    text: Improved HY4 Flash mixed serving output throughput on eight A5 NPUs with TP1 and DP8 by 13.86% at concurrency 8 and 24.26% at concurrency 32 for 16K prompts and 1024 generated tokens.
+    hardware: [A5]

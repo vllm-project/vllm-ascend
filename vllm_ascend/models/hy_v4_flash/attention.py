@@ -912,6 +912,14 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             and vllm_config.model_config.enforce_eager
             and hasattr(torch_npu, "npu_apply_rotary_pos_emb")
         )
+        self.mixed_c8_decode = (
+            vllm_config.kv_transfer_config is None
+            and self.fuse_c8_qk
+            and self.decode_data_fusions
+            and parallel.tensor_parallel_size == 1
+            and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
+            and vllm_config.cache_config.block_size == 128
+        )
         self.batch_verify_attention = use_a5_c8
         self.use_flashmla_window = (
             self.use_pd_decode
