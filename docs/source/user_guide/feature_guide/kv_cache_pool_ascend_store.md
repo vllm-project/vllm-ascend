@@ -449,6 +449,15 @@ mooncake_client --host=192.0.2.11 --port=50052 \
 
         Later saves resume from the last successful offset; failed ranges are checked again at the next completed-block boundary. `save_decode_cache` supports blockwise and layerwise transfer. It writes KV to the Store for reuse and does not free the active request's NPU KV.
 
+        For Mooncake whole-block transfers, each Store client logs its first nonempty, fully successful backend PUT and GET at INFO level:
+
+        ```text
+        AscendStore PUT_SUCCESS (once): keys=... sampled_key_ids=...
+        AscendStore GET_SUCCESS (once): keys=... sampled_key_ids=...
+        ```
+
+        A PUT in the Decode worker log confirms an actual Store write; a GET in the Prefill worker log confirms an actual Store read. Matching `sampled_key_ids` in the Decode PUT and a subsequent Prefill GET identify objects written and read by both sides. These are fingerprints of up to three leading and three trailing keys, so unmatched samples do not rule out reuse. A GET alone does not identify its writer, and a PUT alone does not prove that all cache groups or the entire generated answer were saved. The logs add no Store queries, device reads or device synchronization. After the first successful log, each transfer only checks its logging flag. No additional configuration or diagnostic collector is required.
+
 === "PD-Mixed Scenario"
 
     ##### pd_mix.sh

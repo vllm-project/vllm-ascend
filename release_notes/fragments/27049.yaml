@@ -1,0 +1,13 @@
+pr: 27049
+entries:
+  - category: feature
+    text: >-
+      Added an opt-in DeepInfer EPLB policy that uses per-step expert-load peaks
+      to allocate replicas and place experts while preserving logical router
+      choices. Select it with --enable-eplb and --eplb-config.policy deepinfer;
+      the Ascend default remains stair. Validate accuracy, memory use and serving
+      performance on the target workload before deployment.
+  - category: bugfix
+    text: >-
+      Fixed runtime EPLB rearrangement being skipped on A3 with policy default
+      after successful startup initialization.

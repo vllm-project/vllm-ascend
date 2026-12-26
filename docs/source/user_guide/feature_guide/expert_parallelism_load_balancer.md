@@ -23,7 +23,7 @@ EPLB is not recommended in the following scenarios because the load-balancing be
 
 vLLM Ascend uses the upstream vLLM EPLB controller, configuration, load window,
 asynchronous worker, and rearrangement lifecycle. Ascend adds the STAIR policy
-(the default policy on Ascend), the HIXL and Gloo movement adapters, and the
+(the default policy on Ascend), the opt-in DeepInfer policy, the HIXL and Gloo movement adapters, and the
 `load_collection_phase` extension.
 
 ### Constraints and Limitations
@@ -163,7 +163,7 @@ vllm-ascend uses the upstream `EPLBConfig` fields:
 | `step_interval` | No | positive integer | `3000` | Interval between expert rearrangements. If it exceeds `window_size`, only the last `window_size` steps of metrics are used. |
 | `num_redundant_experts` | No | non-negative integer | `0` | Number of redundant physical experts. Must be `0` on A2. `(num_experts + num_redundant_experts)` must be divisible by the expert-parallel size. |
 | `use_async` | No | `true` / `false` | `true` | Ascend always runs EPLB asynchronously. `false` is normalized to `true` with a warning. |
-| `policy` | No | `stair`, `default` | `stair` on Ascend | Select `stair` for the Ascend policy or `default` for upstream-policy comparison experiments. |
+| `policy` | No | `stair`, `default`, `deepinfer` | `stair` on Ascend | Select STAIR, the upstream policy, or the opt-in DeepInfer temporal-peak policy. |
 | `log_balancedness` | No | `true` / `false` | `false` | Log expert balancedness metrics. Incurs extra communication; recommended to leave disabled and only enable it temporarily when debugging. Do not set it in production configuration. |
 | `log_balancedness_interval` | No | positive integer | `1` | Interval between balancedness log entries. Only relevant when `log_balancedness` is explicitly enabled for debugging. |
 | `communicator` | No | `hixl`, `torch_gloo`, unset | Auto (`None`) on Ascend | Leave unset to use HIXL when available and Gloo otherwise; set `hixl` or `torch_gloo` to select a backend explicitly. |
@@ -189,6 +189,68 @@ Keep upstream fields in `--eplb-config`; Ascend EPLB fields under
 Ascend extends the upstream `policy` field without adding a second selector.
 For example, use `--eplb-config.policy default` to run the upstream policy;
 omit it or set it to `stair` to run STAIR.
+
+### DeepInfer Temporal-Peak Policy
+
+`--eplb-config.policy deepinfer` adapts the replica allocation and placement
+objectives from [DeepInfer](https://github.com/deepseek-ai/DeepInfer), pinned
+to source revision `cdd32f0ce5827ccdb817745d961d27c5353ec61e`.
+For every recorded step, it estimates the busiest EP rank's routed-expert
+load, then seeks to reduce the sum of these peaks across the window. This
+retains information lost when alternating expert hot spots cancel in a
+window average. There is no guarantee that a lower predicted cost improves
+latency on unseen traffic.
+
+The planner allocates the configured replica budget, places those copies,
+and keeps the current layer mapping unless the predicted cost strictly
+improves. Matching slots within a rank are preserved to avoid local copies.
+Logical top-k expert IDs and routing weights remain unchanged; existing
+Ascend replica routing, asynchronous weight movement and map commits perform
+the deployment. This is **not** `enable_force_eplb`, which changes routing
+for diagnostic experiments. Disable forced balancing when evaluating it.
+
+Example additions to an existing A3 EP32 deployment, assuming the model's
+logical expert count is divisible by 32:
+
+```bash
+--enable-eplb \
+--eplb-config '{"policy":"deepinfer","use_async":true,"window_size":64,"step_interval":200,"num_redundant_experts":32}' \
+--additional-config '{"enable_force_eplb":false,"eplb_config":{"load_collection_phase":"prefill"}}'
+```
+
+Merge the additional-config fields into the existing configuration. For a
+dedicated D service use `load_collection_phase="decode"`. For EP64, use a
+replica budget compatible with EP64; for example, 64 spare experts give one
+extra physical slot per rank if the logical expert count is divisible by
+64. Extra weights and EPLB buffers consume HBM, so check memory headroom.
+
+This implementation requires the current release's Ascend MRV2 async EPLB
+runtime and a matched vLLM version. It is not a standalone planner patch for
+older nightly images that lack that runtime. It adds Python/NumPy code only;
+there is no DeepInfer, TileLang or ACLSHMEM installation requirement and no
+new compiled operator.
+
+Operational limits:
+
+- Planning runs on CPU in the existing async worker. It keeps individual
+  step samples rather than STAIR's compressed search bins. Larger windows
+  increase the existing snapshot reduction/copy payload and CPU work. The
+  `64` / `200` example is a validation starting point, not a measured optimum.
+- Placement is global and topology agnostic, matching the imported objective.
+  `stair_config` binning, hysteresis and transfer budgets do not apply. Weight
+  movement can outweigh compute savings, particularly with Gloo CPU staging.
+- The objective assumes even routing across each expert's replicas. It
+  cannot balance attention/indexer work, request lengths or DP scheduling.
+
+Before deployment, compare EPLB disabled, STAIR and DeepInfer on the same
+real-router workload with forced balancing disabled in all three runs. Keep
+the replica budget equal for the two EPLB policies. Check generated-answer
+accuracy, committed EPLB cycles, per-rank expert load, MoE time, movement
+overhead, TTFT, TPOT, throughput and peak HBM. Warm up past a completed
+rearrangement before collecting steady-state profiles. The four-card
+`test_qwen3_mrv2_eplb.py` regression covers both policies' correctness and
+async commits; DeepSeek-V4.1, PCP, MegaMoE and speculative decoding still
+require validation together on the intended hardware and topology.
 
 ### Static Deployment Import
 

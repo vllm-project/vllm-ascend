@@ -1,5 +1,6 @@
 # Standard
 import functools
+import hashlib
 import json
 import os
 import threading
@@ -42,6 +43,7 @@ from vllm_ascend.distributed.parallel_state import get_global_rank
 DEFAULT_GLOBAL_SEGMENT_SIZE = 1073741824  # 1.0 GiB
 DEFAULT_LOCAL_BUFFER_SIZE = 1073741824  # 1.0 GiB
 DEFAULT_TENANT_ID = "default"
+_TRANSFER_LOG_SAMPLE_KEYS = 3
 MOONCAKE_LAYERWISE_CLIENT_METHODS = (
     "batch_put_session_start",
     "batch_put_from_multi_buffer_ranges",
@@ -429,6 +431,8 @@ class MooncakeBackend(Backend):
         self._store_initialized = False
         self._store_init_lock = threading.Lock()
         self._prefetch_conf = SsdPrefetchConf.disabled()
+        self._logged_put_success = False
+        self._logged_get_success = False
 
         if not self._lazy_init:
             self.store = self._setup_store()
@@ -768,6 +772,28 @@ class MooncakeBackend(Backend):
             raise RuntimeError("Mooncake client does not support batch_get_session_end")
         return int(method(keys))
 
+    def _log_transfer_success_once(self, operation: str, keys: list[str]) -> None:
+        """Correlate bounded key samples without extra Store or device operations."""
+        try:
+            attribute = f"_logged_{operation}_success"
+            with self._store_init_lock:
+                if getattr(self, attribute):
+                    return
+                setattr(self, attribute, True)
+            samples = dict.fromkeys(keys[:_TRANSFER_LOG_SAMPLE_KEYS] + keys[-_TRANSFER_LOG_SAMPLE_KEYS:])
+            key_ids = ",".join(hashlib.sha256(key.encode()).hexdigest()[:16] for key in samples)
+            logger.info(
+                "AscendStore %s_SUCCESS (once): keys=%d sampled_key_ids=%s. "
+                "Matching IDs in D PUT and subsequent P GET logs identify shared Store objects; "
+                "unmatched samples do not rule out reuse.",
+                operation.upper(),
+                len(keys),
+                key_ids,
+            )
+        except Exception:
+            # An observational log must not turn a successful transfer into a failure.
+            pass
+
     def put(
         self,
         keys: list[str],
@@ -797,6 +823,8 @@ class MooncakeBackend(Backend):
                 logger.debug("Failed to put key details. keys=%s, result=%s", keys, res)
                 if self._lazy_init:
                     logger.warning("First DSV4(compress) request failure is expected. This is normal behavior.")
+            if not self._logged_put_success and keys and len(res) == len(keys) and not failed_count:
+                self._log_transfer_success_once("put", keys)
             return [int(value) >= 0 for value in res]
         except Exception as e:
             logger.error(
@@ -854,6 +882,8 @@ class MooncakeBackend(Backend):
             for i, value in enumerate(res_list):
                 if value > 0:
                     res_list[i] = 0
+            if not self._logged_get_success and keys and len(res_list) == len(keys) and not failed_count:
+                self._log_transfer_success_once("get", keys)
             return res_list
         except Exception as e:
             logger.error(

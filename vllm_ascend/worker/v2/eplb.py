@@ -248,8 +248,8 @@ class AscendEPLBController(EPLBController):
         supports_allgather = get_current_hardware_profile().moe_comm_policy is MoECommPolicy.CAPACITY_AND_WORLD_SIZE
         if not state.uses_custom_load_stats or supports_allgather:
             state.prepare_forward(model_config, num_unpadded_tokens, ubatch_slices)
-            if not supports_allgather and self.mode != "static" and self.expert_placement_path is None:
-                return
+        # The default policy also needs phase eligibility and the fresh-load
+        # flag: rearrange() otherwise treats its recorded load as absent.
         if supports_allgather:
             state._uses_phase_filter = self.mode != "static" and self.load_collection_phase != "all"
             if state.allgather_record_tensor is not None:
