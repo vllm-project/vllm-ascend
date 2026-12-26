@@ -164,6 +164,19 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        # On 310P a single-row scalar gate projection can round differently across TP ranks.
+        # Accumulate the dot product in FP32 before the single FP16 cast.
+        if (
+            x.ndim == 2
+            and x.shape[0] == 1
+            and layer.weight.ndim == 2
+            and layer.weight.shape[0] == 1
+            and x.dtype == layer.weight.dtype == torch.float16
+            and bias is None
+            and _is_moe_shared_expert_gate(getattr(layer, "prefix", ""))
+            and _should_keep_nd_for_compatibility_weight(layer.weight)
+        ):
+            return (x.float() * layer.weight.squeeze(0).float()).sum(dim=-1, keepdim=True).to(x.dtype)
         return torch.ops.vllm.unquantized_gemm(x, layer.weight, bias)
 
 

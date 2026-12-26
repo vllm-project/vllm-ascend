@@ -185,6 +185,17 @@ def test_kv_zeroing_uses_narrow_310p_gate(
 
     assert runner._needs_kv_cache_zeroing_310p(kv_cache_config) is expected
 
+    runner.device = torch.device("cpu")
+    runner.kv_cache_config = kv_cache_config
+    runner.kernel_block_sizes = [128]
+    runner.cache_config = SimpleNamespace(cache_dtype="auto")
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.attn_groups = []
+    with patch.object(model_runner_module.AscendKVBlockZeroer310V2, "init_meta") as init_meta:
+        runner._init_kv_zero_meta()
+    assert runner.kv_block_zeroer.enabled is expected
+    assert init_meta.call_count == int(expected)
+
 
 def test_update_requests_filters_unneeded_upstream_zeroing() -> None:
     runner = object.__new__(NPUModelRunner310V2)
@@ -526,8 +537,8 @@ def test_postprocess_sampled_keeps_last_token_on_device() -> None:
 
 
 @pytest.mark.parametrize("has_rejection_sampler", [False, True])
-@pytest.mark.parametrize("needs_cpu_history", [False, True])
-def test_sample_without_drafts_updates_cpu_history(has_rejection_sampler, needs_cpu_history):
+@pytest.mark.parametrize("needs_cpu_history,uses_ple", [(False, False), (True, False), (False, True)])
+def test_sample_without_drafts_updates_cpu_history(has_rejection_sampler, needs_cpu_history, uses_ple):
     runner = object.__new__(NPUModelRunner310V2)
     runner.device = torch.device("cpu")
     runner.masked_token_ids = None
@@ -561,6 +572,7 @@ def test_sample_without_drafts_updates_cpu_history(has_rejection_sampler, needs_
         num_computed_tokens=Ascend310PStagedWriteTensor(2, torch.int32, runner.device),
     )
     runner.model_state = MagicMock()
+    runner.model_state.uses_ngram_embedding = uses_ple
     batch = SimpleNamespace(
         num_reqs=2,
         num_draft_tokens=0,
@@ -570,18 +582,19 @@ def test_sample_without_drafts_updates_cpu_history(has_rejection_sampler, needs_
         idx_mapping_np=runner._postprocess_idx_mapping_np,
     )
     output, num_sampled, num_rejected = runner.sample(torch.zeros(2, 3), batch, grammar_output=None)
-    if needs_cpu_history:
+    stages_history = needs_cpu_history or uses_ple
+    if stages_history:
         assert runner._sampled_tokens_cpu.device.type == "cpu"
     else:
         assert runner._sampled_tokens_cpu is None
     runner.postprocess_sampled(torch.tensor([1, 0]), output.sampled_token_ids, num_sampled, num_rejected)
     # Only the first batch row has completed prefill, and it belongs to slot 1.
-    assert runner.req_states.all_token_ids.cpu[1, 2].item() == (11 if needs_cpu_history else 0)
+    assert runner.req_states.all_token_ids.cpu[1, 2].item() == (11 if stages_history else 0)
     assert runner.req_states.all_token_ids.cpu[0, 2].item() == 0
-    assert runner.req_states.total_len.np.tolist() == [2, 3 if needs_cpu_history else 2]
-    assert runner.req_states.last_sampled_tokens_cpu[:, 0].tolist() == [0, 11 if needs_cpu_history else 0]
+    assert runner.req_states.total_len.np.tolist() == [2, 3 if stages_history else 2]
+    assert runner.req_states.last_sampled_tokens_cpu[:, 0].tolist() == [0, 11 if stages_history else 0]
     assert runner.req_states.last_sampled_tokens[:, 0].tolist() == [0, 11]
-    if has_rejection_sampler and needs_cpu_history:
+    if has_rejection_sampler and stages_history:
         assert runner.rejection_sampler is not None
         runner.rejection_sampler.synchronize_cpu.assert_called_once()
 
@@ -635,6 +648,20 @@ def test_sample_masks_token_ids_before_grammar_and_sampling(mask_token_ids: bool
     assert runner.sampler.call_count == 1 - num_draft_tokens
     assert runner.rejection_sampler.call_count == num_draft_tokens
     assert output.sampled_token_ids.tolist() == [2 if mask_token_ids else 1] * num_rows
+
+
+def test_qwen4_decode_defers_history_until_ple_lookup():
+    runner = object.__new__(NPUModelRunner310V2)
+    runner.req_states = object()
+    state = Mock()
+    runner.model_state = state
+    batch = SimpleNamespace(is_single_token_decode=True)
+    runner._prepare_inputs_310p = Mock(return_value=batch)
+    scheduler = object()
+    desc = SimpleNamespace(cg_mode=model_runner_module.CUDAGraphMode.FULL)
+    assert runner.prepare_inputs(scheduler, None, desc, 0) is batch
+    runner._prepare_inputs_310p.assert_called_once_with(scheduler, desc)
+    state.flush_sampled_history.assert_not_called()
 
 
 @pytest.mark.parametrize(("finished_req_ids", "sync_count"), [({"finished"}, 1), (set(), 0)])
@@ -784,6 +811,10 @@ def test_kv_cache_allocation_uses_separate_nz_k_and_v() -> None:
 
     class FakeBackend:
         @staticmethod
+        def get_name():
+            return "FAKE_ATTENTION"
+
+        @staticmethod
         def get_kv_cache_shape(num_blocks, block_size, num_kv_heads, head_size, cache_type):
             del cache_type
             return (2, num_blocks, num_kv_heads * head_size // 16, block_size, 16)
@@ -836,6 +867,10 @@ def test_main_attention_descriptor_allocates_private_kv_per_layer() -> None:
         dtype = torch.float16
 
     class FakeBackend:
+        @staticmethod
+        def get_name():
+            return "FAKE_ATTENTION"
+
         @staticmethod
         def get_kv_cache_shape(
             num_blocks,
@@ -939,7 +974,13 @@ def _adjust_kernel_block_sizes(block_sizes, head_sizes):
     runner = object.__new__(NPUModelRunner310V2)
     runner.kernel_block_sizes = [128]
     runner.attn_groups = [
-        [SimpleNamespace(backend=SimpleNamespace(get_supported_kernel_block_sizes=lambda: [128, 64]))]
+        [
+            SimpleNamespace(
+                backend=SimpleNamespace(
+                    get_name=lambda: "FAKE_ATTENTION", get_supported_kernel_block_sizes=lambda: [128, 64]
+                )
+            )
+        ]
     ]
     group = KVCacheGroup(specs, FullAttentionManager.config(), block_sizes[0])
     runner._adjust_kernel_block_sizes(SimpleNamespace(kv_cache_groups=[group]))
@@ -958,3 +999,119 @@ def test_adjust_kernel_block_sizes_respects_physical_blocks(block_sizes, head_si
 def test_adjust_kernel_block_sizes_rejects_incompatible_physical_blocks():
     with pytest.raises(NotImplementedError, match="divides every attention cache block size"):
         _adjust_kernel_block_sizes([96], [128])
+
+
+@pytest.mark.parametrize(("n", "capacity"), [(1, 1), (3, 4), (4, 4), (32, 32), (33, 64), (64, 64)])
+def test_single_decode_gathers_current_slots_and_clears_padding(n, capacity):
+    runner = object.__new__(NPUModelRunner310V2)
+    runner.req_states = SimpleNamespace(
+        last_sampled_tokens=torch.arange(n + 1).view(-1, 1),
+        num_computed_tokens_np=np.ones(n + 1),
+        draft_tokens=torch.empty((n + 1, 0)),
+    )
+    runner._decode_req_indices = model_runner_module.CpuGpuBuffer(
+        n, dtype=torch.int64, device=torch.device("cpu"), pin_memory=False
+    )
+    runner._decode_input_indices = model_runner_module.CpuGpuBuffer(
+        n, dtype=torch.int64, device=torch.device("cpu"), pin_memory=False
+    )
+    runner.input_buffers = SimpleNamespace(input_ids=torch.full((capacity,), -1, dtype=torch.int32))
+    runner.input_ids_cpu = torch.empty(capacity)
+    runner.next_prefill_tokens_cpu = torch.empty(capacity)
+    for slots in (torch.arange(n), torch.arange(n, 0, -1)):
+        runner._prepare_token_inputs_cpu(
+            slots.numpy(), np.arange(n + 1), np.zeros(n), {}, [str(i) for i in range(n)], capacity
+        )
+        assert runner.input_buffers.input_ids.tolist() == slots.tolist() + [0] * (capacity - n)
+
+
+@pytest.mark.parametrize(
+    "live,width,bucket,capacity,full",
+    [
+        (1, 1, 8, 7, True),
+        (2, 1, 4, 2, True),
+        (3, 1, 4, 2, True),
+        (4, 1, 4, 0, True),
+        (33, 1, 40, 7, True),
+        (2, 1, 8, 3, False),
+        (2, 2, 4, 4, False),
+    ],
+)
+def test_sparse_qsa_dispatch_checks_padding_capacity(live, width, bucket, capacity, full):
+    mode = model_runner_module.CUDAGraphMode
+    desc = model_runner_module.BatchExecutionDescriptor(
+        cg_mode=mode.FULL, num_reqs=bucket, num_tokens=bucket * width, uniform_token_count=width
+    )
+    manager = SimpleNamespace(dispatch=Mock(return_value=desc))
+    runner = SimpleNamespace(
+        cudagraph_manager=manager,
+        _force_eager_pc_batch=False,
+        _force_eager_spec_batch=False,
+        model_state=SimpleNamespace(supports_graph_padding=True, graph_padding_capacity=capacity),
+    )
+    NPUModelRunner310V2._install_pc_eager_cudagraph_dispatch(runner)
+    result = manager.dispatch(live, live * width, width, 0)
+    assert result.cg_mode == (mode.FULL if full else mode.NONE)
+    assert result.num_reqs == (bucket if full else live)
+    assert result.num_tokens == (bucket if full else live) * width
+    runner._force_eager_pc_batch = True
+    assert manager.dispatch(live, live * width, width, 0).cg_mode == mode.NONE
+
+
+def test_qsa_padding_allocates_private_pages_for_all_writers():
+    class Attention:
+        block_size = num_states = 4
+        page_size_bytes = 128
+        dtype = torch.float16
+        head_size = 8
+        num_kv_heads = 1
+
+    class Mamba:
+        page_size_bytes = 16
+        shapes = [(2, 4)]
+        dtypes = [torch.float16]
+
+    runner = object.__new__(NPUModelRunner310V2)
+    runner.device = torch.device("cpu")
+    runner.cache_config = SimpleNamespace(cache_dtype="auto", get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC)
+    runner.model_state = SimpleNamespace(graph_padding_capacity=3)
+    runner.kernel_block_sizes = [4] * 5
+    runner.attn_groups = []
+    cfg = SimpleNamespace(num_blocks=10, kv_cache_groups=[], kv_cache_tensors=[])
+    names = [
+        "QWEN4_EXP_QSA_ASCEND",
+        "QWEN4_EXP_QSA_INDEXER",
+        "QWEN4_EXP_QSA_COMPRESSED_KEY_ASCEND",
+        "PLE_SHORT_CONV_ATTN",
+        "GDN",
+    ]
+    for i, name in enumerate(names):
+        backend = type("Backend", (), {"get_name": Mock(return_value=name), "uses_qsa_page_major_kv_view": i == 0})
+        runner.attn_groups.append([SimpleNamespace(layer_names=[name], backend=backend)])
+        cfg.kv_cache_groups.append(SimpleNamespace(kv_cache_specs={name: Attention() if i < 3 else Mamba()}))
+        cfg.kv_cache_tensors.append(SimpleNamespace(layers=[name], size=160))
+    with (
+        patch.object(model_runner_module, "AttentionSpec", Attention),
+        patch.object(model_runner_module, "MambaSpec", Mamba),
+    ):
+        caches = runner._allocate_kv_cache_tensors(cfg, {})
+    assert cfg.num_blocks == 10
+    assert all(x.shape[0] == 13 for x in caches[names[0]])
+    assert caches[names[1]].shape[0] == caches[names[2]].shape[0] == 13
+    assert caches[names[3]][0].shape[0] == 13
+    assert caches[names[4]][0].shape[0] == 10
+
+
+def test_qsa_cow_preserves_private_and_unrelated_pages():
+    runner = object.__new__(NPUModelRunner310V2)
+    pages = [torch.arange(48).reshape(6, 1, 4, 2) + offset for offset in range(4)]
+    key, value, index, raw = pages
+    runner._attn_kv_copy_params = [(key, value, 1)]
+    runner._qsa_index_copy = [index]
+    runner.kv_caches = [(key, value), index, raw]
+    before = [t.clone() for t in pages]
+    runner._copy_kv_cache_blocks_310p([SimpleNamespace(src_block_id=1, dst_block_id=i) for i in (3, 5)])
+    for old, current in zip(before, pages, strict=True):
+        if current is not raw:
+            old[[3, 5]] = old[1].clone()
+        assert torch.equal(current, old)

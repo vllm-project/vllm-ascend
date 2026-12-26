@@ -21,11 +21,14 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.qwen4_exp.capabilities import use_qsa_hotpath
-from vllm_ascend.ops.triton.qwen4_exp.lightning_v2_prepare import prepare_qsa_lightning_v2_inputs
-from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4, store_mxfp4_indexer_keys
-from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_metadata_inputs import prepare_qli_metadata_inputs
-from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import prepare_qli_query
-from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu, quantize_qsa_indexer_rows
+
+if not get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_COMPATIBILITY):
+    from vllm_ascend.ops.triton.qwen4_exp.lightning_v2_prepare import prepare_qsa_lightning_v2_inputs
+    from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4, store_mxfp4_indexer_keys
+    from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_metadata_inputs import prepare_qli_metadata_inputs
+    from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import prepare_qli_query
+    from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu, quantize_qsa_indexer_rows
+
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import INDEXER_MXFP4_KEY_BYTES, INDEXER_MXFP4_SCALE_BYTES
 
 from .c8_formats import QSAIndexerFormat, qsa_int8_c8_indexer_cache_views

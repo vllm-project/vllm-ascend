@@ -24,6 +24,7 @@ class AscendGroupedTopKRouter310(AscendGroupedTopKRouter):
     """310P router with chunked softmax top-k routing."""
 
     MAX_TOKENS_PER_GATING_CALL = 1024
+    stable_softmax_routing = False
 
     def _compute_routing(
         self,
@@ -40,6 +41,15 @@ class AscendGroupedTopKRouter310(AscendGroupedTopKRouter):
                 indices_type=indices_type,
                 input_ids=input_ids,
             )
+
+        if self.stable_softmax_routing:
+            # Keep ties in expert ID order on every TP rank. Select before
+            # rounding probabilities so a near tie cannot become an FP16 tie.
+            scores = router_logits.float()
+            ids = scores.argsort(dim=-1, descending=True, stable=True)[:, : self.top_k].contiguous()
+            weights = torch.softmax(scores, dim=-1).gather(1, ids)
+            weights = self._renormalize_topk_weights(weights) * self.routed_scaling_factor
+            return weights.to(torch.float16), ids.to(torch.int32)
 
         # Fallback gate paths may still produce FP32 logits.
         # npu_moe_gating_top_k_softmax requires FP16 ND input. This adjusts

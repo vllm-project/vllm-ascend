@@ -5,7 +5,7 @@ import ctypes
 import json
 from collections.abc import Callable
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -46,6 +46,82 @@ def test_checkpoint_supports_both_index_names(checkpoint, index_name):
     out = torch.empty(data.shape, dtype=torch.bfloat16)
     table.copy_rows(out, 0)
     assert torch.equal(out, data)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.int8])
+def test_310p_ple_rejects_non_bf16_before_loading(checkpoint, dtype):
+    from vllm_ascend._310p.models.qwen4_exp.ple_embedding import PLECheckpoint310
+
+    root, data = checkpoint
+    key = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight"
+    save_file({key: data[3:].to(dtype)}, str(root / "part-1.safetensors"))
+    with pytest.raises(ValueError, match="Unsupported BF16 PLE shard"):
+        PLECheckpoint310(root)
+
+
+@pytest.fixture
+def resident_rows(monkeypatch):
+    from vllm_ascend._310p.models.qwen4_exp import ple_embedding as local
+
+    monkeypatch.setattr(local, "_host_rows", lambda rows, width: torch.empty((rows, width), dtype=torch.float16))
+    return lambda: patch.object(local, "safe_open", side_effect=AssertionError("unexpected checkpoint read"))
+
+
+@pytest.mark.parametrize("rows_count", [2, 225])
+def test_310p_ple_resident_lookup(checkpoint, rows_count, resident_rows):
+    dtype = torch.float16
+    root, data = checkpoint
+    from vllm_ascend._310p.models.qwen4_exp.ple_embedding import PLECheckpoint310
+
+    table = PLECheckpoint310(root)
+    source = torch.tensor([[4, 0, 3, 0, 3, 0, 5], [2, 0, 1, 0, 0, 0, -1]], dtype=torch.int32)
+    ids = source.repeat((rows_count + 1) // 2, 1)[:rows_count, ::2]
+    for start, end in ((0, 5), (1, 4), (0, 0), (3, 8)):
+        owned = (ids >= start) & (ids < end) & (ids >= 0) & (ids < len(data))
+        rows = torch.zeros((*ids.shape, table.width), dtype=dtype)
+        rows[owned] = data[ids[owned]].to(dtype)
+        table.load_local(start, end)
+        with resident_rows():
+            assert table._resident.dtype == torch.float16
+            actual = table.lookup_cpu(ids)
+        table.close()
+        torch.testing.assert_close(actual, rows, rtol=0, atol=0)
+
+
+def test_310p_ple_host_lifetime(checkpoint, monkeypatch):
+    from vllm_ascend._310p.models.qwen4_exp import ple_embedding as local
+
+    root, data = checkpoint
+    table = local.PLECheckpoint310(root)
+    lib = Mock()
+    monkeypatch.setattr(local, "_host_library", lambda: lib)
+    monkeypatch.setattr(local, "get_available_memory", lambda: 0)
+    with pytest.raises(MemoryError, match="requires 960 bytes"):
+        table.load_local(1, 4)
+    lib.aclrtMallocHost.assert_not_called()
+    monkeypatch.setattr(local, "get_available_memory", lambda: 4096)
+    lib.aclrtMallocHost.return_value = 1
+    with pytest.raises(RuntimeError, match="aclrtMallocHost failed"):
+        table.load_local(1, 4)
+    lib.aclrtFreeHost.assert_not_called()
+    storage = ctypes.create_string_buffer(960)
+
+    def allocate(ptr, size, flags):
+        ctypes.cast(ptr, ctypes.POINTER(ctypes.c_void_p))[0] = ctypes.addressof(storage)
+        return 0
+
+    lib.aclrtMallocHost.side_effect = allocate
+    lib.aclrtFreeHost.return_value = 0
+    table.load_local(1, 4)
+    view = table._resident[0]
+    table.close()
+    lib.aclrtFreeHost.assert_not_called()
+    torch.testing.assert_close(view, data[1].half())
+    del view
+    table.close()
+    lib.aclrtFreeHost.assert_called_once()
+    with pytest.raises(RuntimeError, match="not loaded"):
+        table.lookup_cpu(torch.tensor([1]))
 
 
 def test_checkpoint_inference_and_padded_bm_publication(checkpoint, monkeypatch):
@@ -464,3 +540,33 @@ def test_shared_quantized_ple_rejected_before_registering_owner(monkeypatch):
             embedding_method=AscendPLEQuantizedEmbeddingMethod(mxfp8=False), params_dtype=torch.bfloat16
         )
     register.assert_not_called()
+
+
+def test_310p_ple_local_tables_are_isolated_by_layer(checkpoint, resident_rows):
+    from vllm_ascend._310p.models.qwen4_exp.ple_embedding import PLECheckpoint310
+
+    root, data = checkpoint
+    index = root / "model.safetensors.index.json"
+    mapping = json.loads(index.read_text())["weight_map"]
+    other = -data
+    for i, shard in enumerate((other[:3], other[3:])):
+        key = f"model.language_model.layers.11.ple.ple_embedding.ngram_embedding.shard_{i}.weight"
+        filename = f"other-{i}.safetensors"
+        save_file({key: shard.contiguous()}, str(root / filename))
+        mapping[key] = filename
+    index.write_text(json.dumps({"weight_map": mapping}))
+    (root / "config.json").write_text(json.dumps({"ple_layer_ids": [2, 12], "split_ngram_parts": 2}))
+    with pytest.raises(ValueError, match="exactly one"):
+        ple.PLECheckpoint(root)
+    first = PLECheckpoint310(root, prefix="layers.1.ple.ple_embedding.ngram_embedding")
+    second = PLECheckpoint310(root, prefix="model.layers.11.ple.ple_embedding.ngram_embedding")
+    assert first.weight_names.isdisjoint(second.weight_names)
+    assert first.weight_names | second.weight_names == set(mapping)
+    assert first.identity != second.identity
+    ids = torch.tensor([4, 0, 3, 1])
+    for table, expected in [(first, data), (second, other)]:
+        table.load_local(0, 5)
+        assert torch.equal(table.lookup_cpu(ids), expected[ids].half())
+    (root / "config.json").write_text(json.dumps({"ple_layer_ids": [2], "split_ngram_parts": 2}))
+    with pytest.raises(ValueError, match="one-based"):
+        PLECheckpoint310(root, prefix="layers.11.ple.ple_embedding.ngram_embedding")

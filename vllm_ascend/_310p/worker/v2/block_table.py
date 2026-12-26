@@ -115,7 +115,7 @@ class Ascend310PBlockTables(BlockTables):
             blocks_per_kv_block = self.blocks_per_kv_block[group_id]
             if blocks_per_kv_block > 1:
                 block_ids = [
-                    block_id * blocks_per_kv_block + offset
+                    (block_id * blocks_per_kv_block + offset) if block_id > 0 else block_id
                     for block_id in block_ids
                     for offset in range(blocks_per_kv_block)
                 ]

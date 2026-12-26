@@ -33,3 +33,17 @@ def test_mrope_mixed_prefill_decode_preserves_padding_and_dummy_column(num_dims)
     # the inactive dummy column.
     expected_device[:, 8] = -90
     torch.testing.assert_close(state.positions, expected_device, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("delta", [-1, 16])
+def test_live_axis_rejected_before_copy(delta):
+    state = object.__new__(Ascend310PRopeState)
+    state.num_dims = 3
+    state.position_limit = 16
+    state.positions_cpu = torch.zeros(3, 4, dtype=torch.long)
+    state.positions_np = state.positions_cpu.numpy()
+    state.positions = torch.full_like(state.positions_cpu, -90)
+    state.prefill_positions = SimpleNamespace(cpu=torch.tensor([[0], [delta], [3]]))
+    with pytest.raises(ValueError, match="Live QSA"):
+        state.prepare_positions_cpu(np.array([0]), np.array([0, 1]), np.array([1]), np.array([0]), 3)
+    assert (state.positions == -90).all()

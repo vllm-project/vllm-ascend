@@ -7,6 +7,7 @@ package provides the stock path. The A3 candidate uses private prepacked NZ
 weights, and both Ascend paths produce final injection weights.
 """
 
+from dataclasses import replace
 from functools import lru_cache
 
 import torch
@@ -20,18 +21,7 @@ from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
 from vllm_ascend.compilation.updatable_graph import _ACTIVE_GRAPH
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.triton.qwen4_exp.hc import (
-    _grouped_gemma_rmsnorm,
-    _hc_combine_final_norm,
-    _hc_combine_final_norm_segmented,
-    _hc_down_silu_inject,
-    _hc_gate_mix,
-    _hc_silu,
-    combine_final,
-    grouped_gemma_rmsnorm,
-    hc_gate_mix,
-    hc_silu,
-)
+from vllm_ascend.models.qwen4_exp.capabilities import use_qwen4_compatibility_backend
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
 
@@ -86,6 +76,8 @@ def _textgr_decomposed_mix(
     fuse_down_activation: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Run TextGR's projections and gates on an already-normalized input."""
+    from vllm_ascend.ops.triton.qwen4_exp.hc import _hc_down_silu_inject, _hc_gate_mix, _hc_silu, hc_gate_mix, hc_silu
+
     direct_npu = normalized.device.type == "npu" and not torch.compiler.is_compiling()
     down_output = F.linear(normalized, down)
     injection = None
@@ -113,9 +105,15 @@ class AscendTextGatedResidual(GatedResidual):
     _textgr_nz_down: torch.Tensor | None
     _textgr_nz_up: torch.Tensor | None
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(self, config, *args, **kwargs):
+        if use_qwen4_compatibility_backend() and config.params_dtype == torch.bfloat16:
+            config = replace(config, params_dtype=torch.float16)
+        super().__init__(config, *args, **kwargs)
         self._textgr_enabled = bool(getattr(self.config, "hc_per_branch_norm", True))
+        if self._textgr_enabled and use_qwen4_compatibility_backend():
+            from vllm_ascend._310p.models.qwen4_exp.native_ops import transformer_ops
+
+            self._textgr_enabled = transformer_ops(hc=True)
         # Derived FP32 norm affine kept as a plain attribute so level-2 sleep
         # skips redundant buffer backups while refill_derived preserves its
         # ACLGraph address across weight reloads.
@@ -142,13 +140,16 @@ class AscendTextGatedResidual(GatedResidual):
         # Keep the upstream implementation available when the optional CANN
         # extension is absent.  The operator is registered by the import below.
         try:
-            from cann_ops_transformer.ops.mhc.text_gated_residual.text_gated_residual import (
-                text_gated_residual_op_builder,  # noqa: F401
-            )
+            if not use_qwen4_compatibility_backend():
+                from cann_ops_transformer.ops.mhc.text_gated_residual.text_gated_residual import (
+                    text_gated_residual_op_builder,  # noqa: F401
+                )
 
             registered_op = torch.ops.cann_ops_transformer.text_gated_residual
             del registered_op
         except (ImportError, AttributeError, OSError, RuntimeError) as exc:
+            if use_qwen4_compatibility_backend():
+                raise
             self._textgr_enabled = False
             logger.warning_once(
                 "CANN TextGatedResidual is unavailable; falling back to the upstream HC implementation: %s",
@@ -246,6 +247,8 @@ class AscendTextGatedResidual(GatedResidual):
         else:
             down, up = self._merged_textgr_down(), self._textgr_up
         if normalized is None:
+            from vllm_ascend.ops.triton.qwen4_exp.hc import _grouped_gemma_rmsnorm, grouped_gemma_rmsnorm
+
             norm_fn = (
                 _grouped_gemma_rmsnorm
                 if hidden_states.device.type == "npu" and not torch.compiler.is_compiling()
@@ -271,7 +274,11 @@ class AscendTextGatedResidual(GatedResidual):
 
     def mix(self, hidden_states: torch.Tensor):
         if not getattr(self, "_textgr_enabled", True):
-            return super().mix(hidden_states)
+            residual, mixed, logits = super().mix(hidden_states)
+            if use_qwen4_compatibility_backend() and logits is not None:
+                # Match TextGR's final-weight contract, retaining the Torch path's FP32 multiply.
+                logits = 2.0 * torch.sigmoid(logits.float() / self.hc_count)
+            return residual, mixed, logits
 
         if hidden_states.ndim != 2 or hidden_states.shape[-1] != self.hyper_hidden_size:
             raise ValueError("TextGatedResidual model input must be [tokens, C*H]")
@@ -303,11 +310,15 @@ class AscendTextGatedResidual(GatedResidual):
 
     def combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
         if not getattr(self, "_textgr_enabled", True):
+            if use_qwen4_compatibility_backend():
+                return self.mix(self.combine(hidden_states, prev_block_output, prev_injection))
             return super().combine_and_mix(hidden_states, prev_block_output, prev_injection)
         # Fused norm consumes a full row of block output for every residual row.
         # Graph padding can leave fewer live block rows; combine_final handles
         # that case with masked loads, followed by the existing mix path.
         if self._can_mix_textgr_nz(hidden_states) and prev_block_output.shape[0] == hidden_states.shape[0]:
+            from vllm_ascend.ops.triton.qwen4_exp.hc import _hc_combine_final_norm, _hc_combine_final_norm_segmented
+
             combine_args = (
                 hidden_states,
                 prev_block_output,
@@ -325,8 +336,14 @@ class AscendTextGatedResidual(GatedResidual):
         return self.mix(hidden_states)
 
     def combine(self, hidden_states, block_output, injection):
+        if use_qwen4_compatibility_backend():
+            from .ops import hc_combine_final
+
+            return hc_combine_final(hidden_states, block_output, injection, self.hc_count)
         if not getattr(self, "_textgr_enabled", True):
             return super().combine(hidden_states, block_output, injection)
+        from vllm_ascend.ops.triton.qwen4_exp.hc import combine_final
+
         return combine_final(hidden_states, block_output, injection, self.hc_count)
 
 

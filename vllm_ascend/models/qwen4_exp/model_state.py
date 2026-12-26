@@ -31,6 +31,7 @@ from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.models.qwen4_exp.cache_config import is_qsa_hisparse_enabled
+from vllm_ascend.models.qwen4_exp.capabilities import use_qwen4_compatibility_backend
 from vllm_ascend.models.qwen4_exp.input_adapter import (
     Qwen4ExpPreparedInputAdapter,
 )
@@ -101,7 +102,9 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         # Qwen4Exp expands text positions to three MRoPE axes. Prepare the
         # same positions passed to forward to avoid a replay-unsafe QSA gather.
         positions = model_inputs.get("positions", input_batch.positions)
-        self.qsa_prepared_input_adapter.prepare_positions(positions, input_batch.num_tokens_after_padding)
+        # Native 310P single-query replay gathers each layer's RoPE rows in the graph.
+        if not getattr(self, "uses_captured_rotary_inputs", False):
+            self.qsa_prepared_input_adapter.prepare_positions(positions, input_batch.num_tokens_after_padding)
         if getattr(self, "_remote_ple_layers", ()):
             from vllm.models.qwen4_exp.common.ops.ple import ple_ngram_ids
 
@@ -173,8 +176,23 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         from .qsa import qsa_metadata_build_scope
 
         full_graph = (cudagraph_mode == CUDAGraphMode.FULL) or bool(for_capture)
-        use_triton_indexer = self._should_use_triton_indexer(input_batch, cudagraph_mode, for_capture)
+        compatibility = use_qwen4_compatibility_backend()
+        use_triton_indexer = not compatibility and self._should_use_triton_indexer(
+            input_batch, cudagraph_mode, for_capture
+        )
         with qsa_metadata_build_scope(full_graph=full_graph, use_triton_indexer=use_triton_indexer):
+            if compatibility:
+                # The 310P hybrid state builds its own Mamba metadata.
+                return super().prepare_attn(
+                    input_batch,
+                    cudagraph_mode,
+                    block_tables,
+                    slot_mappings,
+                    attn_groups,
+                    kv_cache_config,
+                    for_capture=for_capture,
+                    ubatch_idx=ubatch_idx,
+                )
             metadata = super().prepare_attn(
                 input_batch,
                 cudagraph_mode,

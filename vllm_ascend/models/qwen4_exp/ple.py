@@ -36,12 +36,11 @@ from vllm.v1.attention.backends.short_conv_attn import (
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 from vllm_ascend.attention.utils import wait_for_kv_layer_from_connector
+from vllm_ascend.models.qwen4_exp.capabilities import use_qwen4_compatibility_backend
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin, pcp_gather_tokens, pcp_scatter_tokens
-from vllm_ascend.ops.triton_ple import (
-    ple_conv_decode,
-    ple_conv_prefill,
-    ple_conv_spec,
-)
+
+if not use_qwen4_compatibility_backend():
+    from vllm_ascend.ops.triton_ple import ple_conv_decode, ple_conv_prefill, ple_conv_spec
 
 
 def _ple_conv_ascend(*args: Any, mode: Literal["decode", "spec", "prefill"], **kwargs: Any) -> None:
@@ -326,6 +325,20 @@ def _wrap_ple_short_conv(original: Callable[..., Any]) -> Callable[..., Any]:
                         f"expect at least {state_capacity}."
                     )
                 conv_state = conv_state[:, -state_capacity:, :]
+            if use_qwen4_compatibility_backend():
+                from vllm_ascend._310p.models.qwen4_exp.ple import prepare_ple_decode
+
+                if prepare_ple_decode(
+                    layer_attn_metadata,
+                    inputs,
+                    residual,
+                    outer_residual,
+                    conv_state,
+                    conv_weights,
+                    self.short_conv_dilation,
+                    self.conv_state_len,
+                ):
+                    return None
             local_metadata = getattr(layer_attn_metadata, "pcp_local", None)
             if local_metadata is not None:
                 conv_state = _pcp_prefill_state(inputs, layer_attn_metadata, conv_state)
@@ -509,7 +522,12 @@ def patch_upstream_ple_short_conv() -> None:
 
     # The AMD PLE class binds this function at module import time.  Replace
     # only that model-local binding; other platforms keep the upstream kernel.
-    upstream_ple_layer.ple_conv = _ple_conv_ascend
+    if use_qwen4_compatibility_backend():
+        from vllm_ascend._310p.models.qwen4_exp.ple import register_ple_ops
+
+        register_ple_ops(upstream_ple_layer)
+    else:
+        upstream_ple_layer.ple_conv = _ple_conv_ascend
 
     original_attr = "_ascend_original_short_conv"
     if not hasattr(Qwen4ExpPLELayer, original_attr):

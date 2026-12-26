@@ -30,6 +30,12 @@ def test_block_tables_use_cpu_metadata_for_gather_and_slot_mapping(_pin_memory) 
     torch.testing.assert_close(gathered[0][1, :2], torch.tensor([10, 11], dtype=torch.int32))
     torch.testing.assert_close(gathered[0][2], torch.zeros_like(gathered[0][2]))
 
+    block_tables.append_block_ids(1, ([21],), overwrite=False)
+    refreshed = block_tables.gather_block_tables(np.array([1, 0]), num_reqs_padded=3)
+    assert refreshed[0][0, :2].tolist() == [20, 21]
+    reordered = block_tables.gather_block_tables(np.array([0, 1]), num_reqs_padded=3)
+    assert reordered[0][1, :2].tolist() == [20, 21]
+
     slots = block_tables.compute_slot_mappings(
         np.array([1, 0], dtype=np.int32),
         np.array([0, 2, 4], dtype=np.int32),
@@ -54,6 +60,9 @@ def test_block_table_expands_logical_blocks_to_310p_kernel_blocks(_pin_memory) -
     )
     block_tables.append_block_ids(0, ([7],), overwrite=True)
     assert block_tables.block_tables_cpu[0][0, :2].tolist() == [14, 15]
+    for page in (0, -1):
+        block_tables.append_block_ids(0, ([page],), overwrite=True)
+        assert block_tables.block_tables_cpu[0][0, :2].tolist() == [page, page]
 
 
 @pytest.mark.skipif(

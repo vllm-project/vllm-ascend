@@ -104,18 +104,12 @@ def merge_mrope_cos_sin_for_apply(
     )
 
 
-def set_mrope_apply_rotary_slices(
+def _mrope_views(
     cos_sin_cache: torch.Tensor,
     positions: torch.Tensor,
-    *,
-    mrope_section: list[int] | None = None,
-    mrope_interleaved: bool = False,
-    capacity_tokens: int = 0,
-) -> None:
-    """Build cos/sin views for `npu_apply_rotary_pos_emb` from positions; must run once per forward before layers."""
-    global _mrope_cos_slice
-    global _mrope_sin_slice
-
+    mrope_section: list[int] | None,
+    mrope_interleaved: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
     assert positions.ndim in (1, 2), "M-RoPE positions must be [num_tokens] or [3, num_tokens]."
     cos_sin = cos_sin_cache[positions]
     cos, sin = cos_sin.chunk(2, dim=-1)
@@ -136,7 +130,23 @@ def set_mrope_apply_rotary_slices(
     num_tokens = positions.shape[-1]
     cos_view = cos.contiguous().view(1, num_tokens, 1, -1)
     sin_view = sin.contiguous().view(1, num_tokens, 1, -1)
+    return cos_view, sin_view
 
+
+def set_mrope_apply_rotary_slices(
+    cos_sin_cache: torch.Tensor,
+    positions: torch.Tensor,
+    *,
+    mrope_section: list[int] | None = None,
+    mrope_interleaved: bool = False,
+    capacity_tokens: int = 0,
+) -> None:
+    """Build cos/sin views for `npu_apply_rotary_pos_emb` from positions; must run once per forward before layers."""
+    global _mrope_cos_slice
+    global _mrope_sin_slice
+
+    cos_view, sin_view = _mrope_views(cos_sin_cache, positions, mrope_section, mrope_interleaved)
+    num_tokens = positions.shape[-1]
     # Keep stable storage across forwards for graph replay.
     if _mrope_cos_slice is None or _mrope_sin_slice is None:
         capacity = capacity_tokens if capacity_tokens is not None else num_tokens
@@ -237,11 +247,18 @@ class AscendMRotaryEmbedding310(MRotaryEmbedding):
         # Here `rotary_mode` matches vLLM ApplyRotaryEmb: half = neox chunk, interleave = GPT-J pairs.
         rotary_mode = "half" if self.is_neox_style else "interleave"
         num_tokens = query.shape[0]
-        if _mrope_cos_slice is None or _mrope_sin_slice is None:
-            raise RuntimeError(
-                "MRoPE cos/sin slices are not initialized. Call set_mrope_apply_rotary_slices before forward."
+        if AscendRotaryEmbedding310._is_drafting_update_enabled:
+            # Capture the gather from live draft positions without overwriting target slices.
+            cache = self._match_cos_sin_cache_dtype(query)
+            cos, sin = _mrope_views(
+                cache, positions.clamp(0, cache.shape[0] - 1), self.mrope_section, self.mrope_interleaved
             )
-        cos, sin = _mrope_cos_slice[:, :num_tokens], _mrope_sin_slice[:, :num_tokens]
+        else:
+            if _mrope_cos_slice is None or _mrope_sin_slice is None:
+                raise RuntimeError(
+                    "MRoPE cos/sin slices are not initialized. Call set_mrope_apply_rotary_slices before forward."
+                )
+            cos, sin = _mrope_cos_slice[:, :num_tokens], _mrope_sin_slice[:, :num_tokens]
 
         is_partial_rope = self.rotary_dim < self.head_size
         if is_partial_rope:

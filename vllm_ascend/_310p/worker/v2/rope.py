@@ -109,6 +109,12 @@ class Ascend310PRopeState:
                     delta + num_computed, delta + num_computed + query_len, dtype=self.positions_np.dtype
                 )
 
+        limit = getattr(self, "position_limit", None)
+        if limit is not None:
+            live = self.positions_np[:, : int(query_start_loc_np[len(idx_mapping_np)])]
+            if live.size and (live.min() < 0 or live.max() >= limit):
+                raise ValueError(f"Live QSA rotary positions must be in [0, {limit})")
+
         # Copy only the active columns: the staging buffer is sized for the full
         # max_num_tokens, but a decode step stages a handful of tokens. Per-dim
         # row slices are contiguous, so each copy stays on the fast H2D path.

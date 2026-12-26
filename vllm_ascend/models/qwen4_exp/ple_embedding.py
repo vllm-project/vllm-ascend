@@ -27,8 +27,8 @@ from vllm_ascend.models.deepseek_v41.engram.npu import (
 from vllm_ascend.models.deepseek_v41.engram.shared_pool import ple_checkpoint_index
 from vllm_ascend.models.deepseek_v41.engram.shared_rdma import _reader_operation
 from vllm_ascend.models.host_offload import register_host_offload_owner
+from vllm_ascend.models.qwen4_exp.capabilities import use_qwen4_compatibility_backend
 from vllm_ascend.models.qwen4_exp.ple_quant import AscendPLEQuantizedEmbeddingMethod
-from vllm_ascend.ops.triton.qwen4_exp import ple_lookup, ple_lookup_quantized
 
 GIB = 1 << 30
 
@@ -36,7 +36,9 @@ GIB = 1 << 30
 class PLECheckpoint:
     """One immutable BF16 PLE table described by the checkpoint index."""
 
-    def __init__(self, model):
+    _checkpoint_dtype = "BF16"
+
+    def __init__(self, model, *, local_layer_idx: int | None = None):
         root = Path(model)
         index_path = ple_checkpoint_index(root)
         if index_path is None:
@@ -48,6 +50,11 @@ class PLECheckpoint:
             for key, filename in index.items()
             if (m := pattern.fullmatch(key))
         ]
+        if local_layer_idx is not None:
+            # Runtime prefixes can omit the checkpoint's model namespace.
+            # Keep the layer boundary so layer 1 cannot match layer 11.
+            suffix = f".layers.{local_layer_idx}.ple.ple_embedding.ngram_embedding"
+            matches = [item for item in matches if item[0].endswith(suffix)]
         prefixes = {item[0] for item in matches}
         if len(prefixes) != 1:
             raise ValueError("shared PLE requires exactly one checkpoint table")
@@ -55,7 +62,10 @@ class PLECheckpoint:
         config = json.loads((root / "config.json").read_text())
         config = config.get("text_config", config)
         parts = config["split_ngram_parts"]
-        if len(config.get("ple_layer_ids", ())) != 1 or not isinstance(parts, int) or parts <= 0:
+        layer_ids = config.get("ple_layer_ids", ())
+        if local_layer_idx is not None and local_layer_idx + 1 not in layer_ids:
+            raise ValueError(f"PLE layer {local_layer_idx} is absent from the one-based ple_layer_ids")
+        if (local_layer_idx is None and len(layer_ids) != 1) or not isinstance(parts, int) or parts <= 0:
             raise ValueError("shared PLE requires exactly one PLE layer and positive shard count")
         matches.sort(key=lambda item: item[1])
         if [item[1] for item in matches] != list(range(parts)):
@@ -69,8 +79,8 @@ class PLECheckpoint:
             with safe_open(path, framework="pt", device="cpu") as handle:
                 tensor = handle.get_slice(key)
                 shape = tensor.get_shape()
-                if len(shape) != 2 or shape[0] <= 0 or shape[1] <= 0 or tensor.get_dtype() != "BF16":
-                    raise ValueError(f"Unsupported BF16 PLE shard {key}")
+                if len(shape) != 2 or shape[0] <= 0 or shape[1] <= 0 or tensor.get_dtype() != self._checkpoint_dtype:
+                    raise ValueError(f"Unsupported {self._checkpoint_dtype} PLE shard {key}")
                 if not self.width:
                     self.width, first_rows = shape[1], shape[0]
                 if shape[1] != self.width or (
@@ -214,7 +224,6 @@ def _fetch_ple_rows(reader, ids, output, vocab_start, vocab_end):
     reader._last_use.record(torch.npu.current_stream())
 
 
-@Qwen4ExpPLEPinnedHostEmbedding.register_oot
 class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
     supports_prefetch = False
 
@@ -473,6 +482,8 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
             raise ValueError("PLE prefetch output must match the input shape, lookup dtype, and input device")
         if self._quantized:
             assert self._host_table is not None
+            from vllm_ascend.ops.triton.qwen4_exp import ple_lookup_quantized
+
             ple_lookup_quantized.lookup_quantized(
                 self._host_table.ptrs,
                 self.weight_scale,
@@ -495,6 +506,8 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
                 ptrs = self._shared_ptrs
                 end = min(self.shard_indices.org_vocab_end_index, self._shared_checkpoint.rows)
                 chunk = self._shared_checkpoint.rows_per_mapping
+            from vllm_ascend.ops.triton.qwen4_exp import ple_lookup
+
             ple_lookup.lookup(
                 ptrs,
                 input_ids,
@@ -505,3 +518,7 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
                 global_rows=shared is not None,
             )
         return output
+
+
+if not use_qwen4_compatibility_backend():
+    Qwen4ExpPLEPinnedHostEmbedding.register_oot(AscendPLEHostEmbedding)

@@ -216,6 +216,8 @@ class HardwareCapability(Enum):
     # A2, A3, and A5 validated parity and a performance benefit at the
     # family-specific dispatch threshold; other profiles retain one-row dispatch.
     QWEN4EXP_HC_GATE_MIX_ROW_BLOCK = auto()
+    # Select the Qwen4Exp compatibility backend for paged QSA, HC and host PLE.
+    QWEN4EXP_COMPATIBILITY = auto()
     # Inspect PCIe topology to distinguish 310P Root-Complex and endpoint deployments.
     RC_DEVICE_DISCOVERY = auto()
     # Fused RMSNorm+cast is available for the A2/A3 (CANN 9.1) path.
@@ -551,6 +553,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.IRQ_CPU_RESERVATION,
                     HardwareCapability.LORA_CUSTOM_OPS,
                     HardwareCapability.NPU_TOP_K_TOP_P,
+                    HardwareCapability.QWEN4EXP_COMPATIBILITY,
                     HardwareCapability.RC_DEVICE_DISCOVERY,
                     HardwareCapability.RUNTIME_CUSTOM_OPS,
                 }

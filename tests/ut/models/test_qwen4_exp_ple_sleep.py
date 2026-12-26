@@ -81,7 +81,7 @@ def test_textgr_refills_derived_gamma_in_place_and_reads_live_params(monkeypatch
         self.input_mix_weight_up = up
 
     with patch.object(AscendTextGatedResidual.__bases__[0], "__init__", fake_init):
-        module = AscendTextGatedResidual()
+        module = AscendTextGatedResidual(SimpleNamespace(params_dtype=torch.bfloat16))
 
     assert down.skip_weight_nz_conversion and up.skip_weight_nz_conversion
     if use_combine:
@@ -130,7 +130,7 @@ def test_textgr_disabled_preserves_nz_conversion():
         self.input_mix_weight_up = up
 
     with patch.object(AscendTextGatedResidual.__bases__[0], "__init__", fake_init):
-        module = AscendTextGatedResidual()
+        module = AscendTextGatedResidual(SimpleNamespace(params_dtype=torch.bfloat16))
 
     assert module._textgr_enabled is False
     assert not hasattr(down, "skip_weight_nz_conversion")
@@ -190,3 +190,24 @@ def test_textgr_nz_reload_preserves_addresses_without_buffer_backups(monkeypatch
     monkeypatch.setattr(hc_mod, "_textgr_decomposed_nz_supported", lambda: False)
     assert not module.prepare_textgr_nz_weights()
     assert module._textgr_nz_down is None and module._textgr_nz_up is None
+
+
+def test_310p_hc_combines_final_weights_once(monkeypatch):
+    from vllm_ascend.models.qwen4_exp import hc_fused
+
+    monkeypatch.setattr(hc_fused, "use_qwen4_compatibility_backend", lambda: True)
+    module = AscendTextGatedResidual.__new__(AscendTextGatedResidual)
+    torch.nn.Module.__init__(module)
+    module.hc_count = 2
+    module._textgr_enabled = False
+    logits = torch.tensor([[0.0, 2.0]])
+    monkeypatch.setattr(hc_fused.GatedResidual, "mix", lambda self, x: (x, x, logits))
+    state = torch.zeros(1, 4)
+    block = torch.ones(1, 2)
+    _, _, weights = module.mix(state)
+    expected = 2 * torch.sigmoid(logits / 2)
+    torch.testing.assert_close(weights, expected)
+    updated, _, _ = module.combine_and_mix(state, block, weights)
+    torch.testing.assert_close(updated, expected.repeat_interleave(2, dim=1))
+    module._textgr_enabled = True
+    torch.testing.assert_close(module.combine(state, block, weights), updated)

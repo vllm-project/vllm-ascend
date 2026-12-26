@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Paged cache access for 310P QSA."""
+
+
+def _page_major_index_cache(cache):
+    """Expose the physical manager page as [blocks, states, 1, dim]."""
+    if cache.shape[1] == 1:
+        cache = cache.transpose(1, 2)
+    if cache.shape[2] != 1:
+        raise ValueError(f"Expected a single QSA indexer K head, got {cache.shape}.")
+    return cache
+
+
+def _supports_direct_group_pages(groups):
+    return groups.shape[1] in (128, 160) and groups.is_contiguous()
+
+
+def _live_slots(slots):
+    live = (slots >= 0).nonzero().flatten()
+    return live, slots.index_select(0, live)
+
+
+def _write_graph_slots(cache, slots, rows):
+    """Write through physical pages, including views with gaps between pages."""
+    width = cache.shape[1]
+    if cache.shape[0] == 1 or cache.stride(0) == width * cache.stride(1):
+        cache.view(-1, *cache.shape[2:]).index_copy_(0, slots, rows)
+    else:
+        cache[slots // width, slots % width] = rows
+
+
+def _write_slots(cache, mapping, rows):
+    live, slots = mapping
+    _write_graph_slots(cache, slots, rows.index_select(0, live))
+
+
+def _supports_direct_main_pages(cache, kernel_page):
+    key, value = cache
+    return key.shape[1] % kernel_page == 0 and key.shape == value.shape and all(t.is_contiguous() for t in cache)

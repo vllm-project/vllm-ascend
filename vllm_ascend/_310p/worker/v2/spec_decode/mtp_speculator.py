@@ -52,6 +52,14 @@ from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import (
 class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
     """Ascend MTP speculator for 310P MRv2 (Triton-free draft loop)."""
 
+    def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
+        # The target can replay its fixed verify batch independently. Draft
+        # QSA still uses the eager paged reference until its buffers are owned
+        # and refreshed by the draft graph manager.
+        if "Qwen4ExpMTP" in self.speculative_config.draft_model_config.architectures:
+            cudagraph_mode = CUDAGraphMode.NONE
+        super().init_cudagraph_manager(cudagraph_mode)
+
     def _create_draft_vllm_config(self) -> VllmConfig:
         draft_model_config = self.speculative_config.draft_model_config
         # Draft MTP ModelConfig often carries a *callable* hf_overrides composed by
@@ -65,11 +73,16 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
             model_config_for_vllm.hf_overrides = {}
 
         parallel_config = get_mtp_draft_parallel_config(self.vllm_config)
+        engram_config = self.vllm_config.engram_config
+        if "Qwen4ExpMTP" in draft_model_config.architectures:
+            # The draft head has no PLE layer. Keep CPU offload on the target.
+            engram_config = None
         draft_vllm_config = replace(
             self.vllm_config,
             model_config=model_config_for_vllm,
             parallel_config=parallel_config,
             quant_config=self.vllm_config.quant_config,
+            engram_config=engram_config,
         )
 
         target_path = os.path.realpath(self.vllm_config.model_config.model)

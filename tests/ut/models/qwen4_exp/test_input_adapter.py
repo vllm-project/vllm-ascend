@@ -105,7 +105,25 @@ def test_qli_read64_refreshes_paired_pages_and_falls_back_for_strided_cache():
     assert adapter._prepare_qli_read_table(layer, main, compressed, {}) is None
 
 
+def test_rotary_wrapper_310p_applies_offsets_to_query_and_key(monkeypatch):
+    monkeypatch.setattr(input_adapter, "use_qwen4_compatibility_backend", lambda: True)
+    delegate = _RotaryDelegate()
+    delegate.cos_sin_cache[1, 2:] = 1
+    monkeypatch.setattr(delegate, "_match_cos_sin_cache_dtype", lambda x: delegate.cos_sin_cache.to(x), raising=False)
+    wrapper = input_adapter._Qwen4ExpPreparedRotaryEmbedding(delegate)
+    query = torch.tensor([[1, 2, 3, 4]], dtype=torch.float16)
+    key = query * 2
+
+    q, k = wrapper(torch.tensor([0]), query, key, offsets=torch.tensor([1]))
+
+    expected = torch.tensor([[-3, -4, 1, 2]], dtype=query.dtype)
+    torch.testing.assert_close(q, expected)
+    torch.testing.assert_close(k, expected * 2)
+    assert delegate.calls == 0
+
+
 def test_rotary_wrapper_consumes_prepared_rows_without_replacing_upstream_projection(monkeypatch):
+    monkeypatch.setattr(input_adapter, "use_qwen4_compatibility_backend", lambda: False)
     delegate = _RotaryDelegate()
     wrapper = input_adapter._Qwen4ExpPreparedRotaryEmbedding(delegate)
     positions = torch.arange(2)
@@ -123,6 +141,7 @@ def test_rotary_wrapper_consumes_prepared_rows_without_replacing_upstream_projec
 
 
 def test_rotary_wrapper_preserves_delegate_fallback(monkeypatch):
+    monkeypatch.setattr(input_adapter, "use_qwen4_compatibility_backend", lambda: False)
     delegate = _RotaryDelegate()
     wrapper = input_adapter._Qwen4ExpPreparedRotaryEmbedding(delegate)
     monkeypatch.setattr(wrapper, "_can_use_prepared", lambda *args: False)
@@ -442,6 +461,14 @@ def test_model_state_prepares_padded_positions_within_rope_capacity(monkeypatch,
         model_inputs["positions"] = torch.arange(3 * (capacity + 1)).view(3, -1)
 
     monkeypatch.setattr(parent, "prepare_inputs", lambda *_: model_inputs)
+    if capture is not None:
+        # Native replay gathers RoPE rows in the graph. After invalidation
+        # the ordinary path must refresh the same buffer with real positions.
+        monkeypatch.setattr(state, "uses_captured_rotary_inputs", True, raising=False)
+        assert state.prepare_inputs(batch, None) is model_inputs
+        torch.testing.assert_close(layer._qsa_prepared_cos_sin, cache[dummy])
+        monkeypatch.setattr(state, "uses_captured_rotary_inputs", False)
+
     assert state.prepare_inputs(batch, None) is model_inputs
     positions = model_inputs.get("positions", batch.positions)
     prepared = layer._qsa_prepared_cos_sin

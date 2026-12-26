@@ -125,6 +125,23 @@ def test_indexer_rotary_passes_full_cache_and_strided_positions(monkeypatch, axe
     assert arguments["weight"] is norm.weight
 
 
+def test_mtp_compatibility_uses_upstream_projection_and_gate_buffer(monkeypatch):
+    monkeypatch.setattr(qsa, "use_qwen4_compatibility_backend", lambda: True)
+    layer = qsa.AscendQwen4ExpQSAAttention.__new__(qsa.AscendQwen4ExpQSAAttention)
+    torch.nn.Module.__init__(layer)
+    layer.layer_name = "mtp.layers.0.self_attn.attn"
+    gate = torch.randn(2, 8)
+    output = torch.empty(2, 2, 4)
+    projection = Mock(return_value=("q", "k", "v", gate))
+    monkeypatch.setattr(qsa.upstream_qsa.Qwen4ExpQSAAttention, "_project_qkv_gate", projection)
+    qkv, positions = torch.randn(2, 24), torch.arange(2)
+    q, k, v, result = layer._project_qkv_gate(qkv, positions, gate_out=output)
+    projection.assert_called_once_with(qkv, positions)
+    assert (q, k, v) == ("q", "k", "v")
+    assert result.data_ptr() == output.data_ptr()
+    torch.testing.assert_close(result, gate)
+
+
 def test_main_falls_back_when_fused_projection_abi_is_not_satisfied(monkeypatch) -> None:
     upstream_projection = Mock(return_value=("q", "k", "v", "gate"))
     monkeypatch.setattr(
