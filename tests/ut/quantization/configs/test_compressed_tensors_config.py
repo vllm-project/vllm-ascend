@@ -39,7 +39,7 @@ class TestAscendCompressedTensorsQuanType(TestBase):
     @skipIf(vllm_version_is("0.34.0"), "Regex prefix rewriting requires vLLM #66342")
     def test_mapper_renames_regex_targets_and_visual_exclusions(self):
         layer = torch.nn.Linear(2, 2)
-        text_scheme = {}
+        text_scheme: dict[str, object] = {}
         default_scheme = self.config.target_scheme_map["Linear"]
         self.config.target_scheme_map[r"re:^model\.language_model\.layers\.\d+\.mlp\.down_proj$"] = text_scheme
         self.config.ignore = [r"re:model\.visual\..*"]
