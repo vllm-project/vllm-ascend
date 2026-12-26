@@ -1575,10 +1575,11 @@ ock.mmc.meta_service.config_store_url = tcp://<META_SERVICE_IP>:6000
 ock.mmc.meta_service.metrics_url = http://<META_SERVICE_IP>:8000
 ```
 
-On every Prefill and Decode node, create `<MEMCACHE_CONFIG_DIR>/mmc-local.conf` (or copy from `mmc.conf`) with the same MetaService IP and confirm the following values:
+On every Prefill and Decode node, create `<MEMCACHE_CONFIG_DIR>/mmc-local.conf` (or copy from `mmc.conf`) with the same MetaService IP and confirm the following values (when copying from unified `mmc.conf` on MemCache 1.5+, keep `ock.mmc.meta_service.config_store_url` matching `ock.mmc.local_service.config_store_url`, because MemCache 1.5 gives Meta precedence):
 
 ```ini
 ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
+ock.mmc.meta_service.config_store_url = tcp://<META_SERVICE_IP>:6000
 ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:6000
 ock.mmc.local_service.world_size = 256
 ock.mmc.local_service.protocol = device_sdma
