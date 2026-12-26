@@ -240,7 +240,9 @@ class QuantFlashMLAConfig:
     ROPE_DIM: ClassVar[int] = FLASHMLA_QK_DIM - FLASHMLA_V_DIM
     INT8_KV_LAYOUT: ClassVar[str] = "PA_NZ"
     SUPPORTED_Q_HEADS: ClassVar[frozenset[int]] = frozenset((1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128))
-    # The arch22 kernel exposes a narrower head set than the FP8 one.
+    # The arch22 kernel exposes a narrower head set than the FP8 one. Models
+    # whose local head count is not a power of two (e.g. Kimi-K3 at 96) are
+    # zero-padded to the next entry, mirroring the FIA path.
     INT8_SUPPORTED_Q_HEADS: ClassVar[frozenset[int]] = frozenset((1, 2, 4, 8, 16, 32, 64, 128))
 
     num_heads: int
@@ -773,7 +775,9 @@ class FlashMLAMetadataBuilder:
             pcp_size = impl.pcp_group.world_size if self.dcp_size > 1 else 1
             query_gather_size = max(1, self.dcp_size // pcp_size)
             history_config = replace(
-                adapter.config, num_heads=impl.num_heads * query_gather_size, mask_mode=FLASHMLA_NON_CAUSAL_MASK_MODE
+                adapter.config,
+                num_heads=adapter.config.num_heads * query_gather_size,
+                mask_mode=FLASHMLA_NON_CAUSAL_MASK_MODE,
             )
             history_adapter = replace(adapter, config=history_config)
             self.adapters[False] = history_adapter

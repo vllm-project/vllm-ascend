@@ -685,7 +685,9 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
                 )
                 adapter = QuantFlashMLAImpl.load(
                     QuantFlashMLAConfig(
-                        impl.num_heads,
+                        # arch22 only accepts power-of-two head counts, so the
+                        # INT8 adapter runs on the padded head count.
+                        impl.num_heads_padded if is_int8 else impl.num_heads,
                         impl.scale,
                         **config_kwargs,
                     )
@@ -1531,10 +1533,10 @@ class AscendMLAImpl(MLAAttentionImpl):
             and self._supports_flashmla_shape(supported_q_heads)
         )
 
-    def _supports_flashmla_shape(self, supported_q_heads: frozenset[int]) -> bool:
+    def _supports_flashmla_shape(self, supported_q_heads: frozenset[int], *, num_heads: int | None = None) -> bool:
         """Geometry check shared by the FP8 and INT8 adapters."""
         return (
-            self.num_heads in supported_q_heads
+            (self.num_heads if num_heads is None else num_heads) in supported_q_heads
             and self.num_kv_heads == FLASHMLA_NUM_KV_HEADS
             and self.kv_lora_rank == FLASHMLA_V_DIM
             and self.qk_rope_head_dim == FLASHMLA_QK_DIM - FLASHMLA_V_DIM
@@ -1573,7 +1575,12 @@ class AscendMLAImpl(MLAAttentionImpl):
         )
         if is_int8:
             # arch22 requires the PA_NZ cache layout and a 512-wide latent plane.
-            if not self.enable_kv_nz or not self._supports_flashmla_shape(supported_heads):
+            # Its head whitelist only holds powers of two, so a model such as
+            # Kimi-K3 (96 heads) is checked against its padded head count and
+            # the query is zero-padded at the call site, exactly like the FIA path.
+            if not self.enable_kv_nz or not self._supports_flashmla_shape(
+                supported_heads, num_heads=self.num_heads_padded
+            ):
                 return False
             if self.sliding_window is not None:
                 # arch22 exposes mask modes 0 and 3 only; it has no BAND
@@ -1597,7 +1604,8 @@ class AscendMLAImpl(MLAAttentionImpl):
             # The arch22 kernel cannot return softmax_lse, which the DCP
             # combine needs, so INT8 decode stays single-rank.
             return False
-        return self.num_heads * dcp_size in supported_heads and get_quant_flashmla_ops() is not None
+        heads = self.num_heads_padded if is_int8 else self.num_heads
+        return heads * dcp_size in supported_heads and get_quant_flashmla_ops() is not None
 
     def _enable_flashmla_strided_kv_writer(self) -> bool:
         return (
@@ -3971,10 +3979,18 @@ class AscendMLAImpl(MLAAttentionImpl):
         # so the BF16 query RoPE must be pre-divided by the query descale just
         # like the cache RoPE plane is pre-divided by k_descale.
         q_rope = (preprocessed.q_pe.float() / q_descale.unsqueeze(-1)).to(torch.bfloat16)
+        q = preprocessed.ql_nope
+        if self.head_padding > 0:
+            # arch22 only accepts power-of-two head counts, so the query heads
+            # are zero-padded like the FIA path and sliced back below.
+            pad = self.head_padding
+            q = F.pad(q, (0, 0, 0, pad))
+            q_rope = F.pad(q_rope, (0, 0, 0, pad))
+            q_descale = F.pad(q_descale, (0, pad))
         # The runtime views are already the operator's contiguous PA_NZ planes
         # [B, 1, D//32, Bs, 32]; arch22 requires that exact head-axis order.
         latent, _ = flash.adapter.attention(
-            preprocessed.ql_nope,
+            q,
             k_cache,
             q_descale=q_descale,
             k_descale=self.fak_descale_float.view(1),
