@@ -531,7 +531,9 @@
 #       and attention backend/builder wiring.
 #    How:
 #       Patch Qwen GDN methods to use Ascend GDN implementations and the 310P
-#       GDN attention backend. RC devices also route upstream GDNAttentionBackend
+#       GDN attention backend. Register FP16 checkpoint support at layer
+#       initialization only when the native prefill path can export states.
+#       RC devices also route upstream GDNAttentionBackend
 #       to the 310P metadata builder.
 #
 #   4. `vllm.model_executor.models.qwen3_vl.Qwen3_VisionTransformer.rot_pos_emb`

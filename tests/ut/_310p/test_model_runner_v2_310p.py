@@ -492,10 +492,10 @@ def test_postprocess_sampled_keeps_last_token_on_device() -> None:
     # Must allow attribute assignment for host-mirror publish in postprocess_sampled.
     runner.speculator = SimpleNamespace()
     runner.rejection_sampler = MagicMock()
-    runner._decode_req_indices = model_runner_module.CpuGpuBuffer(
+    runner._sampled_req_indices = model_runner_module.CpuGpuBuffer(
         2, dtype=torch.int64, device=runner.device, pin_memory=False
     )
-    runner._decode_input_indices = model_runner_module.CpuGpuBuffer(
+    runner._sampled_batch_indices = model_runner_module.CpuGpuBuffer(
         2, dtype=torch.int64, device=runner.device, pin_memory=False
     )
     idx_mapping = torch.tensor([1, 0], dtype=torch.int32)
@@ -547,8 +547,8 @@ def test_sample_without_drafts_updates_cpu_history(has_rejection_sampler, needs_
     for name, dtype in (
         ("_num_sampled_staging", torch.int32),
         ("_num_rejected_staging", torch.int32),
-        ("_decode_req_indices", torch.int64),
-        ("_decode_input_indices", torch.int64),
+        ("_sampled_req_indices", torch.int64),
+        ("_sampled_batch_indices", torch.int64),
     ):
         buffer = model_runner_module.CpuGpuBuffer(2, dtype=dtype, device=runner.device, pin_memory=False)
         buffer.cpu.zero_()
@@ -588,6 +588,35 @@ def test_sample_without_drafts_updates_cpu_history(has_rejection_sampler, needs_
     if has_rejection_sampler and needs_cpu_history:
         assert runner.rejection_sampler is not None
         runner.rejection_sampler.synchronize_cpu.assert_called_once()
+
+
+def test_mixed_prefill_sample_indices_survive_decode_input_preparation():
+    # Rows 0 and 2 finish. The next batch uses contiguous decode rows 0, 1.
+    # The host sources of pending sample copies must survive that preparation.
+    runner = object.__new__(NPUModelRunner310V2)
+    runner.device = torch.device("cpu")
+    runner.is_last_pp_rank = False
+    runner.speculator = runner.rejection_sampler = runner._sampled_tokens_cpu = None
+    runner.model_state = MagicMock()
+    runner._postprocess_idx_mapping_np = np.array([2, 0, 1], dtype=np.int32)
+    runner._postprocess_query_start_loc_np = np.array([0, 1, 65, 2024], dtype=np.int32)
+    runner._num_sampled_cpu = torch.tensor([1, 0, 1], dtype=torch.int32)
+    runner._num_rejected_cpu = torch.zeros(3, dtype=torch.int32)
+    runner.req_states = SimpleNamespace(
+        last_sampled_tokens=torch.zeros((3, 1), dtype=torch.int64),
+        num_computed_tokens_cpu=torch.zeros(3, dtype=torch.int32),
+    )
+    for name in ("_sampled_batch_indices", "_sampled_req_indices", "_decode_input_indices", "_decode_req_indices"):
+        setattr(runner, name, runner._make_metadata_buffer(3, torch.int64, False))
+    with patch.object(model_runner_module, "_post_update_cpu", return_value=runner._num_sampled_cpu):
+        runner.postprocess_sampled(
+            torch.tensor([2, 0, 1]), torch.tensor([[82], [0], [481]]), runner._num_sampled_cpu, runner._num_rejected_cpu
+        )
+    runner._decode_input_indices.np[:2] = [0, 1]
+    runner._decode_req_indices.np[:2] = [1, 2]
+    assert runner._sampled_batch_indices.np[:2].tolist() == [0, 2]
+    assert runner._sampled_req_indices.np[:2].tolist() == [2, 1]
+    assert runner.req_states.last_sampled_tokens[:, 0].tolist() == [0, 481, 82]
 
 
 @pytest.mark.parametrize("mask_token_ids", [True, False], ids=["masked", "unmasked"])

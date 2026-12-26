@@ -148,6 +148,11 @@ class NPUModelRunner310V2(NPUModelRunner):
         make_buffer = self._make_metadata_buffer
         self._decode_req_indices = make_buffer(self.max_num_reqs, torch.int64, pin_memory)
         self._decode_input_indices = make_buffer(self.max_num_reqs, torch.int64, pin_memory)
+        # A sampled subset can have different row indices from the next
+        # mixed batch. Keep its asynchronous H2D sources alive until the
+        # scatter completes, even when input preparation starts immediately.
+        self._sampled_batch_indices = make_buffer(self.max_num_reqs, torch.int64, pin_memory)
+        self._sampled_req_indices = make_buffer(self.max_num_reqs, torch.int64, pin_memory)
         self._draft_positions = make_buffer(self.max_num_tokens, torch.int64, pin_memory)
         self._draft_src = make_buffer(self.max_num_tokens, torch.int64, pin_memory)
         self._idx_mapping = make_buffer(self.max_num_reqs, torch.int32, pin_memory)
@@ -1512,12 +1517,12 @@ class NPUModelRunner310V2(NPUModelRunner):
                     last_tokens = sampled_tokens[:, 0]
                 else:
                     num_valid = valid_batch_np.size
-                    self._decode_input_indices.np[:num_valid] = valid_batch_np
-                    self._decode_req_indices.np[:num_valid] = self._postprocess_idx_mapping_np[valid_batch_np]
-                    valid_batch = self._decode_input_indices.gpu[:num_valid]
-                    valid_reqs = self._decode_req_indices.gpu[:num_valid]
-                    self._decode_input_indices.copy_to_gpu(num_valid)
-                    self._decode_req_indices.copy_to_gpu(num_valid)
+                    self._sampled_batch_indices.np[:num_valid] = valid_batch_np
+                    self._sampled_req_indices.np[:num_valid] = self._postprocess_idx_mapping_np[valid_batch_np]
+                    valid_batch = self._sampled_batch_indices.gpu[:num_valid]
+                    valid_reqs = self._sampled_req_indices.gpu[:num_valid]
+                    self._sampled_batch_indices.copy_to_gpu(num_valid)
+                    self._sampled_req_indices.copy_to_gpu(num_valid)
                     if use_device_tokens:
                         last_tokens = sampled_tokens.index_select(0, valid_batch)[:, 0]
                     else:

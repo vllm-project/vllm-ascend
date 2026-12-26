@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import pairwise
 
@@ -541,6 +542,7 @@ def chunk_gated_delta_rule_310(
     cu_seqlens: torch.Tensor | None = None,
     head_first: bool = False,
     use_qk_l2norm_in_kernel: bool = False,
+    export_checkpoint: Callable[[torch.Tensor], None] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """310P chunk GDN path backed by AscendC fwd_h/fwd_o kernels.
 
@@ -581,6 +583,8 @@ def chunk_gated_delta_rule_310(
     value_padding = -value_dim % NATIVE_GDN_HEAD_ALIGNMENT
     native_shape = max(key_dim, value_dim) <= NATIVE_GDN_MAX_HEAD_DIM and key_padding == 0 and value_padding == 0
     if not native_shape:
+        if export_checkpoint is not None:
+            raise ValueError("310P GDN checkpoints require native FwdH shapes")
         # Keep the Torch NPU matmuls and packed-state strides aligned as well.
         # Zero padding leaves the recurrence unchanged at the original widths.
         fallback_state = initial_state
@@ -669,6 +673,8 @@ def chunk_gated_delta_rule_310(
         use_exp2=False,
         transpose_state_layout=False,
     )
+    if export_checkpoint is not None:
+        export_checkpoint(h)
     o_kernel = torch.ops._C_ascend.chunk_fwd_o_vllm(
         q_kernel,
         k_kernel,

@@ -558,15 +558,31 @@ Enable with `--additional-config '{"gdn_internal_prefill_checkpoints": true}'`.
 The option remains disabled by default pending numerical and performance
 qualification of the alternate prefill recurrence on supported NPUs.
 Requires prefix caching in align mode and vLLM with #60050. The optimization is
-experimental. Eligible GDN layers require BF16,
-K=V=128, PCP=1 and no ubatching. The upstream all-layer capability check preserves split
-prefill when another recurrent layer cannot export checkpoints.
+experimental. Eligible GDN layers require K=V=128, PCP=1 and no ubatching.
+The upstream all-layer capability check preserves split prefill when another
+recurrent layer cannot export checkpoints.
 KV transfer configurations and legacy EAGLE/MTP block dropping without
 lookahead hashes fall back to existing prefill scheduling: the scheduler and
 worker cannot safely assume the same internal checkpoint boundary in these modes.
 
-Checkpoint-bearing prefill uses the existing Triton recurrence instead of the
-Ascend C FwdH implementation to export only selected FP32 chunk-start states.
+The 64-token alignment determines which chunk boundaries can be exported.
+The scheduler selects the checkpoint. The option does not keep a snapshot
+every 64 tokens. A cache hit may have the same length with the option on or
+off because split prefill can save the same boundary.
+
+### Atlas 310P
+
+Qwen GDN layers on 310P require FP16, a convolution width of 4, the default
+SD convolution cache layout, and no speculative decoding or KV transfer.
+The native FwdH kernel already produces FP16 chunk-start states. The backend
+saves the selected states and their pre-convolution history directly to the
+reserved cache pages. Unsupported configurations warn and keep split prefill.
+
+### Standard Ascend GDN backend
+
+This backend requires BF16. Checkpoint-bearing prefill uses the existing
+Triton recurrence instead of the Ascend C FwdH implementation to export
+only selected FP32 chunk-start states.
 Convolution history and recurrent state are written through the shared upstream
 checkpoint exporter. Enabled layers use the same Triton recurrence for cold
 prefills and cache-hit tails, including tails without a new checkpoint. At an
