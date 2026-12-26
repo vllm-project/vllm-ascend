@@ -16,6 +16,7 @@
 from unittest.mock import MagicMock, patch
 
 from vllm.model_executor.layers.fused_moe import RoutedExperts
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig, FusedMoEParallelConfig
 from vllm.model_executor.layers.linear import LinearBase
 
@@ -95,6 +96,8 @@ class TestAscendModelSlimConfig310(TestBase):
         fused_moe_layer.moe = MagicMock(spec=FusedMoEConfig)
         fused_moe_layer.moe_config = MagicMock(spec=FusedMoEConfig)
         fused_moe_layer.moe_config.moe_backend = "auto"
+        fused_moe_layer.moe_config.has_bias = False
+        fused_moe_layer.moe_config.activation = MoEActivation.SILU
         fused_moe_layer.moe_config.moe_parallel_config = MagicMock(spec=FusedMoEParallelConfig)
         fused_moe_layer.moe_config.moe_parallel_config.use_ep = True
         fused_moe_layer.moe_config.moe_parallel_config.dp_size = 1

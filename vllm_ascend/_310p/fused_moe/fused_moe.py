@@ -45,8 +45,16 @@ class AscendUnquantizedFusedMoEMethod310(UnquantizedFusedMoEMethod):
 
     quant_type = QuantType.NONE
 
-    def __init__(self, moe: FusedMoEConfig = None):
+    def __init__(self, moe: FusedMoEConfig | None = None):
         super().__init__(moe=moe)
+        if moe is not None:
+            if moe.has_bias:
+                raise NotImplementedError("Ascend 310P unquantized MoE does not support expert biases (has_bias=True).")
+            if not self.supports_fused_activation(moe.activation):
+                act_name = getattr(moe.activation, "value", moe.activation)
+                raise NotImplementedError(
+                    f"Ascend 310P unquantized MoE only supports the swiglu (silu) activation, but got {act_name}."
+                )
 
     @property
     def is_monolithic(self) -> bool:
@@ -79,6 +87,13 @@ class AscendUnquantizedFusedMoEMethod310(UnquantizedFusedMoEMethod):
     def get_mlp_weights(self, layer):
         """Standard MLP-layout weights, returned as a ``(w1, w2)`` tuple."""
         return layer.w13_weight, layer.w2_weight
+
+    def apply_gmm1(self, mlp_compute_input: MoEMlpComputeInput):
+        activation = mlp_compute_input.activation
+        act_name = getattr(activation, "value", activation)
+        raise NotImplementedError(
+            f"Ascend 310P unquantized MoE only supports the swiglu (silu) activation, but got {act_name}."
+        )
 
     def apply_gmm1_act_quant(self, mlp_compute_input: MoEMlpComputeInput):
         """Fused gmm1 (gate/up projection) + swiglu, no activation quant."""
