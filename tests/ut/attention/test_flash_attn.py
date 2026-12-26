@@ -337,9 +337,6 @@ def test_flash_attn_selection_is_independent_of_draft_sampling(select_flash_attn
 def test_qwen3_selects_cann_flash_attn_with_pcp(select_flash_attn, dflash2_config, tag):
     select, _ = select_flash_attn
     dflash2_config.model_config.hf_config.architectures = ["Qwen3ForCausalLM"]
-    dflash2_config.parallel_config.prefill_context_parallel_size = 2
-    dflash2_config.model_config.model_arch_config = SimpleNamespace(total_num_attention_heads=32)
-    dflash2_config.model_config.get_total_num_kv_heads = lambda: 8
     selector = AttentionSelectorConfig(
         head_size=128, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto", use_pcp=True
     )
@@ -360,6 +357,7 @@ FIA = "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
         ("dflash", "Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "backbone", FA3),
         ("dflash", "Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "dflash_head", FA3),
         ("dflash", "Qwen4ExpForCausalLM", "DFlash2DraftModel", "dflash_head", FA3),
+        ("dspark", "Qwen4ExpForCausalLM", "Qwen3DSparkModel", "dspark_head", FIA),
         ("dflash", "Qwen3_5ForConditionalGeneration", "Qwen3DFlashForCausalLM", "backbone", FIA),
         ("dflash", "Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "eagle_head", FIA),
         ("dspark", "Qwen3_5ForConditionalGeneration", "Qwen3DSparkModel", "backbone", FA3),
@@ -382,18 +380,15 @@ def test_qwen_spec_attention_routing(monkeypatch, dflash2_config, method, target
     config.speculative_config.draft_model_config.architectures = [draft]
     monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: config)
     monkeypatch.setattr("vllm.compilation.backends.model_tag", tag)
-    monkeypatch.setattr(
-        backend_selector, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3)
-    )
     monkeypatch.setattr(backend_selector, "_validate_fa3_backend", lambda *_: False)
     monkeypatch.setattr(backend_selector, "util", SimpleNamespace(find_spec=lambda _: object()))
     selector = AttentionSelectorConfig(head_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto", block_size=128)
-    assert _select_attn_backend_cls(selector) == expected
-    monkeypatch.setattr(
-        backend_selector, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
-    )
     cann = "vllm_ascend.attention.fa_v1.AscendFlashAttentionBackend"
-    assert _select_attn_backend_cls(selector) == (cann if expected == FA3 else FIA)
+    for device in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5):
+        profile = get_hardware_profile(device)
+        monkeypatch.setattr(backend_selector, "get_current_hardware_profile", lambda profile=profile: profile)
+        backend = cann if device == AscendDeviceType.A5 and expected == FA3 else expected
+        assert _select_attn_backend_cls(selector) == backend, device
 
 
 @pytest.mark.parametrize(

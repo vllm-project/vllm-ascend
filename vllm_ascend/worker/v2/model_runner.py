@@ -1523,8 +1523,14 @@ class NPUModelRunner(GPUModelRunner):
         elif all(backend is AscendFlashAttentionBackend for backend in draft_backends) and is_qwen_gqa_spec(
             self.vllm_config, "backbone"
         ):
-            # CANN FlashAttn needs device lengths on both sides. Hybrid GDN is allowed.
-            targets = {group.backend for groups in self.attn_groups for group in groups}
+            # The runner also holds draft groups. Require CANN FlashAttn on the target itself.
+            draft_names = self.speculator.draft_attn_layer_names
+            targets = {
+                group.backend
+                for groups in self.attn_groups
+                for group in groups
+                if any(name not in draft_names for name in group.layer_names)
+            }
             parallel = self.parallel_config
             self._skip_flash_attn_cpu_length_sync = (
                 AscendFlashAttentionBackend in targets
@@ -1535,7 +1541,6 @@ class NPUModelRunner(GPUModelRunner):
                 and parallel.pipeline_parallel_size == 1
                 and parallel.prefill_context_parallel_size == 1
                 and parallel.decode_context_parallel_size == 1
-                and not self.ascend_config.sparse_kv_offload_config.enabled
                 and not self.speculative_config.enable_adaptive_verification
             )
 
