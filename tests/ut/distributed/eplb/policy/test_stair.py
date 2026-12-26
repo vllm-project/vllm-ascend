@@ -733,18 +733,206 @@ class TestStairLoadStatistics(unittest.TestCase):
         self.assertEqual(sources.call_count, 2)
 
     def test_plan_layer_breaks_mean_tie_by_migration_count(self):
+        current = np.array([[0, 1], [2, 3], [0, 2]])
         plan = StairEplbPolicy.plan_layer(
-            np.ones((1, 3)),
+            np.ones((1, 4)),
             np.ones(1, dtype=np.int64),
-            np.array([[0, 2], [0, 1]]),
-            np.array([0, 1]),
+            current,
+            np.array([0, 1, 2]),
             StairConfig(),
         )
 
         self.assertIsNotNone(plan)
         self.assertEqual(plan.predicted_imbalance.mean_ratio, 1.0)
-        np.testing.assert_array_equal(plan.placement.rank_expert_ids, [[0, 2], [2, 1]])
-        self.assertEqual(np.sum(plan.placement.source_rank_ids != np.arange(2)[:, None]), 1)
+        self.assertEqual(np.sum(plan.placement.source_rank_ids != np.arange(3)[:, None]), 1)
+
+    def test_plan_layer_skips_balanced_tied_placement_when_unlimited(self):
+        self.assertIsNone(
+            StairEplbPolicy.plan_layer(
+                np.ones((1, 3)),
+                np.ones(1, dtype=np.int64),
+                np.array([[0, 2], [0, 1]]),
+                np.array([0, 1]),
+                StairConfig(),
+            )
+        )
+
+    def test_lpt_placement_preserves_affinity_on_risk_ties_when_unlimited(self):
+        current = np.array([[1, 3], [0, 2]])
+        placement = StairEplbPolicy.lpt_placement(
+            np.ones(4),
+            np.zeros(4),
+            np.zeros((4, 4)),
+            np.ones(4, dtype=np.int64),
+            num_ranks=2,
+            z_score=0.0,
+            current_rank_expert_ids=current,
+            rank_node_ids=np.zeros(2, dtype=np.int64),
+            rank_transfer_limit=-1,
+            cross_node_transfer_limit=-1,
+            backtrack_limit=0,
+        )
+
+        self.assertIsNotNone(placement)
+        np.testing.assert_array_equal(placement.rank_expert_ids, current)
+        np.testing.assert_array_equal(placement.source_rank_ids, [[0, 0], [1, 1]])
+        np.testing.assert_array_equal(placement.source_slot_ids, [[0, 1], [0, 1]])
+
+    def test_lpt_placement_matches_permuted_ranks_when_unlimited(self):
+        # Strictly distinct loads cause raw LPT to build rows {0,7}, {1,6},
+        # {2,5}, {3,4} in reverse order of current_placement. Bipartite rank
+        # matching should align them back with zero transfers.
+        means = np.array([100.0, 90.0, 80.0, 70.0, 40.0, 30.0, 20.0, 10.0])
+        current = np.array([[3, 4], [2, 5], [1, 6], [0, 7]])
+        placement = StairEplbPolicy.lpt_placement(
+            means,
+            np.zeros(8),
+            np.zeros((8, 8)),
+            np.ones(8, dtype=np.int64),
+            num_ranks=4,
+            z_score=0.0,
+            current_rank_expert_ids=current,
+            rank_node_ids=np.zeros(4, dtype=np.int64),
+            rank_transfer_limit=-1,
+            cross_node_transfer_limit=-1,
+            backtrack_limit=0,
+        )
+
+        self.assertIsNotNone(placement)
+        np.testing.assert_array_equal(placement.rank_expert_ids, current)
+        np.testing.assert_array_equal(placement.source_rank_ids, np.arange(4)[:, None].repeat(2, axis=1))
+        np.testing.assert_array_equal(placement.source_slot_ids, np.tile(np.arange(2), (4, 1)))
+
+    def test_lpt_placement_bipartite_matching_minimizes_cross_node_transfers(self):
+        # Node 0 owns {2, 3, 6, 7}; Node 1 owns {0, 1, 4, 5}.
+        # Without global cross-node rank matching, LPT assigns heavier experts
+        # {0, 1} to ranks on Node 0; bipartite matching aligns them to Node 1.
+        means = np.array([100.0, 90.0, 80.0, 70.0, 10.0, 20.0, 30.0, 40.0])
+        current = np.array([[3, 6], [2, 7], [1, 4], [0, 5]])
+        node_ids = np.array([0, 0, 1, 1])
+        placement = StairEplbPolicy.lpt_placement(
+            means,
+            np.zeros(8),
+            np.zeros((8, 8)),
+            np.ones(8, dtype=np.int64),
+            num_ranks=4,
+            z_score=0.0,
+            current_rank_expert_ids=current,
+            rank_node_ids=node_ids,
+            rank_transfer_limit=-1,
+            cross_node_transfer_limit=-1,
+            backtrack_limit=0,
+        )
+
+        self.assertIsNotNone(placement)
+        remote = placement.source_rank_ids != np.arange(4)[:, None]
+        cross_node = remote & (node_ids[placement.source_rank_ids] != node_ids[:, None])
+        self.assertEqual(int(cross_node.sum()), 0)
+        StairEplbPolicy.validate_plan(
+            current[None, ...],
+            StairPlan(
+                rank_expert_ids=placement.rank_expert_ids[None, ...],
+                source_rank_ids=placement.source_rank_ids[None, ...],
+                source_slot_ids=placement.source_slot_ids[None, ...],
+                predicted_mean_ratios=np.array([np.nan if np.array_equal(placement.rank_expert_ids, current) else 1.0]),
+            ),
+            8,
+            node_ids,
+            -1,
+            -1,
+        )
+
+    def test_lpt_placement_bipartite_matching_stays_within_nodes_when_cross_node_limited(self):
+        # With cross_node_transfer_limit=0, node 0 ranks {0, 1} can only keep
+        # experts from {0, 1, 2, 3} and node 1 ranks {2, 3} from {4, 5, 6, 7}.
+        # Within each node, ranks are reversed relative to raw LPT order.
+        means = np.array([100.0, 90.0, 20.0, 10.0, 80.0, 70.0, 40.0, 30.0])
+        current = np.array([[1, 2], [0, 3], [5, 6], [4, 7]])
+        node_ids = np.array([0, 0, 1, 1])
+        placement = StairEplbPolicy.lpt_placement(
+            means,
+            np.zeros(8),
+            np.zeros((8, 8)),
+            np.ones(8, dtype=np.int64),
+            num_ranks=4,
+            z_score=0.0,
+            current_rank_expert_ids=current,
+            rank_node_ids=node_ids,
+            rank_transfer_limit=-1,
+            cross_node_transfer_limit=0,
+            backtrack_limit=0,
+        )
+
+        self.assertIsNotNone(placement)
+        np.testing.assert_array_equal(placement.rank_expert_ids, current)
+        np.testing.assert_array_equal(placement.source_rank_ids, np.arange(4)[:, None].repeat(2, axis=1))
+        StairEplbPolicy.validate_plan(
+            current[None, ...],
+            StairPlan(
+                rank_expert_ids=placement.rank_expert_ids[None, ...],
+                source_rank_ids=placement.source_rank_ids[None, ...],
+                source_slot_ids=placement.source_slot_ids[None, ...],
+                predicted_mean_ratios=np.array([np.nan]),
+            ),
+            8,
+            node_ids,
+            -1,
+            0,
+        )
+
+    def test_lpt_placement_matching_preserves_exact_imbalance_profile(self):
+        # Raw LPT pairs {1, 2, 4} on rank 0 and {0, 3, 5} on rank 1 (4 transfers);
+        # bipartite matching swaps the two planned rows to cut transfers to 2 while
+        # preserving the exact mean and p95 imbalance ratios.
+        samples = np.array(
+            [
+                [100.0, 90.0, 20.0, 10.0, 8.0, 6.0],
+                [104.0, 86.0, 22.0, 12.0, 7.0, 5.0],
+                [96.0, 94.0, 18.0, 8.0, 9.0, 7.0],
+            ]
+        )
+        counts: np.ndarray = np.ones(3, dtype=np.int64)
+        means, variances, covariance = StairEplbPolicy.weighted_moments(samples, counts)
+        current = np.array([[1, 3, 5], [0, 2, 4]])
+        node_ids: np.ndarray = np.zeros(2, dtype=np.int64)
+
+        matched = StairEplbPolicy.lpt_placement(
+            means,
+            variances,
+            covariance,
+            np.ones(6, dtype=np.int64),
+            num_ranks=2,
+            z_score=0.5,
+            current_rank_expert_ids=current,
+            rank_node_ids=node_ids,
+            rank_transfer_limit=-1,
+            cross_node_transfer_limit=-1,
+            backtrack_limit=0,
+        )
+        with patch.object(StairEplbPolicy, "_match_placement_ranks", side_effect=lambda _, p, *a, **kw: p):
+            unmatched = StairEplbPolicy.lpt_placement(
+                means,
+                variances,
+                covariance,
+                np.ones(6, dtype=np.int64),
+                num_ranks=2,
+                z_score=0.5,
+                current_rank_expert_ids=current,
+                rank_node_ids=node_ids,
+                rank_transfer_limit=-1,
+                cross_node_transfer_limit=-1,
+                backtrack_limit=0,
+            )
+
+        self.assertIsNotNone(matched)
+        self.assertIsNotNone(unmatched)
+        matched_imbalance = StairEplbPolicy.placement_imbalance(samples, counts, matched.rank_expert_ids)
+        unmatched_imbalance = StairEplbPolicy.placement_imbalance(samples, counts, unmatched.rank_expert_ids)
+        self.assertEqual(matched_imbalance, unmatched_imbalance)
+        matched_transfers = int(np.sum(matched.source_rank_ids != np.arange(2)[:, None]))
+        unmatched_transfers = int(np.sum(unmatched.source_rank_ids != np.arange(2)[:, None]))
+        self.assertEqual(matched_transfers, 2)
+        self.assertEqual(unmatched_transfers, 4)
 
     def test_plan_layer_rejects_mean_regression(self):
         samples = np.array(
