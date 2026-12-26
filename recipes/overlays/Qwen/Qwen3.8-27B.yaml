@@ -390,6 +390,8 @@ presets:
   ascend_910b_python:
     label: A2 Python frontend
     hardware: ascend_910b
+    variants:
+    - default
     default: true
     select:
       frontend: python
@@ -1021,6 +1023,10 @@ guide_sections:
     in the A3 single-node preset. This option uses a later 0.34 build and
     requires separate W8A8C8 weights. The A3 3P1D preset uses the same
     W8A8C8 INT8 weights.
+
+    On A2, keep **Baseline** for single-node W8A8 or W8A8C8. Both
+    checkpoints already use Python. Selecting **A2 Python frontend**
+    switches the checkpoint to BF16.
 
     On 950DT and 950PR (single-NPU or 8x profiles), use
     [W8A8C8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8)

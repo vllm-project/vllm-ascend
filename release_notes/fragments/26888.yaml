@@ -1,0 +1,7 @@
+pr: 26888
+entries:
+  - category: bugfix
+    text: >-
+      In the Qwen3.8-27B recipe on A2, the Python frontend preset now
+      selects BF16. W8A8 and W8A8C8 already use Python and no longer
+      match the redundant preset.

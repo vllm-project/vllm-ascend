@@ -54,6 +54,7 @@ jobs:
           renderer/node_modules/.bin/eslint --no-config-lookup --config source/recipes/tools/eslint.config.mjs source/recipes/tools/*.mjs
           node --test source/recipes/tools/test-ascend-checks.mjs
           node source/recipes/tools/test-ascend-integration.mjs --renderer renderer
+          node source/recipes/tools/test-ascend-qwen38-recipe.mjs --renderer renderer
       - name: Check Ascend configurations against the target branch
         id: check
         run: |
