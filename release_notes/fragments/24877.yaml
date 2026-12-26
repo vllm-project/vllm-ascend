@@ -1,0 +1,16 @@
+pr: 24877
+entries:
+  - category: feature
+    text: >-
+      Users can now enable DSpark speculative decoding for Qwen3.8-Flash-Next
+      (Qwen4Exp) on vLLM main using `--speculative-config '{"method": "dspark",
+      "model": "<draft>", "num_speculative_tokens": N}'` (off by default).
+    model: Qwen3.8-Flash-Next
+    hardware: [A2, A5]
+  - category: performance
+    text: >-
+      Eligible Qwen3.8-Flash-Next (Qwen4Exp) DSpark and DFlash2 draft attention
+      layers now reuse the target model's KV-cache memory instead of allocating
+      separate per-layer KV-cache pools. No configuration change is required.
+    model: Qwen3.8-Flash-Next
+    hardware: [A2, A5]

@@ -4724,7 +4724,21 @@ def test_create_kv_cache_runtime_views_mamba_and_single_tensor_specs():
         )
 
 
-def test_create_kv_cache_runtime_views_layouts_custom_quant_and_padded_split():
+def test_create_kv_cache_runtime_views_layouts_custom_quant_and_padded_split(monkeypatch):
+    """Verify LBHNC quant, equal-stride padded/INT8 splits, and lazy packed-slot rejection."""
+    from vllm_ascend.models.qwen4_exp.c8_formats import QSAInt8C8Spec
+    from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend
+
+    scan_calls = 0
+    orig_scan = attn_utils._compute_exclusive_slot_windows
+
+    def counted_scan(*args, **kwargs):
+        nonlocal scan_calls
+        scan_calls += 1
+        return orig_scan(*args, **kwargs)
+
+    monkeypatch.setattr(attn_utils, "_compute_exclusive_slot_windows", counted_scan)
+
     quant_spec = FullAttentionSpec(
         block_size=128,
         num_kv_heads=2,
@@ -4770,6 +4784,56 @@ def test_create_kv_cache_runtime_views_layouts_custom_quant_and_padded_split():
     assert pk.data_ptr() == padded_backing.data_ptr()
     assert pv.data_ptr() == padded_backing.data_ptr() + pk[0].nbytes
     _assert_runtime_views_isolated(padded_backing, (pk, pv))
+
+    qsa_int8_spec = QSAInt8C8Spec(block_size=256, num_kv_heads=2, head_size=256, head_size_v=256, dtype=torch.int8)
+    int8_cfg, int8_backing, int8_groups, _ = _build_runtime_view_fixture([("layer.0", qsa_int8_spec, AscendQSABackend)])
+    int8_views = attn_utils.create_kv_cache_runtime_views(int8_cfg, int8_backing, int8_groups, [128], {})["layer.0"]
+    _assert_runtime_views_isolated(int8_backing, int8_views)
+
+    if not vllm_version_is("0.35.0"):
+        monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: SimpleNamespace(kv_transfer_config=None))
+        for eq_cfg, eq_groups, eq_spec in (
+            (padded_cfg, padded_groups, padded_spec),
+            (int8_cfg, int8_groups, qsa_int8_spec),
+        ):
+            eq_views = attn_utils.unified_allocate_kv_cache(
+                eq_cfg, torch.device("cpu"), KVCacheLayout.LBNHC, [128], attn_groups=eq_groups, shared_layers={}
+            )
+            assert len(eq_views.memory.layer_spans["layer.0"]) == 1
+            assert sum(s.length for s in eq_views.memory.layer_spans["layer.0"]) == eq_spec.page_size_bytes
+
+    packed_spec = FullAttentionSpec(block_size=256, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
+    p_bytes, p_stride = packed_spec.page_size_bytes, 2 * packed_spec.page_size_bytes
+    packed_layers = {n: SimpleNamespace(get_attn_backend=lambda: AscendAttentionBackend) for n in ("p0", "p1")}
+    for expected_scans, tensors in (
+        (
+            0,
+            [
+                KVCacheTensor(
+                    size=2 * p_stride, layers=["p0", "p1"], layer_stride=p_bytes, block_stride=p_stride, offset=0
+                )
+            ],
+        ),
+        (
+            1,
+            [
+                KVCacheTensor(size=2 * p_stride, layers=["p0"], layer_stride=0, block_stride=p_stride, offset=0),
+                KVCacheTensor(size=2 * p_stride, layers=["p1"], layer_stride=0, block_stride=p_stride, offset=p_bytes),
+            ],
+        ),
+    ):
+        cfg = KVCacheConfig(
+            num_blocks=2, kv_cache_tensors=tensors, kv_cache_groups=[KVCacheGroupSpec(["p0", "p1"], packed_spec)]
+        )
+        with pytest.raises(ValueError, match="Splitting manager pages requires adjacent physical kernel slots"):
+            attn_utils.create_kv_cache_runtime_views(
+                cfg,
+                torch.zeros(2 * p_stride, dtype=torch.int8),
+                attn_utils._get_cache_attention_groups(cfg, packed_layers, {}),
+                [128],
+                {},
+            )
+        assert scan_calls == expected_scans
 
 
 def test_create_kv_cache_runtime_views_padded_hybrid_strided_and_contiguous_error():

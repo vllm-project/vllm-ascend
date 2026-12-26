@@ -1355,6 +1355,38 @@ def _has_contiguous_cache_in_cross_group_slot(
     )
 
 
+def _compute_exclusive_slot_windows(
+    kv_cache_config: KVCacheConfig,
+    backing_nbytes: int,
+) -> set[tuple[int, int, int]]:
+    """Return ``(start, num_blocks, block_stride)`` windows free of intra-block packing.
+
+    ``KVCacheTensor`` records each descriptor's own ``offset``, ``layer_stride``,
+    and ``block_stride``—which exposes intra-descriptor block packing
+    (``0 < layer_stride < block_stride``) and explicit spec padding
+    (``block_stride == page_size_bytes``)—but lacks a cross-descriptor flag
+    distinguishing full-slot cross-group overlays from separate descriptors packed
+    at interior offsets within ``[offset, offset + block_stride)``.
+    """
+    slot_windows = sorted(
+        {
+            (d.offset + idx * d.layer_stride, kv_cache_config.num_blocks_of(d), d.block_stride)
+            for d in kv_cache_config.kv_cache_tensors
+            for idx in range(len(d.layers))
+            if not getattr(d, "host_resident", False) and kv_cache_config.num_blocks_of(d) > 0 and d.block_stride > 0
+        }
+    )
+    exclusive_slots: set[tuple[int, int, int]] = set()
+    max_prev_end = 0
+    for idx, (slot_start, slot_blocks, slot_stride) in enumerate(slot_windows):
+        slot_end = slot_start + slot_blocks * slot_stride
+        next_start = slot_windows[idx + 1][0] if idx + 1 < len(slot_windows) else backing_nbytes
+        if slot_start >= max_prev_end and slot_end <= next_start and slot_end <= backing_nbytes:
+            exclusive_slots.add((slot_start, slot_blocks, slot_stride))
+        max_prev_end = max(max_prev_end, slot_end)
+    return exclusive_slots
+
+
 def create_kv_cache_runtime_views(
     kv_cache_config: KVCacheConfig,
     backing: torch.Tensor,
@@ -1362,6 +1394,8 @@ def create_kv_cache_runtime_views(
     kernel_block_sizes: Sequence[int],
     shared_layers: Mapping[str, str],
     layout: KVCacheLayout = KVCacheLayout.LBNHC,
+    *,
+    split_subpages: dict[str, tuple[int, int, int]] | None = None,
 ) -> dict[str, Any]:
     """Delegate component views to backends using the descriptor placements."""
     placements = {
@@ -1369,6 +1403,7 @@ def create_kv_cache_runtime_views(
         for descriptor in kv_cache_config.kv_cache_tensors
         for layer_index, name in enumerate(descriptor.layers)
     }
+    exclusive_slots: set[tuple[int, int, int]] | None = None
 
     def _slice_layer(name: str, layer_spec: KVCacheSpec):
         descriptor, layer_index = placements[name]
@@ -1444,16 +1479,32 @@ def create_kv_cache_runtime_views(
                 if rem != 0 or ratio <= 0:
                     raise ValueError("Runtime blocks must be a positive multiple of manager blocks.")
                 if ratio > 1:
-                    # Splitting a manager page into multiple kernel slots requires adjacent
-                    # physical slots (block_stride == page_size_bytes divisible by ratio).
-                    if block_stride != layer_spec.page_size_bytes or block_stride % ratio != 0:
+                    # Reuse planner strides first: exact page packing (including
+                    # explicit page_size_padded) needs no scan, and intra-descriptor
+                    # block packing (0 < layer_stride < block_stride) fails directly.
+                    # Only scan placements lazily when splitting a wider slot stride.
+                    can_split = block_stride == layer_spec.page_size_bytes
+                    if (
+                        not can_split
+                        and not (0 < descriptor.layer_stride < block_stride)
+                        and layer_spec.page_size_bytes % ratio == 0
+                        and block_stride % ratio == 0
+                    ):
+                        if exclusive_slots is None:
+                            exclusive_slots = _compute_exclusive_slot_windows(kv_cache_config, backing.nbytes)
+                        can_split = (start, num_blocks, block_stride) in exclusive_slots
+                    if not can_split or block_stride % ratio != 0:
                         raise ValueError(
                             f"Splitting manager pages requires adjacent physical kernel slots. "
                             f"Layer {name}: block_stride={block_stride}, page_bytes={layer_spec.page_size_bytes}, "
                             f"manager_block_size={layer_spec.block_size}, kernel_block_size={kernel_block_size}."
                         )
+                    if block_stride != layer_spec.page_size_bytes:
+                        raw = backing[start : start + num_blocks * block_stride]
                     block_stride //= ratio
                 components = create_cache_component_views(raw, cache_shapes, dtypes, block_stride)
+                if ratio > 1 and split_subpages is not None and descriptor.block_stride > layer_spec.page_size_bytes:
+                    split_subpages[name] = (ratio, block_stride, layer_spec.page_size_bytes // ratio)
             caches[name] = components
     for name, target in shared_layers.items():
         caches[name] = caches[target]
@@ -1480,7 +1531,7 @@ def _resolve_cache_attention_groups(
 
 
 if not vllm_version_is("0.35.0"):
-    from vllm.v1.kv_cache_interface import KVCacheMemory, KVCacheViews
+    from vllm.v1.kv_cache_interface import KVCacheBlockSpan, KVCacheMemory, KVCacheViews
     from vllm.v1.worker.utils import layer_kernel_block_size
 
     class _SplitKVCacheViews(KVCacheViews):
@@ -1538,6 +1589,7 @@ def unified_allocate_kv_cache(
     # Preserve the existing 2 MiB base-address alignment for KV transfer.
     logger.info("Allocating unified KV cache: %d bytes", backing_size)
     buf = _allocate_int8_cache_tensor(backing_size, KV_CACHE_BUFFER_ALIGNMENT, device)
+    split_subpages: dict[str, tuple[int, int, int]] | None = None if vllm_version_is("0.35.0") else {}
     caches = create_kv_cache_runtime_views(
         kv_cache_config,
         buf,
@@ -1545,6 +1597,7 @@ def unified_allocate_kv_cache(
         kernel_block_sizes,
         shared_layers,
         layout,
+        split_subpages=split_subpages,
     )
     if vllm_version_is("0.35.0"):
         return caches
@@ -1563,7 +1616,16 @@ def unified_allocate_kv_cache(
             for name in tensor.layers:
                 tensors.append(replace(tensor, layers=[name], layer_stride=stride))
         placement = replace(kv_cache_config, kv_cache_tensors=tensors)
-    memory = KVCacheMemory((buf,), ((buf,),), placement.segments(layout), placement.layer_spans(layout))
+    layer_spans = placement.layer_spans(layout)
+    assert split_subpages is not None
+    for name, (ratio, sub_stride, sub_bytes) in split_subpages.items():
+        if len(layer_spans.get(name, ())) == 1:
+            base_span = layer_spans[name][0]
+            layer_spans[name] = tuple(
+                KVCacheBlockSpan(base_span.pool, base_span.offset + r * sub_stride, base_span.block_stride, sub_bytes)
+                for r in range(ratio)
+            )
+    memory = KVCacheMemory((buf,), ((buf,),), placement.segments(layout), layer_spans)
     return KVCacheViews(caches, memory, group_sizes)
 
 
