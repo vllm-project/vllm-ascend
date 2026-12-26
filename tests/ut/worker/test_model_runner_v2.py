@@ -57,6 +57,7 @@ from vllm_ascend.worker.v2.spec_decode.dspark import speculator as ascend_dspark
 
 def _make_runner():
     runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.device = torch.device("cpu")
     runner.model = torch.nn.Module()
     runner._is_diffusion_gemma = False
     runner.ascend_config = SimpleNamespace(
