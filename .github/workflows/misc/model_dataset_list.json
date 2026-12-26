@@ -639,6 +639,7 @@
             "deepseek-ai/DeepSeek-V4-Flash-0731",
             "deepseek-ai/DeepSeek-V4.1-Flash-1017",
             "Eco-Tech/GLM-5.3-Flash-w8a8-mxfp8",
+            "vllm-ascend/GLM-5.3-Flash-W8A8-MXFP8-9L-MTP1",
             "Eco-Tech/GLM-5.3-w8a8c8",
             "Eco-Tech/Qwen3.6-27B-w8a8c8-mxfp8",
             "Eco-Tech/Qwen3.6-35B-A3B-w4a8-mxfp",

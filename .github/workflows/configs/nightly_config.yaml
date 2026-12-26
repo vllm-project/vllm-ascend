@@ -320,6 +320,10 @@ a5:
         os: linux-a5-8
         config_file_path: GLM-5.3-Flash-W8A8-MXFP8-A5-PCP8.yaml
         config_base_path: tests/SIT/cases/models/configs/GLM
+      - name: GLM-5.3-Flash-W8A8-MXFP8-A5-SINGLE-PD
+        os: linux-aarch64-a5-fed-4
+        config_file_path: GLM-5.3-Flash-W8A8-MXFP8-A5-SINGLE-PD.yaml
+        config_base_path: tests/SIT/cases/models/configs/GLM
       - name: Qwen3_6_27b_A5
         os: linux-a5-4
         config_file_path: Qwen3_6_27b_A5.yaml

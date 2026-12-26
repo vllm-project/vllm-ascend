@@ -1,0 +1,180 @@
+# Real nine-layer Flash MXFP8 checkpoint. One A5 host, two devices per role.
+test_cases:
+  - name: GLM-5.3-Flash-W8A8-MXFP8-A5-SINGLE-PD
+    model: &model /root/.cache/modelscope/hub/models/vllm-ascend/GLM-5___3-Flash-W8A8-MXFP8-9L-MTP1
+    service_mode: pd
+    test_content:
+      - completion
+    prompts:
+      - "Complete the sentence: Prefill computes keys and values for"
+    api_keyword_args:
+      max_tokens: 16
+      temperature: 0
+      extra_body:
+        ignore_eos: true
+    envs:
+      PREFILL_PORT: "DEFAULT_PORT"
+      PROXY_PORT: "DEFAULT_PORT"
+      VLLM_USE_V2_MODEL_RUNNER: "1"
+      PYTHONHASHSEED: "0"
+      HCCL_OP_EXPANSION_MODE: AIV
+      ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
+      TORCH_EXTENSIONS_DIR: /tmp/torch_extensions/glm53flash-a5-single-pd
+    pd_server_envs:
+      - HCCL_BUFFSIZE: "1024"
+      - HCCL_BUFFSIZE: "1024"
+    pd_server_cmds:
+      # Prefill
+      - - *model
+        - --port
+        - $PREFILL_PORT
+        - --master-port
+        - "29612"
+        - --tensor-parallel-size
+        - "1"
+        - --data-parallel-size
+        - "1"
+        - --prefill-context-parallel-size
+        - "2"
+        - --enable-expert-parallel
+        - --max-model-len
+        - "2048"
+        - --max-num-seqs
+        - "4"
+        - --max-num-batched-tokens
+        - "512"
+        - --block-size
+        - "128"
+        - --gpu-memory-utilization
+        - "0.85"
+        - --seed
+        - "1024"
+        - --generation-config
+        - vllm
+        - --quantization
+        - ascend
+        - --dtype
+        - bfloat16
+        - --trust-remote-code
+        - --enable-chunked-prefill
+        - --enable-prefix-caching
+        - --kv-cache-dtype
+        - fp8
+        - --attention-config.indexer_kv_dtype
+        - fp8
+        - --limit-mm-per-prompt
+        - '{"image":0,"video":0}'
+        - --mamba-ssm-cache-dtype
+        - bfloat16
+        - --use-replayssm
+        - --enforce-eager
+        - --speculative-config
+        - '{"method":"deepseek_mtp","num_speculative_tokens":5,"enforce_eager":true}'
+        - --additional-config
+        - '{"enable_cpu_binding":false,"enable_fused_mc2":0}'
+        - --kv-transfer-config
+        - '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":"32000","engine_id":"0","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":1,"pcp_size":2,"dcp_size":1},"decode":{"dp_size":2,"tp_size":1,"pp_size":1,"pcp_size":1,"dcp_size":1}}}'
+      # Decode
+      - - *model
+        - --port
+        - "18120"
+        - --master-port
+        - "29613"
+        - --tensor-parallel-size
+        - "1"
+        - --data-parallel-size
+        - "2"
+        - --data-parallel-rpc-port
+        - "29561"
+        - --enable-expert-parallel
+        - --max-model-len
+        - "2048"
+        - --max-num-seqs
+        - "4"
+        - --max-num-batched-tokens
+        - "512"
+        - --block-size
+        - "128"
+        - --gpu-memory-utilization
+        - "0.85"
+        - --seed
+        - "1024"
+        - --generation-config
+        - vllm
+        - --quantization
+        - ascend
+        - --dtype
+        - bfloat16
+        - --trust-remote-code
+        - --enable-chunked-prefill
+        - --enable-prefix-caching
+        - --kv-cache-dtype
+        - fp8
+        - --attention-config.indexer_kv_dtype
+        - fp8
+        - --limit-mm-per-prompt
+        - '{"image":0,"video":0}'
+        - --mamba-ssm-cache-dtype
+        - bfloat16
+        - --use-replayssm
+        - --compilation-config
+        - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+        - --speculative-config
+        - '{"method":"deepseek_mtp","num_speculative_tokens":5,"enforce_eager":false}'
+        - --additional-config
+        - '{"enable_cpu_binding":false,"enable_fused_mc2":0,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}'
+        - --kv-transfer-config
+        - '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"32100","engine_id":"1","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":1,"pcp_size":2,"dcp_size":1},"decode":{"dp_size":2,"tp_size":1,"pp_size":1,"pcp_size":1,"dcp_size":1}}}'
+    benchmarks:
+      verify_decode_kv_transfer_and_mtp:
+        case_type: curl_cmd
+        cmds:
+          - |
+            python3 - <<'PY'
+            import json
+            import time
+            from urllib.request import Request, urlopen
+
+            counters = (
+                "vllm:external_prefix_cache_hits_total",
+                "vllm:spec_decode_num_drafts_total",
+            )
+
+            def totals():
+                with urlopen("http://127.0.0.1:18120/metrics", timeout=10) as response:
+                    lines = response.read().decode().splitlines()
+                return [
+                    sum(
+                        float(line.split()[1])
+                        for line in lines
+                        if line.startswith((name + "{", name + " "))
+                    )
+                    for name in counters
+                ]
+
+            before = totals()
+            body = json.dumps({
+                "model": "/root/.cache/modelscope/hub/models/vllm-ascend/GLM-5___3-Flash-W8A8-MXFP8-9L-MTP1",
+                "prompt": "The prefill engine sends cached tokens to the decode engine. " * 48,
+                "max_tokens": 24,
+                "temperature": 0,
+                "ignore_eos": True,
+            }).encode()
+            request = Request(
+                "http://127.0.0.1:$SERVER_PORT/v1/completions",
+                data=body,
+                headers={"Content-Type": "application/json"},
+            )
+            with urlopen(request, timeout=180) as response:
+                result = json.load(response)
+            assert result["usage"]["completion_tokens"] == 24, result["usage"]
+
+            for _ in range(30):
+                after = totals()
+                if all(new > old for old, new in zip(before, after)):
+                    print(dict(zip(counters, (new - old for old, new in zip(before, after)))))
+                    break
+                time.sleep(1)
+            else:
+                raise RuntimeError(f"Decode counters did not increase: {dict(zip(counters, zip(before, after)))}")
+            PY
