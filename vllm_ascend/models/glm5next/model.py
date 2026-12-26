@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any, ClassVar, Literal
 
 import torch
@@ -95,6 +95,8 @@ from .ops.mhc_ops import hc_contract, hc_expand
 _MHC_TAU = 0.05
 _MHC_POST_MULT_VALUE = 2.0
 _LOGIT_SCALE = 1.0
+
+_AuxProjection = Callable[[torch.Tensor], torch.Tensor]
 
 
 def _is_moe(config: Glm5NextTextConfig) -> bool:
@@ -600,6 +602,10 @@ class Glm5NextDecoderLayer(nn.Module):
 
 class Glm5NextModel(nn.Module, EagleModelMixin):
     supports_aux_hidden_states_over_pp = True
+    # The draft owns the FC weights. Keep its callable out of the target state dict.
+    sp_aux_projection: _AuxProjection | None = None
+    _sp_aux_projection_getter: Callable[[int], _AuxProjection | None] | None = None
+    _sp_aux_layers: tuple[int, ...] = ()
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -684,6 +690,38 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
+
+    def _sp_aux_input_width(self, layers: tuple[int, ...]) -> int:
+        if not self.is_sequence_parallel or len(layers) < 2:
+            return 0
+        min_layer = 0 if self.start_layer == 0 else self.start_layer + 1
+        if layers[0] < min_layer or layers[-1] > self.end_layer:
+            return 0
+        if any(prev >= curr for prev, curr in zip(layers, layers[1:])):
+            return 0
+        return len(layers) * self.config.hidden_size
+
+    def _refresh_sp_aux_projection(self) -> bool:
+        layers = tuple(self.aux_hidden_state_layers)
+        self._sp_aux_layers = layers
+        getter = self._sp_aux_projection_getter
+        if getter is None:
+            self.sp_aux_projection = None
+            return False
+        width = self._sp_aux_input_width(layers)
+        projection = getter(width)
+        self.sp_aux_projection = projection if width > 0 else None
+        return self.sp_aux_projection is not None
+
+    def _set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        super()._set_aux_hidden_state_layers(layers)
+        if self._sp_aux_projection_getter is not None:
+            self._refresh_sp_aux_projection()
+
+    def bind_sp_aux_projection(self, get_projection: Callable[[int], _AuxProjection | None] | None) -> bool:
+        """Offer the width of GLM's concatenated local taps to an opted-in draft."""
+        self._sp_aux_projection_getter = get_projection
+        return self._refresh_sp_aux_projection()
 
     def _aux_hidden_state(
         self,
@@ -772,10 +810,13 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         if self.is_sequence_parallel:
             hidden_states = sp_shard(pad_sequence_parallel_tokens(hidden_states))
 
+        if self._sp_aux_projection_getter is not None and tuple(self.aux_hidden_state_layers) != self._sp_aux_layers:
+            self._refresh_sp_aux_projection()
         aux_hidden_states: list[torch.Tensor] = []
+        gather_aux = self.is_sequence_parallel and self.sp_aux_projection is None
         if pp_group.is_first_rank and 0 in self.aux_hidden_state_layers:
             aux_hidden_state = hidden_states
-            if self.is_sequence_parallel:
+            if gather_aux:
                 aux_hidden_state = sp_all_gather(aux_hidden_state)[:full_num_tokens]
             aux_hidden_states.append(aux_hidden_state)
 
@@ -785,7 +826,7 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             hidden_states, residual, post, comb = layer(positions, hidden_states, residual, post, comb)
             if layer_idx + 1 in self.aux_hidden_state_layers:
                 aux_hidden_state = self._aux_hidden_state(hidden_states, residual, post, comb)
-                if self.is_sequence_parallel:
+                if gather_aux:
                     aux_hidden_state = sp_all_gather(aux_hidden_state)[:full_num_tokens]
                 aux_hidden_states.append(aux_hidden_state)
 
@@ -803,6 +844,11 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
 
         hidden_states = self.norm(hidden_states)
+        if self.sp_aux_projection is not None:
+            # Each tap has the same padded token partition. Project the local
+            # rows once and drop padding only after restoring global token order.
+            projected = self.sp_aux_projection(torch.cat(aux_hidden_states, dim=-1))
+            aux_hidden_states = [sp_all_gather(projected)[:full_num_tokens]]
         aux_hidden_states = self.collect_remote_aux_hidden_states(intermediate_tensors) + aux_hidden_states
         if aux_hidden_states:
             return hidden_states, aux_hidden_states

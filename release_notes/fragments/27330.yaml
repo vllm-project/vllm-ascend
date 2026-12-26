@@ -1,0 +1,7 @@
+pr: 27330
+entries:
+  - category: performance
+    text: >-
+      GLM-5.3-Flash with sequence-parallel MoE on Atlas A2 now gathers one projected feature tensor for
+      eligible BF16 DFlash and DFlash2 drafts. On eight 910B3 devices at 35,840 tokens, the DFlash2
+      projection and communication step dropped from 38.6 to 8.0 ms.

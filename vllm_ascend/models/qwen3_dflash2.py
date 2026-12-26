@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
 
@@ -8,7 +9,7 @@ from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.linear import ReplicatedLinear, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
@@ -434,6 +435,31 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         self.lmhead_tp_candidate_capacity = (
             vllm_config.scheduler_config.max_num_seqs * vllm_config.speculative_config.num_speculative_tokens
         )
+
+    def get_sp_aux_projection(
+        self, input_size: int, *, output_size: int, dtype: torch.dtype
+    ) -> Callable[[torch.Tensor], torch.Tensor] | None:
+        """Only the standard, replicated token-wise FC can run on local target rows."""
+        if (
+            input_size <= 0
+            or not self.model.use_aux_hidden_state
+            or "combine_hidden_states" in self.__dict__
+            or type(self).combine_hidden_states is not DFlashQwen3ForCausalLM.combine_hidden_states
+        ):
+            return None
+        fc = self.model.fc
+        if (
+            not isinstance(fc, ReplicatedLinear)
+            or not isinstance(fc.quant_method, UnquantizedLinearMethod)
+            or fc.bias is not None
+            or fc.return_bias
+            or fc.params_dtype != dtype
+            or dtype != torch.bfloat16
+            or fc.input_size != input_size
+            or fc.output_size != output_size
+        ):
+            return None
+        return self.combine_hidden_states
 
     def get_draft_kv_cache_layer_names(self) -> list[str]:
         names = []

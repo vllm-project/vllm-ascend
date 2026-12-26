@@ -14,17 +14,23 @@ from types import SimpleNamespace
 import pytest
 import torch
 from torch import nn
+from vllm import envs
 from vllm.config.compilation import CompilationMode
 from vllm.distributed import parallel_state
+from vllm.model_executor.layers.linear import ReplicatedLinear, UnquantizedLinearMethod
 from vllm.model_executor.model_loader import utils as model_loader_utils
+from vllm.model_executor.models.qwen3_dflash import DFlashQwen3ForCausalLM
 from vllm.model_executor.models.utils import PPMissingLayer
 from vllm.sequence import IntermediateTensors
 from vllm.v1.worker.gpu.pp_utils import PPHandler
+from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
 
 from vllm_ascend.models.glm5next import model as glm5next_model
 from vllm_ascend.models.glm5next.model import Glm5NextModel
+from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
 from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
 
 HIDDEN_SIZE = 8
 N_STREAMS = 4
@@ -277,3 +283,219 @@ def test_aux_hidden_states_follow_global_layer_order(monkeypatch, stage_sizes):
     assert len(aux) == 4
     for snapshot, value in zip(aux, (0, 6, 7, 8)):
         torch.testing.assert_close(snapshot, inputs + value)
+
+
+@pytest.mark.parametrize(
+    "fallback",
+    [
+        None,
+        "unregistered_target",
+        "unregistered_draft",
+        "pcp",
+        "target_dcp",
+        "batch_invariant",
+        "quantized",
+        "override",
+        "input_width",
+        "output_width",
+    ],
+)
+def test_dflash_projects_sequence_shards_before_gather(monkeypatch, fallback):
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", fallback == "batch_invariant")
+    model = _stub_model(mhc=True)
+    model.is_sequence_parallel = True
+    model._active_layers = [_DeferredStateLayer()]
+    model.norm = nn.Identity()
+    model._set_aux_hidden_state_layers((0, 1))
+    monkeypatch.setattr(model, "_aux_hidden_state", lambda hidden, *args: hidden)
+    group = SimpleNamespace(is_first_rank=True, is_last_rank=True, world_size=1)
+    monkeypatch.setattr(glm5next_model, "get_pp_group", lambda: group)
+    monkeypatch.setattr(glm5next_model, "pad_sequence_parallel_tokens", lambda x: x)
+    monkeypatch.setattr(glm5next_model, "sp_shard", lambda x: x[:2])
+    gathered = []
+
+    def gather(x):
+        gathered.append(x.shape)
+        return torch.cat((x, x))
+
+    monkeypatch.setattr(glm5next_model, "sp_all_gather", gather)
+    if fallback == "unregistered_target":
+        monkeypatch.setattr(model, "bind_sp_aux_projection", None, raising=False)
+    else:
+        # Loading a different draft must also clear any previous projection.
+        model.sp_aux_projection = lambda x: x
+    draft_cls = DFlashQwen3ForCausalLM if fallback == "unregistered_draft" else DFlash2Qwen3ForCausalLM
+    draft = draft_cls.__new__(draft_cls)
+    nn.Module.__init__(draft)
+    fc = ReplicatedLinear.__new__(ReplicatedLinear)
+    nn.Module.__init__(fc)
+    fc.input_size = 2 * HIDDEN_SIZE + int(fallback == "input_width")
+    fc.output_size = HIDDEN_SIZE + int(fallback == "output_width")
+    fc.params_dtype = torch.bfloat16
+    fc.return_bias = False
+    fc.bias = None
+    fc.quant_method = object() if fallback == "quantized" else UnquantizedLinearMethod()
+    fc.forward = lambda x: x[:, :HIDDEN_SIZE] + 2 * x[:, HIDDEN_SIZE:]
+    draft.model = SimpleNamespace(fc=fc, use_aux_hidden_state=True)
+    if fallback == "override":
+        draft.combine_hidden_states = lambda x: x
+
+    spec = AscendDFlashSpeculator.__new__(AscendDFlashSpeculator)
+    spec.dtype = torch.bfloat16
+    spec.hidden_size = HIDDEN_SIZE
+    spec.pcp_manager = None
+    spec.hidden_states = torch.zeros(4, HIDDEN_SIZE, dtype=spec.dtype)
+    spec._aux_staging = torch.zeros(4, 2 * HIDDEN_SIZE, dtype=spec.dtype)
+    spec.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=2,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=2 if fallback == "pcp" else 1,
+            decode_context_parallel_size=1,
+        ),
+        speculative_config=SimpleNamespace(method="dflash"),
+        quant_config=None,
+        lora_config=None,
+        kv_transfer_config=None,
+    )
+    monkeypatch.setattr(DFlashSpeculator, "load_draft_model", lambda *args: draft)
+    # A replicated draft can have DCP=1 even when the target uses DCP.
+    target_parallel = SimpleNamespace(**vars(spec.vllm_config.parallel_config))
+    if fallback == "target_dcp":
+        target_parallel.decode_context_parallel_size = 2
+    lm = SimpleNamespace(model=model, vllm_config=SimpleNamespace(parallel_config=target_parallel))
+    spec.model = spec.load_draft_model(SimpleNamespace(language_model=lm), set())
+
+    # Two equal local shards, with one padded row at the end of the second.
+    inputs = torch.tensor([0, 1, 0], dtype=spec.dtype)[:, None].expand(-1, HIDDEN_SIZE)
+    hidden, aux = model(None, torch.arange(3), None, inputs_embeds=inputs)
+    torch.testing.assert_close(hidden, inputs + 1)
+    if fallback:
+        assert model.sp_aux_projection is None
+        assert gathered == [(2, HIDDEN_SIZE)] * 3
+        torch.testing.assert_close(aux, [inputs, inputs + 1])
+        assert spec._aux_staging is not None
+        return
+    assert gathered == [(2, HIDDEN_SIZE)] * 2
+    torch.testing.assert_close(aux, [3 * inputs + 2])
+    assert spec._aux_staging is None
+    for graph_tokens in (0, 2, 4):
+        spec.hidden_states.zero_()
+        spec._store_hidden_states(3, hidden, aux, graph_tokens)
+        torch.testing.assert_close(spec.hidden_states[:3], aux[0])
+        assert not torch.count_nonzero(spec.hidden_states[3])
+
+    # An adapter exposing just the hooks needs no model-specific attributes.
+    target_adapter = SimpleNamespace(bind_sp_aux_projection=model.bind_sp_aux_projection)
+    draft_adapter = SimpleNamespace(get_sp_aux_projection=draft.get_sp_aux_projection)
+    model.sp_aux_projection = None
+    assert spec._bind_sp_aux_projection(
+        SimpleNamespace(model=target_adapter, vllm_config=lm.vllm_config), draft_adapter
+    )
+    assert model.sp_aux_projection == draft.combine_hidden_states
+
+
+def test_dflash_sp_aux_projection_revalidates_and_syncs_staging_on_tap_reload(monkeypatch):
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+    model = _stub_model(mhc=True)
+    model.is_sequence_parallel = True
+    model.end_layer = 2
+    model._active_layers = [_DeferredStateLayer(), _DeferredStateLayer()]
+    model.norm = nn.Identity()
+    model._set_aux_hidden_state_layers((0, 1))
+    monkeypatch.setattr(model, "_aux_hidden_state", lambda hidden, *args: hidden)
+    group = SimpleNamespace(is_first_rank=True, is_last_rank=True, world_size=1)
+    monkeypatch.setattr(glm5next_model, "get_pp_group", lambda: group)
+    monkeypatch.setattr(glm5next_model, "pad_sequence_parallel_tokens", lambda x: x)
+    monkeypatch.setattr(glm5next_model, "sp_shard", lambda x: x[:2])
+    gathered = []
+
+    def gather(x):
+        gathered.append(x.shape)
+        return torch.cat((x, x))
+
+    monkeypatch.setattr(glm5next_model, "sp_all_gather", gather)
+
+    draft = DFlash2Qwen3ForCausalLM.__new__(DFlash2Qwen3ForCausalLM)
+    nn.Module.__init__(draft)
+    fc = ReplicatedLinear.__new__(ReplicatedLinear)
+    nn.Module.__init__(fc)
+    fc.input_size = 2 * HIDDEN_SIZE
+    fc.output_size = HIDDEN_SIZE
+    fc.params_dtype = torch.bfloat16
+    fc.return_bias = False
+    fc.bias = None
+    fc.quant_method = UnquantizedLinearMethod()
+    fc.forward = lambda x: sum((idx + 1) * tile for idx, tile in enumerate(x.split(HIDDEN_SIZE, dim=-1)))
+    draft.model = SimpleNamespace(fc=fc, use_aux_hidden_state=True)
+
+    spec = AscendDFlashSpeculator.__new__(AscendDFlashSpeculator)
+    spec.dtype = torch.bfloat16
+    spec.hidden_size = HIDDEN_SIZE
+    spec.pcp_manager = None
+    spec.hidden_states = torch.zeros(4, HIDDEN_SIZE, dtype=spec.dtype)
+    spec._aux_staging = torch.zeros(4, 2 * HIDDEN_SIZE, dtype=spec.dtype)
+    spec.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=2,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+        ),
+        speculative_config=SimpleNamespace(method="dflash"),
+        quant_config=None,
+        lora_config=None,
+        kv_transfer_config=None,
+    )
+    monkeypatch.setattr(DFlashSpeculator, "load_draft_model", lambda *args: draft)
+    lm = SimpleNamespace(model=model, vllm_config=SimpleNamespace(parallel_config=spec.vllm_config.parallel_config))
+    spec.model = spec.load_draft_model(SimpleNamespace(language_model=lm), set())
+    assert model.sp_aux_projection == draft.combine_hidden_states
+    assert spec._sp_aux_projected and spec._aux_staging is None
+
+    inputs = torch.tensor([0, 1, 0], dtype=spec.dtype)[:, None].expand(-1, HIDDEN_SIZE)
+
+    # Incompatible reloads (width mismatch, single tap, out-of-range, or unsorted direct mutation) fall back cleanly.
+    for bad_taps, direct, expected_taps in (
+        ((0, 1, 2), False, [inputs, inputs + 1, inputs + 2]),
+        ((1,), False, [inputs + 1]),
+        ((0, 5), False, [inputs]),
+        ((2, 0), True, [inputs, inputs + 2]),
+    ):
+        gathered.clear()
+        if direct:
+            model.aux_hidden_state_layers = bad_taps
+        else:
+            model._set_aux_hidden_state_layers(bad_taps)
+        hidden, aux = model(None, torch.arange(3), None, inputs_embeds=inputs)
+        torch.testing.assert_close(hidden, inputs + 2)
+        assert model.sp_aux_projection is None
+        assert not spec._sp_aux_projected
+        assert spec._aux_staging is not None and spec._aux_staging.shape == (4, len(bad_taps) * HIDDEN_SIZE)
+        assert gathered == [(2, HIDDEN_SIZE)] * (1 + len(expected_taps))
+        for actual_tap, expected_tap in zip(aux, expected_taps, strict=True):
+            torch.testing.assert_close(actual_tap, expected_tap)
+
+    # On the 2-tap fallback, FULL-graph prefix staging into _aux_staging and eager tail combination both work.
+    spec.hidden_states.zero_()
+    spec._store_hidden_states(3, hidden, aux, num_graph_tokens=2)
+    assert spec._aux_staging is not None
+    spec.hidden_states[:2].copy_(draft.combine_hidden_states(spec._aux_staging[:2]))
+    torch.testing.assert_close(spec.hidden_states[:3], inputs + 2 * (inputs + 2))
+
+    # Reloading compatible taps (and widened 3-tap draft FC) restores pre-gather projection and disables _aux_staging.
+    for taps, width, expected in (
+        ((1, 2), 2 * HIDDEN_SIZE, (inputs + 1) + 2 * (inputs + 2)),
+        ((0, 1, 2), 3 * HIDDEN_SIZE, inputs + 2 * (inputs + 1) + 3 * (inputs + 2)),
+    ):
+        gathered.clear()
+        fc.input_size = width
+        model._set_aux_hidden_state_layers(taps)
+        hidden, aux = model(None, torch.arange(3), None, inputs_embeds=inputs)
+        assert model.sp_aux_projection == draft.combine_hidden_states
+        assert spec._sp_aux_projected and spec._aux_staging is None
+        assert gathered == [(2, HIDDEN_SIZE)] * 2
+        torch.testing.assert_close(aux, [expected])
+        spec.hidden_states.zero_()
+        spec._store_hidden_states(3, hidden, aux, num_graph_tokens=2)
+        torch.testing.assert_close(spec.hidden_states[:3], expected)
