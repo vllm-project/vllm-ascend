@@ -336,6 +336,89 @@ def test_save_uses_registered_cache_name_only_for_rotating_layers(worker, monkey
     assert worker.engine.batch_transfer_sync_write.call_args.args[1:] == ([1032], [10320], [32])
 
 
+@pytest.fixture
+def staging(monkeypatch):
+    import sys
+
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import push_staging
+
+    stream = Mock(npu_stream=123)
+    copy = Mock(return_value=0)
+    buffer = Mock()
+    buffer.data_ptr.return_value = 4096
+    buffer.numel.return_value = 1024
+    monkeypatch.setitem(sys.modules, "acl", SimpleNamespace(rt=SimpleNamespace(memcpy_async=copy)))
+    runtime = Mock()
+    runtime.empty.return_value = buffer
+    runtime.npu.current_stream.return_value = stream
+    monkeypatch.setattr(push_staging, "torch", runtime)
+    return push_staging.PushStagingPool(1024), stream, copy
+
+
+def test_staged_write_holds_snapshot_but_releases_slot(worker, monkeypatch, staging):
+    pool, stream, copy = staging
+    name = "model.layers.0.linear_attn"
+    worker._layer_indices[name] = worker.layer_name_to_spec_index[name] = 0
+    worker._shared_layer_indices[name] = 0
+    worker.kv_cache_specs[0] = Mock(spec=push_worker.MambaSpec)
+    worker._staging_pool = pool
+    worker._reqs_send_state["p"] = push_worker.SendReqInfo("p", metadata=SimpleNamespace(num_prompt_tokens=8))
+    req = SimpleNamespace(request_id="p", end_token=4)
+    batch = push_worker.LayerTransferBatch(name, (0, 0, 0), remote_metadata(layer_name=name), (req,), Mock(), Mock())
+    columns = tuple(np.array(v, dtype=np.uint64) for v in ([100, 200], [300, 400], [32, 16]))
+    monkeypatch.setattr(worker, "_mamba_transfer_arrays", lambda *_: columns)
+    assert worker._stage_shared_layer(batch) is batch
+    req.end_token = 8
+    future: Future = Future()
+    monkeypatch.setattr(worker._sender_executor, "submit", Mock(return_value=future))
+    worker._submit_layer_transfer("d", batch)
+    ((submitted, pending),) = worker._pending_sends
+    stream.wait_event.assert_called_once_with(batch.event)
+    assert [call.args for call in copy.call_args_list] == [(4096, 512, 100, 32, 3, 123), (4608, 512, 200, 16, 3, 123)]
+    worker.wait_for_layer_reuse(0)
+    submitted.event.synchronize.assert_called_once()
+    assert pending is future and not future.done()
+    assert worker._sending_futures["d"] == [future]
+    assert worker._stage_shared_layer(batch) is batch
+    future.set_result(worker._execute_layer_transfer(submitted))
+    assert future.result() is None
+    assert worker.engine.batch_transfer_sync_write.call_args.args[1:] == ([4096, 4608], [300, 400], [32, 16])
+    assert pool._reserve(1024) == 0
+    worker._pending_sends.clear()
+    worker._reqs_send_state.clear()
+
+
+def test_staging_failure_and_cancel_wait_for_copy(staging):
+    pool, stream, copy = staging
+    col = np.array([8, 16], dtype=np.uint64)
+    copy.side_effect = [0, 42]
+    with pytest.raises(RuntimeError, match="ACL error 42"):
+        pool.stage(Mock(), col, col, col)
+    stream.synchronize.assert_called_once()
+    copy.side_effect = None
+    item = pool.stage(Mock(), col, col, col)
+    assert item is not None
+    cancelled: Future = Future()
+    cancelled.cancel()
+    item.release(cancelled)
+    item.ready.synchronize.assert_called_once()
+    assert pool._reserve(1024) == 0
+
+
+def test_push_staging_registration(worker, monkeypatch, staging):
+    register = Mock()
+    monkeypatch.setattr(MooncakeBaseConnectorWorker, "_register_transfer_buffers", register)
+    worker._shared_layer_indices["model.layers.0.linear_attn"] = 0
+    worker._register_transfer_buffers([10], [20])
+    register.assert_called_once_with([10], [20])
+    worker.kv_transfer_config.get_from_extra_config = lambda *_: 1
+    worker._register_transfer_buffers([10], [20])
+    register.assert_called_with([10, 4096], [20, 1024])
+    worker.kv_transfer_config.get_from_extra_config = lambda *_: -1
+    with pytest.raises(ValueError, match="push_staging_size_mb"):
+        worker._register_transfer_buffers([], [])
+
+
 def test_shared_layer_hook_does_not_schedule_a_transfer(worker, monkeypatch):
     worker.vllm_config.compilation_config.static_forward_context["model.layers.4.attn"] = SimpleNamespace(
         kv_sharing_target_layer_name="model.layers.0.attn"

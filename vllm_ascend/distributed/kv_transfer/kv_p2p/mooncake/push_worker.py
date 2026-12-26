@@ -8,7 +8,7 @@ import time
 from collections.abc import Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as wait_futures
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from typing import Any
 
@@ -41,6 +41,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeTransferMetadataGroups,
     PushSendReqMeta,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_staging import PushStagingPool, StagedWrite
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     REMOTE_ENGINE_CACHE_MAX_SIZE,
     SizedDict,
@@ -249,6 +250,7 @@ class LayerTransferBatch:
     requests: tuple[LayerTransferRequest, ...]
     event: Any
     partition: TransferPartition
+    staged: StagedWrite | None = None
 
 
 @dataclass
@@ -306,6 +308,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         self._pending_sends: list[tuple[LayerTransferBatch, Future]] = []
         self._sending_futures: dict[str, list[Future]] = {}
         # Rotating cache entry name -> stage-local layer index.
+        self._staging_pool: PushStagingPool | None = None
         self._shared_layer_indices: dict[str, int] = {}
         layout = get_layerwise_reuse_layout(kv_cache_config) if self.kv_transfer_config.is_kv_producer else None
         if layout is not None:
@@ -324,6 +327,17 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
     @property
     def supports_layerwise_buffer_reuse(self) -> bool:
         return bool(self._shared_layer_indices)
+
+    def _register_transfer_buffers(self, ptrs: list[int], lengths: list[int]) -> None:
+        mib = self.kv_transfer_config.get_from_extra_config("push_staging_size_mb", 0)
+        if isinstance(mib, bool) or not isinstance(mib, int) or mib < 0:
+            raise ValueError("push_staging_size_mb must be a non-negative integer")
+        if mib and any(name.endswith(".linear_attn") for name in self._shared_layer_indices):
+            self._staging_pool = PushStagingPool(mib * 1024**2)
+            buffer = self._staging_pool.buffer
+            ptrs = [*ptrs, buffer.data_ptr()]
+            lengths = [*lengths, buffer.numel()]
+        super()._register_transfer_buffers(ptrs, lengths)
 
     def register_kv_caches(self, kv_caches: dict[str, "torch.Tensor | list[torch.Tensor]"]) -> None:
         super().register_kv_caches(kv_caches)
@@ -982,6 +996,66 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             start = end
         return src, dst, lengths
 
+    def _mamba_transfer_arrays(self, batch: LayerTransferBatch, spec: MambaSpec):
+        pp = batch.remote_metadata.metadata_by_pp_rank[batch.remote_rank[0]]
+        local_index = self._layer_indices[batch.layer_name]
+        remote_index = pp.layer_name_to_index[batch.layer_name]
+        src_list: list[int] = []
+        dst_list: list[int] = []
+        length_list: list[int] = []
+        self._append_mamba_transfer_addresses(
+            spec,
+            batch.remote_rank[1],
+            batch.remote_rank[2],
+            batch.remote_metadata.tp_size,
+            {
+                (local_index, remote_index): [
+                    (req.request_id, req.local_block_ids.tolist(), req.remote_block_ids.tolist())
+                    for req in batch.requests
+                ]
+            },
+            pp,
+            src_list,
+            dst_list,
+            length_list,
+        )
+        src = as_uint64_transfer_array(src_list)
+        dst = as_uint64_transfer_array(dst_list)
+        lengths = as_uint64_transfer_array(length_list)
+        return src, dst, lengths
+
+    def _stage_shared_layer(self, batch: LayerTransferBatch) -> LayerTransferBatch:
+        name = batch.layer_name
+        if self._staging_pool is None or name not in self._shared_layer_indices or not name.endswith(".linear_attn"):
+            return batch
+        spec = self.kv_cache_specs[self.layer_name_to_spec_index[name]]
+        if not isinstance(spec, MambaSpec):
+            return batch
+        for req in batch.requests:
+            state = self._reqs_send_state.get(req.request_id)
+            if state is None or state.error or state.metadata is None:
+                return batch
+            if req.end_token < state.metadata.num_prompt_tokens:
+                return batch
+        staged = self._staging_pool.stage(batch.event, *self._mamba_transfer_arrays(batch, spec))
+        if staged is None:
+            return batch
+        return replace(batch, event=staged.ready, staged=staged)
+
+    def _submit_layer_transfer(self, engine_id: str, batch: LayerTransferBatch) -> None:
+        assert self._sender_executor is not None
+        batch = self._stage_shared_layer(batch)
+        try:
+            future = self._sender_executor.submit(self._execute_layer_transfer, batch)
+        except BaseException:
+            if batch.staged is not None:
+                batch.staged.release(None)
+            raise
+        if batch.staged is not None:
+            future.add_done_callback(batch.staged.release)
+        self._pending_sends.append((batch, future))
+        self._sending_futures.setdefault(engine_id, []).append(future)
+
     def _execute_layer_transfer(self, batch: LayerTransferBatch) -> str | None:
         # Backend contract: synchronous WRITE returns only after host/device
         # accesses finish, including on failure. The connector waits for this
@@ -993,29 +1067,10 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             remote_index = pp.layer_name_to_index[batch.layer_name]
             worker = pp.metadata_by_pcp_rank[batch.remote_rank[1]].metadata_by_tp_rank[batch.remote_rank[2]]
             spec = self.kv_cache_specs[self.layer_name_to_spec_index[batch.layer_name]]
-            if isinstance(spec, MambaSpec):
-                src_list: list[int] = []
-                dst_list: list[int] = []
-                length_list: list[int] = []
-                self._append_mamba_transfer_addresses(
-                    spec,
-                    batch.remote_rank[1],
-                    batch.remote_rank[2],
-                    remote.tp_size,
-                    {
-                        (local_index, remote_index): [
-                            (req.request_id, req.local_block_ids.tolist(), req.remote_block_ids.tolist())
-                            for req in batch.requests
-                        ]
-                    },
-                    pp,
-                    src_list,
-                    dst_list,
-                    length_list,
-                )
-                src = as_uint64_transfer_array(src_list)
-                dst = as_uint64_transfer_array(dst_list)
-                lengths = as_uint64_transfer_array(length_list)
+            if batch.staged is not None:
+                src, dst, lengths = batch.staged.columns
+            elif isinstance(spec, MambaSpec):
+                src, dst, lengths = self._mamba_transfer_arrays(batch, spec)
             else:
                 src, dst, lengths = self._build_attention_transfer_arrays(
                     batch, local_index, remote_index, pp, worker, spec
@@ -1153,10 +1208,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     state.destinations[rank].pending_layers.remove(layer_name)
             if active:
                 batch = LayerTransferBatch(layer_name, rank, remote, tuple(active), event, partition)
-                assert self._sender_executor is not None
-                future = self._sender_executor.submit(self._execute_layer_transfer, batch)
-                self._pending_sends.append((batch, future))
-                self._sending_futures.setdefault(engine_id, []).append(future)
+                self._submit_layer_transfer(engine_id, batch)
 
     def _send_done_after_transfers(
         self, completions: list[tuple[dict[str, Any], str | None]], transfers: tuple[Future, ...]
@@ -1255,13 +1307,17 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 state.layers_to_send.pop(name, None)
 
     def wait_for_layer_reuse(self, layer_idx: int) -> None:
-        # The source layer submits its WRITEs before the store's save completion.
-        # Push removes them from the pending list only after they finish.
-        wait_futures(
-            future
-            for batch, future in self._pending_sends
-            if self._shared_layer_indices.get(batch.layer_name) == layer_idx
-        )
+        # Only the source slot may be reused early. DONE still waits for the WRITE.
+        pending = []
+        for batch, future in self._pending_sends:
+            if self._shared_layer_indices.get(batch.layer_name) != layer_idx:
+                continue
+            if batch.staged is not None:
+                batch.event.synchronize()
+            else:
+                pending.append(future)
+        if pending:
+            wait_futures(pending)
 
     def save_kv_layer(self, layer_name: str) -> None:
         if not self.kv_transfer_config.is_kv_producer or not self._prefilling_request_ids:
