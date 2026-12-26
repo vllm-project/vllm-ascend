@@ -273,6 +273,7 @@ class TestNPUWorkerV2(TestBase):
         with patch.object(NPUWorker, "__init__", lambda self, **kwargs: None):
             worker = NPUWorker()
             worker.model_runner = MagicMock()
+            worker.model_runner.is_pooling_model = False
             worker.vllm_config = MagicMock()
             worker.vllm_config.parallel_config = MagicMock()
             worker.vllm_config.parallel_config.distributed_executor_backend = "ray"
@@ -300,7 +301,90 @@ class TestNPUWorkerV2(TestBase):
                 intermediate_output.tensors,
                 all_gather_group=mock_get_tp_group.return_value,
             )
+            worker.model_runner.pool.assert_not_called()
             self.assertIsNone(result)
+
+    @patch("vllm_ascend.worker.worker.get_ascend_config")
+    @patch("vllm_ascend.worker.worker.enable_sp", return_value=False)
+    @patch("vllm_ascend.worker.worker.get_pp_group")
+    @patch("vllm_ascend.worker.worker.get_tp_group")
+    def test_execute_model_non_last_pp_rank_pooling(
+        self, mock_get_tp_group, mock_get_pp_group, mock_enable_sp, mock_get_ascend_config
+    ):
+        """Non-last PP ranks run pool() after enqueueing PP sends for pooling models."""
+        from vllm.v1.outputs import ModelRunnerOutput
+
+        from vllm_ascend.worker.worker import NPUWorker
+
+        mock_ascend_config = MagicMock()
+        mock_ascend_config.msmonitor_use_daemon = False
+        mock_get_ascend_config.return_value = mock_ascend_config
+
+        for is_first_rank in (True, False):
+            with self.subTest(is_first_rank=is_first_rank):
+                call_order: list[str] = []
+                send_handles = [MagicMock()]
+                pooling_output = ModelRunnerOutput(req_ids=[])
+
+                with patch.object(NPUWorker, "__init__", lambda self, **kwargs: None):
+                    worker = NPUWorker()
+                    worker.model_runner = MagicMock()
+                    worker.model_runner.is_pooling_model = True
+                    worker.vllm_config = MagicMock()
+                    worker.vllm_config.parallel_config = MagicMock()
+                    worker.vllm_config.parallel_config.distributed_executor_backend = "mp"
+                    worker.profiler = None
+                    worker._pp_send_work = []
+
+                    mock_pp_group = MagicMock()
+                    mock_pp_group.is_first_rank = is_first_rank
+                    mock_pp_group.is_last_rank = False
+                    mock_pp_group.irecv_tensor_dict.return_value = ({"tensor": "data"}, None, None)
+
+                    def record_isend(*args, handles=send_handles, order=call_order, **kwargs):
+                        order.append("isend")
+                        return handles
+
+                    def record_pool(output=pooling_output, order=call_order):
+                        order.append("pool")
+                        return output
+
+                    mock_pp_group.isend_tensor_dict.side_effect = record_isend
+                    mock_get_pp_group.return_value = mock_pp_group
+
+                    intermediate_output = IntermediateTensors({"output_tensor": "data"})
+                    worker.model_runner.execute_model.return_value = intermediate_output
+                    worker.model_runner.pool.side_effect = record_pool
+
+                    scheduler_output = MagicMock()
+                    scheduler_output.total_num_scheduled_tokens = 1
+
+                    result = worker.execute_model(scheduler_output)
+
+                    if is_first_rank:
+                        mock_pp_group.irecv_tensor_dict.assert_not_called()
+                    else:
+                        mock_pp_group.irecv_tensor_dict.assert_called_once_with(
+                            all_gather_group=mock_get_tp_group.return_value
+                        )
+                    worker.model_runner.execute_model.assert_called_once()
+                    mock_pp_group.isend_tensor_dict.assert_called_once_with(
+                        intermediate_output.tensors,
+                        all_gather_group=mock_get_tp_group.return_value,
+                    )
+                    worker.model_runner.pool.assert_called_once_with()
+                    self.assertEqual(call_order, ["isend", "pool"])
+                    self.assertIs(worker._pp_send_work, send_handles)
+                    self.assertIs(result, pooling_output)
+                    send_handles[0].wait.assert_not_called()
+
+                    # Even an idle next step must drain the previous send.
+                    scheduler_output.total_num_scheduled_tokens = 0
+                    worker.model_runner.execute_model.return_value = pooling_output
+                    self.assertIs(worker.execute_model(scheduler_output), pooling_output)
+                    send_handles[0].wait.assert_called_once_with()
+                    self.assertEqual(worker._pp_send_work, [])
+                    self.assertEqual(call_order, ["isend", "pool"])
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     @patch("vllm_ascend.worker.worker.get_pp_group")

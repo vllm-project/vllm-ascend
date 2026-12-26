@@ -22,11 +22,13 @@ Run `pytest tests/e2e/pull_request/four_card/context_parallel/test_accuracy_v2.p
 import os
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any, Literal, cast
 from unittest.mock import patch
 
 import pytest
+import torch
 from vllm import SamplingParams
+from vllm.config import PoolerConfig
 from vllm.inputs import TokensPrompt
 from vllm.v1.metrics.reader import Counter, Vector
 
@@ -518,3 +520,57 @@ def test_gqa_pcp_pd_model_runner_v2_graph() -> None:
         async_scheduling=True,
     )
     assert output == " Alex, and I am"
+
+
+@pytest.mark.e2e_model("Qwen/Qwen3-Embedding-0.6B")
+@pytest.mark.e2e_coverage(
+    arch="embedding",
+    feature="pooling,chunked_prefill,mixed_lengths",
+    parallel="PP,PCP",
+    deploy="pd_mix",
+    hardware="A3",
+    quantization="BF16",
+    graph_mode="eager",
+)
+@pytest.mark.parametrize("task", ["embed", "token_embed"])
+@patch.dict(os.environ, {"VLLM_WORKER_MULTIPROC_METHOD": "spawn"})
+@wait_until_npu_memory_free(target_free_percentage=0.7)
+def test_pp_pcp_chunked_pooling(task: Literal["embed", "token_embed"]) -> None:
+    """Compare LAST and per-token pooling across PP stages and PCP shards."""
+    # The long prompt spans three steps. The short one shares its final step.
+    prompts = [
+        TokensPrompt(prompt_token_ids=list(range(start, start + length))) for start, length in ((1024, 156), (2048, 7))
+    ]
+
+    def encode(pp: int, pcp: int) -> list[torch.Tensor]:
+        with VllmRunner(
+            "Qwen/Qwen3-Embedding-0.6B",
+            runner="pooling",
+            pooler_config=PoolerConfig(task=task),
+            pipeline_parallel_size=pp,
+            prefill_context_parallel_size=pcp,
+            distributed_executor_backend="mp",
+            dtype="bfloat16",
+            enforce_eager=True,
+            max_model_len=512,
+            max_num_batched_tokens=64,
+            max_num_seqs=len(prompts),
+            enable_chunked_prefill=True,
+            enable_prefix_caching=False,
+            gpu_memory_utilization=0.6,
+        ) as runner:
+            outputs = runner.model.encode(prompts, pooling_task=task, use_tqdm=False)
+            return [out.outputs.data.float() for out in outputs]
+
+    reference = encode(pp=1, pcp=1)
+    for pcp in (1, 2):
+        actual = encode(pp=2, pcp=pcp)
+        for prompt, result, expected in zip(prompts, actual, reference, strict=True):
+            length = len(prompt["prompt_token_ids"])
+            assert result.shape == expected.shape
+            if task == "token_embed":
+                assert result.ndim == 2 and result.shape[0] == length
+            else:
+                assert result.ndim == 1
+            min_cosine = torch.nn.functional.cosine_similarity(result, expected, dim=-1).min()
+            assert min_cosine >= 0.99, (task, pcp, length, min_cosine)

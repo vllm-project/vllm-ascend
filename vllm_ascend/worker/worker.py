@@ -943,6 +943,9 @@ class NPUWorker(GPUWorker):
             all_gather_group=all_gather_group,
         )
 
+        if self.model_runner.is_pooling_model:
+            return self.model_runner.pool()  # type: ignore
+
         # Model Runner V2 has no kv_connector_output to propagate from
         # non-last PP ranks.
         return None

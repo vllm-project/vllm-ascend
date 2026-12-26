@@ -1,0 +1,7 @@
+pr: 26536
+entries:
+  - category: bugfix
+    text: >-
+      Fixed incorrect embeddings and token-level pooling outputs for requests
+      spanning multiple prefill chunks with pipeline parallelism, including
+      when prefill context parallelism is enabled.
