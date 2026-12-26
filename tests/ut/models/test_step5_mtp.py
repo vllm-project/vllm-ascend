@@ -20,6 +20,7 @@ from vllm_ascend.models.step5.mtp import (
     AscendStep5MultiTokenPredictor,
     AscendStep5MultiTokenPredictorLayer,
 )
+from vllm_ascend.ops.vocab_parallel_embedding import AscendVocabParallelEmbedding
 
 
 def _mtp_config(**overrides):
@@ -196,6 +197,18 @@ def test_mtp_without_quant_config_keeps_target_vllm_config(mtp_env):
     assert mtp.moe_layers == []
     assert calls["meta"][0] is mtp
     assert calls["meta"][1] is None
+
+
+def test_mtp_refreshes_embedding_span_for_each_batch(mtp_env):
+    mtp = AscendStep5MTP(vllm_config=_FakeVllmConfig())
+    # Use the real span setter without allocating a vocabulary shard.
+    embedding = object.__new__(AscendVocabParallelEmbedding)
+    nn.Module.__init__(embedding)
+    mtp.model.embed_tokens = embedding
+
+    for span, expected in ((8, 8), (0, 1), (3, 3)):
+        mtp.set_embedding_num_tokens_padded(span)
+        assert embedding._embedding_num_tokens_padded == expected
 
 
 def test_mtp_maps_quant_exclusions_without_mutating_target(mtp_env):

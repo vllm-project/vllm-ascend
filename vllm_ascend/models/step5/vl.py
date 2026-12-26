@@ -22,7 +22,7 @@ processor/dummy-input builders serve this class unchanged.
 from collections.abc import Iterable
 
 import torch
-from vllm.model_executor.models.utils import AutoWeightsLoader
+from vllm.model_executor.models.utils import AutoWeightsLoader, PPMissingLayer
 from vllm.models.step5.nvidia.vl import (
     Step5ForConditionalGeneration as UpstreamStep5ForConditionalGeneration,
 )
@@ -32,7 +32,8 @@ class AscendStep5ForConditionalGeneration(UpstreamStep5ForConditionalGeneration)
     """Upstream Step5 VLM wrapper with the Ascend Step5 text backbone."""
 
     def set_embedding_num_tokens_padded(self, num_tokens_padded: int) -> None:
-        self.language_model.set_embedding_num_tokens_padded(num_tokens_padded)
+        if not isinstance(self.language_model, PPMissingLayer):
+            self.language_model.set_embedding_num_tokens_padded(num_tokens_padded)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load weights with the language model receiving one complete stream.
