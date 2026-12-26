@@ -1,0 +1,10 @@
+pr: 27778
+entries:
+  - category: performance
+    text: >-
+      Paced synchronous HCCL EPLB (`--eplb-config.communicator hccl`) across consecutive step
+      boundaries (one changed MoE layer per step), reducing single-step migration pauses on
+      8-card Atlas A2 serving (`GLM-5.3-Flash-w8a8`, `step_interval=512`) from 1.31-3.04 s
+      down to 75-87 ms and reporting `max_step_ms` and `span_steps` in
+      `Ascend sync EPLB cycle committed` logs.
+    hardware: [A2]

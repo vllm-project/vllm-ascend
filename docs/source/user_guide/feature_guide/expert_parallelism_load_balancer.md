@@ -23,8 +23,8 @@ EPLB is not recommended in the following scenarios because the load-balancing be
 
 vLLM Ascend uses the upstream vLLM EPLB controller, configuration, load window,
 asynchronous worker, and rearrangement lifecycle. Ascend adds the STAIR policy
-(the default policy on Ascend), the HIXL and Gloo movement adapters, and the
-`load_collection_phase` extension.
+(the default policy on Ascend), the HIXL, HCCL, and Gloo movement adapters, and
+the `load_collection_phase` extension.
 
 ### Constraints and Limitations
 
@@ -126,7 +126,8 @@ MXFP is a block-scaled floating-point format that differs from integer formats o
 Enable expert parallelism and upstream EPLB. Ascend selects the STAIR policy
 by default and automatically uses the HIXL communicator when it is available
 on every EPLB rank, falling back to Gloo otherwise. Movement is asynchronous
-only.
+with `hixl` or `torch_gloo`, and synchronous at step boundaries when
+`--eplb-config.communicator hccl` is explicitly selected.
 
 The STAIR defaults do not require tuning; see
 [Tuning Suggestions](#tuning-suggestions) for the advanced STAIR parameters.
@@ -162,11 +163,11 @@ vLLM Ascend uses the upstream `EPLBConfig` fields:
 | `window_size` | No | positive integer | `1000` | Number of recent steps used for expert-load recording. |
 | `step_interval` | No | positive integer | `3000` | Interval between expert rearrangements. If it exceeds `window_size`, only the last `window_size` steps of metrics are used. |
 | `num_redundant_experts` | No | non-negative integer | `0` | Number of redundant physical experts. Must be `0` on A2. `(num_experts + num_redundant_experts)` must be divisible by the expert-parallel size. |
-| `use_async` | No | `true` / `false` | `true` | Ascend always runs EPLB asynchronously. `false` is normalized to `true` with a warning. |
+| `use_async` | No | `true` / `false` | `true` (`false` for `hccl`) | `hixl` and `torch_gloo` run asynchronously (`false` is normalized to `true` with a warning). `hccl` runs synchronously at step boundaries (`true` is normalized to `false` with a warning). |
 | `policy` | No | `stair`, `default` | `stair` on Ascend | Select `stair` for the Ascend policy or `default` for upstream-policy comparison experiments. |
 | `log_balancedness` | No | `true` / `false` | `false` | Log expert balancedness metrics. Incurs extra communication; recommended to leave disabled and only enable it temporarily when debugging. Do not set it in production configuration. |
 | `log_balancedness_interval` | No | positive integer | `1` | Interval between balancedness log entries. Only relevant when `log_balancedness` is explicitly enabled for debugging. |
-| `communicator` | No | `hixl`, `torch_gloo`, unset | Auto (`None`) on Ascend | Leave unset to use HIXL when available and Gloo otherwise; set `hixl` or `torch_gloo` to select a backend explicitly. |
+| `communicator` | No | `hixl`, `hccl`, `torch_gloo`, unset | Auto (`None`) on Ascend | Leave unset to use HIXL when available and Gloo otherwise; set `hixl`, `hccl`, or `torch_gloo` to select a backend explicitly. |
 
 Every field is optional: the engine starts with the defaults. Why the examples
 above deviate from them, and when to do the same:
@@ -240,7 +241,18 @@ limits untouched.
 
 HIXL requires the CANN HIXL runtime and working device connectivity on every
 EPLB rank. HIXL initialization or runtime failures fail fast instead of
-falling back mid-flight, because ranks may disagree on transfer progress.
+falling back mid-flight, because ranks may disagree on transfer progress. If
+HIXL cannot connect to a peer rank, initialization stops on the first
+unreachable peer with the peer rank and endpoint and suggests switching to
+`hccl` or `torch_gloo`.
+
+Setting `--eplb-config.communicator hccl` selects direct NPU-to-NPU transfers
+over HCCL `all_to_all_single` in bounded byte rounds without persistent staging
+buffers or HIXL memory registration. HCCL movement runs synchronously at step
+boundaries (`use_async=false`), pacing changed layers across consecutive steps
+(one layer per step by default) to avoid single-step full-model stalls. It
+supports both `stair` and `default` policies, placement export, and
+mixed-quantization layer layouts.
 
 #### EPLB Load Collection Phase
 
@@ -296,11 +308,12 @@ Pipeline parallelism and speculative MoE drafts with EPLB enabled are supported;
 
 #### EPLB Constraints
 
-vLLM Ascend supports asynchronous EPLB only and normalizes `use_async=false` to
-asynchronous movement. It rejects:
+vLLM Ascend runs asynchronous EPLB with `hixl` or `torch_gloo` (normalizing
+`use_async=false` to `true`), and synchronous step-boundary EPLB with `hccl`
+(normalizing `use_async=true` to `false`). It rejects:
 
 - elastic expert parallelism,
-- communicators other than Gloo and HIXL,
+- communicators other than `hixl`, `hccl`, and `torch_gloo`,
 - weight offload and prefetch: enabling EPLB with `cpu_offload_gb > 0` or
   `offload_group_size > 0` raises a configuration error.
 
@@ -429,7 +442,9 @@ rebalances a layer only when the hysteresis gates above fire, so lowering
 3. Monitoring & Validation:
     - Temporarily enable `--eplb-config.log_balancedness true` to log
       `EPLB step: ... balancedness=...` per window sample, and check
-      `Ascend async EPLB cycle committed` lines for the per-cycle movement
-      summary (`mean ... -> ...`, changed layers, transfer counts).
+      `Ascend async EPLB cycle committed` (for `hixl` / `torch_gloo`) or
+      `Ascend sync EPLB cycle committed` (for `hccl`) lines for the per-cycle
+      movement summary (`mean ... -> ...`, changed layers, transfer counts,
+      and for `hccl` also `elapsed_ms`, `max_step_ms`, and `span_steps`).
     - Use vLLM monitor to detect imbalances during runtime.
     - Always verify expert map JSON structure before loading (validate with jq or similar tools).

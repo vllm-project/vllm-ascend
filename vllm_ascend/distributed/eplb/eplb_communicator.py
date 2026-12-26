@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
-"""Ascend communicators for asynchronous EPLB."""
+"""Ascend communicators for asynchronous and synchronous EPLB."""
 
 import contextlib
 import json
@@ -36,6 +36,8 @@ from vllm_ascend.utils import (
 
 _HIXL_MEMORY_ALIGNMENT = 2 * 1024 * 1024
 _HIXL_MAX_REGISTERED_REGIONS = 4000
+_DEFAULT_HCCL_MAX_BATCH_BYTES = 128 * 1024 * 1024
+_ACL_MEMCPY_DEVICE_TO_DEVICE = 3
 _TRANSFER_TIMEOUT_SECONDS = 300
 _STATUS_POLL_SECONDS = 0.0005
 # Disable the HIXL relay buffer pool (default "4:8"): EPLB transfers large
@@ -45,6 +47,28 @@ _STATUS_POLL_SECONDS = 0.0005
 _HIXL_INIT_OPTIONS = {"BufferPool": "0:0"}
 
 _ExpertMetadata = dict[tuple[int, int], tuple[tuple[int, ...], int]]
+_PendingTransfers = dict[int, list[tuple[int, list[torch.Tensor]]]]
+_AclCopy = tuple[int, int, int]
+
+
+@dataclass(frozen=True)
+class _RawSegment:
+    nbytes: int
+    addr: int | None = None
+    byte_view: torch.Tensor | None = None
+    keepalive: torch.Tensor | None = None
+
+
+@dataclass(frozen=True)
+class _HcclRound:
+    send_ranges: list[tuple[int, int]]
+    recv_ranges: list[tuple[int, int]]
+    send_splits: list[int]
+    recv_splits: list[int]
+    actual_send_bytes: int
+    actual_recv_bytes: int
+    total_send: int
+    total_recv: int
 
 
 @dataclass(frozen=True)
@@ -264,6 +288,23 @@ class _LayoutReceiveBuffers:
                 f"{len(self._expert_buffers_by_layer)} layers were registered"
             )
         return self._expert_buffers_by_layer[layer_idx]
+
+
+def receive_buffer_for_layer(model_state: Any, layer_idx: int) -> Sequence[Any]:
+    """Return the receive buffer matching the expert layout of ``layer_idx``."""
+    communicator = model_state.communicator
+    expert_buffer_for_layer = getattr(communicator, "expert_buffer_for_layer", None)
+    if expert_buffer_for_layer is None:
+        if isinstance(
+            communicator, (AscendGlooEplbCommunicator, AscendHixlEplbCommunicator, AscendHcclEplbCommunicator)
+        ):
+            raise RuntimeError(
+                f"{type(communicator).__name__} must implement expert_buffer_for_layer(): "
+                "the layers of a mixed-quantization model cannot share one receive buffer"
+            )
+        logger.debug("EPLB communicator %s shares one expert buffer across layers", type(communicator).__name__)
+        return model_state.expert_buffer
+    return expert_buffer_for_layer(layer_idx)
 
 
 class AscendGlooEplbCommunicator(_LayoutReceiveBuffers, TorchDistGlooStagedEplbCommunicator):
@@ -568,14 +609,25 @@ class _HixlSession:
     def _connect_peers(self) -> None:
         assert self._engine is not None
         local_error: Exception | None = None
+        if self._rank == 0 and self._remote_engines:
+            logger.info(
+                "Connecting HIXL EPLB engine to %d peer ranks (timeout=%ds per peer).",
+                len(self._remote_engines),
+                _TRANSFER_TIMEOUT_SECONDS,
+            )
         for peer_rank, remote_engine in self._remote_engines.items():
             try:
                 self._check_status(
                     self._engine.connect(remote_engine, _TRANSFER_TIMEOUT_SECONDS * 1000),
-                    f"connect to rank {peer_rank}",
+                    f"connect to rank {peer_rank} ({remote_engine})",
                 )
             except Exception as error:
-                local_error = local_error or error
+                local_error = RuntimeError(
+                    f"HIXL EPLB failed to connect to rank {peer_rank} ({remote_engine}): {error}. "
+                    "Check HIXL/RDMA network connectivity or switch eplb_config.communicator to 'hccl' or 'torch_gloo'."
+                )
+                local_error.__cause__ = error
+                break
         self._confirm_all_ranks(local_error, "connection")
 
     def _check_status(self, status: int, operation: str) -> None:
@@ -912,6 +964,355 @@ class AscendHixlEplbCommunicator(_LayoutReceiveBuffers, EplbCommunicator):
             self._pending_bytes = 0
             self._expert_to_src_row = None
             self._layer_idx = None
+
+    @property
+    def needs_profile_buffer_reservation(self) -> bool:
+        return False
+
+
+def _cpu_byte_view(tensor: torch.Tensor) -> torch.Tensor:
+    raw = torch.empty(0, dtype=torch.uint8, device=tensor.device)
+    raw.set_(tensor.untyped_storage(), tensor.storage_offset() * tensor.element_size(), (tensor.nbytes,))
+    return raw
+
+
+class AscendHcclEplbCommunicator(_LayoutReceiveBuffers, EplbCommunicator):
+    """Synchronous NPU-to-NPU EPLB communicator over HCCL ``all_to_all_single``.
+
+    Packs queued expert tensors as raw physical bytes into bounded transient
+    round buffers without persistent staging memory or HIXL registration.
+    """
+
+    def __init__(
+        self,
+        device_group: ProcessGroup,
+        cpu_group: ProcessGroup | None = None,
+        expert_buffer: Sequence[Any] = (),
+        all_expert_weights: Sequence[Sequence[Any]] = (),
+        max_batch_bytes: int = _DEFAULT_HCCL_MAX_BATCH_BYTES,
+    ) -> None:
+        if max_batch_bytes <= 0:
+            raise ValueError("max_batch_bytes must be positive")
+        self._device_group = device_group
+        self._cpu_group = cpu_group
+        self._rank = device_group.rank()
+        self._world_size = device_group.size()
+        self._max_batch_bytes = max_batch_bytes
+        self._stream: torch.Stream | None = None
+        group_buffers = self._init_receive_buffers(expert_buffer, all_expert_weights)
+        self._device: torch.device | None = None
+        self._stacked_storage_layouts: dict[int, tuple[int, int, int, int]] = {}
+        for layer_views in (*all_expert_weights, *group_buffers):
+            for view in layer_views:
+                self._index_view(view)
+        self._pending_sends: _PendingTransfers = {}
+        self._pending_recvs: _PendingTransfers = {}
+
+    def _index_view(self, view: Any) -> None:
+        if not hasattr(view, "data_ptr"):
+            if self._device is None and len(view):
+                self._device = view[0].device
+            return
+        if self._device is None:
+            self._device = view.device
+        if view.ndim < 2 or view.shape[0] <= 0 or not is_internal_npu_format(view):
+            return
+        # Slicing a padded stacked internal-format tensor advances data_ptr()
+        # by logical elements rather than physical slot stride; record the
+        # per-slot byte stride from storage.nbytes() for physical addressing.
+        if view.storage_offset() != 0:
+            raise ValueError("HCCL EPLB stacked internal-format views must start at storage offset zero")
+        storage = view.untyped_storage()
+        num_slots = int(view.shape[0])
+        storage_nbytes = int(storage.nbytes())
+        if storage_nbytes <= 0 or storage_nbytes % num_slots:
+            raise ValueError("HCCL EPLB internal-format storage must divide evenly into nonempty expert slots")
+        self._stacked_storage_layouts[storage.data_ptr()] = (
+            int(view.data_ptr()),
+            num_slots,
+            int(view[0].numel()),
+            storage_nbytes // num_slots,
+        )
+
+    def set_stream(self, stream: torch.Stream | None) -> None:
+        self._stream = stream
+
+    def set_transfer_context(
+        self,
+        old_indices: np.ndarray,
+        layer_idx: int,
+        recv_rows: Sequence[dict[int, int]] | None = None,
+    ) -> None:
+        if self._pending_sends or self._pending_recvs:
+            raise RuntimeError("HCCL EPLB started a layer with pending transfers")
+
+    def add_send(self, tensors: list[torch.Tensor], dst_rank: int, expert_id: int) -> None:
+        if not 0 <= dst_rank < self._world_size:
+            raise ValueError(f"Invalid HCCL EPLB destination rank {dst_rank}")
+        self._pending_sends.setdefault(dst_rank, []).append((expert_id, list(tensors)))
+
+    def add_recv(self, tensors: list[torch.Tensor], src_rank: int, expert_id: int) -> None:
+        if not 0 <= src_rank < self._world_size:
+            raise ValueError(f"Invalid HCCL EPLB source rank {src_rank}")
+        self._pending_recvs.setdefault(src_rank, []).append((expert_id, list(tensors)))
+
+    def _describe_internal_tensor(self, tensor: torch.Tensor) -> _RawSegment:
+        storage = tensor.untyped_storage()
+        layout = self._stacked_storage_layouts.get(storage.data_ptr())
+        offset = tensor.storage_offset()
+        if layout is None:
+            if offset != 0:
+                raise ValueError("HCCL EPLB standalone internal-format tensors must start at storage offset zero")
+            return _RawSegment(nbytes=int(storage.nbytes()), addr=int(tensor.data_ptr()), keepalive=tensor)
+        base_ptr, num_slots, logical_slot_elems, slot_bytes = layout
+        if logical_slot_elems <= 0 or offset % logical_slot_elems:
+            raise ValueError("HCCL EPLB internal-format tensor is not aligned to an expert slot")
+        slot = offset // logical_slot_elems
+        if not 0 <= slot < num_slots:
+            raise ValueError(f"HCCL EPLB internal-format expert slot {slot} is out of range")
+        return _RawSegment(nbytes=slot_bytes, addr=base_ptr + slot * slot_bytes, keepalive=tensor)
+
+    def _describe_tensor(
+        self,
+        tensor: torch.Tensor,
+        device: torch.device,
+        *,
+        for_recv: bool,
+        deferred_copies: list[tuple[torch.Tensor, torch.Tensor]],
+    ) -> _RawSegment:
+        if tensor.device != device:
+            raise ValueError(f"HCCL EPLB tensors must be on the same device (expected {device}, got {tensor.device})")
+        if tensor.device.type == "npu" and is_internal_npu_format(tensor):
+            return self._describe_internal_tensor(tensor)
+        if not tensor.is_contiguous():
+            if for_recv:
+                staging = torch.empty(tensor.shape, dtype=tensor.dtype, device=tensor.device)
+                deferred_copies.append((tensor, staging))
+                tensor = staging
+            else:
+                tensor = tensor.contiguous()
+        nbytes = int(tensor.nbytes)
+        if tensor.device.type == "npu":
+            return _RawSegment(nbytes=nbytes, addr=int(tensor.data_ptr()), keepalive=tensor)
+        return _RawSegment(nbytes=nbytes, byte_view=_cpu_byte_view(tensor), keepalive=tensor)
+
+    def _describe_transfers(
+        self,
+        pending: _PendingTransfers,
+        device: torch.device,
+        deferred_copies: list[tuple[torch.Tensor, torch.Tensor]],
+        *,
+        for_recv: bool,
+    ) -> tuple[list[list[_RawSegment]], list[int]]:
+        segments = []
+        totals = []
+        for peer in range(self._world_size):
+            operations = sorted(pending.get(peer, ()), key=lambda item: item[0])
+            peer_segments = [
+                self._describe_tensor(tensor, device, for_recv=for_recv, deferred_copies=deferred_copies)
+                for _, tensors in operations
+                for tensor in tensors
+            ]
+            segments.append(peer_segments)
+            totals.append(sum(segment.nbytes for segment in peer_segments))
+        return segments, totals
+
+    def _execution_device(self) -> torch.device:
+        if self._device is not None:
+            return self._device
+        for pending in (self._pending_sends, self._pending_recvs):
+            for operations in pending.values():
+                for _, tensors in operations:
+                    if tensors:
+                        return tensors[0].device
+        if hasattr(torch, "npu") and torch.npu.is_available():
+            return torch.device(f"npu:{torch.npu.current_device()}")
+        return torch.device("cpu")
+
+    def _global_max_bytes(self, local_max_bytes: int, device: torch.device) -> int:
+        if self._cpu_group is not None:
+            total = torch.tensor([local_max_bytes], dtype=torch.int64, device="cpu")
+            dist.all_reduce(total, op=dist.ReduceOp.MAX, group=self._cpu_group)
+            return int(total.item())
+        with gpu_sync_allowed():
+            total = torch.tensor([local_max_bytes], dtype=torch.int64, device=device)
+            dist.all_reduce(total, op=dist.ReduceOp.MAX, group=self._device_group)
+            return int(total.item())
+
+    @staticmethod
+    def _iter_chunks(
+        segments: list[list[_RawSegment]],
+        ranges: list[tuple[int, int]],
+        splits: list[int],
+    ) -> Iterator[tuple[_RawSegment, int, int, int]]:
+        buffer_offset = 0
+        for peer_segments, (start, end), split in zip(segments, ranges, splits):
+            position = 0
+            for segment in peer_segments:
+                if position >= end:
+                    break
+                left = max(start, position)
+                right = min(end, position + segment.nbytes)
+                if left < right:
+                    yield segment, left - position, buffer_offset + left - start, right - left
+                position += segment.nbytes
+            buffer_offset += split
+
+    @staticmethod
+    def _copy_chunks(
+        npu_stream: tuple[torch.Stream, int] | None,
+        buffer: torch.Tensor,
+        chunks: Iterator[tuple[_RawSegment, int, int, int]],
+        *,
+        for_recv: bool,
+        drain_stream: bool,
+    ) -> None:
+        if npu_stream is None:
+            for segment, seg_off, buf_off, length in chunks:
+                assert segment.byte_view is not None
+                raw = segment.byte_view[seg_off : seg_off + length]
+                packed = buffer[buf_off : buf_off + length]
+                if for_recv:
+                    raw.copy_(packed)
+                else:
+                    packed.copy_(raw)
+            return
+
+        buffer_ptr = buffer.data_ptr()
+
+        def copies() -> Iterator[_AclCopy]:
+            for segment, seg_off, buf_off, length in chunks:
+                assert segment.addr is not None
+                src, dst = segment.addr + seg_off, buffer_ptr + buf_off
+                if for_recv:
+                    src, dst = dst, src
+                yield dst, src, length
+
+        AscendHcclEplbCommunicator._copy_acl(npu_stream, copies(), drain_stream=drain_stream)
+
+    @staticmethod
+    def _copy_acl(npu_stream: tuple[torch.Stream, int], copies: Iterator[_AclCopy], *, drain_stream: bool) -> None:
+        import acl
+
+        stream, stream_ptr = npu_stream
+        if drain_stream:
+            # Drain torch_npu's host TaskQueue before issuing direct ACL copies.
+            with gpu_sync_allowed():
+                stream.synchronize()
+        completed = False
+        try:
+            for dst, src, length in copies:
+                status = acl.rt.memcpy_async(dst, length, src, length, _ACL_MEMCPY_DEVICE_TO_DEVICE, stream_ptr)
+                if status != 0:
+                    raise RuntimeError(f"HCCL EPLB acl.rt.memcpy_async failed with status {status}")
+            completed = True
+        finally:
+            # Always wait for submitted ACL copies before transient buffers are
+            # released or reused, while preserving the first failure on error.
+            with contextlib.nullcontext() if completed else contextlib.suppress(Exception):
+                status = acl.rt.synchronize_stream(stream_ptr)
+                if status != 0:
+                    raise RuntimeError(f"HCCL EPLB acl.rt.synchronize_stream failed with status {status}")
+
+    def _resolve_npu_stream(self) -> tuple[torch.Stream, int]:
+        # Generic torch.Stream lacks .npu_stream; fall back to the active NPU stream.
+        stream: Any = (
+            self._stream if getattr(self._stream, "npu_stream", None) is not None else torch.npu.current_stream()
+        )
+        return stream, stream.npu_stream
+
+    def _plan_round(
+        self,
+        send_totals: list[int],
+        recv_totals: list[int],
+        round_idx: int,
+        num_rounds: int,
+    ) -> _HcclRound:
+        send_ranges = [
+            (round_idx * total // num_rounds, (round_idx + 1) * total // num_rounds) for total in send_totals
+        ]
+        recv_ranges = [
+            (round_idx * total // num_rounds, (round_idx + 1) * total // num_rounds) for total in recv_totals
+        ]
+        send_splits = [end - start for start, end in send_ranges]
+        recv_splits = [end - start for start, end in recv_ranges]
+        actual_send_bytes = sum(send_splits)
+        actual_recv_bytes = sum(recv_splits)
+        # Pad a 1-byte self-loop on empty sends/recvs so HCCL never sees a
+        # zero-length collective buffer while peer split offsets stay aligned.
+        padding = int(actual_send_bytes == 0 or actual_recv_bytes == 0)
+        if padding:
+            send_splits[self._rank] += padding
+            recv_splits[self._rank] += padding
+        return _HcclRound(
+            send_ranges=send_ranges,
+            recv_ranges=recv_ranges,
+            send_splits=send_splits,
+            recv_splits=recv_splits,
+            actual_send_bytes=actual_send_bytes,
+            actual_recv_bytes=actual_recv_bytes,
+            total_send=actual_send_bytes + padding,
+            total_recv=actual_recv_bytes + padding,
+        )
+
+    def execute(self) -> None:
+        pending_sends = self._pending_sends
+        pending_recvs = self._pending_recvs
+        try:
+            device = self._execution_device()
+            deferred_copies: list[tuple[torch.Tensor, torch.Tensor]] = []
+            with self._stream if self._stream is not None else contextlib.nullcontext():
+                sends, send_totals = self._describe_transfers(pending_sends, device, deferred_copies, for_recv=False)
+                recvs, recv_totals = self._describe_transfers(pending_recvs, device, deferred_copies, for_recv=True)
+                global_max_bytes = self._global_max_bytes(max(sum(send_totals), sum(recv_totals)), device)
+                if global_max_bytes == 0:
+                    return
+                num_rounds = (global_max_bytes + self._max_batch_bytes - 1) // self._max_batch_bytes
+                rounds = [self._plan_round(send_totals, recv_totals, idx, num_rounds) for idx in range(num_rounds)]
+                max_send_bytes = max(plan.total_send for plan in rounds)
+                max_recv_bytes = max(plan.total_recv for plan in rounds)
+                # Reuse one transient send/recv pool across rounds. After an
+                # unpack round, the ACL sync has already drained TaskQueue;
+                # after a send-only round, all_to_all_single is still queued so
+                # the next pack must drain before overwriting send_pool.
+                send_pool = torch.empty(max_send_bytes, dtype=torch.uint8, device=device)
+                recv_pool = torch.empty(max_recv_bytes, dtype=torch.uint8, device=device)
+                npu_stream = self._resolve_npu_stream() if device.type == "npu" else None
+                task_queue_drained = False
+                for plan in rounds:
+                    send_buf = send_pool[: plan.total_send]
+                    recv_buf = recv_pool[: plan.total_recv]
+                    if plan.actual_send_bytes:
+                        self._copy_chunks(
+                            npu_stream,
+                            send_buf,
+                            self._iter_chunks(sends, plan.send_ranges, plan.send_splits),
+                            for_recv=False,
+                            drain_stream=not task_queue_drained,
+                        )
+                        task_queue_drained = True
+                    dist.all_to_all_single(
+                        recv_buf,
+                        send_buf,
+                        output_split_sizes=plan.recv_splits,
+                        input_split_sizes=plan.send_splits,
+                        group=self._device_group,
+                    )
+                    task_queue_drained = False
+                    if plan.actual_recv_bytes:
+                        self._copy_chunks(
+                            npu_stream,
+                            recv_buf,
+                            self._iter_chunks(recvs, plan.recv_ranges, plan.recv_splits),
+                            for_recv=True,
+                            drain_stream=not task_queue_drained,
+                        )
+                        task_queue_drained = True
+                for dst_tensor, staging in deferred_copies:
+                    dst_tensor.copy_(staging, non_blocking=True)
+        finally:
+            self._pending_sends = {}
+            self._pending_recvs = {}
 
     @property
     def needs_profile_buffer_reservation(self) -> bool:

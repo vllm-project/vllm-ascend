@@ -4,10 +4,11 @@ Model Runner V2 on Ascend uses the upstream vLLM Expert Parallelism Load
 Balancer (EPLB) control plane and adds a small Ascend-specific integration
 plane. Upstream code owns load windows, policy execution, placement state, and
 the rearrangement transaction. vLLM Ascend owns device routing, executed-load
-recording, quantized expert-weight views, and the asynchronous movement
-adapter (HIXL by default, Gloo CPU staging as fallback).
+recording, quantized expert-weight views, and the movement adapters (asynchronous
+HIXL by default, Gloo CPU staging as fallback, and synchronous HCCL when
+explicitly selected).
 
-This page describes the current asynchronous architecture. For the decisions
+This page describes the current EPLB architecture. For the decisions
 behind this ownership model, see
 [RFC #13410](https://github.com/vllm-project/vllm-ascend/issues/13410). For
 user-visible configuration and the supported feature matrix, see the
@@ -23,8 +24,9 @@ EPLB has a control plane, a data plane, and a movement plane:
   expert installed on the local rank, runs fused MoE, and records the experts
   that actually executed.
 - The **movement plane** exposes the real quantized expert storage and moves it
-  through the upstream rearrangement transaction with a background movement
-  worker; the model-runner thread commits completed layers between forwards.
+  either asynchronously in a background worker (`hixl` / `torch_gloo`, where
+  the model-runner thread commits completed layers between forwards) or
+  synchronously at step boundaries (`hccl`).
 
 The Ascend integration adapts the boundaries between these planes; it does not
 implement a second controller or placement lifecycle.
@@ -38,7 +40,7 @@ flowchart TD
     E -->|"executed expert counts"| F["Load recorder"]
     F --> A
     A -->|"policy placement"| G["Quantization-owned weight views"]
-    G <-->|"HIXL direct transfer (Gloo fallback)"| H["Peer EP ranks"]
+    G <-->|"HIXL / HCCL direct transfer (Gloo fallback)"| H["Peer EP ranks"]
     G -->|"main-thread commit"| B
 ```
 
@@ -53,6 +55,7 @@ flowchart TD
 | Fused MoE EPLB helpers | Device lookup and post-compute physical load recording |
 | Quantization method | View of the expert tensors and metadata actually consumed by its kernel |
 | `AscendHixlEplbCommunicator` | Default upstream asynchronous communicator: receiver-initiated one-sided reads between NPU memory regions registered with the HIXL engine |
+| `AscendHcclEplbCommunicator` | Explicit synchronous communicator: direct NPU-to-NPU raw-byte transfers over HCCL `all_to_all_single` in byte-bounded rounds without persistent staging buffers |
 | `AscendGlooEplbCommunicator` | Fallback communicator: upstream asynchronous contract implemented with CPU staging over Gloo |
 | Platform patch | Capability adaptation, communicator selection consensus, and the narrow construction/commit hooks not exposed by upstream |
 
@@ -133,17 +136,23 @@ not in this architecture page.
 
 ## Communication and synchronization
 
-The movement plane has two communicators implementing the upstream
-asynchronous communicator interface:
+The movement plane has three communicators implementing the upstream
+communicator interface:
 
-- `AscendHixlEplbCommunicator` (default): receiver-initiated one-sided reads
+- `AscendHixlEplbCommunicator` (default, asynchronous): receiver-initiated one-sided reads
   between NPU memory regions registered with the HIXL engine. Participating
   expert weights and receive buffers from all models are registered as aligned,
   merged live tensor ranges. One state-owned HIXL session holds their underlying
   storage until deregistration succeeds. Unrelated allocator growth does not
   change these registrations. Each session supports up to 4000 merged regions
   across all participating models; larger sets fail before backend registration.
-- `AscendGlooEplbCommunicator` (fallback): CPU-staged P2P over Gloo with
+- `AscendHcclEplbCommunicator` (explicit `communicator="hccl"`, synchronous):
+  direct NPU-to-NPU transfers over HCCL `all_to_all_single` in lockstep
+  byte-bounded rounds (`max_batch_bytes=128 MiB` by default) that reuse one
+  transient send/receive pool per layer. On NPU, raw physical bytes are packed
+  and unpacked via `acl.rt.memcpy_async`, preserving internal `FRACTAL_NZ` and
+  ND layouts without persistent staging buffers or HIXL memory registration.
+- `AscendGlooEplbCommunicator` (fallback, asynchronous): CPU-staged P2P over Gloo with
   pinned staging buffers.
 
 Communicator selection is a two-stage consensus. The config stage probes each
@@ -159,12 +168,15 @@ falling back mid-flight: ranks may disagree on transfer progress and live
 slots may already be in transition (see
 [RFC #17572](https://github.com/vllm-project/vllm-ascend/issues/17572)).
 
-Initialization confirms engine creation, registration, metadata exchange, and connection across ranks. Explicit shutdown drains every submitted request, disconnects peers, confirms that incoming connections are gone, deregisters memory, and finalizes the engine. Failed cleanup, including initialization rollback, retains the remaining handles and storage on a fatal exception chain and terminates the worker before registered memory is released.
+Initialization confirms engine creation, registration, metadata exchange, and connection across ranks, failing fast on the first unreachable HIXL peer with rank and endpoint diagnostics. Explicit shutdown drains every submitted request, disconnects peers, confirms that incoming connections are gone, deregisters memory, and finalizes the engine. Failed cleanup, including initialization rollback, retains the remaining handles and storage on a fatal exception chain and terminates the worker before registered memory is released.
 
-Only asynchronous EPLB is supported. The upstream worker publishes one layer
-at a time and waits for the model-runner thread to acknowledge consumption
-before reusing the receive workspace. The Ascend commit adapter delays that
-acknowledgement until the layer's device lookup has been refreshed.
+Asynchronous mode (`hixl` / `torch_gloo`) publishes one layer at a time from
+the background worker and waits for the model-runner thread to commit the
+placement and refresh the layer's device lookup before reusing the receive
+workspace. Synchronous mode (`hccl`) plans changed layers on the trigger step
+and paces their weight transfer, map commit, and in-place lookup refresh across
+consecutive step boundaries (one changed layer per step by default), resetting
+the next rearrangement interval after the final changed layer commits.
 
 ## Invariants
 
@@ -200,7 +212,8 @@ the [EPLB user guide](../../user_guide/feature_guide/expert_parallelism_load_bal
 [additional configuration reference](../../user_guide/configuration/additional_config.md).
 
 Useful log anchors: `Ascend EPLB selected …` lines record the communicator
-consensus decision; `Ascend async EPLB cycle committed` lines summarize each
+consensus decision; `Ascend async EPLB cycle committed` and
+`Ascend sync EPLB cycle committed` lines summarize each
 committed movement cycle (predicted imbalance — mean and p95 max-to-average
 rank-load ratios, lower is better — before and after, changed layers,
 transfer counts); with `--eplb-config.log_balancedness true`, upstream
