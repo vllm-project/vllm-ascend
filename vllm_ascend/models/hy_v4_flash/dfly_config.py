@@ -144,7 +144,7 @@ def _derive_fuse012_draft_config(target: "PreTrainedConfig") -> HYV4Config:
     draft.layer_types = ["indexed_attention"] * draft.num_hidden_layers
     draft.indexer_types = ["full"] * draft.num_hidden_layers
     draft.architectures = ["HYV4DFlyModel"]
-    if not vllm_version_is("0.35.0"):
+    if not vllm_version_is("0.36.0"):
         # Main's DFly config validation reads unprefixed logit-correction fields.
         draft.logit_correction_num_slots = draft.dfly_logit_correction_num_slots
         draft.logit_correction_rank = draft.dfly_logit_correction_rank
@@ -163,7 +163,7 @@ class AscendFlashDFlyConfig(HYV4FlashDFlySpeculatorConfig):
     def derive_draft_hf_config(cls, hf_config, *, target_config, model_path=None):
         if not hf_config.model_type.startswith("dummy_") and _uses_fuse012(target_config):
             return _derive_fuse012_draft_config(target_config)
-        if vllm_version_is("0.35.0"):
+        if vllm_version_is("0.36.0"):
             return super().derive_draft_hf_config(hf_config, target_config=target_config)
         return super().derive_draft_hf_config(hf_config, target_config=target_config, model_path=model_path)
 

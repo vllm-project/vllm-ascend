@@ -57,7 +57,7 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
         # rejecting Ascend's `fp8` name. Both variants reuse upstream query
         # preparation and sampling with their own query width and correction.
         DraftModelSpeculator.__init__(self, vllm_config, device)
-        if not vllm_version_is("0.35.0"):
+        if not vllm_version_is("0.36.0"):
             self.use_logit_correction = False
         draft_dtype = self.speculative_config.kv_cache_dtype
         if draft_dtype is not None:
@@ -118,7 +118,7 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
         self._draft_vllm_config = config
         self.reuse = AscendDFlyTargetReuse(target_model, draft, self.max_num_tokens, self.query_capacity, self.device)
         self.target = self.reuse.target
-        if not vllm_version_is("0.35.0"):
+        if not vllm_version_is("0.36.0"):
             self.use_logit_correction = getattr(draft, "logit_correction", None) is not None
         draft.bind_lm_head(self.target.lm_head)
         # Preserve the legacy draft's projection policy without installing one for fuse012.
@@ -271,12 +271,10 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
             # The per-layer adapter consumes metadata through its context.
             super()._run_query_model(count, None, None, cg_mode)
 
-    if vllm_version_is("0.35.0"):
+    if vllm_version_is("0.36.0"):
 
         def _sample_step(self, step: int, hidden: torch.Tensor | LocalHeadInputs) -> torch.Tensor:
-            # vLLM v0.35.0's DFly speculator calls compute_logits directly and
-            # bypasses DraftModelSpeculator.sample_draft, which skips the
-            # LM-head TP row padding in LmheadTPDraftSamplingMixin.
+            # Fuse012 can supply LocalHeadInputs instead of a tensor.
             batch = hidden.hidden.shape[0] if isinstance(hidden, LocalHeadInputs) else hidden.shape[0]
             pos = self.anchors[:batch] + step
             return self.sample_draft(

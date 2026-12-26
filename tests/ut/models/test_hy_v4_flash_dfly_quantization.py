@@ -107,7 +107,7 @@ def test_slot0_rejects_private_draft_lm_head():
         AscendFlashDFlyConfig.adapt_draft_model_config(spec)
 
 
-@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="slot0 sample_from_anchor is a main DFly option")
+@pytest.mark.skipif(vllm_version_is("0.36.0"), reason="slot0 sample_from_anchor is a main DFly option")
 @pytest.mark.parametrize("sample_from_anchor,width", [(False, 5), (True, 4)])
 def test_slot0_draft_derives_sample_from_anchor_from_config(monkeypatch, sample_from_anchor, width):
     for module, names in (
