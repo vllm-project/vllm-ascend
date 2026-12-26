@@ -65,6 +65,52 @@ void sgmv_expand_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Te
                       int64_t) {}
 #endif
 
+#ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
+at::Tensor w4a8_small_m_gmm1_swiglu_meta(
+    const at::Tensor& x_bf16,
+    const at::Tensor& w13_nz,
+    const at::Tensor& w13_scale_i64,
+    const at::Tensor& topk_ids)
+{
+    (void)w13_nz;
+    auto m = topk_ids.sym_size(0) * topk_ids.sym_size(1);
+    auto n_half = w13_scale_i64.sym_size(w13_scale_i64.dim() - 1) / c10::SymInt(2);
+    return at::empty_symint(c10::SymDimVector{m, n_half}, x_bf16.options().dtype(at::kFloat));
+}
+
+at::Tensor w4a8_small_m_gmm2_unpermute_f32_meta(
+    const at::Tensor& act_f32,
+    const at::Tensor& w2_nz,
+    const at::Tensor& w2_scale_i64,
+    const at::Tensor& topk_ids,
+    const at::Tensor& probs)
+{
+    (void)w2_nz;
+    (void)probs;
+    auto t = topk_ids.sym_size(0);
+    auto n = w2_scale_i64.sym_size(w2_scale_i64.dim() - 1);
+    return at::empty_symint(c10::SymDimVector{t, n}, act_f32.options().dtype(at::kBFloat16));
+}
+
+at::Tensor w4a8_small_m_gmm2_unpermute_meta(
+    const at::Tensor& x,
+    const at::Tensor& x_scale,
+    const at::Tensor& w2_nz,
+    const at::Tensor& w2_scale_i64,
+    const at::Tensor& topk_ids,
+    const at::Tensor& expanded_row_idx,
+    const at::Tensor& probs)
+{
+    (void)x_scale;
+    (void)w2_nz;
+    (void)expanded_row_idx;
+    (void)probs;
+    auto t = topk_ids.sym_size(0);
+    auto n = w2_scale_i64.sym_size(w2_scale_i64.dim() - 1);
+    return at::empty_symint(c10::SymDimVector{t, n}, x.options().dtype(at::kBFloat16));
+}
+#endif
+
 void device_print_meta(c10::string_view msg)
 {
     (void)msg;
@@ -1730,6 +1776,9 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("bgmv_expand", &vllm_ascend::meta::bgmv_expand_meta);
     ops.impl("sgmv_shrink", &vllm_ascend::meta::sgmv_shrink_meta);
     ops.impl("sgmv_expand", &vllm_ascend::meta::sgmv_expand_meta);
+    ops.impl("w4a8_small_m_gmm1_swiglu", &vllm_ascend::meta::w4a8_small_m_gmm1_swiglu_meta);
+    ops.impl("w4a8_small_m_gmm2_unpermute_f32", &vllm_ascend::meta::w4a8_small_m_gmm2_unpermute_f32_meta);
+    ops.impl("w4a8_small_m_gmm2_unpermute", &vllm_ascend::meta::w4a8_small_m_gmm2_unpermute_meta);
 #endif
     // grouped_matmul_swiglu_quant_weight_nz meta implementation
     ops.impl("grouped_matmul_swiglu_quant_weight_nz", &vllm_ascend::meta::grouped_matmul_swiglu_quant);
