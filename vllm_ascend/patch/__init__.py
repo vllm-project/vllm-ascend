@@ -1321,3 +1321,17 @@
 # upstreamed to vLLM and this patch removed.
 # Worker retry returns a structured result, consumed before the completion vote.
 # Recovery-result API demo (maintainer fork): https://github.com/fangyuchu/vllm/pull/323
+
+# --------------------------------
+# * worker/patch_encoder_profile_trace.py (temporary CI diagnostics):
+#   Target: EncoderRunner.profile_encoder_cache/execute_mm_encoder and the
+#           DeepSeek-V4.1 vision helpers (vision.py, vl_model.py).
+#   Why: The A3 PD memcache case can stall inside encoder-cache profiling
+#        before the KV connector is created, while the per-rank log tail only
+#        shows the profiling entry line.
+#   How: With VLLM_ASCEND_ENCODER_PROFILE_TRACE=1, emit flushed checkpoints
+#        with a device synchronize and a periodic compact stack of the
+#        profiling thread so the 30s rank-log tail shows the blocked step.
+#   Related PR: N/A (diagnostic only).
+#   Future plan: Remove once the encoder profiling stall is root-caused.
+# --------------------------------

@@ -130,6 +130,12 @@ class PoolABCase:
     # default keeps the aggregate of the last five waves.
     trim_perf_waves: bool = False
     reset_pool_leg_local_cache: bool = False
+    # Collect the per-wave external-hit counters on the pool leg without
+    # requiring a local prefix-cache reset.
+    perf_wave_hits: bool = False
+    # Start the pool leg first by default; cases can opt into the control leg
+    # first to isolate errors on engines that need no pool to come up.
+    pool_first: bool = True
 
 
 def _role_for(config: ExternalDPConfig, node_index: int) -> str:
@@ -720,7 +726,7 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
 
         run_pool_ab(
             case_name=case.case_name,
-            pool_first=True,
+            pool_first=case.pool_first,
             build_leg=build_leg,
             accuracy=accuracy,
             hit=hit,
@@ -733,6 +739,7 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
             perf_seed_block_tokens=case.perf_seed_block_tokens,
             perf_reset_local=case.reset_pool_leg_local_cache,
             reset_control_local=case.reset_pool_leg_local_cache,
+            wave_hits=case.perf_wave_hits,
             perf_assert_equal_hits=case.perf_shared_tokens is not None,
             trim_perf_waves=case.trim_perf_waves,
         )
