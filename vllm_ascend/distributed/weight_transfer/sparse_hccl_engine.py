@@ -126,6 +126,10 @@ class SparseHCCLWeightTransferEngine(SparseNCCLWeightTransferEngine):
                 "Sparse HCCL weight transfer only supports single-source broadcast "
                 f"(rank_offset=1), got rank_offset={init_info.rank_offset!r}"
             )
+        # TODO: Once SparsePlan (`use_load_plan`) is supported on Ascend, override
+        # upstream `SparseNCCLWeightTransferEngine._init_process_group` to return
+        # `PyHcclCommunicator` and delegate here via `super().init_transfer_engine(init_info)`
+        # after Ascend validation instead of calling `HCCLWeightTransferEngine.init_transfer_engine`.
         HCCLWeightTransferEngine.init_transfer_engine(self, init_info)
 
     def _validate_model_support(self) -> None:
