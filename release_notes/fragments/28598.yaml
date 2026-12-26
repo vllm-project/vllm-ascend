@@ -1,0 +1,11 @@
+pr: 28598
+entries:
+  - category: feature
+    text: >-
+      Added draft early exit for Model Runner V2 autoregressive drafters
+      (single-module EAGLE/EAGLE3/MTP) on Ascend. Enable it with
+      `draft_early_exit: true` together with adaptive verification, FULL decode
+      graphs and a torch_npu build with ACL Graph if-node support. This first
+      version requires a single device, supports at most 512 requests in the
+      captured decode batch and at most 16 speculative tokens; TP multi-card
+      support is a follow-up.
