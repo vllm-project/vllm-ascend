@@ -93,8 +93,8 @@ def test_kvpp_publishes_owned_layers_and_mtp(monkeypatch, pcp_rank, tp_rank, tar
 
 def test_build_spec_mappings_expands_uniform_group_by_layer_spec() -> None:
     full = make_full_spec()
-    sliding = make_attention_spec()
-    uniform = {"layer.0": full, "layer.1": sliding}
+    second = make_full_spec(num_kv_heads=2)
+    uniform = {"layer.0": full, "layer.1": second}
     worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
     worker.kv_cache_config = MagicMock(
         kv_cache_groups=[make_cache_group(layer_names=["layer.0", "layer.1"], kv_cache_spec=uniform)]
@@ -102,7 +102,7 @@ def test_build_spec_mappings_expands_uniform_group_by_layer_spec() -> None:
 
     worker._build_kv_cache_spec_mappings()
 
-    assert worker.kv_cache_specs == [full, sliding]
+    assert worker.kv_cache_specs == [full, second]
     assert worker.layer_name_to_group_index == {"layer.0": 0, "layer.1": 0}
     assert worker.layer_name_to_spec_index == {"layer.0": 0, "layer.1": 1}
 
@@ -259,7 +259,8 @@ def test_register_int8_component_layouts(monkeypatch, qsa, layout, heads):
     num_blocks = 2
     raw = torch.empty(num_blocks * spec.page_size_bytes, dtype=torch.int8)
     if qsa:
-        caches = spec.split(raw.view(num_blocks, -1), spec.block_size, layout=layout)
+        layout = {"BLNHC": "LBNHC", "BLHNC": "LBHNC"}[layout]
+        caches = spec.split(raw.view(num_blocks, -1), spec.block_size, layout=KVCacheLayout[layout])
     else:
         caches = qfa_int8_paged_cache_views(raw, num_blocks, heads, spec.head_size, spec.block_size)
     worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
@@ -287,7 +288,7 @@ def test_register_int8_component_layouts(monkeypatch, qsa, layout, heads):
     metadata = worker.xfer_handshake_metadata
     assert metadata.block_shapes == [[tuple(cache.shape[1:]) for cache in caches]]
     assert metadata.block_lens == [[cache[0].numel() * cache.element_size() for cache in caches]]
-    assert metadata.nhd_layers == (("attention",) if qsa and layout == "BLNHC" else ())
+    assert metadata.nhd_layers == (("attention",) if qsa and layout == "LBNHC" else ())
     scale = next(cache for cache in caches if cache.dtype == torch.float32)
     assert MooncakeBaseConnectorWorker._get_transfer_block_layout(spec, scale, layout, tp_size=1) == (
         (heads, spec.block_size, 1),
@@ -334,7 +335,12 @@ def test_register_qsa_mxfp8_two_head_hnd_v_scale(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize("group_type", ["compat", "native"])
-def test_register_c8_caches_preserves_packed_page_strides(monkeypatch, group_type) -> None:
+@pytest.mark.parametrize("planes", [False, True])
+def test_register_c8_caches_preserves_component_strides(monkeypatch, group_type, planes) -> None:
+    if not planes:
+        # Exercise the packed fallback as well as the default layer-wide planes.
+        for cls in (AscendMiniMaxM3SparseBackend, AscendMiniMaxM3IndexerBackend):
+            monkeypatch.setattr(cls, "uses_contiguous_cache_components", False)
     backend = AscendMiniMaxM3SparseBackend
     spec = AscendMiniMaxM3Int8CacheSpec(block_size=256, num_kv_heads=1, head_size=128, dtype=torch.int8)
     indexer_spec = replace(
@@ -348,19 +354,23 @@ def test_register_c8_caches_preserves_packed_page_strides(monkeypatch, group_typ
         group = kvi.KVCacheGroup(specs, FullAttentionManager.config(), spec.block_size)
     else:
         group = make_cache_group(list(specs), specs)
-    block_stride = sum(s.page_size_bytes for s in specs.values())
-    config = KVCacheConfig(
-        num_blocks=2,
-        kv_cache_tensors=[
-            make_kv_cache_tensor(
-                size=2 * block_stride,
-                layers=list(specs),
-                layer_stride=spec.page_size_bytes,
-                block_stride=block_stride,
+    # Core splits manager blocks only for layer-compact storage. Pack all
+    # layers into the same allocation with a separate page stride per layer.
+    total_bytes = 2 * sum(s.page_size_bytes for s in specs.values())
+    tensors = []
+    offset = 0
+    for name, layer_spec in specs.items():
+        tensors.append(
+            kvi.KVCacheTensor(
+                size=total_bytes,
+                layers=[name],
+                offset=offset,
+                layer_stride=2 * layer_spec.page_size_bytes,
+                block_stride=layer_spec.page_size_bytes,
             )
-        ],
-        kv_cache_groups=[group],
-    )
+        )
+        offset += 2 * layer_spec.page_size_bytes
+    config = KVCacheConfig(num_blocks=2, kv_cache_tensors=tensors, kv_cache_groups=[group])
     vllm_config = SimpleNamespace(
         model_config=None,
         cache_config=SimpleNamespace(cache_dtype="int8"),
@@ -393,15 +403,21 @@ def test_register_c8_caches_preserves_packed_page_strides(monkeypatch, group_typ
     metadata = worker.xfer_handshake_metadata
     assert metadata.layer_names == list(specs)
     assert metadata.block_lens == [[16384, 16384, 512]] * 2 + [[1024, 512]]
-    assert metadata.block_strides == [[33280] * 3] * 2 + [[1536, 1536]]
+    expected_strides = metadata.block_lens if planes else [[33280] * 3] * 2 + [[1536, 1536]]
+    assert metadata.block_strides == expected_strides
     assert metadata.block_size_scales == [[2] * 3, [2] * 3, [2, 2]]
     assert caches["layer.0"][2].shape == (4, 1, 128, 1)
     assert caches["layer.0"][2].dtype == torch.float32
     transfer_engine.register_buffer.assert_called_once()
     ptrs, lengths = transfer_engine.register_buffer.call_args.args
-    assert ptrs == [caches[name][0].data_ptr() for name in specs]
-    assert all(length >= 4 * 33280 for length in lengths[:2])
-    assert lengths[2] >= 4 * (1024 + 512)
+    # The transfer engine registers the single shared allocation once.
+    assert ptrs == [caches["layer.0"][0].data_ptr()]
+    assert lengths == [total_bytes]
+    for name, addresses in zip(specs, metadata.kv_caches_base_addr, strict=True):
+        assert addresses == [component.data_ptr() for component in caches[name]]
+        for component in caches[name]:
+            assert ptrs[0] <= component.data_ptr()
+            assert component[-1].data_ptr() + component[-1].nbytes <= ptrs[0] + lengths[0]
 
 
 @pytest.mark.parametrize(

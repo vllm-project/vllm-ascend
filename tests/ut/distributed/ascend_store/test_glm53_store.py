@@ -48,7 +48,11 @@ def make_glm53_plan(layer_offset=0, *, use_recoverssm=False):
         parts = name.split(".")
         parts[2] = str(int(parts[2]) + layer_offset)
         if isinstance(spec, MambaSpec):
-            spec = replace(spec, mamba_cache_mode="align", mamba_type=MambaAttentionBackendEnum.GDN_ATTN)
+            spec = replace(
+                spec,
+                params=replace(spec.params, enable_prefix_caching=True),
+                mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+            )
             if use_recoverssm:
                 spec = replace(
                     spec,
