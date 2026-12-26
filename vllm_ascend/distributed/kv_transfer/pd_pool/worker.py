@@ -74,10 +74,7 @@ class PoolPDWorker:
             else:
                 plans.extend(layout.snapshot(blocks[0], request.prompt_digest, cache_end))
         for gid, layout, draft in self.transfer.prefix_layouts(request.store_tp):
-            rotate = (
-                writing and getattr(self.transfer, "_balance_mla_writes", False) and self.transfer._rotate_mla(layout)
-            )
-            if writing and layout.replicated and layout.writer_rank != 0 and not rotate:
+            if writing and layout.replicated and layout.writer_rank != 0:
                 continue
             complete, remainder = divmod(cache_end, layout.chunk_size)
             blocks = request.block_ids[gid]
@@ -114,8 +111,6 @@ class PoolPDWorker:
                             continue
                     else:
                         digest = block_hash_to_str(request.block_hashes[hash_index])
-                    if rotate and not self.transfer.owns_mla_digest(layout, digest):
-                        continue
                     block_id = 1 if keys_only else blocks[index]
                     if block_id <= 0:
                         raise ValueError("PD cannot restore a null full-attention block")
@@ -127,10 +122,6 @@ class PoolPDWorker:
                         plans.extend(layout.objects(index * layout.chunk_size, block_id, digest))
             needs_tail = keys_only or writing or receive_end > complete * layout.chunk_size
             if remainder and needs_tail and (keys_only or request.local_tokens < request.prompt_tokens):
-                if rotate and not self.transfer.owns_mla_digest(
-                    layout, layout.partial_digest(request.prompt_digest, remainder)
-                ):
-                    continue
                 if not keys_only and (complete >= len(blocks) or blocks[complete] <= 0):
                     raise ValueError("PD tail has no allocated block")
                 if unhashed is not None and blocks[complete] not in unhashed:

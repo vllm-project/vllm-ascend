@@ -1338,14 +1338,12 @@ For disk config, eviction watermarks, and other UBS IO parameters, see the [DRAM
 
 For `LayerwisePoolConnector` with the MemCache backend, add the following entries
 to the producer's existing `kv_connector_extra_config`. These options target eager
-layerwise prefill with replicated MLA caches. Keep the existing model-specific
+layerwise prefill. Keep the existing model-specific
 `cache_prefix` and producer `store_tp_size`.
 
 ```json
 {
   "use_layerwise": true,
-  "balance_replica_writes": true,
-  "prefer_local_allocation": true,
   "coalesce_layer_writes": true,
   "producer_save_layers": 3,
   "producer_prefix_overlap": true
@@ -1354,10 +1352,6 @@ layerwise prefill with replicated MLA caches. Keep the existing model-specific
 
 All new switches default to `false`. The group size defaults to one layer.
 
-- `balance_replica_writes` selects one TP writer per replicated MLA object using its key.
-  All producer ranks must use the same settings. Sharded caches retain their original ownership.
-- `prefer_local_allocation` tries the local MemCache service first and retries unallocated
-  objects with the default placement. Explicit session placement takes precedence.
 - `coalesce_layer_writes` combines adjacent source and destination ranges within
   a single object, owner and registered buffer.
 - `producer_save_layers` accepts integers from 1 through 64. Larger groups reduce

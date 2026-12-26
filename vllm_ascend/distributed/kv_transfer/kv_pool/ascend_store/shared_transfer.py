@@ -11,7 +11,6 @@ from __future__ import annotations
 import hashlib
 import math
 import threading
-import zlib
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
@@ -354,16 +353,7 @@ class SharedPoolTransfer:
         self.layerwise = shared_pool_uses_layerwise(worker.vllm_config)
         self.io = MemcacheStoreLayoutIO(worker.m_store, int(extra.get("store_lease_ttl_ms", 600000)))
         producer = self.layerwise and getattr(worker.vllm_config.kv_transfer_config, "kv_role", None) == "kv_producer"
-        self._balance_mla_writes = producer and extra.get("balance_replica_writes") is True
         self._coalesce_layer_writes = producer and extra.get("coalesce_layer_writes") is True
-        self._mla_candidates = self._mla_selected = 0
-        if self._coalesce_layer_writes or self._balance_mla_writes:
-            logger.info(
-                "Shared PD write options tp=%d balance=%s coalesce=%s",
-                worker.tp_rank,
-                self._balance_mla_writes,
-                self._coalesce_layer_writes,
-            )
         self._coalesce_prefix_reads = producer and extra.get("coalesce_prefix_reads", False)
         self.layouts = {}
         self.draft_layouts = {}
@@ -596,38 +586,12 @@ class SharedPoolTransfer:
             ),
         }
 
-    def _rotate_mla(self, layout):
-        # Only MLA has exactly one logical shard replicated across the entire TP group.
-        return (
-            getattr(self, "_balance_mla_writes", False)
-            and getattr(layout, "mla", False)
-            and layout.local_tp == layout.store_tp == 1
-            and self.worker.tp_size > 1
-        )
-
-    def owns_mla_digest(self, layout, digest):
-        # Use the wire key so prefix, tail and soft-pin planning elect the same owner.
-        # No cross-rank GVA sharing: one rank writes every layer of the object.
-        writer = zlib.crc32(layout.key(0, digest).encode("utf-8")) % self.worker.tp_size
-        selected = layout.writer_rank == writer
-        self._mla_candidates += 1
-        self._mla_selected += int(selected)
-        if self._mla_candidates % 64 == 0:
-            logger.info(
-                "Shared MLA selection tp=%d owned=%d candidates=%d",
-                self.worker.tp_rank,
-                self._mla_selected,
-                self._mla_candidates,
-            )
-        return selected
-
     def _chunks(self, request, *, writing):
         load = request.load_spec
         # Ordinary loads (including preemption recovery) must read the same
         # keys lookup() checked. PD restores use PoolPDWorker._plans directly.
         for gid, layout, draft in self.prefix_layouts(request.store_tp if writing else None):
-            rotate = writing and self._rotate_mla(layout)
-            if writing and layout.replicated and layout.writer_rank != 0 and not rotate:
+            if writing and layout.replicated and layout.writer_rank != 0:
                 continue
             length = request.save_end_token if writing else load.kvpool_cached_tokens
             start = request.save_start_token if writing else load.vllm_cached_tokens
@@ -684,8 +648,6 @@ class SharedPoolTransfer:
                         raise ValueError("Shared MTP prefix is missing its prefill lookahead")
                 else:
                     digest = block_hash_to_str(request.block_hashes[hash_index])
-                if rotate and not self.owns_mla_digest(layout, digest):
-                    continue
                 yield layout, index * layout.chunk_size, block, digest
 
     def _plans(self, request, *, writing):

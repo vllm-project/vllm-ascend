@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Ordering, placement and address contracts for Pool PD."""
+"""Ordering and address contracts for Pool PD."""
 
-import sys
 from concurrent.futures import Future
 from threading import Event
 from types import SimpleNamespace
@@ -12,7 +11,6 @@ import cbor2
 import pytest
 import torch
 
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import MemcacheBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import MemcacheStoreLayoutIO
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import PoolObject, PoolRange, PoolRangeIndex
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import SharedPoolTransfer
@@ -39,42 +37,6 @@ def test_preemption_joins_pending_prefix_before_reusing_pages():
     with pytest.raises(RuntimeError, match="publication failed"):
         worker.before_block_reuse(SimpleNamespace(preempted_req_ids={"r"}))
     assert worker._pending_prefix is None
-
-
-def test_retry_only_unallocated_objects(monkeypatch):
-    monkeypatch.setitem(sys.modules, "memcache_hybrid", SimpleNamespace(ReplicateConfig=SimpleNamespace))
-    store = Mock()
-    store.get_local_service_id.return_value = 5
-    ssd = (1 << 64) - 1
-    store.batch_alloc.side_effect = [[11, 0, ssd, 0], [23, 0]]
-    backend = SimpleNamespace(store=store, ensure_initialized=Mock(), _prefer_local_allocation=True)
-    result = MemcacheBackend.batch_alloc(backend, ["a", "b", "c", "d"], [1, 2, 3, 4], 5000)
-    assert result == [11, 23, ssd, 0]
-    local, fallback = store.batch_alloc.call_args_list
-    assert local.args[-1].preferredLocalServiceIDs == [5]
-    assert fallback.args == (["b", "d"], [2, 4], 1, 5000)
-
-
-def test_one_writer_per_replicated_mla_object():
-    transfer = SharedPoolTransfer.__new__(SharedPoolTransfer)
-    transfer.worker = SimpleNamespace(tp_size=8, tp_rank=0)
-    transfer._balance_mla_writes = True
-    transfer._mla_candidates = transfer._mla_selected = 0
-    layout = SimpleNamespace(mla=True, local_tp=1, store_tp=1, key=lambda _, digest: "model:" + digest)
-    assert transfer._rotate_mla(layout)
-    selected = set()
-    for digest in ("full", "partial_1535", "draft", "next"):
-        writers = []
-        for rank in range(8):
-            layout.writer_rank = rank
-            if transfer.owns_mla_digest(layout, digest):
-                writers.append(rank)
-                assert transfer.owns_mla_digest(layout, digest)
-        assert len(writers) == 1
-        selected.update(writers)
-    assert len(selected) > 1
-    layout.mla = False
-    assert not transfer._rotate_mla(layout)
 
 
 def test_coalescing_respects_registration_and_owner():
