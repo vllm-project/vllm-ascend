@@ -26,6 +26,9 @@ from typing import Any, ClassVar, Final
 
 import torch
 from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
+
+from vllm_ascend.attention.kv_cache_interface import AscendCacheComponents
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightFormat, get_current_hardware_profile
 from vllm_ascend.ops.gbsa import GBSAQuantMode
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE, MX_GROUP_SIZE, MXFP4_VALUES_PER_BYTE
@@ -90,13 +93,48 @@ class QSAIndexerFormat(str, Enum):
         raise ValueError(f"Unsupported QSA indexer format {self}")
 
 
+def _qsa_view_shape(
+    runtime_blocks: int, num_kv_heads: int, tokens: int, width: int, layout: KVCacheLayout
+) -> tuple[int, ...]:
+    if layout is KVCacheLayout.LBHNC:
+        return (runtime_blocks, num_kv_heads, tokens, width)
+    if layout is KVCacheLayout.LBNHC:
+        return (runtime_blocks, tokens, num_kv_heads, width)
+    raise ValueError(f"QWEN4_EXP_QSA_ASCEND does not support KV cache layout {layout.name}.")
+
+
 @dataclass(frozen=True)
-class QSAMXSpec(AttentionSpec):
+class QSAMXSpec(AttentionSpec, AscendCacheComponents):
     """QSA payload with logical head dimensions and separate E8M0 scale pages."""
 
     # The layerwise allocator exposes one window and cannot address the separate scale banks.
     supports_layerwise_reuse = False
     values_per_byte: ClassVar[int] = 1
+
+    def split(
+        self,
+        raw: torch.Tensor | tuple[torch.Tensor, ...],
+        kernel_block_size: int | None = None,
+        page_stride: int | None = None,
+        *,
+        contiguous: bool | None = None,
+        min_blocks: int = 1,
+        layout: KVCacheLayout = KVCacheLayout.LBNHC,
+    ) -> tuple[torch.Tensor, ...]:
+        block_size = GBSA_PAGE_SIZE if kernel_block_size is None else kernel_block_size
+        if block_size != GBSA_PAGE_SIZE or self.block_size % block_size:
+            raise ValueError("QSA manager blocks must split into 128-token kernel pages")
+        num_blocks, pitch = self._resolve_raw_blocks(raw, page_stride, min_blocks)
+        runtime_blocks = num_blocks * (self.block_size // block_size)
+        kv_shape = _qsa_view_shape(runtime_blocks, self.num_kv_heads, block_size, self.head_size // self.values_per_byte, layout)
+        shapes = (
+            kv_shape,
+            kv_shape,
+            _qsa_view_shape(runtime_blocks, self.num_kv_heads, block_size, self.head_size // 32, layout),
+            _qsa_view_shape(runtime_blocks, self.num_kv_heads, 2, self.head_size * 2, layout),
+        )
+        dtypes = (self.dtype, self.dtype, torch.uint8, torch.uint8)
+        return self._slice_component_views(raw, shapes, dtypes, num_blocks, pitch, contiguous=contiguous)
 
 
 def qsa_mx_slot_bytes(num_kv_heads: int, head_size: int, values_per_byte: int) -> int:
@@ -119,12 +157,35 @@ class QSAMXFP4Spec(QSAMXSpec):
 
 
 @dataclass(frozen=True, kw_only=True)
-class QSAInt8C8Spec(AttentionSpec):
+class QSAInt8C8Spec(AttentionSpec, AscendCacheComponents):
     """QSA INT8 payload keeping logical head dimensions while accounting for FP32 K scales (A2/A3)."""
 
     # INT8 C8 packs FP32 K scales alongside INT8 payloads and is not yet
     # supported by layerwise cache reuse.
     supports_layerwise_reuse = False
+
+    def split(
+        self,
+        raw: torch.Tensor | tuple[torch.Tensor, ...],
+        kernel_block_size: int | None = None,
+        page_stride: int | None = None,
+        *,
+        contiguous: bool | None = None,
+        min_blocks: int = 1,
+        layout: KVCacheLayout = KVCacheLayout.LBNHC,
+    ) -> tuple[torch.Tensor, ...]:
+        block_size = GBSA_PAGE_SIZE if kernel_block_size is None else kernel_block_size
+        if block_size != GBSA_PAGE_SIZE or self.block_size % block_size:
+            raise ValueError("QSA manager blocks must split into 128-token kernel pages")
+        num_blocks, pitch = self._resolve_raw_blocks(raw, page_stride, min_blocks)
+        runtime_blocks = num_blocks * (self.block_size // block_size)
+        kv_shape = _qsa_view_shape(runtime_blocks, self.num_kv_heads, block_size, self.head_size, layout)
+        # Expose head-major FP32 K scales as a 4D HND view [pages, kv_heads, kernel_block_size, 1]
+        # so Mooncake P2P KV transfer handles K scales natively with zero connector special cases.
+        k_scale_shape = (runtime_blocks, self.num_kv_heads, block_size, 1)
+        shapes = (kv_shape, kv_shape, k_scale_shape)
+        dtypes = (torch.int8, torch.int8, torch.float32)
+        return self._slice_component_views(raw, shapes, dtypes, num_blocks, pitch, contiguous=contiguous)
 
     def __post_init__(self) -> None:
         super().__post_init__()
