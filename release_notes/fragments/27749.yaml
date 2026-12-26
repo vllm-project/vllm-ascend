@@ -1,0 +1,8 @@
+pr: 27749
+entries:
+  - category: bugfix
+    text: >-
+      AscendStore now rejects incompatible tensor parallel (TP) sizes during
+      initialization for asymmetric GQA KV cache transfers. Choose prefill
+      and decode TP sizes so that the larger is an integer multiple of the
+      smaller.

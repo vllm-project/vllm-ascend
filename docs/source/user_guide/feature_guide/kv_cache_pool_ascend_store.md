@@ -22,6 +22,8 @@ KV Cache supports the following three external storage backends, choose the stor
 
 **Common**
 
+- For GQA transfers that split KV heads across different TP sizes, the larger TP size must be an integer multiple of the smaller one. Set `decode_tp_size` on the producer and `prefill_tp_size` on the consumer to the actual peer sizes. With 12 KV heads, TP2 and TP6 can share six shards. TP4 and TP6 cannot, even though both divide 12.
+
 | Category | Constraints |
 | :--- | :--- |
 | Hardware | Supported hardware A2/A3/950PR&950DT Products. |
