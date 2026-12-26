@@ -2391,6 +2391,7 @@ def test_dsv4_backends_declare_role_specific_logical_sizes(
         ("model_state", CUDAGraphMode.FULL, False, 1, 8),
         ("pcp_capture", CUDAGraphMode.NONE, True, 2, 8),
         ("pcp_runtime", CUDAGraphMode.NONE, False, 2, 8),
+        ("pcp_prepared", CUDAGraphMode.NONE, False, 2, 8),
     ],
 )
 @pytest.mark.parametrize("builder_cls", [_RecordingDSAMetadataBuilder])
@@ -2492,6 +2493,7 @@ def test_mrv2_builds_shared_dsa_metadata_for_each_execution_mode(
             attn_groups=attn_groups,
             kv_cache_config=kv_cache_config,
             for_capture=for_capture,
+            prepared_pcp_context=pcp_context if caller == "pcp_prepared" else None,
         )
 
     assert set(metadata) == set(layer_names)
@@ -2519,7 +2521,10 @@ def test_mrv2_builds_shared_dsa_metadata_for_each_execution_mode(
     if pcp_context is not None:
         assert [call["pcp_cache_group_idx"] for call in calls] == [0, 1]
         assert pcp_manager is not None
-        pcp_manager.build_attention_context.assert_called_once_with(input_batch, block_tables, slot_mappings)
+        if caller == "pcp_prepared":
+            pcp_manager.build_attention_context.assert_not_called()
+        else:
+            pcp_manager.build_attention_context.assert_called_once_with(input_batch, block_tables, slot_mappings)
     else:
         assert all(call["pcp_cache_group_idx"] is None for call in calls)
 

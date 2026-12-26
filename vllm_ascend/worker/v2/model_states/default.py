@@ -571,6 +571,8 @@ class AscendModelState(DefaultModelState):
         for_capture: bool = False,
         ubatch_idx: int = 0,
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
+        *,
+        prepared_pcp_context: "AscendPCPAttentionContext | None" = None,
     ) -> dict[str, Any]:
         """Override prepare_attn method because `build_attn_metadata` is different from vllm."""
         self._check_finegrained_tp_idle_graph_step(cudagraph_mode)
@@ -594,7 +596,11 @@ class AscendModelState(DefaultModelState):
         # the target's PCP manager. Resolve its layout once, as in hybrid attention.
         pcp_context = None
         if self.pcp_manager is not None and self.pcp_manager.is_target_attn_groups(attn_groups):
-            pcp_context = self.pcp_manager.build_attention_context(input_batch, block_tables, slot_mappings)
+            # A model-specific state may have prepared this step's context to
+            # update replay slots. Reuse it only for the target attention layout.
+            pcp_context = prepared_pcp_context
+            if pcp_context is None:
+                pcp_context = self.pcp_manager.build_attention_context(input_batch, block_tables, slot_mappings)
 
         # TODO: Remove the PIECEWISE dummy condition once the common metadata
         # path handles padded attention inputs separately from logical queries.

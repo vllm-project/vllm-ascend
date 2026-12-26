@@ -17,7 +17,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import numpy.typing as npt
@@ -32,6 +32,9 @@ from vllm.v1.worker.utils import AttentionGroup
 from vllm_ascend.models.deepseek_v41.decoder_replay_state import DecoderReplayInputs, DecoderReplayState
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.model_states.default import AscendModelState, ReplayAttnMetadata
+
+if TYPE_CHECKING:
+    from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 
 @triton.jit
@@ -148,6 +151,8 @@ class EngramModelState(AscendModelState):
         for_capture: bool = False,
         ubatch_idx: int = 0,
         model_specific_attn_metadata=None,
+        *,
+        prepared_pcp_context: "AscendPCPAttentionContext | None" = None,
     ) -> dict[str, Any]:
         # prepare_inputs runs before any forward context, so the graph mode of
         # this step is only known here; engram overlap dispatch keys off it.
@@ -185,7 +190,9 @@ class EngramModelState(AscendModelState):
             replay_start = self._replay_start.gpu[:metadata_num_reqs]
         pcp_context = None
         if self.pcp_manager is not None and not input_batch.is_dummy:
-            pcp_context = self.pcp_manager.build_attention_context(input_batch, block_tables, slot_mappings)
+            pcp_context = prepared_pcp_context
+            if pcp_context is None:
+                pcp_context = self.pcp_manager.build_attention_context(input_batch, block_tables, slot_mappings)
         if pcp_context is not None:
             assert self.pcp_manager is not None
             global_batch = pcp_context.global_batch
@@ -243,6 +250,7 @@ class EngramModelState(AscendModelState):
             for_capture=for_capture,
             ubatch_idx=ubatch_idx,
             model_specific_attn_metadata=model_specific_attn_metadata,
+            prepared_pcp_context=pcp_context,
         )
         if self.decoder_replay_state is not None:
             encoder_replay_start = replay_start if replay_start is not None else self._replay_start.gpu

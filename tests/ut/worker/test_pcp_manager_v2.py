@@ -842,11 +842,18 @@ def test_eager_dp_keeps_real_local_pcp_slot_stride():
         (1, CUDAGraphMode.PIECEWISE, torch.int64),
         (2, CUDAGraphMode.NONE, torch.int64),
         (2, CUDAGraphMode.PIECEWISE, torch.int32),
+        (1, CUDAGraphMode.FULL, torch.int32),
+        (2, CUDAGraphMode.FULL, torch.int64),
     ],
 )
-def test_engram_refresh_preserves_parent_slot_layout(rank, dcp_size, mode, slot_dtype):
+@pytest.mark.parametrize("has_replay", [False, True])
+@pytest.mark.parametrize("is_target", [False, True])
+def test_engram_refresh_preserves_parent_slot_layout(rank, dcp_size, mode, slot_dtype, has_replay, is_target):
+    if mode == CUDAGraphMode.FULL and has_replay:
+        pytest.skip("The FULL_DECODE_ONLY fixture has no prefix replay")
+    batch_kind = "decode" if mode == CUDAGraphMode.FULL else "mixed"
     config, batch, desc, tables, global_slots, tokens_by_rank, stride = _make_slot_mapping_case(
-        dcp_size, "mixed", mode, slot_dtype
+        dcp_size, batch_kind, mode, slot_dtype
     )
     manager = _make_factory_pcp_manager(config, rank, block_tables=tables)
     with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
@@ -860,12 +867,19 @@ def test_engram_refresh_preserves_parent_slot_layout(rank, dcp_size, mode, slot_
     state = object.__new__(engram_state.EngramModelState)
     state.pcp_manager = manager
     state._replay_groups = (2, torch.tensor([0], dtype=torch.int32))
-    state._replay_start_np = np.array([0, 10, 0, 0, 0, 0, 0, 0], dtype=np.int32)
+    state._replay_start_np = np.array([0, 10 if has_replay else 0, 0, 0, 0, 0, 0, 0], dtype=np.int32)
     state._replay_start = CpuGpuBuffer(16, dtype=torch.int32, device="cpu", pin_memory=False)
     state._global_replay_start = CpuGpuBuffer(8, dtype=torch.int32, device="cpu", pin_memory=False)
     state.decoder_replay_state = None
+    state.decoder_replay = None
+    state.vllm_config = config
+    state.model_config = SimpleNamespace(max_model_len=64)
+    # The parent must not attach a prepared context to draft-only metadata.
+    manager._draft_layer_names = frozenset({"draft_layer"})
+    groups = [[SimpleNamespace(layer_names=["target_layer" if is_target else "draft_layer"])]]
     updated = global_slots.clone()
-    updated[0, 1:3] = -1
+    if has_replay:
+        updated[0, 1:3] = -1
     expected = _expected_gathered_slots(updated, tokens_by_rank, stride)
 
     def pad_replayed_slots(global_mapping, group_stride, groups, query, positions, replay, window, pad, **kwargs):
@@ -885,18 +899,35 @@ def test_engram_refresh_preserves_parent_slot_layout(rank, dcp_size, mode, slot_
     kernel = MagicMock()
     kernel.__getitem__.return_value.side_effect = pad_replayed_slots
 
-    def consume_attn(input_batch, cg_mode, blocks, mapping, *args, **kwargs):
-        assert input_batch is local and cg_mode == mode
+    def consume_attn(**kwargs):
+        mapping = kwargs["slot_mappings"]
         assert mapping is slots
         torch.testing.assert_close(mapping, expected)
+        context = kwargs["pcp_context"]
+        assert state.pcp_context is context
+        if is_target:
+            assert context is not None
+            assert context.global_slot_mappings.data_ptr() == global_ptr
+            torch.testing.assert_close(context.global_slot_mappings[:, : batch.num_tokens], updated)
+        else:
+            assert context is None
         return {"slots": mapping}
 
+    # Exercise both real prepare_attn implementations. Only the final
+    # metadata builder and replay kernel are replaced.
     with (
         patch.object(engram_state, "_pad_v2_replayed_slots_kernel", kernel),
-        patch.object(AscendModelState, "prepare_attn", side_effect=consume_attn),
+        patch.object(manager, "build_attention_context", wraps=manager.build_attention_context) as build_context,
+        patch.object(tables, "gather_block_tables", wraps=tables.gather_block_tables) as gather_tables,
+        patch("vllm_ascend.worker.v2.model_states.default.build_attn_metadata", side_effect=consume_attn),
     ):
-        metadata = state.prepare_attn(local, mode, (), slots, [], SimpleNamespace())
-    kernel.__getitem__.assert_called_once_with((batch.num_reqs,))
+        metadata = state.prepare_attn(local, mode, (), slots, groups, SimpleNamespace())
+        assert build_context.call_count == 1
+        assert gather_tables.call_count == 1
+    if has_replay:
+        kernel.__getitem__.assert_called_once_with((batch.num_reqs,))
+    else:
+        kernel.__getitem__.assert_not_called()
     assert metadata["slots"] is slots
     torch.testing.assert_close(slots, expected)
     assert slots.data_ptr() == original_ptr

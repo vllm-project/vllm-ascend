@@ -425,6 +425,8 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         for_capture: bool = False,
         ubatch_idx: int = 0,
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
+        *,
+        prepared_pcp_context: "AscendPCPAttentionContext | None" = None,
     ) -> dict[str, Any]:
         self._check_finegrained_tp_idle_graph_step(cudagraph_mode)
         # Match the upstream Mamba contract without enabling DBO.
@@ -435,7 +437,9 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         pcp_manager = getattr(self, "pcp_manager", None)
         pcp_context = None
         if pcp_manager is not None and self._uses_global_mamba_pcp() and pcp_manager.is_target_attn_groups(attn_groups):
-            pcp_context = pcp_manager.build_attention_context(input_batch, block_tables, slot_mappings)
+            pcp_context = prepared_pcp_context
+            if pcp_context is None:
+                pcp_context = pcp_manager.build_attention_context(input_batch, block_tables, slot_mappings)
 
         def build_metadata(**kwargs):
             if pcp_context is not None and (
