@@ -1,0 +1,7 @@
+pr: 28605
+entries:
+  - category: performance
+    text: >-
+      Qwen3.5 inference on Ascend now prepares residual RMSNorm scales when
+      loading weights, eliminating one elementwise addition per affected
+      normalization call during inference.
