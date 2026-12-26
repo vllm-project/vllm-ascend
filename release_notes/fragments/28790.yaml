@@ -1,0 +1,8 @@
+pr: 28790
+entries:
+  - category: bugfix
+    text: >-
+      Fixed shared KV Pool reads failing with a lease error when MemCache
+      metadata places an SSD entry before a readable memory replica. Shared
+      read sessions now load from the memory replica instead of aborting the
+      request. No configuration change is required.
