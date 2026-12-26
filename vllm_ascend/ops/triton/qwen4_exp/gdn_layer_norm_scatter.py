@@ -59,7 +59,9 @@ def _gdn_layer_norm_scatter_kernel(
     """Apply gated RMSNorm in logical or PCP scatter order across vector cores."""
     program = tl.program_id(0)
     programs = tl.num_programs(0)
-    total_blocks = tl.cdiv(output_rows, BLOCK_T)
+    # One task per row tile and head group. Padded or full-width tiles have one group.
+    HEAD_GROUPS: tl.constexpr = (HEADS + BLOCK_H - 1) // BLOCK_H
+    total_blocks = tl.cdiv(output_rows, BLOCK_T) * HEAD_GROUPS
     blocks_per_program = total_blocks // programs
     remainder = total_blocks % programs
     first_block = program * blocks_per_program + tl.minimum(program, remainder)
@@ -72,7 +74,7 @@ def _gdn_layer_norm_scatter_kernel(
 
     for block in tl.range(first_block, last_block):
         # The gate aliases packed QKVZ, so its row offset can exceed int32 before X or Y does.
-        dst_token = (block * BLOCK_T + t_offs).to(tl.int64)
+        dst_token = (block // HEAD_GROUPS * BLOCK_T + t_offs).to(tl.int64)
         in_bounds = dst_token < output_rows
         if indices is None:
             # Logical output reads gates from the original rank-ordered projection.
@@ -82,16 +84,16 @@ def _gdn_layer_norm_scatter_kernel(
         else:
             token_valid = in_bounds & tl.load(valid + dst_token, mask=in_bounds, other=0).to(tl.int1)
             src_token = tl.load(indices + dst_token, mask=in_bounds, other=0).to(tl.int64)
-            # A rank-ordered packed projection already stores each gate at its scatter destination.
+            if DENSE_SCATTER:
+                # Padding may point outside X. Logical gates use the same safe source.
+                src_token = tl.where(token_valid, src_token, 0)
             z_token = dst_token if restore_idx is not None else src_token
 
         if DENSE_SCATTER:
-            # Keep the indirect load contiguous across heads. A padding index need
-            # not point into X, so read a safe row and zero the result below.
-            features = tl.arange(0, BLOCK_H * BLOCK_N)
-            safe_src = tl.where(token_valid, src_token, 0)
-            x_ptrs = X + safe_src[:, None] * stride_x_token + features[None, :]
-            z_ptrs = Z + dst_token[:, None] * stride_z_token + features[None, :]
+            start = (block % HEAD_GROUPS) * (BLOCK_H * BLOCK_N)
+            features = start + tl.arange(0, BLOCK_H * BLOCK_N)
+            x_ptrs = X + src_token[:, None] * stride_x_token + features[None, :]
+            z_ptrs = Z + z_token[:, None] * stride_z_token + features[None, :]
             x = tl.reshape(tl.load(x_ptrs), (BLOCK_T, BLOCK_H, BLOCK_N)).to(tl.float32)
             gates = tl.load(z_ptrs, mask=in_bounds[:, None], other=0.0)
             z = tl.reshape(gates, (BLOCK_T, BLOCK_H, BLOCK_N)).to(tl.float32)
@@ -184,11 +186,23 @@ def gdn_layer_norm_scatter_npu(
         return out
 
     init_device_properties_triton()
-    block_h = triton.next_power_of_2(x.shape[1])
-    block_n = triton.next_power_of_2(x.shape[-1])
-    block_t = 8 if output_rows >= 512 else 1
-    block_t = min(block_t, max(1, _PCP_NORM_TILE_ELEMENTS // (block_h * block_n)))
-    grid = (min(get_vectorcore_num(), triton.cdiv(output_rows, block_t)),)
+    heads, dim = x.shape[1:]
+    block_n = triton.next_power_of_2(dim)
+    max_rows = 8 if output_rows >= 512 else 1
+    dense_heads = (
+        max_rows > 1
+        and indices is not None
+        and x.shape[0] > 0
+        and (restore_idx is not None or z.shape[0] >= x.shape[0])
+        and dim == block_n
+        and x.stride(1) == z.stride(1) == block_n
+    )
+    # Three groups of 4 or 8 complete heads fit 8 or 4 rows per tile respectively.
+    grouped = dense_heads and dim == 128 and heads in (12, 24)
+    block_h = heads // 3 if grouped else triton.next_power_of_2(heads)
+    block_t = min(max_rows, max(1, _PCP_NORM_TILE_ELEMENTS // (block_h * block_n)))
+    tasks = triton.cdiv(output_rows, block_t) * triton.cdiv(heads, block_h)
+    grid = (min(get_vectorcore_num(), tasks),)
     _gdn_layer_norm_scatter_kernel[grid](
         x,
         out,
@@ -205,19 +219,12 @@ def gdn_layer_norm_scatter_npu(
         out.stride(0),
         out.stride(1),
         eps,
-        HEADS=x.shape[1],
-        N=x.shape[2],
+        HEADS=heads,
+        N=dim,
         BLOCK_T=block_t,
         BLOCK_H=block_h,
         BLOCK_N=block_n,
         ACTIVATION=_activation_id(activation),
-        DENSE_SCATTER=(
-            block_t > 1
-            and indices is not None
-            and restore_idx is not None
-            and x.shape[0] > 0
-            and x.shape[1:] == (block_h, block_n)
-            and x.stride(1) == z.stride(1) == block_n
-        ),
+        DENSE_SCATTER=grouped or (dense_heads and restore_idx is not None and heads == block_h and block_t > 1),
     )
     return out

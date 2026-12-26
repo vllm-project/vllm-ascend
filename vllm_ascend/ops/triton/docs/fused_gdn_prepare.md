@@ -94,17 +94,23 @@ Pure PCP also warms the `restore_idx` specialization.
 
 The downstream gated RMSNorm kernel limits the row tile to fit the unified
 buffer for both gate layouts. It divides a 4096-element budget by the
-padded head count and head dimension, with a minimum of one row. For
+head tile width and padded head dimension, with a minimum of one row. For
 Qwen4-35B-A3B with PCP2 and TP1, a tile holds at most two rows of 16 × 128
 features. This applies to both logical and rank-major output order.
 
-For rank-major scatter with a rank-ordered gate, multi-row tiles can load
-each token as one contiguous feature vector. This requires dense heads in
-both X and Z, power-of-two head count and dimension, and a nonempty X.
-The kernel reads X by source index and Z by destination row, preserving
-the packed projection's token stride. It reshapes the tile for per-head
-normalization, then writes zero for each invalid physical row. Other
-layouts and single-row tiles retain the masked per-head access pattern.
+With at least 512 scatter rows, nonempty X, and contiguous heads within
+each X and Z row, the kernel can load contiguous feature vectors. A
+rank-ordered gate with power-of-two head count and dimension uses the
+full row when at least two rows fit. For 12 or 24 heads of width 128,
+one launch schedules three independent groups of complete heads per row
+tile. The respective tiles are `8 × 4 × 128` and `4 × 8 × 128`. Each
+task normalizes each head in FP32 over its own 128 features.
+
+Grouped loads use the source row for X and logical Z, and the destination
+row for rank-ordered Z. Logical Z must cover X to use grouped loads.
+All paths preserve the packed token stride and zero invalid output rows.
+Other shapes and layouts retain the masked per-head path. The tile budget
+limits feature elements. Actual unified buffer usage depends on compilation.
 
 ## Origin and Differences
 
@@ -124,7 +130,9 @@ Use PyTorch slicing, contiguous copies, and zero initialization as the reference
 (`rtol=0`, `atol=0`). The Qwen4Exp NPU test covers QKV widths 5120 and 10240,
 24 and 48 local V heads, head dimension 128, FP16/BF16, padded inputs, empty
 batches, tail tiles, and special floating-point values. The long PCP2 test
-checks both output orders for 513 tokens with 16 local V heads.
+checks both output orders for 513 tokens with 16 local V heads. Padded
+scatter tests cover 12 and 24 heads with both gate layouts, invalid indices,
+strided views and a final tile containing only one valid row.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_fused_gdn_prepare.py::test_fused_gdn_prepare

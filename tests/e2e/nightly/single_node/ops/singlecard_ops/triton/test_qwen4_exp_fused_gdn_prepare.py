@@ -109,11 +109,18 @@ def test_gdn_layer_norm_rejects_truncated_rank_ordered_z():
 
 
 @pytest.mark.parametrize(
-    "heads,dtype,activation,tol", [(16, torch.bfloat16, "swish", 2**-6), (8, torch.float16, "sigmoid", 2**-9)]
+    "heads,dtype,activation,tol,rank_ordered_z",
+    [
+        (16, torch.bfloat16, "swish", 2**-6, True),
+        (8, torch.float16, "sigmoid", 2**-9, True),
+        (12, torch.bfloat16, "swish", 2**-6, True),
+        (24, torch.bfloat16, "swish", 2**-6, True),
+        (12, torch.float16, "sigmoid", 2**-9, False),
+        (24, torch.float16, "sigmoid", 2**-9, False),
+    ],
 )
-def test_gdn_layer_norm_scatter_packed_rows_with_padding(heads, dtype, activation, tol):
-    # The first tile mixes valid and padded rows. The final tile has one live
-    # row for both the two-token and four-token tilings.
+def test_gdn_layer_norm_scatter_packed_rows_with_padding(heads, dtype, activation, tol, rank_ordered_z):
+    # The first tile mixes valid and padded rows. The last tile has one live row.
     torch.manual_seed(5)
     rows, dim = 513, 128
     valid = torch.ones(rows, dtype=torch.bool)
@@ -122,16 +129,22 @@ def test_gdn_layer_norm_scatter_packed_rows_with_padding(heads, dtype, activatio
     indices = torch.full((rows,), -1, dtype=torch.int64)
     indices[restore] = torch.arange(restore.numel())
     x = torch.randn(restore.numel(), heads + 1, dim, dtype=dtype, device="npu")[:, 1:]
-    packed = torch.randn(rows, 4096 + heads * dim, dtype=dtype)
-    packed[~valid] = torch.nan
-    z = packed.npu()[:, 4096:].view(rows, heads, dim)
+    qkv_width = {12: 2560, 24: 5120}.get(heads, 4096)
+    gate_rows = rows if rank_ordered_z else restore.numel()
+    packed = torch.randn(gate_rows, qkv_width + heads * dim, dtype=dtype)
+    if rank_ordered_z:
+        packed[~valid] = torch.nan
+    z = packed.npu()[:, qkv_width:].view(gate_rows, heads, dim)
     weight = torch.randn(dim, dtype=dtype, device="npu")
     out = torch.full((rows, heads, dim), torch.nan, dtype=dtype, device="npu")
+    restore_idx = restore.npu() if rank_ordered_z else None
     actual = gdn_layer_norm_scatter_npu(
-        x, z, weight, 1e-6, indices.npu(), valid.npu(), activation=activation, out=out, restore_idx=restore.npu()
+        x, z, weight, 1e-6, indices.npu(), valid.npu(), activation=activation, out=out, restore_idx=restore_idx
     )
     assert actual is out
-    xf, zf = x.cpu().float(), z.cpu().float()[restore]
+    xf, zf = x.cpu().float(), z.cpu().float()
+    if rank_ordered_z:
+        zf = zf[restore]
     norm = xf * (xf.square().mean(dim=-1, keepdim=True) + 1e-6).rsqrt() * weight.cpu().float()
     expected = torch.zeros((rows, heads, dim), dtype=dtype)
     expected[restore] = (norm * (zf.sigmoid() if activation == "sigmoid" else torch.nn.functional.silu(zf))).to(dtype)
