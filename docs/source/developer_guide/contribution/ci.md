@@ -71,16 +71,18 @@ Test files that the pull request adds or changes are always selected, even befor
 The rules live in the `runner_mapping` section of `configs/test_config.yaml`. This is the only copy of them in the documentation. `select_tests.py` applies them in this order:
 
 1. The most specific pattern wins. Patterns are sorted longest first.
-2. A few individual files are pinned to a partition by a pattern of their own, for example A5-only tests to the `a5-4` partition.
+2. File-specific patterns take precedence over directory defaults. A5-only tests use the smallest registered A5 partition that fits the test.
 3. The directory decides the default partition. Unit tests do not go through these rules: every file under `tests/ut/` is collected into one group that runs in the `unit-test` job on a CPU runner.
 
 | Test path | Partition | Hardware |
 | --- | --- | --- |
 | `tests/e2e/pull_request/one_card/` | `a2-1` | A2, one card |
-| `tests/e2e/pull_request/two_card/ops/` | `a3-2-ops` | Generic A3, two cards |
+| `tests/e2e/pull_request/two_card/ops/` | `a3-2-ops`, plus `also: a5-1` | Generic A3, two cards, and A5, one card |
 | `tests/e2e/pull_request/two_card/` | `a3-2` | A3, two cards |
 | `tests/e2e/pull_request/four_card/` | `a3-4` | A3, four cards |
-| A pinned A5 test | `a5-4` | A5, four cards |
+| A pinned A5 test using one card | `a5-1` | A5, one card |
+| A pinned A5 test using two cards | `a5-2` | A5, two cards |
+| A pinned A5 test using four cards | `a5-4` | A5, four cards |
 
 4. A file whose name contains `_310p` uses the `310p` entry of the directory it is in, when that entry exists:
 
@@ -92,7 +94,7 @@ The rules live in the `runner_mapping` section of `configs/test_config.yaml`. Th
 
 The `partition` section of the same file maps each partition to the exact runner label and says how many balanced groups it is split into.
 
-`a3-2-ops` keeps single-card operator tests together in one group. For device runs without coverage, the runner distributes the selected tests across both cards and runs one pytest process per card. When partitioning by time, the selector uses the per-file value from `estimated_times.yaml` first (also for `::nodeid` selections) and falls back to 45 seconds for operator files without an estimate. New PR E2E files still need an estimated-time entry.
+`a3-2-ops` keeps single-card operator tests together in one group. For device runs without coverage, the runner distributes the selected tests across both cards and runs one pytest process per card. The `also: a5-1` entry in `runner_mapping` schedules the same selected files on the single-card A5 runner `linux-a5-1`, and they run there as one pytest batch. When partitioning by time, the selector uses the per-file value from `estimated_times.yaml` first (also for `::nodeid` selections) and falls back to 45 seconds for operator files without an estimate. New PR E2E files still need an estimated-time entry.
 
 `tests/e2e/pull_request/eight_card/` holds no test files and has no routing rule. A test placed there is not selected. With `/ci e2e` it is skipped with a warning, and the run fails with `No valid test paths matched` when nothing else is left. Do not place a test there.
 
@@ -139,6 +141,7 @@ Workflows with a native cron trigger:
 
 | Workflow | Additional triggers |
 | --- | --- |
+| `schedule_codeql_image_build.yaml` | `create` (release branches), `pull_request`, `workflow_dispatch`, `push` |
 | `schedule_doc_linkcheck.yaml` | PR path filter, `workflow_dispatch` |
 | `schedule_doc_translate.yaml` | `workflow_dispatch` |
 | `schedule_e2e_upstream_test.yaml` | - |
@@ -174,7 +177,13 @@ Workflows without a cron trigger, dispatched externally via `workflow_dispatch`:
 CI helper jobs use
 `swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools`
 for test planning, workflow orchestration, PR automation, artifact processing
-and report uploads. The image supports AMD64 and ARM64.
+and report uploads. The image supports AMD64 and ARM64. Set the
+`CI_IMAGE_REGISTRY` repository variable (under **Settings → Secrets and
+variables → Actions → Variables**) to override the registry host used by
+these CPU jobs when they run in a different region. The value is a bare
+registry host with no scheme, path, or trailing slash (for example
+`swr.cn-north-12.myhuaweicloud.com`), because the workflows prefix it to
+`/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:<tag>`.
 
 Run **Image Build Tools** manually to publish to Quay. The `tag` input defaults
 to `lite-tools`. Wait for the image to sync to SWR before merging changes that
@@ -182,6 +191,16 @@ require new tools. PRs validate both architectures without publishing.
 
 See [Lint Images](https://github.com/vllm-project/vllm-ascend/blob/main/.github/TEST_README.md#lint-images)
 for pre-commit images and registry credentials.
+
+PR scans use the CodeQL image for the target branch (`codeql-main` or
+`codeql-releases-v*`). They reuse the bundled CLI when its version matches
+`github/codeql-action`. Python scans also reuse the image's overlay-base
+database for incremental analysis. If the database is missing, Python runs
+a full scan.
+
+To upgrade a branch, update the bundle version in `Dockerfile.codeql` and
+`pr_test.yaml`. Run **Image Build CodeQL** (set `release_branch` for a release)
+and wait for the image to sync from Quay to SWR before merging the workflow change.
 
 ### Authoring a workflow
 

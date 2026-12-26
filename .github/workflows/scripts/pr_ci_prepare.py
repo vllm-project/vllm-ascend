@@ -313,7 +313,8 @@ def is_valid_commit_sha(value: str) -> bool:
     return 7 <= len(value) <= 40 and all(c in "0123456789abcdef" for c in value)
 
 
-LINT_IMAGE_REPO = "swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci"
+LINT_IMAGE_REGISTRY = os.environ.get("CI_IMAGE_REGISTRY", "swr.ap-southeast-1.myhuaweicloud.com")
+LINT_IMAGE_REPO = f"{LINT_IMAGE_REGISTRY}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci"
 
 
 def resolve_lint_image(base_ref: str) -> str:
@@ -322,6 +323,14 @@ def resolve_lint_image(base_ref: str) -> str:
         tag = f"lint-{base_ref.replace('/', '-')}"
         return f"{LINT_IMAGE_REPO}:{tag}"
     return f"{LINT_IMAGE_REPO}:lint-main"
+
+
+def resolve_codeql_image(base_ref: str) -> str:
+    """Resolve the prebuilt CodeQL container image tag from the PR's base_ref."""
+    if base_ref.startswith("releases/"):
+        tag = f"codeql-{base_ref.replace('/', '-')}"
+        return f"{LINT_IMAGE_REPO}:{tag}"
+    return f"{LINT_IMAGE_REPO}:codeql-main"
 
 
 def resolve_vllm_refs(base_ref: str, has_main2main: bool, release_tag: str, main_commit: str) -> dict[str, str]:
@@ -855,6 +864,7 @@ def cmd_context(output_path: str) -> int:
     outputs["has_codeql"] = str(bool(codeql_entries)).lower()
     outputs["codeql_matrix"] = json.dumps(codeql_entries, separators=(",", ":"))
     outputs["lint_image"] = resolve_lint_image(base_ref)
+    outputs["codeql_image"] = resolve_codeql_image(base_ref)
     outputs.update(refs)
     emit_outputs(outputs, output_path)
     return 0

@@ -82,9 +82,9 @@ jobs:
     # During rollout, cache preparation is observational and must not block the
     # existing NPU build path. Remove this tolerance once CPU caching is stable.
     continue-on-error: true
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
       targets: ${{ steps.targets.outputs.targets }}
       keys: ${{ steps.targets.outputs.keys }}
@@ -98,6 +98,7 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           repository: ${{ inputs.repository || github.repository }}
           ref: ${{ inputs.source_ref }}
           fetch-depth: 0
@@ -109,6 +110,7 @@ jobs:
       - name: Checkout cache workflow helpers
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           path: .csrc-cache-workflow
           sparse-checkout: |
             .github/workflows/configs/csrc_cache_targets.json

@@ -13,16 +13,20 @@ from vllm.config import AttentionConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheTensor, MambaSpec
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
+from tests.ut.ops.test_gdn_attn_builder import _make_vllm_config
+from vllm_ascend.attention import gdn_attn_builder
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, SlidingWindowSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.ops.kimi_kda import KimiKDAHostMetadataBackend, KimiKDAHostMetadataBuilder
 from vllm_ascend.ops.triton.mamba.graph_state import GDNGraphStateUpdater
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask, TargetDeviceMetadata
 from vllm_ascend.worker.v2 import attn_utils
@@ -32,7 +36,6 @@ from vllm_ascend.worker.v2.attn_utils import (
     get_kv_cache_layer_configs,
     get_kv_cache_spec,
 )
-from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.v2.model_states import init_asecnd_model_state
 from vllm_ascend.worker.v2.model_states import mamba_hybrid as mamba_hybrid_module
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import (
@@ -50,6 +53,7 @@ class _MetadataState(SimpleNamespace):
     _check_finegrained_tp_idle_graph_step = AscendMambaHybridModelState._check_finegrained_tp_idle_graph_step
     _uses_global_mamba_pcp = AscendMambaHybridModelState._uses_global_mamba_pcp
     mamba_prefix_caching = AscendMambaHybridModelState.mamba_prefix_caching
+    _get_aligned_state_index_views = AscendMambaHybridModelState._get_aligned_state_index_views
     with_idle_dp_attn_metadata = AscendMambaHybridModelState.with_idle_dp_attn_metadata
 
 
@@ -137,10 +141,6 @@ def test_mamba_model_state_inherits_upstream_state_management():
     # behind layerwise KV pool loads; postprocess stays upstream.
     assert AscendMambaHybridModelState.preprocess_state is not MambaHybridModelState.preprocess_state
     assert AscendMambaHybridModelState.postprocess_state is MambaHybridModelState.postprocess_state
-
-
-def test_mrv2_advertises_standardized_shared_kv_backing():
-    assert NPUModelRunner.supports_standardized_shared_kv_backing is True
 
 
 def _make_defer_state(kv_cache_config):
@@ -1491,9 +1491,6 @@ def test_prepare_attn_zero_drafts_and_align_groups(monkeypatch, drafts, for_capt
         _get_mamba_group_info=MagicMock(return_value=(list(range(24)), None)),
         _ensure_align_ctx=MagicMock(return_value=SimpleNamespace(compute_aligned_state_indices=gather)),
     )
-    state._get_aligned_state_index_views = lambda values: AscendMambaHybridModelState._get_aligned_state_index_views(
-        state, values
-    )
     batch = SimpleNamespace(
         num_reqs=4,
         num_reqs_after_padding=6,
@@ -1529,6 +1526,112 @@ def test_prepare_attn_zero_drafts_and_align_groups(monkeypatch, drafts, for_capt
     else:
         assert model_metadata.num_decode_draft_tokens_cpu.tolist() == [0, -1, 0, -1, -1, -1]
         assert model_metadata.num_accepted_tokens.tolist() == [3, 4, 2, 1, 1, 1]
+
+
+@pytest.mark.parametrize("num_groups, layers_per_group", [(3, 23), (69, 1)], ids=["paired-sfa", "hisparse"])
+@pytest.mark.parametrize("cache_mode", ["none", "align"])
+def test_kimi_kda_group_metadata_reuse(num_groups, layers_per_group, cache_mode, monkeypatch):
+    rows = 8
+    spec = _mamba_spec()
+    config = _make_vllm_config(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY, mamba_cache_mode=cache_mode)
+    apc = cache_mode == "align"
+    state = _MetadataState(vllm_config=config, max_model_len=4 * spec.block_size, prefix_caching=apc, _align_mode=apc)
+    if apc:
+        # Use the portable builder and supply the per-group result of the NPU gather.
+        monkeypatch.setattr(
+            KimiKDAHostMetadataBuilder, "_build_fused_metadata", AscendGDNAttentionMetadataBuilder._build_fused_metadata
+        )
+
+        def gather(seq_lens, num_reqs):
+            columns = (seq_lens[:num_reqs] - 1).clamp(min=0) // spec.block_size
+            return tables[:, torch.arange(num_reqs), columns].unsqueeze(-1)
+
+        ctx = SimpleNamespace(compute_aligned_state_indices=gather)
+        state._get_mamba_group_info = lambda _: (list(range(num_groups)), spec)
+        state._ensure_align_ctx = lambda *_: ctx
+
+    groups, cache_groups = [], []
+    for i in range(num_groups):
+        names = [f"kda.{i}.{j}" for j in range(layers_per_group)]
+        config.compilation_config.static_forward_context[names[0]] = SimpleNamespace(use_contiguous_conv_indices=True)
+        builder = KimiKDAHostMetadataBuilder(spec, names, config, torch.device("cpu"))
+        group = attn_utils.AttentionGroup(KimiKDAHostMetadataBackend, names, spec, i, metadata_builders=[builder])
+        groups.append([group])
+        cache_groups.append(KVCacheGroup.from_layers({name: MambaManager.layer_config(spec) for name in names}))
+
+    updater = groups[0][0].get_metadata_builder(0).graph_state_updater
+    kv_config = KVCacheConfig(1, [], cache_groups)
+    slots = torch.zeros(num_groups, rows, dtype=torch.int64)
+    query = torch.arange(rows + 1, dtype=torch.int32)
+    b = spec.block_size
+    lengths = torch.tensor([b - 1, b, b + 1, 2 * b - 1, 2 * b, 2 * b + 1, 3 * b - 1, 3 * b], dtype=torch.int32)
+    seq_lens = torch.zeros_like(lengths)
+    batch = SimpleNamespace(
+        num_reqs_after_padding=rows,
+        num_tokens_after_padding=rows,
+        mamba_prefill_checkpoints=None,
+        max_query_len=1,
+        is_prefilling_np=np.zeros(rows, dtype=bool),
+        prefill_runs_as_decode_np=None,
+        query_start_loc=query,
+        query_start_loc_np=query.numpy(),
+        seq_lens=seq_lens,
+        seq_lens_np=seq_lens.numpy(),
+        dcp_local_seq_lens=None,
+        positions=None,
+        attn_state=None,
+    )
+
+    def prepare(mode, capture=False):
+        with patch.object(gdn_attn_builder, "_split_gdn_batch", wraps=gdn_attn_builder._split_gdn_batch) as split:
+            result = AscendMambaHybridModelState._build_attn_metadata_for_batch(
+                state, batch, mode, tables.unbind(), slots, groups, kv_config, capture, use_pcp_padding=False
+            )
+        split.assert_called_once()
+        return result
+
+    pages = 4 if apc else 1
+    physical = torch.arange(1, num_groups * rows * pages + 1, dtype=torch.int32).view(num_groups, rows, pages)
+    # Capture, reorder and shrink, drain, then refill the same graph buffers.
+    full = list(range(rows))
+    for step, order in enumerate([full, [7, 0, 3], [], full]):
+        count = len(order)
+        batch.num_reqs = batch.num_tokens = count
+        tables = torch.full_like(physical, -99)
+        tables[:, :count] = physical[:, order] + step * physical.numel()
+        batch.seq_lens.zero_()
+        batch.seq_lens[:count] = lengths[order] + step
+        capture = step == 0
+        with patch.object(updater, "apply", wraps=updater.apply) as apply:
+            result = prepare(CUDAGraphMode.NONE if capture else CUDAGraphMode.FULL, capture)
+        apply.assert_called_once()
+        writes = apply.call_args.args[0]
+        assert len(writes) == num_groups - 1 and not any(callable(item) for item in writes)
+        if capture:
+            captured = result
+        expected = torch.full((num_groups, rows), NULL_BLOCK_ID, dtype=torch.int32)
+        columns = (seq_lens[:count] - 1) // b if apc else 0
+        expected[:, :count] = tables[:, torch.arange(count), columns]
+        shared_query = captured[cache_groups[0].layer_names[0]].non_spec_query_start_loc
+        assert shared_query.tolist() == [min(i, count) for i in range(rows + 1)]
+        for i, group in enumerate(cache_groups):
+            name = group.layer_names[0]
+            current = result[name]
+            assert all(result[layer] is current for layer in group.layer_names)
+            indices = current.non_spec_state_indices_tensor
+            assert torch.equal(indices, expected[i])
+            assert indices.data_ptr() == captured[name].non_spec_state_indices_tensor.data_ptr()
+            assert current.non_spec_query_start_loc.data_ptr() == shared_query.data_ptr()
+            if count:
+                conv = current.non_spec_decode_metadata.causal_conv1d
+                assert conv.cache_indices.data_ptr() == indices.data_ptr()
+                assert conv.query_start_loc.data_ptr() == shared_query.data_ptr()
+
+    for prefill in (False, True):
+        batch.is_prefilling_np[:] = prefill
+        batch.seq_lens.fill_(1 if prefill else state.max_model_len)
+        result = prepare(CUDAGraphMode.NONE)
+        assert all(m.num_prefills == (rows if prefill else 0) for m in result.values())
 
 
 def test_gdn_group_reuse_respects_builder_spec_and_step_hooks():
@@ -1671,8 +1774,9 @@ def test_gdn_followers_are_materialized_before_qsa_step_hook(for_capture, update
     def build(_prefix, common, **kwargs):
         return int(common.block_table_tensor[0, 0])
 
-    def update(leader, table, _slots, *, graph_state_updates):
+    def update(leader, table, _slots, *, graph_state_updates, conv_index_updates):
         assert leader == 0
+        assert conv_index_updates is not None and conv_index_updates is not graph_state_updates
         state_id = int(table[0, 0])
         destination = follower_states[state_id - 1 : state_id]
         if update_kind == "writes":
@@ -1746,4 +1850,6 @@ def test_gdn_followers_are_materialized_before_qsa_step_hook(for_capture, update
     assert metadata == expected
     assert [builder.build.call_count for builder in gdn_builders] == [1, 0, 0]
     assert [builder.update_block_table.call_count for builder in gdn_builders] == [0, 1, 1]
+    first, second = [builder.update_block_table.call_args.kwargs for builder in gdn_builders[1:]]
+    assert first["conv_index_updates"] is second["conv_index_updates"]
     qsa.prepare_step_metadata.assert_called_once()

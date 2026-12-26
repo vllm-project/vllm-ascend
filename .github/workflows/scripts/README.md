@@ -30,7 +30,7 @@ they are not wired into any CI lane.
 | File | Purpose |
 | --- | --- |
 | `run_suite.py` | Executes a suite for the upstream lane; used by `_selected_tests_upstream.yaml` and `schedule_e2e_upstream_test.yaml`. |
-| `resolve_daily_tests.py` / `resolve_nightly_tests.py` | Resolve the daily/nightly suites from the configs; used by the schedule workflows. |
+| `resolve_daily_tests.py` / `resolve_nightly_tests.py` | Resolve the daily/nightly suites from the configs; used by the schedule workflows. `resolve_nightly_tests.py` validates base-config runner labels against the checkout's `.github/actionlint.yaml` and PR-derived labels against the trusted base-checkout allowlist (dispatch-box and CPU/build pools are rejected). |
 | `resolve_latest_release_branch.py` | Picks the release branch a coverage run targets; used by `schedule_test_coverage.yaml`. |
 | `collect_build_info.py` | Collects build metadata; used by `_collect_build_info.yaml`. |
 | `collect_download.py` | Collects download artifacts for nightly runs. |

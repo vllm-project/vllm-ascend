@@ -367,7 +367,7 @@ def probe_yuanrong_memory_capacity(managed_memory_mb: int) -> dict[str, Any]:
     available_memory_mb = available_pages * 2 if valid and available_pages is not None else None
     ok = bool(valid and available_pages is not None and available_pages >= required_pages)
     if page_size_kb != 2048:
-        error = "Yuanrong requires 2MB HugeTLB pages"
+        error = "Expected a 2 MiB HugeTLB page size for this capacity check"
     elif not evidence_complete:
         error = "HugePages_Total, HugePages_Free, and HugePages_Rsvd must all be readable"
     elif not evidence_consistent:
@@ -1177,7 +1177,7 @@ def probe_yuanrong_runtime() -> dict[str, Any]:
             "-c",
             (
                 "from yr.datasystem.hetero_client import HeteroClient; "
-                "from yr.datasystem.kv_client import ExistenceOpt, SetParam; "
+                "from yr.datasystem.kv_client import DataPlacementPolicy, ExistenceOpt, SetParam; "
                 "from yr.datasystem.object_client import WriteMode"
             ),
         ],
@@ -2547,7 +2547,7 @@ def evaluate_yuanrong_runtime(rule: dict[str, Any], probes: dict[str, Any]) -> d
 
 
 def evaluate_yuanrong_memory(rule: dict[str, Any], probes: dict[str, Any]) -> dict[str, Any]:
-    """Evaluate Yuanrong HugeTLB capacity for the optional Remote H2D path."""
+    """Evaluate shared memory capacity for Workers configured to use HugeTLB."""
     probe = probes["yuanrong_memory"]
     status = "PASS" if probe.get("ok") else "WARN"
     detail = (
@@ -2560,18 +2560,12 @@ def evaluate_yuanrong_memory(rule: dict[str, Any], probes: dict[str, Any]) -> di
     )
     if probe.get("error"):
         detail += f"; error={probe['error']}"
-    detail += "; HugeTLB is required only when Remote H2D is enabled"
+    detail += "; applies to Workers started with --enable_huge_tlb true"
     result = make_record(rule, status, probe, detail)
-    if status == "WARN" and probe.get("failure_kind") == "capacity":
+    if status == "WARN" and probe.get("failure_kind") == "capability":
         result["remediation"]["description"] = (
-            "Before enabling Remote H2D, increase free 2MB HugeTLB capacity or reduce --managed-memory-mb, "
-            "then rerun the check. If Remote H2D remains disabled, keep DS_ENABLE_REMOTE_H2D=0 and use the "
-            "default Yuanrong transfer path."
-        )
-    elif status == "WARN":
-        result["remediation"]["description"] = (
-            "If Remote H2D will be enabled, restore readable 2MB HugeTLB evidence in /proc/meminfo and rerun "
-            "the check. Otherwise, keep DS_ENABLE_REMOTE_H2D=0 and use the default Yuanrong transfer path."
+            "If the Worker uses --enable_huge_tlb true, verify that /proc/meminfo reports the 2 MiB "
+            "HugeTLB page size and page counts, then rerun the check."
         )
     return result
 

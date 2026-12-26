@@ -40,6 +40,10 @@ The following model weights are available:
 - `Qwen3.8-27B-w8a8c8` (W8A8 quantization with C8 INT8 KV cache): serve it with `--kv-cache-dtype int8` on Atlas 800I A3 / Atlas 800I A2; the checkpoint's full-attention layers declare the `QK_INT8_DYNAMIC_V_INT8` attention quant type. Recommended for long-sequence scenarios.
 - `Qwen3.8-27B-w8a8c8-mxfp8` (W8A8 MXFP8 quantization with C8 MXFP8 KV cache): serve it with `--kv-cache-dtype mxfp8`; recommended for long-sequence scenarios.
 
+!!! note "Atlas 800I A2 HBM requirements"
+
+    The Atlas 800I A2 examples target 64GB HBM per NPU; on 32GB HBM devices, use the W8A8 checkpoint, increase TP, and lower `--max-model-len` (not validated in this tutorial).
+
 It is recommended to download the model weight to the shared directory of multiple nodes, such as `/root/.cache/`.
 
 > **Path description**: Download the model weights to a directory of your choice and record it. Ensure the model path in the subsequent deployment command matches this directory.
@@ -101,7 +105,7 @@ Select an image based on your machine type and start the Docker container on you
     Start the Docker image on each node.
 
     ```bash
-    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a2
+    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}
     export NAME=vllm-ascend
 
     docker run --rm \
@@ -246,6 +250,8 @@ Before starting the service:
     sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
 
     vllm serve $MODEL_PATH \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_coder \
         --host 0.0.0.0 \
         --port 8000 \
         --data-parallel-size 1 \
@@ -280,6 +286,7 @@ Before starting the service:
     - `--kv-cache-dtype mxfp8` enables the C8 (MXFP8 KV cache) and is required by the `Qwen3.8-27B-w8a8c8-mxfp8` weights. It stores the KV cache of the full-attention layers as FP8 (E4M3) with E8M0 scales, and runs the full-attention layers on the dedicated QFA (quant flash attention) kernel. The W8A8C8 weights bring performance gains in long-sequence scenarios. With this option, `--block-size` must be a multiple of `512` (it defaults to `512` if unset).
     - For short-sequence scenarios (e.g., 16k input length), the W8A8 weights (e.g., `Qwen3.8-27B-w8a8-mxfp8-mtp`) are recommended instead. When serving a W8A8 weight, remove `--kv-cache-dtype mxfp8` from the startup command. Note that the MXFP8 KV cache (`--kv-cache-dtype mxfp8`) is only supported on 950PR&950DT Products; on Atlas 800I A3 / Atlas 800I A2, use the INT8 KV cache (`--kv-cache-dtype int8`) with the `Qwen3.8-27B-w8a8c8` weight instead.
     - Prefix caching is enabled by default; disable it with `--no-enable-prefix-caching`. For workloads with long shared prefixes, finer-grained hybrid prefix matching can be enabled with `--prefix-match-unit 16`. The match unit must divide every KV cache group's block size. A smaller unit can reuse more of a partial physical page, at the cost of additional hash metadata, copy-on-write operations, and an extra prefill split at the final matching boundary.
+    - `--enable-auto-tool-choice` and `--tool-call-parser qwen3_coder` enable automatic tool selection and parse Qwen tool calls into OpenAI-compatible `tool_calls` responses.
     - `--speculative-config` enables the MTP head shipped with `Qwen3.8-27B` via the `mtp` method; earlier releases spelled this method `qwen3_5_mtp`.
     - `--compilation-config` contains configurations related to the aclgraph graph mode. The most significant configurations are `"cudagraph_mode"` and `"cudagraph_capture_sizes"`, which have the following meanings:
         - `"cudagraph_mode"`: represents the specific graph mode. Currently, `"PIECEWISE"` and `"FULL_DECODE_ONLY"` are supported. The graph mode is mainly used to reduce the cost of operator dispatch. Currently, `"FULL_DECODE_ONLY"` is recommended.
@@ -308,6 +315,8 @@ Before starting the service:
     sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
 
     vllm serve $MODEL_PATH \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_coder \
         --host 0.0.0.0 \
         --port 8000 \
         --data-parallel-size 1 \
@@ -347,6 +356,7 @@ Before starting the service:
         - `"cudagraph_capture_sizes"`: specifies the batch size tiers at which graphs are captured. The default value is `[1, 2, 4, 8, 16, 24, 32, 40,..., --max-num-seqs]`. In the graph mode, the batch size of each captured graph is fixed, and an actual batch size between two adjacent capture sizes is automatically padded up to the next capture size. Currently, the default setting is recommended. Only in some scenarios is it necessary to set this separately to achieve optimal performance.
     - `--dtype bfloat16` sets the data type for model weights and activations. `bfloat16` is used on Atlas 800I A3; `float16` is required on Atlas 300I Duo instead.
     - `--reasoning-parser qwen3` enables the reasoning output parser for the OpenAI-compatible API. It splits the model's thinking content from the final answer and returns it in the `reasoning_content` field of `chat.completions` responses.
+    - `--enable-auto-tool-choice` and `--tool-call-parser qwen3_coder` enable automatic tool selection and parse Qwen tool calls into OpenAI-compatible `tool_calls` responses.
     - `--mm-processor-cache-gb` sets the size (in GiB) of the multimodal processor cache, which is used to avoid re-processing past multimodal inputs. The cache is duplicated in each API server process and engine core process, so the total host memory usage is the cache size multiplied by the number of these processes. A value of `0` disables this cache completely.
     - `--mm-encoder-tp-mode` indicates how to optimize multimodal encoder inference using tensor parallelism (TP). `data` splits the batched encoder input data across TP ranks while each rank hosts the full encoder weights, and is recommended when multimodal inputs are used. The default mode `weights` splits the encoder weights across TP ranks instead.
     - `--mm-processor-cache-type` sets the cache type used by the multimodal preprocessor and mapper. `shm` uses a shared-memory FIFO cache, while the default `lru` uses a mirrored LRU cache.
@@ -357,12 +367,12 @@ Before starting the service:
 
 === "Atlas 800I A2"
 
-    The following example is for Atlas 800I A2. On the 8-NPU (64GB) A2 node, TP2 is used; the parameter values match the validated A2 deployment.
+    The following example is for Atlas 800I A2. On the 8-NPU (64GB) A2 node, TP2 is used; the parameter values match the validated A2 deployment. This example targets 64GB HBM per NPU; for 32GB HBM devices, see the Atlas 800I A2 note in Section 3.1.
 
     ```bash
     #!/bin/sh
-    # MODEL_PATH can be a ModelScope model id (e.g., Eco-Tech/Qwen3.8-27B-w8a8) or a local directory path
-    export MODEL_PATH=Eco-Tech/Qwen3.8-27B-w8a8
+    # MODEL_PATH can be a ModelScope model id (e.g., Eco-Tech/Qwen3.8-27B-w8a8c8) or a local directory path
+    export MODEL_PATH=Eco-Tech/Qwen3.8-27B-w8a8c8
     export VLLM_USE_MODELSCOPE=True
     export TASK_QUEUE_ENABLE=1
     export HCCL_BUFFSIZE=512
@@ -373,10 +383,13 @@ Before starting the service:
     sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
 
     vllm serve $MODEL_PATH \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_coder \
         --host 0.0.0.0 \
         --port 8000 \
         --data-parallel-size 1 \
         --tensor-parallel-size 2 \
+        --kv-cache-dtype int8 \
         --quantization ascend \
         --served-model-name qwen3.8 \
         --max-num-seqs 32 \
@@ -398,13 +411,14 @@ Before starting the service:
 
     Key Parameter Descriptions:
 
-    - `--data-parallel-size 1` and `--tensor-parallel-size 2` are common settings for data parallelism (DP) and tensor parallelism (TP) sizes. On the 8-NPU A2 node, a TP2 group leaves the remaining 6 NPUs free for more TP2/DP groups or the PD deployment in [Section 5.2.4](#524-prefill-decode-disaggregation-atlas-800i-a2).
+    - `--data-parallel-size 1` and `--tensor-parallel-size 2` are common settings for data parallelism (DP) and tensor parallelism (TP) sizes. On the 8-NPU A2 node, a TP2 group leaves the remaining 6 NPUs free for more TP2/DP groups or the PD deployment in [Section 5.2](#52-prefill-decode-disaggregation).
     - `--max-model-len` represents the context length, which is the maximum value of the input plus output for a single request. `Qwen3.8-27B` supports up to 262144 tokens.
     - `--max-num-seqs` indicates the maximum number of requests that each DP group is allowed to process. If the number of requests sent to the service exceeds this limit, the excess requests will remain in a waiting state and will not be scheduled.
     - `--max-num-batched-tokens` represents the maximum number of tokens that the model can process in a single step. It is set to `16384`, same as the other platform examples.
     - `--gpu-memory-utilization` represents the proportion of HBM that vLLM will use for actual inference. Its essential function is to calculate the available kv_cache size. The default value is `0.9`.
     - `--quantization ascend` indicates that quantization is used. To disable quantization, remove this option.
     - `--enable-prefix-caching` enables prefix caching, which is the default behavior. To disable it, use `--no-enable-prefix-caching`.
+    - `--enable-auto-tool-choice` and `--tool-call-parser qwen3_coder` enable automatic tool selection and parse Qwen tool calls into OpenAI-compatible `tool_calls` responses.
     - `--speculative-config` uses `qwen3_5_mtp` for `Qwen3.8-27B` because it shares the same MTP head design as `Qwen3.5-27B`. On A2 the validated deployment uses `num_speculative_tokens: 3`.
     - `--compilation-config` contains configurations related to the aclgraph graph mode. `cudagraph_mode` is set to `FULL_DECODE_ONLY`, which is recommended. On A2 the validated deployment sets `cudagraph_capture_sizes` to `[4,8,16,32,64,128]`: with `num_speculative_tokens = 3`, each capture size is a multiple of `num_speculative_tokens + 1 = 4`, so the actual decode batch size hits a captured graph.
     - `--additional-config` contains Ascend-specific optimization options:
@@ -427,6 +441,8 @@ Before starting the service:
         export VLLM_USE_MODELSCOPE=True
 
         vllm serve $MODEL_PATH \
+            --enable-auto-tool-choice \
+            --tool-call-parser qwen3_coder \
             --host 0.0.0.0 \
             --port 8000 \
             --tensor-parallel-size 4 \
@@ -451,6 +467,7 @@ Before starting the service:
     - `--gpu-memory-utilization` represents the proportion of HBM that vLLM will use for actual inference. Configure this value according to the actual device memory; setting it too high may cause OOM. The default value is `0.9`.
     - `--mamba-ssm-cache-dtype` sets the data type of the Mamba SSM cache. On Atlas 300I Duo, only `float16` is supported.
     - `--dtype float16` must be set on Atlas 300I Duo. These devices only support the FP16 data type.
+    - `--enable-auto-tool-choice` and `--tool-call-parser qwen3_coder` enable automatic tool selection and parse Qwen tool calls into OpenAI-compatible `tool_calls` responses.
     - `--speculative-config` enables the MTP head shipped with `Qwen3.8-27B` via the `mtp` method; earlier releases spelled this method `qwen3_5_mtp`. On Atlas 300I Duo, it is recommended to set `num_speculative_tokens` to `1`.
     - `--compilation-config` contains configurations related to the aclgraph graph mode. The most significant configurations are `"cudagraph_mode"` and `"cudagraph_capture_sizes"`, which have the following meanings:
         - `"cudagraph_mode"`: represents the specific graph mode. Currently, `"PIECEWISE"` and `"FULL_DECODE_ONLY"` are supported. The graph mode is mainly used to reduce the cost of operator dispatch. Currently, `"FULL_DECODE_ONLY"` is recommended.
@@ -466,9 +483,7 @@ INFO:     Waiting for application startup.
 INFO:     Application startup complete.
 ```
 
-### 5.2 Prefill-Decode Disaggregation (Atlas 800I A3) {: #52-prefill-decode-disaggregation-atlas-800i-a3 }
-
-For the A2 example, see [Section 5.2.4](#524-prefill-decode-disaggregation-atlas-800i-a2).
+### 5.2 Prefill-Decode Disaggregation {: #52-prefill-decode-disaggregation }
 
 PD disaggregation separates Prefill and Decode into different service groups. Prefill groups process large prompt chunks with a large `--max-num-batched-tokens` in eager mode; Decode groups serve token generation with a small `--max-num-batched-tokens`, `FULL_DECODE_ONLY` aclgraph, and the recompute scheduler. A Pull proxy forwards each request to Prefill first and then to Decode, and Decode pulls the KV cache from Prefill through Mooncake.
 
@@ -481,592 +496,682 @@ sysctl -w vm.swappiness=0 && echo OK   # dry-run the write permission; "OK" mean
 
 The scripts run under `set -euo pipefail`; a `sysctl` call that fails (for example `kernel.sched_migration_cost_ns`, which the EEVDF scheduler removed in Linux 6.6+) aborts the launch, so the scripts guard each tuning call with `|| true`.
 
-This example deploys **3P1D on one 16-NPU Atlas 800I A3 host** with the `Qwen3.8-27B-w8a8c8` checkpoint and C8 (`--kv-cache-dtype int8`), for the 64K-input / 1K-output workload with a 0% prefix-cache hit rate. Each service group uses TP2 on 2 NPUs. "3P1D" describes four service groups; it does not mean that P and D must occupy separate hosts.
+We recommend using Mooncake for deployment. Refer to [Mooncake](../features/pd_disaggregation_mooncake_multi_node.md) for the general PD disaggregation workflow. The A3 and 950PR&950DT examples use `MooncakeConnectorV2`; the A2 example uses `MooncakeConnectorV1` (verified on hardware). Both are listed in [Section 5.3](#53-request-forwarding).
 
-| Service group | Physical devices | TP | DP | HTTP port | Mooncake KV port | `engine_id` |
-|---------------|------------------|----|----|-----------|------------------|-------------|
-| Prefill P0    | 8,9              | 2  | 1  | 8081      | 58010            | 0           |
-| Prefill P1    | 10,11            | 2  | 1  | 8082      | 58020            | 1           |
-| Prefill P2    | 12,13            | 2  | 1  | 8083      | 58030            | 2           |
-| Decode D0     | 14,15            | 2  | 1  | 8088      | 58080            | 7           |
+Each hardware profile has its own tab below.
 
-We recommend using Mooncake for deployment. Refer to [Mooncake](../features/pd_disaggregation_mooncake_multi_node.md) for the general PD disaggregation workflow. This example uses `MooncakeConnectorV2` with the standard Pull proxy in [Section 5.4](#54-request-forwarding).
+=== "950PR&950DT Products"
 
-#### 5.2.1 Prefill Service Group
+    This example deploys **4P1D on one 950-series host** with the `Qwen3.8-27B-w8a8c8-mxfp8` checkpoint and C8 (`--kv-cache-dtype mxfp8`). Each group is single-NPU TP1, following the DP-first principle for this model size. P1-P4 use the same script with different `ASCEND_RT_VISIBLE_DEVICES` `(0/1/2/3)`, HTTP port (9090/9092/9094/9096), Mooncake `kv_port` (58010/58020/58030/58040), and `engine_id` `3/4/5/6`. The values below are for P1.
 
-Create `run_p.sh` on the A3 host. P0, P1, and P2 use the same script with different `ASCEND_RT_VISIBLE_DEVICES`, HTTP port, Mooncake `kv_port`, and `engine_id`. The values below are for P0.
+    | Service group | NPUs | TP | DP | HTTP port | Mooncake KV port | `engine_id` |
+    | ------------- | ---- | -- | -- | --------- | ---------------- | ----------- |
+    | Prefill P1-P4 | 0-3 | 1 | 1 | 9090/9092/9094/9096 | 58010/58020/58030/58040 | `3/4/5/6` |
+    | Decode D | 4 | 1 | 1 | 10000 | 58080 | 2 |
 
-```shell
-#!/usr/bin/env bash
-set -euo pipefail
+    Before starting:
 
-unset ftp_proxy
-unset https_proxy
-unset http_proxy
+    - Each Prefill script hardcodes its own `ASCEND_RT_VISIBLE_DEVICES` (P1=`0`, P2=`1`, P3=`2`, P4=`3`); edit the export line in each copy before running.
 
-MODEL_PATH="<LOCAL_W8A8C8_MODEL_PATH>"   # e.g. Qwen3.8-27B-w8a8c8
+    **Key Parameter Descriptions:**
 
-export ASCEND_RT_VISIBLE_DEVICES=8,9
-export PYTORCH_NPU_ALLOC_CONF="expandable_segments:True"
-export OMP_NUM_THREADS=1
-sysctl -w vm.swappiness=0 || true
-sysctl -w kernel.numa_balancing=0 || true
-sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
-export TASK_QUEUE_ENABLE=2
+    - `--async-scheduling` enables asynchronous scheduling to overlap CPU scheduling work with model execution.
+    - `--distributed-executor-backend mp` uses multiprocessing on each node for the local workers.
+    - `--no-disable-hybrid-kv-cache-manager` keeps the hybrid KV cache manager enabled, which manages the Gated DeltaNet recurrent state and the full-attention KV cache in one place for this hybrid-attention model.
+    - `ASCEND_LOCAL_COMM_RES` selects the local communication resource layout of the 950-series fabric; both roles pin version `1.3` in the validated image — keep the version exactly as shown when changing images.
+    - Both the Prefill and Decode services set `--enable-auto-tool-choice` and `--tool-call-parser qwen3_coder` so tool-call requests work through the proxy; keep these options identical on both roles.
+    - `HCCL_OP_EXPANSION_MODE="AI_CPU"` routes small HCCL collectives to the AI CPU cores; the A2/A3 examples in section 5.1 use AIV for the same purpose instead.
 
-# HCCL_OP_EXPANSION_MODE="AIV" is only used on the Decode side; unset any
-# value inherited from a previous Decode/co-located session in this terminal,
-# otherwise long-input Prefill slows down.
-unset HCCL_OP_EXPANSION_MODE
+    **Prefill:**
 
-# Single-host deployment; use the host service IP for multi-host deployment
-export HCCL_IF_IP="127.0.0.1"
-export HCCL_BUFFSIZE=1024
-export VLLM_KV_CACHE_LAYOUT=HND
-export ASCEND_BUFFER_POOL="0:0"
-# e.g. enp48s3u1u1; find the active NIC with "ip a" (do not use "lo",
-# or Mooncake transfer setup fails)
-export NETWORK_CARD_NAME="<SERVICE_NETWORK_INTERFACE>"
-export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+    ```shell
+    #!/usr/bin/env bash
+    set -euo pipefail
 
-vllm serve "${MODEL_PATH}" \
-    --host 0.0.0.0 \
-    --port 8081 \
-    --data-parallel-size 1 \
-    --tensor-parallel-size 2 \
-    --kv-cache-dtype int8 \
-    --served-model-name "qwen3.8" \
-    --max-model-len 262144 \
-    --max-num-batched-tokens 16384 \
-    --max-num-seqs 32 \
-    --gpu-memory-utilization 0.9 \
-    --enforce-eager \
-    --no-enable-prefix-caching \
-    --trust-remote-code \
-    --distributed-executor-backend mp \
-    --no-disable-hybrid-kv-cache-manager \
-    --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
-    --additional-config '{"enable_cpu_binding": true, "enable_flashcomm1": true}' \
-    --kv-transfer-config '{
-        "kv_connector": "MooncakeConnectorV2",
-        "kv_buffer_device": "npu",
-        "kv_role": "kv_producer",
-        "kv_port": "58010",
-        "engine_id": "0",
-        "kv_connector_extra_config": {
-            "prefill": {"dp_size": 1, "tp_size": 2},
-            "decode":  {"dp_size": 1, "tp_size": 2}
+    unset ftp_proxy
+    unset https_proxy
+    unset http_proxy
+
+    MODEL_PATH="<LOCAL_W8A8C8_MODEL_PATH>"   # e.g. Qwen3.8-27B-w8a8c8-mxfp8
+
+    export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+    export ASCEND_RT_VISIBLE_DEVICES=0
+    export PYTORCH_NPU_ALLOC_CONF="expandable_segments:True"
+    export OMP_NUM_THREADS=1
+    sysctl -w vm.swappiness=0 || true
+    sysctl -w kernel.numa_balancing=0 || true
+    sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
+    export TASK_QUEUE_ENABLE=1
+
+    # Single-host deployment; use the host service IP for multi-host deployment
+    export HCCL_IF_IP="127.0.0.1"
+    export HCCL_OP_EXPANSION_MODE="AI_CPU"
+    export HCCL_BUFFSIZE=1024
+    export ASCEND_BUFFER_POOL="0:0"
+    # e.g. enp48s3u1u1; find the active NIC with "ip a" (do not use "lo",
+    # or Mooncake transfer setup fails)
+    export NETWORK_CARD_NAME="<SERVICE_NETWORK_INTERFACE>"
+    export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+
+    vllm serve "${MODEL_PATH}" \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_coder \
+        --served-model-name "qwen3.8" \
+        --host 0.0.0.0 \
+        --port 9090 \
+        --data-parallel-size 1 \
+        --tensor-parallel-size 1 \
+        --kv-cache-dtype mxfp8 \
+        --max-model-len 262144 \
+        --max-num-batched-tokens 16384 \
+        --max-num-seqs 32 \
+        --gpu-memory-utilization 0.90 \
+        --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
+        --trust-remote-code \
+        --async-scheduling \
+        --enforce-eager \
+        --mm-processor-cache-gb 3 \
+        --mm-encoder-tp-mode data \
+        --mm-processor-cache-type shm \
+        --additional-config '{"enable_cpu_binding": true, "enable_flashcomm1": true}' \
+        --distributed-executor-backend mp \
+        --no-disable-hybrid-kv-cache-manager \
+        --kv-transfer-config '{
+            "kv_connector": "MooncakeConnectorV2",
+            "kv_buffer_device": "npu",
+            "kv_role": "kv_producer",
+            "kv_port": "58010",
+            "engine_id": "3",
+            "kv_connector_extra_config": {
+                "prefill": {"dp_size": 1, "tp_size": 1},
+                "decode":  {"dp_size": 1, "tp_size": 1}
+            }
+        }'
+    ```
+
+    **Decode:**
+
+    ```shell
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    unset ftp_proxy
+    unset https_proxy
+    unset http_proxy
+
+    MODEL_PATH="<LOCAL_W8A8C8_MODEL_PATH>"
+
+    export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+    export ASCEND_RT_VISIBLE_DEVICES=4
+    export PYTORCH_NPU_ALLOC_CONF="expandable_segments:True"
+    export OMP_NUM_THREADS=1
+    sysctl -w vm.swappiness=0 || true
+    sysctl -w kernel.numa_balancing=0 || true
+    sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
+    export TASK_QUEUE_ENABLE=1
+
+    export HCCL_IF_IP="127.0.0.1"
+    export HCCL_OP_EXPANSION_MODE="AI_CPU"
+    export HCCL_BUFFSIZE=1024
+    export ASCEND_BUFFER_POOL="0:0"
+    # e.g. enp48s3u1u1; find the active NIC with "ip a" (do not use "lo",
+    # or Mooncake transfer setup fails)
+    export NETWORK_CARD_NAME="<SERVICE_NETWORK_INTERFACE>"
+    export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+
+    vllm serve "${MODEL_PATH}" \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_coder \
+        --served-model-name "qwen3.8" \
+        --host 0.0.0.0 \
+        --port 10000 \
+        --data-parallel-size 1 \
+        --tensor-parallel-size 1 \
+        --kv-cache-dtype mxfp8 \
+        --max-model-len 262144 \
+        --max-num-batched-tokens 512 \
+        --max-num-seqs 32 \
+        --gpu-memory-utilization 0.90 \
+        --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
+        --trust-remote-code \
+        --async-scheduling \
+        --mm-processor-cache-gb 3 \
+        --mm-encoder-tp-mode data \
+        --mm-processor-cache-type shm \
+        --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
+        --additional-config '{"enable_cpu_binding": true, "scheduler_config": {"recompute_scheduler_enable": true}}' \
+        --distributed-executor-backend mp \
+        --no-disable-hybrid-kv-cache-manager \
+        --kv-transfer-config '{
+            "kv_connector": "MooncakeConnectorV2",
+            "kv_buffer_device": "npu",
+            "kv_role": "kv_consumer",
+            "kv_port": "58080",
+            "engine_id": "2",
+            "kv_connector_extra_config": {
+                "prefill": {"dp_size": 1, "tp_size": 1},
+                "decode":  {"dp_size": 1, "tp_size": 1}
+            }
+        }'
+    ```
+
+    **Proxy:**
+
+    After all services report ready, start the standard Pull proxy on the same host:
+
+    ```shell
+    unset ftp_proxy
+    unset https_proxy
+    unset http_proxy
+
+    python load_balance_proxy_server_example.py \
+        --port 8090 \
+        --host 0.0.0.0 \
+        --prefiller-hosts 127.0.0.1 127.0.0.1 127.0.0.1 127.0.0.1 \
+        --prefiller-ports 9090 9092 9094 9096 \
+        --decoder-hosts 127.0.0.1 \
+        --decoder-ports 10000
+    ```
+
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    unset ftp_proxy
+    unset https_proxy
+    unset http_proxy
+
+    python3 -m coord \
+        --host 0.0.0.0 \
+        --port 8090 \
+        --prefill "127.0.0.1:9090" \
+        --prefill "127.0.0.1:9092" \
+        --prefill "127.0.0.1:9094" \
+        --prefill "127.0.0.1:9096" \
+        --decode "127.0.0.1:10000"
+    ```
+
+    Send client requests to `http://<HOST_IP>:8090`.
+
+    **Service Verification:**
+
+    Check `/health` on all four Prefill ports and the Decode port:
+
+    ```bash
+    curl --fail http://127.0.0.1:9090/health
+    curl --fail http://127.0.0.1:9092/health
+    curl --fail http://127.0.0.1:9094/health
+    curl --fail http://127.0.0.1:9096/health
+    curl --fail http://127.0.0.1:10000/health
+    ```
+
+    After all services report ready, start the proxy (see **Proxy** above) and verify the complete PD path:
+
+    ```bash
+    curl --fail http://127.0.0.1:8090/v1/chat/completions \
+        -H "Content-Type: application/json" \
+        -d '{"model": "qwen3.8", "messages": [{"role": "user", "content": "Who are you?"}], "max_tokens": 16}'
+    ```
+
+    **C8 requirements for PD:**
+
+    - P and D must use the same checkpoint revision, tokenizer, quantization metadata, and `--kv-cache-dtype mxfp8`.
+    - C8 (`--kv-cache-dtype mxfp8`) is supported on 950PR&950DT Products only. With it enabled, `--block-size` must be a multiple of 512 (it defaults to 512 if unset).
+    - After the PD data path is up, check outputs for repeated punctuation or abnormal repetition, which indicate a KV-transfer or quantization mismatch.
+
+=== "Atlas 800I A3"
+
+    This example deploys **3P1D on one 16-NPU Atlas 800I A3 host** with the `Qwen3.8-27B-w8a8c8` checkpoint and C8 (`--kv-cache-dtype int8`), for the 64K-input / 1K-output workload with a 0% prefix-cache hit rate. Each service group uses TP2 on 2 NPUs. "3P1D" describes four service groups; it does not mean that P and D must occupy separate hosts.
+
+    | Service group | Physical devices | TP | DP | HTTP port | Mooncake KV port | `engine_id` |
+    |---------------|------------------|----|----|-----------|------------------|-------------|
+    | Prefill P0    | 8,9              | 2  | 1  | 8081      | 58010            | 0           |
+    | Prefill P1    | 10,11            | 2  | 1  | 8082      | 58020            | 1           |
+    | Prefill P2    | 12,13            | 2  | 1  | 8083      | 58030            | 2           |
+    | Decode D0     | 14,15            | 2  | 1  | 8088      | 58080            | 7           |
+
+    Before starting:
+
+    - Run P and D in separate terminals. P0, P1, and P2 use the same Prefill script with different `ASCEND_RT_VISIBLE_DEVICES`, HTTP port, Mooncake `kv_port`, and `engine_id` values.
+    - Confirm the host-wide `sysctl` settings above once per host.
+
+    **Prefill:**
+
+    Create `run_p.sh` on the A3 host:
+
+    ```shell
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    unset ftp_proxy
+    unset https_proxy
+    unset http_proxy
+
+    MODEL_PATH="<LOCAL_W8A8C8_MODEL_PATH>"   # e.g. Qwen3.8-27B-w8a8c8
+
+    export ASCEND_RT_VISIBLE_DEVICES=8,9
+    export PYTORCH_NPU_ALLOC_CONF="expandable_segments:True"
+    export OMP_NUM_THREADS=1
+    sysctl -w vm.swappiness=0 || true
+    sysctl -w kernel.numa_balancing=0 || true
+    sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
+    export TASK_QUEUE_ENABLE=2
+
+    # HCCL_OP_EXPANSION_MODE="AIV" is only used on the Decode side; unset any
+    # value inherited from a previous Decode/co-located session in this terminal,
+    # otherwise long-input Prefill slows down.
+    unset HCCL_OP_EXPANSION_MODE
+
+    # Single-host deployment; use the host service IP for multi-host deployment
+    export HCCL_IF_IP="127.0.0.1"
+    export HCCL_BUFFSIZE=1024
+    export VLLM_KV_CACHE_LAYOUT=HND
+    export ASCEND_BUFFER_POOL="0:0"
+    # e.g. enp48s3u1u1; find the active NIC with "ip a" (do not use "lo",
+    # or Mooncake transfer setup fails)
+    export NETWORK_CARD_NAME="<SERVICE_NETWORK_INTERFACE>"
+    export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+
+    vllm serve "${MODEL_PATH}" \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_coder \
+        --host 0.0.0.0 \
+        --port 8081 \
+        --data-parallel-size 1 \
+        --tensor-parallel-size 2 \
+        --kv-cache-dtype int8 \
+        --served-model-name "qwen3.8" \
+        --max-model-len 262144 \
+        --max-num-batched-tokens 16384 \
+        --max-num-seqs 32 \
+        --gpu-memory-utilization 0.9 \
+        --enforce-eager \
+        --no-enable-prefix-caching \
+        --trust-remote-code \
+        --distributed-executor-backend mp \
+        --no-disable-hybrid-kv-cache-manager \
+        --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
+        --additional-config '{"enable_cpu_binding": true, "enable_flashcomm1": true}' \
+        --kv-transfer-config '{
+            "kv_connector": "MooncakeConnectorV2",
+            "kv_buffer_device": "npu",
+            "kv_role": "kv_producer",
+            "kv_port": "58010",
+            "engine_id": "0",
+            "kv_connector_extra_config": {
+                "prefill": {"dp_size": 1, "tp_size": 2},
+                "decode":  {"dp_size": 1, "tp_size": 2}
+            }
+        }'
+    ```
+
+    Run the script once per Prefill group in separate terminals:
+
+    ```shell
+    bash run_p.sh   # P0; repeat with P1/P2 values for the other two groups
+    ```
+
+    If a Prefill service does not become ready, confirm that its two devices are free, and that its HTTP port and Mooncake KV port are unused.
+
+    **Decode:**
+
+    Create `run_d.sh` on the same host. Use the same checkpoint, tokenizer, `--served-model-name`, and MTP configuration as Prefill.
+
+    ```shell
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    unset ftp_proxy
+    unset https_proxy
+    unset http_proxy
+
+    MODEL_PATH="<LOCAL_W8A8C8_MODEL_PATH>"
+
+    export ASCEND_RT_VISIBLE_DEVICES=14,15
+    export PYTORCH_NPU_ALLOC_CONF="expandable_segments:True"
+    export OMP_NUM_THREADS=1
+    sysctl -w vm.swappiness=0 || true
+    sysctl -w kernel.numa_balancing=0 || true
+    sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
+    export TASK_QUEUE_ENABLE=1
+
+    export HCCL_IF_IP="127.0.0.1"
+    export HCCL_OP_EXPANSION_MODE="AIV"
+    export HCCL_BUFFSIZE=1024
+    export VLLM_KV_CACHE_LAYOUT=HND
+    export ASCEND_BUFFER_POOL="0:0"
+    # e.g. enp48s3u1u1; find the active NIC with "ip a" (do not use "lo",
+    # or Mooncake transfer setup fails)
+    export NETWORK_CARD_NAME="<SERVICE_NETWORK_INTERFACE>"
+    export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+
+    vllm serve "${MODEL_PATH}" \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_coder \
+        --host 0.0.0.0 \
+        --port 8088 \
+        --data-parallel-size 1 \
+        --tensor-parallel-size 2 \
+        --kv-cache-dtype int8 \
+        --served-model-name "qwen3.8" \
+        --max-model-len 262144 \
+        --max-num-batched-tokens 512 \
+        --max-num-seqs 32 \
+        --gpu-memory-utilization 0.90 \
+        --dtype bfloat16 \
+        --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
+        --no-enable-prefix-caching \
+        --trust-remote-code \
+        --distributed-executor-backend mp \
+        --no-disable-hybrid-kv-cache-manager \
+        --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
+        --additional-config '{"enable_cpu_binding": true, "enable_flashcomm1": true, "scheduler_config": {"recompute_scheduler_enable": true}}' \
+        --kv-transfer-config '{
+            "kv_connector": "MooncakeConnectorV2",
+            "kv_buffer_device": "npu",
+            "kv_role": "kv_consumer",
+            "kv_port": "58080",
+            "engine_id": "7",
+            "kv_connector_extra_config": {
+                "prefill": {"dp_size": 1, "tp_size": 2},
+                "decode":  {"dp_size": 1, "tp_size": 2}
+            }
+        }'
+    ```
+
+    ```shell
+    bash run_d.sh
+    ```
+
+    **Proxy:**
+
+    After all P and D services report ready, start the standard Pull proxy on the same host. Run the command from the directory containing `load_balance_proxy_server_example.py` (see [Section 5.3](#53-request-forwarding)):
+
+    ```shell
+    unset ftp_proxy
+    unset https_proxy
+    unset http_proxy
+
+    python load_balance_proxy_server_example.py \
+        --port 8199 \
+        --host 0.0.0.0 \
+        --prefiller-hosts 127.0.0.1 127.0.0.1 127.0.0.1 \
+        --prefiller-ports 8081 8082 8083 \
+        --decoder-hosts 127.0.0.1 \
+        --decoder-ports 8088
+    ```
+
+    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+    ```shell
+    unset ftp_proxy
+    unset https_proxy
+    unset http_proxy
+
+    python3 -m coord \
+        --host 0.0.0.0 \
+        --port 8199 \
+        --prefill "127.0.0.1:8081" \
+        --prefill "127.0.0.1:8082" \
+        --prefill "127.0.0.1:8083" \
+        --decode "127.0.0.1:8088"
+    ```
+
+    Send client requests to `http://<HOST_IP>:8199`.
+
+    **Service Verification:**
+
+    Check `/health` on all three Prefill ports and the Decode port:
+
+    ```bash
+    curl --fail http://127.0.0.1:8081/health
+    curl --fail http://127.0.0.1:8082/health
+    curl --fail http://127.0.0.1:8083/health
+    curl --fail http://127.0.0.1:8088/health
+    ```
+
+    After all services report ready, start the proxy (see **Proxy** above) and verify the complete PD path:
+
+    ```bash
+    curl --fail http://127.0.0.1:8199/v1/chat/completions \
+        -H "Content-Type: application/json" \
+        -d '{"model": "qwen3.8", "messages": [{"role": "user", "content": "Who are you?"}], "max_tokens": 16}'
+    ```
+
+    **Key Parameter Descriptions:**
+
+    The P:D group ratio and the parameter values in the two scripts should be adapted to the workload:
+
+    - P and D must use the same `Qwen3.8-27B-w8a8c8` checkpoint revision, tokenizer, quantization metadata, and `--kv-cache-dtype int8`.
+    - `VLLM_KV_CACHE_LAYOUT=HND` selects the HND KV layout required by the Mooncake KV transfer when the cache uses the C8 INT8 layout; set it on both roles.
+    - `--distributed-executor-backend mp` runs the local workers as separate processes, and `--no-disable-hybrid-kv-cache-manager` keeps the hybrid KV cache manager enabled: it manages the Gated DeltaNet recurrent state and the full-attention KV cache in one place for this hybrid-attention model.
+    - Both the Prefill and Decode services set `--enable-auto-tool-choice` and `--tool-call-parser qwen3_coder` so tool-call requests work through the proxy; keep these options identical on both roles.
+    - The P:D group ratio follows the workload. Workloads dominated by long, uncached inputs (e.g., long-context summarization over unique documents) need more Prefill groups; workloads with a high prefix-cache hit rate spend most wall time in decode and shift capacity toward Decode (e.g., 1P2D).
+    - On Prefill, `--max-num-batched-tokens` bounds the tokens prefilled per round; a longer prompt is split into multiple rounds. The example uses `16384`, unified with the other PD recipes in this tutorial. Scale it up within the HBM activation budget when a prompt should be prefilled in a single round; a cold request of the full length can transiently exceed the activation budget and cause OOM.
+    - `--max-num-seqs` on Prefill bounds concurrent prefill batches per group. Keep it small for long-input workloads so each chunk gets the full HBM activation budget; larger values are reasonable for short inputs.
+    - Qwen3.8-27B is a hybrid-attention model: only 16 of 64 layers use full attention, and the other 48 Gated DeltaNet layers carry a recurrent state. To enable prefix caching in PD mode, replace `--no-enable-prefix-caching` with `--enable-prefix-caching` on P and D, and keep the choice identical on both roles; the recurrent-state cache is aligned with the KV blocks automatically, no extra flag is needed.
+    - The FLA Ascend C prefill kernel for the linear-attention layers is enabled automatically on hardware profiles that support it, so no extra configuration is needed for prefill throughput.
+    - `HCCL_OP_EXPANSION_MODE="AIV"` is set only on Decode. Do not export it (directly or through a shared terminal) when launching Prefill; long-input prefill slows down with AIV.
+    - Keep `--served-model-name`, the checkpoint, and the MTP `method`/`num_speculative_tokens` identical on P and D; change them only together.
+    - On Decode, the `cudagraph_capture_sizes` are coupled to MTP: with `num_speculative_tokens = N`, each capture size must be a multiple of `N + 1`. The default capture sizes follow this rule automatically; only when overriding them explicitly, regenerate the list accordingly (e.g., `N = 4` → `5, 10, 15, ...`) — otherwise the actual decode batch size cannot hit a captured graph, aclgraph silently falls back to eager, and TPOT degrades.
+    - `engine_id` must be unique across all services in the same PD cluster. Each service must also use its own HTTP port and Mooncake KV port.
+    - If multiple PD deployments run on the same host, stagger their HTTP and Mooncake KV ports.
+
+=== "Atlas 800I A2"
+
+    This example deploys **1P1D on one 8-NPU Atlas 800I A2 host**, with each service group using TP2 on 2 NPUs. On A2 (8 x 64GB per node), TP2 is the recommended group size: TP1 does not provide enough HBM headroom for the 262144-token context, and TP4 would leave only 2 NPUs for the whole PD cluster.
+
+    The launch flow follows the Atlas 800I A3 tab: the same `sysctl` prerequisites, the same Mooncake workflow, and the standard Pull proxy in [Section 5.3](#53-request-forwarding). The differences are listed below.
+
+    | Service group | Physical devices | TP | DP | HTTP port | Mooncake KV port | `engine_id` |
+    |---------------|-----------------|----|----|-----------|------------------|-------------|
+    | Prefill P0    | 4,5             | 2  | 1  | 18081     | 58010            | 0           |
+    | Decode D0     | 0,1             | 2  | 1  | 18088     | 58080            | 7           |
+
+    Before starting:
+
+    - Run P and D in separate terminals.
+
+    **Prefill:**
+
+    Create `run_p_a2.sh` on the A2 host:
+
+    ```shell
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    unset ftp_proxy
+    unset https_proxy
+    unset http_proxy
+
+    MODEL_PATH="<LOCAL_W8A8C8_MODEL_PATH>"   # e.g. Qwen3.8-27B-w8a8c8
+
+    unset HCCL_OP_EXPANSION_MODE
+    export ASCEND_RT_VISIBLE_DEVICES=4,5
+    export PYTORCH_NPU_ALLOC_CONF="expandable_segments:True"
+    export OMP_NUM_THREADS=1
+    export HCCL_NPU_SOCKET_PORT_RANGE=61400-61499
+    sysctl -w vm.swappiness=0 || true
+    sysctl -w kernel.numa_balancing=0 || true
+    sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
+    export TASK_QUEUE_ENABLE=2
+    export HCCL_BUFFSIZE=1024
+    export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
+    export LD_LIBRARY_PATH=/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}
+    export ASCEND_BUFFER_POOL="0:0"
+
+    vllm serve "${MODEL_PATH}" \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_coder \
+        --served-model-name "qwen3.8" \
+        --host 0.0.0.0 \
+        --port 18081 \
+        --kv-cache-dtype int8 \
+        --data-parallel-size 1 \
+        --tensor-parallel-size 2 \
+        --max-model-len 262144 \
+        --max-num-batched-tokens 16384 \
+        --max-num-seqs 32 \
+        --gpu-memory-utilization 0.90 \
+        --enforce-eager \
+        --enable-prefix-caching \
+        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":4}' \
+        --trust-remote-code --async-scheduling \
+        --allowed-local-media-path / \
+        --quantization ascend \
+        --mm-processor-cache-gb 0 --mm-encoder-tp-mode data --mm-processor-cache-type shm \
+        --additional-config '{"enable_cpu_binding":true,"gdn_prefill_backend":"fla_npu"}' \
+        --distributed-executor-backend mp \
+        --no-disable-hybrid-kv-cache-manager \
+        --kv-transfer-config '{
+      "kv_connector": "MooncakeConnectorV1",
+      "kv_buffer_device": "npu",
+      "kv_role": "kv_producer",
+      "kv_port": "58010",
+      "engine_id": "0",
+      "kv_connector_extra_config": {
+        "prefill": {
+          "tp_size": 2,
+          "dp_size": 1
+        },
+        "decode": {
+          "dp_size": 1,
+          "tp_size": 2
         }
+      }
     }'
-```
+    ```
 
-Run the script once per Prefill group in separate terminals:
+    ```shell
+    bash run_p_a2.sh
+    ```
 
-```shell
-bash run_p.sh   # P0; repeat with P1/P2 values for the other two groups
-```
+    **Decode:**
 
-If a Prefill service does not become ready, confirm that its two devices are free, and that its HTTP port and Mooncake KV port are unused.
+    Create `run_d_a2.sh` on the same host. Use the same checkpoint, tokenizer, `--served-model-name`, and MTP configuration as Prefill.
 
-#### 5.2.2 Decode Service Group
+    ```shell
+    #!/usr/bin/env bash
+    set -euo pipefail
 
-Create `run_d.sh` on the same host. Use the same checkpoint, tokenizer, `--served-model-name`, and MTP configuration as Prefill.
+    unset ftp_proxy
+    unset https_proxy
+    unset http_proxy
 
-```shell
-#!/usr/bin/env bash
-set -euo pipefail
+    MODEL_PATH="<LOCAL_W8A8C8_MODEL_PATH>"
 
-unset ftp_proxy
-unset https_proxy
-unset http_proxy
+    export ASCEND_RT_VISIBLE_DEVICES=0,1
+    export PYTORCH_NPU_ALLOC_CONF="expandable_segments:True"
+    export OMP_NUM_THREADS=1
+    export HCCL_NPU_SOCKET_PORT_RANGE=61500-61599
+    sysctl -w vm.swappiness=0 || true
+    sysctl -w kernel.numa_balancing=0 || true
+    sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
+    export TASK_QUEUE_ENABLE=1
+    export HCCL_OP_EXPANSION_MODE="AIV"
+    export HCCL_BUFFSIZE=1024
+    export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
+    export LD_LIBRARY_PATH=/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}
+    export ASCEND_BUFFER_POOL="0:0"
 
-MODEL_PATH="<LOCAL_W8A8C8_MODEL_PATH>"
-
-export ASCEND_RT_VISIBLE_DEVICES=14,15
-export PYTORCH_NPU_ALLOC_CONF="expandable_segments:True"
-export OMP_NUM_THREADS=1
-sysctl -w vm.swappiness=0 || true
-sysctl -w kernel.numa_balancing=0 || true
-sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
-export TASK_QUEUE_ENABLE=1
-
-export HCCL_IF_IP="127.0.0.1"
-export HCCL_OP_EXPANSION_MODE="AIV"
-export HCCL_BUFFSIZE=1024
-export VLLM_KV_CACHE_LAYOUT=HND
-export ASCEND_BUFFER_POOL="0:0"
-# e.g. enp48s3u1u1; find the active NIC with "ip a" (do not use "lo",
-# or Mooncake transfer setup fails)
-export NETWORK_CARD_NAME="<SERVICE_NETWORK_INTERFACE>"
-export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
-
-vllm serve "${MODEL_PATH}" \
-    --host 0.0.0.0 \
-    --port 8088 \
-    --data-parallel-size 1 \
-    --tensor-parallel-size 2 \
-    --kv-cache-dtype int8 \
-    --served-model-name "qwen3.8" \
-    --max-model-len 262144 \
-    --max-num-batched-tokens 512 \
-    --max-num-seqs 32 \
-    --gpu-memory-utilization 0.90 \
-    --dtype bfloat16 \
-    --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
-    --no-enable-prefix-caching \
-    --trust-remote-code \
-    --distributed-executor-backend mp \
-    --no-disable-hybrid-kv-cache-manager \
-    --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
-    --additional-config '{"enable_cpu_binding": true, "enable_flashcomm1": true, "scheduler_config": {"recompute_scheduler_enable": true}}' \
-    --kv-transfer-config '{
-        "kv_connector": "MooncakeConnectorV2",
-        "kv_buffer_device": "npu",
-        "kv_role": "kv_consumer",
-        "kv_port": "58080",
-        "engine_id": "7",
-        "kv_connector_extra_config": {
-            "prefill": {"dp_size": 1, "tp_size": 2},
-            "decode":  {"dp_size": 1, "tp_size": 2}
+    vllm serve "${MODEL_PATH}" \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen3_coder \
+        --served-model-name "qwen3.8" \
+        --host 0.0.0.0 --port 18088 \
+        --kv-cache-dtype int8 \
+        --data-parallel-size 1 \
+        --tensor-parallel-size 2 \
+        --max-model-len 262144 \
+        --max-num-batched-tokens 512 \
+        --max-num-seqs 32 \
+        --gpu-memory-utilization 0.92 \
+        --compilation-config '{"cudagraph_capture_sizes":[5,10,15,20,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,105,110,115,120,125,130,135,140,145,150,155,160,180,200],"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --enable-prefix-caching \
+        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":4}' \
+        --trust-remote-code --async-scheduling \
+        --allowed-local-media-path / \
+        --quantization ascend --dtype bfloat16 \
+        --mm-processor-cache-gb 0 --mm-encoder-tp-mode data --mm-processor-cache-type shm \
+        --additional-config '{"enable_cpu_binding":true,"recompute_scheduler_enable":true}' \
+        --distributed-executor-backend mp \
+        --no-disable-hybrid-kv-cache-manager \
+        --kv-transfer-config '{
+      "kv_connector": "MooncakeConnectorV1",
+      "kv_buffer_device": "npu",
+      "kv_role": "kv_consumer",
+      "kv_port": "58080",
+      "engine_id": "7",
+      "kv_connector_extra_config": {
+        "prefill": {
+          "tp_size": 2,
+          "dp_size": 1
+        },
+        "decode": {
+          "dp_size": 1,
+          "tp_size": 2
         }
+      }
     }'
-```
+    ```
 
-```shell
-bash run_d.sh
-```
+    ```shell
+    bash run_d_a2.sh
+    ```
 
-#### 5.2.3 Proxy
+    **Proxy:**
 
-After all P and D services report ready, start the standard Pull proxy on the same host. Run the command from the directory containing `load_balance_proxy_server_example.py` (see [Section 5.4](#54-request-forwarding)):
+    After both services report ready, start the standard Pull proxy on the same host. Run the command from the directory containing `load_balance_proxy_server_example.py` (see [Section 5.3](#53-request-forwarding)):
 
-```shell
-unset ftp_proxy
-unset https_proxy
-unset http_proxy
+    ```shell
+    unset ftp_proxy
+    unset https_proxy
+    unset http_proxy
 
-python load_balance_proxy_server_example.py \
-    --port 8199 \
-    --host 0.0.0.0 \
-    --prefiller-hosts 127.0.0.1 127.0.0.1 127.0.0.1 \
-    --prefiller-ports 8081 8082 8083 \
-    --decoder-hosts 127.0.0.1 \
-    --decoder-ports 8088
-```
+    python load_balance_proxy_server_example.py \
+        --port 8199 \
+        --host 0.0.0.0 \
+        --prefiller-hosts 127.0.0.1 \
+        --prefiller-ports 18081 \
+        --decoder-hosts 127.0.0.1 \
+        --decoder-ports 18088
+    ```
 
-Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Send client requests to `http://<HOST_IP>:8199`.
 
-```shell
-unset ftp_proxy
-unset https_proxy
-unset http_proxy
+    **Service Verification:**
 
-python3 -m coord \
-    --host 0.0.0.0 \
-    --port 8199 \
-    --prefill "127.0.0.1:8081" \
-    --prefill "127.0.0.1:8082" \
-    --prefill "127.0.0.1:8083" \
-    --decode "127.0.0.1:8088"
-```
+    Check `/health` on both services:
 
-Send client requests to `http://<HOST_IP>:8199`.
+    ```bash
+    curl --fail http://127.0.0.1:18081/health
+    curl --fail http://127.0.0.1:18088/health
+    ```
 
-**Key Parameter Descriptions:**
+    After both services report ready, start the proxy (see **Proxy** above) and verify the complete PD path:
 
-The P:D group ratio and the parameter values in the two scripts should be adapted to the workload:
+    ```bash
+    curl --fail http://127.0.0.1:8199/v1/chat/completions \
+        -H "Content-Type: application/json" \
+        -d '{"model": "qwen3.8", "messages": [{"role": "user", "content": "Who are you?"}], "max_tokens": 16}'
+    ```
 
-- P and D must use the same `Qwen3.8-27B-w8a8c8` checkpoint revision, tokenizer, quantization metadata, and `--kv-cache-dtype int8`.
-- `VLLM_KV_CACHE_LAYOUT=HND` selects the HND KV layout required by the Mooncake KV transfer when the cache uses the C8 INT8 layout; set it on both roles.
-- `--distributed-executor-backend mp` runs the local workers as separate processes, and `--no-disable-hybrid-kv-cache-manager` keeps the hybrid KV cache manager enabled: it manages the Gated DeltaNet recurrent state and the full-attention KV cache in one place for this hybrid-attention model.
+    **Key differences from the A3 example:**
 
-- The P:D group ratio follows the workload. Workloads dominated by long, uncached inputs (e.g., long-context summarization over unique documents) need more Prefill groups; workloads with a high prefix-cache hit rate spend most wall time in decode and shift capacity toward Decode (e.g., 1P2D).
-- On Prefill, `--max-num-batched-tokens` bounds the tokens prefilled per round; a longer prompt is split into multiple rounds. The example uses `16384`, unified with the other PD recipes in this tutorial. Scale it up within the HBM activation budget when a prompt should be prefilled in a single round; a cold request of the full length can transiently exceed the activation budget and cause OOM.
-- `--max-num-seqs` on Prefill bounds concurrent prefill batches per group. Keep it small for long-input workloads so each chunk gets the full HBM activation budget; larger values are reasonable for short inputs.
-- Qwen3.8-27B is a hybrid-attention model: only 16 of 64 layers use full attention, and the other 48 Gated DeltaNet layers carry a recurrent state. To enable prefix caching in PD mode, replace `--no-enable-prefix-caching` with `--enable-prefix-caching` on P and D, and keep the choice identical on both roles; the recurrent-state cache is aligned with the KV blocks automatically, no extra flag is needed.
-- The FLA Ascend C prefill kernel for the linear-attention layers is enabled automatically on hardware profiles that support it, so no extra configuration is needed for prefill throughput.
-- `HCCL_OP_EXPANSION_MODE="AIV"` is set only on Decode. Do not export it (directly or through a shared terminal) when launching Prefill; long-input prefill slows down with AIV.
-- Keep `--served-model-name`, the checkpoint, and the MTP `method`/`num_speculative_tokens` identical on P and D; change them only together.
-- On Decode, the `cudagraph_capture_sizes` are coupled to MTP: with `num_speculative_tokens = N`, each capture size must be a multiple of `N + 1`. The default capture sizes follow this rule automatically; only when overriding them explicitly, regenerate the list accordingly (e.g., `N = 4` → `5, 10, 15, ...`) — otherwise the actual decode batch size cannot hit a captured graph, aclgraph silently falls back to eager, and TPOT degrades.
-- `engine_id` must be unique across all services in the same PD cluster. Each service must also use its own HTTP port and Mooncake KV port.
-- If multiple PD deployments run on the same host, stagger their HTTP and Mooncake KV ports.
+    - `VLLM_ASCEND_ENABLE_FLASHCOMM1=1` is exported on both roles to enable the FlashComm communication optimization for TP2 groups. It is equivalent to `--additional-config '{"enable_flashcomm1": true}'` and enables sequence parallelism for dense Qwen3-family checkpoints, which reduces tensor-parallel communication for this dense model.
+    - `--async-scheduling` and `--distributed-executor-backend mp` are used on both roles (the A3 example does not set them).
+    - Prefill uses `--max-num-batched-tokens 16384` with `--max-num-seqs 32`, unified with the other PD recipes in this tutorial. Both roles use the same `--max-model-len 262144`.
+    - Decode uses `--max-num-seqs 32` with `cudagraph_capture_sizes` stepping by 5 up to 160 (plus 180 and 200 for headroom): each capture size is a multiple of `num_speculative_tokens + 1 = 5`. The A3 example uses `num_speculative_tokens = 3` with 4-multiples instead.
+    - Both roles set `--enable-auto-tool-choice` and `--tool-call-parser qwen3_coder` so tool-call requests work through the proxy.
+    - `HCCL_NPU_SOCKET_PORT_RANGE` pins the HCCL socket port range per role (`61400-61499` for Prefill and `61500-61599` for Decode) so that concurrent P and D launches on the same host do not contend for ports; adjust the ranges when running multiple PD deployments on one host.
 
-#### 5.2.4 Prefill-Decode Disaggregation (Atlas 800I A2) {: #524-prefill-decode-disaggregation-atlas-800i-a2 }
-
-This example deploys **1P1D on one 8-NPU Atlas 800I A2 host**, with each service group using TP2 on 2 NPUs. On A2 (8 x 64GB per node), TP2 is the recommended group size: TP1 does not provide enough HBM headroom for the 262144-token context, and TP4 would leave only 2 NPUs for the whole PD cluster.
-
-The launch flow follows [Section 5.2](#52-prefill-decode-disaggregation-atlas-800i-a3): the same `sysctl` prerequisites, the same Mooncake workflow, and the standard Pull proxy in [Section 5.4](#54-request-forwarding). The differences are listed below.
-
-| Service group | Physical devices | TP | DP | HTTP port | Mooncake KV port | `engine_id` |
-|---------------|-----------------|----|----|-----------|------------------|-------------|
-| Prefill P0    | 4,5             | 2  | 1  | 18081     | 58010            | 0           |
-| Decode D0     | 0,1             | 2  | 1  | 18088     | 58080            | 7           |
-
-##### Prefill Service Group
-
-Create `run_p_a2.sh` on the A2 host:
-
-```shell
-#!/usr/bin/env bash
-set -euo pipefail
-
-unset ftp_proxy
-unset https_proxy
-unset http_proxy
-
-MODEL_PATH="<LOCAL_W8A8_MODEL_PATH>"   # e.g. Qwen3.8-27B-w8a8
-
-unset HCCL_OP_EXPANSION_MODE
-export ASCEND_RT_VISIBLE_DEVICES=4,5
-export PYTORCH_NPU_ALLOC_CONF="expandable_segments:True"
-export OMP_NUM_THREADS=1
-export HCCL_NPU_SOCKET_PORT_RANGE=61400-61499
-sysctl -w vm.swappiness=0 || true
-sysctl -w kernel.numa_balancing=0 || true
-sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
-export TASK_QUEUE_ENABLE=2
-export HCCL_BUFFSIZE=1024
-export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
-export LD_LIBRARY_PATH=/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}
-export ASCEND_BUFFER_POOL="0:0"
-
-vllm serve "${MODEL_PATH}" \
-    --served-model-name "qwen3.8" \
-    --host 0.0.0.0 \
-    --port 18081 \
-    --data-parallel-size 1 \
-    --tensor-parallel-size 2 \
-    --max-model-len 262144 \
-    --max-num-batched-tokens 16384 \
-    --max-num-seqs 32 \
-    --gpu-memory-utilization 0.90 \
-    --enforce-eager \
-    --enable-prefix-caching \
-    --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":4}' \
-    --trust-remote-code --async-scheduling \
-    --allowed-local-media-path / \
-    --quantization ascend \
-    --mm-processor-cache-gb 0 --mm-encoder-tp-mode data --mm-processor-cache-type shm \
-    --additional-config '{"enable_cpu_binding":true,"gdn_prefill_backend":"fla_npu"}' \
-    --distributed-executor-backend mp \
-    --no-disable-hybrid-kv-cache-manager \
-    --kv-transfer-config '{
-  "kv_connector": "MooncakeConnectorV2",
-  "kv_buffer_device": "npu",
-  "kv_role": "kv_producer",
-  "kv_port": "58010",
-  "engine_id": "0",
-  "kv_connector_extra_config": {
-    "prefill": {
-      "tp_size": 2,
-      "dp_size": 1
-    },
-    "decode": {
-      "dp_size": 1,
-      "tp_size": 2
-    }
-  }
-}'
-```
-
-```shell
-bash run_p_a2.sh
-```
-
-##### Decode Service Group
-
-Create `run_d_a2.sh` on the same host. Use the same checkpoint, tokenizer, `--served-model-name`, and MTP configuration as Prefill.
-
-```shell
-#!/usr/bin/env bash
-set -euo pipefail
-
-unset ftp_proxy
-unset https_proxy
-unset http_proxy
-
-MODEL_PATH="<LOCAL_W8A8_MODEL_PATH>"
-
-export ASCEND_RT_VISIBLE_DEVICES=0,1
-export PYTORCH_NPU_ALLOC_CONF="expandable_segments:True"
-export OMP_NUM_THREADS=1
-export HCCL_NPU_SOCKET_PORT_RANGE=61500-61599
-sysctl -w vm.swappiness=0 || true
-sysctl -w kernel.numa_balancing=0 || true
-sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
-export TASK_QUEUE_ENABLE=1
-export HCCL_OP_EXPANSION_MODE="AIV"
-export HCCL_BUFFSIZE=1024
-export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
-export LD_LIBRARY_PATH=/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}
-export ASCEND_BUFFER_POOL="0:0"
-
-vllm serve "${MODEL_PATH}" \
-    --served-model-name "qwen3.8" \
-    --host 0.0.0.0 --port 18088 \
-    --data-parallel-size 1 \
-    --tensor-parallel-size 2 \
-    --max-model-len 262144 \
-    --max-num-batched-tokens 512 \
-    --max-num-seqs 12 \
-    --gpu-memory-utilization 0.92 \
-    --compilation-config '{"cudagraph_capture_sizes":[5,10,15,20,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,105,110,115,120,125,130,135,140,145,150,155,160,180,200],"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-    --enable-prefix-caching \
-    --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":4}' \
-    --trust-remote-code --async-scheduling \
-    --allowed-local-media-path / \
-    --quantization ascend --dtype bfloat16 \
-    --mm-processor-cache-gb 0 --mm-encoder-tp-mode data --mm-processor-cache-type shm \
-    --additional-config '{"enable_cpu_binding":true,"recompute_scheduler_enable":true}' \
-    --distributed-executor-backend mp \
-    --no-disable-hybrid-kv-cache-manager \
-    --kv-transfer-config '{
-  "kv_connector": "MooncakeConnectorV2",
-  "kv_buffer_device": "npu",
-  "kv_role": "kv_consumer",
-  "kv_port": "58080",
-  "engine_id": "7",
-  "kv_connector_extra_config": {
-    "prefill": {
-      "tp_size": 2,
-      "dp_size": 1
-    },
-    "decode": {
-      "dp_size": 1,
-      "tp_size": 2
-    }
-  }
-}'
-```
-
-```shell
-bash run_d_a2.sh
-```
-
-##### Proxy
-
-After both services report ready, start the standard Pull proxy on the same host. Run the command from the directory containing `load_balance_proxy_server_example.py` (see [Section 5.4](#54-request-forwarding)):
-
-```shell
-unset ftp_proxy
-unset https_proxy
-unset http_proxy
-
-python load_balance_proxy_server_example.py \
-    --port 8199 \
-    --host 0.0.0.0 \
-    --prefiller-hosts 127.0.0.1 \
-    --prefiller-ports 18081 \
-    --decoder-hosts 127.0.0.1 \
-    --decoder-ports 18088
-```
-
-Send client requests to `http://<HOST_IP>:8199`.
-
-**Key differences from the A3 example in [Section 5.2](#52-prefill-decode-disaggregation-atlas-800i-a3):**
-
-- `VLLM_ASCEND_ENABLE_FLASHCOMM1=1` is exported on both roles to enable the FlashComm communication optimization for TP2 groups. It is equivalent to `--additional-config '{"enable_flashcomm1": true}'` and enables sequence parallelism for dense Qwen3-family checkpoints, which reduces tensor-parallel communication for this dense model.
-- `--async-scheduling` and `--distributed-executor-backend mp` are used on both roles (the A3 example does not set them).
-- Prefill uses `--max-num-batched-tokens 16384` with `--max-num-seqs 32`, unified with the other PD recipes in this tutorial. Both roles use the same `--max-model-len 262144`.
-- Decode uses `--max-num-seqs 12` with `cudagraph_capture_sizes` stepping by 5 up to 160 (plus 180 and 200 for headroom): each capture size is a multiple of `num_speculative_tokens + 1 = 5`. The A3 example uses `num_speculative_tokens = 3` with 4-multiples instead.
-- `HCCL_NPU_SOCKET_PORT_RANGE` pins the HCCL socket port range per role (`61400-61499` for Prefill and `61500-61599` for Decode) so that concurrent P and D launches on the same host do not contend for ports; adjust the ranges when running multiple PD deployments on one host.
-
-### 5.3 Prefill-Decode Disaggregation (950PR&950DT Products) {: #53-prefill-decode-disaggregation-950pr950dt-products }
-
-This example deploys **4P1D on one 950-series host** with the `Qwen3.8-27B-w8a8c8-mxfp8` checkpoint and C8 (`--kv-cache-dtype mxfp8`). Each group is single-NPU TP1, following the DP-first principle for this model size. P1-P4 use the same script with different `ASCEND_RT_VISIBLE_DEVICES` `(0/1/2/3)`, HTTP port (9090/9092/9094/9096), Mooncake `kv_port` (58010/58020/58030/58040), and `engine_id` `3/4/5/6`. The values below are for P1.
-
-| Service group | NPUs | TP | DP | HTTP port | Mooncake KV port | `engine_id` |
-| ------------- | ---- | -- | -- | --------- | ---------------- | ----------- |
-| Prefill P1-P4 | 0-3 | 1 | 1 | 9090/9092/9094/9096 | 58010/58020/58030/58040 | `3/4/5/6` |
-| Decode D | 4 | 1 | 1 | 10000 | 58080 | 2 |
-
-**Key Parameter Descriptions:**
-
-- `--async-scheduling` enables asynchronous scheduling to overlap CPU scheduling work with model execution.
-- `--distributed-executor-backend mp` uses multiprocessing on each node for the local workers.
-- `--no-disable-hybrid-kv-cache-manager` keeps the hybrid KV cache manager enabled, which manages the Gated DeltaNet recurrent state and the full-attention KV cache in one place for this hybrid-attention model.
-- `ASCEND_LOCAL_COMM_RES` selects the local communication resource layout of the 950-series fabric; both roles pin version `1.3` in the validated image — keep the version exactly as shown when changing images.
-- `HCCL_OP_EXPANSION_MODE="AI_CPU"` routes small HCCL collectives to the AI CPU cores; the A2/A3 examples in section 5.1 use AIV for the same purpose instead.
-
-#### 5.3.1 Prefill Node
-
-```shell
-#!/usr/bin/env bash
-set -euo pipefail
-
-unset ftp_proxy
-unset https_proxy
-unset http_proxy
-
-MODEL_PATH="<LOCAL_W8A8C8_MODEL_PATH>"   # e.g. Qwen3.8-27B-w8a8c8-mxfp8
-
-export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
-export ASCEND_RT_VISIBLE_DEVICES=0
-export PYTORCH_NPU_ALLOC_CONF="expandable_segments:True"
-export OMP_NUM_THREADS=1
-sysctl -w vm.swappiness=0 || true
-sysctl -w kernel.numa_balancing=0 || true
-sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
-export TASK_QUEUE_ENABLE=1
-
-# Single-host deployment; use the host service IP for multi-host deployment
-export HCCL_IF_IP="127.0.0.1"
-export HCCL_OP_EXPANSION_MODE="AI_CPU"
-export HCCL_BUFFSIZE=1024
-export ASCEND_BUFFER_POOL="0:0"
-# e.g. enp48s3u1u1; find the active NIC with "ip a" (do not use "lo",
-# or Mooncake transfer setup fails)
-export NETWORK_CARD_NAME="<SERVICE_NETWORK_INTERFACE>"
-export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
-
-vllm serve "${MODEL_PATH}" \
-    --served-model-name "qwen3.8" \
-    --host 0.0.0.0 \
-    --port 9090 \
-    --data-parallel-size 1 \
-    --tensor-parallel-size 1 \
-    --kv-cache-dtype mxfp8 \
-    --max-model-len 262144 \
-    --max-num-batched-tokens 16384 \
-    --max-num-seqs 32 \
-    --gpu-memory-utilization 0.90 \
-    --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
-    --trust-remote-code \
-    --async-scheduling \
-    --enforce-eager \
-    --mm-processor-cache-gb 3 \
-    --mm-encoder-tp-mode data \
-    --mm-processor-cache-type shm \
-    --additional-config '{"enable_cpu_binding": true, "enable_flashcomm1": true}' \
-    --distributed-executor-backend mp \
-    --no-disable-hybrid-kv-cache-manager \
-    --kv-transfer-config '{
-        "kv_connector": "MooncakeConnectorV2",
-        "kv_buffer_device": "npu",
-        "kv_role": "kv_producer",
-        "kv_port": "58010",
-        "engine_id": "3",
-        "kv_connector_extra_config": {
-            "prefill": {"dp_size": 1, "tp_size": 1},
-            "decode":  {"dp_size": 1, "tp_size": 1}
-        }
-    }'
-```
-
-#### 5.3.2 Decode Node
-
-```shell
-#!/usr/bin/env bash
-set -euo pipefail
-
-unset ftp_proxy
-unset https_proxy
-unset http_proxy
-
-MODEL_PATH="<LOCAL_W8A8C8_MODEL_PATH>"
-
-export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
-export ASCEND_RT_VISIBLE_DEVICES=4
-export PYTORCH_NPU_ALLOC_CONF="expandable_segments:True"
-export OMP_NUM_THREADS=1
-sysctl -w vm.swappiness=0 || true
-sysctl -w kernel.numa_balancing=0 || true
-sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
-export TASK_QUEUE_ENABLE=1
-
-export HCCL_IF_IP="127.0.0.1"
-export HCCL_OP_EXPANSION_MODE="AI_CPU"
-export HCCL_BUFFSIZE=1024
-export ASCEND_BUFFER_POOL="0:0"
-# e.g. enp48s3u1u1; find the active NIC with "ip a" (do not use "lo",
-# or Mooncake transfer setup fails)
-export NETWORK_CARD_NAME="<SERVICE_NETWORK_INTERFACE>"
-export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
-
-vllm serve "${MODEL_PATH}" \
-    --served-model-name "qwen3.8" \
-    --host 0.0.0.0 \
-    --port 10000 \
-    --data-parallel-size 1 \
-    --tensor-parallel-size 1 \
-    --kv-cache-dtype mxfp8 \
-    --max-model-len 262144 \
-    --max-num-batched-tokens 512 \
-    --max-num-seqs 32 \
-    --gpu-memory-utilization 0.90 \
-    --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
-    --trust-remote-code \
-    --async-scheduling \
-    --mm-processor-cache-gb 3 \
-    --mm-encoder-tp-mode data \
-    --mm-processor-cache-type shm \
-    --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
-    --additional-config '{"enable_cpu_binding": true, "scheduler_config": {"recompute_scheduler_enable": true}}' \
-    --distributed-executor-backend mp \
-    --no-disable-hybrid-kv-cache-manager \
-    --kv-transfer-config '{
-        "kv_connector": "MooncakeConnectorV2",
-        "kv_buffer_device": "npu",
-        "kv_role": "kv_consumer",
-        "kv_port": "58080",
-        "engine_id": "2",
-        "kv_connector_extra_config": {
-            "prefill": {"dp_size": 1, "tp_size": 1},
-            "decode":  {"dp_size": 1, "tp_size": 1}
-        }
-    }'
-```
-
-#### 5.3.3 Proxy
-
-After all services report ready, start the standard Pull proxy on the same host:
-
-```shell
-unset ftp_proxy
-unset https_proxy
-unset http_proxy
-
-python load_balance_proxy_server_example.py \
-    --port 8090 \
-    --host 0.0.0.0 \
-    --prefiller-hosts 127.0.0.1 127.0.0.1 127.0.0.1 127.0.0.1 \
-    --prefiller-ports 9090 9092 9094 9096 \
-    --decoder-hosts 127.0.0.1 \
-    --decoder-ports 10000
-```
-
-Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
-
-```shell
-unset ftp_proxy
-unset https_proxy
-unset http_proxy
-
-python3 -m coord \
-    --host 0.0.0.0 \
-    --port 8090 \
-    --prefill "127.0.0.1:9090" \
-    --prefill "127.0.0.1:9092" \
-    --prefill "127.0.0.1:9094" \
-    --prefill "127.0.0.1:9096" \
-    --decode "127.0.0.1:10000"
-```
-
-Send client requests to `http://<HOST_IP>:8090`.
-
-**C8 requirements for PD:**
-
-- P and D must use the same checkpoint revision, tokenizer, quantization metadata, and `--kv-cache-dtype mxfp8`.
-- C8 (`--kv-cache-dtype mxfp8`) is supported on 950PR&950DT Products only. With it enabled, `--block-size` must be a multiple of 512 (it defaults to 512 if unset).
-- After the PD data path is up, check outputs for repeated punctuation or abnormal repetition, which indicate a KV-transfer or quantization mismatch.
-
-### 5.4 Request Forwarding {: #54-request-forwarding }
+### 5.3 Request Forwarding {: #53-request-forwarding }
 
 Use the proxy paired with the actual connector, rather than choosing it by hardware name. The standard proxy script is in `examples/disaggregated_prefill_v1/`; run the command from that directory. Replace the example hosts with reachable service IPs and use each service's HTTP port. `--served-model-name` is a server-side CLI parameter configured identically when launching P and D; the client is not involved in configuring it, but each client request must set its `model` field to that same served-model name (for example `"model": "qwen3.8"` in the request body).
 
 | Connector | Request Order | Proxy | Scope |
 | --------- | ------------- | ----- | ----- |
-| `MooncakeConnectorV2` | Proxy calls P, then D; D pulls KV | `load_balance_proxy_server_example.py` | A3, A2, and 950PR&950DT PD recipes in [Section 5.2](#52-prefill-decode-disaggregation-atlas-800i-a3), [Section 5.2.4](#524-prefill-decode-disaggregation-atlas-800i-a2), and [Section 5.3](#53-prefill-decode-disaggregation-950pr950dt-products) |
+| `MooncakeConnectorV2` | Proxy calls P, then D; D pulls KV | `load_balance_proxy_server_example.py` | A3 and 950PR&950DT tabs in [Section 5.2](#52-prefill-decode-disaggregation) |
+| `MooncakeConnectorV1` | Proxy calls P, then D; D pulls KV | `load_balance_proxy_server_example.py` | A2 tab in [Section 5.2](#52-prefill-decode-disaggregation); the A2 deployment is verified with V1 |
 
 Do not use a DP RPC port or a Mooncake KV-transfer port as a proxy backend. If requests reach the proxy but return no output, verify the P and D `/health` endpoints from the proxy host, confirm that the configured backend addresses exactly match each service's `--host` and HTTP port, and then run the end-to-end checks in [Section 6](#6-functional-verification).
 

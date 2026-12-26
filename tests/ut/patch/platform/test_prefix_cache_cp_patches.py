@@ -24,7 +24,6 @@ from vllm_ascend.core import kv_cache_config_builder
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
-    KVCacheSpecRegistry,
     LegacyMambaSpec,
     SlidingWindowMLASpec,
     UniformTypeKVCacheSpecs,
@@ -35,14 +34,16 @@ from vllm_ascend.core.kv_cache_config_builder import (
     _get_kimi_k3_dspark_mixed_kv_cache_groups,
     _get_kv_cache_config_deepseek_v4_main,
     get_ascend_kv_cache_config_from_groups,
-    group_and_unify_kv_cache_specs,
 )
 from vllm_ascend.core.kv_cache_interface import (
     AscendCircularBufferSpec,
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
-    register_ascend_kv_cache_specs,
+)
+from vllm_ascend.models.deepseek_v4.cache_config import (
+    _get_kv_cache_groups_uniform_groups,
+    group_and_unify_kv_cache_specs,
 )
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     AscendHybridKVCacheCoordinator,
@@ -101,7 +102,6 @@ def _native_manager(group, dcp, scheduler_block_size, enable_caching=True):
 
 def test_packed_cache_reuses_global_capacity_and_records_recycled_state_pages():
     register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
     specs = [
         FullAttentionSpec(block_size=32, num_kv_heads=1, head_size=16, dtype=torch.bfloat16),
         AscendSlidingWindowMLASpec(
@@ -151,7 +151,6 @@ def test_packed_cache_reuses_global_capacity_and_records_recycled_state_pages():
 @pytest.mark.parametrize("wrapped", [False, True])
 def test_swa_only_replay_keeps_private_blocks_without_prefix_hits(group_count, wrapped):
     register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
     spec = AscendSlidingWindowMLASpec(
         block_size=16,
         num_kv_heads=1,
@@ -189,7 +188,6 @@ def test_swa_only_replay_keeps_private_blocks_without_prefix_hits(group_count, w
 @pytest.mark.parametrize("with_private_tail", [False, True])
 def test_disabled_prefix_cache_preserves_private_tail_allocation(with_private_tail):
     register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
     full = FullAttentionSpec(block_size=4480, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
     groups = [KVCacheGroupSpec(["full"], full)]
     if with_private_tail:
@@ -257,7 +255,6 @@ def test_real_tail_coordinator_preserves_prefix_hit_and_private_lifecycle(wrappe
     from vllm_ascend.models.glm5next.kv_cache import KpoolTailManager
 
     register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
     full = FullAttentionSpec(block_size=scheduler_size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
     tail = AscendIndexerKPoolTailSpec(
         block_size=4,
@@ -323,7 +320,6 @@ def _make_kv_cache_tensor(size: int, layer_names: list[str]) -> KVCacheTensor:
 @pytest.mark.parametrize("dcp", [1, 2])
 def test_glm_speculative_tail_preserves_main_and_mamba_scheduler_boundaries(dcp):
     register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
     full = FullAttentionSpec(block_size=4480, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
     tail = AscendIndexerKPoolTailSpec(
         block_size=4,
@@ -361,7 +357,6 @@ def test_glm_speculative_tail_preserves_main_and_mamba_scheduler_boundaries(dcp)
 
 def test_partial_hash_alignment_reaches_real_managers_and_cached_blocks():
     register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
     specs = [
         FullAttentionSpec(block_size=32, num_kv_heads=1, head_size=8, dtype=torch.bfloat16),
         LegacyMambaSpec(block_size=64, shapes=((1,),), dtypes=(torch.float32,), mamba_cache_mode="align"),
@@ -900,10 +895,9 @@ def test_deepseek_v4_groups_use_logical_sizes_and_full_attention_manager() -> No
     )
 
     assert grouped_specs is not None
-    assert [group.block_size for group in grouped_specs[:2]] == [512, 16384]
-    for group in grouped_specs[:2]:
-        spec = next(iter(group.kv_cache_specs.values()))
-        assert KVCacheSpecRegistry.get_manager_class(spec) is FullAttentionManager
+    groups = _get_kv_cache_groups_uniform_groups(grouped_specs)
+    assert [group.block_size for group in groups[:2]] == [512, 16384]
+    assert all(group.manager_cls is FullAttentionManager for group in groups[:2])
 
 
 @pytest.mark.parametrize(

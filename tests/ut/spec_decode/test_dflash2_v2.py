@@ -98,6 +98,7 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(
     from vllm.v1.worker.gpu.spec_decode.dflash import utils as loader
 
     from vllm_ascend import platform
+    from vllm_ascend.attention import backend_selector
     from vllm_ascend.device.hardware import AscendDeviceType
     from vllm_ascend.device.hardware_profile import get_hardware_profile
 
@@ -142,9 +143,11 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(
     monkeypatch.setattr(loader, "maybe_share_target_embed", lambda *_: None)
     monkeypatch.setattr(loader, "get_target_lm_head", lambda *_: None)
     profile = get_hardware_profile(AscendDeviceType[device])
-    monkeypatch.setattr(platform, "get_current_hardware_profile", lambda: profile)
-    monkeypatch.setattr(platform, "util", SimpleNamespace(find_spec=lambda _: object() if fa3_installed else None))
-    monkeypatch.setattr(platform, "_validate_fa3_backend", lambda *_: False)
+    monkeypatch.setattr(backend_selector, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(
+        backend_selector, "util", SimpleNamespace(find_spec=lambda _: object() if fa3_installed else None)
+    )
+    monkeypatch.setattr(backend_selector, "_validate_fa3_backend", lambda *_: False)
     monkeypatch.setattr("vllm.platforms.current_platform", platform.NPUPlatform)
     monkeypatch.setattr(selector_module, "resolve_obj_by_qualname", lambda path: path)
     select = selector_module._cached_get_attn_backend
@@ -419,9 +422,9 @@ def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(
     from vllm.model_executor.models import registry as registry_mod
     from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
 
+    from vllm_ascend.feature_validation import _validate_speculative_watermarking
     from vllm_ascend.models import register_model
     from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
-    from vllm_ascend.platform import _validate_speculative_watermarking
 
     monkeypatch.setattr(ModelRegistry, "models", ModelRegistry.models.copy())
     monkeypatch.setenv("VLLM_CACHE_ROOT", str(tmp_path))

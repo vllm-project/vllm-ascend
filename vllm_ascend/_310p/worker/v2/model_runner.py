@@ -113,12 +113,6 @@ def _post_update_cpu(
 class NPUModelRunner310V2(NPUModelRunner):
     """Model runner v2 for Ascend 310P."""
 
-    # 310P Attention requires private ACL NZ K/V buffers while Mamba uses
-    # private contiguous ND state buffers. It cannot consume vLLM main's
-    # standardized shared backing, so the worker must scale multi-group KV
-    # capacity before the engine computes num_blocks.
-    supports_standardized_shared_kv_backing = False
-
     # TODO: Refactor Triton-dependent overrides to register 310P
     # implementations through Triton Dispatcher after vLLM RFC #45133 lands.
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
@@ -677,6 +671,7 @@ class NPUModelRunner310V2(NPUModelRunner):
         skip_attn_for_dummy_run: bool = False,
         is_profile: bool = False,
         context_len: int = 0,
+        num_dummy_reqs: int | None = None,
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ):
@@ -693,6 +688,7 @@ class NPUModelRunner310V2(NPUModelRunner):
                 skip_attn_for_dummy_run=skip_attn_for_dummy_run,
                 is_profile=is_profile,
                 context_len=context_len,
+                num_dummy_reqs=num_dummy_reqs,
                 valid_dummy_state_slots=valid_dummy_state_slots,
                 randomize_inputs=randomize_inputs,
             )
