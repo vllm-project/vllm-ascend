@@ -1,0 +1,7 @@
+pr: 27994
+entries:
+  - category: feature
+    text: >-
+      You can now use `--enable-sleep-mode` with
+      `PYTORCH_NPU_ALLOC_CONF=expandable_segments:True` on Ascend.
+      Leave `rl_config.sleep_mode_extra_cleanup` disabled to keep this setting.

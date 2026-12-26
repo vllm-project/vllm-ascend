@@ -18,7 +18,6 @@
 #
 import atexit
 import mmap
-import os
 from collections.abc import Collection
 from contextlib import contextmanager
 
@@ -85,7 +84,6 @@ class CaMemAllocator(CuMemAllocator):
     """
 
     instance = None
-    default_tag: str = "default"
 
     @staticmethod
     def get_instance() -> "CaMemAllocator":
@@ -111,16 +109,6 @@ class CaMemAllocator(CuMemAllocator):
             instance.release_pools()
         except Exception:
             logger.exception("CaMemAllocator singleton shutdown failed")
-
-    def __init__(self):
-        conf = os.environ.get("PYTORCH_NPU_ALLOC_CONF", "")
-        assert "expandable_segments:True" not in conf, (
-            "Expandable segments are not compatible with memory pool. "
-            "Please track https://github.com/pytorch/pytorch/issues/147851 "
-            "for the latest updates."
-        )
-        super().__init__()
-        self.current_tag: str = CaMemAllocator.default_tag
 
     @staticmethod
     def _create_and_map(allocation_handle: HandleType) -> None:
@@ -181,6 +169,8 @@ class CaMemAllocator(CuMemAllocator):
         torch.npu.synchronize()
         super().sleep(offload_tags, discardable)
 
+    # TODO: Remove this override once all supported vLLM versions include
+    # https://github.com/vllm-project/vllm/pull/77470.
     @contextmanager
     def use_memory_pool(self, tag: str | None = None):
         """

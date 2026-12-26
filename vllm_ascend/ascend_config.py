@@ -511,7 +511,9 @@ class RlConfig:
             )
         ascend_config.weight_nz_mode = 0
 
-        RlConfig._disable_expandable_segments()
+        if self.sleep_mode_extra_cleanup:
+            # Recapturing ACL graphs into a retired expandable pool can fail on wake-up.
+            RlConfig._disable_expandable_segments()
 
         if self.enable_batch_invariant:
             os.environ["VLLM_BATCH_INVARIANT"] = "1"
@@ -520,7 +522,7 @@ class RlConfig:
 
     @staticmethod
     def _disable_expandable_segments() -> None:
-        """Remove the allocator option that conflicts with sleep mode."""
+        """Remove expandable_segments while preserving other NPU allocator options."""
         npu_alloc_configs = os.getenv("PYTORCH_NPU_ALLOC_CONF", "")
         if not npu_alloc_configs:
             return
