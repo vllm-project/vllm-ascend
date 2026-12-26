@@ -43,6 +43,15 @@ def _model_with_mapper(map_name):
     return model
 
 
+def test_embedding_span_reaches_language_model():
+    model = object.__new__(AscendStep5ForConditionalGeneration)
+    model.language_model = MagicMock()
+
+    model.set_embedding_num_tokens_padded(7)
+
+    model.language_model.set_embedding_num_tokens_padded.assert_called_once_with(7)
+
+
 def test_load_weights_splits_language_stream_and_tower(loader_cls):
     map_name = MagicMock(side_effect=lambda name: name)
     model = _model_with_mapper(map_name)

@@ -131,7 +131,7 @@ def test_predictor_builds_one_layer_per_nextn(predictor_env):
         assert isinstance(layer, predictor_env["layer_cls"])
         assert layer.vllm_config is vllm_config
         assert layer.prefix == f"model.layers.{idx}"
-    assert predictor_env["embed"][0] == (128, 32)
+    assert predictor_env["embed"] == ((128, 32), {"prefix": "model.embed_tokens"})
     assert predictor.logits_processor.vocab_size == 128
 
 

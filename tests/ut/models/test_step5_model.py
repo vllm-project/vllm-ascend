@@ -12,11 +12,14 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from vllm.config import CompilationMode
 from vllm.model_executor.models.utils import PPMissingLayer
+from vllm.transformers_utils.configs.step5 import Step5Config
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 import vllm_ascend.models.step5.model as step5_model
+import vllm_ascend.ops.vocab_parallel_embedding as vocab
 from vllm_ascend.models.step5.model import (
     AscendStep5Attention,
     AscendStep5DSAAttention,
@@ -463,6 +466,87 @@ def test_dense_attention_honors_per_layer_rope_disable(dense_attn_env):
     assert attn.use_rope is False
     assert attn.use_fused_qknorm_rope is False
     assert attn.rope_cos is None
+
+
+# ---------------------------------------------------------------------------
+# Input embedding and tied LM head
+# ---------------------------------------------------------------------------
+
+
+def _embedding_config(monkeypatch, embedding_tp, lmhead_tp=1, *, tied=False):
+    # Keep the real vocabulary planner on TP rank 1 and DP rank 0.
+    config = Step5Config(
+        vocab_size=256, hidden_size=16, num_attention_heads=4, num_attention_groups=1, tie_word_embeddings=tied
+    )
+    vc = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=config),
+        parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+        compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
+        quant_config=None,
+    )
+    monkeypatch.setattr(step5_model, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True))
+    monkeypatch.setattr(step5_model, "make_layers", lambda *args, **kw: (0, 0, torch.nn.ModuleList()))
+    monkeypatch.setattr(step5_model, "AscendStep5RMSNorm", torch.nn.Identity)
+    monkeypatch.setattr(step5_model, "LogitsProcessor", torch.nn.Identity)
+    monkeypatch.setattr(step5_model, "VocabParallelEmbedding", vocab.AscendVocabParallelEmbedding)
+    monkeypatch.setattr(step5_model, "ParallelLMHead", vocab.AscendParallelLMHead)
+    monkeypatch.setattr(vocab, "enable_pcp_embedding_lmhead_weight_sharding", lambda: False)
+    monkeypatch.setattr(vocab, "embedding_tp_enable", lambda: embedding_tp > 1)
+    monkeypatch.setattr(vocab, "lmhead_tp_enable", lambda: lmhead_tp > 1)
+    monkeypatch.setattr(vocab, "get_tp_group", lambda: SimpleNamespace(world_size=2, rank_in_group=1))
+    monkeypatch.setattr(vocab, "get_embed_tp_group", lambda: SimpleNamespace(world_size=embedding_tp, rank_in_group=0))
+    monkeypatch.setattr(vocab, "get_lmhead_tp_group", lambda: SimpleNamespace(world_size=lmhead_tp, rank_in_group=0))
+    monkeypatch.setattr(vocab, "get_current_vllm_config", lambda: vc)
+    monkeypatch.setattr(vocab, "get_potential_max_tokens", lambda: 8)
+    return vc
+
+
+@pytest.mark.parametrize(
+    "prefix,expected", [("", "embed_tokens"), ("language_model.model", "language_model.model.embed_tokens")]
+)
+@pytest.mark.parametrize("embedding_tp", [1, 2])
+def test_target_embedding_sharding(monkeypatch, prefix, expected, embedding_tp):
+    vc = _embedding_config(monkeypatch, embedding_tp)
+    embedding = step5_model.AscendStep5Model(vllm_config=vc, prefix=prefix).embed_tokens
+
+    assert embedding.tp_size == 2 * embedding_tp
+    assert embedding.tp_rank == embedding_tp
+    assert embedding.prefix == expected
+    assert embedding.weight.shape == (128 // embedding_tp, 16)
+
+
+def test_embedding_span_is_refreshed_and_skips_missing_pp_layer(monkeypatch):
+    vc = _embedding_config(monkeypatch, 1)
+    vc.parallel_config.prefill_context_parallel_size = 2
+    monkeypatch.setattr(vocab, "enable_pcp_embedding_lmhead_weight_sharding", lambda: True)
+    monkeypatch.setattr(vocab, "get_pcp_group", lambda: SimpleNamespace(world_size=2, rank_in_group=1))
+    model = AscendStep5ForCausalLM(vllm_config=vc)
+
+    embedding = model.model.embed_tokens
+    assert embedding.parallel_mode == vocab.VocabParallelMode.PCP_X_TP
+    for span in (8, 1):
+        model.set_embedding_num_tokens_padded(span)
+        assert embedding._embedding_num_tokens_padded == span
+
+    model.model.embed_tokens = PPMissingLayer()
+    model.set_embedding_num_tokens_padded(3)
+
+
+@pytest.mark.parametrize("size", [1, 2])
+def test_tied_head_shares_matching_embedding_shard(monkeypatch, size):
+    vc = _embedding_config(monkeypatch, size, size, tied=True)
+    model = AscendStep5ForCausalLM(vllm_config=vc)
+
+    assert model.lm_head.weight is model.model.embed_tokens.weight
+    assert model.lm_head.weight.shape == (128 // size, 16)
+
+
+@pytest.mark.parametrize("embedding_tp,lmhead_tp", [(1, 2), (2, 1)])
+def test_tied_head_rejects_mismatched_shards(monkeypatch, embedding_tp, lmhead_tp):
+    vc = _embedding_config(monkeypatch, embedding_tp, lmhead_tp, tied=True)
+    with pytest.raises(ValueError, match="tie_word_embeddings"):
+        AscendStep5ForCausalLM(vllm_config=vc)
 
 
 # ---------------------------------------------------------------------------

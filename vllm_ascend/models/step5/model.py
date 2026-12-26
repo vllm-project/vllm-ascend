@@ -1214,6 +1214,7 @@ class AscendStep5Model(Step5Model):
             self.embed_tokens = VocabParallelEmbedding(
                 self.vocab_size,
                 config.hidden_size,
+                prefix=maybe_prefix(prefix, "embed_tokens"),
             )
         else:
             self.embed_tokens = PPMissingLayer()
@@ -1346,6 +1347,11 @@ class AscendStep5ForCausalLM(Step5ForCausalLM):
                 prefix=maybe_prefix(prefix, "lm_head"),
             )
             if config.tie_word_embeddings:
+                if self.lm_head.tp_size != self.model.embed_tokens.tp_size:
+                    raise ValueError(
+                        "Step5 with tie_word_embeddings=True requires matching "
+                        "embedding_tensor_parallel_size and lmhead_tensor_parallel_size."
+                    )
                 self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
             self.logits_processor = LogitsProcessor(config.vocab_size)
         else:
@@ -1363,6 +1369,12 @@ class AscendStep5ForCausalLM(Step5ForCausalLM):
                 example_layer = layer.moe
                 self.moe_layers.append(layer.moe.experts)
         _set_step5_moe_protocol_metadata(self, example_layer)
+
+    def set_embedding_num_tokens_padded(self, num_tokens_padded: int) -> None:
+        # Before ForwardContext, even an idle PCP rank must join the same padded lookup.
+        embedding = self.model.embed_tokens
+        if not isinstance(embedding, PPMissingLayer):
+            embedding.set_embedding_num_tokens_padded(num_tokens_padded)
 
     def update_physical_experts_metadata(
         self,

@@ -31,6 +31,9 @@ from vllm.models.step5.nvidia.vl import (
 class AscendStep5ForConditionalGeneration(UpstreamStep5ForConditionalGeneration):
     """Upstream Step5 VLM wrapper with the Ascend Step5 text backbone."""
 
+    def set_embedding_num_tokens_padded(self, num_tokens_padded: int) -> None:
+        self.language_model.set_embedding_num_tokens_padded(num_tokens_padded)
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load weights with the language model receiving one complete stream.
 
