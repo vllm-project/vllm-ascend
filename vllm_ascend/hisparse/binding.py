@@ -18,8 +18,13 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
 )
 
-from vllm_ascend.attention.kv_cache_interface import AlignedKVCacheTensor, AscendSFAIndexerCacheSpec
-from vllm_ascend.hisparse.layout import HISPARSE_PAGE_TYPES, HybridSFAHiSparseLayout, get_hisparse_layout
+from vllm_ascend.attention.kv_cache_interface import (
+    AlignedKVCacheTensor,
+    AscendIndexerKPoolTailSpec,
+    AscendMLAAttentionSpec,
+    AscendSFAIndexerCacheSpec,
+)
+from vllm_ascend.hisparse.layout import HISPARSE_PAGE_TYPES, get_hisparse_layout
 
 # Ascend PA_BSND requires block_size >= 16 and divisible by 16.
 PA_BLOCK_ALIGNMENT = 16
@@ -167,15 +172,17 @@ def resolve_ascend_hisparse_specs(
     attn_layers: Mapping[str, Any],
 ) -> dict[str, KVCacheLayerConfig]:
     """Align the source, device and hot pages resolved by Core."""
-    from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-
     kv_cache_spec = {name: config.spec for name, config in layer_configs.items()}
     layout = get_hisparse_layout(kv_cache_spec.values())
     c8_sources = {name: spec for name, spec in kv_cache_spec.items() if is_hisparse_c8_source_spec(spec)}
     resolved_specs = kv_cache_spec
-    if c8_sources and isinstance(layout, HybridSFAHiSparseLayout):
-        resolved_specs = layout.prepare_c8_sources(kv_cache_spec, c8_sources, attn_layers)
-    aligned_specs = align_hisparse_indexer_specs(resolved_specs, packed_row_bytes=C8_ROW_BYTES if c8_sources else None)
+    if c8_sources and layout._align_c8_to_qsfa_tile:
+        resolved_specs = layout._prepare_c8_sources(kv_cache_spec, c8_sources, attn_layers)
+    row_widths = {spec.head_size for spec in c8_sources.values()}
+    if len(row_widths) > 1:
+        raise ValueError(f"Mixed HiSparse C8 row widths are not supported: {sorted(row_widths)}.")
+    row_bytes = next(iter(row_widths)) if row_widths else None
+    aligned_specs = align_hisparse_indexer_specs(resolved_specs, packed_row_bytes=row_bytes)
     final_specs = layout.finalize_specs(vllm_config, aligned_specs)
     return {name: replace(config, spec=final_specs[name]) for name, config in layer_configs.items()}
 
@@ -191,16 +198,6 @@ def get_hisparse_indexer_specs(
                 indexer_specs[name] = spec
 
     return indexer_specs
-
-
-def _get_indexer_view_specs(kv_cache_config: KVCacheConfig) -> dict[str, KVCacheSpec]:
-    """Collect Ascend SFA indexer, pooled KPool indexer, and KPool tail specs."""
-    return {
-        name: spec
-        for group in kv_cache_config.kv_cache_groups
-        for name, spec in group.kv_cache_specs.items()
-        if isinstance(spec, (AscendSFAIndexerCacheSpec, AscendIndexerKPoolTailSpec)) or is_pooled_hisparse_indexer(spec)
-    }
 
 
 def hisparse_indexer_transfer_views(caches: Sequence[torch.Tensor], layer: Any) -> tuple[torch.Tensor, ...]:

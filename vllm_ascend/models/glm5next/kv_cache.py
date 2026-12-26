@@ -100,7 +100,14 @@ class Glm5NextIndexerCache(nn.Module, AttentionLayerBase):
         return FullAttentionManager.layer_config(self.get_kv_cache_spec(vllm_config))
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
-        del vllm_config
+        # Core needs the byte width of a pooled K and its scale to size the
+        # shared slab. The two components are bound as separate page views.
+        from vllm_ascend.hisparse.utils import is_hisparse_enabled
+
+        use_hisparse = is_hisparse_enabled(vllm_config)
+        if use_hisparse and self.dtype not in (torch.float8_e4m3fn, torch.int8):
+            raise ValueError("Pooled HiSparse requires an FP8 or INT8 indexer.")
+        scale_dtype = {torch.float8_e4m3fn: torch.float32, torch.int8: torch.float16}.get(self.dtype, torch.int8)
         return AscendIndexerKPoolSpec(
             block_size=self.cache_config.block_size,
             num_kv_heads=1,
