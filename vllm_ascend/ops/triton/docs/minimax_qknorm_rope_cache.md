@@ -63,8 +63,8 @@ batches, partial tiles and unsupported layouts keep scalar execution.
 
 The model selects in-kernel index packing for FP8-backed main caches,
 matching actual main and index lengths, R = 64 and contiguous managed MXFP4
-pages with H in {1, 2, 4}. The tiled kernel additionally requires FP8 Q,
-128-token main pages and 8 or 16 Q heads per local KV head. It accepts
+pages with H in {1, 2, 4}. The tiled kernel requires 128-token main pages
+and 8 or 16 Q heads per local KV head. Decode uses FP8 Q. It accepts
 compact A8C4 views or dense FP8 main K/V with contiguous token, head and
 lane dimensions. Other supported layouts use the cyclic kernel.
 
@@ -80,11 +80,15 @@ work. With one index head, paired programs can use four-row compact KV
 tiles when they fit in a wave. Six-row Q and index tiles with eight-row
 KV tiles can also avoid a second wave.
 
-Each multi-head KV tile checks the live slots on device. Consecutive valid
+Each token-major KV tile checks the live slots on device. Consecutive valid
 rows can use a bulk write per plane. A C4 tile may not cross a page's
 scale region. A gap between dense pages also breaks physical continuity.
 These cases, partial tiles and scattered slots use masked row stores.
 Replaying a graph rechecks adjacency and the two independent slot maps.
+For compact head-major views, head `h` at slot `s` uses row
+`128 * h + s % 128` within page `s // 128`. Masked stores use separate
+page strides for packed bytes and BF16 scales. With one KV head the two
+orders coincide.
 
 Dense FP8 prefill with one KV head and one index Q head uses a fixed grid.
 Q tiles hold eight rows. Index and KV tiles grow from 32 to 64 rows when
@@ -94,7 +98,10 @@ wide tiles, each core gets a contiguous range of Q tiles. The core
 processing a partial KV tile gets less Q work to offset masked accesses.
 The kernel checks consecutive positions on each KV tile before loading
 RoPE rows in bulk. Changed positions on replay use the same check.
-Other supported prefill layouts use the cyclic kernel.
+Prefill with two or four local KV heads uses the flat grid with 8 query,
+8 index and 4 KV rows per tile. BF16 queries keep their full range.
+Only FP8 output uses the saturation step. Other supported prefill layouts
+use the cyclic kernel.
 
 ### Storage and compilation
 
@@ -117,7 +124,7 @@ A replay can change tensor contents, but captured scalar bounds are fixed.
 | --- | --- |
 | `IQ_HEADS`, `GROUPS`, `Q_PER_KV` | Determine projection offsets, vector widths and head ownership |
 | `INPUT_STRIDE`, `INDEX_INPUT_STRIDE`, `INDEX_OFFSET`, `POSITION_STRIDE`, `COS_SIN_STRIDE` | Select packed or split addressing and RoPE loads |
-| `PK_BLOCK`, `PV_BLOCK`, `SK_BLOCK`, `SV_BLOCK`, `COMPACT_A8C4` | Locate each data and scale plane including page gaps |
+| `PK_BLOCK`, `PV_BLOCK`, `SK_BLOCK`, `SV_BLOCK`, `COMPACT_A8C4`, `HEAD_MAJOR` | Locate each data and scale plane including page gaps and head order |
 | `EPS`, `INDEX_I32`, `KV_I32` | Fix normalization and select safe address widths from allocation sizes and page strides |
 | `Q_TILE`, `INDEX_TILE`, `KV_TILE`, `PREFILL`, `SPLIT_V`, `PAIR_QI` | Determine local tensor sizes, loops and program roles |
 | Pointer dtypes, alignment classes and scalar types | Affect the Triton signature even when runtime lengths do not specialize |
@@ -157,7 +164,7 @@ All tensors belong to the same device. Optional entries state their mode.
 | `k_scale` | Input/output | Dynamic INT8 K scales | FP32 | [P, G, B] |
 | `v_scale` | Input | Static INT8 V scales | FP32 | Contiguous [G, D] |
 | `index_key_out`, `index_query_out` | Output | Optional materialized keys and query buffer for native packing | BF16 | Contiguous [T, D] and [T, HD] |
-| `a8c4_cache` | Output | Optional packed K, V, K scales and V scales | uint8, BF16 | Two [P, 128, G, 64] and two [P, 128, G, 8] views |
+| `a8c4_cache` | Output | Optional packed K, V, K scales and V scales | uint8, BF16 | Two [P, 128, G, 64] and two [P, 128, G, 8] views. Tiled writes also accept [P, G, 128, 64] and [P, G, 128, 8]. |
 | `compact_a8c4`, `has_prefill` | Attribute | Compact-only K/V writes and presence of prefill | bool | Scalars |
 | `tile_decode` | Attribute | Allow A3 pure decode tiling with independent slot masks | bool | Scalar, defaults to false |
 | `tile_prefill` | Attribute | Allow A3 pure prefill tiling when the row count and layout are eligible | bool | Scalar, defaults to false |
@@ -209,7 +216,8 @@ queries, scales, index keys and entire main and index caches byte for byte,
 including untouched regions. A separate graph case uses an analytical
 reference with identity rotation and inputs of both signs. It changes both
 maps between replays, including a tile crossing slots 127 and 128, physically
-short maps, negative destinations and padded query rows.
+short maps, negative destinations and padded query rows. The replay checks
+both orders of the head and token axes against physical storage.
 
 For floating outputs the [operator accuracy criteria](../../../../docs/source/developer_guide/contribution/operator_quality_bar.md#reference-accuracy-criteria)
 require at least 99% within the combined relative and absolute tolerances

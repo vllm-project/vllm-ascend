@@ -655,9 +655,10 @@ def _write_query_tile(
         Q_TILE,
         Q_PER_KV,
     )
-    q = q.to(tl.float32)
-    q = tl.maximum(q, -448.0, propagate_nan=tl.PropagateNan.ALL)
-    q = tl.minimum(q, 448.0, propagate_nan=tl.PropagateNan.ALL)
+    if query.dtype.element_ty != tl.bfloat16:
+        q = q.to(tl.float32)
+        q = tl.maximum(q, -448.0, propagate_nan=tl.PropagateNan.ALL)
+        q = tl.minimum(q, 448.0, propagate_nan=tl.PropagateNan.ALL)
     tl.store(
         query + (tok[:, None] * GROUPS + head) * width + tl.arange(0, width)[None, :],
         q.reshape(Q_TILE, width),
@@ -765,12 +766,28 @@ def _store_c4_plane(
     SCALE_STRIDE: tl.constexpr,
     TILE: tl.constexpr,
     GROUPS: tl.constexpr,
+    HEAD_MAJOR: tl.constexpr = False,
 ):
     code, sc = _encode_compact_fp4_rows(x.reshape(TILE * GROUPS * 8, 16))
     lo, hi = tl.split(code.reshape(TILE * GROUPS * 64, 2))
     packed = (lo | (hi << 4)).to(tl.uint8)
-    _store_cache_rows(data, packed, slot, first, contiguous, DATA_STRIDE, TILE, GROUPS * 64)
-    _store_cache_rows(scales, sc, slot, first, contiguous, SCALE_STRIDE, TILE, GROUPS * 8)
+    if HEAD_MAJOR:
+        # Head-major C4 planes are [page, head, token, lane]. Keep the page
+        # stride independent for codes (bytes) and scales (BF16 elements).
+        row = slot & 127
+        page = slot >> 7
+        c = tl.arange(0, GROUPS * 64)
+        s = tl.arange(0, GROUPS * 8)
+        code_col = (c // 64) * (128 * 64) + c % 64
+        scale_col = (s // 8) * (128 * 8) + s % 8
+        kv = slot[:, None] >= 0
+        code_base = data + (page * DATA_STRIDE + row * 64)[:, None]
+        scale_base = scales + (page * SCALE_STRIDE + row * 8)[:, None]
+        tl.store(code_base + code_col[None, :], packed.reshape(TILE, GROUPS * 64), kv)
+        tl.store(scale_base + scale_col[None, :], sc.reshape(TILE, GROUPS * 8), kv)
+    else:
+        _store_cache_rows(data, packed, slot, first, contiguous, DATA_STRIDE, TILE, GROUPS * 64)
+        _store_cache_rows(scales, sc, slot, first, contiguous, SCALE_STRIDE, TILE, GROUPS * 8)
 
 
 @triton.jit
@@ -805,8 +822,9 @@ def _write_main_cache_tile(
     PREFILL: tl.constexpr = False,
     GROUPS: tl.constexpr = 1,
     KV_I32: tl.constexpr = False,
+    HEAD_MAJOR: tl.constexpr = False,
 ):
-    # One program owns all local KV heads of a row, contiguous in each cache plane.
+    # One program owns all local KV heads of a row.
     start = pid * KV_TILE
     kt = start + tl.arange(0, KV_TILE)
     slot = tl.load(slots + kt, kt < NUM_SLOTS, -1).to(tl.int64)
@@ -835,7 +853,7 @@ def _write_main_cache_tile(
     if KV_I32:
         # Keep negative int64 sentinels masked when narrowing.
         slot = tl.maximum(slot, -1).to(tl.int32)
-    if GROUPS > 1 or PREFILL:
+    if (GROUPS > 1 or PREFILL) and not HEAD_MAJOR:
         # Validate the live mapping on every replay. Even consecutive slots
         # cannot cross a C4 page's scale plane or a gap between physical pages.
         first = tl.load(slots + start, start < NUM_SLOTS, -1).to(tl.int64)
@@ -853,9 +871,11 @@ def _write_main_cache_tile(
         first = 0
         contiguous = False
     if COMPACT_A8C4:
-        _store_c4_plane(k, packed_k, scale_k, slot, first, contiguous, PK_BLOCK, SK_BLOCK, KV_TILE, GROUPS)
+        _store_c4_plane(k, packed_k, scale_k, slot, first, contiguous, PK_BLOCK, SK_BLOCK, KV_TILE, GROUPS, HEAD_MAJOR)
         if not SPLIT_V:
-            _store_c4_plane(v, packed_v, scale_v, slot, first, contiguous, PV_BLOCK, SV_BLOCK, KV_TILE, GROUPS)
+            _store_c4_plane(
+                v, packed_v, scale_v, slot, first, contiguous, PV_BLOCK, SV_BLOCK, KV_TILE, GROUPS, HEAD_MAJOR
+            )
     else:
         k = tl.minimum(tl.maximum(k, -448.0), 448.0)
         v = tl.minimum(tl.maximum(v, -448.0), 448.0)
@@ -924,6 +944,7 @@ def _minimax_qknorm_rope_cache_tiled_kernel(
     SPLIT_V: tl.constexpr,
     PAIR_QI: tl.constexpr,
     KV_I32: tl.constexpr,
+    HEAD_MAJOR: tl.constexpr,
 ):
     rows = NUM_TOKENS
     pid = tl.program_id(0).to(tl.int64)
@@ -1055,6 +1076,7 @@ def _minimax_qknorm_rope_cache_tiled_kernel(
                 SPLIT_V,
                 GROUPS=GROUPS,
                 KV_I32=KV_I32,
+                HEAD_MAJOR=HEAD_MAJOR,
             )
         elif SPLIT_V and pid < nk + nv:
             # A single KV group can use spare programs for independent V tiles.
@@ -1215,13 +1237,15 @@ def minimax_qknorm_rope_cache(
     Long single-head compact prefills stage the new rows for tiled packing.
     Decode and short batches insert K/V in the normalization kernel.
 
-    Caches use [block, token, head, dim] and [block, token, dim] layouts.
+    Main and index caches use [block, token, head, dim] and [block, token, dim].
+    Tiled writes also accept compact views with the head and token axes swapped.
     Head dimensions must match (the MiniMax-M3 128-wide main/index heads).
     The caller owns cache lifetime and orders cache readers after this call.
     ``query_fp8`` preserves BF16 RoPE-output rounding before saturating to
     E4M3. Use it only when the query consumer accepts FP8; KV/index-cache
     writes and the index-query dtype are unchanged.
     tile_prefill and tile_decode allow multi-row programs on pure A3 steps.
+    A5 multi-head prefill uses the flat grid for BF16 and FP8 queries.
     With mxfp4_scales=(query_scales, key_scales), return packed E2M1
     index queries and write the packed index keys, plus both E8M0 scales.
     Otherwise index_key_out can receive BF16 keys for native quantization.
@@ -1334,10 +1358,19 @@ def minimax_qknorm_rope_cache(
     init_device_properties_triton()
     cores = get_vectorcore_num()
     extras = a8c4_cache if a8c4_cache is not None else (key_cache, value_cache, key_cache, value_cache)
-    # MXFP4 and FP8 are the A5 path. INT8 and BF16 keep the existing kernel.
+    # Multi-head prefill may feed BF16 Q directly into sparse attention.
+    multi_prefill = (
+        has_prefill
+        and num_kv_heads in (2, 4)
+        and torch.float8_e4m3fn == key_cache.dtype
+        and query.dtype in (torch.bfloat16, torch.float8_e4m3fn)
+    )
+    # The persistent prefill loop owns a single KV head. For multiple
+    # heads use the flat grid, where each Q tile owns one group.
+    single_prefill = has_prefill and num_kv_heads == num_index_heads == 1 and not compact_a8c4
     if (
         mxfp4_scales is not None
-        and query_fp8
+        and (query_fp8 or multi_prefill)
         and num_q_heads in (8 * num_kv_heads, 16 * num_kv_heads)
         and key_cache.shape[1] == 128
         and (
@@ -1347,23 +1380,31 @@ def minimax_qknorm_rope_cache(
                 and key_cache.stride()[1:] == value_cache.stride()[1:] == (128 * num_kv_heads, 128, 1)
             )
         )
-        and (not has_prefill or (num_kv_heads == num_index_heads == 1 and not compact_a8c4))
+        and (not has_prefill or multi_prefill or single_prefill)
     ):
         # Only narrow offsets if the entire physical allocation fits, including page gaps.
         kv_i32 = not has_prefill and all(
             0 < plane.shape[0] * plane.stride(0) * plane.element_size() <= 2**31 for plane in extras
         )
-        if has_prefill:
+        if single_prefill:
             bq, pair_qi, split_v, n = 8, False, False, cores
             # Widen once one 32-row tile per core no longer covers the input.
             bi = bk = 64 if num_tokens > cores * 32 else 32
         else:
-            bq, bi, bk, pair_qi, split_v = _decode_tiles(num_tokens, num_kv_heads, num_index_heads, cores, compact_a8c4)
+            if multi_prefill:
+                bq, bi, bk, pair_qi, split_v = 8, 8, 4, False, False
+            else:
+                bq, bi, bk, pair_qi, split_v = _decode_tiles(
+                    num_tokens, num_kv_heads, num_index_heads, cores, compact_a8c4
+                )
             n = triton.cdiv(num_tokens, bi) + triton.cdiv(num_tokens, bk)
             if split_v:
                 n += triton.cdiv(num_tokens, 8)
             if not pair_qi:
                 n += num_kv_heads * triton.cdiv(num_tokens, bq)
+        # The physical byte container always looks token-major. Only the
+        # compact views describe the order of heads and tokens within a page.
+        head_major = compact_a8c4 and num_kv_heads > 1 and extras[0].shape[1] == num_kv_heads
         _minimax_qknorm_rope_cache_tiled_kernel[(n,)](
             packed,
             index_packed,
@@ -1398,12 +1439,13 @@ def minimax_qknorm_rope_cache(
             bk,
             # Index K has 64 bytes per slot, its scale only four.
             index_cache.numel() <= 2**31,
-            has_prefill,
+            single_prefill,
             num_kv_heads,
             num_q_heads // num_kv_heads,
             split_v,
             pair_qi,
             kv_i32,
+            head_major,
             multibuffer=False,
             hfusion_enable_multiple_consumer_fusion=True,
             enable_fp_fusion=False,
