@@ -515,8 +515,11 @@ class TestSequenceParallelPCP(unittest.TestCase):
             pcp_group.assert_not_called()
 
 
-@pytest.mark.parametrize("quant_type", [QuantType.W8A8, QuantType.W8A8MXFP])
-def test_flat_eligible_8bit_preserves_pcp_prequantization(monkeypatch, quant_type):
+@pytest.mark.parametrize(
+    "quant_type",
+    [QuantType.W8A8, QuantType.W8A8MXFP, QuantType.W4A8MXFP, QuantType.W4A4MXFP],
+)
+def test_flat_eligible_quantized_preserves_pcp_prequantization(monkeypatch, quant_type):
     monkeypatch.setattr(pf, "_EXTRA_CTX", SimpleNamespace(max_tokens_across_dp=3, max_tokens_across_pcp=6))
     monkeypatch.setattr(pf, "get_dynamic_mx_quant_scale_alg", lambda: 0)
     dp = SimpleNamespace(all_gather=lambda x, dim: torch.cat([x] * 2, dim=dim))
@@ -527,16 +530,29 @@ def test_flat_eligible_8bit_preserves_pcp_prequantization(monkeypatch, quant_typ
         return torch.cat([x] * 4, dim=dim)
 
     monkeypatch.setattr(pf, "get_pcp_group", lambda: SimpleNamespace(all_gather=gather))
-    monkeypatch.setattr(pf, "get_ep_group", lambda: pytest.fail("8-bit path must retain prequantization"))
-    dtype = torch.int8 if quant_type == QuantType.W8A8 else torch.float8_e4m3fn
+    monkeypatch.setattr(pf, "get_ep_group", lambda: pytest.fail("quantized path must retain prequantization"))
+    if quant_type == QuantType.W8A8:
+        dtype = torch.int8
+    elif quant_type == QuantType.W4A4MXFP:
+        dtype = torch.uint8
+    else:
+        dtype = torch.float8_e4m3fn
     quantize = MagicMock(side_effect=lambda x, **kwargs: (x.to(dtype), torch.ones(x.shape[0], 1)))
     monkeypatch.setattr(pf.torch_npu, "npu_dynamic_quant", quantize)
     monkeypatch.setattr(pf.torch_npu, "npu_dynamic_mx_quant", quantize)
+    monkeypatch.setattr(pf.torch_npu, "float4_e2m1fn_x2", torch.uint8, raising=False)
     config = SimpleNamespace(tp_size=1, dp_size=2, pcp_size=4, ep_size=8, dp_group=dp, is_sequence_parallel=False)
     prepare = PrepareAndFinalizeWithAllGather(config)
     assert prepare.can_use_flat_ep()
     output = prepare.prepare(torch.ones(3, 64, dtype=torch.bfloat16), torch.zeros(3, 8), quant_type=quant_type)
     quantize.assert_called_once()
+    if quant_type in (QuantType.W8A8MXFP, QuantType.W4A8MXFP):
+        assert quantize.call_args.kwargs["dst_type"] == torch.float8_e4m3fn
+        assert quantize.call_args.kwargs["scale_alg"] == pf.DynamicMXQuantScaleAlg.CEIL
+    elif quant_type == QuantType.W4A4MXFP:
+        assert quantize.call_args.kwargs["dst_type"] == pf.torch_npu.float4_e2m1fn_x2
+        assert quantize.call_args.kwargs["scale_alg"] == pf.DynamicMXQuantScaleAlg.MAX_EXPONENT
+        assert "round_mode" not in quantize.call_args.kwargs
     assert not prepare.flat_ep
     assert pcp_inputs[0].dtype == output.hidden_states.dtype == dtype
     assert output.hidden_states.shape == (24, 64)

@@ -575,8 +575,13 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         # serial collectives. IDs and masks must use this layout as well.
         # Keep the hierarchical path when PCP requires additional padding or
         # LoRA owns metadata aligned with the hierarchical layout.
-        # Preserve PCP pre-gather quantization for the existing 8-bit paths.
-        self.flat_ep = self.can_use_flat_ep() and quant_type not in (QuantType.W8A8, QuantType.W8A8MXFP)
+        # Preserve PCP pre-gather quantization for quantized activation paths.
+        self.flat_ep = self.can_use_flat_ep() and quant_type not in (
+            QuantType.W8A8,
+            QuantType.W8A8MXFP,
+            QuantType.W4A8MXFP,
+            QuantType.W4A4MXFP,
+        )
         if self.moe_config.dp_size > 1:
             max_tokens_across_dp = _EXTRA_CTX.max_tokens_across_dp
 
@@ -601,16 +606,29 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
                 router_logits = nn.functional.pad(router_logits, (0, 0, 0, pad_size))
 
             # Quantize each token on its owner before replicating it across
-            # PCP. Dispatch reuses the INT8 per-token or MXFP8 block scales.
+            # PCP. Dispatch reuses the INT8 per-token or MXFP block scales.
             # LoRA needs the original floating-point activations.
             if self.lora_context is None and hidden_states.shape[0] > 0:
                 if quant_type == QuantType.W8A8:
                     hidden_states, pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states)
-                elif quant_type == QuantType.W8A8MXFP:
+                elif quant_type in (QuantType.W8A8MXFP, QuantType.W4A8MXFP):
                     # Match both A5 dispatch paths: fused init_routing (quant_mode=3)
                     # and the explicit CEIL quantizer used for MiniMax.
                     hidden_states, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
                         hidden_states, dst_type=torch.float8_e4m3fn, scale_alg=DynamicMXQuantScaleAlg.CEIL
+                    )
+                elif quant_type == QuantType.W4A4MXFP:
+                    # Match AscendQuantMethod._quant_hidden_states: default rounding
+                    # with MXFP4-normalized scale_alg (MAX_EXPONENT or FP4_CEIL).
+                    fp4_scale_alg = (
+                        DynamicMXQuantScaleAlg.FP4_CEIL
+                        if self.dynamic_mx_quant_scale_alg == DynamicMXQuantScaleAlg.CEIL
+                        else self.dynamic_mx_quant_scale_alg
+                    )
+                    hidden_states, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
+                        hidden_states,
+                        dst_type=torch_npu.float4_e2m1fn_x2,
+                        scale_alg=fp4_scale_alg,
                     )
             hidden_states = get_pcp_group().all_gather(
                 hidden_states,
