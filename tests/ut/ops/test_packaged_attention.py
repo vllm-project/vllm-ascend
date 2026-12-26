@@ -112,8 +112,9 @@ def test_attention_meta_outputs(return_lse):
     assert output.device.type == lse.device.type == "meta"
 
 
+@pytest.mark.parametrize(("quant_mode", "expected_quant_mode"), [(1, 4), (2, 2)])
 @pytest.mark.parametrize("return_lse", [False, True])
-def test_attention_dispatches_to_cann_quant_mode4(monkeypatch, return_lse):
+def test_attention_dispatches_to_cann(monkeypatch, return_lse, quant_mode, expected_quant_mode):
     calls = Mock()
     output = torch.empty((7, 64, 512), dtype=torch.bfloat16, device="meta")
     lse = torch.empty((1, 7, 64) if return_lse else (0,), dtype=torch.float32, device="meta")
@@ -126,13 +127,13 @@ def test_attention_dispatches_to_cann_quant_mode4(monkeypatch, return_lse):
     out, out_lse = ops._mixed_quant_sparse_flash_mla_impl(
         q,
         ori_kv=kv,
-        quant_mode=1,
+        quant_mode=quant_mode,
         return_softmax_lse=return_lse,
     )
 
     args, kwargs = calls.call_args
     assert args[0] is q
-    assert args[1] == 4
+    assert args[1] == expected_quant_mode
     assert kwargs["ori_kv"] is kv
     assert kwargs["rope_head_dim"] == 64
     assert kwargs["layout_q"] == "TND"

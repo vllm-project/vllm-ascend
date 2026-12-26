@@ -3,9 +3,8 @@ entries:
   - category: dependency
     text: >-
       DeepSeek V4.1 packed mixed FP8/FP4 sparse MLA attention on Ascend A5 now
-      uses the CANN `mixed_quant_sparse_flash_mla` dispatcher (quant_mode=4).
-      A CANN weekly that provides this dispatcher route and its metadata
-      operator is required; users on older CANN packages must upgrade CANN,
-      since the previous DSL path is no longer used for this operator.
+      requires a CANN weekly that includes the new mixed FP8/FP4 sparse MLA
+      operator support. Users on older CANN packages must upgrade CANN; the
+      previous DSL fallback path is no longer used for this operator.
     model: deepseek-v4.1
     hardware: [A5]
