@@ -370,7 +370,17 @@ class TestAscendFp8BlockFusedMoEMethod(TestBase):
         ):
             mock_mxfp8.return_value.dynamic_mx_quant_scale_alg = 0
             mock_mxfp8.return_value.group_size = MX_GROUP_SIZE
-            scheme = AscendFp8BlockFusedMoEMethod(block_size, MagicMock())
+            moe_config = SimpleNamespace(
+                tp_size=1,
+                intermediate_size=256,
+                intermediate_size_per_partition=256,
+                hidden_dim=512,
+                ep_size=1,
+                is_lora_enabled=False,
+                has_bias=False,
+                tp_shard_with_padding=False,
+            )
+            scheme = AscendFp8BlockFusedMoEMethod(block_size, moe_config)
         return scheme
 
     def test_weights_are_fp8_and_scales_are_block_shaped(self):
@@ -1043,6 +1053,80 @@ class TestFp8WeightShapeValidation(TestBase):
         layer.output_sizes = [512, 768]
         with self.assertRaisesRegex(ValueError, "output_partition_size"):
             self.linear.validate_weight_shapes(layer, 256, 1280, 256, [128, 192])
+
+
+class TestFp8BlockMoETPShardScales(TestBase):
+    def _make_method(self, block=(128, 128)):
+        method = AscendFp8BlockFusedMoEMethod.__new__(AscendFp8BlockFusedMoEMethod)
+        method.block_n, method.block_k = block
+        return method
+
+    @staticmethod
+    def _make_config(**overrides):
+        config = SimpleNamespace(
+            tp_size=2,
+            intermediate_size=640,
+            intermediate_size_per_partition=320,
+            hidden_dim=2560,
+            ep_size=1,
+            is_lora_enabled=False,
+            has_bias=False,
+            tp_shard_with_padding=False,
+        )
+        for key, value in overrides.items():
+            setattr(config, key, value)
+        return config
+
+    def test_refines_unaligned_tp_shard_block_grid_without_padding(self):
+        config = self._make_config()
+        method = self._make_method()
+        method._prepare_tp_shard_scales(config)
+        self.assertEqual(method.weight_scale_refine, (2, 2))
+        self.assertEqual((method.block_n, method.block_k), (64, 64))
+        self.assertFalse(config.tp_shard_with_padding)
+        self.assertEqual(config.intermediate_size_per_partition, 320)
+
+        scales = method.get_dynamic_quant_param(4, 320, 2560, torch.bfloat16)
+        self.assertEqual(scales["w13_weight_scale_inv"].shape, (4, 10, 40))
+        self.assertEqual(scales["w2_weight_scale_inv"].shape, (4, 40, 5))
+
+    def test_keeps_aligned_or_single_rank_block_grid(self):
+        for overrides in (
+            {"tp_size": 1, "intermediate_size_per_partition": 256, "intermediate_size": 512},
+            {"intermediate_size": 768, "intermediate_size_per_partition": 384},
+        ):
+            config = self._make_config(**overrides)
+            method = self._make_method()
+            method._prepare_tp_shard_scales(config)
+            self.assertIsNone(method.weight_scale_refine)
+            self.assertEqual((method.block_n, method.block_k), (128, 128))
+            self.assertFalse(config.tp_shard_with_padding)
+
+    def test_falls_back_to_padding_when_refinement_is_impossible(self):
+        config = self._make_config(intermediate_size_per_partition=300)
+        method = self._make_method()
+        method._prepare_tp_shard_scales(config)
+        self.assertIsNone(method.weight_scale_refine)
+        self.assertTrue(config.tp_shard_with_padding)
+        self.assertEqual(config.intermediate_size_per_partition, 384)
+
+    def test_rejects_shard_wider_than_global_intermediate(self):
+        config = self._make_config(intermediate_size_per_partition=600, intermediate_size=512)
+        with self.assertRaisesRegex(ValueError, "exceeds the global intermediate"):
+            self._make_method()._prepare_tp_shard_scales(config)
+
+    def test_constructor_applies_refined_grid_and_block_scale_tag(self):
+        config = self._make_config()
+        with (
+            patch(f"{MODULE}.get_current_vllm_config", return_value=create_mock_vllm_config()),
+            patch(f"{MODULE}.AscendW8A8MXFP8DynamicFusedMoEMethod") as mock_mxfp8,
+        ):
+            mock_mxfp8.return_value.dynamic_mx_quant_scale_alg = 0
+            mock_mxfp8.return_value.group_size = MX_GROUP_SIZE
+            scheme = AscendFp8BlockFusedMoEMethod((128, 128), config)
+        self.assertEqual(scheme.weight_scale_refine, (2, 2))
+        self.assertEqual((scheme.block_n, scheme.block_k, scheme.group_size), (64, 64, 64))
+        self.assertEqual(scheme.moe_scale_quant_method, "block")
 
 
 if __name__ == "__main__":

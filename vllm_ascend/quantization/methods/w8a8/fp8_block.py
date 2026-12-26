@@ -44,6 +44,8 @@ import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import logger
+from vllm.model_executor.layers.fused_moe import FusedMoeWeightScaleSupported
+from vllm.model_executor.layers.fused_moe.oracle.fp8 import refine_fp8_moe_block_shape
 from vllm.model_executor.utils import (
     move_parameter,
     replace_parameter,
@@ -477,12 +479,91 @@ class AscendFp8BlockFusedMoEMethod(_BlockWiseFp8MoEScheme):
 
     def __init__(self, weight_block_size: tuple[int, int], moe_config):
         super().__init__(weight_block_size, moe_config)
+        # AscendFusedMoEMethod tags a scale with the scheme's preferred MoE
+        # scale kind. Block-wise FP8 scales are block scales so the upstream
+        # loader can refine them to the TP-sharded block grid.
+        self.moe_scale_quant_method = FusedMoeWeightScaleSupported.BLOCK.value
+        self._prepare_tp_shard_scales(moe_config)
         self.mxfp8_method = AscendW8A8MXFP8DynamicFusedMoEMethod()
         # MoE MXFP8 has group_size only. Snapshot the Linear helper here so
         # requantize does not call get_current_vllm_config() at load time.
         self._mx_scale_alg = get_dynamic_mx_quant_scale_alg(get_current_vllm_config())
         self.use_mxfp8 = True
         self._bf16_method: Any = None
+
+    def _prepare_tp_shard_scales(self, moe_config) -> None:
+        """Adapt the block-scale grid to a TP-sharded intermediate size.
+
+        A TP-sharded block-FP8 MoE intermediate size (e.g. 320 for a 640-wide
+        checkpoint under TP2) need not be a multiple of the 128x128 checkpoint
+        block. Refining the block grid down to ``gcd`` of the block size and
+        the local intermediate size makes the lossless scale upsampling and
+        per-rank slicing exact without padding the weight and wasting compute.
+        When the grid cannot be refined, keep the old block-aligned padding
+        fallback so unsupported shapes still report a clear validation error.
+        """
+        self.weight_scale_refine: tuple[int, int] | None = None
+        block_n, block_k = self.block_n, self.block_k
+        if moe_config is None or block_n != block_k:
+            return
+        refined_shape = refine_fp8_moe_block_shape(moe_config, [block_n, block_k])
+        if refined_shape is not None:
+            self.weight_scale_refine = (
+                block_n // refined_shape[0],
+                block_k // refined_shape[1],
+            )
+            logger.info_once(
+                "FP8 MoE block scales refined from (%d, %d) to (%d, %d) for the TP-sharded intermediate size %d.",
+                block_n,
+                block_k,
+                refined_shape[0],
+                refined_shape[1],
+                moe_config.intermediate_size_per_partition,
+            )
+            self.block_n, self.block_k = refined_shape
+            self.group_size = self.block_k
+            return
+        self._prepare_tp_shard_padding(moe_config)
+
+    def _prepare_tp_shard_padding(self, moe_config) -> None:
+        """Pad a non-block-aligned TP intermediate shard to whole FP8 blocks.
+
+        Used only when the block grid cannot be refined to divide the TP
+        shard. The upstream ``RoutedExperts`` loader understands
+        ``moe_config.tp_shard_with_padding``: it gives the first TP ranks a
+        full padded shard and the last rank only the remaining real rows plus
+        zero-filled padding.
+        """
+        if moe_config is None or self.block_n != self.block_k:
+            return
+        block = self.block_n
+        unpadded = moe_config.intermediate_size_per_partition
+        if moe_config.tp_size <= 1 or unpadded % block == 0:
+            return
+        if (
+            moe_config.intermediate_size % block != 0
+            or moe_config.hidden_dim % block != 0
+            or moe_config.ep_size != 1
+            or getattr(moe_config, "is_lora_enabled", False)
+            or getattr(moe_config, "has_bias", False)
+        ):
+            # Leave the shape unchanged so validate_weight_shapes reports the
+            # unsupported configuration with its existing error message.
+            return
+        if unpadded > moe_config.intermediate_size:
+            raise ValueError(
+                f"TP intermediate shard {unpadded} exceeds the global intermediate size {moe_config.intermediate_size}."
+            )
+        padded = ((unpadded + block - 1) // block) * block
+        logger.info_once(
+            "FP8 MoE TP loading pads the local intermediate shard %d -> %d "
+            "(block=%d) and keeps the checkpoint block scales rank-local.",
+            unpadded,
+            padded,
+            block,
+        )
+        moe_config.tp_shard_with_padding = True
+        moe_config.intermediate_size_per_partition = padded
 
     @property
     def bf16_method(self):

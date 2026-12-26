@@ -287,6 +287,8 @@ class AscendFusedMoEMethod(FusedMoEMethodBase):
     def __init__(self, scheme: AscendMoEScheme, moe_config: FusedMoEConfig) -> None:
         super().__init__(moe_config)
         self.quant_method = scheme
+        # Upstream RoutedExperts reads weight_scale_refine from the wrapper.
+        self.weight_scale_refine = getattr(scheme, "weight_scale_refine", None)
 
     @property
     def is_monolithic(self) -> bool:
@@ -322,6 +324,11 @@ class AscendFusedMoEMethod(FusedMoEMethodBase):
             if hasattr(self.quant_method, "group_size") and self.quant_method.group_size > 0
             else []
         )
+        scale_quant_method = getattr(
+            self.quant_method,
+            "moe_scale_quant_method",
+            FusedMoeWeightScaleSupported.GROUP.value,
+        )
         dynamic_quant_param = self.quant_method.get_dynamic_quant_param(
             num_experts, intermediate_size_per_partition, hidden_size, params_dtype
         )
@@ -330,7 +337,7 @@ class AscendFusedMoEMethod(FusedMoEMethodBase):
             layer.register_parameter(param_key, param)
             set_weight_attrs(param, extra_weight_attrs)
             if any(fields in param_key for fields in per_group_param):
-                param.quant_method = FusedMoeWeightScaleSupported.GROUP.value
+                param.quant_method = scale_quant_method
 
     def apply(
         self,
