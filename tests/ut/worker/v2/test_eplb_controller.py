@@ -11,7 +11,6 @@ from vllm.model_executor.models.interfaces import SupportsMultiModal
 
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.eplb import AscendEPLBController, _unwrap_moe
 
 
@@ -108,10 +107,9 @@ class TestAscendEPLBController(unittest.TestCase):
                 )
                 draft_config = SimpleNamespace(model="draft", is_moe=True)
                 speculative_config = SimpleNamespace(draft_model_config=draft_config)
-                if not vllm_version_is("0.34.0"):
-                    from vllm.v1.worker.gpu.spec_decode.eagle.config import EagleSpeculatorConfig
+                from vllm.v1.worker.gpu.spec_decode.eagle.config import EagleSpeculatorConfig
 
-                    speculative_config.speculator_config = object.__new__(EagleSpeculatorConfig)
+                speculative_config.speculator_config = object.__new__(EagleSpeculatorConfig)
                 with patch("vllm.v1.worker.gpu.eplb_utils.get_mixture_of_experts_model", return_value=speculator.model):
                     added = controller.maybe_register_speculator(speculator, speculative_config, False)
                 self.assertEqual(added, enabled)
@@ -266,18 +264,6 @@ class TestAscendEPLBController(unittest.TestCase):
         with self.assertRaises(AssertionError):
             controller.setup_from_mapping(SimpleNamespace(), torch.tensor([0]))
 
-    def test_setup_from_mapping_preserves_live_state_and_communicator(self):
-        controller = self._make_controller()
-        state = MagicMock()
-        controller.state = state
-        model_config = SimpleNamespace()
-        mapping = torch.tensor([[0, 1]], dtype=torch.int32)
-        with patch("vllm_ascend.worker.v2.eplb.AscendEplbState.from_mapping") as from_mapping:
-            controller.setup_from_mapping(model_config, mapping)
-        state.update_mapping.assert_called_once_with(model_config, mapping)
-        from_mapping.assert_not_called()
-        self.assertIs(controller.state, state)
-
     def test_dynamic_mtp_draft_is_not_pinned_to_a_static_placement(self):
         controller = self._make_controller()
         controller.mode = "dynamic"
@@ -291,10 +277,9 @@ class TestAscendEPLBController(unittest.TestCase):
         )
         draft_config = SimpleNamespace(model="draft", compute_hash=lambda: "draft", is_moe=True)
         speculative_config = SimpleNamespace(draft_model_config=draft_config, method="mtp")
-        if not vllm_version_is("0.34.0"):
-            from vllm.v1.worker.gpu.spec_decode.mtp.config import MTPSpeculatorConfig
+        from vllm.v1.worker.gpu.spec_decode.mtp.config import MTPSpeculatorConfig
 
-            speculative_config.speculator_config = object.__new__(MTPSpeculatorConfig)
+        speculative_config.speculator_config = object.__new__(MTPSpeculatorConfig)
 
         with patch(
             "vllm.v1.worker.gpu.eplb_utils.get_mixture_of_experts_model",

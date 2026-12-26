@@ -6,6 +6,14 @@ from unittest.mock import MagicMock
 import torch
 
 
+def test_deepseek_v4_requires_raw_input_tokens():
+    from vllm.model_executor.models.interfaces import requires_raw_input_tokens
+
+    from vllm_ascend.models.deepseek_v4.model import AscendDeepseekV4ForCausalLM
+
+    assert requires_raw_input_tokens(AscendDeepseekV4ForCausalLM)
+
+
 def test_deepseek_v4_forward_passes_input_ids_to_layers(monkeypatch):
     from vllm.forward_context import ForwardContext, override_forward_context
 

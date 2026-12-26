@@ -44,8 +44,6 @@ test_cases:
         - --enable-prefix-caching
         - --async-scheduling
         - --enable-expert-parallel
-        - --mamba-cache-mode
-        - align
         - --mamba-ssm-cache-dtype
         - bfloat16
         - --engram-config

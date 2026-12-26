@@ -2,7 +2,7 @@
 """Kernel/layout contracts of the fused copy-SFA offload config.
 
 ``SparseKVOffloadConfig`` parsing is covered by
-tests/ut/kv_offload/test_mooncake_sfa_config.py; this file pins what
+tests/ut/distributed/kv_transfer/kv_p2p/mooncake_sfa/test_mooncake_sfa_config.py; this file pins what
 ``_validate_fused_copy_sfa_config`` accepts and rejects during backend setup.
 """
 

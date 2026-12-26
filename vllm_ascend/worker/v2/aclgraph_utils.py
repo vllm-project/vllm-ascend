@@ -35,36 +35,21 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, ModelCu
 from vllm.v1.worker.gpu.input_batch import InputBuffers
 from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.pp_utils import PPHandler
+from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import TargetDependentARSpeculator
 from vllm.v1.worker.gpu.ubatch_utils import UBatchRunner
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
-from vllm_ascend.compilation.acl_graph import (
-    set_graph_params,
-    update_full_graph_params,
-)
 from vllm_ascend.compilation.breakable_aclgraph import BreakableACLGraphWrapper
+from vllm_ascend.compilation.static_kernel import prepare_static_kernels
 from vllm_ascend.compilation.updatable_graph import (
     ContextSource,
     UpdatableGraph,
 )
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
-from vllm_ascend.utils import use_updatable_graph, vllm_version_is
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.utils import communicator_switch
-
-
-def collect_sorted_captured_token_sizes(capture_descs: dict) -> list[int]:
-    """Collect the actual per-graph token counts that will be captured.
-
-    With speculative decoding under FULL_DECODE_ONLY, each raw
-    ``cudagraph_capture_size`` is rounded up to a multiple of
-    ``decode_query_len`` (see ``CudaGraphManager._init_candidates``), so the
-    real graph sizes differ from ``compilation_config.cudagraph_capture_sizes``.
-    The attention backend keys its per-size graph params (events/handles/...)
-    by these rounded token counts, so they must be derived from the actual
-    capture descriptors, not the raw config sizes.
-    """
-    return sorted({desc.num_tokens for descs in capture_descs.values() for desc in descs})
 
 
 def _get_graph_update_backend(
@@ -86,6 +71,18 @@ def _get_graph_update_backend(
 class AscendGraphManagerMixin:
     vllm_config: VllmConfig
     breakable_cg_runner: BreakableACLGraphWrapper | None
+
+    def _warmup_for_capture(self, forward_fn: Callable[[CUDAGraphMode], None]) -> None:
+        if self.vllm_config.attention_config.hisparse_config is not None:
+            from vllm_ascend.hisparse.backend import ensure_hisparse_prefetch_streams
+
+            ensure_hisparse_prefetch_streams(self.vllm_config.compilation_config.static_forward_context)
+        config = get_ascend_config().ascend_compilation_config
+        if not config.enable_static_kernel or config.enable_npugraph_ex:
+            forward_fn(CUDAGraphMode.NONE)
+            return
+
+        prepare_static_kernels(forward_fn, config)
 
     def init_breakable_cg_runner(self, model: nn.Module, key_fn: Callable[..., Hashable] | None = None) -> None:
         if self.breakable_cg_runner is None:
@@ -121,10 +118,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         self.model_runner = model_runner
         self.update_stream = self.model_runner.update_stream
         expert_offload.prepare_graph_capture(self, super().needs_capture)
-        self.capture_sizes = collect_sorted_captured_token_sizes(self._capture_descs)
         self.recovery_replayed_graphs: set[BatchExecutionDescriptor] | None = None
-        if super().needs_capture():
-            set_graph_params(self.capture_sizes)
 
     def run_pw_graph(self, model: nn.Module, model_inputs: dict[str, Any]) -> Any:
         try:
@@ -139,10 +133,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         """Override run_fullgraph to update full graph params in run_fullgraph."""
         num_tokens = desc.num_tokens
         assert self.update_stream is not None
-        with set_current_vllm_config(self.vllm_config):
-            attn_backend = _get_graph_update_backend(self.model_runner.attn_groups)
         attn_metadata = self.model_runner.model_state.attn_metadata
-
         metadata = getattr(self.model_runner.model_state, "device_metadata", None)
         try:
             prepare_engram = getattr(self.model_runner.model_state, "prepare_engram", None)
@@ -162,53 +153,17 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                     ),
                 ):
                     prepare_engram()
-            if use_updatable_graph(attn_backend):
+            if self.graphs[desc].tasks:
                 result = self._updatable_graph_replay(desc, attn_metadata)
             else:
-                # This will be removed once the refactoring is fully complete.
-                result = self._graph_relay(attn_backend, desc, num_tokens, attn_metadata)
+                result = super().run_fullgraph(desc)
             if self.recovery_replayed_graphs is not None:
                 self.recovery_replayed_graphs.add(desc)
+            logger.info_once("ACL graph replay is active for the V2 target model (logged once).")
             return result
         finally:
             if metadata is not None:
                 metadata.finish_replay()
-
-    def _graph_relay(self, attn_backend, desc, num_tokens, attn_metadata):
-        self.update_stream.wait_stream(torch.npu.current_stream())
-        ret = super().run_fullgraph(desc)
-
-        # refer to vllm.v1.worker.gpu.dp_utils.sync_cudagraph_and_dp_padding to
-        # calculate num_tokens_across_dp.
-        num_tokens_across_dp = torch.full([self.model_runner.dp_size], num_tokens)
-        # Attention graph updates must see the target ModelConfig.
-        # set_forward_context() does not update the current VllmConfig.
-        # TODO: Remove this explicit current-config scope once ACL graph replay
-        # passes VllmConfig directly through the graph-update interfaces.
-        with (
-            set_current_vllm_config(self.vllm_config),
-            set_forward_context(
-                attn_metadata,
-                self.vllm_config,
-                num_tokens=num_tokens,
-                cudagraph_runtime_mode=desc.cg_mode,
-                num_tokens_across_dp=num_tokens_across_dp,
-                batch_descriptor=None,  # Full graph model don't need batch_descriptor
-                slot_mapping=None,
-            ),
-        ):
-            forward_context = get_forward_context()
-            update_full_graph_params(
-                # FIXME(Ronald1995): support hybrid attn backend
-                attn_backend,
-                self.update_stream,
-                forward_context,
-                num_tokens,
-                self.vllm_config,
-                self.model_runner.speculative_config,
-            )
-        logger.info_once("ACL graph replay is active for the V2 target model (logged once).")
-        return ret
 
     def _updatable_graph_replay(self, desc, attn_metadata):
         graph = self.graphs[desc]
@@ -218,6 +173,14 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         ret = super().run_fullgraph(desc)
         graph.update(self.update_stream, resolved_tasks)
         return ret
+
+    def _draft_prefill_reuses_pcp_inputs(self) -> bool:
+        speculator = self.model_runner.speculator
+        if not isinstance(speculator, TargetDependentARSpeculator):
+            return False
+        prefill = speculator.prefill_cudagraph_manager
+        assert prefill is not None
+        return prefill.needs_capture()
 
     def capture(
         self,
@@ -239,10 +202,10 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         metadata = getattr(model_state, "device_metadata", None)
         model = ModelWithContext(model, device_metadata=metadata)
         # vLLM main supplies a handler for layout-aware PP capture.
-        capture_kwargs: dict[str, Any] = {} if vllm_version_is("0.34.0") else {"pp_handler": pp_handler}
+        capture_kwargs: dict[str, Any] = {} if vllm_version_is("0.35.0") else {"pp_handler": pp_handler}
         try:
             with communicator_switch():
-                return super().capture(
+                super().capture(
                     model,
                     model_state,
                     input_buffers,
@@ -256,6 +219,11 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                     progress_bar_desc=progress_bar_desc,
                     **capture_kwargs,
                 )
+                # Draft warmup can overwrite global and rank-local lengths still in use on the target stream.
+                # TODO(vLLM 0.37): Revisit this wait once target and draft use separate dummy buffers.
+                if pcp_manager is not None and self._draft_prefill_reuses_pcp_inputs():
+                    assert self.capture_stream is not None
+                    torch.npu.current_stream().wait_stream(self.capture_stream)
         finally:
             # Input preparation can fail before ModelWithContext.forward runs.
             if metadata is not None:

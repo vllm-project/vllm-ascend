@@ -4,7 +4,9 @@
 #
 """Unit tests for .github/workflows/scripts/codeowner_gate.py."""
 
+import base64
 import json
+from urllib.parse import parse_qs, urlsplit
 
 import codeowner_gate as gate  # noqa: E402  (path set in conftest.py)
 import pytest
@@ -123,6 +125,64 @@ class TestCoverage:
         rules = gate.parse_codeowners("/deleted_dir @alice\n")
         errors, warnings = gate.check_coverage(rules, ["real/file.py"])
         assert any("stale" in f and "deleted_dir" in f for f in errors)
+
+    def test_stale_entry_caused_by_pr_deleted_file(self):
+        # A PR that deletes a tracked file must be told to drop its
+        # CODEOWNERS entry in the same PR, even though the file still
+        # exists on the base branch the coverage check runs against.
+        rules = gate.parse_codeowners("/some_dir/old.py @alice\n")
+        errors, _ = gate.check_coverage(rules, ["some_dir/old.py"], deleted=["some_dir/old.py"])
+        assert any("stale" in f and "some_dir/old.py" in f for f in errors)
+
+    def test_pr_deleted_file_does_not_flag_unrelated_entry(self):
+        # Deleting one file must not make an entry for another file stale.
+        rules = gate.parse_codeowners("/kept.py @alice\n")
+        errors, _ = gate.check_coverage(rules, ["kept.py"], deleted=["gone.py"])
+        assert errors == []
+
+    def test_renamed_file_counts_as_deleted_for_staleness(self):
+        # Renaming leaves the old path gone; an entry pinned to it is stale.
+        rules = gate.parse_codeowners("/some_dir/old.py @alice\n")
+        errors, _ = gate.check_coverage(rules, ["some_dir/old.py", "some_dir/new.py"], deleted=["some_dir/old.py"])
+        assert any("stale" in f and "some_dir/old.py" in f for f in errors)
+
+    def test_pr_added_file_satisfies_new_entry(self):
+        # A file the PR adds does not exist on the base tree the coverage
+        # check runs against; an entry for it must not be reported stale.
+        rules = gate.parse_codeowners("/some_dir/new.py @alice\n")
+        errors, _ = gate.check_coverage(rules, ["some_dir/old.py"], added=["some_dir/new.py"])
+        assert errors == []
+
+    def test_coverage_rules_for_pr_uses_pr_codeowners_when_edited(self, monkeypatch):
+        # A PR that deletes a file AND removes its CODEOWNERS entry has
+        # already fixed the staleness: the gate must judge the PR's
+        # CODEOWNERS, not the base one that still contains the entry.
+        base_rules = gate.parse_codeowners("/gone.py @alice\n")
+
+        def fake_gh_api(endpoint, **params):
+            if endpoint.endswith("/files"):
+                return [{"filename": ".github/CODEOWNERS", "status": "modified"}]
+            if endpoint.endswith("/contents/.github/CODEOWNERS"):
+                return {"content": base64.b64encode(b"/kept.py @bob\n").decode()}
+            assert endpoint.endswith("/pulls/{pr}")
+            return {"head": {"sha": "headsha"}}
+
+        monkeypatch.setattr(gate, "gh_api", fake_gh_api)
+        rules = gate.coverage_rules_for_pr(1, base_rules)
+        # The PR's rules replaced the base ones: the /gone.py entry is gone,
+        # and the surviving /kept.py entry still matches its file.
+        errors, _ = gate.check_coverage(rules, ["gone.py", "kept.py"], deleted=["gone.py"])
+        assert errors == []
+
+    def test_coverage_rules_for_pr_keeps_base_rules_when_not_edited(self, monkeypatch):
+        base_rules = gate.parse_codeowners("/kept.py @alice\n")
+
+        def fake_gh_api(endpoint, **params):
+            assert endpoint.endswith("/files")
+            return [{"filename": "vllm_ascend/a.py", "status": "modified"}]
+
+        monkeypatch.setattr(gate, "gh_api", fake_gh_api)
+        assert gate.coverage_rules_for_pr(1, base_rules) is base_rules
 
     def test_todo_entry_not_stale_checked(self):
         # TODO entries are inactive; they must not trigger stale errors.
@@ -282,6 +342,7 @@ class TestGhApi:
         import io
 
         responses = iter(pages)
+        urls = []
 
         class FakeResponse:
             def __init__(self, body, link):
@@ -298,10 +359,21 @@ class TestGhApi:
                 return self._io.read()
 
         def fake_urlopen(request):
+            urls.append(request.full_url)
             body, link = next(responses)
             return FakeResponse(body, link)
 
         monkeypatch.setattr(gate.urllib.request, "urlopen", fake_urlopen)
+        return urls
+
+    def test_fetch_codeowners_uses_head_ref(self, monkeypatch):
+        monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
+        monkeypatch.setenv("GH_TOKEN", "t")
+        urls = self._mock_urlopen(monkeypatch, [({"content": ""}, "")])
+
+        gate.fetch_codeowners_at("headsha")
+
+        assert parse_qs(urlsplit(urls[0]).query)["ref"] == ["headsha"]
 
     def test_flattens_paginated_arrays(self, monkeypatch):
         self._mock_urlopen(
@@ -639,6 +711,19 @@ class TestGetIgnoreSpec:
             [],
             "",
         )
+
+    def test_two_level_ci_ignore_owner_commands(self, monkeypatch):
+        assert self._run(monkeypatch, [self._comment("/ci ignore-owner docs/a.md docs/b.md")]) == (
+            "paths",
+            ["docs/a.md", "docs/b.md"],
+            "alice",
+        )
+        assert self._run(monkeypatch, [self._comment("/ci ignore-owner")]) == ("all", [], "alice")
+        assert self._run(monkeypatch, [self._comment("/ci ignore-owner clear")]) == ("clear", [], "")
+        assert self._run(
+            monkeypatch,
+            [self._comment("/ignore-owner docs/a.md"), self._comment("/ci ignore-owner clear")],
+        ) == ("clear", [], "")
 
     def test_command_with_prose_below(self, monkeypatch):
         kind, paths, _by = self._run(monkeypatch, [self._comment("/ignore-owner docs/a.md\nsmall docs fix")])

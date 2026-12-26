@@ -21,17 +21,14 @@ import vllm_ascend.patch.worker.patch_worker_profiler  # noqa
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 # The platform hook registers NPU Triton overrides with the vLLM dispatcher
-# through vllm_ascend/triton_kernel_overrides.py. patch_triton supplies the
-# triton.next_power_of_2 host helper used at kernel compile time.
+# through vllm_ascend/triton_kernel_overrides.py.
 if HAS_TRITON:
     import vllm_ascend.patch.worker.patch_ascend_ops  # noqa
-    import vllm_ascend.patch.worker.patch_triton  # noqa
 
 # Apply before model construction on every device, including 310P.
 
 import vllm_ascend.patch.worker.patch_distributed  # noqa
 import vllm_ascend.patch.worker.patch_dummy_weight  # noqa
-import vllm_ascend.patch.worker.patch_minimax_m2  # noqa
 import vllm_ascend.patch.worker.patch_mamba_utils  # noqa
 import vllm_ascend.patch.worker.patch_step3p5  # noqa
 
@@ -46,7 +43,7 @@ else:
 # the MRv1-only vllm_ascend.sample package, so there is no rejection sampler
 # left to rebind on Ascend.
 
-import vllm_ascend.patch.worker.patch_kimi_k25  # noqa
+import vllm_ascend.patch.worker.patch_deepseek_mtp  # noqa
 import vllm_ascend.patch.worker.patch_deepseek_v2  # noqa
 
 import vllm_ascend.patch.worker.patch_fused_moe  # noqa
@@ -62,7 +59,5 @@ import vllm_ascend.patch.worker.patch_model_runner  # noqa
 import vllm_ascend.patch.worker.patch_eagle_speculator  # noqa
 import vllm_ascend.patch.worker.patch_dflash_speculator  # noqa
 import vllm_ascend.patch.worker.patch_dspark  # noqa
-
-import vllm_ascend.patch.worker.patch_v2_static_kernel  # noqa
 
 import vllm_ascend.patch.worker.patch_external_weight_filter  # noqa

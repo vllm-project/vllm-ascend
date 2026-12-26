@@ -87,11 +87,11 @@ def worker_workspace():
     reset_workspace_manager()
 
 
-def make_case(heads, window):
+def make_case(heads, window, batch=3, *, record_dtype=torch.bfloat16, strided_beta=False):
     """Build the packed, bounded-gate Kimi serving layout."""
-    device, dim, batch = torch.device("npu", 0), HEAD_DIM, 3
+    device, dim = torch.device("npu", 0), HEAD_DIM
     capacity = batch + 2
-    starts = list(accumulate((window, window - 1, 1), initial=0))
+    starts = list(accumulate((window, window - 1, 1)[:batch], initial=0))
     blocks = list(range(1, batch + 1))
     indices = torch.tensor(blocks, dtype=torch.int32, device=device)[:, None].repeat(1, window)[:, 0]
     q, k, v = torch.randn(1, starts[-1], 3 * heads, dim, dtype=torch.bfloat16, device=device).split(heads, dim=2)
@@ -102,12 +102,18 @@ def make_case(heads, window):
     storage = torch.randn(batch + 3, row_stride, device=device) * 0.05
     state = storage.as_strided((batch + 3, heads, dim, dim), (row_stride, dim * dim, dim, 1))
     shape = (capacity, heads, window, dim)
+    beta = torch.randn(1, starts[-1], heads, dtype=q.dtype, device=device)
+    if strided_beta:
+        # Match the TP8 beta view into the fused BFG projection.
+        bfg = beta.new_full((1, starts[-1], heads * (1 + 2 * dim)), float("nan"))
+        beta = bfg[..., :heads].copy_(beta)
+        assert not beta.is_contiguous()
     call = dict(
         q=q,
         k=k,
         v=v,
         raw_g=gate,
-        raw_beta=torch.randn(1, starts[-1], heads, dtype=q.dtype, device=device),
+        raw_beta=beta,
         A_log=torch.randn(heads, device=device) * 0.1,
         dt_bias=torch.randn(heads * dim, device=device) * 0.1,
         lower_bound=-5.0,
@@ -118,11 +124,20 @@ def make_case(heads, window):
         state_indices=indices,
         spec_query_len=window,
         out=torch.full(v.shape, SENTINEL, dtype=q.dtype, device=device),
-        decay_cache=torch.full(shape, SENTINEL, dtype=q.dtype, device=device),
-        normalized_key_cache=torch.full(shape, SENTINEL, dtype=q.dtype, device=device),
+        decay_cache=torch.full(shape, SENTINEL, dtype=record_dtype, device=device),
+        normalized_key_cache=torch.full(shape, SENTINEL, dtype=record_dtype, device=device),
     )
+    # exp(-5 * sigmoid(-8.5)) is about 0.999 and rounds to one in BF16.
+    call["A_log"][0] = 0
+    call["dt_bias"][0] = 0
+    gate[0, 0, 0, 0] = -8.5
     layer = SimpleNamespace(
-        recoverssm_records=SimpleNamespace(correction=call["correction_cache"], key_gate=call["kg_cache"]),
+        recoverssm_records=SimpleNamespace(
+            correction=call["correction_cache"],
+            key_gate=call["kg_cache"],
+            decay_cache=call["decay_cache"],
+            normalized_key_cache=call["normalized_key_cache"],
+        ),
         gate_lower_bound=-5.0,
         kv_cache=(None, state),
     )
@@ -139,6 +154,10 @@ def assert_result(case):
     torch.testing.assert_close(case.storage, case.original, rtol=0, atol=0)
     expected, records = reference(call, starts, blocks)
     assert_accuracy(call["out"], expected, "output")
+    if blocks[0] > 0 and call["decay_cache"].dtype == torch.float32:
+        torch.testing.assert_close(
+            call["decay_cache"][0, 0, 0, 0].cpu().double(), records[blocks[0]][1][0, 0, 0], rtol=1e-5, atol=1e-6
+        )
     for row, block in enumerate(blocks):
         length = starts[row + 1] - starts[row]
         if block > 0:
@@ -177,11 +196,22 @@ def check_replay(graph, cases):
         assert_result(case)
 
 
-@pytest.mark.parametrize("window,heads", [(4, 96), (8, 3)])
+@pytest.mark.parametrize(
+    "window,heads,second_batch,record_dtype",
+    [
+        (2, 12, 1, torch.bfloat16),
+        (4, 12, 2, torch.float32),
+        (4, 96, 1, torch.bfloat16),
+        (8, 3, 2, torch.float32),
+    ],
+)
 @torch.inference_mode()
-def test_warmed_multilayer_graph_replay(window, heads, worker_workspace, monkeypatch):
+def test_warmed_multilayer_graph_replay(window, heads, second_batch, record_dtype, worker_workspace, monkeypatch):
     """First capture reuses warmed kernels and scratch without mixing layers."""
-    cases = [make_case(heads, window) for _ in range(2)]
+    cases = [
+        make_case(heads, window, record_dtype=record_dtype, strided_beta=True),
+        make_case(heads, window, second_batch, record_dtype=record_dtype),
+    ]
     assert cases[0].owner.kernel is None
     cases[0].call["out"] = None
     registry = JitWarmupRegistry(None)
@@ -190,8 +220,8 @@ def test_warmed_multilayer_graph_replay(window, heads, worker_workspace, monkeyp
     registry.warmup()
     owner = cases[0].owner
     assert owner.kernel is cases[1].owner.kernel
-    key = kda_verify.VerifyCompileKey(3, True, window, heads * HEAD_DIM, True)
-    assert key in owner.kernel._compiled_cache
+    key = kda_verify.VerifyCompileKey(True, window, heads * HEAD_DIM, True, record_dtype)
+    assert len(owner.kernel._compiled_cache) == 2
     executor = Mock(wraps=owner.kernel.executor)
     unexpected = Mock(side_effect=AssertionError("Capture must reuse startup executors"))
     monkeypatch.setattr(owner.kernel, "executor", executor)
@@ -206,8 +236,8 @@ def test_warmed_multilayer_graph_replay(window, heads, worker_workspace, monkeyp
     assert executor.call_args_list == [call(key)] * len(cases)
     for blocks in ([1, 2, 3], [0, 1, 2]):
         for case in cases:
-            case.blocks = blocks
-            case.call["state_indices"].copy_(torch.tensor(blocks, dtype=torch.int32, device="npu"))
+            case.blocks = blocks[: len(case.starts) - 1]
+            case.call["state_indices"].copy_(torch.tensor(case.blocks, dtype=torch.int32, device="npu"))
             case.call["q"].mul_(-0.5)
             case.call["v"].mul_(-1)
             case.call["raw_beta"].add_(0.125)
@@ -217,9 +247,10 @@ def test_warmed_multilayer_graph_replay(window, heads, worker_workspace, monkeyp
     graph.reset()
 
 
+@pytest.mark.parametrize("record_dtype", [torch.bfloat16, torch.float32])
 @torch.inference_mode()
-def test_capture_miss_uses_real_fallback(worker_workspace, monkeypatch):
-    case = make_case(3, 4)
+def test_capture_miss_uses_real_fallback(record_dtype, worker_workspace, monkeypatch):
+    case = make_case(3, 4, record_dtype=record_dtype, strided_beta=True)
     case.owner.bind(case.call["checkpoint_state"], {})
     # Compile the existing fallback before capture without an unprepared Verify call.
     kda_verify._fallback_verify(**case.call)
@@ -231,4 +262,5 @@ def test_capture_miss_uses_real_fallback(worker_workspace, monkeypatch):
     graph = capture([case], worker_workspace)
     check_replay(graph, [case])
     fallback.assert_called_once()
+    assert fallback.call_args.args[4] is case.call["raw_beta"]
     graph.reset()

@@ -27,7 +27,7 @@ def test_local_scan_matches_reference(depth, max_len):
     tokens = rng.integers(0, 4, size=(16, max_len), dtype=np.int32)
     # Repeated tokens cover full-depth matches and rightmost-position ties.
     tokens[slots[-3:]] = 1
-    total_len = np.zeros(16, dtype=np.int32)
+    total_len: np.ndarray = np.zeros(16, dtype=np.int32)
     total_len[slots] = lengths
     num_blocks = (max_len + block - 1) // block
     expected = np.zeros((len(slots), num_blocks), dtype=np.int64)

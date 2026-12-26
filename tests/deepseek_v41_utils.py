@@ -311,7 +311,10 @@ def allocate_cache_views(config, device="cpu"):
     )
 
     specs = {name: spec for group in config.kv_cache_groups for name, spec in get_group_layer_layouts(group).items()}
-    context = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
+    context = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+    )
     layers = {name: DeepseekV41CacheLayer(context, name, spec) for name, spec in specs.items()}
     raw = torch.zeros(config.kv_cache_tensors[0].size, dtype=torch.int8, device=device)
     caches = create_kv_cache_runtime_views(

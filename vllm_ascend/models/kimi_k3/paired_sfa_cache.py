@@ -7,7 +7,7 @@ IDs from the same pool and may alias main-page physical slots. Token ownership
 never depends on the relative byte sizes of the two attention components.
 Full-attention DSpark shares block IDs when its sharding matches the target.
 Sliding-window drafts retain separate ownership and unpadded dense pages.
-Spec-owned GQA drafts may enlarge manager blocks within the target page.
+PP prefill can trade larger draft pages for fewer shared block IDs.
 """
 
 from dataclasses import replace
@@ -15,8 +15,11 @@ from math import gcd
 
 from vllm.config import VllmConfig
 from vllm.model_executor.models.utils import extract_layer_index
+from vllm.v1.core.kv_cache_planning import can_share_block_table
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    KVCacheGroup,
+    KVCacheLayerConfig,
     KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
@@ -27,16 +30,11 @@ from vllm_ascend.core.kv_cache_compat import (
     SlidingWindowMLASpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
+    legacy_manager_config,
 )
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.models.kimi_k3.cache_config import make_kimi_cache_groups
-from vllm_ascend.utils import uses_mooncake_connector, vllm_version_is
-
-if not vllm_version_is("0.34.0"):
-    from vllm.v1.core.kv_cache_planning import can_share_block_table
-    from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig
-
-    from vllm_ascend.core.kv_cache_compat import legacy_manager_config
+from vllm_ascend.utils import uses_mooncake_connector
 
 
 def _draft_layer_specs(groups):
@@ -66,29 +64,31 @@ def _validate_paired_sfa_pages(specs) -> None:
         raise ValueError("Paired SFA recurrent pages must match the main MLA page size.")
 
 
-def _draft_specs_share_block_table(specs):
+def _draft_specs_share_block_table(specs, *, layer_configs=None):
     """Check allocation policies as well as physical block geometry."""
     if UniformTypeKVCacheSpecs.from_specs(specs) is None:
         return False
-    if vllm_version_is("0.34.0"):
-        return True
     return can_share_block_table(
         {
             name: KVCacheLayerConfig(manager_config=legacy_manager_config(spec), spec=spec)
+            if layer_configs is None
+            else replace(layer_configs[name], spec=spec)
             for name, spec in specs.items()
         }
     )
 
 
-def _paired_sfa_sliding_draft_groups(target_groups, draft, *, resize_manager_blocks=True):
+def _paired_sfa_sliding_draft_groups(target_groups, draft, *, layer_configs=None, resize_manager_blocks=True):
     """Size native GQA window pages against the settled target/state page.
 
     Keep the backend-selected block as the kernel quantum. A larger manager
     block must divide every target block so prefix/scheduler alignment does
     not grow. Draft layers retain their own dense backing, without padding
     their K/V planes to the target's packed MLA geometry.
-    Mooncake peers must keep the native block quantum: their local target
-    pages can differ with PCP/DCP, but SWA transfer requires equal blocks.
+    Mooncake transfers the native kernel blocks, so peers can retain different
+    manager blocks when PCP/DCP changes their target page geometry.
+    With native layer configs, group by the original manager policies and
+    preserve the backend-selected block size.
     """
     _, _, _, _, target_page, _, _ = _layout(target_groups)
     target_alignment = gcd(*(group.kv_cache_spec.block_size for group in target_groups))
@@ -108,7 +108,7 @@ def _paired_sfa_sliding_draft_groups(target_groups, draft, *, resize_manager_blo
             )
             resized = replace(native, block_size=kernel_block * ratio)
         for bucket in buckets:
-            if _draft_specs_share_block_table({**bucket, name: resized}):
+            if _draft_specs_share_block_table({**bucket, name: resized}, layer_configs=layer_configs):
                 bucket[name] = resized
                 break
         else:
@@ -139,12 +139,10 @@ def paired_sfa_cache_groups(config, specs, *, layer_configs=None):
     windowed, separate, shared_draft = {}, {}, {}
     for name, spec in sorted(draft.items(), key=lambda item: extract_layer_index(item[0])):
         if (
-            layer_configs is None
-            and isinstance(spec, SlidingWindowSpec)
+            isinstance(spec, SlidingWindowSpec)
             and not isinstance(spec, SlidingWindowMLASpec)
             and spec.tokens_per_state == 1
         ):
-            # Only spec-owned GQA windows allow manager-block resizing.
             windowed[name] = spec
         elif isinstance(spec, SlidingWindowSpec) or spec.dcp_sharded != full.kv_cache_spec.dcp_sharded:
             # Windows and different sharding need independent block tables.
@@ -152,11 +150,16 @@ def paired_sfa_cache_groups(config, specs, *, layer_configs=None):
         else:
             shared_draft[name] = spec
     if windowed:
+        # A fixed pool cannot trade fewer block IDs for larger Mooncake draft pages.
+        fixed_mooncake_pool = config.cache_config.num_gpu_blocks_override is not None and uses_mooncake_connector(
+            getattr(config, "kv_transfer_config", None)
+        )
         groups.extend(
             _paired_sfa_sliding_draft_groups(
                 groups,
                 windowed,
-                resize_manager_blocks=not uses_mooncake_connector(getattr(config, "kv_transfer_config", None)),
+                layer_configs=layer_configs,
+                resize_manager_blocks=layer_configs is None and not fixed_mooncake_pool,
             )
         )
     if separate:
@@ -214,7 +217,9 @@ def _paired_sfa_target_cache_groups(config, specs):
     indexer = sorted((n for n, s in specs.items() if isinstance(s, AscendSFAIndexerCacheSpec)), key=extract_layer_index)
     if not main or [extract_layer_index(n) for n in main] != [extract_layer_index(n) for n in indexer]:
         raise ValueError("Every sparse MLA layer must own one matching indexer cache.")
-    paired = {n: specs[n] for pair in zip(main, indexer) for n in pair}
+    # GLM DSA still needs contiguous SFA and Indexer components, so both specs default to True.
+    # TODO: Remove this override with both layout flags once GLM DSA supports page-strided views.
+    paired = {n: replace(specs[n], contiguous_cache_components=False) for pair in zip(main, indexer) for n in pair}
     if len({s.block_size for s in paired.values()}) != 1:
         raise ValueError("Paired MLA and indexer must use the same local token block size.")
     recurrent = {n: s for n, s in specs.items() if isinstance(s, MambaSpec)}
@@ -324,7 +329,7 @@ def paired_sfa_cache_config(
         offset += draft_layer_size
     return KVCacheConfig(
         num_blocks=num_blocks,
-        kv_cache_tensors=tensors,
+        kv_cache_tensors=[t for t in tensors if t.layers],
         kv_cache_groups=kv_cache_groups,
         prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
     )

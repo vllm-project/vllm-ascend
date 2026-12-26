@@ -28,12 +28,6 @@ msgid "### What is structured output?"
 msgstr "### 什么是结构化输出？"
 
 msgid ""
-"In simple terms, structured decoding gives LLMs a \"template\" to follow. "
-"Users provide a schema that \"influences\" the model output, ensuring "
-"compliance with the desired structure."
-msgstr "简单来说，结构化解码为大语言模型提供了一个可遵循的“模板”。用户提供一种“影响”模型输出的模式，确保其符合所需结构。"
-
-msgid ""
 "Find more examples and explanations about these usages in [vLLM official "
 "document](https://docs.vllm.ai/en/stable/features/structured_outputs/)."
 msgstr ""
@@ -53,10 +47,16 @@ msgid ""
 "Diagram of a schema constraining model output to the desired structure."
 msgstr "用于约束模型输出符合目标结构的 schema 示意图。"
 
-msgid "## Usage in vLLM-Ascend"
-msgstr "## 在 vLLM-Ascend 中的用法"
-
 msgid ""
 "Currently, the usage of structured output feature in vLLM-Ascend is totally "
 "the same as that in vLLM."
 msgstr "目前，vLLM-Ascend 中结构化输出功能的用法与 vLLM 中完全相同。"
+
+msgid ""
+"In simple terms, structured output gives LLMs a \"template\" to follow. "
+"Users provide a schema that \"influences\" the model output, ensuring "
+"compliance with the desired structure."
+msgstr "简单来说，结构化输出为 LLM 提供了一个可遵循的\"模板\"。用户提供 schema 来\"影响\"模型输出，确保输出符合所需的结构。"
+
+msgid "## Usage in vLLM Ascend"
+msgstr "## 在 vLLM Ascend 中的用法"

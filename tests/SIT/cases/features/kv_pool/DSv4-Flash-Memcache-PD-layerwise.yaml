@@ -33,6 +33,7 @@ config:
 
 kv_pool:
   type: memcache
+  standalone_dram_size: "16GB"  # 16 workers x 1GB per node
   meta_service_port: 5000
   config_store_port: 6000
   config:

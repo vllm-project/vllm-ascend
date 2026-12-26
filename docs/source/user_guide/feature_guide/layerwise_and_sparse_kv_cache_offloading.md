@@ -18,8 +18,9 @@ configurations.
 
 | Model | Text config type | AscendStore backend |
 | :--- | :--- | :--- |
-| [GLM-5.1](../../tutorials/models/GLM5.md), [GLM-5.2 and GLM-5.3](../../tutorials/models/GLM5.2.md) | `glm_moe_dsa` | MemCache or Mooncake Store |
+| [GLM-5.2 and GLM-5.3](../../tutorials/models/GLM5.2.md) | `glm_moe_dsa` | MemCache or Mooncake Store |
 | [GLM-5.3-Flash](../../tutorials/models/GLM5.3-Flash.md) | `glm5_next_text` | MemCache or Mooncake Store |
+| [GLM-5.4 (Experimental)](../../tutorials/models/GLM5.4.md) | `glm_loop_text` | MemCache with the [GLM-5.4 images](../../tutorials/models/GLM5.4.md#4-installation) |
 | [DeepSeek-V4-Flash](../../tutorials/models/DeepSeek-V4-Flash.md) | `deepseek_v4` | MemCache or Mooncake Store. For Mooncake Store, use PP=PCP=1. |
 | [DeepSeek-V4-Pro](../../tutorials/models/DeepSeek-V4-Pro.md) | `deepseek_v4` | MemCache |
 | [Qwen3.8-Flash-Next](../../tutorials/models/Qwen3.8-Flash-Next.md) (Qwen4Exp) | `qwen4_exp` or `qwen4_exp_text` | MemCache or Mooncake Store |
@@ -27,7 +28,6 @@ configurations.
 ### Sparse Decode Offload
 
 Examples of models for the SFA Remote D2H path on A3 include
-[GLM-5.1](../../tutorials/models/GLM5.md),
 [GLM-5.2](../../tutorials/models/GLM5.2.md), and
 [DeepSeek-V3.2](../../tutorials/models/DeepSeek-V3.2.md).
 Use an SFA model with `index_topk`, no `compress_ratios`, and a BF16 main KV
@@ -83,6 +83,13 @@ in section 3, use the A3 MemCache settings from that guide.
     ```bash
     export MMC_LOCAL_CONFIG_PATH=/path/to/config/mmc-local.conf
     ```
+
+For MemCache deployments on A3, follow the
+[separated deployment guide](kv_cache_pool_ascend_store.md#Memcache-and-vLLM-Separated-Deployment).
+Start the standalone provider and verify that it registers capacity before
+starting vLLM. For each vLLM worker, set both
+`ock.mmc.local_service.dram.size` and `ock.mmc.local_service.hbm.size` to
+`0GB`, and set `ock.mmc.local_service.storage.enabled` to `false`.
 
 ### Decode Nodes
 
@@ -155,7 +162,9 @@ To connect Decode to the KV cache pool, add `AscendStoreConnector` beside
 `MooncakeConnectorV2` in `MultiConnector`. Prepare the MemCache local
 configuration on Decode with the same MetaService and ConfigStore as Prefill,
 and set `MMC_LOCAL_CONFIG_PATH` to that file. Use compatible KV cache layouts
-on both endpoints.
+on both endpoints. On A3, follow the same
+[standalone provider and worker requirements](#prefill-nodes) for Decode workers
+that use MemCache.
 
 The following Decode configuration registers the pool client with reads and
 writes disabled. Use the
@@ -198,7 +207,7 @@ Decode keeps its active KV cache in NPU memory.
 For Qwen3.8-Flash-Next, eligible caches include QSA main K/V, GDN convolution
 and recurrent state, and compressed indexer K/V. The uncompressed indexer,
 PLE, hidden-state, independent-layer, and draft model caches remain in NPU
-memory. Recurrent-state reuse requires `--mamba-cache-mode align` and zero
+memory. Recurrent-state reuse requires `--enable-prefix-caching` and zero
 Prefill checkpoint blocks.
 
 The following log confirms that buffer reuse is enabled:

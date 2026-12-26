@@ -41,7 +41,7 @@ It is recommended to download the model weight to the shared directory of multip
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
 
-Select an image based on your machine type and start the docker image on your node, refer to [using docker](../../getting_started/installation.md#installation-prebuilt-image).
+Select an image based on your machine type and start the Docker image on your node, refer to [using docker](../../getting_started/installation.md#installation-prebuilt-image).
 
 === "950DT Products"
 
@@ -57,7 +57,6 @@ Select an image based on your machine type and start the docker image on your no
     --net=host \
     --shm-size=1g \
     -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
-    -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
     -v /etc/hixlep/:/etc/hixlep/ \
     -v /root/.cache:/root/.cache \
     -v /usr/local/sbin:/usr/local/sbin \
@@ -161,7 +160,7 @@ For more details, please refer to the [Installation Guide](../../getting_started
 
 ### 5.1 Single-Node Online Deployment
 
-Run docker container to start the vLLM server on single-NPU:
+Run docker container to start the vLLM server on single-NPU. The commands below take four positional parameters: `$1` visible devices, `$2` server port, `$3` data parallel size and `$4` tensor parallel size. For the single-NPU case in this section, example values for `$1~$4` are 0, 8000, 1, and 1.
 
 === "950DT Products"
 
@@ -171,7 +170,7 @@ Run docker container to start the vLLM server on single-NPU:
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
     # Ensure the model path matches the directory recorded during download
-    vllm serve Qwen/Qwen3-VL-8B-Instruct \
+    vllm serve Eco-Tech/Qwen3-VL-8B-Instruct-w8a8-mxfp8 \
       --host 0.0.0.0 \
       --port $2 \
       --quantization ascend \
@@ -255,6 +254,7 @@ Run docker container to start the vLLM server on single-NPU:
 Key Parameter Descriptions:
 
 - Add the `--max-model-len` option to avoid the ValueError that occurs when the Qwen3-VL-8B-Instruct model's max-seq-len (256k) exceeds the maximum number of tokens that can be stored in KV cache. This will differ with different NPU series based on the on-chip memory size. Please modify the value according to a suitable value for your NPU series.
+- The vLLM recipe for this vision-language model does not configure a tool-call parser, so the launch commands above do not set `--enable-auto-tool-choice` or `--tool-call-parser`. If your client sends `tools` with `tool_choice: "auto"`, add `--enable-auto-tool-choice` and a compatible `--tool-call-parser` to the serving command; otherwise vLLM rejects the request with HTTP 400.
 
 If your service starts successfully, you can see the info shown below:
 
@@ -283,7 +283,7 @@ curl http://localhost:8000/v1/chat/completions \
     }'
 ```
 
-Expected Result:
+Expected result:
 
 The service returns HTTP 200 OK.
 
@@ -368,6 +368,28 @@ vllm bench serve --model Qwen/Qwen3-VL-8B-Instruct --served-model-name qwen3vl -
 
 After several minutes, you can get the performance evaluation result.
 
+The `random` dataset generates text-only requests and does not exercise the vision encoder. To load-test the multimodal path, use `random-mm` with the chat backend and an image bucket. For example:
+
+```shell
+vllm bench serve \
+  --backend openai-chat \
+  --model Qwen/Qwen3-VL-8B-Instruct \
+  --served-model-name qwen3vl \
+  --dataset-name random-mm \
+  --random-input-len 200 \
+  --random-output-len 128 \
+  --random-mm-base-items-per-request 1 \
+  --random-mm-limit-mm-per-prompt '{"image": 1, "video": 0}' \
+  --random-mm-bucket-config '{(1080, 1920, 1): 1.0}' \
+  --enable-multimodal-chat \
+  --num-prompts 200 \
+  --request-rate inf \
+  --save-result \
+  --result-dir ./results
+```
+
+Use `--request-rate inf` to saturate the server. A finite rate such as `1` measures steady-state serving instead. Revisit the image size, prompt and output lengths, and concurrency together so that the benchmark reflects the target visual workload. Run the accuracy evaluation in Section 7 in addition to the serving benchmark to cover output quality.
+
 ## 9 Performance Tuning
 
 ### 9.1 Recommended Configurations
@@ -411,6 +433,6 @@ Please refer to the [Feature Matrix](../../user_guide/support_matrix/feature_mat
 
 For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md).
 
-### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

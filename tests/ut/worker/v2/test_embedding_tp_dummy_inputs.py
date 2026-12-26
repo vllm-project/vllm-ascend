@@ -9,7 +9,6 @@ import torch
 from vllm.v1.worker.gpu.model_states.interface import ModelState
 
 from vllm_ascend.ops.vocab_parallel_embedding import AscendVocabParallelEmbedding, VocabParallelMode
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.model_states import default
 
 
@@ -195,7 +194,6 @@ def test_embedding_tp_disabled_preserves_dummy_buffer(monkeypatch, supports_mm_i
     state.model.modules.assert_not_called()
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Profile input_ids are only passed by vLLM main")
 def test_dummy_embedding_uses_profile_input_ids(monkeypatch):
     monkeypatch.setattr(default, "embedding_tp_enable", lambda: True)
     embedding = torch.nn.Embedding(8, 4)

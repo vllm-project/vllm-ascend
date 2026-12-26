@@ -110,11 +110,6 @@ msgstr "### 约束与限制"
 msgid "| Category | Description |"
 msgstr "| 类别 | 说明 |"
 
-msgid ""
-"| Hardware | Atlas 800I A2, Atlas 800 A3 and Ascend 950 (A5). A5 requires "
-"device UB resources. |"
-msgstr "| 硬件 | Atlas 800I A2、Atlas 800 A3 和 昇腾 950（A5）。A5 需要设备 UB 资源。 |"
-
 msgid "| Engine | vLLM-Ascend with Model Runner V2. |"
 msgstr "| 引擎 | 使用 Model Runner V2 的 vLLM-Ascend。 |"
 
@@ -333,18 +328,12 @@ msgstr ""
 msgid "## FAQs"
 msgstr "## 常见问题"
 
-msgid "### `Shared PLE HIXL row capacity is insufficient`"
-msgstr "### `Shared PLE HIXL row capacity is insufficient`"
-
 msgid ""
 "Increase `shared_engram.capacity`, or lower `max_num_batched_tokens`. The "
 "value must cover `max_total_tokens × ngram_heads` for the rank."
 msgstr ""
 "增大 `shared_engram.capacity`，或降低 `max_num_batched_tokens`。该值必须覆盖该 rank 的 "
 "`max_total_tokens × ngram_heads`。"
-
-msgid "### `HIXL RegisterMem rc=503900`"
-msgstr "### `HIXL RegisterMem rc=503900`"
 
 msgid ""
 "On A2, register the buffer with "
@@ -353,9 +342,6 @@ msgid ""
 msgstr ""
 "在 A2 上，请使用 `PYTORCH_NPU_ALLOC_CONF=expandable_segments:False` 注册缓冲区后重试。容量 "
 "`131072` 已在该设置下通过验证。"
-
-msgid "### `engram_hixl_create_v2` is missing"
-msgstr "### `engram_hixl_create_v2` is missing"
 
 msgid ""
 "Use the rebuilt or image-provided `libengram_hixl.so`. The older NFS library"
@@ -374,3 +360,29 @@ msgid ""
 msgstr ""
 "确认消费者与 owner 使用相同的 checkpoint 和 generation，且没有任何消费者是以 dummy loading 或 sleep "
 "模式启动的。请先干净地重启消费者，再重试 owner。"
+
+msgid ""
+"This document introduces the Shared Qwen PLE Table feature, which lets "
+"independent Qwen3.8-Flash-Next services read one immutable BF16 PLE table "
+"from a separate owner process instead of reserving a private PLE host table "
+"per rank, and describes its working principle, constraints, usage examples, "
+"configuration parameters and tuning suggestions for vLLM-Ascend users on "
+"A2/A3/A5."
+msgstr ""
+"本文介绍 Shared Qwen PLE Table 特性：借助该特性，各独立的 Qwen3.8-Flash-Next "
+"服务可以从单独的所有者进程读取同一张不可变的 BF16 PLE 表，而无需为每个 rank 预留私有的 PLE host 表。本文同时面向 "
+"A2/A3/A5 上的 vLLM-Ascend 用户，说明其工作原理、约束条件、使用示例、配置参数以及调优建议。"
+
+msgid ""
+"| Hardware | Atlas 800I A2, Atlas 800I A3 and Ascend 950 (A5). A5 requires "
+"device UB resources. |"
+msgstr "| 硬件 | Atlas 800I A2、Atlas 800I A3 和 昇腾 950 (A5)。A5 需要设备 UB 资源。 |"
+
+msgid "### Shared PLE HIXL row capacity is insufficient"
+msgstr "### Shared PLE HIXL 行容量不足"
+
+msgid "### HIXL RegisterMem rc=503900"
+msgstr "### HIXL RegisterMem 返回 rc=503900"
+
+msgid "### engram_hixl_create_v2 is missing"
+msgstr "### 缺少 engram_hixl_create_v2"

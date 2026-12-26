@@ -58,6 +58,23 @@ def test_adapter_keeps_caller_owned_sinks():
     assert kwargs["sinks"] is sinks
 
 
+def test_adapter_passes_parameter_sinks_as_a_plain_tensor_without_copying():
+    sinks = torch.nn.Parameter(torch.arange(4, dtype=torch.float32))
+    attention_op = mock.Mock()
+    with mock.patch(
+        "vllm_ascend.attention.sparse_flash_mla._get_sparse_flash_mla_ops",
+        return_value=(attention_op, mock.Mock()),
+    ):
+        sparse_flash_mla(torch.empty(0), sinks=sinks)
+
+    actual = attention_op.call_args.kwargs["sinks"]
+    assert type(actual) is torch.Tensor
+    assert actual.data_ptr() == sinks.data_ptr()
+    assert not actual.requires_grad
+    assert sinks.requires_grad
+    torch.testing.assert_close(actual, sinks)
+
+
 def test_adapter_drops_dspark_draft_indices_but_keeps_vision():
     """DSpark draft (decode) passes borrow-mode indices that A5 BF16
     SparseFlashMla cannot execute (kernel trap 507015); the adapter drops

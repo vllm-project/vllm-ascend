@@ -306,6 +306,7 @@ def test_native_bf16_loading_preserves_tensor_identity_and_values(adapter_module
     snapshots = {name: tensor.clone() for name, tensor in tensors.items()}
     loaded = dict(adapter_modules.weights.iter_draft_weights(iter(tensors.items()), config))
     assert len(loaded) == 62
+    assert loaded["fc.weight"] is tensors["language_model.model.dspark.fc.weight"]
     assert loaded["norm.weight"] is tensors["language_model.model.dspark.final_norm.weight"]
     assert (
         loaded["layers.0.self_attn.q_proj.weight"]
@@ -360,6 +361,7 @@ def test_mxfp8_context_kv_uses_native_quantized_projection(adapter_model_module,
     model.layers = [SimpleNamespace(self_attn=attn)]
     monkeypatch.setattr(module.F, "linear", Mock(side_effect=AssertionError("Must not dequantize/fuse MXFP8 KV")))
     model._build_fused_kv_buffers()
+    assert model.context_kv_modules() == [model]
     model.precompute_and_store_context_kv(context, torch.arange(2), torch.arange(2))
     attn.qkv_proj.assert_called_once_with(context)
     torch.testing.assert_close(update.call_args.args[1], (projected[:, 4:6] + 11).reshape(2, 1, 2))
@@ -435,7 +437,7 @@ def test_bf16_schema_still_rejects_invalid_checkpoints(adapter_modules, checkpoi
 
 
 def test_native_architecture_is_registered_by_the_standard_plugin(adapter_modules, monkeypatch):
-    registry = SimpleNamespace(register_model=Mock())
+    registry = SimpleNamespace(register_model=Mock(), get_supported_archs=Mock(return_value=set()))
     monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(ModelRegistry=registry))
     path = Path(__file__).resolve().parents[4] / "vllm_ascend/models/__init__.py"
     spec = importlib.util.spec_from_file_location("ascend_model_registration", path)

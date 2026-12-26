@@ -12,6 +12,7 @@ routing:
 
 kv_pool:
   type: memcache
+  standalone_dram_size: "160GB"  # 16 workers x 10GB per node
   meta_service_port: 5002
   config_store_port: 6002
   config:

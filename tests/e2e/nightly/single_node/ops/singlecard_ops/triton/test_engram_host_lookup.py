@@ -5,26 +5,35 @@
 import pytest
 import torch
 
-from vllm_ascend.device.device_config import is_950
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.engram_lookup import _engram_host_uva_gather_dequant_kernel
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
-pytestmark = [
-    pytest.mark.skipif(
-        is_950(),
-        reason="Engram shared-pool host lookup has not been validated on Ascend 950 (A5)",
-    ),
-]
-
 
 @pytest.mark.parametrize("row_offset", [0, 3])
-@pytest.mark.parametrize("quantized", [False, True])
-def test_engram_chunk_offset(row_offset, quantized):
+@pytest.mark.parametrize(
+    "dtype,output_dtype",
+    [
+        (torch.bfloat16, torch.bfloat16),
+        (torch.int8, torch.bfloat16),
+        pytest.param(
+            torch.float8_e4m3fn,
+            torch.bfloat16,
+            marks=pytest.mark.skipif(
+                get_ascend_device_type() != AscendDeviceType.A5, reason="Native MXFP8 Engram is qualified on A5 only"
+            ),
+        ),
+        (torch.int8, torch.float32),
+    ],
+)
+def test_engram_chunk_offset(row_offset, dtype, output_dtype):
+    quantized = dtype != torch.bfloat16
+    mxfp8 = dtype == torch.float8_e4m3fn
     # Four-row chunks make an unaligned slice cross several chunk boundaries.
     # Width and quantization group match DeepSeek V4.1 Engram.
     chunk, width, group, vocab_start, owned_rows = 4, 256, 32, 10, 7
     num_chunks = (row_offset + owned_rows + chunk - 1) // chunk
-    dtype = torch.int8 if quantized else torch.bfloat16
     chunks = [
         (torch.arange(chunk * width, dtype=torch.int32).reshape(chunk, width) + i * chunk * width)
         .remainder(255)
@@ -41,9 +50,11 @@ def test_engram_chunk_offset(row_offset, quantized):
         ).npu()
         for i in range(num_chunks)
     ]
+    if mxfp8:
+        scales = [torch.full_like(x, 128, dtype=torch.uint8) for x in scales]
     scale_ptrs = torch.tensor([x.data_ptr() for x in scales], dtype=torch.int64, device="npu")
     ids = torch.tensor([[9, 10, 11, 13, 14, 16, 17]], dtype=torch.int64, device="npu")
-    out = torch.empty((ids.numel(), width), dtype=torch.bfloat16, device="npu")
+    out = torch.empty((ids.numel(), width), dtype=output_dtype, device="npu")
     init_device_properties_triton()
     _engram_host_uva_gather_dequant_kernel[(ids.numel(),)](
         ptrs,
@@ -62,18 +73,20 @@ def test_engram_chunk_offset(row_offset, quantized):
         LOCAL_HEADS=ids.numel(),
         PAD_HEADS=ids.numel(),
         QUANTIZED=quantized,
-        MXFP8=False,
+        MXFP8=mxfp8,
         num_warps=4,
     )
     rows = [index - vocab_start + row_offset for index in (10, 11, 13, 14, 16)]
-    expected = []
+    expected_rows = []
     for local in rows:
         chunk_index, row_index = divmod(local, chunk)
         value = chunks[chunk_index][row_index].float()
         if quantized:
             scale = scales[chunk_index][row_index]
+            if mxfp8:
+                scale = torch.exp2(scale.float() - 127)
             value = value.unflatten(-1, (width // group, group)).mul(scale[:, None]).flatten()
-        expected.append(value.bfloat16().cpu())
+        expected_rows.append(value.bfloat16().cpu())
     zero = torch.zeros(width, dtype=torch.bfloat16)
-    expected = torch.stack([zero, *expected, zero])
-    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+    expected = torch.stack([zero, *expected_rows, zero])
+    torch.testing.assert_close(out.cpu(), expected.to(output_dtype), rtol=0, atol=0)
