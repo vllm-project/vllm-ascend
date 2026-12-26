@@ -641,6 +641,10 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
 
         xlite_enabled = getattr(self, "_xlite_graph_enabled", False)
         decoder_replay = getattr(self, "decoder_replay", None)
+        # FIA can append a dummy request beyond the fixed host buffer at max_num_seqs.
+        # Keep exact lengths for FIA, but let GDN see the zero-length padding row.
+        seq_lens_np = input_batch.seq_lens_np
+        needs_padded_bound = num_reqs > input_batch.num_reqs and (seq_lens_np is None or len(seq_lens_np) < num_reqs)
         return build_attn_metadata(
             attn_groups=build_groups,
             num_reqs=num_reqs,
@@ -658,7 +662,8 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             kv_cache_config=kv_cache_config,
             dcp_local_seq_lens=input_batch.dcp_local_seq_lens,
             parallel_config=self.vllm_config.parallel_config,
-            seq_lens_np=input_batch.seq_lens_np,
+            seq_lens_np=seq_lens_np,
+            seq_lens_cpu_upper_bound=input_batch.seq_lens_cpu_upper_bound if needs_padded_bound else None,
             positions=input_batch.positions,
             attn_state=input_batch.attn_state,
             model_specific_attn_metadata=self.with_idle_dp_attn_metadata(model_specific_metadata),

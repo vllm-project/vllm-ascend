@@ -1,0 +1,7 @@
+pr: 26277
+entries:
+  - category: bugfix
+    text: >-
+      Hybrid GDN models such as Qwen3.5 no longer fail with a sequence length
+      mismatch when adaptive speculative decoding pads a full graph at
+      `--max-num-seqs` on Model Runner V2.
