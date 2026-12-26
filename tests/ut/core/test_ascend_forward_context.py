@@ -1,8 +1,10 @@
 import sys
 from contextlib import contextmanager
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
+import torch
 from vllm.config import CUDAGraphMode
 
 from vllm_ascend import ascend_forward_context as afc
@@ -15,6 +17,7 @@ from vllm_ascend.quantization.quant_type import QuantType
 @pytest.fixture(autouse=True)
 def reset_mc2_tokens_capacity(monkeypatch):
     monkeypatch.setattr(afc, "_mc2_tokens_capacity", None)
+    monkeypatch.setattr(afc, "_reserved_mc2_mask", None)
     monkeypatch.setattr(
         afc,
         "get_ascend_config",
@@ -81,6 +84,7 @@ def _make_vllm_config(
             max_num_seqs=max_num_seqs,
             recompute_scheduler_enable=recompute_scheduler_enable,
         ),
+        speculative_config=None,
         kv_transfer_config=kv_transfer_config,
     )
 
@@ -879,3 +883,62 @@ def test_prefill_mc2_capacity_keeps_per_rank_operator_limit(monkeypatch, fused, 
     config.speculative_config = None
     afc.set_mc2_tokens_capacity(config, 500, 1)
     assert afc.get_mc2_tokens_capacity() == expected
+
+
+@pytest.mark.parametrize(
+    ("is_moe", "spec_mode", "tp_size", "max_batched", "max_capture", "mc2_cap", "expected_len"),
+    [
+        (False, "none", 8, 513, 0, None, None),
+        (False, "ngram", 8, 513, 0, None, None),
+        (True, "none", 8, 513, 0, None, 520),
+        (True, "none", 8, 128, 260, None, 264),
+        (False, "moe_drafter", 4, 64, 64, 130, 132),
+    ],
+)
+def test_set_mc2_mask_aligns_capacity_for_target_and_drafter_moe(
+    monkeypatch, is_moe, spec_mode, tp_size, max_batched, max_capture, mc2_cap, expected_len
+):
+    monkeypatch.setattr(afc, "is_moe_model", lambda _: is_moe)
+    monkeypatch.setattr(afc, "_mc2_tokens_capacity", mc2_cap)
+    config = _make_vllm_config(
+        tensor_parallel_size=tp_size,
+        max_num_batched_tokens=max_batched,
+        max_cudagraph_capture_size=max_capture,
+    )
+    if spec_mode == "ngram":
+        config.speculative_config = SimpleNamespace(method="ngram", draft_model_config=None)
+    elif spec_mode == "moe_drafter":
+        config.speculative_config = SimpleNamespace(method="mtp", draft_model_config=SimpleNamespace())
+        monkeypatch.setattr(afc, "is_drafter_moe_model", lambda _: True)
+    afc.set_mc2_mask(config, torch.device("cpu"))
+    mask = afc.get_mc2_mask()
+    if expected_len is None:
+        assert mask is None
+    else:
+        assert mask is not None and mask.shape == (expected_len,) and not bool(mask.any())
+
+
+def test_resolve_mc2_mask_isolates_full_and_stream_captured_views(monkeypatch):
+    monkeypatch.setattr(afc, "is_moe_model", lambda _: True)
+    monkeypatch.setattr(afc.torch.npu, "is_current_stream_capturing", lambda: False)
+    config = _make_vllm_config(tensor_parallel_size=8, max_num_batched_tokens=8)
+    afc.set_mc2_mask(config, torch.device("cpu"))
+    base_mask = afc.get_mc2_mask()
+    assert base_mask is not None
+    base_ptr = base_mask.data_ptr()
+
+    cap_8 = afc.resolve_mc2_mask(8, 8, CUDAGraphMode.FULL)
+    cap_4 = afc.resolve_mc2_mask(8, 4, CUDAGraphMode.FULL)
+    with patch.object(afc.torch.npu, "is_current_stream_capturing", return_value=True):
+        draft_cap_1 = afc.resolve_mc2_mask(8, 1, CUDAGraphMode.NONE)
+        piecewise_3 = afc.resolve_mc2_mask(8, 3, CUDAGraphMode.PIECEWISE)
+    eager_2 = afc.resolve_mc2_mask(8, 2, CUDAGraphMode.NONE)
+
+    assert cap_8 is not None and cap_8.tolist() == [True] * 8
+    assert cap_4 is not None and cap_4.tolist() == [True] * 4 + [False] * 4
+    assert draft_cap_1 is not None and draft_cap_1.tolist() == [True] + [False] * 7
+    assert piecewise_3 is not None and piecewise_3.data_ptr() == base_ptr
+    assert eager_2 is not None and eager_2.tolist() == [True] * 2 + [False] * 6
+    assert eager_2.data_ptr() == base_ptr
+    current_mask = afc.get_mc2_mask()
+    assert current_mask is not None and current_mask.data_ptr() == base_ptr

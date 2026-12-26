@@ -268,11 +268,12 @@ def set_ascend_forward_context(
                 num_actual_tokens = num_tokens
             # NOTE: token num which need to pad to when mc2
             forward_context.padded_num_tokens = math.ceil(max_tokens_across_dp / tp_world_size) * tp_world_size
-            reserved_mc2_mask = get_mc2_mask()
-            if reserved_mc2_mask is not None:
-                mc2_mask = reserved_mc2_mask[: forward_context.padded_num_tokens]
-                mc2_mask[:num_actual_tokens] = True
-                mc2_mask[num_actual_tokens:] = False
+            mc2_mask = resolve_mc2_mask(
+                forward_context.padded_num_tokens,
+                num_actual_tokens,
+                aclgraph_runtime_mode,
+            )
+            if mc2_mask is not None:
                 forward_context.mc2_mask = mc2_mask
         try:
             yield
@@ -366,16 +367,64 @@ def set_mc2_mask(vllm_config, device):
     global _reserved_mc2_mask
     if _reserved_mc2_mask is not None:
         return
-    if is_moe_model(vllm_config):
-        _reserved_mc2_mask = torch.zeros(
-            vllm_config.scheduler_config.max_num_batched_tokens, dtype=torch.bool, device=device
+    has_moe = is_moe_model(vllm_config)
+    if not has_moe:
+        speculative_config = vllm_config.speculative_config
+        has_moe = (
+            speculative_config is not None
+            and speculative_config.draft_model_config is not None
+            and is_drafter_moe_model(vllm_config)
         )
+    if has_moe:
+        tp_size = vllm_config.parallel_config.tensor_parallel_size
+        max_capture_size = vllm_config.compilation_config.max_cudagraph_capture_size or 0
+        max_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        raw_capacity = max(max_batched_tokens, max_capture_size, _mc2_tokens_capacity or 0)
+        aligned_capacity = ((raw_capacity + tp_size - 1) // tp_size) * tp_size
+        reserved = torch.zeros((3, aligned_capacity), dtype=torch.bool, device=device)
+        reserved[1].fill_(True)
+        _reserved_mc2_mask = reserved
     else:
         _reserved_mc2_mask = None
 
 
 def get_mc2_mask():
-    return _reserved_mc2_mask
+    if _reserved_mc2_mask is None:
+        return None
+    return _reserved_mc2_mask[0]
+
+
+def resolve_mc2_mask(
+    padded_num_tokens: int,
+    num_actual_tokens: int,
+    aclgraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+) -> torch.Tensor | None:
+    """Return the active-token MC2 mask isolated between FULL graph capture and eager steps."""
+    eager_mask = get_mc2_mask()
+    if eager_mask is None:
+        return None
+
+    active_tokens = min(max(num_actual_tokens, 0), padded_num_tokens)
+    is_full_graph = aclgraph_runtime_mode == CUDAGraphMode.FULL or (
+        aclgraph_runtime_mode != CUDAGraphMode.PIECEWISE and bool(torch.npu.is_current_stream_capturing())
+    )
+    if is_full_graph:
+        if (
+            _reserved_mc2_mask is not None
+            and eager_mask.data_ptr() == _reserved_mc2_mask.data_ptr()
+            and padded_num_tokens <= _reserved_mc2_mask.shape[1]
+        ):
+            capacity = _reserved_mc2_mask.shape[1]
+            start = capacity - active_tokens
+            return _reserved_mc2_mask[1:].view(-1)[start : start + padded_num_tokens]
+        mask = eager_mask.new_zeros(padded_num_tokens)
+        mask[:active_tokens] = True
+        return mask
+
+    mc2_mask = eager_mask[:padded_num_tokens]
+    mc2_mask[:active_tokens] = True
+    mc2_mask[active_tokens:] = False
+    return mc2_mask
 
 
 def _select_capacity_and_expert_density_moe_comm_method(
