@@ -36,29 +36,13 @@ def round_index(x, floor):
 
 
 class NanoSparseBackend(AscendAttentionBackend):
-    """Store packed K|V and the index key in the same runner-owned page."""
+    """Nano consumes the complete Core page as one packed KV and index buffer."""
 
-    @classmethod
-    def bind_kv_cache(cls, layer, page, spec, config=None, *, size=None):
-        layer_name = getattr(layer, "layer_name", None) or getattr(layer, "prefix", None)
-        _, num_blocks, kernel_block_size, planes = cls._resolve_page_grid(
-            spec, page, config=config, size=size, name=layer_name, cls=cls
-        )
-        block = spec.block_size if kernel_block_size is None else kernel_block_size
-        if (
-            block <= 0
-            or spec.block_size % block
-            or block % _KV_SUBBLOCKS
-            or spec.dtype != torch.bfloat16
-            or (spec.num_kv_heads, spec.head_size, spec.head_size_v) != (1, _KV_WIDTH, _INDEX_WIDTH)
-        ):
+    @staticmethod
+    def bind_kv_cache(layer, page, spec, config=None):
+        if (spec.num_kv_heads, spec.head_size, spec.head_size_v) != (1, _KV_WIDTH, _INDEX_WIDTH):
             raise ValueError("Invalid Nano sparse MQA cache geometry")
-        blocks = num_blocks * (spec.block_size // block)
-        shapes = ((blocks, block, _PAGE_WIDTH),)
-        dtypes = (spec.dtype,)
-        layer.bind_kv_cache(
-            cls._slice_view_from_page(spec, page, shapes, dtypes, blocks=num_blocks, planes=planes, config=config)
-        )
+        layer.bind_kv_cache((page.view(spec.dtype).squeeze(1),))
 
 
 class NanoSparseAttention(Attention):

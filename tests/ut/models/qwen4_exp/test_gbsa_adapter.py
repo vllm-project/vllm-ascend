@@ -5,12 +5,12 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.models.qwen4_exp.test_gbsa_preparation import load_cpu_preparation
-from vllm.v1.kv_cache_interface import AttentionSpec
-from vllm_ascend.attention.kv_cache_interface import create_cache_component_views
 from vllm_ascend.models.qwen4_exp import gbsa
-from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend
+from vllm_ascend.models.qwen4_exp.c8_formats import QSAPageSpec
 
 
 @pytest.fixture
@@ -38,7 +38,7 @@ def _make_qsa_kernel_page_cache(
     storage_offset: int,
     block_stride: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Build interleaved [K, V] kernel-page views via production AscendQSABackend helpers."""
+    """Build interleaved [K, V] kernel-page views using the production QSA spec."""
     spec = AttentionSpec(
         block_size=manager_block_size,
         num_kv_heads=num_kv_heads,
@@ -49,12 +49,8 @@ def _make_qsa_kernel_page_cache(
     kernel_pages = manager_block_size // kernel_block_size
     assert block_stride % kernel_pages == 0
     raw = backing[storage_offset : storage_offset + num_blocks * block_stride]
-    page_stride = block_stride // kernel_pages
-    page = raw.view(torch.int8).as_strided((num_blocks, 1, manager_block_size, spec.page_size_bytes // manager_block_size), (block_stride, spec.page_size_bytes // manager_block_size, spec.page_size_bytes // manager_block_size, 1))
-    from tests.kv_cache_utils import bind_kv_cache_views
-
-    key, value = bind_kv_cache_views(AscendQSABackend, spec, page, size=kernel_block_size)
-    return key, value
+    pages = raw.view(torch.int8).as_strided((num_blocks, spec.page_size_bytes), (block_stride, 1))
+    return QSAPageSpec(spec).split(pages, kernel_block_size, KVCacheLayout.LBNHC)
 
 
 @pytest.mark.parametrize(("heads", "hnd"), [(1, False), (1, True), (2, False), (2, True)])

@@ -21,7 +21,7 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     max_decode_query_len,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec, compute_layer_kv_cache_shape_bytes
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -33,7 +33,11 @@ from vllm_ascend.attention.dsa_attn_kv_plan import (
     is_a5_bf16_kv_enabled,
     write_dsa_cache,
 )
-from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, KVCacheViewMixin
+from vllm_ascend.attention.kv_cache_interface import (
+    AscendMLAAttentionSpec,
+    DSACacheSpec,
+    KVCacheViewMixin,
+)
 from vllm_ascend.attention.mixed_quant_sparse_flash_mla import (
     mixed_quant_sparse_flash_mla_metadata_fp8,
     mixed_quant_sparse_flash_mla_metadata_turboquant,
@@ -41,7 +45,6 @@ from vllm_ascend.attention.mixed_quant_sparse_flash_mla import (
 from vllm_ascend.attention.sparse_flash_mla import sparse_flash_mla_metadata
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
-    KVCacheRuntimeShapes,
     get_or_register_attention_buffer,
     get_sparse_flash_mla_plan_buffer_size,
     is_pcp_enabled,
@@ -324,23 +327,9 @@ class AscendDSABackend(KVCacheViewMixin, AttentionBackend):
         # LBNHC and LBHNC; keep LBNHC first as the default physical order.
         return (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
 
-    @classmethod
-    def bind_kv_cache(cls, layer, page, spec, config=None, *, size=None):
-        """Bind physical [B, N, H, C] data and optional scale views."""
-        layer_name = getattr(layer, "layer_name", None) or getattr(layer, "prefix", None)
-        _, num_blocks, kernel_block_size, planes = cls._resolve_page_grid(
-            spec, page, config=config, size=size, name=layer_name, cls=cls
-        )
-        blocks, heads, states, _ = compute_layer_kv_cache_shape_bytes(spec, num_blocks, kernel_block_size)
-        prefix = (blocks, states, heads)
-        shapes: KVCacheRuntimeShapes = ((*prefix, spec.head_size),)
-        dtypes: tuple[torch.dtype, ...] = (spec.dtype,)
-        if getattr(spec, "scale_dim", 0):
-            shapes += ((*prefix, spec.scale_dim),)
-            dtypes += (spec.scale_dtype,)
-        layer.bind_kv_cache(
-            cls._slice_view_from_page(spec, page, shapes, dtypes, blocks=num_blocks, planes=planes, config=config)
-        )
+    @staticmethod
+    def bind_kv_cache(layer, page, spec, config=None):
+        layer.bind_kv_cache(DSACacheSpec(spec).split(page))
 
     @staticmethod
     def get_scale_shape(num_blocks: int, block_size: int, scale_size: int) -> tuple[int, ...]:

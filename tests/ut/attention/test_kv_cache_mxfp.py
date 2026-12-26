@@ -6,8 +6,10 @@ from dataclasses import replace
 import pytest
 import torch
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.worker.utils import copy_kv_cache_blocks_inplace
 
+from tests.ut.worker.mxfp_utils import make_mxfp_layer
 from vllm_ascend.attention.attention_c8_mxfp import (
     AscendC8MXFPAttentionBackend,
     mxfp_cache_spec,
@@ -17,12 +19,11 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     mxfp_paged_cache_views,
 )
 from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec
-from vllm_ascend.attention.kv_cache_interface import create_cache_component_views
 
 
 def _spec(ratio=1, heads=1, v_dim=256, padding=0):
-    spec = mxfp_cache_spec(
-        FullAttentionSpec(
+    spec = AscendC8MXFPAttentionBackend.customize_spec(
+        AttentionSpec(
             block_size=512 * ratio,
             num_kv_heads=heads,
             head_size=256,
@@ -68,17 +69,16 @@ def test_page_views_partition_payload_and_preserve_padding(ratio, heads, v_dim, 
     assert (backing[:offset] == 93).all()
     assert (backing[-guard:] == 93).all()
 
-    # Both paths must address the same bytes even for split pages with padding.
-    if spec.page_size_bytes % spec.num_states == 0:
-        from tests.kv_cache_utils import bind_kv_cache_views
-
-        row_bytes = spec.page_size_bytes // spec.num_states
-        page_view = raw.view(num_pages, 1, spec.num_states, row_bytes)
-        unified = bind_kv_cache_views(AscendC8MXFPAttentionBackend, spec, page_view, size=512)
-        for actual, expected in zip(unified, (k, ks, v, vs), strict=True):
-            assert actual.data_ptr() == expected.data_ptr()
-            assert actual.stride() == expected.stride()
-            assert actual.dtype == expected.dtype
+    # Core exposes the payload of each kernel slot and keeps padding in the stride.
+    page = pages[:, :start].view(spec.dtype).view(num_pages * ratio, heads, 512, -1)
+    layer = make_mxfp_layer(heads, v_dim)
+    AscendC8MXFPAttentionBackend.bind_kv_cache(layer, page, spec)
+    for actual, expected in zip(layer.kv_cache, (k, ks, v, vs), strict=True):
+        assert actual.data_ptr() == expected.data_ptr()
+        assert actual.stride() == expected.stride()
+        assert actual.dtype == expected.dtype
+    assert torch.equal(vs[0, :, :, 0, :, 0].reshape(-1), layer.v_cache_scale.reshape(-1))
+    assert (pages[:, start:] == 93).all()
 
 
 def test_spec_keeps_real_head_dimensions_and_metadata():
@@ -104,11 +104,9 @@ def test_custom_spec_budgets_one_token_before_hybrid_alignment():
     spec = backend.customize_spec(replace(_spec(), block_size=1, page_size_padded=None))
     assert spec.page_size_bytes == 528
 
-    from tests.kv_cache_utils import bind_kv_cache_views
-
-    page = torch.empty(1, 1, 1, spec.page_size_bytes, dtype=torch.int8)
+    pages = torch.empty(1, spec.page_size_bytes, dtype=torch.int8)
     with pytest.raises(ValueError, match="block_size divisible"):
-        bind_kv_cache_views(backend, spec, page)
+        spec.split(pages, 1)
 
 
 @pytest.mark.parametrize("ratio", [1, 2, 8])

@@ -370,7 +370,7 @@ def test_qsa_bf16_binding_preserves_dense_mtp_views_and_hisparse_cache(monkeypat
     cache = storage[:, :-16].view(3, 2, block_size, width)
     layer.bind_kv_cache(cache)
     spec = replace(layer.get_kv_cache_spec(config), block_size=block_size)
-    layer.get_attn_backend().bind_kv_cache(layer, cache, spec)
+    layer.get_attn_backend().bind_kv_cache(layer, cache, spec, SimpleNamespace(kv_cache_layout=KVCacheLayout.LBNHC))
     key, value = layer.kv_cache
     assert key.shape == value.shape == (3, block_size, layer.num_kv_heads, layer.head_dim)
     key.fill_(1)
@@ -404,29 +404,26 @@ def test_mx_v_scale_bind_reload_and_wake(monkeypatch, hnd, cache_dtype):
     scale.copy_(channels)
     owner.process_weights_after_loading()
     assert owner.v_cache_scale_reciprocal[1].float() == 2**16
-    cache = torch.zeros(6, 2, 2, 512, dtype=torch.uint8)
-    width = 128 if cache_dtype == "mxfp4" else 256
-    shape = (6, 2, 128, width) if hnd else (6, 128, 2, width)
-    key = torch.empty(shape, dtype=owner.kv_cache_torch_dtype, device="meta")
+    spec = owner.get_kv_cache_spec(config)
+    page = torch.zeros(3 * spec.page_size_bytes, dtype=torch.uint8).view(3, 2, spec.num_states, -1)
+    layout = KVCacheLayout.LBHNC if hnd else KVCacheLayout.LBNHC
+    alias, _ = _make_qsa(monkeypatch, heads=2, cache_dtype=cache_dtype)
+    alias.kv_sharing_target_layer_name = "gbsa"
+    context = {"gbsa": owner, "alias": alias}
+    bind_kv_cache_to_layers(dict.fromkeys(context, page), context)
+    for layer in context.values():
+        assert layer.kv_cache is page
+        layer.get_attn_backend().bind_kv_cache(layer, page, spec, SimpleNamespace(kv_cache_layout=layout))
+    cache = owner.kv_cache[3]
+    assert cache.shape == (6, 2, 2, 512)
+    assert cache.untyped_storage().data_ptr() == page.data_ptr()
+    assert alias.kv_cache[3].data_ptr() == cache.data_ptr()
 
     def packed(values):
         paired = values.view(2, owner.head_dim).repeat_interleave(2, dim=-1)
         return paired.unsqueeze(1 if hnd else 0).expand_as(cache)
 
     expected = packed(channels)
-    alias, _ = _make_qsa(monkeypatch, heads=2, cache_dtype=cache_dtype)
-    alias.kv_sharing_target_layer_name = "gbsa"
-    context = {"gbsa": owner, "alias": alias}
-    views = (key, key, torch.empty(1), cache)
-    page = torch.empty(3, 2, 256, width * 2, dtype=torch.uint8, device="meta")
-    bind_kv_cache_to_layers(dict.fromkeys(context, page), context)
-    backend = owner.get_attn_backend()
-    spec = owner.get_kv_cache_spec(config)
-    monkeypatch.setattr(type(spec), "split", Mock(return_value=views))
-    for layer in context.values():
-        assert layer.kv_cache is page
-        backend.bind_kv_cache(layer, page, spec)
-    assert owner.kv_cache is alias.kv_cache is views
     assert owner.static_kv_cache_components == alias.static_kv_cache_components == (3,)
     assert not hasattr(alias, "mxfp_v_scale")
     assert torch.equal(cache, expected)

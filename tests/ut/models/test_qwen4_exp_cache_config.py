@@ -28,7 +28,7 @@ from vllm_ascend.attention.kv_cache_compat import (
     SlidingWindowSpec,
 )
 from vllm_ascend.attention.kv_cache_interface import create_cache_component_views
-from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
+from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder, _annotate_dspark_groups
 from vllm_ascend.models.qwen4_exp.cache_config import (
     _merge_mamba_state_groups,
     _merge_qsa_composite_groups,
@@ -1803,27 +1803,34 @@ def test_platform_builder_preserves_private_draft_pool_accounting(override) -> N
     assert any(tensor.layers == [layer] for tensor in result.kv_cache_tensors)
 
 
+def _draft_attention_group(specs):
+    layers = make_layer_cache_configs(specs, draft_names=specs.keys())
+    return _annotate_dspark_groups([KVCacheGroup.from_layers(layers)], layers)[0]
+
+
+def _draft_attention_spec(base, sliding):
+    if not sliding:
+        return base
+    return SlidingWindowSpec(
+        block_size=base.block_size,
+        num_kv_heads=base.num_kv_heads,
+        head_size=base.head_size,
+        dtype=base.dtype,
+        sliding_window=1024,
+    )
+
+
 @pytest.mark.parametrize("sliding", [False, True])
 def test_external_draft_attention_has_private_descriptor_pages(sliding):
     groups = _groups()
-    base = groups[0].kv_cache_spec
-    draft_spec = (
-        SlidingWindowSpec(
-            block_size=base.block_size,
-            num_kv_heads=base.num_kv_heads,
-            head_size=base.head_size,
-            dtype=base.dtype,
-            sliding_window=1024,
-        )
-        if sliding
-        else base
-    )
+    draft_spec = _draft_attention_spec(groups[0].kv_cache_spec, sliding)
     name = "draft.model.layers.0.self_attn.attn"
-    groups.append(KVCacheGroupSpec([name], replace(draft_spec, is_draft=True)))
+    native = native_cache_groups(groups)
+    native.append(_draft_attention_group({name: draft_spec}))
     config = SimpleNamespace(
         cache_config=SimpleNamespace(num_gpu_blocks_override=None, prefix_cache_retention_interval=None)
     )
-    plan = get_qwen4_exp_kv_cache_config(config, native_cache_groups(groups), num_blocks=3)
+    plan = get_qwen4_exp_kv_cache_config(config, native, num_blocks=3)
     assert plan is not None
     descriptors = {owner: tensor for tensor in plan.kv_cache_tensors for owner in tensor.layers}
     draft = descriptors[name]
@@ -1837,23 +1844,23 @@ def test_external_draft_attention_has_private_descriptor_pages(sliding):
 
 
 def test_mtp_qsa_owner_keeps_its_main_role_when_marked_draft():
-    groups = _groups()
+    groups = native_cache_groups(_groups())
     # A target-model MTP QSA has a matching raw/compressed pair and must
     # remain distinct from an external DSpark/DFlash attention owner.
-    groups[0] = replace(groups[0], kv_cache_spec=replace(groups[0].kv_cache_spec, is_draft=True))
+    groups[0] = _draft_attention_group(groups[0].kv_cache_specs)
     config = SimpleNamespace(
         cache_config=SimpleNamespace(num_gpu_blocks_override=None, prefix_cache_retention_interval=None)
     )
-    assert get_qwen4_exp_kv_cache_config(config, native_cache_groups(groups), num_blocks=3) is not None
+    assert get_qwen4_exp_kv_cache_config(config, groups, num_blocks=3) is not None
 
 
-@pytest.mark.parametrize("layer_only", [False, True])
-def test_qwen_grouping_removes_draft_padding_without_mutating_input(layer_only):
-    from vllm_ascend.models.kv_cache_config_builder import _annotate_dspark_groups
-
-    specs = {name: group.kv_cache_spec for group in _groups() for name in group.layer_names}
+@pytest.mark.parametrize("sliding", [False, True])
+def test_qwen_grouping_removes_draft_padding_without_mutating_input(sliding):
+    fixtures = _groups()
+    specs = {name: group.kv_cache_spec for group in fixtures for name in group.layer_names}
     name = "draft.model.layers.0.self_attn.attn"
-    specs[name] = replace(_groups()[0].kv_cache_spec, is_draft=not layer_only, page_size_padded=2**20)
+    draft_spec = _draft_attention_spec(fixtures[0].kv_cache_spec, sliding)
+    specs[name] = replace(draft_spec, page_size_padded=2**20)
     config = SimpleNamespace(model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="qwen4_exp_text")))
 
     def group_layers(_, layers):

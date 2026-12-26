@@ -41,7 +41,7 @@ from vllm_ascend.attention.attention_v1 import (
     AscendMetadata,
 )
 from vllm_ascend.attention.context_parallel.common_cp import get_pcp_num_replicated_tokens
-from vllm_ascend.attention.kv_cache_interface import AscendPackedAttentionSpec
+from vllm_ascend.attention.kv_cache_interface import AscendPackedAttentionSpec, manager_cache_pages
 from vllm_ascend.attention.mxfp_v_scale import MXFPVScale
 from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,
@@ -220,6 +220,12 @@ def mxfp_cache_spec(spec: "AttentionSpec") -> "AttentionSpec":
 class AscendMXFP8CacheSpec(AscendPackedAttentionSpec):
     """PA_NZ components in kernel packet order."""
 
+    @classmethod
+    def from_spec(cls, spec: AttentionSpec) -> "AscendMXFP8CacheSpec":
+        if isinstance(spec, cls):
+            return spec
+        return cls(**{f.name: getattr(spec, f.name) for f in fields(AttentionSpec) if f.init})
+
     def get_packed_cache_layout(self, kernel_block_size: int):
         shapes, dtypes = mxfp_packet_shapes_and_dtypes(
             1, self.num_kv_heads, self.head_size, self.head_size_v, kernel_block_size
@@ -395,33 +401,16 @@ class AscendC8MXFPAttentionBackend(AscendAttentionBackend):
     """
 
     @classmethod
+    def bind_kv_cache(cls, layer, page, spec, config=None):
+        pages, size = manager_cache_pages(spec, page, config)
+        MXFPVScale.bind(layer, AscendMXFP8CacheSpec.from_spec(spec).split(pages, size, contiguous=False))
+
+    @classmethod
     def customize_spec(cls, spec: "AttentionSpec") -> "AttentionSpec":
         packed = mxfp_cache_spec(spec)
         if type(packed) is not AttentionSpec:
             return packed
-        return AscendMXFP8CacheSpec(**{f.name: getattr(packed, f.name) for f in fields(packed) if f.init})
-
-    @classmethod
-    def bind_kv_cache(cls, layer, page, spec, config=None, *, size=None):
-        # PA_NZ has its own physical axes under both compact pool layouts.
-        if isinstance(spec, AscendMXFP8CacheSpec):
-            holder = type("_ViewHolder", (), {"layer_name": getattr(layer, "layer_name", None), "kv_cache": page, "bind_kv_cache": lambda self, v: setattr(self, "kv_cache", v)})()
-            super().bind_kv_cache(holder, page, spec, config=config, size=size)
-            MXFPVScale.bind(layer, holder.kv_cache)
-            return
-        layer_name = getattr(layer, "layer_name", None) or getattr(layer, "prefix", None)
-        _, num_blocks, block_size, planes = cls._resolve_page_grid(
-            spec, page, config=config, size=size, name=layer_name, cls=cls
-        )
-        if block_size <= 0 or spec.block_size % block_size:
-            raise ValueError("Attention kernel block size must divide the manager block size.")
-        runtime_blocks = num_blocks * (spec.block_size // block_size)
-        shapes, dtypes = mxfp_packet_shapes_and_dtypes(
-            runtime_blocks, spec.num_kv_heads, spec.head_size, spec.head_size_v, block_size
-        )
-        MXFPVScale.bind(
-            layer, cls._slice_view_from_page(spec, page, shapes, dtypes, blocks=num_blocks, planes=planes, config=config)
-        )
+        return AscendMXFP8CacheSpec.from_spec(packed)
 
     @classmethod
     def supports_pcp(cls) -> bool:
