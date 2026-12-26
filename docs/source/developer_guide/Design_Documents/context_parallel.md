@@ -89,7 +89,9 @@ PCP rank 2:         [2]      [5]
 PCP rank 3:            [3][4]
 ```
 
-Each fragment keeps its original positions and computed-prefix length, so tail queries can attend to earlier chunks. Local buffers are padded for collectives. With PCP-only decode request sharding, a cached one-token prompt tail uses decode request ownership instead of prefill splitting across attention backends; its original prefill lifecycle state is retained. Speculative draft tokens do not count toward this one-token check. Fresh prompts still use prefill splitting, and PCP+DCP replicates short prefills when splitting would leave an empty chunk.
+Each fragment keeps its original positions and computed-prefix length, so tail queries can attend to earlier chunks. Local buffers are padded for collectives. PCP+DCP replicates short prefills when splitting would leave an empty chunk.
+
+Model Runner V2 uses the decode layout when a request has a computed prefix and the step contains exactly one new prompt token after excluding speculative draft slots. The request keeps its prefill lifecycle. Dispatch and PCP partitioning use the same execution mask, so with PCP+DCP every rank receives the full query including the draft slots. In a mixed batch, only requests that still run as prefill contribute to the prefill KV gather.
 
 #### Decode: request ownership and cache shards
 

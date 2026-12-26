@@ -190,6 +190,8 @@ When both PCP and DCP are enabled (`prefill_context_parallel_size>1` and `decode
 
 DCP reuses the ranks introduced by PCP and TP, so stacking DCP does not add ranks beyond the PCP world size. For example, `TP2 + PCP2 + DCP4` is a supported MLA/SFA topology.
 
+With PCP and DCP enabled together, Model Runner V2 routes a prompt extension through decode when the request has a computed prefix and only one new prompt token is scheduled. Speculative draft tokens do not count toward this limit. For example, a 4,097-token prompt with 4,096 cached tokens uses the decode layout. An uncached one-token prompt or a two-token extension still uses prefill.
+
 #### KV-cache Transfer { #kv-cache-transfer }
 
 These settings apply to standalone DCP and PCP+DCP with KV pooling or P/D disaggregation.
