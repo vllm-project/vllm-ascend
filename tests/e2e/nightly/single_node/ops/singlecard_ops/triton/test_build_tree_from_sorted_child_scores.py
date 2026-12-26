@@ -156,7 +156,7 @@ def test_dspark_synthetic_beam_recovery_differential():
 
 @pytest.mark.parametrize(
     ("budget", "topk", "depth"),
-    [(10, 6, 7), (15, 8, 7), (23, 8, 7)],
+    [(10, 6, 7), (15, 8, 7), (23, 8, 7), (31, 8, 7), (23, 12, 7)],
 )
 def test_bounded_markov_table_matches_unrestricted_oracle(budget, topk, depth):
     """Randomized parent-conditioned DSpark tables match unrestricted FP32 heap."""
@@ -183,6 +183,61 @@ def test_bounded_markov_table_matches_unrestricted_oracle(budget, topk, depth):
         return_depths=True,
     )
     assert packed_oracle == oracle
+
+
+@pytest.mark.parametrize(
+    ("budget", "topk", "depth", "expected_caps", "expected_scored_rows"),
+    [
+        (31, 8, 7, [8, 27, 26, 25, 24, 24, 23], 135),
+        (23, 12, 7, [12, 21, 20, 19, 18, 17, 16], 108),
+    ],
+)
+def test_large_budget_dspark_matches_unrestricted_oracle(
+    budget, topk, depth, expected_caps, expected_scored_rows
+):
+    """Verify B31/K8/D7 and B23/K12/D7 packed C=32 tables match unrestricted FP32 heap on NPU."""
+    from types import SimpleNamespace
+
+    cfg = TreeSpecDecodeConfig(enabled=True, budget=budget, topk=topk, tree_builder_mode="best-first")
+    cfg.validate_backend(SimpleNamespace(method="dspark", num_speculative_tokens=depth))
+
+    caps = bounded_depth_capacities(budget, topk, depth)
+    assert caps == expected_caps
+    assert 1 + sum(caps[:-1]) == expected_scored_rows
+    capacity = 32  # Power-of-two table width for both B31/K8 and B23/K12.
+    assert max(caps) <= capacity
+
+    rng = np.random.default_rng(4200 + budget * 31 + topk)
+    ids = rng.integers(1, 129280, size=(depth, capacity, topk), dtype=np.int32)
+    raw = -rng.exponential(scale=1.2, size=(depth, capacity, topk)).astype(np.float32)
+    raw[:, ::4, :2] = -0.375
+    scores = np.sort(raw, axis=-1)[:, :, ::-1].copy()
+    next_slots = rng.integers(0, capacity, size=(depth, capacity, topk), dtype=np.int32)
+
+    oracle = reference_tree_from_parent_rows(ids, scores, next_slots, budget)
+    packed_ids, packed_scores, packed_slots, packed_counts = pack_bounded_markov_table(
+        ids, scores, next_slots, budget, topk, capacity=capacity
+    )
+    packed_oracle = reference_tree(
+        packed_ids.tolist(),
+        packed_scores.tolist(),
+        packed_slots.tolist(),
+        budget,
+        child_counts=packed_counts.tolist(),
+        return_depths=True,
+    )
+    assert packed_oracle == oracle
+
+    layout = empty_layout(1, budget)
+    result = build_tree_from_sorted_child_scores(
+        torch.from_numpy(packed_ids).unsqueeze(0).npu(),
+        torch.from_numpy(packed_scores).unsqueeze(0).npu(),
+        torch.from_numpy(packed_slots).unsqueeze(0).npu(),
+        layout,
+        child_counts=torch.from_numpy(packed_counts).unsqueeze(0).npu(),
+    )
+    assert_tree_row(result, 0, oracle, check_depths=True)
+    _assert_topological_invariants(result, 0, budget)
 
 
 def test_exact_ties_favor_min_parent_then_earliest_rank():

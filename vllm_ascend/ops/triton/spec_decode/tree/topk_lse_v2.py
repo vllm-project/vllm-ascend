@@ -22,12 +22,27 @@ if triton is not None:
         return ((-rank) << 16) | offset.to(tl.int32)
 
     @triton.jit
-    def _split_topk_lse(X, PM, PS, PV, PI, V, STRIDE, S: tl.constexpr, BLOCK: tl.constexpr, K: tl.constexpr):
+    def _split_topk_lse(
+        X,
+        PM,
+        PS,
+        PV,
+        PI,
+        V,
+        STRIDE,
+        S: tl.constexpr,
+        BLOCK: tl.constexpr,
+        K: tl.constexpr,
+        Bias=None,
+        PARENTS: tl.constexpr = 1,
+        BIAS_STRIDE=0,
+    ):
         pid = tl.program_id(0)
         chunk = tl.cdiv(V, S)
         start = (pid % S) * chunk
         end = tl.minimum(start + chunk, V)
-        base = (pid // S) * STRIDE
+        row = pid // S
+        base = (row // PARENTS) * STRIDE
         acc_m = -float("inf")
         acc_s = 0.0
         lanes = tl.arange(0, 16)
@@ -36,11 +51,15 @@ if triton is not None:
             cols = off + tl.arange(0, BLOCK)
             mask = cols < end
             x = tl.load(X + base + cols, mask, other=-float("inf")).to(tl.float32)
+            if Bias is not None:
+                bias = tl.load(Bias + row * BIAS_STRIDE + cols, mask, other=0.0).to(tl.float32)
+                # The projection and the subsequent add each round independently.
+                x = (x + bias).to(tl.bfloat16, fp_downcast_rounding="rtne").to(tl.float32)
             # A NaN can win the signed key but cannot equal itself at merge.
             # Exclude nonfinite dummy logits from both the key and the LSE.
             magnitude = x.to(tl.int32, bitcast=True) & 0x7FFFFFFF
             x = tl.where(magnitude < 0x7F800000, x, -float("inf"))
-            # Keep the split geometry and FP32 reduction order of the baseline.
+            # Match the standalone LSE within the selected geometry.
             nm = tl.maximum(acc_m, tl.max(x, axis=0))
             shift = tl.where(nm == -float("inf"), 0.0, nm)
             scale = tl.where(acc_m == -float("inf"), 0.0, tl.exp(acc_m - shift))
@@ -79,19 +98,24 @@ if triton is not None:
         K: tl.constexpr,
         C: tl.constexpr,
         KEEP: tl.constexpr,
+        DUMMY_UNIFORM: tl.constexpr = True,
     ):
         row = tl.program_id(0)
         split = tl.arange(0, PAD)
         pm = tl.load(PM + row * S + split, split < S, other=-float("inf"))
         ps = tl.load(PS + row * S + split, split < S, other=0.0)
         gm = tl.max(pm, axis=0)
-        # Treat an entirely invalid capture row as uniform zero logits.
+        # Diagnostic dummy inputs historically emulate uniform zero logits.
+        # Live selection must mask an empty row, even on graph replay.
         empty = gm == -float("inf")
         shift = tl.where(empty, 0.0, gm)
         terms = tl.where((split < S) & (pm != -float("inf")), ps * tl.exp(pm - shift), 0.0)
-        total = tl.where(empty, V * 1.0, tl.sum(terms, axis=0))
+        total = tl.where(empty, V * 1.0 if DUMMY_UNIFORM else 1.0, tl.sum(terms, axis=0))
         lse = shift + tl.log(total)
-        tl.store(Lse + row, lse)
+        if DUMMY_UNIFORM:
+            tl.store(Lse + row, lse)
+        else:
+            tl.store(Lse + row, tl.where(empty, -float("inf"), lse))
         lane = tl.arange(0, C)
         offsets = row * S * K + lane
         vals = tl.load(PV + offsets, lane < S * K, other=-float("inf")).to(tl.float32)
@@ -101,9 +125,14 @@ if triton is not None:
             token = tl.min(tl.where(vals == value, ids, 2147483647), axis=0)
             # DSpark feeds IDs straight into markov_embed. Never publish
             # the no-match sentinel or an invalid partial index.
-            safe_token = tl.where((token >= 0) & (token < V), token, j)
+            safe_token = tl.where((token >= 0) & (token < V), token, 0)
+            if DUMMY_UNIFORM:
+                score = tl.where(empty, 0.0, value) - lse
+            else:
+                safe_token = tl.where(empty, 0, safe_token)
+                score = tl.where(empty, -float("inf"), value - lse)
             tl.store(Ids + row * K + j, safe_token.to(tl.int64))
-            tl.store(Scores + row * K + j, tl.where(empty, 0.0, value) - lse)
+            tl.store(Scores + row * K + j, score)
             vals = tl.where(ids == token, -float("inf"), vals)
             ids = tl.where(ids == token, 2147483647, ids)
         if KEEP:
@@ -189,24 +218,32 @@ if triton is not None:
 
 
 def _choose_splits_block(m: int, v: int) -> tuple[int, int]:
-    if m == 1:
-        splits = 48 if v >= 49152 else 16
-        block = 2048
-    elif m <= 8:
-        splits = max(1, 48 // m)
-        block = 4096 if v >= 65536 else 2048
-    elif m <= 24:
-        splits = max(1, 48 // m)
-        block = 2048
-    else:
-        splits = 1
-        block = 2048
-    # The fused key has 16 offset bits. Use the same split boundaries
-    # for the standalone LSE so A/B runs keep the FP32 reduction order.
-    return max(splits, (v + 65535) // 65536), block
+    try:
+        from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+
+        init_device_properties_triton()
+        cores = get_vectorcore_num()
+    except (ImportError, AttributeError, AssertionError, RuntimeError):
+        cores = 48
+    # Fill one wave for small frontiers. The 16-bit local ID already
+    # requires two splits at V=129280, so balance large frontiers over two.
+    waves = 2 if 32 < m <= 64 else 1
+    minimum = (v + 65535) // 65536
+    target = waves * cores // max(1, m)
+    splits = max(1, minimum, min(64, target, (v + 2047) // 2048))
+    # Avoid a short last split even for K=8. Keep standalone and fused
+    # reductions on identical boundaries, independent of the requested K.
+    chunk = (v + splits - 1) // splits
+    while splits > max(1, minimum) and v - chunk * (splits - 1) < 8:
+        splits -= 1
+        chunk = (v + splits - 1) // splits
+    block = 4096 if chunk > 2048 and (m <= 8 or 32 < m <= 64) else 2048
+    return splits, block
 
 
 def _get_lse_workspace(device: torch.device, m: int, splits: int) -> tuple[torch.Tensor, torch.Tensor]:
+    if device.index is None:
+        device = torch.device("npu", torch.npu.current_device())
     stream_id = int(torch.npu.current_stream(device).npu_stream)
     key = (device.index, stream_id, m, splits)
     ws = _LSE_WORKSPACES.get(key)
@@ -219,18 +256,19 @@ def _get_lse_workspace(device: torch.device, m: int, splits: int) -> tuple[torch
 
 
 def _split_geometry(m, v, k):
-    # Above 32 rows the stock A5 TopK wins even with its separate LSE pass.
-    if not (0 < m <= 32 and 1 <= k <= 8 and v >= 4096):
+    if not (0 < m <= 64 and 1 <= k <= 8 and v >= 4096):
         return None
     splits, block = _choose_splits_block(m, v)
     chunk = (v + splits - 1) // splits
-    if chunk > 65536 or v - chunk * (splits - 1) < k:
+    if splits > 64 or chunk > 65536 or v - chunk * (splits - 1) < k:
         return None
     return splits, block
 
 
 def reserve_candidates(device, m, k, splits):
     """Called on the recording stream before entering a FULL draft graph."""
+    if device.index is None:
+        device = torch.device("npu", torch.npu.current_device())
     key = (device.index, int(torch.npu.current_stream(device).npu_stream), m, splits, k)
     ws = _LSE_WORKSPACES.get(key)
     if ws is None:
@@ -250,13 +288,40 @@ def reserve_candidates(device, m, k, splits):
     return ws
 
 
-def _fused_candidates(logits, k, keep):
+def _fused_candidates(logits, k, keep, bias=None, *, dummy_uniform=True):
     """Capture uses stream-local outputs consumed immediately by the tree builder."""
     v = logits.shape[-1]
-    m = logits.numel() // v
+    output = logits if bias is None else bias
+    shape = output.shape[:-1]
+    m = output.numel() // v
     geometry = _split_geometry(m, v, k)
-    if geometry is None or logits.dtype != torch.bfloat16 or not logits.is_contiguous():
+    if geometry is None or logits.dtype != torch.bfloat16 or logits.stride(-1) != 1:
         return None
+    parents, stride, bias_stride = 1, v, 0
+    if bias is None:
+        if not logits.is_contiguous():
+            return None
+    else:
+        if bias.ndim not in (2, 3) or bias.shape[-1] != v or bias.stride(-1) != 1:
+            return None
+        if bias.dtype != logits.dtype or bias.device != logits.device:
+            return None
+        if bias.ndim == 3 and logits.shape == (bias.shape[0], 1, v):
+            # A depth slice of [R,D,V] has stride D*V, including BS=2.
+            parents = bias.shape[1]
+            stride = logits.stride(0)
+        elif logits.ndim == 2 and logits.shape == bias.shape:
+            stride = logits.stride(0)
+        elif logits.shape == bias.shape and logits.is_contiguous():
+            stride = v
+        else:
+            return None
+        bias_stride = bias.stride(-2)
+        if bias.ndim == 3 and bias.shape[0] > 1:
+            if bias.shape[1] == 1:
+                bias_stride = bias.stride(0)
+            elif bias.stride(0) != bias.shape[1] * bias_stride:
+                return None
     splits, block = geometry
     device = logits.device
     ws = reserve_candidates(device, m, k, splits)
@@ -269,7 +334,9 @@ def _fused_candidates(logits, k, keep):
         scores, ids, lse = torch.empty_like(scores), torch.empty_like(ids), torch.empty_like(lse)
         if keep:
             origin = torch.empty_like(origin)
-    _split_topk_lse[(m * splits,)](logits, pm, ps, pv, pi, v, v, splits, block, k)
+    _split_topk_lse[(m * splits,)](
+        logits, pm, ps, pv, pi, v, stride, splits, block, k, bias, parents, bias_stride
+    )
     _merge_topk_lse[(m,)](
         pm,
         ps,
@@ -285,8 +352,8 @@ def _fused_candidates(logits, k, keep):
         k,
         max(16, triton.next_power_of_2(splits * k)),
         keep,
+        dummy_uniform,
     )
-    shape = logits.shape[:-1]
     return scores.view(*shape, k), ids.view(*shape, k), origin.view(shape) if keep else None, lse.view(*shape, 1)
 
 
@@ -334,9 +401,24 @@ def select_candidates_topk_lse_v2(
     width: int,
     *,
     keep_origin_chain: bool = False,
+    bias: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    """Select children and optionally preserve the greedy child."""
-    if triton is None or logits.device.type != "npu" or logits.shape[-1] < 4096 or width <= 0:
+    """Select children from logits or BF16-rounded [R,1,V]+[R,P,V] / [M,V]+[M,V]."""
+    if bias is not None and logits.ndim != bias.ndim and logits.shape[-1] == bias.shape[-1]:
+        # Accept either side flattened without expanding the request logits.
+        if logits.ndim == 3 and logits.shape[1] == 1 and bias.ndim == 2 and logits.shape[0]:
+            bias = bias.view(logits.shape[0], -1, logits.shape[-1])
+        elif logits.ndim == 2 and bias.ndim == 3 and logits.numel() == bias.numel():
+            logits = logits.view_as(bias)
+    use_npu = triton is not None and logits.device.type == "npu" and logits.shape[-1] >= 4096 and width > 0
+    if use_npu and envs.VLLM_ASCEND_TREE_FUSED_TOPK_LSE:
+        fused = _fused_candidates(logits, width, keep_origin_chain, bias, dummy_uniform=False)
+        if fused is not None:
+            return fused[:3]
+
+    if bias is not None:
+        logits = logits + bias
+    if not use_npu:
         log_probs = torch.log_softmax(logits.float(), dim=-1)
         scores, ids = log_probs.topk(width, dim=-1)
         if keep_origin_chain:
@@ -347,12 +429,8 @@ def select_candidates_topk_lse_v2(
             origin_child = (ids == origin.unsqueeze(-1)).long().argmax(-1)
         else:
             origin_child = None
-        return scores, ids, origin_child
-
-    if envs.VLLM_ASCEND_TREE_FUSED_TOPK_LSE:
-        fused = _fused_candidates(logits, width, keep_origin_chain)
-        if fused is not None:
-            return fused[:3]
+        empty = logits.amax(dim=-1, keepdim=True) == -torch.inf
+        return scores.masked_fill(empty, -torch.inf), ids.masked_fill(empty, 0), origin_child
 
     vals, ids = logits.topk(width, dim=-1, largest=True, sorted=True)
     if 1 <= width <= 16 and vals.dtype == torch.bfloat16:
@@ -371,4 +449,5 @@ def select_candidates_topk_lse_v2(
     else:
         origin_child = None
 
-    return scores, ids, origin_child
+    empty = vals[..., :1] == -torch.inf
+    return scores.masked_fill(empty, -torch.inf), ids.masked_fill(empty, 0), origin_child

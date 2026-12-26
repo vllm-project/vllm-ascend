@@ -47,6 +47,7 @@ def greedy_tree_reject(
             acceptance.endpoint_node,
             acceptance.active,
             counts=counts,
+            parents=tree.parents,
         )
     else:
         greedy_tree_reject_torch(tree, target_token_ids, cu_num_logits, verified_nodes, sampled_token_ids, acceptance)
@@ -124,6 +125,9 @@ class TreeRejectionSampler(RejectionSampler):
             self._ensure_bufs(capacity)
 
     def _ensure_bufs(self, num_reqs: int) -> None:
+        # A hot-updated sampler may already own all but the rejected-count buffer.
+        if not hasattr(self, "_rejected_buf") or num_reqs > self._buf_cap_reqs:
+            self._rejected_buf = torch.empty(max(num_reqs, self._buf_cap_reqs), dtype=torch.int32, device=self.device)
         if self._result_buf is not None and num_reqs <= self._buf_cap_reqs:
             return
         self._buf_cap_reqs = max(num_reqs, self._buf_cap_reqs)
@@ -170,7 +174,7 @@ class TreeRejectionSampler(RejectionSampler):
         )
         counts = None
         if logits.device.type == "npu":
-            num_rejected = torch.empty_like(acceptance.num_sampled)
+            num_rejected = self._rejected_buf[:num_reqs]
             counts = (query_cu.contiguous(), tree.num_nodes.contiguous(), is_chunked.contiguous(), num_rejected)
             verified_nodes = None
         else:
@@ -194,12 +198,14 @@ class TreeRejectionSampler(RejectionSampler):
         greedy_tree_reject(tree, target_token_ids, cu, verified_nodes, sampled, acceptance, counts=counts)
         if counts is None:
             num_rejected = torch.where(acceptance.active, num_logits - acceptance.num_sampled, 0).to(torch.int32)
-        # AsyncOutput consumes both arrays on a separate stream. Keep only
-        # the same-step path and endpoint in reusable verifier storage.
+        # AsyncOutput also copies num_rejected for pending auxiliary output.
+        # The copy stream can still be reading when the next step starts.
         output_num_sampled = acceptance.num_sampled
         if self.async_scheduling:
             sampled = sampled.clone()
             output_num_sampled = output_num_sampled.clone()
+            if counts is not None:
+                num_rejected = num_rejected.clone()
         self.acceptance = acceptance
         self.path_node_ids = acceptance.path_node_ids
         input_batch.path_node_ids = acceptance.path_node_ids

@@ -54,6 +54,8 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_CBD_ALLOW_LAZY_COMPILE": lambda: _bool_env("VLLM_ASCEND_CBD_ALLOW_LAZY_COMPILE", False),
     "VLLM_ASCEND_CBD_EAGER": lambda: _bool_env("VLLM_ASCEND_CBD_EAGER", False),
     "VLLM_ASCEND_CBD_CLIPPED_SWIGLU": lambda: _bool_env("VLLM_ASCEND_CBD_CLIPPED_SWIGLU", True),
+    # A5 activation A/B switch before graph capture (1=enable, default, 0=eager after CBD; non-sensitive).
+    "VLLM_ASCEND_A5_TRITON_CLIPPED_SWIGLU": lambda: _bool_env("VLLM_ASCEND_A5_TRITON_CLIPPED_SWIGLU", True),
     "VLLM_ASCEND_CBD_RMSNORM_MXQUANT": lambda: _bool_env("VLLM_ASCEND_CBD_RMSNORM_MXQUANT", True),
     "VLLM_ASCEND_TREE_FUSED_TOPK_LSE": lambda: _bool_env("VLLM_ASCEND_TREE_FUSED_TOPK_LSE", True),
     "VLLM_ASCEND_TREE_HEAD_TILED_PRIVATE": lambda: _bool_env("VLLM_ASCEND_TREE_HEAD_TILED_PRIVATE", True),

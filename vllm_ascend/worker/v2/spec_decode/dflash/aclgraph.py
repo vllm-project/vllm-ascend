@@ -51,8 +51,6 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
         if shape is not None:
             from vllm_ascend import envs
             from vllm_ascend.ops.triton.spec_decode.tree.topk_lse_v2 import (
-                _choose_splits_block,
-                _get_lse_workspace,
                 _split_geometry,
                 reserve_candidates,
             )
@@ -69,8 +67,11 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
                     from vllm_ascend.worker.v2.spec_decode.tree.scoring import best_first_capacities
 
                     capacities = best_first_capacities(shape.budget, k, builder.max_depth or shape.depth)
-                    # Reserve the root and every bounded frontier geometry.
-                    sizes = {rows} | {rows * p for p in capacities}
+                    # Markov scores the root and the previous level's parents.
+                    # BS=2 needs M=40/54 for B23/B31 even during cold capture.
+                    sizes = {rows * p for p in (1, *capacities)}
+                    if not getattr(self.speculator, "markov", False):
+                        sizes.add(rows * shape.depth)
                 else:
                     # Legacy Markov and independent depth scoring.
                     sizes = {rows, rows * k, rows * shape.depth}
@@ -78,10 +79,16 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
                     for m in sorted(sizes):
                         geometry = _split_geometry(m, v, k) if fused else None
                         if geometry:
-                            reserve_candidates(self.device, m, k, geometry[0])
-                        elif best_first and m > 0 and v >= 4096:
+                            if reserve_candidates(self.device, m, k, geometry[0]) is None:
+                                raise RuntimeError(f"Missing draft TopK/LSE capture workspace for M={m}, K={k}")
+                        elif m > 0 and v >= 4096:
                             # Large frontiers and K > 8 use stock TopK plus
                             # the same stream-keyed standalone FP32 reduction.
+                            from vllm_ascend.ops.triton.spec_decode.tree.topk_lse_v2 import (
+                                _choose_splits_block,
+                                _get_lse_workspace,
+                            )
+
                             splits, _ = _choose_splits_block(m, v)
                             _get_lse_workspace(self.device, m, splits)
         return stream

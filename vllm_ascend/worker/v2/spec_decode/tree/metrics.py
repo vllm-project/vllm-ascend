@@ -70,4 +70,6 @@ class TreeMetrics:
         import torch
 
         tree = batch.tree_layout.num_nodes
-        self.totals.add_(torch.stack(((tree > 0).sum(), tree.sum(), acceptance.num_accepted.sum())))
+        counts = torch.stack((tree > 0, tree, acceptance.num_accepted))
+        # Widen before accumulation. A single request needs no reduction.
+        self.totals.add_(counts[:, 0] if tree.numel() == 1 else counts.sum(dim=1, dtype=torch.int64))

@@ -74,9 +74,15 @@ def _score_private_kernel(
     BA: tl.constexpr,
     BH: tl.constexpr,
     TILES: tl.constexpr,
+    FLAT_GRID: tl.constexpr = False,
 ):
-    node = tl.program_id(0)
-    tile = tl.program_id(1)
+    if FLAT_GRID:
+        pid = tl.program_id(0)
+        node = pid // TILES
+        tile = pid % TILES
+    else:
+        node = tl.program_id(0)
+        tile = tl.program_id(1)
     start = tl.load(Starts + node).to(tl.int32)
     depth = tl.load(Depths + node).to(tl.int32)
     req = tl.load(ReqIds + node).to(tl.int32)
@@ -107,8 +113,9 @@ def _score_private_kernel(
     # 8 x 4 x 64 FP32 (8 KiB), including the nine-column depth-8 gear
     # which uses 16 x 2 x 64. No matrix-core precision conversion.
     scores = tl.full((BA,), 0.0, tl.float32)
+    head_start = node * HEADS + tile * (HEADS // TILES)
     for first in range(0, HEADS // TILES, BH):
-        h = node * HEADS + tile * (HEADS // TILES) + first + tl.arange(0, BH)
+        h = head_start + first + tl.arange(0, BH)
         q = tl.load(Q + h[:, None] * 64 + pair[None, :])
         qs = tl.load(QS + h[:, None] * 4 + (pair // 16)[None, :])
         ql, qh = _decode_pairs(q, qs)
@@ -118,9 +125,9 @@ def _score_private_kernel(
         if TILES == 1:
             scores += group
         else:
-            # Keep each original BH reduction. Summing four rounded tile
+            # Keep each original BH reduction. Summing rounded tile
             # totals would reassociate the FP32 additions and change winners.
-            offset = ((node * TILES + tile) * (HEADS // TILES // BH) + first // BH) * MAX_Q
+            offset = ((head_start + first) // BH) * MAX_Q
             tl.store(Scores + offset + a, group, a < MAX_Q)
     if TILES == 1:
         tl.store(Scores + out, tl.where(valid, scores, -float("inf")), a < MAX_Q)
@@ -190,7 +197,18 @@ def _merge_private_kernel(
 
 
 def _private_workspace(device, n, max_q, heads, bh, tiled):
-    tiles = 4 if tiled and heads in (32, 64) and max_q <= 16 else 1
+    tiles = 1
+    if tiled and heads in (32, 64) and max_q <= 16:
+        try:
+            from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+
+            init_device_properties_triton()
+            cores = get_vectorcore_num()
+        except (ImportError, AttributeError, AssertionError, RuntimeError):
+            cores = 48
+        # Closest to one wave, preferring more head parallelism on a tie.
+        # W16/24/32 at BS=1 use 4/2/2 tiles on 48, 56 and 64 AIV.
+        tiles = min((4, 2, 1), key=lambda t: abs(n * t - cores))
     groups = heads // (tiles * bh) if tiles > 1 else 1
     key = (device.index, int(torch.npu.current_stream(device).npu_stream), n, max_q, tiles, groups)
     if key not in _PRIVATE_WORKSPACES:
@@ -257,7 +275,7 @@ def merge_a5_tree_indexer_topk(
     )
     selected = torch.empty((n, 1, topk), dtype=torch.int32, device=device)
     lengths = torch.empty((n, 1), dtype=torch.int32, device=device)
-    _score_private_kernel[(n, tiles)](
+    _score_private_kernel[(n * tiles,)](
         plan["start"],
         plan["depths"],
         plan["ancestors"],
@@ -285,6 +303,7 @@ def merge_a5_tree_indexer_topk(
         BA=triton.next_power_of_2(max_q),
         BH=bh,
         TILES=tiles,
+        FLAT_GRID=True,
     )
     _merge_private_kernel[(n,)](
         plan["start"],

@@ -17,9 +17,22 @@ def stage_tree_batch(batch, pool, shape):
     n, r = batch.num_tokens, batch.num_reqs
     tree = select_layout(pool, batch.idx_mapping[:r])
     qsl = batch.query_start_loc[: r + 1]
-    rows = torch.arange(n, device=qsl.device)
-    owners = torch.searchsorted(qsl[1:], rows.int(), right=True).long()
-    local = rows - qsl[owners]
+    width = shape.target_query_len
+    mixed = geometry.mixed
+    if not mixed and n == r * width and all(count + 1 == width for count in geometry.drafts):
+        # Runner-local, read-only indices. Never cache slot mappings or validity.
+        cache = getattr(pool, "_uniform_indices", None)
+        if cache is None:
+            cache = pool._uniform_indices = {}
+        key = (qsl.device, r, width)
+        if key not in cache:
+            rows = torch.arange(n, device=qsl.device)
+            cache[key] = rows, rows // width, rows % width
+        rows, owners, local = cache[key]
+    else:
+        rows = torch.arange(n, device=qsl.device)
+        owners = torch.searchsorted(qsl[1:], rows.int(), right=True).long()
+        local = rows - qsl[owners]
     # cu_num_logits includes exactly one bonus per request, including
     # prefill chunks. Never use stale trees on newly reused request slots.
     cu = batch.cu_num_logits[: r + 1]
@@ -28,7 +41,7 @@ def stage_tree_batch(batch, pool, shape):
     # prompts even when the stored proposal was invalidated.
     tree_requests = (cu[1:] - cu[:-1]) > 1
     linear_lengths = None
-    if geometry.mixed:
+    if mixed:
         linear_lengths = torch.tensor(geometry.linear_lengths, device=qsl.device, dtype=torch.int32)
         tree_requests = tree_requests & (linear_lengths == 0)
         counts = torch.where(tree_requests, counts, 0)
@@ -55,7 +68,7 @@ def stage_tree_batch(batch, pool, shape):
         n_req=r,
         max_q=shape.depth + 1,
         req_cu=geometry.starts,
-        mixed=geometry.mixed,
+        mixed=mixed,
         linear_lengths=linear_lengths,
         req_ids=owners,
         query_start_loc=qsl,
@@ -71,7 +84,7 @@ def stage_tree_batch(batch, pool, shape):
         req_valid=scheduled & token_valid & (tree.num_nodes[owners] > 0),
         counts=tree.num_nodes,
         parents=tree.parents,
-        width=shape.target_query_len,
+        width=width,
         publish=[],
         records=[],
         rings=[],

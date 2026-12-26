@@ -25,6 +25,7 @@ import torch.nn.functional as F
 import torch_npu
 from vllm.triton_utils import HAS_TRITON
 
+from vllm_ascend import envs
 from vllm_ascend.device import utils as device_utils
 from vllm_ascend.device.hardware_profile import (
     DeviceAdaptorFamily,
@@ -1760,6 +1761,21 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         fused = clipped_swiglu_bf16(hidden_states, swiglu_limit, swiglu_alpha, swiglu_beta)
         if fused is not None:
             return fused
+        if (
+            HAS_TRITON
+            and hidden_states.device.type == "npu"
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.ndim in (2, 3)
+            and hidden_states.is_contiguous()
+            and hidden_states.shape[-1] > 0
+            and hidden_states.shape[-1] % 32 == 0
+            and all(isinstance(x, (int, float)) for x in (swiglu_limit, swiglu_alpha, swiglu_beta))
+            and swiglu_limit > 0
+            and envs.VLLM_ASCEND_A5_TRITON_CLIPPED_SWIGLU
+        ):
+            from vllm_ascend.ops.triton.activation.clipped_swiglu import clipped_swiglu_triton
+
+            return clipped_swiglu_triton(hidden_states, swiglu_limit, swiglu_alpha, swiglu_beta)
         hidden_size = hidden_states.shape[-1] // 2
         gate = hidden_states[..., :hidden_size].clamp(max=swiglu_limit)
         up = hidden_states[..., hidden_size:].clamp(

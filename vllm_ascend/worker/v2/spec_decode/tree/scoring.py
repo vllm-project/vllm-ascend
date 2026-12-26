@@ -31,18 +31,22 @@ def best_first_capacities(budget: int, topk: int, depth: int) -> tuple[int, ...]
     return tuple(capacities)
 
 
-def select_candidates(logits, width, *, keep_origin_chain=False):
+def select_candidates(logits, width, *, keep_origin_chain=False, bias=None):
     """Full-vocabulary normalized edge scores; IDs remain in the input vocab."""
     if logits.device.type == "npu":
         if logits.shape[-1] < 4096:
             from vllm_ascend.ops.triton.spec_decode.tree.fused_tree_ops import fused_select_candidates
 
+            if bias is not None:
+                logits = logits + bias
             return fused_select_candidates(logits, width, keep_origin_chain=keep_origin_chain)
         from vllm_ascend.ops.triton.spec_decode.tree.topk_lse_v2 import (
             select_candidates_topk_lse_v2,
         )
 
-        return select_candidates_topk_lse_v2(logits, width, keep_origin_chain=keep_origin_chain)
+        return select_candidates_topk_lse_v2(logits, width, keep_origin_chain=keep_origin_chain, bias=bias)
+    if bias is not None:
+        logits = logits + bias
     log_probs = torch.log_softmax(logits.float(), dim=-1)
     scores, ids = log_probs.topk(width, dim=-1)
     if keep_origin_chain:
@@ -53,7 +57,8 @@ def select_candidates(logits, width, *, keep_origin_chain=False):
         origin_child = (ids == origin.unsqueeze(-1)).long().argmax(-1)
     else:
         origin_child = None
-    return scores, ids, origin_child
+    empty = logits.amax(dim=-1, keepdim=True) == -torch.inf
+    return scores.masked_fill(empty, -torch.inf), ids.masked_fill(empty, 0), origin_child
 
 
 @dataclass
@@ -120,13 +125,16 @@ class MarkovScorer(IndependentScorer):
         if isinstance(ctx, CandidateLayer):
             return super().score(state, ctx, depth_slot, keep_origin_chain)
         logits = ctx.logits[:, depth_slot].unsqueeze(1)
+        bias = None
         if self.model is not None:
             emb = self.model.markov_embed(ctx.frontier_tokens)
             emb_2d = emb.reshape(-1, emb.shape[-1])
-            # Preserve the rounded Markov projection before the separate logit add.
-            bias = self.model.markov_bias(emb_2d)
-            logits = logits + bias.view(*emb.shape[:-1], -1)
-        scores, ids, origin = select_candidates(logits, state.width, keep_origin_chain=keep_origin_chain)
+            # Preserve projection rounding. Only the subsequent add is fused.
+            bias = self.model.markov_bias(emb_2d).view(*emb.shape[:-1], -1)
+            if getattr(getattr(logits, "device", None), "type", None) != "npu":
+                logits = logits + bias
+                bias = None
+        scores, ids, origin = select_candidates(logits, state.width, keep_origin_chain=keep_origin_chain, bias=bias)
         if self.model is not None:
             ids = self.model.map_draft_to_target(ids)
         return CandidateLayer(scores, ids, origin)
