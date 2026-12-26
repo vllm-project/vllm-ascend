@@ -728,7 +728,7 @@ def hisparse_pool(request):
         ),
     )
     cache = SimpleNamespace(kv_cache_groups=[SimpleNamespace(role="hisparse_source", layer_names=[])])
-    module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector"
+    module = AscendStoreConnector.__module__
     with (
         patch(f"{module}.create_kv_pool_scheduler") as scheduler,
         patch(f"{module}.create_kv_pool_worker") as worker,
@@ -811,7 +811,8 @@ def test_hisparse_rejects_incompatible_backend_before_creating_pool(role, hispar
 
 
 @pytest.mark.parametrize(("save_decode", "eager"), [(True, False), (False, False), (True, True), (False, True)])
-def test_whole_block_put_requires_current_host_rows(save_decode, eager):
+def test_whole_block_put_requires_current_host_rows(monkeypatch, save_decode, eager):
+    monkeypatch.delenv("MMC_LOCAL_CONFIG_PATH", raising=False)
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(),
         attention_config=SimpleNamespace(hisparse_config=SimpleNamespace(eager_host_mirror=eager)),
@@ -823,10 +824,8 @@ def test_whole_block_put_requires_current_host_rows(save_decode, eager):
     )
     cache = SimpleNamespace(kv_cache_groups=[SimpleNamespace(role="hisparse_source", layer_names=[])])
     with (
-        patch.object(MemcacheBackend, "validate_hisparse_colocated_config"),
-        patch(
-            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector.create_kv_pool_scheduler"
-        ) as scheduler,
+        patch("vllm.distributed.parallel_state.get_node_count") as node_count,
+        patch(f"{AscendStoreConnector.__module__}.create_kv_pool_scheduler") as scheduler,
     ):
         if not eager:
             with pytest.raises(ValueError, match="requires eager_host_mirror=true"):
@@ -837,6 +836,7 @@ def test_whole_block_put_requires_current_host_rows(save_decode, eager):
                 AscendStoreConnector(config, KVConnectorRole.SCHEDULER, cache).connector_scheduler
                 is scheduler.return_value
             )
+        node_count.assert_not_called()
 
 
 def test_hisparse_reports_all_incompatible_bulk_store_options(monkeypatch, tmp_path):
@@ -852,8 +852,8 @@ def test_hisparse_reports_all_incompatible_bulk_store_options(monkeypatch, tmp_p
         ),
     )
     cache = SimpleNamespace(kv_cache_groups=[SimpleNamespace(role="hisparse_source", layer_names=[])])
-    with pytest.raises(ValueError) as error:
-        AscendStoreConnector(config, KVConnectorRole.SCHEDULER, cache)
+    with patch("vllm.distributed.parallel_state.get_node_count", return_value=1), pytest.raises(ValueError) as error:
+        AscendStoreConnector(config, KVConnectorRole.WORKER, cache)
     message = str(error.value)
     assert "requires whole-block transfers with kv_role=kv_both" in message
     assert "requires load_async=true" in message
@@ -862,21 +862,25 @@ def test_hisparse_reports_all_incompatible_bulk_store_options(monkeypatch, tmp_p
 
 
 @pytest.mark.parametrize(
-    ("has_hisparse", "protocol", "error"),
+    ("has_hisparse", "nnodes", "protocol", "error"),
     [
-        (True, "host_tcp", None),
-        (True, "host_shm", "requires .*host_tcp.*host_shm"),
-        (True, "host_tcp # inline comment", "requires .*host_tcp.*inline comment"),
-        (True, "device_sdma", "requires .*host_tcp.*device_sdma"),
-        (True, "device_urma", "requires .*host_tcp.*device_urma"),
-        (True, "", "requires .*host_tcp"),
-        (True, None, "MMC_LOCAL_CONFIG_PATH.*not set"),
-        (True, "host_tcp\nock.mmc.local_service.protocol=device_sdma", "duplicate.*protocol"),
-        (False, None, None),
-        (False, "device_sdma", None),
+        (True, 1, "host_tcp", None),
+        (True, 1, "host_shm", "requires .*host_tcp.*host_shm"),
+        (True, 1, "host_tcp # inline comment", "requires .*host_tcp.*inline comment"),
+        (True, 1, "device_sdma", "requires .*host_tcp.*device_sdma"),
+        (True, 1, "device_urma", "requires .*host_tcp.*device_urma"),
+        (True, 1, "", "requires .*host_tcp"),
+        (True, 1, None, "MMC_LOCAL_CONFIG_PATH.*not set"),
+        (True, 1, "host_tcp\nock.mmc.local_service.protocol=device_sdma", "duplicate.*protocol"),
+        (True, 2, "device_sdma", None),
+        (True, 3, "device_urma", None),
+        (True, 2, "host_tcp", None),
+        (True, 2, "host_shm", "requires .*host_tcp.*host_shm"),
+        (False, 1, None, None),
+        (False, 1, "device_sdma", None),
     ],
 )
-def test_bulk_store_protocol_is_scoped_to_hisparse(monkeypatch, tmp_path, has_hisparse, protocol, error):
+def test_bulk_store_protocol_is_scoped_to_hisparse(monkeypatch, tmp_path, has_hisparse, nnodes, protocol, error):
     monkeypatch.delenv("MMC_LOCAL_CONFIG_PATH", raising=False)
     if protocol is not None:
         path = tmp_path / "mmc-local.conf"
@@ -884,7 +888,7 @@ def test_bulk_store_protocol_is_scoped_to_hisparse(monkeypatch, tmp_path, has_hi
         path.write_text("# ock.mmc.local_service.protocol = host_shm\n\n" + value, encoding="utf-8")
         monkeypatch.setenv("MMC_LOCAL_CONFIG_PATH", str(path))
     config = SimpleNamespace(
-        parallel_config=SimpleNamespace(),
+        parallel_config=SimpleNamespace(rank=1),
         attention_config=SimpleNamespace(hisparse_config=SimpleNamespace(eager_host_mirror=True)),
         kv_transfer_config=SimpleNamespace(
             kv_role="kv_both",
@@ -895,16 +899,22 @@ def test_bulk_store_protocol_is_scoped_to_hisparse(monkeypatch, tmp_path, has_hi
     cache = SimpleNamespace(
         kv_cache_groups=[SimpleNamespace(role="hisparse_source" if has_hisparse else None, layer_names=[])]
     )
-    with patch(
-        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector.create_kv_pool_scheduler"
-    ) as scheduler:
+    module = AscendStoreConnector.__module__
+    with (
+        patch("vllm.distributed.parallel_state.get_node_count", return_value=nnodes) as node_count,
+        patch(
+            f"{module}.get_current_hardware_profile", return_value=SimpleNamespace(memcache_requires_standalone=False)
+        ),
+        patch(f"{module}.create_kv_pool_worker") as worker,
+    ):
         if error:
             with pytest.raises(ValueError, match=error):
-                AscendStoreConnector(config, KVConnectorRole.SCHEDULER, cache)
-            scheduler.assert_not_called()
+                AscendStoreConnector(config, KVConnectorRole.WORKER, cache)
+            worker.assert_not_called()
         else:
-            connector = AscendStoreConnector(config, KVConnectorRole.SCHEDULER, cache)
-            assert connector.connector_scheduler is scheduler.return_value
+            assert AscendStoreConnector(config, KVConnectorRole.WORKER, cache).connector_worker is worker.return_value
+        if not has_hisparse:
+            node_count.assert_not_called()
 
 
 @pytest.mark.parametrize(("first", "second"), [("device_sdma", "host_tcp"), ("host_tcp", "device_sdma")])

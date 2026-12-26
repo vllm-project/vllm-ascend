@@ -152,15 +152,6 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
                 raise ValueError(
                     "HiSparse pooling requires exactly one HiSparseConnector and one AscendStoreConnector."
                 )
-            nnodes = vllm_config.parallel_config.nnodes
-            if role == KVConnectorRole.WORKER and nnodes == 1:
-                from vllm.distributed.parallel_state import get_node_count
-
-                nnodes = get_node_count()
-            if nnodes != 1:
-                raise ValueError(
-                    f"HiSparse with AscendStore requires single-node colocated Prefill and Decode, got {nnodes} nodes."
-                )
             child_names = [child["kv_connector"] for child in children]
             self._hisparse_store_shutdown_order = (
                 child_names.index("AscendStoreConnector"),
