@@ -77,6 +77,27 @@ It requires D=256, Hckv=512 and Hcq=1536/2048. A5/MXFP8, C16, PCP, DCP and
 other incompatible configurations retain native preprocessing. No additional
 configuration switch is needed.
 
+### Fused MC2 Mode 2 Requirements {: #glm53-fused-mc2-mode2 }
+
+The PD examples set `enable_fused_mc2: 2` on Prefill to request CANN
+MegaMoe. MegaMoe is selected only when both of the following hold:
+
+- The `cann_ops_transformer` package is installed in the container.
+- The model and parallel configuration is inside the MegaMoe range:
+  the hidden size is in `[1024, 8192]` and a multiple of 512, the MoE
+  intermediate size is in `[256, 4096]` and a multiple of 128, at least two
+  EP ranks are used with `num_experts` divisible by the EP world size, the
+  top-k is at most 16, and (when the checkpoint declares a MoE quantization
+  type) that type is W8A8 or W4A8, either static or dynamic.
+
+Otherwise the option falls back without stopping the service. When
+`cann_ops_transformer` is missing, Prefill runs fused MC2 mode `1`
+(dispatch-FFN-combine). When the package is present but the model
+configuration is outside the range above, vLLM-Ascend logs
+`MegaMoe is not supported for this model config; additional_config.enable_fused_mc2 will be set to 0`
+at startup and Prefill runs without fused MC2. Check for that warning in the
+service log before measuring Prefill performance.
+
 ## 3 Prerequisites
 
 ### 3.1 Model Weight
@@ -807,7 +828,10 @@ For DP>1, the launcher executes the role script without filtering.
       `--max-num-batched-tokens 32768`; Decode sets `60` and `360`,
       respectively. Tune these per-engine scheduler limits for the workload.
     - Prefill uses CPU binding and fused MC2 mode 2. Its target and MTP draft
-      run eagerly. Decode enables shared-expert multistream overlap and
+      run eagerly. Fused MC2 mode 2 takes effect only under the conditions in
+      [Fused MC2 Mode 2 Requirements](#glm53-fused-mc2-mode2); check the startup
+      log for the rollback warning when Prefill performance is lower than
+      expected. Decode enables shared-expert multistream overlap and
       recomputation scheduling through `scheduler_config`.
       Decode uses `FULL_DECODE_ONLY` with `enable_npugraph_ex: true`,
       while static and super kernels are disabled.
@@ -1086,7 +1110,9 @@ For DP>1, the launcher executes the role script without filtering.
     - Prefill runs the target eagerly and enables draft graph execution.
       It enables asynchronous EPLB with the `stair` policy and `hixl`
       communicator, a window and step interval of 300, and zero redundant
-      experts. Prefill uses fused MC2 mode 2.
+      experts. Prefill uses fused MC2 mode 2. See
+      [Fused MC2 Mode 2 Requirements](#glm53-fused-mc2-mode2) for the
+      conditions under which MegaMoe is selected.
     - The shorter EPLB window and interval give faster feedback in short
       benchmark or accuracy runs. A smaller window uses fewer load samples,
       and a shorter interval can increase how often experts are rearranged
@@ -2450,7 +2476,7 @@ and role-specific settings when reproducing the deployment.
 | Optimization | Role | Configuration | Purpose and constraints |
 | --- | --- | --- | --- |
 | Prefill context parallelism | Prefill | `--prefill-context-parallel-size 16` | The TP1 Prefill engine uses all 16 devices. |
-| Prefill MoE communication | Prefill | `enable_fused_mc2: 2`, `--enable-eplb` | Uses fused MoE communication and asynchronous EPLB with the `stair` policy and `hixl` communicator. |
+| Prefill MoE communication | Prefill | `enable_fused_mc2: 2`, `--enable-eplb` | Uses fused MoE communication and asynchronous EPLB with the `stair` policy and `hixl` communicator. MegaMoe requires `cann_ops_transformer` and a MegaMoe-eligible model config, as described in [Fused MC2 Mode 2 Requirements](#glm53-fused-mc2-mode2). |
 | Shared-expert overlap | Decode | `multistream_overlap_shared_expert: false`, `enable_fused_mc2: 2` | Disables shared-expert overlap and enables fused MC2 mode 2. |
 | Decode execution | Decode | `FULL_DECODE_ONLY`, NPUGraph Ex | Uses graph execution with Static Kernel and Super Kernel disabled. |
 | MTP | Prefill and Decode | `num_speculative_tokens: 5` | Uses draft graph execution on both roles; the Prefill target is eager. |
