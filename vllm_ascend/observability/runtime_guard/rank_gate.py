@@ -79,24 +79,52 @@ def runner_tp_world_size(runner: Any) -> int:
 def runner_dp_rank(runner: Any) -> int:
     """Global data-parallel replica id for dump paths / ``rank_tag``.
 
-    Prefer the runner / config / env global DP rank. Do **not** trust
-    ``get_dp_group().rank_in_group`` first: with external multi-DP each replica
-    is often its own world (``world_size==1``), so that value is always ``0`` and
-    every replica would write ``dp0_…`` and collide.
+    ``parallel_config.data_parallel_index`` is the field upstream defines
+    as the global replica id: ``vllm/v1/engine/core.py`` sets it to
+    ``dp_rank`` for every engine process before the MoE/dense split, and
+    ``ParallelConfig.reconfigure_for_independent_dp_rank()``
+    (``vllm/config/parallel.py``) -- which forces ``data_parallel_rank``
+    (and thus ``runner.dp_rank``) to ``0`` on every dense replica -- only
+    touches ``data_parallel_size`` / ``data_parallel_size_local`` /
+    ``data_parallel_rank``, leaving the index alone. So when the index is
+    present it wins unconditionally, including ``0`` for replica 0: a
+    non-zero fallback must never outrank it, or replica 0 would be tagged
+    ``dp1_…`` and collide with the second replica. The
+    ``data_parallel_rank`` / ``runner.dp_rank`` fallbacks are only for a
+    runner that does not carry the attribute at all, and the DP group
+    (whose ``rank_in_group`` is ``0`` inside each independent world) is
+    the last resort. Both ``runner.parallel_config`` and
+    ``runner.vllm_config.parallel_config`` are consulted so the index is
+    not missed when the runner carries a different config object.
     """
-    try:
-        val = getattr(runner, "dp_rank", None)
-        if val is not None:
-            return int(val)
-    except (TypeError, ValueError):
-        pass
+    sources: list[Any] = []
     try:
         vllm_config = getattr(runner, "vllm_config", None)
-        pc = getattr(runner, "parallel_config", None) or getattr(vllm_config, "parallel_config", None)
-        if pc is not None:
-            return int(getattr(pc, "data_parallel_rank", 0) or 0)
-    except (TypeError, ValueError, AttributeError):
+        for source in (
+            getattr(runner, "parallel_config", None),
+            getattr(vllm_config, "parallel_config", None),
+        ):
+            if source is not None:
+                sources.append(source)
+    except AttributeError:
         pass
+    for source in sources:
+        index = getattr(source, "data_parallel_index", None)
+        if index is not None:
+            try:
+                return int(index)
+            except (TypeError, ValueError):
+                continue
+    candidates: list[Any] = [getattr(source, "data_parallel_rank", None) for source in sources]
+    candidates.append(getattr(runner, "dp_rank", None))
+    for val in candidates:
+        try:
+            if val is not None and int(val) != 0:
+                return int(val)
+        except (TypeError, ValueError):
+            continue
+    if any(val is not None for val in candidates):
+        return 0
     try:
         from vllm.distributed.parallel_state import get_dp_group
 

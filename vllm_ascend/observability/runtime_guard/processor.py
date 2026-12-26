@@ -41,6 +41,7 @@ from vllm_ascend.observability.runtime_guard.processor_bus import RuntimeGuardBu
 from vllm_ascend.observability.runtime_guard.processor_dump import RuntimeGuardDumpMixin
 from vllm_ascend.observability.runtime_guard.processor_report import RuntimeGuardReportMixin
 from vllm_ascend.observability.runtime_guard.rank_gate import (
+    runner_dp_rank,
     runner_tp_rank,
     should_run_wave_sync_on_rank,
 )
@@ -770,7 +771,7 @@ def _emit_sampling_meta_debug(runner: Any, req_ids: list[str] | None) -> None:
             "all_greedy=%s all_random=%s max_num_logprobs=%s",
             req_id,
             req_idx,
-            runner.dp_rank,
+            runner_dp_rank(runner),
             runner.tp_rank,
             temp if temp is not None else -1,
             topk,
