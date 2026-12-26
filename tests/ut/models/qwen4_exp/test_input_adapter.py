@@ -246,6 +246,14 @@ def test_full_graph_metadata_uses_padded_geometry_and_fixed_address(monkeypatch)
         return {layer.layer_name: main, "raw": raw, "compressed": compressed}, main, compressed
 
     metadata, main, compressed = make_metadata([4, 8])
+    geometry = []
+    original = input_adapter.generic_block_sparse_attention_metadata
+
+    def capture_geometry(indices, *args, **kwargs):
+        geometry.append((indices, kwargs["cu_seqlens_q"]))
+        return original(indices, *args, **kwargs)
+
+    monkeypatch.setattr(input_adapter, "generic_block_sparse_attention_metadata", capture_geometry)
     adapter.prepare_attention_metadata(metadata, full_graph=True)
     li_ptr = compressed.qsa_lightning_v2_metadata.data_ptr()
     gbsa_ptr = main.qsa_gbsa_metadata.data_ptr()
@@ -266,6 +274,7 @@ def test_full_graph_metadata_uses_padded_geometry_and_fixed_address(monkeypatch)
     assert compressed.qsa_lightning_v2_metadata[0].item() == 2
     assert main.qsa_gbsa_metadata[0].item() == 4
     assert calls == {"li": 2, "gbsa": ["PA_BBND"] * 2}
+    assert all(first is second for first, second in zip(*geometry))
 
 
 def test_full_graph_negative_padding_request_uses_last_sequence(monkeypatch):
