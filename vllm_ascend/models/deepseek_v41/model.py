@@ -1454,7 +1454,9 @@ class DeepseekV41DecoderLayer(nn.Module):
             hc_base,
             n,
             iters,
-            self.norm_eps,
+            # Zero padding widens the RMS denominator by target / dim, so eps
+            # must shrink by the same factor for the padded norm to match.
+            self.norm_eps * (dim / target) if pad else self.norm_eps,
             self.hc_eps,
         )
         y, post, comb, pre = out

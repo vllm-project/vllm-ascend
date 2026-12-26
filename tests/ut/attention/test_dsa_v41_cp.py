@@ -2010,7 +2010,8 @@ def test_mode4_smla_plan_passes_explicit_contract(builders, monkeypatch):
     swa_builder = owners["swa"]
     for owner in (swa_builder, swa_builder._global_builder):
         owner._uses_a5_packed_cache = True
-        owner._a5_smla_metadata = torch.empty(dsa_v41.V41_METADATA_BUFFER_SIZE, dtype=torch.int32)
+        # Mode 4 preallocates the larger plan capacity before any capture.
+        owner._a5_smla_metadata = torch.empty(dsa_v41.V41_MODE4_METADATA_BUFFER_SIZE, dtype=torch.int32)
         owner._a5_smla_length_rows = torch.empty(64, 1, dtype=torch.int32)
     swa_builder.vllm_config.model_config.hf_text_config.compress_ratios = [0, 0, 2, 2, 1, 1]
     profile = replace(get_hardware_profile(AscendDeviceType.A5), smla_quant_mode=4)

@@ -78,12 +78,11 @@ def test_attention_requires_its_own_build_plan(monkeypatch, plans):
         )
 
 
-def test_mode4_qsmla_clamps_indices_and_uses_fallback_plan(monkeypatch):
-    fallback_plan = torch.ones(1024, dtype=torch.int32)
-    metadata = SimpleNamespace(
+def _mode4_qsmla_metadata(plans):
+    return SimpleNamespace(
         swa=SimpleNamespace(
-            a5_smla_plans={0: torch.zeros(1024, dtype=torch.int32)},
-            smla_metadata=fallback_plan,
+            a5_smla_plans=plans,
+            smla_metadata=torch.ones(1024, dtype=torch.int32),
             ori_sparse_indices=torch.tensor([[[-1, 3, 5]]], dtype=torch.int32),
             ori_topk_length=torch.full((1, 1), 2, dtype=torch.int32),
             block_table=torch.zeros((1, 1), dtype=torch.int32),
@@ -92,6 +91,11 @@ def test_mode4_qsmla_clamps_indices_and_uses_fallback_plan(monkeypatch):
         ),
         attention=SimpleNamespace(compress_ratio=2, block_table=None, cache_seq_lens=None),
     )
+
+
+def test_mode4_qsmla_uses_the_compressed_plan_and_never_plan_zero(monkeypatch):
+    compressed_plan = torch.full((1024,), 7, dtype=torch.int32)
+    metadata = _mode4_qsmla_metadata({0: torch.zeros(1024, dtype=torch.int32), 2: compressed_plan})
     monkeypatch.setattr(mqa, "get_current_hardware_profile", lambda: SimpleNamespace(smla_quant_mode=4))
     monkeypatch.setattr(mqa, "wait_for_device_metadata", lambda stage, group: None)
     captured = {}
@@ -112,8 +116,27 @@ def test_mode4_qsmla_clamps_indices_and_uses_fallback_plan(monkeypatch):
         sinks=torch.zeros(64),
         softmax_scale=1,
     )
-    assert result is q and captured["metadata"] is fallback_plan
+    assert result is q and captured["metadata"] is compressed_plan
     assert captured["quant_mode"] == 4 and captured["cmp_ratio"] == 2
     assert captured["ori_sparse_indices"].min().item() >= 0
     assert captured["cmp_sparse_indices"].min().item() >= 0
     assert captured["cmp_topk_length"].tolist() == [[2]]
+
+
+def test_mode4_qsmla_rejects_a_missing_compressed_plan(monkeypatch):
+    # Plan 0 was built without the compressed cache, so it cannot stand in for c2.
+    metadata = _mode4_qsmla_metadata({0: torch.zeros(1024, dtype=torch.int32)})
+    monkeypatch.setattr(mqa, "get_current_hardware_profile", lambda: SimpleNamespace(smla_quant_mode=4))
+    monkeypatch.setattr(mqa, "wait_for_device_metadata", lambda stage, group: None)
+    monkeypatch.setattr(mqa.ops, "mixed_quant_sparse_flash_mla", lambda *a, **k: (None, None))
+    with pytest.raises(RuntimeError, match="plan c2 was not prepared"):
+        mqa.qsmla(
+            torch.zeros((1, 64, 512)),
+            torch.empty(1),
+            torch.empty(1),
+            metadata,
+            torch.tensor([[-1, 4, -1, 6]], dtype=torch.int32),
+            window_size=128,
+            sinks=torch.zeros(64),
+            softmax_scale=1,
+        )

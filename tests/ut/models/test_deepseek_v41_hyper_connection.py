@@ -879,7 +879,8 @@ def test_v41_delivered_hc_pre_pads_weight_refills_cache_and_uses_delayed_mix():
         torch.testing.assert_close(blocks[:, :, :5120], hc_fn.view(24, 4, 5120) * (5120 / 7168) ** 0.5)
         assert torch.count_nonzero(blocks[:, :, 5120:]) == 0
         assert op.call_args.args[2] is hc_scale and op.call_args.args[3] is hc_base
-        assert op.call_args.args[4:] == (4, 20, 1e-6, 1e-6)
+        # Padding to 7168 scales eps by 5120 / 7168 so the padded RMSNorm is unchanged.
+        assert op.call_args.args[4:] == (4, 20, 1e-6 * (5120 / 7168), 1e-6)
         torch.testing.assert_close(y, DeepseekV41DecoderLayer.hc_collapse(x, pre_mix))
         assert post is delivered[1] and comb is delivered[2] and pre is delivered[3]
 
@@ -1147,3 +1148,27 @@ def test_v41_dspark_decoder_uses_draft_experts_instead_of_target_config():
         assert call.kwargs["config"].n_routed_experts == 128
         assert call.kwargs["is_draft_layer"]
     assert config.model_config.hf_config.n_routed_experts == 384
+
+
+def test_padded_hc_pre_norm_matches_the_unpadded_formula():
+    from vllm_ascend.models.deepseek_v41.model import _hc_pre_pad_scale
+
+    torch.manual_seed(0)
+    dim, target, eps = 5120, 7168, 1e-6
+    # Small activations make the epsilon term matter, which is what the scaling fixes.
+    x = torch.randn(37, dim) * 1e-3
+    hc_fn = torch.randn(24, dim)
+    reference = (hc_fn @ x.T).T * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
+
+    padded = torch.nn.functional.pad(x, (0, target - dim))
+    padded_eps = eps * dim / target
+    logits = (torch.nn.functional.pad(hc_fn, (0, target - dim)) @ padded.T).T
+    padded_result = (
+        logits * torch.rsqrt(padded.pow(2).mean(-1, keepdim=True) + padded_eps) * _hc_pre_pad_scale(dim, target - dim)
+    )
+
+    unscaled_eps = (
+        logits * torch.rsqrt(padded.pow(2).mean(-1, keepdim=True) + eps) * _hc_pre_pad_scale(dim, target - dim)
+    )
+    torch.testing.assert_close(padded_result, reference, rtol=1e-4, atol=1e-9)
+    assert not torch.allclose(unscaled_eps, reference, rtol=1e-3, atol=1e-9)

@@ -49,15 +49,44 @@ _DSL_CATEGORIES = (
     "engram.",
     "posembedding.",
 )
-_DSL_ATTENTION_TAKES_OUT = [True]
+
+
+@cache
+def _dsl_attention_takes_out(fn) -> bool:
+    """Whether ``fn`` fills the caller's ``out`` and ``lse`` tensors."""
+    accepted = _get_accepted_params(fn)
+    return accepted is None or {"out", "lse"} <= set(accepted)
+
+
 _DROPPED_WARNED: dict[int, bool] = {}
+
+
+V41_METADATA_BUFFER_SIZE = 1024
+# Delivered mode-4 plans are longer than the mode-1 layout (2048 elements).
+V41_MODE4_METADATA_BUFFER_SIZE = 2048
+
+
+def _metadata_buffer_size() -> int:
+    return V41_MODE4_METADATA_BUFFER_SIZE if _smla_quant_mode() != 1 else V41_METADATA_BUFFER_SIZE
 
 
 @cache
 def _get_accepted_params(fn):
+    """Keyword names ``fn`` binds, or ``None`` when it accepts anything.
+
+    Callables that declare ``**kwargs`` and C++ builtins without an
+    inspectable signature accept every keyword, so nothing is dropped for
+    them and an unknown name fails loudly inside the call.
+    """
     import inspect
 
-    return inspect.signature(fn).parameters
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return None
+    if any(p.kind is p.VAR_KEYWORD for p in params.values()):
+        return None
+    return tuple(params)
 
 
 def _dsl_call(fn, /, **kwargs):
@@ -71,6 +100,8 @@ def _dsl_call(fn, /, **kwargs):
     import warnings
 
     accepted = _get_accepted_params(fn)
+    if accepted is None:
+        return fn(**kwargs)
     dropped = sorted(k for k in kwargs if k not in accepted)
     if dropped and not _DROPPED_WARNED.get(id(fn)):
         _DROPPED_WARNED[id(fn)] = True
@@ -213,7 +244,7 @@ def _quant_lightning_indexer_metadata_fake(
     )
     if device is None:
         device = torch.device("npu", torch.npu.current_device())
-    return torch.empty((1024,), dtype=torch.int32, device=device)
+    return torch.empty((_metadata_buffer_size(),), dtype=torch.int32, device=device)
 
 
 @torch.library.register_fake("vllm_ascend::quant_lightning_indexer")
@@ -345,8 +376,7 @@ def _quant_lightning_indexer_metadata_impl(
 ):
     _, build_metadata = _get_qli_ops()
     if _smla_quant_mode() != 1:
-        # Mode-4 metadata has no candidate-filter inputs; drop them and any
-        # other parameter this delivered build does not expose.
+        # Drop only what this delivered build does not expose.
         return _dsl_call(
             build_metadata,
             num_heads_q=num_heads_q,
@@ -354,6 +384,8 @@ def _quant_lightning_indexer_metadata_impl(
             head_dim=head_dim,
             topk=topk,
             quant_mode=5,  # CANN MXFP4 mode
+            candidate_topk_blocks=candidate_topk_blocks,
+            candidate_block_size=candidate_block_size,
             cu_seqlens_q=cu_seqlens_q,
             cu_seqlens_k=cu_seqlens_k,
             seqused_q=seqused_q,
@@ -478,7 +510,6 @@ def _quant_sparse_lightning_indexer_fake(
     return (sparse_indices, sparse_values)
 
 
-@torch.library.impl("vllm_ascend::quant_sparse_lightning_indexer", "PrivateUse1")
 def _quant_sparse_lightning_indexer_impl(
     q,
     k,
@@ -508,7 +539,41 @@ def _quant_sparse_lightning_indexer_impl(
 ):
     """Run the CANNBotDSL QSLI kernel through the Torch NPU dispatcher."""
     dsl_quant_sparse_lightning_indexer, _ = _get_dsl_ops("quant_sparse_lightning_indexer")
-
+    if quant_mode in (3, 5):
+        # The delivered binding wants typed E8M0 scales, and a K scale tensor
+        # even when the paged layout leaves it empty.
+        descale_q = descale_q.view(torch.float8_e8m0fnu)
+        descale_k = (
+            q.new_empty((0,), dtype=torch.float8_e8m0fnu) if descale_k is None else descale_k.view(torch.float8_e8m0fnu)
+        )
+    if _takes_key_scale_positionally(dsl_quant_sparse_lightning_indexer):
+        # cann_ops_transformer wrapper: the five tensors are positional and
+        # everything else, topk and quant_mode included, is keyword-only.
+        return dsl_quant_sparse_lightning_indexer(
+            q,
+            k,
+            w,
+            descale_q,
+            descale_k,
+            topk=topk,
+            quant_mode=quant_mode,
+            candidate_block_indices=candidate_block_indices,
+            candidate_block_length=candidate_block_length,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            seqused_q=seqused_q,
+            seqused_k=seqused_k,
+            cmp_residual_k=cmp_residual_k,
+            block_table=block_table,
+            output_idx_offset=output_idx_offset,
+            metadata=metadata,
+            max_seqlen_q=max_seqlen_q,
+            mask_mode=mask_mode,
+            cmp_ratio=cmp_ratio,
+            layout_q=layout_q,
+            layout_k=layout_k,
+            return_value=return_value,
+        )
     return dsl_quant_sparse_lightning_indexer(
         q,
         k,
@@ -535,6 +600,17 @@ def _quant_sparse_lightning_indexer_impl(
         layout_k=layout_k,
         return_value=return_value,
     )
+
+
+@cache
+def _takes_key_scale_positionally(fn) -> bool:
+    """Whether ``fn`` binds the K scale as its fifth positional parameter."""
+    accepted = _get_accepted_params(fn)
+    names = list(accepted) if accepted is not None else []
+    return len(names) > 4 and names[4] == "key_dequant_scale"
+
+
+torch.library.impl("vllm_ascend::quant_sparse_lightning_indexer", "PrivateUse1", _quant_sparse_lightning_indexer_impl)
 
 
 @torch.library.impl("vllm_ascend::quant_sparse_lightning_indexer_metadata", "CompositeExplicitAutograd")
@@ -655,7 +731,7 @@ def _mixed_quant_sparse_flash_mla_metadata_fake(
     has_cmp_kv: bool = True,
     cmp_ratio: int | None = None,
 ):
-    return torch.empty((1024,), dtype=torch.int32, device=ori_topk_length.device)
+    return torch.empty((_metadata_buffer_size(),), dtype=torch.int32, device=ori_topk_length.device)
 
 
 @torch.library.register_fake("vllm_ascend::mixed_quant_sparse_flash_mla")
@@ -870,14 +946,10 @@ def _mixed_quant_sparse_flash_mla_impl(
         call_kwargs["rope_head_dim"] = rope_head_dim
         if cmp_ratio is not None:
             call_kwargs["cmp_ratio"] = cmp_ratio
-        if _DSL_ATTENTION_TAKES_OUT[0]:
-            try:
-                dsl_attention(q, **call_kwargs, out=attn_out, lse=softmax_lse)
-                _retire_eager_temporaries(q, attn_out)
-                return (attn_out, softmax_lse)
-            except TypeError:
-                # Package builds that return the tensors instead of filling out=.
-                _DSL_ATTENTION_TAKES_OUT[0] = False
+        if _dsl_attention_takes_out(dsl_attention):
+            dsl_attention(q, **call_kwargs, out=attn_out, lse=softmax_lse)
+            _retire_eager_temporaries(q, attn_out)
+            return (attn_out, softmax_lse)
         returned = dsl_attention(q, **call_kwargs)
         if not isinstance(returned, (tuple, list)):
             attn_out, softmax_lse = returned, softmax_lse

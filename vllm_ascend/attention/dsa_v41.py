@@ -83,6 +83,8 @@ from vllm_ascend.worker.device_metadata import (
 )
 
 V41_METADATA_BUFFER_SIZE = 1024
+# Delivered mode-4 plans are longer than the mode-1 layout.
+V41_MODE4_METADATA_BUFFER_SIZE = 2048
 
 
 @eager_break_during_capture
@@ -342,6 +344,41 @@ def pack_long_kv_int8(rows: torch.Tensor) -> torch.Tensor:
     return torch.cat((values.view_as(rows), scale_bytes), dim=-1)
 
 
+def _metadata_buffer_size() -> int:
+    """Metadata buffer capacity: delivered mode-4 plans exceed the mode-1 layout."""
+    return (
+        V41_MODE4_METADATA_BUFFER_SIZE
+        if get_current_hardware_profile().smla_quant_mode != 1
+        else V41_METADATA_BUFFER_SIZE
+    )
+
+
+def _fit_metadata_buffer(buffer: torch.Tensor, value: torch.Tensor) -> None:
+    """Resize ``buffer`` to ``value`` within its preallocated storage.
+
+    Captured graphs read the buffer at its current address, so a value that
+    does not fit is an error instead of a reallocation.
+    """
+    capacity = buffer.untyped_storage().size() // buffer.element_size()
+    if value.numel() > capacity:
+        raise RuntimeError(
+            f"metadata needs {value.numel()} elements but the buffer holds {capacity}; "
+            f"increase V41_MODE4_METADATA_BUFFER_SIZE before capture"
+        )
+    if buffer.numel() != value.numel():
+        buffer.resize_(value.numel())
+
+
+def _c1_produces(role) -> bool:
+    """Whether a C1 index source runs the dense producer pass of DeepSelect.
+
+    The folded candidate filter has one producer layer and sparse consumers.
+    Profiles without that filter have no producer, so every index source
+    selects over the full context itself.
+    """
+    return role.is_candidate_source or not DeviceOperator.supports_dsa_candidate_filter()
+
+
 def scatter_cache_sk(
     cache: torch.Tensor,
     slot_mapping: torch.Tensor,
@@ -365,10 +402,19 @@ def scatter_cache_sk(
     torch.ops._C_ascend.npu_scatter_nd_update_sk(cache, indices, updates)
 
 
-def pad_sparse_indices(indices: torch.Tensor, topk: int) -> torch.Tensor:
-    """Convert V4.1's compact [T, K] selection into SMLA [T, 1, topk]."""
+def pad_sparse_indices(indices: torch.Tensor, topk: int, *, zero_sentinel: bool = False) -> torch.Tensor:
+    """Convert V4.1's compact [T, K] selection into SMLA [T, 1, topk].
+
+    Delivered readers dereference every entry of the list, so explicit-contract
+    callers pin invalid and padded slots to zero instead of the ``-1`` marker.
+    """
+    if zero_sentinel:
+        indices = indices.clamp_min(0)
+        pad_value = 0
+    else:
+        pad_value = -1
     if indices.shape[-1] < topk:
-        indices = F.pad(indices, (0, topk - indices.shape[-1]), value=-1)
+        indices = F.pad(indices, (0, topk - indices.shape[-1]), value=pad_value)
     return indices.unsqueeze(1).contiguous().int()
 
 
@@ -829,7 +875,7 @@ class AscendDSAV41Impl:
                     source_cache,
                     self.index_k_source_prefix,
                     self.role.layer_idx,
-                    self.role.is_candidate_source,
+                    _c1_produces(self.role),
                     self.topology.candidate_block_size,
                     query,
                     sf,
@@ -1141,7 +1187,8 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                     "SWA bounded replay pads the layer's sliding_window "
                     f"({spec_window}) while the mask floors on the text config's ({window_size})."
                 )
-        query_metadata_size = V41_METADATA_BUFFER_SIZE if build_query_metadata else 0
+        metadata_buffer_size = _metadata_buffer_size()
+        query_metadata_size = metadata_buffer_size if build_query_metadata else 0
         compressor_tokens = max_tokens if build_compressor_metadata else 0
         compressor_reqs = max_reqs if build_compressor_metadata else 0
         self._slot_mapping = torch.full((max_tokens,), -1, dtype=torch.int64, device=device)
@@ -1167,7 +1214,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         if self._supports_device_ops and self._uses_a5_packed_cache and self._cache_kind == "swa":
             self._a5_causal_swa_indices = torch.empty((max_tokens, 1, window_size), dtype=torch.int32, device=device)
             self._a5_causal_swa_lengths = torch.empty((max_tokens, 1), dtype=torch.int32, device=device)
-            self._a5_smla_metadata = torch.empty(V41_METADATA_BUFFER_SIZE, dtype=torch.int32, device=device)
+            self._a5_smla_metadata = torch.empty(metadata_buffer_size, dtype=torch.int32, device=device)
             self._a5_smla_length_rows = torch.empty((max_tokens, 1), dtype=torch.int32, device=device)
         else:
             self._a5_causal_swa_indices = None
@@ -2022,8 +2069,7 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                         cmp,
                         **call_kwargs,
                     )
-                    if quant_mode != 1 and plan_buffer.numel() != value.numel():
-                        plan_buffer.resize_(value.numel())
+                    _fit_metadata_buffer(plan_buffer, value)
                     plan_buffer.copy_(value)
 
                 req.a5_smla_plans[plan_ratio] = self._publish_task(
@@ -2160,7 +2206,6 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
     def _build_qli_metadata(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
         text_config = self.vllm_config.model_config.hf_text_config
         index_topk = int(get_config_value(text_config, "index_topk"))
-        quant_mode = get_current_hardware_profile().smla_quant_mode
         if self._supports_device_ops and req.cache_kind == "index_k":
             residual = req.cmp_residual
 
@@ -2205,8 +2250,7 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                         candidate_topk_blocks=candidate_blocks,
                         candidate_block_size=candidate_block_size,
                     )
-                    if quant_mode != 1 and self._qli_metadata.numel() != value.numel():
-                        self._qli_metadata.resize_(value.numel())
+                    _fit_metadata_buffer(self._qli_metadata, value)
                     self._qli_metadata.copy_(value)
             else:
 
@@ -2228,8 +2272,7 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                         mask_mode=3,
                         cmp_ratio=req.compress_ratio,
                     )
-                    if quant_mode != 1 and self._qli_metadata.numel() != value.numel():
-                        self._qli_metadata.resize_(value.numel())
+                    _fit_metadata_buffer(self._qli_metadata, value)
                     self._qli_metadata.copy_(value)
 
             req.qli_metadata = self._publish_task(

@@ -51,6 +51,11 @@ def _common(query, weights, source_cache, source_metadata, compress_ratio, quant
     )
 
 
+def _qli_quant_mode() -> int:
+    """QLI quant mode of the profile's cache contract (1=A5, 5=delivered MXFP4)."""
+    return 5 if get_current_hardware_profile().smla_quant_mode != 1 else 1
+
+
 def _qli(
     query,
     weights,
@@ -145,7 +150,7 @@ def _qsli(
         num_heads_k=1,
         head_dim=q.shape[2] * 2,
         topk=topk,
-        quant_mode=1,
+        quant_mode=_qli_quant_mode(),
         candidate_block_size=candidate_block_size,
         mask_mode=3,
         cmp_ratio=compress_ratio,
@@ -162,7 +167,7 @@ def _qsli(
         candidates,
         candidate_lengths,
         topk,
-        1,
+        _qli_quant_mode(),
         candidate_block_size,
         **common,
     )
@@ -282,12 +287,13 @@ def qsmla(
         cmp_lengths = None
     ratio = metadata.attention.compress_ratio if has_cmp else 0
     plans = metadata.swa.a5_smla_plans
-    if explicit_contract:
-        task_metadata = plans[ratio] if plans is not None and ratio in plans else metadata.swa.smla_metadata
-    else:
-        if plans is None or ratio not in plans:
-            raise RuntimeError(f"A5 MLA plan c{ratio} was not prepared by the metadata builder")
+    if plans is not None and ratio in plans:
         task_metadata = plans[ratio]
+    elif has_cmp or not explicit_contract:
+        # Plan 0 was built without the compressed cache and cannot stand in for c1/c2.
+        raise RuntimeError(f"A5 MLA plan c{ratio} was not prepared by the metadata builder")
+    else:
+        task_metadata = metadata.swa.smla_metadata
     wait_for_device_metadata(DeviceMetadataStage.ATTENTION, id(task_metadata))
     attention_kwargs = dict(
         ori_kv=ori_kv,

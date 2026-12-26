@@ -466,10 +466,12 @@ def test_sleep_wake_delegates_loader_hooks(monkeypatch, worker, calls):
 )
 def test_model_weight_caches_reset_on_weight_refresh(monkeypatch, worker, action, tags, resets):
     model = Mock()
+    draft = Mock()
     if action == "refresh":
         worker.model_runner = SimpleNamespace(
             model=model,
             get_model=Mock(return_value=model),
+            get_draft_model=Mock(return_value=draft),
             compilation_config=SimpleNamespace(static_forward_context={}),
         )
         worker._kv_cache_suspended = False
@@ -478,9 +480,53 @@ def test_model_weight_caches_reset_on_weight_refresh(monkeypatch, worker, action
     else:
         worker.model_runner.model = model
         worker.model_runner.get_model = Mock(return_value=model)
+        worker.model_runner.get_draft_model = Mock(return_value=draft)
         worker.wake_up(tags)
 
     if resets:
         model.reset_weight_dependent_caches.assert_called_once_with()
+        draft.reset_weight_dependent_caches.assert_called_once_with()
     else:
         model.reset_weight_dependent_caches.assert_not_called()
+        draft.reset_weight_dependent_caches.assert_not_called()
+
+
+def test_weight_cache_refresh_reaches_the_model_through_the_registered_wrapper():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from vllm_ascend.models.deepseek_v41.vl_model import AscendDeepseekV41ForCausalLM
+
+    # The registered target model wraps the LLM; the worker only sees the wrapper.
+    wrapper = SimpleNamespace(language_model=Mock())
+    AscendDeepseekV41ForCausalLM.reset_weight_dependent_caches(wrapper)
+    wrapper.language_model.reset_weight_dependent_caches.assert_called_once_with()
+
+
+def test_dspark_draft_weight_load_refreshes_weight_dependent_caches(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from vllm_ascend.models.deepseek_v41 import dspark
+
+    reset = Mock()
+    draft = SimpleNamespace(
+        model=SimpleNamespace(
+            get_expert_mapping=lambda: [],
+            num_dspark_layers=0,
+            layers={},
+            vllm_config=SimpleNamespace(attention_config=SimpleNamespace(backend=None)),
+        ),
+        config=SimpleNamespace(num_attention_heads=64),
+        rotation_path=None,
+        named_parameters=lambda *args, **kwargs: iter(()),
+        _remap_dspark_name=lambda name: None,
+        reset_weight_dependent_caches=reset,
+    )
+    monkeypatch.setattr(dspark, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(dspark, "get_tensor_model_parallel_rank", lambda: 0)
+    from vllm_ascend.models.deepseek_v41 import input_projections
+
+    monkeypatch.setattr(input_projections, "prepare_flashmla_input_projections", lambda layers: None)
+    assert dspark.DSparkDeepseekV41ForCausalLM.load_weights(draft, []) == set()
+    reset.assert_called_once_with()

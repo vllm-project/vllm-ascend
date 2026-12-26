@@ -1636,12 +1636,19 @@ class NPUWorker(GPUWorker):
 
     def _reset_model_weight_dependent_caches(self) -> None:
         runner = getattr(self, "model_runner", None)
-        if runner is not None:
-            model = getattr(runner, "model", None)
-            if model is None:
-                get_model = getattr(runner, "get_model", None)
-                model = get_model() if callable(get_model) else None
-            reset = getattr(model, "reset_weight_dependent_caches", None)
+        if runner is None:
+            return
+        model = getattr(runner, "model", None)
+        if model is None:
+            get_model = getattr(runner, "get_model", None)
+            model = get_model() if callable(get_model) else None
+        models = [model]
+        # Draft layers share the target's weight-derived mHC caches.
+        get_draft_model = getattr(runner, "get_draft_model", None)
+        if callable(get_draft_model):
+            models.append(get_draft_model())
+        for target in models:
+            reset = getattr(target, "reset_weight_dependent_caches", None)
             if reset is not None:
                 reset()
 

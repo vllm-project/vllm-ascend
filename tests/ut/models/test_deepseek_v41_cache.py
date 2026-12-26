@@ -1084,6 +1084,7 @@ def test_sparse_indices_are_padded_for_native_mla():
     padded = pad_sparse_indices(selected, 4)
     assert padded.shape == (2, 1, 4)
     assert padded.tolist() == [[[2, 7, -1, -1]], [[1, -1, -1, -1]]]
+    assert pad_sparse_indices(selected, 4, zero_sentinel=True).tolist() == [[[2, 7, 0, 0]], [[1, 0, 0, 0]]]
 
 
 def test_state_metadata_disables_ordinary_token_slots(config, runtime):

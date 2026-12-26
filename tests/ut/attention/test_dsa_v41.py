@@ -331,7 +331,8 @@ def test_qli_preserves_graph_mode_after_defer_scope(monkeypatch, in_graph, num_a
     builder._supports_device_ops = True
     builder._uses_a5_packed_cache = True
     builder.common_v41_batch_metadata = {}
-    builder._qli_metadata = buffer = torch.full((8,), -1, dtype=torch.int32)
+    # Mode 4 preallocates the larger metadata capacity before any capture.
+    builder._qli_metadata = buffer = torch.full((16 if delivered else 8,), -1, dtype=torch.int32)
     output = torch.arange(16, dtype=torch.int32) if delivered else torch.ones_like(buffer)
     metadata_op = Mock(return_value=output)
     builder._device_backend = SimpleNamespace(quant_lightning_indexer_metadata=metadata_op)
@@ -652,3 +653,33 @@ def test_indexer_select_projected_forwards_max_model_len(monkeypatch):
     args, kwargs = prepare.call_args
     assert res is out and args[0].shape == (2, 4) and args[1] is pos and args[2] == 2
     assert kwargs == {"indices_output": out, "lengths_output": lens, "max_model_len": 131072}
+
+
+def test_c1_index_sources_select_dense_without_the_candidate_filter(monkeypatch):
+    from types import SimpleNamespace
+
+    producer = SimpleNamespace(is_candidate_source=True)
+    consumer = SimpleNamespace(is_candidate_source=False)
+
+    monkeypatch.setattr(
+        dsa_v41.DeviceOperator, "supports_dsa_candidate_filter", staticmethod(lambda: True), raising=False
+    )
+    assert dsa_v41._c1_produces(producer) is True
+    assert dsa_v41._c1_produces(consumer) is False
+
+    # Without the filter no layer produces candidates, so every index source selects densely.
+    monkeypatch.setattr(
+        dsa_v41.DeviceOperator, "supports_dsa_candidate_filter", staticmethod(lambda: False), raising=False
+    )
+    assert dsa_v41._c1_produces(consumer) is True
+
+
+def test_metadata_buffer_resizes_within_capacity_and_refuses_to_grow():
+    buffer = torch.zeros(2048, dtype=torch.int32)
+    address = buffer.data_ptr()
+    dsa_v41._fit_metadata_buffer(buffer, torch.ones(1288, dtype=torch.int32))
+    assert buffer.numel() == 1288 and buffer.data_ptr() == address
+    dsa_v41._fit_metadata_buffer(buffer, torch.ones(2048, dtype=torch.int32))
+    assert buffer.numel() == 2048 and buffer.data_ptr() == address
+    with pytest.raises(RuntimeError, match="increase V41_MODE4_METADATA_BUFFER_SIZE"):
+        dsa_v41._fit_metadata_buffer(buffer, torch.ones(4096, dtype=torch.int32))

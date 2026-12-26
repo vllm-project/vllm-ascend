@@ -14,6 +14,7 @@
 # limitations under the License.
 
 from contextlib import ExitStack
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
@@ -53,6 +54,8 @@ from vllm_ascend.attention.utils import (
     get_sparse_flash_mla_plan_buffer_size,
 )
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata
 from vllm_ascend.models.deepseek_v4.grouped_wo_a import WO_A_SMALL_M_LIMIT, AscendDeepseekV4GroupedWoA
 from vllm_ascend.models.deepseek_v4.indexer import (
@@ -833,12 +836,14 @@ def test_build_matches_rope_positions_to_graph_mode(full_graph_mode: bool, expec
 @pytest.mark.parametrize("deferred", [False, True])
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("seq_len", [127, 128, 129, 133, 261])
-def test_build_req_metadata_uses_execution_window_for_sas(deferred: bool, causal: bool, seq_len: int):
+@pytest.mark.parametrize("delivered", [False, True], ids=["a5", "mode4"])
+def test_build_req_metadata_uses_execution_window_for_sas(deferred: bool, causal: bool, seq_len: int, delivered: bool):
     config = _make_vllm_config(num_speculative_tokens=5)
     config.model_config.hf_config.sliding_window = 128
     config.speculative_config.method = "dspark"
     with patch(f"{__name__}._make_vllm_config", return_value=config):
         builder = _make_builder(compressor_ratio=1, num_speculative_tokens=5)
+    profile = replace(get_hardware_profile(AscendDeviceType.A5), smla_quant_mode=4 if delivered else 1)
     if deferred:
         builder.enable_device_metadata()
     builder._build_qli_metadata = MagicMock(return_value=None)
@@ -866,6 +871,7 @@ def test_build_req_metadata_uses_execution_window_for_sas(deferred: bool, causal
     with (
         patch("vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan", return_value=plan),
         patch("vllm_ascend.attention.dsa_v1.get_tensor_model_parallel_world_size", return_value=1),
+        patch("vllm_ascend.attention.dsa_v1.get_current_hardware_profile", return_value=profile),
     ):
         metadata = builder.build_req_metadata(
             common_attn_metadata=common,
@@ -880,9 +886,13 @@ def test_build_req_metadata_uses_execution_window_for_sas(deferred: bool, causal
             for task in builder.take_device_metadata_tasks():
                 task.run()
     expected_left = 127 if causal else 132
+    expected_metadata_windows = (-1, -1) if delivered and not causal else (expected_left, 0)
     metadata_op.assert_called_once()
-    assert metadata_op.call_args.kwargs["ori_win_left"] == metadata.ori_win_left == expected_left
-    assert metadata_op.call_args.kwargs["ori_win_right"] == metadata.ori_win_right == 0
+    assert (
+        metadata_op.call_args.kwargs["ori_win_left"],
+        metadata_op.call_args.kwargs["ori_win_right"],
+    ) == expected_metadata_windows
+    assert (metadata.ori_win_left, metadata.ori_win_right) == (expected_left, 0)
     assert metadata_op.call_args.kwargs["ori_mask_mode"] == (4 if causal else 0)
     expected_visible = seq_len if causal else min(seq_len, 133)
     assert metadata_op.call_args.kwargs["seqused_kv"].tolist() == [expected_visible]
@@ -892,11 +902,13 @@ def test_build_req_metadata_uses_execution_window_for_sas(deferred: bool, causal
 
 @pytest.mark.parametrize("deferred", [False, True])
 @pytest.mark.parametrize("seq_len", [127, 128, 129, 133, 261])
-def test_build_draft_req_metadata_plans_shared_visible_kv(deferred: bool, seq_len: int):
+@pytest.mark.parametrize("delivered", [False, True], ids=["a5", "mode4"])
+def test_build_draft_req_metadata_plans_shared_visible_kv(deferred: bool, seq_len: int, delivered: bool):
     config = _make_vllm_config(num_speculative_tokens=5)
     config.model_config.hf_config.sliding_window = 128
     with patch(f"{__name__}._make_vllm_config", return_value=config):
         builder = _make_builder(compressor_ratio=1, num_speculative_tokens=5)
+    profile = replace(get_hardware_profile(AscendDeviceType.A5), smla_quant_mode=4 if delivered else 1)
     if deferred:
         builder.enable_dspark_device_metadata(max_num_tokens=16)
     metadata_op = MagicMock(return_value=torch.zeros(SAS_METADATA_BUFFER_SIZE, dtype=torch.int32))
@@ -904,7 +916,10 @@ def test_build_draft_req_metadata_plans_shared_visible_kv(deferred: bool, seq_le
         get_dsa_sparse_attn_metadata_op=metadata_op,
         get_dsa_sparse_attn_metadata_kwargs={},
     )
-    with patch("vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan", return_value=plan):
+    with (
+        patch("vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan", return_value=plan),
+        patch("vllm_ascend.attention.dsa_v1.get_current_hardware_profile", return_value=profile),
+    ):
         metadata = _build_draft_req_metadata(
             builder,
             torch.tensor([seq_len], dtype=torch.int32),
@@ -918,6 +933,12 @@ def test_build_draft_req_metadata_plans_shared_visible_kv(deferred: bool, seq_le
     metadata_op.assert_called_once()
     expected_visible = min(seq_len, 133)
     assert metadata_op.call_args.kwargs["ori_mask_mode"] == 0
+    expected_windows = (-1, -1) if delivered else (132, 0)
+    assert (
+        metadata_op.call_args.kwargs["ori_win_left"],
+        metadata_op.call_args.kwargs["ori_win_right"],
+    ) == expected_windows
+    assert (metadata.ori_win_left, metadata.ori_win_right) == (132, 0)
     assert metadata_op.call_args.kwargs["seqused_kv"].tolist() == [expected_visible]
     assert metadata.seq_lens.tolist() == [seq_len]
     assert (metadata.dspark_swa_indices >= 0).sum(-1).tolist() == [[expected_visible]] * 5

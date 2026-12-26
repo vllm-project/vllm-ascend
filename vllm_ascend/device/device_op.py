@@ -323,8 +323,10 @@ class BaseDeviceAdaptor:
         """Return mHC outputs, optional FP32 router input and optional packed QKV."""
         # The A2/A3 kernel specializes the post-mix layout for DeepSeek V4.1 Flash.
         if (
+            # The delivered mHC pre/post pair owns the whole mixing step.
+            get_current_hardware_profile().supports(HardwareCapability.MHC_V41_DELIVERED)
             # TODO(#28480): Optimize HcPostPreNorm for disaggregated PD before enabling fusion here.
-            is_disaggregated
+            or is_disaggregated
             or x.shape[0] == 0
             or residual.shape[1:] != (4, 5120)
             or iterations < 1

@@ -262,6 +262,9 @@ class HardwareCapability(Enum):
     # Route DeepSeek-V4.1 mHC pre/post through the delivered mhc_pre_sinkhorn
     # (outFlag=True) and mhc_post operators.
     MHC_V41_DELIVERED = auto()
+    # Keep padded query_start_loc tails strictly increasing so full graphs
+    # preserve TND's ``q_rows == query_start_loc[-1]`` invariant.
+    INCREASING_QUERY_START_LOC_PAD = auto()
 
 
 class WeightFormat(Enum):

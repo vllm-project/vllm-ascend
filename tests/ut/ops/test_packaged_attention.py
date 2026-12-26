@@ -253,44 +253,81 @@ def test_metadata_mode4_and_a5_dispatch(monkeypatch):
     assert "cmp_ratio" not in kwargs
 
 
-def test_attention_mode4_out_retry_and_supported_dispatch(monkeypatch):
+def test_attention_mode4_dispatches_by_declared_out_parameters(monkeypatch):
     calls = []
     q = torch.empty((7, 64, 512), dtype=torch.bfloat16)
-    out, lse = torch.empty_like(q), torch.empty((1, 7, 64), dtype=torch.float32)
-    reject_out = True
+    lse = torch.empty((1, 7, 64), dtype=torch.float32)
+    returned = torch.empty_like(q)
 
-    def attention(q, **kwargs):
-        calls.append(kwargs)
-        if "out" in kwargs:
-            if reject_out:
-                raise TypeError("unexpected keyword argument 'out'")
-            kwargs["out"].fill_(1)
-            kwargs["lse"].fill_(2)
-            return
-        return out, lse
+    def fills_out(q, *, rope_head_dim, out, lse, **rest):
+        rest["rope_head_dim"] = rope_head_dim
+        calls.append((rest, out, lse))
+        out.fill_(1)
+        lse.fill_(2)
 
-    monkeypatch.setattr(ops, "_get_dsl_ops", lambda _: (attention, None))
+    def returns_tensors(
+        q,
+        *,
+        ori_kv,
+        cmp_kv,
+        ori_sparse_indices,
+        cmp_sparse_indices,
+        ori_block_table,
+        cmp_block_table,
+        cu_seqlens_q,
+        seqused_q,
+        seqused_ori_kv,
+        seqused_cmp_kv,
+        ori_topk_length,
+        cmp_topk_length,
+        sinks,
+        metadata,
+        rope_head_dim,
+        quant_mode,
+        softmax_scale,
+        layout_q,
+        layout_kv,
+        return_softmax_lse,
+        cmp_ratio=None,
+    ):
+        # A closed signature without out=/lse=: this build returns the tensors instead.
+        seen = dict(rope_head_dim=rope_head_dim, quant_mode=quant_mode)
+        if cmp_ratio is not None:
+            seen["cmp_ratio"] = cmp_ratio
+        calls.append((seen, None, None))
+        return returned, lse
+
+    monkeypatch.setattr(ops, "_get_dsl_ops", lambda _: (fills_out, None))
     monkeypatch.setattr(ops, "_retire_eager_temporaries", lambda *_: None)
-    monkeypatch.setattr(ops, "_DSL_ATTENTION_TAKES_OUT", [True])
     output, softmax_lse = ops._mixed_quant_sparse_flash_mla_impl(q, quant_mode=4, rope_head_dim=64, cmp_ratio=2)
-    assert output is out and softmax_lse is lse and len(calls) == 2
-    assert {"out", "lse"} <= set(calls[0]) and calls[0]["cmp_ratio"] == 2
-    assert "out" not in calls[1] and "lse" not in calls[1] and calls[1]["rope_head_dim"] == 64
-    assert ops._DSL_ATTENTION_TAKES_OUT[0] is False
+    assert calls[0][1] is not None and calls[0][2] is not None
+    assert output is calls[0][1] and softmax_lse is calls[0][2]
+    assert calls[0][0]["rope_head_dim"] == 64 and calls[0][0]["cmp_ratio"] == 2
+    assert torch.all(output == 1) and torch.all(softmax_lse == 2)
 
     calls.clear()
-    reject_out = False
-    monkeypatch.setattr(ops, "_DSL_ATTENTION_TAKES_OUT", [True])
-    output, softmax_lse = ops._mixed_quant_sparse_flash_mla_impl(
-        q,
-        ori_kv=torch.empty((3, 128, 1, 584), dtype=torch.uint8),
-        quant_mode=4,
-        rope_head_dim=64,
-        return_softmax_lse=True,
-    )
-    assert len(calls) == 1 and "cmp_ratio" not in calls[0]
-    assert output is calls[0]["out"] and softmax_lse is calls[0]["lse"]
-    assert torch.all(output == 1) and torch.all(softmax_lse == 2)
+    monkeypatch.setattr(ops, "_get_dsl_ops", lambda _: (returns_tensors, None))
+    output, softmax_lse = ops._mixed_quant_sparse_flash_mla_impl(q, quant_mode=4, rope_head_dim=64)
+    assert output is returned and softmax_lse is lse
+    assert "cmp_ratio" not in calls[0][0] and calls[0][0]["rope_head_dim"] == 64
+
+
+def test_dsl_call_keeps_everything_for_open_signatures():
+    def open_callable(**kwargs):
+        return kwargs
+
+    class Builtin:
+        """Stands in for a C++ binding without an inspectable signature."""
+
+        def __call__(self, **kwargs):
+            return kwargs
+
+        __signature__ = None
+
+    builtin = Builtin()
+    assert ops._get_accepted_params(builtin) is None
+    assert ops._dsl_call(builtin, a=1, contract_critical=2) == {"a": 1, "contract_critical": 2}
+    assert ops._dsl_call(open_callable, a=1, contract_critical=2) == {"a": 1, "contract_critical": 2}
 
 
 def test_delivered_loader_prefers_colocated_metadata_and_mode4_qli(monkeypatch):
@@ -316,11 +353,17 @@ def test_delivered_loader_prefers_colocated_metadata_and_mode4_qli(monkeypatch):
 
 
 def test_delivered_indexer_metadata_uses_keyword_pair(monkeypatch):
-    seen: dict[str, object] = {}
+    seen = {}
 
-    def qli_metadata(num_heads_q, quant_mode, cmp_ratio, **extra):
-        assert not extra
-        seen.update(num_heads_q=num_heads_q, quant_mode=quant_mode, cmp_ratio=cmp_ratio)
+    # A closed signature that lacks most optional parameters: they are dropped with a warning.
+    def qli_metadata(num_heads_q, quant_mode, cmp_ratio, candidate_topk_blocks, candidate_block_size):
+        seen.update(
+            num_heads_q=num_heads_q,
+            quant_mode=quant_mode,
+            cmp_ratio=cmp_ratio,
+            candidate_topk_blocks=candidate_topk_blocks,
+            candidate_block_size=candidate_block_size,
+        )
         return torch.ones(2048, dtype=torch.int32)
 
     monkeypatch.setattr(ops, "_get_qli_ops", lambda: (None, qli_metadata))
@@ -333,25 +376,32 @@ def test_delivered_indexer_metadata_uses_keyword_pair(monkeypatch):
             head_dim=128,
             topk=512,
             cmp_ratio=2,
-            candidate_topk_blocks=-1,
-            candidate_block_size=-1,
+            candidate_topk_blocks=2048,
+            candidate_block_size=8,
         )
-    assert result.shape == (2048,) and seen == {"num_heads_q": 64, "quant_mode": 5, "cmp_ratio": 2}
+    assert result.shape == (2048,)
+    assert seen == {
+        "num_heads_q": 64,
+        "quant_mode": 5,
+        "cmp_ratio": 2,
+        "candidate_topk_blocks": 2048,
+        "candidate_block_size": 8,
+    }
 
     seen.clear()
     lengths = torch.ones(4, dtype=torch.int32)
 
-    def qsli_metadata(num_heads_q, quant_mode, candidate_block_length, candidate_block_size, **extra):
-        assert not extra
+    def qsli_metadata(num_heads_q, quant_mode, candidate_block_length, candidate_block_size):
         seen.update(
             num_heads_q=num_heads_q,
             quant_mode=quant_mode,
             candidate_block_length=candidate_block_length,
             candidate_block_size=candidate_block_size,
         )
-        return torch.ones(2048, dtype=torch.int32)
+        return torch.ones(1024, dtype=torch.int32)
 
     monkeypatch.setattr(ops, "_get_dsl_ops", lambda name: (None, qsli_metadata))
+    monkeypatch.setattr(ops, "_DROPPED_WARNED", {})
     with pytest.warns(UserWarning, match="does not accept"):
         result = ops.quant_sparse_lightning_indexer_metadata(
             lengths,
@@ -362,10 +412,123 @@ def test_delivered_indexer_metadata_uses_keyword_pair(monkeypatch):
             quant_mode=5,
             candidate_block_size=8,
         )
-    assert result.shape == (2048,)
+    assert result.shape == (1024,)
     assert seen == {
         "num_heads_q": 64,
         "quant_mode": 5,
         "candidate_block_length": lengths,
         "candidate_block_size": 8,
     }
+
+
+def _delivered_qsli(
+    query,
+    key,
+    weights,
+    query_dequant_scale,
+    key_dequant_scale,
+    topk,
+    quant_mode,
+    *,
+    candidate_block_indices=None,
+    candidate_block_length=None,
+    cu_seqlens_q=None,
+    cmp_residual_k=None,
+    block_table=None,
+    output_idx_offset=None,
+    cu_seqlens_k=None,
+    seqused_q=None,
+    seqused_k=None,
+    metadata=None,
+    max_seqlen_q=-1,
+    mask_mode=0,
+    cmp_ratio=1,
+    layout_q="TND",
+    layout_k="TND",
+    candidate_block_size=8,
+    return_value=0,
+):
+    """Signature of ``cann_ops_transformer.ops.attention.quant_sparse_lightning_indexer``."""
+    return {k: v for k, v in locals().items() if k != "return_value"}
+
+
+def _older_qsli(
+    q,
+    k,
+    w,
+    descale_q,
+    candidate_block_indices,
+    candidate_block_length,
+    cu_seqlens_q=None,
+    cu_seqlens_k=None,
+    seqused_q=None,
+    seqused_k=None,
+    cmp_residual_k=None,
+    block_table=None,
+    output_idx_offset=None,
+    metadata=None,
+    max_seqlen_q=-1,
+    mask_mode=0,
+    cmp_ratio=1,
+    layout_q="TND",
+    layout_k="TND",
+    *,
+    descale_k=None,
+    topk,
+    candidate_block_size,
+    quant_mode,
+    return_value=False,
+):
+    return dict(locals())
+
+
+def test_qsli_call_binds_arguments_for_both_delivered_signatures(monkeypatch):
+    q, k, w = (torch.zeros(2, 4, 8, dtype=torch.uint8) for _ in range(3))
+    descale_q, descale_k = torch.zeros(2, 4, 2, 2, dtype=torch.uint8), torch.zeros(6, 1, 2, 2, dtype=torch.uint8)
+    candidate_block_indices, candidate_block_length = (
+        torch.ones(2, 16, dtype=torch.int32),
+        torch.ones(2, 16, dtype=torch.int32),
+    )
+
+    def run(fn, **overrides):
+        monkeypatch.setattr(ops, "_get_dsl_ops", lambda name: (fn, None))
+        args = dict(
+            descale_k=descale_k,
+            cu_seqlens_q=torch.tensor([0, 2], dtype=torch.int32),
+            cmp_ratio=2,
+            layout_k="PA_BBND",
+            topk=2048,
+            quant_mode=5,
+            candidate_block_size=8,
+        )
+        args.update(overrides)
+        return ops._quant_sparse_lightning_indexer_impl(
+            q,
+            k,
+            w,
+            descale_q,
+            candidate_block_indices,
+            candidate_block_length,
+            **args,
+        )
+
+    seen = run(_delivered_qsli)
+    assert (
+        seen["key_dequant_scale"].dtype == torch.float8_e8m0fnu
+        and seen["query_dequant_scale"].dtype == torch.float8_e8m0fnu
+    )
+    assert seen["candidate_block_indices"] is candidate_block_indices
+    assert seen["candidate_block_length"] is candidate_block_length
+    assert (seen["topk"], seen["quant_mode"], seen["candidate_block_size"], seen["cmp_ratio"]) == (2048, 5, 8, 2)
+    assert seen["layout_k"] == "PA_BBND" and seen["cu_seqlens_q"] is not None
+
+    seen = run(_delivered_qsli, descale_k=None)
+    assert seen["key_dequant_scale"].dtype == torch.float8_e8m0fnu and seen["key_dequant_scale"].numel() == 0
+
+    seen = run(_older_qsli)
+    assert seen["candidate_block_indices"] is candidate_block_indices
+    assert seen["descale_k"].dtype == torch.float8_e8m0fnu
+    assert (seen["topk"], seen["quant_mode"], seen["candidate_block_size"]) == (2048, 5, 8)
+
+    seen = run(_older_qsli, descale_k=None, quant_mode=1)
+    assert seen["descale_k"] is None and seen["descale_q"] is descale_q

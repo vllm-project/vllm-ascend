@@ -89,6 +89,10 @@ class AscendDeepseekV41ForCausalLM(
     def close_shared_engram(self) -> None:
         self.language_model.close_shared_engram()
 
+    def reset_weight_dependent_caches(self) -> None:
+        """Refresh caches derived from weights after an in-place load."""
+        self.language_model.reset_weight_dependent_caches()
+
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
         del i
