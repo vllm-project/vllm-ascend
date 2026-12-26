@@ -599,7 +599,8 @@ class MXFPWeightSource(WeightSource):
             # Kimi's custom AutoConfig promotes the original text tower's MXFP4 recipe.
             # Both temporary servers must resolve the generated MXFP8 config instead.
             config["text_config"].pop("quantization_config", None)
-            shutil.copyfile(asset_dir / "configuration_kimi_k3.py", target / "configuration_kimi_k3.py")
+            # vLLM also reads the processor config when inspecting the text-only model.
+            _copy_checkpoint_assets(asset_dir, target)
         # The Ascend loader also needs explicit FLOAT entries for unquantized fused shards.
         config["quantization_config"] = {
             "quant_method": "ascend",
