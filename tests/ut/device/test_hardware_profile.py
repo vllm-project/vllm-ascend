@@ -294,6 +294,19 @@ def test_hardware_profile_capability_matrix(device_type: AscendDeviceType) -> No
 
 
 @pytest.mark.parametrize(
+    "device_type,requires_standalone",
+    [
+        (AscendDeviceType.A2, False),
+        (AscendDeviceType.A3, True),
+        (AscendDeviceType.A5, False),
+        (AscendDeviceType._310P, False),
+    ],
+)
+def test_memcache_standalone_requirement_matrix(device_type: AscendDeviceType, requires_standalone: bool) -> None:
+    assert get_hardware_profile(device_type).memcache_requires_standalone is requires_standalone
+
+
+@pytest.mark.parametrize(
     "device_type,expected_min_query_len",
     [
         (AscendDeviceType.A2, None),
