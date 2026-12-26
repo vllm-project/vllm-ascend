@@ -40,6 +40,7 @@ from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
+from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.lora.deepseek_v4_compressor import get_or_build_projected_owners
 from vllm_ascend.ops.linear import AscendReplicatedLinear
@@ -246,24 +247,24 @@ class Compressor(nn.Module):
                 owners=owners,
             )
             return compressed_kv, slot_mapping
-        compressed_kv = torch.ops._C_ascend.compressor(
+        rope_sin = compress_sin.view(-1, compress_sin.shape[-1])
+        rope_cos = compress_cos.view(-1, compress_cos.shape[-1])
+        return DeviceOperator.dsa_compressor(
             hidden_states,
             self.wkv.weight,
             self.wgate.weight,
             state_cache.squeeze(-2),
             self.ape,
             self.norm.weight,
-            compress_sin.view(-1, compress_sin.shape[-1]),
-            compress_cos.view(-1, compress_cos.shape[-1]),
+            rope_sin,
+            rope_cos,
+            slot_mapping,
             state_block_table=state_metadata.block_table,
             cu_seqlens=compressor_metadata.query_start_loc,
-            seqused=None,
             start_pos=compressor_metadata.start_pos,
             rope_head_dim=self.rope_head_dim,
-            cmp_ratio=self.compress_ratio,
+            compress_ratio=self.compress_ratio,
             coff=2 if self.overlap else 1,
             norm_eps=self.norm_eps,
-            rotary_mode=2,
-            cache_mode=1,
+            storage_block_size=getattr(compressor_metadata, "storage_block_size", 0),
         )
-        return compressed_kv, slot_mapping

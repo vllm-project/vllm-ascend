@@ -911,8 +911,12 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         self.sas_metadata_buffer: torch.Tensor = torch.zeros(
             self.sas_metadata_buffer_size, dtype=torch.int32, device=self.device
         )
+        get_qli_buf_size = getattr(DeviceOperator, "get_dsa_lightning_indexer_metadata_buffer_size", None)
+        qli_metadata_buffer_size = (
+            get_qli_buf_size(self.device) if get_qli_buf_size is not None else QLI_METADATA_BUFFER_SIZE
+        )
         self.qli_metadata_buffer: torch.Tensor = torch.zeros(
-            QLI_METADATA_BUFFER_SIZE, dtype=torch.int32, device=self.device
+            qli_metadata_buffer_size, dtype=torch.int32, device=self.device
         )
         # QLI v2 PA_BBND reads the compressed K length plus the residual from
         # the original length. Persistent buffers keep their addresses stable
@@ -2050,7 +2054,7 @@ class AscendDSAIndexerMetadataBuilder(AscendDSAAttentionMetadataBuilder):
 
         qli_metadata = metadata_cache.get("qli")
         if qli_metadata is None:
-            qli_metadata = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
+            qli_metadata_kwargs = dict(
                 num_heads_q=self.model_config.hf_config.index_n_heads,  # 64
                 num_heads_k=1,
                 head_dim=self.model_config.hf_config.index_head_dim,  # 128
@@ -2068,9 +2072,15 @@ class AscendDSAIndexerMetadataBuilder(AscendDSAAttentionMetadataBuilder):
                 cmp_ratio=4,
                 device=str(self.seqused_q.device),
             )
+            qli_metadata = DeviceOperator.get_dsa_lightning_indexer_metadata_op(**qli_metadata_kwargs)
             metadata_cache["qli"] = qli_metadata
 
-        self.qli_metadata_buffer[:QLI_METADATA_BUFFER_SIZE] = qli_metadata
+        metadata_size = qli_metadata.numel()
+        if metadata_size > self.qli_metadata_buffer.numel():
+            raise ValueError(
+                f"QLI metadata size {metadata_size} exceeds buffer capacity {self.qli_metadata_buffer.numel()}."
+            )
+        self.qli_metadata_buffer[:metadata_size].copy_(qli_metadata)
         if use_specialized_metadata:
             metadata_cache["qli_output"] = (self.qli_metadata_buffer, qli_seqused_k, qli_cmp_residual_k)
         return self.qli_metadata_buffer
@@ -2505,15 +2515,13 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         cos = req_metadata.cos[layer_name]
         sin = req_metadata.sin[layer_name]
 
-        negate_sin = get_current_hardware_profile().supports(HardwareCapability.INPLACE_PARTIAL_ROTARY_MUL_NEGATE_SIN)
-        sin_arg = sin[:actual_tokens] if negate_sin else -sin[:actual_tokens]
-        torch.ops._C_ascend.inplace_partial_rotary_mul(
-            o_proj_input[:actual_tokens].unsqueeze(1),
+        DeviceOperator.apply_partial_rotary_inplace(
+            o_proj_input[:actual_tokens],
             cos[:actual_tokens],
-            sin_arg,
-            rotary_mode="interleave",
-            partial_slice=[self.nope_head_dim, self.head_dim],
-            negate_sin=negate_sin,
+            sin[:actual_tokens],
+            start=self.nope_head_dim,
+            end=self.head_dim,
+            inverse=True,
         )
 
         # o
@@ -2565,12 +2573,12 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             qr_pertoken_scale = None
         q = DeviceOperator.apply_dsa_q_rms(q, self.eps, self.q_norm_without_weight)
 
-        torch.ops._C_ascend.inplace_partial_rotary_mul(
-            q.unsqueeze(1),
+        DeviceOperator.apply_partial_rotary_inplace(
+            q,
             cos,
             sin,
-            rotary_mode="interleave",
-            partial_slice=[self.nope_head_dim, self.head_dim],
+            start=self.nope_head_dim,
+            end=self.head_dim,
         )
 
         # win kv & tok_dis
@@ -2590,12 +2598,12 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             assert self.rope_head_dim is not None
             kv = kv.view(-1, 1, self.nope_head_dim + self.rope_head_dim)
 
-            torch.ops._C_ascend.inplace_partial_rotary_mul(
-                kv.unsqueeze(1),
+            DeviceOperator.apply_partial_rotary_inplace(
+                kv,
                 cos,
                 sin,
-                rotary_mode="interleave",
-                partial_slice=[self.nope_head_dim, self.head_dim],
+                start=self.nope_head_dim,
+                end=self.head_dim,
             )
 
             # swa exec kv
@@ -2704,12 +2712,12 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             kv = self.kv_norm(kv)
             assert self.rope_head_dim is not None
             kv = kv.view(-1, 1, self.nope_head_dim + self.rope_head_dim)
-            torch.ops._C_ascend.inplace_partial_rotary_mul(
-                kv.unsqueeze(1),
+            DeviceOperator.apply_partial_rotary_inplace(
+                kv,
                 cos,
                 sin,
-                rotary_mode="interleave",
-                partial_slice=[self.nope_head_dim, self.head_dim],
+                start=self.nope_head_dim,
+                end=self.head_dim,
             )
             self._write_kv_cache(swa_kv_cache, kv, slot_mapping, quantize=False)
 
@@ -2741,12 +2749,12 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             tail_overlap_output = overlap_result, e_tail_overlap_done
 
         q = DeviceOperator.apply_dsa_q_rms(q, self.eps, self.q_norm_without_weight)
-        torch.ops._C_ascend.inplace_partial_rotary_mul(
-            q.unsqueeze(1),
+        DeviceOperator.apply_partial_rotary_inplace(
+            q,
             cos,
             sin,
-            rotary_mode="interleave",
-            partial_slice=[self.nope_head_dim, self.head_dim],
+            start=self.nope_head_dim,
+            end=self.head_dim,
         )
 
         return q, qr, qr_pertoken_scale, tail_overlap_output
