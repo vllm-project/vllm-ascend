@@ -15,6 +15,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
+import os
 import types
 import unittest
 from itertools import product
@@ -433,6 +434,42 @@ class TestAscendStoreConnector(unittest.TestCase):
                 local_config.write_text(zero_dram, encoding="utf-8")
                 AscendStoreConnector(config, KVConnectorRole.WORKER, cache)
                 worker.assert_called_once()
+
+    def test_a2_memcache_worker_allows_embedded_pool_capacity(self):
+        from vllm_ascend.device.hardware import AscendDeviceType
+        from vllm_ascend.device.hardware_profile import get_hardware_profile
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import ascend_store_connector as module
+
+        profile = get_hardware_profile(AscendDeviceType.A2)
+        config = self._make_vllm_config(extra_config={"backend": "memcache"})
+        config.parallel_config.rank = 1
+        cache = KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=[])
+        embedded = (
+            "ock.mmc.local_service.dram.size = 25GB\n"
+            "ock.mmc.local_service.hbm.size = 1GB\n"
+            "ock.mmc.local_service.storage.enabled = true\n"
+        )
+        with (
+            TemporaryDirectory() as tmp_path,
+            patch.object(module, "create_kv_pool_worker") as worker,
+            patch.object(module, "validate_standalone_memcache_worker_config") as validate,
+            patch.object(module, "get_current_hardware_profile", return_value=profile),
+        ):
+            local_config = Path(tmp_path) / "mmc-local.conf"
+            local_config.write_text(embedded, encoding="utf-8")
+            with patch.dict(os.environ, {"MMC_LOCAL_CONFIG_PATH": str(local_config)}):
+                AscendStoreConnector(config, KVConnectorRole.WORKER, cache)
+            worker.assert_called_once()
+            validate.assert_not_called()
+
+            # A2 embedded mode also skips the A3 standalone-config requirement
+            # when MMC_LOCAL_CONFIG_PATH is unset.
+            worker.reset_mock()
+            with patch.dict(os.environ):
+                os.environ.pop("MMC_LOCAL_CONFIG_PATH", None)
+                AscendStoreConnector(config, KVConnectorRole.WORKER, cache)
+            worker.assert_called_once()
+            validate.assert_not_called()
 
     def test_sleep_wake_reaches_worker_store(self):
         connector = AscendStoreConnector.__new__(AscendStoreConnector)
