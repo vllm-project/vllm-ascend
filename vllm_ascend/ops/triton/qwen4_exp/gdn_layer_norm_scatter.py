@@ -8,7 +8,8 @@ from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_
 
 _ACTIVATION_SWISH = 0
 _ACTIVATION_SIGMOID = 1
-# A5 overflows the unified buffer with eight rows of 16 x 128 PCP features.
+# Both gate layouts use the same FP32 temporaries. Eight rows of 16 x 128
+# features overflow the A5 unified buffer, so cap that shape at two rows.
 _PCP_NORM_TILE_ELEMENTS = 4096
 
 
@@ -53,6 +54,7 @@ def _gdn_layer_norm_scatter_kernel(
     BLOCK_H: tl.constexpr,
     BLOCK_N: tl.constexpr,
     ACTIVATION: tl.constexpr,
+    DENSE_SCATTER: tl.constexpr,
 ):
     """Apply gated RMSNorm in logical or PCP scatter order across vector cores."""
     program = tl.program_id(0)
@@ -83,14 +85,25 @@ def _gdn_layer_norm_scatter_kernel(
             # A rank-ordered packed projection already stores each gate at its scatter destination.
             z_token = dst_token if restore_idx is not None else src_token
 
-        element_mask = in_bounds[:, None, None] & (head[None, :, None] < HEADS) & (cols[None, None, :] < N)
-        value_mask = token_valid[:, None, None] & (head[None, :, None] < HEADS) & (cols[None, None, :] < N)
-        x_ptrs = (
-            X + src_token[:, None, None] * stride_x_token + head[None, :, None] * stride_x_head + cols[None, None, :]
-        )
-        z_ptrs = Z + z_token[:, None, None] * stride_z_token + head[None, :, None] * stride_z_head + cols[None, None, :]
-        x = tl.load(x_ptrs, mask=value_mask, other=0.0).to(tl.float32)
-        z = tl.load(z_ptrs, mask=value_mask, other=0.0).to(tl.float32)
+        if DENSE_SCATTER:
+            # Keep the indirect load contiguous across heads. A padding index need
+            # not point into X, so read a safe row and zero the result below.
+            features = tl.arange(0, BLOCK_H * BLOCK_N)
+            safe_src = tl.where(token_valid, src_token, 0)
+            x_ptrs = X + safe_src[:, None] * stride_x_token + features[None, :]
+            z_ptrs = Z + dst_token[:, None] * stride_z_token + features[None, :]
+            x = tl.reshape(tl.load(x_ptrs), (BLOCK_T, BLOCK_H, BLOCK_N)).to(tl.float32)
+            gates = tl.load(z_ptrs, mask=in_bounds[:, None], other=0.0)
+            z = tl.reshape(gates, (BLOCK_T, BLOCK_H, BLOCK_N)).to(tl.float32)
+        else:
+            feature_mask = (head[None, :, None] < HEADS) & (cols[None, None, :] < N)
+            value_mask = token_valid[:, None, None] & feature_mask
+            x_ptrs = X + src_token[:, None, None] * stride_x_token
+            x_ptrs = x_ptrs + head[None, :, None] * stride_x_head + cols[None, None, :]
+            z_ptrs = Z + z_token[:, None, None] * stride_z_token
+            z_ptrs = z_ptrs + head[None, :, None] * stride_z_head + cols[None, None, :]
+            x = tl.load(x_ptrs, mask=value_mask, other=0.0).to(tl.float32)
+            z = tl.load(z_ptrs, mask=value_mask, other=0.0).to(tl.float32)
 
         xbar = tl.where(cols[None, None, :] < N, x, 0.0)
         rstd = 1.0 / tl.sqrt(tl.sum(xbar * xbar, axis=2) / N + eps)
@@ -101,13 +114,16 @@ def _gdn_layer_norm_scatter_kernel(
             y *= z * tl.sigmoid(z)
         else:
             y *= tl.sigmoid(z)
-        if indices is not None:
-            y = tl.where(token_valid[:, None, None], y, 0.0)
-
-        y_ptrs = (
-            Y + dst_token[:, None, None] * stride_y_token + head[None, :, None] * stride_y_head + cols[None, None, :]
-        )
-        tl.store(y_ptrs, y, mask=element_mask)
+        if DENSE_SCATTER:
+            values = tl.where(token_valid[:, None], tl.reshape(y, (BLOCK_T, BLOCK_H * BLOCK_N)), 0.0)
+            y_ptrs = Y + dst_token[:, None] * stride_y_token + features[None, :]
+            tl.store(y_ptrs, values, mask=in_bounds[:, None])
+        else:
+            if indices is not None:
+                y = tl.where(token_valid[:, None, None], y, 0.0)
+            y_ptrs = Y + dst_token[:, None, None] * stride_y_token
+            y_ptrs = y_ptrs + head[None, :, None] * stride_y_head + cols[None, None, :]
+            tl.store(y_ptrs, y, mask=in_bounds[:, None, None] & feature_mask)
 
 
 def gdn_layer_norm_scatter_npu(
@@ -127,8 +143,9 @@ def gdn_layer_norm_scatter_npu(
     When ``indices`` and ``valid`` are provided, logical rows of ``x`` are scattered
     into PCP rank-major order with invalid padding slots zeroed; if ``restore_idx``
     is also supplied, ``z`` is read directly in rank-major order at each scatter
-    destination. When ``indices`` and ``valid`` are ``None``, ``restore_idx`` is
-    required and logical output rows read rank-ordered ``z`` via ``restore_idx``.
+    destination and must span the padded output. When ``indices`` and ``valid``
+    are ``None``, logical output rows read rank-ordered ``z`` via the required
+    ``restore_idx`` vector.
     """
     if x.ndim != 3 or z.ndim != 3:
         raise ValueError("GDN norm-scatter expects [tokens, heads, dim] inputs")
@@ -151,9 +168,9 @@ def gdn_layer_norm_scatter_npu(
         assert valid is not None
         if indices.ndim != 1 or valid.ndim != 1 or indices.shape != valid.shape:
             raise ValueError("GDN norm-scatter metadata must be equal-length vectors")
-        if restore_idx is not None and z.shape[0] < x.shape[0]:
-            raise ValueError("Rank-ordered GDN gate tensor must cover every logical row")
         output_rows = indices.numel()
+        if restore_idx is not None and z.shape[0] < output_rows:
+            raise ValueError("Rank-ordered GDN gate tensor must cover every physical scatter row")
     if x.stride(-1) != 1 or z.stride(-1) != 1:
         raise ValueError("GDN norm-scatter feature dimensions must be contiguous")
     if weight.shape != (x.shape[-1],) or weight.stride(-1) != 1:
@@ -170,8 +187,7 @@ def gdn_layer_norm_scatter_npu(
     block_h = triton.next_power_of_2(x.shape[1])
     block_n = triton.next_power_of_2(x.shape[-1])
     block_t = 8 if output_rows >= 512 else 1
-    if restore_idx is not None:
-        block_t = min(block_t, max(1, _PCP_NORM_TILE_ELEMENTS // (block_h * block_n)))
+    block_t = min(block_t, max(1, _PCP_NORM_TILE_ELEMENTS // (block_h * block_n)))
     grid = (min(get_vectorcore_num(), triton.cdiv(output_rows, block_t)),)
     _gdn_layer_norm_scatter_kernel[grid](
         x,
@@ -195,5 +211,13 @@ def gdn_layer_norm_scatter_npu(
         BLOCK_H=block_h,
         BLOCK_N=block_n,
         ACTIVATION=_activation_id(activation),
+        DENSE_SCATTER=(
+            block_t > 1
+            and indices is not None
+            and restore_idx is not None
+            and x.shape[0] > 0
+            and x.shape[1:] == (block_h, block_n)
+            and x.stride(1) == z.stride(1) == block_n
+        ),
     )
     return out

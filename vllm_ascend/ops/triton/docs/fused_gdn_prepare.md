@@ -92,11 +92,19 @@ threshold. For Qwen4Exp, task count is also a runtime argument. Its compile-only
 warmup uses one token representative per registered shape and dtype combination.
 Pure PCP also warms the `restore_idx` specialization.
 
-When `restore_idx` is present, the downstream gated RMSNorm kernel limits the
-row tile to fit the unified buffer. It divides a 4096-element budget by the
+The downstream gated RMSNorm kernel limits the row tile to fit the unified
+buffer for both gate layouts. It divides a 4096-element budget by the
 padded head count and head dimension, with a minimum of one row. For
 Qwen4-35B-A3B with PCP2 and TP1, a tile holds at most two rows of 16 × 128
 features. This applies to both logical and rank-major output order.
+
+For rank-major scatter with a rank-ordered gate, multi-row tiles can load
+each token as one contiguous feature vector. This requires dense heads in
+both X and Z, power-of-two head count and dimension, and a nonempty X.
+The kernel reads X by source index and Z by destination row, preserving
+the packed projection's token stride. It reshapes the tile for per-head
+normalization, then writes zero for each invalid physical row. Other
+layouts and single-row tiles retain the masked per-head access pattern.
 
 ## Origin and Differences
 

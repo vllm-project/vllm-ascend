@@ -96,24 +96,73 @@ def test_gdn_layer_norm_scatter(dtype, tol, activation):
     torch.testing.assert_close(actual.cpu(), expected, rtol=tol, atol=tol)
 
 
-@pytest.mark.parametrize("scatter_output", [True, False])
-def test_gdn_layer_norm_long_pure_pcp_prefill(scatter_output):
-    # Qwen4-35B-A3B with PCP2 and TP1 has 16 local V heads. Test the large-row
-    # launch on a strided gate view, including a partial final tile.
+def test_gdn_layer_norm_rejects_truncated_rank_ordered_z():
+    # Padding puts the second gate at physical row 2, outside a two-row view.
+    x = torch.empty(2, 1, 128, dtype=torch.bfloat16)
+    z = torch.empty(4, 1, 128, dtype=x.dtype)
+    weight = torch.ones(128, dtype=x.dtype)
+    indices = torch.tensor([0, 0, 1, 0])
+    valid = torch.tensor([True, False, True, False])
+    restore = torch.tensor([0, 2])
+    with pytest.raises(ValueError, match="physical scatter row"):
+        gdn_layer_norm_scatter_npu(x, z[:2], weight, 1e-6, indices, valid, restore_idx=restore)
+
+
+@pytest.mark.parametrize(
+    "heads,dtype,activation,tol", [(16, torch.bfloat16, "swish", 2**-6), (8, torch.float16, "sigmoid", 2**-9)]
+)
+def test_gdn_layer_norm_scatter_packed_rows_with_padding(heads, dtype, activation, tol):
+    # The first tile mixes valid and padded rows. The final tile has one live
+    # row for both the two-token and four-token tilings.
+    torch.manual_seed(5)
+    rows, dim = 513, 128
+    valid = torch.ones(rows, dtype=torch.bool)
+    valid[[1, rows - 2]] = False
+    restore = torch.arange(rows)[valid].roll(11)
+    indices = torch.full((rows,), -1, dtype=torch.int64)
+    indices[restore] = torch.arange(restore.numel())
+    x = torch.randn(restore.numel(), heads + 1, dim, dtype=dtype, device="npu")[:, 1:]
+    packed = torch.randn(rows, 4096 + heads * dim, dtype=dtype)
+    packed[~valid] = torch.nan
+    z = packed.npu()[:, 4096:].view(rows, heads, dim)
+    weight = torch.randn(dim, dtype=dtype, device="npu")
+    out = torch.full((rows, heads, dim), torch.nan, dtype=dtype, device="npu")
+    actual = gdn_layer_norm_scatter_npu(
+        x, z, weight, 1e-6, indices.npu(), valid.npu(), activation=activation, out=out, restore_idx=restore.npu()
+    )
+    assert actual is out
+    xf, zf = x.cpu().float(), z.cpu().float()[restore]
+    norm = xf * (xf.square().mean(dim=-1, keepdim=True) + 1e-6).rsqrt() * weight.cpu().float()
+    expected = torch.zeros((rows, heads, dim), dtype=dtype)
+    expected[restore] = (norm * (zf.sigmoid() if activation == "sigmoid" else torch.nn.functional.silu(zf))).to(dtype)
+    result = actual.cpu()
+    torch.testing.assert_close(result[~valid], expected[~valid], rtol=0, atol=0)
+    torch.testing.assert_close(result[valid], expected[valid], rtol=tol, atol=tol)
+
+
+@pytest.mark.parametrize(
+    "heads,qkv_width,rank_ordered_z,scatter_output",
+    [(16, 4096, True, True), (16, 4096, True, False), (12, 2560, False, True)],
+)
+def test_gdn_layer_norm_long_pcp_prefill(heads, qkv_width, rank_ordered_z, scatter_output):
+    # PCP2 TP1 keeps the gate in rank order. PCP2 TP2 projects logically ordered rows.
+    # Both layouts use a strided gate view and a partial final tile.
     torch.manual_seed(4)
-    tokens, heads, dim = 513, 16, 128
+    tokens, dim = 513, 128
     x = torch.randn(tokens, heads, dim, dtype=torch.bfloat16, device="npu")
-    packed = torch.randn(tokens, 6144, dtype=x.dtype, device=x.device)
-    z = packed[:, 4096:].view_as(x)
+    packed = torch.randn(tokens, qkv_width + heads * dim, dtype=x.dtype, device=x.device)
+    z = packed[:, qkv_width:].view_as(x)
     weight = torch.randn(dim, dtype=x.dtype, device=x.device)
-    restore = torch.randperm(tokens, dtype=torch.int64).to(x.device)
-    indices = restore.cpu().argsort().to(x.device) if scatter_output else None
+    restore = torch.randperm(tokens, dtype=torch.int64)
+    indices = restore.argsort().to(x.device) if scatter_output else None
     mask = torch.ones_like(indices, dtype=torch.bool) if indices is not None else None
-    actual = gdn_layer_norm_scatter_npu(x, z, weight, 1e-6, indices, mask, restore_idx=restore)
+    restore_idx = restore.to(x.device) if rank_ordered_z else None
+    actual = gdn_layer_norm_scatter_npu(x, z, weight, 1e-6, indices, mask, restore_idx=restore_idx)
 
     xf = x.cpu().float()
     norm = xf * (xf.square().mean(dim=-1, keepdim=True) + 1e-6).rsqrt() * weight.cpu().float()
-    expected = norm * torch.nn.functional.silu(z.cpu().float()[restore.cpu()])
+    gate = z.cpu().float()
+    expected = norm * torch.nn.functional.silu(gate[restore] if rank_ordered_z else gate)
     if indices is not None:
         expected = expected[indices.cpu()]
     torch.testing.assert_close(actual.cpu(), expected.to(x.dtype), rtol=2**-6, atol=2**-6)
