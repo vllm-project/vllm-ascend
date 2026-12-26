@@ -233,7 +233,7 @@ Before starting:
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800
 
     vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8c8 \
-        --host 127.0.0.1 \
+        --host 0.0.0.0 \
         --port 18440 \
         --served-model-name Qwen4-35B-A3B \
         --trust-remote-code \
