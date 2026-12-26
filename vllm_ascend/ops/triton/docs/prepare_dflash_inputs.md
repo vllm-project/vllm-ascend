@@ -51,10 +51,10 @@
      - the minimum workers needed to keep Sample work within 16 elements per worker.
   3. Launch a 2-D grid `(num_reqs, workers_per_req)`.
   4. Split each request's Context range across request-local workers with quotient/remainder balancing. Each worker processes one contiguous range and writes `context_positions` and `context_slot_mapping`.
-  5. Independently split `num_query_per_req` across the same workers. Worker 0 owns query offset 0 and loads the bonus token; all other query rows use `parallel_drafting_token_id`.
+  5. Independently split `num_query_per_req` across the same workers. Worker 0 owns query offset 0 and loads the bonus token; all other query rows use `parallel_drafting_token_id`. When `input_buffers.is_padding` is present, active query rows are marked `False` in the same pass.
   6. Independently split `num_speculative_steps` across the same workers and write `sample_indices`, `sample_pos`, and `sample_idx_mapping`.
   7. Worker 0 writes the per-request scalar outputs `query_start_loc`, `seq_lens`, `temperature`, and `seeds`.
-  8. Flatten the complete launch grid and quotient/remainder-balance graph-safety padding for `query_start_loc`, `seq_lens`, sample buffers, and `query_slot_mapping`.
+  8. Flatten the complete launch grid and quotient/remainder-balance graph-safety padding for `query_start_loc`, `seq_lens`, sample buffers, `query_slot_mapping`, and optional `input_buffers.is_padding` (marked `True` on padded tail rows).
 - **Supported modes**: Atlas A2, Atlas A3, and Ascend 950. This change was
   validated on Atlas A3.
 
@@ -62,7 +62,7 @@
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
-| `input_buffers` | Output | Preallocated DFlash query buffers containing `input_ids`, `positions`, `query_start_loc`, and `seq_lens`, written in place | `InputBuffers` | N/A |
+| `input_buffers` | Output | Preallocated DFlash query buffers containing `input_ids`, `positions`, `query_start_loc`, `seq_lens`, and optional `is_padding`, written in place | `InputBuffers` | N/A |
 | `query_slot_mapping` | Output | Physical KV slot for each DFlash query token; graph padding uses `PAD_SLOT_ID` | int32 | dense tensor |
 | `context_positions` | Output | Absolute target positions used for DFlash context KV precompute | int64 | dense tensor |
 | `context_slot_mapping` | Output | Physical KV slot for each target context token | int32 | dense tensor |
@@ -112,10 +112,10 @@
 - Normally `num_reqs * num_query_per_req <= max_num_tokens`. When `speculative_config.prefill_context_kv_only=True` allows `num_reqs * num_query_per_req > max_num_tokens`, the kernel and launcher enforce an overflow clamp with the following caller contract:
     - **Consumable outputs for context-only callers**: `context_positions[:num_target_tokens]` and `context_slot_mapping[:num_target_tokens]` are written in full and remain valid for context KV precompute.
     - **Truncated / non-consumable query and sampling outputs**:
-        - Query writes to the three per-query row buffers (`input_buffers.input_ids`, `input_buffers.positions`, and `query_slot_mapping`) are masked with `query_idx < max_num_tokens`, so writes stop at `max_num_tokens` and logical rows `[max_num_tokens : num_reqs * num_query_per_req]` are omitted.
+        - Query writes to `input_buffers.input_ids`, `input_buffers.positions`, `query_slot_mapping`, and optional `input_buffers.is_padding` are masked with `query_idx < max_num_tokens`, so writes stop at `max_num_tokens` and logical rows `[max_num_tokens : num_reqs * num_query_per_req]` are omitted.
         - `input_buffers.query_start_loc` still records the unclamped logical request boundaries (`query_start_loc[num_reqs] == num_reqs * num_query_per_req > max_num_tokens`), and `input_buffers.seq_lens`, `sample_indices`, `sample_pos`, `sample_idx_mapping`, `temperature`, and `seeds` still reflect the unclamped logical schedule (so `sample_indices` may refer to omitted query rows `>= max_num_tokens`). Callers must not pass these truncated query or sampling outputs into draft forward/sampling execution; context-only callers consume only `context_positions` and `context_slot_mapping`.
     - Graph-safety padding for `query_slot_mapping` starts at `q_pad_start = min(num_reqs * num_query_per_req, max_num_tokens)` (emitting zero padding writes when saturated).
-    - Host-side `input_buffers.is_padding` marks `[:min(num_reqs * num_query_per_req, max_num_tokens)]` as `False` and `[min(...):max_num_tokens]` as `True`.
+    - If provided, the kernel marks `input_buffers.is_padding` for `[:min(num_reqs * num_query_per_req, max_num_tokens)]` as `False` and `[min(...):max_num_tokens]` as `True`.
 - The launcher uses fixed vector widths of 256 for Context and 16 for Query/Sample. `workers_per_req` is increased when necessary so every request-local range fits these widths.
 - After `workers_per_req` is selected, `BLOCK_SIZE = min(256, next_power_of_2(max(2, ceil(max_target_query_len / workers_per_req))))`.
 - The operator writes graph-safety padding for fixed-capacity request, sample, and query-slot buffers and is compatible with graph replay/capture paths that consume those buffers.

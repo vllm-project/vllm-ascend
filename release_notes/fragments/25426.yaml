@@ -1,0 +1,4 @@
+pr: 25426
+entries:
+  - category: performance
+    text: DFlash on Ascend now updates the query padding mask while preparing the draft inputs, avoiding two separate buffer fills per decoding step.
