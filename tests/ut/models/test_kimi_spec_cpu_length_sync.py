@@ -224,3 +224,33 @@ def test_reinitialize_length_policy(runner, draft, change):
     assert not runner.model_state.can_skip_spec_cpu_length_sync()
     assert runner._can_skip_spec_cpu_length_sync() is (change == "a5")
     runner.num_computed_tokens_stream.synchronize.assert_called_once()
+
+
+@pytest.mark.parametrize("last", [False, True])
+@pytest.mark.parametrize("pcp", [1, 2])
+def test_k3_parallel_length_consumers(runner, last, pcp):
+    runner.parallel_config.pipeline_parallel_size = 2
+    runner.parallel_config.prefill_context_parallel_size = pcp
+    runner.sync_spec_pp_cpu_counts = True
+    runner.is_last_pp_rank = last
+    target = use_k3_dcp_target(runner)
+    if not last:
+        runner.speculator = None
+        runner.attn_groups[0].pop(1)
+    NPUModelRunner.initialize_spec_cpu_length_sync(runner)
+    assert runner._can_skip_spec_cpu_length_sync()
+    assert not runner.sync_spec_pp_cpu_counts
+    target.flashmla_state = None
+    NPUModelRunner.initialize_spec_cpu_length_sync(runner)
+    assert runner.sync_spec_pp_cpu_counts
+    assert not runner._can_skip_spec_cpu_length_sync()
+
+
+def test_k3_last_pipeline_rank_requires_initialized_draft(runner):
+    use_k3_dcp_target(runner)
+    runner.parallel_config.pipeline_parallel_size = 2
+    runner.is_last_pp_rank = True
+    runner.speculator = None
+    NPUModelRunner.initialize_spec_cpu_length_sync(runner)
+    assert runner.sync_spec_pp_cpu_counts
+    assert not runner._can_skip_spec_cpu_length_sync()

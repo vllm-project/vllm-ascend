@@ -95,11 +95,14 @@ def supports_a3_mla(
     impl, *, is_a3: bool, is_draft: bool, supports_pd_layout: Callable[[Any], bool], dflash_draft_window: bool = False
 ) -> bool:
     """Static selection before cache allocation; no tensor-content reads."""
-    if not is_a3 or impl.use_pcp:
+    if not is_a3:
         return False
     cfg = impl.vllm_config
-    if cfg.parallel_config.pipeline_parallel_size != 1:
-        return False
+    if impl.use_pcp or cfg.parallel_config.pipeline_parallel_size != 1:
+        # Only the K3 DSpark DCP path below implements partitioned prefill
+        # and stage-local metadata. Keep existing transfer layouts unchanged.
+        if not impl.use_dcp or cfg.kv_transfer_config is not None:
+            return False
     if impl.num_kv_heads != 1 or impl.kv_lora_rank != LATENT_DIM or impl.qk_rope_head_dim != ROPE_DIM:
         return False
     if impl.fa_quant_layer or impl.dtype not in (torch.float16, torch.bfloat16) or impl.enable_kv_nz:

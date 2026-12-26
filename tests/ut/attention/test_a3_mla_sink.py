@@ -208,11 +208,17 @@ def test_dcp_selection_is_scoped_to_kimi_k3_dspark(monkeypatch, architecture, me
     )
 
 
-def test_dcp_rejects_pipeline_parallel_decode(monkeypatch):
+@pytest.mark.parametrize("pp,pcp", [(1, 2), (2, 1), (2, 2)])
+@pytest.mark.parametrize("draft", [False, True])
+def test_k3_dspark_parallel_decode(monkeypatch, pp, pcp, draft):
     monkeypatch.setattr(sink, "version", lambda _: "0.6.0.post2")
     impl = dcp_impl()
-    impl.vllm_config.parallel_config.pipeline_parallel_size = 2
-    assert not sink.supports_a3_mla(impl, is_a3=True, is_draft=False, supports_pd_layout=lambda _: True)
+    impl.vllm_config.parallel_config.pipeline_parallel_size = pp
+    impl.vllm_config.parallel_config.prefill_context_parallel_size = pcp
+    impl.use_pcp = pcp > 1
+    assert sink.supports_a3_mla(impl, is_a3=True, is_draft=draft, supports_pd_layout=lambda _: True)
+    impl.vllm_config.speculative_config.method = "mtp"
+    assert not sink.supports_a3_mla(impl, is_a3=True, is_draft=draft, supports_pd_layout=lambda _: True)
 
 
 @pytest.mark.parametrize(
@@ -221,7 +227,6 @@ def test_dcp_rejects_pipeline_parallel_decode(monkeypatch):
         {"use_dcp": False},
         {"supports_split_query_dcp": False},
         {"num_kv_heads": 2},
-        {"use_pcp": True},
         {"kv_lora_rank": 256},
         {"qk_rope_head_dim": 32},
         {"sliding_window": 256},
