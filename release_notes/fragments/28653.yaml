@@ -1,0 +1,4 @@
+pr: 28653
+entries:
+  - category: feature
+    text: On Ascend A2, setting `indexer_kv_dtype` to `int8` now enables INT8 indexer caches for eligible W8A8 dynamic projections. Explicit per-layer cache types still take precedence.
