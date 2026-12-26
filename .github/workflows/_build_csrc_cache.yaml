@@ -217,7 +217,7 @@ jobs:
 
       - name: Verify csrc artifacts
         run: |
-          if ! find vllm_ascend -maxdepth 1 -name '*.so' -type f 2>/dev/null | grep -q .; then
+          if ! find vllm_ascend -maxdepth 1 -name '*.so' -type f 2>/dev/null | grep . >/dev/null; then
             echo "::error::The csrc build does not contain a top-level shared library."
             exit 1
           fi

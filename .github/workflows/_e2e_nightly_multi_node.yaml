@@ -674,7 +674,7 @@ jobs:
           else
             kubectl logs -f "$LEADER_POD" -n "$NAMESPACE" | tee "$LEADER_TMP" | while IFS= read -r line; do
               echo "$line"
-              if echo "$line" | grep -q "$FAIL_TAG"; then
+              if grep -q "$FAIL_TAG" <<< "$line"; then
                 exit 1
               fi
             done
@@ -805,7 +805,7 @@ jobs:
           # Copy from PVC mounted directory (persists after pod termination)
           SRC="/root/.cache/benchmark_results/${{ steps.vars.outputs.benchmark_job_name }}"
           if [ -d "$SRC" ] && [ "$(ls -A "$SRC" 2>/dev/null)" ]; then
-            cp -r "$SRC"/. /tmp/benchmark_results/
+            cp -R "$SRC"/. /tmp/benchmark_results/
             echo "Benchmark results fetched successfully from PVC:"
             ls -la /tmp/benchmark_results/
             # Clean up PVC contents after copying
@@ -956,7 +956,7 @@ jobs:
             # Ascend plogs from PVC.
             SRC="${LOG_PREFIX}/node_${i}_plogs"
             if [ -d "$SRC" ]; then
-              cp -r "$SRC"/. "${DEST}/node${i}/${PLOG_PATH}/" 2>/dev/null || true
+              cp -R "$SRC"/. "${DEST}/node${i}/${PLOG_PATH}/" 2>/dev/null || true
             fi
             # External DP packs per-rank raw logs into a single archive per node.
             EXT_SRC="${LOG_PREFIX}/node_${i}_external_dp_logs.tar.gz"

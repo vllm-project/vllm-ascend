@@ -206,7 +206,7 @@ jobs:
             # Abort the failed revert before trying again, otherwise git will
             # refuse to start a new revert on top of the conflicted state.
             git revert --abort 2>/dev/null || true
-            if echo "$REVERT_OUTPUT" | grep -q "is not a merge"; then
+            if grep -q "is not a merge" <<< "$REVERT_OUTPUT"; then
               echo "Merge commit is not a merge (rebase-merge detected), trying plain revert..."
               if ! git revert "$MERGE_COMMIT" --no-edit; then
                 echo "::error::git revert failed with conflicts."
