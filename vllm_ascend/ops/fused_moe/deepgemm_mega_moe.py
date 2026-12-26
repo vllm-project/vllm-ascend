@@ -158,18 +158,7 @@ class DeepGemmExperts:
             moe_runtime = deep_gemm_pod
         self.kernel = moe_runtime.fp8_fp4_mega_moe
         self.mega_gate = deep_gemm.bf16_mega_gate
-        reference = getattr(layer, "_deepgemm_mega_moe_shared_experts", None)
-        shared_ref = reference() if reference is not None else None
-        if shared_ref is not None:
-            gate_up_rows = int(shared_ref.layer.gate_up_proj.weight.shape[0])
-            two_inter = 2 * self.intermediate
-            if gate_up_rows <= 0 or gate_up_rows % two_inter != 0:
-                raise ValueError(
-                    f"DeepGEMM shared gate_up_proj rows ({gate_up_rows}) must be a positive multiple of {two_inter}"
-                )
-            self.num_shared_experts = gate_up_rows // two_inter
-        else:
-            self.num_shared_experts = packed_weights.num_shared_experts
+        self.num_shared_experts = packed_weights.num_shared_experts
         if not self.use_activation_4bit:
             w13, w2, shared, shared_l1, shared_l2 = self._pack_weights(layer, deep_gemm.transform_weights_for_mega_moe)
         # The target loads before DSpark. All layers with the same shape use
@@ -328,11 +317,23 @@ class DeepGemmExperts:
                 )
             return None, None, None
         gate_up, down = shared.layer.gate_up_proj, shared.layer.down_proj
+        expected_gate_up = (2 * self.intermediate * self.num_shared_experts, self.hidden)
+        expected_down = (self.hidden, self.intermediate * self.num_shared_experts)
+        if (
+            not self.num_shared_experts
+            or gate_up.weight.shape != expected_gate_up
+            or down.weight.shape != expected_down
+        ):
+            raise ValueError(
+                f"DeepGEMM shared expert weight shapes {tuple(gate_up.weight.shape)} / {tuple(down.weight.shape)} "
+                f"do not match num_shared_experts={self.num_shared_experts} "
+                f"(expected {expected_gate_up} / {expected_down})"
+            )
         packed_l1, packed_l2 = transform(self._shared_weight_pair(gate_up), self._shared_weight_pair(down))
         return shared, packed_l1, packed_l2
 
     def supports_mega_gate(self, layer, gate, hidden_states, image_token_mask=None):
-        if self.mega_gate is None or gate is None or layer.router is None:
+        if gate is None or layer.router is None:
             return False
         router = layer.router
         weight = gate.weight
