@@ -178,8 +178,60 @@ def test_commit_launches_for_request_records(monkeypatch, verify_dtype, is_a5, a
     assert [kwargs["ALIGN_MODE"] for _, _, kwargs in commit.calls] == expected_launches
     for grid, _, kwargs in commit.calls:
         assert kwargs["VERIFY_RECORD_DTYPE"] is expected_dtype
-        if is_a5:
-            assert grid == (8,)
-            assert kwargs["batch"] == 2
-        else:
-            assert "batch" not in kwargs
+        assert grid == (8 if is_a5 else 4,)
+        assert kwargs["batch"] == 2
+        assert kwargs["num_stages"] == (2 if is_a5 and kwargs["ALIGN_MODE"] else 1)
+
+
+def test_large_aligned_commit_bounds_both_grids_on_a2_a3(monkeypatch):
+    batch, heads, dim, layers = 64, 8, 128, 34
+    monkeypatch.setattr(recoverssm, "get_vectorcore_num", lambda: 40)
+    # Launch recording only. Alias the layer to avoid allocating 34 state pools.
+    layer = make_layer(rows=batch, heads=heads, dim=dim)
+    context = recoverssm.KDARecoverSSMCommitContext.create([layer] * layers, spec_query_len=4, max_num_reqs=batch)
+    commit = RecordingKernel()
+    monkeypatch.setattr(recoverssm, "prepare_commit_plan", Mock())
+    monkeypatch.setattr(recoverssm, "compact_conv_state", Mock())
+    monkeypatch.setattr(recoverssm, "_commit_kda_state_kernel", commit)
+    context.commit(
+        torch.ones(batch, dtype=torch.int32),
+        torch.ones(batch, dtype=torch.int32),
+        torch.arange(batch + 1, dtype=torch.int32) * 4,
+        block_table=torch.ones((batch, 2), dtype=torch.int32),
+        num_computed_tokens=torch.full((batch,), 3, dtype=torch.int32),
+        mamba_block_size=4,
+    )
+    assert [kwargs["ALIGN_MODE"] for _, _, kwargs in commit.calls] == [False, True]
+    for grid, _, kwargs in commit.calls:
+        assert layers * batch * heads * (dim // kwargs["BV"]) == 69632
+        assert grid == (40,)
+        assert kwargs["batch"] == batch
+        assert kwargs["num_stages"] == 1
+
+
+@pytest.mark.parametrize("is_a5", [False, True])
+def test_aligned_commit_sizes_each_grid_when_vector_cores_unavailable(monkeypatch, is_a5):
+    monkeypatch.setattr(recoverssm, "is_950", lambda: is_a5)
+    monkeypatch.setattr(recoverssm, "get_vectorcore_num", Mock(side_effect=AssertionError("not initialized")))
+    context = recoverssm.KDARecoverSSMCommitContext.create(
+        [make_layer(dim=128, heads=2)], spec_query_len=4, max_num_reqs=4
+    )
+    commit = RecordingKernel()
+    monkeypatch.setattr(recoverssm, "prepare_commit_plan", Mock())
+    monkeypatch.setattr(recoverssm, "compact_conv_state", Mock())
+    monkeypatch.setattr(recoverssm, "_commit_kda_state_kernel", commit)
+    context.commit(
+        torch.tensor([2, 1], dtype=torch.int32),
+        torch.tensor([7, 3], dtype=torch.int32),
+        torch.tensor([0, 3, 5], dtype=torch.int32),
+        block_table=torch.tensor([[7, 8], [3, 4]], dtype=torch.int32),
+        num_computed_tokens=torch.tensor([3, 3], dtype=torch.int32),
+        mamba_block_size=4,
+    )
+    assert [kwargs["ALIGN_MODE"] for _, _, kwargs in commit.calls] == [False, True]
+    # With 192 KiB UB the boundary tile is narrower than the ordinary one.
+    assert commit.calls[0][2]["BV"] > commit.calls[1][2]["BV"]
+    for grid, _, kwargs in commit.calls:
+        assert "batch" not in kwargs
+        assert grid == (2 * 2 * (128 // kwargs["BV"]),)
+        assert kwargs["num_stages"] == 2
