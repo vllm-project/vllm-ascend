@@ -14,6 +14,7 @@ import torch
 import torch_npu
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.model_executor.layers.mamba.checkpoint import align_mamba_prefill_checkpoints
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import initialize_mamba_ssu_backend
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.utils.torch_utils import get_dtype_size
@@ -62,10 +63,9 @@ from vllm_ascend.utils import (
     vllm_version_is,
 )
 from vllm_ascend.worker.v2.attn_utils import build_attn_state
-from vllm_ascend.worker.v2.input_batch import mamba_prefill_checkpoint_fields
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
-if vllm_version_is("0.35.0"):
+if vllm_version_is("0.36.0"):
     from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
 else:
     from vllm.v1.worker.gpu.cp_utils import check_attention_cp_compatibility
@@ -223,11 +223,7 @@ class NPUModelRunner310V2(NPUModelRunner):
                 raise NotImplementedError(
                     f"Speculative decoding is only supported via MTP on 310P model runner v2, got {method!r}."
                 )
-            if (
-                not vllm_version_is("0.35.0")
-                and spec.draft_temperature_scale is not None
-                and spec.draft_temperature_scale > 0
-            ):
+            if spec.draft_temperature_scale is not None and spec.draft_temperature_scale > 0:
                 raise NotImplementedError(
                     "A positive draft_temperature_scale requires probabilistic drafting, "
                     "which is unsupported for MTP on 310P model runner v2. Use 0 for greedy drafting."
@@ -447,11 +443,13 @@ class NPUModelRunner310V2(NPUModelRunner):
             attn_state=attn_state,
             input_ids_cpu=self.input_ids_cpu[:num_tokens_after_padding],
             logits_indices_np=logits_indices_np,
+            mamba_prefill_checkpoints=align_mamba_prefill_checkpoints(
+                scheduler_output.mamba_prefill_checkpoints, req_ids
+            ),
         )
         input_batch_kwargs["has_prefill"] = batch_has_prefill
         input_batch_kwargs["decode_graph_eligible"] = decode_graph_eligible
         input_batch_kwargs["prefill_runs_as_decode_np"] = prefill_runs_as_decode_np
-        input_batch_kwargs.update(mamba_prefill_checkpoint_fields(scheduler_output, req_ids))
         input_batch = Ascend310PInputBatch(**input_batch_kwargs)
         # MRoPE positions are built in ``model_state.prepare_inputs``; the 1D
         # arange buffer above is only for slot-mapping / non-MRoPE paths.
@@ -867,12 +865,9 @@ class NPUModelRunner310V2(NPUModelRunner):
         if kv_cache_config.needs_kv_cache_zeroing:
             self._init_kv_zero_meta()
             self.kv_block_zeroer.enabled = self._needs_kv_cache_zeroing_310p(kv_cache_config)
-        if vllm_version_is("0.35.0"):
-            self.kv_connector = get_kv_connector(self.vllm_config, kv_caches_dict)
-        else:
-            self.kv_connector = get_kv_connector(
-                self.vllm_config, self.kv_cache_config, kv_caches_dict, self.output_copy_stream
-            )
+        self.kv_connector = get_kv_connector(
+            self.vllm_config, self.kv_cache_config, kv_caches_dict, self.output_copy_stream
+        )
         self._install_pc_eager_cudagraph_dispatch()
 
     def _needs_kv_cache_zeroing_310p(self, kv_cache_config: KVCacheConfig) -> bool:

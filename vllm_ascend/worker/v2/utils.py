@@ -138,7 +138,7 @@ def torch_cuda_wrapper():
         torch.cuda.stream = torch.npu.stream
         torch.cuda.default_stream = torch.npu.default_stream
         torch.cuda.current_stream = torch.npu.current_stream
-        if not vllm_version_is("0.35.0"):
+        if not vllm_version_is("0.36.0"):
             from vllm.v1.worker.gpu import cudagraph_utils, model_runner, pp_utils
 
             # vLLM #73039 shares a CUDA thread-local stream cache between
