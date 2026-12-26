@@ -43,6 +43,29 @@ def test_raw_files_are_released_only_after_successful_archiving(run, monkeypatch
                 assert data is not None and data.read() == b"trace"
 
 
+def test_failed_compression_removes_incomplete_archive(run, monkeypatch):
+    succeeded, failed = run.targets
+    add = tarfile.TarFile.add
+
+    def fail_after_add(archive, name, arcname=None, *args, **kwargs):
+        add(archive, name, arcname, *args, **kwargs)
+        if arcname == failed.name:
+            raise OSError("disk full during compression")
+
+    monkeypatch.setattr(tarfile.TarFile, "add", fail_after_add)
+    with pytest.raises(capture.ArtifactError, match="disk full during compression"):
+        capture.collect_raw_artifacts(run.root, "model__perf", run.targets, {"status": "success"})
+
+    manifest = json.loads(run.manifest.read_text())
+    successful_record, failed_record = manifest["benchmarks"][0]["targets"]
+    assert manifest["status"] == "partial"
+    assert "archive" not in failed_record
+    assert (Path(failed.raw_trace_dir) / "raw.bin").read_bytes() == b"trace"
+    assert not (Path(succeeded.raw_trace_dir) / "raw.bin").exists()
+    archive = run.root / successful_record["archive"]
+    assert list(archive.parent.iterdir()) == [archive]
+
+
 @pytest.mark.parametrize("failure", [False, True])
 def test_index_lists_confirmed_uploads_and_meaningful_errors(run, tmp_path, monkeypatch, failure):
     capture.collect_raw_artifacts(
