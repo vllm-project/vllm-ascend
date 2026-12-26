@@ -1,18 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CPU tests for GLM-Next model-runner pooled cache views."""
+"""CPU tests for GLM-Next unified pooled cache views."""
 
 from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
+from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, AscendIndexerKPoolTailBackend
+from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.core.kv_cache_compat import (
-    KVCacheGroupSpec,
     SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
     register_all_kvcache_specs,
 )
 from vllm_ascend.core.kv_cache_interface import (
@@ -24,7 +27,6 @@ from vllm_ascend.models.glm5next.cache_config import (
     get_glm5_next_kv_cache_config,
     get_glm5_next_kv_cache_groups,
 )
-from vllm_ascend.models.glm5next.cache_views import view_kpool_tail_cache
 from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils
 
@@ -34,52 +36,28 @@ STATE = "model.layers.1.indexer.tail_cache"
 MAMBA = "model.layers.0.linear_attn"
 
 
-def _ratio_kwargs(ratio: int) -> dict[str, int]:
-    return {"tokens_per_state": ratio}
-
-
-class _AttentionBackend:
-    @staticmethod
-    def get_kv_cache_shape(
-        num_blocks,
-        block_size,
-        num_kv_heads,
-        head_size,
-        **_kwargs,
-    ):
-        return num_blocks, block_size, num_kv_heads, head_size
-
-
-class _StateBackend:
-    @staticmethod
-    def get_kv_cache_shape(
-        num_blocks,
-        block_size,
-        _num_kv_heads,
-        head_size,
-        **_kwargs,
-    ):
-        return num_blocks, block_size, 2 * head_size
-
-
-def _make_config():
+def _make_config(model_type: str | None = "glm5_next_text"):
+    hf_text_config = SimpleNamespace(model_type=model_type) if model_type is not None else SimpleNamespace()
     return SimpleNamespace(
-        model_config=SimpleNamespace(max_model_len=64, hf_config=SimpleNamespace()),
+        model_config=SimpleNamespace(
+            max_model_len=64,
+            hf_config=hf_text_config,
+            hf_text_config=hf_text_config,
+        ),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=1,
             prefill_context_parallel_size=1,
         ),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        speculative_config=None,
         max_in_flight_tokens=8,
         cache_config=SimpleNamespace(
+            cache_dtype="auto",
             num_gpu_blocks_override=None,
             mamba_cache_mode="none",
             enable_prefix_caching=False,
             prefix_cache_retention_interval=0,
-            get_resolved_kv_cache_layout=lambda: SimpleNamespace(
-                is_layer_compact=True,
-                is_block_compact=True,
-            ),
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC,
         ),
         kv_transfer_config=None,
         compilation_config=SimpleNamespace(static_forward_context={}),
@@ -92,6 +70,8 @@ def _make_specs(main_head_size=4):
             block_size=8,
             num_kv_heads=1,
             head_size=main_head_size,
+            kv_lora_rank=main_head_size,
+            qk_rope_head_dim=0,
             dtype=torch.bfloat16,
             model_version="glm5_next",
             indexes_kv_by_block_stride=True,
@@ -103,7 +83,7 @@ def _make_specs(main_head_size=4):
             dtype=torch.bfloat16,
             model_version="glm5_next",
             indexes_kv_by_block_stride=True,
-            **_ratio_kwargs(2),
+            tokens_per_state=2,
         ),
         STATE: AscendIndexerKPoolTailSpec(
             block_size=2,
@@ -124,99 +104,84 @@ def _make_specs(main_head_size=4):
     }
 
 
-def _make_plan(num_blocks=3, main_head_size=4):
+def _make_layers():
+    return {
+        MAIN: SimpleNamespace(get_attn_backend=lambda: AscendSFABackend, num_heads=1),
+        INDEXER: SimpleNamespace(get_attn_backend=lambda: AscendIndexerKPoolBackend, num_heads=1),
+        STATE: SimpleNamespace(get_attn_backend=lambda: AscendIndexerKPoolTailBackend, num_heads=1),
+        MAMBA: SimpleNamespace(get_attn_backend=lambda: GDNAttentionBackend, num_heads=1),
+    }
+
+
+def _make_plan(num_blocks=3, main_head_size=4, model_type: str | None = "glm5_next_text"):
     # Match production: vLLM registers built-in specs before the Ascend hook.
     register_all_kvcache_specs(None)
-    config = _make_config()
+    config = _make_config(model_type=model_type)
     specs = _make_specs(main_head_size)
     groups = get_glm5_next_kv_cache_groups(config, specs)
     plan = get_glm5_next_kv_cache_config(config, groups, num_blocks=num_blocks)
     return config, groups, plan
 
 
-@pytest.fixture(params=[True, False], ids=["glm-marker", "layout-capability"])
-def v2_glm_cache_plan(request, monkeypatch):
-    config, _, plan = _make_plan()
-    if not request.param:
-        for group in plan.kv_cache_groups:
-            spec = group.kv_cache_spec
-            if isinstance(spec, UniformTypeKVCacheSpecs):
-                group.kv_cache_spec = replace(
-                    spec,
-                    kv_cache_specs={
-                        name: replace(layer_spec, model_version=None)
-                        for name, layer_spec in spec.kv_cache_specs.items()
-                    },
-                )
-    config.model_config.get_num_layers = lambda _: 2
+def test_v2_glm_unified_shared_slots_share_one_aligned_backing(monkeypatch):
+    _, _, plan = _make_plan()
+    config = _make_config()
+    config.kv_transfer_config = SimpleNamespace(
+        kv_connector="AscendStoreConnector",
+        kv_connector_extra_config={"backend": "memcache", "use_layerwise": False},
+    )
+    layers = _make_layers()
+    config.compilation_config.static_forward_context = layers
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
-    monkeypatch.setattr(attn_utils.KVPPConfig, "from_vllm_config", lambda _: SimpleNamespace(size=1))
-    monkeypatch.setattr(attn_utils, "enable_sfa", lambda _: False)
-    return config, plan
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
 
-
-@pytest.mark.parametrize(
-    ("use_layerwise", "independent_layers"),
-    [(None, None), (False, None), (True, None), (True, "all")],
-    ids=["no-transfer", "non-layerwise", "layerwise", "independent"],
-)
-def test_v2_glm_shared_slots_preserve_backings(monkeypatch, v2_glm_cache_plan, use_layerwise, independent_layers):
-    config, plan = v2_glm_cache_plan
-    if use_layerwise is not None:
-        extra_config = {"backend": "memcache", "use_layerwise": use_layerwise}
-        if independent_layers is not None:
-            extra_config["layerwise_independent_layers"] = independent_layers
-        config.kv_transfer_config = SimpleNamespace(
-            kv_connector="AscendStoreConnector", kv_connector_extra_config=extra_config
-        )
     allocated_sizes = []
     allocate = attn_utils._allocate_int8_cache_tensor
 
-    def allocate_slot(size, alignment, device):
-        allocated_sizes.append(size)
+    def record_allocate(size, alignment, device):
+        allocated_sizes.append((size, alignment))
         return allocate(size, alignment, device)
 
-    monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", allocate_slot)
+    monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", record_allocate)
+    monkeypatch.setattr(
+        attn_utils,
+        "_allocate_kv_cache",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("GLM-Next must use unified_allocate_kv_cache")),
+    )
 
-    raw_caches = attn_utils._allocate_kv_cache(plan, {}, torch.device("cpu"))
+    caches = attn_utils.allocate_kv_cache_main(plan, torch.device("cpu"), KVCacheLayout.LBNHC, [8, 2, 8])
 
-    assert set(raw_caches) == {MAIN, INDEXER, STATE, MAMBA}
-    assert raw_caches[MAIN] is raw_caches[MAMBA]
-    assert raw_caches[INDEXER] is raw_caches[STATE]
-    assert raw_caches[MAIN] is not raw_caches[INDEXER]
-    assert allocated_sizes == [descriptor.size for descriptor in plan.kv_cache_tensors]
-    for descriptor in plan.kv_cache_tensors:
-        backing = raw_caches[descriptor.layers[0]]
-        assert backing.numel() == descriptor.size
-        if use_layerwise is not None:
-            assert backing.data_ptr() % (2 * 1024 * 1024) == 0
+    expected_backing_size = plan.kv_cache_tensors[0].size
+    assert allocated_sizes == [(expected_backing_size, 2 * 1024 * 1024)]
+    assert set(caches) == {MAIN, INDEXER, STATE, MAMBA}
 
+    (main_k,) = caches[MAIN]
+    conv, ssm = caches[MAMBA]
+    (idx_k,) = caches[INDEXER]
+    (tail,) = caches[STATE]
 
-@pytest.mark.parametrize(
-    "descriptor_changes",
-    [
-        {"offset": 1},
-        {"layer_stride": 1},
-        {"block_stride": 0},
-        {"size": 1},
-        {"layers": []},
-        {"block_stride": 1, "size": 3},
-    ],
-)
-def test_v2_glm_shared_slots_reject_invalid_geometry(v2_glm_cache_plan, descriptor_changes):
-    _, plan = v2_glm_cache_plan
-    plan.kv_cache_tensors[0] = replace(plan.kv_cache_tensors[0], **descriptor_changes)
+    storages = {t.untyped_storage().data_ptr() for t in (main_k, conv, ssm, idx_k, tail)}
+    assert len(storages) == 1
+    assert main_k.data_ptr() % (2 * 1024 * 1024) == 0
+    assert main_k.data_ptr() == conv.data_ptr()
+    assert idx_k.data_ptr() == tail.data_ptr()
+    idx_descriptor = next(d for d in plan.kv_cache_tensors if INDEXER in get_kv_cache_tensor_layers(d))
+    assert all(d.layer_stride == plan.num_blocks * d.block_stride > 0 for d in plan.kv_cache_tensors)
+    assert idx_k.data_ptr() - main_k.data_ptr() == idx_descriptor.offset
+    assert main_k.shape == (3, 8, 1, 4)
+    assert idx_k.shape == (3, 4, 1, 4)
+    assert tail.shape == (3, 2, 2)
 
-    with pytest.raises(ValueError, match="Invalid padded shared-slot KV cache descriptor geometry"):
-        attn_utils._allocate_kv_cache(plan, {}, torch.device("cpu"))
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import (
+        _certified_shared_slots,
+        _disjoint_buffer_owners,
+    )
 
-
-def test_v2_glm_shared_slots_reject_missing_layers(v2_glm_cache_plan):
-    _, plan = v2_glm_cache_plan
-    plan.kv_cache_tensors.pop()
-
-    with pytest.raises(ValueError, match="Padded shared-slot KV cache descriptors must cover every cache spec"):
-        attn_utils._allocate_kv_cache(plan, {}, torch.device("cpu"))
+    certified = _certified_shared_slots(plan, caches)
+    assert set(certified) == {MAIN, MAMBA, INDEXER, STATE}
+    assert certified[MAIN].base == main_k.data_ptr()
+    assert certified[INDEXER].base == idx_k.data_ptr()
+    assert _disjoint_buffer_owners(caches, certified) == {MAIN, MAMBA, INDEXER, STATE}
 
 
 @pytest.mark.parametrize("kernel_size", [4, 8])
@@ -236,22 +201,15 @@ def test_glm_fp8_indexer_keys_and_scales_share_padded_pages_without_overlapping(
     register_all_kvcache_specs(None)
     groups = get_glm5_next_kv_cache_groups(config, specs)
     plan = get_glm5_next_kv_cache_config(config, groups, num_blocks=3)
-    config.model_config.get_num_layers = lambda _: 2
+    layers = _make_layers()
+    config.compilation_config.static_forward_context = layers
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
-    monkeypatch.setattr(attn_utils.KVPPConfig, "from_vllm_config", lambda _: SimpleNamespace(size=1))
-    monkeypatch.setattr(attn_utils, "enable_sfa", lambda _: False)
-    raw = attn_utils._allocate_kv_cache(plan, {}, torch.device("cpu"))
-    group = SimpleNamespace(
-        kernel_block_size=None,
-        kv_cache_group_id=0,
-        kv_cache_spec=specs[INDEXER],
-        layer_names=[INDEXER],
-        backend=_AttentionBackend,
-    )
-    key, scale = attn_utils._reshape_kv_cache_v2([group], raw, "fp8", [kernel_size], {}, plan)[INDEXER]
-    page_bytes = next(
-        d.size // plan.num_blocks for d in plan.kv_cache_tensors if INDEXER in get_kv_cache_tensor_layers(d)
-    )
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
+
+    caches = attn_utils.allocate_kv_cache_main(plan, torch.device("cpu"), KVCacheLayout.LBNHC, [kernel_size, 2, 8])
+    key, scale = caches[INDEXER]
+    descriptor = next(d for d in plan.kv_cache_tensors if INDEXER in get_kv_cache_tensor_layers(d))
+    page_bytes = descriptor.block_stride
     rows = kernel_size // 2
     assert key.shape == (3 * 8 // kernel_size, rows, 1, 128)
     assert scale.shape == (3 * 8 // kernel_size, rows, 1, 1)
@@ -265,6 +223,8 @@ def test_glm_fp8_indexer_keys_and_scales_share_padded_pages_without_overlapping(
     assert torch.all(key[1].view(torch.uint8) == 23)
 
     # The group table holds manager IDs. Verify the dump against the bound scale view.
+    planned_indexer_spec = groups[0].kv_cache_spec.kv_cache_specs[INDEXER]
+    group = AttentionGroup(AscendIndexerKPoolBackend, [INDEXER], planned_indexer_spec, 0)
     runner = SimpleNamespace(
         kv_cache_config=plan,
         kv_caches={INDEXER: scale},
@@ -283,54 +243,6 @@ def test_glm_fp8_indexer_keys_and_scales_share_padded_pages_without_overlapping(
     assert reader.estimate_dump_bytes(manager_block_ids_by_group=manager_rows) == snap.payload["tensor"].nbytes
 
 
-def test_cann_tail_views_keep_interleaved_rows_and_shared_page_stride(monkeypatch):
-    config, _, plan = _make_plan()
-    config.model_config.get_num_layers = lambda _: 2
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
-    monkeypatch.setattr(attn_utils.KVPPConfig, "from_vllm_config", lambda _: SimpleNamespace(size=1))
-    monkeypatch.setattr(attn_utils, "enable_sfa", lambda _: False)
-    raw_caches = attn_utils._allocate_kv_cache(plan, {}, torch.device("cpu"))
-    spec = replace(_make_specs()[STATE], head_size=2)
-    plan.kv_cache_groups = [KVCacheGroupSpec(layer_names=[STATE], kv_cache_spec=spec)]
-    raw = raw_caches[STATE]
-    expected = view_kpool_tail_cache(STATE, spec, raw, plan.num_blocks)[0]
-    group = SimpleNamespace(
-        kernel_block_size=None, kv_cache_group_id=0, kv_cache_spec=spec, layer_names=[STATE], backend=_StateBackend
-    )
-    actual = attn_utils._reshape_kv_cache_v2([group], {STATE: raw}, "auto", [2], {}, plan)[STATE][0]
-    assert actual.shape == expected.shape == (plan.num_blocks, 2, 4)
-    assert actual.data_ptr() == expected.data_ptr() == raw.data_ptr()
-    page_bytes = raw.numel() // plan.num_blocks
-    assert actual.stride(0) * actual.element_size() == page_bytes
-    expected[1, :, :2] = 5
-    expected[1, :, 2:] = 7
-    torch.testing.assert_close(actual[1], torch.tensor([[5, 5, 7, 7], [5, 5, 7, 7]], dtype=torch.float32))
-    torch.testing.assert_close(actual[0], torch.zeros_like(actual[0]))
-    torch.testing.assert_close(actual[2], torch.zeros_like(actual[2]))
-
-
-def test_speculative_tail_view_preserves_all_nine_physical_rows():
-    spec = AscendIndexerKPoolTailSpec(
-        block_size=4,
-        ring_capacity=9,
-        sliding_window=4,
-        compress_ratio=4,
-        num_kv_heads=1,
-        head_size=2,
-        dtype=torch.float32,
-        page_size_padded=256,
-    )
-    raw = torch.zeros(3 * spec.page_size_bytes, dtype=torch.int8)
-    view = view_kpool_tail_cache(STATE, spec, raw, 3)[0]
-    assert view.shape == (3, 9, 4)
-    assert view.stride() == (64, 4, 1)
-    view[1, 8].fill_(7)
-    torch.testing.assert_close(raw.view(torch.float32)[96:100], torch.full((4,), 7.0))
-    assert not torch.count_nonzero(view[0])
-    assert not torch.count_nonzero(view[2])
-
-
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="uses main2main HiSparse cache groups")
 def test_native_hisparse_binds_split_bf16_dspark_views_without_kpool():
     from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, FullAttentionManager
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheTensor, SparseCacheRole
@@ -421,7 +333,6 @@ def test_padded_page_layout_rejected_for_packed_hybrid_pool():
     assert not requires_padded_page_layout(specs)
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="uses main2main HiSparse cache groups")
 def test_native_hisparse_preserves_c8_indexer_pages_with_dspark():
     from vllm.config.attention import HiSparseConfig
     from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, FullAttentionManager
@@ -480,7 +391,6 @@ def test_native_hisparse_preserves_c8_indexer_pages_with_dspark():
     assert draft_group.kv_cache_specs["draft"] == draft
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="uses main2main HiSparse cache groups")
 @pytest.mark.parametrize(
     "indexer_dtype,scale_dtype,mla_head_size,draft_group_sizes,expected_stride",
     [
@@ -500,7 +410,7 @@ def test_glm53_hisparse_dspark_chooses_draft_groups(
     from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
     from vllm.v1.core.kv_cache_utils import BlockHash
     from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, FullAttentionManager
-    from vllm.v1.hisparse.layout import get_hisparse_page_layer_configs, get_hisparse_source_layers
+    from vllm.v1.hisparse.layout import get_hisparse_page_layer_configs
     from vllm.v1.kv_cache_interface import KVCacheGroupRole, SparseCacheRole, prefix_lookup_groups
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
@@ -565,7 +475,12 @@ def test_glm53_hisparse_dspark_chooses_draft_groups(
     layers.update(dict.fromkeys(draft_names, draft))
 
     builder = AscendKVCacheConfigBuilder()
-    on_layers = {**layers, **get_hisparse_page_layer_configs(config, get_hisparse_source_layers(layers))}
+    if vllm_version_is("0.35.0"):
+        from vllm.v1.hisparse.layout import get_hisparse_source_layers as get_hisparse_layers
+    else:
+        from vllm.v1.hisparse.layout import get_hisparse_layers
+
+    on_layers = {**layers, **get_hisparse_page_layer_configs(config, get_hisparse_layers(layers))}
     baseline = restore_c8_indexer_pages(DefaultKVCacheConfigBuilder().get_kv_cache_groups(config, on_layers), on_layers)
     groups = builder.get_kv_cache_groups(config, on_layers, resolve_dcp_interleave=False)
     baseline_target = [group for group in baseline if set(group.layer_names).isdisjoint(draft_names)]
@@ -633,7 +548,6 @@ def test_glm53_hisparse_dspark_chooses_draft_groups(
         assert off_groups[0].manager_cls is FullAttentionManager
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="uses main2main HiSparse cache groups")
 @pytest.mark.parametrize(
     "target_head_sizes,baseline_is_split,split_stride_kib",
     [

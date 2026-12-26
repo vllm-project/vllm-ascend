@@ -156,6 +156,8 @@ jobs:
     name: Export global env vars as job outputs
     needs: parse-trigger
     runs-on: linux-aarch64-a2b3-0
+    container:
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
       cann_image: ${{ steps.export.outputs.cann_image }}
       ascend_log_prefix: ${{ steps.export.outputs.ascend_log_prefix }}
@@ -228,24 +230,23 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7 
         with:
+          persist-credentials: false
           ref: ${{ inputs.vllm_ascend_branch }}
+          sparse-checkout: .github
 
       - name: Checkout PR code
         if: github.event_name == 'workflow_dispatch' && inputs.vllm_ascend_ref != ''
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ inputs.vllm_ascend_ref }}
           sparse-checkout: .github/workflows/configs/
           path: ./pr
 
-      - name: Setup Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-
       - name: Checkout profiling tools
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ github.sha }}
           path: profile-source
           sparse-checkout: tools/profiling
@@ -265,7 +266,6 @@ jobs:
           MATRIX_FILE: ${{ github.event_name == 'workflow_dispatch' && inputs.vllm_ascend_ref != '' && './pr/.github/workflows/configs/nightly_config.yaml' || '.github/workflows/configs/nightly_config.yaml' }}
           MATRIX_OUTPUTS: '{"single_node":"a2.single_node.test_config","multi_node":"a2.multi_node.test_config"}'
         run: |
-          python3 -m pip install pyyaml -q
           python3 .github/workflows/scripts/resolve_nightly_tests.py --mode=matrix
 
   build-image:
@@ -303,7 +303,7 @@ jobs:
     uses: ./.github/workflows/_e2e_nightly_multi_node.yaml
     with:
       soc_version: a2
-      runner: linux-amd64-cpu-8-hk
+      runner: linux-cpu-8
       image: "swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend${{ inputs.image_repo_suffix }}:nightly-ci-${{ matrix.vllm_ascend_branch }}-a2${{ inputs.image_tag_suffix }}"
       ascend_log_prefix: ${{ needs.setup-vars.outputs.ascend_log_prefix }}/${{ matrix.vllm_ascend_branch }}
       vllm_ascend_branch: ${{ matrix.vllm_ascend_branch }}
@@ -365,6 +365,7 @@ jobs:
       tests: ${{ matrix.test_config.tests }}
       config_file_path: ${{ matrix.test_config.config_file_path }}
       config_base_path: ${{ matrix.test_config.config_base_path }}
+      run_on_recipe: ${{ matrix.test_config['run-on-recipe'] == true }}
       name: ${{ matrix.test_config.name }}
       vllm_ascend_branch: ${{ matrix.vllm_ascend_branch }}
       request_id: ${{ inputs.request_id || '' }}
@@ -457,25 +458,26 @@ jobs:
         contains(needs.parse-trigger.outputs.filter, 'accuracy-group')
       )
     runs-on: linux-aarch64-a2b3-0
+    container:
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
       nightly_matrix: ${{ steps.set-matrix.outputs.nightly_matrix }}
       pr_only_matrix: ${{ steps.set-matrix.outputs.pr_only_matrix }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github
+          persist-credentials: false
 
       - name: Checkout PR code
         if: github.event_name == 'workflow_dispatch' && inputs.vllm_ascend_ref != ''
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ inputs.vllm_ascend_ref }}
           sparse-checkout: .github/workflows/configs/
           path: ./pr
-
-      - name: Setup Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
 
       - name: Read accuracy group config
         id: set-matrix
@@ -483,11 +485,11 @@ jobs:
           MATRIX_FILE: ${{ github.event_name == 'workflow_dispatch' && inputs.vllm_ascend_ref != '' && './pr/.github/workflows/configs/nightly_config.yaml' || '.github/workflows/configs/nightly_config.yaml' }}
           MATRIX_OUTPUTS: '{"nightly_matrix":"a2.accuracy.nightly","pr_only_matrix":"a2.accuracy.pr_only"}'
           # MATRIX_FILE may point at the PR checkout; resolve_nightly_tests.py
-          # validates any ./pr/-derived config against the base-branch config
-          # (unknown runner labels dropped, shell metacharacters rejected) and
-          # never filters the trusted base config itself.
+          # validates ./pr/-derived entries against the trusted base-checkout
+          # .github/actionlint.yaml (unknown, dispatch-box and CPU-pool runner
+          # labels fail the run, entries with shell metacharacters are dropped).
+          # Base-checkout entries are validated against the base actionlint.yaml.
         run: |
-          python3 -m pip install pyyaml -q
           python3 .github/workflows/scripts/resolve_nightly_tests.py --mode=matrix
 
   single-node-accuracy-tests:

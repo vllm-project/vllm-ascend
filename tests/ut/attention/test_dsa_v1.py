@@ -30,7 +30,6 @@ from vllm_ascend.attention.context_parallel.dsa_cp import (
     AscendDSAPCPMetadataBuilder,
 )
 from vllm_ascend.attention.dsa_v1 import (
-    _WO_A_SMALL_M_LIMIT,
     QLI_METADATA_BUFFER_SIZE,
     SAS_METADATA_BUFFER_SIZE,
     AscendDSABackend,
@@ -43,7 +42,6 @@ from vllm_ascend.attention.dsa_v1 import (
     build_compressor_metadata_out,
     build_dspark_swa_indices,
     build_vision_bidirectional_swa_indices,
-    get_dspark_num_query_per_req,
 )
 from vllm_ascend.attention.mixed_quant_sparse_flash_mla import (
     mixed_quant_sparse_flash_mla_metadata_fp8,
@@ -56,6 +54,7 @@ from vllm_ascend.attention.utils import (
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata
+from vllm_ascend.models.deepseek_v4.grouped_wo_a import WO_A_SMALL_M_LIMIT, AscendDeepseekV4GroupedWoA
 from vllm_ascend.models.deepseek_v4.indexer import (
     AscendIndexerMetadata,
     IndexerOverlapPlan,
@@ -131,15 +130,51 @@ def test_build_vision_bidirectional_swa_indices_rejects_oversized_span():
         )
 
 
+@pytest.mark.parametrize(
+    ("query_start_loc", "seq_lens", "mm_prefix_ranges", "expected_lengths", "expected_first_row"),
+    [
+        # The chunk writes positions 0..3 while the image span continues to 6.
+        ([0, 4], [4], {0: [(2, 6)]}, [1, 2, 4, 4], [40, 41, 42, 43]),
+        # The chunk writes positions 8..11 while the image span continues to
+        # 15; positions 2..7 are already in the KV cache.
+        ([0, 4], [12], {0: [(2, 15)]}, [10, 10, 10, 10], list(range(42, 52))),
+    ],
+)
+def test_build_vision_bidirectional_swa_indices_clamps_span_to_chunk(
+    query_start_loc, seq_lens, mm_prefix_ranges, expected_lengths, expected_first_row
+):
+    indices, lengths = build_vision_bidirectional_swa_indices(
+        block_table=torch.tensor([[10, 11, 12, 13]], dtype=torch.int32),
+        window_size=4,
+        max_image_tokens=16,
+        block_size=4,
+        query_start_loc=torch.tensor(query_start_loc, dtype=torch.int32),
+        seq_lens=torch.tensor(seq_lens, dtype=torch.int32),
+        mm_prefix_ranges=mm_prefix_ranges,
+        num_tokens=4,
+    )
+
+    assert lengths.tolist() == expected_lengths
+    # The third query token lies inside the span in both cases.
+    assert indices[2, 0, : len(expected_first_row)].tolist() == expected_first_row
+    # The block table maps position p to slot 40 + p, so no returned slot may
+    # point past the last position written by this chunk.
+    assert indices[:, 0].max() <= 40 + seq_lens[0] - 1
+
+
 @pytest.mark.parametrize(("anchor_first", "width"), [(True, 128), (False, 256)])
 @pytest.mark.parametrize("logical", [False, True])
 def test_dspark_swa_keeps_last_query_at_alignment_boundary(anchor_first, width, logical):
-    spec = SimpleNamespace(
-        method="dspark",
-        num_speculative_tokens=4,
-        draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(sample_from_anchor=anchor_first)),
+    config = _make_vllm_config(num_speculative_tokens=4)
+    config.model_config.hf_config.sliding_window = 124
+    config.speculative_config.method = "dspark"
+    config.speculative_config.draft_model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(sample_from_anchor=anchor_first)
     )
-    queries = get_dspark_num_query_per_req(spec)
+    builder = _make_builder(1, vllm_config=config)
+    queries = builder.dspark_num_query_per_req()
+    buffer = builder.dspark_swa_indices_buffer
+    assert buffer is not None
     block_size = 16
     # Non-identity physical mapping distinguishes slots from logical positions.
     table = torch.arange(1, 18, dtype=torch.int32).unsqueeze(0)
@@ -151,11 +186,13 @@ def test_dspark_swa_keeps_last_query_at_alignment_boundary(anchor_first, width, 
         torch.tensor([0, queries]),
         torch.tensor([248 + queries]),
         queries,
+        buffer=buffer,
         use_logical_indices=logical,
         num_query_per_req=queries,
     )
     positions = torch.arange(124, 248 + queries, dtype=torch.int32)
     expected = positions if logical else positions + block_size
+    assert indices.data_ptr() == buffer.data_ptr()
     assert indices.shape == (queries, 1, width)
     assert lengths.tolist() == [len(expected)] * queries
     torch.testing.assert_close(indices[:, 0, : len(expected)], expected.expand(queries, -1))
@@ -228,9 +265,14 @@ def _make_vllm_config(num_speculative_tokens: int | None = None) -> SimpleNamesp
             max_num_seqs=4,
         ),
         speculative_config=(
-            None if num_speculative_tokens is None else SimpleNamespace(num_speculative_tokens=num_speculative_tokens)
+            None
+            if num_speculative_tokens is None
+            else SimpleNamespace(
+                num_speculative_tokens=num_speculative_tokens,
+                speculator_config=SimpleNamespace(num_scheduled_spec_tokens=num_speculative_tokens),
+            )
         ),
-        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE, static_forward_context={}),
         parallel_config=SimpleNamespace(tensor_parallel_size=2),
     )
 
@@ -248,8 +290,11 @@ def _make_kv_cache_spec(compressor_ratio: int) -> SimpleNamespace:
 def _make_builder(
     compressor_ratio: int = 4,
     num_speculative_tokens: int | None = None,
+    *,
+    vllm_config: SimpleNamespace | None = None,
 ) -> AscendDSAMetadataBuilder:
-    vllm_config = _make_vllm_config(num_speculative_tokens)
+    if vllm_config is None:
+        vllm_config = _make_vllm_config(num_speculative_tokens)
     properties = SimpleNamespace(cube_core_num=48, vector_core_num=96)
     with patch.object(torch.npu, "get_device_properties", return_value=properties):
         builder = AscendDSAMetadataBuilder(
@@ -290,6 +335,18 @@ def test_sas_metadata_buffers_match_selected_operator(
     assert len(builder.spec_sas_metadata) == 3
     assert all(buffer.numel() == expected_sas_size for buffer in builder.spec_sas_metadata)
     assert builder.qli_metadata_buffer.numel() == QLI_METADATA_BUFFER_SIZE
+
+
+@pytest.mark.parametrize(("configured_tokens", "draft_steps"), [(16, 0), (5, 5)])
+def test_prefill_dsa_buffers_follow_drafter_when_target_skips_verification(configured_tokens, draft_steps):
+    config = _make_vllm_config(num_speculative_tokens=configured_tokens)
+    config.num_scheduled_spec_tokens = 0
+    config.speculative_config.speculator_config.num_scheduled_spec_tokens = draft_steps
+    builder = _make_builder(1, vllm_config=config)
+    assert builder.decode_threshold == builder.reorder_batch_threshold == 1 + draft_steps
+    assert len(builder.spec_slot_mapping or []) == draft_steps
+    assert (builder.dspark_swa_indices_buffer is not None) == bool(draft_steps)
+    assert builder.slot_mapping.shape[0] == config.scheduler_config.max_num_batched_tokens
 
 
 @pytest.mark.parametrize(
@@ -450,6 +507,7 @@ def test_build_req_metadata_defers_device_work_to_fixed_buffers(
     common_attn_metadata = SimpleNamespace(
         num_reqs=2,
         num_input_tokens=3,
+        slot_mapping=torch.arange(3, dtype=torch.int32),
         positions=torch.arange(3),
         query_start_loc=query_start_loc,
         query_start_loc_cpu=query_start_loc,
@@ -510,6 +568,7 @@ def test_full_graph_compressor_metadata_uses_capture_bucket_extent():
     common_attn_metadata = SimpleNamespace(
         num_reqs=4,
         num_input_tokens=4,
+        slot_mapping=torch.arange(4, dtype=torch.int32),
         positions=torch.arange(4),
         query_start_loc=query_start_loc,
         query_start_loc_cpu=query_start_loc,
@@ -774,6 +833,7 @@ def test_build_req_metadata_uses_execution_window_for_sas(deferred: bool, causal
     common = SimpleNamespace(
         num_reqs=1,
         num_input_tokens=5,
+        slot_mapping=torch.arange(5, dtype=torch.int32),
         positions=torch.arange(seq_len - 5, seq_len),
         query_start_loc=query_start_loc,
         query_start_loc_cpu=query_start_loc,
@@ -854,6 +914,9 @@ def test_build_reuses_batched_slot_values_in_persistent_buffer():
         num_reqs=1,
         num_actual_tokens=count,
         num_input_tokens=count,
+        slot_mapping=torch.tensor(
+            [4 * builder.storage_block_size + 7, -1, 8 * builder.storage_block_size], dtype=torch.int32
+        ),
         seq_lens=lengths,
         block_table_tensor=torch.tensor([[4, 8]], dtype=torch.int32),
         query_start_loc=torch.tensor([0, count], dtype=torch.int32),
@@ -873,8 +936,9 @@ def test_build_reuses_batched_slot_values_in_persistent_buffer():
     )
     builder._build_sas_metadata = MagicMock()
     with patch("vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan") as plan:
-        builder.build(0, common, common_ratio_to_sas_metadata=shared, formatted_slot_mapping=expected)
+        metadata = builder.build(0, common, common_ratio_to_sas_metadata=shared, formatted_slot_mapping=expected)
     plan.assert_not_called()
+    assert metadata.req_metadata.raw_slot_mapping.data_ptr() == common.slot_mapping.data_ptr()
     assert builder.slot_mapping.data_ptr() == pointer
     torch.testing.assert_close(builder.slot_mapping[:count], expected, rtol=0, atol=0)
     expected.zero_()
@@ -892,6 +956,7 @@ def test_build_req_metadata_preserves_zero_max_sequence_lengths():
     common_attn_metadata = SimpleNamespace(
         num_reqs=2,
         num_input_tokens=0,
+        slot_mapping=torch.empty(0, dtype=torch.int32),
         positions=torch.empty(0, dtype=torch.int64),
         query_start_loc=query_start_loc,
         query_start_loc_cpu=query_start_loc,
@@ -930,6 +995,7 @@ def test_build_req_metadata_clears_graph_padding_rows():
     common_attn_metadata = SimpleNamespace(
         num_reqs=3,
         num_input_tokens=2,
+        slot_mapping=torch.arange(2, dtype=torch.int32),
         positions=torch.tensor([0, 1], dtype=torch.int64),
         query_start_loc=query_start_loc,
         query_start_loc_cpu=query_start_loc,
@@ -1087,6 +1153,7 @@ def _make_impl(
             window_size=16,
             compress_ratio=1,
             vllm_config=SimpleNamespace(
+                lora_config=None,
                 cache_config=SimpleNamespace(cache_dtype="auto"),
                 parallel_config=SimpleNamespace(
                     prefill_context_parallel_size=2,
@@ -1671,15 +1738,20 @@ def test_single_group_small_batch_wo_a_uses_plain_matmul():
 
 
 def test_single_group_wo_a_matmul_at_small_m_limit_boundary():
-    """num_tokens == _WO_A_SMALL_M_LIMIT still dispatches to the plain matmul;
+    """num_tokens == WO_A_SMALL_M_LIMIT still dispatches to the plain matmul;
     one token above it falls back to npu_transpose_batchmatmul."""
     impl = _make_impl()
     impl.n_local_groups = 1
     impl.support_fp8_attention = False
     weight = torch.randn(1, 4, 2)
-    impl.wo_a = SimpleNamespace(weight=weight, weight_scale=None)
+    base = AscendDeepseekV4GroupedWoA.__new__(AscendDeepseekV4GroupedWoA)
+    torch.nn.Module.__init__(base)
+    base.n_local_groups = 1
+    base.support_fp8_attention = False
+    base.weight = torch.nn.Parameter(weight, requires_grad=False)
+    impl.wo_a = base
     impl.wo_b = lambda x: x
-    projected = torch.randn(_WO_A_SMALL_M_LIMIT + 1, 1, 2)
+    projected = torch.randn(WO_A_SMALL_M_LIMIT + 1, 1, 2)
 
     with (
         patch("vllm_ascend.attention.dsa_v1.oproj_tp_enable", return_value=False),
@@ -1688,28 +1760,47 @@ def test_single_group_wo_a_matmul_at_small_m_limit_boundary():
             return_value=projected,
         ) as batched,
     ):
-        o_proj_input = torch.randn(_WO_A_SMALL_M_LIMIT, 1, 4)
-        output = torch.empty(_WO_A_SMALL_M_LIMIT, 2)
+        o_proj_input = torch.randn(WO_A_SMALL_M_LIMIT, 1, 4)
+        output = torch.empty(WO_A_SMALL_M_LIMIT, 2)
         impl._forward_o_proj(o_proj_input, output)
         batched.assert_not_called()
 
-        o_proj_input = torch.randn(_WO_A_SMALL_M_LIMIT + 1, 1, 4)
-        output = torch.empty(_WO_A_SMALL_M_LIMIT + 1, 2)
+        o_proj_input = torch.randn(WO_A_SMALL_M_LIMIT + 1, 1, 4)
+        output = torch.empty(WO_A_SMALL_M_LIMIT + 1, 2)
         impl._forward_o_proj(o_proj_input, output)
         batched.assert_called_once()
 
-    expected = projected.reshape(_WO_A_SMALL_M_LIMIT + 1, -1)
+    expected = projected.reshape(WO_A_SMALL_M_LIMIT + 1, -1)
     torch.testing.assert_close(output, expected)
 
 
-def test_quantized_wo_a_single_group_keeps_transpose_batchmatmul():
-    """Quantized wo_a (weight_scale present) with a single local group and fp8
-    attention disabled must stay on the transpose path — never run the plain
-    matmul on the 3D quantized weight."""
+def test_single_group_after_otp_keeps_transpose_batchmatmul():
+    impl = _make_impl()
+    impl.n_local_groups = 2
+    impl.support_fp8_attention = False
+    base = AscendDeepseekV4GroupedWoA.__new__(AscendDeepseekV4GroupedWoA)
+    torch.nn.Module.__init__(base)
+    base.n_local_groups = 1
+    base.support_fp8_attention = False
+    base.weight = torch.nn.Parameter(torch.randn(1, 4, 2), requires_grad=False)
+    impl.wo_a = base
+    exchanged_input = torch.randn(5, 1, 4)
+    expected = torch.randn(5, 1, 2)
+
+    with patch("vllm_ascend.attention.dsa_v1.torch_npu.npu_transpose_batchmatmul", return_value=expected) as batched:
+        actual = impl._wo_a_bmm(exchanged_input)
+
+    batched.assert_called_once()
+    assert actual is expected
+
+
+@pytest.mark.parametrize("internal_layout", [False, True])
+def test_non_nd_wo_a_single_group_keeps_transpose_batchmatmul(internal_layout):
+    """Quantized and private-layout weights use the transpose path."""
     impl = _make_impl()
     impl.n_local_groups = 1
     impl.support_fp8_attention = False
-    impl.wo_a = SimpleNamespace(weight=torch.randn(1, 4, 2), weight_scale=torch.zeros(1))
+    impl.wo_a = SimpleNamespace(weight=torch.randn(1, 4, 2), weight_scale=None if internal_layout else torch.zeros(1))
     impl.wo_b = lambda x: x
     o_proj_input = torch.randn(5, 1, 4)
     output = torch.empty(5, 2)
@@ -1717,6 +1808,7 @@ def test_quantized_wo_a_single_group_keeps_transpose_batchmatmul():
 
     with (
         patch("vllm_ascend.attention.dsa_v1.oproj_tp_enable", return_value=False),
+        patch("vllm_ascend.models.deepseek_v4.grouped_wo_a.is_internal_npu_format", return_value=internal_layout),
         patch("vllm_ascend.attention.dsa_v1.torch_npu.npu_transpose_batchmatmul", return_value=projected) as batched,
     ):
         impl._forward_o_proj(o_proj_input, output)
@@ -1725,8 +1817,11 @@ def test_quantized_wo_a_single_group_keeps_transpose_batchmatmul():
     torch.testing.assert_close(output, projected.reshape(5, -1))
 
 
-def test_a5_bf16_keeps_multistream_overlap_enabled():
+@pytest.mark.parametrize("allow_overlap", [False, True])
+@pytest.mark.parametrize("enable_lora", [False, True])
+def test_a5_bf16_multistream_overlap_follows_lora_config(allow_overlap, enable_lora):
     linear = MagicMock()
+    ascend_config = SimpleNamespace(multistream_dsv4_dsa_overlap=allow_overlap)
     with (
         patch(
             "vllm_ascend.attention.dsa_v1.CVLinearWrapper",
@@ -1734,7 +1829,7 @@ def test_a5_bf16_keeps_multistream_overlap_enabled():
         ),
         patch(
             "vllm_ascend.attention.dsa_v1.get_ascend_config",
-            return_value=SimpleNamespace(multistream_dsv4_dsa_overlap=True),
+            return_value=ascend_config,
         ),
         patch(
             "vllm_ascend.attention.dsa_v1.is_a5_bf16_kv_enabled",
@@ -1753,8 +1848,11 @@ def test_a5_bf16_keeps_multistream_overlap_enabled():
             n_groups=1,
             n_local_groups=1,
             window_size=16,
-            compress_ratio=1,
-            vllm_config=SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="bfloat16")),
+            compress_ratio=4,
+            vllm_config=SimpleNamespace(
+                lora_config=object() if enable_lora else None,
+                cache_config=SimpleNamespace(cache_dtype="bfloat16"),
+            ),
             wq_a=linear,
             wq_b=linear,
             wkv=linear,
@@ -1769,7 +1867,8 @@ def test_a5_bf16_keeps_multistream_overlap_enabled():
             attn_sink=None,
             swa_cache_layer=SimpleNamespace(prefix="swa_cache"),
         )
-    assert impl.multistream_dsv4_dsa_overlap is True
+    assert impl.multistream_dsv4_dsa_overlap is (allow_overlap and not enable_lora)
+    assert ascend_config.multistream_dsv4_dsa_overlap is allow_overlap
 
 
 def test_multistream_prolog_scatters_flat_swa_kv_on_aux_stream():
@@ -1892,9 +1991,13 @@ def test_prepared_cache_rejects_multistream_before_cache_access():
 
 
 def test_dsa_backend_selects_pcp():
-    with (
-        patch("vllm_ascend.attention.dsa_v1.is_pcp_enabled", return_value=True),
-    ):
+    from vllm.compilation.backends import set_model_tag
+
+    config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=8))
+    with patch("vllm_ascend.attention.utils.get_current_vllm_config", return_value=config):
+        with set_model_tag("dspark_head"):
+            assert AscendDSABackend.get_builder_cls() is AscendDSAMetadataBuilder
+            assert AscendDSABackend.get_impl_cls() is AscendDSAImpl
         assert AscendDSABackend.get_builder_cls() is AscendDSAPCPMetadataBuilder
         assert AscendDSABackend.get_impl_cls() is AscendDSAPCPImpl
         assert (
@@ -1909,7 +2012,6 @@ def test_dsa_backend_selects_pcp():
 def test_pcp_metadata_builds_global_view_when_batch_has_prefill():
     """Keep the PCP global path for mixed prefill/decode batches."""
     builder = AscendDSAPCPMetadataBuilder.__new__(AscendDSAPCPMetadataBuilder)
-    builder.use_pcp = True
     builder._is_decode_sharded = False
     builder._pcp_world_size = 2
     builder._pcp_rank = 1
@@ -1960,9 +2062,7 @@ def test_pcp_metadata_builds_global_view_when_batch_has_prefill():
         replace=MagicMock(return_value=local_common),
     )
     gather_block_tables = MagicMock(return_value=global_block_tables)
-    pcp_manager = AscendPCPManager.__new__(AscendPCPManager)
-    pcp_manager._kernel_block_table_groups = {}
-    pcp_manager.dcp_world_size = 1
+    pcp_manager = AscendPCPManager(2, 1, torch.device("cpu"))
     pcp_manager._global_batch = global_batch
     pcp_manager._local_batch = SimpleNamespace(
         num_tokens=local_common.num_actual_tokens,
@@ -1975,9 +2075,8 @@ def test_pcp_metadata_builds_global_view_when_batch_has_prefill():
     )
     pcp_manager._global_batch_slot_mappings = global_slot_mappings
     pcp_manager._hidden_restore_idx = hidden_restore_idx
-    pcp_manager._padded_gather_idx = None
-    pcp_manager._gathered_kv_write_mask = None
     pcp_context = pcp_manager.build_attention_context()
+    assert pcp_context.segments_by_rank is None
     assert torch.equal(pcp_context.local_token_indices, torch.tensor([0, 4], dtype=torch.int64))
     global_metadata = AscendDSAMetadata(
         num_actual_tokens=5,
@@ -2001,6 +2100,7 @@ def test_pcp_metadata_builds_global_view_when_batch_has_prefill():
         autospec=True,
         return_value=local_metadata,
     ) as build_local:
+        common_attn_metadata.pcp_partitioned = True
         common_attn_metadata.pcp_context = pcp_context
         common_attn_metadata.pcp_cache_group_idx = 1
         actual = builder.build(
@@ -2051,7 +2151,6 @@ def test_pcp_graph_decode_builds_only_local_metadata(is_dummy: bool):
     seq_lens = torch.ones(graph_size, dtype=torch.int32) if is_dummy else torch.tensor([8, 9, 0, 0], dtype=torch.int32)
 
     builder = AscendDSAPCPMetadataBuilder.__new__(AscendDSAPCPMetadataBuilder)
-    builder.use_pcp = True
     builder._is_decode_sharded = False
     builder._pcp_world_size = 2
     builder._pcp_rank = 1
@@ -3109,6 +3208,7 @@ def test_dspark_compressed_tq_metadata_keeps_full_context(use_tq, ratio, deferre
     common = SimpleNamespace(
         num_reqs=1,
         num_input_tokens=5,
+        slot_mapping=torch.arange(5, dtype=torch.int32),
         positions=torch.arange(256, 261),
         query_start_loc=query_start_loc,
         query_start_loc_cpu=query_start_loc,
@@ -3190,6 +3290,7 @@ def test_adaptive_query_bound_reaches_metadata(adaptive, prefill_tokens, expecte
     common = SimpleNamespace(
         num_reqs=len(cpu_lengths),
         num_input_tokens=builder.num_actual_tokens,
+        slot_mapping=torch.arange(builder.num_actual_tokens, dtype=torch.int32),
         positions=torch.arange(builder.num_actual_tokens),
         query_start_loc_cpu=torch.tensor([0] + cpu_lengths, dtype=torch.int32).cumsum(0, dtype=torch.int32),
         query_start_loc=torch.tensor([0] + device_lengths, dtype=torch.int32).cumsum(0, dtype=torch.int32),

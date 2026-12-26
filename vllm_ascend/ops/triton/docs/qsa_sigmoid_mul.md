@@ -17,7 +17,7 @@
   are written as zero without reading their input values.
 - **Supported modes**: FP16, BF16 and FP32 NPU tensors, eager execution and NPU
   graph capture/replay. The production QSA optimization bundle is enabled on
-  Ascend A3/A5 only when all companion modules are available. Other devices or
+  Ascend A2/A3/A5 only when all companion modules are available. Other devices or
   unsupported model configurations retain the existing QSA model path.
 - **Production caller**: `AscendQwen4ExpQSAAttention.forward` in
   `vllm_ascend/models/qwen4_exp/qsa.py`, between attention and `o_proj`. It calls

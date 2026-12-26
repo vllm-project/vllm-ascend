@@ -5,8 +5,10 @@
 | Request | Attention path |
 | --- | --- |
 | BF16 prefill with a request plan | Union GBSA |
-| MXFP8 prefill on a KV producer with a request plan | [Restore history and overlay current BF16 rows](union_cache.md), then run Union GBSA |
-| Direct attention, including decode-only graph replay | Standard GBSA with BF16 or [A5 MXFP8](qsa.md) inputs |
+| MXFP8 prefill on a dedicated KV producer with a request plan | [Restore history and overlay current BF16 rows](union_cache.md), then run Union GBSA |
+| MXFP4 prefill on a dedicated KV producer on Ascend 950 | Restore selected historical K/V pages, overlay the current BF16 rows, then run Union GBSA |
+| MXFP4 or MXFP8 on a consumer, combined role or standalone engine | Read packed pages directly with GBSA mode 4 or 6 respectively, including prompt tails and local prefill |
+| Direct attention, including decode-only graph replay | Standard GBSA with BF16, [A5 MXFP8](qsa.md), or Ascend 950 MXFP4 inputs |
 
 - **Packing**: the indexer selects 2048 tokens in groups of four. A compact row therefore contains 512 complete-group IDs followed by three residual-token slots. `pack_qsa_group_indices_npu` writes the complete groups and reconstructs up to three visible residual tokens. `-1` denotes an invalid lane.
 - **Standard GBSA preparation**: `prepare_qsa_gbsa_inputs` compacts valid complete-group IDs, replicates them per KV head, and gathers the request block-table row. By default, padded group tiles of at least 32 lanes sort the valid prefix in ascending order; smaller tiles and `sort_complete_groups=False` preserve selection order. Sparse indices and counts describe complete groups only. GBSA uses `residual_block_mode=1` to include the residual tail implicitly.
@@ -30,6 +32,7 @@ default per-query outputs. The optional packed layout reuses request metadata.
 | token-to-request map | input | `[query_rows]` | int32/int64 |
 | block table | input | `[requests, pages]` | int32, arbitrary positive row/column stride |
 | `query_start_loc` | optional input | `[requests + 1]` | int64 cumulative offsets for packed queries |
+| `used_q_out` | optional in-place output | `[requests]` | contiguous int32 on the same NPU |
 | `saved_row_lengths` | optional attribute | scalar | bool, defaults to False |
 | GBSA sparse indices | output | `[kv_heads, query_rows, groups]` | int32, valid prefix defined by sparse counts |
 | GBSA sparse counts | output | `[kv_heads, query_rows]` | int32, complete-group counts only |
@@ -45,12 +48,90 @@ write effective lengths to a separate vector of the same dtype as the input.
 This requires one query per request in request order. The caller must treat
 aliased outputs as read-only.
 
+For packed MXFP8 queries without a supplied `seqused_q`, the model can
+provide a separate writable `used_q_out` vector. This requires contiguous
+query offsets, INT32 sequence lengths, at least one physical row per
+request on average, and `saved_row_lengths=False`. The first `requests`
+programs each write one element, independent of token ownership, including
+zero spans. The exact reference is
+`torch.minimum(query_start_loc.diff().int(), seq_lens)`. Existing supplied
+lengths are preserved. Short batches and strided offsets use the existing
+fallback. Union prefill does not invoke this packed path.
+
+`WRITE_USED_Q` adds a boolean specialization, not a variant for each
+request count. The caller allocates one INT32 per request in place of the
+unfused length result. No additional persistent workspace is required.
+
 The Qwen3.8 LightningIndexer ABI fixes `token_topk=2048`, `compress_ratio=4`, and therefore `groups=512`. Each page holds 128 tokens.
 Group IDs, tail positions, query positions and sequence lengths must fit INT32 even when their input tensors use INT64. Request IDs must address an existing request; negative indexing follows Torch semantics.
 
 The first `groups` entries in each compact row are group IDs; the final three entries are token positions, with `-1` marking unused tail slots. Let `current_visible = min(max(position + 1, 0), request_length)`. Tail slots are valid when their token positions are nonnegative and below `request_length`. If any are valid, preparation sets the effective visible length to `max(valid_tail_token + 1)`; otherwise it uses `floor(current_visible / 4) * 4`. Complete-group IDs must be nonnegative and less than `floor(effective_visible / 4)` to count as valid.
 
 Only the first `sparse_count[head, row]` output indices may be consumed. The sorting path fills the remaining entries with `-1`; the selection-order path leaves the invalid suffix unspecified. Full-group IDs can be noncontiguous. The effective visible length defines the boundary used for group validity and implicit residual selection; sparse counts give the number of selected complete groups.
+
+### Ascend 950 QSA MXFP4 pages
+
+The QSA cache stores two E2M1 values per byte, with the even channel in the low nibble.
+Each 128-token K page occupies consecutive bytes, followed by the corresponding V page.
+Consecutive K pages (or V pages) can be farther apart when a shared GDN state needs extra space.
+The block table continues to index the 128-token pages. K and V scales use separate contiguous storage.
+GBSA decode uses logical head dimension 192 or 256 for metadata, attention scaling and output.
+Its mode 4 takes E8M0 scales for every group of 32 Q/K channels and a calibrated scale for each V channel.
+The V scale is constant across tokens and repeated in each page's scale storage.
+
+`quantize_qsa_mxfp4` packs Q/K for GBSA and LightningIndexerV2 at head widths 128, 192, and 256.
+It computes one E8M0 exponent per 32 values using ModelSlim FA3's
+`floor(log2(amax * 8/7 + 9.6e-7)) - 2`, including rounding intermediate results to the input dtype.
+It writes contiguous E2M1 bytes and E8M0 scales shaped `[..., D/64, 2]`.
+For every nonempty `[T, 4, 128]` indexer query, one iteration packs the four contiguous heads of a
+token with `DIM=512`. Each head contains four complete 32-channel groups, so this preserves the
+per-head byte order and scales. Other shapes use the individual head width. The packing kernel
+specializes on the tile width. The packer and both cache writers keep the row count dynamic,
+including single-token decode.
+The three MXFP4 kernels cap their one-dimensional grids at
+the vector core count and process remaining rows in grid strides. This also works on backends without
+automatic grid mapping. Finite FP16 maxima that overflow during division use the exponent of 2^16.
+
+`store_qsa_mxfp4_kv` quantizes K and V directly into the cache in one launch. Each iteration handles one
+token and KV head, skips invalid slots, and writes packed K, packed V and E8M0 key scales using each
+destination's strides. V uses the checkpoint's per-channel inverse scale and rounds E2M1 midpoint ties
+away from zero. The original floating-point rows remain available to Union prefill.
+`store_mxfp4_indexer_keys` uses the same Q/K rounding to write compressed D128 keys and four E8M0
+scales per row in one launch. It writes to the original pages even when the reader combines page pairs.
+
+Union prefill uses BF16/FP16 pages. `materialize_prepared_pages` uses the physical page ID and
+the K and V tensors' independent page strides to read either dense or interleaved C4 history.
+It applies each local KV head's K group scales and V channel scales. The scatter reads the
+token, head and channel strides of the original K and V projections independently.
+Mode 4 uses `residual_block_mode=1` for metadata and execution, just like mode 6.
+The indexer budget of 2048 tokens covers 512 complete groups. GBSA adds the final
+one to three visible tokens without evicting a selected group, even at capacity.
+The compressed key writer requires one slot per row. For the main cache, the live
+slot map selects a prefix of possibly padded K/V projections. Neither writer may
+drop a live row because a source tensor or slot map is too short.
+On Ascend 950, `test_qwen4_exp_qsa.py` checks packed bytes and CANN mode 4 decode on dense and interleaved pages.
+`test_qwen4_exp_union_cache.py` checks selected-page restoration and current tokens at both head dimensions.
+
+### MXFP4 decode reference
+
+`test_c4_decode_gbsa` checks page selection, packing and causal tails. The reference calls native
+GBSA mode 4 with hand-packed contiguous pages in request order. It lists the fifth token's group
+explicitly. The QSA path uses a reversed page table, implicit tails and page strides of 128, 256
+and 258 rows. The test checks the signs of the reference markers independently and requires every
+BF16 output element to match the native reference exactly.
+
+On Ascend 950DT with CANN 9.3.0.P253, the positive-peak case gave the following errors against
+the ideal V markers at all three strides. The independently packed native call reproduced them.
+
+| Head dimension | Median absolute error | P99 / max absolute error | P99 / max relative error | Within BF16 mixed tolerance |
+| --- | ---: | ---: | ---: | ---: |
+| 192 | 0.19921875 | 0.265625 | 13.28125% | 0% |
+| 256 | 0.09375 | 0.125 | 6.25% | 0% |
+
+The markers distinguish the selected pages by sign. Their ideal magnitudes omit the numerical
+error of native mode 4, so they cannot serve as a BF16 accuracy reference for this routing test.
+Across the six cases, QSA and native GBSA agreed on all 32,256 elements with zero maximum absolute
+error. This measures agreement with native GBSA and leaves its deviation from ideal attention visible.
 
 ## Constraints
 
@@ -96,13 +177,13 @@ Run CPU semantic coverage with:
 pytest -q tests/ut/models/qwen4_exp/test_attention_dispatch.py tests/ut/models/qwen4_exp/test_gbsa_preparation.py
 ```
 
-Run the native kernel and integration tests on A3 or A5 with:
+Run the native kernel and integration tests on A2, A3 or A5 with:
 
 ```bash
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py
 ```
 
-The file includes independent PyTorch expectations for packing and GBSA preparation, covering residual boundaries, invalid holes, ragged requests, and a non-contiguous block table. Sorting regressions cover shuffled selections at widths 31/128/511/512, both ordering modes, strided columns, and exact INT32/INT64 group IDs above `2^24`; these tests apply to A3 and A5. Packing-width and ragged-table tests marked `Requires Ascend A3` skip on A5. Integer indices, counts, and effective visible lengths require exact equality. Local A3 evidence does not establish A5 execution coverage.
+The file includes independent PyTorch expectations for packing and GBSA preparation, covering residual boundaries, invalid holes, ragged requests, and a non-contiguous block table. Sorting regressions cover shuffled selections at widths 31/128/511/512, both ordering modes, strided columns, and exact INT32/INT64 group IDs above `2^24`; these tests apply to A2, A3 and A5. Incomplete KV-store and ragged-table tests marked `Requires Ascend A2/A3` skip on A5. Integer indices, counts, and effective visible lengths require exact equality. Local A3 evidence does not establish A5 execution coverage.
 
 Run the saved-tail MTP regression separately with:
 
@@ -111,6 +192,15 @@ pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp
 ```
 
 The test checks that complete-group indices, sparse counts, and effective visible lengths follow the saved compact selection during MTP reuse.
+
+The CPU adapter test checks buffer selection, supplied lengths and fallbacks.
+The NPU test replays different offsets and length limits against the exact
+integer reference above.
+
+```bash
+pytest -q tests/ut/models/qwen4_exp/test_gbsa_adapter.py -k mxfp8_packed_query_length_dispatch
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py -k packed_used_q_replay_with_padding
+```
 
 The production QSA-to-CANN GBSA integration path is covered by:
 

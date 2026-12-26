@@ -20,7 +20,8 @@
 
 Source: `vllm_ascend/ops/triton/hisparse.py`. Launch wrappers are in
 `vllm_ascend/hisparse/cache_ops.py` and
-`vllm_ascend/hisparse/recycled_invalidate.py`.
+`vllm_ascend/hisparse/recycled_invalidate.py`. For URMA, `prefetch_followers`
+in `vllm_ascend/hisparse/urma_prefetch.py` calls the public wrapper in `hisparse.py`.
 
 ## Parameters
 
@@ -62,6 +63,54 @@ and runtime share one `AscendTritonJitKernel` instance, registered by the select
 Warmup compiles metadata without executing atomics. Runtime uses explicitly bound
 arguments to avoid repeated Python signature binding. The launcher retains no
 request tensors or outputs.
+
+### `build_urma_descriptors`
+
+On Ascend 950, HiSparse FULL decode uses one launch to prepare the three
+follower packets. The operator computes addresses only. The caller retains
+the registered buffers and submits the copies on the URMA stream.
+
+| Parameter | Direction | Description | Type and layout |
+| --- | --- | --- | --- |
+| `source`, `destination` | Input | Host and Hot row indices | Contiguous INT32 [rows, topk] |
+| `counts` | Input | Number of entries per row | Contiguous INT32 [rows] |
+| `bank` | Output, in place | Three packets with a 64-byte aligned packet stride | Contiguous UINT8 [3, stride_bytes] |
+| `bindings` | Input | Three tuples of arena, Host base, Hot base and shared zero-row address | Runtime byte addresses |
+| `layouts` | Input | Host rows, Hot rows, row bytes, page rows and page stride in bytes per follower | Three integer tuples |
+| `block`, `lanes` | Optional | Tile width (default 128) and programs per row (chosen from rows and topk by default) | Launch parameters |
+
+The caller provides same-device tensors, 1 to 1024 rows and a positive topk
+with fewer than 2^31 slots. Counts are clamped to [0, topk]. Each row starts
+after the sum of preceding clamped counts. Negative indices or out-of-range
+destinations produce zero-length entries. An out-of-range nonnegative source
+with a valid destination reads from the zero row.
+
+Host and Hot row limits are runtime scalars. Their values can vary within
+the same integer type without specializing on each capacity. Two static
+flags let F2 and F3 independently reuse F1's operands when their respective
+Host and Hot limits match F1's. A different limit keeps that follower's
+own bounds. Width, page size and byte stride remain
+per-follower constants. Graph replay uses the limits captured for that graph.
+
+For N = rows × topk, a packet contains N source and N target INT64 byte
+addresses, N INT32 lengths and one INT32 used count per batch of up to
+`MAX_BATCH = 65,536` entries. Column offsets, active byte span and 64-byte
+aligned packet stride are defined once in `vllm_ascend/hisparse/urma_layout.py`
+and shared by bank allocation, Triton descriptor generation and frame unpacking.
+Column offsets use actual N even in a larger bank, while the physical packet
+stride comes from the allocated bank. The wrapper returns `None`. Ignore hole
+addresses and unused packet tails.
+
+When `lanes` is omitted, the wrapper derives a small-batch scheduling target
+from half the device vector cores (`target = max(1, get_vectorcore_num() // 2)`),
+chooses `lanes = min(max(1, (target + rows // 2) // rows), ceil_div(topk, block), 64)`,
+and launches `grid = rows * lanes` programs. This heuristic spreads column tiles
+across multiple programs for small `rows` without starving concurrent
+main-stream AIV kernels, while ensuring at least one program per row for larger
+batches. Rounding to nearest avoids halving parallelism on lower-core SKUs
+(e.g., 56 AIV at `rows = 16` still launches 32 programs), and capping `lanes` by
+`ceil_div(topk, block)` avoids empty tiles and limits repeated per-program
+`counts` prefix scans.
 
 ### `gather_rows_kernel`
 
@@ -199,12 +248,13 @@ the maximum INT64 sentinel. Sorting is performed by the Python wrapper.
   page size. A 128-row page uses one flag and a 1792-row page uses seven.
   Each such scan uploads 4 KiB from fresh pinned memory and reuses the device
   buffer on the bound stream. Tags outside the window stay intact.
-  Smaller batches pass 32 scalar IDs directly, repeating the last ID to fill
-  unused entries. Power-of-two pages use a bit mask and other page sizes
+  Smaller batches pass 32 IDs, repeating the last ID to fill unused entries.
+  Warmup checks whether the compiled launcher takes a tuple or requires
+  separate scalar arguments. Runtime calls reuse that choice.
+  Power-of-two pages use a bit mask and other page sizes
   use inclusive integer slot bounds. Both stay exact at the largest supported slot.
   All three kernels are prewarmed with a negative state sentinel. The worker
-  compiles the tuple signature once and passes its elements individually to
-  the compiled Ascend launcher. Changing IDs or the number of active states
+  compiles the tuple signature once. Changing IDs or the number of active states
   changes runtime arguments or the launch grid.
   Each program covers up to 2048 tags for one group and active state.
 - These operations do not change quantization or Attention arithmetic. Pure
@@ -223,6 +273,14 @@ the maximum INT64 sentinel. Sorting is performed by the Python wrapper.
   resolver is provided; that operation is implemented in AscendC.
 
 ## Test Cases
+
+The URMA test compares packet fields against a CPU reference on Ascend 950.
+The PR integration test replays a graph across the 65,536-entry boundary.
+
+```bash
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hisparse.py -k urma
+pytest -sv tests/e2e/pull_request/one_card/test_hisparse_integration.py -k urma_triton_descriptors
+```
 
 The operator suite covers compact and masked refill, page gaps, padding, changing
 Graph inputs, direct/sorted written-slot invalidation, packed KV write/read,
@@ -261,4 +319,12 @@ runtime.cache_ops.hisparse_gather_compact(
     miss_device_rows,
     miss_counts,
 )
+```
+
+With the follower bindings, layouts and bank prepared by the runtime:
+
+```python
+from vllm_ascend.ops.triton.hisparse import build_urma_descriptors
+
+build_urma_descriptors(source, destination, counts, bank, bindings, layouts)
 ```

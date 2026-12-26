@@ -5,6 +5,7 @@
 import runpy
 from pathlib import Path
 from types import SimpleNamespace as NS
+from typing import Any, cast
 from unittest.mock import Mock
 
 import pytest
@@ -29,7 +30,6 @@ def make_config():
         speculative_config=NS(method="mtp", num_speculative_tokens=4),
         cache_config=NS(
             use_replayssm=True,
-            mamba_cache_mode="none",
             enable_prefix_caching=False,
             mamba_ssm_cache_dtype="auto",
             mamba_cache_dtype="auto",
@@ -137,7 +137,6 @@ def test_speculative_methods_share_recoverssm_validation():
 def test_pd_configuration_preserves_the_same_state_layout(connector, role, method, prefix_caching):
     config = make_config()
     config.cache_config.enable_prefix_caching = prefix_caching
-    config.cache_config.mamba_cache_mode = "align" if prefix_caching else "none"
     config.speculative_config.method = method
     config.parallel_config.tensor_parallel_size = 4
     config.kv_transfer_config = NS(kv_connector=connector, kv_role=role)
@@ -165,15 +164,13 @@ def test_pd_rejects_connectors_without_the_supported_state_transfer_contract(con
 
 @pytest.mark.parametrize("connector", ["MooncakeConnectorV2", "MooncakePullConnector"])
 @pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
-@pytest.mark.parametrize("cache_mode,prefix_caching", [("none", True), ("align", False)])
-def test_pd_rejects_cache_mode_prefix_caching_mismatch(connector, role, cache_mode, prefix_caching, monkeypatch):
-    monkeypatch.setitem(helpers["validate_qwen_gdn_recoverssm"].__globals__, "vllm_version_is", lambda _: True)
+@pytest.mark.parametrize("prefix_caching", [False, True])
+def test_pd_rejects_incompatible_tensor_parallel_layout(connector, role, prefix_caching):
     config = make_config()
-    config.cache_config.mamba_cache_mode = cache_mode
     config.cache_config.enable_prefix_caching = prefix_caching
+    config.parallel_config.tensor_parallel_size = 3
     config.kv_transfer_config = NS(kv_connector=connector, kv_role=role)
-    expected_mode = "align" if prefix_caching else "none"
-    with pytest.raises(ValueError, match=f"requires Mamba cache mode {expected_mode}"):
+    with pytest.raises(ValueError, match="TP size must divide key and value heads"):
         helpers["validate_qwen_gdn_recoverssm"](config)
 
 
@@ -203,21 +200,13 @@ def test_target_selector_rejects_unregistered_derivatives():
     assert not helpers["_uses_gdn_recoverssm"](config)
 
 
-def test_align_with_prefix_caching_is_supported():
+@pytest.mark.parametrize("prefix_caching", [False, True])
+def test_non_pd_preserves_state_geometry_with_or_without_prefix_caching(prefix_caching):
     config = make_config()
-    config.cache_config.mamba_cache_mode = "align"
-    config.cache_config.enable_prefix_caching = True
+    config.cache_config.enable_prefix_caching = prefix_caching
     helpers["validate_qwen_gdn_recoverssm"](config)
 
-
-@pytest.mark.parametrize("cache_mode,prefix_caching", [("none", True), ("align", False)])
-def test_non_pd_rejects_cache_mode_prefix_caching_mismatch(cache_mode, prefix_caching, monkeypatch):
-    monkeypatch.setitem(helpers["validate_qwen_gdn_recoverssm"].__globals__, "vllm_version_is", lambda _: True)
-    config = make_config()
-    config.cache_config.mamba_cache_mode = cache_mode
-    config.cache_config.enable_prefix_caching = prefix_caching
-    with pytest.raises(ValueError, match="requires Mamba cache mode"):
-        helpers["validate_qwen_gdn_recoverssm"](config)
+    assert helpers["gdn_mamba_state_shape_from_config"](config) == (*base_shapes(config), (32, 5, 257))
 
 
 @pytest.mark.parametrize("tp", [1, 4])
@@ -303,8 +292,8 @@ def test_registered_model_and_layer_descriptors_agree(tp, num_spec, enabled, ssm
     base_dtypes = MambaStateDtypeCalculator.gated_delta_net_state_dtype(torch.bfloat16, "auto", ssm_dtype)
     active = enabled and (num_spec or 0) > 0
     expected_dtypes = (*base_dtypes, torch.float32) if active else base_dtypes
-    expected_shapes = AscendGatedDeltaNetAttention.get_state_shape(layer)
-    assert AscendGatedDeltaNetAttention.get_state_dtype(layer) == expected_dtypes
+    expected_shapes = AscendGatedDeltaNetAttention.get_state_shape(cast(AscendGatedDeltaNetAttention, layer))
+    assert AscendGatedDeltaNetAttention.get_state_dtype(cast(AscendGatedDeltaNetAttention, layer)) == expected_dtypes
     assert len(expected_shapes) == len(expected_dtypes) == (3 if active else 2)
     if active:
         assert expected_shapes[2] == (32 // tp, num_spec + 1, 257)
@@ -342,3 +331,64 @@ def test_unsupported_architecture_keeps_base_descriptors():
     config.model_config.hf_config = NS(architectures=["CustomQwenForCausalLM"])
     assert helpers["gdn_mamba_state_shape_from_config"](config) == base_shapes(config)
     assert helpers["gdn_mamba_state_dtype_from_config"](config) == (torch.bfloat16, torch.bfloat16)
+
+
+@pytest.mark.parametrize(
+    ("architecture", "model_type", "enabled"),
+    [
+        ("Qwen4ExpForCausalLM", "qwen4_exp_text", True),
+        ("Qwen4ExpForConditionalGeneration", "qwen4_exp_text", False),
+        ("Qwen4MoeForConditionalGeneration", "qwen4_moe_text", True),
+    ],
+)
+def test_qwen4exp_descriptors_and_selector_boundaries(architecture, model_type, enabled):
+    from vllm_ascend.models.qwen4_exp.model import AscendQwen4ExpForCausalLM, AscendQwen4ExpForConditionalGeneration
+
+    config = make_config()
+    config.model_config.hf_config = NS(architectures=[architecture])
+    config.model_config.hf_text_config.model_type = model_type
+    config.cache_config.use_replayssm = enabled
+    cls: Any = (
+        AscendQwen4ExpForCausalLM if architecture.endswith("ForCausalLM") else AscendQwen4ExpForConditionalGeneration
+    )
+    expected = helpers["gdn_mamba_state_shape_from_config"](config)
+    assert helpers["is_qwen4_exp_gdn_model"](config) is True
+    assert cls.get_mamba_state_shape_from_config(config) == expected and len(expected) == (3 if enabled else 2)
+    assert cls.get_mamba_state_dtype_from_config(config) == helpers["gdn_mamba_state_dtype_from_config"](config)
+
+    # Non-Qwen4 and draft configs must not match Qwen4 GDN selector.
+    config.model_config.hf_config = NS(architectures=["Qwen3_5ForCausalLM"])
+    assert not helpers["is_qwen4_exp_gdn_model"](config)
+    config.model_config.hf_config = NS(architectures=[architecture])
+    config.speculative_config.draft_model_config = config.model_config
+    assert not helpers["is_qwen4_exp_gdn_model"](config)
+
+
+def test_internal_qwen4_mtp_config_has_private_non_recovery_cache(monkeypatch):
+    from vllm.config import CacheConfig
+
+    from vllm_ascend.models.qwen4_exp import mtp as qwen4_mtp
+
+    cache = CacheConfig(use_replayssm=True)
+    cache.use_kda_recoverssm = True
+    draft_model = NS(architectures=["Qwen4ExpMTP"], hf_text_config=NS(model_type="qwen4_exp_mtp"), max_model_len=4096)
+    target_model = NS(
+        architectures=["Qwen4ExpForCausalLM"],
+        hf_text_config=NS(model_type="qwen4_exp_text", mtp_num_hidden_layers=1),
+        max_model_len=4096,
+    )
+    target_cfg = NS(
+        cache_config=cache,
+        model_config=target_model,
+        speculative_config=NS(draft_model_config=draft_model, target_model_config=target_model),
+        quant_config=None,
+    )
+    monkeypatch.setattr(
+        qwen4_mtp,
+        "_upstream_make_draft_vllm_config",
+        lambda cfg, start, *rest: NS(cache_config=cfg.cache_config, quant_config=None),
+    )
+    draft_cfg = qwen4_mtp._make_draft_vllm_config(target_cfg, 36)
+    assert draft_cfg.cache_config is not cache
+    assert not draft_cfg.cache_config.use_replayssm and not draft_cfg.cache_config.use_kda_recoverssm
+    assert target_cfg.cache_config is cache and cache.use_replayssm and cache.use_kda_recoverssm

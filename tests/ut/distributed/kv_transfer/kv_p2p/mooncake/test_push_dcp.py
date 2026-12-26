@@ -7,8 +7,11 @@ from unittest.mock import Mock
 
 import msgspec
 import pytest
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 from tests.ut.distributed.kv_transfer.kv_p2p.mooncake import test_push_sending
+from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.helpers import make_attention_spec, make_group
 from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.test_push_sending import (
     drive,
     multi_cache_remote,
@@ -202,11 +205,15 @@ def test_effective_dcp_depends_on_cache_layout(worker, monkeypatch, kind):
         Mock(
             spec=spec_type,
             dcp_sharded=kind != "swa",
-            is_circular=kind == "circular",
             sfa_dcp_replicated_indexer_size=1,
             indexer_cp_size=1,
         )
     ]
+    if kind == "circular":
+        worker.dcp_size = 2
+        worker.kv_cache_config.kv_cache_groups[0] = make_group(
+            replace(make_attention_spec(4), dcp_sharded=True), CircularBufferManager.config()
+        )
     remote.metadata_by_pp_rank[0].dcp_sharded[:] = [kind != "swa"]
     remote.metadata_by_pp_rank[0].indexer_replication_sizes[:] = [2 if kind == "replicated_indexer" else 1]
     remote.metadata_by_pp_rank[0].layer_dcp_sizes[:] = [2 if kind == "sharded_indexer" else 1]
@@ -257,20 +264,19 @@ def test_dcp_flags_follow_layer_names_across_peers(worker):
 
 
 @pytest.mark.parametrize("p_sharded,d_sharded", [(False, False), (False, True), (True, False), (True, True)])
-def test_full_attention_with_dcp_requires_unsharded_layout(worker, monkeypatch, p_sharded, d_sharded):
-    remote = configure(worker, monkeypatch, dcp=4, tp=4)
+def test_full_attention_with_tp_axis_dcp_requires_unsharded_layout(worker, monkeypatch, p_sharded, d_sharded):
+    # PCP is 1 on both peers, so any DCP sharding here spans TP ranks.
+    remote = configure(worker, monkeypatch, dcp=4, tp=4, pcp=1)
     worker.tp_size = 4
     worker.dcp_size = 2
-    worker.kv_cache_specs = [
-        Mock(spec=push_worker.FullAttentionSpec, dcp_sharded=p_sharded, sliding_window=None, is_circular=False)
-    ]
+    worker.kv_cache_specs = [Mock(spec=AttentionSpec, dcp_sharded=p_sharded)]
     pp = remote.metadata_by_pp_rank[0]
     pp.dcp_sharded[:] = [d_sharded]
     pp.layer_dcp_sizes[:] = [4 if d_sharded else 1]
     worker.transfer_metadata.block_shapes[:] = [[(2, 4, 1)]]
     pp.block_shapes[:] = [[(2, 4, 1)]]
     if p_sharded or d_sharded:
-        with pytest.raises(ValueError, match="Push DCP does not support"):
+        with pytest.raises(ValueError, match="DCP to span exactly the PCP axis"):
             worker._get_transfer_partitions(remote, (0, 0, 0))
     else:
         for p_rank in range(4):

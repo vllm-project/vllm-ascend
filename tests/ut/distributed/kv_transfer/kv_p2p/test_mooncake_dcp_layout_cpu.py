@@ -20,13 +20,10 @@ SOURCE = Path(__file__).resolve().parents[5] / "vllm_ascend/distributed/kv_trans
 
 @pytest.fixture(
     params=[
-        "FullAttentionSpec",
+        "AttentionSpec",
         "MLAAttentionSpec",
         "AscendMLAAttentionSpec",
-        "SlidingWindowSpec",
-        "AscendSlidingWindowMLASpec",
         "AscendSFAIndexerCacheSpec",
-        "UniformTypeKVCacheSpecs",
     ]
 )
 def worker(request):

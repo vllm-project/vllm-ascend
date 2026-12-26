@@ -1,0 +1,6 @@
+pr: 27089
+entries:
+  - category: feature
+    text: >-
+      Added sparse attention for Mistral 5 Nano text generation on Ascend 950DT,
+      supporting up to 1,048,576 tokens including the prompt and output.

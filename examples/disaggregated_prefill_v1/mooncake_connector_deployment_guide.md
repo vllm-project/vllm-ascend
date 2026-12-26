@@ -16,7 +16,7 @@ bash run_prefill.sh
 Content of the run_prefill.sh script
 
 ```shell
-export HCCL_EXEC_TIMEOUT=204
+export HCCL_EXEC_TIMEOUT=3600
 export HCCL_CONNECT_TIMEOUT=120
 export HCCL_IF_IP=localhost
 export GLOO_SOCKET_IFNAME="xxxxxx"
@@ -82,7 +82,7 @@ bash run_decode.sh
 Content of the run_decode.sh script
 
 ```shell
-export HCCL_EXEC_TIMEOUT=204
+export HCCL_EXEC_TIMEOUT=3600
 export HCCL_CONNECT_TIMEOUT=120
 export HCCL_IF_IP=localhost
 export GLOO_SOCKET_IFNAME="xxxxxx"

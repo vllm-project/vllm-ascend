@@ -14,13 +14,7 @@ import torch
 
 import vllm_ascend.worker.v2.sample.apply_top_k_top_p as topk_topp_impl_module
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.triton_kernel_overrides import TRITON_KERNEL_OVERRIDES
-
-# The sampler never passes ``mask_value``, but the registered name sits
-# on upstream's defining module, so any caller following upstream's
-# documented signature reaches this impl. The tests below follow the
-# wrapper's control flow top to bottom, one test per branch.
-_TOPK_TOPP_KEY = "vllm.v1.sample.ops.topk_topp_triton.apply_top_k_top_p_triton"
+from vllm_ascend.triton_kernel_overrides import _TOP_K_TOP_P_TARGET, TRITON_KERNEL_OVERRIDES
 
 
 def _disable_npu_top_k_top_p(monkeypatch):
@@ -31,7 +25,7 @@ def _disable_npu_top_k_top_p(monkeypatch):
 def test_topk_topp_custom_mask_value_no_topk_no_topp_returns_logits(monkeypatch):
     _disable_npu_top_k_top_p(monkeypatch)
     logits = torch.tensor([[4.0, 1.0, float("-inf"), 2.0]])
-    impl = TRITON_KERNEL_OVERRIDES[_TOPK_TOPP_KEY]
+    impl = TRITON_KERNEL_OVERRIDES[_TOP_K_TOP_P_TARGET]
     out = impl(logits.clone(), None, None, mask_value=-100.0)
     # No top-k/top-p means no masked positions; legitimate -inf entries
     # must survive the fill-value rewrite.
@@ -43,7 +37,7 @@ def test_topk_topp_custom_mask_value_fills_masked_positions(style, monkeypatch):
     _disable_npu_top_k_top_p(monkeypatch)
     logits = torch.tensor([[4.0, 1.0, 3.0, 2.0]])
     k = torch.tensor([2], dtype=torch.int32)
-    impl = TRITON_KERNEL_OVERRIDES[_TOPK_TOPP_KEY]
+    impl = TRITON_KERNEL_OVERRIDES[_TOP_K_TOP_P_TARGET]
     if style == "positional":
         out = impl(logits.clone(), k, None, -100.0)
     else:
@@ -68,7 +62,7 @@ def test_topk_topp_custom_mask_value_kept_vs_masked_input_neginf(monkeypatch):
         ]
     )
     k = torch.tensor([4, 2, 3], dtype=torch.int32)
-    impl = TRITON_KERNEL_OVERRIDES[_TOPK_TOPP_KEY]
+    impl = TRITON_KERNEL_OVERRIDES[_TOP_K_TOP_P_TARGET]
     out = impl(logits.clone(), k, None, mask_value=-100.0)
     assert out.tolist() == [
         [4.0, 1.0, float("-inf"), 3.0],
@@ -84,7 +78,7 @@ def test_topk_topp_custom_mask_value_top_p_masks_input_neginf(monkeypatch):
     # token and it takes the fill value; only the top logit survives.
     logits = torch.tensor([[4.0, 1.0, float("-inf"), 3.0]])
     p = torch.tensor([0.5], dtype=torch.float32)
-    impl = TRITON_KERNEL_OVERRIDES[_TOPK_TOPP_KEY]
+    impl = TRITON_KERNEL_OVERRIDES[_TOP_K_TOP_P_TARGET]
     out = impl(logits.clone(), None, p, mask_value=-100.0)
     assert out.tolist() == [[4.0, -100.0, -100.0, -100.0]]
 
@@ -95,7 +89,7 @@ def test_topk_topp_default_mask_value_forwards_to_npu_operator(monkeypatch):
     monkeypatch.setattr(topk_topp_impl_module.torch_npu, "npu_top_k_top_p", fake_op)
     logits = torch.zeros(1, 4)
     k = torch.tensor([2], dtype=torch.int32)
-    impl = TRITON_KERNEL_OVERRIDES[_TOPK_TOPP_KEY]
+    impl = TRITON_KERNEL_OVERRIDES[_TOP_K_TOP_P_TARGET]
     out = impl(logits, k, None, has_topp_only_rows=False)
     fake_op.assert_called_once_with(logits, k=k, p=None)
     assert out is fake_op.return_value
@@ -110,7 +104,7 @@ def test_topk_topp_default_mask_value_masks_with_neg_inf(monkeypatch):
     # The sampler's own calling style: keyword ``has_topp_only_rows`` only.
     logits = torch.tensor([[4.0, 1.0, 3.0, 2.0]])
     k = torch.tensor([2], dtype=torch.int32)
-    impl = TRITON_KERNEL_OVERRIDES[_TOPK_TOPP_KEY]
+    impl = TRITON_KERNEL_OVERRIDES[_TOP_K_TOP_P_TARGET]
     out = impl(logits.clone(), k, None, has_topp_only_rows=False)
     assert out.tolist() == [[4.0, float("-inf"), 3.0, float("-inf")]]
 

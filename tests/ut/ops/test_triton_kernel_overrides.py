@@ -23,6 +23,7 @@ must not trigger ``adapt_patch`` so the table is validated in isolation.
 import importlib
 import inspect
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -42,7 +43,8 @@ from vllm_ascend.utils import vllm_version_is
 # device-function swap that used to be a manual lane (device functions
 # register as raw kernels -- swapped in directly, never wrapped).
 # MRV2 suffix decoding adds four launch adapters.
-EXPECTED_OVERRIDE_COUNT = 27
+# XPress adds two host wrappers.
+EXPECTED_OVERRIDE_COUNT = 29
 
 
 def _resolve(key: str):
@@ -89,22 +91,42 @@ def test_table_covers_the_retired_patch():
     assert len(TRITON_KERNEL_OVERRIDES) == EXPECTED_OVERRIDE_COUNT
 
 
+def test_xpress_overrides_target_both_wrappers():
+    kernels = pytest.importorskip("vllm.v1.worker.gpu.spec_decode.xpress.kernels")
+    from vllm_ascend.ops.triton.spec_decode.fused_add_argmax_to_blk import fused_add_argmax_to_blk
+    from vllm_ascend.ops.triton.spec_decode.xpress_latent_pass import xpress_latent_pass
+
+    for wrapper in (xpress_latent_pass, fused_add_argmax_to_blk):
+        assert TRITON_KERNEL_OVERRIDES[f"{kernels.__name__}.{wrapper.__name__}"] is wrapper
+
+
 def test_register_triton_kernels_hands_over_the_whole_table(monkeypatch):
     import vllm.triton_utils.dispatcher as dispatcher
 
     import vllm_ascend.triton_kernel_overrides as overrides
 
-    seen = {}
-    monkeypatch.setattr(dispatcher, "register_kernels", lambda table: seen.update(table))
+    register = MagicMock()
+    monkeypatch.setattr(dispatcher, "register_kernels", register)
     # Reset the cached registration: the helper may already have run in
     # this session, and the test must observe the handover itself.
     overrides.register_triton_kernels.cache_clear()
     try:
         register_triton_kernels()
-        expected = TRITON_KERNEL_OVERRIDES.copy()
+        expected = TRITON_KERNEL_OVERRIDES
         if not vllm_version_is("0.34.0"):
-            expected["vllm.v1.sample.ops.topk_topp_sampler.apply_top_k_top_p"] = topk_topp_impl_module.apply_top_k_top_p
-        assert seen == expected
+            expected = {
+                **expected,
+                "vllm.models.hy_v4.common.dfly_inputs._build_dfly_reuse_indices_kernel": (
+                    overrides.build_dfly_reuse_indices_kernel
+                ),
+            }
+        register.assert_called_once_with(expected)
+        expected_key = (
+            "vllm.v1.sample.ops.topk_topp_triton.apply_top_k_top_p_triton"
+            if vllm_version_is("0.35.0")
+            else "vllm.v1.worker.gpu.sample.topk_topp_sampler.apply_top_k_top_p"
+        )
+        assert expected[expected_key] is topk_topp_impl_module.apply_top_k_top_p
     finally:
         overrides.register_triton_kernels.cache_clear()
 

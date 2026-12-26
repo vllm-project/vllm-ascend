@@ -3,6 +3,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import gc
+from itertools import product
 
 import numpy as np
 import pytest
@@ -343,10 +344,13 @@ def test_block_verification_preserves_target_distribution(num_speculative_steps,
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
     reason="Requires Ascend A2/A3/A5",
 )
-@pytest.mark.parametrize("placeholder_step", [0, 1])
-@pytest.mark.parametrize("method", ["standard", "synthetic", "block"])
-@pytest.mark.parametrize("has_draft_logits", [True, False])
-@pytest.mark.parametrize("temperature", [0.0, 1.0])
+@pytest.mark.parametrize(
+    "temperature,has_draft_logits,method,placeholder_step",
+    [
+        *product((0.0, 1.0), (True, False), ("standard", "synthetic", "block"), (0, 1)),
+        (1.0, True, "block_entropy", 1),
+    ],
+)
 @torch.inference_mode()
 def test_placeholder_recovers_from_target(placeholder_step, method, has_draft_logits, temperature):
     """Every verification mode must recover a placeholder from the target."""
@@ -366,9 +370,9 @@ def test_placeholder_recovers_from_target(placeholder_step, method, has_draft_lo
     sampled, num_sampled = rejection_sample(
         **inputs,
         num_speculative_steps=3,
-        use_block_verification=method == "block",
+        use_block_verification=method in ("block", "block_entropy"),
         synthetic_conditional_rates=torch.ones(3, device="npu") if method == "synthetic" else None,
-        use_entropy_verify=False,
+        use_entropy_verify=method == "block_entropy",
     )
     assert (num_sampled == placeholder_step + 1).all()
     if temperature == 0.0:
@@ -390,12 +394,31 @@ def test_block_verification_extends_accepted_prefix():
     draft = torch.tensor([0.5, 0.2, 0.3], device="npu")
     inputs = _build_rejection_sample_inputs(target.log(), draft.log(), 3, 1.0, num_trials=8192)
     _, standard_counts = rejection_sample(**inputs, num_speculative_steps=3, use_entropy_verify=False)
-    _, block_counts = rejection_sample(
+    block_tokens, block_counts = rejection_sample(
         **inputs, num_speculative_steps=3, use_block_verification=True, use_entropy_verify=False
     )
     # Exact mean accepted lengths for these distributions are approximately
     # 2.439 (standard) and 2.509 (block); leave room for sampling noise.
     assert block_counts.float().mean().item() > standard_counts.float().mean().item() + 0.02
+
+    # A unit threshold must preserve the block RNG stream and recovery tokens.
+    tokens, counts = rejection_sample(
+        **inputs,
+        num_speculative_steps=3,
+        use_block_verification=True,
+        use_entropy_verify=True,
+        posterior_threshold=1.0,
+        posterior_alpha=0.0,
+    )
+    torch.testing.assert_close(counts, block_counts)
+    valid = torch.arange(4, device="npu")[None, :] < counts[:, None]
+    torch.testing.assert_close(tokens[valid], block_tokens[valid])
+
+    _, relaxed_counts = rejection_sample(
+        **inputs, num_speculative_steps=3, use_block_verification=True, use_entropy_verify=True
+    )
+    assert (relaxed_counts >= block_counts).all()
+    assert (relaxed_counts > block_counts).any()
 
 
 @pytest.mark.skipif(
@@ -489,7 +512,7 @@ def test_block_verification_keeps_greedy_results(has_draft_logits):
     torch.testing.assert_close(sampled[valid], expected[valid])
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Independent draft temperature was added after v0.34.0")
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="The release lacks independent draft temperature")
 @pytest.mark.parametrize("use_block_verification", [False, True])
 @torch.inference_mode()
 def test_independent_draft_temperature(use_block_verification):
@@ -707,3 +730,72 @@ def test_rejection_sample_zero_residual_and_trailing_zero_mass_block():
     )
     assert num_sampled.cpu().tolist() == [1, 1]
     assert sampled[:, 0].cpu().tolist() == [54321, 124 * 1024 + 42]
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="NaN draft-logit fallback is main-only")
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("use_block_verification", [False, True])
+@pytest.mark.parametrize("nan_mode", ["all", "all_neg_inf", "tail_tile", "from_step1"])
+@torch.inference_mode()
+def test_nan_draft_logits_rejected_and_resampled_from_target(use_block_verification, nan_mode):
+    """Unscorable draft logits are rejected and recovered from the target support."""
+    torch.manual_seed(0)
+    device = "npu"
+    num_steps = 5
+    num_trials = 64
+    # Exceed VOCAB_BLOCK_SIZE (8192) so the tail tile has valid tokens and padding.
+    vocab_size = 10000
+    tok_tile0, tok_tile1 = 7, 9000
+
+    # Non-degenerate target across both tiles with a large shift to catch scale mismatches.
+    target_logits_1d = torch.full((vocab_size,), -30.0, device=device)
+    target_logits_1d[tok_tile0] = 50.0
+    target_logits_1d[tok_tile1] = 50.0
+    valid_draft_logits_1d = torch.full((vocab_size,), -30.0, device=device)
+    valid_draft_logits_1d[tok_tile0] = 0.0
+    valid_draft_logits_1d[tok_tile1] = 0.0
+
+    inputs = _build_rejection_sample_inputs(
+        target_logits_1d=target_logits_1d,
+        draft_logits_1d=valid_draft_logits_1d,
+        num_speculative_steps=num_steps,
+        temperature=0.6,
+        num_trials=num_trials,
+    )
+    draft_tokens = inputs["draft_sampled"].view(num_trials, num_steps + 1)
+    if nan_mode == "all":
+        inputs["draft_logits_cache"].fill_(float("nan"))
+        draft_tokens[:, 1:] = 0
+    elif nan_mode == "all_neg_inf":
+        inputs["draft_logits_cache"].fill_(float("-inf"))
+        draft_tokens[:, 1:] = 0
+    elif nan_mode == "tail_tile":
+        inputs["draft_logits_cache"][:, :, 8192:].fill_(float("nan"))
+        draft_tokens[:, 1:] = tok_tile0
+    else:
+        inputs["draft_logits_cache"][:, 0, :].fill_(float("-inf"))
+        inputs["draft_logits_cache"][:, 0, tok_tile0] = 0.0
+        inputs["draft_logits_cache"][:, 1:, 8192:].fill_(float("nan"))
+        draft_tokens[:, 1] = tok_tile0
+        draft_tokens[:, 2:] = 0
+
+    sampled, num_sampled = rejection_sample(
+        **inputs,
+        num_speculative_steps=num_steps,
+        use_block_verification=use_block_verification,
+        use_entropy_verify=False,
+    )
+    if nan_mode == "from_step1":
+        assert ((num_sampled == 1) | (num_sampled == 2)).all()
+        accepted = num_sampled == 2
+        rejected = num_sampled == 1
+        assert accepted.any() and rejected.any()
+        assert (sampled[accepted, 0] == tok_tile0).all()
+        assert set(sampled[accepted, 1].tolist()) == {tok_tile0, tok_tile1}
+        assert (sampled[rejected, 0] == tok_tile1).all()
+    else:
+        assert num_sampled.tolist() == [1] * num_trials
+        assert set(sampled[:, 0].tolist()) == {tok_tile0, tok_tile1}

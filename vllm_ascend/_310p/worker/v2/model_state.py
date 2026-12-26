@@ -144,7 +144,7 @@ class _Ascend310PModelStateMixin:
         vllm_config = getattr(self, "vllm_config", None)
         spec_config = None if vllm_config is None else vllm_config.speculative_config
         draft_temperature_scale = None
-        if spec_config is not None and not vllm_version_is("0.34.0"):
+        if spec_config is not None and not vllm_version_is("0.35.0"):
             draft_temperature_scale = spec_config.draft_temperature_scale
         base_sampler = Ascend310PSampler(
             max_num_reqs,
@@ -384,7 +384,7 @@ class Ascend310PMambaHybridModelState(_Ascend310PModelStateMixin, AscendMambaHyb
             num_accepted_tokens=num_accepted_tokens,
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
         )
-        if not vllm_version_is("0.34.0"):
+        if not vllm_version_is("0.35.0"):
             model_specific_metadata.mamba_prefill_checkpoints = input_batch.mamba_prefill_checkpoints
         self.attn_metadata = build_attn_metadata(
             attn_groups=attn_groups,

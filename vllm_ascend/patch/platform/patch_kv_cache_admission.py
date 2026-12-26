@@ -10,6 +10,8 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SlidingWindowManager,
 )
 
+from vllm_ascend.utils import vllm_version_is
+
 _ORIGINAL_GET_NUM_BLOCKS_TO_ALLOCATE = SingleTypeKVCacheManager.get_num_blocks_to_allocate
 
 
@@ -67,5 +69,6 @@ def get_num_blocks_to_allocate(
     return num_blocks
 
 
-SlidingWindowManager.get_num_blocks_to_allocate = get_num_blocks_to_allocate
-ChunkedLocalAttentionManager.get_num_blocks_to_allocate = get_num_blocks_to_allocate
+if vllm_version_is("0.35.0"):
+    SlidingWindowManager.get_num_blocks_to_allocate = get_num_blocks_to_allocate
+    ChunkedLocalAttentionManager.get_num_blocks_to_allocate = get_num_blocks_to_allocate

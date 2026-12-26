@@ -25,6 +25,9 @@ import numpy as np
 import torch
 import vllm.v1.worker.gpu.buffer_utils
 from vllm.logger import logger
+from vllm.utils.torch_utils import async_tensor_h2d
+
+from vllm_ascend.utils import vllm_version_is
 
 
 def check_triton_ascend_version_valid() -> bool:
@@ -254,6 +257,26 @@ class UvaBufferWrapper:
 
 
 vllm.v1.worker.gpu.buffer_utils.UvaBuffer = UvaBufferWrapper
+
+
+def _prompt_embeds_device_readable(self, tensor: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    if self.use_uva and is_uva_available():
+        import vllm_ascend.vllm_ascend_C  # type: ignore[import-untyped]  # noqa: F401
+
+        if not (tensor.is_pinned() and tensor.dtype == dtype and tensor.is_contiguous()):
+            tensor = torch.empty(tensor.shape, dtype=dtype, device="cpu", pin_memory=True).copy_(tensor)
+        # PromptEmbedsState stores data_ptr() in the kernel's pointer table.
+        # Only the mapped view provides a device address for pinned host data.
+        view = torch.ops._C_ascend.get_npu_view_from_cpu_tensor(tensor)
+        if view is not None:
+            return view
+    return async_tensor_h2d(tensor, device=self.device, dtype=dtype).contiguous()
+
+
+if not vllm_version_is("0.35.0"):
+    from vllm.v1.worker.gpu.model_states.prompt_embeds import PromptEmbedsState
+
+    PromptEmbedsState._device_readable = _prompt_embeds_device_readable
 
 
 def _copy_chunks_to_uva(self, chunks: Sequence, n: int) -> torch.Tensor:
