@@ -273,6 +273,46 @@ def maybe_auto_detect_quantization(vllm_config) -> None:
 
 
 def enable_fa_quant(vllm_config, layer_name=None, *, draft_quant_config: "QuantizationConfig | None" = None) -> bool:
+    """Decide whether the FlashAttention path should read quantized KV cache.
+
+    A quantized (``fp8`` / ``int8``) KV cache is only served through the
+    FlashAttention quantization path for MLA models whose checkpoint carries a
+    matching quantization recipe.  This helper centralizes that decision so the
+    attention backend, the KV-cache placement logic and the ModelSlim config all
+    reach the same verdict.
+
+    The gate is evaluated in this order:
+
+    1. Return ``False`` when the model config is missing or the model does not
+       use MLA, and for models whose main attention cache is handled by SFA
+       (sparse attention), which keeps its own cache.
+    2. For a DSpark draft, return ``False`` when the draft is allowed to keep a
+       floating-point KV cache, since it then inherits the target cache dtype.
+    3. Return ``False`` unless ``cache_config.cache_dtype`` is ``"fp8"`` or
+       ``"int8"``, and unless the rank is a KV consumer or the hardware profile
+       supports FP8 attention.
+    4. If the checkpoint provides a FlashAttention recipe, answer per layer when
+       *layer_name* is given and ``True`` otherwise.  With no usable recipe the
+       requested quantization cannot be honored, so a ``ValueError`` is raised.
+
+    Args:
+        vllm_config: The (possibly draft) ``VllmConfig`` under evaluation.
+        layer_name: Optional fully-qualified attention layer name.  When given,
+            the answer is narrowed to that layer via
+            ``QuantizationConfig.enabling_fa_quant``.
+        draft_quant_config: Quantization config of the draft model for DSpark
+            speculative decoding.  When omitted, it is resolved from
+            *vllm_config*.
+
+    Returns:
+        ``True`` if the KV cache of this layer (or of the model) is quantized
+        and the FlashAttention quantization path should be taken.
+
+    Raises:
+        ValueError: If the KV cache dtype requests quantization but neither the
+            checkpoint nor the runtime options (``--kv-cache-dtype``) provide a
+            usable quantization recipe.
+    """
     model_config = getattr(vllm_config, "model_config", None)
     quant_config = getattr(vllm_config, "quant_config", None)
     speculative_config = getattr(vllm_config, "speculative_config", None)
