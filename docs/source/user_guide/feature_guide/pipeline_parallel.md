@@ -396,11 +396,6 @@ Omit `--enforce-eager` on the Decode worker.
 --speculative-config '{"method":"dfly","num_speculative_tokens":5}'
 ```
 
-If the standard Mooncake pull worker exclusively owns the transfer engine,
-set `close_dedicated_pull_engine` to `true` in `kv_connector_extra_config`
-to drain pending reads and unregister KV buffers during shutdown. Leave it
-at the default `false` when sharing an engine across connectors.
-
 ### PP in P/D-Disaggregated Serving
 
 PP is commonly enabled on the Prefill node, while the Decode node remains

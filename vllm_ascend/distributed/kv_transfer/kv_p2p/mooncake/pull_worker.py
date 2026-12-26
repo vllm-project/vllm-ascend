@@ -62,17 +62,12 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
     batch_transfer_sync_read,
-    global_te,
     invalidate_cached_metadata,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     as_uint64_transfer_array,
     concat_uint64_chunks,
 )
-
-
-class _PullQueueClosed(Exception):
-    pass
 
 
 class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
@@ -181,7 +176,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         self.remote_layer_index_pairs: LRUCache[str, dict[int, list[tuple[int, int]]]] = LRUCache(
             maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE
         )
-        self.request_queue: queue.Queue[tuple[str, dict[str, ReqMeta]] | None] = queue.Queue()
+        self.request_queue: queue.Queue[tuple[str, dict[str, ReqMeta]]] = queue.Queue()
         self.finished_requests: queue.SimpleQueue[tuple[str, bool]] = queue.SimpleQueue()
         self.invalid_block_ids: set[int] = set()
         self.invalid_block_ids_lock = threading.Lock()
@@ -231,27 +226,8 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         """Consume queued requests and invoke the transfer implementation."""
         torch.npu.set_device(self.device)
         self.ready_event.set()
-        try:
-            while True:
-                self._process_next()
-        except _PullQueueClosed:
-            return
-
-    def _next_item(self) -> tuple[str, dict[str, ReqMeta]]:
-        item = self.request_queue.get()
-        if item is None:
-            self.request_queue.task_done()
-            raise _PullQueueClosed
-        return item
-
-    def drain_and_close(self) -> None:
-        """The caller has stopped scheduling. Join the submitter before its READ executor."""
-        self.request_queue.put(None)
-        self.join(timeout=60)
-        if self.is_alive() or self.request_queue.unfinished_tasks:
-            raise RuntimeError("Mooncake pull queue did not drain before shutdown")
-        self.executor.shutdown(wait=True)
-        self.engine = None
+        while True:
+            self._process_next()
 
     def _allocate_selection_index_offset(self, remote_engine_id: str, count: int) -> int:
         """Reserve consecutive replica indices on the receiving thread across queue items."""
@@ -266,7 +242,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
 
     def _process_next_request(self) -> None:
         """Process one queue item with independent request completion."""
-        remote_engine_id, requests = self._next_item()
+        remote_engine_id, requests = self.request_queue.get()
         try:
             try:
                 endpoints = {(request.remote_host, request.remote_port) for request in requests.values()}
@@ -302,7 +278,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
 
     def _process_next_batch(self) -> None:
         """Process one queue item with a batch completion barrier."""
-        remote_engine_id, requests = self._next_item()
+        remote_engine_id, requests = self.request_queue.get()
         try:
             failed_request_ids: set[str] = set()
             future_to_task: dict[Future[None], tuple[int, int, int, set[str]]] = {}
@@ -1693,20 +1669,6 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
     ) -> None:
         super().__init__(vllm_config, engine_id, kv_cache_config)
         self._recving_thread: MooncakePullRecvingThread | None = None
-
-    def close_dedicated_transfer_engine(self) -> None:
-        """Close a dedicated pull engine while device and KV storage are still alive."""
-        if self.engine is None:
-            return
-        if self.engine is not global_te.transfer_engine or not global_te.registered_buffers:
-            raise RuntimeError("Expected a dedicated registered Mooncake engine")
-        if self._recving_thread is not None:
-            self._recving_thread.drain_and_close()
-            self._recving_thread = None
-        global_te.unregister_buffer()
-        self.engine = None
-        regions = global_te.release_engine_and_registrations()
-        logger.info("Closed dedicated Mooncake pull engine after unregistering %d regions", len(regions))
 
     def _build_recving_thread(
         self, thread_cls: type[_ReceivingThreadT], ready_event: threading.Event, **kwargs: Any
