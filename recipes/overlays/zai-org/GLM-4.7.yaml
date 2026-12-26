@@ -102,7 +102,6 @@ variants:
       OMP_NUM_THREADS: '1'
       PYTORCH_NPU_ALLOC_CONF: 'expandable_segments:True'
       HCCL_OP_EXPANSION_MODE: 'AIV'
-      VLLM_ASCEND_BALANCE_SCHEDULING: '1'
       VLLM_ASCEND_ENABLE_TOPK_OPTIMIZE: '1'
     hardware_overrides:
       ascend_910c:
@@ -298,12 +297,11 @@ presets:
       OMP_NUM_THREADS: '1'
       PYTORCH_NPU_ALLOC_CONF: 'expandable_segments:True'
       HCCL_OP_EXPANSION_MODE: 'AIV'
-      VLLM_ASCEND_BALANCE_SCHEDULING: '1'
       VLLM_ASCEND_ENABLE_TOPK_OPTIMIZE: '1'
     runbook: |
       ## Evidence and versions
 
-      - Source: tutorial section 5.2 (v0.23.0 docs), transcribed value-by-value.
+      - Source: tutorial section 5.2 (v0.23.0 docs).
         Not validated first-party; rendering verified against the official
         builder.
       - Image pinned by this preset: quay.io/ascend/vllm-ascend:v0.23.0.post1
@@ -391,10 +389,6 @@ presets:
       - The --profiler-config on both pools is transcribed from the tutorial's
         PD commands verbatim. VLLM_USE_RUST_FRONTEND=0 is the builder's pin
         for every Ascend PD pool; the tutorial does not set the variable.
-        VLLM_ASCEND_BALANCE_SCHEDULING: '0' is stated on
-        both pools so the variant's single-node value (1) does not carry
-        over; 0 is the engine default on the pinned image, and the tutorial's
-        PD blocks do not set the variable.
       - Each pool carries the builder's per-pool ASCEND_RT_VISIBLE_DEVICES
         list.
       - Placeholders: $PREFILL_NODE_1 / $DECODE_NODE_1 are the pool rendezvous
@@ -456,9 +450,6 @@ presets:
           # value over the variant's.
           - '--compilation-config'
         env:
-          # Explicit 0: the variant's BALANCE_SCHEDULING=1 must not leak into the
-          # PD pools (the tutorial PD blocks do not set it; engine default is 0).
-          VLLM_ASCEND_BALANCE_SCHEDULING: '0'
           HCCL_IF_IP: $PREFILL_NODE_1
           GLOO_SOCKET_IFNAME: $IFACE_NAME
           TP_SOCKET_IFNAME: $IFACE_NAME
@@ -515,9 +506,6 @@ presets:
           - '--additional-config'
           - '{"recompute_scheduler_enable": true, "enable_shared_expert_dp": true, "ascend_fusion_config": {"fusion_ops_gmmswigluquant": false}}'
         env:
-          # Explicit 0: the variant's BALANCE_SCHEDULING=1 must not leak into the
-          # PD pools (the tutorial PD blocks do not set it; engine default is 0).
-          VLLM_ASCEND_BALANCE_SCHEDULING: '0'
           HCCL_IF_IP: $DECODE_NODE_1
           GLOO_SOCKET_IFNAME: $IFACE_NAME
           TP_SOCKET_IFNAME: $IFACE_NAME
@@ -655,7 +643,6 @@ guide_sections:
     export OMP_NUM_THREADS=1
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export HCCL_OP_EXPANSION_MODE=AIV
-    export VLLM_ASCEND_BALANCE_SCHEDULING=1
     export VLLM_ASCEND_ENABLE_TOPK_OPTIMIZE=1
 
     vllm serve /path/to/GLM-4.7-W8A8-floatmtp \

@@ -114,7 +114,6 @@ presets:
     - '1'
     env:
       HCCL_BUFFSIZE: '200'
-      VLLM_ASCEND_BALANCE_SCHEDULING: '1'
       VLLM_ASCEND_ENABLE_MLAPO: '1'
       VLLM_ASCEND_ENABLE_FLASHCOMM1: '1'
     runbook: |
@@ -165,7 +164,6 @@ presets:
       TP_SOCKET_IFNAME: $IFACE_NAME
       HCCL_SOCKET_IFNAME: $IFACE_NAME
       HCCL_BUFFSIZE: '200'
-      VLLM_ASCEND_BALANCE_SCHEDULING: '1'
       VLLM_ASCEND_ENABLE_FLASHCOMM1: '1'
     runbook: |
       Two A3 nodes with internal data-parallel load balancing (one TP16 rank per host, global DP2). Set LOCAL_IP and IFACE_NAME on each host; HEAD_IP points to the first host, and the second host runs headless. Verified on 32-question GSM8K-Lite (32/32).

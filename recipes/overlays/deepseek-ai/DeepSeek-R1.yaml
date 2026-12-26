@@ -89,7 +89,6 @@ variants:
       - '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
     extra_env:
       HCCL_OP_EXPANSION_MODE: 'AIV'
-      VLLM_ASCEND_BALANCE_SCHEDULING: '1'
       PYTORCH_NPU_ALLOC_CONF: 'expandable_segments:True'
     hardware_overrides:
       ascend_910c:
@@ -294,9 +293,7 @@ presets:
         metadata blocks, which the guide leaves implicit, and pins
         VLLM_USE_RUST_FRONTEND=0 on every Ascend PD pool (the guide does not
         set the variable).
-      - VLLM_ASCEND_BALANCE_SCHEDULING: '0' is stated on both pools so the
-        variant's single-node value (1) does not carry over; the guide's PD
-        blocks do not set the variable. VLLM_HOST_IP is the builder's
+      - VLLM_HOST_IP is the builder's
         per-pool addition beside HCCL_IF_IP (the guide's scripts set only
         HCCL_IF_IP) — DeepSeek-V3.1 overlay precedent.
       - Each pool carries the builder's per-pool ASCEND_RT_VISIBLE_DEVICES
@@ -345,10 +342,6 @@ presets:
           # value over the variant's.
           - '--compilation-config'
         env:
-          # Explicit 0: the variant's BALANCE_SCHEDULING=1 must not leak into
-          # the PD pools (the guide's PD blocks do not set it; the tutorial's
-          # section 5.1 also notes it is not recommended with PD separation).
-          VLLM_ASCEND_BALANCE_SCHEDULING: '0'
           HCCL_IF_IP: $PREFILL_NODE_1
           VLLM_HOST_IP: $PREFILL_NODE_1
           HCCL_SOCKET_IFNAME: $IFACE_NAME
@@ -407,10 +400,6 @@ presets:
           - '--additional-config'
           - '{"recompute_scheduler_enable":true,"multistream_overlap_shared_expert": true,"finegrained_tp_config": {"lmhead_tensor_parallel_size":16}}'
         env:
-          # Explicit 0: the variant's BALANCE_SCHEDULING=1 must not leak into
-          # the PD pools (the guide's PD blocks do not set it; the tutorial's
-          # section 5.1 also notes it is not recommended with PD separation).
-          VLLM_ASCEND_BALANCE_SCHEDULING: '0'
           HCCL_IF_IP: $DECODE_NODE_1
           VLLM_HOST_IP: $DECODE_NODE_1
           HCCL_SOCKET_IFNAME: $IFACE_NAME
@@ -558,7 +547,6 @@ guide_sections:
     export GLOO_SOCKET_IFNAME=$nic_name
     export TP_SOCKET_IFNAME=$nic_name
     export HCCL_SOCKET_IFNAME=$nic_name
-    export VLLM_ASCEND_BALANCE_SCHEDULING=1
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
     vllm serve vllm-ascend/DeepSeek-R1-W8A8 \
