@@ -1301,17 +1301,6 @@ guide_sections:
 #         roles:
 #           prefill: {nodes: 2, tp: 8}
 #           decode: {nodes: 2, tp: 4}
-#       hybrid:
-#         label: Hybrid connector
-#         roles:
-#           prefill:
-#             json_args:
-#               --kv-transfer-config:
-#                 MooncakeConnectorV2: {kv_connector: MooncakeHybridConnector, kv_port: 30000}
-#           decode:
-#             json_args:
-#               --kv-transfer-config:
-#                 MooncakeConnectorV2: {kv_connector: MooncakeHybridConnector, kv_port: 31000}
 #       v1:
 #         label: V1 connector
 #         roles:
@@ -1396,9 +1385,8 @@ guide_sections:
 # END D03
 
 # D04  External DEP with Prefill context parallelism
-# This example uses inferred DP with PP1 and external balancing. With PCP, Hybrid requires
-# PP1, DCP1 and Prefill TP at least as large as Decode TP. Use V2 here and check the image
-# supports multi-port PCP. For PP with PCP see D13.
+# This example uses inferred DP with PP1 and external balancing. Use V2 here and check
+# that the image supports multi-port PCP. For PP with PCP see D13.
 # BEGIN D04
 # presets:
 #   pd_prefill_pcp:

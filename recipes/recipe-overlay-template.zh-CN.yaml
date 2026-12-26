@@ -1323,17 +1323,6 @@ guide_sections:
 #         roles:
 #           prefill: {nodes: 2, tp: 8}
 #           decode: {nodes: 2, tp: 4}
-#       hybrid:
-#         label: Hybrid connector
-#         roles:
-#           prefill:
-#             json_args:
-#               --kv-transfer-config:
-#                 MooncakeConnectorV2: {kv_connector: MooncakeHybridConnector, kv_port: 30000}
-#           decode:
-#             json_args:
-#               --kv-transfer-config:
-#                 MooncakeConnectorV2: {kv_connector: MooncakeHybridConnector, kv_port: 31000}
 #       v1:
 #         label: V1 connector
 #         roles:
@@ -1419,7 +1408,6 @@ guide_sections:
 
 # D04  外部 DEP 与 Prefill 上下文并行
 # 此处用 PP1 和外部负载均衡推导 DP。
-# PCP 搭配 Hybrid 时要求 PP1、DCP1 且 Prefill TP 不小于 Decode TP。
 # 本例选择 V2，请核实镜像支持多端口 PCP。
 # PP 与 PCP 组合见 D13。
 # BEGIN D04

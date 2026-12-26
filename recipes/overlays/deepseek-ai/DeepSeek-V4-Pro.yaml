@@ -464,8 +464,7 @@ presets:
       frontend: python
     remove_args:
       # Guard: drop --data-parallel-hybrid-lb; the builder emits it on
-      # multi-node DEP pools and the tutorial PD commands do not carry it
-      # (MooncakeHybridConnector here is the KV connector, unrelated).
+      # multi-node DEP pools and the tutorial PD commands do not carry it.
       - '--data-parallel-hybrid-lb'
       # The validated W4A8 PD commands omit the KV cache dtype flag.
       - '--kv-cache-dtype'
@@ -503,7 +502,7 @@ presets:
       --served-model-name dsv4 rename is omitted (page curls use the
       variant model_id), matching the recipe family treatment. The tutorial
       deploys Mooncake and the PD proxy outside the engine commands. This
-      lane uses MooncakeHybridConnector per the tutorial. Note that the
+      lane uses MooncakeConnectorV2 per the tutorial. Note that the
       tutorial §5.1 A2 tab currently shows the w4a8-mtp checkpoint for the
       co-located lane, while this PD lane (and the co-located preset above)
       documents the 0813-w4a8 checkpoint. The 950DT presets below use the
@@ -569,7 +568,7 @@ presets:
           TP_SOCKET_IFNAME: $IFACE_NAME
         json_args:
           --kv-transfer-config:
-            kv_connector: MooncakeHybridConnector
+            kv_connector: MooncakeConnectorV2
             kv_role: kv_producer
             kv_port: '30000'
             kv_connector_extra_config:
@@ -633,7 +632,7 @@ presets:
           TP_SOCKET_IFNAME: $IFACE_NAME
         json_args:
           --kv-transfer-config:
-            kv_connector: MooncakeHybridConnector
+            kv_connector: MooncakeConnectorV2
             kv_role: kv_consumer
             kv_port: '30100'
             kv_connector_extra_config:

@@ -22,7 +22,7 @@ ModelRunner V2. The integration has been validated with vLLM v0.34.0.
 | Model | Sparse-attention models with `index_topk`; compressed-cache models with `compress_ratios` are not supported. Validated model: GLM-5.2 W4A8. |
 | KV format | BF16 main KV; packed main KV formats such as C8, TQ4 and HIF8 are not supported. Device-resident INT8 indexer KV is supported separately. |
 | Parallelism | Decode supports TP and DP. Context parallelism and pipeline parallelism are not supported for sparse offload. |
-| Transport | Pull mode only: keep `use_layerwise=false`. `MooncakePullConnector`, `MooncakeLayerwiseConnector` and wrapping this feature in `MultiConnector` are not supported. |
+| Transport | Pull mode only: keep `use_layerwise=false`. `MooncakePullConnector` and wrapping this feature in `MultiConnector` are not supported. |
 | Attention | Use LIM + Copy-SFA with `use_fused_overlap=false`. DSpark and `PreemptOffloadConnector` cannot be combined with this feature. |
 | Transfer failure | D requires `kv_load_failure_policy="fail"`. Recovery by recomputing failed transfers locally is not supported. |
 

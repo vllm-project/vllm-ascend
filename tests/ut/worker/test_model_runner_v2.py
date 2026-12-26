@@ -2936,7 +2936,7 @@ def test_device_only_cpu_lengths_remain_upper_bounds_without_event_wait():
 
 @pytest.mark.parametrize(
     "connector,role,colocated",
-    [(None, None, True), ("AscendStoreConnector", "kv_both", True), ("MooncakeHybridConnector", "kv_consumer", False)],
+    [(None, None, True), ("AscendStoreConnector", "kv_both", True), ("MooncakeConnectorV2", "kv_consumer", False)],
 )
 def test_flashmla_async_dspark_syncs_rejected_lengths_for_colocated_batches(connector, role, colocated):
     runner, output, batch, _ = _prepare_inputs_runner(speculator=True)

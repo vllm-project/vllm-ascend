@@ -813,7 +813,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
                 --quantization ascend \
                 --enforce-eager \
                 --additional-config '{"enable_cpu_binding": true, "enable_fused_mc2": 1}' \
-                --kv-transfer-config '{"kv_connector": "MooncakeHybridConnector",
+                --kv-transfer-config '{"kv_connector": "MooncakeConnectorV2",
                 "kv_role": "kv_producer",
                 "kv_port": "30000",
                 "kv_connector_extra_config": {
@@ -881,7 +881,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
                 --quantization ascend \
                 --speculative-config '{"num_speculative_tokens": 5,"method": "dspark"}' \
                 --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
-                --kv-transfer-config '{"kv_connector": "MooncakeHybridConnector",
+                --kv-transfer-config '{"kv_connector": "MooncakeConnectorV2",
                 "kv_role": "kv_consumer",
                 "kv_port": "30100",
                 "kv_connector_extra_config": {
@@ -943,7 +943,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
         The measured setup used the A2 DSpark image, Model Runner V2, Prefill eager mode and Decode target/draft graph mode. It also included runtime changes for UVA dirty tracking, exact request-hash reuse and RoPE capacity, which this documentation update does not deliver. Pin the image, model and loaded code when reproducing measurements. Revalidate these settings on a different build, including the A2 image described in Section 4.1.
 
     !!! warning "Topology and dispatch limits"
-        Keep `PP1 × PCP8` with `MooncakeHybridConnector`. The validated implementation rejects simultaneous PP>1 and PCP>1. The A2 dispatch path requires `D max-num-seqs × (1 + draft tokens) <= 256`; the standard pair is `42 × (1 + 5) = 252`. Other measured pairs (for example 2/85, 4/51 and 1/128) are scenario-specific; changing the draft length changes the legal request capacity. The standard is 5/42.
+        Keep `PP1 × PCP8` with `MooncakeConnectorV2`. The A2 dispatch path requires `D max-num-seqs × (1 + draft tokens) <= 256`; the standard pair is `42 × (1 + 5) = 252`. Other measured pairs (for example 2/85, 4/51 and 1/128) are scenario-specific; changing the draft length changes the legal request capacity. The standard is 5/42.
 
     **Standard server settings.** Use the P/D scripts below as the standard. P `--max-num-batched-tokens 8192` applies to every profile; revalidate KV capacity before raising it.
 
@@ -1010,7 +1010,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
     export VLLM_SERVER_DEV_MODE=1
 
     kv_config='{
-      "kv_connector": "MooncakeHybridConnector",
+      "kv_connector": "MooncakeConnectorV2",
       "kv_role": "kv_producer",
       "kv_port": "30000",
       "kv_connector_extra_config": {
@@ -1091,7 +1091,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
       global_rank=$((local_rank + rank_offset))
       export ASCEND_RT_VISIBLE_DEVICES="$local_rank"
       kv_config='{
-        "kv_connector": "MooncakeHybridConnector",
+        "kv_connector": "MooncakeConnectorV2",
         "kv_role": "kv_consumer",
         "kv_port": "30100",
         "kv_connector_extra_config": {
@@ -1488,7 +1488,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
     The deployment follows the same Memcache service setup as
     [DeepSeek-V4.1-Flash](DeepSeek-V4.1-Flash.md#5421-prepare-the-memcache-services),
     while all non-pooling options and the parallel layout follow
-    [the A3 PD deployment example](#a3-series-pd-separation-deployment-with-dspark) tab in Section 5.2. `MooncakeHybridConnector`
+    [the A3 PD deployment example](#a3-series-pd-separation-deployment-with-dspark) tab in Section 5.2. `MooncakeConnectorV2`
     continues to transfer KV
     cache from Prefill to Decode, while `AscendStoreConnector` stores reusable KV
     cache in Memcache. Both connectors are configured as children of
@@ -1718,7 +1718,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
             "kv_connector_extra_config": {
                 "connectors": [
                     {
-                        "kv_connector": "MooncakeHybridConnector",
+                        "kv_connector": "MooncakeConnectorV2",
                         "kv_role": "kv_producer",
                         "kv_port": "30000",
                         "kv_connector_extra_config": {
@@ -1823,7 +1823,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
             "kv_connector_extra_config": {
                 "connectors": [
                     {
-                        "kv_connector": "MooncakeHybridConnector",
+                        "kv_connector": "MooncakeConnectorV2",
                         "kv_role": "kv_consumer",
                         "kv_port": "30100",
                         "kv_connector_extra_config": {
@@ -1920,7 +1920,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
         Key pooling parameters:
 
         - `MultiConnector` combines live P-to-D transfer through
-          `MooncakeHybridConnector` with reusable prefix storage through
+          `MooncakeConnectorV2` with reusable prefix storage through
           `AscendStoreConnector`. In this example, both children and the parent use
           `kv_producer` on Prefill and `kv_consumer` on Decode. Decode neither saves
           to nor loads from the pool by default. `save_decode_cache` enables saving
@@ -2074,7 +2074,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
           "kv_connector_extra_config": {
             "connectors": [
               {
-                "kv_connector": "MooncakeHybridConnector",
+                "kv_connector": "MooncakeConnectorV2",
                 "kv_role": "kv_producer",
                 "kv_port": "30000",
                 "kv_connector_extra_config": {
@@ -2183,7 +2183,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
           "kv_connector_extra_config": {
             "connectors": [
               {
-                "kv_connector": "MooncakeHybridConnector",
+                "kv_connector": "MooncakeConnectorV2",
                 "kv_role": "kv_producer",
                 "kv_port": "30000",
                 "kv_connector_extra_config": {
@@ -2303,7 +2303,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
             "kv_connector_extra_config": {
               "connectors": [
                 {
-                  "kv_connector": "MooncakeHybridConnector",
+                  "kv_connector": "MooncakeConnectorV2",
                   "kv_role": "kv_consumer",
                   "kv_port": "30100",
                   "kv_connector_extra_config": {
@@ -2418,7 +2418,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
             "kv_connector_extra_config": {
               "connectors": [
                 {
-                  "kv_connector": "MooncakeHybridConnector",
+                  "kv_connector": "MooncakeConnectorV2",
                   "kv_role": "kv_consumer",
                   "kv_port": "30100",
                   "kv_connector_extra_config": {

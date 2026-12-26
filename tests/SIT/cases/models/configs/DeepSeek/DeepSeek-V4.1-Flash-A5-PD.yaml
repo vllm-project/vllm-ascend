@@ -105,7 +105,7 @@ templates:
       - --speculative-config
       - '{"num_speculative_tokens":5,"method":"dspark"}'
       - --kv-transfer-config
-      - '{"kv_connector":"MooncakeHybridConnector","kv_role":"kv_producer","kv_port":"36010","engine_id":"1","kv_connector_extra_config":{"prefill":{"dp_size":8,"tp_size":1},"decode":{"dp_size":8,"tp_size":1}}}'
+      - '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":"36010","engine_id":"1","kv_connector_extra_config":{"prefill":{"dp_size":8,"tp_size":1},"decode":{"dp_size":8,"tp_size":1}}}'
       - --additional-config
       - '{"multistream_engram_overlap":false,"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"multistream_dsv4_dsa_overlap":true}'
 
@@ -157,7 +157,7 @@ templates:
       - --speculative-config
       - '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":false}'
       - --kv-transfer-config
-      - '{"kv_connector":"MooncakeHybridConnector","kv_role":"kv_consumer","kv_port":"36010","engine_id":"1","kv_connector_extra_config":{"prefill":{"dp_size":8,"tp_size":1},"decode":{"dp_size":8,"tp_size":1}}}'
+      - '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"36010","engine_id":"1","kv_connector_extra_config":{"prefill":{"dp_size":8,"tp_size":1},"decode":{"dp_size":8,"tp_size":1}}}'
       - --additional-config
       - '{"multistream_engram_overlap":true,"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"multistream_dsv4_dsa_overlap":true,"enable_fused_mc2":0,"enable_force_eplb":false,"combine_quant_mode":4,"scheduler_config":{"recompute_scheduler_enable":true}}'
 

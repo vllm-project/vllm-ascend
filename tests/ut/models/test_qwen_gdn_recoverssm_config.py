@@ -154,7 +154,7 @@ def test_pd_configuration_preserves_the_same_state_layout(connector, role, metho
     )
 
 
-@pytest.mark.parametrize("connector", ["AscendStoreConnector", "MooncakeLayerwiseConnector", "MultiConnector", None])
+@pytest.mark.parametrize("connector", ["AscendStoreConnector", "MooncakePushConnector", "MultiConnector", None])
 def test_pd_rejects_connectors_without_the_supported_state_transfer_contract(connector):
     config = make_config()
     config.kv_transfer_config = NS(kv_connector=connector, kv_role="kv_consumer")

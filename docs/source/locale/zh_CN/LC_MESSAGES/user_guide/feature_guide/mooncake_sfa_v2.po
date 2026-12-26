@@ -69,11 +69,11 @@ msgstr "| 并行方式 | Decode 支持 TP 和 DP。稀疏 offload 不支持上�
 
 msgid ""
 "| Transport | Pull mode only: keep `use_layerwise=false`. "
-"`MooncakePullConnector`, `MooncakeLayerwiseConnector` and wrapping this "
+"`MooncakePullConnector` and wrapping this "
 "feature in `MultiConnector` are not supported. |"
 msgstr ""
 "| 传输方式 | 仅支持 Pull 模式：保持 `use_layerwise=false`。不支持 "
-"`MooncakePullConnector`、`MooncakeLayerwiseConnector`，也不支持通过 `MultiConnector`"
+"`MooncakePullConnector`，也不支持通过 `MultiConnector`"
 " 包装本特性。 |"
 
 msgid ""
