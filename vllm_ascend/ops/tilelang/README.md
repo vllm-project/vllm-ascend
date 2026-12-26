@@ -54,6 +54,18 @@ and resolves per-device kernels without storing them in the context.
 
 | Module | Production callers | Documentation |
 | --- | --- | --- |
+| [nova_kv/_jit.py](nova_kv/_jit.py) | NOVA-KV operator registration, worker JIT and scratch storage | [Encoding and cache access](docs/nova_kv.md) |
+| [nova_kv/schedule.py](nova_kv/schedule.py) | NOVA-KV projection and attention scheduling per rank | [Compressed decode](docs/nova_kv_decode.md) |
+| [nova_kv/transform.py](nova_kv/transform.py), [kernels](nova_kv/kernels/head_transform.py) | NOVA-KV K/V transforms, query projection and output restoration | [Encoding and cache access](docs/nova_kv.md) |
+| [nova_kv/encode.py](nova_kv/encode.py), [kernels](nova_kv/kernels/vector_quantize.py) | Per-head normalization and nearest-center search | [Encoding and cache access](docs/nova_kv.md) |
+| [nova_kv/cache_io.py](nova_kv/cache_io.py), [kernels](nova_kv/kernels/cache_access.py) | Paged NOVA-KV writes and reconstruction of history tiles | [Encoding and cache access](docs/nova_kv.md) |
+| [nova_kv/decode_bounds.py](nova_kv/decode_bounds.py), [kernels](nova_kv/kernels/causal_bounds.py) | NOVA-KV decode and verification bounds | [Encoding and cache access](docs/nova_kv.md) |
+| [nova_kv/prefill.py](nova_kv/prefill.py), [kernels](nova_kv/kernels/prefill_merge.py) | Merge historical and causal attention results | [Encoding and cache access](docs/nova_kv.md) |
+| [nova_kv/decode_prepare.py](nova_kv/decode_prepare.py) | NOVA-KV joint K/V encoding and warmup | [Encoding and cache access](docs/nova_kv.md) |
+| [nova_kv/decode.py](nova_kv/decode.py) | NOVA-KV full attention on Ascend 950 | [Compressed decode](docs/nova_kv_decode.md) |
+| [nova_kv/kernels/decode_standard.py](nova_kv/kernels/decode_standard.py) | `vllm_ascend.ops.tilelang.nova_kv.decode` (prepare, attention and merge) | [Compressed decode](docs/nova_kv_decode.md) |
+| [nova_kv/kernels/decode_pipelined.py](nova_kv/kernels/decode_pipelined.py) | Single-tile GQA3/GQA6 decode and merge | [Compressed decode](docs/nova_kv_decode.md) |
+| [nova_kv/kernels/decode_paired.py](nova_kv/kernels/decode_paired.py) | Paired-tile GQA3/GQA6 decode with codebook reuse across splits | [Compressed decode](docs/nova_kv_decode.md) |
 | [gdn_recoverssm_adapter.py](gdn_recoverssm_adapter.py) | GDN attention, group commit and Qwen model warmup | [GDN RecoverSSM adapter](#gdn-recoverssm-adapter) |
 | [candidate_block_max.py](candidate_block_max.py) | DeepSeek V4.1 C1 indexer | [Candidate block scores](docs/candidate_block_max.md) |
 | [candidate_compact_lengths.py](candidate_compact_lengths.py) | DeepSeek V4.1 C1 indexer | [Visible token counts](docs/candidate_compact_lengths.md) |

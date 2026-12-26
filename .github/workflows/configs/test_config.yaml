@@ -62,6 +62,8 @@ curated_tests:
   # selection and runner_mapping. Keep it only for manual local runs
   # (select_tests.py --curated a5).
   a5:
+    - tests/e2e/pull_request/one_card/test_nova_kv.py
+    - tests/e2e/pull_request/one_card/test_nova_kv_decode.py
     - tests/e2e/pull_request/one_card/aclgraph/test_qli_metadata_a5.py
     - tests/e2e/pull_request/one_card/aclgraph/test_qsa_v_scale_reload_a5.py
     - tests/e2e/pull_request/one_card/test_tilelang_integration.py
@@ -150,6 +152,11 @@ accuracy_tests:
 # for files whose name contains ``_310p``.
 # Patterns are evaluated longest first (most specific wins).
 runner_mapping:
+  # NOVA-KV decode uses Ascend 950 TileLang SIMD instructions.
+  tests/e2e/pull_request/one_card/test_nova_kv\.py$:
+    default: a5-1
+  tests/e2e/pull_request/one_card/test_nova_kv_decode\.py$:
+    default: a5-1
   # Qwen MXFP weight export and inference require Ascend 950.
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/target/mxfp/test_qwen_hccl_mxfp8\.py$:
     default: a5-4

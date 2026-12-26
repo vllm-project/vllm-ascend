@@ -1,0 +1,9 @@
+pr: 23051
+entries:
+  - category: feature
+    text: >-
+      Enable experimental 2-bit KV caching for dense Qwen3.5 models with
+      D256 full attention on Ascend 950 using --kv-cache-dtype nova_kv_2bit
+      with Model Runner V2. Deploy the matching ModelSlim export under
+      optional/nova_kv/ and register it in quant_model_description.json
+      for quantized weights. Qwen MTP keeps its draft cache in BF16.
