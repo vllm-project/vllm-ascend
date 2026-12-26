@@ -119,6 +119,7 @@ from vllm_ascend.observability.runtime_guard.hooks import (
 from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
 from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
 from vllm_ascend.ops.tilelang import HAS_TILELANG
+from vllm_ascend.quantization.methods.kv_cache.nova_kv import is_nova_kv
 from vllm_ascend.utils import (
     create_hccl_pg_options,
     enable_sfa_dcp_sharded_indexer,
@@ -400,6 +401,13 @@ class NPUModelRunner(GPUModelRunner):
         if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
             self._start_dump_data()
         self.model_state.prompt_logprobs_worker = self.prompt_logprobs_worker
+        if is_nova_kv(self.vllm_config):
+            from vllm_ascend.quantization.methods.kv_cache.nova_kv.gqa import prepare_nova_kv
+
+            # Account for resident codebooks and scratch before KV capacity profiling.
+            before = torch.npu.memory_allocated(self.device)
+            prepare_nova_kv(self.compilation_config.static_forward_context, self.vllm_config, self.device)
+            self.model_memory_usage += torch.npu.memory_allocated(self.device) - before
         if HAS_TILELANG:
             layers = [
                 layer
@@ -641,6 +649,15 @@ class NPUModelRunner(GPUModelRunner):
             )
             layers = self.vllm_config.compilation_config.static_forward_context
             kernel_config = getattr(self.vllm_config, "kernel_config", None)
+            if (
+                is_nova_kv(self.vllm_config)
+                and registry is not None
+                and getattr(kernel_config, "enable_jit_warmup", True)
+            ):
+                from vllm_ascend.quantization.methods.kv_cache.nova_kv.config import decode_capture_sizes
+                from vllm_ascend.quantization.methods.kv_cache.nova_kv.gqa import register_nova_kv
+
+                register_nova_kv(layers, decode_capture_sizes(self.vllm_config))
             if HAS_TILELANG and any(getattr(layer, "_requires_kda_state_copy", False) for layer in layers.values()):
                 from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import register_kda_verify
 
@@ -992,6 +1009,17 @@ class NPUModelRunner(GPUModelRunner):
 
     def gather_batch_req_state(self, scheduler_output: SchedulerOutput, dummy_run: bool):
         batch_state, uniform_token_count = super().gather_batch_req_state(scheduler_output, dummy_run)
+        if (
+            batch_state is not None
+            and batch_state.has_prefill
+            and is_nova_kv(self.vllm_config)
+            and self.vllm_config.speculative_config is None
+            and batch_state.prefill_runs_as_decode_np is not None
+        ):
+            # Upstream may route a cached one-token prompt tail to a decode graph.
+            # NOVA needs the original BF16 K/V for that last prefill token.
+            batch_state = batch_state._replace(prefill_runs_as_decode_np=None, decode_graph_eligible=False)
+            uniform_token_count = None
         if self.pcp_manager is not None:
             batch_state = self.pcp_manager.prepare_pcp_batch_req_state(batch_state)
 
