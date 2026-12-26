@@ -1078,25 +1078,6 @@ class AscendConfig:
         # SP replaces TP all-reduce with all-gather/reduce-scatter, so the
         # quantized all-reduce wrapper would never be invoked.
         sp_active = effective_flashcomm and vc.parallel_config.use_sequence_parallel_moe
-        if self.scheduler_config.enable_pp_sequence_parallel:
-            from vllm.config.compilation import CUDAGraphMode
-
-            pc = vc.parallel_config
-            if (
-                not sp_active
-                or pc.pipeline_parallel_size < 2
-                or pc.tensor_parallel_size < 2
-                or pc.data_parallel_size != 1
-                or pc.prefill_context_parallel_size != 1
-                or pc.decode_context_parallel_size != 1
-                or getattr(vc.model_config.hf_text_config, "model_type", None) != "qwen3_5_moe_text"
-                or vc.speculative_config is not None
-                or vc.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
-            ):
-                raise ValueError(
-                    "enable_pp_sequence_parallel requires Qwen3.5 MoE with FlashComm1, EP, PP/TP > 1, "
-                    "DP/PCP/DCP = 1, cudagraph_mode=NONE and no speculation"
-                )
         if sp_active and self.quantized_all_reduce_config.enable:
             logger.warning_once(
                 "additional_config.quantized_all_reduce_config is enabled together "
@@ -2069,7 +2050,6 @@ class SchedulerConfig:
     """
 
     enable_balance_scheduling: bool = False
-    enable_pp_sequence_parallel: bool = Field(default=False, strict=True)
     recompute_scheduler_enable: bool = False
     decoder_append_prefill_enable: bool = False
     short_request_first_config: ShortRequestFirstConfig = dataclasses.field(default_factory=ShortRequestFirstConfig)

@@ -25,7 +25,6 @@ from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_gather, tensor_model_parallel_all_reduce
 from vllm.distributed.parallel_state import get_pp_group
 from vllm.distributed.utils import get_pp_indices
-from vllm.logger import logger
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention as _GDNBaseCls
 from vllm.model_executor.models.qwen3_5 import Qwen3_5DecoderLayer, Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM
@@ -39,7 +38,6 @@ except ImportError:
     IntermediateTensors = None
 from vllm.model_executor.models.qwen3_next import Qwen3NextForCausalLM
 
-from vllm_ascend.ascend_config import SchedulerConfig
 from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, initialize_packed_conv_weight
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_add_norm_quant
@@ -325,6 +323,24 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
 _QWEN3_5_LAYER_ORIGINAL_INIT = Qwen3_5DecoderLayer.__init__
 
 
+def _init_pp_sp(layer, vllm_config: VllmConfig, projection) -> None:
+    """Shard tokens within the stage while keeping full rows at the PP boundary."""
+    if getattr(projection, "custom_op", None) is not None:
+        return
+
+    pp = get_pp_group()
+    num_layers = vllm_config.model_config.hf_text_config.num_hidden_layers
+    start, end = get_pp_indices(num_layers, pp.rank_in_group, pp.world_size)
+    if not start <= layer.layer_idx < end:
+        raise ValueError(f"Qwen3.5 layer {layer.layer_idx} outside PP stage [{start}, {end})")
+
+    layer.use_attn_reduce_scatter_for_moe = False
+    layer._pp_sp_tp_size = vllm_config.parallel_config.tensor_parallel_size
+    layer._pp_sp_first = layer.layer_idx == start
+    layer._pp_sp_last = layer.layer_idx == end - 1
+    projection.reduce_results = False
+
+
 def _qwen3_5_decoder_layer_init_with_dense_sp(
     self,
     vllm_config: VllmConfig,
@@ -332,27 +348,9 @@ def _qwen3_5_decoder_layer_init_with_dense_sp(
     prefix: str = "",
 ) -> None:
     _QWEN3_5_LAYER_ORIGINAL_INIT(self, vllm_config, layer_type, prefix=prefix)
-    scheduler = SchedulerConfig.from_additional_config(vllm_config.additional_config or {})
-    if scheduler.enable_pp_sequence_parallel:
-        if not getattr(self.mlp, "is_sequence_parallel", False):
-            raise ValueError("PP stage SP requires sequence-parallel MoE")
-        # The model uses this layer flag to decide whether to shard the
-        # PP interface. Keep that interface full-row in stage-local mode.
-        self.use_attn_reduce_scatter_for_moe = False
-        pp = get_pp_group()
-        model_config = vllm_config.model_config.hf_text_config
-        start, end = get_pp_indices(model_config.num_hidden_layers, pp.rank_in_group, pp.world_size)
-        if not start <= self.layer_idx < end:
-            raise ValueError(f"Qwen3.5 layer {self.layer_idx} outside PP stage [{start}, {end})")
-        self._pp_sp_tp_size = vllm_config.parallel_config.tensor_parallel_size
-        self._pp_sp_first = self.layer_idx == start
-        self._pp_sp_last = self.layer_idx == end - 1
-        projection = self.linear_attn.out_proj if layer_type == "linear_attention" else self.self_attn.o_proj
-        if getattr(projection, "custom_op", None) is not None:
-            raise ValueError("PP stage SP cannot combine with a custom output projection collective")
-        projection.reduce_results = False
-        if self._pp_sp_first:
-            logger.info("Qwen3.5 PP stage SP layers=[%d,%d) TP=%d full PP boundary", start, end, self._pp_sp_tp_size)
+    projection = self.linear_attn.out_proj if layer_type == "linear_attention" else self.self_attn.o_proj
+    if vllm_config.parallel_config.pipeline_parallel_size > 1 and getattr(self.mlp, "is_sequence_parallel", False):
+        _init_pp_sp(self, vllm_config, projection)
         return
     if not enable_dense_sp(vllm_config) or self.use_attn_reduce_scatter_for_moe:
         return
@@ -363,10 +361,7 @@ def _qwen3_5_decoder_layer_init_with_dense_sp(
     # The output projections were built with reduce_results=True (the upstream
     # flag is False for dense checkpoints); under SP the decoder layer's
     # reduce-scatter completes the sum instead.
-    if layer_type == "linear_attention":
-        self.linear_attn.out_proj.reduce_results = False
-    else:
-        self.self_attn.o_proj.reduce_results = False
+    projection.reduce_results = False
     if not isinstance(self.mlp, Qwen3NextSparseMoeBlock):
         self.mlp.down_proj.reduce_results = False
 

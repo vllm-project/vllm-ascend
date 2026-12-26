@@ -383,9 +383,8 @@ class TestPatchInstallation:
 
 
 class TestPipelineStageSp:
-    @pytest.mark.parametrize("layer_type", ["linear_attention", "full_attention"])
-    @pytest.mark.parametrize("idx", [15, 16, 29])
-    def test_local_stage_flags(self, layer_type, idx):
+    @pytest.fixture
+    def stage_config(self):
         cfg = _make_vllm_config(
             model_type="qwen3_5_moe_text",
             pipeline_parallel_size=4,
@@ -393,7 +392,27 @@ class TestPipelineStageSp:
             use_sequence_parallel_moe=True,
         )
         cfg.model_config.hf_text_config.num_hidden_layers = 60
-        cfg.additional_config["scheduler_config"] = {"enable_pp_sequence_parallel": True}
+        return cfg
+
+    @pytest.mark.parametrize(
+        "pp_size,mlp_sp,custom_op",
+        [(1, True, False), (4, False, False), (4, None, False), (4, True, True)],
+    )
+    def test_skip_stage_sp(self, stage_config, pp_size, mlp_sp, custom_op):
+        stage_config.parallel_config.pipeline_parallel_size = pp_size
+        mlp = SimpleNamespace() if mlp_sp is None else SimpleNamespace(is_sequence_parallel=mlp_sp)
+        layer = _make_layer("full_attention", mlp=mlp, upstream_sp=True)
+        if custom_op:
+            layer.self_attn.o_proj.custom_op = object()
+        _run_layer_init(layer, stage_config, "full_attention", dense_sp=False)
+        assert layer.use_attn_reduce_scatter_for_moe
+        assert layer.self_attn.o_proj.reduce_results
+        assert not hasattr(layer, "_pp_sp_tp_size")
+
+    @pytest.mark.parametrize("layer_type", ["linear_attention", "full_attention"])
+    @pytest.mark.parametrize("idx", [15, 16, 29])
+    def test_local_stage_flags(self, layer_type, idx, stage_config):
+        cfg = stage_config
         layer = _make_layer(layer_type, mlp=SimpleNamespace(is_sequence_parallel=True))
         layer.layer_idx = idx
         layer.use_attn_reduce_scatter_for_moe = True

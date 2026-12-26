@@ -90,10 +90,7 @@ def test_qwen3_5_35b_stage_local_sp_with_chunked_prefill():
         enable_chunked_prefill=True,
         max_model_len=4096,
         max_num_batched_tokens=256,
-        additional_config={
-            "enable_flashcomm1": True,
-            "scheduler_config": {"enable_pp_sequence_parallel": True},
-        },
+        additional_config={"enable_flashcomm1": True},
     ) as vllm_model:
         outputs = vllm_model.generate_greedy(prompts, 4)
     assert len(outputs) == len(prompts)
