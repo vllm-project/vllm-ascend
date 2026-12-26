@@ -1,0 +1,8 @@
+pr: 27521
+entries:
+  - category: performance
+    text: >-
+      Qwen3.5 MoE users on Ascend 950 can opt into stage-local sequence
+      parallelism with `scheduler_config.enable_pp_sequence_parallel`.
+      The experimental PP4/TP2 path supports 16 query heads per KV head
+      and keeps full-row pipeline transfers. Numerical validation is pending.

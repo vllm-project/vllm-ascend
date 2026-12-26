@@ -1,0 +1,8 @@
+pr: 27214
+entries:
+  - category: performance
+    text: >-
+      Qwen3.5 MoE users on Ascend 950 can opt into tiled C8 prefill, gated
+      output kernels and local sequence-parallel expert selection through
+      `ascend_fusion_config`. These options reduce repeated rotary lookups
+      and routing work for long TP8 prompts with MXFP8 KV cache.

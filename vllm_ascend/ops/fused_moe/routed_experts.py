@@ -590,6 +590,40 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         ids.record_stream(main)
         return weights, ids, topk_done
 
+    def _can_route_local_sp(self, method, hidden, logits):
+        """Local row-wise routing is equivalent for an evenly sharded DP1 EP group."""
+        cfg = get_ascend_config()
+        router = self.router
+        return (
+            getattr(getattr(cfg, "ascend_fusion_config", None), "sp_local_topk", False)
+            and self.moe_config.is_sequence_parallel
+            and self.moe_config.dp_size == 1
+            and self.moe_config.pcp_size == 1
+            and self.moe_config.ep_size > 1
+            and isinstance(method, AllGatherCommImpl)
+            and isinstance(method.prepare_finalize, PrepareAndFinalizeWithAllGather)
+            and self.quant_type == QuantType.W4A8MXFP
+            and not _EXTRA_CTX.is_draft_model
+            and not cfg.enable_force_eplb
+            and not self.apply_router_weight_on_input
+            and not self.mix_placement
+            and type(router) is AscendFusedTopKRouter
+            and router.scoring_func == "softmax"
+            and not router.use_grouped_topk
+            and router.eplb_state is None
+            and router.capture_fn is None
+            and router.custom_routing_function is None
+            and router._expert_pool_binding is None
+            and router.e_score_correction_bias is None
+            and router.tid2eid is None
+            and router.bias_vl is None
+            and logits.dtype == torch.float32
+            and logits.ndim == 2
+            and logits.shape[0] == hidden.shape[0] >= 128
+            and logits.shape[1] >= 4 * router.top_k
+            and router.is_fused_supported(hidden)
+        )
+
     def _can_route_on_owner(self, moe_comm_method, enable_force_load_balance: bool) -> bool:
         return (
             self.quant_type == QuantType.W4A8
@@ -724,6 +758,21 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             mc2_mask = None
             padded_hidden_states_shape = None
         else:
+            local_sp = (
+                mega_gate is None
+                and topk_after is None
+                and input_ids is None
+                and image_token_mask is None
+                and prequantized_mx is None
+                and lora_context is None
+                and not enable_force_load_balance
+                and self._can_route_local_sp(moe_comm_method, hidden_states, router_logits)
+            )
+            if local_sp:
+                # AllGather copies the bits of each (FP32 weight, INT32 ID) pair.
+                # Keep the same EP padding/unpadding as the hidden-state gather.
+                weights, ids = self._select_experts(hidden_states, router_logits, False)
+                router_logits = torch.cat((weights, ids.view(torch.float32)), dim=1)
             prepare_output = moe_comm_method.prepare(
                 hidden_states=hidden_states,
                 router_logits=router_logits,
@@ -744,6 +793,10 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             pertoken_scale = prepare_output.pertoken_scale
             if mega_gate is not None:
                 topk_weights = topk_ids = None
+            elif local_sp:
+                weights, ids = router_logits.chunk(2, dim=1)
+                topk_weights = weights.contiguous()
+                topk_ids = ids.view(torch.int32).contiguous()
             elif topk_after is None:
                 topk_weights, topk_ids = self._select_experts(
                     hidden_states=hidden_states,

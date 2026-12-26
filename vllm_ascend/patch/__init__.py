@@ -620,6 +620,12 @@
 #       Remove this patch once the torch mHC kernels honour norm_weight/norm_eps.
 #
 # ** 14. File: worker/patch_qwen3_5.py**
+#   Target: Qwen3_5DecoderLayer.__init__ and forward on PP MoE stages.
+#   Why: the legacy full-token PP runner cannot consume TP token shards.
+#   How: enable_pp_sequence_parallel shards both stage inputs, reduces the
+#        attention projection directly into shards and restores both outputs.
+#   Related PR: https://github.com/vllm-project/vllm/pull/66866
+#   Future plan: remove this option once native PP SP covers the Ascend runner.
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.models.qwen3_5.Qwen3_5GatedDeltaNet._forward_core`
 #    Why:

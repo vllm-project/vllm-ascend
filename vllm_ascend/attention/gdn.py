@@ -1419,11 +1419,14 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             # Write the final gated RMSNorm result directly into the stable
             # graph output. This removes the recurrent-output materialization
             # while retaining the zero-filled padded tail.
-            self.norm.forward_oot(
-                recurrent_out,
-                z[:num_actual_tokens],
-                out=core_attn_out[:num_actual_tokens],
-            )
+            out = core_attn_out[:num_actual_tokens]
+            gated = None
+            if getattr(self, "use_packed_gdn", False) and not torch.compiler.is_compiling():
+                from vllm_ascend.ops.triton.fla.qwen_gdn_z import packed_norm
+
+                gated = packed_norm(recurrent_out, z[:num_actual_tokens], self.norm, out)
+            if gated is None:
+                self.norm.forward_oot(recurrent_out, z[:num_actual_tokens], out=out)
         maybe_save_kv_layer_to_connector(self.prefix, [])
 
 
