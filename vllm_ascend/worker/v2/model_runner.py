@@ -402,6 +402,8 @@ class NPUModelRunner(GPUModelRunner):
                     classifier.__class__ = type("ClassifierWithReshape", (ClassifierWithReshape, type(classifier)), {})
 
         self._configure_tree_sampling()
+        if self.ascend_config.tree_spec_decode.enabled:
+            self.model_state.tree_verify_state = self.speculator.verify_state
         expert_offload.initialize(self)
 
         # In cudagraph modes the dumper must be started before graph capture so
@@ -430,6 +432,9 @@ class NPUModelRunner(GPUModelRunner):
             return
         from vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler import TreeRejectionSampler
 
+        draft_logits = getattr(self.speculator, "draft_logits", None)
+        if draft_logits is not None and draft_logits.row_mapping is not None:
+            raise ValueError("Tree verification cannot read batch-sharded draft logits")
         # Core load_model recreates the sampler and grammar worker with the
         # linear width. Both count target rows including the root, while the
         # drafter and accepted-path buffers still use num_speculative_steps.
@@ -439,7 +444,9 @@ class NPUModelRunner(GPUModelRunner):
         self.batch_sharder = None  # Path pointers index the original batch.
         if self.sampler is not None:
             self.sampler.num_speculative_tokens = self.decode_query_len
-            self.rejection_sampler = TreeRejectionSampler(self.sampler, self.speculative_config, self.device)
+            scheduler = getattr(self, "scheduler_config", None)
+            options = {"async_scheduling": scheduler.async_scheduling} if scheduler is not None else {}
+            self.rejection_sampler = TreeRejectionSampler(self.sampler, self.speculative_config, self.device, **options)
 
     @runtime_guard_sample_tokens
     def sample_tokens(self, grammar_output):
@@ -461,9 +468,11 @@ class NPUModelRunner(GPUModelRunner):
 
         state = self.execute_model_state
         self._lmhead_pad_size = self._get_lmhead_pad_size(state) if state is not None and lmhead_tp_enable() else None
-        output = super().sample_tokens(grammar_output)
-        d2h_record_source_ready(self)
-        self._lmhead_pad_size = None
+        try:
+            output = super().sample_tokens(grammar_output)
+            d2h_record_source_ready(self)
+        finally:
+            self._lmhead_pad_size = None
         # Close the per-step msprobe dump cycle on the normal last-PP-rank
         # path (v1 parity: v1 finalizes at the end of sample_tokens).
         self._finalize_dump_data()
@@ -1101,6 +1110,7 @@ class NPUModelRunner(GPUModelRunner):
                 or not np.all(batch_state.num_scheduled_tokens == self.decode_query_len)
             ):
                 uniform_token_count = None
+                batch_state = batch_state._replace(decode_graph_eligible=False)
         expert_offload.prepare_batch(self, batch_state)
         return batch_state, uniform_token_count
 
@@ -1408,9 +1418,7 @@ class NPUModelRunner(GPUModelRunner):
             input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
 
         if self.ascend_config.tree_spec_decode.enabled:
-            from vllm_ascend.worker.v2.spec_decode.tree.chain_pack import stage_tree_batch
-
-            stage_tree_batch(input_batch, self.speculator.pool, self.speculator.tree_shape)
+            self.speculator.verify_state.prepare_step(input_batch)
 
         # For mla/sfa, update cos/sin. Here is for execute_model.
         update_cos_sin(input_batch.positions)
@@ -1444,6 +1452,12 @@ class NPUModelRunner(GPUModelRunner):
         return pad_size
 
     def sample(self, hidden_states, input_batch, grammar_output):
+        result = self._sample_impl(hidden_states, input_batch, grammar_output)
+        if self.ascend_config.tree_spec_decode.enabled:
+            self.speculator.commit_spec_tree(input_batch, result[1])
+        return result
+
+    def _sample_impl(self, hidden_states, input_batch, grammar_output):
         """Override GPUModelRunner.sample for lmhead TP: every rank must feed
         compute_logits the same row count — pad up to ``_lmhead_tp_max_num_logits()``
         and trim back; prompt_logprobs stays unsupported (same as V1)."""

@@ -7,7 +7,14 @@
 def commit_verified(batch, acceptance):
     target = getattr(batch, "tree_graph", None)
     if target is not None:
+        stats = getattr(target, "stats", None)
+        if stats is not None:
+            stats.record_lookup("post", hit=target.post is not None)
+        if target.post is None:
+            raise RuntimeError("Missing captured tree commit graph")
         target.post.replay(acceptance)
+        if stats is not None:
+            stats.record_replay("post")
         return
     plan = batch.tree_plan
     active = acceptance.active & (plan["counts"] > 0)

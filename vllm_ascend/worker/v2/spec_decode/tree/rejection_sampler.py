@@ -110,14 +110,18 @@ def greedy_tree_reject_torch(
 class TreeRejectionSampler(RejectionSampler):
     """Greedy tree verification with shared accepted-path result buffers."""
 
-    def __init__(self, sampler, spec_config, device: torch.device):
+    def __init__(self, sampler, spec_config, device: torch.device, *, async_scheduling: bool = False):
         super().__init__(sampler, spec_config, device)
+        self.async_scheduling = async_scheduling
         self.device = device
         self.acceptance: TreeAcceptance | None = None
         self.path_node_ids: torch.Tensor | None = None
         self._result_buf: TreeAcceptance | None = None
         self._sampled_buf: torch.Tensor | None = None
         self._buf_cap_reqs = 0
+        capacity = getattr(getattr(sampler, "req_states", None), "max_num_reqs", 0)
+        if capacity:
+            self._ensure_bufs(capacity)
 
     def _ensure_bufs(self, num_reqs: int) -> None:
         if self._result_buf is not None and num_reqs <= self._buf_cap_reqs:
@@ -190,9 +194,12 @@ class TreeRejectionSampler(RejectionSampler):
         greedy_tree_reject(tree, target_token_ids, cu, verified_nodes, sampled, acceptance, counts=counts)
         if counts is None:
             num_rejected = torch.where(acceptance.active, num_logits - acceptance.num_sampled, 0).to(torch.int32)
-        from .commit import commit_verified
-
-        commit_verified(input_batch, acceptance)
+        # AsyncOutput consumes both arrays on a separate stream. Keep only
+        # the same-step path and endpoint in reusable verifier storage.
+        output_num_sampled = acceptance.num_sampled
+        if self.async_scheduling:
+            sampled = sampled.clone()
+            output_num_sampled = output_num_sampled.clone()
         self.acceptance = acceptance
         self.path_node_ids = acceptance.path_node_ids
         input_batch.path_node_ids = acceptance.path_node_ids
@@ -201,6 +208,6 @@ class TreeRejectionSampler(RejectionSampler):
             sampled_token_ids=sampled,
             logprobs_tensors=None,
             num_nans=num_nans,
-            num_sampled=acceptance.num_sampled,
+            num_sampled=output_num_sampled,
             num_rejected=num_rejected,
         )

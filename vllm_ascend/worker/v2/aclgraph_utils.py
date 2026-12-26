@@ -127,7 +127,8 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         self.breakable_cg_runner: BreakableACLGraphWrapper | None = None
         self.model_runner = model_runner
         self.update_stream = self.model_runner.update_stream
-        expert_offload.prepare_graph_capture(self, super().needs_capture)
+        # Query the final descriptor set after offload capacity filtering.
+        expert_offload.prepare_graph_capture(self, lambda: self.needs_capture())
         self.recovery_replayed_graphs: set[BatchExecutionDescriptor] | None = None
 
     def _capture_stream(self, desc):
@@ -146,7 +147,11 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         super().release_graphs()
         tree = self.tree_full_graph_manager
         if tree is not None:
-            tree.release_graphs()
+            verify_state = getattr(self.model_runner.speculator, "verify_state", None)
+            if verify_state is not None:
+                verify_state.release()
+            else:
+                tree.release_graphs()
             self.tree_full_graph_manager = None
             self.model_runner.model_state.tree_full_graph_manager = None
             graph_outputs = getattr(self, "graph_outputs", None)
@@ -204,6 +209,8 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                 result = self._updatable_graph_replay(desc, attn_metadata)
             else:
                 result = super().run_fullgraph(desc)
+            if self.tree_full_graph_manager is not None:
+                self.tree_full_graph_manager.stats.record_replay("target")
             if self.recovery_replayed_graphs is not None:
                 self.recovery_replayed_graphs.add(desc)
             logger.info_once("ACL graph replay is active for the V2 target model (logged once).")
@@ -247,12 +254,22 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
     ) -> None:
         """Capture CUDA graphs for model forward pass."""
         metadata = getattr(model_state, "device_metadata", None)
+        if self.tree_shape is not None and self.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY:
+            width = self.tree_shape.target_query_len
+            requests = self.vllm_config.compilation_config.decode_cudagraph_capture_request_sizes or ()
+            descriptors = self._capture_descs.get(CUDAGraphMode.FULL, ())
+            expected = {(n, n * width) for n in requests}
+            actual = {(desc.num_reqs, desc.num_tokens) for desc in descriptors}
+            if actual != expected:
+                raise ValueError(f"Tree capture grid mismatch for width {width}: expected {expected}, got {actual}")
         if self.tree_shape is not None and self.needs_capture():
             from vllm_ascend.ops.cannbot_dsl import preload_available_cbd_kernels
             from vllm_ascend.worker.v2.spec_decode.tree.full_graph import TreeFullGraphManager
 
             preload_available_cbd_kernels()
-            self.tree_full_graph_manager = TreeFullGraphManager(self.tree_shape)
+            verify_state = self.model_runner.speculator.verify_state
+            self.tree_full_graph_manager = TreeFullGraphManager(self.tree_shape, verify_state.graph_stats)
+            verify_state.graph_manager = self.tree_full_graph_manager
             model_state.tree_full_graph_manager = self.tree_full_graph_manager
         model = ModelWithContext(model, device_metadata=metadata, tree_manager=self.tree_full_graph_manager)
         # vLLM main supplies a handler for layout-aware PP capture.
@@ -274,6 +291,12 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                     **capture_kwargs,
                 )
                 if self.tree_full_graph_manager is not None:
+                    descriptors = self._capture_descs[CUDAGraphMode.FULL][: self._max_full_descs_to_capture]
+                    if set(descriptors) != self.tree_full_graph_manager.targets.keys() or any(
+                        desc not in self.graphs for desc in descriptors
+                    ):
+                        raise RuntimeError("Incomplete FULL tree target capture")
+                    self.tree_full_graph_manager.stats.record_capture("target", len(descriptors))
                     self.tree_full_graph_manager.capture_tails(self)
                 # Draft warmup can overwrite global and rank-local lengths still in use on the target stream.
                 # TODO(vLLM 0.37): Revisit this wait once target and draft use separate dummy buffers.

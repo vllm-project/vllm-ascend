@@ -12,7 +12,7 @@ except ImportError:
 
 
 @triton.jit
-def _stable_top(scores, valid, N: tl.constexpr, K: tl.constexpr, P: tl.constexpr):
+def _stable_top(scores, valid, N: tl.constexpr, K: tl.constexpr, P: tl.constexpr, RETURN_RANKS: tl.constexpr = False):
     idx = tl.arange(0, N)
     lane = tl.arange(0, P)
     bits = scores.to(tl.int32, bitcast=True)
@@ -21,12 +21,19 @@ def _stable_top(scores, valid, N: tl.constexpr, K: tl.constexpr, P: tl.constexpr
     key = tl.where(mag > 0x7F800000, 0x7FFFFFFF, key)
     keys = tl.where(valid, key, -2147483647)
     picks = tl.full((P,), -1, tl.int32)
+    if RETURN_RANKS:
+        ranks = tl.full((N,), -1, tl.int32)
     for i in tl.range(0, K):
         high = tl.max(keys, axis=0)
         winner = tl.min(tl.where(keys == high, idx, N), axis=0)
         picks = tl.where(lane == i, winner, picks)
+        if RETURN_RANKS:
+            ranks = tl.where(idx == winner, i, ranks)
         keys = tl.where(idx == winner, -2147483647, keys)
-    return picks
+    if RETURN_RANKS:
+        return picks, ranks
+    else:
+        return picks
 
 
 @triton.jit
@@ -82,14 +89,21 @@ def _layout(
     tl.store(OT + r * sot + dst, token, write)
     tl.store(OD + r * sod + dst, depth, write)
     tl.store(OP + r * sop + dst, parent, write)
+    _write_links(parent, active, FC + r * sf, NS + r * ss, Vis + r * sv, sr, B, P)
 
+
+@triton.jit
+def _write_links(parent, active, FC, NS, Vis, sr, B: tl.constexpr, P: tl.constexpr):
+    x = tl.arange(0, P)
+    node = x + 1
+    write = x < B
     children = x[:, None] == parent[None, :]
     first = tl.max(tl.where(children, node[None, :], -1), axis=1)
     previous = (parent[:, None] == parent[None, :]) & (x[None, :] < x[:, None])
     sibling = tl.max(tl.where(previous & active[:, None], node[None, :], -1), axis=1)
-    tl.store(FC + r * sf + tl.where(x <= B, x, 0), first, x <= B)
-    tl.store(NS + r * ss + tl.where(write, node, 0), sibling, write)
-    tl.store(NS + r * ss, -1)
+    tl.store(FC + tl.where(x <= B, x, 0), first, x <= B)
+    tl.store(NS + tl.where(write, node, 0), sibling, write)
+    tl.store(NS, -1)
 
     visible = (x[:, None] == x[None, :]) & active[:, None]
     up = tl.where((parent > 0) & (parent < node), parent, 0)
@@ -100,7 +114,37 @@ def _layout(
         cursor = tl.max(tl.where(hit, up[None, :], 0), axis=1)
     mask = write[:, None] & write[None, :]
     off = x[:, None] * sr + x[None, :]
-    tl.store(Vis + r * sv + tl.where(mask, off, 0), visible.to(tl.int8), mask)
+    tl.store(Vis + tl.where(mask, off, 0), visible.to(tl.int8), mask)
+
+
+@triton.jit
+def _selected_layout(Parents, Counts, FC, NS, Vis, sp, sf, ss, sv, sr, B: tl.constexpr, P: tl.constexpr):
+    r = tl.program_id(0)
+    x = tl.arange(0, P)
+    active = (x < B) & (x < tl.load(Counts + r))
+    parent = tl.load(Parents + r * sp + tl.where(active, x, 0), active, other=-1).to(tl.int32)
+    _write_links(parent, active, FC + r * sf, NS + r * ss, Vis + r * sv, sr, B, P)
+
+
+def finalize_selected_tree_layout_triton(out) -> None:
+    """Link an already topological selection, including per-request short rows."""
+    requests, budget = out.parents.shape
+    if requests:
+        vis = out.visibility.view(torch.int8) if out.visibility.dtype == torch.bool else out.visibility
+        _selected_layout[(requests,)](
+            out.parents,
+            out.num_nodes,
+            out.first_child,
+            out.next_sibling,
+            vis,
+            out.parents.stride(0),
+            out.first_child.stride(0),
+            out.next_sibling.stride(0),
+            vis.stride(0),
+            vis.stride(1),
+            B=budget,
+            P=triton.next_power_of_2(budget + 1),
+        )
 
 
 def prune_and_finalize_tree_layout_triton(

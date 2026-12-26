@@ -36,7 +36,7 @@ from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_expert_offload_config
-from vllm_ascend.tree_config import TreeSpecDecodeConfig
+from vllm_ascend.tree_config import TreeSpecDecodeConfig, normalize_tree_config
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -2269,6 +2269,7 @@ def _is_ascend_config_initialized(config: AscendConfig | None) -> bool:
 def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     from vllm_ascend.platform import apply_ascend_breakable_cudagraph_allowlist
 
+    normalize_tree_config(vllm_config.additional_config)
     apply_ascend_breakable_cudagraph_allowlist()
 
     # The P/D ratio calculation needs valid transfer sizes. Check the local

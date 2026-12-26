@@ -126,8 +126,10 @@ class TreeQueryGraph:
         )
 
     def replay(self, tensors, positions):
-        if self.graph is None or tuple(_binding(x) for x in (*tensors, positions)) != self.bindings:
+        if self.graph is None:
             return False
+        if tuple(_binding(x) for x in (*tensors, positions)) != self.bindings:
+            raise RuntimeError("Tree query graph hidden-state or position binding changed")
         self.graph.replay()
         return True
 
@@ -183,7 +185,7 @@ class TreeTargetGraph:
         rows = 0 if dummy else batch.num_reqs
         source = None if dummy else batch.tree_plan
         if rows:
-            if source["mixed"] or source["n"] != rows * self.metadata.width:
+            if source is None or source["mixed"] or source["n"] != rows * self.metadata.width:
                 raise ValueError("Mixed or truncated tree batch dispatched to FULL")
             batch.tree_graph = self
         # Dummy capture/warmup needs a full expert workload. Only the
@@ -202,8 +204,9 @@ class TreeTargetGraph:
 class TreeFullGraphManager:
     """Bind the last (post-warmup) plan to each native capture descriptor."""
 
-    def __init__(self, shape):
+    def __init__(self, shape, stats=None):
         self.shape = shape
+        self.stats = stats
         self.capturing = True
         self.targets = {}
         self.recording = None
@@ -224,6 +227,7 @@ class TreeFullGraphManager:
         if not isinstance(self.pending, TreeTargetGraph) or desc.num_tokens != self.pending.plan["n"]:
             raise RuntimeError("Missing tree target capture inputs")
         self.recording = self.pending
+        self.recording.stats = self.stats
         self.targets[desc] = self.pending
         self.pending = None
 
@@ -239,16 +243,37 @@ class TreeFullGraphManager:
                 if output is None:
                     output = (owner.hidden_states, owner.aux_hidden_states)
                 target.capture_tail(output, stream)
+                if self.stats is not None:
+                    self.stats.record_capture("post")
+                    if target.query.graph is not None:
+                        self.stats.record_capture("query")
+                    workspace = target.query.workspace
+                    self.stats.set_workspace_bytes("query", desc, workspace.src.nbytes + workspace.dst.nbytes)
         if capture_stream is not None:
             torch.npu.current_stream().wait_stream(capture_stream)
         self.capturing = False
 
     def stage(self, desc, *, runtime_idle):
+        target = self.targets.get(desc)
+        if target is None or self.pending is None:
+            if self.stats is not None:
+                self.stats.record_lookup("target", hit=False)
+            raise RuntimeError("Missing tree graph descriptor or replay metadata")
         batch, tables = self.pending
         self.pending = None
-        self.targets[desc]._stage_target(batch, tables, runtime_idle=runtime_idle)
+        try:
+            target._stage_target(batch, tables, runtime_idle=runtime_idle)
+        except (RuntimeError, ValueError):
+            if self.stats is not None:
+                self.stats.record_lookup("target", hit=False)
+            raise
+        if self.stats is not None:
+            self.stats.record_lookup("target", hit=True)
 
     def release_graphs(self):
+        if isinstance(self.pending, TreeTargetGraph):
+            # A failed native warmup can leave a plan outside targets.
+            self.pending.plan.clear()
         self.pending = self.recording = None
         for target in self.targets.values():
             # Break metadata -> bound cache view -> metadata cycles, including

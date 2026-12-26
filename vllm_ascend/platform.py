@@ -55,6 +55,7 @@ from vllm_ascend.models.config import (
     prepare_model_prerequisites,
     validate_model_constraints,
 )
+from vllm_ascend.tree_config import TreeSpecDecodeConfig, normalize_tree_config
 
 # isort: off
 from vllm_ascend.utils import (
@@ -454,6 +455,13 @@ class NPUPlatform(Platform):
     def apply_config_platform_defaults(cls, vllm_config: VllmConfig) -> None:
         """Apply Ascend-specific defaults."""
 
+        additional_config = getattr(vllm_config, "additional_config", None)
+        normalize_tree_config(additional_config)
+        raw_tree = (additional_config or {}).get("tree_spec_decode")
+        if raw_tree is not None:
+            tree = TreeSpecDecodeConfig.parse(raw_tree)
+            if tree.enabled:
+                _prepare_tree_capture_grid(vllm_config, tree.budget + 1)
         if get_current_hardware_profile().supports(HardwareCapability.AUTO_ENABLE_CUSTOM_OPS):
             compilation_config = vllm_config.compilation_config
             custom_ops = compilation_config.custom_ops
@@ -613,6 +621,7 @@ class NPUPlatform(Platform):
 
         # 1. Configure logging and early exit
         additional_config = vllm_config.additional_config or {}
+        normalize_tree_config(additional_config)
         configure_ascend_file_logging(additional_config.get("ascend_log_path"))
         configure_ascend_logging()
 
@@ -657,6 +666,8 @@ class NPUPlatform(Platform):
             compile_backend=cls.get_compile_backend(),
             enable_shared_expert_dp=ascend_config.enable_shared_expert_dp,
         )
+        if ascend_config.tree_spec_decode.enabled:
+            _resolve_tree_capture_sizes(vllm_config, ascend_config.tree_spec_decode.budget + 1)
         _setup_worker_and_scheduler(vllm_config, ascend_config)
 
         # Resolve any model-owned transfer view before scheduler and worker configs diverge.
@@ -1628,6 +1639,66 @@ def _update_compilation_modes(vllm_config: VllmConfig, ascend_config: AscendConf
             cudagraph_mode,
         )
         compilation_config.cudagraph_mode = cudagraph_mode
+
+
+def _prepare_tree_capture_grid(vllm_config: VllmConfig, width: int) -> None:
+    """Preserve explicit W-spaced legacy gears before core rounds them by D+1."""
+    config = vllm_config.compilation_config
+    sizes = config.cudagraph_capture_sizes
+    if not sizes:
+        return
+    if any(
+        value is not None
+        for value in (
+            config.decode_cudagraph_capture_request_sizes,
+            config.max_decode_cudagraph_capture_requests,
+            config.prefill_cudagraph_capture_token_sizes,
+            config.max_prefill_cudagraph_capture_tokens,
+        )
+    ):
+        # Re-entry via replace(vllm_config, ...) (e.g. load_dspark_model):
+        # _resolve_tree_capture_sizes previously populated cudagraph_capture_sizes
+        # using tree width W, which disagrees with core's D+1 re-derivation.
+        # Clear derived legacy fields when they match the W-resolved split grids.
+        decode_reqs = config.decode_cudagraph_capture_request_sizes
+        if decode_reqs is not None:
+            decode_tokens = {req * width for req in decode_reqs if req > 0}
+            prefill_tokens = set(config.prefill_cudagraph_capture_token_sizes or ())
+            if sizes in (sorted(decode_tokens), sorted(decode_tokens | prefill_tokens)) and (
+                config.max_cudagraph_capture_size in (None, max(sizes, default=0))
+            ):
+                config.cudagraph_capture_sizes = config.max_cudagraph_capture_size = None
+        return
+    if any(size % width for size in sizes):
+        return
+    if config.max_cudagraph_capture_size is not None and max(sizes) != config.max_cudagraph_capture_size:
+        raise ValueError("Tree capture sizes must agree with max_cudagraph_capture_size")
+    config.decode_cudagraph_capture_request_sizes = sorted({size // width for size in sizes})
+    config.prefill_cudagraph_capture_token_sizes = sizes
+    config.cudagraph_capture_sizes = config.max_cudagraph_capture_size = None
+
+
+def _resolve_tree_capture_sizes(vllm_config: VllmConfig, width: int) -> None:
+    """Recompute the recorded token ceiling using the resolved request grid."""
+    from vllm.config.compilation import CUDAGraphMode
+
+    config = vllm_config.compilation_config
+    if vllm_config.model_config.enforce_eager or config.cudagraph_mode.decode_mode() != CUDAGraphMode.FULL:
+        return
+    requests = config.decode_cudagraph_capture_request_sizes
+    if not requests:
+        return
+    scheduler = vllm_config.scheduler_config
+    limit = scheduler.max_num_batched_tokens
+    if config.max_decode_cudagraph_capture_tokens is not None:
+        limit = min(limit, config.max_decode_cudagraph_capture_tokens)
+    required = max(requests) * width
+    if required > limit:
+        raise ValueError(f"Tree decode capture needs {required} tokens for width {width}, exceeding budget {limit}")
+    # The legacy shared list was derived with the linear target width. Keep
+    # the split grids authoritative and let core rebuild the combined list.
+    vllm_config._split_cudagraph_capture_sizes(False, {width: scheduler.max_num_seqs})
+    config.post_init_cudagraph_sizes()
 
 
 def _setup_compile_backend(

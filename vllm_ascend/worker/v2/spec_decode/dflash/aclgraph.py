@@ -50,21 +50,40 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
         shape = getattr(self.speculator, "tree_shape", None)
         if shape is not None:
             from vllm_ascend import envs
-            from vllm_ascend.ops.triton.spec_decode.tree.topk_lse_v2 import _split_geometry, reserve_candidates
+            from vllm_ascend.ops.triton.spec_decode.tree.topk_lse_v2 import (
+                _choose_splits_block,
+                _get_lse_workspace,
+                _split_geometry,
+                reserve_candidates,
+            )
 
             # The upstream manager can skip eager warmup for some descriptors.
-            if envs.VLLM_ASCEND_TREE_FUSED_TOPK_LSE:
+            builder = getattr(self.speculator, "tree_builder", None)
+            best_first = getattr(builder, "builder_mode", None) == "best-first"
+            fused = envs.VLLM_ASCEND_TREE_FUSED_TOPK_LSE
+            if fused or best_first:
                 rows = desc.num_reqs or min(desc.num_tokens, self.max_num_reqs)
                 v = self.vllm_config.model_config.get_vocab_size()
                 k = min(shape.topk, shape.budget, v)
-                # DSpark scores one root then k frontier parents per request.
-                # Independent DFlash scores every depth in a single call.
-                frontier_rows = rows * k
+                if best_first:
+                    from vllm_ascend.worker.v2.spec_decode.tree.scoring import best_first_capacities
+
+                    capacities = best_first_capacities(shape.budget, k, builder.max_depth or shape.depth)
+                    # Reserve the root and every bounded frontier geometry.
+                    sizes = {rows} | {rows * p for p in capacities}
+                else:
+                    # Legacy Markov and independent depth scoring.
+                    sizes = {rows, rows * k, rows * shape.depth}
                 with torch.npu.stream(stream):
-                    for m in sorted({rows, frontier_rows, rows * shape.depth}):
-                        geometry = _split_geometry(m, v, k)
+                    for m in sorted(sizes):
+                        geometry = _split_geometry(m, v, k) if fused else None
                         if geometry:
                             reserve_candidates(self.device, m, k, geometry[0])
+                        elif best_first and m > 0 and v >= 4096:
+                            # Large frontiers and K > 8 use stock TopK plus
+                            # the same stream-keyed standalone FP32 reduction.
+                            splits, _ = _choose_splits_block(m, v)
+                            _get_lse_workspace(self.device, m, splits)
         return stream
 
     def release_graphs(self) -> None:

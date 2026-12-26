@@ -753,11 +753,12 @@ class AscendModelState(DefaultModelState):
             and isinstance(slot_mappings, torch.Tensor)
             else None
         )
-        tree = getattr(self, "tree_full_graph_manager", None)
-        full_tree = tree is not None and tree.prepare(
-            input_batch, block_tables, capture=for_capture, full=cudagraph_mode == CUDAGraphMode.FULL
-        )
-        tree_plan = tree.pending.plan if full_tree and tree.capturing else getattr(input_batch, "tree_plan", None)
+        verify_state = getattr(self, "tree_verify_state", None)
+        tree_plan, full_tree = None, False
+        if verify_state is not None:
+            tree_plan, full_tree = verify_state.prepare_metadata(
+                input_batch, block_tables, capture=for_capture, full=cudagraph_mode == CUDAGraphMode.FULL
+            )
         self.attn_metadata = build_metadata(
             tree_batch=full_tree or tree_plan is not None,
             pure_tree_decode=full_tree or (tree_plan is not None and not tree_plan["mixed"]),
@@ -803,15 +804,7 @@ class AscendModelState(DefaultModelState):
             else None,
         )
         if tree_plan is not None:
-            from vllm_ascend.worker.v2.spec_decode.tree.shared_metadata import attach_tree_plan
-
-            attach_tree_plan(tree_plan, self.attn_metadata)
-            if full_tree and tree.capturing:
-                from vllm_ascend.models.deepseek_v41.tree_metadata import prepare_static_slots
-
-                prepare_static_slots(
-                    tree_plan, self.attn_metadata, self.vllm_config.compilation_config.static_forward_context
-                )
+            verify_state.attach_metadata(tree_plan, self.attn_metadata, capture=full_tree and for_capture)
         self._prepare_decoder_replay(input_batch, cudagraph_mode, attn_groups, kv_cache_config)
         restored = False
         if restore_copy_sfa_tails:

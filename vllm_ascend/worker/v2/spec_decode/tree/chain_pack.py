@@ -22,23 +22,30 @@ def stage_tree_batch(batch, pool, shape):
     local = rows - qsl[owners]
     # cu_num_logits includes exactly one bonus per request, including
     # prefill chunks. Never use stale trees on newly reused request slots.
-    counts = (batch.cu_num_logits[1 : r + 1] - batch.cu_num_logits[:r] - 1).clamp_min(0)
+    cu = batch.cu_num_logits[: r + 1]
+    counts = tree.verified_node_counts(qsl, cu)
+    # Rows scheduled as tree placeholders remain distinct from linear
+    # prompts even when the stored proposal was invalidated.
+    tree_requests = (cu[1:] - cu[:-1]) > 1
     linear_lengths = None
     if geometry.mixed:
         linear_lengths = torch.tensor(geometry.linear_lengths, device=qsl.device, dtype=torch.int32)
-        counts = torch.where(linear_lengths > 0, 0, counts)
-    tree.num_nodes = torch.minimum(tree.num_nodes, counts).int().contiguous()
+        tree_requests = tree_requests & (linear_lengths == 0)
+        counts = torch.where(tree_requests, counts, 0)
+    tree.num_nodes = counts.contiguous()
     ancestors, _, depths, _, parent = build_ancestors(
         tree.parents, tree.depths, tree.num_nodes, owners, qsl, shape.depth
     )
-    scheduled = counts[owners] > 0
+    scheduled = tree_requests[owners]
     token_valid = local <= tree.num_nodes[owners]
     if linear_lengths is not None:
         token_valid = torch.where(scheduled, token_valid, local < linear_lengths[owners])
     original = batch.positions[:n]
     prefix = original[qsl[:-1].long()]
     start = prefix[owners]
-    positions = torch.where(scheduled, start + depths, original)
+    # The ancestry kernel reads each node's stored depth directly. Undo
+    # the linear sibling offset before the runner refreshes RoPE.
+    positions = torch.where(scheduled, original + depths - local, original)
     # No physical siblings can be addressed by a RoPE position. Cache
     # destinations are derived separately, only after verification.
     batch.positions[:n].copy_(positions)

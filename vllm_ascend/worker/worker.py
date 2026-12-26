@@ -1131,6 +1131,8 @@ class NPUWorker(GPUWorker):
             # Tree rejection does not support generated-token logprobs.
             if request.sampling_params is not None:
                 request.sampling_params.logprobs = None
+                if getattr(self.model_runner.speculator, "_best_first", False):
+                    request.sampling_params.temperature = 0.0
         return self.execute_model(scheduler_output)
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
