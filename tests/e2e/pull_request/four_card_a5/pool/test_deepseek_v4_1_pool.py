@@ -53,9 +53,12 @@ POOL_BATCHED_TOKENS = 4096
 # reuses blocks that are already on the device, so the shared 0.85 default
 # does not hold for this DP8 single-prefix workload.
 POOL_THROUGHPUT_RATIO = 0.7
-# Diagnostic only: repeat the throughput waves at one request per DP rank and
-# at half that, to show how the pool/control ratio depends on concurrency.
-POOL_DIAGNOSTIC_CONCURRENCIES = (8, 4)
+# Diagnostic only: repeat the throughput waves above the gated concurrency
+# (eight is kept as a low reference). Levels are measured in this order and a
+# leg stops at the first level whose mean wave takes longer than the limit,
+# which bounds the wait of the last request in a wave.
+POOL_DIAGNOSTIC_CONCURRENCIES = (8, 32, 64, 128, 256)
+POOL_DIAGNOSTIC_MAX_WAVE_SECONDS = 10.0
 CASE_NAME = "dsv4_1_dp8_dspark_mooncake"
 
 # Tier-3 pool (DRAM -> SSD): 4GB of host memory across the eight DP ranks, so
@@ -338,6 +341,7 @@ def test_deepseek_v4_1_flash_dp8_tp1_dspark_pool_watch() -> None:
         perf_warmup_requests=DATA_PARALLEL_SIZE,
         throughput_ratio=POOL_THROUGHPUT_RATIO,
         perf_extra_concurrencies=POOL_DIAGNOSTIC_CONCURRENCIES,
+        perf_extra_concurrency_max_wave_seconds=POOL_DIAGNOSTIC_MAX_WAVE_SECONDS,
         # Build the pool leg first so a pool-side pod kill surfaces without
         # paying for the control leg.
         pool_first=True,
