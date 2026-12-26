@@ -293,6 +293,25 @@ def _bare_session(monkeypatch):
     return session
 
 
+@pytest.mark.parametrize("failure", [103900, TimeoutError("connection timed out")])
+def test_hixl_connection_stops_at_first_failed_peer_and_confirms_all_ranks(monkeypatch, failure):
+    session = _bare_session(monkeypatch)
+    peers = {1: "192.0.2.2:12346", 2: "192.0.2.3:12347", 3: "192.0.2.4:12348"}
+    session._remote_engines = peers
+    session._engine.connect = MagicMock(side_effect=[0, failure, 0])
+    session._confirm_all_ranks = MagicMock(wraps=session._confirm_all_ranks)
+
+    with pytest.raises(RuntimeError, match="rank 2") as exc:
+        session._connect_peers()
+
+    assert peers[2] in str(exc.value)
+    assert "hccl" in str(exc.value)
+    assert str(failure) in str(exc.value.__cause__)
+    assert str(exc.value.__cause__) in str(exc.value)
+    assert [call.args[0] for call in session._engine.connect.call_args_list] == [peers[1], peers[2]]
+    session._confirm_all_ranks.assert_called_once_with(exc.value, "connection")
+
+
 @pytest.mark.parametrize("explicit_stream", [False, True])
 def test_hixl_waits_for_buffer_consumption_before_private_stream_read(monkeypatch, explicit_stream):
     session, models, engine = _shared_models(monkeypatch)

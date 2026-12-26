@@ -5,18 +5,24 @@ import json
 import threading
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import DEFAULT, MagicMock, patch
 
+import numpy as np
 import pytest
 import torch
 from vllm.config.utils import hash_config_cached
 from vllm.distributed.eplb import eplb_state as upstream_eplb_state
+from vllm.distributed.eplb.policy import DefaultEplbPolicy
 
 from vllm_ascend.ascend_config import StairConfig
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.distributed.eplb import eplb_state
-from vllm_ascend.distributed.eplb.eplb_communicator import AscendHixlEplbCommunicator, _HixlSession
+from vllm_ascend.distributed.eplb.eplb_communicator import (
+    AscendHcclEplbCommunicator,
+    AscendHixlEplbCommunicator,
+    _HixlSession,
+)
 from vllm_ascend.distributed.eplb.eplb_state import (
     AscendEplbLayerState,
     AscendEplbState,
@@ -330,6 +336,341 @@ def test_sync_rearrange_refreshes_all_model_routing_tables(monkeypatch):
 
     assert result is sentinel
     refresh.assert_called_once_with(model_states["model"])
+
+
+@pytest.fixture
+def sync_eplb_state(monkeypatch):
+    group = SimpleNamespace(rank=lambda: 0, size=lambda: 2)
+    coordinator = SimpleNamespace(device_group=group, cpu_group=group)
+    monkeypatch.setattr(eplb_state, "get_eplb_group", lambda: coordinator)
+    monkeypatch.setattr(eplb_state, "get_ep_group", lambda: coordinator)
+    monkeypatch.setattr(upstream_eplb_state, "get_ep_group", lambda: coordinator)
+    monkeypatch.setattr(eplb_state, "all_reduce", MagicMock())
+    monkeypatch.setattr(eplb_state, "_pin_host_map", lambda tensor: tensor.clone())
+    monkeypatch.setattr(torch.distributed, "all_reduce", MagicMock())
+
+    def exchange(output, input, **kwargs):
+        assert input.view(torch.int32).tolist() == [0, 0]
+        output.view(torch.int32).fill_(2)
+
+    monkeypatch.setattr(torch.distributed, "all_to_all_single", exchange)
+    state = AscendEplbState.__new__(AscendEplbState)
+    state._suspended = False
+    state._hixl_session = None
+    state._close_error = None
+    state.async_worker = None
+    state.is_async = False
+    state._has_fresh_recorded_load = True
+    state.parallel_config = SimpleNamespace(
+        enable_elastic_ep=False,
+        eplb_config=SimpleNamespace(rebalance=True),
+    )
+    state.expert_load_window_size = 2
+    state.step_has_prefill = False
+    state.expert_load_window_has_prefill = torch.zeros(state.expert_load_window_size, dtype=torch.bool)
+    state._rank_node_ids = np.array([0, 1])
+    return state
+
+
+def _sync_model_state(name, mapping, weights, replica_padding=1):
+    group = eplb_state.get_eplb_group().device_group
+    num_layers, num_experts = mapping.shape
+    buffer = [torch.empty_like(weights[0][0])]
+    communicator = AscendHcclEplbCommunicator(group, group, buffer, weights)
+    communicator.set_stream(object())
+    logical_map, counts = upstream_eplb_state.compute_logical_maps(mapping, num_experts)
+    return SimpleNamespace(
+        model=SimpleNamespace(
+            num_logical_experts=num_experts,
+            num_physical_experts=num_experts,
+            num_moe_layers=num_layers,
+            num_expert_groups=1,
+            expert_weights=weights,
+            moe_layers=[SimpleNamespace(eplb_state=None) for _ in weights],
+        ),
+        model_name=name,
+        communicator=communicator,
+        expert_buffer=buffer,
+        physical_to_logical_map=mapping,
+        logical_to_physical_map=torch.nn.functional.pad(logical_map, (0, replica_padding), value=-1),
+        logical_replica_count=counts,
+        expert_load_window=torch.ones(2, num_layers, num_experts, dtype=mapping.dtype),
+        expert_load_pass=torch.zeros_like(mapping),
+        _allgather_physical_map=mapping.clone(),
+        _xlite_eplb_refresh=MagicMock(),
+    )
+
+
+@pytest.fixture
+def sync_eplb(sync_eplb_state):
+    mapping = torch.tensor([[0, 1, 2, 3], [1, 0, 2, 3]])
+    weights = [[torch.tensor([[0], [1]], dtype=torch.int32)], [torch.tensor([[1, 1], [0, 0]], dtype=torch.int32)]]
+    model_state = _sync_model_state("model", mapping, weights)
+    model_state.expert_load_window[:] = torch.tensor([[10, 1, 9, 8], [10, 9, 1, 8]])
+    sync_eplb_state.model_states = {"model": model_state}
+    return sync_eplb_state, model_state
+
+
+@pytest.fixture
+def sync_commits(monkeypatch):
+    messages = []
+
+    def capture(message, *args, **kwargs):
+        if args and args[0] == eplb_state.SYNC_EPLB_CYCLE_COMMITTED_LOG:
+            messages.append(message % args)
+
+    monkeypatch.setattr(eplb_state.logger, "info", capture)
+    return messages
+
+
+def test_sync_stair_commits_only_changed_layer_with_explicit_sources(sync_eplb, sync_commits, monkeypatch):
+    state, model_state = sync_eplb
+    state.policy = StairEplbPolicy(StairConfig())
+    state._initialize_load_stats_state(model_state)
+    state._physical_load_sample_slots[0] = 1
+    included = torch.tensor([0])
+    state._resolve_included_load_steps = lambda: included
+    state._exporter = object()
+    state._maybe_evaluate_and_export_placement = MagicMock()
+    model_state._placement_export_map = model_state.physical_to_logical_map.clone()
+    model_state._on_placement_layer_committed = MagicMock()
+    target = torch.tensor([[0, 1, 2, 3], [1, 2, 0, 3]])
+    target.source_rank_ids = np.array([[[0, 0], [1, 1]], [[0, 1], [0, 1]]])
+    target.source_slot_ids = np.array([[[0, 1], [0, 1]], [[0, 0], [1, 1]]])
+    target.predicted_mean_ratios = np.array([1.9, 1.1])
+    target.predicted_imbalance_summary = (1.7, 1.9, 1.1, 1.2)
+    state.policy.rebalance_experts = MagicMock(return_value=target)
+    stage = MagicMock(wraps=eplb_state.stage_explicit_layer_transfer)
+    monkeypatch.setattr(eplb_state, "stage_explicit_layer_transfer", stage)
+    commit = MagicMock(wraps=upstream_eplb_state.move_from_buffer)
+    monkeypatch.setattr(upstream_eplb_state, "move_from_buffer", commit)
+
+    assert state.rearrange() is None
+
+    stats = state.policy.rebalance_experts.call_args.args[0]
+    assert stats.values.tolist() == [[[10, 1, 9, 8], [9, 10, 1, 8]]]
+    assert stats.sample_counts.tolist() == [1]
+    state._maybe_evaluate_and_export_placement.assert_called_once_with(included_steps=included)
+    assert stage.call_count == 1 and stage.call_args.kwargs["layer_idx"] == 1
+    commit.assert_called_once()
+    assert model_state.communicator._stream is None
+    assert model_state.model.expert_weights[1][0].tolist() == [[1, 1], [2, 2]]
+    assert torch.equal(model_state.physical_to_logical_map, target)
+    assert model_state.logical_to_physical_map[1].tolist() == [[2, -1], [0, -1], [1, -1], [3, -1]]
+    assert torch.equal(model_state._placement_export_map, target)
+    model_state._on_placement_layer_committed.assert_called_once_with()
+    model_state._xlite_eplb_refresh.assert_called_once_with(1)
+    np.testing.assert_equal(model_state._last_committed_mean_ratios, [np.nan, 1.1])
+    assert not state._has_fresh_recorded_load
+    (message,) = sync_commits
+    assert "changed_layers=1" in message
+    assert "mean=1.7000->1.1000 p95=1.9000->1.2000" in message
+    assert "rank_transfers=2" in message
+    assert "cross_node_transfers=2" in message
+    assert "elapsed_ms=" in message
+
+
+def test_sync_hccl_default_policy_preserves_load_on_unchanged_cycle(sync_eplb):
+    state, model_state = sync_eplb
+    state.policy = DefaultEplbPolicy()
+    state._allreduce_list = lambda loads: [load * 2 for load in loads]
+    assert state.rearrange() is None
+    assert model_state.last_expert_load.tolist() == [[40, 4, 36, 32], [36, 40, 4, 32]]
+    assert model_state.physical_to_logical_map.tolist() == [[0, 1, 2, 3], [1, 2, 0, 3]]
+    assert model_state.model.expert_weights[1][0].tolist() == [[1, 1], [2, 2]]
+    assert not model_state.expert_load_window.any()
+    model_state._xlite_eplb_refresh.assert_called_once_with(1)
+
+    model_state.expert_load_window[:] = torch.tensor([10, 1, 9, 8])
+    state._has_fresh_recorded_load = True
+    state.policy.rebalance_experts = MagicMock(return_value=model_state.physical_to_logical_map.clone())
+    snapshot = model_state.expert_load_window.clone()
+    assert state.rearrange() is None
+    assert torch.equal(model_state.expert_load_window, snapshot)
+    model_state._xlite_eplb_refresh.assert_called_once_with(1)
+    assert not state._has_fresh_recorded_load
+
+
+@pytest.mark.parametrize("modern_sig", [False, True])
+def test_sync_rearrange_supports_both_policy_signatures_multi_model_and_uneven_nodes(sync_eplb_state, modern_sig):
+    state = sync_eplb_state
+    state._rank_node_ids = np.array([0, 0, 1])
+    group = SimpleNamespace(rank=lambda: 0, size=lambda: 3)
+    coordinator = eplb_state.get_eplb_group()
+    coordinator.device_group = coordinator.cpu_group = group
+    mapping_main = torch.arange(3).unsqueeze(0).repeat(2, 1)
+    weights_main = [[torch.tensor([[0, 0]], dtype=torch.int32)] for _ in range(2)]
+    model_state = _sync_model_state("main", mapping_main, weights_main, replica_padding=0)
+    state.model_states = {"main": model_state}
+    original = mapping_main.clone()
+    mapping = torch.arange(6).unsqueeze(0)
+    target = torch.tensor([[2, 1, 0, 3, 4, 5]])
+    weights = [[torch.tensor([[0, 0], [1, 1]], dtype=torch.int32)]]
+    draft = _sync_model_state("draft", mapping, weights, replica_padding=0)
+    state.model_states["draft"] = draft
+    reductions = []
+
+    def allreduce(loads):
+        reductions.append([tuple(load.shape) for load in loads])
+        return loads
+
+    def plan(num_nodes, old):
+        assert num_nodes == 1
+        return target.clone() if old.shape[-1] == 6 else old.clone()
+
+    class ModernPolicy:
+        def rebalance_experts(self, stats, old_global_expert_indices):
+            return plan(stats.num_nodes, old_global_expert_indices)
+
+    class LegacyPolicy:
+        def rebalance_experts(self, weight, num_replicas, num_groups, num_nodes, num_gpus, old_global_expert_indices):
+            return plan(num_nodes, old_global_expert_indices)
+
+    state._allreduce_list = allreduce
+    state.policy = ModernPolicy() if modern_sig else LegacyPolicy()
+    assert state.rearrange() is None
+    assert reductions == [[(2, 3)], [(1, 6)]]
+    assert torch.equal(model_state.physical_to_logical_map, original)
+    model_state._xlite_eplb_refresh.assert_not_called()
+    assert torch.equal(draft.physical_to_logical_map, target)
+    draft._xlite_eplb_refresh.assert_called_once_with(0)
+
+
+def test_sync_rearrange_handles_empty_stats_and_validation_guards(sync_eplb):
+    state, model_state = sync_eplb
+    state.policy = StairEplbPolicy(StairConfig())
+    state.policy.rebalance_experts = MagicMock()
+    state.collect_global_load_stats = lambda: None
+    assert state.uses_custom_load_stats
+    assert state.rearrange() is None
+    state.policy.rebalance_experts.assert_not_called()
+
+    with patch.object(upstream_eplb_state.EplbState, "rearrange") as upstream:
+        state._has_fresh_recorded_load = True
+        state.rearrange(is_profile=True)
+        assert state._has_fresh_recorded_load is True
+        upstream.assert_called_once_with(is_profile=True, rank_mapping=None)
+
+    state.policy = DefaultEplbPolicy()
+    state._allreduce_list = lambda loads: loads
+    p2l = model_state.physical_to_logical_map
+    for plan, error, match in (
+        (torch.empty_like(p2l, device="meta"), RuntimeError, "non-CPU expert mapping"),
+        (p2l[:1], ValueError, "mapping shape"),
+    ):
+        state._has_fresh_recorded_load = True
+        state.policy.rebalance_experts = MagicMock(return_value=plan)
+        with pytest.raises(error, match=match):
+            state.rearrange()
+        state.policy.rebalance_experts.assert_called_once()
+
+    phys, log, cnt = eplb_state.prepare_commit_maps(model_state, torch.tensor([[0, 1, 2, 3], [1, 2, 0, 3]]))
+    orig_p2l = model_state.physical_to_logical_map.clone()
+    orig_l2p = model_state.logical_to_physical_map.clone()
+    orig_cnt = model_state.logical_replica_count.clone()
+    for phys_layer, log_layer, cnt_layer in (
+        (phys[1, :-1], log[1], cnt[1]),
+        (phys[1], log[1, :, :-1], cnt[1]),
+        (phys[1], log[1], cnt[1, :-1]),
+    ):
+        with pytest.raises(ValueError):
+            eplb_state.commit_ascend_maps_for_layer(model_state, phys_layer, log_layer, cnt_layer, 1)
+        assert torch.equal(model_state.physical_to_logical_map, orig_p2l)
+        assert torch.equal(model_state.logical_to_physical_map, orig_l2p)
+        assert torch.equal(model_state.logical_replica_count, orig_cnt)
+
+
+def test_sync_rearrange_validates_all_models_before_publishing_any_layers(sync_eplb_state):
+    state = sync_eplb_state
+    state.policy = DefaultEplbPolicy()
+    state.policy.rebalance_experts = MagicMock(return_value=torch.tensor([[1, 2, 0, 3]]))
+    state._allreduce_list = lambda loads: loads
+    mapping = torch.tensor([[1, 0, 2, 3]])
+    weight = torch.tensor([[1, 1], [0, 0]], dtype=torch.int32)
+    target = _sync_model_state("target", mapping.clone(), [[weight.clone()]])
+    draft = _sync_model_state("draft", mapping.clone(), [[weight.clone()]])
+    draft.logical_to_physical_map = draft.logical_to_physical_map[..., :0]
+    state.model_states = {"target": target, "draft": draft}
+    with pytest.raises(ValueError, match="more replicas than the configured capacity"):
+        state.rearrange()
+    assert torch.equal(target.physical_to_logical_map, mapping)
+    assert torch.equal(target.model.expert_weights[0][0], weight)
+    target._xlite_eplb_refresh.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["transfer", "buffer_commit", "commit", "routing_refresh"])
+def test_sync_rearrange_failure_keeps_committed_prefix_and_latches_live_mutations(
+    sync_eplb_state, sync_commits, failure
+):
+    state = sync_eplb_state
+    state.policy = DefaultEplbPolicy()
+    plan = torch.tensor([[1, 2, 0, 3]] * 2)
+    state.policy.rebalance_experts = MagicMock(return_value=plan)
+    state._allreduce_list = lambda loads: loads
+    mapping = torch.tensor([[1, 0, 2, 3]] * 2)
+    weight = torch.tensor([[1, 1], [0, 0]], dtype=torch.int32)
+    target = _sync_model_state("target", mapping.clone(), [[weight.clone()] for _ in range(2)])
+    target._placement_export_map = mapping.clone()
+    target._on_placement_layer_committed = MagicMock()
+    state.model_states = {"target": target}
+    owner, method = {
+        "transfer": (torch.distributed, "all_to_all_single"),
+        "buffer_commit": (upstream_eplb_state, "move_from_buffer"),
+        "commit": (eplb_state, "commit_ascend_maps_for_layer"),
+        "routing_refresh": (eplb_state, "refresh_model_routing_tables"),
+    }[failure]
+    fail_second = patch.object(
+        owner, method, wraps=getattr(owner, method), side_effect=[DEFAULT, RuntimeError(failure)]
+    )
+    with fail_second, pytest.raises(RuntimeError, match=failure):
+        state.rearrange()
+    prefix = torch.stack((plan[0], mapping[1]))
+    assert torch.equal(target.physical_to_logical_map, plan if failure == "routing_refresh" else prefix)
+    assert target.model.expert_weights[0][0].tolist() == [[1, 1], [2, 2]]
+    assert torch.equal(target._placement_export_map, prefix)
+    target._on_placement_layer_committed.assert_called_once_with()
+    target._xlite_eplb_refresh.assert_called_once_with(0)
+    assert not sync_commits
+    if failure == "transfer":
+        assert torch.equal(target.model.expert_weights[1][0], weight)
+        assert state._has_fresh_recorded_load is True
+        assert state.rearrange() is None
+        assert torch.equal(target.physical_to_logical_map, plan)
+        assert target.model.expert_weights[1][0].tolist() == [[1, 1], [2, 2]]
+        assert not state._has_fresh_recorded_load
+        assert len(sync_commits) == 1
+    else:
+        with pytest.raises(RuntimeError, match="worker must restart"):
+            state.step()
+        with pytest.raises(RuntimeError, match="worker must restart"):
+            state.rearrange()
+        state.close()
+
+
+def test_sync_step_commits_all_changed_layers_and_resets_interval(sync_eplb_state, sync_commits):
+    state = sync_eplb_state
+    weights = [[torch.tensor([[1, 1], [0, 0]], dtype=torch.int32)] for _ in range(2)]
+    target = _sync_model_state("target", torch.tensor([[1, 0, 2, 3]] * 2), weights)
+    state.model_states = {"target": target}
+    plan = torch.tensor([[1, 2, 0, 3], [0, 0, 2, 3]])
+    state.policy = DefaultEplbPolicy()
+    state.policy.rebalance_experts = MagicMock(return_value=plan)
+    state._allreduce_list = lambda loads: loads
+    state.expert_rearrangement_step_interval = 4
+    state.expert_rearrangement_step = 3
+    state.expert_load_window_step = 0
+    state.should_record_tensor = torch.tensor(True)
+    state._should_record_value = True
+
+    state.step()
+
+    assert torch.equal(target.physical_to_logical_map, plan)
+    assert target.logical_replica_count[1].tolist() == [2, 0, 1, 1]
+    assert [layer[0][:, 0].tolist() for layer in target.model.expert_weights] == [[1, 2], [0, 0]]
+    assert target._xlite_eplb_refresh.call_count == 2
+    assert state.expert_rearrangement_step == 0
+    assert not state._has_fresh_recorded_load
+    assert "changed_layers=2" in sync_commits[0]
 
 
 def test_async_rearrange_defers_routing_refresh_to_workspace_hook(monkeypatch):

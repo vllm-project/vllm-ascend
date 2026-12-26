@@ -1,0 +1,9 @@
+pr: 27641
+entries:
+  - category: feature
+    text: >-
+      Added an explicit synchronous HCCL EPLB communicator (`--eplb-config.communicator hccl`,
+      which automatically sets `use_async=false`) for direct NPU-to-NPU expert migration at step
+      boundaries without HIXL memory registration or persistent staging buffers. HIXL peer
+      connection errors now fail fast on the first unreachable peer with rank, endpoint, and
+      fallback guidance.

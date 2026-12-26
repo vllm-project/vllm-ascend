@@ -86,14 +86,16 @@ def test_eplb_policy_config_supports_stair_and_default():
     return
 
 
-def test_eplb_communicator_config_supports_hixl():
+def test_eplb_communicator_config_validates_ascend_backends():
     assert EPLBConfig().communicator is None
-    assert EPLBConfig(communicator="hixl").communicator == "hixl"
-    assert EPLBConfig(communicator="torch_gloo").communicator == "torch_gloo"
+    for name in ("hixl", "torch_gloo", "hccl"):
+        config = EPLBConfig(communicator=name)
+        NPUPlatform.check_and_update_eplb_config(SimpleNamespace(eplb_config=config))
+        assert config.communicator == name
 
     for name in ("torch_nccl", "torch_xccl", "symm_mem"):
         config = EPLBConfig(communicator=name)
-        with pytest.raises(ValueError, match="requires the torch_gloo or hixl communicator"):
+        with pytest.raises(ValueError, match="torch_gloo, hixl, or hccl"):
             NPUPlatform.check_and_update_eplb_config(SimpleNamespace(eplb_config=config))
     return
 
@@ -182,8 +184,9 @@ def test_resolve_ascend_communicator_keeps_explicit_limits_on_gloo_fallback():
     assert any("keeping the explicitly configured" in call.args[0] for call in warning.call_args_list)
 
 
-def test_resolve_ascend_communicator_skips_consensus_for_explicit_communicator():
-    parallel_config, ascend_eplb_config, _ = _resolver_fixtures(communicator="hixl")
+@pytest.mark.parametrize("backend", ["hixl", "hccl"])
+def test_resolve_ascend_communicator_skips_consensus_for_explicit_communicator(backend):
+    parallel_config, ascend_eplb_config, _ = _resolver_fixtures(communicator=backend)
     with patch.object(
         patch_eplb,
         "_group_hixl_binding_consensus",
@@ -191,7 +194,7 @@ def test_resolve_ascend_communicator_skips_consensus_for_explicit_communicator()
     ):
         stair_config = patch_eplb.resolve_ascend_eplb_communicator(parallel_config, ascend_eplb_config)
 
-    assert parallel_config.eplb_config.communicator == "hixl"
+    assert parallel_config.eplb_config.communicator == backend
     assert stair_config is ascend_eplb_config.stair_config
 
 
@@ -284,6 +287,19 @@ def test_communicator_factory_creates_ascend_hixl_communicator(monkeypatch):
         all_expert_weights=weights,
         expert_buffer=buffer,
     )
+
+
+def test_communicator_factory_creates_ascend_hccl_communicator():
+    coordinator = MagicMock()
+    weights = [[torch.ones(2, 3)]]
+    buffer = [torch.empty_like(weights[0][0])]
+
+    communicator = patch_eplb._eplb_communicator.create_eplb_communicator(coordinator, "hccl", weights, buffer)
+
+    assert isinstance(communicator, patch_eplb.AscendHcclEplbCommunicator)
+    assert communicator._device_group is coordinator.device_group
+    assert communicator._cpu_group is coordinator.cpu_group
+    assert communicator.expert_buffer_for_layer(0) is buffer
 
 
 def test_communicator_factory_accepts_additive_parameters(monkeypatch):
@@ -687,7 +703,7 @@ def test_async_worker_logs_cycle_statistics_after_consumption(monkeypatch, rank,
     monkeypatch.setattr(patch_eplb._async_worker, "transfer_layer", transfer_layer)
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda flag, **_kwargs: flag.mul_(2))
     # Exercise replacement of all host maps without requiring pinned-memory support.
-    monkeypatch.setattr(patch_eplb, "_pin_host_map", lambda tensor: tensor.clone())
+    monkeypatch.setattr("vllm_ascend.distributed.eplb.eplb_state._pin_host_map", lambda tensor: tensor.clone())
 
     def original_worker(state, stream, is_profile=False):
         raise AssertionError("Ascend state must use the patched worker")
@@ -1002,12 +1018,18 @@ def test_receive_buffer_for_layer_falls_back_to_the_shared_buffer():
     assert patch_eplb._receive_buffer_for_layer(ascend_state, 0) is per_layer
 
 
-def test_receive_buffer_for_layer_refuses_an_ascend_communicator_without_layer_buffers():
+@pytest.mark.parametrize(
+    "communicator_cls",
+    [
+        patch_eplb.AscendGlooEplbCommunicator,
+        patch_eplb.AscendHixlEplbCommunicator,
+        patch_eplb.AscendHcclEplbCommunicator,
+    ],
+)
+def test_receive_buffer_for_layer_refuses_an_ascend_communicator_without_layer_buffers(communicator_cls):
     """An Ascend communicator must not silently share one buffer between layouts."""
-    from vllm_ascend.distributed.eplb.eplb_communicator import AscendGlooEplbCommunicator
-
     communicator = MagicMock(spec=[])
-    communicator.__class__ = AscendGlooEplbCommunicator
+    communicator.__class__ = communicator_cls
     state = SimpleNamespace(communicator=communicator, expert_buffer=[object()])
 
     with pytest.raises(RuntimeError, match="must implement expert_buffer_for_layer"):
