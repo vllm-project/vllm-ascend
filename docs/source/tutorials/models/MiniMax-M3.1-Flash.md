@@ -380,6 +380,7 @@ There are two A2 nodes, DP4 × TP4 / EP16 in total. The following values match t
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export VLLM_ENGINE_READY_TIMEOUT_S=3600
     export HCCL_CONNECT_TIMEOUT=600
+    export HCCL_INTRA_ROCE_ENABLE=1
 
     vllm serve "$MODEL_PATH" \
         --host 0.0.0.0 \
@@ -455,6 +456,7 @@ There are two A2 nodes, DP4 × TP4 / EP16 in total. The following values match t
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export VLLM_ENGINE_READY_TIMEOUT_S=3600
     export HCCL_CONNECT_TIMEOUT=600
+    export HCCL_INTRA_ROCE_ENABLE=1
 
     vllm serve "$MODEL_PATH" \
         --host 0.0.0.0 \
