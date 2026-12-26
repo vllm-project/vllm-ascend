@@ -220,12 +220,14 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
             )
         else:
             self.expert_replica_routing_table = new_routing_table
-        if get_current_hardware_profile().moe_comm_policy is MoECommPolicy.CAPACITY_AND_WORLD_SIZE:
-            common_table = build_expert_replica_routing_table(logical_to_physical_map, logical_replica_count, ep_rank=0)
-            if self.allgather_expert_replica_routing_table is None:
-                self.allgather_expert_replica_routing_table = common_table
-            else:
-                self.allgather_expert_replica_routing_table.copy_(common_table, non_blocking=True)
+        common_table = build_expert_replica_routing_table(logical_to_physical_map, logical_replica_count, ep_rank=0)
+        if (
+            self.allgather_expert_replica_routing_table is not None
+            and self.allgather_expert_replica_routing_table.shape == common_table.shape
+        ):
+            self.allgather_expert_replica_routing_table.copy_(common_table, non_blocking=True)
+        else:
+            self.allgather_expert_replica_routing_table = common_table
 
 
 def refresh_model_routing_tables(

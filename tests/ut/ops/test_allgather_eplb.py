@@ -6,17 +6,14 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from vllm.forward_context import ForwardContext, override_forward_context
 
 from vllm_ascend import ascend_forward_context as afc
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.distributed.eplb import eplb_state as state_module
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
-from vllm_ascend.distributed.eplb.tensor_ops import (
-    build_expert_replica_routing_table,
-    count_allgather_tokens,
-    make_allgather_mask,
-)
+from vllm_ascend.distributed.eplb.tensor_ops import count_allgather_tokens, make_allgather_mask
 from vllm_ascend.ops.fused_moe import routed_experts as routed_module
 from vllm_ascend.ops.fused_moe.eplb import map_to_physical, record_expert_tokens
 from vllm_ascend.ops.fused_moe.moe_comm_method import FusedExpertsResult
@@ -55,13 +52,9 @@ def test_allgather_no_eligible_tokens(rows):
 
 @pytest.mark.parametrize("tp_size", [1, 2, 4])
 def test_allgather_routes_execute_and_count_each_token_once(monkeypatch, tp_size):
-    profile = get_hardware_profile(AscendDeviceType.A5)
-    monkeypatch.setattr("vllm_ascend.ops.fused_moe.eplb.get_current_hardware_profile", lambda: profile)
-    monkeypatch.setattr(
-        afc,
-        "get_forward_context",
-        lambda: SimpleNamespace(additional_kwargs={"moe_comm_type": afc.MoECommType.ALLGATHER}),
-    )
+    ep_group = SimpleNamespace(world_size=4)
+    monkeypatch.setattr(state_module, "get_ep_group", lambda: ep_group)
+    context = ForwardContext({}, {}, {}, additional_kwargs={"moe_comm_type": afc.MoECommType.ALLGATHER})
     monkeypatch.setattr(torch.ops.vllm, "ascend_eplb_map_to_physical", map_to_physical)
     # Default initial layout: four owners, eight logical experts, four replicas.
     # Expert 1's copies live on ranks 0 and 3, so rank-dependent choices
@@ -73,7 +66,6 @@ def test_allgather_routes_execute_and_count_each_token_once(monkeypatch, tp_size
         physical_slots = torch.where(placement.flatten() == logical)[0]
         logical_map[logical, : physical_slots.numel()] = physical_slots
         replicas[logical] = physical_slots.numel()
-    table = build_expert_replica_routing_table(logical_map, replicas, ep_rank=0)
     dp_size = 4 // tp_size
     num_gathered_rows = 7 * dp_size
     logical_ids = torch.arange(8).expand(num_gathered_rows, -1)
@@ -85,12 +77,12 @@ def test_allgather_routes_execute_and_count_each_token_once(monkeypatch, tp_size
     old_output = torch.zeros_like(hidden)
     counts = []
     for rank in range(4):
-        layer_state = SimpleNamespace(
-            expert_replica_routing_table=build_expert_replica_routing_table(logical_map, replicas, rank),
-            allgather_expert_replica_routing_table=table,
-        )
+        ep_group.rank_in_group = rank
+        layer_state = AscendEplbLayerState()
+        layer_state.set_layer_state(0, torch.zeros((1, 12), dtype=torch.int32), logical_map[None], replicas[None])
         router = SimpleNamespace(eplb_state=layer_state, _validate_eplb_state=lambda: None)
-        physical = _ascend_apply_eplb_mapping(router, logical_ids)
+        with override_forward_context(context):
+            physical = _ascend_apply_eplb_mapping(router, logical_ids)
         local = (physical >= rank * 3) & (physical < (rank + 1) * 3)
         owners.add_(local)
         # TP ranks have the same inputs; ownership, rather than dividing load
@@ -101,7 +93,7 @@ def test_allgather_routes_execute_and_count_each_token_once(monkeypatch, tp_size
             num_gathered_rows, torch.tensor(4 * dp_size), torch.tensor(True), is_padding=~validity
         )
         counts.append(count_allgather_tokens(physical, mask, rank * 3, 3))
-        old_physical = map_to_physical(logical_ids, build_expert_replica_routing_table(logical_map, replicas, rank))
+        old_physical = map_to_physical(logical_ids, layer_state.expert_replica_routing_table)
         old_local = (old_physical >= rank * 3) & (old_physical < (rank + 1) * 3)
         old_output += (hidden[:, None] * (logical_ids + 1) * weights * old_local).sum(dim=1)
     reference = hidden * ((torch.arange(8).float() + 1) * weights[0]).sum()
@@ -157,19 +149,8 @@ def test_dp_mask_uses_same_padded_rows_as_logits(monkeypatch):
     assert mask.tolist() == [True, True, False, False, True, False, False, False]
 
 
-@pytest.mark.parametrize(
-    "device,comm",
-    [
-        (AscendDeviceType.A5, afc.MoECommType.MC2),
-        (AscendDeviceType.A5, afc.MoECommType.ALLTOALL),
-        (AscendDeviceType.A3, afc.MoECommType.ALLGATHER),
-    ],
-)
-def test_other_paths_keep_rank_dependent_mapping(monkeypatch, device, comm):
-    monkeypatch.setattr(
-        "vllm_ascend.ops.fused_moe.eplb.get_current_hardware_profile", lambda: get_hardware_profile(device)
-    )
-    monkeypatch.setattr(afc, "get_forward_context", lambda: SimpleNamespace(additional_kwargs={"moe_comm_type": comm}))
+@pytest.mark.parametrize("comm", [afc.MoECommType.MC2, afc.MoECommType.ALLTOALL, None])
+def test_other_paths_keep_rank_dependent_mapping(monkeypatch, comm):
     monkeypatch.setattr(torch.ops.vllm, "ascend_eplb_map_to_physical", map_to_physical)
     ranked = torch.full((1024, 2), 3, dtype=torch.int32)
     router = SimpleNamespace(
@@ -178,7 +159,9 @@ def test_other_paths_keep_rank_dependent_mapping(monkeypatch, device, comm):
             expert_replica_routing_table=ranked, allgather_expert_replica_routing_table=torch.zeros_like(ranked)
         ),
     )
-    assert _ascend_apply_eplb_mapping(router, torch.tensor([[0, 1]])).tolist() == [[3, 3]]
+    context = None if comm is None else ForwardContext({}, {}, {}, additional_kwargs={"moe_comm_type": comm})
+    with override_forward_context(context):
+        assert _ascend_apply_eplb_mapping(router, torch.tensor([[0, 1]])).tolist() == [[3, 3]]
 
 
 @pytest.mark.parametrize("padding_source", ["draft", "context", "unpadded_count"])
@@ -344,6 +327,7 @@ def test_source_mask_is_not_shared_across_forwards_or_ubatches(monkeypatch, sepa
         (AscendDeviceType.A5, afc.MoECommType.ALLGATHER, 2, [True] * 4, 0, 0),
         (AscendDeviceType.A5, afc.MoECommType.MC2, 1, [False, False, False, True], 4, -1),
         (AscendDeviceType.A5, afc.MoECommType.ALLTOALL, 1, [False, False, False, True], 4, -1),
+        (AscendDeviceType.A2, afc.MoECommType.ALLGATHER, 1, [False, False, False, True], 4, -1),
         (AscendDeviceType.A3, afc.MoECommType.ALLGATHER, 1, [False, False, False, True], 4, -1),
     ],
 )
@@ -414,14 +398,13 @@ def test_eplb_recording_preserves_order_and_source_eligibility(
     layer._select_experts = select_experts
     object.__setattr__(layer, "quant_method", SimpleNamespace(apply=apply_experts))
     layer.return_with_event = False
-    context = SimpleNamespace(
+    context = ForwardContext(
+        {},
+        {},
+        {},
         is_padding=torch.zeros(4, dtype=torch.bool),
-        additional_kwargs={"max_tokens_across_dp": 4, "moe_comm_type": comm_type},
+        additional_kwargs={"max_tokens_across_dp": 4, "moe_comm_type": comm_type, "in_profile_run": False},
     )
-    monkeypatch.setattr(routed_module, "get_forward_context", lambda: context)
-    monkeypatch.setattr(afc, "get_forward_context", lambda: context)
-    monkeypatch.setattr(state_module, "get_forward_context", lambda: context)
-    monkeypatch.setattr(routed_module, "_EXTRA_CTX", SimpleNamespace(in_profile_run=False, moe_comm_type=comm_type))
     monkeypatch.setattr(routed_module, "get_moe_comm_method", lambda *_: comm)
     monkeypatch.setattr(
         "vllm_ascend.ops.fused_moe.eplb.get_current_hardware_profile", lambda: get_hardware_profile(device)
@@ -429,7 +412,8 @@ def test_eplb_recording_preserves_order_and_source_eligibility(
     monkeypatch.setattr(state_module, "make_allgather_mask", source_mask)
     monkeypatch.setattr(prepare, "all_gather_eplb_mask", gather_source_mask)
     monkeypatch.setattr(torch.ops.vllm, "ascend_eplb_record_expert_tokens", record_load)
-    AscendRoutedExperts.forward_impl(layer, hidden_states=torch.ones(4, 2), router_logits=torch.ones(4, 1))
+    with override_forward_context(context):
+        AscendRoutedExperts.forward_impl(layer, hidden_states=torch.ones(4, 2), router_logits=torch.ones(4, 1))
     expected_events = ["prepare", "route", "ffn"]
     if expected_record_flag != -1:
         expected_events += ["source_mask", "gather_mask"]

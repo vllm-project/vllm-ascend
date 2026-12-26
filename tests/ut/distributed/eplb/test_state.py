@@ -133,40 +133,7 @@ def test_drain_async_fails_when_worker_stops():
         AscendEplbState.drain_async(state)
 
 
-def test_layer_state_builds_routing_table_and_preserves_captured_tensor(
-    monkeypatch,
-):
-    old_routing_table = torch.full((2, 2), -1, dtype=torch.int32)
-    new_routing_table = torch.tensor([[0, 3], [2, 1]], dtype=torch.int32)
-    build_routing_table = MagicMock(side_effect=[old_routing_table, new_routing_table])
-    monkeypatch.setattr(
-        eplb_state,
-        "get_ep_group",
-        lambda: SimpleNamespace(rank_in_group=1, world_size=2),
-    )
-    monkeypatch.setattr(
-        eplb_state,
-        "build_expert_replica_routing_table",
-        build_routing_table,
-    )
-    layer_state = AscendEplbLayerState()
-
-    layer_state.set_layer_state(
-        0,
-        torch.zeros((1, 4), dtype=torch.int32),
-        torch.tensor([[[0, 2], [1, 3]]], dtype=torch.int32),
-        torch.tensor([[2, 2]], dtype=torch.int32),
-    )
-    captured_routing_table = layer_state.expert_replica_routing_table
-    layer_state.refresh_expert_replica_routing_table()
-
-    assert captured_routing_table is old_routing_table
-    assert layer_state.expert_replica_routing_table is captured_routing_table
-    torch.testing.assert_close(captured_routing_table, new_routing_table)
-
-
-def test_a5_common_table_refreshes_in_place_and_invalidates_only_changed_layout(monkeypatch):
-    monkeypatch.setattr(eplb_state, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+def test_common_table_refreshes_in_place_and_invalidates_only_changed_layout(monkeypatch):
     monkeypatch.setattr(eplb_state, "get_ep_group", lambda: SimpleNamespace(rank_in_group=1, world_size=2))
     layer_state = AscendEplbLayerState()
     layer_state.set_layer_state(
@@ -190,10 +157,20 @@ def test_a5_common_table_refreshes_in_place_and_invalidates_only_changed_layout(
     physical.copy_(torch.tensor([[1, 0, 0, 1]]))
     layer_state.logical_to_physical_map.copy_(torch.tensor([[1, 2], [0, 3]]))
     eplb_state.refresh_model_routing_tables(model_state)
+    assert layer_state.expert_replica_routing_table is ranked
+    assert ranked[:2].tolist() == [[2, 0], [1, 3]]
     assert layer_state.allgather_expert_replica_routing_table is common
-    assert common[0].tolist() == [1, 3]
+    assert common[:2].tolist() == [[1, 3], [2, 0]]
     assert model_state.expert_load_pass.sum() == model_state.expert_load_window.sum() == 0
     assert model_state._load_mapping_generation == 1
+
+    layer_state.set_layer_state(
+        0, torch.zeros((1, 4), dtype=torch.int32), torch.arange(4).view(1, 4, 1), torch.ones((1, 4), dtype=torch.int64)
+    )
+    resized = layer_state.allgather_expert_replica_routing_table
+    assert resized is not None and resized is not common
+    assert resized.shape == (common.shape[0], 4)
+    assert resized[0].tolist() == [0, 1, 2, 3]
 
 
 @pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])

@@ -25,7 +25,7 @@ from vllm.utils.math_utils import round_up
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.ops.fused_moe.eplb import use_allgather_eplb
+from vllm_ascend.ops.fused_moe.eplb import use_allgather_eplb_routing
 from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
 from vllm_ascend.utils import enable_custom_op
 
@@ -199,7 +199,7 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
             return None
         table = (
             self.eplb_state.allgather_expert_replica_routing_table
-            if use_allgather_eplb()
+            if use_allgather_eplb_routing()
             else self.eplb_state.expert_replica_routing_table
         )
         if table is None:

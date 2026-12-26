@@ -44,7 +44,7 @@ from vllm_ascend.lora.fused_moe import sync_lora_context
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import RoutedMoEMilestones
-from vllm_ascend.ops.fused_moe.eplb import use_allgather_eplb
+from vllm_ascend.ops.fused_moe.eplb import use_allgather_eplb_load_mask
 from vllm_ascend.ops.fused_moe.force_eplb import get_force_eplb_topk
 from vllm_ascend.ops.fused_moe.moe_comm_method import (
     AllGatherCommImpl,
@@ -791,7 +791,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
 
             assert isinstance(eplb_state, AscendEplbLayerState)
             all_gather_mask = None
-            if use_allgather_eplb():
+            if use_allgather_eplb_load_mask():
                 assert isinstance(moe_comm_method.prepare_finalize, PrepareAndFinalizeWithAllGather)
                 all_gather_mask = moe_comm_method.prepare_finalize.all_gather_eplb_mask
             if mega_gate is not None:

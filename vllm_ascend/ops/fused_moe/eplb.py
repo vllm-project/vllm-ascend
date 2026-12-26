@@ -2,19 +2,27 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 import torch
+from vllm.forward_context import is_forward_context_available
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.device.hardware_profile import MoECommPolicy, get_current_hardware_profile
 from vllm_ascend.distributed.eplb.tensor_ops import EXPERT_REPLICA_ROUTING_TABLE_NUM_ROWS
 
 
-def use_allgather_eplb() -> bool:
+def use_allgather_eplb_routing() -> bool:
+    if not is_forward_context_available():
+        return False
+
     # The forward context imports the MoE implementations during setup.
     from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 
+    return _EXTRA_CTX.moe_comm_type is MoECommType.ALLGATHER
+
+
+def use_allgather_eplb_load_mask() -> bool:
     return (
         get_current_hardware_profile().moe_comm_policy is MoECommPolicy.CAPACITY_AND_WORLD_SIZE
-        and _EXTRA_CTX.moe_comm_type is MoECommType.ALLGATHER
+        and use_allgather_eplb_routing()
     )
 
 
