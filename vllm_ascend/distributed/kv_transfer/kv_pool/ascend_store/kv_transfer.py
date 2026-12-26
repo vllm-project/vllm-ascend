@@ -4,6 +4,7 @@ import ctypes
 import queue
 import threading
 import time
+from collections import defaultdict
 from collections.abc import Callable
 from enum import Enum
 from typing import Any
@@ -602,7 +603,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         group_uses_align_state: list[bool] | None = None,
         enable_kv_event: bool = False,
         worker: Any = None,
-        sharded_mamba_group_ids: set[int] | None = None,
+        full_write_group_ids: set[int] | None = None,
         host_memory_group_ids: frozenset[int] = frozenset(),
         num_hash_lookahead_tokens: int = 0,
     ):
@@ -626,7 +627,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         self.stored_requests: dict[str, set[int]] = {}
         self._next_local_store_job_id = -1
         self.group_uses_align_state = group_uses_align_state or []
-        self.sharded_mamba_group_ids = sharded_mamba_group_ids or set()
+        self.full_write_group_ids = full_write_group_ids or set()
         self.enable_kv_event = enable_kv_event
         self.num_hash_lookahead_tokens = num_hash_lookahead_tokens
         self.completed_events_lock = threading.Lock()
@@ -912,26 +913,43 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                     self.completed_events[req_meta.event_id] = 1
             self.request_queue.task_done()
 
+    def _put_batch(self, req_meta: ReqMeta, keys, addrs, sizes, *, host: bool) -> bool | list[bool] | None:
+        """Keep session affinity and copy direction consistent across regular and boundary saves."""
+        session_ids = [req_meta.affinity_session_id] * len(keys)
+        if not self.host_memory_group_ids:
+            return self.m_store.put(keys, addrs, sizes, session_ids)
+        location = MemoryLocation.HOST if host else MemoryLocation.DEVICE
+        result = self.m_store.put(keys, addrs, sizes, session_ids, memory_location=location)
+        if result is None:
+            logger.error("KV store returned no bulk PUT status for request %s", req_meta.req_id)
+            return False
+        return result
+
     def _store_boundary_puts(self, req_meta: ReqMeta) -> bool:
         """Store complete pages/checkpoints under their exact boundary keys."""
         current_event = req_meta.current_event
-        # A boundary value is a complete physical page/checkpoint, keyed by
+        # A boundary value is one logical page or checkpoint, keyed by
         # its logical hash boundary. Never slice a head-major page by bytes.
-        boundary_values = {}
+        boundary_pages = {}
         assert req_meta.boundary_puts is not None
         for group, block, boundary in req_meta.boundary_puts:
+            # Only the TP leader registers the shared Host group.
+            if not self.token_database.group_block_len[group]:
+                continue
             if block <= 0 or boundary <= 0 or boundary % self.token_database.hash_block_size:
                 raise ValueError("Invalid Core boundary-state handoff")
             index = boundary // self.token_database.hash_block_size - 1
             if index >= len(req_meta.block_hashes):
                 raise ValueError("Boundary state has no committed hash")
-            key = self.token_database._get_key_prefix(group) + block_hash_to_str(req_meta.block_hashes[index])
             page = self._get_block_size(group)
-            addrs, sizes, _ = self._prepare_value(0, page, [], kv_cache_group_id=group, block_id=block)
-            if not addrs or len(addrs) != len(sizes):
-                raise ValueError("Boundary state has no transferable buffers")
-            boundary_values[key] = (addrs, sizes)
-        keys = list(boundary_values)
+            # Use the same absolute logical page and writer as a normal save.
+            page_idx = (boundary - 1) // page
+            shard_rank, shard_size = self.block_write_sharding(group)
+            if page_idx % shard_size != shard_rank:
+                continue
+            key = self.token_database._get_key_prefix(group) + block_hash_to_str(req_meta.block_hashes[index])
+            boundary_pages[key] = (group, block, page_idx * page, page)
+        keys = list(boundary_pages)
         missing_indices = self._get_missing_indices(keys, req_id=req_meta.req_id)
         if missing_indices is None:
             return False
@@ -939,18 +957,23 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             return True
         if current_event is not None:
             current_event.synchronize()
-        keys = [keys[index] for index in missing_indices]
-        adds = [boundary_values[key][0] for key in keys]
-        sizes = [boundary_values[key][1] for key in keys]
-        # Boundary keys belong to the same conversation as normal saves,
-        # so keep session affinity for their placement as well.
-        session_ids = [req_meta.affinity_session_id] * len(keys)
-        result = self.m_store.put(keys, adds, sizes, session_ids)
-        if isinstance(result, list):
-            if len(result) != len(keys) or not all(result):
+        # MemCache needs one copy direction per PUT. A tail can mix host KV and device checkpoints.
+        batches: dict[bool, list[tuple[str, list[int], list[int]]]] = defaultdict(list)
+        for index in missing_indices:
+            key = keys[index]
+            group, block, start, page = boundary_pages[key]
+            addr, size, _ = self._prepare_value(start, start + page, [], kv_cache_group_id=group, block_id=block)
+            if not addr or len(addr) != len(size):
+                raise ValueError("Boundary state has no transferable buffers")
+            batches[group in self.host_memory_group_ids].append((key, addr, size))
+        for host, entries in batches.items():
+            batch, addrs, sizes = map(list, zip(*entries))
+            result = self._put_batch(req_meta, batch, addrs, sizes, host=host)
+            if isinstance(result, list):
+                if len(result) != len(batch) or not all(result):
+                    return False
+            elif result is False:
                 return False
-        elif result is False:
-            return False
         return True
 
     def _build_cpu_stored_events(
@@ -1064,6 +1087,8 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
              1        0 / 2            2      2, 6, ...
              1        1 / 3            3      3, 7, ...
         """
+        if group_id in self.full_write_group_ids:
+            return 0, 1
         if self.dcp_size > 1:
             align_state_group = group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]
             shard_rank, shard_size, _ = dcp_write_layout(
@@ -1135,11 +1160,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             ) -> bool:
                 return not should_skip(start, start + group_block_size, save_start)
 
-            if group_id in self.sharded_mamba_group_ids:
-                # Each TP/PCP rank saves its own head shard for every candidate checkpoint.
-                shard_rank, shard_size = 0, 1
-            else:
-                shard_rank, shard_size = self.block_write_sharding(group_id)
+            shard_rank, shard_size = self.block_write_sharding(group_id)
             iterator = self.token_database.process_token_key_strings_with_block_ids(
                 token_len,
                 req_meta.block_hashes,
@@ -1255,23 +1276,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                 current_event.synchronize()
                 # This request's readiness event covers all subsequent group PUTs.
                 current_event = None
-            # Session-affinity placement: all keys in this batch belong to the
-            # same request/conversation. Prefer the vLLM session id so different
-            # turns of one conversation co-locate; fall back to req_id for
-            # legacy callers that do not provide a session.
-            affinity_id = req_meta.affinity_session_id
-            session_ids = [affinity_id] * len(keys)
-            put_result: bool | list[bool] | None
-            if self.host_memory_group_ids:
-                memory_location = (
-                    MemoryLocation.HOST if group_id in self.host_memory_group_ids else MemoryLocation.DEVICE
-                )
-                put_result = self.m_store.put(keys, addrs, sizes, session_ids, memory_location=memory_location)
-                if put_result is None:
-                    logger.error("KV store returned no bulk PUT status for request %s", req_id)
-                    return False
-            else:
-                put_result = self.m_store.put(keys, addrs, sizes, session_ids)
+            put_result = self._put_batch(req_meta, keys, addrs, sizes, host=group_id in self.host_memory_group_ids)
             if isinstance(put_result, list):
                 if len(put_result) != len(keys):
                     logger.error("KV store backend returned %s results for %s keys", len(put_result), len(keys))
@@ -1308,7 +1313,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
         invalid_block_ids_lock: threading.Lock | None = None,
         worker: Any = None,
         record_operation: Callable[[str, float, int], None] | None = None,
-        host_memory_group_ids: frozenset[int] = frozenset(),
+        host_memory_group_ids: frozenset[int] | None = None,
     ):
         super().__init__(
             m_store,
@@ -1319,7 +1324,9 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
             ready_event,
             name="KVCacheStoreRecvingThread",
         )
-        self.host_memory_group_ids = host_memory_group_ids
+        # Shared-pool followers have a HiSparse layout but no local Host groups.
+        self._use_bulk_get = host_memory_group_ids is not None
+        self.host_memory_group_ids = host_memory_group_ids or frozenset()
         self._invalid_block_ids = invalid_block_ids if invalid_block_ids is not None else set()
         self._invalid_block_ids_lock = invalid_block_ids_lock or threading.Lock()
         self.worker = worker
@@ -1396,7 +1403,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
             size_list = []
             key_list = []
             block_id_list: list[int] = []
-            memory_locations: list[MemoryLocation] | None = [] if self.host_memory_group_ids else None
+            memory_locations: list[MemoryLocation] | None = [] if self._use_bulk_get else None
             group_ids = self.token_database.project_group_ids(req_meta.kv_cache_group_ids or [0])
             load_masks = self.token_database.load_mask(req_meta.block_hashes, token_len)
             tail_boundaries = {boundary.group_id: boundary.num_tokens for boundary in load_spec.tail_key_boundaries}

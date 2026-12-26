@@ -753,7 +753,7 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
         kv_role="kv_producer",
         enable_kv_event=False,
         block_size=16,
-        sharded_mamba_group_ids=None,
+        full_write_group_ids=None,
     ):
         store = FakeStore(exists_result or [0, 0, 0, 0])
         db = FakeTokenDatabase(block_size=block_size)
@@ -768,7 +768,7 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
             ready_event=threading.Event(),
             group_uses_align_state=[False],
             enable_kv_event=enable_kv_event,
-            sharded_mamba_group_ids=sharded_mamba_group_ids,
+            full_write_group_ids=full_write_group_ids,
         )
         return t, store
 
@@ -835,7 +835,7 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
     def test_pcp_head_shards_save_every_checkpoint(self):
         hashes = [f"h{i}" for i in range(4)]
         for pcp_rank in range(2):
-            thread, store = self._make_thread(sharded_mamba_group_ids={0})
+            thread, store = self._make_thread(full_write_group_ids={0})
             thread.pcp_rank, thread.pcp_size = pcp_rank, 2
             thread.group_uses_align_state = [True]
             req = ReqMeta(req_id="r1", token_len_chunk=64, block_ids=[1, 2, 3, 4], block_hashes=hashes)
@@ -2045,6 +2045,16 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
         assert thread.get_and_clear_receive_results({"after-fatal"}, set()) == ({"after-fatal"}, {"after-fatal"})
         assert thread.get_and_clear_receive_results({"after-fatal"}, set()) == (set(), set())
         assert thread.request_queue.unfinished_tasks == 0
+
+    def test_shared_host_follower_uses_device_bulk_get(self):
+        store = MagicMock(spec=MemcacheBackend)
+        store.get.return_value = [0]
+        thread = KVCacheStoreRecvingThread(
+            store, make_projected_database(), [16, 16], tp_rank=1, host_memory_group_ids=frozenset()
+        )
+        thread.add_request(make_projected_request(1, for_load=True))
+        thread._handle_request(thread.request_queue.get_nowait())
+        assert store.get.call_args.kwargs["memory_location"] is MemoryLocation.DEVICE
 
     def test_device_and_first_host_batch_success_second_fails_then_retry(self):
         # Copy bytes through the real backend/receive path, controlling only SDK results.

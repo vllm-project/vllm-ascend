@@ -83,67 +83,30 @@ def test_registered_connector_factory_does_not_replace_core_methods(monkeypatch)
     ) == before
 
 
-@pytest.mark.parametrize("tp_size,rank", [(1, 0), (2, 0), (2, 1)])
-def test_manager_shared_source_retains_one_backing(monkeypatch, tp_size, rank):
-    import vllm.distributed as distributed
-
-    from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager
-
-    backing = torch.full((256,), -1, dtype=torch.int8)
-    registration = NS(tensor=backing, nbytes=256)
-    backing._hisparse_registration = registration
-    region = NS(base_tensor=backing)
-    tp_group = NS(rank_in_group=rank, world_size=tp_size)
-    expected_group = tp_group if tp_size > 1 else None
-
-    def allocate(sizes, *, group):
-        assert sizes == [64] and group is expected_group
-        return region
-
-    monkeypatch.setattr(host_pool, "MemFabricSharedHostRegion", allocate)
-    monkeypatch.setattr(distributed, "get_tp_group", lambda: tp_group)
-    manager = AscendHiSparseOffloadManager(64, shared=tp_size > 1)
-    assert manager.shared_region is (region if tp_size > 1 else None)
-    assert manager.is_host_writer is (rank == 0)
-    assert manager.source.data_ptr() == backing.data_ptr() and manager.source.numel() == 64
-    assert manager.source._hisparse_registration is registration
-    assert registration.offload_manager is manager
-
-
-@pytest.mark.usefixtures("core_hisparse_backend")
-def test_existing_private_allocator_does_not_replace_core_shared_allocator(monkeypatch):
-    from vllm.v1.hisparse import runtime
-
-    shared = runtime.allocate_hisparse_host_pools
-    monkeypatch.setattr(runtime.HiSparseHostPool, "allocate", runtime.HiSparseHostPool.allocate)
-    monkeypatch.setattr(runtime, "allocate_pinned_host_pool", runtime.allocate_pinned_host_pool)
-    host_pool.install()
-    assert runtime.allocate_hisparse_host_pools is shared
-
-
 @pytest.mark.parametrize(
-    "connector, tp_size, shared",
+    "connector, memfabric, tp_size, nodes, shared",
     [
-        ("standalone", 2, False),
-        ("pd_default", 2, False),
-        ("pd_memfabric", 2, True),
-        ("pd_memfabric", 8, True),
-        ("pd_memfabric", 1, False),
-        ("pd_memfabric_false", 1, False),
-        ("pd_auto_urma", 1, False),
-        ("pd_auto_zero_groups", 1, False),
-        ("pd_auto_fallback", 1, False),
-        ("pd_shared_urma", 1, False),
-        ("pd_shared_urma", 2, True),
-        ("pd_shared_fallback", 1, False),
-        ("ascendstore", 2, False),
-        ("ascendstore_memfabric", 2, False),
+        ("standalone", False, 1, 1, False),
+        ("standalone", False, 8, 1, True),
+        ("standalone", True, 8, 1, True),
+        ("ascendstore", False, 8, 1, True),
+        ("ascendstore", True, 8, 1, True),
+        ("ascendstore", True, 16, 2, False),
+        ("pd", False, 8, 1, False),
+        ("pd", True, 1, 1, False),
+        ("pd", True, 16, 2, True),
+        ("pd_memfabric_false", True, 1, 1, False),
+        ("pd_auto_urma", True, 1, 1, False),
+        ("pd_auto_zero_groups", True, 1, 1, False),
+        ("pd_auto_fallback", True, 1, 1, False),
+        ("pd_shared_urma", True, 1, 1, False),
+        ("pd_shared_urma", True, 2, 1, True),
+        ("pd_shared_fallback", True, 1, 1, False),
     ],
 )
-def test_core_pool_plan_selects_memfabric_allocator(
-    monkeypatch, config, core_hisparse_backend, connector, tp_size, shared
+def test_core_host_pool_selection(
+    monkeypatch, config, core_hisparse_backend, connector, memfabric, tp_size, nodes, shared
 ):
-    import vllm.config as core_config
     import vllm.distributed as distributed
     from vllm.config.compilation import CUDAGraphMode
     from vllm.v1.hisparse import layout, runtime
@@ -151,31 +114,25 @@ def test_core_pool_plan_selects_memfabric_allocator(
 
     from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
     from vllm_ascend.hisparse import urma_group
-    from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager
     from vllm_ascend.platform import NPUPlatform
 
-    use_private_memfabric = connector == "ascendstore_memfabric"
-    if connector in ("pd_shared_urma", "pd_shared_fallback"):
-        child = config.kv_transfer_config.kv_connector_extra_config["connectors"][1]
-        child["kv_connector_extra_config"]["hisparse_shared_urma"] = True
-    elif connector == "pd_memfabric_false":
-        child = config.kv_transfer_config.kv_connector_extra_config["connectors"][1]
-        child["kv_connector_extra_config"]["hisparse_shared_urma"] = False
+    transfer = config.kv_transfer_config
+    children = transfer.kv_connector_extra_config["connectors"]
+    extra: dict[str, int | str] = {"host_pool_gib": 1}
+    if memfabric:
+        extra["transfer_backend"] = "memfabric"
+    if connector in ("pd_shared_urma", "pd_shared_fallback", "pd_memfabric_false"):
+        children[1]["kv_connector_extra_config"]["hisparse_shared_urma"] = connector != "pd_memfabric_false"
     if connector == "standalone":
-        config.kv_transfer_config.kv_connector = "HiSparseConnector"
-    elif connector == "pd_default":
-        config.kv_transfer_config.kv_connector_extra_config["connectors"][1].pop("kv_connector_extra_config")
-    elif connector in ("ascendstore", "ascendstore_memfabric"):
-        children = config.kv_transfer_config.kv_connector_extra_config["connectors"]
-        children[0]["kv_role"] = "kv_both"
-        if use_private_memfabric:
-            children[0]["kv_connector_extra_config"] = {"transfer_backend": "memfabric"}
-        children[1] = {
-            "kv_connector": "AscendStoreConnector",
-            "kv_role": "kv_both",
-            "kv_connector_extra_config": {"backend": "memcache", "load_async": True},
-        }
+        transfer.kv_connector = "HiSparseConnector"
+        transfer.kv_connector_extra_config = extra
+    elif connector == "ascendstore":
+        children[0].update(kv_role="kv_both", kv_connector_extra_config=extra)
+        children[1] = {"kv_connector": "AscendStoreConnector", "kv_role": "kv_both"}
+    elif not memfabric:
+        children[1].pop("kv_connector_extra_config")
     config.parallel_config.tensor_parallel_size = config.parallel_config.world_size = tp_size
+    config.parallel_config.nnodes_within_dp = nodes
     config.model_config = NS(max_model_len=128, enforce_eager=False)
     config.attention_config = NS(hisparse_config=NS(auto_total_host_mem_gib=None))
     if connector in ("pd_auto_urma", "pd_auto_zero_groups", "pd_auto_fallback"):
@@ -189,7 +146,6 @@ def test_core_pool_plan_selects_memfabric_allocator(
     # Keep private allocator cases independent of the host's optional URMA SDK.
     monkeypatch.setattr(urma_group, "_select_urma_mode", unwrap(urma_group._select_urma_mode))
     monkeypatch.setattr(urma_group, "_urma_runtime_error", lambda: "no SDK")
-    monkeypatch.setattr(core_config, "get_current_vllm_config_or_none", lambda: config)
     monkeypatch.setattr(core_hisparse_backend, "current_platform", NPUPlatform)
     private_backend = core_hisparse_backend.get_hisparse_backend()
     assert not private_backend.supports_shared_host_pool
@@ -199,7 +155,7 @@ def test_core_pool_plan_selects_memfabric_allocator(
         block_size=128, num_kv_heads=1, head_size=1, dtype=torch.int8, page_size_padded=page_bytes
     )
     source_group = KVCacheGroupSpec(["source"], source_spec, host_resident=True)
-    with host_pool.plan_shared_host_pool(config.kv_transfer_config):
+    with host_pool.plan_shared_host_pool(config):
         plan = layout.create_hisparse_layout(config, [source_group], host_budget=7 * alignment)
     assert core_hisparse_backend.get_hisparse_backend() is private_backend
     assert plan.shared_host_pool is shared
@@ -208,27 +164,28 @@ def test_core_pool_plan_selects_memfabric_allocator(
 
     backing = torch.full((256,), -1, dtype=torch.int8)
     backing._hisparse_registration = NS(tensor=backing, nbytes=256)
-    region = NS(base_tensor=backing)
+    region = NS(base_tensor=backing if memfabric else backing.view_as(backing))
     tp_group = NS(rank_in_group=0)
 
-    def allocate_shared(sizes, *, group):
-        assert shared or connector in ("pd_memfabric", "pd_memfabric_false", "pd_auto_zero_groups", "pd_auto_fallback")
+    def allocate_memfabric(sizes, *, group, retain_until_exit=True):
+        assert memfabric and retain_until_exit == connector.startswith("pd")
         assert sizes == [64]
         assert group is (tp_group if shared else None)
         return region
 
+    def allocate_mmap(*args):
+        assert shared and not memfabric
+        return [backing], region
+
+    private_memfabric = memfabric and not connector.startswith("pd")
+
     def allocate_private(shape, dtype, *, memfabric):
-        assert not shared and connector not in (
-            "pd_memfabric",
-            "pd_memfabric_false",
-            "pd_auto_urma",
-            "pd_auto_zero_groups",
-            "pd_auto_fallback",
-        )
+        assert not shared and memfabric == private_memfabric
         assert shape == (64,) and dtype == torch.int8
-        assert memfabric is use_private_memfabric
         return backing
 
+    monkeypatch.setattr("vllm_ascend.cpu_binding.register_pinned_host_memory", lambda: None)
+    monkeypatch.setattr(runtime, "allocate_hisparse_host_pools", allocate_mmap)
     owners: list[object] = []
     if connector in ("pd_shared_urma", "pd_shared_fallback", "pd_auto_urma", "pd_auto_zero_groups", "pd_auto_fallback"):
         monkeypatch.setattr(host_pool, "_pd_urma_owners", owners)
@@ -244,16 +201,19 @@ def test_core_pool_plan_selects_memfabric_allocator(
         monkeypatch.setattr(host_pool, "allocate_urma_host", alloc_mock)
     else:
         alloc_mock = None
-    mte = Mock(side_effect=allocate_shared)
+        if shared and connector == "ascendstore":
+            # A rank-local URMA arena cannot replace the shared TP pool.
+            monkeypatch.setattr(urma_group, "_urma_runtime_error", lambda: None)
+            monkeypatch.setattr(host_pool, "allocate_urma_host", Mock(side_effect=AssertionError("private pool")))
+    mte = Mock(side_effect=allocate_memfabric)
     monkeypatch.setattr(host_pool, "MemFabricSharedHostRegion", mte)
     monkeypatch.setattr(host_pool, "allocate_mapped_host", allocate_private)
     monkeypatch.setattr(runtime, "check_hisparse_host_memory", lambda size: None)
     monkeypatch.setattr(distributed, "get_tp_group", lambda: tp_group)
     monkeypatch.setattr(runtime.HiSparseHostPool, "allocate", runtime.HiSparseHostPool.allocate)
-    monkeypatch.setattr(runtime, "allocate_pinned_host_pool", runtime.allocate_pinned_host_pool)
     host_pool.install()
     cache_config = KVCacheConfig(
-        num_blocks=4, kv_cache_tensors=[], kv_cache_groups=[], hisparse_shared_host_pool=plan.shared_host_pool
+        4, [], [], hisparse_shared_host_pool=shared, hisparse_host_num_blocks=4, hisparse_host_block_stride=16
     )
     pool = runtime.HiSparseHostPool(config, cache_config)
     if connector == "pd_shared_fallback" or (shared and connector == "pd_shared_urma"):
@@ -274,23 +234,13 @@ def test_core_pool_plan_selects_memfabric_allocator(
         alloc_mock.assert_called_once_with(64)
         mte.assert_called_once()
         assert not owners
-    if shared or connector in (
-        "pd_memfabric",
-        "pd_memfabric_false",
-        "pd_shared_urma",
-        "pd_auto_urma",
-        "pd_auto_zero_groups",
-        "pd_auto_fallback",
-    ):
-        manager = AscendHiSparseOffloadManager.from_host_pool(pool)
-        assert manager.shared_region is pool.shared_region is (region if shared else None)
-        if connector in ("pd_shared_urma", "pd_auto_urma"):
-            assert owners and manager.is_host_writer
-            assert pool.registered._hisparse_registration._memfabric_cleanup is None
-            mte.assert_not_called()
+    if connector in ("pd_shared_urma", "pd_auto_urma"):
+        assert owners and pool.registered._hisparse_registration._memfabric_cleanup is None
+        mte.assert_not_called()
     else:
-        assert pool.shared_region is None
-        assert not hasattr(pool.registered._hisparse_registration, "offload_manager")
+        assert pool.registered._hisparse_registration is backing._hisparse_registration
+    assert pool.pinned[0] is pool.registered
+    assert pool.shared_region is (region if shared else None)
     assert cache_config.hisparse_shared_host_pool is shared
     assert pool.allocate(64) is source
     assert pool.registered.data_ptr() == backing.data_ptr()
@@ -299,12 +249,22 @@ def test_core_pool_plan_selects_memfabric_allocator(
     source.fill_(7)
     assert backing[:64].eq(7).all() and backing[64:].eq(-1).all()
 
+    if connector == "standalone" and shared and not memfabric:
+        monkeypatch.setattr(runtime, "allocate_hisparse_host_pools", lambda *_: (list(backing.chunk(2)), region))
+        with pytest.raises(RuntimeError, match="requires one pinned range, got 2"):
+            runtime.HiSparseHostPool(config, cache_config).allocate(64)
 
-def test_manager_rejects_foreign_host_pool():
-    from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager
 
-    with pytest.raises(RuntimeError, match="manager-owned"):
-        AscendHiSparseOffloadManager.from_host_pool(NS(registered=torch.empty(1)))
+@pytest.mark.parametrize("nodes, extra_gib", [(2, 0), (1, 1)])
+def test_mmap_requires_one_local_mapping(config, nodes, extra_gib):
+    from vllm.utils.host_memory import HOST_REGISTER_CHUNK_BYTES
+
+    size_gib = HOST_REGISTER_CHUNK_BYTES // 2**30 + extra_gib
+    config.parallel_config.nnodes_within_dp = nodes
+    config.kv_transfer_config.kv_connector = "HiSparseConnector"
+    config.kv_transfer_config.kv_connector_extra_config = {"host_pool_gib": size_gib}
+    with host_pool.plan_shared_host_pool(config):
+        assert not host_pool.share_host_pool_for_planning.get()
 
 
 @pytest.mark.usefixtures("core_hisparse_backend")
@@ -352,7 +312,6 @@ def test_manager_backend_check_preserves_all_core_worker_entries(monkeypatch, co
     monkeypatch.setattr(cache_ops, "_load_resolver", lambda: None)
     monkeypatch.setattr(torch.ops._C_ascend, "swap_blocks_batch", lambda *args: None, raising=False)
     monkeypatch.setattr(runtime.HiSparseHostPool, "allocate", runtime.HiSparseHostPool.allocate)
-    monkeypatch.setattr(runtime, "allocate_pinned_host_pool", runtime.allocate_pinned_host_pool)
     AscendHiSparseBackend().check_available()
     assert [getattr(worker.HiSparseConnectorWorker, name) for name in names] == before
     assert worker._create_hisparse_host_events is events

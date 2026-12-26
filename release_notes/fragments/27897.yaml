@@ -1,0 +1,7 @@
+pr: 27897
+entries:
+  - category: feature
+    text: >-
+      Colocated HiSparse shares one Host pool across eligible MLA tensor
+      parallel ranks by default, with or without AscendStore MemCache.
+      Each rank keeps its own Indexer cache.
