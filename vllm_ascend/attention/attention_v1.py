@@ -25,7 +25,7 @@ import vllm.envs as envs_vllm
 from vllm.config import VllmConfig, get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 from vllm.utils.math_utils import cdiv
-from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
+from vllm.utils.torch_utils import async_tensor_h2d, kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backend import (  # type: ignore
     AttentionBackend,
     AttentionCGSupport,
@@ -216,6 +216,53 @@ class AscendAttentionState(Enum):
 
 
 @dataclass
+class VisionPrefill:
+    query_indices: torch.Tensor
+    block_tables: torch.Tensor
+    query_ends: list[int]
+    kv_lengths: list[int]
+    next_tokens: int
+
+
+def _build_vision_prefill(
+    ranges: dict[int, list[tuple[int, int]]],
+    query_ends: list[int],
+    seq_lens: list[int],
+    block_tables: torch.Tensor,
+) -> VisionPrefill | None:
+    """Pack image queries once per batch. Each image ends its own paged KV prefix."""
+    indices: list[int] = []
+    rows, ends, lengths = [], [], []
+    lookahead = 0
+    for row, spans in ranges.items():
+        start = query_ends[row - 1] if row else 0
+        past = seq_lens[row] - (query_ends[row] - start)
+        for lo, hi in spans:
+            if hi < past or lo >= seq_lens[row]:
+                continue
+            if hi >= seq_lens[row]:
+                raise ValueError("A bidirectional image cannot be split across prefill steps")
+            # The image end is inclusive, even when the cache leaves just its last token.
+            first = max(lo, past)
+            indices.extend(range(start + first - past, start + hi + 1 - past))
+            rows.append(row)
+            ends.append(len(indices))
+            lengths.append(hi + 1)
+            lookahead = max(lookahead, hi - first)
+
+    if not indices:
+        return None
+    device = block_tables.device
+    return VisionPrefill(
+        query_indices=async_tensor_h2d(indices, device=device, dtype=torch.long),
+        block_tables=block_tables.index_select(0, async_tensor_h2d(rows, device=device, dtype=torch.long)),
+        query_ends=ends,
+        kv_lengths=lengths,
+        next_tokens=lookahead,
+    )
+
+
+@dataclass
 class AscendMetadata:
     """
     Per-layer attention metadata for Ascend FlashAttention backend.
@@ -274,6 +321,7 @@ class AscendMetadata:
     slot_mapping: torch.Tensor = None
     causal: bool = True
     diffusion_causal: torch.Tensor | None = None
+    vision_prefill: VisionPrefill | None = None
     # runner_type in model_config.
     model_runner_type: str = ""
     # prefill reshape_and_cache event
@@ -482,6 +530,16 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         )
         if common_attn_metadata.pcp_partitioned:
             self._finalize_pcp_metadata(attn_metadata, common_attn_metadata.slot_mapping)
+        if (
+            common_attn_metadata.mm_req_doc_ranges
+            and not decode_like
+            and self.pcp_size == 1
+            and self.vllm_config.parallel_config.decode_context_parallel_size == 1
+            and self.model_config.hf_config.model_type == "gemma4_unified"
+        ):
+            attn_metadata.vision_prefill = _build_vision_prefill(
+                common_attn_metadata.mm_req_doc_ranges, actual_seq_lengths_q, seq_lens_list, block_table
+            )
         return attn_metadata
 
     def _finalize_pcp_metadata(
@@ -1509,6 +1567,35 @@ class AscendAttentionBackendImpl(AttentionImpl):
             attn_output = self.forward_impl(query, key, value, kv_cache, attn_metadata, output_padded)
         else:
             attn_output = self.forward_impl(query, key, value, kv_cache, attn_metadata, output)
+        if (
+            attn_metadata.vision_prefill is not None
+            and self.sliding_window is not None
+            and getattr(layer, "use_mm_prefix", False)
+            and getattr(layer, "mm_prefix_clamp_sliding_window", False)
+        ):
+            # FIA aligns queries to the right end of each KV prefix. Capping
+            # that prefix at the image end excludes later text and images,
+            # even when the batch contains images of different lengths.
+            vision = attn_metadata.vision_prefill
+            k, v, block_size = self._get_kv_cache_view(self.key_cache, self.value_cache)
+            image_output, _ = torch_npu.npu_fused_infer_attention_score(
+                query=query.index_select(0, vision.query_indices),
+                key=k,
+                value=v,
+                atten_mask=attn_metadata.attn_mask,
+                block_table=vision.block_tables,
+                input_layout="TND",
+                block_size=block_size,
+                actual_seq_lengths=vision.query_ends,
+                actual_seq_lengths_kv=vision.kv_lengths,
+                num_key_value_heads=self.num_kv_heads,
+                num_heads=self.num_heads,
+                scale=self.scale,
+                pre_tokens=self.sliding_window - 1,
+                next_tokens=vision.next_tokens,
+                sparse_mode=4,
+            )
+            attn_output.index_copy_(0, vision.query_indices, image_output)
         output[:num_tokens] = attn_output[:num_tokens]
         return output
 
