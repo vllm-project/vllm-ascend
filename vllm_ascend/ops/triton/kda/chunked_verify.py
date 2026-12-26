@@ -89,13 +89,13 @@ def _prepare_chunked_verify(
     weighted_key = key * prefix
     weighted_query = query * prefix
 
-    packed = probes + item * D * P + d[None, :] * P + t[:, None]
+    packed = probes + item * P * D + t[:, None] * D + d[None, :]
     high_key = weighted_key.to(tl.bfloat16)
     high_query = weighted_query.to(tl.bfloat16)
     tl.store(packed, high_key)
-    tl.store(packed + T, high_query)
-    tl.store(packed + 2 * T, (weighted_key - high_key.to(tl.float32)).to(tl.bfloat16))
-    tl.store(packed + 3 * T, (weighted_query - high_query.to(tl.float32)).to(tl.bfloat16))
+    tl.store(packed + T * D, high_query)
+    tl.store(packed + 2 * T * D, (weighted_key - high_key.to(tl.float32)).to(tl.bfloat16))
+    tl.store(packed + 3 * T * D, (weighted_query - high_query.to(tl.float32)).to(tl.bfloat16))
 
     # Store [source, target], so the elimination step loads a contiguous column.
     # Multiply the key coefficient by the target's beta once per request/head.
@@ -132,11 +132,11 @@ def _project_chunked_verify(
     value = tl.arange(0, D)
     key = tl.arange(0, D)
     probe = tl.arange(0, P)
-    # Compute probes.T @ state.T so the Cube result already has contiguous value rows.
-    left = tl.load(probes + item * D * P + key[None, :] * P + probe[:, None])
+    # Load contiguous (P, D) probes and contiguous [V, K] state, then dot(left, state.T).
+    left = tl.load(probes + item * P * D + probe[:, None] * D + key[None, :])
     state_base = state + page * stride_state_page + head * stride_state_head
-    right = tl.load(state_base + value[None, :] * stride_state_v + key[:, None] * stride_state_k)
-    result_tile = tl.dot(left, right, out_dtype=tl.float32)
+    s_vk = tl.load(state_base + value[:, None] * stride_state_v + key[None, :] * stride_state_k)
+    result_tile = tl.dot(left, tl.trans(s_vk), out_dtype=tl.float32)
     tl.store(result + (item * P + probe[:, None]) * D + value[None, :], result_tile)
 
 
@@ -171,6 +171,7 @@ def _solve_chunked_verify(
     T: tl.constexpr,
     P: tl.constexpr,
     NULL_PAGE: tl.constexpr,
+    WRITE_KG: tl.constexpr = True,
 ):
     item = tl.program_id(0)
     batch = item // H
@@ -205,9 +206,10 @@ def _solve_chunked_verify(
     valid = valid & live
     corr = correction + batch * stride_cb + head * stride_ch + step[:, None] * stride_ct
     tl.store(corr + d[None, :] * stride_cv, saved, valid)
-    key_rows = tl.load(key + tokens[:, None] * stride_k + feature, valid, 0)
-    record = records + batch * stride_rb + head * stride_rh + step[:, None] * stride_rt
-    tl.store(record + d[None, :] * stride_rk, key_rows, valid)
+    if WRITE_KG:
+        key_rows = tl.load(key + tokens[:, None] * stride_k + feature, valid, 0)
+        record = records + batch * stride_rb + head * stride_rh + step[:, None] * stride_rt
+        tl.store(record + d[None, :] * stride_rk, key_rows, valid)
 
 
 @dataclass(frozen=True)
@@ -225,7 +227,7 @@ class KDAChunkedVerifyWorkspace:
         return cls(
             max_requests,
             heads,
-            torch.empty((items, CHUNKED_VERIFY_HEAD_DIM, _PROBE_WIDTH), dtype=torch.bfloat16, device=device),
+            torch.empty((items, _PROBE_WIDTH, CHUNKED_VERIFY_HEAD_DIM), dtype=torch.bfloat16, device=device),
             torch.empty((items, _PROBE_WIDTH, CHUNKED_VERIFY_HEAD_DIM), dtype=torch.float32, device=device),
             torch.empty((items, 2, _TOKEN_TILE, _TOKEN_TILE), dtype=torch.float32, device=device),
             torch.empty((items, _TOKEN_TILE), dtype=torch.float32, device=device),
@@ -287,6 +289,7 @@ def launch_kda_chunked_verify(
     window: int,
     decay_cache: torch.Tensor,
     normalized_key_cache: torch.Tensor,
+    write_key_gate: bool = True,
 ) -> None:
     grid = (batch * workspace.heads,)
     heads = workspace.heads
@@ -355,4 +358,5 @@ def launch_kda_chunked_verify(
         _TOKEN_TILE,
         _PROBE_WIDTH,
         NULL_BLOCK_ID,
+        WRITE_KG=write_key_gate,
     )

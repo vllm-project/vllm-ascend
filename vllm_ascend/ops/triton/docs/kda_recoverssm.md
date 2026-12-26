@@ -76,7 +76,7 @@ An optional argument's default is part of its description.
 | `lower_bound` | Attribute | Gate lower bound; `None` selects negative softplus instead of bounded sigmoid | Python float / `None` | Scalar / N/A |
 | `checkpoint_state` | Input | Persistent recurrent state `[P, H, V, K]`, read-only during verification | FP32 / BF16 | Paged ND, explicit strides |
 | `correction_cache` | Output | Per-token correction records `[R, H, Q, V]` indexed by request | FP32 | ND, explicit strides |
-| `kg_cache` | Output | Raw key in the first `K` elements of each `[R, H, Q, 2 * K]` record; the gate half retains its prior contents | Same dtype as `k` | ND, explicit strides |
+| `kg_cache` | Output | Unless disabled for chunked Verify, raw key in the first `K` elements of each `[R, H, Q, 2 * K]` record; the gate half retains its prior contents | Same dtype as `k` | ND, explicit strides |
 | `query_start_loc` | Input | Nondecreasing token offsets `[B + 1]` | INT32 / INT64 | Strided 1D |
 | `state_indices` | Input | Source page per speculative row `[B]`; values at or below `NULL_BLOCK_ID` select null rows | INT32 | Strided 1D |
 | `spec_query_len` | Attribute | `Q`, normally `num_speculative_tokens + 1` | Python int | Positive scalar |
@@ -169,7 +169,7 @@ for single-layer calls; it does not introduce a layer-count constexpr.
   The two buffers together require `8 * capacity * H * Q * K` (FP32) or
   `4 * capacity * H * Q * K` (BF16)
   bytes per layer. The model commit context always carries a complete decay
-  address table. Verify writes only the key half of the key/gate record: the
+  address table. By default Verify writes only the key half of the key/gate record: the
   gate half retains its prior contents, and its allocation and strides are
   preserved. No Ascend kernel reads either half of that record: commit
   consumes the normalized-key and decay records instead. The field stays
@@ -177,8 +177,12 @@ for single-layer calls; it does not introduce a layer-count constexpr.
   `KDARecoverSSMRecords` contract, which vLLM's own RecoverSSM paths read, and
   `AscendKDARecords.allocate` reuses that allocation (`2 * K` per token). On
   this path the buffer costs
-  `4 * capacity * H * Q * K` bytes per layer, and verify still writes the key
-  half, `2 * B * H * Q * K` bytes per layer per step.
+  `4 * capacity * H * Q * K` bytes per layer. GLM passes `write_key_gate=False`
+  to skip the raw key write in chunked Verify, saving
+  `2 * B * H * Q * K` bytes per layer per full step. The recurrent fallback
+  still writes the key half. Chunked Verify stores the high and residual
+  key/query probes as contiguous rows of shape `[4 * T, K]` per request
+  and head, then multiplies them by the transposed checkpoint.
   Input/output buffers must not alias these write regions unexpectedly.
 - `block_table`, `num_computed_tokens` and `mamba_block_size` must either all be
   absent or all be supplied. Low-level align can additionally write a boundary
