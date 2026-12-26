@@ -107,6 +107,7 @@ def test_npu_worker_supports_shared_region_view_apis(
         "SingleDirectionNPUOffloadingHandler",
         FakeHandler,
     )
+    monkeypatch.setattr(cpu_npu_mod, "register_host_offload_memory", lambda: None)
     kv_caches = SimpleNamespace(
         tensors=[
             SimpleNamespace(
@@ -148,7 +149,7 @@ def test_npu_worker_marks_pinned_allocator_for_migration_skip(
             pass
 
     monkeypatch.setattr(cpu_npu_mod, "is_pin_memory_available", lambda: pin_available)
-    monkeypatch.setattr(cpu_npu_mod, "register_pinned_host_memory", lambda: marked.append(True))
+    monkeypatch.setattr(cpu_npu_mod, "register_host_offload_memory", lambda: marked.append(True))
     monkeypatch.setattr(cpu_npu_mod, "SingleDirectionNPUOffloadingHandler", FakeHandler)
     real_zeros = torch.zeros
 
