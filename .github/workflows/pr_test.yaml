@@ -362,7 +362,9 @@ jobs:
 
       - name: Run mypy for Python 3.10, 3.11 and 3.12 in parallel
         run: |
-          python3 -m pip install --no-deps 'msgspec==0.22.0'
+          # types-tqdm: the dev install that provides it is skipped for
+          # docs-only diffs, but this mypy step runs unconditionally.
+          python3 -m pip install --no-deps 'msgspec==0.22.0' types-tqdm
           PYTHONPATH="$PYTHONPATH:$(pwd)/vllm-empty"
           export PYTHONPATH
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
