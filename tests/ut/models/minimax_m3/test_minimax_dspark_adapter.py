@@ -437,7 +437,7 @@ def test_bf16_schema_still_rejects_invalid_checkpoints(adapter_modules, checkpoi
 
 
 def test_native_architecture_is_registered_by_the_standard_plugin(adapter_modules, monkeypatch):
-    registry = SimpleNamespace(register_model=Mock())
+    registry = SimpleNamespace(register_model=Mock(), get_supported_archs=Mock(return_value=set()))
     monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(ModelRegistry=registry))
     path = Path(__file__).resolve().parents[4] / "vllm_ascend/models/__init__.py"
     spec = importlib.util.spec_from_file_location("ascend_model_registration", path)

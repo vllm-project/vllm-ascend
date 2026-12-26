@@ -1,33 +1,34 @@
 # SPDX-License-Identifier: Apache-2.0
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
+from copy import copy
 from dataclasses import dataclass
 from typing import Any
 
 from vllm.config import VllmConfig
 from vllm.model_executor.models.utils import extract_layer_index
-from vllm.utils.torch_utils import get_dtype_size
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheConfig,
+    KVCacheLayerConfig,
     KVCacheSpec,
-    MLAAttentionSpec,
+    KVCacheTensor,
 )
 
 from vllm_ascend.ascend_config import KVPPConfig
-from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
-)
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
-from vllm_ascend.quantization.utils import enable_fa_quant
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.utils import (
-    calc_split_factor,
-    enable_sfa,
-    kv_cache_spec_uses_packed_sfa_main_cache,
     speculator_uses_target_hidden_states,
 )
 
 # One buffer for the current layer and one for the next layer's prefetch.
 KVPP_SCRATCH_BUFFER_COUNT = 2
+
+
+def bundle_bytes(bundle: tuple[str, ...], specs: Mapping[str, KVCacheSpec], num_blocks: int = 1) -> int:
+    """Return total byte span of one KVPP layer bundle across ``num_blocks``."""
+    return num_blocks * sum(specs[name].page_size_bytes for name in bundle)
 
 
 @dataclass(frozen=True)
@@ -37,14 +38,13 @@ class KVPPPhysicalCachePlan:
     logical_cache_spec: dict[str, KVCacheSpec]
     layer_owner_ranks: dict[str, int]
     layer_bundles: dict[str, tuple[str, ...]]
-    tensor_sizes: dict[str, tuple[int, ...]]
     kvpp_rank: int
 
     def get_num_blocks(self, available_bytes: int) -> int:
         persistent_bytes = 0
         scratch_bytes = 0
         for name, bundle in self.layer_bundles.items():
-            _, size = build_kvpp_layer_layout(bundle, self.tensor_sizes, num_blocks=1)
+            size = bundle_bytes(bundle, self.logical_cache_spec)
             owner = self.layer_owner_ranks.get(name)
             if owner is None or owner == self.kvpp_rank:
                 persistent_bytes += size
@@ -68,52 +68,6 @@ def build_layer_cache_bundles(
     # Draft names may reuse target indices or have no numeric index at all.
     bundles.update({name: (name,) for name in sorted(draft_layers)})
     return bundles
-
-
-def build_kvpp_buffer_sizes(
-    vllm_config: VllmConfig, logical_spec: dict[str, KVCacheSpec]
-) -> dict[str, tuple[int, ...]]:
-    result = {}
-    for name, spec in logical_spec.items():
-        if not isinstance(spec, AttentionSpec):
-            raise TypeError(f"Unsupported KVPP cache spec for {name}: {type(spec).__name__}.")
-        if isinstance(spec, AscendSFAIndexerCacheSpec):
-            elements = spec.sfa_dcp_replicated_indexer_size * spec.block_size * spec.num_kv_heads
-            sizes = [elements * spec.head_size * get_dtype_size(spec.dtype)]
-            if spec.scale_dim:
-                sizes.append(elements * spec.scale_dim * get_dtype_size(spec.scale_dtype))
-            result[name] = tuple(sizes)
-            continue
-        if kv_cache_spec_uses_packed_sfa_main_cache(spec):
-            result[name] = (spec.page_size_bytes,)
-            continue
-
-        dims = list(spec.split_dims) if isinstance(spec, AscendMLAAttentionSpec) else [spec.head_size, spec.head_size_v]
-        if dims[1] == 0:
-            # Hidden states and MLA without RoPE occupy a single buffer.
-            result[name] = (spec.page_size_bytes,)
-            continue
-        if not enable_sfa(vllm_config) and enable_fa_quant(vllm_config):
-            factors = vllm_config.quant_config.get_kv_quant_split_factor(name, dims)
-        else:
-            factors = calc_split_factor(dims)
-        result[name] = tuple(int(spec.page_size_bytes // factor) for factor in factors)
-    return result
-
-
-def build_kvpp_layer_layout(
-    cache_names: tuple[str, ...], tensor_sizes: dict[str, tuple[int, ...]], num_blocks: int
-) -> tuple[dict[str, tuple[tuple[int, int], ...]], int]:
-    cursor = 0
-    layout = {}
-    for name in cache_names:
-        parts = []
-        for size_per_block in tensor_sizes[name]:
-            size = num_blocks * size_per_block
-            parts.append((cursor, size))
-            cursor += size
-        layout[name] = tuple(parts)
-    return layout, cursor
 
 
 def register_kvpp_draft_layers(
@@ -193,17 +147,18 @@ def map_kvpp_layers_to_owners(vllm_config: VllmConfig, local_layer_names: Iterab
 
 def create_kvpp_cache_allocation_plan(
     vllm_config: VllmConfig,
-    worker_spec: dict[str, KVCacheSpec],
+    worker_configs: Mapping[str, KVCacheLayerConfig],
     kvpp_rank: int,
 ) -> KVPPPhysicalCachePlan:
     """Keep upstream's logical group while budgeting actual allocations."""
-    logical_spec = dict(worker_spec)
+    logical_spec = {name: config.spec for name, config in worker_configs.items()}
 
-    def is_full_layout(spec: KVCacheSpec) -> bool:
-        return type(spec) is AttentionSpec or isinstance(spec, (FullAttentionSpec, MLAAttentionSpec))
+    def is_full_layout(config: KVCacheLayerConfig) -> bool:
+        # Accept bridged FullAttentionSpec subclasses until bridge_attention_layout() is removed.
+        return config.manager_cls is FullAttentionManager and isinstance(config.spec, AttentionSpec)
 
     if (
-        any(not is_full_layout(spec) for spec in logical_spec.values())
+        any(not is_full_layout(config) for config in worker_configs.values())
         or len({spec.block_size for spec in logical_spec.values()}) > 1
     ):
         raise ValueError("KVPP requires one full-attention cache group with a common block size.")
@@ -211,6 +166,73 @@ def create_kvpp_cache_allocation_plan(
         logical_cache_spec=logical_spec,
         layer_owner_ranks=map_kvpp_layers_to_owners(vllm_config, logical_spec),
         layer_bundles=build_layer_cache_bundles(logical_spec, find_draft_layers(vllm_config, logical_spec)),
-        tensor_sizes=build_kvpp_buffer_sizes(vllm_config, logical_spec),
         kvpp_rank=kvpp_rank,
     )
+
+
+_KVPP_ALLOCATION_PLAN_ATTR = "_kvpp_allocation_plan"
+
+
+def get_kvpp_allocation_plan(config: KVCacheConfig | None) -> KVPPPhysicalCachePlan | None:
+    """Return the KVPP allocation plan attached to a worker KVCacheConfig, if any."""
+    if config is None:
+        return None
+    return getattr(config, _KVPP_ALLOCATION_PLAN_ATTR, None)
+
+
+def build_kvpp_kv_cache_tensors(plan: KVPPPhysicalCachePlan, num_blocks: int) -> tuple[KVCacheTensor, ...]:
+    """Place KVPP persistent, draft, and trailing scratch bundles in one backing.
+
+    Persistent owned and draft bundles start at offset 0 so the first registered
+    persistent region inherits the backing buffer's 2 MiB base alignment.
+    """
+    if num_blocks <= 0 or not plan.layer_bundles:
+        return ()
+
+    bundle_sizes = {
+        name: bundle_bytes(bundle, plan.logical_cache_spec, num_blocks) for name, bundle in plan.layer_bundles.items()
+    }
+    scratch_size = max((size for name, size in bundle_sizes.items() if name in plan.layer_owner_ranks), default=0)
+    cursor = 0
+    bundle_offsets: dict[str, int] = {}
+    for name, size in bundle_sizes.items():
+        owner = plan.layer_owner_ranks.get(name)
+        if owner is None or owner == plan.kvpp_rank:
+            bundle_offsets[name] = cursor
+            cursor += size
+
+    scratch_base = cursor
+    target_index = 0
+    for name in bundle_sizes:
+        owner = plan.layer_owner_ranks.get(name)
+        if owner is not None:
+            if owner != plan.kvpp_rank:
+                bundle_offsets[name] = scratch_base + (target_index % KVPP_SCRATCH_BUFFER_COUNT) * scratch_size
+            target_index += 1
+
+    backing_size = scratch_base + KVPP_SCRATCH_BUFFER_COUNT * scratch_size
+    tensors: list[KVCacheTensor] = []
+    for name, bundle in plan.layer_bundles.items():
+        entry_offset = bundle_offsets[name]
+        for cache_name in bundle:
+            spec = plan.logical_cache_spec[cache_name]
+            entry_bytes = num_blocks * spec.page_size_bytes
+            tensors.append(
+                KVCacheTensor(
+                    size=backing_size,
+                    layers=[cache_name],
+                    offset=entry_offset,
+                    layer_stride=entry_bytes,
+                    block_stride=spec.page_size_bytes,
+                )
+            )
+            entry_offset += entry_bytes
+    return tuple(tensors)
+
+
+def apply_kvpp_kv_cache_plan(config: KVCacheConfig, plan: KVPPPhysicalCachePlan) -> KVCacheConfig:
+    """Return a copy of config whose KVCacheTensor descriptors materialize plan."""
+    worker_config = copy(config)
+    worker_config.kv_cache_tensors = list(build_kvpp_kv_cache_tensors(plan, config.num_blocks))
+    setattr(worker_config, _KVPP_ALLOCATION_PLAN_ATTR, plan)
+    return worker_config

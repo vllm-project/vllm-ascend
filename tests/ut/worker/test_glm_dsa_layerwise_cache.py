@@ -14,15 +14,12 @@ from vllm.config import KVTransferConfig
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
+from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.core.kv_cache_compat import get_group_layout, register_all_kvcache_specs
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-from vllm_ascend.core.kv_cache_interface import (
-    AscendMLAAttentionSpec,
-    AscendSFAIndexerCacheSpec,
-    register_ascend_kv_cache_specs,
-)
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker, push_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import MooncakeMetadataThread
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeTransferMetadataGroups
@@ -37,7 +34,6 @@ from vllm_ascend.worker.v2 import attn_utils
 @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.bfloat16], ids=["fp8_c8", "bf16"])
 def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
     register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
     packed = dtype == torch.float8_e4m3fn
     cache_dtype = "fp8" if packed else "bfloat16"
     text_config = SimpleNamespace(model_type="glm_moe_dsa", num_hidden_layers=78, index_topk=2048)
@@ -226,7 +222,7 @@ def _register_push_worker(runtime, config, caches, engine_id):
     worker = push_worker.MooncakePushConnectorWorker.__new__(push_worker.MooncakePushConnectorWorker)
     worker.vllm_config = runtime
     worker.kv_cache_config = config
-    worker.ascend_config = SimpleNamespace(kvpp_config=attn_utils.KVPPConfig.from_vllm_config(runtime))
+    worker.ascend_config = SimpleNamespace(kvpp_config=KVPPConfig.from_vllm_config(runtime))
     worker.block_size = get_group_layout(config.kv_cache_groups[0]).block_size
     worker.tp_size = worker.pcp_size = worker.dcp_size = 1
     worker.tp_rank = worker.pcp_rank = 0

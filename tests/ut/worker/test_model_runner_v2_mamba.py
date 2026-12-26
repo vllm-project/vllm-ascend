@@ -13,26 +13,29 @@ from vllm.config import AttentionConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheTensor, MambaSpec
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
+from tests.ut.ops.test_gdn_attn_builder import _make_vllm_config
+from vllm_ascend.attention import gdn_attn_builder
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, SlidingWindowSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.ops.kimi_kda import KimiKDAHostMetadataBackend, KimiKDAHostMetadataBuilder
 from vllm_ascend.ops.triton.mamba.graph_state import GDNGraphStateUpdater
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask, TargetDeviceMetadata
 from vllm_ascend.worker.v2 import attn_utils
 from vllm_ascend.worker.v2.attn_utils import (
-    _align_hybrid_attention_page_sizes,
     _allocate_kv_cache,
     _reshape_kv_cache_v2,
+    get_kv_cache_layer_configs,
     get_kv_cache_spec,
 )
-from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.v2.model_states import init_asecnd_model_state
 from vllm_ascend.worker.v2.model_states import mamba_hybrid as mamba_hybrid_module
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import (
@@ -50,12 +53,11 @@ class _MetadataState(SimpleNamespace):
     _check_finegrained_tp_idle_graph_step = AscendMambaHybridModelState._check_finegrained_tp_idle_graph_step
     _uses_global_mamba_pcp = AscendMambaHybridModelState._uses_global_mamba_pcp
     mamba_prefix_caching = AscendMambaHybridModelState.mamba_prefix_caching
+    _get_aligned_state_index_views = AscendMambaHybridModelState._get_aligned_state_index_views
     with_idle_dp_attn_metadata = AscendMambaHybridModelState.with_idle_dp_attn_metadata
 
 
 class _FakeAttentionBackend:
-    uses_descriptor_cache_view = False
-
     @staticmethod
     def customize_spec(spec):
         return spec
@@ -139,10 +141,6 @@ def test_mamba_model_state_inherits_upstream_state_management():
     # behind layerwise KV pool loads; postprocess stays upstream.
     assert AscendMambaHybridModelState.preprocess_state is not MambaHybridModelState.preprocess_state
     assert AscendMambaHybridModelState.postprocess_state is MambaHybridModelState.postprocess_state
-
-
-def test_mrv2_advertises_standardized_shared_kv_backing():
-    assert NPUModelRunner.supports_standardized_shared_kv_backing is True
 
 
 def _make_defer_state(kv_cache_config):
@@ -886,13 +884,14 @@ def test_glm_kpool_pcp_advances_mamba_align_state_once_per_global_request(mock_k
     assert mock_kernel.__getitem__.return_value.call_args.kwargs["MAMBA_BLOCK_SIZE"] == spec.block_size
 
 
-@patch(
-    "vllm_ascend.worker.v2.attn_utils.get_current_vllm_config",
-    return_value=SimpleNamespace(
-        kv_transfer_config=None, additional_config={}, model_config=SimpleNamespace(hf_config=SimpleNamespace())
-    ),
-)
-def test_mamba_cache_reshape_uses_page_strided_state_tensors(_mock_config):
+@pytest.mark.parametrize("kv_transfer", [False, True])
+@patch("vllm_ascend.worker.v2.attn_utils.get_current_vllm_config")
+def test_mamba_cache_reshape_uses_page_strided_state_tensors(mock_config, kv_transfer):
+    mock_config.return_value = SimpleNamespace(
+        kv_transfer_config=object() if kv_transfer else None,
+        additional_config={},
+        model_config=SimpleNamespace(hf_config=SimpleNamespace()),
+    )
     spec = _mamba_spec()
     kv_cache_config = _kv_cache_config(spec)
 
@@ -903,7 +902,12 @@ def test_mamba_cache_reshape_uses_page_strided_state_tensors(_mock_config):
     )
     raw_cache = raw_caches["linear_attn"]
     assert isinstance(raw_cache, torch.Tensor)
+    assert raw_cache.dtype == torch.int8
     assert raw_cache.numel() == 3 * spec.page_size_bytes
+    if kv_transfer:
+        assert raw_cache.data_ptr() % attn_utils.KV_CACHE_BUFFER_ALIGNMENT == 0
+    else:
+        assert raw_cache.untyped_storage().nbytes() == raw_cache.nbytes
 
     caches = _reshape_kv_cache_v2(
         attn_groups=[_group(spec)],
@@ -1128,92 +1132,15 @@ def test_attention_cache_reshape_uses_virtual_kernel_block_count(
 
 
 @patch("vllm_ascend.worker.v2.attn_utils.get_layers_from_vllm_config")
-def test_get_kv_cache_spec_keeps_mamba_layers(mock_get_layers):
-    spec = _mamba_spec()
-    mamba_layer = MagicMock()
-    mamba_layer.kv_sharing_target_layer_name = None
-    mamba_layer.get_kv_cache_spec.return_value = spec
-    mamba_layer.is_draft_layer = False
-    mamba_layer.get_kv_cache_config.return_value = make_layer_cache_configs({"linear_attn": spec})["linear_attn"]
-    mock_get_layers.return_value = {"linear_attn": mamba_layer}
-
-    assert get_kv_cache_spec(_mock_vllm_config()) == {"linear_attn": spec}
-
-
-@patch("vllm_ascend.worker.v2.attn_utils.get_layers_from_vllm_config")
-def test_mamba_spec_follows_aligned_attention_spec(
-    mock_get_layers,
-):
-    attention_spec = FullAttentionSpec(
-        block_size=4,
-        num_kv_heads=1,
-        head_size=1,
-        dtype=torch.float16,
-    )
+def test_get_kv_cache_spec_preserves_order_and_owner_pages(mock_get_layers):
+    small_attention_spec = FullAttentionSpec(block_size=4, num_kv_heads=1, head_size=3, dtype=torch.float16)
+    large_attention_spec = FullAttentionSpec(block_size=4, num_kv_heads=1, head_size=5, dtype=torch.float16)
     mamba_spec = MambaSpec(
         block_size=4,
         shapes=((2,), (4,)),
         dtypes=(torch.float16, torch.float16),
         page_size_padded=20,
     )
-
-    class FakeAttention:
-        kv_sharing_target_layer_name = None
-        is_draft_layer = False
-
-        def get_kv_cache_spec(self, _vllm_config):
-            return attention_spec
-
-        def get_kv_cache_config(self, _vllm_config):
-            return make_layer_cache_configs({"full_attn": attention_spec})["full_attn"]
-
-        def get_attn_backend(self):
-            return _FakeAttentionBackend
-
-    mamba_layer = MagicMock()
-    mamba_layer.kv_sharing_target_layer_name = None
-    mamba_layer.get_kv_cache_spec.return_value = mamba_spec
-    mamba_layer.is_draft_layer = False
-    mamba_layer.get_kv_cache_config.return_value = make_layer_cache_configs({"linear_attn": mamba_spec})["linear_attn"]
-    mock_get_layers.return_value = {
-        "linear_attn": mamba_layer,
-        "full_attn": FakeAttention(),
-    }
-
-    specs = get_kv_cache_spec(_mock_vllm_config())
-
-    assert list(specs) == ["full_attn", "linear_attn"]
-    assert specs["full_attn"].page_size_bytes == 20
-    assert specs["full_attn"].page_size_padded == 20
-
-
-@pytest.mark.parametrize("include_mamba", [False, True])
-@patch("vllm_ascend.worker.v2.attn_utils.get_layers_from_vllm_config")
-def test_get_kv_cache_spec_pads_nondivisible_hybrid_attention_pages(
-    mock_get_layers,
-    include_mamba,
-):
-    small_attention_spec = FullAttentionSpec(
-        block_size=4,
-        num_kv_heads=1,
-        head_size=3,
-        dtype=torch.float16,
-    )
-    large_attention_spec = FullAttentionSpec(
-        block_size=4,
-        num_kv_heads=1,
-        head_size=5,
-        dtype=torch.float16,
-    )
-    mamba_spec = MambaSpec(
-        block_size=4,
-        shapes=((2,), (4,)),
-        dtypes=(torch.float16, torch.float16),
-        page_size_padded=20,
-    )
-    assert small_attention_spec.page_size_bytes == 48
-    assert large_attention_spec.page_size_bytes == 80
-    assert mamba_spec.page_size_bytes == 20
 
     class FakeAttention:
         kv_sharing_target_layer_name = None
@@ -1233,8 +1160,8 @@ def test_get_kv_cache_spec_pads_nondivisible_hybrid_attention_pages(
 
     mamba_layer = MagicMock()
     mamba_layer.kv_sharing_target_layer_name = None
-    mamba_layer.get_kv_cache_spec.return_value = mamba_spec
     mamba_layer.is_draft_layer = False
+    mamba_layer.get_kv_cache_spec.return_value = mamba_spec
     mamba_layer.get_kv_cache_config.return_value = make_layer_cache_configs({"linear_attn": mamba_spec})["linear_attn"]
     mock_get_layers.return_value = {
         "small_attn": FakeAttention(small_attention_spec),
@@ -1242,17 +1169,13 @@ def test_get_kv_cache_spec_pads_nondivisible_hybrid_attention_pages(
         "large_attn": FakeAttention(large_attention_spec),
     }
 
-    if not include_mamba:
-        del mock_get_layers.return_value["linear_attn"]
-
     specs = get_kv_cache_spec(_mock_vllm_config())
-
-    if include_mamba:
-        assert specs["small_attn"] == replace(small_attention_spec, page_size_padded=80)
-        assert specs["large_attn"] == large_attention_spec
-        assert specs["linear_attn"] == replace(mamba_spec, page_size_padded=80)
-    else:
-        assert specs == {"small_attn": small_attention_spec, "large_attn": large_attention_spec}
+    assert list(specs) == ["small_attn", "linear_attn", "large_attn"]
+    assert specs == {
+        "small_attn": small_attention_spec,
+        "linear_attn": mamba_spec,
+        "large_attn": large_attention_spec,
+    }
 
 
 @pytest.mark.parametrize("full_block_size", [128, 512])
@@ -1262,6 +1185,8 @@ def test_hybrid_dflash_writes_preserve_other_request_blocks(
     monkeypatch, full_block_size, draft_num_kv_heads, padded_sliding
 ):
     """Draft writes must not alias another block ID in target attention or GDN."""
+    from vllm.v1.core.kv_cache_planning import unify_kv_cache_spec_page_size
+
     full = FullAttentionSpec(block_size=full_block_size, num_kv_heads=1, head_size=2, dtype=torch.bfloat16)
     padded_page_size = full.real_page_size_bytes + 64
     sliding = SlidingWindowSpec(
@@ -1304,7 +1229,7 @@ def test_hybrid_dflash_writes_preserve_other_request_blocks(
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(attn_utils, "enable_sfa", lambda _config: False)
     monkeypatch.setattr(attn_utils, "enable_fa_quant", lambda _config: False)
-    specs = get_kv_cache_spec(config)
+    specs = {name: cfg.spec for name, cfg in unify_kv_cache_spec_page_size(get_kv_cache_layer_configs(config)).items()}
     num_blocks = 8
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
@@ -1352,34 +1277,10 @@ def test_hybrid_dflash_writes_preserve_other_request_blocks(
                     torch.testing.assert_close(target_cache[other_blocks], expected[other_blocks])
     assert specs["draft.sliding"].sliding_window == sliding.sliding_window
     assert specs["draft.sliding"].extra_retained_tokens == sliding.extra_retained_tokens
-    assert specs["draft.sliding"].block_size == full_block_size * 2 // draft_num_kv_heads
-    assert specs["draft.full"].block_size == specs["draft.sliding"].block_size
+    assert specs["draft.sliding"].page_size_bytes == padded_page_size
+    assert specs["draft.full"].page_size_bytes == padded_page_size
     assert specs["draft.full"].non_causal is True
     assert specs["target.gdn"] == mamba
-    assert sliding.block_size == 128
-
-
-@pytest.mark.parametrize("draft_block_size", [128, 96])
-def test_hybrid_attention_alignment_rejects_different_k_v_proportions(draft_block_size):
-    full = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=2, dtype=torch.float16)
-    sliding = SlidingWindowSpec(
-        block_size=draft_block_size,
-        num_kv_heads=1,
-        head_size=1,
-        head_size_v=3,
-        dtype=torch.float16,
-        sliding_window=4096,
-    )
-    with pytest.raises(ValueError, match="matching K/V size ratios"):
-        _align_hybrid_attention_page_sizes({"full": full, "sliding": sliding})
-
-
-def test_hybrid_attention_alignment_preserves_mla_specs():
-    mla = AscendMLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=8, dtype=torch.float16)
-    specs = {"mla": mla, "padded_mla": replace(mla, page_size_padded=4096)}
-    original = specs.copy()
-    _align_hybrid_attention_page_sizes(specs)
-    assert specs == original
 
 
 @patch("vllm_ascend.worker.v2.model_states.mamba_hybrid.AscendMambaHybridModelState")
@@ -1587,9 +1488,6 @@ def test_prepare_attn_zero_drafts_and_align_groups(monkeypatch, drafts, for_capt
         _get_mamba_group_info=MagicMock(return_value=(list(range(24)), None)),
         _ensure_align_ctx=MagicMock(return_value=SimpleNamespace(compute_aligned_state_indices=gather)),
     )
-    state._get_aligned_state_index_views = lambda values: AscendMambaHybridModelState._get_aligned_state_index_views(
-        state, values
-    )
     batch = SimpleNamespace(
         num_reqs=4,
         num_reqs_after_padding=6,
@@ -1625,6 +1523,112 @@ def test_prepare_attn_zero_drafts_and_align_groups(monkeypatch, drafts, for_capt
     else:
         assert model_metadata.num_decode_draft_tokens_cpu.tolist() == [0, -1, 0, -1, -1, -1]
         assert model_metadata.num_accepted_tokens.tolist() == [3, 4, 2, 1, 1, 1]
+
+
+@pytest.mark.parametrize("num_groups, layers_per_group", [(3, 23), (69, 1)], ids=["paired-sfa", "hisparse"])
+@pytest.mark.parametrize("cache_mode", ["none", "align"])
+def test_kimi_kda_group_metadata_reuse(num_groups, layers_per_group, cache_mode, monkeypatch):
+    rows = 8
+    spec = _mamba_spec()
+    config = _make_vllm_config(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY, mamba_cache_mode=cache_mode)
+    apc = cache_mode == "align"
+    state = _MetadataState(vllm_config=config, max_model_len=4 * spec.block_size, prefix_caching=apc, _align_mode=apc)
+    if apc:
+        # Use the portable builder and supply the per-group result of the NPU gather.
+        monkeypatch.setattr(
+            KimiKDAHostMetadataBuilder, "_build_fused_metadata", AscendGDNAttentionMetadataBuilder._build_fused_metadata
+        )
+
+        def gather(seq_lens, num_reqs):
+            columns = (seq_lens[:num_reqs] - 1).clamp(min=0) // spec.block_size
+            return tables[:, torch.arange(num_reqs), columns].unsqueeze(-1)
+
+        ctx = SimpleNamespace(compute_aligned_state_indices=gather)
+        state._get_mamba_group_info = lambda _: (list(range(num_groups)), spec)
+        state._ensure_align_ctx = lambda *_: ctx
+
+    groups, cache_groups = [], []
+    for i in range(num_groups):
+        names = [f"kda.{i}.{j}" for j in range(layers_per_group)]
+        config.compilation_config.static_forward_context[names[0]] = SimpleNamespace(use_contiguous_conv_indices=True)
+        builder = KimiKDAHostMetadataBuilder(spec, names, config, torch.device("cpu"))
+        group = attn_utils.AttentionGroup(KimiKDAHostMetadataBackend, names, spec, i, metadata_builders=[builder])
+        groups.append([group])
+        cache_groups.append(KVCacheGroup.from_layers({name: MambaManager.layer_config(spec) for name in names}))
+
+    updater = groups[0][0].get_metadata_builder(0).graph_state_updater
+    kv_config = KVCacheConfig(1, [], cache_groups)
+    slots = torch.zeros(num_groups, rows, dtype=torch.int64)
+    query = torch.arange(rows + 1, dtype=torch.int32)
+    b = spec.block_size
+    lengths = torch.tensor([b - 1, b, b + 1, 2 * b - 1, 2 * b, 2 * b + 1, 3 * b - 1, 3 * b], dtype=torch.int32)
+    seq_lens = torch.zeros_like(lengths)
+    batch = SimpleNamespace(
+        num_reqs_after_padding=rows,
+        num_tokens_after_padding=rows,
+        mamba_prefill_checkpoints=None,
+        max_query_len=1,
+        is_prefilling_np=np.zeros(rows, dtype=bool),
+        prefill_runs_as_decode_np=None,
+        query_start_loc=query,
+        query_start_loc_np=query.numpy(),
+        seq_lens=seq_lens,
+        seq_lens_np=seq_lens.numpy(),
+        dcp_local_seq_lens=None,
+        positions=None,
+        attn_state=None,
+    )
+
+    def prepare(mode, capture=False):
+        with patch.object(gdn_attn_builder, "_split_gdn_batch", wraps=gdn_attn_builder._split_gdn_batch) as split:
+            result = AscendMambaHybridModelState._build_attn_metadata_for_batch(
+                state, batch, mode, tables.unbind(), slots, groups, kv_config, capture, use_pcp_padding=False
+            )
+        split.assert_called_once()
+        return result
+
+    pages = 4 if apc else 1
+    physical = torch.arange(1, num_groups * rows * pages + 1, dtype=torch.int32).view(num_groups, rows, pages)
+    # Capture, reorder and shrink, drain, then refill the same graph buffers.
+    full = list(range(rows))
+    for step, order in enumerate([full, [7, 0, 3], [], full]):
+        count = len(order)
+        batch.num_reqs = batch.num_tokens = count
+        tables = torch.full_like(physical, -99)
+        tables[:, :count] = physical[:, order] + step * physical.numel()
+        batch.seq_lens.zero_()
+        batch.seq_lens[:count] = lengths[order] + step
+        capture = step == 0
+        with patch.object(updater, "apply", wraps=updater.apply) as apply:
+            result = prepare(CUDAGraphMode.NONE if capture else CUDAGraphMode.FULL, capture)
+        apply.assert_called_once()
+        writes = apply.call_args.args[0]
+        assert len(writes) == num_groups - 1 and not any(callable(item) for item in writes)
+        if capture:
+            captured = result
+        expected = torch.full((num_groups, rows), NULL_BLOCK_ID, dtype=torch.int32)
+        columns = (seq_lens[:count] - 1) // b if apc else 0
+        expected[:, :count] = tables[:, torch.arange(count), columns]
+        shared_query = captured[cache_groups[0].layer_names[0]].non_spec_query_start_loc
+        assert shared_query.tolist() == [min(i, count) for i in range(rows + 1)]
+        for i, group in enumerate(cache_groups):
+            name = group.layer_names[0]
+            current = result[name]
+            assert all(result[layer] is current for layer in group.layer_names)
+            indices = current.non_spec_state_indices_tensor
+            assert torch.equal(indices, expected[i])
+            assert indices.data_ptr() == captured[name].non_spec_state_indices_tensor.data_ptr()
+            assert current.non_spec_query_start_loc.data_ptr() == shared_query.data_ptr()
+            if count:
+                conv = current.non_spec_decode_metadata.causal_conv1d
+                assert conv.cache_indices.data_ptr() == indices.data_ptr()
+                assert conv.query_start_loc.data_ptr() == shared_query.data_ptr()
+
+    for prefill in (False, True):
+        batch.is_prefilling_np[:] = prefill
+        batch.seq_lens.fill_(1 if prefill else state.max_model_len)
+        result = prepare(CUDAGraphMode.NONE)
+        assert all(m.num_prefills == (rows if prefill else 0) for m in result.values())
 
 
 def test_gdn_group_reuse_respects_builder_spec_and_step_hooks():
@@ -1767,8 +1771,9 @@ def test_gdn_followers_are_materialized_before_qsa_step_hook(for_capture, update
     def build(_prefix, common, **kwargs):
         return int(common.block_table_tensor[0, 0])
 
-    def update(leader, table, _slots, *, graph_state_updates):
+    def update(leader, table, _slots, *, graph_state_updates, conv_index_updates):
         assert leader == 0
+        assert conv_index_updates is not None and conv_index_updates is not graph_state_updates
         state_id = int(table[0, 0])
         destination = follower_states[state_id - 1 : state_id]
         if update_kind == "writes":
@@ -1842,4 +1847,6 @@ def test_gdn_followers_are_materialized_before_qsa_step_hook(for_capture, update
     assert metadata == expected
     assert [builder.build.call_count for builder in gdn_builders] == [1, 0, 0]
     assert [builder.update_block_table.call_count for builder in gdn_builders] == [0, 1, 1]
+    first, second = [builder.update_block_table.call_args.kwargs for builder in gdn_builders[1:]]
+    assert first["conv_index_updates"] is second["conv_index_updates"]
     qsa.prepare_step_metadata.assert_called_once()

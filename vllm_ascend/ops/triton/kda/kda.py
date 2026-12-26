@@ -207,6 +207,7 @@ def layer_norm_gated_fwd_kernel(
     residual_out,  # pointer to the residual
     mean,  # pointer to the mean
     rstd,  # pointer to the 1/std
+    token_indices,  # optional source token for each output token
     eps,  # epsilon to avoid division by zero
     T,  # number of rows in x
     Y_ROWS,  # output capacity, including zero padding
@@ -233,6 +234,13 @@ def layer_norm_gated_fwd_kernel(
     m_d = o_d < D
 
     rows = i_t * BT + tl.arange(0, BT)
+    out_rows = rows
+    if token_indices is not None:
+        # Map whole tokens, keeping the head offset. Row T is masked by the regular padding path.
+        num_tokens = T // H
+        tokens = tl.load(token_indices + rows // H, rows < Y_ROWS, other=num_tokens).to(tl.int32)
+        tokens = tl.where(tokens < 0, tokens + num_tokens, tokens)
+        rows = tl.where((tokens >= 0) & (tokens < num_tokens), tokens * H + rows % H, T)
     mask = (rows[:, None] < T) & m_d[None, :]
     offsets = rows[:, None] * D + o_d[None, :]
     b_x = tl.load(x + offsets, mask, other=0).to(tl.float32)
@@ -283,12 +291,13 @@ def layer_norm_gated_fwd_kernel(
     elif ACTIVATION == "sigmoid":
         b_y = b_y * tl.sigmoid(b_g)
 
-    if PAD_OUTPUT:
+    if PAD_OUTPUT or token_indices is not None:
         # Input/gate loads stop at T; padded output rows must still be written.
         # Select zero explicitly so NaN weights/bias cannot contaminate padding.
         b_y = tl.where(rows[:, None] < T, b_y, 0.0)
-        output_mask = (rows[:, None] < Y_ROWS) & m_d[None, :]
-        tl.store(y + offsets, b_y.to(y.dtype.element_ty), output_mask)
+        output_mask = (out_rows[:, None] < Y_ROWS) & m_d[None, :]
+        output_offsets = out_rows[:, None] * D + o_d[None, :]
+        tl.store(y + output_offsets, b_y.to(y.dtype.element_ty), output_mask)
     else:
         tl.store(y + offsets, b_y.to(y.dtype.element_ty), mask)
 
@@ -429,6 +438,7 @@ def layer_norm_gated_fwd(
             residual_out=residual_out,
             mean=mean,
             rstd=rstd,
+            token_indices=None,
             eps=eps,
             T=T,
             Y_ROWS=T,
@@ -488,14 +498,25 @@ def rms_norm_gated(
     residual_in_fp32: bool = False,
     eps: float = 1e-6,
     out: torch.Tensor | None = None,
+    *,
+    token_indices: torch.Tensor | None = None,
 ):
-    """Apply gated RMSNorm, optionally zero-padding a caller-owned output.
+    """Apply gated RMSNorm, optionally selecting tokens or padding a caller-owned output.
 
     For [T,H,D] or [1,T,H,D] inputs, out may have a larger token dimension.
     Only input tokens read x/g; all extra output tokens are explicitly zero.
+    token_indices selects the same rows of x and g on the token axis (-3).
+    Indices must be in [-T, T) and may repeat.
     Residual and prenorm modes retain the original equal-shape contract.
     """
     x_shape_og = x.shape
+    if token_indices is not None:
+        if residual is not None or prenorm or out is not None:
+            raise ValueError("Indexed RMSNorm requires a separate output without residual or prenorm.")
+        if token_indices.ndim != 1 or token_indices.dtype not in (torch.int32, torch.int64) or x.ndim < 3:
+            raise ValueError("Expected a token vector of integer indices and input shaped [..., T, H, D].")
+        # Reuse PCP's persistent buffer; narrow indices in the fused kernel, without a per-layer copy.
+        token_indices = token_indices.to(device=x.device).contiguous()
     padded_output = out is not None and out.shape != x.shape
     if padded_output:
         if (
@@ -542,6 +563,8 @@ def rms_norm_gated(
             raise ValueError("The norm weight must match the feature dimension.")
         if bias is not None and bias.shape != (x.shape[-1],):
             raise ValueError("The norm bias must match the feature dimension.")
+        if token_indices is not None:
+            out = x.new_empty((*x.shape[:-3], token_indices.numel(), *x.shape[-2:]))
         y = torch.empty_like(x) if out is None else out
         rows = x.numel() // x.shape[-1]
         output_rows = y.numel() // x.shape[-1]
@@ -567,6 +590,7 @@ def rms_norm_gated(
                 residual_out=None,
                 mean=None,
                 rstd=None,
+                token_indices=token_indices,
                 eps=eps,
                 T=rows,
                 Y_ROWS=output_rows,
@@ -612,6 +636,8 @@ def rms_norm_gated(
         return_stats=False,
     )
     y = y.reshape(x_shape_og)
+    if token_indices is not None:
+        return y[..., token_indices, :, :]
     if out is not None:
         if padded_output:
             out.narrow(-3, 0, x_shape_og[-3]).copy_(y)

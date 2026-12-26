@@ -745,6 +745,15 @@ def test_a3_int8_prefill_keeps_native_dispatch(monkeypatch, mock_union_ops):
     native.assert_called_once()
     assert native.call_args.args[0].dtype == torch.bfloat16
     assert native.call_args.args[1] is cache and native.call_args.args[2] is indices
+
+    monkeypatch.setattr(msa_m3_module, "_USE_ASCENDC_INDEX_SCORE_PREFILL", True)
+    valid_counts = (indices >= 0).sum(-1, dtype=torch.int32)
+    with patch.object(msa_m3_module, "_minimax_m3_sparse_attn_gbsa") as gbsa:
+        impl.forward(layer, query, cache, (None, (indices, valid_counts), None), output)
+    kwargs = gbsa.call_args.kwargs
+    assert kwargs["ordered_counts"] is valid_counts and kwargs["gbsa_metadata_cache"] is not None
+    torch.testing.assert_close(kwargs["int8_k_scale"], cache[2].squeeze(-1))
+    assert kwargs["int8_v_scale"] is layer.int8_v_scale and kwargs["int8_p_scale"] is layer.int8_p_scale
     union.assert_not_called()
     counts.assert_not_called()
     for extension in mock_union_ops[-1]:
@@ -772,7 +781,6 @@ def test_fp8_fallback_without_union_reuses_only_fused_topk(monkeypatch, mock_gbs
         msa_m3_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
     )
     monkeypatch.setattr(msa_m3_module, "_USE_ASCENDC_INDEX_SCORE_PREFILL", True)
-    monkeypatch.setattr(msa_m3_module, "_can_use_index_score_topk_fusion", lambda topk: topk == 16)
     impl = AscendMiniMaxM3SparseImpl(
         16, 128, 0.5, 1, "fp8", topk_blocks=16, sparse_block_size=128, main_kv_cache_format="fp8_fallback"
     )
@@ -2297,7 +2305,10 @@ def test_indexer_cp_validates_before_text_model_loading(monkeypatch, field, valu
 
 @pytest.mark.parametrize("tp,rank", [(tp, rank) for tp in (2, 4) for rank in range(tp)])
 @pytest.mark.parametrize("packed", [False, True])
-def test_indexer_cp_weight_loaders_preserve_main_shards_and_full_index_query(monkeypatch, tp, rank, packed):
+@pytest.mark.parametrize("checkpoint_dtype", [torch.int64, torch.uint8, torch.float8_e8m0fnu])
+def test_indexer_cp_weight_loaders_preserve_main_shards_and_full_index_query(
+    monkeypatch, tp, rank, packed, checkpoint_dtype
+):
     monkeypatch.setattr(msa_m3_module, "get_tensor_model_parallel_world_size", lambda: tp)
     monkeypatch.setattr(msa_m3_module, "get_parallel_op", lambda *args: (None, None, None))
     monkeypatch.setattr(
@@ -2305,21 +2316,26 @@ def test_indexer_cp_weight_loaders_preserve_main_shards_and_full_index_query(mon
     )
     if packed:
         layer = msa_m3_module.AscendMiniMaxM3QKVParallelLinearWithIndexer(8, 4, 8, 4, 4, 4, replicate_index_query=True)
-        parts = [torch.arange(n * 8).view(n, 8) for n in (32, 16, 16, 16, 4)]
-        local = [part.chunk(tp)[rank] for part in parts[:3]] + parts[3:]
+        rows: tuple[int, ...] = (32, 16, 16, 16, 4)
     else:
         layer = AscendMiniMaxM3IndexerLinear(8, 4, 128, replicate_index_query=True)
-        parts = [torch.arange(n * 8).view(n, 8) for n in (512, 128)]
-        local = parts
+        rows = (512, 128)
+
+    # At TP=4 the smallest Q shard has 8 rows. Width 33 covers all bytes without repeating at rank boundaries.
+    width = 8 if checkpoint_dtype == torch.int64 else 33
+    storage_dtype = torch.uint8 if checkpoint_dtype == torch.float8_e8m0fnu else checkpoint_dtype
+    parts = [(torch.arange(n * width) + i).to(storage_dtype).reshape(n, width) for i, n in enumerate(rows)]
+    local = [part.chunk(tp)[rank] for part in parts[:3]] + parts[3:] if packed else parts
     layer.tp_size, layer.tp_rank = tp, rank
     expected, offset = torch.cat(local), 0
     param = torch.nn.Parameter(torch.empty_like(expected), requires_grad=False)
     param.output_dim = 0
     shard_ids = layer.shard_ids if packed else ("index_q", "index_k")
     for shard, weight, piece in zip(shard_ids, parts, local):
-        layer.weight_loader(param, weight, shard)
+        checkpoint = weight.view(checkpoint_dtype)
+        layer.weight_loader(param, checkpoint, shard)
         v2 = MagicMock()
-        layer.weight_loader_v2(v2, weight, shard)
+        layer.weight_loader_v2(v2, checkpoint, shard)
         args = v2.load_qkv_weight.call_args.kwargs
         assert (args["shard_offset"], args["shard_size"], args["tp_rank"]) == (offset, len(piece), rank)
         source_rank = rank if shard == "q" else rank // args["num_heads"]

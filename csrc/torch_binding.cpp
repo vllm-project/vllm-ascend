@@ -3314,7 +3314,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
              &vllm_ascend::npu_sparse_flash_mla);
 
     ops.def("npu_hy4_kv_quant_sparse_flash_attention(Tensor query, Tensor kv, Tensor indices, Tensor sinks, "
-            "float scale, Tensor? actual_seq_lengths_kv=None) -> Tensor");
+            "float scale, Tensor? actual_seq_lengths_kv=None, Tensor? dfly_kv=None, *, Tensor? block_table=None) -> Tensor");
     ops.impl("npu_hy4_kv_quant_sparse_flash_attention", torch::kPrivateUse1, &vllm_ascend::npu_hy4_kv_quant_sparse_flash_attention);
 
     ops.def(

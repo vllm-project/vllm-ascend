@@ -3,14 +3,21 @@
 
 import ctypes
 import threading
+from concurrent.futures import Executor, Future
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
 from tests.ut.distributed.kv_transfer.kv_p2p.mooncake import test_push_sending
-from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.helpers import vllm_dcp_ranks_by_worker
+from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.helpers import (
+    make_group,
+    make_mamba_spec,
+    vllm_dcp_ranks_by_worker,
+)
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker, push_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeConnectorMetadata
@@ -18,6 +25,23 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import Mooncak
 from .test_push_dcp import configure, metadata
 
 worker = test_push_sending.worker
+
+
+class _InlineExecutor(Executor):
+    def submit(self, fn, /, *args, **kwargs):
+        future: Future[Any] = Future()
+        try:
+            future.set_result(fn(*args, **kwargs))
+        except BaseException as exc:
+            future.set_exception(exc)
+        return future
+
+
+@pytest.fixture
+def inline_push_executor(monkeypatch):
+    # The byte-layout matrix uses synchronous CPU copies and mock notifications.
+    # Test real thread scheduling separately in the delayed-source case below.
+    monkeypatch.setattr(push_worker, "ThreadPoolExecutor", lambda **_: _InlineExecutor())
 
 
 @pytest.mark.parametrize("tp", [2, 4])
@@ -244,14 +268,14 @@ def _run_bilateral_chunks_case(
             assert list(target) == expected
         previous = end
     assert len(writes) == len(set(writes)), "Replicas/chunks must not overwrite the same D byte twice"
-    # Concurrent Mock calls can lose call_count increments; inspect the recorded
-    # destinations instead, checking that every D rank is notified exactly once.
+    # Check that every D rank is notified exactly once.
     for sender in senders:
         assert sorted(call.args[0]["consumer_rank"] for call in sender._send_done.call_args_list) == [
             [0, pcp, tp] for pcp in range(d_pcp) for tp in range(d_tp)
         ]
 
 
+@pytest.mark.usefixtures("inline_push_executor")
 @pytest.mark.parametrize(
     "cache_kind",
     ["mla", "p_replicated", "d_replicated", "both_replicated", "p_unsharded", "d_unsharded", "both_unsharded"],
@@ -278,6 +302,7 @@ def test_bilateral_cache_kind_copies_each_token_once(worker, monkeypatch, produc
     )
 
 
+@pytest.mark.usefixtures("inline_push_executor")
 @pytest.mark.parametrize(
     "p_dcp,d_dcp,p_tp,d_tp,p_pcp,d_pcp",
     [
@@ -320,6 +345,7 @@ def test_bilateral_topology_copies_each_token_once(
     )
 
 
+@pytest.mark.usefixtures("inline_push_executor")
 @pytest.mark.parametrize(
     "p_interleave,d_interleave,p_scale,d_scale",
     [
@@ -434,6 +460,7 @@ def _run_mamba_case(worker, monkeypatch, producers, p_tp, d_tp, p_dcp, d_dcp, p_
         )
         for field in ("layer_names", "kv_caches_base_addr", "block_shapes", "block_lens", "block_strides"):
             setattr(sender, field, getattr(sender.transfer_metadata, field))
+        sender.kv_cache_config.kv_cache_groups[0] = make_group(make_mamba_spec(4), MambaManager.config())
         sender.kv_cache_specs = [
             Mock(
                 spec=push_worker.MambaSpec,
@@ -481,6 +508,7 @@ def _run_mamba_case(worker, monkeypatch, producers, p_tp, d_tp, p_dcp, d_dcp, p_
     assert all(call.args[1] is None for sender in senders for call in sender._send_done.call_args_list)
 
 
+@pytest.mark.usefixtures("inline_push_executor")
 @pytest.mark.parametrize("mamba_type", ["MAMBA2", "GDN_ATTN"])
 @pytest.mark.parametrize("replicated", [False, True])
 def test_mamba_types_preserve_tp_state_bytes(worker, monkeypatch, producers, mamba_type, replicated):
@@ -488,6 +516,7 @@ def test_mamba_types_preserve_tp_state_bytes(worker, monkeypatch, producers, mam
     _run_mamba_case(worker, monkeypatch, producers, p_tp, d_tp, p_dcp, d_dcp, p_pcp, d_pcp, mamba_type, replicated)
 
 
+@pytest.mark.usefixtures("inline_push_executor")
 @pytest.mark.parametrize(
     "p_tp,d_tp,p_dcp,d_dcp,p_pcp,d_pcp",
     _MAMBA_TOPOLOGIES,
