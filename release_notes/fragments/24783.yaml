@@ -1,0 +1,10 @@
+pr: 24783
+entries:
+  - category: bugfix
+    text: >-
+      Fixed npugraph_ex cache replay crashing engine initialization with
+      "too many values to unpack" when a cached subgraph artifact was written by
+      an auxiliary graph whose generated kernel has a different number of inputs.
+      The loader now parses the saved artifact's generated entry unpack and
+      recompiles when it does not match the subgraph's input count; artifacts
+      whose input layout cannot be determined keep the previous replay behaviour.

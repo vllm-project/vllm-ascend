@@ -15,6 +15,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+import ast
 import copy
 import functools
 import os
@@ -238,6 +239,45 @@ def npugraph_ex_compile(
         return compiled_fn, None
 
 
+def _cached_kernel_arity(source: str) -> int | None:
+    """Recognize direct input unpacking in kernel or its first-run guard."""
+    try:
+        module = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+
+    kernels = [node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "kernel"]
+    if len(kernels) != 1:
+        return None
+    kernel = kernels[0]
+    params = kernel.args
+    if kernel.decorator_list or params.posonlyargs or params.args or params.vararg is None:
+        return None
+    vararg = params.vararg.arg
+    # A later unpack can refer to a transformed tuple. Keep replay behaviour
+    # when we cannot prove that the original argument tuple is being unpacked.
+    if any(
+        isinstance(node, ast.Name) and node.id == vararg and isinstance(node.ctx, ast.Store)
+        for node in ast.walk(kernel)
+    ):
+        return None
+
+    widths = set()
+    statements = list(kernel.body)
+    for stmt in kernel.body:
+        if isinstance(stmt, ast.If) and isinstance(stmt.test, ast.Name) and stmt.test.id == "_is_first_run":
+            statements.extend(stmt.body)
+    for stmt in statements:
+        if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
+            continue
+        if not isinstance(stmt.value, ast.Name) or stmt.value.id != vararg:
+            continue
+        target = stmt.targets[0]
+        if isinstance(target, (ast.Tuple, ast.List)) and all(isinstance(item, ast.Name) for item in target.elts):
+            widths.add(len(target.elts))
+    return next(iter(widths)) if len(widths) == 1 else None
+
+
 class AscendCompiler(CompilerInterface):
     """
     AscendCompiler is a custom compiler interface for the Ascend platform.
@@ -322,21 +362,21 @@ class AscendCompiler(CompilerInterface):
         # contained Triton kernels whose kernel_side_table indices are process-local
         # and cannot be serialized).  Fall back to a fresh compilation so the Triton
         # kernels are properly registered in the current process.
-        if not path or not os.path.exists(path):
+        py_code = None
+
+        def _recompile(reason: str):
             logger.info(
-                "npugraph_ex cache miss for key %s (file absent or not saved), recompiling",
+                "npugraph_ex cache miss for key %s (%s), recompiling",
                 key,
+                reason,
             )
-            # Mirror the same pre-processing done in compile(): deepcopy the graph
-            # to prevent make_graph_return_tuple from mutating the caller's copy,
-            # and re-wrap FakeTensor inputs under the current fake mode to avoid
-            # "fake mode mismatch" in aot_module_simplified.
-            graph = copy.deepcopy(graph)
+            graph_copy = copy.deepcopy(graph)
+            inputs = example_inputs
             from torch._guards import detect_fake_mode
 
             current_fake_mode = detect_fake_mode()
             if current_fake_mode is not None:
-                example_inputs = [
+                inputs = [
                     current_fake_mode.from_tensor(inp)
                     if (
                         isinstance(inp, torch.Tensor)
@@ -349,8 +389,8 @@ class AscendCompiler(CompilerInterface):
             ascend_compilation_config = get_ascend_config().ascend_compilation_config
             assert hasattr(self, "vllm_config")
             compiled_fn, _ = npugraph_ex_compile(
-                graph,
-                example_inputs,
+                graph_copy,
+                inputs,
                 {},
                 self.vllm_config,
                 ascend_compilation_config,
@@ -360,14 +400,65 @@ class AscendCompiler(CompilerInterface):
             )
             return compiled_fn
 
-        from npugraph_ex.npu_fx_compiler import _CompiledFxArtifacts, _CompiledFxGraph
+        if path:
+            try:
+                with open(path, encoding="utf-8") as cache_file:
+                    py_code = cache_file.read()
+            except (OSError, UnicodeError) as error:
+                logger.warning(
+                    "npugraph_ex cache read failed for key %s: %s; recompiling",
+                    key,
+                    error,
+                )
+                py_code = None
 
-        with open(path) as f:
-            py_code = f.read()
+            # Triton kernel_side_table indices are process-local and cannot be replayed
+            # in a fresh process; recompile instead of loading such an artifact.
+            if py_code and "triton_kernel_wrapper" in py_code:
+                logger.info(
+                    "npugraph_ex cache for key %s contains Triton kernels; recompiling",
+                    key,
+                )
+                py_code = None
+
+            # Structural guard: reject an artifact whose generated entry unpack does not
+            # match this graph's input count. This is the safety net against an auxiliary
+            # graph's code being persisted under this subgraph's key.
+            if py_code:
+                cached_arity = _cached_kernel_arity(py_code)
+                if cached_arity is None:
+                    logger.debug("Unknown npugraph_ex kernel input layout for key %s", key)
+                elif cached_arity != len(example_inputs):
+                    logger.warning(
+                        "npugraph_ex cache entry for key %s has a mismatched kernel signature "
+                        "(cached %d args vs %d graph inputs); recompiling",
+                        key,
+                        cached_arity,
+                        len(example_inputs),
+                    )
+                    py_code = None
+
+        if not py_code:
+            return _recompile("file absent, not saved, or invalid")
+
+        try:
+            from npugraph_ex.npu_fx_compiler import _CompiledFxArtifacts, _CompiledFxGraph
+        except ImportError:
+            return _recompile("npugraph_ex artifact API unavailable")
+
         artifacts = _CompiledFxArtifacts()
         artifacts.py_code = py_code
+        try:
+            compiled_fn = cast(Callable[..., Any], _CompiledFxGraph.load_artifacts(artifacts))
+        except Exception as error:  # noqa: BLE001 - never let cache replay crash init
+            logger.warning(
+                "npugraph_ex cache replay failed for key %s: %s; recompiling",
+                key,
+                error,
+            )
+            return _recompile(f"replay failed: {error}")
+
         logger.info("Loaded npugraph_ex compilation cache from %s", path)
-        compiled_fn = cast(Callable[..., Any], _CompiledFxGraph.load_artifacts(artifacts))
 
         # The saved code was compiled from the graph after make_graph_return_tuple mutated it
         # to return a flat tuple. If the original graph didn't return a tuple, we need to
