@@ -273,10 +273,21 @@ class PoolPDWorker:
         return result
 
     def shutdown(self):
-        try:
-            if self.receiver is not None:
+        errors = []
+        if self.receiver is not None:
+            try:
                 self.receiver.shutdown(wait=True, cancel_futures=True)
+            except Exception as error:
+                errors.append(error)
+            finally:
                 self.receives.clear()
+        try:
             self.abort()
-        finally:
+        except Exception as error:
+            errors.append(error)
+        try:
             self.pool.shutdown()
+        except Exception as error:
+            errors.append(error)
+        if errors:
+            raise errors[0]
