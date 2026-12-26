@@ -17,7 +17,6 @@
 # mypy: ignore-errors
 
 
-import os
 from functools import wraps
 
 import torch
@@ -37,6 +36,7 @@ except ImportError:
     IntermediateTensors = None
 from vllm.model_executor.models.qwen3_next import Qwen3NextForCausalLM
 
+from vllm_ascend.ascend_config import is_flashcomm1_requested
 from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, initialize_packed_conv_weight
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_add_norm_quant
@@ -50,23 +50,6 @@ from vllm_ascend.ops.gdn_checkpoint import initialize_gdn_checkpoints
 
 _GDN_PATCH_TARGET = _GDNBaseCls
 _GDN_ORIGINAL_INIT = _GDN_PATCH_TARGET.__init__
-
-
-def _flashcomm_switch_enabled(vllm_config) -> bool:
-    """Whether the user explicitly turned on the FlashComm switch.
-
-    Mirrors the ``enable_flashcomm1`` read in
-    ``AscendConfig.derive_and_validate`` (additional_config first, then the
-    ``VLLM_ASCEND_ENABLE_FLASHCOMM1`` env var) so this predicate and the
-    config-time resolution can never diverge.
-    """
-    additional_config = getattr(vllm_config, "additional_config", None) or {}
-    switch = additional_config.get("enable_flashcomm1", False)
-    if isinstance(switch, str):
-        return switch.strip().lower() in ("1", "true")
-    if bool(switch):
-        return True
-    return os.getenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", "0").strip().lower() in ("1", "true")
 
 
 # Dense (non-MoE) model families that run sequence parallelism through the
@@ -124,7 +107,7 @@ def enable_dense_sp(vllm_config=None) -> bool:
     if getattr(hf_text_config, "model_type", None) not in DENSE_SP_MODEL_TYPES:
         return False
 
-    return _flashcomm_switch_enabled(vllm_config)
+    return is_flashcomm1_requested(vllm_config)
 
 
 def _uses_multimodal_rope(attention: Qwen3NextAttention) -> bool:

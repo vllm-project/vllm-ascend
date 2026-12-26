@@ -17,7 +17,7 @@ def _make_vllm_config(
     tensor_parallel_size: int = 2,
     pipeline_parallel_size: int = 1,
     model_type: str = "qwen3_5_text",
-    enable_flashcomm1: bool | None = True,
+    enable_flashcomm1: bool | str | None = True,
     use_sequence_parallel_moe: bool = False,
 ):
     additional_config = {} if enable_flashcomm1 is None else {"enable_flashcomm1": enable_flashcomm1}
@@ -48,11 +48,18 @@ class TestEnableDenseSp:
             monkeypatch.setenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", env_value)
         assert not enable_dense_sp(_make_vllm_config(enable_flashcomm1=False))
 
-    def test_falsey_string_switch_stays_disabled(self, monkeypatch):
-        monkeypatch.delenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", raising=False)
-        config = _make_vllm_config()
-        config.additional_config = {"enable_flashcomm1": "false"}
-        assert not enable_dense_sp(config)
+    @pytest.mark.parametrize(
+        "switch,env_value,expected",
+        [("false", "0", False), ("false", "1", True), ("yes", "0", True), ("on", "0", True)],
+    )
+    def test_string_switch_and_env(self, monkeypatch, switch, env_value, expected):
+        monkeypatch.setenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", env_value)
+        assert enable_dense_sp(_make_vllm_config(enable_flashcomm1=switch)) is expected
+
+    def test_invalid_switch_is_rejected_even_with_env_enabled(self, monkeypatch):
+        monkeypatch.setenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", "1")
+        with pytest.raises(ValueError, match="additional_config.enable_flashcomm1"):
+            enable_dense_sp(_make_vllm_config(enable_flashcomm1="invalid"))
 
     @pytest.mark.parametrize(
         "config_kwargs",
