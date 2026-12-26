@@ -27,7 +27,7 @@ from typing import Any
 from unittest.mock import patch
 
 from pydantic import ValidationError
-from vllm.config import DeviceConfig, KernelConfig, KVTransferConfig
+from vllm.config import DeviceConfig, KernelConfig, KVTransferConfig, ProfilerConfig
 from vllm.config import VllmConfig as _VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 
@@ -1072,6 +1072,26 @@ class TestAscendConfig(TestBase):
         ascend_config = init_ascend_config(test_vllm_config)
 
         self.assertTrue(ascend_config.torch_npu_profiler_with_stack)
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_graph_capture_profiling_config(self, mock_fix_incompatible_config):
+        config = VllmConfig()
+        self.assertFalse(init_ascend_config(config).torch_npu_profile_graph_capture)
+        clear_ascend_config()
+        config.additional_config = {"torch_npu_profile_graph_capture": "false"}
+        with self.assertRaisesRegex(ValidationError, "torch_npu_profile_graph_capture"):
+            init_ascend_config(config)
+
+        config.additional_config = {"torch_npu_profile_graph_capture": True}
+        with self.assertRaisesRegex(ValueError, "requires the torch profiler"):
+            init_ascend_config(config)
+        config.profiler_config = ProfilerConfig(profiler="torch", torch_profiler_dir="/path/to/traces")
+        config.additional_config["msmonitor_use_daemon"] = True
+        with self.assertRaisesRegex(ValueError, "incompatible with msmonitor_use_daemon"):
+            init_ascend_config(config)
+        config.additional_config["msmonitor_use_daemon"] = False
+        self.assertTrue(init_ascend_config(config).torch_npu_profile_graph_capture)
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")

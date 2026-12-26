@@ -730,6 +730,7 @@ class AscendConfig:
             "mlapo_keep_prefill_weights": false,
             "msmonitor_use_daemon": false,
             "torch_npu_profiler_with_stack": false,
+            "torch_npu_profile_graph_capture": false,
             "enable_transpose_kv_cache_by_block": true,
             "weight_nz_mode": 1,
             "fp8_mode": "mxfp8",
@@ -904,6 +905,7 @@ class AscendConfig:
     # addition to with_modules. Off by default because of its time overhead;
     # only takes effect when profiler_config.torch_profiler_with_stack is true.
     torch_npu_profiler_with_stack: bool = False
+    torch_npu_profile_graph_capture: bool = Field(default=False, strict=True)
     enable_transpose_kv_cache_by_block: bool = True
     weight_nz_mode: int = 1
     fp8_mode: Literal["mxfp8", "native"] = "mxfp8"
@@ -992,6 +994,11 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
+        if self.torch_npu_profile_graph_capture:
+            if vc.profiler_config is None or vc.profiler_config.profiler != "torch":
+                raise ValueError("torch_npu_profile_graph_capture requires the torch profiler and torch_profiler_dir")
+            if self.msmonitor_use_daemon:
+                raise ValueError("torch_npu_profile_graph_capture is incompatible with msmonitor_use_daemon")
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None

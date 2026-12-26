@@ -63,6 +63,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `mega_moe_max_tokens`               | int  | `65536` | Reference per-rank token capacity after dispatch in the fused MC2/MegaMoe path. It is passed as `dispatch_ffn_combine`'s `max_output_size` and CANN MegaMoe buffer's `max_recv_token_num`. If a rank's actual MoE load exceeds this value, precision degradation may occur. The absolute safe upper bound is `num_max_tokens_per_rank * int(self.token_dispatcher.ep_world_size) * min(num_topk, expert_per_rank)`, but using it directly can consume very large device memory. Tune this value based on actual expert load distribution. |
 | `msmonitor_use_daemon`              | bool | `False` | Whether to use daemon mode for msMonitor. The legacy `MSMONITOR_USE_DAEMON` environment variable is no longer supported. |
 | `torch_npu_profiler_with_stack`     | bool | `False` | Enables operator-level call stacks by default when `torch_profiler_with_stack` is true in `--profiler-config`. For one session, set `profiler_kwargs.with_stack` in the `/start_profile` request. Call stack collection adds overhead. |
+| `torch_npu_profile_graph_capture`    | bool | `False` | Collects one [startup graph capture trace](#profile-graph-capture-at-startup) per worker when decoder graph capture sizes are configured. Requires the torch profiler. |
 | `enable_mlapo`                      | bool | `True`  | Whether to enable fused preprocessing on eligible dense MLA layers. Sparse Flash Attention (SFA) selects its preprocessing path independently. The legacy `VLLM_ASCEND_ENABLE_MLAPO` environment variable is no longer supported. |
 | `mlapo_keep_prefill_weights`        | bool | `False` | When True, keep MLAPO prefill weights on NPU instead of freeing them on kv_consumer (decode-only D) nodes. D nodes have normal local-prefill paths (recompute / fallback / preempt) that crash when the weights are freed (issue #11882). Enable this to trade NPU memory for stability. |
 | `weight_nz_mode`                    | int  | `1`     | Weight NZ mode. `0` disables NZ, `1` enables NZ only for quantized weights, and `2` also enables NZ for BF16/FP16 weights when supported. The legacy `VLLM_ASCEND_ENABLE_NZ` environment variable is no longer supported. |
@@ -493,6 +494,20 @@ An example of additional configuration is as follows:
     "refresh": False
 }
 ```
+
+### Profile graph capture at startup
+
+To inspect ACLGraph capture before the first request, set both profiler options when starting the server.
+
+```bash
+vllm serve Qwen/Qwen3-1.7B \
+    --profiler-config '{"profiler":"torch","torch_profiler_dir":"./traces"}' \
+    --additional-config '{"torch_npu_profile_graph_capture":true}'
+```
+
+Each worker records one trace for the entire graph capture call under `torch_profiler_dir`. The worker name starts with `aclgraph_capture_` and includes its parallel ranks and process ID. Eager execution and configurations without decoder capture sizes skip this session.
+
+The startup session ignores `delay_iterations` and `max_iterations`. These settings still apply to later `/start_profile` requests. Profiling adds startup and storage overhead and cannot run alongside `msmonitor_use_daemon`.
 
 ### KV pipeline parallelism (KVPP)
 

@@ -123,7 +123,7 @@ from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_ste
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
 from vllm_ascend.platform import NPUPlatform, _force_fx_aot_cache
-from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
+from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper, profile_aclgraph_capture
 from vllm_ascend.utils import (
     check_ascend_device_type,
     enable_custom_op,
@@ -1127,8 +1127,8 @@ class NPUWorker(GPUWorker):
     def compile_or_warm_up_model(self) -> CompilationTimes:
         # Note: need to adapt for graph mode.
         warmup_sizes = (self.vllm_config.compilation_config.compile_sizes or []).copy()
+        cg_capture_sizes: list[int] = []
         if not self.model_config.enforce_eager:
-            cg_capture_sizes: list[int] = []
             if self.vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
                 cg_sizes = self.vllm_config.compilation_config.cudagraph_capture_sizes
                 cg_capture_sizes = [] if cg_sizes is None else cg_sizes
@@ -1181,8 +1181,6 @@ class NPUWorker(GPUWorker):
             # which has no supports_v2_triton_warmup(); default to not warming.
             supports_v2_triton_warmup = getattr(self.model_runner, "supports_v2_triton_warmup", None)
             if HAS_TRITON and supports_v2_triton_warmup is not None and supports_v2_triton_warmup():
-                from contextlib import nullcontext
-
                 from vllm.v1.worker.gpu.warmup import warmup_kernels
 
                 logger.info("Warming up V2 prefill/decode Triton kernels.")
@@ -1294,7 +1292,12 @@ class NPUWorker(GPUWorker):
 
         npugraph_memory_bytes = 0
         if not self.model_config.enforce_eager:
-            npugraph_memory_bytes = self.model_runner.capture_model()
+            with (
+                profile_aclgraph_capture(self.profiler_config, self.rank)
+                if cg_capture_sizes and get_ascend_config().torch_npu_profile_graph_capture
+                else nullcontext()
+            ):
+                npugraph_memory_bytes = self.model_runner.capture_model()
 
         # Suggest an optimal --kv-cache-memory value for future runs.
         # Only emitted when we ran full profiling (kv_cache_memory_bytes was not
