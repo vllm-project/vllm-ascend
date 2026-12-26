@@ -112,6 +112,8 @@ def causal_conv1d_update_npu(
     hybrid decode. This path launches the upstream Triton kernel with CUDA-only
     PDL disabled and keeps every shape/stride on device.
     """
+    if isinstance(activation, bool):
+        activation = "silu" if activation else None
     if query_start_loc is not None:
         if conv_state_indices is None or num_accepted_tokens is None:
             raise ValueError("query_start_loc requires conv_state_indices and num_accepted_tokens")
@@ -128,8 +130,6 @@ def causal_conv1d_update_npu(
             null_block_id=null_block_id,
             out=out,
         )
-    if isinstance(activation, bool):
-        activation = "silu" if activation else None
     if activation not in (None, "silu", "swish"):
         raise ValueError(f"Unsupported GDN convolution activation: {activation}")
     original_dtype = x.dtype

@@ -33,7 +33,7 @@ try:
         causal_conv1d_update_npu as _npu_triton_causal_conv1d_update,
     )
 except Exception:  # pragma: no cover - Triton unavailable
-    _npu_triton_causal_conv1d_update = None
+    _npu_triton_causal_conv1d_update = None  # type: ignore[assignment]
 
 
 def _npu_causal_conv1d_update(*args, **kwargs):
