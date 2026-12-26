@@ -1,0 +1,6 @@
+pr: 28421
+entries:
+  - category: feature
+    text: >-
+      INT8 GQA now supports PCP4 with TP1 and DCP1 for models with 32 query
+      heads, two KV heads and a head dimension of 256.
