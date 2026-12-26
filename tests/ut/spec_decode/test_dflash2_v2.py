@@ -200,7 +200,6 @@ if vllm_version_is("0.35.0"):
             (None, "other", 1, False),
             ("hc_mean", "sglang", 1, False),
             (None, None, 1, False),
-            (None, "sglang", 2, False),
         ],
     )
     def test_qwen4_exp_legacy_dflash2_capture(monkeypatch, source, artifact_format, pp_size, use_mix):
@@ -265,16 +264,144 @@ if vllm_version_is("0.35.0"):
     def test_qwen4_exp_incomplete_draft_config():
         from vllm_ascend.models.qwen4_exp import model
 
-        assert not model._uses_legacy_dflash2_hc_mix(SimpleNamespace())
+        assert model._dflash2_aux_source(SimpleNamespace()) is None
         draft = SimpleNamespace(architectures=["DFlash2DraftModel"])
         config = SimpleNamespace(
             speculative_config=SimpleNamespace(method="dflash", draft_model_config=draft),
             parallel_config=SimpleNamespace(pipeline_parallel_size=1),
         )
-        assert not model._uses_legacy_dflash2_hc_mix(config)
+        assert model._dflash2_aux_source(config) == "hc_mean"
+        draft.architectures = ["OtherDraft"]
+        assert model._dflash2_aux_source(config) is None
+
+    @pytest.mark.parametrize(
+        "source,bounds,taps,counts,sp",
+        [
+            ("hc_mix", (0, 2, 4), (0, 2, 4), (1, 2), False),
+            ("hc_mean", (0, 2, 4), (0, 2, 4), (2, 1), True),
+            ("hc_mix", (0, 2, 4, 6), (1, 4), (1, 0, 1), True),
+            ("hc_mean", (0, 2, 4, 6), (1, 3), (1, 1, 0), False),
+            (None, (0, 20, 40), (20, 24, 28, 32, 36), (0, 5), False),
+        ],
+    )
+    def test_qwen4_dflash2_pp_relay(monkeypatch, source, bounds, taps, counts, sp):
+        import vllm.distributed.parallel_state as parallel_state
+        from vllm.v1.worker.gpu.pp_utils import PPHandler
+        from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_layers_from_config
+
+        from vllm_ascend.models.qwen4_exp import model
+
+        class Attention(torch.nn.Module):
+            def forward(self, *, hidden_states):
+                return hidden_states
+
+        class Layer(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.self_attn = Attention()
+                self.mlp_hyper_connection = SimpleNamespace(combine=lambda x, out, inj: x)
+
+            def forward(self, hidden_states, **kwargs):
+                local = hidden_states[:, :1] + 10
+                y = self.self_attn(hidden_states=gather(local)[:3] if sp else local)
+                return hidden_states + 1, y, None
+
+        def init_layers(self, **kwargs):
+            torch.nn.Module.__init__(self)
+            self.config = SimpleNamespace(num_hidden_layers=bounds[-1], hc_count=2, hidden_size=1)
+            self.start_layer, self.end_layer = start, end
+            self.use_hc_sequence_parallel = sp
+            self._mtp_hidden_buffer = None
+            self.vocab_size = 8
+            self.embed_tokens = torch.nn.Identity() if group.is_first_rank else model.PPMissingLayer()
+            self.layers = torch.nn.ModuleList(
+                Layer() if start <= i < end else model.PPMissingLayer() for i in range(bounds[-1])
+            )
+            self.hyper_connection_mixer = SimpleNamespace(
+                combine_and_mix=lambda x, out, inj: (x, x[:, :1] + 100, None),
+                mix=lambda x: (x, x[:, :1] + 100, None),
+            )
+
+        hf = SimpleNamespace(aux_hidden_state=source, specforge_artifact={"format": "sglang"})
+        spec = SimpleNamespace(
+            method="dflash", draft_model_config=SimpleNamespace(architectures=["DFlash2DraftModel"], hf_config=hf)
+        )
+        if source is None:
+            hf.dflash_config = {"target_layer_ids": [19, 23, 27, 31, 35]}
+            assert get_eagle3_aux_layers_from_config(spec) == taps
+        config = SimpleNamespace(
+            parallel_config=SimpleNamespace(
+                pipeline_parallel_size=len(counts), prefill_context_parallel_size=1, use_ubatching=False
+            ),
+            speculative_config=spec,
+        )
+        monkeypatch.setattr(model.AscendQwen4ExpModel.__mro__[1], "__init__", init_layers)
+        monkeypatch.setattr(parallel_state, "model_parallel_is_initialized", lambda: True)
+        monkeypatch.setattr(model, "spec_decode_needs_target_embed", lambda _: group.is_last_rank)
+        monkeypatch.setattr(model, "VocabParallelEmbedding", lambda *a, **kw: torch.nn.Identity())
+
+        # Simulate two SP shards with a padded fourth token.
+        def gather(local):
+            return torch.cat((local, local), dim=0)
+
+        if sp:
+            for mod in (model, model.upstream_model):
+                monkeypatch.setattr(mod, "sp_shard", lambda value: value[:2])
+                monkeypatch.setattr(mod, "sp_all_gather", gather)
+        x = torch.tensor([[1.0], [2.0], [1.0]])
+        incoming = None
+        for rank, (start, end) in enumerate(zip(bounds[:-1], bounds[1:])):
+            group = SimpleNamespace(world_size=len(counts), is_first_rank=rank == 0, is_last_rank=end == bounds[-1])
+            for mod in (model, model.upstream_model, parallel_state):
+                monkeypatch.setattr(mod, "get_pp_group", lambda group=group: group)
+            net = model.AscendQwen4ExpModel(vllm_config=config)
+            assert net.supports_aux_hidden_states_over_pp
+            net._set_aux_hidden_state_layers(taps)
+            handler = object.__new__(PPHandler)
+            handler.upstream_aux_keys, handler.local_aux_keys = net.aux_hidden_state_slot_keys()
+            handler.num_aux_hidden_states = len(taps)
+            assert len(handler.upstream_aux_keys) == sum(counts[:rank])
+            result = net.forward(
+                None, torch.arange(len(x)), intermediate_tensors=incoming, inputs_embeds=x if rank == 0 else None
+            )
+            if not group.is_last_rank:
+                assert len(handler.local_aux_keys) == counts[rank]
+                incoming = handler.relay_aux_hidden_states(incoming, result)
+            else:
+                assert isinstance(net.embed_tokens, torch.nn.Identity)
+                sample, aux = handler.add_upstream_aux_hidden_states(incoming, result)
+                expected = [x + i if source == "hc_mean" else x + i + 10 for i in taps]
+                if source != "hc_mean" and taps[-1] == bounds[-1]:
+                    expected[-1] = sample
+                torch.testing.assert_close(aux, expected)
+                torch.testing.assert_close(sample, x + bounds[-1] + 100)
 
 
 if not vllm_version_is("0.35.0"):
+
+    def test_qwen4_dflash2_pp_uses_native_capability(monkeypatch):
+        from vllm_ascend.models.qwen4_exp import model
+
+        base = model.AscendQwen4ExpModel.__mro__[1]
+
+        def init_layers(self, **kwargs):
+            torch.nn.Module.__init__(self)
+            self.start_layer = self.end_layer = 0
+            self.layers = torch.nn.ModuleList()
+
+        monkeypatch.setattr(base, "__init__", init_layers)
+        draft = SimpleNamespace(
+            architectures=["DFlash2DraftModel"], hf_config=SimpleNamespace(specforge_artifact={"format": "sglang"})
+        )
+        config = SimpleNamespace(
+            parallel_config=SimpleNamespace(
+                pipeline_parallel_size=2, prefill_context_parallel_size=1, use_ubatching=False
+            ),
+            speculative_config=SimpleNamespace(method="dflash", draft_model_config=draft),
+        )
+        net = model.AscendQwen4ExpModel(vllm_config=config)
+        assert not net._use_dflash2_hc_mix
+        assert net.supports_aux_hidden_states_over_pp == base.supports_aux_hidden_states_over_pp
 
     @pytest.mark.parametrize(
         "source,layers,expected",
