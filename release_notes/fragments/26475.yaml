@@ -1,0 +1,9 @@
+pr: 26475
+entries:
+  - category: performance
+    text: >-
+      Kimi K3 and K3.1 prefill on Ascend now combines query and key normalization
+      and beta activation with attention, avoiding separate preprocessing launches
+      even for short prompts. No configuration changes are required.
+    model: kimi-k3
+    hardware: [A2, A3, A5]

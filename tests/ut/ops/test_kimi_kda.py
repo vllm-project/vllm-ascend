@@ -17,13 +17,14 @@ from vllm.model_executor.model_loader.reload.layerwise import (
 
 import vllm_ascend.ops.kimi_kda as projection_module
 from vllm_ascend.ascend_forward_context import override_mrv2_in_profile_run
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.glm5next import kda_input_projection_tp as common_projection
 from vllm_ascend.ops.kimi_kda import (
     AscendKimiK3DeltaAttention,
     KimiKDAHostMetadataBackend,
     KimiKDARecoverSSMMetadataBackend,
     _KDAFusedBFGLinear,
-    _prepare_beta,
 )
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDynamicLinearMethod,
@@ -170,38 +171,6 @@ def test_kda_replay_preserves_fp32_verify_records():
     assert records.normalized_key_cache.dtype == torch.float32
 
 
-def test_prepare_beta_slices_and_applies_sigmoid_in_fp32():
-    raw_beta = torch.tensor(
-        [[[-20.0], [0.0], [20.0], [100.0]]],
-        dtype=torch.bfloat16,
-    )
-
-    beta = _prepare_beta(raw_beta, num_actual_tokens=3)
-
-    assert beta.dtype == torch.float32
-    assert beta.shape == (1, 3, 1)
-    torch.testing.assert_close(beta, raw_beta[:, :3].float().sigmoid())
-    assert torch.all((beta >= 0.0) & (beta <= 1.0))
-
-
-def test_prepare_beta_does_not_repeat_auxiliary_sigmoid():
-    raw_beta = torch.tensor(
-        [[[-20.0], [0.0], [20.0], [100.0]]],
-        dtype=torch.bfloat16,
-    )
-    preprocessed_beta = raw_beta.float().sigmoid()
-
-    beta = _prepare_beta(
-        preprocessed_beta,
-        num_actual_tokens=3,
-        is_preprocessed=True,
-    )
-
-    assert beta.dtype == torch.float32
-    assert beta.shape == (1, 3, 1)
-    torch.testing.assert_close(beta, preprocessed_beta[:, :3])
-
-
 @pytest.mark.parametrize("f_b_is_local", [False, True])
 @pytest.mark.parametrize("head_parallel", [False, True], ids=["tp", "pcp"])
 def test_fused_bfg_linear_composes_f_and_packs_bfg(f_b_is_local: bool, head_parallel: bool):
@@ -299,14 +268,14 @@ def test_fused_bfg_projection_preserves_staged_outputs(recover):
     assert projected_bfg is fused_output
 
     beta, raw_gate, output_gate = attention._postprocess_bfg(projected_bfg)
-    expected_beta = fused_output[:, :2] if recover else fused_output[:, :2].float().sigmoid()
+    expected_beta = fused_output[:, :2]
     torch.testing.assert_close(beta, expected_beta.unsqueeze(0))
     torch.testing.assert_close(raw_gate, fused_output[:, 2:8].reshape(4, 2, 3).unsqueeze(0))
     torch.testing.assert_close(output_gate, fused_output[:, 8:].reshape(4, 2, 3))
 
 
 @pytest.mark.parametrize("recover", [False, True])
-def test_mixed_forward_marks_auxiliary_beta_as_preprocessed(recover):
+def test_mixed_forward_passes_raw_auxiliary_beta(recover):
     attention = AscendKimiK3DeltaAttention.__new__(AscendKimiK3DeltaAttention)
     nn.Module.__init__(attention)
     attention.uses_mixed_projection = True
@@ -330,7 +299,6 @@ def test_mixed_forward_marks_auxiliary_beta_as_preprocessed(recover):
 
     assert actual is projected
     assert attention._forward.call_args.kwargs["beta"] is beta
-    assert attention._forward.call_args.kwargs["beta_is_preprocessed"] is (not recover)
 
 
 def test_overlapped_qkv_bfg_keeps_two_stage_vector_cube_overlap():
@@ -462,32 +430,35 @@ def test_fused_qkv_keeps_non_mxfp_quantization_in_linear_apply():
     adapter.apply.assert_called_once_with(attention.in_proj_qkvgfab, hidden_states, bias=None)
 
 
-@pytest.mark.parametrize("lower_bound", [None, -4.0])
-def test_prefill_fuses_raw_gate_and_updates_v_first_state(lower_bound):
-    """Prepared state copy preserves fused-gate arguments and cache updates."""
+@pytest.mark.parametrize(
+    "device,chunk_size",
+    [(AscendDeviceType.A2, 64), (AscendDeviceType.A3, 64), (AscendDeviceType.A5, 64)],
+)
+def test_prefill_fuses_raw_gate_and_updates_v_first_state(device, chunk_size):
+    """Select the generation's prebuilt descriptors and pass raw projections to FLA."""
     attention = AscendKimiK3DeltaAttention.__new__(AscendKimiK3DeltaAttention)
     nn.Module.__init__(attention)
-    attention.head_dim = 2
-    attention.gate_lower_bound = lower_bound
+    attention.head_dim = 128
+    attention.gate_lower_bound = -5.0
     attention.A_log = nn.Parameter(torch.randn(1))
-    attention.dt_bias = nn.Parameter(torch.randn(2))
+    attention.dt_bias = nn.Parameter(torch.randn(128))
 
-    q = torch.randn(1, 2, 1, 2)
-    k = torch.randn_like(q)
-    v = torch.randn_like(q)
-    raw_gate = torch.randn_like(q)
-    beta = torch.randn(1, 2, 1)
-    recurrent_state = torch.randn(1, 1, 2, 2)
-    state_indices = torch.tensor([0], dtype=torch.int32)
-    has_initial_state = torch.tensor([True])
+    q, k, v = torch.randn(1, 33, 3, 128, dtype=torch.bfloat16).chunk(3, dim=2)
+    raw_gate = torch.randn_like(q).contiguous()
+    beta = torch.randn(1, 33, 2, dtype=torch.bfloat16)[..., :1]
+    recurrent_state = torch.randn(2, 1, 128, 128)
+    skipped = recurrent_state[0].clone()
+    state_indices = torch.tensor([0, 1], dtype=torch.int32)
+    has_initial_state = torch.tensor([False, True])
     metadata = SimpleNamespace(
-        cu_seqlens_host=(0, 2),
-        cu_seqlens_kern=None,
-        keep_meta=None,
+        cu_seqlens_host=(0, 0, 33),
+        cu_seqlens_kern=(0, 33),
+        keep_meta=torch.tensor([1]),
         chunk_indices_chunk64_host=(0, 0),
+        chunk_indices_chunk32_host=(0, 0, 0, 1),
     )
     output = torch.randn_like(v)
-    final_state = torch.randn(1, 1, 2, 2)
+    final_state = torch.randn(1, 1, 128, 128)
     # This unit test bypasses worker startup; supply the plan normally bound there.
     attention._ascend_kda_state_copy = SimpleNamespace(
         gather=lambda state, indices, flags: state[indices].contiguous(),
@@ -497,7 +468,7 @@ def test_prefill_fuses_raw_gate_and_updates_v_first_state(lower_bound):
     chunk_kda_fwd = MagicMock(return_value=(output, final_state, *([None] * 10)))
 
     with (
-        patch("vllm.third_party.flash_linear_attention.ops.l2norm.l2norm_fwd", side_effect=lambda x: x),
+        patch.object(projection_module, "get_current_hardware_profile", return_value=get_hardware_profile(device)),
         patch("vllm_ascend.ops.kda.chunk_kda_fwd", new=chunk_kda_fwd),
     ):
         actual = attention._run_prefill(
@@ -513,24 +484,32 @@ def test_prefill_fuses_raw_gate_and_updates_v_first_state(lower_bound):
         )
 
     assert actual is output
-    assert chunk_kda_fwd.call_args.args[3] is raw_gate
-    assert chunk_kda_fwd.call_args.kwargs["use_gate_in_kernel"] is True
-    assert chunk_kda_fwd.call_args.kwargs["state_v_first"] is True
-    assert chunk_kda_fwd.call_args.args[4] is beta
-    assert chunk_kda_fwd.call_args.kwargs["safe_gate"] is (lower_bound is not None)
-    assert chunk_kda_fwd.call_args.kwargs["lower_bound"] == (lower_bound if lower_bound is not None else -5.0)
-    torch.testing.assert_close(recurrent_state[state_indices], final_state)
+    args, kwargs = chunk_kda_fwd.call_args
+    assert args[6] == chunk_size
+    assert kwargs["cu_seqlens"] == (0, 33)
+    assert kwargs["chunk_indices"] == (0, 0)
+    for actual_input, raw in zip(args[:5], (q, k, v, raw_gate, beta)):
+        assert actual_input.is_contiguous()
+        torch.testing.assert_close(actual_input, raw)
+    assert kwargs["use_gate_in_kernel"] is True
+    assert kwargs["use_qk_l2norm_in_kernel"] is True
+    assert kwargs["use_beta_sigmoid_in_kernel"] is True
+    assert kwargs["state_v_first"] is True
+    assert kwargs["safe_gate"] is True
+    assert kwargs["lower_bound"] == -5.0
+    torch.testing.assert_close(recurrent_state[0], skipped)
+    torch.testing.assert_close(recurrent_state[1:], final_state)
 
 
 @pytest.mark.parametrize("lower_bound", [None, -4.0])
 @pytest.mark.parametrize("qkv_padding", [0, 64])
-def test_recurrent_preserves_preprocessed_beta_and_mtp_state(lower_bound, qkv_padding):
+def test_recurrent_applies_sigmoid_once_and_preserves_mtp_state(lower_bound, qkv_padding):
     attention = AscendKimiK3DeltaAttention.__new__(AscendKimiK3DeltaAttention)
     nn.Module.__init__(attention)
     attention.gate_lower_bound = lower_bound
     attention.A_log, attention.dt_bias = torch.zeros(1), torch.zeros(128)
     q, k, v = (torch.ones(1, 4, 1, 128 + qkv_padding * i, dtype=torch.bfloat16)[..., :128] for i in (1, 2, 3))
-    beta = torch.full((1, 4, 1), 0.25)
+    beta = torch.full((1, 4, 1), 0.25, dtype=torch.bfloat16)
     state = torch.zeros(8, 1, 128, 128)
     starts = torch.tensor([0, 4], dtype=torch.int32)
     slots = torch.tensor([[2, 3, 4, 5]], dtype=torch.int32)
@@ -542,7 +521,7 @@ def test_recurrent_preserves_preprocessed_beta_and_mtp_state(lower_bound, qkv_pa
     assert recurrent.call_args.args[0] is q
     assert recurrent.call_args.args[1] is k
     assert recurrent.call_args.args[2] is v
-    assert recurrent.call_args.args[4] is beta
+    torch.testing.assert_close(recurrent.call_args.args[4], beta.float().sigmoid())
     assert recurrent.call_args.args[5] is state
     assert recurrent.call_args.kwargs["cu_seqlens"] is starts
     assert recurrent.call_args.kwargs["ssm_state_indices"] is slots
@@ -701,7 +680,7 @@ def test_kda_forward_preserves_live_rows_with_nan_padding(mode, source_layout):
 
 
 @pytest.mark.parametrize("mixed", [False, True])
-def test_recoverssm_dispatches_without_spec_mask_and_sigmoids_beta_once(mixed):
+def test_recoverssm_dispatches_raw_beta_without_spec_mask(mixed):
     num_tokens, dim = 4, 2
     spec_tokens = torch.tensor([0, 2]) if mixed else None
     non_spec_tokens = torch.tensor([1, 3]) if mixed else None
@@ -743,7 +722,7 @@ def test_recoverssm_dispatches_without_spec_mask_and_sigmoids_beta_once(mixed):
         out.copy_(x)
 
     def native_fn(_q, _k, v, _gate, beta, *_args, **_kwargs):
-        torch.testing.assert_close(beta, raw_beta.sigmoid().index_select(1, non_spec_tokens))
+        torch.testing.assert_close(beta, raw_beta.index_select(1, non_spec_tokens))
         return v * 3
 
     native = MagicMock(side_effect=native_fn)
@@ -785,7 +764,7 @@ def test_recoverssm_dispatches_without_spec_mask_and_sigmoids_beta_once(mixed):
 
 
 @pytest.mark.parametrize("recover", [False, True])
-@pytest.mark.parametrize("mode", ["prefill", "idle"])
+@pytest.mark.parametrize("mode", ["prefill", "mixed", "idle"])
 def test_kda_prefill_direct_norm_and_idle_output(mode, recover):
     tokens, capacity, heads, dim = 3, 4, 2, 128
     core = torch.randn(1, tokens, heads, dim)
@@ -795,9 +774,11 @@ def test_kda_prefill_direct_norm_and_idle_output(mode, recover):
     conv_meta = SimpleNamespace(query_start_loc=None, cache_indices=None, initial_state_mode=None)
     metadata = SimpleNamespace(
         num_actual_tokens=tokens,
-        num_prefills=int(mode == "prefill"),
-        num_decodes=0,
-        num_decode_tokens=0,
+        num_prefills=int(mode != "idle"),
+        num_decodes=int(mode == "mixed"),
+        num_decode_tokens=int(mode == "mixed"),
+        non_spec_query_start_loc=torch.tensor([0, 1, tokens]),
+        non_spec_state_indices_tensor=torch.tensor([1, 0]),
         num_spec_decodes=0,
         spec_state_indices_tensor=None,
         spec_sequence_masks=None,
@@ -810,7 +791,7 @@ def test_kda_prefill_direct_norm_and_idle_output(mode, recover):
     norm = MagicMock()
 
     def norm_into(x, g, *, out):
-        assert x is core
+        torch.testing.assert_close(x, core)
         assert out is output
         assert torch.isnan(out).all()
         out[:, :tokens].copy_(x * g.sigmoid())
@@ -824,7 +805,8 @@ def test_kda_prefill_direct_norm_and_idle_output(mode, recover):
         kv_cache=(torch.empty(1), torch.empty(1)),
         ascend_conv1d_weight=torch.empty(1),
         _run_causal_conv1d=lambda x, *args, **kwargs: x,
-        _run_prefill=MagicMock(return_value=core),
+        _run_prefill=MagicMock(return_value=core[:, 1:] if mode == "mixed" else core),
+        _run_recurrent=MagicMock(return_value=core[:, :1]),
         o_norm=SimpleNamespace(forward_oot=norm),
     )
     with (
@@ -835,8 +817,7 @@ def test_kda_prefill_direct_norm_and_idle_output(mode, recover):
         ),
     ):
         attention._forward_core = AscendKimiK3DeltaAttention._forward_core.__get__(attention)
-        raw_beta = torch.linspace(-2, 2, tokens).reshape(1, tokens, 1).expand(-1, -1, heads)
-        attention._forward_core = AscendKimiK3DeltaAttention._forward_core.__get__(attention)
+        raw_beta = torch.linspace(-2, 2, capacity).reshape(1, capacity, 1).expand(-1, -1, heads)
         AscendKimiK3DeltaAttention._forward(
             attention,
             torch.randn(tokens, 3 * heads * dim),
@@ -851,7 +832,13 @@ def test_kda_prefill_direct_norm_and_idle_output(mode, recover):
         torch.testing.assert_close(output, torch.zeros_like(output))
     else:
         norm.assert_called_once()
-        torch.testing.assert_close(attention._run_prefill.call_args.args[4], raw_beta.sigmoid())
+        torch.testing.assert_close(
+            attention._run_prefill.call_args.args[4], raw_beta[:, metadata.num_decode_tokens : tokens]
+        )
+        if mode == "mixed":
+            torch.testing.assert_close(attention._run_recurrent.call_args.args[4], raw_beta[:, :1])
+        else:
+            assert norm.call_args.args[0] is core
         torch.testing.assert_close(output[:, :tokens], before * gate[:tokens].sigmoid())
         torch.testing.assert_close(output[:, tokens:], torch.zeros_like(output[:, tokens:]))
         torch.testing.assert_close(core, before)

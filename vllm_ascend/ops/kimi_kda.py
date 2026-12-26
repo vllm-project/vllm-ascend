@@ -233,17 +233,6 @@ def _normalize_causal_cache_indices(cache_indices: torch.Tensor) -> torch.Tensor
     raise ValueError(f"KDA causal cache_indices must be 1D or 2D, got shape={tuple(cache_indices.shape)}")
 
 
-def _prepare_beta(
-    beta: torch.Tensor,
-    num_actual_tokens: int,
-    *,
-    is_preprocessed: bool = False,
-) -> torch.Tensor:
-    """Slice beta and apply sigmoid unless the auxiliary stream already did."""
-    beta = beta[:, :num_actual_tokens]
-    return beta if is_preprocessed else beta.float().sigmoid()
-
-
 class KimiKDAHostMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendGDNHostMetadataBuilder):
     def _supports_block_table_update(self) -> bool:
         return type(self) is KimiKDAHostMetadataBuilder
@@ -680,7 +669,6 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 g2=g2,
                 beta=beta,
                 core_attn_out=core_attn_out,
-                beta_is_preprocessed=not self.use_recoverssm,
             )
             core_attn_out = rearrange(core_attn_out, "1 n h d -> n (h d)")
             return self.o_proj(core_attn_out)[0]
@@ -710,10 +698,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         mixed_qkv = self._matmul_fused_qkv(quantized_qkv)
 
         with npu_stream_switch(bfg_stream):
-            # Stage 2: after both first-stage branches complete, overlap the
-            # QKV Cube matmul with raw-gate packing and, on the native path,
-            # beta's FP32 conversion and sigmoid. Pack the F/output gates so all
-            # BFG output handling occurs after the QKV matmul is enqueued.
+            # Overlap the QKV matmul with raw gate packing on the auxiliary stream.
             bfg_stream.wait_event(quant_ready)
             beta, g1, g2 = self._postprocess_bfg(fused_bfg)
             bfg_ready = bfg_stream.record_event()
@@ -739,8 +724,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             self._fused_bfg_output_sizes,
             dim=-1,
         )
-        if not self.use_recoverssm:
-            beta = beta.float().sigmoid()
+        # Keep beta raw until prefill and recurrent tokens have been separated.
         beta = beta.unsqueeze(0)
         # Pack the raw gate on the auxiliary stream. This also
         # copies graph padding and precedes any mixed-token index_select.
@@ -864,7 +848,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             k,
             v,
             raw_gate,
-            beta,
+            beta.float().sigmoid(),
             recurrent_state,
             cu_seqlens,
             state_indices,
@@ -919,6 +903,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             self.A_log,
             self.dt_bias,
             lower_bound=self.gate_lower_bound,
+            use_beta_sigmoid_in_kernel=True,
         )
         state_copy.scatter(recurrent_state, final_state, state_indices)
         return output
@@ -931,17 +916,9 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         g2: torch.Tensor,
         beta: torch.Tensor,
         core_attn_out: torch.Tensor,
-        *,
-        beta_is_preprocessed: bool = False,
     ) -> None:
         """Dispatch speculative, prefill, and decode tokens through KDA kernels."""
-        norm_input = self._forward_core(
-            mixed_qkv,
-            g1,
-            beta,
-            core_attn_out,
-            beta_is_preprocessed=beta_is_preprocessed,
-        )
+        norm_input = self._forward_core(mixed_qkv, g1, beta, core_attn_out)
         if norm_input is not None:
             if not (
                 getattr(self, "_use_rank_local_fused_norm", False)
@@ -980,9 +957,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             output.copy_(fused_norm(*norm_args))
         return True
 
-    def _forward_core(
-        self, mixed_qkv, g1, beta, core_attn_out, *, beta_is_preprocessed=False, launch_gate=None, packed_qkv_beta=None
-    ):
+    def _forward_core(self, mixed_qkv, g1, beta, core_attn_out, *, launch_gate=None, packed_qkv_beta=None):
         """Original conv/spec/recurrent dispatch, with no dependency on output G."""
         forward_context = get_forward_context()
         attn_metadata_raw = forward_context.attn_metadata
@@ -1060,10 +1035,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
 
         mixed_qkv = mixed_qkv[:num_actual_tokens]
         g1 = g1[:, :num_actual_tokens]
-        if use_recoverssm:
-            beta = beta[:, :num_actual_tokens]
-        else:
-            beta = _prepare_beta(beta, num_actual_tokens, is_preprocessed=beta_is_preprocessed)
+        beta = beta[:, :num_actual_tokens]
 
         if use_spec:
             if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
@@ -1178,8 +1150,6 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             )
             assert raw_gate_non_spec is not None
             assert beta_non_spec is not None
-            if use_recoverssm:
-                beta_non_spec = beta_non_spec.float().sigmoid()
 
             if launch_gate is not None:
                 launch_gate()
